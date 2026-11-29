@@ -1553,7 +1553,7 @@ pub(crate) fn analytic_kernel_vectors(
     if k_count < 2 || coeff.len() != k_count * d {
         return Err(SiError::value("analytic kernel dimensions"));
     }
-    let motion = hill_border_motion(d, n_remove)?;
+    let cartesian = hill_border_motion(d, n_remove);
     let rank = n_remove;
     let nmat = d * (2 * modes + 1);
     let mut vectors = vec![0.0; nmat * rank];
@@ -1572,51 +1572,76 @@ pub(crate) fn analytic_kernel_vectors(
         return Ok((vectors, rank));
     }
 
-    let atoms = d / 3;
-    let total_mass: f64 = (0..atoms).map(|atom| masses[3 * atom]).sum();
-    if !(total_mass.is_finite() && total_mass > 0.0) {
-        return Err(SiError::value("rigid-mode mass"));
-    }
-    let modes = crate::spectral::rigid_modes(motion, atoms);
-    let axes = crate::spectral::rotation_axes(&coeff[..d], masses, modes.rotations)?;
-    for axis in 0..modes.translations {
-        let column = 1 + axis;
-        for atom in 0..atoms {
-            let coordinate = 3 * atom + axis;
-            vectors[coordinate * rank + column] = masses[coordinate].sqrt();
-        }
-    }
-    for k in 0..=retained {
-        let mut center = [0.0; 3];
-        for atom in 0..atoms {
-            let mass = masses[3 * atom];
-            for coordinate in 0..3 {
-                center[coordinate] += mass * coeff[k * d + 3 * atom + coordinate];
+    match cartesian {
+        Ok(motion) => {
+            let atoms = d / 3;
+            let total_mass: f64 = (0..atoms).map(|atom| masses[3 * atom]).sum();
+            if !(total_mass.is_finite() && total_mass > 0.0) {
+                return Err(SiError::value("rigid-mode mass"));
+            }
+            let modes = crate::spectral::rigid_modes(motion, atoms);
+            let axes = crate::spectral::rotation_axes(&coeff[..d], masses, modes.rotations)?;
+            for axis in 0..modes.translations {
+                let column = 1 + axis;
+                for atom in 0..atoms {
+                    let coordinate = 3 * atom + axis;
+                    vectors[coordinate * rank + column] = masses[coordinate].sqrt();
+                }
+            }
+            for k in 0..=retained {
+                let mut center = [0.0; 3];
+                for atom in 0..atoms {
+                    let mass = masses[3 * atom];
+                    for coordinate in 0..3 {
+                        center[coordinate] += mass * coeff[k * d + 3 * atom + coordinate];
+                    }
+                }
+                for value in &mut center {
+                    *value /= total_mass;
+                }
+                let cosine = slice_cos(d, k);
+                let scale = if k == 0 { 1.0 } else { root_two.recip() };
+                for atom in 0..atoms {
+                    let base = k * d + 3 * atom;
+                    let position = [
+                        coeff[base] - center[0],
+                        coeff[base + 1] - center[1],
+                        coeff[base + 2] - center[2],
+                    ];
+                    for (axis, e) in axes.iter().enumerate() {
+                        let rotated = [
+                            e[1] * position[2] - e[2] * position[1],
+                            e[2] * position[0] - e[0] * position[2],
+                            e[0] * position[1] - e[1] * position[0],
+                        ];
+                        let column = 1 + modes.translations + axis;
+                        for coordinate in 0..3 {
+                            let row = cosine + 3 * atom + coordinate;
+                            vectors[row * rank + column] =
+                                scale * masses[3 * atom + coordinate].sqrt() * rotated[coordinate];
+                        }
+                    }
+                }
             }
         }
-        for value in &mut center {
-            *value /= total_mass;
-        }
-        let cosine = slice_cos(d, k);
-        let scale = if k == 0 { 1.0 } else { root_two.recip() };
-        for atom in 0..atoms {
-            let base = k * d + 3 * atom;
-            let position = [
-                coeff[base] - center[0],
-                coeff[base + 1] - center[1],
-                coeff[base + 2] - center[2],
-            ];
-            for (axis, e) in axes.iter().enumerate() {
-                let rotated = [
-                    e[1] * position[2] - e[2] * position[1],
-                    e[2] * position[0] - e[0] * position[2],
-                    e[0] * position[1] - e[1] * position[0],
-                ];
-                let column = 1 + modes.translations + axis;
-                for coordinate in 0..3 {
-                    let row = cosine + 3 * atom + coordinate;
-                    vectors[row * rank + column] =
-                        scale * masses[3 * atom + coordinate].sqrt() * rotated[coordinate];
+        Err(err) => {
+            // A declared frame whose rotations `finish` has already refused
+            // is a pure translation. Its border is that translation count
+            // plus the phase mode, one coordinate block per atom.
+            let spatial = rank - 1;
+            if spatial == 0 || d % spatial != 0 {
+                return Err(err);
+            }
+            let atoms = d / spatial;
+            for axis in 0..spatial {
+                let column = 1 + axis;
+                for atom in 0..atoms {
+                    let coordinate = spatial * atom + axis;
+                    let mass = masses[coordinate];
+                    if !(mass.is_finite() && mass > 0.0) {
+                        return Err(SiError::value("rigid-mode mass"));
+                    }
+                    vectors[coordinate * rank + column] = mass.sqrt();
                 }
             }
         }

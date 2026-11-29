@@ -13701,6 +13701,7 @@ fn finish_hill<P: Pes>(
         .checked_next_power_of_two()
         .ok_or_else(|| SiError::runtime("the Hill grid size overflowed"))?;
     pes.set_phase(Phase::Hill);
+    let n_remove = secant_hill_removed(pes, system)?;
     let mut hessians: Vec<Vec<f64>> = Vec::new();
     let mut products = 0u64;
     loop {
@@ -13735,7 +13736,7 @@ fn finish_hill<P: Pes>(
         hessians = grid;
         let k_u = nq / 2;
         let uniform = uniform_cosines_at(coeff, k_count, map, d, k_u)?;
-        match hill_on_curvature(&hessians, nq, masses, beta, &uniform, k_u, system) {
+        match hill_on_curvature(&hessians, nq, masses, beta, &uniform, k_u, n_remove) {
             Err(SiError::Coarse(why)) => {
                 let next = nq.checked_mul(2);
                 let side = next.and_then(|n| d.checked_mul(n / 2 + 1));
@@ -13759,7 +13760,7 @@ fn finish_hill<P: Pes>(
                 // for the projected index on the surface route.
                 let (flow_index, flow_hvps) = if flow_gate {
                     let (flow, flow_products) =
-                        jacobi_flow_on_point(pes, masses, coeff, k_count, beta, map, system_rigid_modes(system)?.with_phase())?;
+                        jacobi_flow_on_point(pes, masses, coeff, k_count, beta, map, n_remove)?;
                     if flow != ratio.n_negative_kept {
                         return Err(SiError::IndexDisagreement {
                             projected: ratio.n_negative_kept,
@@ -13816,6 +13817,32 @@ fn hessian_scale(hessians: &[Vec<f64>], saddle: &[f64]) -> Result<f64, SiError> 
     Ok(highest)
 }
 
+/// Modes the secant Hill determinant removes.
+///
+/// This is the count `finish` removes for a non-molecular rotor:
+/// declared translations plus the phase mode, or [`system_rigid_modes`]
+/// plus the phase mode when [`declared_symmetry`] returns `None`. A declared
+/// rotation is the same refusal `finish` returns. `system_rigid_modes` alone
+/// is the phase mode on a one-dimensional free line, one translation short
+/// of the certified cold rate.
+fn secant_hill_removed<P: Pes>(pes: &P, system: &ColdSystem<'_>) -> Result<usize, SiError> {
+    let declared = declared_symmetry(pes, system)?;
+    let rigid = if let Some(symmetry) = declared {
+        if symmetry.rotations != 0 {
+            return Err(SiError::runtime(
+                "the cold fluctuation kernel has no sector for this derived rotation count",
+            ));
+        }
+        spectral::RigidModes {
+            translations: symmetry.translations,
+            rotations: symmetry.rotations,
+        }
+    } else {
+        system_rigid_modes(system)?
+    };
+    Ok(rigid.with_phase())
+}
+
 type HillSamples = (Vec<f64>, Vec<f64>, Vec<f64>);
 
 /// Mass-weighted Hill samples `H[a][b] / sqrt(m_a m_b)` on `nq` nodes, as
@@ -13870,13 +13897,17 @@ fn hill_on_curvature(
     beta: f64,
     uniform: &[f64],
     k_u: usize,
-    system: &ColdSystem<'_>,
+    n_remove: usize,
 ) -> Result<(crate::hill::HillRatio, f64, f64), SiError> {
     let d = masses.len();
     if masses.iter().any(|mass| !(mass.is_finite() && *mass > 0.0)) {
         return Err(SiError::value("a Hill mass is not finite and positive"));
     }
-    let n_remove = system_rigid_modes(system)?.with_phase();
+    if n_remove == 0 {
+        return Err(SiError::value(
+            "the Hill border does not match the coordinate count",
+        ));
+    }
     let (mean, upper, lower) = hill_curvature_samples(hessians, nq, masses)?;
     let hill = |w: &[f64], modes: Option<usize>| {
         crate::hill::hill_log_ratio_bordered(
@@ -44913,6 +44944,137 @@ pub(crate) mod tests {
             other => panic!("expected the translation zero-mode refusal, got {other:?}"),
         }
         translation_only_cold_rate(2)
+    }
+
+    /// A free line certifies one translation plus the phase mode. The secant
+    /// border uses that count. A declared rotation is refused with the same
+    /// sentence `finish` uses. A kept mode no larger than the removed floor
+    /// is the refusal [`SiError::UnresolvedHillMode`].
+    #[test]
+    fn secant_hill_on_a_free_line_matches_the_cold_count() -> Result<(), SiError> {
+        let atoms = 2usize;
+        let mut surface = LineChain {
+            atoms,
+            free: true,
+            doubled: false,
+        };
+        let masses = vec![1.0; atoms];
+        let saddle = vec![0.0; atoms];
+        let energy = surface.evaluate(&saddle, 1, atoms, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &saddle,
+            e_ts: energy,
+            molecule: false,
+            periodic: false,
+        };
+        let symmetry = surface.rigid_symmetry(&saddle, &masses)?;
+        assert_eq!((symmetry.translations, symmetry.rotations), (1, 0));
+        let removed = secant_hill_removed(&surface, &system)?;
+        assert_eq!(removed, symmetry.translations + 1);
+        assert_eq!(system_rigid_modes(&system)?.with_phase(), 1);
+        assert_ne!(removed, 1);
+
+        struct Turning;
+        impl Pes for Turning {
+            fn evaluate(
+                &mut self,
+                xs: &[f64],
+                n_geom: usize,
+                _n_dof: usize,
+                _deriv: u8,
+            ) -> crate::pes::PesDeriv {
+                let _ = xs;
+                crate::pes::PesDeriv {
+                    energy: vec![0.0; n_geom],
+                    gradient: None,
+                    hessian: None,
+                }
+            }
+
+            fn spatial_dimension(&self) -> Option<usize> {
+                Some(2)
+            }
+        }
+        let plane_masses = [1.0; 4];
+        let plane_x = [0.0, 0.0, 1.0, 0.0];
+        let plane = ColdSystem {
+            masses: &plane_masses,
+            x_ts: &plane_x,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        match secant_hill_removed(&Turning, &plane) {
+            Err(SiError::Runtime(message)) => assert_eq!(
+                message,
+                "the cold fluctuation kernel has no sector for this derived rotation count"
+            ),
+            other => panic!("a declared rotation was not refused: {other:?}"),
+        }
+
+        let modes =
+            crate::cbe::saddle_modes_for_symmetry(&mut surface, &saddle, &masses, symmetry)?;
+        let mut lowest = 0.0;
+        for value in &modes.values {
+            if *value < lowest {
+                lowest = *value;
+            }
+        }
+        let beta = 1.2 * 2.0 * PI / (-lowest).sqrt();
+        let certified = cold_ln_kappa(&mut surface, &system, beta)?;
+        assert_eq!(certified.index_one_count, 1);
+        assert!(certified.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        match cold_ln_kappa_with_curvature(
+            &mut surface,
+            &system,
+            beta,
+            ColdOptions::default(),
+            ColdCurvature::Secant(NodalUpdate::Powell),
+        ) {
+            Ok(rate) => {
+                assert_eq!(rate.rate.index_one_count, 1);
+                let gap = (rate.rate.log_kappa - certified.log_kappa).abs();
+                assert!(
+                    gap <= rate.rate.bar + certified.bar,
+                    "secant ln κ moved by {gap}"
+                );
+            }
+            Err(SiError::UnresolvedHillMode { smallest, floor }) => {
+                assert!(smallest <= floor);
+            }
+            other => panic!("the free-line secant returned {other:?}"),
+        }
+        Ok(())
+    }
+
+    /// A zero curvature direction left in the kept spectrum is the refusal
+    /// [`SiError::UnresolvedHillMode`]. `Ok` would fold it into ln κ. The
+    /// removed mode at `1e-12` and the kept mode at `1e-10` clear the
+    /// bordered factorization, and the Hill window cannot resolve the kept
+    /// mode above the removed one.
+    #[test]
+    fn a_leftover_hill_mode_is_unresolved() -> Result<(), SiError> {
+        let d = 3usize;
+        let nq = 32usize;
+        let k_u = 4usize;
+        let masses = [1.0; 3];
+        let mut uniform = vec![0.0; k_u * d];
+        uniform[d] = 0.2;
+        uniform[d + 1] = -0.1;
+        uniform[d + 2] = 0.05;
+        let mut block = vec![0.0; d * d];
+        block[0] = -1.0;
+        block[d + 1] = 1.0e-12;
+        block[2 * d + 2] = 1.0e-10;
+        let hessians = vec![block; nq / 2 + 1];
+        match hill_on_curvature(&hessians, nq, &masses, 1.0e-3, &uniform, k_u, 1) {
+            Err(SiError::UnresolvedHillMode { smallest, floor }) => {
+                assert!(smallest <= floor, "{smallest} {floor}");
+            }
+            other => panic!("expected UnresolvedHillMode, got {other:?}"),
+        }
+        Ok(())
     }
 
     #[test]

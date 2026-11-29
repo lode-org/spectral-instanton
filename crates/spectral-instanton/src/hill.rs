@@ -1599,15 +1599,11 @@ pub(crate) fn analytic_kernel_vectors(
                 -frequency * masses[coordinate].sqrt() * coeff[k * d + coordinate] / root_two;
         }
     }
-    if rank == 1 {
-        orthonormalize_kernel(&mut vectors, nmat, rank)?;
-        return Ok((vectors, rank));
-    }
-
     // A declared translation count is the border even when a Cartesian
     // frame has the same `n_remove`. The cold schedule declares zero
     // rotations on this path, so the border is the phase mode plus those
-    // translations: `n_remove == t + 1`.
+    // translations: `n_remove == t + 1`. The declared count is checked
+    // before any `Ok` return, including the phase-only kernel.
     if let Some(spatial) = declared_translations {
         let with_phase = spatial.checked_add(1);
         if spatial == 0 || with_phase != Some(n_remove) || d % spatial != 0 {
@@ -1616,6 +1612,10 @@ pub(crate) fn analytic_kernel_vectors(
             ));
         }
         write_translation_columns(&mut vectors, masses, rank, spatial)?;
+        orthonormalize_kernel(&mut vectors, nmat, rank)?;
+        return Ok((vectors, rank));
+    }
+    if rank == 1 {
         orthonormalize_kernel(&mut vectors, nmat, rank)?;
         return Ok((vectors, rank));
     }
@@ -7592,6 +7592,67 @@ mod declared_border_tests {
             }
             Err(error) => panic!("empty bordered Hill call returned {error}"),
             Ok(_) => panic!("empty bordered Hill call returned Ok"),
+        }
+    }
+
+    /// The `d = 1` curved sample, `nq = 32`, `beta = 1`, `coeff =
+    /// [0.0, 1.0, 0.05]`, `n_remove = 1`, and `modes = Some(4)`. The phase
+    /// border alone is raw `1.3501672062401915`. Three declared translations
+    /// on that border refuse before the phase return.
+    #[test]
+    fn a_phase_border_declared_as_three_translations_is_refused() {
+        let nq = 32usize;
+        let mut samples = vec![0.0; nq];
+        for (t, sample) in samples.iter_mut().enumerate() {
+            let cosine = (2.0 * super::PI * t as f64 / nq as f64).cos();
+            *sample = -(2.0 * super::PI).powi(2) * (1.0 + 0.8 * cosine) / (1.0 + 0.2 * cosine);
+        }
+        let coeff = [0.0, 1.0, 0.05];
+        let border = |translations| super::DeclaredHillBorder {
+            coeff: &coeff,
+            k_count: 3,
+            masses: &[1.0],
+            n_remove: 1,
+            translations,
+        };
+        let open = super::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            1,
+            1.0,
+            border(None),
+            Some(4),
+            false,
+        )
+        .expect("undeclared phase border");
+        assert_eq!(open.n_negative_kept, 1);
+        assert_eq!(
+            open.raw.to_bits(),
+            1.3501672062401915_f64.to_bits(),
+            "open raw {:.16}",
+            open.raw
+        );
+        let result = super::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            1,
+            1.0,
+            border(Some(3)),
+            Some(4),
+            false,
+        );
+        match result {
+            Err(SiError::Value(message)) => {
+                assert!(
+                    message.contains("does not match the Hill border"),
+                    "phase border was {message}"
+                );
+            }
+            Err(error) => panic!("phase border with three translations returned {error}"),
+            Ok(ratio) => panic!(
+                "phase border with three translations returned Ok raw {}",
+                ratio.raw
+            ),
         }
     }
 

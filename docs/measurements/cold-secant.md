@@ -63,7 +63,7 @@ Engine forces include four per HVP.
 | 100 | products | | | 134254 | 33225 | sector refusal, level 6 |
 | 100 | Powell | `6.5877294564` | `3.22e-3` | 30297 | 6960 | bar refusal |
 
-A bar refusal reports the uncertified `ln kappa` and its bar.
+A bar refusal returns `Err(SiError::Runtime)` with the bar, and the row leaves ln kappa blank.
 At 250 and 200 K the secant values are `1.0e-5` and `3.5e-5` from the certified product rates; the bar is dominated by the eigenvalue resolution term, sized by the seven removed zero modes, which reach `3e-10` under the differenced curvature.
 
 ## Strict certification

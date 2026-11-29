@@ -1327,6 +1327,13 @@ pub enum SiError {
         projected_hvps: u64,
         flow_hvps: u64,
     },
+    /// The lower bound `smallest` on a kept Hill eigenvalue is not above the
+    /// bound `floor` on the zero modes and the round-off floor, so its sign
+    /// and its logarithm are unresolved.
+    UnresolvedHillMode {
+        smallest: f64,
+        floor: f64,
+    },
     /// A free geometry is coincident in a dimension that has a rotation.
     Degenerate,
     /// The ColdSystem flags and [`crate::pes::Pes::periodic`] do not describe the same motion.
@@ -2710,6 +2717,10 @@ impl fmt::Display for SiError {
             } => write!(
                 f,
                 "projected Morse index {projected} disagrees with Jacobi flow {flow} (projected HVPs {projected_hvps}, flow HVPs {flow_hvps}); Hu-Wu-Yang arXiv:1805.02018 (1.16) gives μ⁻(z) − m⁻(x) = n − i(Gr(I_{{2n}}), Λ₀, Λ_D), so the integers can differ, and these counters are not the two sides of that identity"
+            ),
+            SiError::UnresolvedHillMode { smallest, floor } => write!(
+                f,
+                "hill_unresolved_mode:smallest={smallest:.3e}:floor={floor:.3e}"
             ),
             SiError::Degenerate => f.write_str("the free geometry is coincident"),
             SiError::FrameMismatch {

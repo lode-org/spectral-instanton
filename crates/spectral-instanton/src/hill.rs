@@ -3502,6 +3502,468 @@ pub fn hill_matrix_audit(
     })
 }
 
+/// Eigenvalues of the unbordered Hill matrix at `modes` in the window
+/// `[-limit, limit]`, from [`hill_eigenvalues`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct HillWindow {
+    /// FEAST values in the window, ascending.
+    pub values: Vec<f64>,
+    /// Each eigenvalue of the Hill matrix in the window lies within `radius`
+    /// of its own entry of `values`.
+    pub radius: f64,
+    /// Round-off floor from [`hill_round_off_floor`].
+    pub floor: f64,
+    /// Half width of the window.
+    pub limit: f64,
+    /// Eigenvalues below `-limit`.
+    pub below: usize,
+    /// Eigenvalues above `limit`.
+    pub above: usize,
+    /// Order of the Hill matrix.
+    pub dim: usize,
+}
+
+/// The round-off floor `dim ε (diag_max + max|W|)` of the unbordered Hill
+/// matrix at `modes`, below which an eigenvalue's sign is unresolved.
+///
+/// A non-finite curvature sample is refused. `f64::max` would drop a NaN
+/// and return the remaining samples as a finite floor. A floor that underflows
+/// to zero is refused, since every kept eigenvalue would then clear it.
+pub fn hill_round_off_floor(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    modes: usize,
+) -> Result<f64, SiError> {
+    if nq == 0 || d == 0 || w_samples.len() != nq * d * d {
+        return Err(SiError::value("Hill spectrum sample dimensions"));
+    }
+    if !(beta.is_finite() && beta > 0.0) {
+        return Err(SiError::value("Hill spectrum beta"));
+    }
+    if modes < 2 || 4 * modes >= nq {
+        return Err(SiError::coarse(
+            "quadrature grid is too coarse for a Hill section",
+        ));
+    }
+    if w_samples.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("a Hill curvature sample"),
+        });
+    }
+    let max_abs_w = w_samples.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let matrix_dim = d
+        .checked_mul(2 * modes + 1)
+        .ok_or_else(|| SiError::runtime("Hill matrix dimension overflowed"))?;
+    let diag_max = (2.0 * PI * modes as f64 / beta).powi(2);
+    let floor = matrix_dim as f64 * f64::EPSILON * (diag_max + max_abs_w);
+    if !floor.is_finite() {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("the Hill round-off floor"),
+        });
+    }
+    if floor <= 0.0 {
+        return Err(SiError::runtime(format!(
+            "the Hill round-off floor {floor:e} is not strictly positive"
+        )));
+    }
+    Ok(floor)
+}
+
+/// The unbordered Hill matrix at `modes`, its round-off floor from
+/// [`hill_round_off_floor`] and a bound past which it has no eigenvalue.
+pub(crate) struct HillMatrix {
+    matrix: ndarray::Array2<f64>,
+    floor: f64,
+    reach: f64,
+}
+
+impl HillMatrix {
+    /// Builds the matrix. `reach` is twice the sum of its largest absolute
+    /// row sum and the floor, so every eigenvalue is within half of it.
+    pub(crate) fn new(
+        w_samples: &[f64],
+        nq: usize,
+        d: usize,
+        beta: f64,
+        modes: usize,
+    ) -> Result<Self, SiError> {
+        use crate::outward::{add_up, mul_up};
+        let floor = hill_round_off_floor(w_samples, nq, d, beta, modes)?;
+        let hat = fft_axis0(w_samples, nq, d)?;
+        let re: Vec<f64> = hat.iter().map(|c| c.re).collect();
+        let im: Vec<f64> = hat.iter().map(|c| c.im).collect();
+        let dim = d * (2 * modes + 1);
+        let real = real_hill_matrix(&re, &im, nq, d, beta, modes, 2 * modes);
+        let matrix = ndarray::Array2::from_shape_vec((dim, dim), real)
+            .map_err(|_| SiError::runtime("Hill matrix shape"))?;
+        let reach = matrix
+            .rows()
+            .into_iter()
+            .map(|row| row.iter().fold(0.0, |sum, value| add_up(sum, value.abs())))
+            .fold(0.0_f64, f64::max);
+        let reach = mul_up(2.0, add_up(reach, floor));
+        if !reach.is_finite() {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("the Hill row sum bound"),
+            });
+        }
+        Ok(Self {
+            matrix,
+            floor,
+            reach,
+        })
+    }
+
+    pub(crate) fn dim(&self) -> usize {
+        self.matrix.nrows()
+    }
+
+    /// Half width that holds every negative eigenvalue and at least `n_keep`
+    /// eigenvalues, from the Gershgorin disks of the stored matrix.
+    ///
+    /// A negative eigenvalue is at least the lowest disk edge, so one half
+    /// width covers every negative eigenvalue. Disks that overlap form a
+    /// component, and a component that lies inside the half width contributes
+    /// its disks to the count. The half width grows only to the next component
+    /// that brings the count to `n_keep`, and it stops at [`Self::reach`].
+    /// No inertia factorization is required.
+    pub(crate) fn cover_limit(&self, n_keep: usize) -> f64 {
+        use crate::outward::{add_up, sub_down};
+        let n = self.matrix.nrows();
+        if n == 0 {
+            return self.reach;
+        }
+        let mut left = vec![0.0_f64; n];
+        let mut right = vec![0.0_f64; n];
+        for i in 0..n {
+            let mut off = 0.0_f64;
+            for j in 0..n {
+                if i != j {
+                    off = add_up(off, self.matrix[(i, j)].abs());
+                }
+            }
+            left[i] = sub_down(self.matrix[(i, i)], off);
+            right[i] = add_up(self.matrix[(i, i)], off);
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| left[a].total_cmp(&left[b]));
+        let mut components: Vec<(f64, f64, usize)> = Vec::new();
+        for idx in order {
+            if let Some(last) = components.last_mut() {
+                if left[idx] <= last.1 {
+                    last.1 = last.1.max(right[idx]);
+                    last.2 += 1;
+                    continue;
+                }
+            }
+            components.push((left[idx], right[idx], 1));
+        }
+        let mut negative = 0.0_f64;
+        for &edge in &left {
+            if edge < 0.0 {
+                negative = negative.max(-edge);
+            }
+        }
+        let mut contained = 0_usize;
+        let mut need = negative;
+        let mut ranked = components;
+        ranked.sort_by(|left_disk, right_disk| {
+            disk_need(left_disk.0, left_disk.1).total_cmp(&disk_need(right_disk.0, right_disk.1))
+        });
+        for (lo, hi, count) in ranked {
+            need = need.max(disk_need(lo, hi));
+            contained += count;
+            if contained >= n_keep.max(1) {
+                break;
+            }
+        }
+        need.min(self.reach)
+    }
+
+    /// Certified inertia of the stored matrix less `shift` times the identity.
+    ///
+    /// [`rgsaddle::eigensolve::pencil_inertia`] encloses the shift and refuses
+    /// a pivot whose enclosure contains zero. The floor still separates the
+    /// two samples at a window edge: a count that changes across that floor
+    /// is an eigenvalue of the stored matrix within the floor of the edge.
+    /// Numeric `LBL^T` signs. The published window counts stay on
+    /// [`Self::inertia`]. This only shrinks the half width.
+    pub(crate) fn numeric_holds(&self, limit: f64, n_remove: usize) -> Result<bool, SiError> {
+        let low = numeric_inertia(&self.matrix, -limit)?;
+        let high = numeric_inertia(&self.matrix, limit)?;
+        let inside = (high.0 + high.1).saturating_sub(low.0);
+        Ok(low.0 == 0 && inside > n_remove)
+    }
+
+    pub(crate) fn inertia(&self, shift: f64) -> Result<rgsaddle::eigensolve::Inertia, SiError> {
+        Ok(self.inertia_gap(shift)?.0)
+    }
+
+    /// Certified inertia and a lower bound on the distance from `shift` to
+    /// every eigenvalue of the stored matrix. A zero bound means the
+    /// elimination certified the signs without returning that distance.
+    pub(crate) fn inertia_gap(
+        &self,
+        shift: f64,
+    ) -> Result<(rgsaddle::eigensolve::Inertia, f64), SiError> {
+        rgsaddle::eigensolve::pencil_inertia_gap(self.matrix.view(), None, shift)
+            .map_err(|err| SiError::runtime(format!("Hill inertia: {err}")))
+    }
+
+    /// Certified eigenvalues in `[-limit, limit]`, as in [`hill_eigenvalues`].
+    pub(crate) fn window(&self, limit: Option<f64>) -> Result<HillWindow, SiError> {
+        use crate::outward::{add_up, div_up, mul_up, sqrt_down, sqrt_up, sub_down};
+        let (floor, dim) = (self.floor, self.dim());
+        if let Some(limit) = limit {
+            if !(limit.is_finite() && limit > 2.0 * floor) {
+                return Err(SiError::value(format!(
+                    "the Hill window {limit:e} is not finite and above twice the floor {floor:e}"
+                )));
+            }
+        }
+        let limit = limit.map_or(self.reach, |limit| limit.min(self.reach));
+        let lower_outer_shift = sub_down(-limit, floor);
+        let lower_inner_shift = add_up(-limit, floor);
+        let lower_span = add_up(lower_inner_shift, -lower_outer_shift);
+        let (lower_out, lower_gap) = self.inertia_gap(lower_outer_shift)?;
+        let lower_in = if lower_gap > lower_span {
+            lower_out
+        } else {
+            self.inertia(lower_inner_shift)?
+        };
+        let upper_inner_shift = sub_down(limit, floor);
+        let upper_outer_shift = add_up(limit, floor);
+        let upper_span = add_up(upper_outer_shift, -upper_inner_shift);
+        let (upper_out, upper_gap) = self.inertia_gap(upper_outer_shift)?;
+        let upper_in = if upper_gap > upper_span {
+            upper_out
+        } else {
+            self.inertia(upper_inner_shift)?
+        };
+        if lower_out.negative != lower_in.negative + lower_in.zero
+            || upper_in.positive != upper_out.positive + upper_out.zero
+        {
+            return Err(SiError::runtime(format!(
+                "a Hill eigenvalue is within the round-off floor {floor:e} of the window edge {limit:e}"
+            )));
+        }
+        let (below, above) = (lower_out.negative, upper_in.positive);
+        let spectrum =
+            rgsaddle::eigensolve::feast_symmetric(self.matrix.view(), None, (-limit, limit))
+                .map_err(|err| SiError::runtime(format!("Hill FEAST: {err}")))?;
+        let count = spectrum.values.len();
+        if below + count + above != dim {
+            return Err(SiError::runtime(format!(
+                "the Hill inertia counts {below} below, {count} in and {above} above the window, for order {dim}"
+            )));
+        }
+        if !spectrum.converged {
+            return Err(SiError::runtime(format!(
+                "Hill FEAST did not converge in {} loops",
+                spectrum.loops
+            )));
+        }
+        let mut weyl = 0.0_f64;
+        for radius in &spectrum.radii {
+            if *radius > weyl {
+                weyl = *radius;
+            }
+        }
+        let mut squares = 0.0_f64;
+        for residual in &spectrum.residuals {
+            squares = add_up(squares, mul_up(*residual, *residual));
+        }
+        let overlap = feast_overlap(spectrum.vectors.view());
+        let separation = sub_down(1.0, overlap);
+        let kahan = if count == 0 {
+            0.0
+        } else if overlap < 1.0 && separation > 0.0 {
+            let defect = div_up(mul_up(count as f64, overlap), separation);
+            if defect < 1.0 {
+                div_up(sqrt_up(squares), sqrt_down(sub_down(1.0, defect)))
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            f64::INFINITY
+        };
+        let matched = if kahan.is_finite() {
+            kahan.min(weyl)
+        } else {
+            weyl
+        };
+        if !matched.is_finite() {
+            return Err(SiError::runtime(format!(
+                "the {count} FEAST vectors of the Hill matrix have overlap error {overlap:e}"
+            )));
+        }
+        let radius = add_up(matched, floor);
+        let values = spectrum.values.to_vec();
+        if values.iter().any(|value| !value.is_finite()) || !radius.is_finite() {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a Hill eigenvalue"),
+            });
+        }
+        if let Some(edge) = values
+            .iter()
+            .find(|value| add_up(value.abs(), radius) >= limit)
+        {
+            return Err(SiError::runtime(format!(
+                "the Hill eigenvalue {edge:e} is within its radius {radius:e} of the window edge {limit:e}"
+            )));
+        }
+        Ok(HillWindow {
+            values,
+            radius,
+            floor,
+            limit,
+            below,
+            above,
+            dim,
+        })
+    }
+}
+
+fn numeric_inertia(
+    matrix: &ndarray::Array2<f64>,
+    shift: f64,
+) -> Result<(usize, usize, usize), SiError> {
+    let n = matrix.nrows();
+    if n == 0 {
+        return Ok((0, 0, 0));
+    }
+    let mut factored = faer::Mat::<f64>::zeros(n, n);
+    for i in 0..n {
+        for j in 0..n {
+            let value = if i == j {
+                matrix[(i, j)] - shift
+            } else {
+                matrix[(i, j)]
+            };
+            if !value.is_finite() {
+                return Err(SiError::NonFinite {
+                    quantity: std::borrow::Cow::Borrowed("a Hill inertia shift"),
+                });
+            }
+            factored[(i, j)] = value;
+        }
+    }
+    let previous = faer::get_global_parallelism();
+    faer::set_global_parallelism(faer::Par::Seq);
+    let factor = factored.lblt(faer::Side::Lower);
+    faer::set_global_parallelism(previous);
+    let diag = factor.B_diag().column_vector();
+    let sub = factor.B_subdiag().column_vector();
+    let mut negative = 0_usize;
+    let mut zero = 0_usize;
+    let mut positive = 0_usize;
+    let mut k = 0;
+    while k < n {
+        let off = sub[k];
+        if k + 1 < n && off != 0.0 {
+            let det = diag[k] * diag[k + 1] - off * off;
+            let trace = diag[k] + diag[k + 1];
+            if det > 0.0 {
+                if trace > 0.0 {
+                    positive += 2;
+                } else if trace < 0.0 {
+                    negative += 2;
+                } else {
+                    zero += 2;
+                }
+            } else if det < 0.0 {
+                positive += 1;
+                negative += 1;
+            } else {
+                zero += 1;
+                if trace > 0.0 {
+                    positive += 1;
+                } else if trace < 0.0 {
+                    negative += 1;
+                } else {
+                    zero += 1;
+                }
+            }
+            k += 2;
+        } else {
+            if diag[k] > 0.0 {
+                positive += 1;
+            } else if diag[k] < 0.0 {
+                negative += 1;
+            } else {
+                zero += 1;
+            }
+            k += 1;
+        }
+    }
+    Ok((negative, zero, positive))
+}
+
+fn disk_need(lo: f64, hi: f64) -> f64 {
+    let below = if lo < 0.0 { -lo } else { 0.0 };
+    below.max(hi)
+}
+
+/// Largest `|x_p^T x_q - delta_pq|` of the FEAST vectors, enclosed by
+/// [`rgsafemath_core::Interval`].
+fn feast_overlap(vectors: ndarray::ArrayView2<f64>) -> f64 {
+    use rgsafemath_core::Interval;
+    let (dim, count) = vectors.dim();
+    let mut overlap = 0.0_f64;
+    for p in 0..count {
+        for q in p..count {
+            let mut gram = Interval::point(0.0);
+            for i in 0..dim {
+                gram = gram.add_interval(
+                    Interval::point(vectors[(i, p)]).mul_interval(Interval::point(vectors[(i, q)])),
+                );
+            }
+            let target = if p == q { 1.0 } else { 0.0 };
+            let gap = gram.sub_interval(Interval::point(target));
+            let size = gap.lo.abs().max(gap.hi.abs());
+            if !size.is_finite() {
+                return f64::INFINITY;
+            }
+            overlap = overlap.max(size);
+        }
+    }
+    overlap
+}
+
+/// Certified eigenvalues of the unbordered Hill matrix at `modes` in
+/// `[-limit, limit]`, from [`rgsaddle::eigensolve::feast_symmetric`].
+///
+/// `None`, or a `limit` past twice the sum of the largest absolute row sum of
+/// the matrix and the floor, takes that bound, so the window holds the whole
+/// spectrum with a margin of half its width.
+/// [`rgsaddle::eigensolve::pencil_inertia`] counts the eigenvalues below and
+/// above the window at shifts one floor on either side of each edge. A count
+/// that differs across an edge is refused, so no eigenvalue of the stored
+/// matrix is within the floor of it.
+///
+/// `feast_symmetric` proposes the pairs on `(-limit, limit)` and
+/// `rgsafemath-core` certifies them. Kahan's theorem matches the values to
+/// eigenvalues of the stored matrix within the Frobenius norm of the
+/// residuals over the smallest singular value of the Ritz vectors. That
+/// singular value is at least `sqrt(1 - k δ / (1 - δ))` for `k` vectors whose
+/// overlaps are within `δ` of the identity. The largest Weyl radius is the
+/// same kind of bound. `radius` is the smaller of the two, plus the floor.
+/// The floor stands in for the rounding of the Hill matrix. A value within
+/// `radius` of an edge is refused, so each matched eigenvalue is in the
+/// window and the matching covers it.
+pub fn hill_eigenvalues(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    modes: usize,
+    limit: Option<f64>,
+) -> Result<HillWindow, SiError> {
+    HillMatrix::new(w_samples, nq, d, beta, modes)?.window(limit)
+}
+
 fn sym_real(a: &[f64], n: usize) -> Vec<f64> {
     let mut s = vec![0.0; n * n];
     for i in 0..n {
@@ -4414,6 +4876,37 @@ mod double_frequency_nyquist {
         assert!(!low_rank.skeleton_fills_window);
         assert!(low_rank.max_deviation <= 8.0 * f64::EPSILON);
         assert_eq!(low_rank.max_singular_values.len(), d);
+    }
+
+    #[test]
+    fn hill_spectrum_refuses_a_non_finite_sample() {
+        let mut w = vec![0.25; 64 * 4];
+        w[3] = f64::NAN;
+        assert!(matches!(
+            super::hill_eigenvalues(&w, 64, 2, 20.0, 8, None),
+            Err(crate::error::SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a Hill curvature sample"),
+            })
+        ));
+        w[3] = f64::INFINITY;
+        assert!(matches!(
+            super::hill_eigenvalues(&w, 64, 2, 20.0, 8, None),
+            Err(crate::error::SiError::NonFinite { .. })
+        ));
+    }
+
+    /// Zero curvature at `beta = 1e160` puts `diag_max` near `2.5e-317`, and
+    /// the floor `dim ε (diag_max + max|W|)` underflows to `+0`.
+    #[test]
+    fn hill_spectrum_refuses_a_floor_that_underflows_to_zero() {
+        let w = vec![0.0; 64];
+        match super::hill_eigenvalues(&w, 64, 1, 1.0e160, 8, None) {
+            Err(crate::error::SiError::Runtime(message)) => assert_eq!(
+                message,
+                "the Hill round-off floor 0e0 is not strictly positive"
+            ),
+            other => panic!("an underflowed Hill floor returned {other:?}"),
+        }
     }
 }
 

@@ -380,11 +380,11 @@ pub use forcegate::RgpotGate;
 pub use galerkin::ORBIT_STEPS;
 pub use hill_band::HillSectorWork;
 pub use hill::{
-    action_tolerance, hill_bordered_core_perturbation_bound, hill_log_ratio,
-    hill_log_ratio_bordered, hill_log_ratio_bordered_translation_tail,
+    action_tolerance, hill_bordered_core_perturbation_bound, hill_eigenvalues, hill_log_ratio,
+    hill_round_off_floor, hill_log_ratio_bordered, hill_log_ratio_bordered_translation_tail,
     hill_log_ratio_harmonic_tail, hill_log_ratio_local_harmonic, hill_log_ratio_tol,
     hill_low_rank_audit, hill_matrix_audit, logdet_tolerance, ln_kappa_target, HillOptions,
-    HarmonicTailHillRatio, HillAudit, HillLowRankAudit, HillOrbit, HillRatio,
+    HarmonicTailHillRatio, HillAudit, HillLowRankAudit, HillOrbit, HillRatio, HillWindow,
     SignedCorePerturbationBound, LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
 };
 pub use ward::{

@@ -18628,6 +18628,11 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
             out.u8(77);
             write_path_curvature(out, refusal)?;
         }
+        SiError::UnresolvedHillMode { smallest, floor } => {
+            out.u8(84);
+            out.f64(*smallest);
+            out.f64(*floor);
+        }
         #[cfg(feature = "thimble")]
         SiError::Thimble(_) => {
             return Err(SiError::runtime(
@@ -19666,6 +19671,10 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
             target: inp.f64()?,
             corrections: get_usize(inp)?,
         }),
+        84 => Ok(SiError::UnresolvedHillMode {
+            smallest: inp.f64()?,
+            floor: inp.f64()?,
+        }),
         12 => Ok(SiError::uncertified(read_uncertified(inp)?)),
         _ => Err(SiError::runtime("cold checkpoint error tag is unknown")),
     }
@@ -20473,7 +20482,8 @@ pub(crate) mod tests {
             | SiError::UnstableReactant { .. }
             | SiError::InconsistentCurvature { .. }
             | SiError::UnpricedColumnRoundoff { .. }
-            | SiError::OrbitSearch { .. } => {}
+            | SiError::OrbitSearch { .. }
+            | SiError::UnresolvedHillMode { .. } => {}
             SiError::Budget(refusal) => cover_budget(refusal),
             SiError::Prefactor(refusal) => cover_prefactor(refusal),
             #[cfg(feature = "thimble")]
@@ -21429,6 +21439,10 @@ pub(crate) mod tests {
             SiError::InconsistentCurvature {
                 gap: 1.0e-6,
                 allowance: 1.0e-8,
+            },
+            SiError::UnresolvedHillMode {
+                smallest: 3.0e-12,
+                floor: 4.0e-12,
             },
             SiError::budget(BudgetRefusal::GenerationRestarts {
                 restarts: 9,

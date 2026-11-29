@@ -1512,8 +1512,9 @@ pub(crate) fn orthonormalize_kernel(
 }
 
 /// The border `n_remove` is the phase mode, or the phase mode plus the rigid
-/// motions of a free molecule or a periodic cell. A coordinate count divisible
-/// by three does not by itself select that border.
+/// motions of a free molecule or a periodic cell whose count is `n_remove`.
+/// A pure translation outside these frames comes only from the count the
+/// cold secant schedule passes to [`hill_log_ratio_bordered_declared`].
 pub(crate) fn hill_border_motion(
     d: usize,
     n_remove: usize,
@@ -1548,10 +1549,20 @@ pub(crate) fn analytic_kernel_vectors(
     beta: f64,
     modes: usize,
     n_remove: usize,
+    declared_translations: Option<usize>,
 ) -> Result<(Vec<f64>, usize), SiError> {
     let d = masses.len();
+    // An empty border refuses here, since `rank - 1` underflows at zero.
+    if n_remove == 0 || d == 0 {
+        return Err(SiError::value(
+            "the Hill border does not match the coordinate count",
+        ));
+    }
     if k_count < 2 || coeff.len() != k_count * d {
         return Err(SiError::value("analytic kernel dimensions"));
+    }
+    if !(beta.is_finite() && beta > 0.0) {
+        return Err(SiError::value("a Hill period is not finite and positive"));
     }
     let cartesian = hill_border_motion(d, n_remove);
     let rank = n_remove;
@@ -1625,11 +1636,14 @@ pub(crate) fn analytic_kernel_vectors(
             }
         }
         Err(err) => {
-            // A declared frame whose rotations `finish` has already refused
-            // is a pure translation. Its border is that translation count
-            // plus the phase mode, one coordinate block per atom.
-            let spatial = rank - 1;
-            if spatial == 0 || d % spatial != 0 {
+            // `hill_border_motion` already rejected this count. A pure
+            // translation is built only from the count the cold secant
+            // schedule declared.
+            let Some(spatial) = declared_translations else {
+                return Err(err);
+            };
+            let with_phase = spatial.checked_add(1);
+            if spatial == 0 || with_phase != Some(n_remove) || d % spatial != 0 {
                 return Err(err);
             }
             let atoms = d / spatial;
@@ -2488,6 +2502,7 @@ pub(crate) fn hill_log_ratio_with_index<const EXPECTED_INDEX: usize>(
         coupling_tail,
         logdet_tolerance(),
         None,
+        None,
     )
 }
 
@@ -2588,6 +2603,7 @@ pub(crate) fn hill_log_ratio_on_orbit(
         coupling_tail,
         eta,
         Some((orbit, leak)),
+        None,
     )?;
     let rounding = translation_rounding(d);
     if orbit.n_remove > 1 && leak > rounding {
@@ -2599,6 +2615,54 @@ pub(crate) fn hill_log_ratio_on_orbit(
         }
     }
     Ok(result)
+}
+
+/// The analytic border of [`hill_log_ratio_bordered_declared`]: the orbit
+/// cosines, the masses, the removed count and the translation count the cold
+/// secant schedule declared.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeclaredHillBorder<'a> {
+    pub(crate) coeff: &'a [f64],
+    pub(crate) k_count: usize,
+    pub(crate) masses: &'a [f64],
+    pub(crate) n_remove: usize,
+    pub(crate) translations: Option<usize>,
+}
+
+/// [`hill_log_ratio_bordered`] with the translation count the cold secant
+/// schedule declared. With `translations` at `None`, a count that
+/// [`hill_border_motion`] rejects stays that error. A declared count builds
+/// translation columns only when it plus the phase mode is `n_remove` and it
+/// divides `d`.
+pub(crate) fn hill_log_ratio_bordered_declared(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    border: DeclaredHillBorder<'_>,
+    modes: Option<usize>,
+    coupling_tail: bool,
+) -> Result<HillRatio, SiError> {
+    let orbit = HillOrbit {
+        coeff: border.coeff,
+        k_count: border.k_count,
+        masses: border.masses,
+        beta,
+        n_remove: border.n_remove,
+    };
+    let leak = translation_rounding(d);
+    hill_log_ratio_tol_impl::<1>(
+        w_samples,
+        nq,
+        d,
+        beta,
+        border.n_remove,
+        modes,
+        coupling_tail,
+        logdet_tolerance(),
+        Some((&orbit, leak)),
+        border.translations,
+    )
 }
 
 /// [`hill_log_ratio_bordered`] with a rigid border: a border of the phase mode
@@ -3085,7 +3149,8 @@ pub fn hill_bordered_core_perturbation_bound(
     let kp_mat = real_hill_matrix(&re_p, &im_p, nq, d, beta, modes, band);
     let nmat = d * (2 * modes + 1);
     let e_mat: Vec<f64> = kp_mat.iter().zip(&k_mat).map(|(p, b)| p - b).collect();
-    let (vectors, rank) = analytic_kernel_vectors(coeff, k_count, masses, beta, modes, n_remove)?;
+    let (vectors, rank) =
+        analytic_kernel_vectors(coeff, k_count, masses, beta, modes, n_remove, None)?;
 
     let even_decoupled = max_im <= 1.0e-14 * max_re.max(1.0);
     if even_decoupled {
@@ -3175,6 +3240,7 @@ pub fn hill_log_ratio_tol(
         coupling_tail,
         eta,
         None,
+        None,
     )
 }
 
@@ -3188,8 +3254,14 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     coupling_tail: bool,
     eta: f64,
     border: Option<(&HillOrbit<'_>, f64)>,
+    declared_translations: Option<usize>,
 ) -> Result<HillRatio, SiError> {
     let phase = border.map(|(orbit, _)| (orbit.coeff, orbit.k_count, orbit.masses));
+    if phase.is_some() && (d == 0 || n_remove == 0) {
+        return Err(SiError::value(
+            "the Hill border does not match the coordinate count",
+        ));
+    }
     let hat = fft_axis0(w_samples, nq, d)?;
     let reduced_hat = match border {
         Some((orbit, leak)) if n_remove > 1 => {
@@ -3218,7 +3290,17 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         None
     };
     let modes = modes.unwrap_or_else(|| selection.as_ref().unwrap().modes);
-    let section = hill_section(&hat, nq, d, beta, n_remove, modes, phase, eta)?;
+    let section = hill_section(
+        &hat,
+        nq,
+        d,
+        beta,
+        n_remove,
+        modes,
+        phase,
+        declared_translations,
+        eta,
+    )?;
     let mut logdet_inst = section.core.log_abs_det;
     let n_neg = section.core.negative;
     let free = section.free;
@@ -4286,6 +4368,7 @@ fn hill_section(
     n_remove: usize,
     modes: usize,
     phase: Option<(&[f64], usize, &[f64])>,
+    declared_translations: Option<usize>,
     eta: f64,
 ) -> Result<HillSection, SiError> {
     if nq == 0 || d == 0 || hat.len() != nq * d * d {
@@ -4301,8 +4384,15 @@ fn hill_section(
         if d != masses.len() {
             return Err(prefactor_invalid("analytic phase mode dimensions"));
         }
-        let (kernel, rank) =
-            analytic_kernel_vectors(coeff, k_count, masses, beta, modes, n_remove)?;
+        let (kernel, rank) = analytic_kernel_vectors(
+            coeff,
+            k_count,
+            masses,
+            beta,
+            modes,
+            n_remove,
+            declared_translations,
+        )?;
         let core = HillCore {
             hat,
             d,
@@ -4418,7 +4508,7 @@ pub(crate) fn hill_harmonic_tail_from_fourier(
     } else {
         None
     };
-    let section = hill_section(hat, nq, d, beta, n_remove, modes, phase, eta)?;
+    let section = hill_section(hat, nq, d, beta, n_remove, modes, phase, None, eta)?;
     let (logdet_inst, free) = (section.core.log_abs_det, section.free);
     let (raw_omega, rot) = linalg::eigh(w_ref, d)?;
     let mut ref_omega = vec![0.0; d];
@@ -4556,6 +4646,7 @@ pub fn hill_log_ratio_local_harmonic(
         n_remove,
         modes,
         phase,
+        None,
         logdet_tolerance(),
     )?;
     let (logdet_inst, free) = (section.core.log_abs_det, section.free);
@@ -5231,7 +5322,8 @@ mod linear_frame_tests {
                 let (coeff, masses) = geometry(atoms, bond);
                 let n_remove = 1 + 5;
                 let (vectors, rank) =
-                    analytic_kernel_vectors(&coeff, 2, &masses, 1.0, 2, n_remove).expect("kernel");
+                    analytic_kernel_vectors(&coeff, 2, &masses, 1.0, 2, n_remove, None)
+                        .expect("kernel");
                 assert_eq!(rank, n_remove, "atoms {atoms} bond {bond:?}");
                 let msum: f64 = (0..atoms).map(|a| masses[3 * a]).sum();
                 let root_two = 2.0_f64.sqrt();
@@ -7141,5 +7233,80 @@ mod coalescing_and_translation_tail_tests {
             "ln kappa moved by {:e}, charged {charge:e}",
             charged.raw - exact.raw
         );
+    }
+}
+
+#[cfg(test)]
+mod declared_border_tests {
+    use super::hill_log_ratio_bordered;
+    use crate::SiError;
+
+    /// A three-coordinate sample whose border count is two is outside every
+    /// Cartesian frame and refuses. The same border with one declared
+    /// translation is a finite ratio.
+    #[test]
+    fn a_three_mass_border_of_two_is_refused() {
+        let masses = [1.0, 1.0, 1.0];
+        let n_remove = 2;
+        let beta = 1.0;
+        let nq = 16;
+        let modes = Some(2);
+        let k_count = 2;
+        let coeff = [0.0, 0.0, 0.0, 0.4, -0.2, 0.1];
+        let mut samples = vec![0.0; nq * 3 * 3];
+        let w = [[0.4, 0.6, 0.0], [0.6, 0.4, 0.0], [0.0, 0.0, 3.0]];
+        for geometry in 0..nq {
+            for row in 0..3 {
+                for column in 0..3 {
+                    samples[(geometry * 3 + row) * 3 + column] = w[row][column];
+                }
+            }
+        }
+        let result = hill_log_ratio_bordered(
+            &samples, nq, 3, beta, &coeff, k_count, &masses, n_remove, modes, false,
+        );
+        match result {
+            Err(SiError::Value(message)) => {
+                assert!(
+                    message.contains("Cartesian frame"),
+                    "border refusal was {message}"
+                );
+            }
+            Err(error) => panic!("three-mass border of two returned {error}"),
+            Ok(ratio) => panic!("three-mass border of two returned Ok raw {}", ratio.raw),
+        }
+        let border = super::DeclaredHillBorder {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            n_remove,
+            translations: Some(1),
+        };
+        let declared =
+            super::hill_log_ratio_bordered_declared(&samples, nq, 3, beta, border, modes, false);
+        match declared {
+            Ok(ratio) => assert!(
+                ratio.raw.is_finite(),
+                "declared translation raw {}",
+                ratio.raw
+            ),
+            Err(error) => panic!("a declared translation of one was refused: {error}"),
+        }
+    }
+
+    /// An empty bordered call refuses with the coordinate count sentence.
+    #[test]
+    fn an_empty_bordered_hill_call_is_refused() {
+        let result = hill_log_ratio_bordered(&[], 16, 0, 1.0, &[], 2, &[], 0, Some(2), false);
+        match result {
+            Err(SiError::Value(message)) => {
+                assert!(
+                    message.contains("coordinate count"),
+                    "empty border was {message}"
+                );
+            }
+            Err(error) => panic!("empty bordered Hill call returned {error}"),
+            Ok(_) => panic!("empty bordered Hill call returned Ok"),
+        }
     }
 }

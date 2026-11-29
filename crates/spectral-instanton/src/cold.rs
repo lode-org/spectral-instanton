@@ -542,6 +542,8 @@ pub enum ColdCurvature {
     /// A secant model of the curvature during the search, then one surface
     /// curvature pass and one Hill determinant. See
     /// [`cold_ln_kappa_with_curvature`].
+    /// [`jacobi::jacobi_orbit`] and [`jacobi::cold_ln_kappa_jacobi`] refuse
+    /// it with the same sentence [`observed_rate`] uses.
     Secant(NodalUpdate),
 }
 
@@ -13701,7 +13703,7 @@ fn finish_hill<P: Pes>(
         .checked_next_power_of_two()
         .ok_or_else(|| SiError::runtime("the Hill grid size overflowed"))?;
     pes.set_phase(Phase::Hill);
-    let n_remove = secant_hill_removed(pes, system)?;
+    let (n_remove, declared_translations) = secant_hill_removed(pes, system)?;
     let mut hessians: Vec<Vec<f64>> = Vec::new();
     let mut products = 0u64;
     loop {
@@ -13736,7 +13738,14 @@ fn finish_hill<P: Pes>(
         hessians = grid;
         let k_u = nq / 2;
         let uniform = uniform_cosines_at(coeff, k_count, map, d, k_u)?;
-        match hill_on_curvature(&hessians, nq, masses, beta, &uniform, k_u, n_remove) {
+        let border = crate::hill::DeclaredHillBorder {
+            coeff: &uniform,
+            k_count: k_u,
+            masses,
+            n_remove,
+            translations: declared_translations,
+        };
+        match hill_on_curvature(&hessians, nq, beta, border) {
             Err(SiError::Coarse(why)) => {
                 let next = nq.checked_mul(2);
                 let side = next.and_then(|n| d.checked_mul(n / 2 + 1));
@@ -13825,22 +13834,29 @@ fn hessian_scale(hessians: &[Vec<f64>], saddle: &[f64]) -> Result<f64, SiError> 
 /// rotation is the same refusal `finish` returns. `system_rigid_modes` alone
 /// is the phase mode on a one-dimensional free line, one translation short
 /// of the certified cold rate.
-fn secant_hill_removed<P: Pes>(pes: &P, system: &ColdSystem<'_>) -> Result<usize, SiError> {
+///
+/// The second value is that declared translation count. It is `None` when
+/// the count comes from [`system_rigid_modes`], so a border the Hill kernel
+/// rejects stays a refusal.
+fn secant_hill_removed<P: Pes>(
+    pes: &P,
+    system: &ColdSystem<'_>,
+) -> Result<(usize, Option<usize>), SiError> {
     let declared = declared_symmetry(pes, system)?;
-    let rigid = if let Some(symmetry) = declared {
+    if let Some(symmetry) = declared {
         if symmetry.rotations != 0 {
             return Err(SiError::runtime(
                 "the cold fluctuation kernel has no sector for this derived rotation count",
             ));
         }
-        spectral::RigidModes {
+        let rigid = spectral::RigidModes {
             translations: symmetry.translations,
-            rotations: symmetry.rotations,
-        }
+            rotations: 0,
+        };
+        Ok((rigid.with_phase(), Some(symmetry.translations)))
     } else {
-        system_rigid_modes(system)?
-    };
-    Ok(rigid.with_phase())
+        Ok((system_rigid_modes(system)?.with_phase(), None))
+    }
 }
 
 type HillSamples = (Vec<f64>, Vec<f64>, Vec<f64>);
@@ -13893,12 +13909,11 @@ fn hill_curvature_samples(
 fn hill_on_curvature(
     hessians: &[Vec<f64>],
     nq: usize,
-    masses: &[f64],
     beta: f64,
-    uniform: &[f64],
-    k_u: usize,
-    n_remove: usize,
+    border: crate::hill::DeclaredHillBorder<'_>,
 ) -> Result<(crate::hill::HillRatio, f64, f64), SiError> {
+    let masses = border.masses;
+    let n_remove = border.n_remove;
     let d = masses.len();
     if masses.iter().any(|mass| !(mass.is_finite() && *mass > 0.0)) {
         return Err(SiError::value("a Hill mass is not finite and positive"));
@@ -13910,9 +13925,7 @@ fn hill_on_curvature(
     }
     let (mean, upper, lower) = hill_curvature_samples(hessians, nq, masses)?;
     let hill = |w: &[f64], modes: Option<usize>| {
-        crate::hill::hill_log_ratio_bordered(
-            w, nq, d, beta, uniform, k_u, masses, n_remove, modes, true,
-        )
+        crate::hill::hill_log_ratio_bordered_declared(w, nq, d, beta, border, modes, true)
     };
     let ratio = hill(&mean, None)?;
     let HillResolution {
@@ -13996,7 +14009,9 @@ fn window_holds(
 /// with the matching radius, all rounded upward. Every other eigenvalue in
 /// the window has a magnitude of at least its value less the radius, rounded
 /// downward, and is refused as [`SiError::UnresolvedHillMode`] unless that is
-/// above `η`.
+/// above `η`. Each term bounds |Δ ln|λ||. `HillRatio::raw` carries `-1/2` of
+/// the bordered log-det, so the sum is twice the shift that term can make in
+/// ln κ. The certificate keeps the larger bound on purpose.
 ///
 /// The resolution is [`hill_resolution`] of those lower bounds plus a tail
 /// for the eigenvalues above `L`. With `f(x) = -ln(1 - η/x)` and `N(t)` the
@@ -14221,6 +14236,8 @@ fn finish_hill_rate(
             quantity: std::borrow::Cow::Borrowed("the Hill tail"),
         });
     }
+    // `resolution` is the full sum of `-ln(1 - eta/|λ|)`. Halving it would
+    // match the `-1/2` in `HillRatio::raw` and loosen the bar.
     let det_bar = hill_det_bar(hill_tail, spread, resolution);
     let masses = system.masses;
     let d = masses.len();
@@ -44970,8 +44987,9 @@ pub(crate) mod tests {
         };
         let symmetry = surface.rigid_symmetry(&saddle, &masses)?;
         assert_eq!((symmetry.translations, symmetry.rotations), (1, 0));
-        let removed = secant_hill_removed(&surface, &system)?;
+        let (removed, declared) = secant_hill_removed(&surface, &system)?;
         assert_eq!(removed, symmetry.translations + 1);
+        assert_eq!(declared, Some(symmetry.translations));
         assert_eq!(system_rigid_modes(&system)?.with_phase(), 1);
         assert_ne!(removed, 1);
 
@@ -45068,7 +45086,14 @@ pub(crate) mod tests {
         block[d + 1] = 1.0e-12;
         block[2 * d + 2] = 1.0e-10;
         let hessians = vec![block; nq / 2 + 1];
-        match hill_on_curvature(&hessians, nq, &masses, 1.0e-3, &uniform, k_u, 1) {
+        let border = crate::hill::DeclaredHillBorder {
+            coeff: &uniform,
+            k_count: k_u,
+            masses: &masses,
+            n_remove: 1,
+            translations: None,
+        };
+        match hill_on_curvature(&hessians, nq, 1.0e-3, border) {
             Err(SiError::UnresolvedHillMode { smallest, floor }) => {
                 assert!(smallest <= floor, "{smallest} {floor}");
             }
@@ -45237,10 +45262,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// 150 K and 100 K are compared with the tabulated CoupledWell ln κ.
-    /// Those rows are code-owned values. The independent
-    /// referees are the proton GY values at 20 K (`14647.750782643439461`)
-    /// and 10 K (`30268.254155744762329`). This schedule refuses before
+    /// 150 K and 100 K lie inside the rate's own bar around the code-owned
+    /// CoupledWell values in [`PROTON_PINS`]. The independent referees are
+    /// [`PROTON_GY_REFEREES`] at 20 K and 10 K. This schedule refuses before
     /// those temperatures with an unresolved Hill eigenvalue. At 50 K the
     /// certification bar refuses.
     #[test]

@@ -4879,6 +4879,73 @@ mod double_frequency_nyquist {
     }
 
     #[test]
+    fn hill_spectrum_of_constant_curvature_is_shifted_matsubara(
+    ) -> Result<(), crate::error::SiError> {
+        let (beta, nq, d, modes) = (20.0, 64usize, 2usize, 8usize);
+        let omega2 = [0.25, -0.01];
+        let mut w = vec![0.0; nq * d * d];
+        for t in 0..nq {
+            w[t * d * d] = omega2[0];
+            w[t * d * d + 3] = omega2[1];
+        }
+        let mut expected: Vec<f64> = (-(modes as i64)..=modes as i64)
+            .flat_map(|n| {
+                let nu2 = (2.0 * std::f64::consts::PI * n as f64 / beta).powi(2);
+                omega2.map(|o| o + nu2)
+            })
+            .collect();
+        expected.sort_by(f64::total_cmp);
+        let whole = super::hill_eigenvalues(&w, nq, d, beta, modes, None)?;
+        assert_eq!((whole.below, whole.above), (0, 0));
+        assert_eq!(whole.values.len(), expected.len());
+        for (got, want) in whole.values.iter().zip(&expected) {
+            assert!((got - want).abs() <= whole.radius, "{got} vs {want}");
+        }
+        let window = super::hill_eigenvalues(&w, nq, d, beta, modes, Some(1.0))?;
+        let inside: Vec<f64> = expected
+            .iter()
+            .copied()
+            .filter(|v| v.abs() <= 1.0)
+            .collect();
+        assert_eq!((window.limit, window.below), (1.0, 0));
+        assert_eq!(window.above, expected.len() - inside.len());
+        assert_eq!(window.values.len(), inside.len());
+        for (got, want) in window.values.iter().zip(&inside) {
+            assert!((got - want).abs() <= window.radius, "{got} vs {want}");
+        }
+        // `feast_symmetric` stops at a relative residual of `1e-12`.
+        // The matching radius of this window is a small multiple of that
+        // scale. The measured value is above `1e-13`.
+        assert!(window.radius < 1.0e-11, "radius {}", window.radius);
+        assert!(window.radius >= window.floor, "radius {}", window.radius);
+        Ok(())
+    }
+
+    /// The constant curvature `0.25` is the eigenvalue of the zero frequency,
+    /// so a window edge there is refused.
+    #[test]
+    fn a_hill_window_edge_on_an_eigenvalue_is_refused() -> Result<(), crate::error::SiError> {
+        let (beta, nq, d, modes) = (20.0, 64usize, 2usize, 8usize);
+        let mut w = vec![0.0; nq * d * d];
+        for t in 0..nq {
+            w[t * d * d] = 0.25;
+            w[t * d * d + 3] = -0.01;
+        }
+        let floor = super::hill_round_off_floor(&w, nq, d, beta, modes)?;
+        match super::hill_eigenvalues(&w, nq, d, beta, modes, Some(0.25)) {
+            Err(crate::error::SiError::Runtime(message)) => assert_eq!(
+                message,
+                format!(
+                    "a Hill eigenvalue is within the round-off floor {floor:e} of the window edge {:e}",
+                    0.25
+                )
+            ),
+            other => panic!("a window edge on an eigenvalue returned {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hill_spectrum_refuses_a_non_finite_sample() {
         let mut w = vec![0.25; 64 * 4];
         w[3] = f64::NAN;

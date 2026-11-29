@@ -8,5 +8,5 @@ That is a measurement, and the Hill rate is a different bar.
 Proton 150 and 100 K meet the tabulated CoupledWell values.
 H + CH4 at 300 K meets the i-PI literature value.
 The Powell schedule refuses at 30 K with `SiError::UnresolvedHillMode`, above the 20 K and 10 K proton GY referees.
-Malonaldehyde through the rgpot xtb engine returns product rates at 250 and 200 K, sector refusals at 150 and 100 K, and Powell bar refusals at 250, 200, 150, and 100 K.
+Malonaldehyde through the rgpot xtb engine returns product rates at 250 and 200 K, sector refusals at 150 and 100 K, and Powell bar refusals at each 50 K step from 250 K down to 100 K.
 `si-malonaldehyde-rgpot` takes `--temperature` and `--schedule`.

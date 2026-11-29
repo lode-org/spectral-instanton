@@ -45431,8 +45431,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// H + CH4 at 300 K against the code-owned pin, the i-PI literature
-    /// value.
+    /// H + CH4 at 300 K lies inside its own bar around the code-owned pin,
+    /// the i-PI literature value.
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),

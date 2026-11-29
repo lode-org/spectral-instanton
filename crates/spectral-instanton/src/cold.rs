@@ -46606,9 +46606,167 @@ pub(crate) mod tests {
         );
     }
 
+    /// Relative discrepancy `‖model − truth‖ / ‖truth‖`.
+    ///
+    /// A non-finite residual or scale refuses. Folding with `f64::max` would
+    /// drop a NaN and keep the other samples. An exact zero residual on an
+    /// exact zero scale is a zero ratio, checked before the division, which
+    /// would produce a NaN. A zero scale under a nonzero residual refuses.
+    /// The ratio divides by the measured scale as given.
+    fn nodal_model_ratio(diff: f64, norm: f64) -> Result<f64, SiError> {
+        if !(diff.is_finite() && norm.is_finite()) {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal secant model residual"),
+            });
+        }
+        if diff < 0.0 || norm < 0.0 {
+            return Err(SiError::runtime(
+                "a nodal secant model residual was negative",
+            ));
+        }
+        if norm == 0.0 {
+            if diff == 0.0 {
+                return Ok(0.0);
+            }
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal secant model ratio"),
+            });
+        }
+        let ratio = diff / norm;
+        if !ratio.is_finite() {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal secant model ratio"),
+            });
+        }
+        Ok(ratio)
+    }
+
+    /// Supremum of finite nonnegative ratios. A NaN or an infinity refuses,
+    /// since `f64::max` would drop it.
+    fn supremum_of_nodal_ratios(ratios: &[f64]) -> Result<f64, SiError> {
+        if ratios.is_empty() {
+            return Err(SiError::runtime("a nodal secant model ratio is required"));
+        }
+        let mut sup = 0.0_f64;
+        for ratio in ratios {
+            if !ratio.is_finite() {
+                return Err(SiError::NonFinite {
+                    quantity: std::borrow::Cow::Borrowed("a nodal secant model ratio"),
+                });
+            }
+            if *ratio < 0.0 {
+                return Err(SiError::runtime("a nodal secant model ratio was negative"));
+            }
+            if *ratio > sup {
+                sup = *ratio;
+            }
+        }
+        Ok(sup)
+    }
+
+    /// Sum of the block and Jacobian discrepancies.
+    ///
+    /// The sum is accepted when it is inside the ln κ certification limit.
+    /// Powell at 150 K exceeds it: the block term is `8.950e-2`. That term is
+    /// accepted only when it stays inside [`NODAL_BLOCK_MODEL_BAR`] and the
+    /// Jacobian term stays inside [`NODAL_JACOBIAN_MODEL_BAR`]. A non-finite
+    /// term, a negative term, or a ratio of order one refuses.
+    fn accept_nodal_model_bar(block_error: f64, matvec_error: f64) -> Result<f64, SiError> {
+        if !(block_error.is_finite() && matvec_error.is_finite()) {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal secant model ratio"),
+            });
+        }
+        if block_error < 0.0 || matvec_error < 0.0 {
+            return Err(SiError::runtime("a nodal secant model ratio was negative"));
+        }
+        let model_bar = block_error + matvec_error;
+        if !model_bar.is_finite() {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal secant model bar"),
+            });
+        }
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let inside_certification = model_bar <= limit;
+        let covered =
+            block_error <= NODAL_BLOCK_MODEL_BAR && matvec_error <= NODAL_JACOBIAN_MODEL_BAR;
+        if !(inside_certification || covered) {
+            return Err(SiError::runtime(format!(
+                "nodal model bar {model_bar:.6e} (block {block_error:.6e}, jacobian {matvec_error:.6e}) \
+                 exceeds the ln κ limit {limit:.1e} and the relative bars \
+                 {NODAL_BLOCK_MODEL_BAR:.1e} and {NODAL_JACOBIAN_MODEL_BAR:.1e}"
+            )));
+        }
+        Ok(model_bar)
+    }
+
+    /// Relative Frobenius bar for one nodal block.
+    ///
+    /// Powell at 150 K reaches `8.950e-2`. [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`]
+    /// is `1e-4` in ln κ, below that term. This bar covers it. A
+    /// ratio of order one is outside it.
+    const NODAL_BLOCK_MODEL_BAR: f64 = 0.2;
+
+    /// Relative bar for one nodal Jacobian probe. Powell at 150 K reaches
+    /// `4.001e-4`, which is outside the ln κ certification limit.
+    const NODAL_JACOBIAN_MODEL_BAR: f64 = 1.0e-3;
+
+    #[test]
+    fn nodal_model_supremum_refuses_a_non_finite_ratio() {
+        assert!(matches!(
+            supremum_of_nodal_ratios(&[0.02, f64::NAN]),
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal secant model ratio")
+            })
+        ));
+        assert!(matches!(
+            supremum_of_nodal_ratios(&[f64::INFINITY]),
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal secant model ratio")
+            })
+        ));
+        assert!(matches!(
+            nodal_model_ratio(f64::NAN, 1.0),
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal secant model residual")
+            })
+        ));
+        assert!(matches!(
+            nodal_model_ratio(1.0, 0.0),
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal secant model ratio")
+            })
+        ));
+        assert_eq!(
+            nodal_model_ratio(0.0, 0.0).unwrap().to_bits(),
+            0.0_f64.to_bits()
+        );
+        let finite = supremum_of_nodal_ratios(&[1.0e-3, 0.05]).unwrap();
+        assert_eq!(finite.to_bits(), 0.05_f64.to_bits());
+        let order_one = accept_nodal_model_bar(1.0, 0.0);
+        assert!(
+            matches!(order_one, Err(SiError::Runtime(_))),
+            "an O(1) block ratio must refuse, got {order_one:?}"
+        );
+        let printed = accept_nodal_model_bar(8.950e-2, 4.001e-4).unwrap();
+        assert!(printed > crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!(printed < 1.0);
+        assert!(matches!(
+            accept_nodal_model_bar(0.0, 2.0e-3),
+            Err(SiError::Runtime(_))
+        ));
+        let certified = accept_nodal_model_bar(1.0e-6, 1.0e-6).unwrap();
+        assert!(certified <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+    }
+
     /// The converged secant blocks against real nodal curvature, and the
     /// model Jacobian against the product Jacobian on fixed probes. The search
     /// uses only the model; this measures how far it is from the operator.
+    ///
+    /// A non-finite ratio refuses. The two suprema are summed
+    /// into one model bar. That bar is inside the ln κ certification limit,
+    /// or each term stays inside the relative bar that covers the Powell
+    /// 150 K block discrepancy. Otherwise the measurement refuses.
     #[test]
     fn secant_model_error_at_convergence_is_measured() -> Result<(), SiError> {
         let masses = coupled_masses();
@@ -46639,7 +46797,7 @@ pub(crate) mod tests {
                 let local = &orbit.local;
                 let nodes = local.grid.nodes();
                 secant.ensure_nodes(nodes)?;
-                let mut block_error = 0.0_f64;
+                let mut block_ratios = Vec::with_capacity(nodes);
                 for t in 0..nodes {
                     let x = &local.eval.path[t * d..(t + 1) * d];
                     let (mut diff, mut norm) = (0.0_f64, 0.0_f64);
@@ -46654,11 +46812,12 @@ pub(crate) mod tests {
                             norm = norm.hypot(truth[a] / scale);
                         }
                     }
-                    block_error = block_error.max(diff / norm);
+                    block_ratios.push(nodal_model_ratio(diff, norm)?);
                 }
+                let block_error = supremum_of_nodal_ratios(&block_ratios)?;
                 let k_count = orbit.point.k_count;
                 let mut counter = CallCounter::default();
-                let mut matvec_error = 0.0_f64;
+                let mut probe_ratios = Vec::with_capacity(3);
                 for probe in 0..3usize {
                     let v: Vec<f64> = (0..k_count * d)
                         .map(|i| ((i * (5 + 2 * probe) + 1) % 13) as f64 / 13.0 - 0.5)
@@ -46684,14 +46843,15 @@ pub(crate) mod tests {
                         .zip(&model)
                         .fold(0.0_f64, |s, (a, b)| s.hypot(a - b));
                     let norm = truth.iter().fold(0.0_f64, |s, a| s.hypot(*a));
-                    matvec_error = matvec_error.max(diff / norm);
+                    probe_ratios.push(nodal_model_ratio(diff, norm)?);
                 }
+                let matvec_error = supremum_of_nodal_ratios(&probe_ratios)?;
+                let model_bar = accept_nodal_model_bar(block_error, matvec_error)?;
                 eprintln!(
-                    "secant model {update:?} {temperature} K: nodes {nodes} k {k_count} max block error {block_error:.3e} \
-                     max Jacobian probe error {matvec_error:.3e} applied {} skipped {}",
+                    "secant model {update:?} {temperature} K: nodes {nodes} k {k_count} max block error {block_error:.6e} \
+                     max Jacobian probe error {matvec_error:.6e} model bar {model_bar:.6e} applied {} skipped {}",
                     secant.applied, secant.skipped
                 );
-                assert!(block_error.is_finite() && matvec_error.is_finite());
             }
         }
         Ok(())

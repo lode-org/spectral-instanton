@@ -3,10 +3,13 @@
 `cold_ln_kappa_with_curvature(.., ColdCurvature::Secant(update))` runs the cold continuation with one mass-weighted `d x d` secant curvature block per chirped node in place of surface Hessian products.
 It then takes the surface curvature once on a uniform grid and evaluates one bordered Hill determinant.
 `ColdCurvature::Products` is the default path.
-Rows below are from `zz_measure_secant` and `si-malonaldehyde-rgpot` on this commit's parent stack (serial, `OPENBLAS_NUM_THREADS=1`).
-The secant proton rows at 150 K and 100 K, the 50 K bar, the 30 K outcome and the secant H + CH4 rows are from the FEAST Hill window.
-Proton and H + CH4 temperatures are `pre_codata_kelvin(T)`, as the referees are.
+The secant proton rows at 150 K and 100 K, the 50 K bar, the 30 K outcome and the secant H + CH4 rows were recorded with the FEAST Hill window on OpenBLAS.
+The other rows, and the gradient and HVP counts at 50 K and 30 K, were recorded on base commit `31fc7631` with the dense Hill spectrum.
+The malonaldehyde rows are the status lines `si-malonaldehyde-rgpot` prints.
+Proton and H + CH4 temperatures are `pre_codata_kelvin(T)`.
 Malonaldehyde temperatures are raw kelvin, as the driver uses.
+The 150 K and 100 K proton values are the code-owned `PROTON_PINS`.
+The 20 K and 10 K proton GY values are `PROTON_GY_REFEREES`, the independent referees.
 
 ## Proton (CoupledWell), default certification
 
@@ -55,16 +58,17 @@ Engine forces include four per HVP.
 | T (K) | schedule | ln kappa | bar | engine forces | HVP count | outcome |
 |---:|:---|---:|---:|---:|---:|:---|
 | 250 | products | `2.423773879020` | `5.98e-5` | 38183 | 9400 | rate |
-| 250 | Powell | `2.4237840264` | `1.48e-3` | 14649 | 3504 | bar refusal |
+| 250 | Powell | | `1.48e-3` | 14649 | 3504 | bar refusal |
 | 200 | products | `2.868893030773` | `5.07e-5` | 51911 | 12777 | rate |
-| 200 | Powell | `2.8688580977` | `1.46e-3` | 15143 | 3504 | bar refusal |
+| 200 | Powell | | `1.46e-3` | 15143 | 3504 | bar refusal |
 | 150 | products | | | 99814 | 24700 | sector refusal, level 6 |
-| 150 | Powell | `4.0434578690` | `1.83e-3` | 29018 | 6960 | bar refusal |
+| 150 | Powell | | `1.83e-3` | 29018 | 6960 | bar refusal |
 | 100 | products | | | 134254 | 33225 | sector refusal, level 6 |
-| 100 | Powell | `6.5877294564` | `3.22e-3` | 30297 | 6960 | bar refusal |
+| 100 | Powell | | `3.22e-3` | 30297 | 6960 | bar refusal |
 
 A bar refusal returns `Err(SiError::Runtime)` with the bar, and the row leaves ln kappa blank.
-At 250 and 200 K the secant values are `1.0e-5` and `3.5e-5` from the certified product rates; the bar is dominated by the eigenvalue resolution term, sized by the seven removed zero modes, which reach `3e-10` under the differenced curvature.
+`si-malonaldehyde-rgpot` prints `status=refused` and the error text for those rows.
+The bar is dominated by the eigenvalue resolution term, sized by the seven removed zero modes, which reach `3e-10` under the differenced curvature.
 
 ## Strict certification
 

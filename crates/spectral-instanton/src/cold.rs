@@ -645,8 +645,9 @@ pub struct ColdSecantRate {
     pub rate: ColdRate,
     /// `|third-order Hill tail|`, the determinant's truncation estimate.
     pub hill_tail: f64,
-    /// Largest `|Δ ln det|` between the symmetrized curvature and its
-    /// entrywise upper or lower enclosure, an estimate of the curvature error.
+    /// Sum of the two one-sided `|Δ ln det|` gaps between the symmetrized
+    /// curvature and its entrywise upper and lower enclosure. Both gaps enter
+    /// the certification bar.
     pub curvature_spread: f64,
     /// Upper bound on `Σ -ln(1 - η/|λ|)` over the kept Hill eigenvalues,
     /// where `η` bounds the removed zero modes, widened by the FEAST
@@ -13492,9 +13493,14 @@ fn cold_orbit_with_linear<'s, P: Pes>(
 /// and of the bordered factorization. A kept eigenvalue no larger than the
 /// removed modes or the round-off floor is [`SiError::UnresolvedHillMode`].
 ///
-/// The determinant share of the bar is the Hill tail, the one-sided
-/// curvature spread and the eigenvalue-resolution term, added to the orbit
+/// The determinant share of the bar is the Hill tail, the sum of the two
+/// one-sided curvature gaps and the eigenvalue-resolution term, each positive
+/// piece widened and each inexact addition rounded upward, then the orbit
 /// allowance and the same floating-point roundoff the default path reports.
+/// A sum above `1e-4` is refused. The nodal model measurement is
+/// [`accept_nodal_model_bar`], which returns
+/// [`SiError::UncertifiedNodalModel`] when its own upward sum is above that
+/// limit. The Hill rate keeps its own bar.
 pub fn cold_ln_kappa_with_curvature<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -13552,7 +13558,16 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
 }
 
 /// Highest cosine whose kinetic weight is above `tol`.
-fn kinetic_bandwidth(coeff: &[f64], k_count: usize, masses: &[f64], beta: f64, tol: f64) -> usize {
+///
+/// A non-finite weight refuses. Skipping it would drop that cosine and
+/// could accept a shorter basis.
+fn kinetic_bandwidth(
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    beta: f64,
+    tol: f64,
+) -> Result<usize, SiError> {
     let d = masses.len();
     let omega = 2.0 * PI / beta;
     let mut bandwidth = 0usize;
@@ -13560,12 +13575,17 @@ fn kinetic_bandwidth(coeff: &[f64], k_count: usize, masses: &[f64], beta: f64, t
         let factor = (omega * mode as f64).powi(2) * (0.5 * beta);
         for a in 0..d {
             let weight = 2.0 * masses[a].sqrt() * factor * coeff[mode * d + a].abs();
-            if weight.is_finite() && weight > tol {
+            if !weight.is_finite() {
+                return Err(SiError::NonFinite {
+                    quantity: std::borrow::Cow::Borrowed("a kinetic cosine weight"),
+                });
+            }
+            if weight > tol {
                 bandwidth = mode;
             }
         }
     }
-    bandwidth
+    Ok(bandwidth)
 }
 
 /// Kinetic bandwidth of the chirped orbit's uniform cosine series.
@@ -13584,7 +13604,7 @@ fn uniform_bandwidth(
     let mut k_u = k_count;
     loop {
         let uniform = uniform_cosines_at(coeff, k_count, map, d, k_u)?;
-        let bandwidth = kinetic_bandwidth(&uniform, k_u, masses, beta, tol);
+        let bandwidth = kinetic_bandwidth(&uniform, k_u, masses, beta, tol)?;
         if bandwidth == 0 {
             return Err(SiError::runtime(
                 "every cosine of the orbit is below the action tolerance",
@@ -13879,11 +13899,17 @@ fn hill_on_curvature(
             },
         ));
     }
+    // Both one-sided gaps enter the certification sum. The sum keeps each gap.
     let mut spread = 0.0_f64;
     for w in [&upper, &lower] {
         let side = hill(w, Some(ratio.modes))?;
         let gap = crate::bound::abs_diff(side.raw, ratio.raw)?;
-        spread = spread.max(gap);
+        spread = crate::bound::add_bar(spread, gap);
+    }
+    if !spread.is_finite() {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("the summed one-sided Hill gaps"),
+        });
     }
     Ok((ratio, spread, resolution))
 }
@@ -16064,6 +16090,40 @@ fn summed_certification_bar(
         )));
     }
     Ok(bar)
+}
+
+/// Upward sum of the block and Jacobian model discrepancies.
+///
+/// `Ok` is a model bar at or under the ln κ certification limit. A larger
+/// finite sum is [`SiError::UncertifiedNodalModel`]. `model_bar` is the
+/// upward sum. [`cold_ln_kappa_with_curvature`] returns the Hill rate, whose
+/// bar is a different sum. A non-finite term, a negative term, or a
+/// non-finite sum refuses before that comparison.
+pub fn accept_nodal_model_bar(block_error: f64, matvec_error: f64) -> Result<f64, SiError> {
+    if !(block_error.is_finite() && matvec_error.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("a nodal secant model ratio"),
+        });
+    }
+    if block_error < 0.0 || matvec_error < 0.0 {
+        return Err(SiError::runtime("a nodal secant model ratio was negative"));
+    }
+    let model_bar = crate::bound::add_bar(block_error, matvec_error);
+    if !model_bar.is_finite() {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("a nodal secant model bar"),
+        });
+    }
+    let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+    if model_bar > limit {
+        return Err(SiError::UncertifiedNodalModel {
+            model_bar,
+            block: block_error,
+            jacobian: matvec_error,
+            limit,
+        });
+    }
+    Ok(model_bar)
 }
 
 #[cfg(test)]
@@ -19865,6 +19925,18 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
             out.f64(*smallest);
             out.f64(*floor);
         }
+        SiError::UncertifiedNodalModel {
+            model_bar,
+            block,
+            jacobian,
+            limit,
+        } => {
+            out.u8(85);
+            out.f64(*model_bar);
+            out.f64(*block);
+            out.f64(*jacobian);
+            out.f64(*limit);
+        }
         #[cfg(feature = "thimble")]
         SiError::Thimble(_) => {
             return Err(SiError::runtime(
@@ -20907,6 +20979,12 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
             smallest: inp.f64()?,
             floor: inp.f64()?,
         }),
+        85 => Ok(SiError::UncertifiedNodalModel {
+            model_bar: inp.f64()?,
+            block: inp.f64()?,
+            jacobian: inp.f64()?,
+            limit: inp.f64()?,
+        }),
         12 => Ok(SiError::uncertified(read_uncertified(inp)?)),
         _ => Err(SiError::runtime("cold checkpoint error tag is unknown")),
     }
@@ -21716,7 +21794,8 @@ pub(crate) mod tests {
             | SiError::InconsistentCurvature { .. }
             | SiError::UnpricedColumnRoundoff { .. }
             | SiError::OrbitSearch { .. }
-            | SiError::UnresolvedHillMode { .. } => {}
+            | SiError::UnresolvedHillMode { .. }
+            | SiError::UncertifiedNodalModel { .. } => {}
             SiError::Budget(refusal) => cover_budget(refusal),
             SiError::Prefactor(refusal) => cover_prefactor(refusal),
             #[cfg(feature = "thimble")]
@@ -22676,6 +22755,12 @@ pub(crate) mod tests {
             SiError::UnresolvedHillMode {
                 smallest: 3.0e-12,
                 floor: 4.0e-12,
+            },
+            SiError::UncertifiedNodalModel {
+                model_bar: 8.706297e-2,
+                block: 8.676508e-2,
+                jacobian: 2.978904e-4,
+                limit: 1.0e-4,
             },
             SiError::budget(BudgetRefusal::GenerationRestarts {
                 restarts: 9,
@@ -44990,17 +45075,20 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The secant search with one Hill determinant reaches the GY referees
-    /// inside its own bar where the determinant is resolved, and refuses at
-    /// 50 K, where the negative eigenvalue is inside the zero-mode error.
+    /// 150 K and 100 K are compared with the tabulated CoupledWell ln κ.
+    /// Those rows are code-owned values. The independent
+    /// referees are the proton GY values at 20 K (`14647.750782643439461`)
+    /// and 10 K (`30268.254155744762329`). This schedule refuses before
+    /// those temperatures with an unresolved Hill eigenvalue. At 50 K the
+    /// certification bar refuses.
     #[test]
-    fn secant_schedule_meets_proton_referees_or_refuses() -> Result<(), SiError> {
+    fn secant_schedule_matches_tabulated_proton_rates_or_refuses() -> Result<(), SiError> {
         for update in [NodalUpdate::Powell, NodalUpdate::Bofill] {
-            for (temperature, referee) in PROTON_PINS.iter().take(2) {
+            for (temperature, tabulated) in PROTON_PINS.iter().take(2) {
                 let secant = proton_with_curvature(*temperature, ColdCurvature::Secant(update))?;
                 let rate = &secant.rate;
                 assert!(
-                    within_pin(rate, *referee),
+                    within_pin(rate, *tabulated),
                     "{update:?} {temperature} K {rate:?}"
                 );
                 assert_eq!(rate.orbit_hvps, 0);
@@ -45008,10 +45096,13 @@ pub(crate) mod tests {
                 assert_eq!(rate.hvps, rate.saddle_hvps + rate.det_hvps);
             }
         }
-        assert!(matches!(
-            proton_with_curvature(50.0, ColdCurvature::Secant(NodalUpdate::Powell)),
-            Err(SiError::Runtime(_))
-        ));
+        let limit = format!("{:.6e}", crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        match proton_with_curvature(50.0, ColdCurvature::Secant(NodalUpdate::Powell)) {
+            Err(SiError::Runtime(message))
+                if message.starts_with("cold ln kappa bar ")
+                    && message.contains(&format!("exceeds certification bar {limit}")) => {}
+            other => panic!("50 K must refuse the ln κ certification bar, got {other:?}"),
+        }
         Ok(())
     }
 
@@ -45154,12 +45245,14 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// H + CH4 at 300 K against the code-owned pin, the i-PI literature
+    /// value.
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
-    fn secant_schedule_meets_the_cbe_referee() -> Result<(), SiError> {
+    fn secant_schedule_meets_the_ipi_literature_value() -> Result<(), SiError> {
         let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut pes = crate::cbe::CbePes::open_located()?;
@@ -46664,52 +46757,81 @@ pub(crate) mod tests {
         Ok(sup)
     }
 
-    /// Sum of the block and Jacobian discrepancies.
+    /// Recorded block supremum, Jacobian supremum and summed model bar.
     ///
-    /// The sum is accepted when it is inside the ln κ certification limit.
-    /// Powell at 150 K exceeds it: the block term is `8.950e-2`. That term is
-    /// accepted only when it stays inside [`NODAL_BLOCK_MODEL_BAR`] and the
-    /// Jacobian term stays inside [`NODAL_JACOBIAN_MODEL_BAR`]. A non-finite
-    /// term, a negative term, or a ratio of order one refuses.
-    fn accept_nodal_model_bar(block_error: f64, matvec_error: f64) -> Result<f64, SiError> {
-        if !(block_error.is_finite() && matvec_error.is_finite()) {
-            return Err(SiError::NonFinite {
-                quantity: std::borrow::Cow::Borrowed("a nodal secant model ratio"),
-            });
+    /// These are measurements. Each sum is above the ln κ certification
+    /// limit, so each is the refusal [`SiError::UncertifiedNodalModel`].
+    fn recorded_nodal_model_bar(update: NodalUpdate, temperature: f64) -> (f64, f64, f64) {
+        match (update, temperature) {
+            (NodalUpdate::Powell, 150.0) => (8.676508e-2, 2.978904e-4, 8.706297e-2),
+            (NodalUpdate::Bofill, 150.0) => (2.670346e-3, 6.347424e-5, 2.733820e-3),
+            (NodalUpdate::Powell, 100.0) => (1.749700e-3, 1.938483e-4, 1.943548e-3),
+            (NodalUpdate::Bofill, 100.0) => (4.993295e-4, 1.923754e-5, 5.185671e-4),
+            _ => panic!("no recorded nodal model bar for {update:?} at {temperature} K"),
         }
-        if block_error < 0.0 || matvec_error < 0.0 {
-            return Err(SiError::runtime("a nodal secant model ratio was negative"));
-        }
-        let model_bar = block_error + matvec_error;
-        if !model_bar.is_finite() {
-            return Err(SiError::NonFinite {
-                quantity: std::borrow::Cow::Borrowed("a nodal secant model bar"),
-            });
-        }
-        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
-        let inside_certification = model_bar <= limit;
-        let covered =
-            block_error <= NODAL_BLOCK_MODEL_BAR && matvec_error <= NODAL_JACOBIAN_MODEL_BAR;
-        if !(inside_certification || covered) {
-            return Err(SiError::runtime(format!(
-                "nodal model bar {model_bar:.6e} (block {block_error:.6e}, jacobian {matvec_error:.6e}) \
-                 exceeds the ln κ limit {limit:.1e} and the relative bars \
-                 {NODAL_BLOCK_MODEL_BAR:.1e} and {NODAL_JACOBIAN_MODEL_BAR:.1e}"
-            )));
-        }
-        Ok(model_bar)
     }
 
-    /// Relative Frobenius bar for one nodal block.
-    ///
-    /// Powell at 150 K reaches `8.950e-2`. [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`]
-    /// is `1e-4` in ln κ, below that term. This bar covers it. A
-    /// ratio of order one is outside it.
-    const NODAL_BLOCK_MODEL_BAR: f64 = 0.2;
+    /// The 30 K secant bounds are not a row of the dense Hill oracle.
+    #[test]
+    fn the_secant_note_does_not_give_the_30_k_bounds_to_the_hill_oracle() {
+        let note = include_str!("../../../docs/measurements/cold-secant.md");
+        let oracle = include_str!("../../../docs/measurements/hill-oracle.md");
+        if note.contains(
+            "This is the failure the dense Hill oracle records in `hill-oracle.md` below 50 K.",
+        ) {
+            panic!(
+                "cold-secant.md attributes the 30 K bounds to hill-oracle.md, which does not record them"
+            );
+        }
+        if oracle.contains("-2.1e-13") {
+            panic!("hill-oracle.md unexpectedly records the 30 K lower bound");
+        }
+        if !note.contains("That 30 K row is `SiError::UnresolvedHillMode`.") {
+            panic!("cold-secant.md dropped the 30 K unresolved Hill mode");
+        }
+        if !note.contains(
+            "`hill-oracle.md` records the dense diagnostic reproducing 50 K and failing from 20 K downward.",
+        ) {
+            panic!("cold-secant.md dropped the dense oracle's 20 K failure");
+        }
+        if !note.contains("It does not record this 30 K bound.") {
+            panic!("cold-secant.md still cites the oracle for the 30 K bound");
+        }
+    }
 
-    /// Relative bar for one nodal Jacobian probe. Powell at 150 K reaches
-    /// `4.001e-4`, which is outside the ln κ certification limit.
-    const NODAL_JACOBIAN_MODEL_BAR: f64 = 1.0e-3;
+    /// `sum` is the smallest float at or above the real `a + b`.
+    ///
+    /// [`rgsafemath_core::exact_sum_f64`] rounds the exact sum once, so its
+    /// sign is the sign of the exact sum.
+    fn is_upward_sum(sum: f64, a: f64, b: f64) -> bool {
+        let at_or_above = rgsafemath_core::exact_sum_f64(&[sum, -a, -b]) >= 0.0;
+        let below = rgsafemath_core::exact_sum_f64(&[sum.next_down(), -a, -b]) < 0.0;
+        at_or_above && below
+    }
+
+    fn close_to_recorded(got: f64, recorded: f64) -> bool {
+        format!("{got:.6e}") == format!("{recorded:.6e}")
+    }
+
+    #[test]
+    fn kinetic_bandwidth_refuses_a_non_finite_weight() {
+        let finite = kinetic_bandwidth(&[0.0, 1.0], 2, &[1.0], 1.0, 1.0e-8).unwrap();
+        assert_eq!(finite, 1);
+        let quiet = kinetic_bandwidth(&[0.0, 0.0], 2, &[1.0], 1.0, 1.0e-8).unwrap();
+        assert_eq!(quiet, 0);
+        assert!(matches!(
+            kinetic_bandwidth(&[0.0, f64::NAN], 2, &[1.0], 1.0, 1.0e-8),
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a kinetic cosine weight"),
+            })
+        ));
+        assert!(matches!(
+            kinetic_bandwidth(&[0.0, 1.0], 2, &[f64::INFINITY], 1.0, 1.0e-8),
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a kinetic cosine weight"),
+            })
+        ));
+    }
 
     #[test]
     fn nodal_model_supremum_refuses_a_non_finite_ratio() {
@@ -46743,20 +46865,117 @@ pub(crate) mod tests {
         );
         let finite = supremum_of_nodal_ratios(&[1.0e-3, 0.05]).unwrap();
         assert_eq!(finite.to_bits(), 0.05_f64.to_bits());
-        let order_one = accept_nodal_model_bar(1.0, 0.0);
-        assert!(
-            matches!(order_one, Err(SiError::Runtime(_))),
-            "an O(1) block ratio must refuse, got {order_one:?}"
+        match accept_nodal_model_bar(1.0, 0.0) {
+            Err(SiError::UncertifiedNodalModel {
+                model_bar,
+                block,
+                jacobian,
+                limit,
+            }) => {
+                assert_eq!(model_bar.to_bits(), 1.0_f64.to_bits());
+                assert_eq!(block.to_bits(), 1.0_f64.to_bits());
+                assert_eq!(jacobian.to_bits(), 0.0_f64.to_bits());
+                assert_eq!(limit, crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+            }
+            other => panic!("an O(1) block ratio must be uncertified, got {other:?}"),
+        }
+        let block = 8.950e-2_f64;
+        let jacobian = 4.001e-4_f64;
+        match accept_nodal_model_bar(block, jacobian) {
+            Err(SiError::UncertifiedNodalModel {
+                model_bar,
+                block: got_block,
+                jacobian: got_jacobian,
+                limit,
+            }) => {
+                assert_eq!(got_block.to_bits(), block.to_bits());
+                assert_eq!(got_jacobian.to_bits(), jacobian.to_bits());
+                assert!(
+                    is_upward_sum(model_bar, block, jacobian),
+                    "model bar {model_bar:e} is not the upward sum of {block:e} and {jacobian:e}"
+                );
+                assert!(model_bar > limit);
+                assert_eq!(limit, crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+            }
+            other => panic!("a summed bar above 1e-4 must be uncertified, got {other:?}"),
+        }
+        match accept_nodal_model_bar(0.0, 2.0e-3) {
+            Err(SiError::UncertifiedNodalModel {
+                model_bar,
+                block,
+                jacobian,
+                limit,
+            }) => {
+                assert_eq!(block.to_bits(), 0.0_f64.to_bits());
+                assert_eq!(model_bar.to_bits(), (2.0e-3_f64).to_bits());
+                assert_eq!(jacobian.to_bits(), (2.0e-3_f64).to_bits());
+                assert!(model_bar > limit);
+            }
+            other => panic!("a Jacobian term above 1e-4 must be uncertified, got {other:?}"),
+        }
+        let on_limit =
+            accept_nodal_model_bar(crate::hill::LN_KAPPA_CERTIFICATION_BAR, 0.0).unwrap();
+        assert_eq!(
+            on_limit.to_bits(),
+            crate::hill::LN_KAPPA_CERTIFICATION_BAR.to_bits()
         );
-        let printed = accept_nodal_model_bar(8.950e-2, 4.001e-4).unwrap();
-        assert!(printed > crate::hill::LN_KAPPA_CERTIFICATION_BAR);
-        assert!(printed < 1.0);
-        assert!(matches!(
-            accept_nodal_model_bar(0.0, 2.0e-3),
-            Err(SiError::Runtime(_))
-        ));
+        let just_over = crate::hill::LN_KAPPA_CERTIFICATION_BAR.next_up();
+        match accept_nodal_model_bar(just_over, 0.0) {
+            Err(SiError::UncertifiedNodalModel {
+                model_bar,
+                block,
+                jacobian,
+                limit,
+            }) => {
+                assert_eq!(block.to_bits(), just_over.to_bits());
+                assert_eq!(jacobian.to_bits(), 0.0_f64.to_bits());
+                assert_eq!(model_bar.to_bits(), just_over.to_bits());
+                assert!(model_bar > limit);
+            }
+            other => panic!("the next float above 1e-4 must be uncertified, got {other:?}"),
+        }
         let certified = accept_nodal_model_bar(1.0e-6, 1.0e-6).unwrap();
         assert!(certified <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+    }
+
+    /// A positive second term that round-to-nearest drops lies above the
+    /// certification limit. The upward sum is the next float and the variant
+    /// is [`SiError::UncertifiedNodalModel`]. An exact sum of two halves of
+    /// the limit stays on the limit.
+    #[test]
+    fn a_sub_ulp_nodal_term_is_uncertified() {
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let dropped_terms = [
+            limit * f64::EPSILON / 4.0,
+            (limit - limit.next_down()) / 4.0,
+        ];
+        for dropped in dropped_terms {
+            assert!(dropped > 0.0, "{dropped:e}");
+            assert_eq!(
+                (limit + dropped).to_bits(),
+                limit.to_bits(),
+                "nearest sum of {dropped:e} must collapse onto the limit"
+            );
+            match accept_nodal_model_bar(limit, dropped) {
+                Err(SiError::UncertifiedNodalModel {
+                    model_bar,
+                    block,
+                    jacobian,
+                    limit: got_limit,
+                }) => {
+                    assert_eq!(block.to_bits(), limit.to_bits());
+                    assert_eq!(jacobian.to_bits(), dropped.to_bits());
+                    assert_eq!(got_limit, limit);
+                    assert_eq!(model_bar.to_bits(), limit.next_up().to_bits());
+                    assert!(model_bar > limit);
+                }
+                other => {
+                    panic!("a positive term below half an ulp must be uncertified, got {other:?}")
+                }
+            }
+        }
+        let exact = accept_nodal_model_bar(0.5 * limit, 0.5 * limit).unwrap();
+        assert_eq!(exact.to_bits(), limit.to_bits());
     }
 
     /// The converged secant blocks against real nodal curvature, and the
@@ -46764,9 +46983,10 @@ pub(crate) mod tests {
     /// uses only the model; this measures how far it is from the operator.
     ///
     /// A non-finite ratio refuses. The two suprema are summed
-    /// into one model bar. That bar is inside the ln κ certification limit,
-    /// or each term stays inside the relative bar that covers the Powell
-    /// 150 K block discrepancy. Otherwise the measurement refuses.
+    /// into one model bar. Powell at 150 K (`8.706297e-2`) and 100 K
+    /// (`1.943548e-3`), and the Bofill rows beside them, are above the ln κ
+    /// certification limit. The test records those bars as measurements and
+    /// requires [`SiError::UncertifiedNodalModel`].
     #[test]
     fn secant_model_error_at_convergence_is_measured() -> Result<(), SiError> {
         let masses = coupled_masses();
@@ -46846,12 +47066,47 @@ pub(crate) mod tests {
                     probe_ratios.push(nodal_model_ratio(diff, norm)?);
                 }
                 let matvec_error = supremum_of_nodal_ratios(&probe_ratios)?;
-                let model_bar = accept_nodal_model_bar(block_error, matvec_error)?;
-                eprintln!(
-                    "secant model {update:?} {temperature} K: nodes {nodes} k {k_count} max block error {block_error:.6e} \
-                     max Jacobian probe error {matvec_error:.6e} model bar {model_bar:.6e} applied {} skipped {}",
-                    secant.applied, secant.skipped
-                );
+                let (rec_block, rec_jacobian, rec_bar) =
+                    recorded_nodal_model_bar(update, temperature);
+                match accept_nodal_model_bar(block_error, matvec_error) {
+                    Err(SiError::UncertifiedNodalModel {
+                        model_bar,
+                        block,
+                        jacobian,
+                        limit,
+                    }) => {
+                        assert_eq!(limit, crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+                        assert_eq!(block.to_bits(), block_error.to_bits());
+                        assert_eq!(jacobian.to_bits(), matvec_error.to_bits());
+                        assert!(
+                            is_upward_sum(model_bar, block_error, matvec_error),
+                            "model bar {model_bar:e} is not the upward sum of block {block_error:e} and jacobian {matvec_error:e}"
+                        );
+                        assert!(model_bar > limit);
+                        assert!(
+                            close_to_recorded(block, rec_block),
+                            "block {block:.16e} prints {block:.6e}, recorded {rec_block:.6e}"
+                        );
+                        assert!(
+                            close_to_recorded(jacobian, rec_jacobian),
+                            "jacobian {jacobian:.16e} prints {jacobian:.6e}, recorded {rec_jacobian:.6e}"
+                        );
+                        assert!(
+                            close_to_recorded(model_bar, rec_bar),
+                            "model bar {model_bar:.16e} prints {model_bar:.6e}, recorded {rec_bar:.6e}"
+                        );
+                        eprintln!(
+                            "uncertified secant model {update:?} {temperature} K: nodes {nodes} k {k_count} \
+                             block {block:.6e} jacobian {jacobian:.6e} model bar {model_bar:.6e} \
+                             applied {} skipped {}",
+                            secant.applied, secant.skipped
+                        );
+                    }
+                    other => panic!(
+                        "{update:?} {temperature} K model bar must be uncertified, got {other:?} \
+                         (block {block_error:.6e}, jacobian {matvec_error:.6e})"
+                    ),
+                }
             }
         }
         Ok(())

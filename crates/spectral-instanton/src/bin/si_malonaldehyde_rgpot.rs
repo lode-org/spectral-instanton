@@ -917,7 +917,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 if at_archive_temperature(temperature) {
                     println!(
-                        "referee_ln_kappa={ARCHIVE_LN_KAPPA_100K:.15} referee_gap={:.9e}",
+                        "archive_ln_kappa={ARCHIVE_LN_KAPPA_100K:.15} archive_gap={:.9e}",
                         (rate.log_kappa - ARCHIVE_LN_KAPPA_100K).abs()
                     );
                 }
@@ -1215,7 +1215,7 @@ mod tests {
             "engine config - half --preconditioner jacobi",
             "engine config - half --preconditioner",
         ] {
-            assert!(parsed(line).is_err(), "{line}");
+            assert!(matches!(parsed(line), Err(SiError::Value(_))), "{line}");
         }
     }
 

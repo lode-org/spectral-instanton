@@ -2008,7 +2008,12 @@ mod tests {
         let infinite = jacobian_matvec_nodal(2, &masses, &grid, &v, |_t, _dx| {
             Ok(vec![f64::INFINITY, 0.0])
         });
-        assert!(matches!(infinite, Err(SiError::NonFinite { .. })));
+        assert!(matches!(
+            infinite,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal curvature product"),
+            })
+        ));
     }
 
     /// Trapezoid sums on `[0, π]` of integrands even about both ends, doubled

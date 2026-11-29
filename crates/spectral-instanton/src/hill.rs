@@ -4966,7 +4966,9 @@ mod double_frequency_nyquist {
         w[3] = f64::INFINITY;
         assert!(matches!(
             super::hill_eigenvalues(&w, 64, 2, 20.0, 8, None),
-            Err(crate::error::SiError::NonFinite { .. })
+            Err(crate::error::SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a Hill curvature sample"),
+            })
         ));
     }
 

@@ -1334,6 +1334,18 @@ pub enum SiError {
         smallest: f64,
         floor: f64,
     },
+    /// [`crate::accept_nodal_model_bar`] returns this variant when the upward
+    /// sum of the nodal secant block discrepancy and the Jacobian discrepancy
+    /// is above the ln κ certification limit. `model_bar` is that upward sum.
+    /// An exact sum, including a zero term, stays unchanged. The Hill rate
+    /// from [`crate::cold_ln_kappa_with_curvature`] is a different bar. The
+    /// fields record the measurement.
+    UncertifiedNodalModel {
+        model_bar: f64,
+        block: f64,
+        jacobian: f64,
+        limit: f64,
+    },
     /// A free geometry is coincident in a dimension that has a rotation.
     Degenerate,
     /// The ColdSystem flags and [`crate::pes::Pes::periodic`] do not describe the same motion.
@@ -2721,6 +2733,15 @@ impl fmt::Display for SiError {
             SiError::UnresolvedHillMode { smallest, floor } => write!(
                 f,
                 "hill_unresolved_mode:smallest={smallest:.3e}:floor={floor:.3e}"
+            ),
+            SiError::UncertifiedNodalModel {
+                model_bar,
+                block,
+                jacobian,
+                limit,
+            } => write!(
+                f,
+                "uncertified_nodal_model:model_bar={model_bar:.6e}:block={block:.6e}:jacobian={jacobian:.6e}:limit={limit:.1e}"
             ),
             SiError::Degenerate => f.write_str("the free geometry is coincident"),
             SiError::FrameMismatch {

@@ -3620,6 +3620,14 @@ impl HillMatrix {
         self.matrix.nrows()
     }
 
+    pub(crate) fn floor(&self) -> f64 {
+        self.floor
+    }
+
+    pub(crate) fn reach(&self) -> f64 {
+        self.reach
+    }
+
     /// Half width that holds every negative eigenvalue and at least `n_keep`
     /// eigenvalues, from the Gershgorin disks of the stored matrix.
     ///

@@ -607,11 +607,15 @@ fn fluctuation_from_tag(tag: u8) -> Result<ColdFluctuation, SiError> {
     }
 }
 
-pub(super) fn curvature_tag(curvature: ColdCurvature) -> u8 {
+pub(super) fn curvature_tag(curvature: ColdCurvature) -> Result<u8, SiError> {
     match curvature {
-        ColdCurvature::Surface => 0,
-        ColdCurvature::Carried => 1,
-        ColdCurvature::Interpolated => 2,
+        ColdCurvature::Surface => Ok(0),
+        ColdCurvature::Carried => Ok(1),
+        ColdCurvature::Interpolated => Ok(2),
+        ColdCurvature::Products => Ok(3),
+        ColdCurvature::Secant(_) => Err(SiError::value(
+            "the secant curvature schedule is cold_ln_kappa_with_curvature",
+        )),
     }
 }
 
@@ -620,6 +624,7 @@ fn curvature_from_tag(tag: u8) -> Result<ColdCurvature, SiError> {
         0 => Ok(ColdCurvature::Surface),
         1 => Ok(ColdCurvature::Carried),
         2 => Ok(ColdCurvature::Interpolated),
+        3 => Ok(ColdCurvature::Products),
         _ => Err(SiError::runtime("cold checkpoint curvature tag is unknown")),
     }
 }
@@ -690,7 +695,7 @@ fn write_identity(
     out.u8(fluctuation_tag(options.fluctuation));
     out.flag(options.estimate.fairgrieve_jepson);
     out.flag(options.principal_axes);
-    out.u8(curvature_tag(options.curvature));
+    out.u8(curvature_tag(options.curvature)?);
     if representation {
         write_representation(
             out,

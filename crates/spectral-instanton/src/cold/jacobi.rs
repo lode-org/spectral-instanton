@@ -809,6 +809,7 @@ pub fn jacobi_orbit<P: Pes>(
         last_system_norm: 0.0,
         last_krylov_solver: None,
         solve_guess: None,
+        secant: None,
         linear: super::Linear::default(),
         principal_axes: options.principal_axes,
         carry: options.curvature == super::ColdCurvature::Carried,
@@ -819,7 +820,10 @@ pub fn jacobi_orbit<P: Pes>(
                 system.masses,
                 system.molecule,
             ),
-            super::ColdCurvature::Surface | super::ColdCurvature::Interpolated => None,
+            super::ColdCurvature::Surface
+            | super::ColdCurvature::Products
+            | super::ColdCurvature::Secant(_)
+            | super::ColdCurvature::Interpolated => None,
         },
         stale: false,
         interpolation: None,
@@ -973,6 +977,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             last_system_norm: 0.0,
             last_krylov_solver: None,
             solve_guess: None,
+            secant: None,
             linear: super::Linear::default(),
             principal_axes: options.principal_axes,
             carry: options.curvature == super::ColdCurvature::Carried,
@@ -983,7 +988,10 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
                     system.masses,
                     system.molecule,
                 ),
-                super::ColdCurvature::Surface | super::ColdCurvature::Interpolated => None,
+                super::ColdCurvature::Surface
+                | super::ColdCurvature::Products
+                | super::ColdCurvature::Secant(_)
+                | super::ColdCurvature::Interpolated => None,
             },
             stale: false,
             interpolation: None,
@@ -1274,6 +1282,7 @@ mod tests {
             last_system_norm: 0.0,
             last_krylov_solver: None,
             solve_guess: None,
+            secant: None,
             linear: super::Linear::default(),
             principal_axes: false,
             carry: false,

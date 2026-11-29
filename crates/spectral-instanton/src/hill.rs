@@ -7454,6 +7454,131 @@ mod declared_border_tests {
         assert_eq!(molecule.n_negative_kept, 1);
     }
 
+    /// Two atoms in a periodic six-dimensional cell have the same border
+    /// count as a nonlinear molecule. The declared translations move the
+    /// molecule raw by half the log-absolute gap of the two kernels.
+    #[test]
+    fn a_periodic_six_translation_raw_differs_from_the_molecule_raw() {
+        let d = 12usize;
+        let nq = 16usize;
+        let beta = 1.0;
+        let modes = Some(2);
+        let k_count = 2usize;
+        let masses = [1.0; 12];
+        let mut coeff = vec![0.0; k_count * d];
+        coeff[3] = 1.0;
+        coeff[7] = 1.0;
+        coeff[11] = 1.0;
+        coeff[12] = 0.3;
+        coeff[18] = -0.3;
+        let v = [
+            -0.506_724_981_487_322_5,
+            -7.097_743_228_692_188e-17,
+            0.111_506_016_013_367_74,
+            -0.097_206_131_682_498_49,
+            0.460_323_948_384_340_26,
+            -0.097_206_131_682_498_48,
+            0.506_724_981_487_322_6,
+            -7.097_743_228_692_188e-17,
+            -0.111_506_016_013_367_75,
+            0.097_206_131_682_498_46,
+            -0.460_323_948_384_340_1,
+            0.097_206_131_682_498_49,
+        ];
+        let u = [
+            0.414_514_393_461_219_8,
+            2.705_179_945_908_861_6e-17,
+            0.409_389_546_715_407_4,
+            -0.210_518_578_088_706_72,
+            0.268_219_822_557_260_73,
+            -0.210_518_578_088_706_64,
+            -0.414_514_393_461_219_65,
+            2.705_179_945_908_861_6e-17,
+            -0.409_389_546_715_407_5,
+            0.210_518_578_088_706_58,
+            -0.268_219_822_557_260_8,
+            0.210_518_578_088_706_64,
+        ];
+        let samples = periodic_six_curvature(nq, &v, &u);
+        let border = |translations| super::DeclaredHillBorder {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            n_remove: 7,
+            translations,
+        };
+        let declared = super::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            d,
+            beta,
+            border(Some(6)),
+            modes,
+            true,
+        )
+        .expect("six translations");
+        let molecule = super::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            d,
+            beta,
+            border(None),
+            modes,
+            true,
+        )
+        .expect("molecule border");
+        let molecule_raw = 12.909_178_609_974_381;
+        let raw_gap = 3.693_346_519_137_478;
+        // The bordered log-absolute moves in the sixth digit across BLAS.
+        // The kernel gap is 3.69, so a 1e-5 tolerance separates the two raws.
+        let tol = 1.0e-5;
+        assert!(
+            (molecule.raw - molecule_raw).abs() < tol,
+            "molecule raw {}",
+            molecule.raw
+        );
+        assert!(
+            (declared.raw - (molecule_raw - raw_gap)).abs() < tol,
+            "translation raw {}",
+            declared.raw
+        );
+        assert!(
+            ((molecule.raw - declared.raw).abs() - raw_gap).abs() < tol,
+            "raw gap {}",
+            (molecule.raw - declared.raw).abs()
+        );
+        assert_eq!(declared.n_negative_kept, 1);
+        assert_eq!(molecule.n_negative_kept, 1);
+        assert_eq!(declared.modes, 2);
+        assert_eq!(molecule.modes, 2);
+        assert!(declared.third_order.abs() < 1.0e-12);
+        assert!(molecule.third_order.abs() < 1.0e-12);
+        let logabs_gap = declared.logdet_inst - molecule.logdet_inst;
+        assert!(
+            (logabs_gap - 7.386_693_038_274_956).abs() < 1.0e-5,
+            "logabs gap {logabs_gap}"
+        );
+        let (cartesian, rank) =
+            super::analytic_kernel_vectors(&coeff, k_count, &masses, beta, 2, 7, None)
+                .expect("molecule kernel");
+        assert_eq!(rank, 7);
+        let residual = unnormalised_residual(&cartesian, rank, &[3, 9]);
+        let leftover = residual * residual;
+        assert!(
+            (leftover - 0.715_370_018_975_331_8).abs() < 1.0e-12,
+            "molecule axis-3 leftover {leftover}"
+        );
+        let (translations, translation_rank) =
+            super::analytic_kernel_vectors(&coeff, k_count, &masses, beta, 2, 7, Some(6))
+                .expect("translation kernel");
+        assert_eq!(translation_rank, 7);
+        let translation_residual = unnormalised_residual(&translations, translation_rank, &[3, 9]);
+        assert!(
+            translation_residual < 1.0e-7,
+            "translation axis-3 residual {translation_residual}"
+        );
+    }
+
     /// An empty bordered call refuses with the coordinate count sentence.
     #[test]
     fn an_empty_bordered_hill_call_is_refused() {
@@ -7487,6 +7612,54 @@ mod declared_border_tests {
             }
             Err(error) => panic!("mismatched translation count returned {error}"),
             Ok(_) => panic!("mismatched translation count returned Ok"),
+        }
+    }
+
+    fn periodic_six_curvature(nq: usize, v: &[f64; 12], u: &[f64; 12]) -> Vec<f64> {
+        let d = 12usize;
+        let scale = 2.0_f64.sqrt().recip();
+        let mut translations = [[0.0; 12]; 6];
+        for (axis, translation) in translations.iter_mut().enumerate() {
+            translation[axis] = scale;
+            translation[6 + axis] = scale;
+        }
+        let near = 4.0 - 1.0e-10;
+        let mut block = vec![0.0; d * d];
+        for row in 0..d {
+            block[row * d + row] = 4.0;
+            for column in 0..d {
+                let mut projector = v[row] * v[column];
+                for translation in &translations {
+                    projector += translation[row] * translation[column];
+                }
+                block[row * d + column] -= near * projector + 12.0 * u[row] * u[column];
+            }
+        }
+        let mut samples = vec![0.0; nq * d * d];
+        for geometry in 0..nq {
+            samples[geometry * d * d..(geometry + 1) * d * d].copy_from_slice(&block);
+        }
+        samples
+    }
+
+    fn unnormalised_residual(vectors: &[f64], rank: usize, coordinates: &[usize]) -> f64 {
+        let mut proj2 = 0.0;
+        for column in 0..rank {
+            let mut overlap = 0.0;
+            for &coordinate in coordinates {
+                overlap += vectors[coordinate * rank + column];
+            }
+            proj2 += overlap * overlap;
+        }
+        let gap = coordinates.len() as f64 - proj2;
+        if gap <= 0.0 {
+            assert!(
+                gap > -1.0e-12,
+                "kernel projection {proj2} exceeded the probe"
+            );
+            0.0
+        } else {
+            gap.sqrt()
         }
     }
 

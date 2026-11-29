@@ -5,6 +5,7 @@ It then takes the surface curvature once on a uniform grid and evaluates one bor
 `ColdCurvature::Products` is the default path.
 The secant proton rows at 150 K and 100 K, the 50 K bar, the 30 K outcome and the secant H + CH4 rows were recorded with the FEAST Hill window on OpenBLAS.
 The other rows, and the gradient and HVP counts at 50 K and 30 K, were recorded on base commit `31fc7631` with the dense Hill spectrum.
+The nodal model rows were recorded on `7a02c0fa` with OpenBLAS.
 The malonaldehyde rows are the status lines `si-malonaldehyde-rgpot` prints.
 Proton and H + CH4 temperatures are `pre_codata_kelvin(T)`.
 Malonaldehyde temperatures are raw kelvin, as the driver uses.
@@ -13,14 +14,14 @@ The 20 K and 10 K proton GY values are `PROTON_GY_REFEREES`, the independent ref
 
 ## Proton (CoupledWell), default certification
 
-| T (K) | schedule | ln kappa | bar | referee distance | gradients | HVP count | outcome |
+| T (K) | schedule | ln kappa | bar | tabulated distance | gradients | HVP count | outcome |
 |---:|:---|---:|---:|---:|---:|---:|:---|
 | 150 | products | `1114.3970944337` | `5.24e-5` | `8.8e-8` | 2122 | 9341 | rate |
-| 150 | Powell | `1114.3970945176` | `5.02e-5` | `4.4e-9` | 3593 | 1028 | rate |
-| 150 | Bofill | `1114.3970942433` | `5.09e-5` | `2.8e-7` | 5992 | 1028 | rate |
+| 150 | Powell | `1114.3970945063` | `5.03e-5` | `1.57e-8` | 3447 | 1028 | rate |
+| 150 | Bofill | `1114.3970945081` | `5.03e-5` | `1.39e-8` | 3373 | 1028 | rate |
 | 100 | products | `2150.6218435743` | `5.44e-5` | `3.0e-8` | 3007 | 26193 | rate |
-| 100 | Powell | `2150.6218439971` | `5.26e-5` | `4.5e-7` | 7357 | 2052 | rate |
-| 100 | Bofill | `2150.6218459925` | `5.67e-5` | `2.45e-6` | 7258 | 2052 | rate |
+| 100 | Powell | `2150.6218439971` | `5.87e-5` | `4.53e-7` | 7454 | 2052 | rate |
+| 100 | Bofill | `2150.6218459925` | `7.30e-5` | `2.45e-6` | 7355 | 2052 | rate |
 | 50 | Powell | | `2.24e-1` | | 7827 | 8196 | bar refusal |
 | 30 | Powell | | | | 8903 | 8196 | `UnresolvedHillMode` |
 | 20 | products | | | | 12476 | 106712 | `Index { 1, 0 }` |
@@ -43,13 +44,13 @@ One complex factor at order 65538 takes 69 GB, and the 20 K run was stopped befo
 
 ## H + CH4 (CbePes), 300 K
 
-| schedule | ln kappa | bar | referee distance | gradients | HVP count |
+| schedule | ln kappa | bar | literature distance | gradients | HVP count |
 |:---|---:|---:|---:|---:|---:|
 | products | `2.2734049449` | `5.25e-5` | `1.13e-6` | 827 | 6272 |
 | Powell | `2.2734059501` | `5.41e-5` | `1.29e-7` | 915 | 2334 |
 | Bofill | `2.2734053520` | `8.81e-5` | `7.27e-7` | 806 | 2334 |
 
-The referee is the i-PI literature value `2.27340607912810677`.
+The comparison is the code-owned pin `2.27340607912810677`, the i-PI literature value.
 
 ## Malonaldehyde (rgpot libxtb engine, Richardson HVP)
 
@@ -75,3 +76,18 @@ The bar is dominated by the eigenvalue resolution term, sized by the seven remov
 The strict secant rows refuse at 150 and 100 K.
 The fixed-beta Newton step from the secant model leaves the merit above the strict residual target (`5e-9`).
 The strict target needs the Newton contraction of the exact Jacobian.
+
+## Nodal model discrepancy
+
+The secant blocks are measured against the surface curvature, and the model Jacobian against the product Jacobian, on fixed probes.
+The two suprema are summed.
+A sum above `1e-4` in ln kappa is `SiError::UncertifiedNodalModel`.
+The fields record that measurement.
+The certification bar uses the sum of the two terms.
+
+| T (K) | schedule | block | Jacobian | model bar | label |
+|---:|:---|---:|---:|---:|:---|
+| 150 | Powell | `8.676508e-2` | `2.978904e-4` | `8.706297e-2` | uncertified |
+| 150 | Bofill | `2.670346e-3` | `6.347424e-5` | `2.733820e-3` | uncertified |
+| 100 | Powell | `1.749700e-3` | `1.938483e-4` | `1.943548e-3` | uncertified |
+| 100 | Bofill | `4.993295e-4` | `1.923754e-5` | `5.185671e-4` | uncertified |

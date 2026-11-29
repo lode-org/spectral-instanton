@@ -1478,6 +1478,27 @@ fn slice_cos(d: usize, k: usize) -> usize {
     }
 }
 
+fn write_translation_columns(
+    vectors: &mut [f64],
+    masses: &[f64],
+    rank: usize,
+    spatial: usize,
+) -> Result<(), SiError> {
+    let atoms = masses.len() / spatial;
+    for axis in 0..spatial {
+        let column = 1 + axis;
+        for atom in 0..atoms {
+            let coordinate = spatial * atom + axis;
+            let mass = masses[coordinate];
+            if !(mass.is_finite() && mass > 0.0) {
+                return Err(SiError::value("rigid-mode mass"));
+            }
+            vectors[coordinate * rank + column] = mass.sqrt();
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn orthonormalize_kernel(
     vectors: &mut [f64],
     rows: usize,
@@ -1583,6 +1604,22 @@ pub(crate) fn analytic_kernel_vectors(
         return Ok((vectors, rank));
     }
 
+    // A declared translation count is the border even when a Cartesian
+    // frame has the same `n_remove`. The cold schedule declares zero
+    // rotations on this path, so the border is the phase mode plus those
+    // translations: `n_remove == t + 1`.
+    if let Some(spatial) = declared_translations {
+        let with_phase = spatial.checked_add(1);
+        if spatial == 0 || with_phase != Some(n_remove) || d % spatial != 0 {
+            return Err(SiError::value(
+                "a declared translation count does not match the Hill border",
+            ));
+        }
+        write_translation_columns(&mut vectors, masses, rank, spatial)?;
+        orthonormalize_kernel(&mut vectors, nmat, rank)?;
+        return Ok((vectors, rank));
+    }
+
     match cartesian {
         Ok(motion) => {
             let atoms = d / 3;
@@ -1635,30 +1672,7 @@ pub(crate) fn analytic_kernel_vectors(
                 }
             }
         }
-        Err(err) => {
-            // `hill_border_motion` already rejected this count. A pure
-            // translation is built only from the count the cold secant
-            // schedule declared.
-            let Some(spatial) = declared_translations else {
-                return Err(err);
-            };
-            let with_phase = spatial.checked_add(1);
-            if spatial == 0 || with_phase != Some(n_remove) || d % spatial != 0 {
-                return Err(err);
-            }
-            let atoms = d / spatial;
-            for axis in 0..spatial {
-                let column = 1 + axis;
-                for atom in 0..atoms {
-                    let coordinate = spatial * atom + axis;
-                    let mass = masses[coordinate];
-                    if !(mass.is_finite() && mass > 0.0) {
-                        return Err(SiError::value("rigid-mode mass"));
-                    }
-                    vectors[coordinate * rank + column] = mass.sqrt();
-                }
-            }
-        }
+        Err(err) => return Err(err),
     }
     orthonormalize_kernel(&mut vectors, nmat, rank)?;
     Ok((vectors, rank))
@@ -2630,10 +2644,9 @@ pub(crate) struct DeclaredHillBorder<'a> {
 }
 
 /// [`hill_log_ratio_bordered`] with the translation count the cold secant
-/// schedule declared. With `translations` at `None`, a count that
-/// [`hill_border_motion`] rejects stays that error. A declared count builds
-/// translation columns only when it plus the phase mode is `n_remove` and it
-/// divides `d`.
+/// schedule declared. `Some(t)` builds those translations and the phase mode
+/// (`n_remove == t + 1`) in place of a Cartesian frame of the same count.
+/// `None` leaves a count that [`hill_border_motion`] rejects as that error.
 pub(crate) fn hill_log_ratio_bordered_declared(
     w_samples: &[f64],
     nq: usize,
@@ -7275,6 +7288,15 @@ mod declared_border_tests {
             Err(error) => panic!("three-mass border of two returned {error}"),
             Ok(ratio) => panic!("three-mass border of two returned Ok raw {}", ratio.raw),
         }
+        let (vectors, rank) =
+            super::analytic_kernel_vectors(&coeff, k_count, &masses, beta, 2, n_remove, Some(1))
+                .expect("declared translation kernel");
+        assert_eq!(rank, 2);
+        let residual = translation_gap(&vectors, rank, &[0, 1, 2]);
+        assert!(
+            residual < 1.0e-7,
+            "one-dimensional translation residual {residual}"
+        );
         let border = super::DeclaredHillBorder {
             coeff: &coeff,
             k_count,
@@ -7285,13 +7307,151 @@ mod declared_border_tests {
         let declared =
             super::hill_log_ratio_bordered_declared(&samples, nq, 3, beta, border, modes, false);
         match declared {
-            Ok(ratio) => assert!(
-                ratio.raw.is_finite(),
-                "declared translation raw {}",
-                ratio.raw
-            ),
+            Ok(ratio) => assert_eq!(ratio.modes, 2, "declared translation modes {}", ratio.modes),
             Err(error) => panic!("a declared translation of one was refused: {error}"),
         }
+    }
+
+    /// Two atoms in six dimensions have `n_remove = 7`. That count is also a
+    /// nonlinear molecule in three dimensions. The declared six translations
+    /// keep axis 3 (coordinates 3 and 9) in the kernel. The undeclared
+    /// molecule frame leaves a fixed residual on that axis.
+    #[test]
+    fn a_declared_six_translation_border_keeps_axis_three() {
+        let d = 12usize;
+        let masses = [1.0; 12];
+        let mut coeff = vec![0.0; 2 * d];
+        let constant = [1.0, 0.0, 0.0, 0.2, -0.3, 0.4, 0.0, 1.0, 0.0, -0.4, 0.5, 0.1];
+        coeff[..d].copy_from_slice(&constant);
+        coeff[12] = 0.25;
+        coeff[18] = -0.15;
+        let modes = 2usize;
+        let (declared, rank) =
+            super::analytic_kernel_vectors(&coeff, 2, &masses, 1.0, modes, 7, Some(6))
+                .expect("six translations");
+        assert_eq!(rank, 7);
+        let residual = translation_gap(&declared, rank, &[3, 9]);
+        assert!(residual < 1.0e-7, "axis-3 translation residual {residual}");
+        let (cartesian, cartesian_rank) =
+            super::analytic_kernel_vectors(&coeff, 2, &masses, 1.0, modes, 7, None)
+                .expect("undeclared molecule frame");
+        assert_eq!(cartesian_rank, 7);
+        let cartesian_gap = translation_gap(&cartesian, cartesian_rank, &[3, 9]);
+        let unnormalised = cartesian_gap * 2.0_f64.sqrt();
+        assert!(
+            (unnormalised - 0.934_993_546_580_853_4).abs() < 1.0e-12,
+            "undeclared axis-3 residual {unnormalised}"
+        );
+    }
+
+    /// Five translations plus the phase mode is the same count as a linear
+    /// molecule. The declared count keeps the five-dimensional translations.
+    /// The linear molecule frame leaves axis 3 outside its kernel.
+    #[test]
+    fn a_declared_five_translation_border_keeps_five_dimensional_translations() {
+        let d = 15usize;
+        let spatial = 5usize;
+        let masses = [1.0; 15];
+        let mut coeff = vec![0.0; 2 * d];
+        // Five atoms on a line, so the same count is also a linear molecule.
+        for atom in 0..5 {
+            coeff[3 * atom] = atom as f64;
+        }
+        coeff[d + 1] = 0.3;
+        coeff[d + 4] = -0.2;
+        let modes = 2usize;
+        let coords: Vec<usize> = (0..d / spatial).map(|atom| spatial * atom + 3).collect();
+        let (vectors, rank) =
+            super::analytic_kernel_vectors(&coeff, 2, &masses, 1.0, modes, 6, Some(5))
+                .expect("five translations");
+        assert_eq!(rank, 6);
+        let residual = translation_gap(&vectors, rank, &coords);
+        assert!(
+            residual < 1.0e-7,
+            "five-dimensional axis-3 residual {residual}"
+        );
+        let cartesian = super::analytic_kernel_vectors(&coeff, 2, &masses, 1.0, modes, 6, None)
+            .expect("linear molecule");
+        let cartesian_gap = translation_gap(&cartesian.0, cartesian.1, &coords);
+        assert!(
+            cartesian_gap > 0.5,
+            "linear-molecule axis-3 residual {cartesian_gap}"
+        );
+    }
+
+    /// The same twelve coordinates with a declared translation count give
+    /// their own determinant. The translation frame keeps zero negative
+    /// eigenvalues, so the call is an index refusal. The undeclared molecule
+    /// frame returns raw `-2.1817408213372005` with one negative eigenvalue.
+    #[test]
+    fn a_declared_six_translation_determinant_differs_from_the_molecule_determinant() {
+        let d = 12usize;
+        let nq = 16usize;
+        let beta = 1.0;
+        let modes = Some(2);
+        let k_count = 2usize;
+        let masses = [1.0; 12];
+        let mut coeff = vec![0.0; k_count * d];
+        let constant = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.2, 1.0, 0.0, 0.1, 0.2, 1.0];
+        coeff[..d].copy_from_slice(&constant);
+        coeff[12] = 0.2;
+        coeff[13] = -0.1;
+        let v = [
+            0.791_489, 0.106_375, 0.075_268, -0.471_952, -0.205_954, -0.174_302, -0.159_622,
+            0.043_910, 0.044_828, -0.159_916, 0.055_669, 0.054_206,
+        ];
+        let mut block = vec![0.0; d * d];
+        for i in 0..d {
+            block[i * d + i] = 3.0;
+            for j in 0..d {
+                block[i * d + j] -= 4.0 * v[i] * v[j];
+            }
+        }
+        let mut samples = vec![0.0; nq * d * d];
+        for geometry in 0..nq {
+            samples[geometry * d * d..(geometry + 1) * d * d].copy_from_slice(&block);
+        }
+        let border = |translations| super::DeclaredHillBorder {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            n_remove: 7,
+            translations,
+        };
+        let declared = super::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            d,
+            beta,
+            border(Some(6)),
+            modes,
+            false,
+        );
+        match declared {
+            Err(SiError::Index {
+                expected: 1,
+                found: 0,
+                ..
+            }) => {}
+            other => panic!("declared translation border returned {other:?}"),
+        }
+        let molecule = super::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            d,
+            beta,
+            border(None),
+            modes,
+            false,
+        )
+        .expect("molecule border");
+        let molecule_gap = (molecule.raw - -2.181_740_821_337_200_5).abs();
+        assert!(
+            molecule_gap < 1.0e-6,
+            "molecule raw {} differs from the undeclared value -2.1817408213372005",
+            molecule.raw
+        );
+        assert_eq!(molecule.n_negative_kept, 1);
     }
 
     /// An empty bordered call refuses with the coordinate count sentence.
@@ -7307,6 +7467,48 @@ mod declared_border_tests {
             }
             Err(error) => panic!("empty bordered Hill call returned {error}"),
             Ok(_) => panic!("empty bordered Hill call returned Ok"),
+        }
+    }
+
+    /// A declared count other than the phase mode plus those translations
+    /// refuses, also when a Cartesian frame has the same `n_remove`.
+    #[test]
+    fn a_mismatched_translation_count_is_refused() {
+        let masses = [1.0; 12];
+        let mut coeff = vec![0.0; 24];
+        coeff[12] = 0.2;
+        let result = super::analytic_kernel_vectors(&coeff, 2, &masses, 1.0, 2, 7, Some(3));
+        match result {
+            Err(SiError::Value(message)) => {
+                assert!(
+                    message.contains("does not match the Hill border"),
+                    "mismatch was {message}"
+                );
+            }
+            Err(error) => panic!("mismatched translation count returned {error}"),
+            Ok(_) => panic!("mismatched translation count returned Ok"),
+        }
+    }
+
+    fn translation_gap(vectors: &[f64], rank: usize, coordinates: &[usize]) -> f64 {
+        let scale = (coordinates.len() as f64).sqrt().recip();
+        let mut proj2 = 0.0;
+        for column in 0..rank {
+            let mut overlap = 0.0;
+            for &coordinate in coordinates {
+                overlap += scale * vectors[coordinate * rank + column];
+            }
+            proj2 += overlap * overlap;
+        }
+        let gap = 1.0 - proj2;
+        if gap <= 0.0 {
+            assert!(
+                gap > -1.0e-12,
+                "translation projection {proj2} exceeded one"
+            );
+            0.0
+        } else {
+            gap.sqrt()
         }
     }
 }

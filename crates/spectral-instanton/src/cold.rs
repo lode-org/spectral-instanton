@@ -47457,4 +47457,312 @@ pub(crate) mod tests {
         }
         Ok(())
     }
+
+    /// Two atoms in six dimensions. The curvature is `+1` on the complement
+    /// of the translations except one relative direction, where
+    /// `w(θ) = -(2π)² (1 + 0.8 cos θ) / (1 + 0.2 cos θ)`. The path's first
+    /// two harmonics lie on that direction, so its velocity is a zero mode.
+    /// `n_remove = 7` is also a nonlinear molecule. That frame keeps three
+    /// cell translations as zero modes and refuses with
+    /// [`SiError::UnresolvedMorse`]. The declared six translations match the
+    /// split into six flat directions, five constant curvatures and `w`, and
+    /// [`finish_hill_rate`] certifies that raw.
+    #[test]
+    fn declared_six_translations_certify_the_split_fluctuation() -> Result<(), SiError> {
+        let d = 12usize;
+        let nq = 64usize;
+        let beta = 1.0;
+        let modes = 12usize;
+        let k_count = 3usize;
+        let masses = [1.0; 12];
+        let first = 1.0;
+        let second = 0.05;
+        let direction = relative_direction([1.0, 0.35, -0.2, 0.15, 0.1, -0.25]);
+        let mut coeff = vec![0.0; k_count * d];
+        for coordinate in 0..d {
+            coeff[d + coordinate] = first * direction[coordinate];
+            coeff[2 * d + coordinate] = second * direction[coordinate];
+        }
+        let samples = six_translation_curvature(nq, d, direction);
+        let border = |translations| crate::hill::DeclaredHillBorder {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            n_remove: 7,
+            translations,
+        };
+        let declared = match crate::hill::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            d,
+            beta,
+            border(Some(6)),
+            Some(modes),
+            true,
+        ) {
+            Ok(ratio) => ratio,
+            Err(error) => panic!("declared six translations returned {error:?}"),
+        };
+        let cartesian = crate::hill::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            d,
+            beta,
+            border(None),
+            Some(modes),
+            true,
+        );
+        match cartesian {
+            Err(SiError::UnresolvedMorse {
+                certified_negative: 1,
+                unresolved: 3,
+                ..
+            }) => {}
+            other => panic!("cartesian border returned {other:?}"),
+        }
+        let split = split_fluctuation_raw(nq, beta, modes, true)?;
+        let split_gap = (declared.raw - split).abs();
+        assert!(
+            split_gap < 1.0e-9,
+            "translation raw {} split {split}",
+            declared.raw
+        );
+        assert!(
+            (declared.raw - 1.144_078_426_910_115).abs() < 1.0e-12,
+            "translation raw {}",
+            declared.raw
+        );
+        assert_eq!(declared.n_negative_kept, 1);
+        let spectrum = hill_spectrum_resolution(&samples, nq, d, beta, modes, 7)?;
+        assert_eq!(spectrum.negative, 1);
+        let resolution = spectrum.resolution;
+        let spread = 0.0;
+        let declared_raw = declared.raw;
+        let rate = finish_six_translation_rate(&coeff, &masses, declared, spread, resolution)?;
+        let checked = validate_cold_bar(
+            rate.rate.det_bar,
+            rate.rate.orbit_bar,
+            rate.rate.roundoff_bar,
+            rate.rate.symmetry_bar,
+            false,
+        )?;
+        assert_eq!(checked, rate.rate.bar);
+        assert!(rate.rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!((rate.rate.log_kappa - declared_raw).abs() < 1.0e-12);
+        assert_eq!(rate.rate.index_one_count, 1);
+        Ok(())
+    }
+
+    fn split_fluctuation_raw(
+        nq: usize,
+        beta: f64,
+        modes: usize,
+        coupling_tail: bool,
+    ) -> Result<f64, SiError> {
+        let flat = vec![0.0; nq];
+        let flat_ratio = crate::hill::hill_log_ratio_with_index::<0>(
+            &flat,
+            nq,
+            1,
+            beta,
+            1,
+            Some(modes),
+            coupling_tail,
+        )?;
+        assert!(flat_ratio.raw.abs() < 1.0e-9, "flat raw {}", flat_ratio.raw);
+        let constant = vec![1.0; nq];
+        let constant_ratio = crate::hill::hill_log_ratio_with_index::<0>(
+            &constant,
+            nq,
+            1,
+            beta,
+            0,
+            Some(modes),
+            coupling_tail,
+        )?;
+        let analytic = -(2.0 * 0.5_f64.sinh()).ln();
+        assert!(
+            (constant_ratio.raw - analytic).abs() < 1.0e-9,
+            "constant raw {} analytic {analytic}",
+            constant_ratio.raw
+        );
+        let mut curved = vec![0.0; nq];
+        for (t, sample) in curved.iter_mut().enumerate() {
+            let cosine = (2.0 * crate::spectral::PI * t as f64 / nq as f64).cos();
+            *sample =
+                -(2.0 * crate::spectral::PI).powi(2) * (1.0 + 0.8 * cosine) / (1.0 + 0.2 * cosine);
+        }
+        let path = [0.0, 1.0, 0.05];
+        let curved_ratio = crate::hill::hill_log_ratio_bordered(
+            &curved,
+            nq,
+            1,
+            beta,
+            &path,
+            3,
+            &[1.0],
+            1,
+            Some(modes),
+            coupling_tail,
+        )?;
+        assert_eq!(curved_ratio.n_negative_kept, 1);
+        Ok(6.0 * flat_ratio.raw + 5.0 * constant_ratio.raw + curved_ratio.raw)
+    }
+
+    fn relative_direction(weights: [f64; 6]) -> [f64; 12] {
+        let mut raw = [0.0; 12];
+        for axis in 0..6 {
+            raw[axis] += weights[axis];
+            raw[6 + axis] -= weights[axis];
+        }
+        let norm = raw.iter().map(|value| value * value).sum::<f64>().sqrt();
+        for value in &mut raw {
+            *value /= norm;
+        }
+        raw
+    }
+
+    fn six_translation_curvature(nq: usize, d: usize, direction: [f64; 12]) -> Vec<f64> {
+        let mut basis = [direction; 6];
+        let mut count = 1usize;
+        for axis in 0..6 {
+            let mut vector = [0.0; 12];
+            vector[axis] = 1.0;
+            vector[6 + axis] = -1.0;
+            for previous in &basis[..count] {
+                let overlap = previous
+                    .iter()
+                    .zip(vector.iter())
+                    .map(|(left, right)| left * right)
+                    .sum::<f64>();
+                for (component, previous_component) in vector.iter_mut().zip(previous) {
+                    *component -= overlap * previous_component;
+                }
+            }
+            let norm2 = vector.iter().map(|value| value * value).sum::<f64>();
+            if norm2 < 1.0e-18 {
+                continue;
+            }
+            let scale = norm2.sqrt().recip();
+            for component in &mut vector {
+                *component *= scale;
+            }
+            basis[count] = vector;
+            count += 1;
+            if count == 6 {
+                break;
+            }
+        }
+        let mut samples = vec![0.0; nq * d * d];
+        for t in 0..nq {
+            let cosine = (2.0 * crate::spectral::PI * t as f64 / nq as f64).cos();
+            let along =
+                -(2.0 * crate::spectral::PI).powi(2) * (1.0 + 0.8 * cosine) / (1.0 + 0.2 * cosine);
+            let block = &mut samples[t * d * d..(t + 1) * d * d];
+            for (mode, vector) in basis.iter().enumerate() {
+                let lambda = if mode == 0 { along } else { 1.0 };
+                for row in 0..d {
+                    for column in 0..d {
+                        block[row * d + column] += lambda * vector[row] * vector[column];
+                    }
+                }
+            }
+        }
+        samples
+    }
+
+    fn finish_six_translation_rate(
+        coeff: &[f64],
+        masses: &[f64],
+        ratio: crate::hill::HillRatio,
+        spread: f64,
+        resolution: f64,
+    ) -> Result<ColdSecantRate, SiError> {
+        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin()).expect("map");
+        let grid = ChirpGrid::new(map, 1.0, 4).expect("grid");
+        let system = ColdSystem {
+            masses,
+            x_ts: masses,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: true,
+        };
+        let orbit = ColdOrbit {
+            saddle: SaddleModes {
+                mode: vec![1.0],
+                values: vec![-1.0],
+                vectors: vec![vec![1.0]],
+                products: 0,
+                enclosure: None,
+            },
+            rotor: None,
+            point: Point {
+                coeff: coeff.to_vec(),
+                k_count: 3,
+                lam: 0.0,
+                map,
+                beta_exact: Some(1.0),
+            },
+            local: Local {
+                grid,
+                eval: ChirpEval {
+                    residual: vec![0.0; coeff.len()],
+                    residual_log_beta: vec![0.0; coeff.len()],
+                    action: 0.0,
+                    b_int: 0.0,
+                    path: vec![0.0; masses.len()],
+                    gradient: vec![0.0; masses.len()],
+                    energy: vec![0.0; masses.len()],
+                    action_width: 0.0,
+                },
+                rq: vec![0.0; coeff.len()],
+                rq_lam: vec![0.0; coeff.len()],
+                rigid: Vec::new(),
+                rotor: None,
+                curvature: None,
+                whole: OnceCell::new(),
+                symmetry: None,
+                correction: None,
+                from_half: false,
+            },
+            residual_norm: 0.0,
+            contraction_diagnostic: 0.0,
+            forces: 0,
+            hvps: 0,
+            rungs: 1,
+            rejected: 0,
+            doublings: 0,
+            tangent_rejected: false,
+            newton_steps: 0,
+            newton: Vec::new(),
+            rung_lams: Vec::new(),
+            force_noise: None,
+            measured_noise: None,
+        };
+        finish_hill_rate(
+            &system,
+            &orbit,
+            1.0,
+            0.0,
+            false,
+            crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+            HillFinish {
+                ratio,
+                spread,
+                resolution,
+                products: 0,
+                nq: 64,
+                phase: 0.0,
+                log_rot: RotationalPiece {
+                    value: 0.0,
+                    bar: 0.0,
+                },
+                log_2sinh: 0.0,
+                action: 0.0,
+                curvature_scale: 1.0,
+                flow_index: None,
+                flow_hvps: None,
+            },
+        )
+    }
 }

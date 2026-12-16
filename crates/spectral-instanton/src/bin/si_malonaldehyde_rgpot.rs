@@ -1209,13 +1209,30 @@ mod tests {
         assert_eq!(nodal.preconditioner, ColdPreconditioner::NodalHessian);
         let saddle = parsed("engine config - auto --preconditioner saddle").unwrap();
         assert_eq!(saddle.preconditioner, ColdPreconditioner::Saddle);
-        for line in [
-            "engine config - auto --preconditioner nodal",
-            "engine config - both --preconditioner nodal",
-            "engine config - half --preconditioner jacobi",
-            "engine config - half --preconditioner",
+        for (line, sentence) in [
+            (
+                "engine config - auto --preconditioner nodal",
+                "a preconditioner other than saddle applies to the half route only",
+            ),
+            (
+                "engine config - both --preconditioner nodal",
+                "a preconditioner other than saddle applies to the half route only",
+            ),
+            (
+                "engine config - half --preconditioner jacobi",
+                "--preconditioner is saddle or nodal",
+            ),
+            (
+                "engine config - half --preconditioner",
+                "usage: si-malonaldehyde-rgpot ENGINE CONFIG [ARCHIVE_ROOT|-] \
+         [half|auto|both|transfer] [TEMPERATURE_K] [--temperature KELVIN] \
+         [--preconditioner saddle|nodal] [--schedule products|powell|bofill]",
+            ),
         ] {
-            assert!(matches!(parsed(line), Err(SiError::Value(_))), "{line}");
+            match parsed(line) {
+                Err(SiError::Value(message)) => assert_eq!(message, sentence, "{line}"),
+                other => panic!("{line} returned {other:?}"),
+            }
         }
     }
 
@@ -1228,14 +1245,34 @@ mod tests {
         assert_eq!(bofill.schedule, Some(NodalUpdate::Bofill));
         let products = parsed("engine config - half --schedule products").unwrap();
         assert!(products.schedule.is_none());
-        for line in [
-            "engine config - auto --schedule powell",
-            "engine config - both --schedule bofill",
-            "engine config - half --schedule sr1",
-            "engine config - half --schedule",
-            "engine config - half --schedule powell --preconditioner nodal",
+        for (line, sentence) in [
+            (
+                "engine config - auto --schedule powell",
+                "a secant schedule has only the half route",
+            ),
+            (
+                "engine config - both --schedule bofill",
+                "a secant schedule has only the half route",
+            ),
+            (
+                "engine config - half --schedule sr1",
+                "--schedule is products, powell, or bofill",
+            ),
+            (
+                "engine config - half --schedule",
+                "usage: si-malonaldehyde-rgpot ENGINE CONFIG [ARCHIVE_ROOT|-] \
+         [half|auto|both|transfer] [TEMPERATURE_K] [--temperature KELVIN] \
+         [--preconditioner saddle|nodal] [--schedule products|powell|bofill]",
+            ),
+            (
+                "engine config - half --schedule powell --preconditioner nodal",
+                "a secant schedule uses the saddle preconditioner",
+            ),
         ] {
-            assert!(matches!(parsed(line), Err(SiError::Value(_))), "{line}");
+            match parsed(line) {
+                Err(SiError::Value(message)) => assert_eq!(message, sentence, "{line}"),
+                other => panic!("{line} returned {other:?}"),
+            }
         }
     }
 

@@ -30,8 +30,11 @@ The 20 K and 10 K proton GY values are `PROTON_GY_REFEREES`, the independent ref
 | 10 | Powell | | | | 26722 | 32772 | `UnresolvedHillMode` |
 
 The secant search spends zero surface products during the Newton solve.
-Every HVP of a secant row is two at the saddle plus the final curvature pass.
-It needs more gradients than the product path because the Newton model is a secant model.
+The HVP count is the saddle products plus one curvature product for each vibrational direction on each distinct node of the uniform grid (`nq/2 + 1` nodes).
+On the proton the saddle share is 2 and the grid share is `2 * (nq/2 + 1)`, which accounts for the recorded counts 1028, 2052, 8196, 16388, and 32772.
+On H + CH4 the grid share is `18 * 129 = 2322` and the remaining 12 products are the vibrational count.
+On malonaldehyde the grid share is `27 * 129 = 3483` or `27 * 257 = 6939` and the remaining 21 products are the vibrational count.
+The secant rows need more gradients than the product path because the Newton model is a secant model.
 
 At 50 K the resolution term, sized by the removed time-translation mode widened by the matching radius, puts the bar at `0.224`.
 At 30 K the lower bound on the smallest kept magnitude is `-2.1e-13`, which is not above `η = 4.7e-13`.
@@ -80,10 +83,12 @@ The strict target needs the Newton contraction of the exact Jacobian.
 ## Nodal model discrepancy
 
 The secant blocks are measured against the surface curvature, and the model Jacobian against the product Jacobian, on fixed probes.
-The two suprema are summed.
+`accept_nodal_model_bar` adds the two suprema with upward rounding.
+An exact sum stays unchanged.
 A sum above `1e-4` in ln kappa is `SiError::UncertifiedNodalModel`.
-The fields record that measurement.
-The certification bar uses the sum of the two terms.
+That is the model measurement.
+The Hill rate is a different bar, and a 150 K Powell rate can certify while this model bar stays above the limit.
+The fields record the block supremum, the Jacobian supremum, the upward sum, and the limit.
 
 | T (K) | schedule | block | Jacobian | model bar | label |
 |---:|:---|---:|---:|---:|:---|

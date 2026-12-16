@@ -486,10 +486,17 @@ pub enum ColdDeterminant {
 
 /// Nodal curvature of the cold route.
 ///
-/// [`ColdCurvature::Surface`] and [`ColdCurvature::Products`] are the surface
-/// route. [`ColdCurvature::Carried`] is the carried nodal route selected on
-/// [`ColdOptions`]. [`ColdCurvature::Secant`] is the secant schedule of
-/// [`cold_ln_kappa_with_curvature`].
+/// The enum is `#[non_exhaustive]`. An external match names
+/// [`ColdCurvature::Products`] and [`ColdCurvature::Secant`], or uses a
+/// wildcard. [`ColdCurvature::Surface`] evaluates surface products.
+/// [`ColdCurvature::Products`] forwards the caller's [`ColdOptions`] to
+/// [`cold_ln_kappa_with_options`]. Default options make that the surface
+/// route, bit for bit with [`ColdCurvature::Surface`]. Options whose
+/// curvature is [`ColdCurvature::Carried`] run the carried route.
+/// [`ColdCurvature::Secant`] is the secant schedule of
+/// [`cold_ln_kappa_with_curvature`]. That arm forces surface curvature and
+/// the saddle preconditioner. The fluctuation determinant is the bordered
+/// Hill ratio.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ColdCurvature {
@@ -497,11 +504,11 @@ pub enum ColdCurvature {
     /// bound call the surface.
     #[default]
     Surface,
-    /// One directional product per chirped node in every Krylov product,
-    /// the projected Morse index and the sector determinant. Passed to
-    /// [`cold_ln_kappa_with_curvature`], this is
-    /// [`cold_ln_kappa_with_options`] bit for bit: the same route as
-    /// [`ColdCurvature::Surface`].
+    /// Forwarded to [`cold_ln_kappa_with_options`] with the caller's
+    /// [`ColdOptions`]. Default options make this the surface route, bit for
+    /// bit with [`ColdCurvature::Surface`]. Options whose curvature is
+    /// [`ColdCurvature::Carried`] run the carried route and leave the Hill
+    /// fields at zero.
     Products,
     /// Opt-in. The arclength corrector's Jacobian reads nodal Hessians
     /// carried between surface refreshes by Bofill updates, a model with no
@@ -657,8 +664,10 @@ pub struct ColdSecantRate {
     pub hill_resolution: f64,
     /// Secant updates applied to the nodal blocks during the search.
     pub secant_applied: u64,
-    /// Secant pairs left out: a step at the coordinates' rounding, a pair that
-    /// already satisfied its block, or an SR1 skip.
+    /// Secant pairs left out. A step no larger than four epsilon times the
+    /// larger coordinate magnitude is left out, and so is a symmetric update
+    /// that the secant formula skips. Powell is the PSB update and Bofill
+    /// weights SR1 against PSB.
     pub secant_skipped: u64,
 }
 
@@ -666,7 +675,8 @@ pub struct ColdSecantRate {
 /// from the node's step and gradient change after every accepted point.
 ///
 /// The blocks start at the saddle Hessian. They are a model for the Krylov
-/// products of the search only; no rate, bar or index reads them.
+/// products of the search only. The rate, the bar and the index read the
+/// surface curvature taken once at the converged orbit.
 struct NodalSecant {
     kind: rgmin::secant::SecantKind,
     root_mass: Vec<f64>,
@@ -13483,17 +13493,23 @@ fn cold_orbit_with_linear<'s, P: Pes>(
 
 /// [`cold_ln_kappa_with_options`] with an explicit curvature schedule.
 ///
-/// [`ColdCurvature::Products`] is that function, bit for bit.
+/// [`ColdCurvature::Products`] and [`ColdCurvature::Surface`] call
+/// [`cold_ln_kappa_with_options`] with the supplied options. Default options
+/// make both the surface route, bit for bit. Options that select carried
+/// curvature run the carried route, and the Hill fields on that rate stay zero.
 ///
 /// [`ColdCurvature::Secant`] keeps one mass-weighted curvature block per
 /// chirped node, started at the saddle Hessian and updated by the chosen
 /// secant formula after every accepted Newton point. The Krylov products
-/// multiply by those blocks in place of [`Pes::product`]. At the
-/// converged orbit the surface curvature is taken once and the fluctuation
-/// determinant is the bordered Hill ratio. The Morse index is the negative
-/// inertia of that dense spectrum with the rigid and phase modes removed,
-/// and of the bordered factorization. A kept eigenvalue no larger than the
-/// removed modes or the round-off floor is [`SiError::UnresolvedHillMode`].
+/// multiply by those blocks in place of [`Pes::product`]. The arm sets
+/// curvature to [`ColdCurvature::Surface`] and the preconditioner to the
+/// saddle.
+/// At the converged orbit the surface curvature is taken once and the
+/// fluctuation determinant is the bordered Hill ratio. The Morse index is the
+/// negative count of the FEAST window of that spectrum with the rigid and
+/// phase modes removed, and of the bordered factorization. A kept eigenvalue
+/// whose lower bound is not above the bound on the removed modes and the
+/// round-off floor is [`SiError::UnresolvedHillMode`].
 ///
 /// The determinant share of the bar is the Hill tail, the sum of the two
 /// one-sided curvature gaps and the eigenvalue-resolution term, each positive
@@ -45058,9 +45074,6 @@ pub(crate) mod tests {
                     "secant ln κ moved by {gap}"
                 );
             }
-            Err(SiError::UnresolvedHillMode { smallest, floor }) => {
-                assert!(smallest <= floor);
-            }
             other => panic!("the free-line secant returned {other:?}"),
         }
         Ok(())
@@ -47051,6 +47064,12 @@ pub(crate) mod tests {
         );
         let finite = supremum_of_nodal_ratios(&[1.0e-3, 0.05]).unwrap();
         assert_eq!(finite.to_bits(), 0.05_f64.to_bits());
+        match supremum_of_nodal_ratios(&[]) {
+            Err(SiError::Runtime(message)) => {
+                assert_eq!(message, "a nodal secant model ratio is required");
+            }
+            other => panic!("an empty nodal ratio slice must refuse, got {other:?}"),
+        }
         match accept_nodal_model_bar(1.0, 0.0) {
             Err(SiError::UncertifiedNodalModel {
                 model_bar,
@@ -47669,6 +47688,69 @@ pub(crate) mod tests {
             }
         }
         samples
+    }
+
+    fn hill_tail_ratio(tail: f64) -> crate::hill::HillRatio {
+        crate::hill::HillRatio {
+            log_ratio: 0.0,
+            raw: 0.0,
+            modes: 1,
+            n_negative_kept: 1,
+            dropped_abs: Vec::new(),
+            mean_eigenvalues: Vec::new(),
+            logdet_inst: 0.0,
+            tail,
+            coupling: 0.0,
+            third_order: tail,
+            rounding: 0.0,
+            sectors: Vec::new(),
+        }
+    }
+
+    /// The largest Hill tail whose rate certifies with a zero spread refuses
+    /// once a positive spread that round-to-nearest drops is added. The
+    /// spread enters the determinant share through an upward sum.
+    #[test]
+    fn a_sub_ulp_hill_spread_refuses_the_certification_bar() -> Result<(), SiError> {
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let masses = [1.0; 12];
+        let mut coeff = vec![0.0; 3 * 12];
+        coeff[12] = 0.1;
+        let rate_at = |tail: f64, spread: f64| {
+            finish_six_translation_rate(&coeff, &masses, hill_tail_ratio(tail), spread, 0.0)
+        };
+        let (mut low, mut high) = (0.5 * limit, limit);
+        assert!(rate_at(low, 0.0).is_ok(), "half the limit must certify");
+        assert!(
+            rate_at(high, 0.0).is_err(),
+            "a tail on the limit is widened past it"
+        );
+        while low.next_up() < high {
+            let middle = f64::from_bits((low.to_bits() + high.to_bits()) / 2);
+            if rate_at(middle, 0.0).is_ok() {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let certified = rate_at(low, 0.0)?;
+        assert!(certified.rate.bar <= limit, "{:e}", certified.rate.bar);
+        let dropped = (low - low.next_down()) / 4.0;
+        assert!(dropped > 0.0);
+        assert_eq!((low + dropped).to_bits(), low.to_bits());
+        let expected = format!(
+            "cold ln kappa bar {:.6e} exceeds certification bar {:.6e}",
+            limit.next_up(),
+            limit
+        );
+        match rate_at(low, dropped) {
+            Err(SiError::Runtime(message)) => assert_eq!(message, expected),
+            other => panic!(
+                "tail {low:e} with a dropped spread {dropped:e} must refuse, got {:?}",
+                other.map(|rate| rate.rate.bar)
+            ),
+        }
+        Ok(())
     }
 
     fn finish_six_translation_rate(

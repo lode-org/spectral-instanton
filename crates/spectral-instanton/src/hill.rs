@@ -7442,7 +7442,10 @@ mod declared_border_tests {
         let declared =
             super::hill_log_ratio_bordered_declared(&samples, nq, 3, beta, border, modes, false);
         match declared {
-            Ok(ratio) => assert_eq!(ratio.modes, 2, "declared translation modes {}", ratio.modes),
+            Ok(ratio) => {
+                assert_eq!(ratio.modes, 2, "declared translation modes {}", ratio.modes);
+                assert_eq!(ratio.raw.to_bits(), 4611584434123670403);
+            }
             Err(error) => panic!("a declared translation of one was refused: {error}"),
         }
     }

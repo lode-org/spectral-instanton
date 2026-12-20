@@ -647,4 +647,106 @@ mod tests {
         assert_eq!(moved.provenance, Provenance::Carried);
         assert!(moved.is_model());
     }
+
+    /// One directional jet, the same value at every column.
+    struct FixedJet {
+        value: Vec<f64>,
+    }
+
+    impl crate::pes::Pes for FixedJet {
+        fn evaluate(&mut self, _: &[f64], n_geom: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            crate::pes::PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+
+        fn directional(
+            &mut self,
+            _: &[f64],
+            _: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            Ok(crate::pes::DirectionalProduct::quadratic(
+                self.value.clone(),
+                1,
+                1.0,
+            ))
+        }
+    }
+
+    fn enclose_one(value: Vec<f64>) -> Result<NodalCurvature, SiError> {
+        let mut pes = FixedJet { value };
+        let mut counter = CallCounter::default();
+        let curvature = NodalCurvature::enclosed(&mut pes, &[1.0], &[0.5], &[0.25], &mut counter)?;
+        assert_eq!(counter.hessian, 1);
+        Ok(curvature)
+    }
+
+    fn shown(result: Result<NodalCurvature, SiError>) -> String {
+        match result {
+            Ok(_) => "Ok".to_string(),
+            Err(error) => format!("{error:?}"),
+        }
+    }
+
+    #[test]
+    fn enclosed_refuses_a_directional_product_of_the_wrong_length() {
+        for value in [Vec::new(), vec![2.0, 2.0]] {
+            let refused = enclose_one(value);
+            match &refused {
+                Err(SiError::Value(message)) => assert_eq!(message, "directional product length"),
+                _ => panic!(
+                    "a directional product of the wrong length must be SiError::Value, got {}",
+                    shown(refused)
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn enclosed_refuses_a_hessian_that_is_not_finite() {
+        for value in [f64::INFINITY, f64::NAN] {
+            let refused = enclose_one(vec![value]);
+            match &refused {
+                Err(SiError::Runtime(message)) => {
+                    assert_eq!(message, "a nodal Hessian or its error bound is not finite")
+                }
+                _ => panic!(
+                    "a nodal Hessian that is not finite must be SiError::Runtime, got {}",
+                    shown(refused)
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn enclosed_refuses_an_error_bound_that_is_not_finite() {
+        // The entry is finite, but its square overflows the Frobenius norm.
+        let refused = enclose_one(vec![f64::MAX]);
+        match &refused {
+            Err(SiError::Runtime(message)) => {
+                assert_eq!(message, "a nodal Hessian or its error bound is not finite")
+            }
+            _ => panic!(
+                "an error bound that is not finite must be SiError::Runtime, got {}",
+                shown(refused)
+            ),
+        }
+    }
+
+    #[test]
+    fn enclosed_pins_the_hessian_entry_and_its_error_bound() -> Result<(), SiError> {
+        let nodal = enclose_one(vec![2.0])?;
+        assert_eq!(nodal.hessians[0][0].to_bits(), 2.0_f64.to_bits());
+        assert_eq!(nodal.q[0].to_bits(), 0.5_f64.to_bits());
+        assert_eq!(nodal.f[0].to_bits(), 0.25_f64.to_bits());
+        // Mass 1, product 2, one operation at scale 1.
+        // The error bound is eps + 2 * gamma_5, gamma_5 = 5 eps / (1 - 5 eps).
+        let Provenance::Enclosed(errors) = &nodal.provenance else {
+            panic!("enclosed provenance, got {:?}", nodal.provenance);
+        };
+        assert_eq!(errors[0].to_bits(), 0x3ce6000000000006);
+        Ok(())
+    }
 }

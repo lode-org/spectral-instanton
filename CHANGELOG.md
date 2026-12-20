@@ -4,6 +4,20 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.15.0 (2026-12-20)
+
+### Features
+
+- Add `hill_log_ratio_bordered_translation_tail`, an opt-in bordered Hill determinant evaluator that applies an atom-space Householder reflector to strip the three kinetic-only translation channels from exterior Fourier harmonics alone while leaving the finite bordered determinant and free normalization unchanged, plus `hill_bordered_core_perturbation_bound` for the signed first-variation bordered core perturbation diagnostic.
+- Add a feature-gated `rgconf` v0.6.0 overlay bridge (`conf` module) for resolving and applying structured configuration overrides.
+- Add off-stationary Ward-identity rigid-column Hessian completion (`ward_rigid_basis`, `ward_complete_from_internal_hvps`, `ward_hessian_from_pes`, and `FiniteDiffStencil::{Central, FivePointD5, SevenPointD7}`), reconstructing the translation and rotational Hessian columns from the gradient and requiring only `d - r` internal directional finite differences per measured geometry.
+
+### Fixes
+
+- Repair removable lag coincidences in the nonzero-lag negative-negative Matsubara pair sum (`dimensionless_pair`) via a range-reduced `sinpi`/`sinc` divided difference while preserving true integer-pole and absolute-charge guards, and replace the subtractive `full - interior` evaluation in `exterior_matrix_closed` with a subtraction-free wing-reflected Laurent / Hurwitz-zeta series to avoid large-window cancellation.
+- The Fourier tail selectors of the Hill ratio sum the omitted power on positive curvature directions directly. The old code subtracted the nonpositive power from the total, and a small soft harmonic beside a large stiff one rounded to zero. Each omitted harmonic is charged at its own lag from one reverse suffix sum. A grid of 128 points with a harmonic of amplitude `2^-28` at lag 17 on a curvature of `2^-45` stopped the vertex sum at harmonic 1 and moved the raw log ratio by `1.7e-6`. It now keeps harmonic 17.
+
+
 ## spectral-instanton 0.14.0 (2026-12-17)
 
 ### Features

@@ -227,9 +227,12 @@ mod twoloop;
 #[cfg(feature = "thimble")]
 mod thimble;
 mod uniform_crossover;
+mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
 pub mod workflow;
+#[cfg(feature = "conf")]
+pub mod conf;
 
 #[doc(hidden)]
 pub use linalg::{eigh, eigvalsh_values, ldl_logabs_inertia, lu_logabs};
@@ -291,10 +294,16 @@ pub use fold::{exact_sum, si_graphs, tabulated_cosine, CcTable, SiGraph};
 pub use forcegate::RgpotGate;
 pub use galerkin::{set_chord_hessian_carry, set_orbit_secant_jacobian, ORBIT_STEPS};
 pub use hill::{
-    action_tolerance, hill_log_ratio, hill_log_ratio_bordered, hill_log_ratio_harmonic_tail,
-    hill_log_ratio_local_harmonic, hill_log_ratio_tol, hill_low_rank_audit, hill_matrix_audit,
-    logdet_tolerance, ln_kappa_target, set_ln_kappa_target, HarmonicTailHillRatio, HillAudit,
-    HillLowRankAudit, HillOrbit, HillRatio, LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
+    action_tolerance, hill_bordered_core_perturbation_bound, hill_log_ratio,
+    hill_log_ratio_bordered, hill_log_ratio_bordered_translation_tail,
+    hill_log_ratio_harmonic_tail, hill_log_ratio_local_harmonic, hill_log_ratio_tol,
+    hill_low_rank_audit, hill_matrix_audit, logdet_tolerance, ln_kappa_target, set_ln_kappa_target,
+    HarmonicTailHillRatio, HillAudit, HillLowRankAudit, HillOrbit, HillRatio,
+    SignedCorePerturbationBound, LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
+};
+pub use ward::{
+    ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_rigid_basis, FiniteDiffStencil,
+    WardHessian, WardRigidBasis,
 };
 pub use prefactor_cert::{
     build_clustered_half_period_edges, certify_gy_clustered_prefactor, certify_hill_prefactor,

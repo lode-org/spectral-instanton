@@ -69,6 +69,28 @@ scores the kink the way `run_doublewell.py` of the reproducibility package does.
 `spectral_kappa` is the analytic-gradient path of `bench_cbe_fast.py` in the reproducibility package.
 The Fortran common block is not re-entrant.
 
+## Bordered Hill tail and Ward Hessian completion
+
+For translation-invariant molecular surfaces, `hill_log_ratio_bordered_translation_tail`
+strips the three kinetic-only translation channels from exterior Fourier
+harmonics via an atom-space Householder reflector while leaving the finite
+bordered determinant and free normalization unchanged.
+`hill_bordered_core_perturbation_bound` returns a `SignedCorePerturbationBound`
+certifying the signed first-variation shift of the finite projected bordered
+core between two sampled mass-weighted Hessian orbits (refusing when the
+weighted Frobenius norm reaches one or inertia changes).
+
+For off-stationary Hessian construction from gradients, `ward_rigid_basis`
+builds the mass-weighted rigid/internal SVD decomposition and exact Ward
+rigid-column images (`WardRigidBasis`), `ward_complete_from_internal_hvps`
+assembles the full symmetric Cartesian and mass-weighted Hessians
+(`WardHessian`) from the `d - r` internal directional products, and
+`ward_hessian_from_pes` batches those internal displacements against a `Pes`
+using `FiniteDiffStencil::{Central, FivePointD5, SevenPointD7}`. See
+[the method page](../../docs/orgmode/method.org) and
+[limitations](../../docs/orgmode/limitations.org) for the identities and
+invariance requirements.
+
 ## Cold checkpoint
 
 `write_cold_ladder_checkpoint` replaces one SICD file with the finite rates

@@ -496,6 +496,190 @@ pub fn svd_full_thin(
     Ok((u_row, s, vt_row))
 }
 
+/// Full SVD `A = U S Vᵀ` in row-major order.
+///
+/// For `A` of shape `(m, n)` with `k = min(m, n)`, returns `(U, s, Vt)` where
+/// `U` is `(m, m)` orthogonal, `s` has length `k` descending, and `Vt` is
+/// `(n, n)` orthogonal. Verified against the leading `k` singular-vector
+/// residual bound.
+pub fn svd_full(a: &[f64], m: usize, n: usize) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), SiError> {
+    let k = svd_extent(a, m, n)?;
+    if k == 0 {
+        return Ok((eye(m), vec![], eye(n)));
+    }
+    if a.iter().any(|v| !v.is_finite()) {
+        return Err(SiError::value("svd matrix input is not finite"));
+    }
+    let mut acol = to_col(a, m, n);
+    let mut s = vec![0.0; k];
+    let mut u = vec![0.0; m * m];
+    let mut vt = vec![0.0; n * n];
+    let mut iwork = vec![0i32; 8 * k];
+    let mut work = [0.0];
+    let mut info = 0i32;
+    unsafe {
+        lapack::dgesdd(
+            b'A', m as i32, n as i32, &mut acol, m as i32, &mut s, &mut u, m as i32, &mut vt,
+            n as i32, &mut work, -1, &mut iwork, &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dgesdd full info {info}")));
+    }
+    let lwork = lapack_lwork(work[0])?;
+    let mut work = vec![0.0; lwork as usize];
+    info = 0;
+    unsafe {
+        lapack::dgesdd(
+            b'A', m as i32, n as i32, &mut acol, m as i32, &mut s, &mut u, m as i32, &mut vt,
+            n as i32, &mut work, lwork, &mut iwork, &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dgesdd full info {info}")));
+    }
+    // Extract leading k rows of Vt (column-major (n, n) -> (k, n)) for residual verification.
+    let mut vt_thin = vec![0.0; k * n];
+    for col in 0..n {
+        for row in 0..k {
+            vt_thin[col * k + row] = vt[col * n + row];
+        }
+    }
+    singular_vector_residual(a, m, n, &u[..m * k], &s, &vt_thin)?;
+    let mut u_row = vec![0.0; m * m];
+    for col in 0..m {
+        for row in 0..m {
+            u_row[row * m + col] = u[col * m + row];
+        }
+    }
+    let mut vt_row = vec![0.0; n * n];
+    for col in 0..n {
+        for row in 0..n {
+            vt_row[row * n + col] = vt[col * n + row];
+        }
+    }
+    Ok((u_row, s, vt_row))
+}
+
+/// Complete orthonormal complement of the column span of `a` (shape `(m, n)` with `m >= n`).
+///
+/// Computes Householder QR of `a` and returns the trailing `m - n` orthonormal
+/// columns `Q_perp` in row-major order `(m, m - n)`.
+pub fn orthonormal_complement(a: &[f64], m: usize, n: usize) -> Result<Vec<f64>, SiError> {
+    if n > m {
+        return Err(SiError::value(
+            "orthonormal complement expects at most as many columns as rows",
+        ));
+    }
+    if a.len() != m * n {
+        return Err(SiError::value("orthonormal complement matrix length"));
+    }
+    if a.iter().any(|v| !v.is_finite()) {
+        return Err(SiError::value("orthonormal complement input is not finite"));
+    }
+    let comp = m - n;
+    if comp == 0 {
+        return Ok(vec![]);
+    }
+    if n == 0 {
+        return Ok(eye(m));
+    }
+    let mut q_col = vec![0.0; m * m];
+    for col in 0..n {
+        for row in 0..m {
+            q_col[col * m + row] = a[row * n + col];
+        }
+    }
+    let mut tau = vec![0.0; n];
+    let mut work = [0.0];
+    let mut info = 0i32;
+    unsafe {
+        lapack::dgeqrf(
+            m as i32,
+            n as i32,
+            &mut q_col[..m * n],
+            m as i32,
+            &mut tau,
+            &mut work,
+            -1,
+            &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!(
+            "dgeqrf complement query info {info}"
+        )));
+    }
+    let lwork = lapack_lwork(work[0])?;
+    let mut work = vec![0.0; lwork as usize];
+    info = 0;
+    unsafe {
+        lapack::dgeqrf(
+            m as i32,
+            n as i32,
+            &mut q_col[..m * n],
+            m as i32,
+            &mut tau,
+            &mut work,
+            lwork,
+            &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dgeqrf complement info {info}")));
+    }
+    let mut q_work = [0.0];
+    info = 0;
+    unsafe {
+        lapack::dorgqr(
+            m as i32,
+            m as i32,
+            n as i32,
+            &mut q_col,
+            m as i32,
+            &tau,
+            &mut q_work,
+            -1,
+            &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!(
+            "dorgqr complement query info {info}"
+        )));
+    }
+    let q_lwork = lapack_lwork(q_work[0])?;
+    let mut q_work = vec![0.0; q_lwork as usize];
+    info = 0;
+    unsafe {
+        lapack::dorgqr(
+            m as i32,
+            m as i32,
+            n as i32,
+            &mut q_col,
+            m as i32,
+            &tau,
+            &mut q_work,
+            q_lwork,
+            &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dorgqr complement info {info}")));
+    }
+    let mut q_perp = vec![0.0; m * comp];
+    for col in 0..comp {
+        let src_col = n + col;
+        for row in 0..m {
+            q_perp[row * comp + col] = q_col[src_col * m + row];
+        }
+    }
+    if q_perp.iter().any(|v| !v.is_finite()) {
+        return Err(SiError::runtime("orthonormal complement is not finite"));
+    }
+    Ok(q_perp)
+}
+
 /// Thin QR factorization `A = Q R` in row-major order.
 ///
 /// For `A` of shape `(m, n)` with `k = min(m, n)`, returns `(Q, R)` where

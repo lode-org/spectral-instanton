@@ -49,6 +49,11 @@ The surrogate loop (=surrogate_orbit=) returns its last orbit together with the 
 * Zero modes are removed by rank
 The unbordered determinant drops a fixed number of eigenvalues of smallest magnitude: seven for a molecule. If the system has fewer true zero modes than that (a linear molecule, an atom held fixed, an orbit that keeps a symmetry), a small genuine vibration is dropped in place of a zero mode, and nothing flags it. The bead-space crate has the same behaviour for its single removed mode, and takes =ln|λ|= over the kept eigenvalues without counting negative ones.
 
+* Translation-reduced tail and Ward completion assumptions
+- =hill_log_ratio_bordered_translation_tail= assumes exact total-translation invariance of the surface. Do not use it when atoms are pinned or an external field breaks translation symmetry.
+- =hill_bordered_core_perturbation_bound= (=SignedCorePerturbationBound=) covers only the finite projected core determinant in exact arithmetic. It does not bound the exterior Matsubara tail or floating-point rounding, and refuses when $\rho \ge 1$ or the inertia changes.
+- =ward_rigid_basis=, =ward_complete_from_internal_hvps=, and =ward_hessian_from_pes= (=WardRigidBasis=, =WardHessian=, =FiniteDiffStencil=) reconstruct rigid Hessian columns from the gradient under exact rigid equivariance. Gradient noise or broken symmetry is amplified by $1/\sigma_{\min}(T)$ (=min_rigid_singular_value=) and appears in =rigid_skew= and =rigid_residual=. Pass =include_rotations = false= when rotational invariance does not hold.
+
 * Input handling
 - *Cell angles.* For a =.con= geometry only the box lengths are read. A cell with angles other than 90° is treated as orthorhombic, with no error.
 - *Closure surfaces.* =CallbackPes= wraps a closure that returns energies, gradients and Hessians. The rate routes need a directional second derivative, which the wrapper does not provide, so they refuse it. Implement the =Pes= trait, including =directional= or =product=, for your own surface.

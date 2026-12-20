@@ -81,6 +81,25 @@ For each time-averaged curvature eigenvalue the analytic Matsubara product suppl
 
 - *The negative mode.* The orbit is a saddle of the action with exactly one negative direction. The code takes $\ln|\det|$ and counts the negative eigenvalues separately. A rate is returned only when that count is one on the routes that count it; the =orbit.morse_index= field carries the count.
 - *Zero modes.* Time translation always gives one. A free nonlinear molecule has six more independent rigid motions. A linear configuration requires a rank check.
+- *Exterior Matsubara sums.* Nonzero-lag negative-negative pair sums use a range-reduced divided-difference =sinpi= and =sinc= form so removable lag coincidences ($a + b = |n|$ or $|a - b| = |n|$) stay finite while true integer Matsubara poles remain refused. The exterior pair matrix evaluates the wing-reflected Laurent and Hurwitz-zeta series directly instead of subtracting an interior window from the full closed sum, avoiding cancellation at large cutoffs.
+- *Translation-free exterior tail.* For a translation-invariant molecular potential, =hill_log_ratio_bordered_translation_tail= applies an atom-space Householder reflector tensored with the three Cartesian axes to strip the three kinetic-only translation channels from exterior Fourier harmonics alone, leaving the finite bordered determinant and free normalization unchanged.
+- *Signed core perturbation bound.* =hill_bordered_core_perturbation_bound= compares two sampled mass-weighted Hessian orbits on the same analytic border and cutoff and returns a =SignedCorePerturbationBound= carrying =modes=, the first-order variation =finite_first_order= ($-\tfrac12\operatorname{tr}(A^{-1}D)$), the observed finite-core shift =finite_observed=, the Frobenius norm upper bound =finite_norm_upper= ($\rho = \||A|^{-1/2}D|A|^{-1/2}\|_F$), the remainder bound =finite_remainder_bound= ($\rho^2 / (4(1 - \rho))$), and the kept negative mode count =negative_modes=. It refuses whenever $\rho \ge 1$ or the perturbed sector changes inertia.
+
+* Off-stationary Ward Hessian completion
+For a translation- and rotation-invariant molecular potential $V(x)$ with gradient $g = \nabla V(x)$ and diagonal atomic masses $M$, translation invariance gives $H a = 0$ and rotational gradient equivariance gives $H \Omega (x - x_{\mathrm{COM}}) = \Omega g$ for every skew generator $\Omega$ acting simultaneously on all atoms. Away from a stationary point $\Omega g \neq 0$, so the rotational columns of the mass-weighted Hessian $W = M^{-1/2} H M^{-1/2}$ cannot be discarded.
+
+Writing the rigid generators as $T = M^{1/2}[a,\,\Omega(x - x_{\mathrm{COM}})]$ and $B = M^{-1/2}[0,\,\Omega g]$ yields $W T = B$. With the rank-$r$ singular value decomposition $T = U \Sigma Z^{\mathsf T}$ and orthonormal internal complement $Q$, the rigid columns $C = W U = B Z \Sigma^{-1}$ are determined by the gradient alone. Measuring only the $d - r$ internal directional products $W Q$ recovers the full symmetric Hessian:
+
+\[
+W = Q\,\operatorname{sym}(Q^{\mathsf T} W Q)\,Q^{\mathsf T}
+  + Q(Q^{\mathsf T} C)U^{\mathsf T}
+  + U(Q^{\mathsf T} C)^{\mathsf T} Q^{\mathsf T}
+  + U\,\operatorname{sym}(U^{\mathsf T} C)\,U^{\mathsf T}.
+\]
+
+- =ward_rigid_basis= constructs a =WardRigidBasis= holding =d=, =rank=, =u=, =q=, =sigma=, =c=, normalized internal Cartesian directions =unit_cartesian_dirs=, and =cartesian_norms=. Its rank is reconciled with =cartesian_rigid_symmetry= (or translation-only rigid symmetry when =include_rotations = false= on surfaces without rotational invariance); degenerate or rank-ambiguous geometries are refused.
+- =ward_complete_from_internal_hvps= assembles a =WardHessian= (=cartesian=, =mass_weighted=, =rigid_rank=, =min_rigid_singular_value=, =rigid_residual=, =rigid_skew=, and =internal_skew=) from directional Cartesian Hessian-vector products along =unit_cartesian_dirs=.
+- =ward_hessian_from_pes= evaluates the $d - r$ internal directions in one batched =Pes::evaluate= call using a =FiniteDiffStencil= (=Central=, =FivePointD5=, or =SevenPointD7=), optionally reusing an already-evaluated base gradient.
 
 * A soft doublet beyond the harmonic factor
 The Hill determinant is a Gaussian integral over every fluctuation, and it is accurate when each mode is stiff on the scale of $\hbar$. An orbit whose stabilizer is $C_{3v}$ can carry a soft pair that forms one copy of the representation $E$. An invariant Hessian is a multiple of the identity on that pair and has no block between it and the $A_1$ unstable mode, so no harmonic treatment lifts or mixes the pair. The =soft_doublet= module integrates the pair without the Gaussian assumption. Eliminating every other mode at its stationary point, with the signed inverse of the remaining Hessian because that block contains the unstable mode, leaves an action in the plane of the pair:

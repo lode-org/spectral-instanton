@@ -1,6 +1,6 @@
 [package]
 name = "spectral-instanton"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 description = "Spectral instanton: cosine Galerkin orbit and Hill fluctuation ratio"
@@ -58,6 +58,7 @@ pyo3 = { version = "0.30.1", features = ["extension-module"], optional = true }
 # LGPL-3.0-or-later through GMP and MPFR. The `default = []` build uses
 # the `f64` path. `certify_mpfr` links `rug`.
 rug = { version = "1.30.0", default-features = false, features = ["float"], optional = true }
+rgconf = { version = "0.6", optional = true }
 
 [build-dependencies]
 capnpc = { version = "0.20", optional = true }
@@ -87,6 +88,7 @@ dlpack = []
 cuda = []
 hpc = ["rayon", "openmp", "mpi", "dlpack", "cuda", "capnp-wire"]
 pyo3 = ["dep:pyo3"]
+conf = ["dep:rgconf"]
 # Build the H + CH4 (CBE) surface library into OUT_DIR with python3 and
 # gfortran, from the potential sources in the repository checkout. Tests that
 # need that surface are ignored without it.

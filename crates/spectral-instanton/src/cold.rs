@@ -27621,10 +27621,14 @@ pub(crate) mod tests {
             &mut counter,
         )
         .expect("jacobian image");
+        let prefix = concat!(
+            "the Jacobian image must be finite and overflow once divided ",
+            "by the mass root, got "
+        );
         assert!(
             image.iter().all(|value| value.is_finite())
                 && image.iter().any(|value| !(*value / root).is_finite()),
-            "the Jacobian image must be finite and overflow once divided by the mass root, got {image:?}"
+            "{prefix}{image:?}"
         );
         let got = preconditioned_one_mode(mass, NodeImage::Constant(nodal), 1.0);
         assert!(
@@ -27656,9 +27660,28 @@ pub(crate) mod tests {
         let got = preconditioned_one_mode(4.0, NodeImage::Direction, 1.0);
         let expected = std::f64::consts::PI / 2.0;
         assert!(
-            matches!(got, Ok(ref value) if value.len() == 1 && value[0].to_bits() == expected.to_bits()),
+            matches!(
+                got,
+                Ok(ref value)
+                    if value.len() == 1 && value[0].to_bits() == expected.to_bits()
+            ),
             "mass 4 and direction 1 must stay {expected:?}, got {got:?}"
         );
+    }
+
+    #[test]
+    fn a_preconditioned_mass_that_is_nan_zero_or_negative_is_a_value_refusal() {
+        for mass in [f64::NAN, 0.0, -0.0, -1.0, f64::NEG_INFINITY] {
+            let got = preconditioned_one_mode(mass, NodeImage::Constant(1.0), 1.0);
+            assert!(
+                matches!(
+                    got,
+                    Err(SiError::Value(ref text))
+                        if text == "a preconditioned mass is not finite and positive"
+                ),
+                "mass {mass:?} must refuse, got {got:?}"
+            );
+        }
     }
 
     #[test]

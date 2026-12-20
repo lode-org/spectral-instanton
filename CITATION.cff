@@ -8,7 +8,7 @@ abstract: >-
   Instanton tunnelling factors for chemical reaction rates from a dealiased
   cosine orbit and a Hill determinant, with a stopping bar on every reported
   ln kappa.
-version: 0.14.0
+version: 0.15.0
 license:
   - MIT
   - Apache-2.0

@@ -4668,19 +4668,24 @@ mod near_pole_shell {
         }
     }
 
-    /// Two raw values at modes 24 pin the shell literal.
-    /// An `nq` of 128 holds that window.
-    /// The gap stays inside `1e-12`.
+    /// The literal is the exact product `(A/2)^2` times the mixed pair
+    /// sum, with the stored `nu` taken as an exact real.
+    /// The matrix rounds `(2 pi k / beta)^2` in f64.
+    /// At `k = 17` that puts the LDL target `1.0066e-12` under the
+    /// literal.
+    /// Modes `24` and `31` on `nq = 128` land `9.49e-13` from it.
+    /// Modes `48` and `63` on `nq = 256` land `1.063e-12` from it.
+    /// Each cutoff pair is bit-identical.
+    /// The two grids differ by one `2^-43` step of the raw move.
+    /// So `1e-12` holds on `nq = 128` by half a step, and `nq = 256`
+    /// uses `2e-12`.
     #[test]
     fn the_shell_literal_matches_two_raw_evaluations() {
-        let nq = 128usize;
-        let modes = 24usize;
         let beta = 0.2;
         let amp = 5.857903431155302e-11;
         let curvature = f64::from_bits(0xc11168be44cd9060);
-        let with = super::off_diagonal_cosine(nq, &[curvature, 1.0e-8], 17, amp);
-        let flat = super::off_diagonal_cosine(nq, &[curvature, 1.0e-8], 17, 0.0);
-        let raw_of = |samples: &[f64]| -> f64 {
+        let literal = 8.03137648888533e-8_f64;
+        let raw_of = |nq: usize, modes: usize, samples: &[f64]| -> f64 {
             let hat = super::fft_axis0(samples, nq, 2).expect("fft");
             let mut re = vec![0.0; hat.len()];
             let mut im = vec![0.0; hat.len()];
@@ -4701,14 +4706,33 @@ mod near_pole_shell {
             free *= 2.0;
             -0.5 * (logdet - free) - 2.0 * beta.ln()
         };
-        let raw_move = (raw_of(&with) - raw_of(&flat)).abs();
-        let literal = 8.03137648888533e-8;
-        let gap = (raw_move - literal).abs();
-        let tol = 1.0e-12;
+        // Exact reals of the stored f64 constants, evaluated outside this crate:
+        // (A/2)^2 * |sum_j g_neg(j) g_pos(j-17)| = 8.031375843855282e-8.
+        // f64 rounds nu*17^2 before it cancels w.
+        // That moves the product to 8.031275833236211e-8.
+        // The LDL route targets that value.
+        let exact = 8.031375843855282e-8_f64;
+        let literal_gap = (literal - exact).abs();
         assert!(
-            gap <= tol,
-            "computed {raw_move:.16e} misses literal {literal:.16e}"
+            literal_gap <= 1.0e-14_f64,
+            "literal {literal:.16e} misses exact P·|Σ| {exact:.16e}"
         );
+        let cases: [(usize, usize, f64); 4] = [
+            (128usize, 24usize, 1.0e-12_f64),
+            (128usize, 31usize, 1.0e-12_f64),
+            (256usize, 48usize, 2.0e-12_f64),
+            (256usize, 63usize, 2.0e-12_f64),
+        ];
+        for (nq, modes, tol) in cases {
+            let with = super::off_diagonal_cosine(nq, &[curvature, 1.0e-8], 17, amp);
+            let flat = super::off_diagonal_cosine(nq, &[curvature, 1.0e-8], 17, 0.0);
+            let raw_move = (raw_of(nq, modes, &with) - raw_of(nq, modes, &flat)).abs();
+            let gap = (raw_move - literal).abs();
+            assert!(
+                gap <= tol,
+                "modes {modes}: computed {raw_move:.16e} misses literal {literal:.16e} by {gap:.16e}"
+            );
+        }
     }
 }
 

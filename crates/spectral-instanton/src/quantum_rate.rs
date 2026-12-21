@@ -492,8 +492,12 @@ fn log_cosh(value: f64) -> f64 {
 }
 
 fn log_add_exp(left: f64, right: f64) -> f64 {
+    if left == f64::NEG_INFINITY && right == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
     let largest = left.max(right);
-    largest + libm::log(libm::exp(left - largest) + libm::exp(right - largest))
+    let smallest = left.min(right);
+    largest + libm::log1p(libm::exp(smallest - largest))
 }
 
 fn log_sinh_positive(value: f64) -> Result<f64, SiError> {
@@ -1737,5 +1741,17 @@ mod tests {
             trunc_150.delta_ln_kappa
         );
         Ok(())
+    }
+
+    #[test]
+    fn log_add_exp_handles_neg_infinity_and_wide_separation() {
+        assert_eq!(
+            log_add_exp(f64::NEG_INFINITY, f64::NEG_INFINITY),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(log_add_exp(f64::NEG_INFINITY, -3.5), -3.5);
+        assert_eq!(log_add_exp(2.25, f64::NEG_INFINITY), 2.25);
+        let wide = log_add_exp(10.0, -40.0);
+        assert!((wide - (10.0 + (-50.0_f64).exp())).abs() < 1e-15);
     }
 }

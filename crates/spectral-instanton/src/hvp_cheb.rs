@@ -113,21 +113,17 @@ fn ellipse_ok(ellipse: &CertifiedEllipse) -> Result<(), SiError> {
 
 /// Error-free sum. `s + e` equals `a + b` when `a + b` is finite.
 #[cfg(any(feature = "certify_mpfr", test))]
+#[inline]
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let b_virtual = s - a;
-    let a_virtual = s - b_virtual;
-    let e = (a - a_virtual) + (b - b_virtual);
-    (s, e)
+    rgsafemath_core::two_sum(a, b)
 }
 
 /// Error-free product via a fused multiply-add. `p + e` equals `a * b`
 /// when that product is finite and normalised.
 #[cfg(any(feature = "certify_mpfr", test))]
+#[inline]
 fn two_prod(a: f64, b: f64) -> (f64, f64) {
-    let p = a * b;
-    let e = a.mul_add(b, -p);
-    (p, e)
+    rgsafemath_core::two_prod_fma(a, b)
 }
 
 /// Lower bound of a product, kept as `hi + lo`.

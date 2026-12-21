@@ -1,6 +1,6 @@
 [package]
 name = "spectral-instanton"
-version = "0.15.0"
+version = "0.15.1"
 edition = "2021"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 description = "Spectral instanton: cosine Galerkin orbit and Hill fluctuation ratio"
@@ -23,6 +23,7 @@ faer = { version = "0.24.4", default-features = false, features = ["std", "spars
 lapack = "0.19"
 libc = "0.2"
 libm = "=0.2.16"
+rgsafemath-core = "0.10.1"
 libloading = "0.8"
 rayon = "1.12.0"
 # 81f0a09 is linkcell main, package 0.4.3, with the Hilbert partition.

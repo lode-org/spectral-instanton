@@ -1151,24 +1151,15 @@ pub fn converged_symmetric_scattering(
 }
 
 fn log_sum_exp(terms: &[f64]) -> Result<f64, SiError> {
-    let mut max_v = f64::NEG_INFINITY;
-    for &t in terms {
-        if t.is_finite() && t > max_v {
-            max_v = t;
-        }
-    }
-    if !max_v.is_finite() {
+    let finite: Vec<f64> = terms.iter().copied().filter(|t| t.is_finite()).collect();
+    if finite.is_empty() {
         return Err(SiError::value("empty or non-finite log_sum_exp"));
     }
-    let s: f64 = terms
-        .iter()
-        .filter(|t| t.is_finite())
-        .map(|&t| (t - max_v).exp())
-        .sum();
-    if !(s > 0.0) || !s.is_finite() {
+    let val = rgsafemath_core::log_sum_exp_certified(&finite);
+    if !val.is_finite() {
         return Err(SiError::value("non-positive log_sum_exp sum"));
     }
-    Ok(max_v + s.ln())
+    Ok(val)
 }
 
 fn gl_thermal_ln_kappa<P>(

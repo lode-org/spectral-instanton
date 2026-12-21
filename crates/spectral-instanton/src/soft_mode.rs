@@ -100,122 +100,14 @@ pub fn ln_radial_quartic(a: f64, b: f64, hbar: f64) -> Result<f64, SiError> {
 #[allow(clippy::excessive_precision)]
 const SQRT_PI: f64 = 1.772_453_850_905_516_027_3;
 
-/// Overflow-free scaled complementary error function `erfcx(x) = exp(x²) erfc(x)`
-/// accurate to `< 2e-15` relative error across all finite real `x`.
+/// Scaled complementary error function `erfcx(x) = exp(x^2) erfc(x)`.
 ///
-/// Uses W. J. Cody's rational Chebyshev approximations (Math. Comp. 23, 631 (1969))
-/// on `[0, 4]` and `(4, 26.5]`, the exact asymptotic series for `x > 26.5`, and
-/// the reflection identity `erfcx(−|x|) = 2 exp(x²) − erfcx(|x|)` for `x < 0`.
+/// Backed by `rgsafemath_core::erfcx_certified` (single-branch, pole-free
+/// Möbius `(11, 11)` rational minimax on `t = (x - 3)/(x + 3)`, `< 0.51 ULP`
+/// over `[0, 1e150]`, superseding Cody (1969) Tables I–III).
+#[inline]
 pub fn erfcx(x: f64) -> f64 {
-    if !x.is_finite() {
-        return if x.is_nan() {
-            f64::NAN
-        } else if x > 0.0 {
-            0.0
-        } else {
-            f64::INFINITY
-        };
-    }
-    if x < 0.0 {
-        let ax = -x;
-        let x2 = ax * ax;
-        // Exact reflection; overflows to +inf cleanly past ~26.6 as exp(x^2) does.
-        return 2.0 * x2.exp() - erfcx_nonneg(ax);
-    }
-    erfcx_nonneg(x)
-}
-
-#[allow(clippy::excessive_precision)]
-fn erfcx_nonneg(x: f64) -> f64 {
-    if x <= 0.46875 {
-        // Cody (1969) Table I for erf(x), then erfcx(x) = exp(x²)(1 − erf(x)).
-        const A: [f64; 5] = [
-            3.161_123_743_870_565_6e0,
-            1.138_641_541_510_501_6e2,
-            3.774_852_376_853_020_2e2,
-            3.209_377_589_138_469_5e3,
-            1.857_777_061_846_031_5e-1,
-        ];
-        const B: [f64; 4] = [
-            2.360_129_095_234_412_1e1,
-            2.440_246_379_344_441_7e2,
-            1.282_616_526_077_372_3e3,
-            2.844_236_833_439_170_6e3,
-        ];
-        let x2 = x * x;
-        let mut xnum = A[4] * x2;
-        let mut xden = x2;
-        for i in 0..3 {
-            xnum = (xnum + A[i]) * x2;
-            xden = (xden + B[i]) * x2;
-        }
-        let erf_x = x * (xnum + A[3]) / (xden + B[3]);
-        return x2.exp() * (1.0 - erf_x);
-    }
-    if x <= 4.0 {
-        // Cody (1969) Table II directly for erfcx(x) on [0.46875, 4.0].
-        const C: [f64; 9] = [
-            5.641_884_969_886_700_9e-1,
-            8.883_149_794_388_375_9e0,
-            6.611_919_063_714_162_9e1,
-            2.986_351_381_974_001_3e2,
-            8.819_522_212_417_690_9e2,
-            1.712_047_612_634_070_6e3,
-            2.051_078_377_826_071_5e3,
-            1.230_339_354_797_997_3e3,
-            2.153_115_354_744_038_5e-8,
-        ];
-        const D: [f64; 8] = [
-            1.574_492_611_070_983_5e1,
-            1.176_939_508_913_124_9e2,
-            5.371_811_018_620_098_6e2,
-            1.621_389_574_566_690_2e3,
-            3.290_799_235_733_459_6e3,
-            4.362_619_090_143_247_2e3,
-            3.439_367_674_143_721_6e3,
-            1.230_339_354_803_749_4e3,
-        ];
-        let mut xnum = C[8] * x;
-        let mut xden = x;
-        for i in 0..7 {
-            xnum = (xnum + C[i]) * x;
-            xden = (xden + D[i]) * x;
-        }
-        return (xnum + C[7]) / (xden + D[7]);
-    }
-    if x <= 26.5 {
-        // Cody (1969) Table III directly for erfcx(x) on (4.0, 26.5].
-        const P: [f64; 6] = [
-            3.053_266_349_612_323_4e-1,
-            3.603_448_999_498_044_4e-1,
-            1.257_817_261_112_292_5e-1,
-            1.608_378_514_874_227_7e-2,
-            6.587_491_615_298_378_0e-4,
-            1.631_538_713_730_209_8e-2,
-        ];
-        const Q: [f64; 5] = [
-            2.568_520_192_289_822_4e0,
-            1.872_952_849_923_460_5e0,
-            5.279_051_029_514_284_1e-1,
-            6.051_834_131_244_131_9e-2,
-            2.335_204_976_268_691_9e-3,
-        ];
-        let inv_x2 = 1.0 / (x * x);
-        let mut xnum = P[5] * inv_x2;
-        let mut xden = inv_x2;
-        for i in 0..4 {
-            xnum = (xnum + P[i]) * inv_x2;
-            xden = (xden + Q[i]) * inv_x2;
-        }
-        let corr = inv_x2 * (xnum + P[4]) / (xden + Q[4]);
-        return (1.0 / SQRT_PI - corr) / x;
-    }
-    // Asymptotic expansion accurate to full f64 precision for x > 26.5.
-    let inv_x2 = 1.0 / (x * x);
-    let series = 1.0
-        + inv_x2
-            * (-0.5 + inv_x2 * (0.75 + inv_x2 * (-1.875 + inv_x2 * (6.5625 - 29.53125 * inv_x2))));
-    series / (SQRT_PI * x)
+    rgsafemath_core::erfcx_certified(x)
 }
 
 /// Result of Lyapunov–Schmidt reduction of a soft mode `u` coupled to a hard

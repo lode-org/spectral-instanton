@@ -170,8 +170,10 @@ pub fn dissipative_high_tail_sum(m_cut: usize, a: f64, gamma: f64, omega_r2: f64
         s / (a * a)
     } else if disc > 0.0 {
         let sd = disc.sqrt();
-        let r1 = 0.5 * (b - sd);
+        // Kahan Citardauq root: r1 = c / r2 avoids 0.5*(b - sqrt(b^2 - 4c)) cancellation
+        // in the overdamped regime gamma >> omega_r (b^2 >> 4c).
         let r2 = 0.5 * (b + sd);
+        let r1 = if r2 > 0.0 { c / r2 } else { 0.5 * (b - sd) };
         (digamma_real(shift + r2) - digamma_real(shift + r1)) / (a * a * (r2 - r1))
     } else {
         // Complex conjugate roots r = α ± i β: [ψ(shift + α + iβ) − ψ(shift + α − iβ)] / (2 i β a²)
@@ -385,6 +387,32 @@ mod tests {
             "m=48 {} vs m=96 {}",
             d48.total_log_abs_det,
             d96.total_log_abs_det
+        );
+    }
+
+    #[test]
+    fn digamma_tail_sum_overdamped_citardauq_avoids_cancellation() {
+        // Overdamped limit gamma >> omega_r (b^2 >> 4c) where 0.5*(b - sqrt(b^2 - 4c)) cancels.
+        let a = 0.5;
+        let m_cut = 12usize;
+        let gamma = 1.0e5;
+        let omega_r2 = 1.0e-4;
+        let exact = dissipative_high_tail_sum(m_cut, a, gamma, omega_r2);
+        assert!(exact.is_finite() && exact > 0.0);
+        // For gamma >> a*k, 1/(a^2 k^2 + gamma a k + omega_r2) ~ 1/(a k (a k + gamma)).
+        let k_max = 500_000usize;
+        let mut direct = 0.0;
+        for k in ((m_cut + 1)..=k_max).rev() {
+            let ak = a * k as f64;
+            direct += 1.0 / (ak * ak + gamma * ak + omega_r2);
+        }
+        let kf = k_max as f64 + 0.5;
+        // Exact integral tail for 1 / (a k (a k + gamma)) from kf to infinity;
+        // the omitted omega_r2 term is O(omega_r2 / (a^4 kf^3)) ~ 1e-20.
+        direct += (gamma / (a * kf)).ln_1p() / (a * gamma);
+        assert!(
+            (exact - direct).abs() < 1e-11 * exact,
+            "overdamped tail mismatch: exact={exact:.16e}, direct={direct:.16e}"
         );
     }
 }

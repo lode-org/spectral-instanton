@@ -1605,6 +1605,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rgsafemath-core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adaa1cf73a31e31035582646a96f2a1d1d6a71975c2aca62eb8f4d606b1bae0c"
+
+[[package]]
 name = "rug"
 version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1786,7 +1792,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "spectral-instanton"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "capnp",
  "capnpc",
@@ -1813,6 +1819,7 @@ dependencies = [
  "rgmin 1.1.1",
  "rgpot-core",
  "rgsaddle",
+ "rgsafemath-core",
  "rug",
  "rustfft",
  "serde",

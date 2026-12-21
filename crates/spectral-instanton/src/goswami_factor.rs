@@ -633,11 +633,17 @@ fn integrate(
     // The continuation stops where either period model has fallen to `β_c/2`;
     // above that point `N = 1`.
     let mut cap = family.beta_c / (2.0 * b1.abs());
-    let disc = b1 * b1 - b2 * family.beta_c;
+    // Quadratic 0.5*b2*x^2 + b1*x + 0.5*beta_c = 0 solved via Kahan Citardauq
+    // (eliminates -b1 + sqrt(disc) catastrophic cancellation in the harmonic limit b2 -> 0)
+    let disc = b1.mul_add(b1, -b2 * family.beta_c);
     if b2 != 0.0 && disc >= 0.0 {
-        for root in [(-b1 - disc.sqrt()) / b2, (-b1 + disc.sqrt()) / b2] {
-            if root > 0.0 {
-                cap = cap.min(root);
+        let sd = disc.sqrt();
+        let q = -(b1 + sd.copysign(b1));
+        if q != 0.0 {
+            for root in [q / b2, family.beta_c / q] {
+                if root > 0.0 {
+                    cap = cap.min(root);
+                }
             }
         }
     }

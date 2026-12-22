@@ -106,6 +106,68 @@ pub fn lobatto_shapes_at(degree: usize, xi: f64) -> Result<LobattoShapes, SiErro
     })
 }
 
+/// Barycentric weights `w_j = 1 / prod_{k != j} (x_j - x_k)` of distinct nodes,
+/// up to the common factor that the second barycentric formula divides out.
+///
+/// The differences are scaled by the capacity of the interval, so the products
+/// stay near one for any order that is used here. See Berrut and Trefethen,
+/// SIAM Review 46, 501 (2004), doi:10.1137/S0036144502417715.
+pub fn barycentric_weights(nodes: &[f64]) -> Result<Vec<f64>, SiError> {
+    if nodes.is_empty() || nodes.iter().any(|x| !x.is_finite()) {
+        return Err(SiError::value("interpolation needs finite nodes"));
+    }
+    let (low, high) = nodes
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &x| {
+            (low.min(x), high.max(x))
+        });
+    let scale = if nodes.len() == 1 {
+        1.0
+    } else {
+        4.0 / (high - low)
+    };
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(j, &xj)| {
+            let product: f64 = nodes
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| *k != j)
+                .map(|(_, &xk)| scale * (xj - xk))
+                .product();
+            if product.is_finite() && product != 0.0 {
+                Ok(product.recip())
+            } else {
+                Err(SiError::value("interpolation nodes must be distinct"))
+            }
+        })
+        .collect()
+}
+
+/// Values at `at` of the Lagrange cardinal polynomials of `nodes`.
+///
+/// `weights` are the [`barycentric_weights`] of the same nodes. The returned
+/// coefficients sum to one, and `sum_j c_j f(x_j)` is the interpolating
+/// polynomial of `f` at `at`.
+pub fn lagrange_cardinals(nodes: &[f64], weights: &[f64], at: f64) -> Vec<f64> {
+    if let Some(hit) = nodes.iter().position(|&x| x == at) {
+        let mut cardinals = vec![0.0; nodes.len()];
+        cardinals[hit] = 1.0;
+        return cardinals;
+    }
+    let mut cardinals: Vec<f64> = nodes
+        .iter()
+        .zip(weights)
+        .map(|(&x, &w)| w / (at - x))
+        .collect();
+    let sum = exact_sum_f64(&cardinals);
+    for value in &mut cardinals {
+        *value /= sum;
+    }
+    cardinals
+}
+
 /// Gauss--Legendre quadrature rule of order `n >= 1` on `[-1, 1]`.
 pub fn gauss_legendre_rule(n: usize) -> Result<QuadratureRule, SiError> {
     if n == 0 {
@@ -360,6 +422,44 @@ fn gauss_jacobi_golub_welsch(n: usize, alpha: f64, beta: f64) -> Result<Quadratu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lagrange_cardinals_reproduce_polynomials_on_gauss_and_chebyshev_nodes() {
+        let chebyshev: Vec<f64> = (0..=8)
+            .map(|t| 0.5 * (1.0 - (PI * t as f64 / 8.0).cos()))
+            .collect();
+        let gauss = gauss_legendre_rule(11).unwrap().nodes;
+        for nodes in [vec![0.3], chebyshev, gauss] {
+            let weights = barycentric_weights(&nodes).unwrap();
+            let degree = nodes.len() - 1;
+            let (low, high) = (nodes[0], nodes[degree]);
+            for step in 0..=20 {
+                let at = low + (high - low) * f64::from(step) / 20.0;
+                let cardinals = lagrange_cardinals(&nodes, &weights, at);
+                for power in 0..=degree {
+                    let got: f64 = nodes
+                        .iter()
+                        .zip(&cardinals)
+                        .map(|(x, c)| c * x.powi(power as i32))
+                        .sum();
+                    let exact = at.powi(power as i32);
+                    assert!(
+                        (got - exact).abs() < 1e-14,
+                        "nodes {} power {power} at {at}: {got} against {exact}",
+                        nodes.len()
+                    );
+                }
+            }
+            // A node returns its own sample without rounding.
+            assert_eq!(
+                lagrange_cardinals(&nodes, &weights, nodes[degree])[degree],
+                1.0
+            );
+        }
+        assert!(barycentric_weights(&[]).is_err());
+        assert!(barycentric_weights(&[0.0, 1.0, 0.0]).is_err());
+        assert!(barycentric_weights(&[0.0, f64::NAN]).is_err());
+    }
 
     #[test]
     fn legendre_and_lobatto_rules_integrate_exact_degrees() {

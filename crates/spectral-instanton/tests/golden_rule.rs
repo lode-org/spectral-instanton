@@ -69,7 +69,7 @@ fn project(modes: usize, path: impl Fn(f64) -> f64) -> Vec<f64> {
     coeff
 }
 
-fn predissociation_rate(epsilon: f64) -> GoldenRuleRate {
+fn predissociation_rate(epsilon: f64, basis: SegmentBasis) -> GoldenRuleRate {
     let beta = 3.0;
     let hop = crossing(epsilon);
     let slope0 = hop;
@@ -105,7 +105,7 @@ fn predissociation_rate(epsilon: f64) -> GoldenRuleRate {
         beta,
     )
     .expect("pair");
-    let options = GoldenOptions::new(modes, SegmentBasis::Cosine).expect("options");
+    let options = GoldenOptions::new(modes, basis).expect("options");
     golden_rule_rate(&mut pair, &seed, &options).expect("anharmonic rate")
 }
 
@@ -133,21 +133,28 @@ fn predissociation_matches_the_whittaker_referee() {
         }
     }
     assert_eq!(rows.len(), 2, "{text}");
-    for (epsilon, exact, exact_bar) in rows {
-        let got = predissociation_rate(epsilon);
+    let lobatto = SegmentBasis::Lobatto {
+        elements: 2,
+        degree: 8,
+    };
+    let cases = rows
+        .into_iter()
+        .flat_map(|row| [SegmentBasis::Cosine, lobatto].map(|basis| (row, basis)));
+    for ((epsilon, exact, exact_bar), basis) in cases {
+        let got = predissociation_rate(epsilon, basis);
         let span = got.bar + exact_bar;
         let gap = (got.rate - exact).abs();
         let relative = gap / exact.abs();
         assert!(
             got.bar < 1.0e-3 * got.rate.abs(),
-            "epsilon {epsilon}: numerical bar {} beside rate {}",
+            "{basis:?}, epsilon {epsilon}: numerical bar {} beside rate {}",
             got.bar,
             got.rate
         );
         if epsilon == 0.0 {
             assert!(
                 gap <= span,
-                "epsilon 0 sits outside the summed bars: instanton {} ± {} exact {} ± {}",
+                "{basis:?}: epsilon 0 sits outside the summed bars: instanton {} ± {} exact {} ± {}",
                 got.rate,
                 got.bar,
                 exact,
@@ -158,7 +165,7 @@ fn predissociation_matches_the_whittaker_referee() {
         // quoted for Fig. 7 of doi:10.1063/1.5137823.
         assert!(
             relative <= 1.0e-3,
-            "epsilon {epsilon}: semiclassical relative error {relative} instanton {} ± {} exact {} ± {} tau {} hop {:?}",
+            "{basis:?}, epsilon {epsilon}: semiclassical relative error {relative} instanton {} ± {} exact {} ± {} tau {} hop {:?}",
             got.rate, got.bar, exact, exact_bar, got.tau, got.hop
         );
     }

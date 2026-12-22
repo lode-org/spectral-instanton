@@ -190,11 +190,13 @@ pub use golden::{
     GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis,
 };
 pub use nonadiabatic_lobatto::{
-    dtn_scaling_stability_probe, lobatto_golden_rule_rate, lobatto_golden_rule_reeval_rate,
-    lobatto_golden_rule_surrogate_rate, na_tst_and_wc_rate, reactant_log_partition,
-    rigid_generator_matrix, rpi_golden_rule_rate, two_panel_diabatic_dtn, DtnStabilityRow,
-    DtnTwoPanelResult, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
-    LobattoSurrogateOptions, NaTstWcRate, RpiGoldenRate,
+    dtn_scaling_stability_probe, lobatto_golden_rule_orbit, lobatto_golden_rule_path_rate,
+    lobatto_golden_rule_prefactor, lobatto_golden_rule_rate, lobatto_golden_rule_surrogate_orbit,
+    lobatto_golden_rule_surrogate_rate, na_tst_and_wc_rate, rpi_golden_rule_rate, CrossingPoint,
+    Curvature, CurvatureLevel, CurvatureSample, DtnStabilityRow, DtnTwoPanelResult,
+    LobattoGoldenOptions, LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed,
+    LobattoSurrogateOptions, NaTstWcRate, OrbitCurvature, PathCurvatureOptions, PathCurvatureRate,
+    PathHessians, PathPoint, ReactantWell, RpiGoldenRate, SurfaceCalls,
 };
 pub use nonadiabatic_generalized::{
     bo_instanton_1d_rate_zr, exact_two_channel_scattering_rate, eyring_tst_rate_zr,

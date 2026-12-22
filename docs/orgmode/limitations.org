@@ -22,6 +22,13 @@ A fluctuation determinant evaluated once, on one mesh of imaginary-time nodes, h
 
 Treat such a value as uncertified. A change of a few tenths in =ln κ= between two meshes, or a change of sign of the determinant, means the mesh is not resolved.
 
+* What the Dirichlet-to-Neumann bar does not see
+The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
+
+- An error of the orbit enters only through what it does to the zero modes. A wrong path on which the velocity and the rotations still satisfy their equations is not noticed; the orbit's own residual is the =orbit_bar= of the rate.
+- A kink beside a direction that decays more slowly by $\Delta\omega$ is resolved to about $\beta\,\Delta\omega=75$, and beside a rotation to about $\beta\omega=140$. Past that the roundoff admixture of the slower direction hides the sign, and the determinant is refused with =Roundoff= or =InertiaUnresolved=. A direction that decays as fast as the kink or faster sets no limit.
+- The element length follows the largest frequency at the saddle and at the two turning points. A curvature that is much larger in between costs accuracy, which the bar shows.
+
 * Gaussian-process curvature is not true curvature
 With =kind = "gpridge"= and in the =si-gpridge-*= examples, a Gaussian process is fitted to true energies and gradients, and its posterior mean supplies second derivatives. The process is not trained on second derivatives.
 

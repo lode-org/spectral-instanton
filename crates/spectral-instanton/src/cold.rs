@@ -383,8 +383,12 @@ pub enum ColdFluctuation {
     /// The determinant and the Haynsworth inertia both come from those
     /// blocks (`sector_dtn`). Its determinant error is an estimate,
     /// so [`CertifyOptions::strict`] is refused with
-    /// [`DtnRefusal::StrictCertification`]. A quarter reflection, a
-    /// non-default [`sector_det::SectorOptions`] integrator,
+    /// [`DtnRefusal::StrictCertification`]. An orbit whose velocity and
+    /// rotations are no zero modes of the surface, a curvature that varies
+    /// between the nodes, and a roundoff above the determinant's share of the
+    /// bar are refused with [`DtnRefusal::ZeroModeResidual`],
+    /// [`DtnRefusal::CurvatureUnresolved`] and [`DtnRefusal::Roundoff`]. A
+    /// quarter reflection, a non-default [`sector_det::SectorOptions`] integrator,
     /// [`ColdDeterminant::ChirpLogDomain`], or [`CertifyOptions::jacobi_flow`]
     /// is refused with [`DtnRefusal::ShootingControls`], and
     /// [`cold_ln_kappa_from_uniform`] refuses this route with

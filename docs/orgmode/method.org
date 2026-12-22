@@ -85,6 +85,30 @@ For each time-averaged curvature eigenvalue the analytic Matsubara product suppl
 - *Translation-free exterior tail.* For a translation-invariant molecular potential, =hill_log_ratio_bordered_translation_tail= applies an atom-space Householder reflector tensored with the three Cartesian axes to strip the three kinetic-only translation channels from exterior Fourier harmonics alone, leaving the finite bordered determinant and free normalization unchanged.
 - *Signed core perturbation bound.* =hill_bordered_core_perturbation_bound= compares two sampled mass-weighted Hessian orbits on the same analytic border and cutoff and returns a =SignedCorePerturbationBound= carrying =modes=, the first-order variation =finite_first_order= ($-\tfrac12\operatorname{tr}(A^{-1}D)$), the observed finite-core shift =finite_observed=, the Frobenius norm upper bound =finite_norm_upper= ($\rho = \||A|^{-1/2}D|A|^{-1/2}\|_F$), the remainder bound =finite_remainder_bound= ($\rho^2 / (4(1 - \rho))$), and the kept negative mode count =negative_modes=. It refuses whenever $\rho \ge 1$ or the perturbed sector changes inertia.
 
+* The Dirichlet-to-Neumann determinant of a cold orbit
+The cold route integrates the fluctuation operator over the half period $T=\beta/2$ by default. With =ColdFluctuation::DtnPanels= it reads the same determinant and the Morse index from boundary operators instead. An even orbit splits the periodic operator into a Dirichlet and a Neumann sector on $[0,T]$. The half period is cut at a time $\tau^*$ inside the kink, and each side is a chain of Lobatto spectral elements. The interior of every element is eliminated first, and the vertices are then eliminated from the outer end inwards, for a Dirichlet and a Neumann outer end at once (Burghelea, Friedlander and Kappeler, doi:10.1016/0022-1236(92)90099-5). At $\tau^*$ the two sides meet as
+
+\[
+S_D = \Lambda_D^{L} + \Lambda_D^{R}, \qquad S_N = S_D + \Delta .
+\]
+
+- *Determinants.* The Gelfand-Yaglom determinant of a sector (doi:10.1063/1.1703636) is the product of its pivots over the product of the elements' couplings, times the determinant of its block at $\tau^*$. The interiors enter through the couplings, so no reference operator is needed. The product of both sectors is $\det{}'S_D\,\det{}'S_N/(|\det\Delta^{L}|\,|\det\Delta^{R}|)$ times the norms of the zero modes.
+- *Zero modes.* The orbit's velocity is a zero mode of $S_D$ and the rotations are zero modes of $S_N$. They are projected out, and each sector is multiplied by the norm $\int_0^T\Psi^{\mathsf T}\Psi\,d\tau$ of its modes over their Gram determinant at $\tau^*$.
+- *The negative direction.* On the kink the Neumann block is $V_D^{\mathsf T}\Delta V_N$. It falls like $e^{-\beta\omega/2}$ and is evaluated as a product with its own exponent, so its sign and its logarithm survive at any temperature.
+- *Index.* By Haynsworth's additivity (doi:10.1016/0024-3795(68)90050-5) the index is the number of negative directions of all eliminated blocks and of the blocks at $\tau^*$.
+
+The degree of the elements is raised until the bar =DtnDet::estimate= is within the determinant's share of the target. The bar is half the sum of five bounds on the error of the logarithm of both sector determinants:
+
+| part | what it bounds | refusal |
+|---+---+---|
+| =degree_remainder= | the change past the last degree, for an error that falls by a half or like $p^{-2}$ per step | =NotConverged= |
+| =sampling_remainder= | curvature between the nodes: a kink, a jump or noise | =CurvatureUnresolved= |
+| =gauge_drift= | the change when $\tau^*$ moves by up to two elements | =NotConverged= |
+| =zero_mode_remainder= | the curvature error that the velocity and the rotations show along the path | =ZeroModeResidual= |
+| =roundoff= | the running error of the arithmetic | =Roundoff= |
+
+The tests compare it with closed forms: the harmonic oscillator, the pendulum, the double well and the Eckart barrier up to $\beta\omega=10^5$, a rotation of varying radius beside free directions, and curvatures with a jump or a cusp at any place in an element. A kink that changes its direction is compared with the Hill determinant.
+
 * Off-stationary Ward Hessian completion
 For a translation- and rotation-invariant molecular potential $V(x)$ with gradient $g = \nabla V(x)$ and diagonal atomic masses $M$, translation invariance gives $H a = 0$ and rotational gradient equivariance gives $H \Omega (x - x_{\mathrm{COM}}) = \Omega g$ for every skew generator $\Omega$ acting simultaneously on all atoms. Away from a stationary point $\Omega g \neq 0$, so the rotational columns of the mass-weighted Hessian $W = M^{-1/2} H M^{-1/2}$ cannot be discarded.
 

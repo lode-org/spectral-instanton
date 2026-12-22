@@ -508,6 +508,7 @@ impl Element {
             oi: oi.as_standard_layout().into_owned(),
             ii: ii.to_owned(),
             coupling_log: self.coupling_log,
+            coupling_error: self.coupling_error,
             roundoff: self.roundoff,
         }
     }
@@ -520,6 +521,7 @@ pub(crate) struct Link {
     pub oi: Array2<f64>,
     pub ii: Array2<f64>,
     pub coupling_log: f64,
+    pub coupling_error: f64,
     pub roundoff: f64,
 }
 
@@ -589,8 +591,10 @@ pub(crate) struct Chain {
     transfers: Vec<Transfer>,
     /// `ln |det P|` of each link. The first Dirichlet entry is zero.
     pivot_logs: Ends<Vec<f64>>,
-    pivot_errors: Vec<f64>,
+    /// `ln |det K_oi|` of each link.
     coupling_logs: Vec<f64>,
+    /// First-order roundoff bound of what each link adds to `ln |det Δ|`.
+    log_errors: Vec<f64>,
     /// Bound of `‖δΔ‖₂ / ‖Δ‖_F` after the first link.
     outer_error: f64,
 }
@@ -656,8 +660,8 @@ pub(crate) fn sweep(links: &[Link]) -> Result<Chain, SiError> {
             dirichlet: vec![0.0],
             neumann: vec![end.log_abs],
         },
-        pivot_errors: vec![neumann.log_error],
         coupling_logs: vec![first.coupling_log],
+        log_errors: vec![2.0 * first.coupling_error + neumann.log_error],
         outer_error,
     };
     chain.states.push(ChainState {
@@ -717,8 +721,9 @@ impl Chain {
         };
         self.pivot_logs.dirichlet.push(pivot_d.log_abs);
         self.pivot_logs.neumann.push(pivot_n.log_abs);
-        self.pivot_errors.push(d.log_error + n.log_error);
         self.coupling_logs.push(link.coupling_log);
+        self.log_errors
+            .push(2.0 * link.coupling_error + d.log_error + n.log_error);
         self.transfers.push(Transfer {
             dirichlet: d.transfer,
             neumann: own.is_some().then_some(n.transfer),
@@ -731,30 +736,19 @@ impl Chain {
         Ok(())
     }
 
-    /// `ln |det P|` of the links up to `last`, for each outer end.
-    pub fn pivot_logs(&self, last: usize) -> Ends<&[f64]> {
-        Ends {
-            dirichlet: &self.pivot_logs.dirichlet[..=last],
-            neumann: &self.pivot_logs.neumann[..=last],
-        }
-    }
-
-    /// First-order roundoff bound of the sum of both pivot sequences up to
-    /// `last`.
-    pub fn pivot_error(&self, last: usize) -> f64 {
-        exact_sum_f64(&self.pivot_errors[..=last])
-    }
-
     /// `ln |det(−Δ)|` after link `last`, from
-    /// `det(−Δ) = Π (det K_oi)² / Π det P_N det P_D`.
-    pub fn log_abs_det_delta(&self, last: usize) -> f64 {
-        let pivots = self.pivot_logs(last);
+    /// `det(−Δ) = Π (det K_oi)² / Π det P_N det P_D`, and a first-order bound of
+    /// its roundoff.
+    pub fn log_abs_det_delta(&self, last: usize) -> (f64, f64) {
         let mut terms = Vec::with_capacity(4 * (last + 1));
-        for log in &self.coupling_logs[..=last] {
-            terms.extend([*log, *log]);
+        for link in 0..=last {
+            let coupling = self.coupling_logs[link];
+            let Ends { dirichlet, neumann } = &self.pivot_logs;
+            terms.extend([coupling, coupling, -dirichlet[link], -neumann[link]]);
         }
-        terms.extend(pivots.dirichlet.iter().chain(pivots.neumann).map(|v| -v));
-        exact_sum_f64(&terms)
+        let rounding = linalg::EPS * terms.iter().map(|term| term.abs()).sum::<f64>();
+        let error = exact_sum_f64(&self.log_errors[..=last]);
+        (exact_sum_f64(&terms), error + rounding)
     }
 
     /// The panel's part of `V_Dᵀ Δ V_N` after link `last`.
@@ -1292,16 +1286,11 @@ mod tests {
         Ok(())
     }
 
-    /// `count` equal elements of constant curvature, and twice the coupling
-    /// bound of all of them: both conditions share the couplings.
-    fn uniform(kappa: f64, h: f64, count: usize) -> Result<(Chain, Vec<f64>), SiError> {
+    /// `count` equal elements of constant curvature.
+    fn uniform(kappa: f64, h: f64, count: usize) -> Result<Chain, SiError> {
         let element = element(16, h, 1, &|_| scalar(kappa))?;
         assert_eq!(element.bubble_negative, 0);
-        let chain = sweep(&vec![element.link(true); count])?;
-        let couplings = (1..=count)
-            .map(|n| 2.0 * n as f64 * element.coupling_error)
-            .collect();
-        Ok((chain, couplings))
+        sweep(&vec![element.link(true); count])
     }
 
     #[test]
@@ -1310,17 +1299,17 @@ mod tests {
         // `Λ_N − Λ_D = μ tanh μt − μ coth μt = −2μ / sinh 2μt`, here with one
         // decay length per element. It leaves binary64 after 372 of them.
         let (mu, count) = (2.0, 50_000);
-        let (chain, couplings) = uniform(mu * mu, 1.0 / mu, count)?;
+        let chain = uniform(mu * mu, 1.0 / mu, count)?;
         for last in [0, 9, 371, 999, 9_999, count - 1] {
             let exact = (2.0 * mu).ln() - log_sinh_positive(2.0 * (last + 1) as f64);
             let delta = &chain.states[last].delta;
             assert_eq!(delta.unit[[0, 0]], -1.0);
-            let bound = couplings[last] + chain.pivot_error(last);
+            let (log_det, bound) = chain.log_abs_det_delta(last);
             assert!(
                 bound < 1e-13 * (last + 1) as f64 + 1e-12,
                 "{last}: {bound:e}"
             );
-            for log in [delta.log_scale, chain.log_abs_det_delta(last)] {
+            for log in [delta.log_scale, log_det] {
                 assert!((log - exact).abs() <= bound, "{last}: {log} vs {exact}");
             }
         }
@@ -1335,7 +1324,7 @@ mod tests {
         // negative eigenvalues.
         for kappa in [7.3, 1.0, 1e-6, -0.4, -3.1, -7.7] {
             for h in [0.05, 0.31, 0.57] {
-                let (chain, couplings) = uniform(kappa, h, 90)?;
+                let chain = uniform(kappa, h, 90)?;
                 for last in [0, 1, 6, 29, 89] {
                     let omega = f64::abs(kappa).sqrt();
                     let x = omega * h * (last + 1) as f64;
@@ -1350,11 +1339,10 @@ mod tests {
                             (turns.floor() as usize, (turns + 0.5).floor() as usize),
                         )
                     };
-                    let logs = chain.pivot_logs(last);
                     let coupling: f64 = chain.coupling_logs[..=last].iter().sum();
-                    let found = [logs.dirichlet, logs.neumann]
-                        .map(|logs| logs.iter().sum::<f64>() - coupling);
-                    let bound = couplings[last] + chain.pivot_error(last);
+                    let found = [&chain.pivot_logs.dirichlet, &chain.pivot_logs.neumann]
+                        .map(|logs| logs[..=last].iter().sum::<f64>() - coupling);
+                    let (_, bound) = chain.log_abs_det_delta(last);
                     let error = (found[0] - dirichlet).abs() + (found[1] - neumann).abs();
                     assert!(
                         error <= bound && bound < 1e-8,
@@ -1433,7 +1421,7 @@ mod tests {
                     let resolved = resolve(&-state.delta.value(), DtnStage::Pivot)?;
                     (resolved.negative, resolved.log_abs)
                 };
-                assert!((chain.log_abs_det_delta(last) - log).abs() < 1e-9);
+                assert!((chain.log_abs_det_delta(last).0 - log).abs() < 1e-9);
                 let pivots = state.negative.dirichlet + state.negative.neumann;
                 assert_eq!(negative % 2, pivots % 2);
             }

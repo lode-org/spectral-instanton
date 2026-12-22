@@ -48,9 +48,10 @@
 //! ```
 //!
 //! `N = ∫₀ᵀ ΨᵀΨ` is the norm of a sector's zero modes and `G` the Gram matrix
-//! of their values at `τ*`, for the kink of its part off `R`. No reference
-//! operator enters, and no determinant of the eliminated bubbles, whose
-//! Galerkin value converges only algebraically in the degree.
+//! of their values at `τ*`, for the kink of its part off `R`. In the product
+//! `D_B D_C` the pivots and couplings of a panel are `1 / |det Δ|` of that panel.
+//! No reference operator enters, and no determinant of the eliminated bubbles,
+//! whose Galerkin value converges only algebraically in the degree.
 //!
 //! # Error bar
 //!
@@ -943,10 +944,7 @@ where
             .map(|e| e.link(false))
             .collect();
         let (left, right) = (sweep(&left)?, sweep(&right)?);
-        // Both sectors share the elements' interiors and the free directions.
-        let mut shared: Vec<f64> = elements.iter().map(|e| -2.0 * e.coupling_log).collect();
-        shared.push(2.0 * problem.free as f64 * (0.5 * problem.beta).ln());
-        let shared_error = 2.0 * elements.iter().map(|e| e.coupling_error).sum::<f64>();
+        let free = 2.0 * problem.free as f64 * (0.5 * problem.beta).ln();
         let bubble_negative = elements.iter().map(|e| e.bubble_negative).sum::<usize>();
         let unresolved = elements.iter().map(|e| e.unresolved).sum::<f64>();
 
@@ -962,17 +960,16 @@ where
                 },
             };
             let matched = match_sectors(&at, norms, &path)?;
-            let mut terms = shared.clone();
-            terms.extend([matched.dirichlet_log, matched.neumann_log]);
-            let mut roundoff = shared_error + matched.roundoff;
+            let mut terms = vec![free, matched.dirichlet_log, matched.neumann_log];
+            let mut roundoff = matched.roundoff;
             let mut pivots = Ends {
                 dirichlet: 0,
                 neumann: 0,
             };
             for (chain, last) in at.sides {
-                let logs = chain.pivot_logs(last);
-                terms.extend(logs.dirichlet.iter().chain(logs.neumann));
-                roundoff += chain.pivot_error(last);
+                let (log_delta, error) = chain.log_abs_det_delta(last);
+                terms.push(-log_delta);
+                roundoff += error;
                 let negative = &chain.states[last].negative;
                 pivots.dirichlet += negative.dirichlet;
                 pivots.neumann += negative.neumann;
@@ -1226,6 +1223,7 @@ mod tests {
             oi: root,
             ii: lambda,
             coupling_log: 0.0,
+            coupling_error: 0.0,
             roundoff: 0.0,
         }])
     }

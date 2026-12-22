@@ -78,6 +78,7 @@ use crate::chirp::ChirpGrid;
 use crate::error::{GoldenRefusal, SectorRefusal, SiError};
 use crate::linalg;
 use crate::pes::Pes;
+use crate::two_word::{logarithm, quotient};
 use std::collections::{HashMap, VecDeque};
 use twofloat::TwoFloat;
 
@@ -906,9 +907,9 @@ fn log_abs_det_precise(mut a: Vec<TwoFloat>, n: usize) -> Result<TwoFloat, SiErr
             }
         }
         let diagonal = a[column * n + column];
-        log_abs += diagonal.abs().ln();
+        log_abs += logarithm(diagonal.abs());
         for row in (column + 1)..n {
-            let factor = a[row * n + column] / diagonal;
+            let factor = quotient(a[row * n + column], diagonal);
             for entry in (column + 1)..n {
                 a[row * n + entry] = a[row * n + entry] - factor * a[column * n + entry];
             }
@@ -948,10 +949,10 @@ fn orthonormalise_precise(
                 "a propagated fluctuation column collapsed",
             ));
         }
-        log_det = log_det + norm.ln();
+        log_det = log_det + logarithm(norm);
         for a in 0..top[j].len() {
-            top[j][a] = top[j][a] / norm;
-            bottom[j][a] = bottom[j][a] / norm;
+            top[j][a] = quotient(top[j][a], norm);
+            bottom[j][a] = quotient(bottom[j][a], norm);
         }
     }
     Ok(log_det)
@@ -1042,10 +1043,10 @@ fn orthonormalise_triple(
                 "a propagated fluctuation column collapsed",
             ));
         }
-        log_det += norm.ln();
+        log_det += logarithm(norm);
         for a in 0..top[j].len() {
-            top[j][a] /= norm;
-            bottom[j][a] /= norm;
+            top[j][a] = quotient(top[j][a], norm);
+            bottom[j][a] = quotient(bottom[j][a], norm);
         }
         absorb_inverse_norm(aux, aux_log, j, norm)?;
     }
@@ -1136,7 +1137,7 @@ fn absorb_inverse_norm(
     let predicted = max_abs / norm_f;
     if aux_log[j] == 0.0 && (1.0e-200..=1.0e200).contains(&predicted) {
         for value in &mut aux[j] {
-            *value /= norm;
+            *value = quotient(*value, norm);
         }
         return Ok(());
     }
@@ -1149,9 +1150,8 @@ fn absorb_inverse_norm(
         return Err(SiError::runtime("the inverse-growth scale overflowed"));
     }
     if aux_log[j] == 0.0 {
-        let factor = TwoFloat::from(max_abs);
         for value in &mut aux[j] {
-            *value /= factor;
+            *value /= max_abs;
             if !precise(*value).is_finite() {
                 return Err(SiError::runtime("the inverse-growth column was not finite"));
             }
@@ -1262,11 +1262,11 @@ fn orthonormalise_quad(
                 "a propagated fluctuation column collapsed",
             ));
         }
-        log_det += norm.ln();
+        log_det += logarithm(norm);
         for a in 0..top[j].len() {
-            top[j][a] /= norm;
-            bottom[j][a] /= norm;
-            aux1[j][a] /= norm;
+            top[j][a] = quotient(top[j][a], norm);
+            bottom[j][a] = quotient(bottom[j][a], norm);
+            aux1[j][a] = quotient(aux1[j][a], norm);
         }
         absorb_inverse_norm(aux2, aux2_log, j, norm)?;
     }
@@ -1949,7 +1949,7 @@ where
             for a in 0..d {
                 let projected = (0..dim).fold(TwoFloat::from(0.0), |sum, i| {
                     sum + TwoFloat::from(basis[a * dim + i]) * y[i]
-                }) / TwoFloat::from(self.problem.masses[a].sqrt());
+                }) / self.problem.masses[a].sqrt();
                 high[a] = precise(projected);
                 low[a] = precise(projected - TwoFloat::from(high[a]));
             }
@@ -1964,7 +1964,7 @@ where
                 for a in 0..d {
                     *image_i += TwoFloat::from(basis[a * dim + i])
                         * (TwoFloat::from(hv_high[a]) + TwoFloat::from(hv_low[a]))
-                        / TwoFloat::from(self.problem.masses[a].sqrt());
+                        / self.problem.masses[a].sqrt();
                 }
             }
             out.push(image);
@@ -2550,7 +2550,7 @@ where
         for j in 0..y.len() {
             let mut col = vec![TwoFloat::from(0.0); dim];
             for i in 0..dim {
-                col[i] = (next[j][i] - block.prev[j][i]) / TwoFloat::from(2.0 * h);
+                col[i] = (next[j][i] - block.prev[j][i]) / (2.0 * h);
             }
             p.push(col);
         }
@@ -2754,7 +2754,7 @@ fn complement_precise(q: &[Vec<TwoFloat>], dim: usize) -> Result<Vec<TwoFloat>, 
         }
         let norm = norm2.sqrt();
         for value in &mut column {
-            *value = *value / norm;
+            *value = quotient(*value, norm);
         }
         basis.push(column.clone());
         columns.push(column);
@@ -2855,7 +2855,7 @@ fn solve_precise(
         }
         let diagonal = a[column * n + column];
         for row in (column + 1)..n {
-            let factor = a[row * n + column] / diagonal;
+            let factor = quotient(a[row * n + column], diagonal);
             if !precise(factor).is_finite() {
                 return Err(SiError::runtime(
                     "the Dirichlet-Neumann solve produced a non-finite value",
@@ -2890,7 +2890,7 @@ fn solve_precise(
                 ));
             }
         }
-        x[row] = s / a[row * n + row];
+        x[row] = quotient(s, a[row * n + row]);
         if !precise(x[row]).is_finite() {
             return Err(SiError::runtime(
                 "the Dirichlet-Neumann solve produced a non-finite value",
@@ -3422,7 +3422,7 @@ where
                 "the matched Wronskian lost a nonzero direction",
             ));
         }
-        magnitude.ln()
+        logarithm(magnitude)
     } else if problem.precise {
         log_abs_det_precise(a, kept)?
     } else {
@@ -3581,7 +3581,7 @@ where
                 "the matched Wronskian lost a nonzero direction",
             ));
         }
-        magnitude.ln()
+        logarithm(magnitude)
     } else if problem.precise {
         log_abs_det_precise(a, kept)?
     } else {
@@ -4217,7 +4217,7 @@ fn schur_estimate(
     propagated: f64,
     extra: f64,
 ) -> Result<FjSchur, SiError> {
-    let value = precise(numerator / denominator);
+    let value = precise(quotient(numerator, denominator));
     if !value.is_finite() {
         return Err(SiError::runtime(
             "Fairgrieve-Jepson kink Schur complement was not finite",
@@ -5532,7 +5532,8 @@ where
             table.push(value);
             let top = table.len() - 1;
             for i in (0..top).rev() {
-                table[i] = table[i + 1] + (table[i + 1] - table[i]) * h2[top] / (h2[i] - h2[top]);
+                let correction = (table[i + 1] - table[i]) * h2[top];
+                table[i] = table[i + 1] + quotient(correction, h2[i] - h2[top]);
             }
             if let Some(previous) = previous {
                 // The gap between successive diagonal extrapolants is the error
@@ -9015,42 +9016,53 @@ mod tests {
             .collect()
     }
 
-    fn pin_schur(label: &str, got: &FjSchur, value_bits: u64, error_bits: u64, exact_radius: bool) {
-        assert_eq!(
-            got.value.to_bits(),
-            value_bits,
-            "{label} value {:.17e} bits {:#x}",
+    /// One nodal quotient in 50-digit arithmetic: the same binary64 data, frames
+    /// by Gram–Schmidt and blocks by the definitions above
+    /// [`fj_grid_kink_schur`].
+    struct ExactSchur {
+        value: f64,
+        /// The enclosure of [`schur_estimate`] without its last term, the
+        /// rounding of the quotient.
+        radius: f64,
+        /// Order and condition number of the block that borders the kink.
+        border: (usize, f64),
+    }
+
+    /// Compare a quotient and its enclosure with exact arithmetic.
+    ///
+    /// *Value.* Everything before the last division carries two words, so the
+    /// numerator and the denominator are exact to the operation count times
+    /// `2⁻¹⁰⁴`, far below the last place of a binary64. The quotient is then
+    /// rounded once, and so is the decimal reference, by half a last place
+    /// each: together at most `ε |value|`.
+    ///
+    /// *Radius.* It is built from nonnegative numbers by at most `32 dim³`
+    /// sums, products and quotients, which leaves a relative error of `γ` of
+    /// that count. The one difference in it is the lower bound on the smallest
+    /// singular value of the border, `σ_min − γ_{32 n²} ‖M₀₀‖_F`. The
+    /// decomposition may move `σ_min` by its backward error, the subtracted
+    /// term itself, hence by a fraction `√n κ(M₀₀) γ_{32 n²}`. The rounding of
+    /// the quotient adds up to half a last place of the value.
+    fn assert_schur(label: &str, got: &FjSchur, dim: usize, exact: ExactSchur) {
+        let miss = (got.value - exact.value).abs();
+        assert!(
+            miss <= f64::EPSILON * exact.value.abs() && miss <= got.abs_error,
+            "{label} value {:e} against {:e}",
             got.value,
-            got.value.to_bits()
+            exact.value
         );
-        // `error_bits` is the OpenBLAS directed-rounding radius. Exact
-        // equality is the pin wherever Netlib reproduces that word (0 ulps
-        // on dim1, dim3, dim2-r1, and dim2). dim4-rot is the exception:
-        // Netlib's directed radius is `0x3d89_c9ca_4822_6b48`, three ulps
-        // above the OpenBLAS pin `0x3d89_c9ca_4822_6b45`. Three is that
-        // exact gap, so the window is three rather than four. It is
-        // one-sided (`got >= pin` and `got - pin <= 3`). Round-to-nearest
-        // sits eight ulps below the pin on OpenBLAS and four below it on
-        // Netlib; a symmetric eight-ulp check would accept those words.
-        if exact_radius {
-            assert_eq!(
-                got.abs_error.to_bits(),
-                error_bits,
-                "{label} radius {:.17e} bits {:#x}",
-                got.abs_error,
-                got.abs_error.to_bits()
-            );
-        } else {
-            let got_bits = got.abs_error.to_bits();
-            let gap = got_bits.wrapping_sub(error_bits);
-            assert!(
-                got_bits >= error_bits && gap <= 3,
-                "{label} radius {:.17e} bits {:#x} pin {:#x} one-sided gap {gap} ulps",
-                got.abs_error,
-                got_bits,
-                error_bits
-            );
-        }
+        let (n, condition) = exact.border;
+        let share = rounding_gamma(32 * dim.pow(3)).expect("few operations")
+            + (n as f64).sqrt() * condition * rounding_gamma(32 * n * n).expect("few operations");
+        let excess = got.abs_error - exact.radius;
+        assert!(
+            excess >= -share * exact.radius
+                && excess <= share * exact.radius + 0.5 * f64::EPSILON * exact.value.abs(),
+            "{label} radius {:e} against {:e}, relative {:e}",
+            got.abs_error,
+            exact.radius,
+            excess / exact.radius
+        );
     }
 
     /// One-dimensional nodal quotient of the drift–kick–drift map.
@@ -9098,7 +9110,7 @@ mod tests {
     }
 
     #[test]
-    fn fj_grid_kink_schur_pins_curved_transverse_and_rotational_quotients() {
+    fn fj_grid_kink_schur_agrees_with_curved_quotients_in_fifty_digits() {
         let one = fj_grid_kink_schur(
             &[0.25, 0.5],
             &[vec![0.4], vec![-0.2]],
@@ -9109,12 +9121,15 @@ mod tests {
             None,
         )
         .expect("one-mode curved Schur");
-        pin_schur(
+        assert_schur(
             "dim1",
             &one,
-            0xbfdf_8fd4_9109_96b8,
-            0x3d22_b3e8_d113_0d0a,
-            true,
+            1,
+            ExactSchur {
+                value: -0.493_153_707_159_176_45,
+                radius: 3.321_579_831_580_434e-14,
+                border: (0, 1.0),
+            },
         );
         let oracle = independent_one_mode_node_quotient(&[0.25, 0.5], &[0.4, -0.2]);
         assert!(
@@ -9137,12 +9152,15 @@ mod tests {
             None,
         )
         .expect("three-mode transverse Schur");
-        pin_schur(
+        assert_schur(
             "dim3",
             &transverse,
-            0xbf84_ea0a_7390_eb78,
-            0x3d63_1b68_5583_50a4,
-            true,
+            3,
+            ExactSchur {
+                value: -0.010_212_022_449_299_173,
+                radius: 5.429_783_328_394_128e-13,
+                border: (2, 7.792),
+            },
         );
 
         let rotated = fj_grid_kink_schur(
@@ -9159,12 +9177,15 @@ mod tests {
             Some((&[0.2, -0.5, 0.7, 0.1], &[0.3, 0.4, -0.2, 0.8], 1)),
         )
         .expect("four-mode rotational Schur");
-        pin_schur(
+        assert_schur(
             "dim4-rot",
             &rotated,
-            0xbfe8_30a0_fc63_c526,
-            0x3d89_c9ca_4822_6b45,
-            false,
+            4,
+            ExactSchur {
+                value: -0.755_936_139_057_812_9,
+                radius: 2.930_950_810_958_04e-12,
+                border: (2, 177.97),
+            },
         );
 
         let boundary = fj_grid_kink_schur(
@@ -9177,12 +9198,15 @@ mod tests {
             Some((&[0.4, -0.7], &[0.2, 0.5], 1)),
         )
         .expect("a rotational count one below the dimension is inside the block");
-        pin_schur(
+        assert_schur(
             "dim2-r1",
             &boundary,
-            0xbfe8_e65b_3965_05f5,
-            0x3d45_fde1_9442_c9e2,
-            true,
+            2,
+            ExactSchur {
+                value: -0.778_119_670_962_210_9,
+                radius: 1.562_376_929_775_259e-13,
+                border: (0, 1.0),
+            },
         );
 
         let absent = fj_grid_kink_schur(
@@ -9195,12 +9219,15 @@ mod tests {
             None,
         )
         .expect("no rotation");
-        pin_schur(
+        assert_schur(
             "dim2",
             &absent,
-            0x3f55_3801_bbb9_ce01,
-            0x3d4c_e617_d31f_c052,
-            true,
+            2,
+            ExactSchur {
+                value: 0.001_295_091_335_944_805_3,
+                radius: 2.053_289_179_764_508e-13,
+                border: (1, 1.0),
+            },
         );
         let empty_rotation = fj_grid_kink_schur(
             &[0.2, 0.3],

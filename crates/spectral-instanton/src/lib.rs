@@ -227,6 +227,7 @@ mod inertia;
 mod linalg;
 pub use linalg::solve as dense_solve;
 mod log_domain;
+mod two_word;
 mod fdjet;
 mod metrics;
 mod net_saddle;

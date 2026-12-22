@@ -322,8 +322,8 @@ pub use hill::{
     SignedCorePerturbationBound, LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
 };
 pub use ward::{
-    ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_rigid_basis, FiniteDiffStencil,
-    WardHessian, WardRigidBasis,
+    ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_project_hessian,
+    ward_rigid_basis, FiniteDiffStencil, WardHessian, WardRigidBasis,
 };
 pub use prefactor_cert::{
     build_clustered_half_period_edges, certify_gy_clustered_prefactor, certify_hill_prefactor,

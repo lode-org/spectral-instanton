@@ -77,10 +77,16 @@ from the tolerance: the effect of the dropped couplings on `ln|det|` is bounded
 by a tenth of it, and the bound is part of `HillRatio::third_order`.
 `HillRatio::sectors` reports the work.
 
-For translation-invariant molecular surfaces, `hill_log_ratio_bordered_translation_tail`
-strips the three kinetic-only translation channels from exterior Fourier
-harmonics via an atom-space Householder reflector while leaving the finite
-bordered determinant and free normalization unchanged.
+A border that holds rigid motions beside the phase mode (`n_remove` above one)
+states that the surface is invariant under total translations.
+`hill_log_ratio_bordered` then strips the three kinetic-only translation
+channels from the exterior Fourier harmonics with an atom-space Householder
+reflector and leaves the finite bordered determinant and the free normalization
+unchanged. The mean curvature of a translation is rounding noise of either
+sign, and priced like a vibration it puts an infinite charge on every omitted
+harmonic. Pass the border of the phase mode alone when atoms are pinned or an
+external field acts; `hill_log_ratio_bordered_translation_tail` is the same
+ratio and refuses that border.
 `hill_bordered_core_perturbation_bound` returns a `SignedCorePerturbationBound`
 certifying the signed first-variation shift of the finite projected bordered
 core between two sampled mass-weighted Hessian orbits (refusing when the

@@ -2171,6 +2171,11 @@ fn select_modes(
     }
     match passed {
         Some(i) => Ok(tried.swap_remove(i)),
+        // The harmonics that a finer grid adds carry rounding noise at least,
+        // so a curvature at a pole keeps its infinite price on every grid.
+        None if suffix[mode_limit - 1].bubble.is_infinite() => Err(SiError::runtime(
+            "no Hill cutoff below the sample Nyquist index meets the tolerance: an omitted harmonic couples to a mean curvature at a Matsubara pole",
+        )),
         None => Err(SiError::coarse(
             "no Hill cutoff below the sample Nyquist index meets the tolerance",
         )),
@@ -2241,6 +2246,15 @@ pub(crate) fn hill_log_ratio_with_index<const EXPECTED_INDEX: usize>(
 
 /// Hill determinant with the time-translation mode removed by its analytic
 /// mass-weighted Fourier coefficients.
+///
+/// A border that holds more than the phase mode states that the surface is
+/// invariant under total translations. The three translations are then null
+/// vectors of every sampled Hessian, and the sums over the modes past the
+/// cutoff run in their orthogonal complement. What the samples hold on the
+/// translations is rounding noise, and a curvature at zero would put an
+/// infinite price on an omitted harmonic that couples to it. Do not pass such
+/// a border when an atom is pinned or an external field acts. The retained
+/// section and its normalization keep all coordinates.
 pub fn hill_log_ratio_bordered(
     w_samples: &[f64],
     nq: usize,
@@ -2262,13 +2276,12 @@ pub fn hill_log_ratio_bordered(
         modes,
         coupling_tail,
         logdet_tolerance(),
-        Some((coeff, k_count, masses, false)),
+        Some((coeff, k_count, masses)),
     )
 }
 
-/// Analytic border and exact translation reduction of the exterior sums.
-/// Use only when the PES is invariant under total translations.
-/// The finite bordered problem and its normalization are unchanged.
+/// [`hill_log_ratio_bordered`] with a rigid border: a border of the phase mode
+/// alone is refused.
 #[allow(clippy::too_many_arguments)]
 pub fn hill_log_ratio_bordered_translation_tail(
     w_samples: &[f64],
@@ -2287,16 +2300,17 @@ pub fn hill_log_ratio_bordered_translation_tail(
             "translation-reduced Hill requires a rigid border",
         ));
     }
-    hill_log_ratio_tol_impl::<1>(
+    hill_log_ratio_bordered(
         w_samples,
         nq,
         d,
         beta,
+        coeff,
+        k_count,
+        masses,
         n_remove,
         modes,
         coupling_tail,
-        logdet_tolerance(),
-        Some((coeff, k_count, masses, true)),
     )
 }
 
@@ -2639,14 +2653,18 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     modes: Option<usize>,
     coupling_tail: bool,
     eta: f64,
-    phase: Option<(&[f64], usize, &[f64], bool)>,
+    phase: Option<(&[f64], usize, &[f64])>,
 ) -> Result<HillRatio, SiError> {
     let hat = fft_axis0(w_samples, nq, d)?;
-    let reduced_hat = if let Some((_, _, masses, true)) = phase {
-        let _ = hill_border_motion(d, n_remove)?;
-        Some(translation_free_harmonics(&hat, masses, d, nq)?)
-    } else {
-        None
+    if phase.is_some_and(|(_, _, masses)| masses.len() != d) {
+        return Err(SiError::value("analytic phase mode dimensions"));
+    }
+    let reduced_hat = match phase {
+        Some((_, _, masses)) if n_remove > 1 => {
+            let _ = hill_border_motion(d, n_remove)?;
+            Some(translation_free_harmonics(&hat, masses, d, nq)?)
+        }
+        _ => None,
     };
     let tail_hat = reduced_hat.as_deref().unwrap_or(&hat);
     let dt = if reduced_hat.is_some() { d - 3 } else { d };
@@ -2659,19 +2677,7 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         None
     };
     let modes = modes.unwrap_or_else(|| selection.as_ref().unwrap().modes);
-    if phase.is_some_and(|(_, _, masses, _)| masses.len() != d) {
-        return Err(SiError::value("analytic phase mode dimensions"));
-    }
-    let section = hill_section(
-        &hat,
-        nq,
-        d,
-        beta,
-        n_remove,
-        modes,
-        phase.map(|(coeff, k_count, masses, _)| (coeff, k_count, masses)),
-        eta,
-    )?;
+    let section = hill_section(&hat, nq, d, beta, n_remove, modes, phase, eta)?;
     let mut logdet_inst = section.core.log_abs_det;
     let n_neg = section.core.negative;
     let free = section.free;
@@ -5043,25 +5049,99 @@ mod coalescing_and_translation_tail_tests {
         (w_samples, coeff, masses, k_count, beta)
     }
 
+    /// The translations of a free molecule are null vectors of every sampled
+    /// Hessian. Their measured curvature is rounding noise of either sign, and
+    /// a curvature at zero puts an infinite price on every omitted harmonic
+    /// that couples to it. The cutoff and the sums past it have to be those of
+    /// the six other channels on their own, in any orthonormal basis, and the
+    /// charge of that cutoff has to cover the longest section of the grid.
+    #[test]
+    fn the_cutoff_of_a_free_molecule_does_not_see_its_translations() {
+        let (nq, d, inner) = (128, 9, 6);
+        let (clean, _, masses, _, beta) = triatomic_orbit_fixture(nq, 0.0);
+        let total: f64 = masses.iter().step_by(3).sum();
+        let mut complement = vec![0.0; d * d];
+        for i in 0..d {
+            complement[i * d + i] = 1.0;
+            for j in (i % 3..d).step_by(3) {
+                complement[i * d + j] -= (masses[i] * masses[j]).sqrt() / total;
+            }
+        }
+        let (values, vectors) = linalg::eigh(&complement, d).expect("projector");
+        let kept: Vec<usize> = (0..d).filter(|&c| values[c] > 0.5).collect();
+        assert_eq!(kept.len(), inner);
+        let mut samples = vec![0.0; nq * inner * inner];
+        for (node, w) in clean.chunks_exact(d * d).enumerate() {
+            for (a, &column_a) in kept.iter().enumerate() {
+                for (b, &column_b) in kept.iter().enumerate() {
+                    samples[(node * inner + a) * inner + b] = (0..d * d)
+                        .map(|at| {
+                            let (i, j) = (at / d, at % d);
+                            vectors[i * d + column_a] * w[at] * vectors[j * d + column_b]
+                        })
+                        .sum();
+                }
+            }
+        }
+        let alone = |modes: Option<usize>| {
+            hill_log_ratio(&samples, nq, inner, beta, 0, modes, true).expect("six channels")
+        };
+        let (short, long) = (alone(None), alone(Some(nq / 4 - 1)));
+        assert!(short.modes < long.modes, "{}", short.modes);
+        let moved = (short.log_ratio - long.log_ratio).abs();
+        let charged = short.third_order.abs() + long.third_order.abs();
+        assert!(
+            moved <= charged + 1.0e-12,
+            "{} modes moved by {moved:e} against {charged:e}",
+            short.modes
+        );
+
+        for noise in [0.0, 1.0e-17, -1.0e-17] {
+            let (w, coeff, masses, k_count, beta) = triatomic_orbit_fixture(nq, noise);
+            let free =
+                hill_log_ratio_bordered(&w, nq, d, beta, &coeff, k_count, &masses, 7, None, true)
+                    .expect("a cutoff below the Nyquist index");
+            assert_eq!(free.modes, short.modes, "noise {noise}");
+            for (name, got, want) in [
+                ("tail", free.tail, short.tail),
+                ("coupling", free.coupling, short.coupling),
+                ("charge", free.third_order, short.third_order),
+            ] {
+                assert!(
+                    (got - want).abs() <= 1.0e-12,
+                    "{name} at noise {noise}: {got:e} against {want:e}"
+                );
+            }
+        }
+    }
+
+    /// A curvature at a Matsubara pole prices every omitted harmonic at
+    /// infinity. A finer grid only adds harmonics that carry rounding noise,
+    /// so the refusal must not ask for one.
+    #[test]
+    fn a_pole_is_not_reported_as_a_coarse_grid() {
+        let beta = 1.0;
+        let curvature = -(2.0 * PI).powi(2) * 64.0;
+        for nq in [64usize, 256, 1024] {
+            let samples = super::axis_cosine(nq, 1, &[curvature], 17, 0, 3.0e-2);
+            let refusal = hill_log_ratio_with_index::<5>(&samples, nq, 1, beta, 0, None, true)
+                .expect_err("an exact pole has no finite price");
+            assert!(matches!(refusal, SiError::Runtime(_)), "{nq}: {refusal:?}");
+        }
+        // A smooth curvature that the grid does not resolve still asks for more
+        // nodes.
+        let samples = super::axis_cosine(64, 1, &[30.0], 17, 0, 10.0);
+        let refusal = hill_log_ratio_with_index::<0>(&samples, 64, 1, beta, 0, None, true)
+            .expect_err("harmonic 17 lies past the longest section of 64 nodes");
+        assert!(matches!(refusal, SiError::Coarse(_)), "{refusal:?}");
+    }
+
     #[test]
     fn translation_tail_matches_clean_bordered_and_eliminates_translation_noise() {
         let nq = 64;
         let d = 9;
         let (w_clean, coeff, masses, k_count, beta) = triatomic_orbit_fixture(nq, 0.0);
         let (w_noisy, _, _, _, _) = triatomic_orbit_fixture(nq, 1.0e-8);
-        let base_clean = hill_log_ratio_bordered(
-            &w_clean,
-            nq,
-            d,
-            beta,
-            &coeff,
-            k_count,
-            &masses,
-            7,
-            Some(8),
-            true,
-        )
-        .expect("clean bordered");
         let red_clean = hill_log_ratio_bordered_translation_tail(
             &w_clean,
             nq,
@@ -5075,11 +5155,25 @@ mod coalescing_and_translation_tail_tests {
             true,
         )
         .expect("clean reduced");
+        // The same sums over all nine channels, translations included.
+        let hat = fft_axis0(&w_clean, nq, d).expect("harmonics");
+        let mean: Vec<f64> = blk_c(&hat, 0, d).iter().map(|z| z.re).collect();
+        let (omega, rot) = linalg::eigh(&sym_real(&mean, d), d).expect("mean curvatures");
+        let tail: f64 = omega.iter().map(|&om| sinh_tail(om, beta, 8)).sum();
+        let (_, shell, _) = vertex_shell(&hat, nq, d);
+        let every_lag = Some(nq / 2 - 1);
+        let coupling = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 8, every_lag, None)
+            .expect("pair sums")
+            + third_order(&hat, nq, &omega, &rot, beta, 8, shell);
         assert!(
-            (base_clean.raw - red_clean.raw).abs() < 1.0e-12,
-            "clean mismatch: {} vs {}",
-            base_clean.raw,
-            red_clean.raw
+            (red_clean.tail - tail).abs() < 1.0e-12,
+            "tail {} against {tail}",
+            red_clean.tail
+        );
+        assert!(
+            (red_clean.coupling - coupling).abs() < 1.0e-12,
+            "coupling {} against {coupling}",
+            red_clean.coupling
         );
         // Check 3 exact zeros sorted back into mean_eigenvalues.
         assert_eq!(red_clean.mean_eigenvalues.len(), d);

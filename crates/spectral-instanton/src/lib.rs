@@ -420,9 +420,8 @@ pub use gp_local::{
 };
 #[cfg(feature = "gpridge")]
 pub use gpridge::{
-    set_gpridge_fixed_refits, set_gpridge_training_window, DiabaticGpPes, DiabaticGpStats,
-    DiabaticGpTimers, GpAtomsSpec, GpCurvaturePes, GpStats, GpTimers, GprModelConfig, HillPolicy,
-    RefitPolicy,
+    set_gpridge_fixed_refits, set_gpridge_training_window, GpAtomsSpec, GpCurvaturePes, GpStats,
+    GpTimers, GprModelConfig, HillPolicy, RefitPolicy,
 };
 #[cfg(feature = "gpridge")]
 pub use pes::GpMeanPes;

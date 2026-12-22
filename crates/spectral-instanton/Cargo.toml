@@ -212,11 +212,6 @@ name = "si-hpc-scaling"
 path = "src/bin/si_hpc_scaling.rs"
 required-features = ["capnp-wire"]
 
-[[bin]]
-name = "si-c1-bench"
-path = "src/bin/si_c1_bench.rs"
-required-features = ["gpridge"]
-
 [[test]]
 name = "nq_max_cli"
 path = "tests/nq_max_cli.rs"

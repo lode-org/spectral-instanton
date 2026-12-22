@@ -71,6 +71,7 @@ pub use bordered::{
     central_difference_hessian, Anchor, AnchorBlockPreconditioner, AnchorRule, BorderedIteration,
     BorderedObserver, BorderedOperator, BorderedPreconditioner, BorderedSolver, Forcing, Restart,
 };
+mod dtn_chain;
 mod sector_dtn;
 pub use cold::{
     cold_asymptotic_ladder, cold_ladder, cold_ladder_checkpoint, cold_ladder_resume,

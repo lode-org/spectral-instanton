@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use maryada::{EnclosureOps, Interval, IntervalOps};
 use ndarray::Array1;
 use rgsaddle::{index_at, IndexCheck};
+use rgsafemath_core::{log_add_exp_certified, log_sinh_positive};
 use rustfft::num_complex::Complex;
 
 use crate::certified_math;
@@ -44,6 +45,8 @@ use crate::error::SiError;
 use crate::forcegate::RgpotGate;
 use crate::galerkin::{cc_grid, dealias_m};
 use crate::pes::Pes;
+use crate::log_domain::log_cosh;
+pub use crate::quantum_rate::eckart_exact_transmission;
 use crate::quantum_rate::{exact_eckart_rate, Eckart};
 use crate::spectral::KB_DEFAULT;
 use crate::surface::PesPoint;
@@ -249,46 +252,6 @@ fn kahan(sum: &mut f64, corr: &mut f64, term: f64) {
     let next = *sum + adjusted;
     *corr = (next - *sum) - adjusted;
     *sum = next;
-}
-
-fn log_cosh(value: f64) -> f64 {
-    let magnitude = value.abs();
-    magnitude + libm::log1p(libm::exp(-2.0 * magnitude)) - std::f64::consts::LN_2
-}
-
-fn log_add_exp(left: f64, right: f64) -> f64 {
-    let largest = left.max(right);
-    largest + libm::log(libm::exp(left - largest) + libm::exp(right - largest))
-}
-
-fn log_sinh_positive(value: f64) -> Result<f64, SiError> {
-    if !gt(value, 0.0) {
-        return Err(SiError::value("positive sinh argument"));
-    }
-    if gt(value, 1.0) {
-        Ok(value + libm::log1p(-libm::exp(-2.0 * value)) - std::f64::consts::LN_2)
-    } else {
-        Ok(libm::log(libm::sinh(value)))
-    }
-}
-
-/// Analytic Eckart transmission, the reference for the uniform connection.
-pub fn eckart_exact_transmission(barrier: &Eckart, energy: f64) -> Result<f64, SiError> {
-    if !gt(energy, 0.0) {
-        return Err(SiError::value("positive scattering energy"));
-    }
-    let alpha = barrier.opacity();
-    let wave = 2.0 * alpha * (energy / barrier.barrier).sqrt();
-    let shape = (4.0 * alpha * alpha - PI.powi(2)).sqrt();
-    let log_numerator = std::f64::consts::LN_2 + 2.0 * log_sinh_positive(0.5 * wave)?;
-    let log_denominator = log_add_exp(log_cosh(wave), log_cosh(shape));
-    let probability = libm::exp(log_numerator - log_denominator);
-    if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
-        return Err(SiError::runtime(
-            "Eckart transmission left the probability interval",
-        ));
-    }
-    Ok(probability)
 }
 
 fn roundoff_of(terms: usize, scale: f64) -> Result<f64, SiError> {
@@ -1295,10 +1258,10 @@ fn connection(w_floor: f64, w0: f64, w2: f64) -> Result<(f64, f64, f64, f64), Si
             "the uniform connection wave is not positive",
         ));
     }
-    let log_sinh = log_sinh_positive(gamma)?;
+    let log_sinh = log_sinh_positive(gamma);
     let log_cosh_phi = log_cosh(phi);
     let log_num = 2.0 * log_sinh;
-    let log_den = log_add_exp(log_num, 2.0 * log_cosh_phi);
+    let log_den = log_add_exp_certified(log_num, 2.0 * log_cosh_phi);
     let probability = libm::exp(log_num - log_den);
     if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
         return Err(SiError::runtime(
@@ -1358,8 +1321,8 @@ fn ln_quadratic(w_floor: f64, w0: f64, w2: f64) -> Result<f64, SiError> {
             "the quadratic connection wave is not positive",
         ));
     }
-    let log_num = 2.0 * log_sinh_positive(gamma)?;
-    let log_den = log_add_exp(log_num, 2.0 * log_cosh(phi));
+    let log_num = 2.0 * log_sinh_positive(gamma);
+    let log_den = log_add_exp_certified(log_num, 2.0 * log_cosh(phi));
     require_finite(log_num - log_den, "quadratic log transmission")
 }
 
@@ -1376,8 +1339,8 @@ fn ln_uniform(w_floor: f64, w0: f64, w2: f64) -> Result<f64, SiError> {
             "the uniform connection wave is not positive",
         ));
     }
-    let log_num = 2.0 * log_sinh_positive(gamma)?;
-    let log_den = log_add_exp(log_num, 2.0 * log_cosh(phi));
+    let log_num = 2.0 * log_sinh_positive(gamma);
+    let log_den = log_add_exp_certified(log_num, 2.0 * log_cosh(phi));
     require_finite(log_num - log_den, "uniform log transmission")
 }
 
@@ -2392,9 +2355,8 @@ fn comparison_log(w0: f64, w2: f64) -> Result<f64, ComparisonRefusal> {
     if !gt(phi, 0.0) {
         return Err(ComparisonRefusal::Parabolic { alpha });
     }
-    let log_num = 2.0
-        * log_sinh_positive(gamma).map_err(|_| ComparisonRefusal::NotFinite { what: "sinh" })?;
-    let log_den = log_add_exp(log_num, 2.0 * log_cosh(phi));
+    let log_num = 2.0 * log_sinh_positive(gamma);
+    let log_den = log_add_exp_certified(log_num, 2.0 * log_cosh(phi));
     let log_probability = log_num - log_den;
     if !log_probability.is_finite() {
         return Err(ComparisonRefusal::NotFinite {

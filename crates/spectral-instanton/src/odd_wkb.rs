@@ -62,9 +62,11 @@
 use std::fmt;
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
+use rgsafemath_core::{log_add_exp_certified, log_sinh_positive};
 use rustfft::num_complex::Complex;
 
 use crate::error::SiError;
+use crate::log_domain::{log_cosh, softplus};
 use crate::pes::{Pes, PesDeriv, TaylorRefusal};
 use crate::resurgence::{gk15, median_borel_pade, MedianSum, Refusal};
 
@@ -1088,27 +1090,6 @@ pub enum Connection {
     ExponentialTails { reactant: f64, product: f64 },
 }
 
-fn log_cosh(value: f64) -> f64 {
-    let magnitude = value.abs();
-    magnitude + (-2.0 * magnitude).exp().ln_1p() - std::f64::consts::LN_2
-}
-
-/// `ln sinh x` for `x > 0`; past the overflow of `sinh` the form
-/// `x + ln(1 - e^{-2x}) - ln 2`.
-fn log_sinh(value: f64) -> f64 {
-    let direct = value.sinh();
-    if direct.is_finite() {
-        direct.ln()
-    } else {
-        value + (-(-2.0 * value).exp()).ln_1p() - std::f64::consts::LN_2
-    }
-}
-
-fn log_add_exp(left: f64, right: f64) -> f64 {
-    let largest = left.max(right);
-    largest + ((left - largest).exp() + (right - largest).exp()).ln()
-}
-
 /// The reactant and product asymptotes of `V` along the line.
 #[derive(Debug, Clone, Copy)]
 pub struct Asymptotes {
@@ -1128,11 +1109,7 @@ fn log_transmission(
 ) -> Result<(f64, f64), OddRefusal> {
     match connection {
         Connection::Weber => {
-            let log = if phase > 0.0 {
-                -phase - (-phase).exp().ln_1p()
-            } else {
-                -phase.exp().ln_1p()
-            };
+            let log = -softplus(phase);
             let complement = if phase > 0.0 {
                 1.0 / (1.0 + (-phase).exp())
             } else {
@@ -1149,13 +1126,14 @@ fn log_transmission(
                 return Err(OddRefusal::Shape("the energy is below an asymptote"));
             }
             let t = ar + ap;
-            let numerator = std::f64::consts::LN_2 + log_sinh(ar) + log_sinh(ap);
+            let numerator =
+                std::f64::consts::LN_2 + log_sinh_positive(ar) + log_sinh_positive(ap);
             let shape = phase + t;
-            let denominator = log_add_exp(log_cosh(t), log_cosh(shape));
+            let denominator = log_add_exp_certified(log_cosh(t), log_cosh(shape));
             let derivative = if shape == 0.0 {
                 0.0
             } else {
-                -shape.signum() * (log_sinh(shape.abs()) - denominator).exp()
+                -shape.signum() * (log_sinh_positive(shape.abs()) - denominator).exp()
             };
             Ok((
                 finite(numerator - denominator, "ln P")?,

@@ -27,9 +27,11 @@ use crate::chirp::ChirpMap;
 use crate::cold::{cold_path, ColdPath, ColdSystem};
 use crate::error::SiError;
 use crate::golden::gauss_legendre;
+use crate::log_domain::softplus;
 use crate::pes::Pes;
 use crate::spectral::PI;
 use rgmin_laplace::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
+use rgsafemath_core::log_sum_exp_certified;
 
 /// Zero-parameter conformal/drift Padé-[1/1] second quantum period
 /// `W_2^dyn(E) = W_2(E) / [1 + max(0, W_{2,‡} - W_2(E))]`.
@@ -434,22 +436,6 @@ fn antiderivative(c: &[f64]) -> Vec<f64> {
     a
 }
 
-fn softplus(w: f64) -> f64 {
-    if w > 0.0 {
-        w + (-w).exp().ln_1p()
-    } else {
-        w.exp().ln_1p()
-    }
-}
-
-fn log_sum(terms: &[f64]) -> f64 {
-    let top = terms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    if !top.is_finite() {
-        return top;
-    }
-    top + terms.iter().map(|t| (t - top).exp()).sum::<f64>().ln()
-}
-
 /// Composite Gauss–Legendre nodes and log weights on `[a, b]`.
 fn panel_rule(a: f64, b: f64, panels: usize, rule: &crate::golden::Quad) -> Vec<(f64, f64)> {
     let width = (b - a) / panels as f64;
@@ -614,7 +600,7 @@ fn integrate(
             let de = clenshaw(&curves.ce, x);
             terms.push(lw - beta * de - softplus(w) + (-ex).ln());
         }
-        Ok(log_sum(&terms))
+        Ok(log_sum_exp_certified(&terms))
     };
     let w2_top = curves.w2(-1.0);
     let w2_slope = curves.w2_energy(-1.0);
@@ -665,10 +651,10 @@ fn integrate(
             terms.push(lw - u - softplus(w) - beta.ln());
         }
         terms.push(-top - beta.ln());
-        log_sum(&terms)
+        log_sum_exp_certified(&terms)
     };
     let log_i_of = |panels: usize, with_w2: bool| -> Result<f64, SiError> {
-        Ok(log_sum(&[
+        Ok(log_sum_exp_certified(&[
             below(panels, with_w2)?,
             above(panels, with_w2, 3),
         ]))

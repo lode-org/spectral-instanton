@@ -225,6 +225,7 @@ mod prefactor_cert;
 mod inertia;
 mod linalg;
 pub use linalg::solve as dense_solve;
+mod log_domain;
 mod fdjet;
 mod metrics;
 mod net_saddle;

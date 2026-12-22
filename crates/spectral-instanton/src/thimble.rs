@@ -76,6 +76,7 @@ use std::cmp::Ordering::{Equal, Greater, Less};
 use rustfft::num_complex::Complex64;
 
 use crate::error::{SiError, ThimbleRefusal};
+use crate::log_domain::softplus;
 use crate::spectral::PI;
 use gauss_jacobi_quad::{cc_project, clenshaw_curtis_panel};
 
@@ -651,14 +652,6 @@ impl Curve {
             phi: s.phi.map(|v| v.re),
             energy: s.energy.map(|v| v.re),
         }
-    }
-}
-
-fn softplus(x: f64) -> f64 {
-    if x > 0.0 {
-        x + (-x).exp().ln_1p()
-    } else {
-        x.exp().ln_1p()
     }
 }
 

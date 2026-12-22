@@ -28,6 +28,7 @@ use crate::linalg::eigh;
 use crate::pes::Pes;
 use crate::spectral::fluctuation_samples;
 use rgmin_laplace::laplace_quad::psis_smooth_log_weights;
+use rgsafemath_core::log_sum_exp_certified;
 use std::f64::consts::PI;
 
 /// Result of [`anharmonic_fluctuation_factor`].
@@ -91,11 +92,7 @@ impl Xoshiro {
 }
 
 fn log_mean_exp(v: &[f64]) -> f64 {
-    let m = v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    if !m.is_finite() {
-        return f64::NEG_INFINITY;
-    }
-    m + (v.iter().map(|x| (x - m).exp()).sum::<f64>() / v.len() as f64).ln()
+    log_sum_exp_certified(v) - (v.len() as f64).ln()
 }
 
 /// The second variation about a path, diagonalized, with what a draw needs.

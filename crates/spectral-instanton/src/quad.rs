@@ -51,7 +51,11 @@ pub fn legendre_p_and_deriv(n: usize, x: f64) -> (f64, f64) {
     }
     let nf = n as f64;
     let deriv = if (1.0 - x * x).abs() < 1e-14 {
-        let sign = if x < 0.0 && n % 2 == 0 { -1.0 } else { 1.0 };
+        let sign = if x < 0.0 && n.is_multiple_of(2) {
+            -1.0
+        } else {
+            1.0
+        };
         0.5 * nf * (nf + 1.0) * sign
     } else {
         nf * (p_prev - x * p_curr) / (1.0 - x * x)
@@ -73,7 +77,7 @@ pub fn lobatto_shapes_at(degree: usize, xi: f64) -> Result<LobattoShapes, SiErro
     if degree < 1 {
         return Err(SiError::value("Lobatto shape degree must be at least 1"));
     }
-    if !xi.is_finite() || xi < -1.0 - 1e-14 || xi > 1.0 + 1e-14 {
+    if !(-1.0 - 1e-14..=1.0 + 1e-14).contains(&xi) {
         return Err(SiError::value("Lobatto coordinate xi must lie in [-1, 1]"));
     }
     let xi = xi.clamp(-1.0, 1.0);
@@ -412,8 +416,7 @@ fn gauss_jacobi_golub_welsch(n: usize, alpha: f64, beta: f64) -> Result<Quadratu
     }
     let (nodes, vecs) = crate::linalg::eigh(&jmat, n)?;
     let mut weights = Vec::with_capacity(n);
-    for k in 0..n {
-        let v0 = vecs[k];
+    for v0 in &vecs[..n] {
         weights.push(mu0 * v0 * v0);
     }
     validate_rule(nodes, weights, n, mu0, false)

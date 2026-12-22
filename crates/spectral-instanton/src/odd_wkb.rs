@@ -1126,8 +1126,7 @@ fn log_transmission(
                 return Err(OddRefusal::Shape("the energy is below an asymptote"));
             }
             let t = ar + ap;
-            let numerator =
-                std::f64::consts::LN_2 + log_sinh_positive(ar) + log_sinh_positive(ap);
+            let numerator = std::f64::consts::LN_2 + log_sinh_positive(ar) + log_sinh_positive(ap);
             let shape = phase + t;
             let denominator = log_add_exp_certified(log_cosh(t), log_cosh(shape));
             let derivative = if shape == 0.0 {

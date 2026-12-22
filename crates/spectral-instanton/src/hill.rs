@@ -8,6 +8,7 @@
 use rustfft::num_complex::Complex;
 
 use crate::error::{PrefactorRefusal, SiError};
+use crate::hill_band::{hill_core_determinant, HillCore, HillCoreDeterminant, HillSectorWork};
 use crate::linalg::{self, EPS};
 
 fn prefactor_invalid(detail: &'static str) -> SiError {
@@ -83,7 +84,13 @@ pub struct HillRatio {
     pub logdet_inst: f64,
     pub tail: f64,
     pub coupling: f64,
+    /// Error budget of the log-determinant, charged by its magnitude: the
+    /// omitted terms of the tail and the bound on the couplings the bordered
+    /// core drops. The sign is that of the third-order diagram.
     pub third_order: f64,
+    /// How the bordered core was factored, one entry per parity sector. Empty
+    /// for the unbordered matrix, which is diagonalized.
+    pub sectors: Vec<HillSectorWork>,
 }
 
 /// System-derived low-rank and low-frequency diagnostics for an opt-in Hill
@@ -108,7 +115,11 @@ pub struct HillLowRankAudit {
     pub mean_eigenvalues: Vec<f64>,
 }
 
-fn fft_axis0(w: &[f64], nq: usize, d: usize) -> Result<Vec<Complex<f64>>, crate::error::SiError> {
+pub(crate) fn fft_axis0(
+    w: &[f64],
+    nq: usize,
+    d: usize,
+) -> Result<Vec<Complex<f64>>, crate::error::SiError> {
     let mut hat = vec![Complex::new(0.0, 0.0); nq * d * d];
     let mut buf = vec![Complex::new(0.0, 0.0); nq];
     let scale = nq as f64;
@@ -1315,7 +1326,11 @@ fn slice_cos(d: usize, k: usize) -> usize {
     }
 }
 
-fn orthonormalize_kernel(vectors: &mut [f64], rows: usize, rank: usize) -> Result<(), SiError> {
+pub(crate) fn orthonormalize_kernel(
+    vectors: &mut [f64],
+    rows: usize,
+    rank: usize,
+) -> Result<(), SiError> {
     for column in 0..rank {
         for _ in 0..2 {
             for previous in 0..column {
@@ -1374,7 +1389,7 @@ pub(crate) fn hill_border_motion(
     ))
 }
 
-fn analytic_kernel_vectors(
+pub(crate) fn analytic_kernel_vectors(
     coeff: &[f64],
     k_count: usize,
     masses: &[f64],
@@ -1458,7 +1473,7 @@ fn analytic_kernel_vectors(
     Ok((vectors, rank))
 }
 
-fn real_hill_matrix(
+pub(crate) fn real_hill_matrix(
     re: &[f64],
     im: &[f64],
     nq: usize,
@@ -2627,12 +2642,6 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     phase: Option<(&[f64], usize, &[f64], bool)>,
 ) -> Result<HillRatio, SiError> {
     let hat = fft_axis0(w_samples, nq, d)?;
-    let mut re = vec![0.0; nq * d * d];
-    let mut im = vec![0.0; nq * d * d];
-    for i in 0..hat.len() {
-        re[i] = hat[i].re;
-        im[i] = hat[i].im;
-    }
     let reduced_hat = if let Some((_, _, masses, true)) = phase {
         let _ = hill_border_motion(d, n_remove)?;
         Some(translation_free_harmonics(&hat, masses, d, nq)?)
@@ -2650,31 +2659,22 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         None
     };
     let modes = modes.unwrap_or_else(|| selection.as_ref().unwrap().modes);
-    if modes < 2 || 4 * modes >= nq {
-        return Err(SiError::coarse(
-            "quadrature grid is too coarse for a Hill section",
-        ));
+    if phase.is_some_and(|(_, _, masses, _)| masses.len() != d) {
+        return Err(SiError::value("analytic phase mode dimensions"));
     }
-    let band = 2 * modes;
-    let real = real_hill_matrix(&re, &im, nq, d, beta, modes, band);
-    let nmat = d * (2 * modes + 1);
-    let (mut logdet_inst, n_neg, dropped) = if let Some((coeff, k_count, masses, _)) = phase {
-        if d != masses.len() {
-            return Err(SiError::value("analytic phase mode dimensions"));
-        }
-        let (vectors, rank) =
-            analytic_kernel_vectors(coeff, k_count, masses, beta, modes, n_remove)?;
-        let (logabs, negative) = linalg::bordered_primed_logabs(&real, nmat, &vectors, rank)?;
-        (logabs, negative, Vec::new())
-    } else {
-        linalg::primed_logabs(&real, nmat, n_remove)?
-    };
-    let mut free = 0.0;
-    for k in 1..=modes {
-        let nu2 = (2.0 * PI * k as f64 / beta).powi(2);
-        free += 2.0 * nu2.ln();
-    }
-    free *= d as f64;
+    let section = hill_section(
+        &hat,
+        nq,
+        d,
+        beta,
+        n_remove,
+        modes,
+        phase.map(|(coeff, k_count, masses, _)| (coeff, k_count, masses)),
+        eta,
+    )?;
+    let mut logdet_inst = section.core.log_abs_det;
+    let n_neg = section.core.negative;
+    let free = section.free;
     let mut tail = 0.0;
     for &om in &omega {
         tail += sinh_tail(om, beta, modes);
@@ -2708,6 +2708,8 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
             coupling += third;
         }
     }
+    // Callers charge the magnitude, so the couplings the core drops add to it.
+    third = (third.abs() + section.core.dropped).copysign(third);
     logdet_inst += coupling;
     let log_ratio = logdet_inst - free + tail;
     let raw = -0.5 * log_ratio - (d as f64 - n_remove as f64) * beta.ln();
@@ -2724,12 +2726,13 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         raw,
         modes,
         n_negative_kept: n_neg,
-        dropped_abs: dropped,
+        dropped_abs: section.removed,
         mean_eigenvalues: omega,
         logdet_inst,
         tail,
         coupling,
         third_order: third,
+        sectors: section.core.sectors,
     })
 }
 
@@ -2847,8 +2850,10 @@ pub fn hill_low_rank_audit(
 }
 
 /// Inspect the Hill cutoff, matrix footprint, and (optionally) the dense
-/// spectrum without forcing a full `bordered_primed_logabs` allocation when
-/// `compute_spectrum` is false.
+/// spectrum. No dense matrix is formed when `compute_spectrum` is false.
+///
+/// The byte counts are those of the whole matrix with its border. The bordered
+/// determinant itself eliminates the high modes in a band and needs less.
 pub fn hill_matrix_audit(
     w_samples: &[f64],
     nq: usize,
@@ -2907,7 +2912,7 @@ pub fn hill_matrix_audit(
         .checked_mul(bordered_dim)
         .and_then(|entries| entries.checked_mul(elem))
         .ok_or_else(|| SiError::runtime("bordered matrix byte count overflowed"))?;
-    // `real_hill_matrix` + `bordered` + LAPACK column-major `acol` inside `ldl_logabs_inertia`.
+    // The matrix, its bordered copy, and the column-major copy LAPACK factors.
     let bordered_peak_bytes = matrix_bytes
         .checked_add(bordered_bytes)
         .and_then(|total| total.checked_add(bordered_bytes))
@@ -3131,7 +3136,8 @@ pub struct HarmonicTailHillRatio {
     pub total_tail_shift: f64,
     /// Perturbative (non-exact-harmonic) shift in `raw`: `-0.5 * (first + coupling)`.
     pub perturbative_tail_shift: f64,
-    /// Estimated magnitude of the leading omitted tail term in `raw`.
+    /// Estimated magnitude of the leading omitted tail term in `raw`, plus
+    /// the bound on the couplings the bordered core drops.
     pub tail_remainder_estimate: f64,
 }
 
@@ -3173,11 +3179,25 @@ fn exterior_zero_mode_matrix(
     Ok(ext)
 }
 
-/// Core bordered-or-unbordered Hill section from precomputed Fourier blocks `hat`.
+/// The section of the Hill operator below the mode cutoff.
+struct HillSection {
+    core: HillCoreDeterminant,
+    /// Logarithm of the free Matsubara product over the same modes.
+    free: f64,
+    /// Eigenvalues removed from the unbordered matrix.
+    removed: Vec<f64>,
+}
+
+/// Log-determinant and inertia of the section from its Fourier blocks `hat`.
 ///
 /// `hat` has length `nq * d * d` (periodic DFT convention: index `n` holds
-/// `1/beta * integral_0^beta W(tau) exp(-2 pi i n tau / beta) dtau`).
-pub(crate) fn hill_core_from_fourier(
+/// `1/beta * integral_0^beta W(tau) exp(-2 pi i n tau / beta) dtau`). With
+/// `phase` the kernel is bordered by its analytic vectors and the core is
+/// eliminated in a band, with an error of at most a tenth of `eta` from the
+/// couplings that drops. Without it the `n_remove` eigenvalues nearest zero
+/// are removed, which takes the whole spectrum.
+#[allow(clippy::too_many_arguments)]
+fn hill_section(
     hat: &[Complex<f64>],
     nq: usize,
     d: usize,
@@ -3185,7 +3205,8 @@ pub(crate) fn hill_core_from_fourier(
     n_remove: usize,
     modes: usize,
     phase: Option<(&[f64], usize, &[f64])>,
-) -> Result<(f64, f64, usize), SiError> {
+    eta: f64,
+) -> Result<HillSection, SiError> {
     if nq == 0 || d == 0 || hat.len() != nq * d * d {
         return Err(prefactor_invalid("Hill Fourier block dimensions"));
     }
@@ -3194,25 +3215,34 @@ pub(crate) fn hill_core_from_fourier(
             "quadrature grid is too coarse for a Hill section",
         ));
     }
-    let mut re = vec![0.0; nq * d * d];
-    let mut im = vec![0.0; nq * d * d];
-    for i in 0..hat.len() {
-        re[i] = hat[i].re;
-        im[i] = hat[i].im;
-    }
-    let band = 2 * modes;
-    let real = real_hill_matrix(&re, &im, nq, d, beta, modes, band);
-    let nmat = d * (2 * modes + 1);
-    let (logdet_inst, n_neg) = if let Some((coeff, k_count, masses)) = phase {
+    let (core, removed) = if let Some((coeff, k_count, masses)) = phase {
         if d != masses.len() {
             return Err(prefactor_invalid("analytic phase mode dimensions"));
         }
-        let (vectors, rank) =
+        let (kernel, rank) =
             analytic_kernel_vectors(coeff, k_count, masses, beta, modes, n_remove)?;
-        linalg::bordered_primed_logabs(&real, nmat, &vectors, rank)?
+        let core = HillCore {
+            hat,
+            d,
+            beta,
+            modes,
+            kernel: &kernel,
+            rank,
+        };
+        (hill_core_determinant(&core, eta)?, Vec::new())
     } else {
-        let (logabs, negative, _) = linalg::primed_logabs(&real, nmat, n_remove)?;
-        (logabs, negative)
+        let re: Vec<f64> = hat.iter().map(|z| z.re).collect();
+        let im: Vec<f64> = hat.iter().map(|z| z.im).collect();
+        let real = real_hill_matrix(&re, &im, nq, d, beta, modes, 2 * modes);
+        let (log_abs_det, negative, removed) =
+            linalg::primed_logabs(&real, d * (2 * modes + 1), n_remove)?;
+        let core = HillCoreDeterminant {
+            log_abs_det,
+            negative,
+            dropped: 0.0,
+            sectors: Vec::new(),
+        };
+        (core, removed)
     };
     let mut free = 0.0;
     for k in 1..=modes {
@@ -3220,7 +3250,11 @@ pub(crate) fn hill_core_from_fourier(
         free += 2.0 * nu2.ln();
     }
     free *= d as f64;
-    Ok((logdet_inst, free, n_neg))
+    Ok(HillSection {
+        core,
+        free,
+        removed,
+    })
 }
 
 /// Orbit context for bordered Hill determinant evaluations.
@@ -3280,8 +3314,8 @@ pub(crate) fn hill_harmonic_tail_from_fourier(
     } else {
         None
     };
-    let (logdet_inst, free, n_neg) =
-        hill_core_from_fourier(hat, nq, d, beta, n_remove, modes, phase)?;
+    let section = hill_section(hat, nq, d, beta, n_remove, modes, phase, eta)?;
+    let (logdet_inst, free) = (section.core.log_abs_det, section.free);
     let (raw_omega, rot) = linalg::eigh(w_ref, d)?;
     let mut ref_omega = vec![0.0; d];
     for a in 0..d {
@@ -3351,7 +3385,7 @@ pub(crate) fn hill_harmonic_tail_from_fourier(
     let raw = -0.5 * log_ratio - beta_term;
     let total_tail_shift = -0.5 * (harmonic_tail + first_order_tail + coupling_tail);
     let perturbative_tail_shift = -0.5 * (first_order_tail + coupling_tail);
-    let tail_remainder_estimate = 0.5 * third.abs();
+    let tail_remainder_estimate = 0.5 * (third.abs() + section.core.dropped);
     if !(raw.is_finite() && core_raw.is_finite() && tail_remainder_estimate.is_finite()) {
         return Err(prefactor_numerical(
             "harmonic-tail Hill ratio was not finite",
@@ -3362,7 +3396,7 @@ pub(crate) fn hill_harmonic_tail_from_fourier(
         raw,
         core_raw,
         modes,
-        n_negative_kept: n_neg,
+        n_negative_kept: section.core.negative,
         reference_eigenvalues: ref_omega,
         logdet_inst,
         free,
@@ -3394,19 +3428,18 @@ pub fn hill_log_ratio_local_harmonic(
         ));
     }
     let hat = fft_axis0(w_samples, nq, d)?;
-    let (logdet_inst, free, n_neg) = hill_core_from_fourier(
+    let phase = (n_remove > 0).then_some((orbit.coeff, orbit.k_count, orbit.masses));
+    let section = hill_section(
         &hat,
         nq,
         d,
         beta,
         n_remove,
         modes,
-        if n_remove > 0 {
-            Some((orbit.coeff, orbit.k_count, orbit.masses))
-        } else {
-            None
-        },
+        phase,
+        logdet_tolerance(),
     )?;
+    let (logdet_inst, free) = (section.core.log_abs_det, section.free);
 
     let mut local_tail = 0.0;
     for t in 0..nq {
@@ -3470,7 +3503,8 @@ pub fn hill_log_ratio_local_harmonic(
     }
     let nu_m = 2.0 * PI * (modes as f64 + 0.5) / beta;
     let sum_nu6 = 2.0 / (5.0 * nu_m.powi(5) * (2.0 * PI / beta));
-    let tail_remainder_estimate = 0.5 * (0.25 * deriv_power * sum_nu6).abs();
+    let tail_remainder_estimate =
+        0.5 * ((0.25 * deriv_power * sum_nu6).abs() + section.core.dropped);
 
     let log_ratio = logdet_inst - free + local_tail + residual_coupling;
     let beta_term = (d as f64 - n_remove as f64) * beta.ln();
@@ -3488,7 +3522,7 @@ pub fn hill_log_ratio_local_harmonic(
         raw,
         core_raw,
         modes,
-        n_negative_kept: n_neg,
+        n_negative_kept: section.core.negative,
         reference_eigenvalues: mean_omega,
         logdet_inst,
         free,

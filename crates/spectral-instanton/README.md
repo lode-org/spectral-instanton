@@ -71,6 +71,12 @@ The Fortran common block is not re-entrant.
 
 ## Bordered Hill tail and Ward Hessian completion
 
+The bordered Hill routes eliminate the high Fourier modes in a band and factor
+the lowest modes with the zero-mode border as a dense matrix. The widths follow
+from the tolerance: the effect of the dropped couplings on `ln|det|` is bounded
+by a tenth of it, and the bound is part of `HillRatio::third_order`.
+`HillRatio::sectors` reports the work.
+
 For translation-invariant molecular surfaces, `hill_log_ratio_bordered_translation_tail`
 strips the three kinetic-only translation channels from exterior Fourier
 harmonics via an atom-space Householder reflector while leaving the finite

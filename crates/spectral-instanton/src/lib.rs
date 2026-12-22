@@ -221,6 +221,7 @@ mod gp_local;
 #[cfg(feature = "gpridge")]
 mod gpridge;
 mod hill;
+mod hill_band;
 mod prefactor_cert;
 mod inertia;
 mod linalg;
@@ -313,6 +314,7 @@ pub use transverse_gy::{
 pub use fold::{exact_sum, si_graphs, tabulated_cosine, CcTable, SiGraph};
 pub use forcegate::RgpotGate;
 pub use galerkin::{set_chord_hessian_carry, set_orbit_secant_jacobian, ORBIT_STEPS};
+pub use hill_band::HillSectorWork;
 pub use hill::{
     action_tolerance, hill_bordered_core_perturbation_bound, hill_log_ratio,
     hill_log_ratio_bordered, hill_log_ratio_bordered_translation_tail,

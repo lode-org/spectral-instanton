@@ -1506,6 +1506,12 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
             d * (2 * ratio.modes + 1),
             hill_start.elapsed().as_secs_f64()
         );
+        for sector in &ratio.sectors {
+            eprintln!(
+                "HILL sector rows={} eliminated={} widest={} flops={:.3e} dropped={:.2e}",
+                sector.rows, sector.eliminated, sector.widest, sector.flops, sector.dropped
+            );
+        }
     }
     let det_products = measured_nodes as u64 * d as u64;
     // The fluctuation operator supplying the prefactor must retain exactly one
@@ -1975,6 +1981,81 @@ mod tests {
         let evaluated = pes.evaluate(&saddle, 1, saddle.len(), 0);
         let energy = *evaluated.energy.first().expect("saddle energy");
         (pes, saddle, energy)
+    }
+
+    /// The core matrices of the orbits at 150 K and 100 K, 3,762 and 6,426
+    /// rows, eliminated in a band and factored whole.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_banded_core_covers_the_dense_determinant() {
+        let _serial = cbe_test_guard();
+        let (mut pes, saddle, energy) = physical_cbe();
+        let masses = masses();
+        let d = masses.len();
+        for (temperature, modes, rows) in [(150.0, 104, 3_762), (100.0, 178, 6_426)] {
+            assert_eq!(d * (2 * modes + 1), rows);
+            let rate = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("rate");
+            let beta = 1.0 / (KB_DEFAULT * temperature);
+            let nodes: Vec<usize> = (0..=rate.nodes / 2).collect();
+            let hessians = spectral::hessians_at_nodes(
+                &rate.coeff,
+                rate.k_count,
+                beta,
+                d,
+                &mut pes,
+                rate.nodes,
+                &nodes,
+            )
+            .expect("Hessians along the orbit");
+            let samples = spectral::mass_weighted_full(&hessians, rate.nodes, &masses);
+            let hat = hill::fft_axis0(&samples, rate.nodes, d).expect("harmonics");
+            let (kernel, rank) =
+                hill::analytic_kernel_vectors(&rate.coeff, rate.k_count, &masses, beta, modes, 7)
+                    .expect("kernel vectors");
+
+            let start = std::time::Instant::now();
+            let core = crate::hill_band::HillCore {
+                hat: &hat,
+                d,
+                beta,
+                modes,
+                kernel: &kernel,
+                rank,
+            };
+            let tolerance = hill::ln_kappa_target();
+            let band = crate::hill_band::hill_core_determinant(&core, tolerance).expect("band");
+            let band_time = start.elapsed();
+
+            let start = std::time::Instant::now();
+            let re: Vec<f64> = hat.iter().map(|z| z.re).collect();
+            let im: Vec<f64> = hat.iter().map(|z| z.im).collect();
+            let matrix = hill::real_hill_matrix(&re, &im, rate.nodes, d, beta, modes, 2 * modes);
+            let (dense, negative) =
+                crate::linalg::bordered_primed_logabs(&matrix, rows, &kernel, rank).expect("dense");
+            let dense_time = start.elapsed();
+
+            let error = (band.log_abs_det - dense).abs();
+            let flops: f64 = band.sectors.iter().map(|sector| sector.flops).sum();
+            eprintln!(
+                "{temperature} K, {rows} rows: band {band_time:.3?} {flops:.2e} flops, dense {dense_time:.3?} {:.2e} flops, error {error:.2e}, bound {:.2e}, {:?}",
+                ((rows + rank) as f64).powi(3) / 3.0,
+                band.dropped,
+                band.sectors
+            );
+            // The dropped couplings outweigh the rounding of either route by
+            // two orders of magnitude here.
+            assert!(
+                error <= band.dropped,
+                "error {error:.3e} exceeds the bound {:.3e}",
+                band.dropped
+            );
+            assert!(band.dropped <= 0.1 * tolerance);
+            assert_eq!((band.negative, negative), (1, 1));
+            assert!(band.sectors.iter().all(|sector| sector.eliminated > 0));
+        }
     }
 
     fn cbe_orbit_at_any_index(

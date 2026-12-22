@@ -1925,50 +1925,26 @@ fn build_soft_scale<P: Pes>(
     })
 }
 
-pub fn solve_bordered<P: Pes>(
+/// Bunch-Kaufman factor of the bordered orbit Jacobian at `coeff`, and the
+/// count of its negative eigenvalues. The `rank` columns of `q` are the
+/// constraints.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn factor_bordered<P: Pes>(
     coeff: &[f64],
     m: usize,
     k_count: usize,
-    d: usize,
     beta: f64,
     masses: &[f64],
     q: &[f64],
     rank: usize,
-    rhs: &[f64],
     pes: &mut P,
     counter: &mut CallCounter,
-    tol: f64,
-) -> Result<Vec<f64>, SiError> {
-    let (x, _) = solve_bordered_indexed(
-        coeff, m, k_count, d, beta, masses, q, rank, rhs, pes, counter, tol,
-    )?;
-    Ok(x)
-}
-
-pub(crate) fn solve_bordered_indexed<P: Pes>(
-    coeff: &[f64],
-    m: usize,
-    k_count: usize,
-    d: usize,
-    beta: f64,
-    masses: &[f64],
-    q: &[f64],
-    rank: usize,
-    rhs: &[f64],
-    pes: &mut P,
-    counter: &mut CallCounter,
-    tol: f64,
-) -> Result<(Vec<f64>, usize), SiError> {
-    let n = k_count * d;
-    if rhs.len() != n + rank {
-        return Err(SiError::value("bordered solve length"));
-    }
+) -> Result<(linalg::SymFactor, usize), SiError> {
+    let d = masses.len();
+    let width = k_count * d + rank;
     let matrix = bordered_matrix(coeff, m, k_count, d, beta, masses, q, rank, pes, counter)?;
-    let (_, negatives) = crate::linalg::ldl_logabs_inertia(&matrix, n + rank, 0.0)?;
-    let factor = crate::linalg::factor_symmetric(&matrix, n + rank)?;
-    let x = crate::linalg::solve_symmetric(&factor, rhs)?;
-    let _ = tol;
-    Ok((x, negatives))
+    let (_, negative) = linalg::ldl_logabs_inertia(&matrix, width, 0.0)?;
+    Ok((linalg::factor_symmetric(&matrix, width)?, negative))
 }
 
 /// `Σ_t w_t cos(kθ_t) cos(lθ_t) C_t[a, b]` for every `k, l < k_count`, as a

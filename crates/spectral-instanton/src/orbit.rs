@@ -652,18 +652,6 @@ fn converge_cosines<P: Pes>(
     }
 }
 
-fn index_and_tangent<P: Pes>(
-    coeff: &[f64],
-    k_count: usize,
-    beta: f64,
-    masses: &[f64],
-    motion: crate::spectral::ExternalMotion,
-    pes: &mut P,
-    counter: &mut CallCounter,
-) -> Result<(i32, Vec<f64>), SiError> {
-    index_and_tangent_inner::<P, true>(coeff, k_count, beta, masses, motion, pes, counter)
-}
-
 pub(crate) fn cosine_morse_index<P: Pes>(
     coeff: &[f64],
     k_count: usize,
@@ -685,31 +673,23 @@ fn cosine_morse_index_count<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
 ) -> Result<usize, SiError> {
-    let d = masses.len();
     let m = dealias_m(k_count);
     let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion)?;
-    let n = k_count * d;
-    let rhs = vec![0.0; n + rank];
-    let (_, inertia) = galerkin::solve_bordered_indexed(
-        coeff,
-        m,
-        k_count,
-        d,
-        beta,
-        masses,
-        &q,
-        rank,
-        &rhs,
-        pes,
-        counter,
-        crate::hill::action_tolerance(),
-    )?;
-    inertia
+    let (_, negative) =
+        galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, counter)?;
+    unconstrained_index(negative, rank)
+}
+
+/// The orbit index behind the negative count of the bordered Jacobian: each
+/// of the `rank` constraints adds one negative eigenvalue.
+fn unconstrained_index(negative: usize, rank: usize) -> Result<usize, SiError> {
+    negative
         .checked_sub(rank)
         .ok_or_else(|| SiError::runtime("the bordered inertia is smaller than the constraint rank"))
 }
 
-fn index_and_tangent_inner<P: Pes, const COUNT_INDEX: bool>(
+/// The Morse index of the orbit and its derivative along the period.
+fn index_and_tangent<P: Pes>(
     coeff: &[f64],
     k_count: usize,
     beta: f64,
@@ -723,79 +703,32 @@ fn index_and_tangent_inner<P: Pes, const COUNT_INDEX: bool>(
     let g = galerkin::galerkin_cc(coeff, k_count, beta, masses, pes, counter, false, m)?;
     let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion)?;
     let n = k_count * d;
-    let mut spring = vec![0.0; n];
     let omega = 2.0 * PI / beta;
+    let mut spring = vec![0.0; n];
     for k in 1..k_count {
         let fac = (omega * k as f64).powi(2) * (beta / 2.0);
         for a in 0..d {
             spring[k * d + a] = masses[a] * fac * coeff[k * d + a];
         }
     }
-    let mut d_res = vec![0.0; n];
+    // Right-hand side of the period derivative: minus the projected partial
+    // derivative of the residual, and no motion along the constraints.
+    let mut rhs = vec![0.0; n];
     for i in 0..n {
-        d_res[i] = (g.residual[i] - 2.0 * spring[i]) / beta;
+        rhs[i] = (g.residual[i] - 2.0 * spring[i]) / beta;
     }
-    linalg::project_out(&q, n, rank, &mut d_res);
-    let mut rhs = vec![0.0; n + rank];
-    for i in 0..n {
-        rhs[i] = -d_res[i];
+    linalg::project_out(&q, n, rank, &mut rhs);
+    for entry in &mut rhs {
+        *entry = -*entry;
     }
-    let (sol, inertia) = if COUNT_INDEX {
-        galerkin::solve_bordered_indexed(
-            coeff,
-            m,
-            k_count,
-            d,
-            beta,
-            masses,
-            &q,
-            rank,
-            &rhs,
-            pes,
-            counter,
-            crate::hill::action_tolerance(),
-        )?
-    } else {
-        let sol = galerkin::solve_bordered(
-            coeff,
-            m,
-            k_count,
-            d,
-            beta,
-            masses,
-            &q,
-            rank,
-            &rhs,
-            pes,
-            counter,
-            crate::hill::action_tolerance(),
-        )?;
-        (sol, 1)
-    };
-    let mut tangent = sol[..n].to_vec();
+    rhs.resize(n + rank, 0.0);
+    let (factor, negative) =
+        galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, counter)?;
+    let mut tangent = linalg::solve_symmetric(&factor, &rhs)?;
+    tangent.truncate(n);
     linalg::project_out(&q, n, rank, &mut tangent);
-    // The bordered factor's negative count includes the constraint block.
-    // The orbit index is the excess over that block.
-    let index = if COUNT_INDEX {
-        let excess = match inertia.checked_sub(rank) {
-            Some(excess) => excess,
-            None => {
-                return Err(SiError::runtime(
-                    "the bordered inertia is smaller than the constraint rank",
-                ))
-            }
-        };
-        match i32::try_from(excess) {
-            Ok(index) => index,
-            Err(_) => {
-                return Err(SiError::runtime(
-                    "the orbit index does not fit in a signed count",
-                ))
-            }
-        }
-    } else {
-        1
-    };
+    let index = i32::try_from(unconstrained_index(negative, rank)?)
+        .map_err(|_| SiError::runtime("the orbit index does not fit in a signed count"))?;
     Ok((index, tangent))
 }
 
@@ -1028,7 +961,8 @@ fn converge_then_index<P: Pes>(
     let (mut kept, kk) = match goal {
         OrbitTarget::Direct => (corrected, kc),
         OrbitTarget::Predictor | OrbitTarget::Action | OrbitTarget::Continued => {
-            trim_tail(&corrected, kc, masses, target, 0.5 * tol)
+            let (keep, _) = resolved_cosines(&corrected, kc, masses, target, 0.5 * tol);
+            (corrected[..keep * masses.len()].to_vec(), keep)
         }
     };
     if kk < kc {
@@ -1073,82 +1007,6 @@ fn converge_then_index<P: Pes>(
         newton,
     })
 }
-fn tangent_only<P: Pes>(
-    coeff: &[f64],
-    k_count: usize,
-    beta: f64,
-    masses: &[f64],
-    motion: crate::spectral::ExternalMotion,
-    pes: &mut P,
-    counter: &mut CallCounter,
-) -> Result<Vec<f64>, SiError> {
-    let (_index, tangent) =
-        index_and_tangent_inner::<P, false>(coeff, k_count, beta, masses, motion, pes, counter)?;
-    Ok(tangent)
-}
-
-/// First period below the crossover at which the two-cosine slope falls.
-///
-/// The continuous curvature crosses zero at the crossover. The two-cosine
-/// slope can still rise there, so the excess period is doubled until the
-/// slope at the tolerance amplitude is negative. That orbit seeds the walk.
-fn continuation_seed_beta<P: Pes>(
-    beta: f64,
-    beta_c: f64,
-    mode: &[f64],
-    masses: &[f64],
-    x_ts: &[f64],
-    rayleigh: f64,
-    pes: &mut P,
-    counter: &mut CallCounter,
-    tol: f64,
-) -> Result<f64, SiError> {
-    let mdot = mass_dot(mode, masses);
-    let linear = tol + tol;
-    let constant = (PI + PI) * (PI + PI) * mdot;
-    let disc = linear * linear - (rayleigh + rayleigh + rayleigh + rayleigh) * constant;
-    if !(rayleigh < 0.0) || !(disc > 0.0) {
-        return Err(SiError::runtime(
-            "the crossover seed has no period where the curvature has fallen by the tolerance",
-        ));
-    }
-    let root = (-linear - disc.sqrt()) / (rayleigh + rayleigh);
-    let mut excess = root - beta_c;
-    if !(excess > 0.0) {
-        excess = beta_c * f64::EPSILON;
-    }
-    let mut beta_seed = beta_c + excess;
-    let mut guard = 0;
-    loop {
-        if beta_seed > beta {
-            beta_seed = beta;
-        }
-        let curv = unstable_curvature(mode, masses, beta_seed, rayleigh);
-        if curv < 0.0 {
-            let lo = (linear / curv.abs()).sqrt();
-            let slope = slope_amp(lo, x_ts, mode, masses, beta_seed, pes, counter)?;
-            eprintln!(
-                "crossover seed candidate beta {beta_seed:.8e} slope {slope:.3e} at amplitude {lo:.3e}"
-            );
-            if slope < 0.0 {
-                return Ok(beta_seed);
-            }
-        }
-        if beta_seed == beta {
-            return Err(SiError::runtime(
-                "the action does not fall along the unstable cosine below the crossover",
-            ));
-        }
-        excess /= HALVING;
-        beta_seed = beta_c + excess;
-        guard += 1;
-        if guard > 80 {
-            return Err(SiError::runtime(
-                "the crossover seed did not find a falling two-cosine slope",
-            ));
-        }
-    }
-}
 
 /// Coefficient of `s⁴` in the saddle jet, `D⁴V(mode⁴) / 4!`.
 ///
@@ -1165,15 +1023,6 @@ fn quartic_coefficient<P: Pes>(
     x_ts: &[f64],
     mode: &[f64],
     pes: &mut P,
-) -> Result<Option<f64>, SiError> {
-    quartic_coefficient_counted(x_ts, mode, pes, &mut CallCounter::default())
-}
-
-fn quartic_coefficient_counted<P: Pes>(
-    x_ts: &[f64],
-    mode: &[f64],
-    pes: &mut P,
-    _counter: &mut CallCounter,
 ) -> Result<Option<f64>, SiError> {
     if mode.is_empty() {
         return Err(SiError::value("the saddle quartic needs a non-empty mode"));
@@ -1302,28 +1151,6 @@ fn instanton_seed_beta<P: Pes>(
     pes: &mut P,
     tol: f64,
 ) -> Result<f64, SiError> {
-    instanton_seed_beta_counted(
-        x_ts,
-        rayleigh,
-        mode,
-        masses,
-        beta,
-        pes,
-        &mut CallCounter::default(),
-        tol,
-    )
-}
-
-fn instanton_seed_beta_counted<P: Pes>(
-    x_ts: &[f64],
-    rayleigh: f64,
-    mode: &[f64],
-    masses: &[f64],
-    beta: f64,
-    pes: &mut P,
-    counter: &mut CallCounter,
-    tol: f64,
-) -> Result<f64, SiError> {
     let beta_c = crossover_beta(mode, masses, rayleigh)?;
     let mut seed_beta = beta;
     let mut halvings = 0usize;
@@ -1336,7 +1163,7 @@ fn instanton_seed_beta_counted<P: Pes>(
             ));
         }
     }
-    let window = match quartic_coefficient_counted(x_ts, mode, pes, counter)? {
+    let window = match quartic_coefficient(x_ts, mode, pes)? {
         Some(c4) => Some(quartic_period_floor(beta_c, c4, rayleigh, tol)?),
         None => None,
     };
@@ -1466,8 +1293,7 @@ fn find_instanton_any_index<P: Pes>(
             "beta is not below the crossover; the saddle is the only orbit",
         ));
     }
-    let seed_beta =
-        instanton_seed_beta_counted(x_ts, rayleigh, mode, masses, beta, pes, counter, tol)?;
+    let seed_beta = instanton_seed_beta(x_ts, rayleigh, mode, masses, beta, pes, tol)?;
     eprintln!("crossover beta {beta_c:.5e}; seed beta {seed_beta:.5e}; target beta {beta:.5e}");
     // A seed below the requested period only starts the continuation: its
     // determinant is never read, so a rate calculation carries it as a
@@ -1914,17 +1740,13 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
     orbit_from_seed(seed, frame, e_ts, beta, pes, counter, tol, &options, false)
 }
 
-/// The orbit through a learning surrogate. Each pass solves the orbit on the
-/// surrogate (`Phase::Surrogate`, where a step costs nothing), then asks the
-/// true surface once at the orbit nodes (`Phase::Orbit`, which a learning
-/// potential folds into its fit) and measures the true projected residual.
-/// Passes stop when that residual is at or below `tol_true`; the orbit of
-/// the last pass is returned either way, with the residual it reached.
-/// Coefficients cut to the smallest power-of-two count (at least four) whose
-/// dropped cosines change the mass-scaled residual by less than `eta`.
-fn trim_tail(coeff: &[f64], k: usize, masses: &[f64], beta: f64, eta: f64) -> (Vec<f64>, usize) {
+/// The smallest power-of-two cosine count (at least four) whose dropped
+/// coefficients change the mass-scaled Galerkin residual by less than `eta`,
+/// and that change: cosine k of amplitude c on mass m contributes
+/// 2 sqrt(m) (2 pi k / beta)^2 (beta / 2) |c| through the kinetic term.
+fn resolved_cosines(coeff: &[f64], k: usize, masses: &[f64], beta: f64, eta: f64) -> (usize, f64) {
     let d = masses.len();
-    let omega = 2.0 * std::f64::consts::PI / beta;
+    let omega = 2.0 * PI / beta;
     let tail = |from: usize| -> f64 {
         let mut worst: f64 = 0.0;
         for kk in from..k {
@@ -1939,37 +1761,19 @@ fn trim_tail(coeff: &[f64], k: usize, masses: &[f64], beta: f64, eta: f64) -> (V
     while keep >= 8 && keep % 2 == 0 && tail(keep / 2) < eta {
         keep /= 2;
     }
-    (coeff[..keep * d].to_vec(), keep)
+    (keep, tail(keep))
 }
 
-/// The orbit cut to the smallest power-of-two cosine count (at least four)
-/// whose dropped coefficients change the mass-scaled Galerkin residual by
-/// less than `eta`: cosine k of amplitude c on mass m contributes
-/// 2 sqrt(m) (2 pi k / beta)^2 (beta / 2) |c| through the kinetic term.
+/// The orbit cut to its [`resolved_cosines`].
 fn truncate_to_tail(inst: Instanton, masses: &[f64], beta: f64, eta: f64) -> Instanton {
     let d = masses.len();
     let k = inst.k_count;
-    let omega = 2.0 * std::f64::consts::PI / beta;
-    let tail = |from: usize| -> f64 {
-        let mut worst: f64 = 0.0;
-        for kk in from..k {
-            let fac = (omega * kk as f64).powi(2) * (beta / 2.0);
-            for a in 0..d {
-                worst = worst.max(2.0 * masses[a].sqrt() * fac * inst.coeff[kk * d + a].abs());
-            }
-        }
-        worst
-    };
-    let mut keep = k;
-    while keep >= 8 && keep % 2 == 0 && tail(keep / 2) < eta {
-        keep /= 2;
-    }
+    let (keep, dropped) = resolved_cosines(&inst.coeff, k, masses, beta, eta);
     if keep == k {
         return inst;
     }
     eprintln!(
-        "true batch at {keep} cosines instead of {k}: dropped tail {:.2e} against {eta:.2e}",
-        tail(keep)
+        "true batch at {keep} cosines instead of {k}: dropped tail {dropped:.2e} against {eta:.2e}"
     );
     let tangent = if inst.tangent.len() == k * d {
         inst.tangent[..keep * d].to_vec()
@@ -2003,6 +1807,12 @@ pub fn surrogate_stall_ratio() -> f64 {
     f64::from_bits(STALL_RATIO_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// The orbit through a learning surrogate. Each pass solves the orbit on the
+/// surrogate (`Phase::Surrogate`, where a step costs nothing), then asks the
+/// true surface once at the orbit nodes (`Phase::Orbit`, which a learning
+/// potential folds into its fit) and measures the true projected residual.
+/// Passes stop when that residual is at or below `tol_true`; the orbit of
+/// the last pass is returned either way, with the residual it reached.
 pub fn surrogate_orbit<P: Pes>(
     seed: &OrbitSeed,
     masses: &[f64],

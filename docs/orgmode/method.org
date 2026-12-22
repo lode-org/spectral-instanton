@@ -30,7 +30,7 @@ The coefficients solve the Galerkin projection of =M ẍ = ∇V(x)=. Oversamplin
 \beta_c = \frac{2\pi}{\omega_b},
 \]
 
-where =ω_b= is the magnitude of the imaginary frequency at the saddle.
+where =ω_b= is the magnitude of the imaginary frequency at the saddle. The orbits on the way only carry the prediction of the next one, so they are converged to ten times the tolerance, and a step whose Newton solve fails is halved. One factored Jacobian serves the Newton steps at a cosine count until a step fails or contracts too slowly. =OrbitOptions= holds these choices for =solve_orbit_with= and =uniform_ln_kappa_refined_with=.
 
 * The rate formula
 The code reports the tunnelling factor

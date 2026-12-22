@@ -1,6 +1,8 @@
 //! Dealiased half-period Galerkin projection and bordered Newton.
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
+use rgmin::chord::{chord_newton, ChordError, ChordOptions, ChordProblem, ChordStep, JacobianSource};
+use rgmin::secant::{update_symmetric, SecantKind, SecantOutcome};
 
 use crate::counter::CallCounter;
 use crate::error::{KrylovRefusal, ShapeContext, ShapeRefusal, SiError};
@@ -1451,15 +1453,6 @@ pub(crate) fn coefficient_step_norms(
     Ok(norms)
 }
 
-/// Bordered Newton on the cosine coefficients.
-///
-/// This is the host orbit step. `krylov_bordered_solve` is a separate
-/// optional product; this function still factors the bordered matrix.
-/// It takes the full bordered correction and
-/// refuses a step whose kinetic integral falls below one quarter of the
-/// current value. `rgmin::Solver::step_hess`, `step_hvp`, `minimize_newton`,
-/// and `NewtonKind::Shifted` / `Rfo` minimize a scalar. They are not called
-/// here: the projected Jacobian is index one.
 /// Galerkin Jacobian times `v`, from one directional product at each node.
 ///
 /// The bead Hessian is not stored. The kinetic term is the same diagonal
@@ -2402,42 +2395,274 @@ pub fn bordered_negatives<P: Pes>(
     Ok(negative)
 }
 
-/// Process-wide switch for secant updates of the orbit Jacobian in
-/// [`newton_cc`]. Off by default.
-static SECANT_JACOBIAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Process-wide switch for [`set_chord_hessian_carry`]. Off by default.
-static HESSIAN_CARRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Let a chord Newton assemble its first factor from the Hessians the
-/// previous solve measured on the same nodes at the same period, instead of
-/// measuring them again.
-///
-/// A chord iteration needs a Jacobian that contracts, not the Jacobian of the
-/// current orbit, and the stop is still the true residual: a stale factor
-/// costs gradient passes and never accuracy. The step that refines an
-/// accepted orbit before its determinant is read starts within the action
-/// tolerance of the orbit whose Hessians the last Newton solve measured, on
-/// the same nodes, so it does not need a sweep of its own. A carried factor
-/// whose step is rejected, or contracts by less than a half, is replaced by a
-/// measured one. Off by default.
-pub fn set_chord_hessian_carry(enabled: bool) {
-    HESSIAN_CARRY.store(enabled, std::sync::atomic::Ordering::Relaxed);
+/// Controls of [`newton_cc`] beside its tolerance and its quadrature.
+#[derive(Clone, Debug, Default)]
+pub struct ChordControls {
+    /// Residual below which a step that does not lower it, or the step limit,
+    /// ends the iteration at the current orbit: the residual has reached the
+    /// floor that the gradient and the Hessians allow. `None` makes both an
+    /// error.
+    pub floor: Option<f64>,
+    /// Half-period intervals of a cheaper curvature grid for the first factor.
+    /// A singular factor, a rejected step or a slow contraction restores the
+    /// full grid. Residuals, rigid generators and acceptance decisions always
+    /// use the full quadrature.
+    pub chord_m: Option<usize>,
+    /// Galerkin residual already measured at the start on the full quadrature.
+    pub residual: Option<Vec<f64>>,
+    /// Correct the factor by a secant update after every accepted step. See
+    /// [`crate::OrbitOptions::secant_jacobian`].
+    pub secant: bool,
+    /// Assemble the first factor from the Hessians of the previous solve. See
+    /// [`crate::OrbitOptions::carry_hessians`].
+    pub carry: bool,
 }
 
-/// Update the factored orbit Jacobian after every accepted Newton step with
-/// Bofill's symmetric secant update (`rgmin::secant`) from the step and its
-/// residual change, instead of reusing it unchanged until a step fails.
-///
-/// The factor of one Cartesian sweep is reused over a cosine level. When the
-/// curvature behind that sweep is only approximate, Newton then contracts
-/// linearly at the size of the error. The update costs no surface calls and
-/// restores superlinear contraction. Bofill keeps no definiteness, which the
-/// index-one orbit Jacobian does not have.
-pub fn set_orbit_secant_jacobian(enabled: bool) {
-    SECANT_JACOBIAN.store(enabled, std::sync::atomic::Ordering::Relaxed);
+/// Where the Hessians of one Jacobian level come from. The number is the
+/// count of half-period intervals between their nodes.
+#[derive(Clone, Copy)]
+enum Curvature {
+    /// The previous solve, on the same nodes at the same period.
+    Carried(usize),
+    /// One directional product per node and cartesian direction.
+    Measured(usize),
 }
 
+/// Residual of a cosine orbit without its rigid part, and the generators that
+/// were projected out.
+struct ProjectedResidual {
+    r: Vec<f64>,
+    norm: f64,
+    q: Vec<f64>,
+    rank: usize,
+}
+
+struct BorderedFactor {
+    factor: linalg::SymFactor,
+    rank: usize,
+    /// The factored matrix, kept for secant updates.
+    matrix: Option<Vec<f64>>,
+}
+
+/// The bordered cosine equations as [`chord_newton`] sees them.
+struct CosineNewton<'a, P> {
+    k_count: usize,
+    beta: f64,
+    masses: &'a [f64],
+    motion: crate::spectral::ExternalMotion,
+    m: usize,
+    tol: f64,
+    levels: Vec<Curvature>,
+    secant: bool,
+    pes: &'a mut P,
+    counter: &'a mut CallCounter,
+    iterates: Vec<NewtonIterate>,
+}
+
+impl<P: Pes> CosineNewton<'_, P> {
+    fn project(&self, coeff: &[f64], residual: &[f64]) -> Result<ProjectedResidual, SiError> {
+        let (q, rank) = rigid_generators(
+            coeff,
+            self.k_count,
+            self.beta,
+            self.masses,
+            self.m,
+            self.motion,
+        )?;
+        let (r, norm) = projected_residual(
+            residual,
+            self.k_count,
+            self.masses.len(),
+            &q,
+            rank,
+            self.masses,
+        )?;
+        Ok(ProjectedResidual { r, norm, q, rank })
+    }
+}
+
+impl<P: Pes> ChordProblem for CosineNewton<'_, P> {
+    type Evaluation = ProjectedResidual;
+    type Factor = BorderedFactor;
+    type Error = SiError;
+
+    fn evaluate(&mut self, x: &[f64]) -> Result<ProjectedResidual, SiError> {
+        let g = galerkin_cc(
+            x,
+            self.k_count,
+            self.beta,
+            self.masses,
+            self.pes,
+            self.counter,
+            false,
+            self.m,
+        )?;
+        self.project(x, &g.residual)
+    }
+
+    fn residual_norm(&self, at: &ProjectedResidual) -> f64 {
+        at.norm
+    }
+
+    fn levels(&self) -> usize {
+        self.levels.len()
+    }
+
+    fn factor(
+        &mut self,
+        x: &[f64],
+        at: &ProjectedResidual,
+        level: usize,
+    ) -> Result<Option<(BorderedFactor, JacobianSource)>, SiError> {
+        let d = self.masses.len();
+        let (k_count, beta, masses) = (self.k_count, self.beta, self.masses);
+        let (matrix, source) = match self.levels[level] {
+            Curvature::Carried(m) => {
+                let Some(columns) = carried_orbit_hessians(m, d, beta) else {
+                    return Ok(None);
+                };
+                let matrix =
+                    bordered_from_columns(&columns, m, k_count, d, beta, masses, &at.q, at.rank)?;
+                (matrix, JacobianSource::Carried)
+            }
+            Curvature::Measured(m) => {
+                let matrix = bordered_matrix(
+                    x,
+                    m,
+                    k_count,
+                    d,
+                    beta,
+                    masses,
+                    &at.q,
+                    at.rank,
+                    self.pes,
+                    self.counter,
+                )?;
+                (matrix, JacobianSource::Measured)
+            }
+        };
+        match linalg::factor_symmetric(&matrix, at.r.len() + at.rank) {
+            Ok(factor) => {
+                let factor = BorderedFactor {
+                    factor,
+                    rank: at.rank,
+                    matrix: self.secant.then_some(matrix),
+                };
+                Ok(Some((factor, source)))
+            }
+            Err(_) if level + 1 < self.levels.len() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn correction(
+        &mut self,
+        factor: &BorderedFactor,
+        _: &[f64],
+        at: &ProjectedResidual,
+    ) -> Result<Vec<f64>, SiError> {
+        let n = at.r.len();
+        let mut rhs: Vec<f64> = at.r.iter().map(|value| -value).collect();
+        rhs.resize(n + at.rank, 0.0);
+        let mut step = linalg::solve_symmetric(&factor.factor, &rhs)?;
+        step.truncate(n);
+        linalg::project_out(&at.q, n, at.rank, &mut step);
+        // A step that is not a number is refused before the surface sees it.
+        coefficient_step_norms(&step, self.masses, 1.0)?;
+        Ok(step)
+    }
+
+    /// The constant path at a stationary point solves the same equations. A
+    /// curvature Jacobian learnt from few points far from the saddle can
+    /// overshoot by a large factor and land there, so a trial has to keep a
+    /// quarter of the kinetic integral.
+    fn admissible(&mut self, x: &[f64], trial: &[f64]) -> bool {
+        let d = self.masses.len();
+        let kinetic = |coeff: &[f64]| {
+            spectral::kinetic_integrals(coeff, self.k_count, d, self.beta, self.masses).1
+        };
+        kinetic(trial) >= HALVING * HALVING * kinetic(x)
+    }
+
+    fn fits(&self, factor: &BorderedFactor, at: &ProjectedResidual) -> bool {
+        factor.rank == at.rank
+    }
+
+    /// The accepted pair updates the coefficient block of the bordered matrix.
+    /// The rigid border stays as built.
+    ///
+    /// On a learning surrogate the update keeps the surrogate's Jacobian and
+    /// corrects it with true pairs. Rebuilding it from the posterior every
+    /// step leaves Newton linear, at the posterior's curvature error. A pair
+    /// that the formula skips therefore keeps the factor too.
+    fn secant(
+        &mut self,
+        kind: SecantKind,
+        factor: &mut BorderedFactor,
+        step: &[f64],
+        before: &ProjectedResidual,
+        after: &ProjectedResidual,
+    ) -> Result<bool, SiError> {
+        let Some(matrix) = factor.matrix.as_mut() else {
+            return Ok(false);
+        };
+        let n = step.len();
+        let width = n + factor.rank;
+        let change: Vec<f64> = after.r.iter().zip(&before.r).map(|(a, b)| a - b).collect();
+        let mut block = Vec::with_capacity(n * n);
+        for row in matrix.chunks_exact(width).take(n) {
+            block.extend_from_slice(&row[..n]);
+        }
+        let outcome = update_symmetric(kind, &mut block, n, step, &change)
+            .map_err(|error| SiError::runtime(format!("orbit secant update: {error}")))?;
+        if outcome == SecantOutcome::Applied {
+            for (row, updated) in matrix.chunks_exact_mut(width).zip(block.chunks_exact(n)) {
+                row[..n].copy_from_slice(updated);
+            }
+            factor.factor = linalg::factor_symmetric(matrix, width)?;
+        }
+        Ok(true)
+    }
+
+    fn learns(&self) -> bool {
+        self.pes.curvature_without_surface_calls()
+    }
+
+    fn observe(&mut self, step: &ChordStep, correction: &[f64]) -> Result<(), SiError> {
+        let (step_norm, state_step_norm, weighted_step_norm) =
+            coefficient_step_norms(correction, self.masses, step.damping)?;
+        self.iterates.push(NewtonIterate {
+            iteration: step.iteration,
+            residual_norm: step.after,
+            step_norm,
+            step_metric: StepMetric::CoefficientInfinity,
+            krylov_iterations: 0,
+            relative_residual: 0.0,
+            linear_residual: LinearResidual::Factored,
+            line_search: Some(step.damping),
+            trust_radius: None,
+            accepted: step.accepted,
+            tolerance: self.tol,
+            state_step_norm,
+            weighted_step_norm,
+            krylov_solver: None,
+            krylov_final_relative_residual: None,
+        });
+        Ok(())
+    }
+}
+
+/// Bordered chord Newton on the cosine coefficients.
+///
+/// This is the host orbit step. [`rgmin::chord`] owns the damping, the reuse
+/// of one cartesian sweep per cosine count and the stop. This function
+/// supplies the residual without its rigid part, the bordered Jacobian and
+/// its factor, and refuses a step whose kinetic integral falls below one
+/// quarter of the current value. The projected Jacobian has index one, so the
+/// drivers of `rgmin` that lower a scalar (`Solver::step_hess`, `step_hvp`,
+/// `minimize_newton`) do not apply. `krylov_bordered_solve` is a separate
+/// optional product.
+#[allow(clippy::too_many_arguments)]
 pub fn newton_cc<P: Pes>(
     coeff_in: &[f64],
     k_count: usize,
@@ -2448,290 +2673,71 @@ pub fn newton_cc<P: Pes>(
     counter: &mut CallCounter,
     tol: f64,
     m: usize,
+    controls: ChordControls,
 ) -> Result<NewtonOut, SiError> {
-    newton_cc_floor(
-        coeff_in, k_count, beta, masses, motion, pes, counter, tol, m, None,
-    )
-}
-
-/// [`newton_cc`], except that below `floor_below` a step that does not lower
-/// the residual, or the step limit, ends the iteration at the current orbit:
-/// the residual has reached the floor that the gradient and Hessians allow.
-#[allow(clippy::too_many_arguments)]
-pub fn newton_cc_floor<P: Pes>(
-    coeff_in: &[f64],
-    k_count: usize,
-    beta: f64,
-    masses: &[f64],
-    motion: crate::spectral::ExternalMotion,
-    pes: &mut P,
-    counter: &mut CallCounter,
-    tol: f64,
-    m: usize,
-    floor_below: Option<f64>,
-) -> Result<NewtonOut, SiError> {
-    newton_cc_chord(
-        coeff_in,
-        k_count,
-        beta,
-        masses,
-        motion,
-        pes,
-        counter,
-        tol,
-        m,
-        floor_below,
-        m,
-        None,
-    )
-}
-
-/// Try a cheaper curvature grid for the initial chord factor. All residuals,
-/// rigid generators and acceptance decisions use the full quadrature. A
-/// singular factor, rejected step or slow contraction restores the full grid.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn newton_cc_chord<P: Pes>(
-    coeff_in: &[f64],
-    k_count: usize,
-    beta: f64,
-    masses: &[f64],
-    motion: crate::spectral::ExternalMotion,
-    pes: &mut P,
-    counter: &mut CallCounter,
-    tol: f64,
-    m: usize,
-    floor_below: Option<f64>,
-    mut chord_m: usize,
-    initial_residual: Option<Vec<f64>>,
-) -> Result<NewtonOut, SiError> {
-    let at_floor = |gmax: f64| floor_below.is_some_and(|floor| gmax < floor);
     if !tol.is_finite() || tol <= 0.0 {
         return Err(SiError::value(
             "the cosine Newton tolerance must be positive and finite",
         ));
     }
-    let d = masses.len();
-    let mut coeff = coeff_in.to_vec();
+    let ChordControls {
+        floor,
+        chord_m,
+        residual,
+        secant,
+        carry,
+    } = controls;
+    let chord_m = chord_m.unwrap_or(m);
+    let mut levels = Vec::new();
+    if carry {
+        levels.push(Curvature::Carried(chord_m));
+    }
+    if chord_m != m {
+        levels.push(Curvature::Measured(chord_m));
+    }
+    levels.push(Curvature::Measured(m));
+    let mut problem = CosineNewton {
+        k_count,
+        beta,
+        masses,
+        motion,
+        m,
+        tol,
+        levels,
+        secant,
+        pes,
+        counter,
+        iterates: Vec::new(),
+    };
     // A two-grid estimate samples the uncorrected lift on this very grid.
     // Reuse that residual only with the same coefficients and quadrature.
-    let g0 = match initial_residual {
-        Some(residual) if residual.len() == k_count * d => residual,
+    let initial = match residual {
+        Some(residual) if residual.len() == k_count * masses.len() => {
+            Some(problem.project(coeff_in, &residual)?)
+        }
         Some(_) => return Err(SiError::value("initial Galerkin residual length")),
-        None => galerkin_cc(&coeff, k_count, beta, masses, pes, counter, false, m)?.residual,
+        None => None,
     };
-    let (mut q, mut rank) = rigid_generators(&coeff, k_count, beta, masses, m, motion)?;
-    let (mut r, mut gmax) = projected_residual(&g0, k_count, d, &q, rank, masses)?;
-    let mut guard = 0;
-    let mut iterates = Vec::new();
-    // One cartesian sweep per cosine count. Later iterations reuse the factor
-    // until a step from it is rejected, then the sweep is repeated at the
-    // current orbit.
-    let mut cached: Option<(crate::linalg::SymFactor, usize)> = None;
-    let mut cache_is_fresh = false;
-    let secant = SECANT_JACOBIAN.load(std::sync::atomic::Ordering::Relaxed);
-    // Hessians of the previous solve may supply the first factor, once.
-    let mut carry = HESSIAN_CARRY.load(std::sync::atomic::Ordering::Relaxed);
-    let mut carried = false;
-    // The bordered matrix behind `cached`, kept for the secant update.
-    let mut model: Option<Vec<f64>> = None;
-    while gmax >= tol {
-        guard += 1;
-        if guard > ORBIT_STEPS {
-            if at_floor(gmax) {
-                break;
-            }
-            return Err(SiError::runtime("Newton did not finish"));
-        }
-        let n = k_count * d;
-        if cached.as_ref().map(|(_, kept)| *kept) != Some(rank) {
-            cached = None;
-        }
-        if cached.is_none() {
-            let stale = if carry {
-                carried_orbit_hessians(chord_m, d, beta)
-            } else {
-                None
-            };
-            carry = false;
-            let carried_factor = match stale {
-                Some(columns) => {
-                    let matrix = bordered_from_columns(
-                        &columns, chord_m, k_count, d, beta, masses, &q, rank,
-                    )?;
-                    crate::linalg::factor_symmetric(&matrix, n + rank)
-                        .ok()
-                        .map(|factor| (factor, matrix))
-                }
-                None => None,
-            };
-            if let Some((factor, matrix)) = carried_factor {
-                cached = Some((factor, rank));
-                model = secant.then_some(matrix);
-                cache_is_fresh = false;
-                carried = true;
-            } else {
-                let matrix = bordered_matrix(
-                    &coeff, chord_m, k_count, d, beta, masses, &q, rank, pes, counter,
-                )?;
-                let factor = match crate::linalg::factor_symmetric(&matrix, n + rank) {
-                    Ok(factor) => factor,
-                    Err(_) if chord_m != m => {
-                        chord_m = m;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                cached = Some((factor, rank));
-                model = secant.then_some(matrix);
-                cache_is_fresh = true;
-                carried = false;
-            }
-        }
-        let mut rhs = vec![0.0; n + rank];
-        for i in 0..n {
-            rhs[i] = -r[i];
-        }
-        let factor = match cached.as_ref() {
-            Some((factor, _)) => factor,
-            None => return Err(SiError::runtime("the orbit Jacobian factor is missing")),
-        };
-        let sol = crate::linalg::solve_symmetric(factor, &rhs)?;
-        let mut step = sol[..n].to_vec();
-        linalg::project_out(&q, n, rank, &mut step);
-        let (_, b_now) = spectral::kinetic_integrals(&coeff, k_count, d, beta, masses);
-        let (_step_max, _, _) = coefficient_step_norms(&step, masses, 1.0)?;
-        // Full step first; when it raises the residual or collapses the
-        // orbit, backtrack by halves. A curvature Jacobian learnt from few
-        // points far from the saddle can overshoot by a large factor.
-        let mut accepted = None;
-        let mut tried_factor = 1.0;
-        let mut tried_residual = gmax;
-        for factor in [1.0, 0.5, 0.25, 0.125] {
-            let mut trial = coeff.clone();
-            for i in 0..n {
-                trial[i] += factor * step[i];
-            }
-            let gt = galerkin_cc(&trial, k_count, beta, masses, pes, counter, false, m)?;
-            let (q_trial, rank_trial) = rigid_generators(&trial, k_count, beta, masses, m, motion)?;
-            let (r_trial, g_trial) =
-                projected_residual(&gt.residual, k_count, d, &q_trial, rank_trial, masses)?;
-            let (_, b_trial) = spectral::kinetic_integrals(&trial, k_count, d, beta, masses);
-            tried_factor = factor;
-            tried_residual = g_trial;
-            if g_trial < gmax && b_trial >= HALVING * HALVING * b_now {
-                accepted = Some((trial, r_trial, q_trial, rank_trial, g_trial));
-                break;
-            }
-        }
-        let (step_norm, state_step_norm, weighted_step_norm) =
-            coefficient_step_norms(&step, masses, tried_factor)?;
-        iterates.push(NewtonIterate {
-            iteration: guard - 1,
-            residual_norm: tried_residual,
-            step_norm,
-            step_metric: StepMetric::CoefficientInfinity,
-            krylov_iterations: 0,
-            relative_residual: 0.0,
-            linear_residual: LinearResidual::Factored,
-            line_search: Some(tried_factor),
-            trust_radius: None,
-            accepted: accepted.is_some(),
-            tolerance: tol,
-            state_step_norm,
-            weighted_step_norm,
-            krylov_solver: None,
-            krylov_final_relative_residual: None,
-        });
-        // A surrogate has learnt the gradients of the rejected trials, so
-        // its next Jacobian differs from the one that failed.
-        let relearns = pes.curvature_without_surface_calls();
-        let Some((trial, r_trial, q_trial, rank_trial, g_trial)) = accepted else {
-            if carried {
-                // Measure on the current orbit before giving up the grid.
-                carried = false;
-                cached = None;
-                model = None;
-                continue;
-            }
-            if chord_m != m {
-                chord_m = m;
-                cached = None;
-                model = None;
-                continue;
-            }
-            if cache_is_fresh && at_floor(gmax) {
-                break;
-            }
-            if cache_is_fresh && !relearns {
-                return Err(SiError::runtime(format!(
-                    "Newton step rejected down to one eighth at residual {gmax:.3e} with {k_count} cosines"
-                )));
-            }
-            cached = None;
-            model = None;
-            continue;
-        };
-        if carried && g_trial > HALVING * gmax {
-            carried = false;
-            cached = None;
-            model = None;
-        } else if chord_m != m && g_trial > HALVING * gmax {
-            chord_m = m;
-            cached = None;
-            model = None;
-        }
-        // The accepted pair (s, y) updates the coefficient block of the
-        // bordered model; the rigid border is kept as built.
-        // On a learning surrogate the secant switch keeps the surrogate's
-        // Jacobian as B0 and corrects it with true (s, y) pairs; rebuilding
-        // it from the posterior every step leaves Newton linear, at the
-        // posterior's curvature error.
-        if let (Some(matrix), true) = (model.as_mut(), rank_trial == rank && (secant || !relearns))
-        {
-            let width = n + rank;
-            let s_step: Vec<f64> = (0..n).map(|i| trial[i] - coeff[i]).collect();
-            let y_change: Vec<f64> = (0..n).map(|i| r_trial[i] - r[i]).collect();
-            let mut block = vec![0.0; n * n];
-            for i in 0..n {
-                block[i * n..(i + 1) * n].copy_from_slice(&matrix[i * width..i * width + n]);
-            }
-            match rgmin::secant::update_symmetric(
-                rgmin::secant::SecantKind::Bofill,
-                &mut block,
-                n,
-                &s_step,
-                &y_change,
-            ) {
-                Ok(rgmin::secant::SecantOutcome::Applied) => {
-                    for i in 0..n {
-                        matrix[i * width..i * width + n]
-                            .copy_from_slice(&block[i * n..(i + 1) * n]);
-                    }
-                    cached = Some((crate::linalg::factor_symmetric(matrix, width)?, rank));
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    return Err(SiError::runtime(format!("orbit secant update: {error}")))
-                }
-            }
-        } else {
-            model = None;
-        }
-        coeff = trial;
-        r = r_trial;
-        q = q_trial;
-        rank = rank_trial;
-        gmax = g_trial;
-        cache_is_fresh = false;
-        if relearns && !(secant && model.is_some()) {
-            cached = None;
-            model = None;
-        }
-    }
+    let mut options = ChordOptions::default()
+        .with_tolerance(tol)
+        .with_max_steps(ORBIT_STEPS)
+        .with_slow_contraction(HALVING);
+    options.floor = floor;
+    options.secant = secant.then_some(SecantKind::Bofill);
+    let solved = chord_newton(&mut problem, coeff_in.to_vec(), initial, &options).map_err(
+        |error| match error {
+            ChordError::Problem(error) => error,
+            ChordError::Rejected { measure, .. } => SiError::runtime(format!(
+                "Newton step rejected down to one eighth at residual {measure:.3e} with {k_count} cosines"
+            )),
+            ChordError::StepLimit { .. } => SiError::runtime("Newton did not finish"),
+            other => SiError::runtime(other.to_string()),
+        },
+    )?;
     Ok(NewtonOut {
-        coeff,
-        residual: gmax,
-        iterates,
+        coeff: solved.x,
+        residual: solved.measure,
+        iterates: problem.iterates,
     })
 }
 
@@ -3199,6 +3205,7 @@ mod matvec_tests {
             &mut counter,
             1e-10,
             dealias_m(1),
+            ChordControls::default(),
         );
         assert!(matches!(result, Err(SiError::NonFinite { .. })));
     }
@@ -3314,6 +3321,7 @@ mod matvec_tests {
                 &mut counter,
                 tol,
                 dealias_m(k),
+                ChordControls::default(),
             );
             assert!(matches!(result, Err(SiError::Value(_))), "{tol}");
             assert_eq!(counter.gradient + counter.hessian, 0, "{tol}");
@@ -3390,6 +3398,7 @@ mod matvec_tests {
             &mut counter,
             tol,
             m,
+            ChordControls::default(),
         )
         .expect("spring orbit");
         assert!(!solved.iterates.is_empty());
@@ -3486,6 +3495,7 @@ mod matvec_tests {
             &mut counter,
             1e-10,
             m,
+            ChordControls::default(),
         )
         .expect("coupled orbit");
         let first = full.iterates[0].clone();
@@ -3503,6 +3513,7 @@ mod matvec_tests {
             &mut counter,
             tol,
             m,
+            ChordControls::default(),
         )
         .expect("one step");
         assert_eq!(once.iterates.len(), 1);
@@ -3588,6 +3599,7 @@ mod matvec_tests {
             &mut counter,
             1e-10,
             dealias_m(k),
+            ChordControls::default(),
         )
         .expect("coupled orbit");
         let history = &solved.iterates;
@@ -3635,6 +3647,134 @@ mod matvec_tests {
             .krylov_final_relative_residuals()
             .iter()
             .all(Option::is_none));
+    }
+
+    /// The controls decide what the surface is asked, not which orbit is
+    /// returned. Two orbits `a` and `b` whose largest mass-weighted residual
+    /// component is below `tol` obey `J (a - b) = r(a) - r(b)` to first order,
+    /// so `|a - b| <= 2 tol sqrt(n m) / |lambda|` with the largest mass `m` and
+    /// the smallest eigenvalue `lambda` of the Jacobian. The factor of two in
+    /// `bound` covers the second order, which is smaller by `tol`.
+    #[test]
+    fn the_chord_controls_change_the_work_and_not_the_orbit() {
+        use crate::doublewell::{coupled_masses, CoupledWell};
+        use crate::orbit::{solve_orbit, OrbitFrame, OrbitSeed};
+        use crate::spectral::ExternalMotion;
+
+        let masses = coupled_masses();
+        let (saddle, mode) = ([0.0, 0.0], [1.0, 0.0]);
+        let mut unused = CallCounter::default();
+        let e_ts = CoupledWell::new(1.0).evaluate(&saddle, 1, 2, 0).energy[0];
+        let rayleigh = CoupledWell::new(1.0)
+            .product(&saddle, &mode)
+            .expect("saddle curvature")[0];
+        let beta = 2.5 * 2.0 * PI * (masses[0] / -rayleigh).sqrt();
+        let tol = crate::hill::action_tolerance();
+        let orbit = solve_orbit(
+            &OrbitSeed::Saddle {
+                x_ts: &saddle,
+                rayleigh,
+                mode: &mode,
+            },
+            &OrbitFrame {
+                masses: &masses,
+                motion: ExternalMotion::None,
+            },
+            e_ts,
+            beta,
+            &mut CoupledWell::new(1.0),
+            &mut unused,
+            tol,
+        )
+        .expect("orbit");
+        let k = orbit.k_count;
+        let m = dealias_m(k);
+        let nodes = m as u64 + 1;
+        // One percent from the orbit the iteration contracts fast enough to
+        // keep a first factor that costs less than the full sweep.
+        let start: Vec<f64> = orbit.coeff.iter().map(|value| 1.01 * value).collect();
+        let solve = |controls: ChordControls| {
+            let mut counter = CallCounter::default();
+            let solved = newton_cc(
+                &start,
+                k,
+                beta,
+                &masses,
+                ExternalMotion::None,
+                &mut CoupledWell::new(1.0),
+                &mut counter,
+                tol,
+                m,
+                controls,
+            )
+            .expect("orbit");
+            assert!(solved.residual < tol);
+            (solved, counter)
+        };
+        let (plain, full) = solve(ChordControls::default());
+        // One product per node and coordinate: a single sweep serves the solve.
+        assert_eq!(full.hessian, 2 * nodes);
+
+        let (secant, corrected) = solve(ChordControls {
+            secant: true,
+            ..Default::default()
+        });
+        assert_eq!(corrected.hessian, full.hessian);
+        assert!(secant.iterates.len() < plain.iterates.len());
+
+        let (carried, reused) = solve(ChordControls {
+            carry: true,
+            ..Default::default()
+        });
+        assert_eq!(reused.hessian, 0);
+
+        let (coarse, cheap) = solve(ChordControls {
+            chord_m: Some(k),
+            ..Default::default()
+        });
+        assert_eq!(cheap.hessian, 2 * (k as u64 + 1));
+
+        let surface = &mut CoupledWell::new(1.0);
+        let residual = galerkin_cc(&start, k, beta, &masses, surface, &mut unused, false, m)
+            .expect("residual")
+            .residual;
+        let (given, saved) = solve(ChordControls {
+            residual: Some(residual),
+            ..Default::default()
+        });
+        assert_eq!(saved.gradient + nodes, full.gradient);
+        assert_eq!(given.coeff, plain.coeff);
+
+        let n = plain.coeff.len();
+        let jacobian = bordered_matrix(
+            &plain.coeff,
+            m,
+            k,
+            2,
+            beta,
+            &masses,
+            &[],
+            0,
+            surface,
+            &mut unused,
+        )
+        .expect("Jacobian");
+        let smallest = linalg::eigvalsh_values(&jacobian, n)
+            .expect("spectrum")
+            .iter()
+            .map(|value| value.abs())
+            .fold(f64::INFINITY, f64::min);
+        let bound = 2.0 * 2.0 * tol * (n as f64 * masses[0]).sqrt() / smallest;
+        for (label, other) in [("secant", secant), ("carried", carried), ("coarse", coarse)] {
+            let moved = other
+                .coeff
+                .iter()
+                .zip(&plain.coeff)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+                .sqrt();
+            assert!(moved <= bound, "{label}: {moved:e} against {bound:e}");
+        }
     }
 
     /// A NaN or infinite right-hand side is refused before the zero check, so

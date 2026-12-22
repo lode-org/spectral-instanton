@@ -1180,7 +1180,6 @@ pub fn uniform_ln_kappa_with_orbit<P: Pes>(
     uniform_ln_kappa_refined(pes, system, temperature, 0, None, observe)
 }
 
-/// Solve at a requested cosine floor, optionally starting from a measured even orbit.
 /// Process-wide switch for the two-grid cosine acceptance of the uniform
 /// route. On by default.
 static TWO_GRID_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1241,12 +1240,35 @@ impl Drop for TwoGridScope {
     }
 }
 
+/// Solve at a requested cosine floor, optionally starting from a measured even orbit.
 pub fn uniform_ln_kappa_refined<P: Pes>(
     pes: &mut P,
     system: &crate::ColdSystem<'_>,
     temperature: f64,
     minimum_cosines: usize,
     seed: Option<(&[f64], usize)>,
+    observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
+) -> Result<CbeLnKappa, SiError> {
+    uniform_ln_kappa_refined_with(
+        pes,
+        system,
+        temperature,
+        minimum_cosines,
+        seed,
+        &orbit::OrbitOptions::default(),
+        observe,
+    )
+}
+
+/// [`uniform_ln_kappa_refined`] with a choice of how its orbit solves spend
+/// their work.
+pub fn uniform_ln_kappa_refined_with<P: Pes>(
+    pes: &mut P,
+    system: &crate::ColdSystem<'_>,
+    temperature: f64,
+    minimum_cosines: usize,
+    seed: Option<(&[f64], usize)>,
+    options: &orbit::OrbitOptions,
     observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
 ) -> Result<CbeLnKappa, SiError> {
     if minimum_cosines > orbit::COSINE_LIMIT {
@@ -1321,7 +1343,7 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
         }
         let mut lifted = coeff.to_vec();
         lifted.resize(floor * d, 0.0);
-        orbit::solve_orbit(
+        orbit::solve_orbit_with(
             &orbit::OrbitSeed::Orbit {
                 coeff: &lifted,
                 k: floor,
@@ -1332,12 +1354,13 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
             pes,
             counter,
             tol,
+            options,
         )
     };
     let inst = if let Some((coeff, k)) = seed {
         correct(coeff, k, pes, &mut counter)?
     } else {
-        let initial = orbit::solve_orbit(
+        let initial = orbit::solve_orbit_with(
             &orbit::OrbitSeed::Saddle {
                 x_ts,
                 rayleigh,
@@ -1349,6 +1372,7 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
             pes,
             &mut counter,
             tol,
+            options,
         )?;
         if initial.k_count < minimum_cosines {
             correct(&initial.coeff, initial.k_count, pes, &mut counter)?
@@ -2329,13 +2353,29 @@ mod tests {
         );
     }
 
-    /// Restores the beta-linear continuation predictor on drop.
-    struct RootPredictorScope;
-
-    impl Drop for RootPredictorScope {
-        fn drop(&mut self) {
-            crate::orbit::set_root_predictor(false);
-        }
+    /// [`cbe_ln_kappa`] with a choice of how its orbit solves spend their work.
+    fn cbe_ln_kappa_with(
+        pes: &mut CbePes,
+        saddle: &[f64],
+        energy: f64,
+        temperature: f64,
+        options: &orbit::OrbitOptions,
+    ) -> Result<CbeLnKappa, SiError> {
+        uniform_ln_kappa_refined_with(
+            pes,
+            &crate::ColdSystem {
+                masses: &masses(),
+                x_ts: saddle,
+                e_ts: energy,
+                molecule: true,
+                periodic: false,
+            },
+            temperature,
+            0,
+            None,
+            options,
+            |_, _| Ok(()),
+        )
     }
 
     #[test]
@@ -2345,12 +2385,15 @@ mod tests {
     )]
     fn the_root_predictor_shortens_the_150_kelvin_continuation() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
-        let _restore = RootPredictorScope;
         let (mut pes, saddle, energy) = physical_cbe();
         let temperature = spectral::pre_codata_kelvin(150.0);
         let linear = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("linear");
-        crate::orbit::set_root_predictor(true);
-        let rooted = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("rooted");
+        let options = orbit::OrbitOptions {
+            root_predictor: true,
+            ..Default::default()
+        };
+        let rooted =
+            cbe_ln_kappa_with(&mut pes, &saddle, energy, temperature, &options).expect("rooted");
         let cost = |row: &CbeLnKappa| row.forces + 2 * row.hvps;
         eprintln!(
             "150 K gradient equivalents: beta-linear {} root {}; ln kappa {:.12} {:.12}",
@@ -2370,15 +2413,6 @@ mod tests {
         );
     }
 
-    /// Switches the chord Hessian carry off on drop.
-    struct HessianCarryScope;
-
-    impl Drop for HessianCarryScope {
-        fn drop(&mut self) {
-            crate::galerkin::set_chord_hessian_carry(false);
-        }
-    }
-
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
@@ -2386,12 +2420,15 @@ mod tests {
     )]
     fn the_chord_hessian_carry_saves_the_refinement_sweep_at_150_kelvin() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
-        let _restore = HessianCarryScope;
         let (mut pes, saddle, energy) = physical_cbe();
         let temperature = spectral::pre_codata_kelvin(150.0);
         let measured = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("measured");
-        crate::galerkin::set_chord_hessian_carry(true);
-        let carried = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("carried");
+        let options = orbit::OrbitOptions {
+            carry_hessians: true,
+            ..Default::default()
+        };
+        let carried =
+            cbe_ln_kappa_with(&mut pes, &saddle, energy, temperature, &options).expect("carried");
         let cost = |row: &CbeLnKappa| row.forces + 2 * row.hvps;
         eprintln!(
             "150 K gradient equivalents: measured {} carried {}; ln kappa {:.12} {:.12}",
@@ -3406,17 +3443,15 @@ mod tests {
             })
             .unwrap_or_else(|| vec![(300.0, 2.2734060879806015), (150.0, 11.450226201786528)]);
         let (mut pes, saddle, energy) = physical_cbe();
-        if std::env::var("SI_PROFILE_SECANT_JACOBIAN").is_ok() {
-            crate::galerkin::set_orbit_secant_jacobian(true);
-        }
-        if std::env::var("SI_PROFILE_HESSIAN_CARRY").is_ok() {
-            crate::galerkin::set_chord_hessian_carry(true);
-        }
+        let set = |name: &str| std::env::var(name).is_ok();
+        let shared = orbit::OrbitOptions {
+            secant_jacobian: set("SI_PROFILE_SECANT_JACOBIAN"),
+            carry_hessians: set("SI_PROFILE_HESSIAN_CARRY"),
+            root_predictor: set("SI_PROFILE_ROOT_PREDICTOR"),
+            ..Default::default()
+        };
         if let Ok(target) = std::env::var("SI_PROFILE_TARGET") {
             hill::set_ln_kappa_target(Some(target.parse().expect("target"))).expect("target");
-        }
-        if std::env::var("SI_PROFILE_ROOT_PREDICTOR").is_ok() {
-            crate::orbit::set_root_predictor(true);
         }
         if std::env::var("SI_PROFILE_SECANT").is_ok() {
             crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Secant);
@@ -3453,8 +3488,12 @@ mod tests {
             }
         }
         for (rung, (rungs, sqrt), two_grid, interp) in runs {
-            crate::orbit::set_intermediate_rung_factor(rung);
-            crate::orbit::set_intermediate_rungs(rungs, sqrt);
+            let options = orbit::OrbitOptions {
+                rungs,
+                sqrt_spacing: sqrt,
+                rung_factor: rung,
+                ..shared
+            };
             set_uniform_two_grid(two_grid);
             set_hill_interpolation(interp);
             for &(t, reference) in &cases {
@@ -3465,7 +3504,7 @@ mod tests {
                     crate::orbit::set_amplitude_bracket(Some((1.0, slope(1.0), 3.0, slope(3.0))));
                 }
                 let start = std::time::Instant::now();
-                let got = cbe_ln_kappa(&mut pes, &saddle, energy, t * kb_ratio);
+                let got = cbe_ln_kappa_with(&mut pes, &saddle, energy, t * kb_ratio, &options);
                 let wall = start.elapsed().as_secs_f64();
                 if let Ok(r) = &got {
                     if std::env::var("SI_PROFILE_NEWTON").is_ok() {
@@ -3503,11 +3542,7 @@ mod tests {
                 }
             }
         }
-        crate::galerkin::set_orbit_secant_jacobian(false);
-        crate::galerkin::set_chord_hessian_carry(false);
         crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Bisection);
-        crate::orbit::set_intermediate_rung_factor(crate::orbit::INTERMEDIATE_RUNG_FACTOR);
-        crate::orbit::set_intermediate_rungs(2, false);
         set_uniform_two_grid(true);
         set_hill_interpolation(false);
     }

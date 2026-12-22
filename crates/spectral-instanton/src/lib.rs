@@ -272,9 +272,9 @@ pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
 pub use cbe::{
     cbe_hill_grid, cbe_ln_kappa, hill_grid, set_hill_hessian_reuse, set_hill_interpolation,
     set_uniform_two_grid, uniform_ln_kappa, uniform_ln_kappa_with_orbit, uniform_ln_kappa_refined,
-    masses as cbe_masses, spectral_kappa, spectral_kappa_from, spectral_kappa_seeded, CbeFactor,
-    CbeHillGrid, CbeLnKappa, CbePes, AMU, HESS_STEP, HILL_REMOVE, locate_cbe_library,
-    CBE_LIBRARY_ENV,
+    uniform_ln_kappa_refined_with, masses as cbe_masses, spectral_kappa, spectral_kappa_from,
+    spectral_kappa_seeded, CbeFactor, CbeHillGrid, CbeLnKappa, CbePes, AMU, HESS_STEP, HILL_REMOVE,
+    locate_cbe_library, CBE_LIBRARY_ENV,
 };
 pub use chirp::ChirpMap;
 pub use climb::{relax_minimum, OrbitMethod, OrbitSplit, TemperatureClimb, WarmSession};
@@ -313,7 +313,7 @@ pub use transverse_gy::{
 };
 pub use fold::{exact_sum, si_graphs, tabulated_cosine, CcTable, SiGraph};
 pub use forcegate::RgpotGate;
-pub use galerkin::{set_chord_hessian_carry, set_orbit_secant_jacobian, ORBIT_STEPS};
+pub use galerkin::ORBIT_STEPS;
 pub use hill_band::HillSectorWork;
 pub use hill::{
     action_tolerance, hill_bordered_core_perturbation_bound, hill_log_ratio,
@@ -366,10 +366,10 @@ pub use odd_wkb::{
 };
 pub use orbit::{
     amplitude_root, bracket_amplitude, find_instanton, find_instanton_continue,
-    find_instanton_from, fluctuation_nq, intermediate_rung_factor, set_amplitude_bracket,
-    set_amplitude_root, set_intermediate_rung_factor, set_intermediate_rungs, set_root_predictor,
-    set_surrogate_stall_ratio, solve_orbit, surrogate_orbit, surrogate_stall_ratio, AmplitudeRoot,
-    Instanton, OrbitFrame, OrbitSeed, COSINE_LIMIT, INTERMEDIATE_RUNG_FACTOR,
+    find_instanton_from, fluctuation_nq, set_amplitude_bracket, set_amplitude_root,
+    set_surrogate_stall_ratio, solve_orbit, solve_orbit_with, surrogate_orbit,
+    surrogate_stall_ratio, AmplitudeRoot, Instanton, OrbitFrame, OrbitOptions, OrbitSeed,
+    COSINE_LIMIT, INTERMEDIATE_RUNG_FACTOR,
 };
 pub use pbc::{displacement, prepare_cell, ring_neighbours, shifted_pairs, ShiftedPair, VerletSkin};
 pub use pes::{

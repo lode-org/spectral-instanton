@@ -13,8 +13,8 @@ cargo test --release --test parity -- --nocapture
 ```
 
 v2 keeps that bar. The bordered cosine Newton is still the host path
-behind `find_instanton`. The rgmin action step, the skin list, and the
-ring list are not on this path.
+behind `find_instanton`; its loop is `rgmin::chord`. The rgmin action
+step, the skin list, and the ring list are not on this path.
 
 Orbit, action, and double-well parity use `|rel| <= 1e-10`. CBE kappa
 compares two Hessian conventions: Rust uses the forward-mode derivative of

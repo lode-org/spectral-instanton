@@ -111,8 +111,12 @@ the version checksum, and the refusal rules are in
 
 ## Stack
 
-`find_instanton` is the host. `newton_cc` takes the full bordered step and
-keeps a kinetic floor of one quarter. It does not call `rgmin` Newton.
+`find_instanton` is the host. `newton_cc` solves the bordered cosine equations
+with the chord Newton of `rgmin::chord` and keeps a kinetic floor of one
+quarter; `rgmin::continuation` carries the orbit over the period. The scalar
+minimizers of `rgmin` do not apply, since the Jacobian has index one.
+`OrbitOptions` holds the choices of both loops, for `solve_orbit_with` and
+`uniform_ln_kappa_refined_with`.
 `cartesian_lbfgs_steps` is L-BFGS on Cartesian coordinates, off that wall.
 
 Periodic pairs are `linkcell::pairs_within`, then `Cell::dist2_shifted`

@@ -14,11 +14,14 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
-gauss-jacobi-quad = { git = "https://github.com/HaoZeke/GaussJacobiQuad.git", rev = "eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec", default-features = false, features = ["spectral"] }
+gauss-jacobi-quad = { version = "0.5.1", git = "https://github.com/HaoZeke/GaussJacobiQuad.git", rev = "a78c9f0e714f2693a7d175ddcb1f91db4588a921", default-features = false, features = ["spectral"] }
 ndarray = "0.17"
-rgsaddle = { git = "https://github.com/OmniPotentRPC/rgsaddle", rev = "436858cb2c07147a0647feb33318166aa5705992", default-features = false, features = ["faer"] }
-# Rev pin for rgsaddle 436858cb2c07147a0647feb33318166aa5705992 (feat/el15 merge, OmniPotentRPC/rgsaddle PR 229).
+rgsaddle = { version = "2.0.0", git = "https://github.com/OmniPotentRPC/rgsaddle", rev = "88b4850e070a17d336fdd5d199d3a87b73e9dff0", default-features = false, features = ["faer"] }
 rustfft = "6.2"
+
+# The revision of rgmin that the spectral-instanton crate uses.
+[patch.crates-io]
+rgmin = { git = "https://github.com/OmniPotentRPC/rgmin", rev = "e510d9a4d47d6003c838911da4e5ed86a4d9948a" }
 
 [lib]
 path = "src/lib.rs"

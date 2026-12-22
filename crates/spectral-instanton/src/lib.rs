@@ -89,7 +89,7 @@ pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
 mod trace;
 pub use trace::{SolverEvent, SolverTraceSink};
 /// The forcing rule of [`Forcing::EisenstatWalker`].
-pub use rgmin_krylov::EisenstatWalker;
+pub use rgmin::EisenstatWalker;
 mod detprime;
 pub mod dft;
 pub use detprime::LOGDET_HVP;
@@ -184,7 +184,7 @@ pub use fluctuation_sampling::{
 };
 mod goswami_factor;
 pub use goswami_factor::{dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample};
-pub use rgmin_laplace::laplace_quad::{DynamicTier, LaplaceQuadEstimate, LaplaceQuadOptions};
+pub use rgmin::laplace_quad::{DynamicTier, LaplaceQuadEstimate, LaplaceQuadOptions};
 pub use golden::{
     certified_many_atom_diabatic, golden_rule_rate, golden_rule_rate_single_rung, DiabaticPair,
     GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis,

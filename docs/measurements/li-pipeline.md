@@ -17,11 +17,9 @@ which is not deposited in this repository
 the fixed-energy walk live only there. The kit calls `rgsaddle` revision
 `e856a515189be36085576859281db692b6351f4d`, which has
 `fixed_energy_mep_seed`, `LineNebConfig`, `LineNebSession`, `LineNebStatus`,
-and `NaturalCubic`. This crate's `Cargo.toml` already pins that same
-revision for `si_lineb_2018`. The pin is not `rgsaddle` develop. Current
-`rgsaddle` develop is `f814e607d5f2e01d3b491a7dadbf54726b1d786e`. That
-revision's `src/` has no `line_neb` module, and its public exports do not
-include those five items, so a reopened lane still needs them upstreamed.
+and `NaturalCubic`. The fixed-energy line method has since moved from
+`rgsaddle` to `rginstanton`, which `si_lineb_2018` uses together with
+`rgsaddle::Spline` and its natural ends.
 
 ## Result
 
@@ -131,12 +129,9 @@ failure rows do not carry a force count.
 
 A later lane can add the capability only after all of the following hold.
 
-1. `rgsaddle` develop exports `fixed_energy_mep_seed`, `LineNebConfig`,
-   `LineNebSession`, `LineNebStatus`, and `NaturalCubic`. Develop
-   `f814e607` does not. This crate already pins `e856a515` for the 2018
-   LI-NEB binary. That revision is not `rgsaddle` develop, and the five
-   entry points are absent from `f814e607`, so a reopened lane still needs
-   them upstreamed.
+1. The kit is ported to `rginstanton`, which exports
+   `fixed_energy_mep_seed`, `LineNebConfig`, `LineNebSession` and
+   `LineNebStatus`.
 2. An uncovered temperature is a typed refusal. In the kit, a path cap, a
    failed optimisation, a failed shell, or a stalled period still returned
    `Ok`, and the nearest shell was selected with no check of the 5% period

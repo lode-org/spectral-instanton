@@ -1819,11 +1819,11 @@ impl Hybrid {
         let rhs_norm = rhs.dot(&rhs).sqrt();
         let allowed = (g * (goal - trunc).max(0.5 * goal)).sqrt();
         let rtol = (allowed / rhs_norm).clamp(1e-14, 0.5);
-        let config = rgmin_krylov::Fgmres::default()
+        let config = rgmin::Fgmres::default()
             .with_rtol(rtol)
             .with_restart(40)
             .with_max_products(400);
-        let report = rgmin_krylov::fgmres::<_, _, _, SiError>(
+        let report = rgmin::fgmres::<_, _, _, SiError>(
             |x| Ok(pack(&k_apply(&unpack(x)))),
             |x| {
                 let mut m = Mat::<f64>::from_fn(q, 2 * rank, |i, j| x[q * j + i]);

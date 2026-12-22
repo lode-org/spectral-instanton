@@ -121,9 +121,10 @@ The domain cut is the Hilbert running count from seams-core
 `0fc9ec493afa2ad9ea9f9307160c15674f964cf5`. This crate does not open an
 MPI communicator.
 
-`linkcell` is git `81f0a09` (0.4.3) and `minimage` is the crates.io
-release 0.2.3, which satisfies the `minimage` 0.2 requirement of
-`linkcell`; `Cargo.toml` holds the pins.
+`linkcell` 0.4.2 and `minimage` 0.2.3 are the crates.io releases that
+`rgsaddle` requires exactly. `Cargo.toml` holds one version of each crate
+shared with `rgmin`, `rgsaddle` and `rginstanton`, so one copy of each C
+interface is linked.
 
 ## Licence
 

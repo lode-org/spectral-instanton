@@ -5,7 +5,7 @@
 //! the minimised residual stays `‖b − A x‖` of the caller's operator. This
 //! type is not wired into the cold solver. The cold corrector's right
 //! preconditioner is [`crate::bordered::BorderedPreconditioner`], applied by
-//! [`rgmin_krylov::fgmres`].
+//! [`rgmin::fgmres`].
 
 use crate::error::{PreconditionerRefusal, SiError, SpdRefusal};
 use crate::linalg::{self, SpdFactor};
@@ -391,12 +391,12 @@ mod tests {
             out[3] *= 1000.0;
             Ok(out)
         }
-        let mut config = rgmin_krylov::Fgmres::default();
+        let mut config = rgmin::Fgmres::default();
         config.rtol = 1e-12;
         config.restart = 4;
         config.max_products = 40;
         let rhs = ndarray::Array1::from(vec![1.0; 4]);
-        let plain = rgmin_krylov::fgmres(
+        let plain = rgmin::fgmres(
             stiff,
             |v: ndarray::ArrayView1<f64>| Ok(v.to_owned()),
             rhs.view(),
@@ -404,7 +404,7 @@ mod tests {
             &config,
             |_| {},
         )?;
-        let reduced = rgmin_krylov::fgmres(
+        let reduced = rgmin::fgmres(
             stiff,
             |v: ndarray::ArrayView1<f64>| {
                 let input: Vec<f64> = v.iter().copied().collect();
@@ -417,8 +417,8 @@ mod tests {
             &config,
             |_| {},
         )?;
-        assert_eq!(plain.status, rgmin_krylov::FgmresStatus::Converged);
-        assert_eq!(reduced.status, rgmin_krylov::FgmresStatus::Converged);
+        assert_eq!(plain.status, rgmin::FgmresStatus::Converged);
+        assert_eq!(reduced.status, rgmin::FgmresStatus::Converged);
         assert_eq!(reduced.products, 2);
         assert_eq!(plain.products, 3);
         Ok(())

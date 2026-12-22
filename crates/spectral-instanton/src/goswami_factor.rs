@@ -29,7 +29,7 @@ use crate::error::SiError;
 use crate::golden::gauss_legendre;
 use crate::pes::Pes;
 use crate::spectral::PI;
-use rgmin_laplace::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
+use rgmin::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
 
 /// Zero-parameter conformal/drift Padé-[1/1] second quantum period
 /// `W_2^dyn(E) = W_2(E) / [1 + max(0, W_{2,‡} - W_2(E))]`.

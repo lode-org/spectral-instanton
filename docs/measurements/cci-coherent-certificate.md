@@ -78,8 +78,8 @@ through both, and the two record sets agree:
 - `--engine`: rgpot's potlibc engine, the rgpot route, and the primary record
   set. It wraps the same plugin and converts through Å and eV. The engine is
   `engines/potlibc_engine.c` from rgpot `develop` at `1740711`, the revision
-  the crate pins `rgpot-core` to. Built from that revision, it reproduces
-  every recorded number bit for bit. Records:
+  the crate pinned `rgpot-core` to for these records. Built from that
+  revision, it reproduces every recorded number bit for bit. Records:
   [`rust-rgpot/`](cci-coherent-certificate/rust-rgpot/).
 - `--potlibc`: potlibc's C ABI directly, in bohr and hartree. Records:
   [`rust/`](cci-coherent-certificate/rust/).

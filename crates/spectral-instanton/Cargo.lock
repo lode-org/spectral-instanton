@@ -1524,7 +1524,7 @@ dependencies = [
 [[package]]
 name = "rgmin"
 version = "1.6.2"
-source = "git+https://github.com/OmniPotentRPC/rgmin?rev=e510d9a4d47d6003c838911da4e5ed86a4d9948a#e510d9a4d47d6003c838911da4e5ed86a4d9948a"
+source = "git+https://github.com/OmniPotentRPC/rgmin?rev=72c6baca36f0155d529bbcf27b1d83ccfa95e0b5#72c6baca36f0155d529bbcf27b1d83ccfa95e0b5"
 dependencies = [
  "dlpk",
  "eindir-core",

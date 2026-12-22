@@ -11768,7 +11768,16 @@ fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
     }
 }
 
+/// Version 10 adds the time map and the amplitude, and version 12 the bounds and
+/// residuals of a Dirichlet-to-Neumann record. A ladder that needs neither keeps
+/// version 9. Version 11 is the prefix checkpoint of the `checkpoint` module.
 fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
+    let panels = rows
+        .iter()
+        .any(|row| matches!(row, Ok(rate) if rate.dtn.is_some()));
+    if panels {
+        return 12;
+    }
     let custom_options = options.map != ColdMap::Chirp
         || options.amplitude != AmplitudeMode::None
         || options.amplitude_coefficient != 0.0;
@@ -11825,9 +11834,10 @@ fn open_sealed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
         && version != 8
         && version != 9
         && version != 10
+        && version != 12
     {
         return Err(SiError::runtime(format!(
-            "cold checkpoint version {version} is not 3, 4, 5, 6, 7, 8, 9, or 10"
+            "cold checkpoint version {version} is not 3, 4, 5, 6, 7, 8, 9, 10, or 12"
         )));
     }
     Ok((version, payload))
@@ -12164,7 +12174,10 @@ fn write_dtn_record(out: &mut Put, det: &DtnDet) -> Result<(), SiError> {
     out.f64(det.estimate);
     out.f64(det.degree_gap);
     out.f64(det.degree_remainder);
+    out.f64(det.sampling_remainder);
     out.f64(det.gauge_drift);
+    out.f64(det.zero_mode_remainder);
+    out.f64(det.roundoff);
     out.u64(det.products);
     put_usize(out, det.levels)?;
     put_usize(out, det.degree)?;
@@ -12180,23 +12193,31 @@ fn write_dtn_record(out: &mut Put, det: &DtnDet) -> Result<(), SiError> {
     out.f64(det.gauge.tau_star);
     out.f64(det.gauge.d00_left);
     out.f64(det.gauge.d00_right);
+    out.f64(det.gauge.dirichlet_residual);
+    out.f64(det.gauge.neumann_residual);
+    out.f64(det.gauge.dirichlet_curvature_error);
+    out.f64(det.gauge.neumann_curvature_error);
     put_usize(out, det.gauge.dirichlet_schur.len())?;
     for value in &det.gauge.dirichlet_schur {
         out.f64(*value);
     }
-    put_usize(out, det.gauge.gauged_schur.len())?;
-    for value in &det.gauge.gauged_schur {
-        out.f64(*value);
-    }
+    out.f64(det.gauge.gauged_schur_ln);
     Ok(())
 }
 
-fn read_dtn_record(inp: &mut Get<'_>) -> Result<DtnDet, SiError> {
+/// Before version 12 the record had no `bounds`: the sampling, zero-mode and
+/// roundoff remainders, both residuals and both curvature errors are read as
+/// zero, and the gauged Schur complement was stored as its eigenvalues.
+fn read_dtn_record(inp: &mut Get<'_>, bounds: bool) -> Result<DtnDet, SiError> {
+    let bound = |inp: &mut Get<'_>| if bounds { inp.f64() } else { Ok(0.0) };
     let raw = inp.f64()?;
     let estimate = inp.f64()?;
     let degree_gap = inp.f64()?;
     let degree_remainder = inp.f64()?;
+    let sampling_remainder = bound(inp)?;
     let gauge_drift = inp.f64()?;
+    let zero_mode_remainder = bound(inp)?;
+    let roundoff = bound(inp)?;
     let products = inp.u64()?;
     let levels = get_usize(inp)?;
     let degree = get_usize(inp)?;
@@ -12214,24 +12235,34 @@ fn read_dtn_record(inp: &mut Get<'_>) -> Result<DtnDet, SiError> {
     let tau_star = inp.f64()?;
     let d00_left = inp.f64()?;
     let d00_right = inp.f64()?;
+    let dirichlet_residual = bound(inp)?;
+    let neumann_residual = bound(inp)?;
+    let dirichlet_curvature_error = bound(inp)?;
+    let neumann_curvature_error = bound(inp)?;
     let n_dirichlet = get_usize(inp)?;
     count_fits(inp, n_dirichlet, std::mem::size_of::<f64>())?;
     let mut dirichlet_schur = Vec::with_capacity(n_dirichlet);
     for _ in 0..n_dirichlet {
         dirichlet_schur.push(inp.f64()?);
     }
-    let n_gauged = get_usize(inp)?;
-    count_fits(inp, n_gauged, std::mem::size_of::<f64>())?;
-    let mut gauged_schur = Vec::with_capacity(n_gauged);
-    for _ in 0..n_gauged {
-        gauged_schur.push(inp.f64()?);
-    }
+    let gauged_schur_ln = if bounds {
+        inp.f64()?
+    } else {
+        let mut log_abs = 0.0;
+        for _ in 0..get_usize(inp)? {
+            log_abs += inp.f64()?.abs().ln();
+        }
+        log_abs
+    };
     Ok(DtnDet {
         raw,
         estimate,
         degree_gap,
         degree_remainder,
+        sampling_remainder,
         gauge_drift,
+        zero_mode_remainder,
+        roundoff,
         products,
         levels,
         degree,
@@ -12242,8 +12273,12 @@ fn read_dtn_record(inp: &mut Get<'_>) -> Result<DtnDet, SiError> {
             tau_star,
             d00_left,
             d00_right,
+            dirichlet_residual,
+            neumann_residual,
+            dirichlet_curvature_error,
+            neumann_curvature_error,
             dirichlet_schur,
-            gauged_schur,
+            gauged_schur_ln,
         },
     })
 }
@@ -12254,6 +12289,7 @@ fn read_rate(
     nodal: bool,
     flow_record: bool,
     representation: bool,
+    dtn_bounds: bool,
 ) -> Result<ColdRate, SiError> {
     let log_kappa = inp.f64()?;
     let bar = inp.f64()?;
@@ -12305,7 +12341,7 @@ fn read_rate(
         newton.push(read_iterate(inp, extended)?);
     }
     let dtn = if inp.flag()? {
-        Some(read_dtn_record(inp)?)
+        Some(read_dtn_record(inp, dtn_bounds)?)
     } else {
         None
     };
@@ -12476,16 +12512,21 @@ fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
         require_finite_stored(det.estimate)?;
         require_finite_stored(det.degree_gap)?;
         require_finite_stored(det.degree_remainder)?;
+        require_finite_stored(det.sampling_remainder)?;
         require_finite_stored(det.gauge_drift)?;
+        require_finite_stored(det.zero_mode_remainder)?;
+        require_finite_stored(det.roundoff)?;
         require_finite_stored(det.gauge.tau_star)?;
         require_finite_stored(det.gauge.d00_left)?;
         require_finite_stored(det.gauge.d00_right)?;
+        require_finite_stored(det.gauge.dirichlet_residual)?;
+        require_finite_stored(det.gauge.neumann_residual)?;
+        require_finite_stored(det.gauge.dirichlet_curvature_error)?;
+        require_finite_stored(det.gauge.neumann_curvature_error)?;
         for value in &det.gauge.dirichlet_schur {
             require_finite_stored(*value)?;
         }
-        for value in &det.gauge.gauged_schur {
-            require_finite_stored(*value)?;
-        }
+        require_finite_stored(det.gauge.gauged_schur_ln)?;
     }
     require_finite_stored(rate.morse_hessian_cond)?;
     require_finite_stored(rate.morse_kink_schur)?;
@@ -13609,6 +13650,7 @@ fn read_nodal(inp: &mut Get<'_>) -> Result<NodalRefusal, SiError> {
     }
 }
 
+/// Tag 5 named the block of a reference operator that is no longer formed.
 fn dtn_stage_tag(stage: DtnStage) -> u8 {
     match stage {
         DtnStage::Bubble => 0,
@@ -13616,7 +13658,7 @@ fn dtn_stage_tag(stage: DtnStage) -> u8 {
         DtnStage::DirichletComplement => 2,
         DtnStage::NeumannComplement => 3,
         DtnStage::GaugedSchur => 4,
-        DtnStage::Reference => 5,
+        DtnStage::ZeroModeNorm => 6,
     }
 }
 
@@ -13627,7 +13669,7 @@ fn dtn_stage_from_tag(tag: u8) -> Result<DtnStage, SiError> {
         2 => Ok(DtnStage::DirichletComplement),
         3 => Ok(DtnStage::NeumannComplement),
         4 => Ok(DtnStage::GaugedSchur),
-        5 => Ok(DtnStage::Reference),
+        6 => Ok(DtnStage::ZeroModeNorm),
         _ => Err(SiError::runtime("cold checkpoint dtn stage is unknown")),
     }
 }
@@ -13676,6 +13718,28 @@ fn write_dtn(out: &mut Put, refusal: &DtnRefusal) -> Result<(), SiError> {
         DtnRefusal::UniformSeed => out.u8(8),
         DtnRefusal::JacobiCurve => out.u8(9),
         DtnRefusal::ZeroModesFillSector => out.u8(10),
+        DtnRefusal::ZeroModeResidual {
+            dirichlet,
+            neumann,
+            remainder,
+            tol,
+        } => {
+            out.u8(11);
+            out.f64(*dirichlet);
+            out.f64(*neumann);
+            out.f64(*remainder);
+            out.f64(*tol);
+        }
+        DtnRefusal::Roundoff { bound, tol } => {
+            out.u8(12);
+            out.f64(*bound);
+            out.f64(*tol);
+        }
+        DtnRefusal::CurvatureUnresolved { remainder, tol } => {
+            out.u8(13);
+            out.f64(*remainder);
+            out.f64(*tol);
+        }
     }
     Ok(())
 }
@@ -13710,6 +13774,20 @@ fn read_dtn(inp: &mut Get<'_>) -> Result<DtnRefusal, SiError> {
         8 => Ok(DtnRefusal::UniformSeed),
         9 => Ok(DtnRefusal::JacobiCurve),
         10 => Ok(DtnRefusal::ZeroModesFillSector),
+        11 => Ok(DtnRefusal::ZeroModeResidual {
+            dirichlet: inp.f64()?,
+            neumann: inp.f64()?,
+            remainder: inp.f64()?,
+            tol: inp.f64()?,
+        }),
+        12 => Ok(DtnRefusal::Roundoff {
+            bound: inp.f64()?,
+            tol: inp.f64()?,
+        }),
+        13 => Ok(DtnRefusal::CurvatureUnresolved {
+            remainder: inp.f64()?,
+            tol: inp.f64()?,
+        }),
         _ => Err(SiError::runtime("cold checkpoint dtn tag is unknown")),
     }
 }
@@ -15963,7 +16041,7 @@ fn encode_ladder(
     rows: &[Result<ColdRate, SiError>],
 ) -> Result<(Vec<u8>, u32), SiError> {
     let version = ladder_version(options, rows);
-    let record = version == 10;
+    let record = version >= 10;
     let mut out = Put { bytes: Vec::new() };
     out.bytes(digest)?;
     put_usize(&mut out, system.masses.len())?;
@@ -16151,6 +16229,7 @@ fn decode_ladder(
                 version >= 8,
                 version >= 9,
                 version >= 10,
+                version >= 12,
             )?)),
             1 => {
                 let err = if version == 3 {
@@ -16839,6 +16918,9 @@ pub(crate) mod tests {
             DtnRefusal::UniformSeed => {}
             DtnRefusal::JacobiCurve => {}
             DtnRefusal::ZeroModesFillSector => {}
+            DtnRefusal::ZeroModeResidual { .. } => {}
+            DtnRefusal::Roundoff { .. } => {}
+            DtnRefusal::CurvatureUnresolved { .. } => {}
         }
     }
 
@@ -17240,7 +17322,7 @@ pub(crate) mod tests {
                 margin: f64::NEG_INFINITY,
             }),
             SiError::dtn(DtnRefusal::InertiaUnresolved {
-                stage: DtnStage::Reference,
+                stage: DtnStage::ZeroModeNorm,
                 value: 5.0,
                 margin: 6.0,
             }),
@@ -17267,6 +17349,20 @@ pub(crate) mod tests {
             SiError::dtn(DtnRefusal::UniformSeed),
             SiError::dtn(DtnRefusal::JacobiCurve),
             SiError::dtn(DtnRefusal::ZeroModesFillSector),
+            SiError::dtn(DtnRefusal::ZeroModeResidual {
+                dirichlet: 1.0e-7,
+                neumann: 2.0e-9,
+                remainder: f64::INFINITY,
+                tol: 5.0e-5,
+            }),
+            SiError::dtn(DtnRefusal::Roundoff {
+                bound: 7.0e-5,
+                tol: 5.0e-5,
+            }),
+            SiError::dtn(DtnRefusal::CurvatureUnresolved {
+                remainder: 6.0e-5,
+                tol: 5.0e-5,
+            }),
             SiError::Quadrature(rgmin::quadrature::QuadratureError::EmptyRule),
             SiError::Quadrature(rgmin::quadrature::QuadratureError::NodeDidNotConverge {
                 node: 1,
@@ -18057,6 +18153,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// A record with a different value in every field.
+    fn panel_record() -> DtnDet {
+        DtnDet {
+            raw: 0.11,
+            estimate: 1.0e-8,
+            degree_gap: 1.0e-6,
+            degree_remainder: 1.0e-7,
+            sampling_remainder: 3.0e-9,
+            gauge_drift: 2.0e-8,
+            zero_mode_remainder: 4.0e-9,
+            roundoff: 5.0e-13,
+            products: 4,
+            levels: 2,
+            degree: 3,
+            elements: 5,
+            removed: 6,
+            inertia: crate::sector_dtn::DtnInertia {
+                bubble_negative: 7,
+                dirichlet_pivot_negative: 8,
+                neumann_pivot_negative: 9,
+                dirichlet_complement_negative: 10,
+                neumann_complement_negative: 11,
+                gauged_schur_negative: 12,
+                index: 13,
+            },
+            gauge: crate::sector_dtn::DtnGauge {
+                tau_star: 0.25,
+                d00_left: 1.0e-12,
+                d00_right: -1.0e-12,
+                dirichlet_residual: 6.0e-12,
+                neumann_residual: 7.0e-12,
+                dirichlet_curvature_error: 8.0e-12,
+                neumann_curvature_error: 9.0e-12,
+                dirichlet_schur: vec![0.5, -0.25],
+                gauged_schur_ln: -211.0,
+            },
+        }
+    }
+
     fn decode_one_rate(rate: ColdRate) -> Result<ColdRate, SiError> {
         let masses = [1.0];
         let x_ts = [0.0];
@@ -18324,6 +18459,117 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A Dirichlet-to-Neumann record as versions 6 to 10 stored it: the scalars
+    /// up to the gauge drift, the counts, the gauge, and both Schur spectra.
+    fn record_before_version_12(
+        scalars: [f64; 5],
+        counts: [u64; 12],
+        gauge: [f64; 3],
+        spectra: [&[f64]; 2],
+    ) -> Vec<u8> {
+        let mut out = Put { bytes: Vec::new() };
+        scalars.iter().for_each(|value| out.f64(*value));
+        counts.iter().for_each(|value| out.u64(*value));
+        gauge.iter().for_each(|value| out.f64(*value));
+        for spectrum in spectra {
+            out.u64(spectrum.len() as u64);
+            spectrum.iter().for_each(|value| out.f64(*value));
+        }
+        out.bytes
+    }
+
+    #[test]
+    fn a_panel_record_seals_as_version_12_and_reads_from_version_9() -> Result<(), SiError> {
+        let masses = [1.0];
+        let x_ts = [0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let options = ColdOptions::default();
+        let (route, betas) = (ColdLadderRoute::Independent, [1.0]);
+        let sealed = |rate: ColdRate| -> Result<Vec<u8>, SiError> {
+            let rows = [Ok(rate)];
+            Ok(seal_encoded(encode_ladder(
+                b"dtn", &system, &options, route, &betas, &rows,
+            )?))
+        };
+        let mut with_record = blank_rate();
+        with_record.dtn = Some(panel_record());
+        assert_eq!(open_sealed(&sealed(with_record)?)?.0, 12);
+
+        let plain = sealed(blank_rate())?;
+        let (version, payload) = open_sealed(&plain)?;
+        assert_eq!(version, 9);
+        // The record's flag is followed by five conditioning fields, the index
+        // and carried fields, and the flow fields: 19, 18 and 10 bytes when
+        // every optional value is absent.
+        let flag = payload.len() - 48;
+        assert_eq!(payload[flag], 0);
+        let record = |gauged: &[f64]| {
+            let mut out = payload[..flag].to_vec();
+            out.push(1);
+            out.extend(record_before_version_12(
+                [0.11, 1.0e-8, 1.0e-6, 1.0e-7, 2.0e-8],
+                [4, 2, 3, 5, 1, 0, 1, 0, 2, 0, 1, 4],
+                [0.25, 1.0e-12, -1.0e-12],
+                [&[0.5, -0.25], gauged],
+            ));
+            out.extend_from_slice(&payload[flag + 1..]);
+            seal_version(9, &out)
+        };
+        let decode = |bytes: &[u8]| decode_ladder(bytes, b"dtn", &system, &options, route, &betas);
+        let rows = decode(&record(&[-0.125, 2.0]))?;
+        let expected = DtnDet {
+            raw: 0.11,
+            estimate: 1.0e-8,
+            degree_gap: 1.0e-6,
+            degree_remainder: 1.0e-7,
+            sampling_remainder: 0.0,
+            gauge_drift: 2.0e-8,
+            zero_mode_remainder: 0.0,
+            roundoff: 0.0,
+            products: 4,
+            levels: 2,
+            degree: 3,
+            elements: 5,
+            removed: 1,
+            inertia: crate::sector_dtn::DtnInertia {
+                bubble_negative: 0,
+                dirichlet_pivot_negative: 1,
+                neumann_pivot_negative: 0,
+                dirichlet_complement_negative: 2,
+                neumann_complement_negative: 0,
+                gauged_schur_negative: 1,
+                index: 4,
+            },
+            gauge: crate::sector_dtn::DtnGauge {
+                tau_star: 0.25,
+                d00_left: 1.0e-12,
+                d00_right: -1.0e-12,
+                dirichlet_residual: 0.0,
+                neumann_residual: 0.0,
+                dirichlet_curvature_error: 0.0,
+                neumann_curvature_error: 0.0,
+                dirichlet_schur: vec![0.5, -0.25],
+                gauged_schur_ln: 0.125_f64.ln() + 2.0_f64.ln(),
+            },
+        };
+        match rows.as_slice() {
+            [Ok(rate)] => assert_eq!(rate.dtn.as_ref(), Some(&expected)),
+            other => panic!("{other:?}"),
+        }
+        // A zero in the stored spectrum has no logarithm.
+        assert!(matches!(
+            decode(&record(&[0.0])),
+            Err(SiError::Numeric(NumericRefusal::NonFiniteStoredRate))
+        ));
+        Ok(())
+    }
+
     /// A 514-byte version-8 file with a matching CRC and a Dirichlet Schur
     /// count of 2^62 at offset 506. That count used to allocate before the
     /// remaining bytes were checked. Resume refuses it as
@@ -18333,34 +18579,6 @@ pub(crate) mod tests {
         let mut rate = blank_rate();
         rate.coeff.clear();
         rate.newton.clear();
-        rate.dtn = Some(DtnDet {
-            raw: 0.0,
-            estimate: 0.0,
-            degree_gap: 0.0,
-            degree_remainder: 0.0,
-            gauge_drift: 0.0,
-            products: 0,
-            levels: 0,
-            degree: 0,
-            elements: 0,
-            removed: 0,
-            inertia: crate::sector_dtn::DtnInertia {
-                bubble_negative: 0,
-                dirichlet_pivot_negative: 0,
-                neumann_pivot_negative: 0,
-                dirichlet_complement_negative: 0,
-                neumann_complement_negative: 0,
-                gauged_schur_negative: 0,
-                index: 0,
-            },
-            gauge: crate::sector_dtn::DtnGauge {
-                tau_star: 0.0,
-                d00_left: 0.0,
-                d00_right: 0.0,
-                dirichlet_schur: Vec::new(),
-                gauged_schur: Vec::new(),
-            },
-        });
         let masses: [f64; 0] = [];
         let x_ts: [f64; 0] = [];
         let system = ColdSystem {
@@ -18381,23 +18599,18 @@ pub(crate) mod tests {
             &betas,
             &[Ok(rate)],
         )?);
-        if sealed.len() < 514 {
-            return Err(SiError::runtime(format!(
-                "the minimal Dirichlet checkpoint is {} bytes",
-                sealed.len()
-            )));
+        // The row's flag for a record is at offset 345; the record puts twenty
+        // words in front of the count.
+        if sealed.get(345) != Some(&0) {
+            return Err(SiError::runtime(
+                "offset 345 is not the flag of an absent record",
+            ));
         }
-        let mut count_bytes = [0u8; 8];
-        count_bytes.copy_from_slice(&sealed[506..514]);
-        let stored = u64::from_le_bytes(count_bytes);
-        if stored != 0 {
-            return Err(SiError::runtime(format!(
-                "offset 506 of a {}-byte checkpoint is {stored}, not the empty Dirichlet count",
-                sealed.len()
-            )));
-        }
-        let mut payload = sealed[12..514].to_vec();
-        payload[506 - 12..514 - 12].copy_from_slice(&(1u64 << 62).to_le_bytes());
+        let record = record_before_version_12([0.0; 5], [0; 12], [0.0; 3], [&[], &[]]);
+        let mut payload = sealed[12..345].to_vec();
+        payload.push(1);
+        payload.extend_from_slice(&record[..160]);
+        payload.extend_from_slice(&(1u64 << 62).to_le_bytes());
         let crafted = seal_version(8, &payload);
         if crafted.len() != 514 {
             return Err(SiError::runtime(format!(
@@ -18405,8 +18618,7 @@ pub(crate) mod tests {
                 crafted.len()
             )));
         }
-        count_bytes.copy_from_slice(&crafted[506..514]);
-        if u64::from_le_bytes(count_bytes) != 1u64 << 62 {
+        if crafted[506..514] != (1u64 << 62).to_le_bytes() {
             return Err(SiError::runtime(
                 "offset 506 is not the Dirichlet count 2^62",
             ));
@@ -18899,7 +19111,7 @@ pub(crate) mod tests {
             bytes: &raw.bytes,
             at: 0,
         };
-        match read_rate(&mut inp, true, true, false, false) {
+        match read_rate(&mut inp, true, true, false, false, false) {
             Err(SiError::Numeric(crate::error::NumericRefusal::NonFiniteStoredRate)) => {}
             other => {
                 return Err(SiError::runtime(format!(
@@ -19394,7 +19606,7 @@ pub(crate) mod tests {
             bytes: &payload.bytes,
             at: 0,
         };
-        match read_rate(&mut inp, false, false, false, false) {
+        match read_rate(&mut inp, false, false, false, false, false) {
             Err(SiError::Runtime(text)) if text.contains("ended early") => Ok(()),
             Err(SiError::Runtime(text)) if text.contains("exceeds") => Err(SiError::runtime(
                 "a trace that fills the buffer was refused as an overrun",
@@ -20071,39 +20283,14 @@ pub(crate) mod tests {
             return Err(SiError::runtime("a finite stored rate did not round-trip"));
         }
         let mut with_dtn = finite.clone();
-        with_dtn.dtn = Some(DtnDet {
-            raw: 0.11,
-            estimate: 1.0e-8,
-            degree_gap: 1.0e-6,
-            degree_remainder: 1.0e-7,
-            gauge_drift: 1.0e-8,
-            products: 4,
-            levels: 2,
-            degree: 3,
-            elements: 5,
-            removed: 1,
-            inertia: crate::sector_dtn::DtnInertia {
-                bubble_negative: 0,
-                dirichlet_pivot_negative: 1,
-                neumann_pivot_negative: 0,
-                dirichlet_complement_negative: 1,
-                neumann_complement_negative: 0,
-                gauged_schur_negative: 0,
-                index: 1,
-            },
-            gauge: crate::sector_dtn::DtnGauge {
-                tau_star: 0.25,
-                d00_left: 1.0e-12,
-                d00_right: -1.0e-12,
-                dirichlet_schur: vec![0.5, -0.25],
-                gauged_schur: vec![0.125],
-            },
-        });
+        with_dtn.dtn = Some(panel_record());
         if decode_one_rate(with_dtn.clone())? != with_dtn {
             return Err(SiError::runtime("a stored dtn record did not round-trip"));
         }
-        let mut dtn_raw = with_dtn;
+        let mut dtn_raw = with_dtn.clone();
         dtn_raw.dtn.as_mut().expect("dtn").raw = f64::NAN;
+        let mut dtn_bound = with_dtn;
+        dtn_bound.dtn.as_mut().expect("dtn").zero_mode_remainder = f64::INFINITY;
         let mut log_kappa = finite.clone();
         log_kappa.log_kappa = f64::NAN;
         let mut bar = finite.clone();
@@ -20114,7 +20301,7 @@ pub(crate) mod tests {
         newton.newton[0].step_norm = f64::NAN;
         let mut search = finite;
         search.newton[0].line_search = Some(f64::INFINITY);
-        for rate in [log_kappa, bar, coeff, newton, search, dtn_raw] {
+        for rate in [log_kappa, bar, coeff, newton, search, dtn_raw, dtn_bound] {
             match decode_one_rate(rate) {
                 Err(SiError::Numeric(NumericRefusal::NonFiniteStoredRate)) => {}
                 other => {

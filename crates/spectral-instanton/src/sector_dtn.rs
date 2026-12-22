@@ -3,93 +3,133 @@
 //!
 //! As in [`crate::sector_det`], the even orbit splits the periodic
 //! fluctuation operator `L = −∂²_τ + Ŵ(τ)` into a Dirichlet (odd) and a
-//! Neumann (even) sector on `[0, T]`. Each sector is discretised by
-//! Galerkin on elements of length `h ≤ 1/ω_max` with the Lobatto basis of
-//! [`rgmin::quadrature`]: vertex hats and integrated-Legendre bubbles.
-//! On a bubble `−∂²` has Rayleigh quotient at least `(π/h)²`, above every
-//! negative curvature of the orbit, so each element's bubble block is
-//! coercive and is condensed onto its two vertices.
+//! Neumann (even) sector on `[0, T]`. Each panel is a chain of Lobatto
+//! elements of length `h ≤ 1/ω_max`, condensed onto its vertices and swept
+//! from its outer end, `0` or `T`, to the matching vertex `τ*`. The module
+//! `dtn_chain` has that reduction. It leaves the Dirichlet block `Λ_D` and
+//! the difference `Δ = Λ_N − Λ_D`, a product with its own exponent.
 //!
-//! The vertex chain is then reduced inward, from `0` and from `T` towards
-//! `τ*`. With `K` an element's condensed matrix oriented outer→inner and
-//! `Λ` the Dirichlet-to-Neumann block of everything already swept, the
-//! pivot is `P = Λ + K_oo` and `Λ ← K_ii − K_oiᵀ P⁻¹ K_oi`. A Dirichlet
-//! outer end starts from no pivot and a Neumann end from `P = K_oo`. The
-//! difference `Δ = Λ_N − Λ_D` obeys
+//! # Matching
 //!
-//! ```text
-//! Δ ← (P_N⁻¹ K_oi)ᵀ Δ (P_D⁻¹ K_oi),
-//! ```
-//!
-//! a product, so the exponentially small influence of the outer boundary
-//! condition on the matching block is carried to full relative precision
-//! instead of being read off a difference of two `O(1)` blocks.
-//!
-//! At the matching node the sectors meet as `S_D = Λ_D^L + Λ_D^R` and
-//! `S_N = S_D + Δ^L + Δ^R`. By Haynsworth's inertia additivity the
-//! negative inertia of a sector is the sum over its bubble blocks, its
-//! pivots and its matching block. The Dirichlet matching block is singular
-//! on the kink `ψ = M^{1/2} ẋ(τ*)` by time translation; its complement
-//! `M_D⊥` must be positive definite. In the Neumann sector the molecule's
-//! rotations are exact zero modes and are removed; on the rest, with the
-//! kink `k` and its complement `U`, the Schur complement onto `k` is
+//! The sectors meet as `S_D = Λ_D^L + Λ_D^R` and `S_N = S_D + Δ`,
+//! `Δ = Δ^L + Δ^R`. `S_D` vanishes on the kink `ψ = M^{1/2} ẋ(τ*)` by time
+//! translation, `S_N` on the molecule's rotations `R`. Let `k` be the unit
+//! kink off `R` and `U` an orthonormal basis of the rest. The complements
+//! `M_D⊥ = [U R]ᵀ S_D [U R]` and `M_N⊥ = Uᵀ S_N U` are nonsingular. The kink
+//! cleared of its coupling to them is
 //!
 //! ```text
-//! Σ_N = Σ_D + α − βᵀ(C+Γ)⁻¹β − Bᵀ(C+Γ)⁻¹β − βᵀ(C+Γ)⁻¹B + BᵀC⁻¹Γ(C+Γ)⁻¹B,
+//! V_D = k − [U R] M_D⊥⁻¹ [U R]ᵀ S_D k,    V_N = k − U M_N⊥⁻¹ Uᵀ S_N k,
 //! ```
 //!
-//! `C = UᵀS_DU`, `B = UᵀS_Dk`, `Γ = UᵀΔU`, `β = UᵀΔk`, `α = kᵀΔk`. In the
-//! continuum `Σ_D = 0`; on the grid and on an orbit converged to a finite
-//! residual it is the gauge drift, which is many orders larger than the
-//! instanton's negative eigenvalue below the crossover. The gauged
-//! Neumann Schur complement is the remainder, `Σ_N − Σ_D`, built from the
-//! products above only. Its sign is the instanton's negative direction,
-//! `M_N⊥ = C + Γ` must be positive definite, and its value enters the
-//! determinant in place of `Σ_N`.
+//! and the Schur complements onto it are `Σ_D = kᵀ S_D V_D` and
+//! `Σ_N = kᵀ S_N V_N`. In the continuum `Σ_D = 0`. On the grid and on an orbit
+//! converged to a finite residual it is the gauge drift, many orders larger
+//! than the instanton's negative eigenvalue below the crossover. The gauged
+//! Neumann Schur complement
 //!
-//! Determinants are ratios to `−∂² + μ²`, `μ = ω_max`, whose
-//! Gelfand–Yaglom values are `sinh(μT)/μ` (Dirichlet) and `μ sinh(μT)`
-//! (Neumann). The vertex chain of the reference is swept on the same mesh.
-//! Galerkin bubble determinants converge only algebraically in the degree,
-//! so each element's interior is referred instead to its own mean curvature
-//! `W̄`, whose Dirichlet determinant and Green's function are closed form in
-//! the eigenbasis of `W̄`, with the first-order Fredholm term of `W − W̄`
-//! added back. Zero modes contribute `ln det N − ln det G` with
-//! `N = ∫₀^T ΨᵀΨ` and `G = ΨᵀΨ` at the matching node.
+//! ```text
+//! Σ_N − Σ_D = V_Dᵀ Δ V_N
+//! ```
 //!
-//! The degree is raised until the `p⁻³` extrapolation of the change between
-//! two degrees is within `tol`. The gauge is moved to the neighbouring
-//! vertices and the spread of the ratio is the gauge drift.
-//! [`DtnDet::estimate`] is half their sum. It is an estimate, not an
-//! enclosure.
+//! does not contain it and stands in for `Σ_N`. Its sign is the instanton's
+//! negative direction. It falls like `exp(−βω/2)`, so it is evaluated at the
+//! outer ends, where `Δ` is still of order one, with the exponents of `V_D`
+//! and `V_N` kept apart.
 //!
-//! The bubble and pivot counts are Haynsworth reductions of the assembled
-//! Galerkin matrices. The kink count is not: it is the inertia of the
-//! gauged `Σ_N − Σ_D`, which stands in for the assembled Neumann Schur
-//! complement. [`DtnInertia::index`] is therefore the Haynsworth inertia of
-//! the gauge-corrected operator, not of the uncorrected Galerkin matrix,
-//! and it is the continuum index only while `Σ_D` is gauge and
-//! discretisation drift. The margins that resolve each eigenvalue's sign
-//! are backward-error heuristics, not interval certificates; the gauged
-//! Schur margin carries no conditioning or residual bound for the pivot,
-//! `C` and `C+Γ` solves.
+//! # Determinants
 //!
-//! Bubble coercivity needs `ω_max` to bound the curvature over the whole
-//! orbit. The caller supplies it; [`crate::cold`] reads it off the saddle
-//! and the two turning points, so the mesh argument is empirical, not a
-//! global bound. Every bubble block is still inertia-counted, so a bubble
-//! that is not coercive enters the index instead of being condensed
-//! silently.
+//! With `K_oi` the coupling of an element's two vertices and `P` the pivots of
+//! both sweeps, the Gelfand–Yaglom determinants of the sectors are
+//!
+//! ```text
+//! D_B = Π|det P_D| / Π|det K_oi| · |det M_D⊥| · det N_D / det G_D,
+//! D_C = Π|det P_N| / Π|det K_oi| · |det M_N⊥| · |det(Σ_N − Σ_D)| · det N_N / det G_N.
+//! ```
+//!
+//! `N = ∫₀ᵀ ΨᵀΨ` is the norm of a sector's zero modes and `G` the Gram matrix
+//! of their values at `τ*`, for the kink of its part off `R`. No reference
+//! operator enters, and no determinant of the eliminated bubbles, whose
+//! Galerkin value converges only algebraically in the degree.
+//!
+//! # Error bar
+//!
+//! [`DtnDet::raw`] is `−½ ln D_B D_C` plus constants, so its bar
+//! [`DtnDet::estimate`] is half the sum of five bounds on the error of
+//! `ln D_B D_C`. Two of them use its response to a change `δW` of the curvature,
+//! `∫ tr(Γ δW) ≤ ∫ ‖Γ‖_F ‖δW‖_F`, with `Γ` the sum of the sectors' Green
+//! functions at equal times. At `τ*` that is `S_D⁻¹ + S_N⁻¹`. The bar takes
+//! `g = ‖M_D⊥⁻¹‖_F + ‖M_N⊥⁻¹‖_F` for the whole path and adds for each sector the
+//! time `‖G^{-1/2} N G^{-1/2}‖_F` that its zero modes last.
+//!
+//! - The degree. With exact integrals the condensed matrices converge
+//!   monotonically: exponentially for an analytic curvature, like `p⁻³` with a
+//!   jump inside an element. If the error falls by a factor `r` from one degree
+//!   to the next, the change is at least `1/r − 1` times what is left. The bar
+//!   takes `r = 1/2` or the fall of `p⁻²`, whichever is slower.
+//! - The samples. The error of a quadrature across a kink changes sign with
+//!   the degree, so two degrees can agree by accident. The bar is `g` times the
+//!   curvature that the samples of each element leave unresolved.
+//! - The gauge. The largest change when `τ*` moves to a neighbouring vertex.
+//! - The zero modes. `LΨ = 0` holds on an orbit. On a path that misses it by
+//!   `δx` the curvature is off by `δW` and a mode `ψ + δψ` leaves `r = L(ψ + δψ)`,
+//!   with `ψ·δW ψ = ψ·r − (ψ·δψ′ − ψ′·δψ)′`. So `P(τ) = ∫₀^τ Ψᵀ(LΨ)` shows how far
+//!   the curvature is off along the modes, on average by `ε = ‖N^{-1/2} P N^{-1/2}‖_F`.
+//!   `P(T) = Ψᵀ S_D Ψ` misses what is even about the kink and cancels, so `ε` is
+//!   the largest value over the vertices, or what `‖S_D ψ‖` and `‖S_N R‖` stand
+//!   for if that is larger. The bar is `g T ε`: the modes' own part of `g` takes
+//!   the `ε` of their sector, since `Γ` varies slowly along a mode, and the rest
+//!   the larger one. The errors also tilt `V_D` and `V_N` into the complements,
+//!   where `Δ` can be exponentially larger than on the kink. The bar adds what
+//!   that makes of `Σ_N − Σ_D`.
+//! - Roundoff. The running error analysis of `dtn_chain`, carried through the
+//!   matching.
+//!
+//! The bar is not an enclosure: each of the first four bounds assumes the
+//! convergence or the uniformity it states. An error of the path that leaves
+//! its velocity and its rotations zero modes is not seen here.
+//!
+//! The degree is raised until the bar is within the tolerance. Three of its
+//! parts need not fall with the degree and have their own refusals:
+//! [`DtnRefusal::ZeroModeResidual`] once the `ε` have stopped falling,
+//! [`DtnRefusal::CurvatureUnresolved`] and [`DtnRefusal::Roundoff`].
+//!
+//! # Inertia
+//!
+//! By Haynsworth's inertia additivity the negative inertia of a sector is the
+//! sum over its bubble blocks, its pivots and its matching block. The bubble,
+//! pivot and complement counts reduce the assembled Galerkin matrices. The
+//! kink count does not: it is the inertia of `Σ_N − Σ_D`, which stands in for
+//! the assembled Neumann Schur complement. [`DtnInertia::index`] is therefore
+//! the inertia of the gauge-corrected operator, and the continuum index only
+//! while `Σ_D` is gauge and discretisation drift. The margins that resolve
+//! each eigenvalue's sign are first-order error bounds, not interval
+//! certificates.
+//!
+//! `ω_max` should bound the curvature over the whole orbit. The caller supplies
+//! it; [`crate::cold`] reads it off the saddle and the two turning points. A
+//! lower value costs accuracy, which the bar shows, not correctness: every
+//! bubble block is inertia-counted.
+//!
+//! References:
+//! - Gel'fand and Yaglom, J. Math. Phys. 1, 48 (1960),
+//!   doi:10.1063/1.1703636.
+//! - Forman, Invent. Math. 88, 447 (1987), doi:10.1007/BF01391828.
+//! - Burghelea, Friedlander and Kappeler, J. Funct. Anal. 107, 34 (1992),
+//!   doi:10.1016/0022-1236(92)90099-5 (gluing through the boundary map).
+//! - Haynsworth, Linear Algebra Appl. 1, 73 (1968),
+//!   doi:10.1016/0024-3795(68)90050-5 (inertia of a Schur complement).
 
-use ndarray::Array2;
-use rgsafemath_core::{
-    blue_norm2, exact_dot_f64, exact_sum_f64, log_sinh_positive, ndarray_ext::gemm_dot2_nd,
+use ndarray::{concatenate, Array2, Axis};
+use rgsafemath_core::{blue_norm2, exact_sum_f64, gamma};
+
+use crate::dtn_chain::{
+    condense, frobenius, rect, resolve, row_major, row_sum, shifted, square, sweep, symmetrized,
+    Chain, ChainState, Element, Ends, LobattoRef, Resolved, Share,
 };
-
 use crate::error::{DtnRefusal, DtnStage, SiError};
 use crate::linalg;
 use crate::pes::Pes;
-use crate::quad::{gauss_legendre_rule, lobatto_shapes_at};
 
 /// Lowest Lobatto degree of the refinement ladder: an asymptotic start
 /// validated on the proton and H + CH4 referees, not derived from the
@@ -171,30 +211,47 @@ pub struct DtnInertia {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DtnGauge {
     pub tau_star: f64,
-    /// `kᵀ Λ_D^L k` and `kᵀ Λ_D^R k` on the unit kink; zero in the continuum
+    /// `ψᵀ Λ_D^L ψ` and `ψᵀ Λ_D^R ψ` on the unit kink; zero in the continuum
     /// at a centred `τ*`, and their sum is zero at any `τ*`.
     pub d00_left: f64,
     pub d00_right: f64,
+    /// `‖S_D ψ‖_F` on the orthonormalised Dirichlet zero modes.
+    pub dirichlet_residual: f64,
+    /// `‖S_N R‖_F` on the orthonormalised Neumann zero modes.
+    pub neumann_residual: f64,
+    /// Mean curvature error `ε` along the Dirichlet zero modes, read off what
+    /// they leave of their equation.
+    pub dirichlet_curvature_error: f64,
+    /// The same along the Neumann zero modes.
+    pub neumann_curvature_error: f64,
     /// Eigenvalues of the Dirichlet Schur complement on the kink, `Σ_D`.
     pub dirichlet_schur: Vec<f64>,
-    /// Eigenvalues of the gauged Neumann Schur complement, `Σ_N − Σ_D`.
-    pub gauged_schur: Vec<f64>,
+    /// `ln |det(Σ_N − Σ_D)|` of the gauged Neumann Schur complement, whose
+    /// value leaves binary64 below `βω ≈ 1420`; zero without a Dirichlet zero
+    /// mode. Its sign is [`DtnInertia::gauged_schur_negative`].
+    pub gauged_schur_ln: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DtnDet {
     /// The Hill ratio of [`crate::hill::hill_log_ratio`].
     pub raw: f64,
-    /// Estimate `½ (degree_remainder + gauge_drift)` of the error in `raw`.
-    /// Measured from refinement and gauge moves; not an enclosure.
+    /// Bar of the error in `raw`: half the sum of the five bounds below, which
+    /// are for `ln D_B D_C`. Not an enclosure; see the module notes.
     pub estimate: f64,
     /// `|ln D_B D_C|` change between the last two degrees.
     pub degree_gap: f64,
-    /// `p⁻³` extrapolation of `degree_gap` past the last degree.
+    /// Bound of the change past the last degree.
     pub degree_remainder: f64,
+    /// Change that the curvature between the samples can make.
+    pub sampling_remainder: f64,
     /// Largest `|ln D_B D_C|` change when the matching vertex moves by up
     /// to `GAUGE_NEIGHBOURS` elements.
     pub gauge_drift: f64,
+    /// Change that the curvature errors of the zero modes stand for.
+    pub zero_mode_remainder: f64,
+    /// Roundoff of the arithmetic that follows the curvature samples.
+    pub roundoff: f64,
     pub products: u64,
     pub levels: usize,
     pub degree: usize,
@@ -205,77 +262,6 @@ pub struct DtnDet {
     pub gauge: DtnGauge,
 }
 
-fn square(values: Vec<f64>, n: usize) -> Result<Array2<f64>, SiError> {
-    Array2::from_shape_vec((n, n), values)
-        .map_err(|_| SiError::runtime("a DtN block does not have its square shape"))
-}
-
-fn rect(values: Vec<f64>, rows: usize, cols: usize) -> Result<Array2<f64>, SiError> {
-    Array2::from_shape_vec((rows, cols), values)
-        .map_err(|_| SiError::runtime("a DtN block does not have its shape"))
-}
-
-fn row_major(a: &Array2<f64>) -> Vec<f64> {
-    a.iter().copied().collect()
-}
-
-fn symmetrized(a: &Array2<f64>) -> Array2<f64> {
-    (a + &a.t()) * 0.5
-}
-
-fn frobenius(a: &Array2<f64>) -> f64 {
-    if let Some(slice) = a.as_slice() {
-        blue_norm2(slice)
-    } else {
-        let buf: Vec<f64> = a.iter().copied().collect();
-        blue_norm2(&buf)
-    }
-}
-
-/// Eigenvalues of a symmetric block, each certified away from zero by
-/// `n ε ‖A‖_F`, the backward error of the symmetric eigensolver. Returns
-/// the negative count and `ln |det|`.
-fn inertia(a: &Array2<f64>, stage: DtnStage) -> Result<(usize, f64), SiError> {
-    let n = a.nrows();
-    if n == 0 {
-        return Ok((0, 0.0));
-    }
-    let values = linalg::eigvalsh_values(&row_major(a), n)?;
-    let margin = n as f64 * linalg::EPS * frobenius(a);
-    if !margin.is_finite() {
-        return Err(SiError::runtime("a DtN block is not finite"));
-    }
-    let mut negative = 0usize;
-    let mut logs = Vec::with_capacity(n);
-    for value in values {
-        if !value.is_finite() {
-            return Err(SiError::runtime("a DtN eigenvalue is not finite"));
-        }
-        if value.abs() <= margin {
-            return Err(SiError::dtn(DtnRefusal::InertiaUnresolved {
-                stage,
-                value,
-                margin,
-            }));
-        }
-        if value < 0.0 {
-            negative += 1;
-        }
-        logs.push(value.abs().ln());
-    }
-    let log_abs = exact_sum_f64(&logs);
-    Ok((negative, log_abs))
-}
-
-/// `A⁻¹ B` for nonsingular `A`, by rgsaddle's dense LU, which refuses a
-/// non-finite input or solution and a pivot at its relative zero tolerance.
-fn solve(a: &Array2<f64>, b: &Array2<f64>) -> Result<Array2<f64>, SiError> {
-    let (n, nrhs) = (a.nrows(), b.ncols());
-    let x = linalg::solve_columns(&row_major(a), n, &row_major(b), nrhs)?;
-    rect(x, n, nrhs)
-}
-
-/// Orthonormal basis of the column span of `a` (`n × r`, full rank).
 fn orthonormal(a: &Array2<f64>) -> Result<Array2<f64>, SiError> {
     let (n, r) = a.dim();
     if r == 0 {
@@ -304,457 +290,492 @@ fn complement(q: &Array2<f64>) -> Result<Array2<f64>, SiError> {
     Ok(vectors.slice(ndarray::s![.., n - kept..]).to_owned())
 }
 
-/// One element's condensed vertex matrix and its bubble block's inertia.
-struct Condensed {
-    /// `2 dim × 2 dim`, vertex order left, right.
-    k: Array2<f64>,
-    bubble_negative: usize,
-    bubble_log: f64,
+/// The columns of `a`, then those of `b`.
+fn beside(a: &Array2<f64>, b: &Array2<f64>) -> Result<Array2<f64>, SiError> {
+    concatenate(Axis(1), &[a.view(), b.view()])
+        .map_err(|_| SiError::runtime("the matching columns differ in length"))
 }
 
-/// Lobatto shapes at the element's quadrature nodes.
-struct Reference {
-    degree: usize,
-    weights: Vec<f64>,
-    nodes: Vec<f64>,
-    values: Vec<Vec<f64>>,
-    derivatives: Vec<Vec<f64>>,
+/// The block `QᵀSQ` of a matching matrix `S` on orthonormal columns `Q`.
+struct Projected<'q> {
+    columns: &'q Array2<f64>,
+    block: Resolved,
+    /// Bound of the spectral norm of the roundoff in `QᵀS` and in a solve.
+    roundoff: f64,
+    /// Bound of the roundoff in `ln |det QᵀSQ|`.
+    log_error: f64,
+    /// `(QᵀSQ)⁻¹`, and a bound of its spectral norm.
+    inverse: Array2<f64>,
+    inverse_norm: f64,
 }
 
-impl Reference {
-    fn new(degree: usize) -> Result<Self, SiError> {
-        let rule = gauss_legendre_rule(degree + 1 + EXTRA_NODES)?;
-        let mut values = Vec::with_capacity(rule.nodes.len());
-        let mut derivatives = Vec::with_capacity(rule.nodes.len());
-        for xi in &rule.nodes {
-            let shapes = lobatto_shapes_at(degree, *xi)?;
-            values.push(shapes.values);
-            derivatives.push(shapes.derivatives);
-        }
+impl<'q> Projected<'q> {
+    /// `majorant` bounds the roundoff in `s`.
+    fn new(
+        columns: &'q Array2<f64>,
+        s: &Array2<f64>,
+        majorant: &Array2<f64>,
+        stage: DtnStage,
+    ) -> Result<Self, SiError> {
+        let dim = s.nrows();
+        let block = resolve(&symmetrized(&columns.t().dot(s).dot(columns)), stage)?;
+        // `‖|Q|‖₂² ≤ ‖Q‖_F² ≤ dim` for the products with `Q`.
+        let local = gamma(2 * dim + 2) * dim as f64 * row_sum(s) + block.backward_error();
+        let entering = shifted(symmetrized(&columns.t().dot(majorant).dot(columns)), local);
+        let (log_error, inverse_norm) = block.sensitivity(&entering)?;
+        let inverse = block.solve(&Array2::eye(columns.ncols()))?;
         Ok(Self {
-            degree,
-            weights: rule.weights,
-            nodes: rule.nodes,
-            values,
-            derivatives,
+            columns,
+            block,
+            roundoff: row_sum(majorant) + local,
+            log_error,
+            inverse,
+            inverse_norm,
         })
     }
 
-    /// Galerkin matrix of `−∂² + W` on an element of length `h`, DOF
-    /// `shape * dim + axis`, condensed onto the two vertices.
-    fn condensed(
-        &self,
-        h: f64,
-        dim: usize,
-        curvature: &[Array2<f64>],
-    ) -> Result<Condensed, SiError> {
-        let shapes = self.degree + 1;
-        let n = shapes * dim;
-        let mut a = Array2::<f64>::zeros((n, n));
-        for (q, w) in self.weights.iter().enumerate() {
-            let v = &self.values[q];
-            let dv = &self.derivatives[q];
-            let wq = &curvature[q];
-            for i in 0..shapes {
-                for j in 0..shapes {
-                    let kinetic = 2.0 / h * w * dv[i] * dv[j];
-                    let mass = 0.5 * h * w * v[i] * v[j];
-                    for x in 0..dim {
-                        a[[i * dim + x, j * dim + x]] += kinetic;
-                        for y in 0..dim {
-                            a[[i * dim + x, j * dim + y]] += mass * wq[[x, y]];
-                        }
-                    }
-                }
-            }
-        }
-        let a = symmetrized(&a);
-        let hats = 2 * dim;
-        let a_hh = a.slice(ndarray::s![..hats, ..hats]).to_owned();
-        let a_hb = a.slice(ndarray::s![..hats, hats..]).to_owned();
-        let a_bb = a.slice(ndarray::s![hats.., hats..]).to_owned();
-        let (bubble_negative, bubble_log) = inertia(&a_bb, DtnStage::Bubble)?;
-        let x = solve(&a_bb, &a_hb.t().to_owned())?;
-        let k = symmetrized(&(a_hh - a_hb.dot(&x)));
-        Ok(Condensed {
-            k,
-            bubble_negative,
-            bubble_log,
-        })
+    /// `v − Q (QᵀSQ)⁻¹ QᵀS v`: `S` maps it off the columns.
+    fn clear(&self, s: &Array2<f64>, v: &Array2<f64>) -> Result<Array2<f64>, SiError> {
+        let coupling = self.columns.t().dot(&s.dot(v));
+        Ok(v - &self.columns.dot(&self.block.solve(&coupling)?))
+    }
+
+    /// Bound of the relative error of [`Self::clear`] on a unit column.
+    fn clear_error(&self) -> f64 {
+        let dim = self.columns.nrows();
+        self.inverse_norm * self.roundoff + gamma(dim + 2) * dim as f64
+    }
+
+    /// `Q (QᵀSQ)⁻¹`. A change `E` of `S` moves the result `v` of
+    /// [`Self::clear`] by minus this times `QᵀE v`, to first order.
+    fn pull(&self) -> Array2<f64> {
+        self.columns.dot(&self.inverse)
+    }
+
+    /// The largest change of `ln |det QᵀSQ|`, to first order, that an `E` of
+    /// `QᵀSQ` makes with `E_ij / √(sizes[i] sizes[j])` of unit Frobenius norm.
+    fn response(&self, sizes: &[f64]) -> f64 {
+        self.inverse
+            .indexed_iter()
+            .map(|((i, j), v)| sizes[i] * sizes[j] * v * v)
+            .sum::<f64>()
+            .sqrt()
     }
 }
 
-/// The Dirichlet solution `y(t)` of `−y'' + κ y = 0`, `y(0) = 0`,
-/// `y'(0) = 1`, as `y(a) y(b) / y(a + b)` (the diagonal of the Green's
-/// function) and `ln y(h)`.
-fn constant_green(kappa: f64, a: f64, b: f64) -> f64 {
-    #[cfg(test)]
-    tests::GREEN_CALLS.with(|calls| calls.set(calls.get() + 1));
-    if kappa > 0.0 {
-        let omega = kappa.sqrt();
-        (-(-2.0 * omega * a).exp_m1()) * (-(-2.0 * omega * b).exp_m1())
-            / (2.0 * omega * (-(-2.0 * omega * (a + b)).exp_m1()))
-    } else if kappa < 0.0 {
-        let omega = (-kappa).sqrt();
-        (omega * a).sin() * (omega * b).sin() / (omega * (omega * (a + b)).sin())
-    } else {
-        a * b / (a + b)
+/// `ln det` of a Gram matrix of zero modes and its error, from a bound of the
+/// roundoff in the matrix.
+fn gram_log(gram: &Array2<f64>, roundoff: f64) -> Result<(f64, f64), SiError> {
+    if gram.is_empty() {
+        return Ok((0.0, 0.0));
     }
+    let resolved = resolve(gram, DtnStage::ZeroModeNorm)?;
+    if resolved.negative != 0 {
+        return Err(SiError::runtime(
+            "a zero-mode Gram matrix is not positive definite",
+        ));
+    }
+    let size = roundoff + resolved.backward_error();
+    let (log_error, _) = resolved.sensitivity(&(Array2::eye(gram.nrows()) * size))?;
+    Ok((resolved.log_abs, log_error))
 }
 
-fn constant_log_dirichlet(kappa: f64, h: f64) -> Result<f64, SiError> {
-    let y = if kappa > 0.0 {
-        let omega = kappa.sqrt();
-        return Ok(log_sinh(omega * h) - omega.ln());
-    } else if kappa < 0.0 {
-        let omega = (-kappa).sqrt();
-        (omega * h).sin() / omega
-    } else {
-        h
+/// `C⁻ᵀ` of a Gram matrix `C Cᵀ` of zero modes: the modes times it are
+/// orthonormal.
+fn whitening(gram: &Array2<f64>) -> Result<Array2<f64>, SiError> {
+    let n = gram.nrows();
+    let factor = linalg::factor_spd(&row_major(gram), n).map_err(SiError::Spd)?;
+    let eye = Array2::<f64>::eye(n);
+    let half =
+        linalg::half_solve_spd_columns(&factor, &row_major(&eye), n).map_err(SiError::Spd)?;
+    Ok(rect(half, n, n)?.reversed_axes())
+}
+
+/// `‖A^{-1/2} B A^{-1/2}‖_F` with `white` the [`whitening`] of `A`.
+fn relative(b: &Array2<f64>, white: &Array2<f64>) -> f64 {
+    frobenius(&white.t().dot(b).dot(white))
+}
+
+/// Mean curvature error along the zero modes of one sector: the largest
+/// `‖N^{-1/2} P N^{-1/2}‖_F` of the integrals `P = ∫₀^τ Ψᵀ(LΨ)` that end at a
+/// vertex. `modes` holds `Ψ` at every vertex.
+///
+/// The slopes of the condensed solution through `Ψ` jump at a vertex by the
+/// integral of `LΨ` against the shape of that vertex. The jumps up to a vertex
+/// therefore add up to `P` with a part of the element past it. Where an outer end
+/// holds a mode or its slope at zero, nothing is added.
+fn path_error(
+    elements: &[Element],
+    modes: &[Array2<f64>],
+    norm: &Array2<f64>,
+) -> Result<f64, SiError> {
+    let white = whitening(norm)?;
+    let mut partial = Array2::<f64>::zeros(norm.raw_dim());
+    let mut largest = 0.0_f64;
+    let mut jump = Array2::<f64>::zeros(modes[0].raw_dim());
+    let mut add = |at: &Array2<f64>, jump: &Array2<f64>| {
+        partial += &at.t().dot(jump);
+        largest = largest.max(relative(&partial, &white));
     };
-    if !(y > 0.0 && y.is_finite()) {
-        return Err(SiError::dtn(DtnRefusal::InertiaUnresolved {
-            stage: DtnStage::Bubble,
-            value: y,
-            margin: 0.0,
-        }));
+    for (element, ends) in elements.iter().zip(modes.windows(2)) {
+        let [left, right] = element.slopes(&ends[0], &ends[1]);
+        add(&ends[0], &(jump + left));
+        jump = right;
     }
-    Ok(y.ln())
-}
-
-impl Reference {
-    /// `ln det_D(−∂² + W) − ln det_D(−∂² + μ²)` on the element interior,
-    /// less the Galerkin bubble term `ln det A_bb` the caller already holds.
-    ///
-    /// The element mean `W̄` is the intermediate reference: in its eigenbasis
-    /// the bubble problem decouples into scalar `−∂² + κ_j`, whose continuum
-    /// determinant and Green's function are closed form. The Galerkin ratio
-    /// against `W̄` converges only like `1/p`; its first-order Fredholm
-    /// term `∫ (W − W̄)_{jj} (G_j − g_j)(τ, τ) dτ` is added back, leaving a
-    /// remainder quadratic in the variation of `W` across the element.
-    fn bubble_reference(&self, h: f64, mu: f64, curvature: &[Array2<f64>]) -> Result<f64, SiError> {
-        if !(mu.is_finite() && mu > 0.0) {
-            return Err(SiError::value(
-                "the bubble reference frequency must be finite and positive",
-            ));
-        }
-        let dim = curvature
-            .first()
-            .ok_or_else(|| SiError::value("an element needs curvature samples"))?
-            .nrows();
-        let mut mean = Array2::<f64>::zeros((dim, dim));
-        for (q, w) in self.weights.iter().enumerate() {
-            mean = mean + &curvature[q] * (0.5 * w);
-        }
-        let (kappas, vectors) = linalg::eigh(&row_major(&symmetrized(&mean)), dim)?;
-        let vectors = square(vectors, dim)?;
-        let bubbles = self.degree - 1;
-        let mut shapes = Array2::<f64>::zeros((bubbles, self.nodes.len()));
-        for q in 0..self.nodes.len() {
-            for i in 0..bubbles {
-                shapes[[i, q]] = self.values[q][i + 2];
-            }
-        }
-        let free_log = constant_log_dirichlet(mu * mu, h)?;
-        let mut total = 0.0;
-        for (j, kappa) in kappas.iter().enumerate() {
-            if !kappa.is_finite() {
-                return Err(SiError::runtime("a bubble curvature is not finite"));
-            }
-            // `constant_green` is only meaningful while `y(h) > 0`.
-            let mean_log = constant_log_dirichlet(*kappa, h)?;
-            let mut a0 = Array2::<f64>::zeros((bubbles, bubbles));
-            for (q, w) in self.weights.iter().enumerate() {
-                let (v, dv) = (&self.values[q], &self.derivatives[q]);
-                for i in 0..bubbles {
-                    for k in 0..bubbles {
-                        a0[[i, k]] += 2.0 / h * w * dv[i + 2] * dv[k + 2]
-                            + 0.5 * h * w * kappa * v[i + 2] * v[k + 2];
-                    }
-                }
-            }
-            let a0 = symmetrized(&a0);
-            let (negative, galerkin_log) = inertia(&a0, DtnStage::Bubble)?;
-            if negative != 0 {
-                return Err(SiError::dtn(DtnRefusal::InertiaDisagrees {
-                    first: negative,
-                    second: 0,
-                }));
-            }
-            let projected = solve(&a0, &shapes)?;
-            let e = vectors.column(j);
-            let mut tail_terms = Vec::with_capacity(self.weights.len());
-            for (q, w) in self.weights.iter().enumerate() {
-                let s_col: Vec<f64> = shapes.column(q).iter().copied().collect();
-                let p_col: Vec<f64> = projected.column(q).iter().copied().collect();
-                let galerkin = exact_dot_f64(&s_col, &p_col);
-                let tau = 0.5 * (self.nodes[q] + 1.0) * h;
-                let exact = constant_green(*kappa, tau, h - tau);
-                let variation = e.dot(&curvature[q].dot(&e)) - kappa;
-                tail_terms.push(0.5 * h * w * (exact - galerkin) * variation);
-            }
-            let tail = exact_sum_f64(&tail_terms);
-            total += tail - galerkin_log + mean_log - free_log;
-        }
-        if !total.is_finite() {
-            return Err(SiError::runtime("the bubble reference is not finite"));
-        }
-        Ok(total)
-    }
-}
-
-/// Condensed blocks oriented from the outer vertex to the inner one.
-struct Oriented {
-    oo: Array2<f64>,
-    oi: Array2<f64>,
-    ii: Array2<f64>,
-}
-
-fn orient(k: &Array2<f64>, dim: usize, outer_is_left: bool) -> Oriented {
-    let left = ndarray::s![..dim, ..dim];
-    let cross = ndarray::s![..dim, dim..];
-    let right = ndarray::s![dim.., dim..];
-    if outer_is_left {
-        Oriented {
-            oo: k.slice(left).to_owned(),
-            oi: k.slice(cross).to_owned(),
-            ii: k.slice(right).to_owned(),
-        }
+    add(&modes[elements.len()], &jump);
+    if largest.is_finite() {
+        Ok(largest)
     } else {
-        Oriented {
-            oo: k.slice(right).to_owned(),
-            oi: k.slice(cross).t().to_owned(),
-            ii: k.slice(left).to_owned(),
-        }
+        Err(SiError::runtime("a zero mode is not finite on the mesh"))
     }
 }
 
-/// The inward sweep after each element: Dirichlet block, Neumann
-/// difference and the pivots eliminated so far.
-struct SweepState {
-    lambda: Array2<f64>,
-    delta: Array2<f64>,
-    dirichlet_negative: usize,
-    dirichlet_log: f64,
-    neumann_negative: usize,
-    neumann_log: f64,
+/// What the zero modes of one sector show at the matching vertex.
+struct Reading {
+    /// `‖G^{-1/2} N G^{-1/2}‖_F`, the time that they last.
+    duration: f64,
+    /// Mean curvature error along them.
+    curvature_error: f64,
 }
 
-fn sweep(elements: &[Oriented]) -> Result<Vec<SweepState>, SiError> {
-    let mut states: Vec<SweepState> = Vec::with_capacity(elements.len());
-    for element in elements {
-        let state = match states.last() {
-            None => {
-                let (negative, log) = inertia(&element.oo, DtnStage::Pivot)?;
-                let f = solve(&element.oo, &element.oi)?;
-                SweepState {
-                    lambda: element.ii.clone(),
-                    delta: symmetrized(&(-element.oi.t().dot(&f))),
-                    dirichlet_negative: 0,
-                    dirichlet_log: 0.0,
-                    neumann_negative: negative,
-                    neumann_log: log,
-                }
-            }
-            Some(previous) => {
-                let p_d = &previous.lambda + &element.oo;
-                let p_n = &p_d + &previous.delta;
-                let (d_negative, d_log) = inertia(&p_d, DtnStage::Pivot)?;
-                let (n_negative, n_log) = inertia(&p_n, DtnStage::Pivot)?;
-                let f_d = solve(&p_d, &element.oi)?;
-                let f_n = solve(&p_n, &element.oi)?;
-                let lambda =
-                    symmetrized(&(&element.ii - &gemm_dot2_nd(element.oi.t(), f_d.view())));
-                let mid = gemm_dot2_nd(f_n.t(), previous.delta.view());
-                let delta = symmetrized(&gemm_dot2_nd(mid.view(), f_d.view()));
-                SweepState {
-                    lambda,
-                    delta,
-                    dirichlet_negative: previous.dirichlet_negative + d_negative,
-                    dirichlet_log: previous.dirichlet_log + d_log,
-                    neumann_negative: previous.neumann_negative + n_negative,
-                    neumann_log: previous.neumann_log + n_log,
-                }
+impl Reading {
+    /// From the Gram matrix of the modes there, their norm, the `residual` they
+    /// leave in the matching block and the error found on the whole path.
+    fn new(
+        gram: &Array2<f64>,
+        norm: &Array2<f64>,
+        residual: f64,
+        path: f64,
+    ) -> Result<Self, SiError> {
+        Ok(Self {
+            duration: relative(norm, &whitening(gram)?),
+            curvature_error: path.max(residual * relative(gram, &whitening(norm)?)),
+        })
+    }
+
+    /// Change of the matching block that the error stands for.
+    fn change(&self) -> f64 {
+        self.curvature_error * self.duration
+    }
+}
+
+/// Inertia and `ln |det|` of the gauged Schur complement `Σ_N − Σ_D`.
+///
+/// Row and column `i` are scaled by `exp(−scales[i])`, with twice that the
+/// exponent of the larger panel's diagonal entry. The congruence keeps the
+/// inertia.
+#[derive(Default)]
+struct Gauged {
+    negative: usize,
+    log_abs: f64,
+    scales: Vec<f64>,
+    /// Eigenvalues of the scaled matrix, and a bound of its roundoff.
+    eigenvalues: Vec<f64>,
+    margin: f64,
+    /// Bound of the roundoff in `log_abs`.
+    log_error: f64,
+}
+
+impl Gauged {
+    /// Bound of the change of `ln |det|` when the scaled matrix moves by
+    /// `distance` in norm; infinite where that hides a sign.
+    fn log_change(&self, distance: f64) -> f64 {
+        let change = |eigenvalue: &f64| {
+            let part = distance / eigenvalue.abs();
+            if part < 1.0 {
+                -(-part).ln_1p()
+            } else {
+                f64::INFINITY
             }
         };
-        states.push(state);
+        self.eigenvalues.iter().map(change).sum()
     }
-    Ok(states)
+}
+
+/// Adds the panels' parts of `Σ_N − Σ_D`.
+fn gauged_schur(shares: &[Share; 2]) -> Result<Gauged, SiError> {
+    let modes = shares[0].left.len();
+    let scales: Vec<f64> = (0..modes)
+        .map(|i| {
+            shares
+                .iter()
+                .map(|share| 0.5 * (share.left[i] + share.right[i]))
+                .fold(f64::NEG_INFINITY, f64::max)
+        })
+        .collect();
+    let mut value = Array2::<f64>::zeros((modes, modes));
+    let mut error = Array2::<f64>::zeros((modes, modes));
+    for share in shares {
+        for ((i, j), unit) in share.unit.indexed_iter() {
+            let exponents = [share.left[i], share.right[j], -scales[i], -scales[j]];
+            let exponent = exact_sum_f64(&exponents);
+            let rounding = exponents.iter().map(|v| v.abs()).sum::<f64>() + 2.0;
+            let own = share.error[[i, j]] + unit.abs() * linalg::EPS * rounding;
+            value[[i, j]] += unit * exponent.exp();
+            // A bound past binary64 stays infinite beside a panel that vanishes.
+            error[[i, j]] += (own.ln() + exponent).exp();
+        }
+    }
+    let value = symmetrized(&value);
+    let margin = frobenius(&error) + modes as f64 * linalg::EPS * frobenius(&value);
+    let eigenvalues = linalg::eigvalsh_values(&row_major(&value), modes)?;
+    let mut negative = 0;
+    let mut logs: Vec<f64> = scales.iter().flat_map(|t| [*t, *t]).collect();
+    for eigenvalue in &eigenvalues {
+        if !eigenvalue.is_finite() || margin.is_nan() {
+            return Err(SiError::runtime(
+                "the gauged Schur complement is not finite",
+            ));
+        }
+        if eigenvalue.abs() <= margin {
+            return Err(SiError::dtn(DtnRefusal::InertiaUnresolved {
+                stage: DtnStage::GaugedSchur,
+                value: *eigenvalue,
+                margin,
+            }));
+        }
+        if *eigenvalue < 0.0 {
+            negative += 1;
+        }
+        logs.push(eigenvalue.abs().ln());
+    }
+    let mut gauged = Gauged {
+        negative,
+        log_abs: exact_sum_f64(&logs),
+        scales,
+        eigenvalues,
+        margin,
+        log_error: linalg::EPS * logs.iter().map(|v| v.abs()).sum::<f64>(),
+    };
+    gauged.log_error += gauged.log_change(margin);
+    Ok(gauged)
+}
+
+/// How far the scaled `Σ_N − Σ_D` moves when `S_D` and `S_N` change by
+/// `distance` in norm, through `V_D` and `V_N`.
+///
+/// With `B = Q (QᵀSQ)⁻¹` the columns move by `−B_D g` and `−B_N h`, `|g|` and
+/// `|h|` at most `distance` times the longer of the two columns, and `V_DᵀΔV_N`
+/// by
+///
+/// ```text
+/// −gᵀ (B_DᵀΔV_N) − (V_DᵀΔB_N) h + gᵀ (B_DᵀΔB_N) h.
+/// ```
+///
+/// A direction that `Δ` does not couple to the kink enters by the last term
+/// alone, however much larger `Δ` is there. In the continuum `V_D` is a kink
+/// and `V_N` the same less its rotations, so what an inexact orbit changes is
+/// bounded with the sum of the changes that both kinds of modes show.
+fn tilt(
+    shares: &[Share; 2],
+    states: [&ChainState; 2],
+    columns: &Ends<Array2<f64>>,
+    pulls: &Ends<Array2<f64>>,
+    distance: f64,
+    scales: &[f64],
+) -> f64 {
+    let log_lengths = |a: &Array2<f64>| -> Vec<f64> {
+        a.columns()
+            .into_iter()
+            .map(|column| blue_norm2(&column.to_vec()).ln())
+            .collect()
+    };
+    let moves: Vec<f64> = log_lengths(&columns.dirichlet)
+        .iter()
+        .zip(log_lengths(&columns.neumann))
+        .map(|(dirichlet, neumann)| distance.ln() + dirichlet.max(neumann))
+        .collect();
+    let mut change = Array2::<f64>::zeros((moves.len(), moves.len()));
+    for (share, state) in shares.iter().zip(states) {
+        let Ends { dirichlet, neumann } = &share.images;
+        let onto_neumann = log_lengths(&pulls.dirichlet.t().dot(&neumann.unit));
+        let onto_dirichlet = log_lengths(&pulls.neumann.t().dot(&dirichlet.unit));
+        let between = pulls.dirichlet.t().dot(&state.delta.unit);
+        let between = frobenius(&between.dot(&pulls.neumann)).ln() + state.delta.log_scale;
+        for ((i, j), change) in change.indexed_iter_mut() {
+            for log in [
+                moves[i] + onto_neumann[j] + neumann.logs[j],
+                moves[j] + onto_dirichlet[i] + dirichlet.logs[i],
+                moves[i] + moves[j] + between,
+            ] {
+                *change += (log - scales[i] - scales[j]).exp();
+            }
+        }
+    }
+    frobenius(&change)
+}
+
+/// Both panels and the zero modes at their common vertex.
+struct Interface<'c> {
+    /// Each chain with the index of its state there.
+    sides: [(&'c Chain, usize); 2],
+    tau: f64,
+    /// Values of each sector's modes, `dim × count`.
+    modes: Ends<&'c Array2<f64>>,
 }
 
 /// Determinant pieces and inertia of both sectors at one matching vertex.
 struct Matched {
     dirichlet_log: f64,
     neumann_log: f64,
-    inertia: DtnInertia,
+    /// Bound of the roundoff in the sum of both.
+    roundoff: f64,
+    /// Change of that sum per unit of curvature and of time.
+    response: f64,
+    /// Change of that sum per unit of time from the curvature errors of the zero
+    /// modes.
+    disturbance: f64,
+    /// Change of `ln |det(Σ_N − Σ_D)|` that those errors make through `V_D` and
+    /// `V_N`; infinite where they hide its sign.
+    tilt: f64,
+    dirichlet_complement_negative: usize,
+    neumann_complement_negative: usize,
+    gauged_schur_negative: usize,
     gauge: DtnGauge,
 }
 
-/// `ln det` of a symmetric positive definite Gram matrix.
-fn gram_log(a: &Array2<f64>) -> Result<f64, SiError> {
-    let (negative, log) = inertia(a, DtnStage::Reference)?;
-    if negative != 0 {
-        return Err(SiError::runtime(
-            "a zero-mode Gram matrix is not positive definite",
-        ));
-    }
-    Ok(log)
-}
-
-struct Interface<'s> {
-    left: &'s SweepState,
-    right: &'s SweepState,
-    tau: f64,
-}
-
+/// `norms` holds `∫₀ᵀ ΨᵀΨ dτ` of the zero modes of each sector and `path` the
+/// curvature errors that they show on the whole path.
 fn match_sectors(
     at: &Interface<'_>,
-    modes: &DtnModes,
-    dim: usize,
-    dirichlet_count: usize,
-    neumann_count: usize,
-    dirichlet_norm: &Array2<f64>,
-    neumann_norm: &Array2<f64>,
+    norms: &Ends<Array2<f64>>,
+    path: &Ends<f64>,
 ) -> Result<Matched, SiError> {
-    let s_d = symmetrized(&(&at.left.lambda + &at.right.lambda));
-    let delta = symmetrized(&(&at.left.delta + &at.right.delta));
-    let z_d = rect(modes.dirichlet.clone(), dim, dirichlet_count)?;
-    let z_n = rect(modes.neumann.clone(), dim, neumann_count)?;
+    let [left, right] = at.sides.map(|(chain, last)| &chain.states[last]);
+    let s_d = symmetrized(&(&left.lambda + &right.lambda));
+    let s_n = symmetrized(&(&s_d + &(left.delta.value() + right.delta.value())));
+    let (z_d, z_n) = (at.modes.dirichlet, at.modes.neumann);
+    let dim = s_d.nrows();
 
-    // Dirichlet: the kink is a zero mode; M_D⊥ is its complement.
-    let q_d = orthonormal(&z_d)?;
-    let u_d = complement(&q_d)?;
-    let m_d = symmetrized(&u_d.t().dot(&s_d).dot(&u_d));
-    let (d_negative, d_log) = inertia(&m_d, DtnStage::DirichletComplement)?;
-    let d_ratio = gram_log(dirichlet_norm)? - gram_log(&z_d.t().dot(&z_d))?;
+    let rotations = orthonormal(z_n)?;
+    let off_rotations = z_d - &rotations.dot(&rotations.t().dot(z_d));
+    let kink = orthonormal(&off_rotations)?;
+    let taken = beside(&kink, &rotations)?;
+    let rest = complement(&taken)?;
+    let off_kink = beside(&rest, &rotations)?;
+    let frame = beside(&rest, &taken)?;
+    let defect = frobenius(&(frame.t().dot(&frame) - Array2::<f64>::eye(dim)));
 
-    // Neumann: drop the rotations, then gauge the kink against Dirichlet.
-    let q_r = orthonormal(&z_n)?;
-    let kink = orthonormal(&(&z_d - &q_r.dot(&q_r.t().dot(&z_d))))?;
-    let mut taken = Array2::<f64>::zeros((dim, neumann_count + dirichlet_count));
-    taken
-        .slice_mut(ndarray::s![.., ..neumann_count])
-        .assign(&q_r);
-    taken
-        .slice_mut(ndarray::s![.., neumann_count..])
-        .assign(&kink);
-    let u_n = complement(&taken)?;
-    let c = symmetrized(&u_n.t().dot(&s_d).dot(&u_n));
-    let gamma = symmetrized(&u_n.t().dot(&delta).dot(&u_n));
-    let b = u_n.t().dot(&s_d).dot(&kink);
-    let beta = u_n.t().dot(&delta).dot(&kink);
-    let alpha = symmetrized(&kink.t().dot(&delta).dot(&kink));
-    let a = symmetrized(&kink.t().dot(&s_d).dot(&kink));
-    let m_n = symmetrized(&(&c + &gamma));
-    let (n_negative, n_log) = inertia(&m_n, DtnStage::NeumannComplement)?;
-    let (c_negative, _) = inertia(&c, DtnStage::DirichletComplement)?;
-    if c_negative != 0 {
-        return Err(SiError::dtn(DtnRefusal::InertiaDisagrees {
-            first: c_negative,
-            second: 0,
-        }));
-    }
-    let m_n_beta = solve(&m_n, &beta)?;
-    let m_n_b = solve(&m_n, &b)?;
-    let c_b = solve(&c, &b)?;
-    let terms = [
-        alpha.clone(),
-        -gemm_dot2_nd(beta.t(), m_n_beta.view()),
-        -gemm_dot2_nd(b.t(), m_n_beta.view()),
-        -gemm_dot2_nd(beta.t(), m_n_b.view()),
-        gemm_dot2_nd(gemm_dot2_nd(c_b.t(), gamma.view()).view(), m_n_b.view()),
-    ];
-    let mut gauged = Array2::<f64>::zeros((dirichlet_count, dirichlet_count));
-    let mut scale_terms = Vec::with_capacity(terms.len());
-    for i in 0..dirichlet_count {
-        for j in 0..dirichlet_count {
-            let vals: Vec<f64> = terms.iter().map(|t| t[[i, j]]).collect();
-            gauged[[i, j]] = exact_sum_f64(&vals);
-        }
-    }
-    for term in &terms {
-        scale_terms.push(frobenius(term));
-    }
-    let scale = exact_sum_f64(&scale_terms);
-    let gauged = symmetrized(&gauged);
-    let values = linalg::eigvalsh_values(&row_major(&gauged), dirichlet_count)?;
-    // Each term is a product of Δ with blocks of S; relative roundoff of the
-    // chain scales with the vertices it crossed, taken here as 2n ε. This is
-    // a heuristic: it carries no conditioning or residual bound for the
-    // solves with the pivot, C and C+Γ.
-    let margin = 2.0 * (dim * (dirichlet_count + 1)) as f64 * linalg::EPS * scale;
-    let mut s_negative = 0usize;
-    let mut s_log = 0.0;
-    for value in &values {
-        if !value.is_finite() {
-            return Err(SiError::runtime(
-                "the gauged Schur complement is not finite",
-            ));
-        }
-        if value.abs() <= margin {
-            return Err(SiError::dtn(DtnRefusal::InertiaUnresolved {
-                stage: DtnStage::GaugedSchur,
-                value: *value,
-                margin,
-            }));
-        }
-        if *value < 0.0 {
-            s_negative += 1;
-        }
-        s_log += value.abs().ln();
-    }
-    let n_ratio = if neumann_count == 0 {
-        0.0
-    } else {
-        gram_log(neumann_norm)? - gram_log(&z_n.t().dot(&z_n))?
-    };
-    let dirichlet_schur = linalg::eigvalsh_values(
-        &row_major(&symmetrized(&(a - b.t().dot(&c_b)))),
-        dirichlet_count,
+    let d = Projected::new(
+        &off_kink,
+        &s_d,
+        &(&left.majorant.dirichlet + &right.majorant.dirichlet),
+        DtnStage::DirichletComplement,
     )?;
-    let d00 = |lambda: &Array2<f64>| -> f64 {
-        let kink_d = q_d.column(0);
-        kink_d.dot(&lambda.dot(&kink_d))
+    let n = Projected::new(
+        &rest,
+        &s_n,
+        &(&left.majorant.neumann + &right.majorant.neumann),
+        DtnStage::NeumannComplement,
+    )?;
+
+    let unit_kink = orthonormal(z_d)?;
+    let dirichlet_residual = frobenius(&s_d.dot(&unit_kink));
+    let neumann_residual = frobenius(&s_n.dot(&rotations));
+    let gram_n = z_n.t().dot(z_n);
+    let on_kink = Reading::new(
+        &z_d.t().dot(z_d),
+        &norms.dirichlet,
+        dirichlet_residual,
+        path.dirichlet,
+    )?;
+    let on_rotations = Reading::new(&gram_n, &norms.neumann, neumann_residual, path.neumann)?;
+
+    let columns = Ends {
+        dirichlet: d.clear(&s_d, &kink)?,
+        neumann: n.clear(&s_n, &kink)?,
+    };
+    let mut gauged = Gauged::default();
+    let mut moved = 0.0;
+    if kink.ncols() > 0 {
+        let start = Ends {
+            dirichlet: d.clear_error(),
+            neumann: n.clear_error(),
+        };
+        let [(outer_left, l), (outer_right, r)] = at.sides;
+        let shares = [
+            outer_left.share(l, &columns, &start)?,
+            outer_right.share(r, &columns, &start)?,
+        ];
+        gauged = gauged_schur(&shares)?;
+        let pulls = Ends {
+            dirichlet: d.pull(),
+            neumann: n.pull(),
+        };
+        moved = tilt(
+            &shares,
+            [left, right],
+            &columns,
+            &pulls,
+            on_kink.change() + on_rotations.change(),
+            &gauged.scales,
+        );
+    }
+
+    // `off_kink` and `rest` begin with the same columns, and `off_kink` ends
+    // with the rotations.
+    let mut sizes = vec![1.0; off_kink.ncols()];
+    let response =
+        d.response(&sizes) + n.response(&sizes) + on_kink.duration + on_rotations.duration;
+    let (others, own) = sizes.split_at_mut(rest.ncols());
+    others.fill(on_kink.curvature_error.max(on_rotations.curvature_error));
+    own.fill(on_rotations.curvature_error);
+    let disturbance =
+        d.response(&sizes) + n.response(&sizes) + on_kink.change() + on_rotations.change();
+
+    // A Gram matrix is off by the products and, for the kink, by its projection.
+    let rounding = |from: &Array2<f64>| gamma(4 * dim + 4) * dim as f64 * frobenius(from).powi(2);
+    let (n_d, n_d_error) = gram_log(&norms.dirichlet, 0.0)?;
+    let (n_n, n_n_error) = gram_log(&norms.neumann, 0.0)?;
+    let (g_d, g_d_error) = gram_log(&off_rotations.t().dot(&off_rotations), rounding(z_d))?;
+    let (g_n, g_n_error) = gram_log(&gram_n, rounding(z_n))?;
+
+    let sigma_d = symmetrized(&kink.t().dot(&s_d).dot(&columns.dirichlet));
+    let d00 = |lambda: &Array2<f64>| match unit_kink.columns().into_iter().next() {
+        Some(kink) => kink.dot(&lambda.dot(&kink)),
+        None => 0.0,
     };
     Ok(Matched {
-        dirichlet_log: d_log + d_ratio,
-        neumann_log: n_log + s_log + n_ratio,
-        inertia: DtnInertia {
-            bubble_negative: 0,
-            dirichlet_pivot_negative: 0,
-            neumann_pivot_negative: 0,
-            dirichlet_complement_negative: d_negative,
-            neumann_complement_negative: n_negative,
-            gauged_schur_negative: s_negative,
-            index: 0,
-        },
+        dirichlet_log: exact_sum_f64(&[d.block.log_abs, n_d, -g_d]),
+        neumann_log: exact_sum_f64(&[n.block.log_abs, gauged.log_abs, n_n, -g_n]),
+        // Each sector's frame enters its determinant squared.
+        roundoff: [
+            d.log_error,
+            n.log_error,
+            gauged.log_error,
+            n_d_error,
+            n_n_error,
+            g_d_error,
+            g_n_error,
+            2.0 * (dim as f64).sqrt() * defect,
+        ]
+        .iter()
+        .sum(),
+        response,
+        disturbance,
+        tilt: gauged.log_change(gauged.margin + moved) - gauged.log_change(gauged.margin),
+        dirichlet_complement_negative: d.block.negative,
+        neumann_complement_negative: n.block.negative,
+        gauged_schur_negative: gauged.negative,
         gauge: DtnGauge {
             tau_star: at.tau,
-            d00_left: if dirichlet_count == 0 {
-                0.0
-            } else {
-                d00(&at.left.lambda)
-            },
-            d00_right: if dirichlet_count == 0 {
-                0.0
-            } else {
-                d00(&at.right.lambda)
-            },
-            dirichlet_schur,
-            gauged_schur: values,
+            d00_left: d00(&left.lambda),
+            d00_right: d00(&right.lambda),
+            dirichlet_residual,
+            neumann_residual,
+            dirichlet_curvature_error: on_kink.curvature_error,
+            neumann_curvature_error: on_rotations.curvature_error,
+            dirichlet_schur: linalg::eigvalsh_values(&row_major(&sigma_d), kink.ncols())?,
+            gauged_schur_ln: gauged.log_abs,
         },
     })
-}
-
-/// `ln sinh x` for `x > 0` without overflow, via `rgsafemath_core`.
-fn log_sinh(x: f64) -> f64 {
-    log_sinh_positive(x)
 }
 
 struct Mesh {
     /// Vertices `0 = τ_0 < … < τ_n = T`.
     vertices: Vec<f64>,
-    /// Index of the vertex at `τ*`.
+    /// Index of the vertex at `τ*`, which has room for the gauge window on both
+    /// sides.
     star: usize,
 }
 
@@ -764,7 +785,8 @@ fn mesh(tau_star: f64, half: f64, omega_max: f64) -> Result<Mesh, SiError> {
     }
     let left = (tau_star * omega_max).ceil();
     let right = ((half - tau_star) * omega_max).ceil();
-    if !(left >= 1.0 && right >= 1.0 && left.is_finite() && right.is_finite()) {
+    let window = GAUGE_NEIGHBOURS as f64;
+    if !(left > window && right > window && left.is_finite() && right.is_finite()) {
         return Err(SiError::dtn(DtnRefusal::Mesh { tau_star, half }));
     }
     let (left, right) = (left as usize, right as usize);
@@ -793,16 +815,33 @@ fn mesh(tau_star: f64, half: f64, omega_max: f64) -> Result<Mesh, SiError> {
 struct Level {
     /// `ln D_B + ln D_C` at the centred vertex.
     log_sum: f64,
+    raw: f64,
     drift: f64,
+    sampling: f64,
+    zero_mode: f64,
+    roundoff: f64,
     inertia: DtnInertia,
     gauge: DtnGauge,
-    raw: f64,
+}
+
+impl Level {
+    /// Largest curvature error of the zero modes.
+    fn curvature_error(&self) -> f64 {
+        self.gauge
+            .dirichlet_curvature_error
+            .max(self.gauge.neumann_curvature_error)
+    }
 }
 
 struct Evaluator<'p, 'a, X, Z, P> {
     problem: &'p DtnProblem<'a, X, Z>,
     pes: &'p mut P,
     products: u64,
+    mesh: Mesh,
+    /// The zero modes at every vertex.
+    modes: Ends<Vec<Array2<f64>>>,
+    /// `∫₀ᵀ ΨᵀΨ dτ` of the modes.
+    norms: Ends<Array2<f64>>,
 }
 
 impl<'p, 'a, X, Z, P> Evaluator<'p, 'a, X, Z, P>
@@ -811,6 +850,33 @@ where
     Z: Fn(f64) -> Result<DtnModes, SiError>,
     P: Pes,
 {
+    fn new(problem: &'p DtnProblem<'a, X, Z>, pes: &'p mut P) -> Result<Self, SiError> {
+        let (kinks, rotations) = (problem.dirichlet_count, problem.neumann_count);
+        let mesh = mesh(problem.tau_star, 0.5 * problem.beta, problem.omega_max)?;
+        let mut modes = Ends::<Vec<_>>::default();
+        for tau in &mesh.vertices {
+            let at = (problem.modes_at)(*tau)?;
+            modes
+                .dirichlet
+                .push(rect(at.dirichlet, problem.dim, kinks)?);
+            modes
+                .neumann
+                .push(rect(at.neumann, problem.dim, rotations)?);
+        }
+        let norms = Ends {
+            dirichlet: square(problem.dirichlet_norm.clone(), kinks)?,
+            neumann: square(problem.neumann_norm.clone(), rotations)?,
+        };
+        Ok(Self {
+            problem,
+            pes,
+            products: 0,
+            mesh,
+            modes,
+            norms,
+        })
+    }
+
     /// `Eᵀ M^{-1/2} H(x(τ)) M^{-1/2} E`, one directional product per column.
     fn curvature(&mut self, tau: f64) -> Result<Array2<f64>, SiError> {
         let problem = self.problem;
@@ -848,166 +914,134 @@ where
         Ok(symmetrized(&w))
     }
 
-    fn level(&mut self, mesh: &Mesh, degree: usize) -> Result<Level, SiError> {
+    fn level(&mut self, degree: usize) -> Result<Level, SiError> {
         let problem = self.problem;
-        let dim = problem.dim;
-        let half = 0.5 * problem.beta;
-        let mu = problem.omega_max;
-        let reference = Reference::new(degree)?;
-        let free = Array2::<f64>::eye(dim) * (mu * mu);
-        let count = mesh.vertices.len() - 1;
-        let window = GAUGE_NEIGHBOURS;
-        let mut tail = 0.0;
-        let mut operator = Vec::with_capacity(count);
-        let mut free_operator = Vec::with_capacity(count);
+        let reference = LobattoRef::new(degree, EXTRA_NODES)?;
+        let count = self.mesh.vertices.len() - 1;
+        let mut elements = Vec::with_capacity(count);
         for e in 0..count {
-            let (a, b) = (mesh.vertices[e], mesh.vertices[e + 1]);
-            let h = b - a;
-            let mut samples = Vec::with_capacity(reference.nodes.len());
-            for xi in &reference.nodes {
-                samples.push(self.curvature(a + 0.5 * (xi + 1.0) * h)?);
-            }
-            tail += reference.bubble_reference(h, mu, &samples)?;
-            operator.push(reference.condensed(h, dim, &samples)?);
-            let constant = vec![free.clone(); reference.nodes.len()];
-            free_operator.push(reference.condensed(h, dim, &constant)?);
+            let start = self.mesh.vertices[e];
+            let h = self.mesh.vertices[e + 1] - start;
+            let samples = reference
+                .nodes
+                .iter()
+                .map(|xi| self.curvature(start + 0.5 * (xi + 1.0) * h))
+                .collect::<Result<Vec<_>, _>>()?;
+            elements.push(condense(&reference, h, problem.dim, &samples)?);
         }
-        let mut bubble_negative = 0usize;
-        for element in &operator {
-            bubble_negative += element.bubble_negative;
-        }
-        for element in &free_operator {
-            if element.bubble_negative != 0 {
-                return Err(SiError::dtn(DtnRefusal::InertiaDisagrees {
-                    first: element.bubble_negative,
-                    second: 0,
-                }));
-            }
-        }
-        let bubble_log: f64 = operator.iter().map(|o| o.bubble_log).sum::<f64>() + tail;
-        // The left sweep runs from 0 past τ* by the window, the right one
-        // from T back past τ*.
-        let left_end = mesh.star + window;
-        let right_end = mesh.star - window;
-        let oriented = |set: &[Condensed],
-                        range: std::ops::Range<usize>,
-                        outer_is_left: bool|
-         -> Vec<Oriented> {
-            range
-                .map(|e| orient(&set[e].k, dim, outer_is_left))
-                .collect()
+        let (mesh, modes, norms) = (&self.mesh, &self.modes, &self.norms);
+        let path = Ends {
+            dirichlet: path_error(&elements, &modes.dirichlet, &norms.dirichlet)?,
+            neumann: path_error(&elements, &modes.neumann, &norms.neumann)?,
         };
-        let left = sweep(&oriented(&operator, 0..left_end, true))?;
-        let right = sweep(
-            &oriented(&operator, right_end..count, false)
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>(),
-        )?;
-        let free_left = sweep(&oriented(&free_operator, 0..left_end, true))?;
-        let free_right = sweep(
-            &oriented(&free_operator, right_end..count, false)
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>(),
-        )?;
-        let dirichlet_norm = square(problem.dirichlet_norm.clone(), problem.dirichlet_count)?;
-        let neumann_norm = square(problem.neumann_norm.clone(), problem.neumann_count)?;
-        let gy_dirichlet = dim as f64 * (log_sinh(mu * half) - mu.ln());
-        let gy_neumann = dim as f64 * (log_sinh(mu * half) + mu.ln());
-        let free_log = problem.free as f64 * half.ln();
-        let mut rows: Vec<(f64, f64, DtnInertia, DtnGauge)> = Vec::with_capacity(2 * window + 1);
-        for vertex in right_end..=left_end {
-            // State index k is "after k + 1 elements".
-            let l = &left[vertex - 1];
-            let r = &right[count - vertex - 1];
-            let fl = &free_left[vertex - 1];
-            let fr = &free_right[count - vertex - 1];
-            let tau = mesh.vertices[vertex];
-            let modes = (problem.modes_at)(tau)?;
-            let matched = match_sectors(
-                &Interface {
-                    left: l,
-                    right: r,
-                    tau,
+        // Each sweep runs past `τ*` by the gauge window.
+        let (first, last) = (mesh.star - GAUGE_NEIGHBOURS, mesh.star + GAUGE_NEIGHBOURS);
+        let left: Vec<_> = elements[..last].iter().map(|e| e.link(true)).collect();
+        let right: Vec<_> = elements[first..]
+            .iter()
+            .rev()
+            .map(|e| e.link(false))
+            .collect();
+        let (left, right) = (sweep(&left)?, sweep(&right)?);
+        // Both sectors share the elements' interiors and the free directions.
+        let mut shared: Vec<f64> = elements.iter().map(|e| -2.0 * e.coupling_log).collect();
+        shared.push(2.0 * problem.free as f64 * (0.5 * problem.beta).ln());
+        let shared_error = 2.0 * elements.iter().map(|e| e.coupling_error).sum::<f64>();
+        let bubble_negative = elements.iter().map(|e| e.bubble_negative).sum::<usize>();
+        let unresolved = elements.iter().map(|e| e.unresolved).sum::<f64>();
+
+        let mut rows = Vec::with_capacity(last - first + 1);
+        for vertex in first..=last {
+            let at = Interface {
+                // State `k` of a chain is the one after `k + 1` elements.
+                sides: [(&left, vertex - 1), (&right, count - vertex - 1)],
+                tau: mesh.vertices[vertex],
+                modes: Ends {
+                    dirichlet: &modes.dirichlet[vertex],
+                    neumann: &modes.neumann[vertex],
                 },
-                &modes,
-                dim,
-                problem.dirichlet_count,
-                problem.neumann_count,
-                &dirichlet_norm,
-                &neumann_norm,
-            )?;
-            let s0_d = symmetrized(&(&fl.lambda + &fr.lambda));
-            let s0_n = symmetrized(&(&s0_d + &(&fl.delta + &fr.delta)));
-            let (f_d_neg, f_d_log) = inertia(&s0_d, DtnStage::Reference)?;
-            let (f_n_neg, f_n_log) = inertia(&s0_n, DtnStage::Reference)?;
-            let free_pivots = fl.dirichlet_negative
-                + fr.dirichlet_negative
-                + fl.neumann_negative
-                + fr.neumann_negative;
-            if f_d_neg + f_n_neg + free_pivots != 0 {
-                return Err(SiError::dtn(DtnRefusal::InertiaDisagrees {
-                    first: f_d_neg + f_n_neg + free_pivots,
-                    second: 0,
-                }));
+            };
+            let matched = match_sectors(&at, norms, &path)?;
+            let mut terms = shared.clone();
+            terms.extend([matched.dirichlet_log, matched.neumann_log]);
+            let mut roundoff = shared_error + matched.roundoff;
+            let mut pivots = Ends {
+                dirichlet: 0,
+                neumann: 0,
+            };
+            for (chain, last) in at.sides {
+                let logs = chain.pivot_logs(last);
+                terms.extend(logs.dirichlet.iter().chain(logs.neumann));
+                roundoff += chain.pivot_error(last);
+                let negative = &chain.states[last].negative;
+                pivots.dirichlet += negative.dirichlet;
+                pivots.neumann += negative.neumann;
             }
-            let ln_b = bubble_log + l.dirichlet_log + r.dirichlet_log + matched.dirichlet_log
-                - (fl.dirichlet_log + fr.dirichlet_log + f_d_log)
-                + gy_dirichlet
-                + free_log;
-            let ln_c = bubble_log + l.neumann_log + r.neumann_log + matched.neumann_log
-                - (fl.neumann_log + fr.neumann_log + f_n_log)
-                + gy_neumann
-                + free_log;
-            let mut inertia = matched.inertia;
-            inertia.bubble_negative = bubble_negative;
-            inertia.dirichlet_pivot_negative = l.dirichlet_negative + r.dirichlet_negative;
-            inertia.neumann_pivot_negative = l.neumann_negative + r.neumann_negative;
-            inertia.index = 2 * bubble_negative
-                + inertia.dirichlet_pivot_negative
-                + inertia.neumann_pivot_negative
-                + inertia.dirichlet_complement_negative
-                + inertia.neumann_complement_negative
-                + inertia.gauged_schur_negative;
-            rows.push((vertex as f64, ln_b + ln_c, inertia, matched.gauge));
+            roundoff += linalg::EPS * terms.iter().map(|term| term.abs()).sum::<f64>();
+            let inertia = DtnInertia {
+                bubble_negative,
+                dirichlet_pivot_negative: pivots.dirichlet,
+                neumann_pivot_negative: pivots.neumann,
+                dirichlet_complement_negative: matched.dirichlet_complement_negative,
+                neumann_complement_negative: matched.neumann_complement_negative,
+                gauged_schur_negative: matched.gauged_schur_negative,
+                index: 2 * bubble_negative
+                    + pivots.dirichlet
+                    + pivots.neumann
+                    + matched.dirichlet_complement_negative
+                    + matched.neumann_complement_negative
+                    + matched.gauged_schur_negative,
+            };
+            rows.push((exact_sum_f64(&terms), roundoff, inertia, matched));
         }
-        let centre = window;
-        let (_, log_sum, inertia, gauge) = rows[centre].clone();
+        let index = rows[GAUGE_NEIGHBOURS].2.index;
+        let centre = rows[GAUGE_NEIGHBOURS].0;
         let mut drift = 0.0_f64;
-        for (_, value, other, _) in &rows {
-            if other.index != inertia.index {
+        for (log_sum, _, inertia, _) in &rows {
+            if inertia.index != index {
                 return Err(SiError::dtn(DtnRefusal::InertiaDisagrees {
-                    first: inertia.index,
-                    second: other.index,
+                    first: index,
+                    second: inertia.index,
                 }));
             }
-            let moved = (value - log_sum).abs();
+            let moved = (log_sum - centre).abs();
             if !moved.is_finite() {
                 return Err(SiError::runtime("a DtN determinant was not finite"));
             }
-            if moved > drift {
-                drift = moved;
-            }
+            drift = drift.max(moved);
         }
-        let d = problem.masses.len();
-        let raw = -0.5 * (d as f64 * 4.0_f64.ln() + log_sum)
-            + problem.removed() as f64 * problem.beta.ln();
+        let (log_sum, roundoff, inertia, matched) = rows.swap_remove(GAUGE_NEIGHBOURS);
+        let terms = [
+            -0.5 * problem.masses.len() as f64 * 4.0_f64.ln(),
+            -0.5 * log_sum,
+            problem.removed() as f64 * problem.beta.ln(),
+        ];
+        let rounding = 2.0 * linalg::EPS * terms.iter().map(|term| term.abs()).sum::<f64>();
         Ok(Level {
             log_sum,
+            raw: exact_sum_f64(&terms),
             drift,
+            sampling: matched.response * unresolved,
+            zero_mode: 0.5 * problem.beta * matched.disturbance + matched.tilt,
+            roundoff: roundoff + 2.0 * rounding,
             inertia,
-            gauge,
-            raw,
+            gauge: matched.gauge,
         })
     }
 }
 
+/// Bound of the error left at `degree` after the change `gap` from the degree
+/// before it; see the module notes.
+fn degree_remainder(gap: f64, degree: usize) -> f64 {
+    let now = (degree as f64).powi(2);
+    let before = ((degree - DEGREE_STEP) as f64).powi(2);
+    gap * (before / (now - before)).max(1.0)
+}
+
 /// The Hill ratio and the Morse index of the periodic second variation.
 ///
-/// Raises the Lobatto degree until `½ (remainder + drift) ≤ tol`, where
-/// `remainder` extrapolates the change between the last two degrees as a
-/// `p⁻³` tail and `drift` is the gauge spread. Both are estimates.
+/// Raises the Lobatto degree until the bar [`DtnDet::estimate`] is within
+/// `tol`.
 pub fn dtn_ratio<X, Z, P>(
     problem: &DtnProblem<'_, X, Z>,
     pes: &mut P,
@@ -1041,25 +1075,19 @@ where
             "the determinant needs a positive period and tolerance",
         ));
     }
-    let half = 0.5 * problem.beta;
-    let mesh = mesh(problem.tau_star, half, problem.omega_max)?;
-    if mesh.star <= GAUGE_NEIGHBOURS || mesh.vertices.len() - 1 - mesh.star <= GAUGE_NEIGHBOURS {
-        return Err(SiError::dtn(DtnRefusal::Mesh {
-            tau_star: problem.tau_star,
-            half,
-        }));
-    }
-    let mut evaluator = Evaluator {
-        problem,
-        pes,
-        products: 0,
-    };
+    let mut evaluator = Evaluator::new(problem, pes)?;
     let mut previous: Option<Level> = None;
-    let mut gap = f64::INFINITY;
-    let mut drift = f64::INFINITY;
+    let (mut gap, mut drift, mut sampling) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
     for level in 0..MAX_LEVELS {
         let degree = FIRST_DEGREE + DEGREE_STEP * level;
-        let current = evaluator.level(&mesh, degree)?;
+        let current = evaluator.level(degree)?;
+        // A higher degree only adds operations.
+        if 0.5 * current.roundoff > tol {
+            return Err(SiError::dtn(DtnRefusal::Roundoff {
+                bound: 0.5 * current.roundoff,
+                tol,
+            }));
+        }
         if let Some(previous) = &previous {
             if previous.inertia.index != current.inertia.index {
                 return Err(SiError::dtn(DtnRefusal::InertiaDisagrees {
@@ -1071,33 +1099,52 @@ where
             if !gap.is_finite() {
                 return Err(SiError::runtime("a DtN determinant was not finite"));
             }
-            // After the first-order tail the degree error falls like `p⁻³`;
-            // the rest of that series beyond `p` is `gap · p₀³ / (p³ − p₀³)`.
-            let (now, before) = (
-                (degree as f64).powi(3),
-                ((degree - DEGREE_STEP) as f64).powi(3),
-            );
-            let remainder = gap * before / (now - before);
-            let estimate = 0.5 * (remainder + current.drift);
+            let remainder = degree_remainder(gap, degree);
+            let estimate = 0.5
+                * (remainder
+                    + current.sampling
+                    + current.drift
+                    + current.zero_mode
+                    + current.roundoff);
             if estimate <= tol {
                 return Ok(DtnDet {
                     raw: current.raw,
                     estimate,
                     degree_gap: gap,
                     degree_remainder: remainder,
+                    sampling_remainder: current.sampling,
                     gauge_drift: current.drift,
+                    zero_mode_remainder: current.zero_mode,
+                    roundoff: current.roundoff,
                     products: evaluator.products,
                     levels: level + 1,
                     degree,
-                    elements: mesh.vertices.len() - 1,
+                    elements: evaluator.mesh.vertices.len() - 1,
                     removed: problem.removed(),
                     inertia: current.inertia,
                     gauge: current.gauge,
                 });
             }
+            // What the degree still changes falls by far more than a half.
+            if 0.5 * current.zero_mode > tol
+                && current.curvature_error() > 0.5 * previous.curvature_error()
+            {
+                return Err(SiError::dtn(DtnRefusal::ZeroModeResidual {
+                    dirichlet: current.gauge.dirichlet_curvature_error,
+                    neumann: current.gauge.neumann_curvature_error,
+                    remainder: 0.5 * current.zero_mode,
+                    tol,
+                }));
+            }
         }
-        drift = current.drift;
+        (drift, sampling) = (current.drift, current.sampling);
         previous = Some(current);
+    }
+    if 0.5 * sampling > tol {
+        return Err(SiError::dtn(DtnRefusal::CurvatureUnresolved {
+            remainder: 0.5 * sampling,
+            tol,
+        }));
     }
     Err(SiError::dtn(DtnRefusal::NotConverged {
         levels: MAX_LEVELS,
@@ -1108,206 +1155,35 @@ where
 }
 
 #[cfg(test)]
+mod closed_forms;
+
+#[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use super::*;
+    use crate::dtn_chain::Link;
 
-    thread_local! {
-        pub(super) static GREEN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    /// `ln |y|` at `T` for the Dirichlet (`y(0) = 0, y'(0) = 1`) and Neumann
-    /// (`y(0) = 1, y'(0) = 0`, read as `y'(T)`) solutions of `−y'' + κ y = 0`.
-    fn gelfand_yaglom(kappa: f64, t: f64) -> (f64, f64) {
-        let omega = kappa.abs().sqrt();
-        if kappa > 0.0 {
-            (
-                log_sinh(omega * t) - omega.ln(),
-                log_sinh(omega * t) + omega.ln(),
-            )
-        } else {
-            (
-                ((omega * t).sin() / omega).ln(),
-                (omega * (omega * t).sin()).ln(),
-            )
-        }
-    }
-
-    /// Sweeps `[0, T]` from the left and returns `ln det_D` and `ln |det_N|`
-    /// of `−∂² + κ` relative to `−∂² + μ²`, plus the Neumann negative count.
-    fn panels(
-        kappa: f64,
-        mu: f64,
-        t: f64,
-        elements: usize,
-        degree: usize,
-    ) -> Result<(f64, f64, usize), SiError> {
-        let reference = Reference::new(degree)?;
-        let h = t / elements as f64;
-        let samples = vec![Array2::eye(1) * kappa; reference.nodes.len()];
-        let free_samples = vec![Array2::eye(1) * (mu * mu); reference.nodes.len()];
-        let element = reference.condensed(h, 1, &samples)?;
-        let free = reference.condensed(h, 1, &free_samples)?;
-        let bubbles =
-            elements as f64 * (element.bubble_log + reference.bubble_reference(h, mu, &samples)?);
-        let run = |k: &Array2<f64>| sweep(&vec![orient(k, 1, true); elements]);
-        let (states, free_states) = (run(&element.k)?, run(&free.k)?);
-        let (last, free_last) = (&states[elements - 1], &free_states[elements - 1]);
-        let neumann = &last.lambda + &last.delta;
-        let free_neumann = &free_last.lambda + &free_last.delta;
-        let (n_negative, n_log) = inertia(&neumann, DtnStage::Reference)?;
-        let (_, f_log) = inertia(&free_neumann, DtnStage::Reference)?;
-        let dirichlet = bubbles + last.dirichlet_log - free_last.dirichlet_log;
-        let neumann = bubbles + last.neumann_log + n_log - free_last.neumann_log - f_log;
-        Ok((dirichlet, neumann, n_negative + last.neumann_negative))
-    }
-
-    impl Clone for Oriented {
-        fn clone(&self) -> Self {
-            Self {
-                oo: self.oo.clone(),
-                oi: self.oi.clone(),
-                ii: self.ii.clone(),
+    #[test]
+    fn the_degree_remainder_bounds_what_a_slow_enough_fall_leaves() {
+        for degree in [12, 16, 20] {
+            let (now, before) = (degree as f64, (degree - DEGREE_STEP) as f64);
+            let mut falls: Vec<f64> = [2.0, 3.0, 7.5].map(|s| (before / now).powf(s)).to_vec();
+            falls.extend([0.5, 0.1, -0.5, -0.9, 0.0]);
+            for fall in falls {
+                // Error 1 at the lower degree and `fall` at the higher one.
+                let remainder = degree_remainder((1.0 - fall).abs(), degree);
+                assert!(
+                    remainder >= fall.abs() * (1.0 - 1e-14),
+                    "degree {degree} fall {fall}: {remainder}"
+                );
             }
+            assert!(degree_remainder(0.1, degree) < 0.9);
         }
     }
 
     #[test]
-    fn constant_curvature_panels_reproduce_gelfand_yaglom() -> Result<(), SiError> {
-        let (mu, t) = (1.3, 5.0);
-        for (kappa, negative) in [(0.3, 0), (-0.2, 1)] {
-            let (dirichlet, neumann, found) = panels(kappa, mu, t, 7, 8)?;
-            let (gy_d, gy_n) = gelfand_yaglom(kappa, t);
-            let (free_d, free_n) = gelfand_yaglom(mu * mu, t);
-            assert!(
-                (dirichlet - (gy_d - free_d)).abs() < 1e-10,
-                "κ {kappa}: {dirichlet} vs {}",
-                gy_d - free_d
-            );
-            assert!(
-                (neumann - (gy_n - free_n)).abs() < 1e-10,
-                "κ {kappa}: {neumann} vs {}",
-                gy_n - free_n
-            );
-            assert_eq!(found, negative);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn the_constant_green_function_is_continuous_through_zero_curvature() {
-        let (a, b) = (0.4, 0.7);
-        let flat = constant_green(0.0, a, b);
-        for kappa in [1e-9, -1e-9] {
-            assert!((constant_green(kappa, a, b) - flat).abs() < 1e-9);
-        }
-        let omega: f64 = 2.0;
-        let sinh = (omega * a).sinh() * (omega * b).sinh() / (omega * (omega * (a + b)).sinh());
-        assert!((constant_green(omega * omega, a, b) - sinh).abs() < 1e-15);
-    }
-
-    #[test]
-    fn the_closed_forms_and_the_dirichlet_count_follow_the_curvature_sign() -> Result<(), SiError> {
-        let (a, b) = (0.3, 0.4);
-        let sine = 0.6_f64.sin() * 0.8_f64.sin() / (2.0 * 1.4_f64.sin());
-        assert!((constant_green(-4.0, a, b) - sine).abs() < 1e-15);
-        assert!((sine - a * b / (a + b)).abs() > 1e-2);
-        assert_eq!(constant_log_dirichlet(0.0, 0.7)?, 0.7_f64.ln());
-        assert_eq!(constant_log_dirichlet(-1.0, 2.0)?, 2.0_f64.sin().ln());
-        for (kappa, h, y) in [(-1.0, 4.0, 4.0_f64.sin()), (0.0, 0.0, 0.0)] {
-            match constant_log_dirichlet(kappa, h) {
-                Err(SiError::Dtn(DtnRefusal::InertiaUnresolved {
-                    stage: DtnStage::Bubble,
-                    value,
-                    margin,
-                })) => {
-                    assert_eq!(value, y);
-                    assert_eq!(margin, 0.0);
-                }
-                other => panic!("κ {kappa}, h {h}: {other:?}"),
-            }
-        }
-        // `−∂² − 4` on `[0, 5]` with Dirichlet ends has `(nπ/5)² < 4` for
-        // `n = 1, 2, 3`; its elements are too short for a bubble to go negative.
-        let (elements, t) = (7, 5.0);
-        let reference = Reference::new(8)?;
-        let samples = vec![Array2::eye(1) * -4.0; reference.nodes.len()];
-        let element = reference.condensed(t / elements as f64, 1, &samples)?;
-        assert_eq!(element.bubble_negative, 0);
-        let states = sweep(&vec![orient(&element.k, 1, true); elements])?;
-        assert_eq!(states[elements - 1].dirichlet_negative, 3);
-        Ok(())
-    }
-
-    #[test]
-    fn the_panel_solve_inverts_an_indefinite_block_and_refuses_a_singular_one(
-    ) -> Result<(), SiError> {
-        let a = Array2::from_shape_vec((2, 2), vec![1.0, 2.0, 2.0, -3.0]).expect("shape");
-        let b = Array2::from_shape_vec((2, 3), vec![1.0, 0.0, 5.0, 0.0, 1.0, -1.0]).expect("shape");
-        let x = solve(&a, &b)?;
-        assert_eq!(x.dim(), (2, 3));
-        assert!((a.dot(&x) - &b).iter().all(|r| r.abs() < 1e-14), "{x:?}");
-        let singular = Array2::from_shape_vec((2, 2), vec![1.0, 2.0, 2.0, 4.0]).expect("shape");
-        assert!(solve(&singular, &b).is_err());
-        let nan =
-            Array2::from_shape_vec((2, 2), vec![1.0, f64::NAN, f64::NAN, 1.0]).expect("shape");
-        assert!(solve(&nan, &b).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn a_varying_curvature_bubble_converges_past_the_first_order_tail() -> Result<(), SiError> {
-        let (h, mu) = (0.8, 1.5);
-        let mut values = Vec::new();
-        for degree in [8, 12, 16] {
-            let reference = Reference::new(degree)?;
-            let samples: Vec<Array2<f64>> = reference
-                .nodes
-                .iter()
-                .map(|xi| Array2::eye(1) * (2.0 - 1.5 * (0.5 * (xi + 1.0) * h)).powi(2))
-                .collect();
-            let element = reference.condensed(h, 1, &samples)?;
-            values.push(element.bubble_log + reference.bubble_reference(h, mu, &samples)?);
-        }
-        // The remainder is second order in the variation and falls like `p⁻³`:
-        // `(12⁻³ − 16⁻³) / (8⁻³ − 12⁻³) ≈ 0.24`.
-        let (first, second) = ((values[1] - values[0]).abs(), (values[2] - values[1]).abs());
-        assert!(second < 1e-6 && second < 0.3 * first, "{values:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn the_inertia_margin_scales_with_the_block_norm() -> Result<(), SiError> {
-        let graded =
-            |last: f64| Array2::from_diag(&ndarray::Array1::from_vec(vec![1e3, 1.0, 1.0, last]));
-        let margin = 4.0 * linalg::EPS * (1e6_f64 + 2.0 + 9e-26).sqrt();
-        assert!(3e-13 < margin && margin < 3e-12, "{margin:e}");
-        match inertia(&graded(3e-13), DtnStage::Bubble) {
-            Err(SiError::Dtn(DtnRefusal::InertiaUnresolved {
-                stage: DtnStage::Bubble,
-                value,
-                margin: reported,
-            })) => {
-                assert_eq!(value, 3e-13);
-                assert_eq!(reported, margin);
-            }
-            other => panic!("{other:?}"),
-        }
-        let (negative, log_abs) = inertia(&graded(-3e-12), DtnStage::Bubble)?;
-        assert_eq!(negative, 1);
-        assert!((log_abs - (1e3_f64.ln() + 3e-12_f64.ln())).abs() < 1e-12);
-        Ok(())
-    }
-
-    #[test]
-    fn unresolved_and_malformed_inputs_are_typed_refusals() {
-        let singular = Array2::from_shape_vec((2, 2), vec![1.0, 0.0, 0.0, 1e-300]).expect("shape");
-        assert!(matches!(
-            inertia(&singular, DtnStage::Pivot),
-            Err(SiError::Dtn(DtnRefusal::InertiaUnresolved {
-                stage: DtnStage::Pivot,
-                ..
-            }))
-        ));
+    fn a_time_outside_the_half_period_or_a_bad_frequency_has_no_mesh() {
         for (tau_star, half) in [(0.0, 2.0), (2.0, 2.0), (f64::NAN, 2.0)] {
             assert!(matches!(
                 mesh(tau_star, half, 1.0),
@@ -1343,108 +1219,327 @@ mod tests {
         Ok(())
     }
 
-    fn matching_state(lambda: Vec<f64>, delta: Vec<f64>) -> Result<SweepState, SiError> {
-        Ok(SweepState {
-            lambda: square(lambda, 4)?,
-            delta: square(delta, 4)?,
-            dirichlet_negative: 0,
-            dirichlet_log: 0.0,
-            neumann_negative: 0,
-            neumann_log: 0.0,
-        })
+    /// A panel of one link with `Λ_D = lambda` and `Δ = −rootᵀ root`.
+    fn panel(lambda: Array2<f64>, root: Array2<f64>) -> Result<Chain, SiError> {
+        sweep(&[Link {
+            oo: Array2::eye(4),
+            oi: root,
+            ii: lambda,
+            coupling_log: 0.0,
+            roundoff: 0.0,
+        }])
     }
 
-    /// `vᵀ m⁻¹ v` for a symmetric 2 × 2 `m`.
-    fn quad(m: [[f64; 2]; 2], v: [f64; 2]) -> f64 {
-        let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-        (m[1][1] * v[0] * v[0] - 2.0 * m[0][1] * v[0] * v[1] + m[0][0] * v[1] * v[1]) / det
+    /// The minor of some rows and columns, by expansion.
+    fn minor(a: &Array2<f64>, rows: &[usize], columns: &[usize]) -> f64 {
+        let Some((row, rest)) = rows.split_first() else {
+            return 1.0;
+        };
+        let mut sum = 0.0;
+        for (skip, column) in columns.iter().enumerate() {
+            let sign = if skip % 2 == 0 { 1.0 } else { -1.0 };
+            sum += sign * a[[*row, *column]] * minor(a, rest, &without(columns, skip));
+        }
+        sum
+    }
+
+    fn without(at: &[usize], skip: usize) -> Vec<usize> {
+        let mut kept = at.to_vec();
+        kept.remove(skip);
+        kept
     }
 
     #[test]
-    fn the_gauged_schur_is_the_neumann_less_the_dirichlet_kink_schur() -> Result<(), SiError> {
-        // Rotation e₄; the kink e₃ + e₄/2 leaves e₃ off the rotation, so the
-        // Neumann complement is span{e₁, e₂}. There S_D has blocks C, b, a and
-        // Δ has blocks Γ, β, α.
-        let left = matching_state(
-            vec![
-                1.5, 0.5, 0.4, 0.0, 0.5, 2.5, -0.3, 0.0, 0.4, -0.3, 0.5, 0.0, 0.0, 0.0, 0.0, 4.5,
+    fn the_matching_blocks_are_those_of_the_assembled_sectors() -> Result<(), SiError> {
+        // The rotation is e₄, and the kink e₃ + e₄/2 leaves e₃ off it. S_N
+        // vanishes on e₄, which S_D couples to every other direction.
+        let roots = [
+            [
+                0.7, 0.2, 0.6, 0.3, 0.1, 0.9, -0.5, 0.2, 0.0, 0.3, 0.8, -0.4, 0.2, 0.0, 0.1, 0.6,
             ],
-            vec![
-                0.7, 0.2, 0.6, 0.0, 0.2, 0.9, 0.5, 0.0, 0.6, 0.5, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0,
+            [
+                0.5, -0.1, 0.2, 0.1, 0.3, 0.4, 0.1, -0.2, 0.0, 0.2, 0.3, 0.3, 0.1, 0.1, 0.0, 0.5,
             ],
-        )?;
-        let right = matching_state(
-            Array2::<f64>::eye(4).iter().map(|v| 0.5 * v).collect(),
-            vec![0.0; 16],
-        )?;
-        let modes = DtnModes {
-            dirichlet: vec![0.0, 0.0, 1.0, 0.5],
-            neumann: vec![0.0, 0.0, 0.0, 1.0],
+        ]
+        .map(|root| Array2::from_shape_fn((4, 4), |(i, j)| root[4 * i + j]));
+        let delta = -(roots[0].t().dot(&roots[0]) + roots[1].t().dot(&roots[1]));
+        let block = [[4.0, 0.5, 0.4], [0.5, 5.0, -0.3], [0.4, -0.3, 1.0]];
+        let s_d = Array2::from_shape_fn((4, 4), |(i, j)| {
+            if i < 3 && j < 3 {
+                block[i][j]
+            } else {
+                -delta[[i, j]]
+            }
+        });
+        let s_n = &s_d + &delta;
+        let half = Array2::<f64>::eye(4) * 0.5;
+        let [first, second] = roots;
+        let (left, right) = (panel(&s_d - &half, first)?, panel(half, second)?);
+        let norms = Ends {
+            dirichlet: Array2::from_elem((1, 1), 2.5),
+            neumann: Array2::from_elem((1, 1), 4.0),
         };
-        let one = Array2::eye(1);
-        let at = Interface {
-            left: &left,
-            right: &right,
-            tau: 1.0,
+        let matched = |kink: [f64; 4], rotation: [f64; 4], path: f64| {
+            let column = |v: [f64; 4]| Array2::from_shape_fn((4, 1), |(row, _)| v[row]);
+            let at = Interface {
+                sides: [(&left, 0), (&right, 0)],
+                tau: 1.0,
+                modes: Ends {
+                    dirichlet: &column(kink),
+                    neumann: &column(rotation),
+                },
+            };
+            let path = Ends {
+                dirichlet: path,
+                neumann: 0.0,
+            };
+            match_sectors(&at, &norms, &path)
         };
-        let matched = match_sectors(&at, &modes, 4, 1, 1, &one, &one)?;
-        let (c, b, a) = ([[2.0, 0.5], [0.5, 3.0]], [0.4, -0.3], 1.0);
-        let m = [[2.7, 0.7], [0.7, 3.9]];
-        let sigma_d = a - quad(c, b);
-        let sigma_n = 1.8 - quad(m, [1.0, 0.2]);
-        let gauge = &matched.gauge;
-        assert!(
-            (gauge.dirichlet_schur[0] - sigma_d).abs() < 1e-14,
-            "{gauge:?}"
+        let (kink, rotation) = ([0.0, 0.0, 1.0, 0.5], [0.0, 0.0, 0.0, 3.0]);
+        let found = matched(kink, rotation, 0.0)?;
+        let (all, off_kink, rest) = ([0, 1, 2, 3], [0, 1, 3], [0, 1]);
+        let principal = |a: &Array2<f64>, at: &[usize]| minor(a, at, at);
+        let sigma_d = principal(&s_d, &all) / principal(&s_d, &off_kink);
+        let sigma_n = principal(&s_n, &all[..3]) / principal(&s_n, &rest);
+        let gauge = &found.gauge;
+        assert!((gauge.dirichlet_schur[0] - sigma_d).abs() < 1e-14);
+        assert!(sigma_n < sigma_d);
+        let schur = (sigma_d - sigma_n).ln();
+        assert!((gauge.gauged_schur_ln - schur).abs() < 1e-13);
+        assert_eq!(
+            [
+                found.dirichlet_complement_negative,
+                found.neumann_complement_negative,
+                found.gauged_schur_negative
+            ],
+            [0, 0, 1]
         );
-        assert!(
-            (gauge.gauged_schur[0] - (sigma_n - sigma_d)).abs() < 1e-14,
-            "{gauge:?}"
-        );
-        let det_m = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-        let neumann = det_m.ln() + (sigma_n - sigma_d).abs().ln();
-        assert!((matched.neumann_log - neumann).abs() < 1e-14);
-        // `kᵀ Λ k` on the unit Dirichlet kink `(e₃ + e₄/2) / √1.25`.
-        assert!((gauge.d00_left - (0.5 + 0.25 * 4.5) / 1.25).abs() < 1e-15);
+        let dirichlet = principal(&s_d, &off_kink).ln() + 2.5_f64.ln();
+        let neumann = principal(&s_n, &rest).ln() + schur + 4.0_f64.ln() - 9.0_f64.ln();
+        assert!((found.dirichlet_log - dirichlet).abs() < 1e-13);
+        assert!((found.neumann_log - neumann).abs() < 1e-13);
+        assert!(found.roundoff < 1e-11, "{:e}", found.roundoff);
+        // The unit kink is `(e₃ + e₄/2) / √1.25`.
+        let unit = [0.0, 0.0, 1.0, 0.5].map(|v| v / 1.25_f64.sqrt());
+        let moved: Vec<f64> = s_d
+            .outer_iter()
+            .map(|row| row.iter().zip(unit).map(|(a, v)| a * v).sum())
+            .collect();
+        let along: f64 = moved.iter().zip(unit).map(|(a, v)| a * v).sum();
+        let norm = moved.iter().map(|v| v * v).sum::<f64>().sqrt();
         assert!((gauge.d00_right - 0.5).abs() < 1e-15);
+        assert!((gauge.d00_left - (along - 0.5)).abs() < 1e-14);
+        assert!((gauge.dirichlet_residual - norm).abs() < 1e-14);
+        assert!(gauge.neumann_residual < 1e-15);
+        // The kink's norm 5/2 over its square 5/4 at the match is the time 2 that
+        // it lasts, the rotation's is 4/9. With the norms of the inverse
+        // complements they are the response to a curvature.
+        let inverse = |a: &Array2<f64>, at: &[usize], kept: usize| -> f64 {
+            let mut sum = 0.0;
+            for i in 0..kept {
+                for j in 0..kept {
+                    sum += minor(a, &without(at, i), &without(at, j)).powi(2);
+                }
+            }
+            sum.sqrt() / principal(a, at)
+        };
+        let others = inverse(&s_n, &rest, 2);
+        let response = inverse(&s_d, &off_kink, 3) + others + 2.0 + 4.0 / 9.0;
+        assert!((found.response - response).abs() < 1e-13);
+        // This kink is no zero mode. Its residual stands for half its size of
+        // curvature, on it and on `e₁` and `e₂` but not on the rotation.
+        let on_kink = gauge.dirichlet_curvature_error;
+        assert!((on_kink - 0.5 * norm).abs() < 1e-14);
+        assert!(gauge.neumann_curvature_error < 1e-15);
+        let disturbed = inverse(&s_d, &off_kink, 2) + others + 2.0;
+        assert!((found.disturbance - on_kink * disturbed).abs() < 1e-13);
+        assert!(found.tilt > 0.0);
+        // An error on the way to the match takes the place of a smaller one there.
+        let hidden = matched(kink, rotation, 7.0)?;
+        assert_eq!(hidden.gauge.dirichlet_curvature_error, 7.0);
+        assert!((hidden.disturbance - 7.0 * disturbed).abs() < 1e-11);
+        assert!(hidden.tilt > found.tilt);
+
+        // `e₄ + e₂/2` is no rotation: its residual counts on its own part and,
+        // larger than the kink's, on the rest.
+        let leaned = matched([0.0, 0.0, 1.0, 0.0], [0.0, 1.5, 0.0, 3.0], 0.0)?;
+        let on_kink = leaned.gauge.dirichlet_residual / 2.5;
+        let on_rotation = leaned.gauge.neumann_residual * 11.25 / 4.0;
+        assert!(on_rotation > 2.0 * on_kink && on_kink > 0.1);
+        let disturbance = on_rotation * (leaned.response - 2.5) + on_kink * 2.5;
+        assert!((leaned.disturbance - disturbance).abs() < 1e-12);
         Ok(())
     }
 
     #[test]
-    fn the_gauged_schur_margin_scales_with_its_terms() -> Result<(), SiError> {
-        // b = 0 and α = βᵀ M⁻¹ β = 1/3 + 1/4: the gauged Schur is zero and its
-        // terms sum in magnitude to 7/6.
-        let alpha = 7.0 / 12.0;
-        let left = matching_state(
-            vec![
-                2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0,
-            ],
-            vec![
-                1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, alpha, 0.0, 0.0, 0.0, 0.0, 0.0,
-            ],
-        )?;
-        let right = matching_state(vec![0.0; 16], vec![0.0; 16])?;
-        let modes = DtnModes {
-            dirichlet: vec![0.0, 0.0, 1.0, 0.0],
-            neumann: vec![0.0, 0.0, 0.0, 1.0],
+    fn a_path_error_is_the_curvature_error_and_does_not_cancel_at_the_match() -> Result<(), SiError>
+    {
+        // Two modes `sin πτ/T` of the curvature `−(π/T)²`, in units that make
+        // their norm a full matrix, and a curvature that is off.
+        let (half, count) = (3.0, 60);
+        let h = half / count as f64;
+        let units = Array2::from_shape_fn((2, 2), |(i, j)| [[2.0, 0.3], [-0.5, 1.5]][i][j]);
+        let modes: Vec<Array2<f64>> = (0..=count)
+            .map(|v| &units * (PI * v as f64 / count as f64).sin())
+            .collect();
+        let norm = units.t().dot(&units) * (0.5 * half);
+        let reference = LobattoRef::new(8, EXTRA_NODES)?;
+        // The error, and what the roundoff of the elements can make of it: at
+        // each vertex two of them act on three values of the modes, whose
+        // squares add up to `2/h` over the mesh once their norm is one.
+        let found = |off: &dyn Fn(f64) -> [f64; 2]| -> Result<(f64, f64), SiError> {
+            let elements = (0..count)
+                .map(|e| {
+                    let samples: Vec<_> = reference
+                        .nodes
+                        .iter()
+                        .map(|xi| {
+                            let off = off((e as f64 + 0.5 * (xi + 1.0)) * h);
+                            shifted(
+                                Array2::from_diag(&ndarray::arr1(&off)),
+                                -(PI / half).powi(2),
+                            )
+                        })
+                        .collect();
+                    condense(&reference, h, 2, &samples)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let roundoff = elements.iter().map(|e| e.roundoff).fold(0.0, f64::max);
+            Ok((path_error(&elements, &modes, &norm)?, 6.0 * roundoff / h))
         };
-        let one = Array2::eye(1);
+        let (none, floor) = found(&|_| [0.0, 0.0])?;
+        assert!(none <= floor && floor < 1e-10, "{none:e} {floor:e}");
+        // The same everywhere: `P(T)` is the error times the norm.
+        let size = 1e-6;
+        // The modes are not the solutions of the curvature that is off, which
+        // changes the error by its square.
+        let bound = floor + 10.0 * size * size;
+        assert!((found(&|_| [size, 0.0])?.0 - size).abs() < bound);
+        let both = 5.0_f64.sqrt() * size;
+        assert!((found(&|_| [size, 2.0 * size])?.0 - both).abs() < bound);
+        // Of opposite signs on the two halves: `P(T) = 0`, and `P(T/2)` is half
+        // the value above up to a part of one element.
+        let (odd, _) = found(&|tau| [if tau < 0.5 * half { size } else { -size }, 0.0])?;
+        assert!(
+            odd <= 0.5 * size && odd > (0.5 - 2.0 / count as f64) * size,
+            "{odd:e}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tilt_covers_every_change_of_the_matching_blocks_and_no_more() -> Result<(), SiError> {
+        // The softest direction carries the largest Δ: `e₄` a thousandfold of
+        // the kink's, `e₁` a tenth of it, coupled to the kink or not.
+        for coupling in [0.0, 0.3] {
+            let root = Array2::from_diag(&ndarray::arr1(&[0.3, 0.6, 1.0, 30.0]));
+            let mut other = &root * 0.5;
+            for at in [[0, 2], [3, 2], [3, 0]] {
+                other[at] = coupling;
+            }
+            let half = Array2::from_diag(&ndarray::arr1(&[2.0, 4.0, 0.0, 700.0]));
+            let sides = [panel(half.clone(), root)?, panel(half, other)?];
+            let states = [&sides[0].states[0], &sides[1].states[0]];
+            let s_d = &states[0].lambda + &states[1].lambda;
+            let delta = states[0].delta.value() + states[1].delta.value();
+            let s_n = &s_d + &delta;
+            let kink = Array2::from_shape_fn((4, 1), |(row, _)| f64::from(u8::from(row == 2)));
+            let off_kink = Array2::from_shape_fn((4, 3), |(row, column)| {
+                f64::from(u8::from(row == [0, 1, 3][column]))
+            });
+            let rest = off_kink.slice(ndarray::s![.., ..2]).to_owned();
+            let clean = Array2::zeros((4, 4));
+            let cleared = |s_d: &Array2<f64>, s_n: &Array2<f64>| -> Result<_, SiError> {
+                let d = Projected::new(&off_kink, s_d, &clean, DtnStage::DirichletComplement)?;
+                let n = Projected::new(&rest, s_n, &clean, DtnStage::NeumannComplement)?;
+                let columns = Ends {
+                    dirichlet: d.clear(s_d, &kink)?,
+                    neumann: n.clear(s_n, &kink)?,
+                };
+                let pulls = Ends {
+                    dirichlet: d.pull(),
+                    neumann: n.pull(),
+                };
+                Ok((columns, pulls))
+            };
+            let schur = |columns: &Ends<Array2<f64>>| {
+                columns.dirichlet.t().dot(&delta).dot(&columns.neumann)[[0, 0]]
+            };
+            let (columns, pulls) = cleared(&s_d, &s_n)?;
+            let start = Ends {
+                dirichlet: 0.0,
+                neumann: 0.0,
+            };
+            let shares = [
+                sides[0].share(0, &columns, &start)?,
+                sides[1].share(0, &columns, &start)?,
+            ];
+            let gauged = gauged_schur(&shares)?;
+            let scale = (2.0 * gauged.scales[0]).exp();
+            assert!((gauged.eigenvalues[0] * scale - schur(&columns)).abs() < 1e-14);
+            for distance in [1e-3, 1e-6] {
+                let bound = tilt(&shares, states, &columns, &pulls, distance, &gauged.scales);
+                let mut largest = 0.0_f64;
+                for case in 1..400_u32 {
+                    // Unit vectors `u` spread over the sphere: `E = distance u uᵀ`
+                    // has that norm.
+                    let vector = |seed: f64| {
+                        let raw: Vec<f64> = (0..4)
+                            .map(|row| (seed * (1.0 + 0.618 * row as f64)).sin())
+                            .collect();
+                        let raw = Array2::from_shape_fn((4, 1), |(row, _)| raw[row]);
+                        &raw / frobenius(&raw)
+                    };
+                    let (u, v) = (
+                        vector(f64::from(case)),
+                        vector(0.37 * f64::from(case) + 9.0),
+                    );
+                    let signs = [1.0, if case % 2 == 0 { 1.0 } else { -1.0 }];
+                    let (moved, _) = cleared(
+                        &(&s_d + &(u.dot(&u.t()) * (distance * signs[0]))),
+                        &(&s_n + &(v.dot(&v.t()) * (distance * signs[1]))),
+                    )?;
+                    largest = largest.max((schur(&moved) - schur(&columns)).abs() / scale);
+                }
+                // The exact change has terms past the second order.
+                assert!(
+                    largest <= bound * (1.0 + 2.0 * distance) && largest > 0.05 * bound,
+                    "coupling {coupling} distance {distance:e}: {largest:e} {bound:e}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_gauged_schur_inside_its_error_is_refused() -> Result<(), SiError> {
+        // Neither panel couples the kink e₃ to its outer end.
+        let root = Array2::from_diag(&ndarray::arr1(&[1.0, 0.5, 0.0, 0.0]));
+        let lambda = Array2::from_diag(&ndarray::arr1(&[2.0, 3.0, 0.0, 5.0]));
+        let side = panel(lambda, root)?;
+        let kink = Array2::from_shape_fn((4, 1), |(row, _)| f64::from(u8::from(row == 2)));
+        let norms = Ends {
+            dirichlet: Array2::eye(1),
+            neumann: Array2::zeros((0, 0)),
+        };
         let at = Interface {
-            left: &left,
-            right: &right,
+            sides: [(&side, 0), (&side, 0)],
             tau: 1.0,
+            modes: Ends {
+                dirichlet: &kink,
+                neumann: &Array2::zeros((4, 0)),
+            },
         };
-        let expected = 2.0 * 4.0 * 2.0 * linalg::EPS * (7.0 / 6.0);
-        match match_sectors(&at, &modes, 4, 1, 1, &one, &one) {
+        match match_sectors(&at, &norms, &Ends::default()) {
             Err(SiError::Dtn(DtnRefusal::InertiaUnresolved {
                 stage: DtnStage::GaugedSchur,
                 value,
                 margin,
-            })) => {
-                assert!(value.abs() <= margin, "{value:e} {margin:e}");
-                assert!((margin - expected).abs() < 1e-12 * expected, "{margin:e}");
-            }
-            Err(other) => panic!("{other:?}"),
+            })) => assert!(
+                value.abs() <= margin && margin < 1e-12,
+                "{value:e} {margin:e}"
+            ),
+            Err(other) => panic!("{other}"),
             Ok(matched) => panic!("{:?}", matched.gauge),
         }
         Ok(())
@@ -1498,23 +1593,13 @@ mod tests {
             tau_star: 4.0,
             omega_max: 1.0,
         };
-        let mesh = mesh(problem.tau_star, 0.5 * problem.beta, problem.omega_max)?;
-        assert_eq!((mesh.vertices.len(), mesh.star), (9, 4));
         let mut pes = Dip;
-        let mut evaluator = Evaluator {
-            problem: &problem,
-            pes: &mut pes,
-            products: 0,
-        };
-        let reference = Reference::new(FIRST_DEGREE)?;
-        let samples = reference
-            .nodes
-            .iter()
-            .map(|xi| evaluator.curvature(0.5 * (xi + 1.0)))
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(reference.condensed(1.0, 1, &samples)?.bubble_negative, 1);
-        let level = evaluator.level(&mesh, FIRST_DEGREE)?;
+        let mut evaluator = Evaluator::new(&problem, &mut pes)?;
+        let mesh = &evaluator.mesh;
+        assert_eq!((mesh.vertices.len(), mesh.star), (9, 4));
+        let level = evaluator.level(FIRST_DEGREE)?;
         assert_eq!(level.inertia.bubble_negative, 1);
+        assert_eq!(level.inertia.index, 2);
         Ok(())
     }
 
@@ -1603,15 +1688,8 @@ mod tests {
             |tau| if tau >= 7.0 { -10.0 } else { -0.05 },
         ];
         let problem = line_problem(16.0, 4.0, 4.0);
-        let mesh = mesh(problem.tau_star, 0.5 * problem.beta, problem.omega_max)?;
         for w in profiles {
-            let mut pes = Curvature(w);
-            let mut evaluator = Evaluator {
-                problem: &problem,
-                pes: &mut pes,
-                products: 0,
-            };
-            let level = evaluator.level(&mesh, FIRST_DEGREE)?;
+            let level = Evaluator::new(&problem, &mut Curvature(w))?.level(FIRST_DEGREE)?;
             let inertia = &level.inertia;
             let dirichlet = sturm_count(w, 8.0, 8000, false);
             let neumann = sturm_count(w, 8.0, 8000, true);
@@ -1686,14 +1764,10 @@ mod tests {
             tau_star: 4.0,
             omega_max: 2.0,
         };
-        let mesh = mesh(problem.tau_star, 0.5 * problem.beta, problem.omega_max)?;
         let mut pes = Diagonal([3.0, -0.33, 3.0]);
-        let mut evaluator = Evaluator {
-            problem: &problem,
-            pes: &mut pes,
-            products: 0,
-        };
-        let inertia = evaluator.level(&mesh, FIRST_DEGREE)?.inertia;
+        let inertia = Evaluator::new(&problem, &mut pes)?
+            .level(FIRST_DEGREE)?
+            .inertia;
         let w = |_: f64| -0.33;
         assert_eq!(sturm_count(w, 8.0, 8000, false), 1);
         assert_eq!(sturm_count(w, 5.0, 5000, false), 0);
@@ -1713,30 +1787,40 @@ mod tests {
     }
 
     #[test]
-    fn a_constant_curvature_hill_ratio_is_the_harmonic_one() -> Result<(), SiError> {
+    fn the_bar_is_half_the_sum_of_its_parts() -> Result<(), SiError> {
         let (beta, kappa) = (16.0, 3.0_f64);
         let problem = line_problem(beta, 4.0, 2.0);
         let det = dtn_ratio(&problem, &mut Curvature(|_| kappa), 1e-8)?;
         let harmonic = -(2.0 * (0.5 * beta * kappa.sqrt()).sinh()).ln();
-        assert!(
-            (det.raw - harmonic).abs() < 1e-8,
-            "{} vs {harmonic}",
-            det.raw
-        );
+        assert!((det.raw - harmonic).abs() <= det.estimate, "{det:?}");
         assert_eq!(det.degree, FIRST_DEGREE + DEGREE_STEP * (det.levels - 1));
-        assert_eq!(det.inertia.index, 0);
-        assert_eq!(det.elements, 16);
-        let (now, before) = (
-            (det.degree as f64).powi(3),
-            ((det.degree - DEGREE_STEP) as f64).powi(3),
-        );
-        assert!(det.degree_gap > 0.0 && det.gauge_drift > 0.0);
+        assert_eq!((det.inertia.index, det.elements), (0, 16));
         assert_eq!(
             det.degree_remainder,
-            det.degree_gap * before / (now - before)
+            degree_remainder(det.degree_gap, det.degree)
         );
-        assert_eq!(det.estimate, 0.5 * (det.degree_remainder + det.gauge_drift));
+        assert_eq!(det.zero_mode_remainder, 0.0);
+        assert!(det.gauge_drift > 0.0 && det.roundoff > 0.0);
+        // Constant samples leave the roundoff of their Legendre coefficients.
+        assert!(det.sampling_remainder < 1e-13, "{det:?}");
+        assert_eq!(
+            det.estimate,
+            0.5 * (det.degree_remainder
+                + det.sampling_remainder
+                + det.gauge_drift
+                + det.zero_mode_remainder
+                + det.roundoff)
+        );
         assert!(det.estimate <= 1e-8);
+        // A tolerance below the roundoff is refused, whatever the degree.
+        let tol = 0.1 * det.roundoff;
+        match dtn_ratio(&problem, &mut Curvature(|_| kappa), tol) {
+            Err(SiError::Dtn(DtnRefusal::Roundoff { bound, tol: asked })) => {
+                assert_eq!(asked, tol);
+                assert!(bound > tol && bound <= 0.5 * det.roundoff, "{bound:e}");
+            }
+            other => panic!("{other:?}"),
+        }
         Ok(())
     }
 
@@ -1818,56 +1902,5 @@ mod tests {
                 Err(SiError::Dtn(DtnRefusal::Mesh { .. }))
             ));
         }
-    }
-
-    #[test]
-    fn bubble_reference_fails_closed_on_a_bad_frequency() -> Result<(), SiError> {
-        let reference = Reference::new(6)?;
-        let samples = vec![Array2::eye(1) * 0.3; reference.nodes.len()];
-        for mu in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
-            assert!(matches!(
-                reference.bubble_reference(0.5, mu, &samples),
-                Err(SiError::Value(_))
-            ));
-        }
-        assert!(reference.bubble_reference(0.5, 1.0, &samples)?.is_finite());
-        Ok(())
-    }
-
-    #[test]
-    fn bubble_reference_refuses_a_nonpositive_dirichlet_end_before_the_green() -> Result<(), SiError>
-    {
-        let (h, degree) = (0.5, 6);
-        let reference = Reference::new(degree)?;
-        // `ω h` just past `π` keeps the Galerkin bubble positive while `y(h) < 0`;
-        // `1.5 π` also makes the Galerkin bubble indefinite.
-        for turns in [1.0 + 1e-9, 1.5] {
-            let omega: f64 = turns * std::f64::consts::PI / h;
-            let kappa = -omega * omega;
-            let y = (omega * h).sin() / omega;
-            assert!(y <= 0.0, "y {y}");
-            let samples = vec![Array2::eye(1) * kappa; reference.nodes.len()];
-            GREEN_CALLS.with(|calls| calls.set(0));
-            match reference.bubble_reference(h, 1.0, &samples) {
-                Err(SiError::Dtn(DtnRefusal::InertiaUnresolved {
-                    stage: DtnStage::Bubble,
-                    value,
-                    margin,
-                })) => {
-                    assert!(
-                        value <= 0.0 && (value - y).abs() <= 1e-6 * y.abs(),
-                        "{value} {y}"
-                    );
-                    assert_eq!(margin, 0.0);
-                }
-                other => panic!("ω h / π {turns}: {other:?}"),
-            }
-            assert_eq!(GREEN_CALLS.with(|calls| calls.get()), 0, "ω h / π {turns}");
-        }
-        let samples = vec![Array2::eye(1) * 0.3; reference.nodes.len()];
-        GREEN_CALLS.with(|calls| calls.set(0));
-        reference.bubble_reference(h, 1.0, &samples)?;
-        assert_eq!(GREEN_CALLS.with(|calls| calls.get()), reference.nodes.len());
-        Ok(())
     }
 }

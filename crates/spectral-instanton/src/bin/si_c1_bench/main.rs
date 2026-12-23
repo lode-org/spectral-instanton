@@ -15,6 +15,7 @@ mod orca;
 mod output;
 mod predissociation;
 mod surfaces;
+mod symmetry;
 
 type BenchError = Box<dyn std::error::Error + Send + Sync>;
 

@@ -385,9 +385,15 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
     ]))
 }
 
-/// Nonadiabatic transition-state theory at a minimum-energy crossing point, and
-/// the weak-coupling rate with the tunnelling factor of crossed linear
-/// potentials.
+/// Nonadiabatic transition-state theory at a minimum-energy crossing point, Harvey,
+/// Phys. Chem. Chem. Phys. 9, 331 (2007), doi:10.1039/b614390c, and the
+/// weak-coupling rate with the tunnelling factor of crossed linear potentials.
+///
+/// The factor is the thermal mean of the transition probability of two linear
+/// potentials with a weak coupling, Delos, J. Chem. Phys. 59, 2365 (1973),
+/// doi:10.1063/1.1680345, over the classical mean. The onset temperature in it is the
+/// one of Heller and Richardson, Angew. Chem. Int. Ed. 61, e202206314 (2022),
+/// doi:10.1002/anie.202206314.
 ///
 /// Along the seam the surface is `lambda V_R + (1 - lambda) V_P` with the
 /// multiplier `lambda` that makes the crossing point stationary. A point whose

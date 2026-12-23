@@ -11,6 +11,12 @@
 //! quadratic expansion at the saddle, so far from data its curvature returns
 //! to the saddle Hessian.
 //!
+//! Laude, Calderini, Tew and Richardson, Faraday Discuss. 212, 237 (2018),
+//! doi:10.1039/c8fd00085a, find instantons on such a process, which there also learns
+//! Hessians. The kernel of gpridge takes the inverse distances of the atoms, Koistinen,
+//! Ásgeirsson, Vehtari and Jónsson, J. Chem. Theory Comput. 15, 6738 (2019),
+//! doi:10.1021/acs.jctc.9b00692.
+//!
 //! [`HillPolicy`] says whether the fluctuation Hessians of the Hill
 //! determinant come from the process too, or from `O`. The saddle Hessian is
 //! always the true one. The C API is loaded at run time from the shared

@@ -4,7 +4,12 @@
 //! The iteration reduces `|g|` for the gradient of `S / hbar` by `c` and by
 //! `tau / (beta hbar)`, which is free of the units of mass, energy and time. A
 //! stationary path is a saddle of `S`, a maximum in `tau`, so the step is the
-//! Levenberg--Marquardt step on the gradient and not a descent step on `S`.
+//! Levenberg--Marquardt step on the gradient and not a descent step on `S`
+//! (Levenberg, Q. Appl. Math. 2, 164 (1944), doi:10.1090/qam/10666; Marquardt,
+//! J. Soc. Ind. Appl. Math. 11, 431 (1963), doi:10.1137/0111030). The damping is the
+//! one that makes the step as long as the trust radius (Moré and Sorensen, SIAM J.
+//! Sci. Stat. Comput. 4, 553 (1983), doi:10.1137/0904038), and zero for a Newton step
+//! that is shorter.
 
 use ndarray::{s, Array2, Axis};
 use rgsafemath_core::blue_norm2;

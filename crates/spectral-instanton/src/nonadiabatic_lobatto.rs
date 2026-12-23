@@ -496,6 +496,10 @@ fn limit_pass(from: &[f64], to: &mut [f64], reach: f64, period: f64, min_split: 
 /// with true gradients finish the path. Their matrix uses `initial_curvature`,
 /// else six Hessians from `hessians`, else the fit.
 ///
+/// Laude, Calderini, Tew and Richardson, Faraday Discuss. 212, 237 (2018),
+/// doi:10.1039/c8fd00085a, find an instanton on a Gaussian process that learns along the
+/// path. Their process also learns Hessians, and its own path is the result.
+///
 /// The surfaces are left in [`Phase::Saddle`], the phase of a new surface, also
 /// after a refusal. In every other phase a learning surface may answer a Hessian
 /// from its fit.

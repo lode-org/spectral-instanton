@@ -28,10 +28,18 @@
 mod bo_instanton;
 #[cfg(test)]
 mod boundary;
+#[cfg(test)]
+mod branch;
 mod branch_rate;
 mod branches;
+#[cfg(test)]
+mod closed_ring;
 mod dense;
 mod element;
+#[cfg(test)]
+mod exponential;
+#[cfg(test)]
+mod half_ring;
 mod limits;
 mod mat2;
 mod matrix_exponential;
@@ -39,11 +47,17 @@ mod minimize;
 mod model;
 #[cfg(test)]
 mod nested;
+#[cfg(test)]
+mod prefactor;
+#[cfg(test)]
+mod propagator;
 mod reference_element;
 #[cfg(test)]
 mod refusal;
 mod ring;
 mod scattering;
+#[cfg(test)]
+mod stationary;
 #[cfg(test)]
 mod tests;
 

@@ -171,6 +171,38 @@ impl<'a> Reduced<'a> {
         ]
     }
 
+    /// Position in `[low, high]` where the diabatic potentials cross, or the end with
+    /// the smaller gap when they do not. A crossing between the wells comes first.
+    #[cfg(test)]
+    pub(super) fn crossing(&self, low: f64, high: f64) -> f64 {
+        let gap = |x: f64| {
+            let [reactant, product] = self.states(x);
+            reactant[0] - product[0]
+        };
+        let wells = self.wells.map(|x| x.clamp(low, high));
+        for [mut a, mut b] in [wells, [low, high]] {
+            if !(gap(a) <= 0.0 && gap(b) >= 0.0) {
+                continue;
+            }
+            loop {
+                let middle = 0.5 * (a + b);
+                let excess = gap(middle);
+                if excess == 0.0 || middle <= a || middle >= b {
+                    return middle;
+                } else if excess < 0.0 {
+                    a = middle;
+                } else {
+                    b = middle;
+                }
+            }
+        }
+        if gap(low).abs() < gap(high).abs() {
+            low
+        } else {
+            high
+        }
+    }
+
     /// Distance between the two well guesses, the length scale of a path.
     pub(super) fn span(&self) -> f64 {
         self.wells[1] - self.wells[0]

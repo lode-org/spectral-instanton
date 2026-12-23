@@ -245,6 +245,7 @@ fn reactant_energy(pes: &mut CollinearH3) -> Result<f64, SiError> {
 mod tests {
     use super::*;
     use crate::cbe::AMU;
+    use crate::error::SectorRefusal;
 
     const H_MASS: f64 = 1.00794 * AMU;
     // OpenBLAS and Netlib printed the same Tc and the same log kappa values.
@@ -754,13 +755,7 @@ mod tests {
         ));
         let error = try_cold_rate("h3bkmp", options).expect_err("uniform stormer returns a rate");
         match error {
-            SiError::Runtime(message) => {
-                assert!(
-                    message.contains("the sector extrapolation stopped converging"),
-                    "{message}"
-                );
-                assert!(message.contains("tolerance 5.000e-5"), "{message}");
-            }
+            SiError::Sector(SectorRefusal::Stalled { tol, .. }) => assert_eq!(tol, 5e-5),
             other => panic!("uniform stormer refusal {other}"),
         }
     }

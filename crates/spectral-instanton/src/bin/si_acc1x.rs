@@ -1,9 +1,10 @@
 //! Code-owned acc1x rows: leading order, first order, cumulant, and the exact
 //! rate each is compared with. One line per system. A typed refusal is a row
-//! too.
+//! too. The systems are computed in parallel and printed in a fixed order.
 
 use std::f64::consts::PI;
 use std::io::{self, Write};
+use std::sync::mpsc;
 
 use spectral_instanton::{
     asymmetric_eckart_rate, converged_asymmetric_scattering, converged_eckart_morse,
@@ -11,6 +12,13 @@ use spectral_instanton::{
     exact_eckart_rate, paper_eckart, paper_tst_rate, rank_absolute_errors, resolve_error_sign,
     symmetric_eckart_rate, Acc1xRate, Acc1xTerm, Eckart, ScatteringRate, SiError, KB_DEFAULT,
 };
+
+/// Writes the rows of one system. An error ends the record after the rows the
+/// system wrote before it.
+type Case = Box<dyn FnOnce(&mut Vec<u8>) -> Result<(), SiError> + Send>;
+
+/// The rows a system wrote and how it ended.
+type Outcome = (Vec<u8>, Result<(), SiError>);
 
 fn main() {
     spectral_instanton::flags::check_or_exit(spectral_instanton::flags::Accepted {
@@ -51,47 +59,83 @@ fn run() -> Result<(), SiError> {
         out.flush().map_err(io_err)?;
         return Ok(());
     }
-    symmetric_rows(&mut out)?;
-    asymmetric_row(&mut out)?;
-    coupled_rows(&mut out)?;
-    Ok(())
+    write_in_order(cases(), &mut out)
 }
 
-fn symmetric_rows(out: &mut impl Write) -> Result<(), SiError> {
-    let gamma = 12.0;
-    let mass = 1.0;
-    for &reduced in &[4.0 / 3.0, 1.2, 1.5, 2.0, 3.0, 6.0] {
-        match symmetric_eckart_rate(gamma, mass, reduced) {
-            Ok(rate) => {
-                let beta = reduced * 2.0 * PI * PI * mass / gamma;
-                let barrier = Eckart {
-                    barrier: gamma * gamma / (2.0 * PI * PI * mass),
-                    width: 1.0,
-                    mass,
-                };
-                let exact = exact_eckart_rate(&barrier, 1.0 / (KB_DEFAULT * beta))?;
-                let scatter = converged_symmetric_scattering(gamma, mass, 1.0, beta)?;
-                let scale = paper_tst(reduced)?;
-                write_rate(
-                    out,
-                    &format!("symmetric b={reduced}"),
-                    &rate,
-                    exact.log_kappa,
-                    exact.bar,
-                    scale,
-                )?;
-                write_scatter(out, &format!("symmetric-oracle b={reduced}"), &scatter)?;
-            }
-            Err(error) => {
-                writeln!(out, "row symmetric b={reduced} refusal {error}").map_err(io_err)?;
-            }
+fn cases() -> Vec<Case> {
+    let mut cases: Vec<Case> = Vec::new();
+    for reduced in [4.0 / 3.0, 1.2, 1.5, 2.0, 3.0, 6.0] {
+        cases.push(Box::new(move |out| symmetric_rows(out, reduced)));
+    }
+    cases.push(Box::new(asymmetric_rows));
+    cases.push(Box::new(uncoupled_rows));
+    for sigma in [
+        0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0,
+    ] {
+        cases.push(Box::new(move |out| coupled_rows(out, sigma)));
+    }
+    cases
+}
+
+/// Computes the cases on the thread pool and writes their rows in the order of
+/// `cases`, each as soon as the rows before it are out. The first error in that
+/// order is returned after the rows before it.
+fn write_in_order(cases: Vec<Case>, out: &mut impl Write) -> Result<(), SiError> {
+    let mut finished: Vec<Option<Outcome>> = Vec::new();
+    finished.resize_with(cases.len(), || None);
+    let (send, receive) = mpsc::channel();
+    for (index, case) in cases.into_iter().enumerate() {
+        let send = send.clone();
+        rayon::spawn_fifo(move || {
+            let mut rows = Vec::new();
+            let result = case(&mut rows);
+            // The receiver is gone once an earlier case has ended the record.
+            let _ = send.send((index, rows, result));
+        });
+    }
+    drop(send);
+    let mut next = 0;
+    for (index, rows, result) in receive {
+        finished[index] = Some((rows, result));
+        while let Some((rows, result)) = finished.get_mut(next).and_then(Option::take) {
+            out.write_all(&rows).map_err(io_err)?;
+            out.flush().map_err(io_err)?;
+            result?;
+            next += 1;
         }
-        out.flush().map_err(io_err)?;
     }
     Ok(())
 }
 
-fn asymmetric_row(out: &mut impl Write) -> Result<(), SiError> {
+fn symmetric_rows(out: &mut Vec<u8>, reduced: f64) -> Result<(), SiError> {
+    let gamma = 12.0;
+    let mass = 1.0;
+    match symmetric_eckart_rate(gamma, mass, reduced) {
+        Ok(rate) => {
+            let beta = reduced * 2.0 * PI * PI * mass / gamma;
+            let barrier = Eckart {
+                barrier: gamma * gamma / (2.0 * PI * PI * mass),
+                width: 1.0,
+                mass,
+            };
+            let exact = exact_eckart_rate(&barrier, 1.0 / (KB_DEFAULT * beta))?;
+            let scatter = converged_symmetric_scattering(gamma, mass, 1.0, beta)?;
+            let scale = paper_tst(reduced)?;
+            write_rate(
+                out,
+                &format!("symmetric b={reduced}"),
+                &rate,
+                exact.log_kappa,
+                exact.bar,
+                scale,
+            )?;
+            write_scatter(out, &format!("symmetric-oracle b={reduced}"), &scatter)
+        }
+        Err(error) => writeln!(out, "row symmetric b={reduced} refusal {error}").map_err(io_err),
+    }
+}
+
+fn asymmetric_rows(out: &mut Vec<u8>) -> Result<(), SiError> {
     match asymmetric_eckart_rate() {
         Ok(rate) => {
             let exact = converged_asymmetric_scattering()?;
@@ -107,19 +151,17 @@ fn asymmetric_row(out: &mut impl Write) -> Result<(), SiError> {
                 exact.bar,
                 scale,
             )?;
-            write_scatter(out, "asymmetric-oracle b=2", &exact)?;
+            write_scatter(out, "asymmetric-oracle b=2", &exact)
         }
         Err(error) => {
             writeln!(out, "row asymmetric b=2 refusal {error}").map_err(io_err)?;
             let exact = converged_asymmetric_scattering()?;
-            write_scatter(out, "asymmetric-oracle b=2", &exact)?;
+            write_scatter(out, "asymmetric-oracle b=2", &exact)
         }
     }
-    out.flush().map_err(io_err)?;
-    Ok(())
 }
 
-fn coupled_rows(out: &mut impl Write) -> Result<(), SiError> {
+fn uncoupled_rows(out: &mut Vec<u8>) -> Result<(), SiError> {
     let scale = paper_tst_rate()?;
     let uncoupled = converged_eckart_morse(None)?;
     let longitudinal = symmetric_eckart_rate(12.0, 1.0, 2.0)?;
@@ -132,32 +174,28 @@ fn coupled_rows(out: &mut impl Write) -> Result<(), SiError> {
         scale,
     )?;
     write_scatter(out, "eckart-morse-oracle sigma=uncoupled", &uncoupled)?;
-    out.flush().map_err(io_err)?;
     let limit = eckart_morse_adiabatic_ln_ratio()?;
     writeln!(
         out,
         "eckart-morse adiabatic-limit ln_ratio={limit:.10} rate={:.6e}",
         uncoupled.rate * limit.exp()
     )
-    .map_err(io_err)?;
-    let sigmas = [
-        0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0,
-    ];
-    for &sigma in &sigmas {
-        let rate = eckart_morse_rate(sigma)?;
-        let exact = converged_eckart_morse(Some(sigma))?;
-        write_rate(
-            out,
-            &format!("eckart-morse sigma={sigma}"),
-            &rate,
-            exact.ln_kappa,
-            exact.bar,
-            scale,
-        )?;
-        write_scatter(out, &format!("eckart-morse-oracle sigma={sigma}"), &exact)?;
-        out.flush().map_err(io_err)?;
-    }
-    Ok(())
+    .map_err(io_err)
+}
+
+fn coupled_rows(out: &mut Vec<u8>, sigma: f64) -> Result<(), SiError> {
+    let scale = paper_tst_rate()?;
+    let rate = eckart_morse_rate(sigma)?;
+    let exact = converged_eckart_morse(Some(sigma))?;
+    write_rate(
+        out,
+        &format!("eckart-morse sigma={sigma}"),
+        &rate,
+        exact.ln_kappa,
+        exact.bar,
+        scale,
+    )?;
+    write_scatter(out, &format!("eckart-morse-oracle sigma={sigma}"), &exact)
 }
 
 fn paper_tst(reduced: f64) -> Result<f64, SiError> {
@@ -264,4 +302,51 @@ fn write_scatter(out: &mut impl Write, label: &str, rate: &ScatteringRate) -> Re
 
 fn io_err(error: io::Error) -> SiError {
     SiError::runtime(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    /// Three cases that finish in reverse order: each waits for the one after
+    /// it. The second returns `middle`.
+    fn reversed(middle: Result<(), SiError>) -> Vec<Case> {
+        let [first, second] = [0, 1].map(|_| Arc::new(Barrier::new(2)));
+        let (later_first, later_second) = (first.clone(), second.clone());
+        vec![
+            Box::new(move |out| {
+                first.wait();
+                writeln!(out, "first").map_err(io_err)
+            }),
+            Box::new(move |out| {
+                second.wait();
+                writeln!(out, "second").map_err(io_err)?;
+                later_first.wait();
+                middle
+            }),
+            Box::new(move |out| {
+                writeln!(out, "third").map_err(io_err)?;
+                later_second.wait();
+                Err(SiError::value("third"))
+            }),
+        ]
+    }
+
+    #[test]
+    fn rows_and_the_first_error_come_out_in_input_order() {
+        // Three cases wait for each other, whatever the machine offers.
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build_global();
+        let mut out = Vec::new();
+        let error = write_in_order(reversed(Ok(())), &mut out).unwrap_err();
+        assert_eq!(out, b"first\nsecond\nthird\n");
+        assert_eq!(error.to_string(), SiError::value("third").to_string());
+
+        let mut out = Vec::new();
+        let error = write_in_order(reversed(Err(SiError::value("second"))), &mut out).unwrap_err();
+        assert_eq!(out, b"first\nsecond\n");
+        assert_eq!(error.to_string(), SiError::value("second").to_string());
+    }
 }

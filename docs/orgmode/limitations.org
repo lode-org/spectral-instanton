@@ -26,6 +26,13 @@ A fluctuation determinant evaluated once, on one mesh of imaginary-time nodes, h
 
 Treat such a value as uncertified. A change of a few tenths in =ln κ= between two meshes, or a change of sign of the determinant, means the mesh is not resolved.
 
+* What the Dirichlet-to-Neumann bar does not see
+The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
+
+- An error of the orbit enters only through what it does to the zero modes. A wrong path on which the velocity and the rotations still satisfy their equations is not noticed; the orbit's own residual is the =orbit_bar= of the rate.
+- A kink beside a direction that decays more slowly by $\Delta\omega$ is resolved to about $\beta\,\Delta\omega=75$, and beside a rotation to about $\beta\omega=140$. Past that the roundoff admixture of the slower direction hides the sign, and the determinant is refused with =Roundoff= or =InertiaUnresolved=. A direction that decays as fast as the kink or faster sets no limit.
+- The element length follows the largest frequency at the saddle and at the two turning points. A curvature that is much larger in between costs accuracy, which the bar shows.
+
 * Gaussian-process curvature is not true curvature
 With =kind = "gpridge"= and in the =si-gpridge-*= examples, a Gaussian process is fitted to true energies and gradients, and its posterior mean supplies second derivatives. The process is not trained on second derivatives.
 
@@ -58,7 +65,17 @@ The surrogate loop (=surrogate_orbit=) returns its last orbit together with the 
 =find_instanton= refuses a continuation step that converges to an orbit of index other than one, and counts the index again on the orbit it returns. =find_instanton_from= and =solve_orbit= do the same.
 
 * Zero modes are removed by rank
-The unbordered determinant drops a fixed number of eigenvalues of smallest magnitude: seven for a molecule. If the system has fewer true zero modes than that (a linear molecule, an atom held fixed, an orbit that keeps a symmetry), a small genuine vibration is dropped in place of a zero mode, and nothing flags it. The bead-space crate has the same behaviour for its single removed mode, and takes =ln|λ|= over the kept eigenvalues without counting negative ones.
+The unbordered determinant drops a fixed number of eigenvalues of smallest magnitude: seven for a molecule. If the system has fewer true zero modes than that (a linear molecule, an atom held fixed, an orbit that keeps a symmetry), a small genuine vibration is dropped in place of a zero mode, and nothing flags it.
+
+* The cosine route of the companion crate
+These limits hold for =rate= and =rate_sweep= of =generic-pes-rate= and for its command.
+
+- The bar is the change at the last doubling plus the rounding error. It is an estimate, not an enclosure, although it has covered the error in every comparison with a closed form.
+- The formulas above and below the crossover temperature do not meet there. For the barrier =sech² q= of unit height, mass and width they give 1.49 and 2.01 for =ln κ=. Next to the crossover neither is accurate.
+- A barrier that is steeper than its parabola has periodic orbits also above the crossover temperature. They are not looked for, and the rate there is that of the parabola.
+- A free molecule is refused below the crossover, because the rotational factor of its orbit is missing. The =spectral-instanton= command has that factor.
+- An orbit between two equal wells rests in both of them, and its negative eigenvalue falls like $e^{-\beta\omega/2}$ with the frequency $\omega$ of the wells. The bar grows with the reciprocal of that eigenvalue, and from about $\beta\omega=55$ on the temperature is refused.
+- The matrices are dense and hold at most 64 coordinates.
 
 * Translation-reduced tail and Ward completion assumptions
 - A border with rigid motions beside the phase mode (=n_remove= above one) assumes exact total-translation invariance of the surface: =hill_log_ratio_bordered= leaves the translations out of the sums past the cutoff. When atoms are pinned or an external field breaks translation symmetry, pass the border of the phase mode alone. =hill_low_rank_audit= and =hill_matrix_audit= receive no masses and price the translations like any other channel, so give them a cutoff for a free molecule.
@@ -78,8 +95,9 @@ Several tuning switches are process-wide (=set_amplitude_bracket=, =set_amplitud
 The H + CH4 library holds Fortran global state. Only one =CbePes= may be live in a process; opening a second is an error.
 
 * Reproducibility of the test suite
-- Some tests compare =ln κ= bit for bit with values recorded on one OpenBLAS build, and choose the expected value by whether =libopenblas= appears in =/proc/self/maps=. Another BLAS, another OpenBLAS kernel, or a platform without =/proc= can fail them with differences far inside the stopping bar. Such a failure is environmental.
-- One test asserts exact operation counts on H + CH4.
+- The last digits of a cold rate depend on the BLAS and on the mathematical library, because rounding decides where Newton's method stops. The tests compare such a rate with a reference value and allow the error bars of both.
+- One test on H + CH4 asserts the numbers of cosines, Newton steps and gradient evaluations exactly, and the number of Hessian-vector products to one Krylov iteration per Newton step.
+- =src/failopen_probe.rs= compares a few closed-form values bit for bit with the results of the GNU C library. Another mathematical library may round them differently.
 - =tests/golden_rule.rs= needs =python3= with =mpmath=, =numpy= and =scipy=.
 - Tests behind =--features gpridge= need =GPR_CAPI=.
 - Tests that need the H + CH4 surface are ignored unless the crate is built with =--features cbe-surface=.
@@ -89,4 +107,4 @@ The H + CH4 library holds Fortran global state. Only one =CbePes= may be live in
 Records made before the CODATA 2018 constant was adopted used =k_B = 3.1668152e-6= Hartree per kelvin. The same nominal temperature gives a =β= that differs by about one part in a million between the two conventions. Use =kb_convention = "pre_codata"= to reproduce an older record. The manuscript records and their =CONSTANTS.tsv= are in the paper repository and use the older value.
 
 * Platform
-Linux on x86-64 is the only tested platform. The crates cannot be published to crates.io as they stand, because several dependencies are pinned to git revisions.
+Linux on x86-64 is the only tested platform. The two crates are distributed through the repository, not through crates.io. All their dependencies come from crates.io.

@@ -4,7 +4,7 @@
 //! removed by a bead-wise basis change. A pivot that the factorization would
 //! replace by ±1 is refused: that replacement changes later Schur complements.
 
-use crate::logdet::{factor_cyclic, logdet_cyclic_strict};
+use crate::logdet::{factor_cyclic, logdet_cyclic_strict, note_multiply_adds};
 use crate::GenericPesError;
 
 pub struct BlockScore {
@@ -348,6 +348,7 @@ fn rayleigh_matvec(diag: &[Vec<f64>], n: usize, spring: f64, v: &[f64]) -> f64 {
 
 fn matvec_cyclic(diag: &[Vec<f64>], n: usize, spring: f64, v: &[f64]) -> Vec<f64> {
     let p = diag.len();
+    note_multiply_adds(p * n * n);
     let mut y = vec![0.0; p * n];
     for bead in 0..p {
         let prv = (bead + p - 1) % p;
@@ -405,6 +406,7 @@ fn reduce_translations(
 
 fn local_rayleigh(block: &[f64], u: &[f64], spring: f64) -> f64 {
     let n = u.len();
+    note_multiply_adds(n * n);
     let mut mu = vec![0.0; n];
     for a in 0..n {
         let mut s = 0.0;
@@ -465,6 +467,7 @@ fn local_basis(projectors: &[Vec<f64>], n: usize) -> Result<Vec<Vec<f64>>, Gener
 fn transverse_basis(n: usize, locals: &[Vec<f64>]) -> Vec<Vec<f64>> {
     let mut cols = Vec::new();
     for i in 0..n {
+        note_multiply_adds(2 * n * (locals.len() + cols.len()));
         let mut v = vec![0.0; n];
         v[i] = 1.0;
         for q in locals.iter().chain(cols.iter()) {
@@ -487,6 +490,7 @@ fn transverse_basis(n: usize, locals: &[Vec<f64>]) -> Vec<Vec<f64>> {
 fn congruence(block: &[f64], cols: &[Vec<f64>]) -> Vec<f64> {
     let n = if cols.is_empty() { 0 } else { cols[0].len() };
     let nq = cols.len();
+    note_multiply_adds(nq * n * (n + nq));
     let mut dc = vec![vec![0.0; n]; nq];
     for (j, col) in cols.iter().enumerate() {
         for a in 0..n {
@@ -512,6 +516,7 @@ fn reduce_time(time: &[f64], n: usize, basis: &[Vec<f64>]) -> Vec<f64> {
     }
     let p = time.len() / n;
     let nq = basis.len();
+    note_multiply_adds(p * nq * n);
     let mut out = vec![0.0; p * nq];
     for bead in 0..p {
         for (a, col) in basis.iter().enumerate() {

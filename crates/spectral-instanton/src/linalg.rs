@@ -953,13 +953,37 @@ pub struct SpdFactor {
 }
 
 impl SpdFactor {
-    /// `ln det A` from the diagonal of the Cholesky factor. It is zero for an
-    /// empty matrix.
+    /// Order of `A`.
+    pub fn order(&self) -> usize {
+        self.n
+    }
+
+    /// `ln det A`, twice the sum of the logarithms of the diagonal of `L`. It is
+    /// zero for an empty matrix.
     pub fn log_det(&self) -> f64 {
         let logs: Vec<f64> = (0..self.n)
             .map(|i| self.factor[i * (self.n + 1)].ln())
             .collect();
         2.0 * rgsafemath_core::exact_sum_f64(&logs)
+    }
+
+    /// `‖L‖₁ ‖L‖_∞`, a bound of `‖ |L| |Lᵀ| ‖₂`. The factor, and a solution
+    /// computed with it, are exact for a matrix within `γ_{3n+1} |L| |Lᵀ|` of
+    /// `A` (Higham, Accuracy and Stability of Numerical Algorithms (2002),
+    /// theorem 10.4, doi:10.1137/1.9780898718027).
+    pub fn growth(&self) -> f64 {
+        let mut rows = vec![0.0; self.n];
+        let mut widest = 0.0_f64;
+        for column in 0..self.n {
+            let mut sum = 0.0;
+            for row in column..self.n {
+                let entry = self.factor[column * self.n + row].abs();
+                sum += entry;
+                rows[row] += entry;
+            }
+            widest = widest.max(sum);
+        }
+        widest * rows.into_iter().fold(0.0, f64::max)
     }
 }
 
@@ -1078,6 +1102,92 @@ pub fn solve_spd_into(
         return Err(SpdRefusal::NonFiniteSolution);
     }
     Ok(())
+}
+
+/// `A⁻¹ B` with a factor returned by [`factor_spd`]. `b` and the result are
+/// row-major `n × nrhs`.
+pub fn solve_spd_columns(
+    factor: &SpdFactor,
+    b: &[f64],
+    nrhs: usize,
+) -> Result<Vec<f64>, SpdRefusal> {
+    spd_columns(factor, b, nrhs, |n, columns, x| {
+        let mut info = 0;
+        unsafe {
+            lapack::dpotrs(b'L', n, columns, &factor.factor, n, x, n, &mut info);
+        }
+        info
+    })
+}
+
+/// `L⁻¹ B` for the factor `A = L Lᵀ` returned by [`factor_spd`], so that
+/// `Bᵀ A⁻¹ B` is the Gram matrix of the result. `b` and the result are
+/// row-major `n × nrhs`.
+pub fn half_solve_spd_columns(
+    factor: &SpdFactor,
+    b: &[f64],
+    nrhs: usize,
+) -> Result<Vec<f64>, SpdRefusal> {
+    spd_columns(factor, b, nrhs, |n, columns, x| {
+        let mut info = 0;
+        unsafe {
+            lapack::dtrtrs(
+                b'L',
+                b'N',
+                b'N',
+                n,
+                columns,
+                &factor.factor,
+                n,
+                x,
+                n,
+                &mut info,
+            );
+        }
+        info
+    })
+}
+
+/// Checks and storage orders shared by the block solves. `lapack_solve` takes
+/// the order, the column count and the column-major right-hand sides, and
+/// returns LAPACK's `info`, which is zero on a NaN right-hand side.
+fn spd_columns(
+    factor: &SpdFactor,
+    b: &[f64],
+    nrhs: usize,
+    lapack_solve: impl FnOnce(i32, i32, &mut [f64]) -> i32,
+) -> Result<Vec<f64>, SpdRefusal> {
+    let n = factor.n;
+    let Some(cells) = n.checked_mul(nrhs) else {
+        return Err(SpdRefusal::DimensionOverflow);
+    };
+    if b.len() != cells {
+        return Err(SpdRefusal::RightHandSideDimension {
+            expected: cells,
+            found: b.len(),
+        });
+    }
+    let Ok(columns) = i32::try_from(nrhs) else {
+        return Err(SpdRefusal::LapackDimension { dimension: nrhs });
+    };
+    if b.iter().any(|value| !value.is_finite()) {
+        return Err(SpdRefusal::NonFiniteRightHandSide);
+    }
+    if cells == 0 {
+        return Ok(Vec::new());
+    }
+    let mut x = to_col(b, n, nrhs);
+    let info = lapack_solve(n as i32, columns, &mut x);
+    if info != 0 {
+        return Err(SpdRefusal::InvalidSolveArgument {
+            argument: info.abs(),
+        });
+    }
+    if x.iter().any(|value| !value.is_finite()) {
+        return Err(SpdRefusal::NonFiniteSolution);
+    }
+    // Column-major `n × nrhs` is row-major `nrhs × n`.
+    Ok(to_col(&x, nrhs, n))
 }
 
 /// Cholesky-factor a symmetric row-major matrix. LAPACK `dpotrf` stops at the
@@ -1520,6 +1630,52 @@ mod tests {
         let mut into = [f64::NAN; 3];
         solve_spd_into(&factor, &rhs, &mut into).expect("in-place solve");
         assert_eq!(into.as_slice(), owned.as_slice());
+    }
+
+    #[test]
+    fn a_cholesky_factor_gives_the_determinant_and_the_block_solves() {
+        let a = [4.0, 1.0, 0.5, 1.0, 3.0, 0.2, 0.5, 0.2, 2.0];
+        let factor = factor_spd(&a, 3).expect("finite factor");
+        // 4 (6 − 0.04) − 1 (2 − 0.1) + 0.5 (0.2 − 1.5) = 21.29.
+        assert!((factor.log_det() - 21.29_f64.ln()).abs() < 1e-15);
+        let b = [1.0, 0.0, -2.0, 3.0, 0.5, 1.0];
+        let x = solve_spd_columns(&factor, &b, 2).expect("block solve");
+        for column in 0..2 {
+            let rhs: Vec<f64> = (0..3).map(|row| b[row * 2 + column]).collect();
+            let single = solve_spd(&factor, &rhs).expect("single solve");
+            for row in 0..3 {
+                assert!((x[row * 2 + column] - single[row]).abs() < 1e-15);
+            }
+        }
+        let half = half_solve_spd_columns(&factor, &b, 2).expect("half solve");
+        for i in 0..2 {
+            for j in 0..2 {
+                let gram: f64 = (0..3).map(|k| half[k * 2 + i] * half[k * 2 + j]).sum();
+                let form: f64 = (0..3).map(|k| b[k * 2 + i] * x[k * 2 + j]).sum();
+                assert!((gram - form).abs() < 1e-14, "{gram} {form}");
+            }
+        }
+        // ‖|L||Lᵀ|‖₂ lies between ‖A‖₂ and its bound.
+        let largest = eigvalsh(&a, 3).expect("eigenvalues")[2];
+        assert!(factor.growth() >= largest && factor.growth() < 2.0 * largest);
+        assert!(matches!(
+            solve_spd_columns(&factor, &b, 3),
+            Err(SpdRefusal::RightHandSideDimension {
+                expected: 9,
+                found: 6
+            })
+        ));
+        assert!(matches!(
+            half_solve_spd_columns(&factor, &[f64::NAN; 3], 1),
+            Err(SpdRefusal::NonFiniteRightHandSide)
+        ));
+        assert!(matches!(
+            solve_spd_columns(&factor, &[], usize::MAX),
+            Err(SpdRefusal::DimensionOverflow)
+        ));
+        assert_eq!(solve_spd_columns(&factor, &[], 0), Ok(Vec::new()));
+        let empty = factor_spd(&[], 0).expect("empty factor");
+        assert_eq!((empty.log_det(), empty.growth()), (0.0, 0.0));
     }
 
     #[test]

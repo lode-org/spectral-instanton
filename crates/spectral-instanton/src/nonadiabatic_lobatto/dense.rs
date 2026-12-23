@@ -37,16 +37,6 @@ pub(super) fn from_row_major(
         .map_err(|_| SiError::runtime("dense block has the wrong size"))
 }
 
-/// Solution of `a x = b` for all columns of `b`.
-pub(super) fn solve_mat(a: &Array2<f64>, b: &Array2<f64>) -> Result<Array2<f64>, SiError> {
-    let (n, columns) = (a.nrows(), b.ncols());
-    from_row_major(
-        n,
-        columns,
-        linalg::solve_columns(&row_major(a), n, &row_major(b), columns)?,
-    )
-}
-
 /// `ln|det a|` and the number of negative eigenvalues of a symmetric block.
 /// An eigenvalue whose sign is inside the rounding of the solver is refused.
 pub(super) fn log_abs_inertia(a: &Array2<f64>) -> Result<(f64, usize), SiError> {

@@ -13,11 +13,13 @@ use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::hill::{action_tolerance, LN_KAPPA_TARGET};
 use crate::kink_nufft::production_prefactor;
+use crate::log_domain::log_cosh;
 use crate::orbit::{solve_orbit, OrbitFrame, OrbitSeed};
 use crate::pes::{DirectionalProduct, Pes, PesDeriv};
 use crate::resurgence::StieltjesWitness;
 use crate::spectral::{cosine_path, kinetic_integrals, thermal_phase, KB_DEFAULT};
 use maryada::{Interval, IntervalOps};
+use rgsafemath_core::{log_add_exp_certified, log_sinh_positive};
 
 #[derive(Clone, Debug)]
 pub struct Eckart {
@@ -486,40 +488,16 @@ pub fn semiclassical_eckart_rate_erf_truncated(
     error_function_crossover_truncation(base, base_bar, z, sigma_z, opacity)
 }
 
-fn log_cosh(value: f64) -> f64 {
-    let magnitude = value.abs();
-    magnitude + libm::log1p(libm::exp(-2.0 * magnitude)) - std::f64::consts::LN_2
-}
-
-fn log_add_exp(left: f64, right: f64) -> f64 {
-    if left == f64::NEG_INFINITY && right == f64::NEG_INFINITY {
-        return f64::NEG_INFINITY;
-    }
-    let largest = left.max(right);
-    let smallest = left.min(right);
-    largest + libm::log1p(libm::exp(smallest - largest))
-}
-
-fn log_sinh_positive(value: f64) -> Result<f64, SiError> {
-    if !(value > 0.0) {
-        return Err(SiError::value("positive sinh argument"));
-    }
-    if value > 1.0 {
-        Ok(value + libm::log1p(-libm::exp(-2.0 * value)) - std::f64::consts::LN_2)
-    } else {
-        Ok(libm::log(libm::sinh(value)))
-    }
-}
-
-fn transmission(barrier: &Eckart, energy: f64) -> Result<f64, SiError> {
+/// Analytic Eckart transmission, the reference for the uniform connection.
+pub fn eckart_exact_transmission(barrier: &Eckart, energy: f64) -> Result<f64, SiError> {
     if !(energy > 0.0) {
         return Err(SiError::value("positive scattering energy"));
     }
     let alpha = barrier.opacity();
     let wave = 2.0 * alpha * (energy / barrier.barrier).sqrt();
     let shape = (4.0 * alpha * alpha - std::f64::consts::PI.powi(2)).sqrt();
-    let log_numerator = std::f64::consts::LN_2 + 2.0 * log_sinh_positive(0.5 * wave)?;
-    let log_denominator = log_add_exp(log_cosh(wave), log_cosh(shape));
+    let log_numerator = std::f64::consts::LN_2 + 2.0 * log_sinh_positive(0.5 * wave);
+    let log_denominator = log_add_exp_certified(log_cosh(wave), log_cosh(shape));
     let probability = libm::exp(log_numerator - log_denominator);
     if !(probability >= 0.0 && probability <= 1.0) {
         return Err(SiError::runtime(
@@ -536,7 +514,7 @@ fn midpoint_integral(
     panels: usize,
 ) -> Result<f64, SiError> {
     let integral = gauss_jacobi_quad::midpoint_integral(upper, panels, |scaled| {
-        let probability = transmission(barrier, scaled / beta)?;
+        let probability = eckart_exact_transmission(barrier, scaled / beta)?;
         Ok::<f64, SiError>(libm::exp(-scaled) * probability)
     })?;
     if !(integral > 0.0 && integral.is_finite()) {
@@ -1741,17 +1719,5 @@ mod tests {
             trunc_150.delta_ln_kappa
         );
         Ok(())
-    }
-
-    #[test]
-    fn log_add_exp_handles_neg_infinity_and_wide_separation() {
-        assert_eq!(
-            log_add_exp(f64::NEG_INFINITY, f64::NEG_INFINITY),
-            f64::NEG_INFINITY
-        );
-        assert_eq!(log_add_exp(f64::NEG_INFINITY, -3.5), -3.5);
-        assert_eq!(log_add_exp(2.25, f64::NEG_INFINITY), 2.25);
-        let wide = log_add_exp(10.0, -40.0);
-        assert!((wide - (10.0 + (-50.0_f64).exp())).abs() < 1e-15);
     }
 }

@@ -3,8 +3,8 @@
 //! This file is the prefix checkpoint for version 2 and version 11.
 //! Version 2 resumes on Chirp with a zero amplitude, in the ladder header
 //! and in each rate body. Version 11 stores the time map, the amplitude mode,
-//! and its coefficient in both places. Versions 3 through 10 are the ladder
-//! codec in `cold`.
+//! and its coefficient in both places. Versions 3 through 10 and version 12 are
+//! the ladder codec in `cold`.
 //!
 //! The file is little-endian. Twelve header bytes are the magic `SICD`, the
 //! version `u32`, and the ISO-HDLC CRC-32 of those version bytes followed by
@@ -1890,7 +1890,10 @@ mod tests {
             estimate: 0.0,
             degree_gap: 0.0,
             degree_remainder: 0.0,
+            sampling_remainder: 0.0,
             gauge_drift: 0.0,
+            zero_mode_remainder: 0.0,
+            roundoff: 0.0,
             products: 0,
             levels: 1,
             degree: 1,
@@ -1909,8 +1912,12 @@ mod tests {
                 tau_star: 0.25,
                 d00_left: 0.0,
                 d00_right: 0.0,
+                dirichlet_residual: 0.0,
+                neumann_residual: 0.0,
+                dirichlet_curvature_error: 0.0,
+                neumann_curvature_error: 0.0,
                 dirichlet_schur: vec![0.5],
-                gauged_schur: vec![-0.5],
+                gauged_schur_ln: 0.5_f64.ln(),
             },
         });
         let masses = [1.0];

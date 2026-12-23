@@ -70,17 +70,17 @@ certify_mpfr = ["dep:rug"]
 # Named adapters for an rgpot CPMD evaluator and a gpridge GP mean.
 rgpot = []
 gpridge = []
-# Link native Fortran libgjp_cinterp via gauss-jacobi-quad for O(n) Gauss-Jacobi/Lobatto rules.
+# Gauss-Jacobi and Lobatto rules from the Fortran library libgjp_cinterp in place
+# of the same rules in Rust. GJP_CINTERP names the shared library for the build.
 gjp-native = ["gauss-jacobi-quad/native"]
 # Real-line Kemble rate from an instanton family, refused unless its
 # log-density is unimodal on the sampled energies. Opt-in.
 thimble = []
-rayon = []
 openmp = []
 mpi = []
 dlpack = []
 cuda = []
-hpc = ["rayon", "openmp", "mpi", "dlpack", "cuda", "capnp-wire"]
+hpc = ["openmp", "mpi", "dlpack", "cuda", "capnp-wire"]
 pyo3 = ["dep:pyo3"]
 conf = ["dep:rgconf"]
 # Build the H + CH4 (CBE) surface library into OUT_DIR with python3 and

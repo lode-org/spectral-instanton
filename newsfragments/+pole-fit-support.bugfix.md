@@ -1,0 +1,1 @@
+The rational fit behind `ColdGridMap::NearestPole` has no more support points than its samples determine. A larger fit reproduced every sample, and its poles depended on the rounding of the elimination. `RefinedPoleWidth::residual` is the largest miss of the fit at its nodes and at twice as many, which the orbit allowance bounds; it counted the miss at the nodes twice.

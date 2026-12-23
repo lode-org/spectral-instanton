@@ -15,8 +15,10 @@ use crate::chirp::ChirpMap;
 use crate::cold::{AmplitudeMode, ColdMap, ColdRate};
 use crate::error::{CollectiveGenerator, Gamma2Refusal, SiError};
 use crate::linalg;
+use crate::log_domain::{log_cosh, softplus};
 use crate::pes::Pes;
 use crate::spectral::{cosine_at, cosine_path, PI as SPECTRAL_PI};
+use rgsafemath_core::log_sinh_positive;
 use twofloat::TwoFloat;
 
 const PI: f64 = SPECTRAL_PI;
@@ -687,21 +689,8 @@ fn eckart_log_transmission(
             "the Eckart barrier is below the reflectionless point",
         ));
     };
-    let log_ratio = 2.0 * barrier - 2.0 * log_sinh(argument);
-    let log_transmission = if log_ratio >= 0.0 {
-        -log_ratio - (-log_ratio).exp().ln_1p()
-    } else {
-        -log_ratio.exp().ln_1p()
-    };
-    Ok(log_transmission)
-}
-
-fn log_sinh(z: f64) -> f64 {
-    z - 2.0_f64.ln() + (-(-2.0 * z).exp()).ln_1p()
-}
-
-fn log_cosh(z: f64) -> f64 {
-    z - 2.0_f64.ln() + (-2.0 * z).exp().ln_1p()
+    let log_ratio = 2.0 * barrier - 2.0 * log_sinh_positive(argument);
+    Ok(-softplus(log_ratio))
 }
 
 /// Action and kinetic weight of the periodic Eckart instanton.

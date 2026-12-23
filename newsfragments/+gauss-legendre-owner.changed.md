@@ -1,0 +1,1 @@
+The two-loop term, the soft-mode and soft-doublet integrals and the transverse OH-TST integral take their Gauss–Legendre rules from `gauss_legendre_rule`. Each had its own Newton iteration or eigenvalue solver before. Results move in their last digits. `relaxed_reduced_action_integral` and `EckartSoftModeModel::crossover_rates` refuse a quadrature of one point.

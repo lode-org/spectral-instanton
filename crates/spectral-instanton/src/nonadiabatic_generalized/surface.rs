@@ -404,12 +404,9 @@ fn polynomial_minimum(element: &Element, values: &[f64]) -> Result<f64, SiError>
                 .sum()
         })
         .collect();
-    let interpolate = |data: &[f64], x: f64| -> f64 {
-        lagrange_cardinals(&element.nodes, &weights, x)
-            .iter()
-            .zip(data)
-            .map(|(c, v)| c * v)
-            .sum()
+    let interpolate = |data: &[f64], x: f64| -> Result<f64, SiError> {
+        let cardinals = lagrange_cardinals(&element.nodes, &weights, x)?;
+        Ok(cardinals.iter().zip(data).map(|(c, v)| c * v).sum())
     };
     let mut best = if values[n - 1] < values[0] { 1.0 } else { -1.0 };
     let mut smallest = values[0].min(values[n - 1]);
@@ -423,13 +420,13 @@ fn polynomial_minimum(element: &Element, values: &[f64]) -> Result<f64, SiError>
             if middle <= a || middle >= b {
                 break;
             }
-            if interpolate(&slopes, middle) < 0.0 {
+            if interpolate(&slopes, middle)? < 0.0 {
                 a = middle;
             } else {
                 b = middle;
             }
         }
-        let value = interpolate(values, b);
+        let value = interpolate(values, b)?;
         if value < smallest {
             (best, smallest) = (b, value);
         }

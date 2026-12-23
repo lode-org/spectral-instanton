@@ -1,0 +1,1 @@
+Take `ln(eᵃ + eᵇ)`, `ln Σ eˣ` and `ln sinh x` from `rgsafemath-core` in the transmission, crossover, reweighting and exact-scattering modules, and drop the private copies, two of which returned NaN when both channels were empty. The asymmetric Eckart transmission evaluates its numerator as `2 sinh 2πa₁ sinh 2πa₂`, which keeps its relative precision at the upper threshold.

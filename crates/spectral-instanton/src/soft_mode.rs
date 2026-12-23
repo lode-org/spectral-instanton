@@ -28,6 +28,7 @@
 //! 549 (2010), arXiv:0807.1681; H. Schomerus and M. Sieber, J. Phys. A 30,
 //! 4537 (1997), arXiv:chao-dyn/9701022.
 
+use crate::golden::gauss_legendre;
 use crate::{linalg, SiError};
 use crate::log_jet::LogJet;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
@@ -419,24 +420,6 @@ pub struct RelaxedCrossoverResult {
     pub max_relax_residual: f64,
 }
 
-/// Golub–Welsch Gauss–Legendre nodes and weights on `[0, 1]`.
-fn gauss_legendre_01(n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
-    if n == 0 {
-        return Err(SiError::value("quadrature order must be positive"));
-    }
-    let mut jac = vec![0.0; n * n];
-    for i in 1..n {
-        let k = i as f64;
-        let off = k / (4.0 * k * k - 1.0).sqrt();
-        jac[i * n + (i - 1)] = off;
-        jac[(i - 1) * n + i] = off;
-    }
-    let (evals, evecs) = linalg::eigh(&jac, n)?;
-    let nodes: Vec<f64> = evals.iter().map(|&x| 0.5 * (x + 1.0)).collect();
-    let weights: Vec<f64> = (0..n).map(|k| evecs[k] * evecs[k]).collect();
-    Ok((nodes, weights))
-}
-
 /// Relax `y*(r)` solving `∇_y S(r, y) = 0` by Newton's method starting from `y_init`.
 fn relax_hard<A: SoftHardAction>(
     model: &A,
@@ -545,7 +528,7 @@ pub fn relaxed_reduced_action_integral<A: SoftHardAction>(
     };
     let r_scale = r_quartic.max(r_bounce);
 
-    let (nodes, weights) = gauss_legendre_01(n_quad)?;
+    let rule = gauss_legendre(n_quad)?;
 
     // Evaluate along ascending r so Newton continuation tracks the smooth relaxed branch.
     struct Sample {
@@ -561,7 +544,7 @@ pub fn relaxed_reduced_action_integral<A: SoftHardAction>(
     let mut min_s = 0.0_f64;
     let mut min_r = 0.0_f64;
 
-    for (&t, &wt) in nodes.iter().zip(&weights) {
+    for (&t, &wt) in rule.phi.iter().zip(&rule.weight) {
         let one_minus_t = 1.0 - t;
         let r = r_scale * t / one_minus_t;
         let dr_dt = r_scale / (one_minus_t * one_minus_t);
@@ -838,7 +821,7 @@ impl EckartSoftModeModel {
     /// Exact quantum tunneling factor `κ_exact(β) = β ∫_A^∞ e^{-β(E-1)} T(E) dE`
     /// from the closed-form Eckart (1930) transmission probability `T(E)`.
     pub fn exact_quantum_kappa(&self) -> Result<f64, SiError> {
-        let (nodes, weights) = gauss_legendre_01(96)?;
+        let rule = gauss_legendre(96)?;
         let a = self.asymptote;
         let b = self.b_param;
         let al = self.alpha;
@@ -875,12 +858,12 @@ impl EckartSoftModeModel {
         // Split integral at E = 1 (barrier top): [A, 1] and [1, inf) via E = 1 + u / beta.
         let mut integral = 0.0;
         let span = 1.0 - a;
-        for (&u, &w) in nodes.iter().zip(&weights) {
+        for (&u, &w) in rule.phi.iter().zip(&rule.weight) {
             let e = a + span * u;
             integral += w * span * self.beta * (-self.beta * (e - 1.0)).exp() * transmission(e);
         }
         // [1, inf): substitute E = 1 + t / beta, t = u / (1 - u).
-        for (&u, &w) in nodes.iter().zip(&weights) {
+        for (&u, &w) in rule.phi.iter().zip(&rule.weight) {
             let om = 1.0 - u;
             let t = u / om;
             let dt = 1.0 / (om * om);
@@ -1321,13 +1304,13 @@ mod tests {
     fn erfcx_matches_quadrature_and_asymptotics() {
         // Check erfcx(x) = (2/sqrt(pi)) ∫_0^∞ exp(-t^2 - 2 x t) dt via Gauss-Legendre
         // on t = u / (1 - u) for positive x, and reflection for negative x.
-        let (nodes, weights) = gauss_legendre_01(96).unwrap();
+        let rule = gauss_legendre(96).unwrap();
         for x in [0.0, 0.1, 0.45, 0.5, 1.2, 3.9, 4.1, 10.0, 26.0, 30.0, 200.0] {
             let got = erfcx(x);
             if x <= 30.0 {
                 let scale = 1.0 / (1.0 + x);
                 let mut quad = 0.0;
-                for (&u, &w) in nodes.iter().zip(&weights) {
+                for (&u, &w) in rule.phi.iter().zip(&rule.weight) {
                     let t = scale * u / (1.0 - u);
                     let dt = scale / ((1.0 - u) * (1.0 - u));
                     quad += w * dt * (-(t * t + 2.0 * x * t)).exp();
@@ -1356,7 +1339,7 @@ mod tests {
 
     #[test]
     fn crossover_pair_integral_matches_direct_2d_quadrature_and_limits() {
-        let (nodes, weights) = gauss_legendre_01(128).unwrap();
+        let rule = gauss_legendre(128).unwrap();
         let hbar = 0.7;
         let b = 1.3;
         for a in [-3.5, -1.0, 0.0, 0.8, 4.0] {
@@ -1365,7 +1348,7 @@ mod tests {
                 .powf(0.25)
                 .max(if a < 0.0 { (-a / b).sqrt() } else { 0.0 });
             let mut quad = 0.0;
-            for (&t, &w) in nodes.iter().zip(&weights) {
+            for (&t, &w) in rule.phi.iter().zip(&rule.weight) {
                 let r = scale * t / (1.0 - t);
                 let dr = scale / ((1.0 - t) * (1.0 - t));
                 let s = 0.5 * a * r * r + 0.25 * b * r.powi(4);

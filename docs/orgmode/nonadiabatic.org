@@ -9,7 +9,7 @@ Three discretizations of this path converge at different speeds.
 
 - A half-range sine series on each half has no curvature at the hop, but the path has the acceleration of its surface there. The coefficients fall as $k^{-3}$ and the action converges as $n^{-3}$.
 - A ring polymer converges as $N^{-2}$ on every path, because its kinetic term is a finite difference.
-- Lobatto elements with the hop on an element boundary see a smooth function on each side. The action converges exponentially in the degree.
+- Lobatto elements with the hop on an element boundary see a smooth function on each side. The action converges exponentially in the degree (Babuška, Szabó and Katz, SIAM J. Numer. Anal. 18, 515 (1981), doi:10.1137/0718033).
 
 * Two-panel Gauss--Lobatto golden-rule solver
 The module =nonadiabatic_lobatto= solves the rate in two steps that can be used on their own.
@@ -37,7 +37,7 @@ The rate of Richardson, Bauer and Thoss, J. Chem. Phys. 143, 134115 (2015), doi:
 \[
 k Z_R = \sqrt{2\pi\hbar}\, \frac{\Delta^2}{\hbar^2}\, (-S'')^{-1/2}\, F\, e^{-S/\hbar} .
 \]
-The fluctuation factor $F$ needs only operators at the hop. $\Lambda_D$ is the Dirichlet-to-Neumann operator of a panel with its turning point held, and $\Lambda_N$ the one with its turning point free. With $\mathcal D = \Lambda_N - \Lambda_D$ on each panel, $S_+ = \Lambda_{N0} + \Lambda_{N1}$ and $S_- = \Lambda_{D0} + \Lambda_{D1}$,
+The fluctuation factor $F$ needs only operators at the hop. Up to a constant factor, the determinant over the whole path is the product of the determinants of both panels with the hop held and of the determinant of their boundary operators there (Burghelea, Friedlander and Kappeler, J. Funct. Anal. 107, 34 (1992), doi:10.1016/0022-1236(92)90099-5; Forman, Invent. Math. 88, 447 (1987), doi:10.1007/BF01391828). The determinant of a panel follows from the end values of the solutions of its fluctuation equation (Gel'fand and Yaglom, J. Math. Phys. 1, 48 (1960), doi:10.1063/1.1703636). $\Lambda_D$ is the Dirichlet-to-Neumann operator of a panel with its turning point held, and $\Lambda_N$ the one with its turning point free. With $\mathcal D = \Lambda_N - \Lambda_D$ on each panel, $S_+ = \Lambda_{N0} + \Lambda_{N1}$ and $S_- = \Lambda_{D0} + \Lambda_{D1}$,
 \[
 F^2 = 2^{\,r - 2d}\, \frac{\det(-\mathcal D_0)\, \det(-\mathcal D_1)\, \det G}{\det{}' S_+\, \det S_-} .
 \]
@@ -146,4 +146,4 @@ The table has the ratio to the exact rate for the model of the reference with $\
 The surface has one parameter, so the diabatic states have to cross near $x = 0$. The reference describes a second parameter for a crossing elsewhere, which the module does not have.
 
 * Quadrature backends
-=quad= has Gauss--Legendre (=gauss_legendre_rule=), Gauss--Lobatto--Legendre (=gauss_lobatto_rule=) and Gauss--Jacobi (=gauss_jacobi_rule=) rules. A default build computes them in Rust. The Gauss--Legendre and Gauss--Lobatto nodes come from Newton iterations on the three-term recurrence of the Legendre polynomials. The Gauss--Jacobi nodes and weights come from the eigenvectors of the Jacobi matrix (Golub and Welsch, Math. Comput. 23, 221 (1969), doi:10.1090/S0025-5718-69-99647-1). Every rule is checked before it is returned: the nodes increase, the weights are positive and have the right sum, and a Legendre rule that is exact for squares has the right first two moments. =--features gjp-native= calls =gauss-jacobi-quad= instead, with the same checks.
+=quad= has Gauss--Legendre (=gauss_legendre_rule=), Gauss--Lobatto--Legendre (=gauss_lobatto_rule=) and Gauss--Jacobi (=gauss_jacobi_rule=) rules from =gauss-jacobi-quad=. Every node and weight is rounded once from a double-double value, for any order and any exponents above -1. A default build uses the rules that =gauss-jacobi-quad= has in Rust. =--features gjp-native= takes the same rules from its Fortran library.

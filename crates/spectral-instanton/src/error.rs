@@ -351,6 +351,22 @@ pub enum SectorRefusal {
     /// cancellation: a geometric series cannot undercut the floor, and a
     /// faster remainder is certified when the next gap still shrinks.
     UnboundedGap { level: usize, gap: f64, floor: f64 },
+    /// The determinant stopped converging at `level`: `gap` is not smaller
+    /// than `previous`, the gap before it.
+    ///
+    /// `roundoff` is the rounding error of the extrapolant there. Two gaps in
+    /// a row below it are its rounding and are certified with a bar that
+    /// covers it. This is the refusal of a gap above it, which is a remainder
+    /// without a rate, and of a `roundoff` that is itself more than `tol` and
+    /// more than a rate may carry. It is absent where the determinant does not
+    /// price it.
+    Stalled {
+        level: usize,
+        gap: f64,
+        previous: f64,
+        roundoff: Option<f64>,
+        tol: f64,
+    },
     /// `dgesdd` did not certify a singular value strictly above the column defect.
     ///
     /// `lower` is the singular value after the backward-error allowance is
@@ -1798,10 +1814,11 @@ pub enum DtnStage {
     DirichletComplement,
     /// The Neumann matching block off its zero modes and the kink.
     NeumannComplement,
-    /// The gauged Neumann Schur complement on the kink.
+    /// The gauged Neumann Schur complement on the kink. Its value and margin
+    /// are relative to the larger panel's contribution.
     GaugedSchur,
-    /// The reference operator `−∂² + μ²`.
-    Reference,
+    /// The norm or the Gram matrix of a sector's zero modes.
+    ZeroModeNorm,
 }
 
 /// A spectral-element Dirichlet-to-Neumann fluctuation step that could not
@@ -1818,7 +1835,9 @@ pub enum DtnRefusal {
     InertiaDisagrees { first: usize, second: usize },
     /// `ψ·ψ'` has no sign change around the kink, so the gauge cannot be centred.
     GaugeUnbracketed { lower: f64, upper: f64 },
-    /// Degree refinement stopped before the determinant reached `tol`.
+    /// Degree refinement stopped before the determinant reached `tol`. `gap`
+    /// and `drift` are changes of the logarithm of both sector determinants;
+    /// `tol` is for the logarithm of the ratio, half of it.
     NotConverged {
         levels: usize,
         gap: f64,
@@ -1846,6 +1865,22 @@ pub enum DtnRefusal {
     /// one-dimensional barrier, so no block remains to reduce; the shooting
     /// route evaluates that sector.
     ZeroModesFillSector,
+    /// The curvature is off by `dirichlet` along the kink and by `neumann` along
+    /// the rotations, as read off what these zero modes leave of their equation,
+    /// and a higher degree does not change that: the path is no orbit of the
+    /// surface. The error `remainder` this stands for exceeds `tol`.
+    ZeroModeResidual {
+        dirichlet: f64,
+        neumann: f64,
+        remainder: f64,
+        tol: f64,
+    },
+    /// The bound of the accumulated roundoff exceeds `tol`.
+    Roundoff { bound: f64, tol: f64 },
+    /// The curvature varies between the nodes of the highest degree: a kink or
+    /// a jump inside an element, or noise. The error `remainder` that this can
+    /// make exceeds `tol`.
+    CurvatureUnresolved { remainder: f64, tol: f64 },
 }
 
 impl fmt::Display for DtnRefusal {
@@ -1876,6 +1911,17 @@ impl fmt::Display for DtnRefusal {
             DtnRefusal::UniformSeed => write!(f, "dtn_refusal:uniform_seed"),
             DtnRefusal::JacobiCurve => write!(f, "dtn_refusal:jacobi_curve"),
             DtnRefusal::ZeroModesFillSector => write!(f, "dtn_refusal:zero_modes_fill_sector"),
+            DtnRefusal::ZeroModeResidual { dirichlet, neumann, remainder, tol } => write!(
+                f,
+                "dtn_refusal:zero_mode_residual:dirichlet={dirichlet:.8e}:neumann={neumann:.8e}:remainder={remainder:.8e}:tol={tol:.8e}"
+            ),
+            DtnRefusal::Roundoff { bound, tol } => {
+                write!(f, "dtn_refusal:roundoff:bound={bound:.8e}:tol={tol:.8e}")
+            }
+            DtnRefusal::CurvatureUnresolved { remainder, tol } => write!(
+                f,
+                "dtn_refusal:curvature_unresolved:remainder={remainder:.8e}:tol={tol:.8e}"
+            ),
         }
     }
 }
@@ -2044,6 +2090,17 @@ impl fmt::Display for SectorRefusal {
             SectorRefusal::UnboundedGap { level, gap, floor } => write!(
                 f,
                 "sector_refusal:unbounded_gap:level={level}:gap={gap:.6e}:floor={floor:.6e}"
+            ),
+            SectorRefusal::Stalled {
+                level,
+                gap,
+                previous,
+                roundoff,
+                tol,
+            } => write!(
+                f,
+                "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}",
+                fmt_optional_tolerance(*roundoff)
             ),
             SectorRefusal::Uncertified { injected, lower } => write!(
                 f,
@@ -2874,6 +2931,13 @@ impl From<gauss_jacobi_quad::SpectralError> for SiError {
     }
 }
 
+/// Every variant names an argument that a rule or an interpolation refuses.
+impl From<gauss_jacobi_quad::RuleError> for SiError {
+    fn from(error: gauss_jacobi_quad::RuleError) -> Self {
+        SiError::Value(error.to_string())
+    }
+}
+
 impl From<gauss_jacobi_quad::EvaluationError<SiError>> for SiError {
     fn from(error: gauss_jacobi_quad::EvaluationError<SiError>) -> Self {
         match error {
@@ -2939,6 +3003,24 @@ mod tests {
         assert_eq!(
             unbounded.to_string(),
             "sector_refusal:unbounded_gap:level=6:gap=2.500000e-5:floor=1.250000e-5"
+        );
+        let stalled = |roundoff| {
+            SiError::sector(SectorRefusal::Stalled {
+                level: 4,
+                gap: 1.6,
+                previous: 1.25,
+                roundoff,
+                tol: 5.0e-5,
+            })
+            .to_string()
+        };
+        assert_eq!(
+            stalled(Some(2.5e-9)),
+            "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=2.50000000e-9:tol=5.000000e-5"
+        );
+        assert_eq!(
+            stalled(None),
+            "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=absent:tol=5.000000e-5"
         );
         let uncertified = SiError::sector(SectorRefusal::Uncertified {
             injected: 1.25,

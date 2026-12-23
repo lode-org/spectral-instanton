@@ -113,7 +113,7 @@ pub fn morse_certificate<P: Pes>(
 
 /// Malonaldehyde has no Morse arm on this build.
 ///
-/// Pinned `rgpot-core` dispatches a caller-supplied callback, and `RgpotPes`
+/// `rgpot-core` dispatches a caller-supplied callback, and `RgpotPes`
 /// is that adapter. No GFN2-xTB or dxtb evaluator is linked, so there is no
 /// surface to shoot. A stored saddle Hessian is a constant ring, not this orbit.
 pub fn malonaldehyde_morse_index() -> Result<MorseCertificate, SiError> {

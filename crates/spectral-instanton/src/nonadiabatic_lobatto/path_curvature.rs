@@ -339,13 +339,14 @@ fn path_gradients(
     let d = mesh.layout.dim;
     let quadrature = &mesh.element.nodes;
     let weights = barycentric_weights(quadrature)?;
-    Ok(nodes
+    nodes
         .iter()
         .map(|&(element, xi)| {
             let rows = samples[alpha].gradient[element * quadrature.len() * d..].chunks_exact(d);
-            combination(rows, &lagrange_cardinals(quadrature, &weights, xi), d)
+            let cardinals = lagrange_cardinals(quadrature, &weights, xi)?;
+            Ok(combination(rows, &cardinals, d))
         })
-        .collect())
+        .collect()
 }
 
 /// Coordinates at points `(element, xi)` of a panel, one row per point.
@@ -441,7 +442,7 @@ pub(super) fn nodal_hessians<R: Pes, P: Pes>(
                         sampled.panels[alpha]
                             .iter()
                             .map(|sample| &sample.hessian[..]),
-                        &lagrange_cardinals(&fractions, &weights, at),
+                        &lagrange_cardinals(&fractions, &weights, at)?,
                         d * d,
                     ))
                 })

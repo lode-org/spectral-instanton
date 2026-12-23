@@ -34,9 +34,9 @@
 use crate::acc1x::{converged_1d_scattering, ScatteringRate};
 use crate::error::SiError;
 use crate::goswami_factor::DunhamFamily;
+use crate::quad::gauss_legendre_rule;
 use crate::spectral::PI;
 use rgmin::aaa::{aaa, AaaParams, Barycentric};
-use rgmin::quadrature::gauss_legendre;
 
 /// Points of the height grid, uniform in `t = √(V‡ − V)`.
 const HEIGHT_NODES: usize = 480;
@@ -458,8 +458,7 @@ impl InvertedBarrier {
         let curvature = OrbitFunction::fit(&energy, &curvature_values)?;
         let period = |e: f64| beta_c / ratio.eval(e).max(1.0e-12).sqrt();
 
-        let quad = gauss_legendre(ABEL_ORDER)
-            .map_err(|err| SiError::runtime(format!("rgmin::quadrature: {err}")))?;
+        let quad = gauss_legendre_rule(ABEL_ORDER)?;
         let depth = -energy[0];
         let t_max = depth.sqrt();
         let scale = 1.0 / (std::f64::consts::SQRT_2 * PI);
@@ -618,8 +617,7 @@ impl InvertedBarrier {
         let mean = OrbitFunction::fit(&energy, &mean_values)?;
         let period = |e: f64| beta_c / ratio.eval(e).max(1.0e-12).sqrt();
 
-        let quad = gauss_legendre(ABEL_ORDER)
-            .map_err(|err| SiError::runtime(format!("rgmin::quadrature: {err}")))?;
+        let quad = gauss_legendre_rule(ABEL_ORDER)?;
         let depth = -energy[0];
         let t_max = depth.sqrt();
         let scale = 1.0 / (std::f64::consts::SQRT_2 * PI);
@@ -793,7 +791,7 @@ mod tests {
         xm: &dyn Fn(f64) -> (f64, f64, f64),
         big_t: f64,
     ) -> (f64, f64, f64) {
-        let q = gauss_legendre(64).unwrap();
+        let q = gauss_legendre_rule(64).unwrap();
         let (mut tau, mut j1, mut h) = (0.0, 0.0, 0.0);
         for (phi, w) in q.nodes.iter().zip(&q.weights) {
             // t = T sin φ, φ ∈ [0, π/2], removes the endpoint singularity.

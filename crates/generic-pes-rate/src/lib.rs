@@ -1,7 +1,14 @@
-//! Finite-bead ring-polymer instanton rate for a caller-supplied potential.
+//! Instanton rates on a caller-supplied potential, by two independent routes.
 //!
-//! This is not the cosine spectral instanton. `find_instanton` stays with the
-//! controller. Bead positions are optimized on the ring action.
+//! [`rate`] and [`rate_sweep`] write the periodic orbit as a cosine series,
+//! take its fluctuation determinant in the same Fourier basis and return
+//! `ln κ` with an error bar. Their matrices are dense, for up to 64
+//! coordinates.
+//!
+//! [`refine_index1`] and [`continue_beta`] optimise a ring of beads on its
+//! action, and [`barrier_factor`] or [`rate_from_well`] scores it with the
+//! determinant of the ring at the same number of beads. The ring is factored
+//! bead by bead, which reaches hundreds of coordinates.
 
 use std::fmt;
 
@@ -10,10 +17,11 @@ use gauss_jacobi_quad::SpectralError;
 #[path = "rate.rs"]
 mod bead_rate;
 mod block_score;
-mod bounds;
+mod hill;
 mod instanton;
 mod logdet;
 mod pes;
+mod relative;
 mod ring;
 mod separation;
 mod structured;
@@ -26,8 +34,10 @@ pub enum GenericPesError {
     Saddle(rgsaddle::SaddleError),
     /// A checked spectral quadrature or transform rejected its input.
     Spectral(SpectralError),
-    /// Invalid caller input (dimensions, bead count, missing derivatives).
+    /// Invalid caller input (dimensions, bead count).
     InvalidInput(String),
+    /// The potential returned less than it was asked for.
+    Surface(String),
     /// A Schur-complement block required pivot regularization in a strict call.
     RegularizedPivot(String),
     /// Quasimode / inertia window certification failed.
@@ -50,6 +60,7 @@ impl Clone for GenericPesError {
             Self::Saddle(err) => Self::Saddle(err.clone()),
             Self::Spectral(err) => Self::Spectral(*err),
             Self::InvalidInput(s) => Self::InvalidInput(s.clone()),
+            Self::Surface(s) => Self::Surface(s.clone()),
             Self::RegularizedPivot(s) => Self::RegularizedPivot(s.clone()),
             Self::SpectralExclusion(s) => Self::SpectralExclusion(s.clone()),
             Self::DegenerateRotationBasis(s) => Self::DegenerateRotationBasis(s.clone()),
@@ -72,6 +83,7 @@ impl fmt::Display for GenericPesError {
             Self::Saddle(err) => write!(f, "{err}"),
             Self::Spectral(err) => write!(f, "{err}"),
             Self::InvalidInput(msg)
+            | Self::Surface(msg)
             | Self::RegularizedPivot(msg)
             | Self::SpectralExclusion(msg)
             | Self::DegenerateRotationBasis(msg)
@@ -118,15 +130,11 @@ pub use bead_rate::{
     AU_TIME_S, KB_HARTREE,
 };
 pub use block_score::spring_ring_kept_log;
-pub use bounds::{
-    blind_cosine_stop, double_well_shape, eckart_shape, first_certified_count, orbit_shape,
-    set_blind_cosine_stop, set_orbit_shape, tail_bound, truncation_allows_stop, ShapeBounds,
-    TailBound,
-};
-pub use instanton::{rate, RateError, RatePoint, Station};
+pub use instanton::{rate, rate_sweep, RateError, RatePoint, RateSweep, Station, CERTIFIED_BAR};
 pub use logdet::{
-    assemble_cyclic, dense_logabs, dense_ring_allocations, jacobi_sym, logdet_cyclic_blocks,
-    logdet_cyclic_strict, reset_dense_ring_allocations, solve_cyclic_blocks, Spectrum,
+    assemble_cyclic, block_work, dense_logabs, dense_ring_allocations, jacobi_sym,
+    logdet_cyclic_blocks, logdet_cyclic_strict, reset_block_work, reset_dense_ring_allocations,
+    solve_cyclic_blocks, BlockWork, Spectrum,
 };
 pub use pes::{Pes, PesOut};
 pub use ring::{

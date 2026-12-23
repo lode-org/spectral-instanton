@@ -15,7 +15,7 @@ the Snakemake workflow and the record checksums.
 | Path | What it is |
 |---|---|
 | [`crates/spectral-instanton`](crates/spectral-instanton) | The library, the `spectral-instanton` command, and optional Python bindings |
-| [`crates/generic-pes-rate`](crates/generic-pes-rate) | A finite-bead ring-polymer rate for a caller-supplied potential |
+| [`crates/generic-pes-rate`](crates/generic-pes-rate) | Rates on a potential of your own without LAPACK, as a library and as a command that asks any program for the surface: a cosine orbit with an error bar for up to 64 coordinates, and a ring of beads as an independent route |
 
 ## Prerequisites
 
@@ -28,8 +28,8 @@ A default build needs:
   liblapack-dev libblas-dev` (or `libopenblas-dev`). On Fedora:
   `lapack-devel blas-devel`. On Arch: `lapack blas`.
 - A C compiler and CMake, which two dependencies use in their build scripts.
-- `git`, and network access on the first build: four dependencies are
-  fetched from GitHub at pinned revisions.
+- Network access on the first build, which fetches the dependencies from
+  crates.io.
 
 Nothing else is needed. In particular a default build does not need
 gfortran, Python, or a C++ compiler. The H + CH4, malonaldehyde, gpridge
@@ -114,7 +114,7 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
   repository root.
 - [Changelog](CHANGELOG.md).
 - [`crates/generic-pes-rate`](crates/generic-pes-rate/README.md): the
-  bead-space companion crate.
+  companion crate for a potential of your own.
 - [Reproduce the benchmark tables and figures](https://github.com/HaoZeke/spectral_instanton_repro).
 
 ## Tests
@@ -131,9 +131,10 @@ optimised.
 Tests that need the H + CH4 surface are marked ignored unless the crate is
 built with `--features cbe-surface`, which needs `python3` and `gfortran`.
 One test (`tests/golden_rule.rs`) runs a reference script and needs
-`python3` with `mpmath`, `numpy` and `scipy`. A few tests compare results
-bit for bit against values recorded with one OpenBLAS build and can fail
-with another; see [limitations](docs/orgmode/limitations.org).
+`python3` with `mpmath`, `numpy` and `scipy`. The tests of the
+`generic-pes-rate` command run a small `python3` program. What the tests
+assume about the BLAS and the C library is listed under
+[limitations](docs/orgmode/limitations.org).
 
 ## Citing
 

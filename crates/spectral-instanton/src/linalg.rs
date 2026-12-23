@@ -952,7 +952,6 @@ pub struct SpdFactor {
     factor: Vec<f64>,
 }
 
-#[cfg(test)]
 impl SpdFactor {
     /// `ln det A` from the diagonal of the Cholesky factor. It is zero for an
     /// empty matrix.

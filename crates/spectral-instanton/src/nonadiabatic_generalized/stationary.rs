@@ -82,6 +82,8 @@ pub(super) struct Stationary {
     drift: Vec<f64>,
     /// Second derivative of the stationary action by `sigma`.
     pub(super) curvature: f64,
+    /// Distance from the stationary point in standard deviations of the fluctuations.
+    pub(super) residual: f64,
 }
 
 impl Stationary {
@@ -107,6 +109,21 @@ impl Problem<'_> {
         Ring::new(&self.system, &self.mesh, branch, sigma, path)
     }
 
+    /// Part of the electronic amplitude that visits the other diabatic state, for a path
+    /// with the same state at all vertices.
+    ///
+    /// Every term of the amplitude in powers of the coupling is positive, and the first
+    /// one stays on this state.
+    pub(super) fn excursions(&self, point: &Stationary) -> Result<f64, Refusal> {
+        let mut uncoupled = self.system;
+        uncoupled.coupling = 0.0;
+        let ring = &point.ring;
+        self.ring_evaluations.set(self.ring_evaluations.get() + 1);
+        let path = ring.path.clone();
+        let alone = Ring::new(&uncoupled, &self.mesh, &point.branch, ring.sigma, path)?;
+        Ok(-(ring.action - alone.action).exp_m1())
+    }
+
     /// Straight lines between the vertices.
     ///
     /// An electronic flux starts where the diabatic potentials cross. A projection
@@ -116,7 +133,7 @@ impl Problem<'_> {
         let [reactant, product] = self.system.wells;
         let [own_reactant, own_product] = branch.own_states();
         let flux = |v: usize| self.system.crossing(bounds[v].low, bounds[v].high);
-        let corner = [
+        self.polygon([
             flux(0),
             if own_reactant {
                 bounds[1].nearest(reactant)
@@ -129,7 +146,11 @@ impl Problem<'_> {
             } else {
                 bounds[3].low
             },
-        ];
+        ])
+    }
+
+    /// Straight lines between the positions `corner` of the vertices.
+    fn polygon(&self, corner: [f64; 4]) -> Vec<f64> {
         let steps = self.mesh.steps();
         let degree = self.mesh.element.degree;
         let mut path = vec![0.0; 4 * steps];
@@ -142,6 +163,18 @@ impl Problem<'_> {
             }
         }
         path
+    }
+
+    /// Action by which `point` lies below the path at rest on the barrier.
+    ///
+    /// That path has all vertices where the diabatic potentials cross, or as near to it as
+    /// their bounds allow. The depth is infinite when its electronic amplitude vanishes.
+    pub(super) fn depth(&self, point: &Stationary, bounds: &[Bounds; 4]) -> f64 {
+        let [reactant, product] = self.system.wells;
+        let top = self.system.crossing(reactant, product);
+        let path = self.polygon(bounds.map(|bound| bound.nearest(top)));
+        self.ring(&point.branch, point.ring.sigma, path)
+            .map_or(f64::INFINITY, |rest| rest.action - point.ring.action)
     }
 
     /// Minimum of the action at fixed `sigma` that is reached from `path`.
@@ -187,6 +220,7 @@ impl Problem<'_> {
                     held,
                     drift,
                     curvature,
+                    residual: decrement,
                 });
             }
             ring = self.descend(
@@ -324,6 +358,7 @@ impl Problem<'_> {
             let rounding = 32.0 * f64::EPSILON * point.reduction.time_scale;
             let resolved = self.tolerance * (-curvature).max(0.0).sqrt();
             if curvature < 0.0 && slope.abs() <= resolved.max(rounding) {
+                point.residual = point.residual.hypot(slope / (-curvature).sqrt());
                 return Ok(point);
             }
             let room = if slope > 0.0 {
@@ -414,6 +449,7 @@ impl Problem<'_> {
                 .saddle_step(&point.reduction, bounds, &point.held)?;
             decrement = step.decrement();
             if decrement <= self.tolerance {
+                point.residual = point.residual.hypot(decrement);
                 return Ok(Some(point));
             }
             let attempt = |sigma: f64, path: Vec<f64>| {

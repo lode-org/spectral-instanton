@@ -173,7 +173,6 @@ impl<'a> Reduced<'a> {
 
     /// Position in `[low, high]` where the diabatic potentials cross, or the end with
     /// the smaller gap when they do not. A crossing between the wells comes first.
-    #[cfg(test)]
     pub(super) fn crossing(&self, low: f64, high: f64) -> f64 {
         let gap = |x: f64| {
             let [reactant, product] = self.states(x);
@@ -201,6 +200,10 @@ impl<'a> Reduced<'a> {
         } else {
             high
         }
+    }
+
+    pub(super) fn hbar(&self) -> f64 {
+        self.model.hbar()
     }
 
     /// Distance between the two well guesses, the length scale of a path.

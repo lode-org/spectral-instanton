@@ -386,22 +386,24 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
             let trial_scaled = units.gradient(&trial_state.gradient, gauge.as_ref());
             let trial_merit = blue_norm2(&trial_scaled.values);
             let ratio = 0.5 * (merit - trial_merit) * (merit + trial_merit) / step.predicted;
-            if ratio > 1e-4 || trial_scaled.residual <= options.tolerance.max(rounding) {
+            let better = ratio > 1e-4 || trial_scaled.residual <= options.tolerance.max(rounding);
+            if let Some(label) = options.trace {
+                let rejected = if better { "" } else { " rejected" };
+                eprintln!(
+                    "[{label}] {:>3} mu={:.2e} ratio={ratio:+.2} step={reach:.2e} dsplit={split_change:+.2e} |g|={merit:.3e}->{trial_merit:.3e} max={:.3e}@{} S/hbar={:.8} tau/B={:.6}{rejected}",
+                    iterations + 1,
+                    step.damping,
+                    trial_scaled.residual,
+                    trial_scaled.largest,
+                    trial_state.action / units.hbar,
+                    trial[n - 1] / period,
+                );
+            }
+            if better {
                 if ratio > 0.75 && step.damping > 0.0 {
                     radius = (2.0 * radius).min(largest_radius);
                 } else if ratio < 0.25 {
                     radius = 0.5 * step.length.min(radius);
-                }
-                if let Some(label) = options.trace {
-                    eprintln!(
-                        "[{label}] {:>3} mu={:.2e} ratio={ratio:+.2} step={reach:.2e} dsplit={split_change:+.2e} |g|={merit:.3e}->{trial_merit:.3e} max={:.3e}@{} S/hbar={:.8} tau/B={:.6}",
-                        iterations + 1,
-                        step.damping,
-                        trial_scaled.residual,
-                        trial_scaled.largest,
-                        trial_state.action / units.hbar,
-                        trial[n - 1] / period,
-                    );
                 }
                 accepted = Some((trial, trial_samples, trial_state, trial_scaled));
                 break;

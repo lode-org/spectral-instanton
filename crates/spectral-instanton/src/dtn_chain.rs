@@ -76,7 +76,7 @@ use rgsafemath_core::{blue_norm2, exact_sum_f64, gamma, unit_roundoff, Neumaier}
 
 use crate::error::{DtnRefusal, DtnStage, SiError};
 use crate::linalg::{self, SpdFactor};
-use crate::quad::{gauss_legendre_rule, legendre_p_and_deriv, lobatto_shapes_at, LobattoShapes};
+use crate::quad::{gauss_legendre_rule, legendre_p_and_deriv, lobatto_shapes_at};
 
 /// Legendre coefficients that measure the unresolved part of the curvature.
 /// They oscillate for a kink inside the element, and an even or odd curvature
@@ -141,8 +141,6 @@ pub(crate) struct Ends<T> {
 pub struct LobattoRef {
     pub(crate) degree: usize,
     pub(crate) nodes: Vec<f64>,
-    pub(crate) weights: Vec<f64>,
-    pub(crate) shapes: Vec<LobattoShapes>,
     /// `w_q φ_i(ξ_q) φ_j(ξ_q)`: a row per pair `i ≤ j`, a column per node.
     pairs: Array2<f64>,
     /// `(ℓ + 1/2) w_q P_ℓ(ξ_q)` for the last degrees `ℓ` below the node count.
@@ -161,13 +159,10 @@ impl LobattoRef {
             .and_then(|v| v.checked_add(extra_quad_nodes))
             .ok_or_else(|| SiError::value("quadrature order overflow"))?;
         let rule = gauss_legendre_rule(n_quad)?;
-        let mut shapes = Vec::with_capacity(n_quad);
-        for &xi in &rule.nodes {
-            shapes.push(lobatto_shapes_at(degree, xi)?);
-        }
         let count = degree + 1;
         let mut pairs = Array2::zeros((count * (count + 1) / 2, n_quad));
-        for (q, at) in shapes.iter().enumerate() {
+        for (q, &xi) in rule.nodes.iter().enumerate() {
+            let at = lobatto_shapes_at(degree, xi)?;
             let mut pair = 0;
             for i in 0..count {
                 for j in i..count {
@@ -183,8 +178,6 @@ impl LobattoRef {
         Ok(Self {
             degree,
             nodes: rule.nodes,
-            weights: rule.weights,
-            shapes,
             pairs,
             last_coefficients,
         })
@@ -943,6 +936,8 @@ mod tests {
     use super::*;
     use rgsafemath_core::log_sinh_positive;
 
+    type Curvature = Box<dyn Fn(f64) -> f64>;
+
     /// One element of `−∂² + W(τ)` on `[0, h]`.
     fn element(
         degree: usize,
@@ -974,13 +969,16 @@ mod tests {
     #[test]
     fn the_lobatto_stiffness_is_the_closed_form() -> Result<(), SiError> {
         for degree in [2, 5, 12, 20] {
-            let reference = LobattoRef::new(degree, 3)?;
+            let rule = gauss_legendre_rule(degree + 4)?;
+            let mut shapes = Vec::new();
+            for &xi in &rule.nodes {
+                shapes.push(lobatto_shapes_at(degree, xi)?);
+            }
             for i in 0..=degree {
                 for j in 0..=degree {
-                    let integral: f64 = reference
-                        .shapes
+                    let integral: f64 = shapes
                         .iter()
-                        .zip(&reference.weights)
+                        .zip(&rule.weights)
                         .map(|(at, w)| w * at.derivatives[i] * at.derivatives[j])
                         .sum();
                     let exact = match (i, j) {
@@ -1006,7 +1004,6 @@ mod tests {
         // for `W = 6c + 4c²τ²`.
         let (h, c): (f64, f64) = (0.8, 1.3);
         let varying = move |t: f64| 6.0 * c + 4.0 * c * c * t * t;
-        type Curvature = Box<dyn Fn(f64) -> f64>;
         let cases: [(&str, Curvature, f64, f64, usize); 5] = [
             ("flat", Box::new(|_| 0.0), h, 1.0, 0),
             (
@@ -1109,8 +1106,9 @@ mod tests {
     ) -> Result<(), SiError> {
         let h = 0.7;
         for degree in [8, 12, 16, 20] {
-            let reference = LobattoRef::new(degree, 3)?;
-            let nodes = reference.nodes.len();
+            // The nodes of `element`.
+            let nodes = degree + 4;
+            let rule = gauss_legendre_rule(nodes)?;
             let last = (nodes - LAST_COEFFICIENTS - 1) as i32;
             let smooth = element(degree, h, 1, &|t| {
                 scalar(1.0 + (2.0 * t / h - 1.0).powi(last))
@@ -1124,8 +1122,8 @@ mod tests {
                         (l as f64 + 0.5)
                             * (0..nodes)
                                 .map(|q| {
-                                    let xi = reference.nodes[q];
-                                    reference.weights[q]
+                                    let xi = rule.nodes[q];
+                                    rule.weights[q]
                                         * legendre_p_and_deriv(l, xi).0
                                         * w(0.5 * (xi + 1.0) * h)
                                 })
@@ -1145,7 +1143,7 @@ mod tests {
             };
             for step in 1..40 {
                 let at = h * f64::from(step) / 40.0;
-                let shapes: [(&str, Box<dyn Fn(f64) -> f64>); 3] = [
+                let shapes: [(&str, Curvature); 3] = [
                     ("jump", Box::new(move |t| if t < at { 1.0 } else { 3.0 })),
                     ("cusp", Box::new(move |t| 1.0 + 5.0 * (t - at).abs())),
                     ("bend", Box::new(move |t| t * t + 4.0 * (t - at).max(0.0))),

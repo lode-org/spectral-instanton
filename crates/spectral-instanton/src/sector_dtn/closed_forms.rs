@@ -622,7 +622,8 @@ fn meshes(
 
 #[test]
 fn the_bar_covers_the_error_on_every_mesh() -> Result<(), SiError> {
-    let kinds: [(&str, fn(f64) -> Result<Direction, SiError>); 2] = [
+    type Rotation = fn(f64) -> Result<Direction, SiError>;
+    let kinds: [(&str, Rotation); 2] = [
         ("smooth", |beta| Ok(rotation(0.3, beta))),
         ("kinked", |beta| kinked_rotation(0.3, beta)),
     ];

@@ -17,6 +17,9 @@ use spectral_instanton::{
 /// system wrote before it.
 type Case = Box<dyn FnOnce(&mut Vec<u8>) -> Result<(), SiError> + Send>;
 
+/// The rows a system wrote and how it ended.
+type Outcome = (Vec<u8>, Result<(), SiError>);
+
 fn main() {
     spectral_instanton::flags::check_or_exit(spectral_instanton::flags::Accepted {
         valued: &["--sigma"],
@@ -78,7 +81,7 @@ fn cases() -> Vec<Case> {
 /// `cases`, each as soon as the rows before it are out. The first error in that
 /// order is returned after the rows before it.
 fn write_in_order(cases: Vec<Case>, out: &mut impl Write) -> Result<(), SiError> {
-    let mut finished: Vec<Option<(Vec<u8>, Result<(), SiError>)>> = Vec::new();
+    let mut finished: Vec<Option<Outcome>> = Vec::new();
     finished.resize_with(cases.len(), || None);
     let (send, receive) = mpsc::channel();
     for (index, case) in cases.into_iter().enumerate() {

@@ -2739,12 +2739,7 @@ mod tests {
                 0.565_083_750_440_935_2,
                 6.5e-14,
             ),
-            (
-                "residual",
-                width.residual,
-                2.927_078_952_015_749_7e-4,
-                2e-11,
-            ),
+            ("residual", width.residual, 2.927_078_952_015_75e-4, 2e-11),
         ] {
             assert!(
                 (got - exact).abs() <= bound,

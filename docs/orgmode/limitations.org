@@ -8,6 +8,8 @@ Read this page before relying on a number from this software. It lists what the 
 
 One part of it is a bound and not an estimate: the effect of the couplings between Fourier modes that the band elimination of the Hill matrix drops. It holds for the matrix of the sampled Hessians in exact arithmetic. The rounding of the factorization is not enclosed.
 
+The bars of the uniform rates (=uniform_ln_kappa=, =cbe_ln_kappa=, =spectral_kappa_seeded=) also contain what the remaining residual of the orbit does to the determinant, the phase and the rotation, at first order and with an estimate of what that leaves out. =cbe_hill_grid= and =verified_hill_ratio= evaluate a determinant on coefficients they are given. They do not know how far these are from a solution, and their bars do not say so.
+
 It does not include:
 
 - finite-difference noise in a Hessian or a Hessian-vector product built from differences of gradients;

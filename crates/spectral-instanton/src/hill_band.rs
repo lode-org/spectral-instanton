@@ -140,40 +140,36 @@ pub(crate) struct HillCore<'a> {
     pub rank: usize,
 }
 
+impl HillCore<'_> {
+    fn check(&self) -> Result<(), SiError> {
+        let rows = self.d * (2 * self.modes + 1);
+        if self.d == 0
+            || self.modes == 0
+            || self.hat.len() < (2 * self.modes + 1) * self.d * self.d
+            || self.kernel.len() != rows * self.rank
+        {
+            return Err(SiError::value("Hill core dimensions"));
+        }
+        if !(self.beta > 0.0 && self.beta.is_finite()) {
+            return Err(SiError::value("Hill core inverse temperature"));
+        }
+        Ok(())
+    }
+}
+
 /// Factor the core with an error of at most a tenth of `tolerance` from
 /// dropped couplings.
 pub(crate) fn hill_core_determinant(
     core: &HillCore<'_>,
     tolerance: f64,
 ) -> Result<HillCoreDeterminant, SiError> {
-    let rows = core.d * (2 * core.modes + 1);
-    if core.d == 0
-        || core.modes == 0
-        || core.hat.len() < (2 * core.modes + 1) * core.d * core.d
-        || core.kernel.len() != rows * core.rank
-    {
-        return Err(SiError::value("Hill core dimensions"));
-    }
-    if !(core.beta > 0.0 && core.beta.is_finite() && tolerance > 0.0) {
-        return Err(SiError::value("Hill core inverse temperature or tolerance"));
+    core.check()?;
+    if !(tolerance > 0.0) {
+        return Err(SiError::value("Hill core tolerance"));
     }
     let parity = border_parity(core);
     let harmonics = Harmonics::new(core, parity.is_some())?;
-    let sectors = match parity {
-        Some((cosines, sines)) if harmonics.even() => vec![
-            Sector::new(core, &harmonics, &[Part::Cosine], &cosines),
-            Sector::new(core, &harmonics, &[Part::Sine], &sines),
-        ],
-        _ => {
-            let all: Vec<usize> = (0..core.rank).collect();
-            vec![Sector::new(
-                core,
-                &harmonics,
-                &[Part::Cosine, Part::Sine],
-                &all,
-            )]
-        }
-    };
+    let sectors = split(core, &harmonics, parity);
     let limit = SHARE * tolerance / sectors.len() as f64;
     let mut total = HillCoreDeterminant {
         log_abs_det: 0.0,
@@ -197,6 +193,105 @@ pub(crate) fn hill_core_determinant(
         total.sectors.push(factored.work);
     }
     Ok(total)
+}
+
+/// The inverse of the core with its kernel removed.
+pub(crate) struct HillCoreInverse {
+    d: usize,
+    beta: f64,
+    sectors: Vec<InverseSector>,
+}
+
+struct InverseSector {
+    factor: linalg::SymFactor,
+    /// Rows with the border.
+    order: usize,
+    /// Mode and parity of each `d` rows in front of the border.
+    functions: Vec<(usize, Part)>,
+}
+
+impl HillCoreInverse {
+    /// Factor the sectors as dense matrices.
+    pub(crate) fn new(core: &HillCore<'_>) -> Result<Self, SiError> {
+        core.check()?;
+        let parity = border_parity(core);
+        let harmonics = Harmonics::new(core, parity.is_some())?;
+        let sectors = split(core, &harmonics, parity)
+            .iter()
+            .map(|sector| {
+                let order = sector.rows() + sector.rank;
+                Ok(InverseSector {
+                    factor: linalg::factor_symmetric(&sector.bordered(), order)?,
+                    order,
+                    functions: sector.functions().collect(),
+                })
+            })
+            .collect::<Result<_, SiError>>()?;
+        Ok(Self {
+            d: core.d,
+            beta: core.beta,
+            sectors,
+        })
+    }
+
+    /// The Green's function at the equal times `tau`: the row-major `d x d`
+    /// matrix `sum_jl phi_j(tau) (A^-1)_jl phi_l(tau)` over the basis
+    /// functions `phi` of the core.
+    pub(crate) fn at(&self, tau: f64) -> Result<Vec<f64>, SiError> {
+        let d = self.d;
+        let mut green = vec![0.0; d * d];
+        for sector in &self.sectors {
+            let values: Vec<f64> = sector
+                .functions
+                .iter()
+                .map(|&(mode, part)| {
+                    let phase = 2.0 * PI * mode as f64 * tau / self.beta;
+                    match part {
+                        _ if mode == 0 => 1.0,
+                        Part::Cosine => SQRT_2 * phase.cos(),
+                        Part::Sine => SQRT_2 * phase.sin(),
+                    }
+                })
+                .collect();
+            for column in 0..d {
+                let mut source = vec![0.0; sector.order];
+                for (rows, value) in source.chunks_exact_mut(d).zip(&values) {
+                    rows[column] = *value;
+                }
+                let solved = linalg::solve_symmetric(&sector.factor, &source)?;
+                for (rows, value) in solved.chunks_exact(d).zip(&values) {
+                    for (row, entry) in rows.iter().enumerate() {
+                        green[row * d + column] += value * entry;
+                    }
+                }
+            }
+        }
+        Ok(green)
+    }
+}
+
+/// The two parity sectors, or the whole core in one when its border or its
+/// Hessian mixes them.
+fn split<'a>(
+    core: &HillCore<'_>,
+    harmonics: &'a Harmonics,
+    parity: Option<(Vec<usize>, Vec<usize>)>,
+) -> Vec<Sector<'a>> {
+    match parity {
+        Some((cosines, sines)) if harmonics.even() => vec![
+            Sector::new(core, harmonics, &[Part::Cosine], &cosines),
+            Sector::new(core, harmonics, &[Part::Sine], &sines),
+        ],
+        _ => {
+            let all: Vec<usize> = (0..core.rank).collect();
+            vec![Sector::new(
+                core,
+                harmonics,
+                &[Part::Cosine, Part::Sine],
+                &all,
+            )]
+        }
+    }
 }
 
 /// Columns of the border that lie in the cosines and those that lie in the
@@ -372,28 +467,34 @@ impl<'a> Sector<'a> {
             (_, Part::Cosine) => d + (mode - 1) * 2 * d,
             (_, Part::Sine) => (mode * 2) * d,
         };
-        let first = usize::from(!parts.contains(&Part::Cosine));
-        let mut rows = Vec::new();
-        for mode in (first..=core.modes).rev() {
-            for &part in parts {
-                if mode > 0 || part == Part::Cosine {
-                    rows.extend((0..d).map(|r| source(mode, part) + r));
-                }
-            }
-        }
-        let border = columns
-            .iter()
-            .flat_map(|&c| rows.iter().map(move |&r| core.kernel[r * core.rank + c]))
-            .collect();
-        Self {
+        let mut sector = Self {
             harmonics,
             beta: core.beta,
             parts,
-            first,
+            first: usize::from(!parts.contains(&Part::Cosine)),
             top: core.modes,
-            border,
+            border: Vec::new(),
             rank: columns.len(),
-        }
+        };
+        let rows: Vec<usize> = sector
+            .functions()
+            .flat_map(|(mode, part)| (0..d).map(move |r| source(mode, part) + r))
+            .collect();
+        sector.border = columns
+            .iter()
+            .flat_map(|&c| rows.iter().map(move |&r| core.kernel[r * core.rank + c]))
+            .collect();
+        sector
+    }
+
+    /// Mode and parity of each `d` rows, in the order of the rows.
+    fn functions(&self) -> impl Iterator<Item = (usize, Part)> + '_ {
+        (self.first..=self.top).rev().flat_map(move |mode| {
+            self.parts
+                .iter()
+                .filter(move |&&part| mode > 0 || part == Part::Cosine)
+                .map(move |&part| (mode, part))
+        })
     }
 
     fn frequency(&self, mode: usize) -> f64 {
@@ -500,8 +601,8 @@ impl<'a> Sector<'a> {
             .map_err(|e| SiError::value(format!("Gram matrix of the analytic kernel: {e}")))
     }
 
-    /// Factor the bordered sector as a dense matrix.
-    fn dense(&self) -> Result<Factored, SiError> {
+    /// The bordered sector as a dense matrix.
+    fn bordered(&self) -> Vec<f64> {
         let rows = self.rows();
         let order = rows + self.rank;
         let mut a = vec![0.0; order * order];
@@ -526,7 +627,15 @@ impl<'a> Sector<'a> {
                 a[row * order + rows + b] = value;
             }
         }
-        let (log_abs_det, negative) = linalg::ldl_logabs_inertia_in_place(&mut a, order, 0.0)?;
+        a
+    }
+
+    /// Factor the bordered sector as a dense matrix.
+    fn dense(&self) -> Result<Factored, SiError> {
+        let rows = self.rows();
+        let order = rows + self.rank;
+        let (log_abs_det, negative) =
+            linalg::ldl_logabs_inertia_in_place(&mut self.bordered(), order, 0.0)?;
         Ok(Factored {
             log_abs_det,
             negative,
@@ -858,7 +967,7 @@ mod tests {
     use ndarray::{Array2, ArrayView2};
 
     use super::*;
-    use crate::hill::{orthonormalize_kernel, real_hill_matrix};
+    use crate::hill::{orthonormalize_kernel, positive_exterior_green_sum, real_hill_matrix};
 
     /// Frequencies are the integers.
     const BETA: f64 = 2.0 * PI;
@@ -989,6 +1098,22 @@ mod tests {
             self.d * (2 * self.modes + 1)
         }
 
+        /// The Hessian at the time `tau`.
+        fn hessian(&self, tau: f64) -> Vec<f64> {
+            let cells = self.d * self.d;
+            let mut w = vec![0.0; cells];
+            for (n, block) in self.hat.chunks_exact(cells).enumerate() {
+                // The upper half of the periodic order holds the negative
+                // harmonics.
+                let period = if n > self.nq / 2 { self.nq } else { 0 };
+                let turn = Complex::from_polar(1.0, (n as f64 - period as f64) * tau);
+                for (sum, value) in w.iter_mut().zip(block) {
+                    *sum += (value * turn).re;
+                }
+            }
+            w
+        }
+
         fn matrix(&self) -> Vec<f64> {
             let re: Vec<f64> = self.hat.iter().map(|z| z.re).collect();
             let im: Vec<f64> = self.hat.iter().map(|z| z.im).collect();
@@ -1070,16 +1195,7 @@ mod tests {
                         (mode, false) => SQRT_2 * (mode as f64 * tau).cos(),
                     })
                     .collect();
-                let mut w = vec![0.0; d * d];
-                for (n, block) in case.hat.chunks_exact(d * d).enumerate() {
-                    // The upper half of the periodic order holds the negative
-                    // harmonics.
-                    let period = if n > case.nq / 2 { case.nq } else { 0 };
-                    let turn = Complex::from_polar(1.0, (n as f64 - period as f64) * tau);
-                    for (sum, value) in w.iter_mut().zip(block) {
-                        *sum += (value * turn).re;
-                    }
-                }
+                let w = case.hessian(tau);
                 for row in 0..n {
                     for column in 0..n {
                         want[row * n + column] +=
@@ -1208,6 +1324,97 @@ mod tests {
         assert_eq!(got.negative, 1);
         assert_eq!(got.dropped, 0.0);
         assert!(got.sectors.iter().all(|s| s.eliminated > 0));
+    }
+
+    #[test]
+    fn the_inverse_sums_the_modes_of_a_constant_hessian() {
+        let mean = [-0.4, 0.3, 5.0];
+        let (d, modes) = (mean.len(), 12);
+        let mut hat = vec![Complex::new(0.0, 0.0); (4 * modes + 4) * d * d];
+        for (axis, curvature) in mean.iter().enumerate() {
+            hat[axis * d + axis].re = *curvature;
+        }
+        let inverse = HillCoreInverse::new(&HillCore {
+            hat: &hat,
+            d,
+            beta: BETA,
+            modes,
+            kernel: &[],
+            rank: 0,
+        })
+        .expect("inverse");
+        for tau in [0.0, 0.3, 0.5 * BETA] {
+            let green = inverse.at(tau).expect("Green's function");
+            for (cell, got) in green.iter().enumerate() {
+                let (row, column) = (cell / d, cell % d);
+                let curvature = mean[row];
+                let want = if row != column {
+                    0.0
+                } else if curvature > 0.0 {
+                    // The sum over all integers is pi coth(pi w) / w.
+                    let root = curvature.sqrt();
+                    let above = positive_exterior_green_sum(curvature, BETA, modes).expect("tail");
+                    PI / (root * (PI * root).tanh()) - above
+                } else {
+                    let modes = (1..=modes).map(|k| 2.0 / ((k * k) as f64 + curvature));
+                    modes.sum::<f64>() + 1.0 / curvature
+                };
+                assert!(
+                    (got - want).abs() <= 1e-13 * (1.0 + want.abs()),
+                    "({row}, {column}) at {tau}: {got} against {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_inverse_gives_the_slope_of_the_determinant() {
+        // With any border, not only with the kernel of the core.
+        let mut rng = Lcg(23);
+        for even in [true, false] {
+            for kernel in [
+                Kernel::None,
+                Kernel::Phase,
+                Kernel::PhaseAndRigid,
+                Kernel::Mixed,
+            ] {
+                let case = Case::random(&mut rng, &[-1.7, 0.8, 5.0], 4, 0.6, even, kernel);
+                let change = Case::random(&mut rng, &[0.3, -0.2, 0.1], 4, 0.5, even, Kernel::None);
+                let step = 1e-5;
+                let shifted = |sign: f64| {
+                    let hat: Vec<Complex<f64>> = case
+                        .hat
+                        .iter()
+                        .zip(&change.hat)
+                        .map(|(w, dw)| w + dw * (sign * step))
+                        .collect();
+                    let core = HillCore {
+                        hat: &hat,
+                        ..case.core()
+                    };
+                    hill_core_determinant(&core, 1e-9)
+                        .expect("core determinant")
+                        .log_abs_det
+                };
+                let want = (shifted(1.0) - shifted(-1.0)) / (2.0 * step);
+                let inverse = HillCoreInverse::new(&case.core()).expect("inverse");
+                // Exact past the degree of the integrand, as above.
+                let nodes = 2 * case.nq;
+                let sum: f64 = (0..nodes)
+                    .map(|node| {
+                        let tau = BETA * node as f64 / nodes as f64;
+                        let green = inverse.at(tau).expect("Green's function");
+                        let dw = change.hessian(tau);
+                        green.iter().zip(&dw).map(|(g, w)| g * w).sum::<f64>()
+                    })
+                    .sum();
+                let got = sum / nodes as f64;
+                assert!(
+                    (got - want).abs() <= 1e-6 * (1.0 + want.abs()),
+                    "even {even}, {kernel:?}: {got} against {want}"
+                );
+            }
+        }
     }
 
     #[test]

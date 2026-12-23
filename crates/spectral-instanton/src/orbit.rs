@@ -19,6 +19,11 @@ pub const COSINE_LIMIT: usize = 4096;
 pub struct Instanton {
     pub coeff: Vec<f64>,
     pub tangent: Vec<f64>,
+    /// First-order distance from `coeff` to the solution of the orbit
+    /// equation: minus the residual divided by the orbit Jacobian, without a
+    /// rigid motion. The action responds to it at second order and the
+    /// fluctuation determinant at first order.
+    pub correction: Vec<f64>,
     pub k_count: usize,
     pub n_dof: usize,
     /// Negative eigenvalues of the projected Jacobian, after the border count.
@@ -661,22 +666,10 @@ pub(crate) fn cosine_morse_index<P: Pes>(
     pes: &mut P,
 ) -> Result<usize, SiError> {
     let mut counter = CallCounter::default();
-    cosine_morse_index_count(coeff, k_count, beta, masses, motion, pes, &mut counter)
-}
-
-fn cosine_morse_index_count<P: Pes>(
-    coeff: &[f64],
-    k_count: usize,
-    beta: f64,
-    masses: &[f64],
-    motion: crate::spectral::ExternalMotion,
-    pes: &mut P,
-    counter: &mut CallCounter,
-) -> Result<usize, SiError> {
     let m = dealias_m(k_count);
     let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion)?;
     let (_, negative) =
-        galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, counter)?;
+        galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, &mut counter)?;
     unconstrained_index(negative, rank)
 }
 
@@ -688,8 +681,47 @@ fn unconstrained_index(negative: usize, rank: usize) -> Result<usize, SiError> {
         .ok_or_else(|| SiError::runtime("the bordered inertia is smaller than the constraint rank"))
 }
 
-/// The Morse index of the orbit and its derivative along the period.
-fn index_and_tangent<P: Pes>(
+/// What the factored Jacobian says about an orbit.
+pub(crate) struct Linearization {
+    /// Negative eigenvalues, after the border count.
+    pub index: i32,
+    /// Derivative of the coefficients along the period.
+    pub tangent: Vec<f64>,
+    /// See [`Instanton::correction`].
+    pub correction: Vec<f64>,
+}
+
+/// Solve `J x = rhs` with a bordered factor, where neither side has a part
+/// along the constraints `q`.
+fn solve_constrained(
+    factor: &linalg::SymFactor,
+    mut rhs: Vec<f64>,
+    q: &[f64],
+    rank: usize,
+) -> Result<Vec<f64>, SiError> {
+    let n = rhs.len();
+    linalg::project_out(q, n, rank, &mut rhs);
+    rhs.resize(n + rank, 0.0);
+    let mut solved = linalg::solve_symmetric(factor, &rhs)?;
+    solved.truncate(n);
+    linalg::project_out(q, n, rank, &mut solved);
+    Ok(solved)
+}
+
+/// The step without a rigid motion that removes `residual` to first order.
+fn first_order_correction(
+    factor: &linalg::SymFactor,
+    residual: &[f64],
+    q: &[f64],
+    rank: usize,
+) -> Result<Vec<f64>, SiError> {
+    let rhs = residual.iter().map(|entry| -entry).collect();
+    solve_constrained(factor, rhs, q, rank)
+}
+
+/// Index, period derivative and first-order correction of an orbit, from one
+/// residual and one factored Jacobian.
+pub(crate) fn linearize_orbit<P: Pes>(
     coeff: &[f64],
     k_count: usize,
     beta: f64,
@@ -697,7 +729,7 @@ fn index_and_tangent<P: Pes>(
     motion: crate::spectral::ExternalMotion,
     pes: &mut P,
     counter: &mut CallCounter,
-) -> Result<(i32, Vec<f64>), SiError> {
+) -> Result<Linearization, SiError> {
     let d = masses.len();
     let m = dealias_m(k_count);
     let g = galerkin::galerkin_cc(coeff, k_count, beta, masses, pes, counter, false, m)?;
@@ -711,33 +743,35 @@ fn index_and_tangent<P: Pes>(
             spring[k * d + a] = masses[a] * fac * coeff[k * d + a];
         }
     }
-    // Right-hand side of the period derivative: minus the projected partial
-    // derivative of the residual, and no motion along the constraints.
-    let mut rhs = vec![0.0; n];
-    for i in 0..n {
-        rhs[i] = (g.residual[i] - 2.0 * spring[i]) / beta;
-    }
-    linalg::project_out(&q, n, rank, &mut rhs);
-    for entry in &mut rhs {
-        *entry = -*entry;
-    }
-    rhs.resize(n + rank, 0.0);
     let (factor, negative) =
         galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, counter)?;
-    let mut tangent = linalg::solve_symmetric(&factor, &rhs)?;
-    tangent.truncate(n);
-    linalg::project_out(&q, n, rank, &mut tangent);
-    let index = i32::try_from(unconstrained_index(negative, rank)?)
-        .map_err(|_| SiError::runtime("the orbit index does not fit in a signed count"))?;
-    Ok((index, tangent))
+    // The period derivative answers minus the partial derivative of the
+    // residual along the period.
+    let along_period = g
+        .residual
+        .iter()
+        .zip(&spring)
+        .map(|(residual, spring)| -((residual - 2.0 * spring) / beta))
+        .collect();
+    Ok(Linearization {
+        index: signed_index(unconstrained_index(negative, rank)?)?,
+        tangent: solve_constrained(&factor, along_period, &q, rank)?,
+        correction: first_order_correction(&factor, &g.residual, &q, rank)?,
+    })
 }
 
-/// Cosine coefficients, their index and tangent, and the Newton records.
+fn signed_index(index: usize) -> Result<i32, SiError> {
+    i32::try_from(index)
+        .map_err(|_| SiError::runtime("the orbit index does not fit in a signed count"))
+}
+
+/// Cosine coefficients, their linearization and the Newton records.
 struct CosineSolve {
     coeff: Vec<f64>,
     k_count: usize,
     index: i32,
     tangent: Vec<f64>,
+    correction: Vec<f64>,
     newton: Vec<NewtonIterate>,
 }
 
@@ -746,6 +780,7 @@ impl CosineSolve {
         Instanton {
             coeff: self.coeff,
             tangent: self.tangent,
+            correction: self.correction,
             k_count: self.k_count,
             n_dof,
             index: self.index,
@@ -998,12 +1033,17 @@ fn converge_then_index<P: Pes>(
         kept = refined.coeff;
         newton.extend(refined.iterates);
     }
-    let (index, new_tangent) = index_and_tangent(&kept, kk, target, masses, motion, pes, counter)?;
+    let Linearization {
+        index,
+        tangent,
+        correction,
+    } = linearize_orbit(&kept, kk, target, masses, motion, pes, counter)?;
     Ok(CosineSolve {
         coeff: kept,
         k_count: kk,
         index,
-        tangent: new_tangent,
+        tangent,
+        correction,
         newton,
     })
 }
@@ -1388,28 +1428,28 @@ pub fn find_instanton<P: Pes>(
     )
 }
 
+/// Index and correction of an orbit on the surface `pes` now stands for, where
+/// its orbit equation leaves `residual`.
 fn certify_returned_orbit<P: Pes>(
     mut orbit: Instanton,
+    residual: &[f64],
     beta: f64,
     masses: &[f64],
     motion: crate::spectral::ExternalMotion,
     pes: &mut P,
     counter: &mut CallCounter,
 ) -> Result<Instanton, SiError> {
-    let index = cosine_morse_index_count(
-        &orbit.coeff,
-        orbit.k_count,
-        beta,
-        masses,
-        motion,
-        pes,
-        counter,
-    )?;
+    let k = orbit.k_count;
+    let m = dealias_m(k);
+    let (q, rank) = galerkin::rigid_generators(&orbit.coeff, k, beta, masses, m, motion)?;
+    let (factor, negative) =
+        galerkin::factor_bordered(&orbit.coeff, m, k, beta, masses, &q, rank, pes, counter)?;
+    let index = unconstrained_index(negative, rank)?;
     if index != 1 {
         return Err(SiError::index(1, index));
     }
-    orbit.index = i32::try_from(index)
-        .map_err(|_| SiError::runtime("the orbit index does not fit in a signed count"))?;
+    orbit.index = signed_index(index)?;
+    orbit.correction = first_order_correction(&factor, residual, &q, rank)?;
     Ok(orbit)
 }
 
@@ -1562,13 +1602,17 @@ fn orbit_from_seed<P: Pes>(
                 newton,
                 ..
             } = converge_cosines(coeff, k, beta_from, masses, motion, pes, counter, criteria)?;
-            let (index, tangent) =
-                index_and_tangent(&coeff, k_count, beta_from, masses, motion, pes, counter)?;
+            let Linearization {
+                index,
+                tangent,
+                correction,
+            } = linearize_orbit(&coeff, k_count, beta_from, masses, motion, pes, counter)?;
             let start = admitted(CosineSolve {
                 coeff,
                 k_count,
                 index,
                 tangent,
+                correction,
                 newton,
             })?;
             let orbit = continue_in_beta(
@@ -1775,15 +1819,15 @@ fn truncate_to_tail(inst: Instanton, masses: &[f64], beta: f64, eta: f64) -> Ins
     eprintln!(
         "true batch at {keep} cosines instead of {k}: dropped tail {dropped:.2e} against {eta:.2e}"
     );
-    let tangent = if inst.tangent.len() == k * d {
-        inst.tangent[..keep * d].to_vec()
-    } else {
-        inst.tangent.clone()
+    let cut = |mut series: Vec<f64>| {
+        series.truncate(keep * d);
+        series
     };
     Instanton {
-        coeff: inst.coeff[..keep * d].to_vec(),
+        coeff: cut(inst.coeff),
         k_count: keep,
-        tangent,
+        tangent: cut(inst.tangent),
+        correction: cut(inst.correction),
         ..inst
     }
 }
@@ -1813,6 +1857,7 @@ pub fn surrogate_stall_ratio() -> f64 {
 /// potential folds into its fit) and measures the true projected residual.
 /// Passes stop when that residual is at or below `tol_true`; the orbit of
 /// the last pass is returned either way, with the residual it reached.
+/// Above `tol_true` its index and its correction are those of the surrogate.
 pub fn surrogate_orbit<P: Pes>(
     seed: &OrbitSeed,
     masses: &[f64],
@@ -1827,7 +1872,8 @@ pub fn surrogate_orbit<P: Pes>(
 ) -> Result<(Instanton, f64), SiError> {
     let d = masses.len();
     let mut current: Option<(Vec<f64>, usize)> = None;
-    let mut result: Option<(Instanton, f64)> = None;
+    // The orbit of the last pass with its true residual and the norm of it.
+    let mut result: Option<(Instanton, Vec<f64>, f64)> = None;
     let mut scanned = 0usize;
     // A fit of the saddle alone is the saddle quadratic, on which no slope
     // changes sign. From the saddle, the doubling ladder of the amplitude
@@ -1980,8 +2026,8 @@ pub fn surrogate_orbit<P: Pes>(
         // error is the fit's own; the direct route (true residual, surrogate
         // Jacobian) finishes from here.
         let ratio = surrogate_stall_ratio();
-        let stalled = matches!(&result, Some((_, prev)) if gmax > ratio * *prev);
-        result = Some((inst, gmax));
+        let stalled = matches!(&result, Some((_, _, prev)) if gmax > ratio * *prev);
+        result = Some((inst, g.residual, gmax));
         if done {
             break;
         }
@@ -1997,12 +2043,12 @@ pub fn surrogate_orbit<P: Pes>(
         // At tolerance the caller keeps this orbit, so the index has to be one.
         // Above tolerance the caller falls back to `solve_orbit`, which certifies
         // the direct solve. Refusing here would skip that fallback.
-        Some((inst, gmax)) if gmax <= tol_true => {
+        Some((inst, residual, gmax)) if gmax <= tol_true => {
             pes.set_phase(Phase::Orbit);
-            let inst = certify_returned_orbit(inst, beta, masses, motion, pes, counter)?;
+            let inst = certify_returned_orbit(inst, &residual, beta, masses, motion, pes, counter)?;
             Ok((inst, gmax))
         }
-        Some((inst, gmax)) => Ok((inst, gmax)),
+        Some((inst, _, gmax)) => Ok((inst, gmax)),
         None => Err(SiError::value(
             "surrogate_orbit: passes must be at least one",
         )),
@@ -4155,20 +4201,33 @@ mod crossover_tests {
             residual < super::DETERMINANT_RESIDUAL_FRACTION * tol,
             "residual {residual:e}"
         );
-        let (index, tangent) = super::index_and_tangent(
-            &orbit.coeff,
-            k,
-            beta,
-            &[1.0],
-            motion,
-            &mut pes,
-            &mut counter,
-        )
-        .expect("recompute at the returned orbit");
-        assert_eq!(orbit.index, index);
-        assert_eq!(orbit.tangent.len(), tangent.len());
-        for (a, b) in orbit.tangent.iter().zip(tangent) {
+        let at = |coeff: &[f64], pes: &mut _, counter: &mut _| {
+            super::linearize_orbit(coeff, k, beta, &[1.0], motion, pes, counter)
+                .expect("recompute at the returned orbit")
+        };
+        let again = at(&orbit.coeff, &mut pes, &mut counter);
+        assert_eq!(orbit.index, again.index);
+        assert_eq!(orbit.tangent.len(), again.tangent.len());
+        assert_eq!(orbit.correction.len(), k);
+        for (a, b) in orbit.tangent.iter().zip(&again.tangent) {
             assert!((a - b).abs() <= 64.0 * f64::EPSILON * (1.0 + b.abs()));
+        }
+        // Away from the solution the correction points back at it, up to the
+        // square of the distance.
+        let solution: Vec<f64> = orbit
+            .coeff
+            .iter()
+            .zip(&again.correction)
+            .map(|(c, step)| c + step)
+            .collect();
+        let shift: Vec<f64> = (0..k).map(|mode| 1e-5 / (1.0 + mode as f64)).collect();
+        let moved: Vec<f64> = solution.iter().zip(&shift).map(|(c, s)| c + s).collect();
+        for (got, shift) in at(&moved, &mut pes, &mut counter)
+            .correction
+            .iter()
+            .zip(&shift)
+        {
+            assert!((got + shift).abs() < 1e-8, "{got:e} against {shift:e}");
         }
     }
 
@@ -4234,6 +4293,7 @@ mod crossover_tests {
         let stale = Instanton {
             coeff: vec![0.0, 0.0],
             tangent: vec![0.0, 0.0],
+            correction: vec![0.0, 0.0],
             k_count: 2,
             n_dof: 1,
             index: 1,
@@ -4244,6 +4304,7 @@ mod crossover_tests {
         assert!(matches!(
             certify_returned_orbit(
                 stale,
+                &[0.0, 0.0],
                 1.0,
                 &masses,
                 crate::spectral::ExternalMotion::None,

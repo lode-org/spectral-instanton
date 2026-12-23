@@ -231,6 +231,7 @@ mod metrics;
 mod net_saddle;
 mod odd_wkb;
 mod orbit;
+mod orbit_response;
 mod pbc;
 mod pes;
 mod preconditioner;
@@ -371,6 +372,7 @@ pub use orbit::{
     surrogate_stall_ratio, AmplitudeRoot, Instanton, OrbitFrame, OrbitOptions, OrbitSeed,
     COSINE_LIMIT, INTERMEDIATE_RUNG_FACTOR,
 };
+pub use orbit_response::OrbitResponse;
 pub use pbc::{displacement, prepare_cell, ring_neighbours, shifted_pairs, ShiftedPair, VerletSkin};
 pub use pes::{
     dense_hessian, cartesian_rigid_symmetry, CallbackPes, CurvatureBudget, DirectionalProduct,

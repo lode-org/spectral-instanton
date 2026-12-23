@@ -256,7 +256,7 @@ impl Wells {
         let seed = self.seed(&exact, 0.1);
         let got = lobatto_golden_rule_rate(&mut self.pair(), &seed, options)
             .unwrap_or_else(|error| panic!("{what}: {error}"));
-        assert!(got.orbit.residual <= got.orbit.tolerance, "{what}");
+        assert!(got.orbit.residual() <= got.orbit.tolerance(), "{what}");
         assert_close(
             &format!("{what}, ln k"),
             got.log_rate,
@@ -266,7 +266,7 @@ impl Wells {
         let scale = self.hbar.max(exact.action.abs());
         assert_close(
             &format!("{what}, action"),
-            got.orbit.action / scale,
+            got.orbit.action() / scale,
             exact.action / scale,
             0.1 * tolerance,
         );
@@ -406,10 +406,10 @@ fn predissociation_converges_with_the_degree() {
         assert!(gaps[2] < 1e-10, "epsilon {epsilon}: {gaps:?}");
         assert!(gaps[1] < 0.05 * gaps[0], "epsilon {epsilon}: {gaps:?}");
         assert_eq!(
-            fine.orbit.tau > 3.0,
+            fine.orbit.tau() > 3.0,
             epsilon > 10.0,
             "tau {}",
-            fine.orbit.tau
+            fine.orbit.tau()
         );
     }
 }
@@ -766,11 +766,11 @@ fn passes_on_a_learning_fit_reach_the_true_path() {
     };
     let got = lobatto_golden_rule_surrogate_rate(&mut pair, &seed, &options).unwrap();
     assert_close("ln k", got.log_rate, exact.log_rate, 1e-9);
-    assert_close("action", got.orbit.action, exact.action, 1e-11);
+    assert_close("action", got.orbit.action(), exact.action, 1e-11);
     // Only points of a path reach the true surfaces.
     let batch = 2 * 2 * (8 + 1 + 3);
     let expected = SurfaceCalls {
-        gradients: batch * (got.orbit.iterations + 1),
+        gradients: batch * (got.orbit.iterations() + 1),
         hessians: 0,
     };
     assert_eq!(got.calls, expected);
@@ -817,10 +817,14 @@ fn true_gradients_finish_a_path_where_the_fit_stalls() {
         let orbit =
             lobatto_golden_rule_surrogate_orbit(&mut pair, &seed, options, Some(&mut hessians))
                 .unwrap();
-        assert!(orbit.residual <= orbit.tolerance);
-        assert!(orbit.direct_iterations > 0, "{} passes", orbit.iterations);
-        assert_eq!((count, orbit.calls.hessians), (asked, asked));
-        assert_close("action", orbit.action, direct.action, 1e-12);
+        assert!(orbit.residual() <= orbit.tolerance());
+        assert!(
+            orbit.direct_iterations() > 0,
+            "{} passes",
+            orbit.iterations()
+        );
+        assert_eq!((count, orbit.calls().hessians), (asked, asked));
+        assert_close("action", orbit.action(), direct.action(), 1e-12);
         let refinement = PathCurvatureOptions::default();
         lobatto_golden_rule_path_rate(
             &mut pair,
@@ -1069,7 +1073,7 @@ fn a_true_hessian_never_comes_from_the_fit() {
     let orbit =
         lobatto_golden_rule_surrogate_orbit(&mut learners(), &seed, &no_pass, Some(&mut hessians));
     assert_eq!(stiffness, [1.0; 6]);
-    assert!(orbit.unwrap().direct_iterations > 0);
+    assert!(orbit.unwrap().direct_iterations() > 0);
 
     // Without any it takes the ones of the fit. The gradients still belong to
     // the phase of the path.
@@ -1079,8 +1083,8 @@ fn a_true_hessian_never_comes_from_the_fit() {
     };
     let mut pair = learners();
     let orbit = lobatto_golden_rule_surrogate_orbit(&mut pair, &seed, &from_fit, None).unwrap();
-    assert!(orbit.direct_iterations > 1);
-    assert_close("action", orbit.action, exact.action, 1e-10);
+    assert!(orbit.direct_iterations() > 1);
+    assert_close("action", orbit.action(), exact.action, 1e-10);
     let elsewhere = [
         pair.reactant.saddle_gradients,
         pair.product.saddle_gradients,
@@ -1345,7 +1349,7 @@ fn hessians_of_another_path_are_refused() {
         ..wells.clone()
     };
     let found = start(sample(&warmer, &options).curvature).unwrap();
-    assert_close("action", found.action, own.rate.orbit.action, 1e-12);
+    assert_close("action", found.action(), own.rate.orbit.action(), 1e-12);
     let refused = start(sample(&Wells::new(1.0, 0.5, 4.0), &options).curvature);
     assert!(matches!(refused, Err(SiError::Value(_))), "{refused:?}");
 }
@@ -1457,16 +1461,73 @@ fn a_tolerance_that_accepts_any_path_is_refused() {
 }
 
 #[test]
-fn a_path_of_another_period_is_refused() {
-    let wells = Wells::new(1.0, 0.5, 4.0);
+fn a_path_of_another_pair_is_refused() {
+    let wells = Wells::new(1.0, 0.5, 4.0).with_mode([2.0; 2], [0.0; 2]);
     let seed = wells.seed(&wells.exact(), 0.1);
     let options = LobattoGoldenOptions::default();
-    let mut pair = wells.pair();
-    let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, &options).unwrap();
-    pair.period *= 1.25;
-    let refused =
-        lobatto_golden_rule_prefactor(&mut pair, &orbit, &seed, &options, Curvature::Surface);
-    assert!(matches!(refused, Err(SiError::Value(_))), "{refused:?}");
+    let own = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options).unwrap();
+    let rate_on = |wells: &Wells, curvature: Curvature<'_>| {
+        lobatto_golden_rule_prefactor(&mut wells.pair(), &own.orbit, &seed, &options, curvature)
+    };
+    let path_rate_on = |wells: &Wells| {
+        lobatto_golden_rule_path_rate(
+            &mut wells.pair(),
+            &own.orbit,
+            &seed,
+            &options,
+            &PathCurvatureOptions::default(),
+            &mut true_hessians,
+        )
+        .map(|sampled| sampled.rate)
+    };
+    let same = rate_on(&wells, Curvature::Surface).unwrap();
+    assert_eq!(same.log_rate, own.log_rate);
+    // The two ends of each panel are evaluated for the comparison.
+    assert_eq!(same.calls.gradients, own.calls.gradients + 4);
+
+    let other = |change: fn(&mut Wells)| {
+        let mut other = wells.clone();
+        change(&mut other);
+        other
+    };
+    // The first one has the same energies and gradients everywhere, and the second
+    // one also the same masses and the same period.
+    let units = "other masses, another period or another hbar";
+    // `k_B T` is 0.25. The second mode has the stiffness 4 and rests on the path, so
+    // its shift changes the gradient and hardly the energy. The largest component of
+    // the gradient is 1.25.
+    let surfaces = "other surfaces";
+    for (reason, wells) in [
+        (
+            units,
+            other(|wells| {
+                wells.masses = vec![4.0; 2];
+                wells.omega = [vec![0.5, 1.0], vec![0.5, 1.0]];
+            }),
+        ),
+        (units, other(|wells| (wells.hbar, wells.beta) = (2.0, 2.0))),
+        (units, other(|wells| wells.beta = 5.0)),
+        (surfaces, other(|wells| wells.epsilon += 0.0026)),
+        (surfaces, other(|wells| wells.centre[1][1] = 0.0033)),
+    ] {
+        for refused in [
+            rate_on(&wells, Curvature::Surface),
+            rate_on(&wells, Curvature::Surrogate),
+            path_rate_on(&wells),
+        ] {
+            let Err(SiError::Value(text)) = &refused else {
+                panic!("{reason}: {refused:?}");
+            };
+            assert!(text.contains(reason), "{text}");
+        }
+    }
+    for wells in [
+        other(|wells| wells.epsilon += 0.0024),
+        other(|wells| wells.centre[1][1] = 0.0029),
+    ] {
+        rate_on(&wells, Curvature::Surface).unwrap();
+        path_rate_on(&wells).unwrap();
+    }
 }
 
 #[test]

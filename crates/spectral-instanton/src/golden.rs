@@ -619,16 +619,16 @@ where
         turning_product: turning_point_from_coefficients(&seed.hop, &seed.coefficients[1], dim),
     };
     let low = lobatto_golden_rule_rate(pair, &start, &coarse)?;
-    start.hop.clone_from(&low.orbit.hop);
-    start.tau = low.orbit.tau;
-    start.turning_reactant = Some(low.orbit.turning_reactant.clone());
-    start.turning_product = Some(low.orbit.turning_product.clone());
+    start.hop = low.orbit.hop().to_vec();
+    start.tau = low.orbit.tau();
+    start.turning_reactant = Some(low.orbit.turning_reactant().to_vec());
+    start.turning_product = Some(low.orbit.turning_product().to_vec());
     let high = lobatto_golden_rule_rate(pair, &start, &fine)?;
     if !(high.log_rate.is_finite() && high.rate.is_finite()) {
         return Err(SiError::runtime("the golden-rule rate overflowed"));
     }
 
-    let action_gap = (high.orbit.action - low.orbit.action).abs() / pair.hbar;
+    let action_gap = (high.orbit.action() - low.orbit.action()).abs() / pair.hbar;
     let curvature_gap =
         0.5 * (high.tau_curvature - low.tau_curvature).abs() / high.tau_curvature.abs();
     let segment_gap = |alpha: usize| {
@@ -648,7 +648,7 @@ where
         reactant_hill: (high.log_partition - low.log_partition).abs(),
         segment_hill_0: segment_gap(0),
         segment_hill_1: segment_gap(1),
-        newton: high.orbit.residual,
+        newton: high.orbit.residual(),
         mode_gap: step,
     };
     if contributions.rate_bar(1.0)? >= 1.0 {
@@ -663,15 +663,18 @@ where
         rate: high.rate,
         bar,
         log_rate: high.log_rate,
-        action: high.orbit.action,
-        tau: high.orbit.tau,
-        hop: high.orbit.hop,
+        action: high.orbit.action(),
+        tau: high.orbit.tau(),
+        hop: high.orbit.hop().to_vec(),
         log_partition: high.log_partition,
         tau_curvature: high.tau_curvature,
         van_vleck: (2.0 * high.dtn.log_prefactor_ratio).exp(),
         reactant_hill: high.log_partition,
         segment_hill: high.dtn.log_det_neg_delta,
-        iterations: low.orbit.iterations.saturating_add(high.orbit.iterations),
+        iterations: low
+            .orbit
+            .iterations()
+            .saturating_add(high.orbit.iterations()),
         contributions,
     })
 }

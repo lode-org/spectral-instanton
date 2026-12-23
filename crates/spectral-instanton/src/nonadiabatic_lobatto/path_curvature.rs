@@ -23,8 +23,8 @@
 use super::dense::combination;
 use super::mesh::{surface, surface_hessians, weighted_square, OrbitSamples, PanelMesh, SurfaceCalls};
 use super::{
-    lobatto_golden_rule_prefactor, positive, set_phase, LobattoGoldenOptions, LobattoGoldenOrbit,
-    LobattoGoldenRate, LobattoGoldenSeed,
+    positive, prefactor, set_phase, LobattoGoldenOptions, LobattoGoldenOrbit, LobattoGoldenRate,
+    LobattoGoldenSeed,
 };
 use crate::error::{GoldenRefusal, PathCurvatureRefusal, SiError};
 use crate::golden::DiabaticPair;
@@ -576,8 +576,9 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
 /// Refused with [`PathCurvatureRefusal::NotConverged`] when `refinement.max_order`
 /// is reached first, and with [`PathCurvatureRefusal::GradientGap`] as soon as a
 /// gradient from `hessians` does not belong to the path. Both carry the orders
-/// that were tried. A path that is unstable at the largest order is refused as in
-/// [`lobatto_golden_rule_prefactor`].
+/// that were tried. A path of another pair, and one that is unstable at the largest
+/// order, are refused as in
+/// [`lobatto_golden_rule_prefactor`](super::lobatto_golden_rule_prefactor).
 pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     orbit: &LobattoGoldenOrbit,
@@ -596,11 +597,11 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
              and its tolerances are positive"
         )));
     }
-    let largest = orbit
-        .samples
-        .iter()
-        .flat_map(|panel| &panel.gradient)
-        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    options.validate()?;
+    set_phase(pair, Phase::Saddle);
+    let mut calls = orbit.calls;
+    orbit.require_pair(pair, &mut calls)?;
+    let largest = orbit.steepest();
     let mut levels: Vec<CurvatureLevel> = Vec::new();
     let mut coarse = None;
     let mut order = 1;
@@ -630,7 +631,7 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
         }
         let last = order >= refinement.max_order;
         let path = Curvature::Path(&curvature);
-        let rate = match lobatto_golden_rule_prefactor(pair, orbit, seed, options, path) {
+        let rate = match prefactor(pair, orbit, seed, options, path, calls) {
             Ok(rate) => Some(rate),
             Err(SiError::Golden(
                 GoldenRefusal::OrbitIndex { .. } | GoldenRefusal::NonMaximumCurvature { .. },

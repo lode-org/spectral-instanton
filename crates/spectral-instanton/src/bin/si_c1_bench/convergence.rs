@@ -41,7 +41,7 @@ fn row(mut size: Value, count: &Count, found: [f64; 3], reference: &LobattoGolde
     size["action"] = json!(action);
     size["tau"] = json!(tau);
     size["rate"] = json!(rate);
-    size["action_rel_err"] = json!((action / reference.orbit.action - 1.0).abs());
+    size["action_rel_err"] = json!((action / reference.orbit.action() - 1.0).abs());
     size["rate_rel_err"] = json!((rate / reference.rate - 1.0).abs());
     size["energy_grad_evals"] = json!(calls.gradients);
     size["hessian_evals"] = json!(calls.hessians);
@@ -94,7 +94,7 @@ where
             "degree": degree,
             "total_dofs": self.masses.len() * (1 + (reactant + product) * degree),
         });
-        let values = [found.orbit.action, found.orbit.tau, found.rate];
+        let values = [found.orbit.action(), found.orbit.tau(), found.rate];
         Ok(row(size, &count, values, reference))
     }
 

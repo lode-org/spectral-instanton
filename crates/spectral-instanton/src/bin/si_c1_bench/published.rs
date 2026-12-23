@@ -8,8 +8,9 @@
 //! them. The rate is the sum of `sqrt(2 pi / -S'') c(0)` over the terms, each at the `n`
 //! with the largest action (Eq. 29).
 //!
-//! - `S''` is the second difference of the action of the relaxed path (Sec. V).
-//! - A nuclear flux operator is the momentum of the path (Eq. 39).
+//! - `S''` is the second difference of the action of the relaxed path (Sec. V). The path
+//!   is relaxed without the bounds (Appendix B), so they have no part in `S''`.
+//! - A nuclear flux operator is a factor, the momentum of the path (Eq. 39).
 //! - The beads of the projections and of an electronic flux operator have Gaussian
 //!   fluctuations inside their bounds in `c(0)` (Appendix B).
 //!
@@ -158,9 +159,10 @@ impl Term {
         self.states == [0, 1]
     }
 
-    /// The four nuclear terms that dominate, and four of the eight that come next. Those
-    /// have both projections on one state and equal rates, so any four of them will do.
-    /// Here both flux operators are at one surface.
+    /// The reference takes between four and eight nuclear terms (Sec. IV.1) and names the
+    /// four that dominate. The other four here have both flux operators at one surface and
+    /// both projections on one state. All eight terms with both projections on one state
+    /// have nearly the same rate, and other four of them change the sum by less than 2e-4.
     fn is_among_eight(&self) -> bool {
         self.dominates() || (self.flux[0] == self.flux[1] && self.states[0] == self.states[1])
     }

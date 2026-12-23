@@ -27,7 +27,9 @@ fn an_independent_evaluation_gives_the_published_rate_and_that_of_the_ring_polym
             "{rate:e} is not {:e}",
             entry.k_zr
         );
+        // Both have 300 beads. They differ in the spacing of the beads and in the
+        // differences by the imaginary time, and both errors are of second order.
         let ratio = value("k_zr_all_factors") / value("rpi_k_zr");
-        assert!((ratio - 1.0).abs() < 1e-3, "ratio {ratio}");
+        assert!((ratio - 1.0).abs() < 5e-4, "ratio {ratio}");
     }
 }

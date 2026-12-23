@@ -25656,6 +25656,346 @@ pub(crate) mod tests {
         assert!(terminal.relative_residual <= 1.0);
     }
 
+    /// The verdict on a Newton correction and the simplified corrections after
+    /// it, all along one direction and given with their signs, and how many
+    /// simplified ones it took.
+    fn judged(corrections: &[f64], target: f64) -> Result<(CorrectionVerdict, usize), SiError> {
+        let mut sequence = CorrectionSequence::new(target, corrections[0].abs());
+        for (at, pair) in corrections.windows(2).enumerate() {
+            let verdict = sequence.push(pair[1].abs(), pair[0] * pair[1])?;
+            if verdict != CorrectionVerdict::Open {
+                return Ok((verdict, at + 1));
+            }
+        }
+        Ok((CorrectionVerdict::Open, corrections.len() - 1))
+    }
+
+    #[test]
+    fn a_contracting_sequence_settles_on_its_last_two_corrections() -> Result<(), SiError> {
+        // A first pair inside the target is the contraction diagnostic alone.
+        let (verdict, taken) = judged(&[1.0e3, 0.5], 1.0)?;
+        let diagnostic = contraction_diagnostic(1.0e3, 0.5)?;
+        assert_eq!(Some(verdict), diagnostic.map(CorrectionVerdict::Settled));
+        assert_eq!(taken, 1);
+        // Tenfold contraction: 1 and 0.1 are the first two inside the target,
+        // with the root mean square √(1.01/2) and the slope 0.1.
+        let (verdict, taken) = judged(&[1.0e3, 1.0e2, 1.0e1, 1.0, 0.1], 1.0)?;
+        assert_eq!(taken, 4);
+        let expected = 0.505_f64.sqrt() / 0.9;
+        assert!(
+            matches!(verdict, CorrectionVerdict::Settled(distance)
+                if (distance - expected).abs() <= 1.0e-14),
+            "{verdict:?}, expected {expected}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_rounding_floor_is_judged_by_its_scale_and_not_by_one_draw() -> Result<(), SiError> {
+        // The first draw at the floor misses the target, the scale does not:
+        // the window is the 0.6 that still halves the draw before it and the
+        // 0.9 that does not.
+        let (verdict, taken) = judged(&[1.0e3, 1.4, -0.6, 0.9], 1.0)?;
+        let expected = 0.585_f64.sqrt();
+        assert!(
+            matches!(verdict, CorrectionVerdict::Settled(distance)
+                if (distance - expected).abs() <= 1.0e-14),
+            "{verdict:?}, expected {expected}"
+        );
+        assert_eq!(taken, 3);
+        // Far below the target one correction can exceed the one before.
+        assert_eq!(contraction_diagnostic(0.01, 0.03)?, None);
+        let (verdict, taken) = judged(&[0.01, 0.03, -0.02], 1.0)?;
+        assert!(matches!(verdict, CorrectionVerdict::Settled(distance) if distance < 0.03));
+        assert_eq!(taken, 2);
+        // A floor of ten targets is refused on the fewest corrections, one
+        // just above the target on the most.
+        let scatter = |size: f64| -> Vec<f64> {
+            let mut corrections = vec![1.0e3];
+            corrections.extend((0..40).map(|k| if k % 2 == 0 { size } else { -size }));
+            corrections
+        };
+        for (size, window) in [(10.0, STALL_CORRECTIONS), (1.001, WINDOW_CORRECTIONS)] {
+            let (verdict, taken) = judged(&scatter(size), 1.0)?;
+            assert!(
+                matches!(verdict, CorrectionVerdict::Stalled { size: rms, corrections, slope }
+                    if (rms - size).abs() <= 1.0e-12 && corrections == window && slope == 0.0),
+                "a floor of {size}: {verdict:?}"
+            );
+            assert_eq!(taken, window);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_or_growing_sequence_stalls_with_its_slope() -> Result<(), SiError> {
+        for (first, ratio) in [(10.0, 0.8), (0.5, 1.0), (0.01, 2.0)] {
+            let corrections: Vec<f64> = (0..40).map(|k| first * f64::powi(ratio, k)).collect();
+            let (verdict, _) = judged(&corrections, 1.0)?;
+            assert!(
+                matches!(verdict, CorrectionVerdict::Stalled { slope, .. }
+                    if (slope - ratio).abs() <= 1.0e-12),
+                "ratio {ratio}: {verdict:?}"
+            );
+        }
+        let mut sequence = CorrectionSequence::new(1.0, 1.0);
+        assert!(sequence.push(f64::NAN, 0.0).is_err());
+        assert!(sequence.push(1.0, f64::INFINITY).is_err());
+        Ok(())
+    }
+
+    /// Splitmix64 output of `state`, in `[-1, 1)`.
+    fn scatter_of(state: u64) -> f64 {
+        let mut z = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) as f64 / f64::powi(2.0, 63) - 1.0
+    }
+
+    /// At the floor a correction removes the draw the last one left and leaves
+    /// its own, so two uniform draws of half-width `a` give corrections of the
+    /// root mean square `a √(2/3)`, here half the target. The largest is
+    /// `2a = 1.22` targets.
+    #[test]
+    fn every_floor_of_half_the_target_settles() -> Result<(), SiError> {
+        let half_width = 0.5 * 1.5_f64.sqrt();
+        let mut missed = 0usize;
+        for trial in 0..4096_u64 {
+            let mut left = half_width * scatter_of(64 * trial + WINDOW_CORRECTIONS as u64);
+            let mut corrections = vec![1.0e3];
+            for draw in 0..WINDOW_CORRECTIONS as u64 {
+                let next = half_width * scatter_of(64 * trial + draw);
+                corrections.push(left - next);
+                left = next;
+            }
+            let (verdict, taken) = judged(&corrections, 1.0)?;
+            assert!(
+                matches!(verdict, CorrectionVerdict::Settled(distance) if distance <= 1.0),
+                "sequence {trial}: {verdict:?}"
+            );
+            missed += usize::from(taken > 1);
+        }
+        assert!(missed > 0, "no first draw missed the target");
+        Ok(())
+    }
+
+    /// The coupled well with a scatter on every component of its gradient, a
+    /// function of the coordinate's bits and of `salt`. It sets the rounding
+    /// floor of the residual, whatever the linear-algebra library rounds.
+    struct RoughWell {
+        inner: CoupledWell,
+        scatter: f64,
+        salt: u64,
+    }
+
+    impl Pes for RoughWell {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let mut out = self.inner.evaluate(xs, n_geom, n_dof, deriv);
+            if let Some(gradient) = &mut out.gradient {
+                for (component, x) in gradient.iter_mut().zip(xs) {
+                    *component += self.scatter * scatter_of(x.to_bits() ^ self.salt);
+                }
+            }
+            out
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.inner.product(x, v)
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            self.inner.directional(x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            self.inner.has_directional_second_derivative()
+        }
+    }
+
+    /// The strict rate of the coupled well at 80 K with a gradient scatter.
+    fn rough_rate_at_80_kelvin(scatter: f64, salt: u64) -> Result<ColdRate, SiError> {
+        let masses = coupled_masses();
+        let mut pes = RoughWell {
+            inner: CoupledWell::new(1.0),
+            scatter,
+            salt: salt.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        };
+        let x_ts = vec![0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let mut options = ColdOptions::default();
+        options.certify.strict = true;
+        cold_ln_kappa_with_options(
+            &mut pes,
+            &system,
+            1.0 / (spectral::KB_DEFAULT * 80.0),
+            options,
+        )
+    }
+
+    /// A gradient scatter of 3e-14 leaves corrections of about 1e-9 along the
+    /// softest direction of the Jacobian at 80 K, a third of the target. No
+    /// draw of it, and no change of the temperature by its rounding, decides
+    /// whether there is a rate.
+    #[test]
+    fn a_strict_rate_does_not_depend_on_the_draw_of_the_rounding() -> Result<(), SiError> {
+        let assert_agrees = |rate: &ColdRate, other: &ColdRate, case: &str| {
+            let target = crate::hill::action_tolerance() / (rate.coeff.len() as f64).sqrt();
+            assert!(rate.contraction_diagnostic <= target, "{case}");
+            assert!(
+                (rate.log_kappa - other.log_kappa).abs() <= rate.bar + other.bar,
+                "{case}: {} and {}",
+                rate.log_kappa,
+                other.log_kappa
+            );
+        };
+        let smooth = try_proton_rate_at(80.0, None)?;
+        for salt in 0..16 {
+            let case = format!("gradient scatter {salt}");
+            let rate = rough_rate_at_80_kelvin(3.0e-14, salt)
+                .map_err(|error| SiError::runtime(format!("{case}: {error}")))?;
+            assert_agrees(&rate, &smooth, &case);
+        }
+        for temperature in [80.0, 50.0] {
+            let kelvin = spectral::pre_codata_kelvin(temperature);
+            let nominal = try_proton_rate_at(kelvin, None)?;
+            for step in 1..=8 {
+                let shifted = kelvin * (1.0 + 1.0e-13 * f64::from(step));
+                let case = format!("{temperature} K and {step} times 1e-13 of it");
+                let rate = try_proton_rate_at(shifted, None)
+                    .map_err(|error| SiError::runtime(format!("{case}: {error}")))?;
+                assert_agrees(&rate, &nominal, &case);
+            }
+        }
+        Ok(())
+    }
+
+    /// A gradient scatter of 1e-11 leaves corrections of about 5e-7 at 80 K, a
+    /// hundred targets, while the residual meets its own. The refusal names their
+    /// size.
+    #[test]
+    fn a_strict_rate_whose_floor_is_above_the_target_is_refused_by_its_size() {
+        for salt in 0..4 {
+            match rough_rate_at_80_kelvin(1.0e-11, salt) {
+                Err(SiError::Runtime(message)) => assert!(
+                    message.starts_with("the fixed-beta corrections of the orbit stop falling at"),
+                    "gradient scatter {salt}: {message}"
+                ),
+                Err(error) => panic!("gradient scatter {salt}: {error}"),
+                Ok(rate) => panic!("gradient scatter {salt}: accepted {}", rate.log_kappa),
+            }
+        }
+    }
+
+    /// A start `1e-6` from the orbit along the softest direction of its
+    /// Jacobian meets the residual target as it stands. The strict corrector
+    /// takes no Newton step from it and returns the orbit.
+    #[test]
+    fn a_strict_corrector_moves_a_converged_residual_to_the_orbit() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut pes = CoupledWell::new(1.0);
+        let x_ts = vec![0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let mut options = ColdOptions::default();
+        options.certify.strict = true;
+        let orbit = cold_orbit(
+            &mut pes,
+            &system,
+            1.0 / (spectral::KB_DEFAULT * 80.0),
+            options,
+            ColdPreconditioner::Saddle,
+        )?;
+        let unstable = orbit.saddle.values.iter().copied().fold(0.0, f64::min);
+        let mut machine = Machine {
+            system: &system,
+            saddle: &orbit.saddle,
+            preconditioner: ColdPreconditioner::Saddle,
+            rotor: None,
+            pes: &mut pes,
+            counter: CallCounter::default(),
+            omega_b: (-unstable).sqrt(),
+            newton_steps: 0,
+            border_guess: None,
+            newton: Vec::new(),
+            last_krylov: KrylovTrace::exact_zero(),
+            last_system_norm: 0.0,
+            last_krylov_solver: None,
+            solve_guess: None,
+            linear: Linear::default(),
+            principal_axes: false,
+            carry: false,
+            reference: None,
+            stale: false,
+            shorten_overshoot: false,
+            trace: None,
+        };
+        let k_count = orbit.point.k_count;
+        let target = crate::hill::action_tolerance() / (orbit.point.coeff.len() as f64).sqrt();
+        // Inverse iteration from a constant vector finds the softest direction.
+        // Its first image still has that vector as its residual.
+        let local = machine.local(&orbit.point)?;
+        let pre = machine.precond(&local, k_count)?;
+        let mut away = vec![1.0; orbit.point.coeff.len()];
+        for _ in 0..3 {
+            away = machine.solve(&local, &pre, k_count, &away, 1.0e-8)?;
+            let length = machine.correction_norm(&away, 0.0, k_count);
+            for value in &mut away {
+                *value /= length;
+            }
+        }
+        for value in &mut away {
+            *value *= 1.0e-6;
+        }
+        let start = machine.moved(&orbit.point, &away);
+        let residual = inf_norm(&machine.local(&start)?.rq)?;
+        assert!(residual <= target, "residual {residual:e} of the start");
+        let mut radius = RtrRadius::new(1.0);
+        let Outcome::Accepted(corrected) = machine.correct(
+            start,
+            CorrectParams {
+                constraint: Constraint::Fixed,
+                target,
+                radius: &mut radius,
+                step_length: 1.0,
+                quadratic: None,
+                carried_diagnostic: None,
+                resume: false,
+                strict: true,
+            },
+        )?
+        else {
+            return Err(SiError::runtime("the strict corrector rejected the point"));
+        };
+        assert_eq!(machine.newton_steps, 0);
+        assert!(matches!(corrected.contraction_diagnostic, Some(value) if value <= target));
+        let from: Vec<f64> = machine.weighted(&orbit.point.coeff, k_count);
+        let to: Vec<f64> = machine.weighted(&corrected.point.coeff, k_count);
+        let gap: Vec<f64> = to.iter().zip(&from).map(|(a, b)| a - b).collect();
+        let distance = machine.correction_norm(&gap, 0.0, k_count);
+        assert!(
+            distance <= 2.0 * target,
+            "the accepted point is {distance:e} from the orbit, target {target:e}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn default_options_preserve_cold_rate() {
         let masses = coupled_masses();

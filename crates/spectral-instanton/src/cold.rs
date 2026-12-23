@@ -24321,42 +24321,44 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    fn linked_openblas() -> bool {
-        let maps = std::fs::read_to_string("/proc/self/maps")
-            .expect("the test reads /proc/self/maps to see which BLAS is linked");
-        maps.contains("libopenblas")
-    }
-
-    /// `ln κ` stays on the bits measured on `rgsaddle::eigensolve::eigh`, and
-    /// stays inside `rate.bar` of the `develop` (`dsyevd` / `dgesdd`) baseline.
-    /// Netlib and OpenBLAS disagree with each other, so each library has its own word.
-    fn assert_preserved_bits(
-        rate: &ColdRate,
-        netlib: u64,
-        openblas: u64,
-        base_netlib: u64,
-        base_openblas: u64,
-    ) {
-        let is_openblas = linked_openblas();
-        let log_bits = if is_openblas { openblas } else { netlib };
-        let base_log_bits = if is_openblas {
-            base_openblas
-        } else {
-            base_netlib
-        };
-        // OpenBLAS builds differ among themselves in the last 20 bits.
-        assert!(
-            crate::ulps_apart(rate.log_kappa, f64::from_bits(log_bits)) <= 1 << 20,
-            "ln κ {:x}",
-            rate.log_kappa.to_bits()
-        );
-        let base_ln_k = f64::from_bits(base_log_bits);
-        let ln_k_drift = (rate.log_kappa - base_ln_k).abs();
-        assert!(
-            ln_k_drift <= rate.bar,
-            "ln κ drift {ln_k_drift:.3e} exceeds bar {:.3e}",
-            rate.bar,
-        );
+    /// `ln κ` of both determinants on one default orbit, against a reference
+    /// that does not come from the build under test.
+    ///
+    /// Two builds agree on `ln κ` only as far as the orbit they stop at. Newton
+    /// stops at a residual and a contraction diagnostic of `5e-5 / √n`, and
+    /// which iterate passes first depends on the last digits of the Krylov
+    /// solves. The action is stationary there. The determinant, the phase
+    /// `½ ln 2πB` and the rotational factor move with the first power of the
+    /// distance to the orbit. The panel determinant measures that power: on the
+    /// exact orbit the second variation annihilates the velocity, and
+    /// `zero_mode_remainder` is what its failure to do so is worth in
+    /// `ln|det′|`, half of it in `ln κ`. To this come the truncation and
+    /// rounding of the determinant and the rounding of the sum.
+    fn assert_default_orbit_reaches(
+        reference: f64,
+        solve: impl Fn(ColdFluctuation) -> Result<ColdRate, SiError>,
+    ) -> Result<(), SiError> {
+        let propagated = solve(ColdFluctuation::Shooting)?;
+        let panels = solve(ColdFluctuation::DtnPanels)?;
+        assert_eq!(propagated.coeff, panels.coeff, "both read one orbit");
+        let record = panels.dtn.as_ref().expect("the panel determinant");
+        for (rate, bar) in [
+            (
+                &propagated,
+                propagated.det_bar + 0.5 * record.zero_mode_remainder,
+            ),
+            (&panels, record.estimate),
+        ] {
+            let bar = bar + rate.roundoff_bar;
+            let distance = (rate.log_kappa - reference).abs();
+            assert!(
+                distance <= bar,
+                "ln κ {} is {distance:.3e} from {reference}, more than {bar:.3e}",
+                rate.log_kappa
+            );
+            assert_default_referee(rate, reference, 1);
+        }
+        Ok(())
     }
 
     /// Each `Machine::correct` call is one Newton solve, so the index is
@@ -25465,16 +25467,11 @@ pub(crate) mod tests {
         not(feature = "cbe-surface"),
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
-    fn proton_and_cbe_150k_keep_their_bits_and_report_newton() {
+    fn strict_150k_rates_reach_a_finer_orbit_and_report_newton() {
         let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
         let proton = proton_rate_at(150.0, None);
-        assert_preserved_bits(
-            &proton,
-            0x4091_6999_0914_2277,
-            0x4091_6999_0914_2277,
-            0x4091_6999_0914_2277,
-            0x4091_6999_0914_2278,
-        );
+        // The strict rate on 384 cosines, whose residual is 4e-14.
+        assert_referee(&proton, 1_114.399_448_694_643_8, 1);
         assert_cold_diagnostics(&proton);
         let proton_mass = coupled_masses()[0];
         for step in &proton.newton {
@@ -25487,13 +25484,8 @@ pub(crate) mod tests {
             );
         }
         let cbe = cbe_rate_at(150.0).expect("cbe 150 K");
-        assert_preserved_bits(
-            &cbe,
-            0x4026_e688_6c1a_1d18,
-            0x4026_e688_6c1a_1e10,
-            0x4026_e688_6c1a_1c9c,
-            0x4026_e688_6c1a_1d6a,
-        );
+        // The strict rate on 192 cosines, whose residual is 1e-10.
+        assert_referee(&cbe, 11.450_259_570_400_785, 1);
         assert_cold_diagnostics(&cbe);
     }
 
@@ -25704,34 +25696,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn default_path_preserves_develop_rate_bits() {
-        let expected = [
-            (
-                150.0,
-                0x4091_6999_090e_31ee,
-                0x4091_6999_090e_31ee,
-                0x4091_6999_090e_31f3,
-                0x4091_6999_090e_31ee,
-            ),
-            (
-                100.0,
-                0x40a0_cd40_3834_5d72,
-                0x40a0_cd40_3834_5d72,
-                0x40a0_cd40_3834_5d74,
-                0x40a0_cd40_3834_5d78,
-            ),
-            (
-                50.0,
-                0x40b4_9af4_a1b7_6a74,
-                0x40b4_9af4_a1b7_7ab3,
-                0x40b4_9af4_a1b7_6a1c,
-                0x40b4_9af4_a1b8_0339,
-            ),
-        ];
-        for (temperature, netlib, openblas, base_netlib, base_openblas) in expected {
-            let rate = proton_default_rate_at(temperature);
-            assert_preserved_bits(&rate, netlib, openblas, base_netlib, base_openblas);
+    fn default_proton_rates_reach_the_independent_ones() -> Result<(), SiError> {
+        // Pure-mpmath rates of docs/measurements/hill-oracle.md, 2014 k_B.
+        for (temperature, referee) in [
+            (150.0, 1_114.397_094_521_986),
+            (100.0, 2_150.621_843_544_565_8),
+            (50.0, 5_274.948_415_490_536),
+        ] {
+            let kelvin = spectral::pre_codata_kelvin(temperature);
+            assert_default_orbit_reaches(referee, |fluctuation| {
+                proton_rate_with(kelvin, fluctuation)
+            })?;
         }
+        Ok(())
     }
 
     #[test]
@@ -25739,35 +25716,25 @@ pub(crate) mod tests {
         not(feature = "cbe-surface"),
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
-    fn default_cbe_path_preserves_develop_rate_bits() {
+    fn default_h_ch4_rates_reach_the_referee_and_finer_orbits() -> Result<(), SiError> {
         let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
-        let expected = [
-            (
-                150.0,
-                0x4026_e688_6bec_2667,
-                0x4026_e688_6bec_25e0,
-                0x4026_e688_6bec_2579,
-                0x4026_e688_6bec_2321,
-            ),
-            (
-                100.0,
-                0x403c_8b41_8f91_4a27,
-                0x403c_8b41_8f91_4a19,
-                0x403c_8b41_8f91_4940,
-                0x403c_8b41_8f91_48fa,
-            ),
-            (
-                spectral::pre_codata_kelvin(300.0),
-                0x4002_2fee_ee87_5901,
-                0x4002_2fee_ee87_58b8,
-                0x4002_2fee_ee87_589e,
-                0x4002_2fee_ee87_589d,
-            ),
-        ];
-        for (temperature, netlib, openblas, base_netlib, base_openblas) in expected {
-            let rate = cbe_rate_at_with_options(temperature, false).expect("default CBE rate");
-            assert_preserved_bits(&rate, netlib, openblas, base_netlib, base_openblas);
+        for (temperature, reference) in [
+            // The shooting referee of
+            // `cbe_300k_agrees_with_the_shooting_referee_inside_its_bar`.
+            (spectral::pre_codata_kelvin(300.0), 2.273_406_079_128_106_8),
+            // Strict rates on 192 cosines, whose residuals are 1e-10 and 3e-10.
+            (150.0, 11.450_259_570_400_785),
+            (100.0, 28.543_969_281_245_083),
+        ] {
+            assert_default_orbit_reaches(reference, |fluctuation| {
+                let options = ColdOptions {
+                    fluctuation,
+                    ..ColdOptions::default()
+                };
+                cbe_rate_with(temperature, options, ColdPreconditioner::Saddle)
+            })?;
         }
+        Ok(())
     }
 
     #[test]
@@ -28514,20 +28481,22 @@ pub(crate) mod tests {
     fn h_ch4_300k_keeps_the_nonlinear_cold_path() -> Result<(), SiError> {
         let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
         let rate = cbe_rate_at(300.0)?;
-        // Regression pin of this tree's 2018 CODATA output. ln κ and the
-        // counters match develop bit for bit. The 2014-k_B shooting referee is
+        // The strict rate on 192 cosines, whose residual is 5e-14. The 2014-k_B
+        // shooting referee is
         // `cbe_300k_agrees_with_the_shooting_referee_inside_its_bar`.
-        assert_preserved_bits(
-            &rate,
-            0x4002_2ff0_3dd0_9eaa,
-            0x4002_2ff0_3dd0_9ee3,
-            0x4002_2ff0_3dd0_8de7,
-            0x4002_2ff0_3dd0_8ef6,
-        );
+        assert_referee(&rate, 2.273_407_441_615_983_5, 1);
         assert_eq!(rate.k_count, 24);
         assert_eq!(rate.newton_steps, 17);
         assert_eq!(rate.forces, 1_162);
-        assert_eq!(rate.hvps, 9_003);
+        // A Newton step ends its Krylov solve at a relative residual, and the
+        // last digits decide whether one more iteration of `2k + 1` products
+        // runs.
+        let iteration = 2 * rate.k_count as u64 + 1;
+        assert!(
+            rate.hvps.abs_diff(9_003) <= rate.newton_steps as u64 * iteration,
+            "{} products",
+            rate.hvps
+        );
         Ok(())
     }
 
@@ -29101,16 +29070,47 @@ pub(crate) mod tests {
         assert_eq!(nested_lowest.to_bits(), discrete_lowest.to_bits());
         assert_eq!(nested_products, discrete_products);
         let resolution = nested_resolution?;
-        // The resolution is a small difference of Ritz values, so builds
-        // agree on it to a relative 1e-6 rather than to a count of ULPs.
-        let pin = f64::from_bits(0x3d81_6d46_2dca_2e9c);
+
+        // Another build stops its orbit elsewhere, and the second variation
+        // moves with the first power of the distance: the default and the
+        // strict orbit differ by a relative 1e-6 in both numbers below. So each
+        // is compared with what the matrix of this orbit says in another way.
+        let n = orbit.point.k_count * masses.len();
+        let (jacobian, _, _) = action_jacobian_with_curvatures(
+            &mut well,
+            &masses,
+            orbit.point.k_count,
+            &orbit.local.grid,
+            &orbit.local.eval.path,
+            false,
+        )?;
+        let mut weighted = vec![0.0; n * n];
+        for row in 0..n {
+            for column in 0..n {
+                let mean = jacobian[row * n + column].midpoint(jacobian[column * n + row]);
+                weighted[row * n + column] = mean / (masses[row % 2] * masses[column % 2]).sqrt();
+            }
+        }
+        let bar = symmetric_eigenvalue_roundoff(&weighted, n)?;
+
+        // The resolution is the rounding bar of the whole matrix plus the tail
+        // of the geometric series through the lowest Ritz values of a quarter,
+        // half and all of the cosines. Rounding moves the two steps by up to
+        // two bars each, on both sides of the comparison, and the tail by twice
+        // the ratio of that.
+        let mut ritz = [0.0; 3];
+        for (value, width) in ritz.iter_mut().zip([n / 4, n / 2, n]) {
+            *value = linalg::eigh(&principal_submatrix(&weighted, n, width), width)?.0[0];
+        }
+        let (first, second) = (ritz[0] - ritz[1], ritz[1] - ritz[2]);
+        let ratio = second / first;
+        let tail = second * ratio / (1.0 - ratio);
         assert!(
-            ((resolution - pin) / pin).abs() <= 1e-6,
-            "nested resolution {:x}",
-            resolution.to_bits()
+            (resolution - bar - tail).abs() <= 8.0 * ratio * bar,
+            "nested resolution {resolution:e}, bar {bar:e}, tail {tail:e}"
         );
 
-        let mut direction = vec![0.0; orbit.point.k_count * masses.len()];
+        let mut direction = vec![0.0; n];
         direction[0] = 0.6;
         direction[1] = 0.8;
         orbit.local.rigid.push(direction);
@@ -29122,13 +29122,24 @@ pub(crate) mod tests {
             MorseResolution::Discrete,
         )?;
         assert_eq!(rigid_result.0, 0);
-        // A Lanczos Ritz value stops at its own residual test, so BLAS
-        // builds agree on it to a relative 1e-7.
-        let pin = f64::from_bits(0x3f82_70a0_4482_3fe7);
+        // An eigenvector `x` of `H` on the complement of the unit vector `b`
+        // solves `(H - μ)x = γb`, so its eigenvalue is a root of
+        // `bᵀ(H - μ)⁻¹b` (G. H. Golub, SIAM Rev. 15, 318 (1973),
+        // doi:10.1137/1015032). The lowest one lies between the two lowest
+        // eigenvalues of `H`, where the function increases through its only
+        // root. Each of the two eigenvalue problems and the sum may be off by
+        // one rounding bar.
+        let (values, vectors) = linalg::eigh(&weighted, n)?;
+        let resolvent = |mu: f64| -> f64 {
+            (0..n)
+                .map(|i| (0.6 * vectors[i] + 0.8 * vectors[n + i]).powi(2) / (values[i] - mu))
+                .sum()
+        };
+        let lowest = rigid_result.1;
+        assert!(values[0] < lowest && lowest < values[1]);
         assert!(
-            ((rigid_result.1 - pin) / pin).abs() <= 1e-7,
-            "rigid lowest {:e}",
-            rigid_result.1
+            resolvent(lowest - 3.0 * bar) < 0.0 && resolvent(lowest + 3.0 * bar) > 0.0,
+            "rigid lowest {lowest:e}, bar {bar:e}"
         );
         assert_eq!(rigid_result.2?.to_bits(), 0.0_f64.to_bits());
         assert_eq!(rigid_result.3, 194);
@@ -37319,19 +37330,11 @@ pub(crate) mod tests {
         // refusal belongs to the default route, whose coarser orbit keeps two
         // negative eigenvalues after the same projection.
         let strict = cbe_rate_at(335.55)?;
-        assert_certified(&strict, 1);
+        // The strict rate on 192 cosines, whose residual is 6e-16.
+        assert_referee(&strict, 2.272_733_704_859_944_3, 1);
         assert_eq!(strict.forces, 1_279);
         assert_eq!(strict.newton_steps, 17);
         assert_eq!(strict.k_count, 24);
-        // Laboratory-axis strict orbit, bit-identical to develop. The
-        // principal-axis opt-in is a different rate and is not this row.
-        assert_preserved_bits(
-            &strict,
-            0x4002_2e8f_0277_96bc,
-            0x4002_2e8f_0277_96e0,
-            0x4002_2e8f_0277_98d7,
-            0x4002_2e8f_0277_932e,
-        );
         match cbe_rate_at_with_options(335.55, false) {
             Err(SiError::Index {
                 expected: 1,

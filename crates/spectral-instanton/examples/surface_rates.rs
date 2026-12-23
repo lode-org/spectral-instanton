@@ -2,12 +2,14 @@
 //! Positions and positive gradient components use bohr and hartree/bohr throughout.
 
 use spectral_instanton::{
-    cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_with_orbit, uniform_ln_kappa_refined,
-    cold_orbit_from_uniform, ColdOptions, ColdSystem, Pes, PesDeriv, Phase, SiError, KB_DEFAULT,
+    cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_with_orbit, cold_orbit_from_uniform,
+    uniform_ln_kappa_refined_with, ColdOptions, ColdSystem, OrbitOptions, Pes, PesDeriv, Phase,
+    SiError, KB_DEFAULT,
 };
 use spectral_instanton::{cosine_path, ChirpMap};
 use std::f64::consts::{PI, TAU};
 use std::ffi::c_char;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{panic, ptr, slice};
 
 #[path = "surface_rates/phase.rs"]
@@ -684,9 +686,6 @@ pub extern "C" fn spectral_set_ln_kappa_target(target: f64) -> i32 {
     }
 }
 
-/// Update the uniform route's factored orbit Jacobian with Bofill's secant
-/// update after each accepted Newton step (nonzero), or reuse it unchanged
-/// until a step fails (zero, the default).
 #[cfg(feature = "gpridge")]
 /// Train the GP on the most recent `rows` observations; zero (the default)
 /// trains on all of them.
@@ -711,9 +710,15 @@ pub extern "C" fn spectral_set_hill_interpolation(enabled: i32) {
     spectral_instanton::set_hill_interpolation(enabled != 0);
 }
 
+/// The choice of [`spectral_set_orbit_secant_jacobian`].
+static ORBIT_SECANT_JACOBIAN: AtomicBool = AtomicBool::new(false);
+
+/// Update the uniform route's factored orbit Jacobian with Bofill's secant
+/// update after each accepted Newton step (nonzero), or reuse it unchanged
+/// until a step fails (zero, the default).
 #[no_mangle]
 pub extern "C" fn spectral_set_orbit_secant_jacobian(enabled: i32) {
-    spectral_instanton::set_orbit_secant_jacobian(enabled != 0);
+    ORBIT_SECANT_JACOBIAN.store(enabled != 0, Ordering::Relaxed);
 }
 
 /// Accept the uniform route's cosine count by its two-grid action estimate
@@ -829,12 +834,17 @@ unsafe fn solve<P: Pes>(
         }
         Ok([r.log_kappa, r.bar, r.action])
     } else {
-        let r = uniform_ln_kappa_refined(
+        let options = OrbitOptions {
+            secant_jacobian: ORBIT_SECANT_JACOBIAN.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        let r = uniform_ln_kappa_refined_with(
             surface,
             &system,
             temperature,
             minimum_cosines,
             seed,
+            &options,
             |c, k| record(c, k, None),
         )?;
         unsafe {

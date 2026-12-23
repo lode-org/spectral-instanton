@@ -1452,6 +1452,10 @@ pub fn lu_logabs(a: &[f64], n: usize) -> Result<f64, SiError> {
 /// algebraic, so the border is factored as it stands. Bunch-Kaufman supplies
 /// both the determinant and inertia without selecting or cutting a singular
 /// value.
+///
+/// The solver eliminates the same matrix in a band. This is the dense
+/// factorization its tests compare against.
+#[cfg(test)]
 pub fn bordered_primed_logabs(
     h: &[f64],
     n: usize,

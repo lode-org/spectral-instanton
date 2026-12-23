@@ -2835,8 +2835,8 @@ impl fmt::Display for NodalRefusal {
 
 impl std::error::Error for SiError {}
 
-impl From<rgmin_krylov::Error> for SiError {
-    fn from(error: rgmin_krylov::Error) -> Self {
+impl From<rgmin::Error> for SiError {
+    fn from(error: rgmin::Error) -> Self {
         SiError::Runtime(format!("rgmin: {error}"))
     }
 }

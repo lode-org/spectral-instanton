@@ -1,8 +1,13 @@
 //! Cosine instanton from the saddle: bracket, Newton, beta continuation.
 
+use rgmin::continuation::{
+    continue_natural, square_root_increment, Advance, ContinuationError, Leg, NaturalBranch,
+    NaturalOptions,
+};
+
 use crate::counter::CallCounter;
 use crate::error::SiError;
-use crate::galerkin::{self, dealias_m, HALVING};
+use crate::galerkin::{self, dealias_m, ChordControls, HALVING};
 use crate::linalg;
 use crate::newton::NewtonIterate;
 use crate::pes::{Pes, Phase};
@@ -14,6 +19,11 @@ pub const COSINE_LIMIT: usize = 4096;
 pub struct Instanton {
     pub coeff: Vec<f64>,
     pub tangent: Vec<f64>,
+    /// First-order distance from `coeff` to the solution of the orbit
+    /// equation: minus the residual divided by the orbit Jacobian, without a
+    /// rigid motion. The action responds to it at second order and the
+    /// fluctuation determinant at first order.
+    pub correction: Vec<f64>,
     pub k_count: usize,
     pub n_dof: usize,
     /// Negative eigenvalues of the projected Jacobian, after the border count.
@@ -32,6 +42,98 @@ impl Instanton {
     /// The per-iteration Newton record, in the order the steps were taken.
     pub fn newton_history(&self) -> &[NewtonIterate] {
         &self.newton
+    }
+}
+
+/// Default multiple of the action tolerance before the last period of a rate
+/// calculation. See [`OrbitOptions::rung_factor`].
+pub const INTERMEDIATE_RUNG_FACTOR: f64 = 10.0;
+
+/// How [`solve_orbit_with`] spends its work. The orbit it returns meets the
+/// same tolerance under every setting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrbitOptions {
+    /// Rungs from the seed period to the requested one when the orbit starts
+    /// at the saddle. Zero counts as one. The default is 2.
+    pub rungs: usize,
+    /// Space those rungs equally in `sqrt(beta - beta_c)` instead of in beta.
+    /// The bounce amplitude grows as that root, so equal steps in it are steps
+    /// of equal orbit change. Off by default.
+    pub sqrt_spacing: bool,
+    /// Multiple of the action tolerance to which the orbits before the last
+    /// period are converged. They only carry the next predictor. The default
+    /// is [`INTERMEDIATE_RUNG_FACTOR`]; 1 converges all of them to the final
+    /// tolerance, and a smaller value is refused.
+    pub rung_factor: f64,
+    /// Step the odd cosines of a continuation from the saddle along their
+    /// tangent in `sqrt(beta - beta_c)` instead of in beta. Off by default.
+    pub root_predictor: bool,
+    /// Update the factored orbit Jacobian after every accepted Newton step
+    /// with Bofill's symmetric secant update ([`rgmin::secant`]) from the step
+    /// and its residual change, instead of reusing it unchanged until a step
+    /// fails.
+    ///
+    /// The factor of one Cartesian sweep is reused over a cosine level. When
+    /// the curvature behind that sweep is only approximate, Newton then
+    /// contracts linearly at the size of the error. The update costs no
+    /// surface calls and restores superlinear contraction. Bofill keeps no
+    /// definiteness, which the index-one orbit Jacobian does not have. Off by
+    /// default.
+    pub secant_jacobian: bool,
+    /// Let a chord Newton assemble its first factor from the Hessians the
+    /// previous solve measured on the same nodes at the same period, instead
+    /// of measuring them again.
+    ///
+    /// A chord iteration needs a Jacobian that contracts, not the Jacobian of
+    /// the current orbit, and the stop is still the true residual: a stale
+    /// factor costs gradient passes and never accuracy. The step that refines
+    /// an accepted orbit before its determinant is read starts within the
+    /// action tolerance of the orbit whose Hessians the last Newton solve
+    /// measured, on the same nodes, so it does not need a sweep of its own. A
+    /// carried factor whose step is rejected, or contracts by less than a
+    /// half, is replaced by a measured one. Off by default.
+    pub carry_hessians: bool,
+}
+
+impl Default for OrbitOptions {
+    fn default() -> Self {
+        Self {
+            rungs: 2,
+            sqrt_spacing: false,
+            rung_factor: INTERMEDIATE_RUNG_FACTOR,
+            root_predictor: false,
+            secant_jacobian: false,
+            carry_hessians: false,
+        }
+    }
+}
+
+impl OrbitOptions {
+    fn check(&self) -> Result<(), SiError> {
+        if self.rung_factor.is_finite() && self.rung_factor >= 1.0 {
+            Ok(())
+        } else {
+            Err(SiError::value(format!(
+                "the rung factor {} must be finite and at least one",
+                self.rung_factor
+            )))
+        }
+    }
+
+    fn chord(&self) -> ChordControls {
+        ChordControls {
+            secant: self.secant_jacobian,
+            carry: self.carry_hessians,
+            ..ChordControls::default()
+        }
+    }
+}
+
+/// Refusal of an orbit whose index is not one.
+fn index_refusal(index: i32) -> SiError {
+    match usize::try_from(index) {
+        Ok(found) => SiError::index(1, found),
+        Err(_) => SiError::runtime("the orbit index is negative"),
     }
 }
 
@@ -421,17 +523,22 @@ fn determinant_step<P: Pes>(
     motion: crate::spectral::ExternalMotion,
     pes: &mut P,
     counter: &mut CallCounter,
-    tol: f64,
-    goal: OrbitTarget,
+    criteria: ConvergenceCriteria,
     initial_residual: Option<Vec<f64>>,
 ) -> Result<galerkin::NewtonOut, SiError> {
+    let ConvergenceCriteria {
+        tol,
+        target,
+        options,
+        ..
+    } = criteria;
     // Use the full Jacobian for a direct solve. A continued orbit is
     // already close enough to try a coarser chord step first.
-    let chord_m = match goal {
-        OrbitTarget::Continued => k.max(2),
-        _ => dealias_m(k),
+    let chord_m = match target {
+        OrbitTarget::Continued => Some(k.max(2)),
+        _ => None,
     };
-    let converged = galerkin::newton_cc_chord(
+    let converged = galerkin::newton_cc(
         coeff,
         k,
         beta,
@@ -441,9 +548,12 @@ fn determinant_step<P: Pes>(
         counter,
         DETERMINANT_RESIDUAL_FRACTION * tol,
         dealias_m(k),
-        Some(tol),
-        chord_m,
-        initial_residual,
+        ChordControls {
+            floor: Some(tol),
+            chord_m,
+            residual: initial_residual,
+            ..options.chord()
+        },
     )?;
     eprintln!(
         "determinant convergence at {k} cosines: {} steps [calls g={} h={}]",
@@ -470,9 +580,11 @@ fn converge_cosines<P: Pes>(
     motion: crate::spectral::ExternalMotion,
     pes: &mut P,
     counter: &mut CallCounter,
-    e_ts: f64,
-    tol: f64,
+    criteria: ConvergenceCriteria,
 ) -> Result<AcceptedCosines, SiError> {
+    let ConvergenceCriteria {
+        e_ts, tol, options, ..
+    } = criteria;
     let d = masses.len();
     let mut prev: Option<f64> = None;
     let mut lifted_residual = None;
@@ -482,23 +594,21 @@ fn converge_cosines<P: Pes>(
     loop {
         let m = dealias_m(k);
         let lifted = lift(&coeff, coeff.len() / d, d, k);
-        let solved = match lifted_residual.take() {
-            Some(residual) => galerkin::newton_cc_chord(
-                &lifted,
-                k,
-                beta,
-                masses,
-                motion,
-                pes,
-                counter,
-                tol,
-                m,
-                None,
-                m,
-                Some(residual),
-            )?,
-            None => galerkin::newton_cc(&lifted, k, beta, masses, motion, pes, counter, tol, m)?,
-        };
+        let solved = galerkin::newton_cc(
+            &lifted,
+            k,
+            beta,
+            masses,
+            motion,
+            pes,
+            counter,
+            tol,
+            m,
+            ChordControls {
+                residual: lifted_residual.take(),
+                ..options.chord()
+            },
+        )?;
         newton.extend(solved.iterates);
         coeff = solved.coeff;
         let (kinetic, _) = spectral::kinetic_integrals(&coeff, k, d, beta, masses);
@@ -547,18 +657,6 @@ fn converge_cosines<P: Pes>(
     }
 }
 
-fn index_and_tangent<P: Pes>(
-    coeff: &[f64],
-    k_count: usize,
-    beta: f64,
-    masses: &[f64],
-    motion: crate::spectral::ExternalMotion,
-    pes: &mut P,
-    counter: &mut CallCounter,
-) -> Result<(i32, Vec<f64>), SiError> {
-    index_and_tangent_inner::<P, true>(coeff, k_count, beta, masses, motion, pes, counter)
-}
-
 pub(crate) fn cosine_morse_index<P: Pes>(
     coeff: &[f64],
     k_count: usize,
@@ -568,43 +666,62 @@ pub(crate) fn cosine_morse_index<P: Pes>(
     pes: &mut P,
 ) -> Result<usize, SiError> {
     let mut counter = CallCounter::default();
-    cosine_morse_index_count(coeff, k_count, beta, masses, motion, pes, &mut counter)
-}
-
-fn cosine_morse_index_count<P: Pes>(
-    coeff: &[f64],
-    k_count: usize,
-    beta: f64,
-    masses: &[f64],
-    motion: crate::spectral::ExternalMotion,
-    pes: &mut P,
-    counter: &mut CallCounter,
-) -> Result<usize, SiError> {
-    let d = masses.len();
     let m = dealias_m(k_count);
     let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion)?;
-    let n = k_count * d;
-    let rhs = vec![0.0; n + rank];
-    let (_, inertia) = galerkin::solve_bordered_indexed(
-        coeff,
-        m,
-        k_count,
-        d,
-        beta,
-        masses,
-        &q,
-        rank,
-        &rhs,
-        pes,
-        counter,
-        crate::hill::action_tolerance(),
-    )?;
-    inertia
+    let (_, negative) =
+        galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, &mut counter)?;
+    unconstrained_index(negative, rank)
+}
+
+/// The orbit index behind the negative count of the bordered Jacobian: each
+/// of the `rank` constraints adds one negative eigenvalue.
+fn unconstrained_index(negative: usize, rank: usize) -> Result<usize, SiError> {
+    negative
         .checked_sub(rank)
         .ok_or_else(|| SiError::runtime("the bordered inertia is smaller than the constraint rank"))
 }
 
-fn index_and_tangent_inner<P: Pes, const COUNT_INDEX: bool>(
+/// What the factored Jacobian says about an orbit.
+pub(crate) struct Linearization {
+    /// Negative eigenvalues, after the border count.
+    pub index: i32,
+    /// Derivative of the coefficients along the period.
+    pub tangent: Vec<f64>,
+    /// See [`Instanton::correction`].
+    pub correction: Vec<f64>,
+}
+
+/// Solve `J x = rhs` with a bordered factor, where neither side has a part
+/// along the constraints `q`.
+fn solve_constrained(
+    factor: &linalg::SymFactor,
+    mut rhs: Vec<f64>,
+    q: &[f64],
+    rank: usize,
+) -> Result<Vec<f64>, SiError> {
+    let n = rhs.len();
+    linalg::project_out(q, n, rank, &mut rhs);
+    rhs.resize(n + rank, 0.0);
+    let mut solved = linalg::solve_symmetric(factor, &rhs)?;
+    solved.truncate(n);
+    linalg::project_out(q, n, rank, &mut solved);
+    Ok(solved)
+}
+
+/// The step without a rigid motion that removes `residual` to first order.
+fn first_order_correction(
+    factor: &linalg::SymFactor,
+    residual: &[f64],
+    q: &[f64],
+    rank: usize,
+) -> Result<Vec<f64>, SiError> {
+    let rhs = residual.iter().map(|entry| -entry).collect();
+    solve_constrained(factor, rhs, q, rank)
+}
+
+/// Index, period derivative and first-order correction of an orbit, from one
+/// residual and one factored Jacobian.
+pub(crate) fn linearize_orbit<P: Pes>(
     coeff: &[f64],
     k_count: usize,
     beta: f64,
@@ -612,125 +729,70 @@ fn index_and_tangent_inner<P: Pes, const COUNT_INDEX: bool>(
     motion: crate::spectral::ExternalMotion,
     pes: &mut P,
     counter: &mut CallCounter,
-) -> Result<(i32, Vec<f64>), SiError> {
+) -> Result<Linearization, SiError> {
     let d = masses.len();
     let m = dealias_m(k_count);
     let g = galerkin::galerkin_cc(coeff, k_count, beta, masses, pes, counter, false, m)?;
     let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion)?;
     let n = k_count * d;
-    let mut spring = vec![0.0; n];
     let omega = 2.0 * PI / beta;
+    let mut spring = vec![0.0; n];
     for k in 1..k_count {
         let fac = (omega * k as f64).powi(2) * (beta / 2.0);
         for a in 0..d {
             spring[k * d + a] = masses[a] * fac * coeff[k * d + a];
         }
     }
-    let mut d_res = vec![0.0; n];
-    for i in 0..n {
-        d_res[i] = (g.residual[i] - 2.0 * spring[i]) / beta;
-    }
-    linalg::project_out(&q, n, rank, &mut d_res);
-    let mut rhs = vec![0.0; n + rank];
-    for i in 0..n {
-        rhs[i] = -d_res[i];
-    }
-    let (sol, inertia) = if COUNT_INDEX {
-        galerkin::solve_bordered_indexed(
-            coeff,
-            m,
-            k_count,
-            d,
-            beta,
-            masses,
-            &q,
-            rank,
-            &rhs,
-            pes,
-            counter,
-            crate::hill::action_tolerance(),
-        )?
-    } else {
-        let sol = galerkin::solve_bordered(
-            coeff,
-            m,
-            k_count,
-            d,
-            beta,
-            masses,
-            &q,
-            rank,
-            &rhs,
-            pes,
-            counter,
-            crate::hill::action_tolerance(),
-        )?;
-        (sol, 1)
-    };
-    let mut tangent = sol[..n].to_vec();
-    linalg::project_out(&q, n, rank, &mut tangent);
-    // The bordered factor's negative count includes the constraint block.
-    // The orbit index is the excess over that block.
-    let index = if COUNT_INDEX {
-        let excess = match inertia.checked_sub(rank) {
-            Some(excess) => excess,
-            None => {
-                return Err(SiError::runtime(
-                    "the bordered inertia is smaller than the constraint rank",
-                ))
-            }
-        };
-        match i32::try_from(excess) {
-            Ok(index) => index,
-            Err(_) => {
-                return Err(SiError::runtime(
-                    "the orbit index does not fit in a signed count",
-                ))
-            }
-        }
-    } else {
-        1
-    };
-    Ok((index, tangent))
+    let (factor, negative) =
+        galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, counter)?;
+    // The period derivative answers minus the partial derivative of the
+    // residual along the period.
+    let along_period = g
+        .residual
+        .iter()
+        .zip(&spring)
+        .map(|(residual, spring)| -((residual - 2.0 * spring) / beta))
+        .collect();
+    Ok(Linearization {
+        index: signed_index(unconstrained_index(negative, rank)?)?,
+        tangent: solve_constrained(&factor, along_period, &q, rank)?,
+        correction: first_order_correction(&factor, &g.residual, &q, rank)?,
+    })
 }
 
-/// Cosine coefficients, their index and tangent, and the Newton records.
+fn signed_index(index: usize) -> Result<i32, SiError> {
+    i32::try_from(index)
+        .map_err(|_| SiError::runtime("the orbit index does not fit in a signed count"))
+}
+
+/// Cosine coefficients, their linearization and the Newton records.
 struct CosineSolve {
     coeff: Vec<f64>,
     k_count: usize,
     index: i32,
     tangent: Vec<f64>,
+    correction: Vec<f64>,
     newton: Vec<NewtonIterate>,
 }
 
-/// Cosine coefficients and tangent after a continuation in β, with the Newton records.
-struct ContinuedCosines {
-    coeff: Vec<f64>,
-    k_count: usize,
-    index: i32,
-    tangent: Vec<f64>,
-    newton: Vec<NewtonIterate>,
+impl CosineSolve {
+    fn into_instanton(self, n_dof: usize, from_saddle: bool) -> Instanton {
+        Instanton {
+            coeff: self.coeff,
+            tangent: self.tangent,
+            correction: self.correction,
+            k_count: self.k_count,
+            n_dof,
+            index: self.index,
+            from_saddle,
+            newton: self.newton,
+        }
+    }
 }
 
-struct ContinuationParams<'a, P> {
-    beta0: f64,
-    beta1: f64,
-    masses: &'a [f64],
-    motion: crate::spectral::ExternalMotion,
-    pes: &'a mut P,
-    counter: &'a mut CallCounter,
-    e_ts: f64,
-    tol: f64,
-    require_index: bool,
-    /// Accuracy requirement at the far end of this continuation interval.
-    endpoint: OrbitTarget,
-    /// Crossover period of a saddle-seeded continuation, for the predictor.
-    crossover: Option<f64>,
-}
-
+#[allow(clippy::too_many_arguments)]
 fn from_saddle<P: Pes>(
     x_ts: &[f64],
-    e_ts: f64,
     rayleigh: f64,
     mode: &[f64],
     masses: &[f64],
@@ -738,144 +800,154 @@ fn from_saddle<P: Pes>(
     beta: f64,
     pes: &mut P,
     counter: &mut CallCounter,
-    tol: f64,
-    target: OrbitTarget,
+    criteria: ConvergenceCriteria,
 ) -> Result<CosineSolve, SiError> {
     eprintln!("from saddle at beta {beta:.5e}");
-    let amp = bracket_amplitude(x_ts, mode, masses, beta, rayleigh, pes, counter, tol)?;
-    let coeff = spectral::initial_coefficients(x_ts, mode, amp, 2);
-    converge_then_index(
-        &coeff,
-        2,
-        beta,
+    let amp = bracket_amplitude(
+        x_ts,
+        mode,
         masses,
-        motion,
+        beta,
+        rayleigh,
         pes,
         counter,
-        ConvergenceCriteria { e_ts, tol, target },
-    )
+        criteria.tol,
+    )?;
+    let coeff = spectral::initial_coefficients(x_ts, mode, amp, 2);
+    converge_then_index(&coeff, 2, beta, masses, motion, pes, counter, criteria)
 }
 
-fn continue_in_beta<P: Pes>(
-    coeff_in: Vec<f64>,
-    k_in: usize,
-    index_in: i32,
-    tangent_in: Vec<f64>,
-    params: ContinuationParams<'_, P>,
-) -> Result<ContinuedCosines, SiError> {
-    let ContinuationParams {
-        beta0,
-        beta1,
-        masses,
-        motion,
-        pes,
-        counter,
-        e_ts,
-        tol,
-        require_index,
-        endpoint,
-        crossover,
-    } = params;
-    let d = masses.len();
-    let mut beta = beta0;
-    let mut step = beta1 - beta0;
-    let mut coeff = coeff_in;
-    let mut k = k_in;
-    let mut final_index = index_in;
-    let mut tangent = tangent_in;
-    let mut newton = Vec::new();
-    while beta < beta1 {
-        let target = if step >= beta1 - beta {
-            beta1
-        } else {
-            beta + step
-        };
-        let mut predicted = coeff.clone();
-        let kt = tangent.len() / d;
-        let kk = k.min(kt).min(predicted.len() / d);
-        let db = target - beta;
-        // Past the crossover the bounce amplitude grows as u = sqrt(beta -
-        // beta_c): the odd cosines are odd in u and the even ones even. An
-        // odd cosine is therefore stepped along its tangent in u, by
-        // (dc/du)(u1 - u0) = 2 u0 (u1 - u0) dc/dbeta; a step linear in beta
-        // overshoots it by (u1 + u0) / (2 u0).
-        let db_odd = match crossover {
-            Some(beta_c) if root_predictor() && beta > beta_c => {
-                let u0 = (beta - beta_c).sqrt();
-                let u1 = (target - beta_c).sqrt();
-                2.0 * u0 * (u1 - u0)
+/// Cosine orbits over the period, as [`continue_natural`] sees them.
+struct BetaBranch<'a, P> {
+    masses: &'a [f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &'a mut P,
+    counter: &'a mut CallCounter,
+    /// Accuracy of the orbit at the last period.
+    criteria: ConvergenceCriteria,
+    /// Refuse an orbit whose index is not one.
+    require_index: bool,
+    /// Crossover period of a continuation from the saddle, for the predictor.
+    crossover: Option<f64>,
+    /// Newton records of the accepted steps.
+    newton: Vec<NewtonIterate>,
+}
+
+impl<P: Pes> BetaBranch<'_, P> {
+    /// Coefficients at `leg.to` on the tangent `dc/dbeta` at `leg.from`.
+    fn predict(&self, from: &CosineSolve, leg: &Leg) -> Vec<f64> {
+        let d = self.masses.len();
+        let step = leg.to - leg.from;
+        // Past the crossover the bounce amplitude grows as sqrt(beta -
+        // beta_c). The odd cosines are odd in it and the even ones even.
+        let odd_step = match self.crossover {
+            Some(beta_c) if self.criteria.options.root_predictor && leg.from > beta_c => {
+                square_root_increment(leg.from, leg.to, beta_c)
             }
-            _ => db,
+            _ => step,
         };
-        for mode in 0..kk {
-            let step = if mode % 2 == 1 { db_odd } else { db };
-            for i in mode * d..(mode + 1) * d {
-                predicted[i] += step * tangent[i];
+        let mut predicted = from.coeff.clone();
+        let modes = predicted
+            .chunks_exact_mut(d)
+            .zip(from.tangent.chunks_exact(d));
+        for (mode, (coeff, tangent)) in modes.enumerate() {
+            let step = if mode % 2 == 1 { odd_step } else { step };
+            for (c, slope) in coeff.iter_mut().zip(tangent) {
+                *c += step * slope;
             }
         }
+        predicted
+    }
+}
+
+impl<P: Pes> NaturalBranch for BetaBranch<'_, P> {
+    type Point = CosineSolve;
+    type Error = SiError;
+
+    fn advance(
+        &mut self,
+        from: &CosineSolve,
+        leg: &Leg,
+    ) -> Result<Advance<CosineSolve, SiError>, SiError> {
         eprintln!(
-            "continuation: beta {beta:.5e} -> {target:.5e} with {k} cosines [calls g={} h={}]",
-            counter.gradient, counter.hessian
+            "continuation: beta {:.5e} -> {:.5e} with {} cosines [calls g={} h={}]",
+            leg.from, leg.to, from.k_count, self.counter.gradient, self.counter.hessian
         );
-        match converge_then_index(
-            &predicted,
-            k,
-            target,
-            masses,
-            motion,
-            pes,
-            counter,
+        let corrected = converge_then_index(
+            &self.predict(from, leg),
+            from.k_count,
+            leg.to,
+            self.masses,
+            self.motion,
+            self.pes,
+            self.counter,
             ConvergenceCriteria {
-                e_ts,
-                tol,
-                target: if target == beta1 {
-                    endpoint
+                tol: self.criteria.tol * leg.tolerance_scale,
+                target: if leg.last {
+                    self.criteria.target
                 } else {
                     OrbitTarget::Predictor
                 },
+                ..self.criteria
             },
-        ) {
-            Ok(CosineSolve {
-                coeff: corrected,
-                k_count: kc,
-                index,
-                tangent: new_tangent,
-                newton: step_newton,
-            }) if index == 1 || !require_index => {
-                newton.extend(step_newton);
-                if index != 1 {
-                    eprintln!("continuation step accepted with index {index} (not enforced on this surface)");
+        );
+        match corrected {
+            Ok(orbit) if orbit.index != 1 && self.require_index => Err(index_refusal(orbit.index)),
+            Ok(mut orbit) => {
+                if orbit.index != 1 {
+                    eprintln!(
+                        "continuation step accepted with index {} (not enforced on this surface)",
+                        orbit.index
+                    );
                 }
-                beta = target;
-                coeff = corrected;
-                k = kc;
-                final_index = index;
-                tangent = new_tangent;
-                step = beta1 - beta;
-                continue;
+                self.newton.append(&mut orbit.newton);
+                Ok(Advance::Reached {
+                    point: orbit,
+                    contraction: None,
+                })
             }
-            Ok(CosineSolve { index, .. }) => {
-                let found = usize::try_from(index)
-                    .map_err(|_| SiError::runtime("the continuation index is negative"))?;
-                return Err(SiError::index(1, found));
+            Err(SiError::Runtime(e)) => {
+                eprintln!("continuation step failed ({e}); halving");
+                Ok(Advance::Shorten {
+                    cause: SiError::Runtime(e),
+                    contraction: None,
+                })
             }
-            Err(SiError::Runtime(e)) => eprintln!("continuation step failed ({e}); halving"),
-            Err(e) => return Err(e),
-        }
-        step *= HALVING;
-        if step <= linalg::EPS * beta {
-            return Err(SiError::runtime(format!(
-                "continuation stalled at beta {beta:.6e}"
-            )));
+            Err(e) => Err(e),
         }
     }
-    Ok(ContinuedCosines {
-        coeff,
-        k_count: k,
-        index: final_index,
-        tangent,
-        newton,
-    })
+}
+
+/// The orbit at the last of `periods`, continued from `start`, the orbit at
+/// the period `at`.
+///
+/// Each step goes the whole way to the next period and is halved when its
+/// Newton solve fails. The orbits before the last period are converged to
+/// `loosen` times the tolerance.
+fn continue_in_beta<P: Pes>(
+    mut branch: BetaBranch<'_, P>,
+    mut start: CosineSolve,
+    at: f64,
+    periods: &[f64],
+    loosen: f64,
+) -> Result<CosineSolve, SiError> {
+    branch.newton = std::mem::take(&mut start.newton);
+    let options = NaturalOptions::default()
+        .with_cut(HALVING)
+        .with_loosen(loosen)
+        .with_min_step(linalg::EPS)
+        .with_max_steps(usize::MAX);
+    match continue_natural(&mut branch, start, at, periods, &options) {
+        Ok(path) => Ok(CosineSolve {
+            newton: branch.newton,
+            ..path.point
+        }),
+        Err(ContinuationError::Branch(e)) => Err(e),
+        Err(ContinuationError::Stalled { at, .. }) => Err(SiError::runtime(format!(
+            "continuation stalled at beta {at:.6e}"
+        ))),
+        Err(e) => Err(SiError::value(e.to_string())),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -895,6 +967,7 @@ struct ConvergenceCriteria {
     e_ts: f64,
     tol: f64,
     target: OrbitTarget,
+    options: OrbitOptions,
 }
 
 fn converge_then_index<P: Pes>(
@@ -908,18 +981,14 @@ fn converge_then_index<P: Pes>(
     criteria: ConvergenceCriteria,
 ) -> Result<CosineSolve, SiError> {
     let ConvergenceCriteria {
-        e_ts,
-        tol,
-        target: goal,
+        tol, target: goal, ..
     } = criteria;
     let AcceptedCosines {
         coeff: corrected,
         k_count: kc,
         mut newton,
         lifted_residual,
-    } = converge_cosines(
-        predicted, k, target, masses, motion, pes, counter, e_ts, tol,
-    )?;
+    } = converge_cosines(predicted, k, target, masses, motion, pes, counter, criteria)?;
     // The two-grid action change is quadratic in the missing modes. A
     // determinant responds at first order, including in the retained modes.
     // Refine on the retained grid so the index, tangent and cached Hessians
@@ -927,7 +996,8 @@ fn converge_then_index<P: Pes>(
     let (mut kept, kk) = match goal {
         OrbitTarget::Direct => (corrected, kc),
         OrbitTarget::Predictor | OrbitTarget::Action | OrbitTarget::Continued => {
-            trim_tail(&corrected, kc, masses, target, 0.5 * tol)
+            let (keep, _) = resolved_cosines(&corrected, kc, masses, target, 0.5 * tol);
+            (corrected[..keep * masses.len()].to_vec(), keep)
         }
     };
     if kk < kc {
@@ -957,133 +1027,23 @@ fn converge_then_index<P: Pes>(
             motion,
             pes,
             counter,
-            tol,
-            goal,
+            criteria,
             initial_residual,
         )?;
         kept = refined.coeff;
         newton.extend(refined.iterates);
     }
-    let (index, new_tangent) = index_and_tangent(&kept, kk, target, masses, motion, pes, counter)?;
+    let Linearization {
+        index,
+        tangent,
+        correction,
+    } = linearize_orbit(&kept, kk, target, masses, motion, pes, counter)?;
     Ok(CosineSolve {
         coeff: kept,
         k_count: kk,
         index,
-        tangent: new_tangent,
-        newton,
-    })
-}
-fn tangent_only<P: Pes>(
-    coeff: &[f64],
-    k_count: usize,
-    beta: f64,
-    masses: &[f64],
-    motion: crate::spectral::ExternalMotion,
-    pes: &mut P,
-    counter: &mut CallCounter,
-) -> Result<Vec<f64>, SiError> {
-    let (_index, tangent) =
-        index_and_tangent_inner::<P, false>(coeff, k_count, beta, masses, motion, pes, counter)?;
-    Ok(tangent)
-}
-
-/// First period below the crossover at which the two-cosine slope falls.
-///
-/// The continuous curvature crosses zero at the crossover. The two-cosine
-/// slope can still rise there, so the excess period is doubled until the
-/// slope at the tolerance amplitude is negative. That orbit seeds the walk.
-fn continuation_seed_beta<P: Pes>(
-    beta: f64,
-    beta_c: f64,
-    mode: &[f64],
-    masses: &[f64],
-    x_ts: &[f64],
-    rayleigh: f64,
-    pes: &mut P,
-    counter: &mut CallCounter,
-    tol: f64,
-) -> Result<f64, SiError> {
-    let mdot = mass_dot(mode, masses);
-    let linear = tol + tol;
-    let constant = (PI + PI) * (PI + PI) * mdot;
-    let disc = linear * linear - (rayleigh + rayleigh + rayleigh + rayleigh) * constant;
-    if !(rayleigh < 0.0) || !(disc > 0.0) {
-        return Err(SiError::runtime(
-            "the crossover seed has no period where the curvature has fallen by the tolerance",
-        ));
-    }
-    let root = (-linear - disc.sqrt()) / (rayleigh + rayleigh);
-    let mut excess = root - beta_c;
-    if !(excess > 0.0) {
-        excess = beta_c * f64::EPSILON;
-    }
-    let mut beta_seed = beta_c + excess;
-    let mut guard = 0;
-    loop {
-        if beta_seed > beta {
-            beta_seed = beta;
-        }
-        let curv = unstable_curvature(mode, masses, beta_seed, rayleigh);
-        if curv < 0.0 {
-            let lo = (linear / curv.abs()).sqrt();
-            let slope = slope_amp(lo, x_ts, mode, masses, beta_seed, pes, counter)?;
-            eprintln!(
-                "crossover seed candidate beta {beta_seed:.8e} slope {slope:.3e} at amplitude {lo:.3e}"
-            );
-            if slope < 0.0 {
-                return Ok(beta_seed);
-            }
-        }
-        if beta_seed == beta {
-            return Err(SiError::runtime(
-                "the action does not fall along the unstable cosine below the crossover",
-            ));
-        }
-        excess /= HALVING;
-        beta_seed = beta_c + excess;
-        guard += 1;
-        if guard > 80 {
-            return Err(SiError::runtime(
-                "the crossover seed did not find a falling two-cosine slope",
-            ));
-        }
-    }
-}
-
-fn orbit_from_saddle<P: Pes>(
-    x_ts: &[f64],
-    e_ts: f64,
-    rayleigh: f64,
-    mode: &[f64],
-    masses: &[f64],
-    motion: crate::spectral::ExternalMotion,
-    beta: f64,
-    pes: &mut P,
-    counter: &mut CallCounter,
-    tol: f64,
-    target: OrbitTarget,
-) -> Result<Instanton, SiError> {
-    let CosineSolve {
-        coeff,
-        k_count: k,
-        index,
         tangent,
-        newton,
-    } = from_saddle(
-        x_ts, e_ts, rayleigh, mode, masses, motion, beta, pes, counter, tol, target,
-    )?;
-    if index != 1 {
-        let found = usize::try_from(index)
-            .map_err(|_| SiError::runtime("the saddle orbit index is negative"))?;
-        return Err(SiError::index(1, found));
-    }
-    Ok(Instanton {
-        coeff,
-        tangent,
-        k_count: k,
-        n_dof: masses.len(),
-        index,
-        from_saddle: true,
+        correction,
         newton,
     })
 }
@@ -1103,15 +1063,6 @@ fn quartic_coefficient<P: Pes>(
     x_ts: &[f64],
     mode: &[f64],
     pes: &mut P,
-) -> Result<Option<f64>, SiError> {
-    quartic_coefficient_counted(x_ts, mode, pes, &mut CallCounter::default())
-}
-
-fn quartic_coefficient_counted<P: Pes>(
-    x_ts: &[f64],
-    mode: &[f64],
-    pes: &mut P,
-    _counter: &mut CallCounter,
 ) -> Result<Option<f64>, SiError> {
     if mode.is_empty() {
         return Err(SiError::value("the saddle quartic needs a non-empty mode"));
@@ -1240,28 +1191,6 @@ fn instanton_seed_beta<P: Pes>(
     pes: &mut P,
     tol: f64,
 ) -> Result<f64, SiError> {
-    instanton_seed_beta_counted(
-        x_ts,
-        rayleigh,
-        mode,
-        masses,
-        beta,
-        pes,
-        &mut CallCounter::default(),
-        tol,
-    )
-}
-
-fn instanton_seed_beta_counted<P: Pes>(
-    x_ts: &[f64],
-    rayleigh: f64,
-    mode: &[f64],
-    masses: &[f64],
-    beta: f64,
-    pes: &mut P,
-    counter: &mut CallCounter,
-    tol: f64,
-) -> Result<f64, SiError> {
     let beta_c = crossover_beta(mode, masses, rayleigh)?;
     let mut seed_beta = beta;
     let mut halvings = 0usize;
@@ -1274,7 +1203,7 @@ fn instanton_seed_beta_counted<P: Pes>(
             ));
         }
     }
-    let window = match quartic_coefficient_counted(x_ts, mode, pes, counter)? {
+    let window = match quartic_coefficient(x_ts, mode, pes)? {
         Some(c4) => Some(quartic_period_floor(beta_c, c4, rayleigh, tol)?),
         None => None,
     };
@@ -1338,6 +1267,30 @@ struct SaddleContinuation<'a> {
     motion: crate::spectral::ExternalMotion,
     beta: f64,
     tol: f64,
+    options: OrbitOptions,
+}
+
+/// Periods of the rungs from the orbit at `seed` to the last one, `beta`.
+fn rung_periods(seed: f64, beta: f64, beta_c: f64, options: &OrbitOptions) -> Vec<f64> {
+    let rungs = options.rungs.max(1);
+    let root = |period: f64| (period - beta_c).max(0.0).sqrt();
+    let (u0, u1) = (root(seed), root(beta));
+    (1..=rungs)
+        .map(|rung| {
+            if rung == rungs {
+                return beta;
+            }
+            let share = rung as f64 / rungs as f64;
+            let period = if options.sqrt_spacing {
+                let u = u0 + share * (u1 - u0);
+                beta_c + u * u
+            } else {
+                seed + share * (beta - seed)
+            };
+            // Rounding can carry a rung past the end of a short interval.
+            period.clamp(seed, beta)
+        })
+        .collect()
 }
 
 /// Crossover-seeded cosine orbit, reporting the index the continuation reaches.
@@ -1362,6 +1315,7 @@ fn find_instanton_any_index<P: Pes>(
         motion,
         beta,
         tol,
+        options,
     } = continuation;
     if !beta.is_finite() || !tol.is_finite() || tol <= 0.0 {
         return Err(SiError::value(
@@ -1379,8 +1333,7 @@ fn find_instanton_any_index<P: Pes>(
             "beta is not below the crossover; the saddle is the only orbit",
         ));
     }
-    let seed_beta =
-        instanton_seed_beta_counted(x_ts, rayleigh, mode, masses, beta, pes, counter, tol)?;
+    let seed_beta = instanton_seed_beta(x_ts, rayleigh, mode, masses, beta, pes, tol)?;
     eprintln!("crossover beta {beta_c:.5e}; seed beta {seed_beta:.5e}; target beta {beta:.5e}");
     // A seed below the requested period only starts the continuation: its
     // determinant is never read, so a rate calculation carries it as a
@@ -1389,86 +1342,42 @@ fn find_instanton_any_index<P: Pes>(
         SaddleGoal::Rate if seed_beta < beta => OrbitTarget::Predictor,
         _ => OrbitTarget::Direct,
     };
-    let mut orbit = orbit_from_saddle(
-        x_ts,
+    let criteria = ConvergenceCriteria {
         e_ts,
-        rayleigh,
-        mode,
-        masses,
-        motion,
-        seed_beta,
-        pes,
-        counter,
         tol,
-        seed_target,
+        target: seed_target,
+        options,
+    };
+    let start = from_saddle(
+        x_ts, rayleigh, mode, masses, motion, seed_beta, pes, counter, criteria,
     )?;
-    if seed_beta < beta {
-        let (rung_tol, endpoint) = match goal {
-            SaddleGoal::Orbit => (tol, OrbitTarget::Action),
-            SaddleGoal::Rate => (tol * intermediate_rung_factor(), OrbitTarget::Continued),
-        };
-        let rungs = intermediate_rung_count().max(1);
-        let sqrt_spacing = sqrt_rung_spacing();
-        let rung_beta = |j: usize| -> f64 {
-            if j == 0 {
-                return seed_beta;
-            }
-            if j == rungs {
-                return beta;
-            }
-            let f = j as f64 / rungs as f64;
-            if sqrt_spacing {
-                // The bounce amplitude grows as the root of beta - beta_c, so
-                // equal steps in that root are steps of equal orbit change.
-                let u0 = (seed_beta - beta_c).max(0.0).sqrt();
-                let u1 = (beta - beta_c).sqrt();
-                let u = u0 + f * (u1 - u0);
-                beta_c + u * u
-            } else {
-                seed_beta + f * (beta - seed_beta)
-            }
-        };
-        let mut coeff = std::mem::take(&mut orbit.coeff);
-        let mut k = orbit.k_count;
-        let mut index = orbit.index;
-        let mut tangent = std::mem::take(&mut orbit.tangent);
-        for j in 1..=rungs {
-            let continued = continue_in_beta(
-                coeff,
-                k,
-                index,
-                tangent,
-                ContinuationParams {
-                    beta0: rung_beta(j - 1),
-                    beta1: rung_beta(j),
-                    masses,
-                    motion,
-                    pes,
-                    counter,
-                    e_ts,
-                    tol: if j == rungs { tol } else { rung_tol },
-                    require_index,
-                    endpoint: if j == rungs {
-                        endpoint
-                    } else {
-                        OrbitTarget::Predictor
-                    },
-                    crossover: Some(beta_c),
-                },
-            )?;
-            orbit.newton.extend(continued.newton);
-            coeff = continued.coeff;
-            k = continued.k_count;
-            index = continued.index;
-            tangent = continued.tangent;
-        }
-        orbit.coeff = coeff;
-        orbit.k_count = k;
-        orbit.index = index;
-        orbit.tangent = tangent;
-        orbit.from_saddle = false;
+    if start.index != 1 {
+        return Err(index_refusal(start.index));
     }
-    Ok(orbit)
+    if seed_beta == beta {
+        return Ok(start.into_instanton(masses.len(), true));
+    }
+    let (loosen, target) = match goal {
+        SaddleGoal::Orbit => (1.0, OrbitTarget::Action),
+        SaddleGoal::Rate => (options.rung_factor, OrbitTarget::Continued),
+    };
+    let orbit = continue_in_beta(
+        BetaBranch {
+            masses,
+            motion,
+            pes,
+            counter,
+            criteria: ConvergenceCriteria { target, ..criteria },
+            require_index,
+            crossover: Some(beta_c),
+            newton: Vec::new(),
+        },
+        start,
+        seed_beta,
+        &rung_periods(seed_beta, beta, beta_c, &options),
+        loosen,
+    )?;
+    Ok(orbit.into_instanton(masses.len(), false))
 }
 
 /// Index-one cosine orbit at `beta`, and `dc/dbeta`.
@@ -1500,7 +1409,7 @@ pub fn find_instanton<P: Pes>(
     counter: &mut CallCounter,
     tol: f64,
 ) -> Result<Instanton, SiError> {
-    let orbit = find_instanton_any_index(
+    find_instanton_any_index(
         SaddleContinuation {
             goal: SaddleGoal::Orbit,
             x_ts,
@@ -1511,41 +1420,36 @@ pub fn find_instanton<P: Pes>(
             motion,
             beta,
             tol,
+            options: OrbitOptions::default(),
         },
         pes,
         counter,
         true,
-    )?;
-    if orbit.index != 1 {
-        let found = usize::try_from(orbit.index)
-            .map_err(|_| SiError::runtime("the converged orbit index is negative"))?;
-        return Err(SiError::index(1, found));
-    }
-    Ok(orbit)
+    )
 }
 
+/// Index and correction of an orbit on the surface `pes` now stands for, where
+/// its orbit equation leaves `residual`.
 fn certify_returned_orbit<P: Pes>(
     mut orbit: Instanton,
+    residual: &[f64],
     beta: f64,
     masses: &[f64],
     motion: crate::spectral::ExternalMotion,
     pes: &mut P,
     counter: &mut CallCounter,
 ) -> Result<Instanton, SiError> {
-    let index = cosine_morse_index_count(
-        &orbit.coeff,
-        orbit.k_count,
-        beta,
-        masses,
-        motion,
-        pes,
-        counter,
-    )?;
+    let k = orbit.k_count;
+    let m = dealias_m(k);
+    let (q, rank) = galerkin::rigid_generators(&orbit.coeff, k, beta, masses, m, motion)?;
+    let (factor, negative) =
+        galerkin::factor_bordered(&orbit.coeff, m, k, beta, masses, &q, rank, pes, counter)?;
+    let index = unconstrained_index(negative, rank)?;
     if index != 1 {
         return Err(SiError::index(1, index));
     }
-    orbit.index = i32::try_from(index)
-        .map_err(|_| SiError::runtime("the orbit index does not fit in a signed count"))?;
+    orbit.index = signed_index(index)?;
+    orbit.correction = first_order_correction(&factor, residual, &q, rank)?;
     Ok(orbit)
 }
 
@@ -1576,6 +1480,7 @@ pub struct OrbitFrame<'a> {
 
 /// Orbit for a rate calculation on the surface selected by the potential's
 /// phase. The final index and tangent use the determinant-refined geometry.
+/// The defaults of [`OrbitOptions`] apply; [`solve_orbit_with`] takes others.
 pub fn solve_orbit<P: Pes>(
     seed: &OrbitSeed,
     frame: &OrbitFrame,
@@ -1585,8 +1490,70 @@ pub fn solve_orbit<P: Pes>(
     counter: &mut CallCounter,
     tol: f64,
 ) -> Result<Instanton, SiError> {
-    let masses = frame.masses;
-    let motion = frame.motion;
+    solve_orbit_with(
+        seed,
+        frame,
+        e_ts,
+        beta,
+        pes,
+        counter,
+        tol,
+        &OrbitOptions::default(),
+    )
+}
+
+/// [`solve_orbit`] with a choice of how the work is spent.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_orbit_with<P: Pes>(
+    seed: &OrbitSeed,
+    frame: &OrbitFrame,
+    e_ts: f64,
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+    options: &OrbitOptions,
+) -> Result<Instanton, SiError> {
+    options.check()?;
+    orbit_from_seed(seed, frame, e_ts, beta, pes, counter, tol, options, true)
+}
+
+/// The orbit from any seed. With `require_index` an index other than one is an
+/// error, otherwise it is reported.
+#[allow(clippy::too_many_arguments)]
+fn orbit_from_seed<P: Pes>(
+    seed: &OrbitSeed,
+    frame: &OrbitFrame,
+    e_ts: f64,
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+    options: &OrbitOptions,
+    require_index: bool,
+) -> Result<Instanton, SiError> {
+    let OrbitFrame { masses, motion } = *frame;
+    let d = masses.len();
+    let sized = |coeff: &[f64], k: usize| {
+        if coeff.len() == k * d {
+            Ok(())
+        } else {
+            Err(SiError::value("seed coefficients: length is not k * n_dof"))
+        }
+    };
+    let admitted = |orbit: CosineSolve| {
+        if orbit.index != 1 && require_index {
+            Err(index_refusal(orbit.index))
+        } else {
+            Ok(orbit)
+        }
+    };
+    let criteria = ConvergenceCriteria {
+        e_ts,
+        tol,
+        target: OrbitTarget::Direct,
+        options: *options,
+    };
     match *seed {
         OrbitSeed::Saddle {
             x_ts,
@@ -1603,21 +1570,72 @@ pub fn solve_orbit<P: Pes>(
                 motion,
                 beta,
                 tol,
+                options: *options,
             },
             pes,
             counter,
-            true,
+            require_index,
         ),
         OrbitSeed::Orbit { coeff, k } => {
-            find_instanton_from(coeff, k, beta, masses, motion, e_ts, pes, counter, tol)
+            sized(coeff, k)?;
+            let orbit =
+                converge_then_index(coeff, k, beta, masses, motion, pes, counter, criteria)?;
+            Ok(admitted(orbit)?.into_instanton(d, false))
         }
         OrbitSeed::OrbitAt {
             coeff,
             k,
             beta_from,
-        } => find_instanton_continue(
-            coeff, k, beta_from, beta, masses, motion, e_ts, pes, counter, tol, true,
-        ),
+        } => {
+            sized(coeff, k)?;
+            if beta <= beta_from {
+                return Err(SiError::value(
+                    "continuation runs toward lower temperature: beta_to must exceed beta_from",
+                ));
+            }
+            eprintln!(
+                "continuation seed: {k} cosines at beta {beta_from:.5e}, target beta {beta:.5e}"
+            );
+            let AcceptedCosines {
+                coeff,
+                k_count,
+                newton,
+                ..
+            } = converge_cosines(coeff, k, beta_from, masses, motion, pes, counter, criteria)?;
+            let Linearization {
+                index,
+                tangent,
+                correction,
+            } = linearize_orbit(&coeff, k_count, beta_from, masses, motion, pes, counter)?;
+            let start = admitted(CosineSolve {
+                coeff,
+                k_count,
+                index,
+                tangent,
+                correction,
+                newton,
+            })?;
+            let orbit = continue_in_beta(
+                BetaBranch {
+                    masses,
+                    motion,
+                    pes,
+                    counter,
+                    criteria: ConvergenceCriteria {
+                        target: OrbitTarget::Continued,
+                        ..criteria
+                    },
+                    require_index,
+                    crossover: None,
+                    newton: Vec::new(),
+                },
+                start,
+                beta_from,
+                &[beta],
+                options.rung_factor,
+            )?;
+            Ok(orbit.into_instanton(d, false))
+        }
     }
 }
 
@@ -1730,113 +1748,49 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
     counter: &mut CallCounter,
     tol: f64,
 ) -> Result<Instanton, SiError> {
-    let masses = frame.masses;
-    let motion = frame.motion;
-    let d = masses.len();
-    match *seed {
-        OrbitSeed::Saddle {
+    let options = OrbitOptions::default();
+    if let OrbitSeed::Saddle {
+        x_ts,
+        rayleigh,
+        mode,
+    } = *seed
+    {
+        // The direct solve first, whatever its index; when it fails, the
+        // continuation from half beta, which on a surrogate costs nothing.
+        let criteria = ConvergenceCriteria {
+            e_ts,
+            tol,
+            target: OrbitTarget::Direct,
+            options,
+        };
+        match from_saddle(
             x_ts,
             rayleigh,
             mode,
-        } => {
-            // The direct solve first, whatever its index; when it fails, the
-            // continuation from half beta, which on a surrogate costs nothing.
-            match from_saddle(
-                x_ts,
-                e_ts,
-                rayleigh,
-                mode,
-                masses,
-                motion,
-                beta,
-                pes,
-                counter,
-                tol,
-                OrbitTarget::Direct,
-            ) {
-                Ok(CosineSolve {
-                    coeff,
-                    k_count: k,
-                    index,
-                    tangent,
-                    newton,
-                }) => Ok(Instanton {
-                    coeff,
-                    tangent,
-                    k_count: k,
-                    n_dof: d,
-                    index,
-                    from_saddle: true,
-                    newton,
-                }),
-                Err(SiError::Runtime(e)) => {
-                    eprintln!("direct solve failed ({e}); continuing in beta from half beta");
-                    find_instanton_any_index(
-                        SaddleContinuation {
-                            goal: SaddleGoal::Rate,
-                            x_ts,
-                            e_ts,
-                            rayleigh,
-                            mode,
-                            masses,
-                            motion,
-                            beta,
-                            tol,
-                        },
-                        pes,
-                        counter,
-                        false,
-                    )
-                }
-                Err(e) => Err(e),
+            frame.masses,
+            frame.motion,
+            beta,
+            pes,
+            counter,
+            criteria,
+        ) {
+            Ok(orbit) => return Ok(orbit.into_instanton(frame.masses.len(), true)),
+            Err(SiError::Runtime(e)) => {
+                eprintln!("direct solve failed ({e}); continuing in beta from half beta");
             }
+            Err(e) => return Err(e),
         }
-        OrbitSeed::Orbit { coeff, k } => {
-            let solution = converge_then_index(
-                coeff,
-                k,
-                beta,
-                masses,
-                motion,
-                pes,
-                counter,
-                ConvergenceCriteria {
-                    e_ts,
-                    tol,
-                    target: OrbitTarget::Direct,
-                },
-            )?;
-            Ok(Instanton {
-                coeff: solution.coeff,
-                tangent: solution.tangent,
-                k_count: solution.k_count,
-                n_dof: d,
-                index: solution.index,
-                from_saddle: false,
-                newton: solution.newton,
-            })
-        }
-        OrbitSeed::OrbitAt {
-            coeff,
-            k,
-            beta_from,
-        } => find_instanton_continue(
-            coeff, k, beta_from, beta, masses, motion, e_ts, pes, counter, tol, false,
-        ),
     }
+    orbit_from_seed(seed, frame, e_ts, beta, pes, counter, tol, &options, false)
 }
 
-/// The orbit through a learning surrogate. Each pass solves the orbit on the
-/// surrogate (`Phase::Surrogate`, where a step costs nothing), then asks the
-/// true surface once at the orbit nodes (`Phase::Orbit`, which a learning
-/// potential folds into its fit) and measures the true projected residual.
-/// Passes stop when that residual is at or below `tol_true`; the orbit of
-/// the last pass is returned either way, with the residual it reached.
-/// Coefficients cut to the smallest power-of-two count (at least four) whose
-/// dropped cosines change the mass-scaled residual by less than `eta`.
-fn trim_tail(coeff: &[f64], k: usize, masses: &[f64], beta: f64, eta: f64) -> (Vec<f64>, usize) {
+/// The smallest power-of-two cosine count (at least four) whose dropped
+/// coefficients change the mass-scaled Galerkin residual by less than `eta`,
+/// and that change: cosine k of amplitude c on mass m contributes
+/// 2 sqrt(m) (2 pi k / beta)^2 (beta / 2) |c| through the kinetic term.
+fn resolved_cosines(coeff: &[f64], k: usize, masses: &[f64], beta: f64, eta: f64) -> (usize, f64) {
     let d = masses.len();
-    let omega = 2.0 * std::f64::consts::PI / beta;
+    let omega = 2.0 * PI / beta;
     let tail = |from: usize| -> f64 {
         let mut worst: f64 = 0.0;
         for kk in from..k {
@@ -1851,103 +1805,31 @@ fn trim_tail(coeff: &[f64], k: usize, masses: &[f64], beta: f64, eta: f64) -> (V
     while keep >= 8 && keep % 2 == 0 && tail(keep / 2) < eta {
         keep /= 2;
     }
-    (coeff[..keep * d].to_vec(), keep)
+    (keep, tail(keep))
 }
 
-/// The orbit cut to the smallest power-of-two cosine count (at least four)
-/// whose dropped coefficients change the mass-scaled Galerkin residual by
-/// less than `eta`: cosine k of amplitude c on mass m contributes
-/// 2 sqrt(m) (2 pi k / beta)^2 (beta / 2) |c| through the kinetic term.
+/// The orbit cut to its [`resolved_cosines`].
 fn truncate_to_tail(inst: Instanton, masses: &[f64], beta: f64, eta: f64) -> Instanton {
     let d = masses.len();
     let k = inst.k_count;
-    let omega = 2.0 * std::f64::consts::PI / beta;
-    let tail = |from: usize| -> f64 {
-        let mut worst: f64 = 0.0;
-        for kk in from..k {
-            let fac = (omega * kk as f64).powi(2) * (beta / 2.0);
-            for a in 0..d {
-                worst = worst.max(2.0 * masses[a].sqrt() * fac * inst.coeff[kk * d + a].abs());
-            }
-        }
-        worst
-    };
-    let mut keep = k;
-    while keep >= 8 && keep % 2 == 0 && tail(keep / 2) < eta {
-        keep /= 2;
-    }
+    let (keep, dropped) = resolved_cosines(&inst.coeff, k, masses, beta, eta);
     if keep == k {
         return inst;
     }
     eprintln!(
-        "true batch at {keep} cosines instead of {k}: dropped tail {:.2e} against {eta:.2e}",
-        tail(keep)
+        "true batch at {keep} cosines instead of {k}: dropped tail {dropped:.2e} against {eta:.2e}"
     );
-    let tangent = if inst.tangent.len() == k * d {
-        inst.tangent[..keep * d].to_vec()
-    } else {
-        inst.tangent.clone()
+    let cut = |mut series: Vec<f64>| {
+        series.truncate(keep * d);
+        series
     };
     Instanton {
-        coeff: inst.coeff[..keep * d].to_vec(),
+        coeff: cut(inst.coeff),
         k_count: keep,
-        tangent,
+        tangent: cut(inst.tangent),
+        correction: cut(inst.correction),
         ..inst
     }
-}
-
-static RUNG_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
-static RUNG_SQRT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Rungs from the seed period to the target in a saddle-seeded continuation,
-/// and whether they are equal steps in `sqrt(beta - beta_c)` rather than in
-/// beta. Default two equal steps in beta.
-pub fn set_intermediate_rungs(count: usize, sqrt_spacing: bool) {
-    assert!(count >= 1, "at least one rung");
-    RUNG_COUNT.store(count, std::sync::atomic::Ordering::Relaxed);
-    RUNG_SQRT.store(sqrt_spacing, std::sync::atomic::Ordering::Relaxed);
-}
-
-static ROOT_PREDICTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Step the odd cosines of a saddle-seeded continuation along their tangent
-/// in `sqrt(beta - beta_c)` instead of in beta. Off by default.
-pub fn set_root_predictor(enabled: bool) {
-    ROOT_PREDICTOR.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn root_predictor() -> bool {
-    ROOT_PREDICTOR.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-fn intermediate_rung_count() -> usize {
-    RUNG_COUNT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-fn sqrt_rung_spacing() -> bool {
-    RUNG_SQRT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Default multiple of the action tolerance for intermediate rungs.
-pub const INTERMEDIATE_RUNG_FACTOR: f64 = 10.0;
-
-static RUNG_FACTOR_BITS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(INTERMEDIATE_RUNG_FACTOR.to_bits());
-
-/// Multiple of the action tolerance to which the intermediate rungs of a
-/// saddle-seeded rate calculation are converged. Default
-/// [`INTERMEDIATE_RUNG_FACTOR`]; 1 converges every rung to the final
-/// tolerance. The last rung always converges to the final tolerance.
-pub fn set_intermediate_rung_factor(factor: f64) {
-    assert!(
-        factor >= 1.0 && factor.is_finite(),
-        "rung factor {factor} below 1"
-    );
-    RUNG_FACTOR_BITS.store(factor.to_bits(), std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn intermediate_rung_factor() -> f64 {
-    f64::from_bits(RUNG_FACTOR_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 static STALL_RATIO_BITS: std::sync::atomic::AtomicU64 =
@@ -1969,6 +1851,13 @@ pub fn surrogate_stall_ratio() -> f64 {
     f64::from_bits(STALL_RATIO_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// The orbit through a learning surrogate. Each pass solves the orbit on the
+/// surrogate (`Phase::Surrogate`, where a step costs nothing), then asks the
+/// true surface once at the orbit nodes (`Phase::Orbit`, which a learning
+/// potential folds into its fit) and measures the true projected residual.
+/// Passes stop when that residual is at or below `tol_true`; the orbit of
+/// the last pass is returned either way, with the residual it reached.
+/// Above `tol_true` its index and its correction are those of the surrogate.
 pub fn surrogate_orbit<P: Pes>(
     seed: &OrbitSeed,
     masses: &[f64],
@@ -1983,7 +1872,8 @@ pub fn surrogate_orbit<P: Pes>(
 ) -> Result<(Instanton, f64), SiError> {
     let d = masses.len();
     let mut current: Option<(Vec<f64>, usize)> = None;
-    let mut result: Option<(Instanton, f64)> = None;
+    // The orbit of the last pass with its true residual and the norm of it.
+    let mut result: Option<(Instanton, Vec<f64>, f64)> = None;
     let mut scanned = 0usize;
     // A fit of the saddle alone is the saddle quadratic, on which no slope
     // changes sign. From the saddle, the doubling ladder of the amplitude
@@ -2136,8 +2026,8 @@ pub fn surrogate_orbit<P: Pes>(
         // error is the fit's own; the direct route (true residual, surrogate
         // Jacobian) finishes from here.
         let ratio = surrogate_stall_ratio();
-        let stalled = matches!(&result, Some((_, prev)) if gmax > ratio * *prev);
-        result = Some((inst, gmax));
+        let stalled = matches!(&result, Some((_, _, prev)) if gmax > ratio * *prev);
+        result = Some((inst, g.residual, gmax));
         if done {
             break;
         }
@@ -2153,12 +2043,12 @@ pub fn surrogate_orbit<P: Pes>(
         // At tolerance the caller keeps this orbit, so the index has to be one.
         // Above tolerance the caller falls back to `solve_orbit`, which certifies
         // the direct solve. Refusing here would skip that fallback.
-        Some((inst, gmax)) if gmax <= tol_true => {
+        Some((inst, residual, gmax)) if gmax <= tol_true => {
             pes.set_phase(Phase::Orbit);
-            let inst = certify_returned_orbit(inst, beta, masses, motion, pes, counter)?;
+            let inst = certify_returned_orbit(inst, &residual, beta, masses, motion, pes, counter)?;
             Ok((inst, gmax))
         }
-        Some((inst, gmax)) => Ok((inst, gmax)),
+        Some((inst, _, gmax)) => Ok((inst, gmax)),
         None => Err(SiError::value(
             "surrogate_orbit: passes must be at least one",
         )),
@@ -2186,64 +2076,21 @@ pub fn find_instanton_continue<P: Pes>(
     tol: f64,
     require_index: bool,
 ) -> Result<Instanton, SiError> {
-    let d = masses.len();
-    if coeff.len() != k * d {
-        return Err(SiError::value("seed coefficients: length is not k * n_dof"));
-    }
-    if beta_to <= beta_from {
-        return Err(SiError::value(
-            "continuation runs toward lower temperature: beta_to must exceed beta_from",
-        ));
-    }
-    eprintln!("continuation seed: {k} cosines at beta {beta_from:.5e}, target beta {beta_to:.5e}");
-    let AcceptedCosines {
-        coeff: corrected,
-        k_count: kc,
-        mut newton,
-        ..
-    } = converge_cosines(coeff, k, beta_from, masses, motion, pes, counter, e_ts, tol)?;
-    let (index, tangent) =
-        index_and_tangent(&corrected, kc, beta_from, masses, motion, pes, counter)?;
-    if index != 1 && require_index {
-        let found = usize::try_from(index)
-            .map_err(|_| SiError::runtime("the continuation seed index is negative"))?;
-        return Err(SiError::index(1, found));
-    }
-    let ContinuedCosines {
-        coeff,
-        k_count: k,
-        index,
-        tangent,
-        newton: continued,
-    } = continue_in_beta(
-        corrected,
-        kc,
-        index,
-        tangent,
-        ContinuationParams {
-            beta0: beta_from,
-            beta1: beta_to,
-            masses,
-            motion,
-            pes,
-            counter,
-            e_ts,
-            tol,
-            require_index,
-            endpoint: OrbitTarget::Continued,
-            crossover: None,
+    orbit_from_seed(
+        &OrbitSeed::OrbitAt {
+            coeff,
+            k,
+            beta_from,
         },
-    )?;
-    newton.extend(continued);
-    Ok(Instanton {
-        coeff,
-        tangent,
-        k_count: k,
-        n_dof: d,
-        index,
-        from_saddle: false,
-        newton,
-    })
+        &OrbitFrame { masses, motion },
+        e_ts,
+        beta_to,
+        pes,
+        counter,
+        tol,
+        &OrbitOptions::default(),
+        require_index,
+    )
 }
 
 /// Index-one cosine orbit at `beta` started from a stored coefficient vector
@@ -2262,11 +2109,7 @@ pub fn find_instanton_from<P: Pes>(
     counter: &mut CallCounter,
     tol: f64,
 ) -> Result<Instanton, SiError> {
-    let d = masses.len();
-    if coeff.len() != k * d {
-        return Err(SiError::value("seed coefficients: length is not k * n_dof"));
-    }
-    let orbit = solve_orbit_any_index(
+    solve_orbit(
         &OrbitSeed::Orbit { coeff, k },
         &OrbitFrame { masses, motion },
         e_ts,
@@ -2274,13 +2117,7 @@ pub fn find_instanton_from<P: Pes>(
         pes,
         counter,
         tol,
-    )?;
-    if orbit.index != 1 {
-        let found = usize::try_from(orbit.index)
-            .map_err(|_| SiError::runtime("the continued orbit index is negative"))?;
-        return Err(SiError::index(1, found));
-    }
-    Ok(orbit)
+    )
 }
 
 /// Smallest power of two not below `4 * dealias_M(k)`.
@@ -2298,6 +2135,210 @@ mod stall_ratio_tests {
     #[test]
     fn default_stall_ratio_is_four_fifths() {
         assert_eq!(super::surrogate_stall_ratio(), 0.8);
+    }
+}
+
+#[cfg(test)]
+mod orbit_options_tests {
+    use super::*;
+    use crate::doublewell::{coupled_masses, CoupledWell};
+    use crate::hill::action_tolerance;
+
+    fn rungs(count: usize, sqrt_spacing: bool, seed: f64, beta: f64) -> Vec<f64> {
+        let options = OrbitOptions {
+            rungs: count,
+            sqrt_spacing,
+            ..Default::default()
+        };
+        rung_periods(seed, beta, 1_000.0, &options)
+    }
+
+    #[test]
+    fn the_rungs_divide_the_period_or_its_root() {
+        assert_eq!(rungs(2, false, 1_100.0, 2_600.0), [1_850.0, 2_600.0]);
+        // The roots of the distance to the crossover are 10, 20, 30 and 40.
+        let equal_roots = rungs(3, true, 1_100.0, 2_600.0);
+        for (got, want) in equal_roots.iter().zip([1_400.0, 1_900.0, 2_600.0]) {
+            assert!((got - want).abs() <= 4.0 * f64::EPSILON * want, "{got}");
+        }
+        for sqrt_spacing in [false, true] {
+            for count in [0, 1] {
+                assert_eq!(rungs(count, sqrt_spacing, 1_100.0, 2_600.0), [2_600.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_rungs_of_a_short_interval_stay_inside_it() {
+        for seed in [1_001.0_f64, 1_234.567, 1_999.999] {
+            for beta in [
+                f64::from_bits(seed.to_bits() + 1),
+                f64::from_bits(seed.to_bits() + 3),
+                seed + 1e-9,
+            ] {
+                for sqrt_spacing in [false, true] {
+                    let periods = rungs(5, sqrt_spacing, seed, beta);
+                    assert_eq!(periods.len(), 5);
+                    assert_eq!(periods[4], beta);
+                    let mut previous = seed;
+                    for period in periods {
+                        assert!(previous <= period && period <= beta, "{previous} {period}");
+                        previous = period;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The coupled double well at two and a half times its crossover period.
+    struct Well {
+        masses: Vec<f64>,
+        e_ts: f64,
+        rayleigh: f64,
+        beta: f64,
+    }
+
+    const SADDLE: [f64; 2] = [0.0, 0.0];
+    const MODE: [f64; 2] = [1.0, 0.0];
+
+    impl Well {
+        fn new() -> Self {
+            let masses = coupled_masses();
+            let mut pes = CoupledWell::new(1.0);
+            let e_ts = pes.evaluate(&SADDLE, 1, 2, 0).energy[0];
+            let curvature = pes.product(&SADDLE, &MODE).expect("saddle curvature");
+            assert_eq!(curvature[1], 0.0, "the first coordinate is a normal mode");
+            let rayleigh = curvature[0];
+            let beta = 2.5 * crossover_beta(&MODE, &masses, rayleigh).expect("crossover");
+            Self {
+                masses,
+                e_ts,
+                rayleigh,
+                beta,
+            }
+        }
+
+        fn solve(&self, options: &OrbitOptions) -> (Result<Instanton, SiError>, CallCounter) {
+            let mut counter = CallCounter::default();
+            let orbit = solve_orbit_with(
+                &OrbitSeed::Saddle {
+                    x_ts: &SADDLE,
+                    rayleigh: self.rayleigh,
+                    mode: &MODE,
+                },
+                &OrbitFrame {
+                    masses: &self.masses,
+                    motion: spectral::ExternalMotion::None,
+                },
+                self.e_ts,
+                self.beta,
+                &mut CoupledWell::new(1.0),
+                &mut counter,
+                action_tolerance(),
+                options,
+            );
+            (orbit, counter)
+        }
+
+        /// The action and the projected residual of an orbit.
+        fn measure(&self, orbit: &Instanton) -> (f64, f64) {
+            let (k, beta, masses) = (orbit.k_count, self.beta, &self.masses);
+            let m = dealias_m(k);
+            let mut pes = CoupledWell::new(1.0);
+            let mut counter = CallCounter::default();
+            let potential = galerkin::potential_integral(
+                &orbit.coeff,
+                k,
+                beta,
+                &mut pes,
+                &mut counter,
+                self.e_ts,
+                m,
+            )
+            .expect("potential");
+            let (kinetic, _) = spectral::kinetic_integrals(&orbit.coeff, k, 2, beta, masses);
+            let g = galerkin::galerkin_cc(
+                &orbit.coeff,
+                k,
+                beta,
+                masses,
+                &mut pes,
+                &mut counter,
+                false,
+                m,
+            )
+            .expect("residual");
+            let (_, norm) = galerkin::projected_residual(&g.residual, k, 2, &[], 0, masses)
+                .expect("residual norm");
+            (potential + kinetic, norm)
+        }
+    }
+
+    #[test]
+    fn every_choice_returns_an_orbit_at_the_requested_tolerance() {
+        let well = Well::new();
+        let tol = action_tolerance();
+        let default = OrbitOptions::default();
+        let (orbit, _) = well.solve(&default);
+        let (action, _) = well.measure(&orbit.expect("default orbit"));
+        for options in [
+            default,
+            OrbitOptions {
+                rungs: 5,
+                ..default
+            },
+            OrbitOptions {
+                sqrt_spacing: true,
+                ..default
+            },
+            OrbitOptions {
+                rung_factor: 1.0,
+                ..default
+            },
+            OrbitOptions {
+                root_predictor: true,
+                ..default
+            },
+            OrbitOptions {
+                secant_jacobian: true,
+                ..default
+            },
+            OrbitOptions {
+                carry_hessians: true,
+                ..default
+            },
+        ] {
+            let (orbit, counter) = well.solve(&options);
+            let orbit = orbit.expect("orbit");
+            let (value, residual) = well.measure(&orbit);
+            eprintln!(
+                "{options:?}: {} cosines, action {value:.12e} ({:+.1e}), residual {residual:.1e}, gradients {} products {}",
+                orbit.k_count,
+                value - action,
+                counter.gradient,
+                counter.hessian
+            );
+            assert_eq!(orbit.index, 1);
+            assert!(residual <= tol, "{options:?}: residual {residual:e}");
+            // Either action is within the tolerance of the converged one.
+            assert!(
+                (value - action).abs() <= 2.0 * tol,
+                "{options:?}: action {value} {action}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rung_factor_below_one_is_refused_before_the_surface_is_asked() {
+        let well = Well::new();
+        for rung_factor in [0.5, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let (orbit, counter) = well.solve(&OrbitOptions {
+                rung_factor,
+                ..Default::default()
+            });
+            assert!(matches!(orbit, Err(SiError::Value(_))), "{rung_factor}");
+            assert_eq!((counter.gradient, counter.hessian), (0, 0));
+        }
     }
 }
 
@@ -4160,20 +4201,33 @@ mod crossover_tests {
             residual < super::DETERMINANT_RESIDUAL_FRACTION * tol,
             "residual {residual:e}"
         );
-        let (index, tangent) = super::index_and_tangent(
-            &orbit.coeff,
-            k,
-            beta,
-            &[1.0],
-            motion,
-            &mut pes,
-            &mut counter,
-        )
-        .expect("recompute at the returned orbit");
-        assert_eq!(orbit.index, index);
-        assert_eq!(orbit.tangent.len(), tangent.len());
-        for (a, b) in orbit.tangent.iter().zip(tangent) {
+        let at = |coeff: &[f64], pes: &mut _, counter: &mut _| {
+            super::linearize_orbit(coeff, k, beta, &[1.0], motion, pes, counter)
+                .expect("recompute at the returned orbit")
+        };
+        let again = at(&orbit.coeff, &mut pes, &mut counter);
+        assert_eq!(orbit.index, again.index);
+        assert_eq!(orbit.tangent.len(), again.tangent.len());
+        assert_eq!(orbit.correction.len(), k);
+        for (a, b) in orbit.tangent.iter().zip(&again.tangent) {
             assert!((a - b).abs() <= 64.0 * f64::EPSILON * (1.0 + b.abs()));
+        }
+        // Away from the solution the correction points back at it, up to the
+        // square of the distance.
+        let solution: Vec<f64> = orbit
+            .coeff
+            .iter()
+            .zip(&again.correction)
+            .map(|(c, step)| c + step)
+            .collect();
+        let shift: Vec<f64> = (0..k).map(|mode| 1e-5 / (1.0 + mode as f64)).collect();
+        let moved: Vec<f64> = solution.iter().zip(&shift).map(|(c, s)| c + s).collect();
+        for (got, shift) in at(&moved, &mut pes, &mut counter)
+            .correction
+            .iter()
+            .zip(&shift)
+        {
+            assert!((got + shift).abs() < 1e-8, "{got:e} against {shift:e}");
         }
     }
 
@@ -4239,6 +4293,7 @@ mod crossover_tests {
         let stale = Instanton {
             coeff: vec![0.0, 0.0],
             tangent: vec![0.0, 0.0],
+            correction: vec![0.0, 0.0],
             k_count: 2,
             n_dof: 1,
             index: 1,
@@ -4249,6 +4304,7 @@ mod crossover_tests {
         assert!(matches!(
             certify_returned_orbit(
                 stale,
+                &[0.0, 0.0],
                 1.0,
                 &masses,
                 crate::spectral::ExternalMotion::None,

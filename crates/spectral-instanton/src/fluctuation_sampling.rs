@@ -20,14 +20,14 @@
 //!
 //! The draw uses antithetic pairs, which cancel the odd part of `ΔS`
 //! exactly, and the tail of the weights is judged by the Pareto shape of
-//! `rgmin_laplace::laplace_quad::psis_smooth_log_weights`.
+//! `rgmin::laplace_quad::psis_smooth_log_weights`.
 
 use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::linalg::eigh;
 use crate::pes::Pes;
 use crate::spectral::fluctuation_samples;
-use rgmin_laplace::laplace_quad::psis_smooth_log_weights;
+use rgmin::laplace_quad::psis_smooth_log_weights;
 use rgsafemath_core::log_sum_exp_certified;
 use std::f64::consts::PI;
 

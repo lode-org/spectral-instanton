@@ -2429,7 +2429,7 @@ where
                 |_| {},
             );
             match run.map(|run| run.status) {
-                Ok(rgmin_krylov::FgmresStatus::Converged) => Some(hvps.get() - start),
+                Ok(rgmin::FgmresStatus::Converged) => Some(hvps.get() - start),
                 _ => None,
             }
         };
@@ -2440,7 +2440,7 @@ where
 
 static ORBIT_RUNS: AtomicU64 = AtomicU64::new(0);
 
-/// [`rgmin_krylov::fgmres`] from zero on a system given by slices. Without a
+/// [`rgmin::fgmres`] from zero on a system given by slices. Without a
 /// restart the run is one cycle as long as the system, then its closing
 /// residual.
 fn flexible_solve<F, M, O>(
@@ -2450,13 +2450,13 @@ fn flexible_solve<F, M, O>(
     rtol: f64,
     restart: Option<crate::bordered::Restart>,
     observe: O,
-) -> Result<rgmin_krylov::FgmresReport, SiError>
+) -> Result<rgmin::FgmresReport, SiError>
 where
     F: FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
     M: FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
-    O: FnMut(&rgmin_krylov::FgmresStep),
+    O: FnMut(&rgmin::FgmresStep),
 {
-    let mut config = rgmin_krylov::Fgmres::default();
+    let mut config = rgmin::Fgmres::default();
     config.rtol = rtol;
     match restart {
         Some(restart) => {
@@ -2470,7 +2470,7 @@ where
             config.stagnation = None;
         }
     }
-    rgmin_krylov::fgmres(
+    rgmin::fgmres(
         |v: ndarray::ArrayView1<f64>| {
             finite_image(
                 product(&v.to_vec())?,
@@ -3238,16 +3238,17 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 };
                 let x = report.x.to_vec();
                 let outcome = match report.status {
-                    rgmin_krylov::FgmresStatus::Converged => MinresOutcome::Converged(x),
-                    rgmin_krylov::FgmresStatus::Breakdown => MinresOutcome::Breakdown {
+                    rgmin::FgmresStatus::Converged => MinresOutcome::Converged(x),
+                    rgmin::FgmresStatus::Breakdown => MinresOutcome::Breakdown {
                         x,
                         residual: report.residual,
                     },
-                    rgmin_krylov::FgmresStatus::Exhausted
-                    | rgmin_krylov::FgmresStatus::Stagnated => MinresOutcome::Exhausted {
-                        x,
-                        residual: report.residual,
-                    },
+                    rgmin::FgmresStatus::Exhausted | rgmin::FgmresStatus::Stagnated => {
+                        MinresOutcome::Exhausted {
+                            x,
+                            residual: report.residual,
+                        }
+                    }
                 };
                 (outcome, trace, Some(KrylovSolver::Fgmres))
             };
@@ -33599,7 +33600,7 @@ pub(crate) mod tests {
                 }
                 _ => {
                     solver.forcing = crate::bordered::Forcing::EisenstatWalker(
-                        rgmin_krylov::EisenstatWalker::new(0.9, 2.0)?,
+                        rgmin::EisenstatWalker::new(0.9, 2.0)?,
                     )
                 }
             }

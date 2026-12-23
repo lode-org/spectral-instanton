@@ -6,6 +6,10 @@ Read this page before relying on a number from this software. It lists what the 
 * What the stopping bar is
 =stopping_bar.total= combines an extrapolation step for the determinant, the tolerance allocated to the orbit, and nominal rounding terms. It is an estimate of how far the calculation was from converged when it stopped. It is not a rigorous enclosure of the error in =ln κ=.
 
+One part of it is a bound and not an estimate: the effect of the couplings between Fourier modes that the band elimination of the Hill matrix drops. It holds for the matrix of the sampled Hessians in exact arithmetic. The rounding of the factorization is not enclosed.
+
+The bars of the uniform rates (=uniform_ln_kappa=, =cbe_ln_kappa=, =spectral_kappa_seeded=) also contain what the remaining residual of the orbit does to the determinant, the phase and the rotation, at first order and with an estimate of what that leaves out. =cbe_hill_grid= and =verified_hill_ratio= evaluate a determinant on coefficients they are given. They do not know how far these are from a solution, and their bars do not say so.
+
 It does not include:
 
 - finite-difference noise in a Hessian or a Hessian-vector product built from differences of gradients;
@@ -74,7 +78,7 @@ These limits hold for =rate= and =rate_sweep= of =generic-pes-rate= and for its 
 - The matrices are dense and hold at most 64 coordinates.
 
 * Translation-reduced tail and Ward completion assumptions
-- =hill_log_ratio_bordered_translation_tail= assumes exact total-translation invariance of the surface. Do not use it when atoms are pinned or an external field breaks translation symmetry.
+- A border with rigid motions beside the phase mode (=n_remove= above one) assumes exact total-translation invariance of the surface: =hill_log_ratio_bordered= leaves the translations out of the sums past the cutoff. When atoms are pinned or an external field breaks translation symmetry, pass the border of the phase mode alone. =hill_low_rank_audit= and =hill_matrix_audit= receive no masses and price the translations like any other channel, so give them a cutoff for a free molecule.
 - =hill_bordered_core_perturbation_bound= (=SignedCorePerturbationBound=) covers only the finite projected core determinant in exact arithmetic. It does not bound the exterior Matsubara tail or floating-point rounding, and refuses when $\rho \ge 1$ or the inertia changes.
 - =ward_rigid_basis=, =ward_complete_from_internal_hvps=, and =ward_hessian_from_pes= (=WardRigidBasis=, =WardHessian=, =FiniteDiffStencil=) reconstruct rigid Hessian columns from the gradient under exact rigid equivariance. Gradient noise or broken symmetry is amplified by $1/\sigma_{\min}(T)$ (=min_rigid_singular_value=) and appears in =rigid_skew= and =rigid_residual=. Pass =include_rotations = false= when rotational invariance does not hold.
 
@@ -86,7 +90,7 @@ These limits hold for =rate= and =rate_sweep= of =generic-pes-rate= and for its 
 - =si-morse-index --surface malonaldehyde= is not available and always reports that.
 
 * Process-wide settings
-Several tuning switches are process-wide (=set_amplitude_bracket=, =set_amplitude_root=, =set_surrogate_stall_ratio=, =set_hill_interpolation=, =set_uniform_two_grid= and others). One of them, the amplitude bracket, is consumed by the next orbit solve on any thread. Do not change them from concurrent threads, and expect results to depend on test thread count if you do.
+Several tuning switches are process-wide (=set_amplitude_bracket=, =set_amplitude_root=, =set_surrogate_stall_ratio=, =set_hill_interpolation=, =set_uniform_two_grid= and others). One of them, the amplitude bracket, is consumed by the next orbit solve on any thread. Do not change them from concurrent threads, and expect results to depend on test thread count if you do. The settings of the orbit's continuation and Newton solve are not among them: =solve_orbit_with= and =uniform_ln_kappa_refined_with= take them as =OrbitOptions=.
 
 The H + CH4 library holds Fortran global state. Only one =CbePes= may be live in a process; opening a second is an error.
 

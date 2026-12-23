@@ -30,7 +30,7 @@ use crate::golden::gauss_legendre;
 use crate::log_domain::softplus;
 use crate::pes::Pes;
 use crate::spectral::PI;
-use rgmin_laplace::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
+use rgmin::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
 use rgsafemath_core::log_sum_exp_certified;
 
 /// Zero-parameter conformal/drift Padé-[1/1] second quantum period

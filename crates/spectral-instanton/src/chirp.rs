@@ -1202,12 +1202,12 @@ fn rational_fit(
     nodes: &[f64],
     values: &[f64],
     allowance: OrbitAllowance,
-) -> rgmin_krylov::Result<rgmin_krylov::Barycentric> {
+) -> rgmin::Result<rgmin::Barycentric> {
     let support = nodes.len().div_ceil(2);
-    rgmin_krylov::aaa(
+    rgmin::aaa(
         nodes,
         values,
-        rgmin_krylov::AaaParams::new(allowance.get(), support),
+        rgmin::AaaParams::new(allowance.get(), support),
     )
 }
 

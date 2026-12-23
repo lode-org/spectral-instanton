@@ -4,12 +4,11 @@
 //! crossover to well below it.
 //!
 //! Both runs must return the same rate within the action tolerance, and the
-//! secant run must not use more surface gradients. The test is one function
-//! because the switch is process-wide.
+//! secant run must not use more surface gradients.
 
 use spectral_instanton::{
-    action_tolerance, coupled_masses, set_orbit_secant_jacobian, uniform_ln_kappa_refined,
-    ColdSystem, CoupledWell, Eckart, Pes, SiError, KB_DEFAULT,
+    action_tolerance, coupled_masses, uniform_ln_kappa_refined_with, ColdSystem, CoupledWell,
+    Eckart, OrbitOptions, Pes, SiError, KB_DEFAULT,
 };
 
 fn crossover<P: Pes>(pes: &mut P, x_ts: &[f64], masses: &[f64]) -> f64 {
@@ -57,28 +56,30 @@ fn compare<P: Pes>(
     let mut compared = 0;
     for fraction in [0.95, 0.9, 0.8, 0.7, 0.6, 0.5, 0.35] {
         let temperature = fraction * t_c;
-        set_orbit_secant_jacobian(false);
+        let rate = |options: OrbitOptions| {
+            uniform_ln_kappa_refined_with(
+                &mut make(),
+                &system,
+                temperature,
+                0,
+                None,
+                &options,
+                |_, _| Ok(()),
+            )
+        };
         // A start from the saddle that the reference route itself refuses
         // says nothing about the acceptance test.
-        let doubled = match uniform_ln_kappa_refined(
-            &mut make(),
-            &system,
-            temperature,
-            0,
-            None,
-            |_, _| Ok(()),
-        ) {
+        let doubled = match rate(OrbitOptions::default()) {
             Ok(rate) => rate,
             Err(error) => {
                 eprintln!("{label} T/Tc {fraction}: the reused-factor reference refused ({error}); not compared");
                 continue;
             }
         };
-        set_orbit_secant_jacobian(true);
-        let estimated =
-            uniform_ln_kappa_refined(&mut make(), &system, temperature, 0, None, |_, _| Ok(()));
-        set_orbit_secant_jacobian(false);
-        let estimated = estimated?;
+        let estimated = rate(OrbitOptions {
+            secant_jacobian: true,
+            ..Default::default()
+        })?;
         let gap = (estimated.log_kappa - doubled.log_kappa).abs();
         eprintln!(
             "{label} T/Tc {fraction}: ln kappa {:.10} vs {:.10} (gap {gap:.2e}); cosines {} vs {}; orbit gradients {} vs {}; orbit products {} vs {}",

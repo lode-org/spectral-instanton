@@ -82,7 +82,7 @@ impl PairColumns {
     }
 }
 
-/// Verlet list on linkcell 0.3.5. The candidate cutoff is `cutoff + skin`.
+/// Verlet list on `linkcell`. The candidate cutoff is `cutoff + skin`.
 /// A rebuild is due when an atom has moved more than half the skin.
 ///
 /// `update` keeps the shift from [`pairs_within`] and measures

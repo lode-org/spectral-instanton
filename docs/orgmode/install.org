@@ -16,7 +16,7 @@
 
 - *A C compiler and CMake.* Two dependencies compile C in their build scripts.
 
-- *=git= and network access on the first build.* Dependencies from seven GitHub repositories are fetched at pinned revisions: =eindir=, =GaussJacobiQuad=, =linkcell=, =readcon-core=, =rgmin=, =rgsaddle= and =rgpot=. The rest come from crates.io.
+- *=git= and network access on the first build.* Dependencies from four GitHub repositories are fetched at pinned revisions: =GaussJacobiQuad=, =rginstanton=, =rgmin= and =rgpot=. The rest come from crates.io.
 
 A default build runs no Fortran, Python or C++ compiler, and it writes nothing outside cargo's build directory.
 

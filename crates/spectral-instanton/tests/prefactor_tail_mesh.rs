@@ -16,8 +16,8 @@ use spectral_instanton::{
     cosine_orbit_kink_center, cosine_path, coupled_masses, derive_gy_mesh_schedule,
     derive_hill_mesh_schedule, eckart_basis, estimate_orbit_omega_max, evaluate_hill_rung,
     find_instanton, gy_clustered_sector_prefactor, imaginary_mode, kinetic_integrals, log_abs_det3,
-    log_two_sinh, ExternalMotion, pre_codata_kelvin, solve_coupled_orbit_only, thermal_phase,
-    ts_terms, CallCounter, CbePes, ChirpMap, CosineSectorContext, CoupledWell,
+    log_two_sinh, logdet_tolerance, ExternalMotion, pre_codata_kelvin, solve_coupled_orbit_only,
+    thermal_phase, ts_terms, CallCounter, CbePes, ChirpMap, CosineSectorContext, CoupledWell,
     ExtrapolationErrorKind, GaussJacobiMeshKind, HillOrbit, HillTailMode, MorseCountBounds, Pes,
     Phase, PrefactorCertPolicy, PrefactorRefusal, SiError, HILL_REMOVE, KB_DEFAULT,
     LN_KAPPA_CERTIFICATION_BAR,
@@ -720,9 +720,17 @@ fn cbe_hch4_300k_150k_100k_hill_and_clustered_gy_measurements() {
                             current_tolerance: Some(tolerance),
                         })) => {
                             assert_eq!(theoretical_order, 2.0);
+                            // The band of the Hill core may leave out a tenth
+                            // of `logdet_tolerance` in ln|det|. Half of that
+                            // reaches a rung, two rungs form a gap, and the
+                            // order is the base-2 logarithm of a ratio of gaps.
+                            let gap = |i: usize| (rungs[i + 1].value - rungs[i].value).abs();
+                            let resolution =
+                                0.1 * logdet_tolerance() * (1.0 / gap(0) + 1.0 / gap(1))
+                                    / std::f64::consts::LN_2;
                             assert!(
-                                (order - expected_order).abs() < 1.0e-8,
-                                "observed order {order}"
+                                (order - expected_order).abs() < resolution,
+                                "observed order {order} against {expected_order} +- {resolution:.1e}"
                             );
                             assert!((order - theoretical_order).abs() > tolerance);
                             eprintln!(

@@ -71,10 +71,22 @@ The Fortran common block is not re-entrant.
 
 ## Bordered Hill tail and Ward Hessian completion
 
-For translation-invariant molecular surfaces, `hill_log_ratio_bordered_translation_tail`
-strips the three kinetic-only translation channels from exterior Fourier
-harmonics via an atom-space Householder reflector while leaving the finite
-bordered determinant and free normalization unchanged.
+The bordered Hill routes eliminate the high Fourier modes in a band and factor
+the lowest modes with the zero-mode border as a dense matrix. The widths follow
+from the tolerance: the effect of the dropped couplings on `ln|det|` is bounded
+by a tenth of it, and the bound is part of `HillRatio::third_order`.
+`HillRatio::sectors` reports the work.
+
+A border that holds rigid motions beside the phase mode (`n_remove` above one)
+states that the surface is invariant under total translations.
+`hill_log_ratio_bordered` then strips the three kinetic-only translation
+channels from the exterior Fourier harmonics with an atom-space Householder
+reflector and leaves the finite bordered determinant and the free normalization
+unchanged. The mean curvature of a translation is rounding noise of either
+sign, and priced like a vibration it puts an infinite charge on every omitted
+harmonic. Pass the border of the phase mode alone when atoms are pinned or an
+external field acts; `hill_log_ratio_bordered_translation_tail` is the same
+ratio and refuses that border.
 `hill_bordered_core_perturbation_bound` returns a `SignedCorePerturbationBound`
 certifying the signed first-variation shift of the finite projected bordered
 core between two sampled mass-weighted Hessian orbits (refusing when the
@@ -105,8 +117,12 @@ the version checksum, and the refusal rules are in
 
 ## Stack
 
-`find_instanton` is the host. `newton_cc` takes the full bordered step and
-keeps a kinetic floor of one quarter. It does not call `rgmin` Newton.
+`find_instanton` is the host. `newton_cc` solves the bordered cosine equations
+with the chord Newton of `rgmin::chord` and keeps a kinetic floor of one
+quarter; `rgmin::continuation` carries the orbit over the period. The scalar
+minimizers of `rgmin` do not apply, since the Jacobian has index one.
+`OrbitOptions` holds the choices of both loops, for `solve_orbit_with` and
+`uniform_ln_kappa_refined_with`.
 `cartesian_lbfgs_steps` is L-BFGS on Cartesian coordinates, off that wall.
 
 Periodic pairs are `linkcell::pairs_within`, then `Cell::dist2_shifted`
@@ -121,9 +137,10 @@ The domain cut is the Hilbert running count from seams-core
 `0fc9ec493afa2ad9ea9f9307160c15674f964cf5`. This crate does not open an
 MPI communicator.
 
-`linkcell` is git `81f0a09` (0.4.3) and `minimage` is the crates.io
-release 0.2.3, which satisfies the `minimage` 0.2 requirement of
-`linkcell`; `Cargo.toml` holds the pins.
+`linkcell` 0.4.2 and `minimage` 0.2.3 are the crates.io releases that
+`rgsaddle` requires exactly. `Cargo.toml` holds one version of each crate
+shared with `rgmin`, `rgsaddle` and `rginstanton`, so one copy of each C
+interface is linked.
 
 ## Licence
 

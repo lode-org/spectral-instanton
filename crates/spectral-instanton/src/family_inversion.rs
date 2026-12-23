@@ -35,8 +35,8 @@ use crate::acc1x::{converged_1d_scattering, ScatteringRate};
 use crate::error::SiError;
 use crate::goswami_factor::DunhamFamily;
 use crate::spectral::PI;
-use rgmin_laplace::aaa::{aaa, AaaParams, Barycentric};
-use rgmin_laplace::quadrature::gauss_legendre;
+use rgmin::aaa::{aaa, AaaParams, Barycentric};
+use rgmin::quadrature::gauss_legendre;
 
 /// Points of the height grid, uniform in `t = √(V‡ − V)`.
 const HEIGHT_NODES: usize = 480;

@@ -23,10 +23,10 @@
 use super::dense::combination;
 use super::mesh::{surface, surface_hessians, weighted_square, OrbitSamples, PanelMesh, SurfaceCalls};
 use super::{
-    lobatto_golden_rule_prefactor, positive, set_phase, LobattoGoldenOptions, LobattoGoldenOrbit,
-    LobattoGoldenRate, LobattoGoldenSeed,
+    positive, reactant_factor, set_phase, LobattoGoldenOptions, LobattoGoldenOrbit,
+    LobattoGoldenRate, LobattoGoldenSeed, PathFactor,
 };
-use crate::error::{GoldenRefusal, SiError};
+use crate::error::{GoldenRefusal, PathCurvatureRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::pes::{Pes, Phase};
 use crate::quad::{
@@ -42,6 +42,11 @@ const LENGTH_NODES: usize = 24;
 /// mean of the two at its ends, whatever lies between.
 const FIRST_ACCEPTED_ORDER: usize = 4;
 
+/// Largest distance between the geometry of a Hessian and its place on the path,
+/// as a fraction of the mass-weighted length of the path. The Hessian changes over
+/// it by about this fraction of its change along the whole path.
+const SAME_PLACE: f64 = 1e-3;
+
 /// Source of the surface Hessians along a path.
 #[derive(Debug, Clone, Copy)]
 pub enum Curvature<'a> {
@@ -49,8 +54,22 @@ pub enum Curvature<'a> {
     Surface,
     /// The fit of learning surfaces, without a call to the true ones.
     Surrogate,
-    /// True Hessians at a few points of each panel, interpolated along it.
+    /// True Hessians at a few points of each panel, interpolated along it. They
+    /// have to be those of this path.
     Path(&'a OrbitCurvature),
+}
+
+/// Where the Hessians of one surface along a path come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HessianSource {
+    /// The surface itself, at every node.
+    Surface,
+    /// The fit of a surface that learns, at every node. No bar contains the
+    /// error of its curvature.
+    Surrogate,
+    /// True Hessians at `order + 1` points of the panel, interpolated along it.
+    Path { order: usize },
 }
 
 /// A point of a path and the surface it lies on.
@@ -72,10 +91,17 @@ pub struct CurvatureSample {
 pub type PathHessians<'a, R, P> =
     dyn FnMut(&mut DiabaticPair<R, P>, &[PathPoint]) -> Result<Vec<CurvatureSample>, SiError> + 'a;
 
-/// True Hessians at the Chebyshev--Lobatto points of both panels.
+/// True Hessians at the Chebyshev--Lobatto points of both panels, and the path
+/// they belong to.
 #[derive(Debug, Clone)]
 pub struct OrbitCurvature {
     panels: [Vec<CurvatureSample>; 2],
+    /// Geometries of the samples.
+    points: [Vec<Vec<f64>>; 2],
+    /// Masses and `beta hbar` of the path. A stationary path with the same
+    /// geometries, masses and period has the same gradients along it.
+    masses: Vec<f64>,
+    period: f64,
 }
 
 impl OrbitCurvature {
@@ -93,16 +119,71 @@ impl OrbitCurvature {
     pub fn panel(&self, alpha: usize) -> &[CurvatureSample] {
         &self.panels[alpha]
     }
+
+    /// Refuse Hessians of a path with another number of coordinates than `d`.
+    pub(super) fn require_dimension(&self, d: usize) -> Result<(), SiError> {
+        let found = self.masses.len();
+        if found == d {
+            return Ok(());
+        }
+        Err(SiError::value(format!(
+            "the Hessians along the path have {found} coordinates and the pair has {d}"
+        )))
+    }
+
+    /// Refuse Hessians that were not calculated on the path `z`.
+    pub(super) fn require_path(
+        &self,
+        mesh: &PanelMesh,
+        z: &[f64],
+        masses: &[f64],
+        period: f64,
+    ) -> Result<(), SiError> {
+        self.require_dimension(mesh.layout.dim)?;
+        if self.masses != masses || self.period != period {
+            return Err(SiError::value(
+                "the Hessians belong to a path with other masses or another period",
+            ));
+        }
+        let fractions = chebyshev_fractions(self.order());
+        let (mut total, mut away) = (0.0, 0.0_f64);
+        for (alpha, stored) in self.points.iter().enumerate() {
+            let length = PanelLength::new(mesh, z, masses, alpha)?;
+            total += length.total();
+            let places = length.points(&fractions)?;
+            for (place, point) in places.chunks_exact(mesh.layout.dim).zip(stored) {
+                let step: Vec<f64> = place.iter().zip(point).map(|(a, b)| a - b).collect();
+                away = away.max(weighted_square(masses, &step).sqrt());
+            }
+        }
+        if away <= SAME_PLACE * total {
+            return Ok(());
+        }
+        Err(SiError::value(format!(
+            "the Hessians belong to another path: a geometry is {away:.3e} away from its place, and \
+             the path has the length {total:.3e} in mass-weighted coordinates"
+        )))
+    }
 }
 
 /// Refinement of the interpolated Hessian in [`lobatto_golden_rule_path_rate`].
 #[derive(Debug, Clone, Copy)]
 pub struct PathCurvatureOptions {
-    /// Largest order, a power of two. Order `m` uses `2 (m + 1)` Hessians. No
-    /// order below four counts as converged.
+    /// Largest order, a power of two and at least four. Order `m` uses
+    /// `2 (m + 1)` Hessians. No order below four counts as converged.
     pub max_order: usize,
     /// Accepted change of `ln k` between two orders.
     pub tolerance: f64,
+    /// Accepted [`CurvatureLevel::gradient_gap`] as a fraction of the largest
+    /// component of the gradient along the path.
+    ///
+    /// The default of 0.01 comes from density-functional calculations (B3LYP) of
+    /// a molecule with 13 atoms on paths with elements of degree 4. The gap was
+    /// 7e-5 to 2e-4 of the largest component at 300 K. It grows with the length
+    /// of the elements in imaginary time, because the gradient of the path is
+    /// interpolated between its quadrature nodes, and reached 3.6e-3 at 50 K. The
+    /// default leaves a factor of almost three.
+    pub gradient_tolerance: f64,
 }
 
 impl Default for PathCurvatureOptions {
@@ -110,20 +191,22 @@ impl Default for PathCurvatureOptions {
         Self {
             max_order: 8,
             tolerance: 0.01,
+            gradient_tolerance: 0.01,
         }
     }
 }
 
 /// One order of the interpolated Hessian.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CurvatureLevel {
     pub order: usize,
     pub hessians: usize,
-    /// `None` when this order does not give a stable path yet.
+    /// `None` when this order has no stable path, and for the last order of a
+    /// [`PathCurvatureRefusal::GradientGap`].
     pub log_rate: Option<f64>,
-    /// Largest difference between a gradient of the Hessian calculations and
-    /// the gradient of the path at the same point. A jump to another electronic
-    /// state shows up here.
+    /// Largest difference between a component of the gradient at the new points
+    /// of this order and the gradient of the path there. A jump to another
+    /// electronic state shows up here.
     pub gradient_gap: f64,
 }
 
@@ -131,10 +214,9 @@ pub struct CurvatureLevel {
 #[derive(Debug, Clone)]
 pub struct PathCurvatureRate {
     pub rate: LobattoGoldenRate,
+    /// All orders. The last two agree within the tolerance.
     pub levels: Vec<CurvatureLevel>,
-    /// True when the last two orders agree within the tolerance and the last one
-    /// is at least four.
-    pub converged: bool,
+    /// Hessians of the last order.
     pub curvature: OrbitCurvature,
 }
 
@@ -232,6 +314,19 @@ impl<'a> PanelLength<'a> {
         }
         Ok((element, 0.5 * (low + high)))
     }
+
+    /// Coordinates at fractions of the total length, one row per point.
+    fn points(&self, fractions: &[f64]) -> Result<Vec<f64>, SiError> {
+        let nodes = self.locate_all(fractions)?;
+        path_points(self.mesh, self.z, self.alpha, &nodes)
+    }
+
+    fn locate_all(&self, fractions: &[f64]) -> Result<Vec<(usize, f64)>, SiError> {
+        fractions
+            .iter()
+            .map(|&fraction| self.locate(fraction))
+            .collect()
+    }
 }
 
 /// Gradient of the sampled path at other points `(element, xi)` of a panel.
@@ -269,6 +364,39 @@ fn path_points(
     Ok(points)
 }
 
+/// Answer of a surface in [`Phase::Surrogate`], which is left in [`Phase::Saddle`].
+fn on_the_fit<T>(pes: &mut dyn Pes, ask: impl FnOnce(&mut dyn Pes) -> T) -> T {
+    pes.set_phase(Phase::Surrogate);
+    let answer = ask(pes);
+    pes.set_phase(Phase::Saddle);
+    answer
+}
+
+/// Sources of the Hessians that `curvature` stands for on the two surfaces. A
+/// surface that does not learn answers itself in every phase.
+pub(super) fn hessian_sources<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    curvature: Curvature<'_>,
+) -> [HessianSource; 2] {
+    [0, 1].map(|alpha| {
+        let pes = surface(pair, alpha);
+        let fitted = match curvature {
+            Curvature::Surface => pes.curvature_without_surface_calls(),
+            Curvature::Surrogate => on_the_fit(pes, |pes| pes.curvature_without_surface_calls()),
+            Curvature::Path(sampled) => {
+                return HessianSource::Path {
+                    order: sampled.order(),
+                }
+            }
+        };
+        if fitted {
+            HessianSource::Surrogate
+        } else {
+            HessianSource::Surface
+        }
+    })
+}
+
 /// Cartesian Hessians at points `(element, xi)` of one panel.
 ///
 /// `complete` replaces the rigid rows and columns by the exact ones of a free
@@ -297,11 +425,10 @@ pub(super) fn nodal_hessians<R: Pes, P: Pes>(
             )
         }
         Curvature::Surrogate => {
-            surface(pair, alpha).set_phase(Phase::Surrogate);
-            let mut fit = SurfaceCalls::default();
-            let answer = surface_hessians(surface(pair, alpha), &points, d, &mut fit);
-            surface(pair, alpha).set_phase(Phase::Saddle);
-            (path_gradients(mesh, samples, alpha, nodes)?, answer?.2)
+            let (_, _, hessians) = on_the_fit(surface(pair, alpha), |pes| {
+                surface_hessians(pes, &points, d, calls)
+            })?;
+            (path_gradients(mesh, samples, alpha, nodes)?, hessians)
         }
         Curvature::Path(sampled) => {
             let fractions = chebyshev_fractions(sampled.order());
@@ -352,6 +479,22 @@ pub(super) fn orbit_hessians<R: Pes, P: Pes>(
     Ok([panel(0)?, panel(1)?])
 }
 
+/// Entries of one panel in the order of its points. The new ones of a doubled
+/// order lie between the `kept` ones.
+fn interleave<T>(order: usize, kept: Vec<T>, new: &mut impl Iterator<Item = T>) -> Vec<T> {
+    let doubled = !kept.is_empty();
+    let mut kept = kept.into_iter();
+    (0..=order)
+        .filter_map(|t| {
+            if doubled && t % 2 == 0 {
+                kept.next()
+            } else {
+                new.next()
+            }
+        })
+        .collect()
+}
+
 /// True Hessians of order `order` along the path `z`. Those of `coarse`, at half
 /// the order, are kept.
 pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
@@ -375,11 +518,7 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
     let mut points = Vec::with_capacity(2 * new.len());
     let mut expected = Vec::with_capacity(2 * new.len());
     for alpha in 0..2 {
-        let length = PanelLength::new(mesh, z, &pair.masses, alpha)?;
-        let nodes = new
-            .iter()
-            .map(|&fraction| length.locate(fraction))
-            .collect::<Result<Vec<_>, _>>()?;
+        let nodes = PanelLength::new(mesh, z, &pair.masses, alpha)?.locate_all(&new)?;
         points.extend(
             path_points(mesh, z, alpha, &nodes)?
                 .chunks_exact(d)
@@ -414,23 +553,16 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
         .flat_map(|(sample, gradient)| sample.gradient.iter().zip(gradient))
         .fold(0.0_f64, |gap, (a, b)| gap.max((a - b).abs()));
     let mut sampled = sampled.into_iter();
-    let [reactant, product] = match coarse {
-        Some(coarse) => coarse.panels.map(Vec::into_iter),
-        None => [Vec::new().into_iter(), Vec::new().into_iter()],
+    let mut geometries = points.into_iter().map(|point| point.coordinates);
+    let (panels, points) =
+        coarse.map_or_else(Default::default, |coarse| (coarse.panels, coarse.points));
+    let curvature = OrbitCurvature {
+        panels: panels.map(|kept| interleave(order, kept, &mut sampled)),
+        points: points.map(|kept| interleave(order, kept, &mut geometries)),
+        masses: pair.masses.clone(),
+        period: pair.period,
     };
-    let mut panel = |mut kept: std::vec::IntoIter<CurvatureSample>| -> Vec<CurvatureSample> {
-        (0..=order)
-            .filter_map(|t| {
-                if t % stride == stride - 1 {
-                    sampled.next()
-                } else {
-                    kept.next()
-                }
-            })
-            .collect()
-    };
-    let panels = [panel(reactant), panel(product)];
-    Ok((OrbitCurvature { panels }, gap))
+    Ok((curvature, gap))
 }
 
 /// Rate of a converged path from true Hessians at a few of its points.
@@ -438,8 +570,16 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
 /// `hessians` evaluates the two surfaces at the requested points, with the
 /// surfaces of `pair` in [`Phase::Saddle`]. The order starts at one, with the hop
 /// and the turning point of each panel, and doubles until it is at least four and
-/// `ln k` changes by less than `refinement.tolerance`. The surfaces of `pair` are
-/// asked for the Hessian of the reactant minimum, but not for one of the path.
+/// `ln k` changes by at most `refinement.tolerance`. The surfaces of `pair` are
+/// asked for the ends of the path and once for the reactant minimum, before the
+/// first Hessian along the path, but not for one of its Hessians.
+///
+/// Refused with [`PathCurvatureRefusal::NotConverged`] when `refinement.max_order`
+/// is reached first, and with [`PathCurvatureRefusal::GradientGap`] as soon as a
+/// gradient from `hessians` does not belong to the path. Both carry the orders
+/// that were tried. A path of another pair, and one that is unstable at the largest
+/// order, are refused as in
+/// [`lobatto_golden_rule_prefactor`](super::lobatto_golden_rule_prefactor).
 pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     orbit: &LobattoGoldenOrbit,
@@ -448,11 +588,22 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
     refinement: &PathCurvatureOptions,
     hessians: &mut PathHessians<'_, R, P>,
 ) -> Result<PathCurvatureRate, SiError> {
-    if !refinement.max_order.is_power_of_two() || !positive(refinement.tolerance) {
-        return Err(SiError::value(
-            "the order of the path curvature is a power of two and its tolerance is positive",
-        ));
+    let valid = refinement.max_order.is_power_of_two()
+        && refinement.max_order >= FIRST_ACCEPTED_ORDER
+        && positive(refinement.tolerance)
+        && positive(refinement.gradient_tolerance);
+    if !valid {
+        return Err(SiError::value(format!(
+            "the largest order of the path curvature is a power of two from {FIRST_ACCEPTED_ORDER} on, \
+             and its tolerances are positive"
+        )));
     }
+    options.validate()?;
+    set_phase(pair, Phase::Saddle);
+    let mut calls = orbit.calls;
+    orbit.require_pair(pair, &mut calls)?;
+    let reactant = reactant_factor(pair, seed, options, &mut calls)?;
+    let largest = orbit.steepest();
     let mut levels: Vec<CurvatureLevel> = Vec::new();
     let mut coarse = None;
     let mut order = 1;
@@ -466,35 +617,56 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
             coarse.take(),
             hessians,
         )?;
+        let mut level = CurvatureLevel {
+            order,
+            hessians: curvature.hessians(),
+            log_rate: None,
+            gradient_gap,
+        };
+        if gradient_gap > refinement.gradient_tolerance * largest {
+            levels.push(level);
+            return Err(SiError::path_curvature(PathCurvatureRefusal::GradientGap {
+                levels,
+                largest,
+                tolerance: refinement.gradient_tolerance,
+            }));
+        }
         let last = order >= refinement.max_order;
         let path = Curvature::Path(&curvature);
-        let rate = match lobatto_golden_rule_prefactor(pair, orbit, seed, options, path) {
-            Ok(rate) => Some(rate),
+        let factor = match PathFactor::new(pair, orbit, options, path, &mut calls) {
+            Ok(factor) => Some(factor),
             Err(SiError::Golden(
                 GoldenRefusal::OrbitIndex { .. } | GoldenRefusal::NonMaximumCurvature { .. },
             )) if !last => None,
             Err(error) => return Err(error),
         };
-        let log_rate = rate.as_ref().map(|rate| rate.log_rate);
-        let previous = levels.last().and_then(|level| level.log_rate);
-        levels.push(CurvatureLevel {
-            order,
-            hessians: curvature.hessians(),
-            log_rate,
-            gradient_gap,
-        });
+        let mut spent = calls;
+        spent.hessians += curvature.hessians();
+        let rate = factor
+            .map(|factor| factor.rate(pair, orbit, reactant, spent))
+            .transpose()?;
+        level.log_rate = rate.as_ref().map(|rate| rate.log_rate);
         let converged = order >= FIRST_ACCEPTED_ORDER
-            && previous
-                .zip(log_rate)
+            && levels
+                .last()
+                .and_then(|coarser| coarser.log_rate)
+                .zip(level.log_rate)
                 .is_some_and(|(a, b)| (a - b).abs() <= refinement.tolerance);
-        if let Some(mut rate) = rate.filter(|_| converged || last) {
-            rate.calls.hessians += curvature.hessians();
+        levels.push(level);
+        if let Some(rate) = rate.filter(|_| converged) {
             return Ok(PathCurvatureRate {
                 rate,
                 levels,
-                converged,
                 curvature,
             });
+        }
+        if last {
+            return Err(SiError::path_curvature(
+                PathCurvatureRefusal::NotConverged {
+                    levels,
+                    tolerance: refinement.tolerance,
+                },
+            ));
         }
         coarse = Some(curvature);
         order *= 2;

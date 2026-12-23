@@ -172,20 +172,20 @@ fn sweep(crossing: [f64; 2]) -> Result<Vec<Value>, SiError> {
     for beta in [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0] {
         let limits = na_tst_and_wc_rate(&point, &well, &MASSES, beta, 1.0, false)?;
         let found = problem(beta, hop, split, turning).solve(&options)?;
-        let orbit = found.orbit;
+        let orbit = &found.orbit;
         rows.push(json!({
             "beta": beta,
             "lobatto_rate": found.rate,
-            "lobatto_action": orbit.action,
+            "lobatto_action": orbit.action(),
             "na_tst_rate": limits.na_tst_rate,
             "wc_rate": limits.wc_rate,
             "kappa_inst": found.rate / limits.na_tst_rate,
             "kappa_wc": limits.kappa_wc,
             "corner_cutting_distance":
-                (orbit.hop[0] - crossing[0]).hypot(orbit.hop[1] - crossing[1]),
+                (orbit.hop()[0] - crossing[0]).hypot(orbit.hop()[1] - crossing[1]),
         }));
-        (hop, split) = (orbit.hop, orbit.tau / beta);
-        turning = [orbit.turning_reactant, orbit.turning_product];
+        (hop, split) = (orbit.hop().to_vec(), orbit.tau() / beta);
+        turning = [orbit.turning_reactant(), orbit.turning_product()].map(<[f64]>::to_vec);
     }
     Ok(rows)
 }
@@ -222,11 +222,11 @@ fn corner_cutting() -> Result<Value, SiError> {
         "masses": MASSES,
         "reference": {
             "beta": BETA,
-            "action": orbit.action,
-            "tau": orbit.tau,
+            "action": orbit.action(),
+            "tau": orbit.tau(),
             "rate": reference.rate,
             "log_rate": reference.log_rate,
-            "hop": orbit.hop,
+            "hop": orbit.hop(),
         },
         "convergence": problem.compare(&reference, &sizes)?,
         "beta_sweep": sweep(crossing)?,
@@ -235,7 +235,7 @@ fn corner_cutting() -> Result<Value, SiError> {
             "path_product": path(1),
             "seam_contour": seam()?,
             "mep_path": lowest_path,
-            "hop": orbit.hop,
+            "hop": orbit.hop(),
             "mecp": crossing,
             "reactant_min": REACTANT,
         },

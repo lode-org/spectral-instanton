@@ -4,7 +4,12 @@
 //! The iteration reduces `|g|` for the gradient of `S / hbar` by `c` and by
 //! `tau / (beta hbar)`, which is free of the units of mass, energy and time. A
 //! stationary path is a saddle of `S`, a maximum in `tau`, so the step is the
-//! Levenberg--Marquardt step on the gradient and not a descent step on `S`.
+//! Levenberg--Marquardt step on the gradient and not a descent step on `S`
+//! (Levenberg, Q. Appl. Math. 2, 164 (1944), doi:10.1090/qam/10666; Marquardt,
+//! J. Soc. Ind. Appl. Math. 11, 431 (1963), doi:10.1137/0111030). The damping is the
+//! one that makes the step as long as the trust radius (Moré and Sorensen, SIAM J.
+//! Sci. Stat. Comput. 4, 553 (1983), doi:10.1137/0904038), and zero for a Newton step
+//! that is shorter.
 
 use ndarray::{s, Array2, Axis};
 use rgsafemath_core::blue_norm2;
@@ -20,6 +25,9 @@ const MOLECULE_STEP: f64 = 0.75;
 const SPLIT_STEP: f64 = 0.45;
 const SMALLEST_RADIUS: f64 = 1e-12;
 const RADIUS_TRIES: usize = 20;
+/// The largest residual of a path that counts as stationary. The component by
+/// `tau / (beta hbar)` is the mismatch of the energies at the hop over `k_B T`.
+pub(super) const LARGEST_TOLERANCE: f64 = 0.1;
 
 /// Action, its gradient by the path coordinates and by `tau`, and the magnitude
 /// of the terms that cancel in the `tau` component.
@@ -61,7 +69,8 @@ pub(super) struct StationaryPath<S> {
     pub residual: f64,
     /// True when that component is the one by `tau`.
     pub at_tau: bool,
-    /// The requested tolerance, or the rounding error of the gradient if larger.
+    /// The requested tolerance, or the rounding error of the gradient if larger,
+    /// which counts up to [`LARGEST_TOLERANCE`].
     pub tolerance: f64,
     pub iterations: usize,
 }
@@ -338,7 +347,7 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
             break;
         }
         let hessian = action.hessian(z, &samples)?;
-        let error = units.rounding(&hessian, z, &state);
+        let error = units.rounding(&hessian, z, &state).min(LARGEST_TOLERANCE);
         let at_rounding = error > rounding && scaled.residual <= error;
         rounding = error;
         if at_rounding {

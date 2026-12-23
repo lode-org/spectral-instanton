@@ -31,7 +31,9 @@ use maryada::{EnclosureOps, IntervalOps};
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
 
 use crate::error::{Gamma2Refusal, GoldenRefusal, SiError};
-use crate::nonadiabatic_lobatto::{lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenSeed};
+use crate::nonadiabatic_lobatto::{
+    lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenSeed, ReactantCheck, SurfaceCalls,
+};
 use crate::pes::{DirectionalProduct, Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{segment_monodromy, signed_log_abs_det, SegmentMonodromy};
@@ -49,8 +51,11 @@ pub enum SegmentBasis {
     Cosine,
     /// The same polynomials on `φ`, pulled back by the chirp `s(φ)`.
     Chirped { sigma: f64 },
-    /// Two-panel Gauss--Lobatto--Legendre spectral-element basis with
-    /// Dirichlet--to--Neumann fluctuation determinant.
+    /// Elements with a hierarchical Lobatto basis: a hat function per vertex and
+    /// integrated Legendre polynomials inside. Each surface has one panel of
+    /// `elements` elements of polynomial `degree`, and the hop is their common
+    /// vertex. The path, its determinant from Dirichlet-to-Neumann sweeps and the
+    /// rate come from [`crate::nonadiabatic_lobatto`].
     Lobatto { elements: usize, degree: usize },
 }
 
@@ -60,11 +65,17 @@ pub enum SegmentBasis {
 /// hiding behind a failed iteration.
 #[derive(Debug, Clone)]
 pub struct GoldenOptions {
+    /// Sines on a segment. [`SegmentBasis::Lobatto`] ignores it, because its
+    /// elements and their degree set the size of the basis.
     pub modes: usize,
     pub basis: SegmentBasis,
+    /// Gauss--Legendre nodes of a segment. With [`SegmentBasis::Lobatto`] they are
+    /// those of one element at `degree`, and the solve at `degree + 2` has two more.
     pub quadrature: usize,
     pub newton_tolerance: f64,
     pub max_iterations: usize,
+    /// Accepted error of the monodromy of a segment. [`SegmentBasis::Lobatto`]
+    /// ignores it, because its determinant has no monodromy.
     pub monodromy_tolerance: f64,
 }
 
@@ -191,12 +202,26 @@ pub struct GoldenRuleRate {
     pub action: f64,
     pub tau: f64,
     pub hop: Vec<f64>,
+    /// `ln Z_R`, with the energy of the reactant minimum.
     pub log_partition: f64,
     pub tau_curvature: f64,
+    /// `C_0 C_1 / C`, the square of the fluctuation factor of the rate. It comes
+    /// from the monodromies of the segments with a sine basis and from the
+    /// Dirichlet-to-Neumann operators at the hop with [`SegmentBasis::Lobatto`].
     pub van_vleck: f64,
+    /// With a sine basis the Hill log ratio of the reactant well, which is `ln Z_R`
+    /// without the energy of the minimum. With [`SegmentBasis::Lobatto`] the same
+    /// value as `log_partition`.
     pub reactant_hill: f64,
+    /// With a sine basis the Hill log ratio of each segment, which only the bar
+    /// uses. With [`SegmentBasis::Lobatto`] `ln|det(-Delta)|` of each panel, where
+    /// `Delta` is the Dirichlet-to-Neumann operator at the hop with the turning
+    /// point free minus the one with it held, in mass-weighted coordinates.
     pub segment_hill: [f64; 2],
     pub iterations: usize,
+    /// Evaluations of the two surfaces with [`SegmentBasis::Lobatto`], including the
+    /// search for the reactant minimum. A sine basis does not count its own.
+    pub calls: Option<SurfaceCalls>,
     pub(crate) contributions: BarParts,
 }
 
@@ -569,7 +594,17 @@ where
         return Err(SiError::golden(GoldenRefusal::VanishingCoupling));
     }
 
-    let (reactant, well) = reactant_minimum(pair, &seed.reactant, crate::hill::action_tolerance())?;
+    let mut calls = SurfaceCalls::default();
+    let (reactant, well) = reactant_minimum(
+        pair,
+        &seed.reactant,
+        crate::hill::action_tolerance(),
+        &mut calls,
+    )?;
+    // The elements of the determinant have degree 8 or more on their own mesh.
+    // Without a step of their own the two solves share them below that degree,
+    // and the bar does not contain their error.
+    let determinant = degree.max(8);
     let coarse = LobattoGoldenOptions {
         elements_reactant: elements,
         elements_product: elements,
@@ -578,10 +613,13 @@ where
         newton_tolerance: options.newton_tolerance,
         max_iterations: options.max_iterations,
         reactant_hessian_override: Some(well.hessian),
+        reactant_check: ReactantCheck::Gradient(well.gradient),
+        dtn_degree: Some(determinant),
         ..Default::default()
     };
     let fine = LobattoGoldenOptions {
         degree: degree_hi,
+        dtn_degree: Some(determinant + 2),
         ..coarse.clone()
     };
     let mut start = LobattoGoldenSeed {
@@ -593,16 +631,18 @@ where
         turning_product: turning_point_from_coefficients(&seed.hop, &seed.coefficients[1], dim),
     };
     let low = lobatto_golden_rule_rate(pair, &start, &coarse)?;
-    start.hop.clone_from(&low.orbit.hop);
-    start.tau = low.orbit.tau;
-    start.turning_reactant = Some(low.orbit.turning_reactant.clone());
-    start.turning_product = Some(low.orbit.turning_product.clone());
+    start.hop = low.orbit.hop().to_vec();
+    start.tau = low.orbit.tau();
+    start.turning_reactant = Some(low.orbit.turning_reactant().to_vec());
+    start.turning_product = Some(low.orbit.turning_product().to_vec());
     let high = lobatto_golden_rule_rate(pair, &start, &fine)?;
+    calls += low.calls;
+    calls += high.calls;
     if !(high.log_rate.is_finite() && high.rate.is_finite()) {
         return Err(SiError::runtime("the golden-rule rate overflowed"));
     }
 
-    let action_gap = (high.orbit.action - low.orbit.action).abs() / pair.hbar;
+    let action_gap = (high.orbit.action() - low.orbit.action()).abs() / pair.hbar;
     let curvature_gap =
         0.5 * (high.tau_curvature - low.tau_curvature).abs() / high.tau_curvature.abs();
     let segment_gap = |alpha: usize| {
@@ -622,7 +662,7 @@ where
         reactant_hill: (high.log_partition - low.log_partition).abs(),
         segment_hill_0: segment_gap(0),
         segment_hill_1: segment_gap(1),
-        newton: high.orbit.residual,
+        newton: high.orbit.residual(),
         mode_gap: step,
     };
     if contributions.rate_bar(1.0)? >= 1.0 {
@@ -637,15 +677,19 @@ where
         rate: high.rate,
         bar,
         log_rate: high.log_rate,
-        action: high.orbit.action,
-        tau: high.orbit.tau,
-        hop: high.orbit.hop,
+        action: high.orbit.action(),
+        tau: high.orbit.tau(),
+        hop: high.orbit.hop().to_vec(),
         log_partition: high.log_partition,
         tau_curvature: high.tau_curvature,
         van_vleck: (2.0 * high.dtn.log_prefactor_ratio).exp(),
         reactant_hill: high.log_partition,
         segment_hill: high.dtn.log_det_neg_delta,
-        iterations: low.orbit.iterations.saturating_add(high.orbit.iterations),
+        iterations: low
+            .orbit
+            .iterations()
+            .saturating_add(high.orbit.iterations()),
+        calls: Some(calls),
         contributions,
     })
 }
@@ -1319,17 +1363,35 @@ struct Partition {
     hill_raw: f64,
 }
 
+/// A surface with a count of its evaluations.
+struct Counted<'a, P> {
+    pes: &'a mut P,
+    calls: &'a mut SurfaceCalls,
+}
+
+impl<P: Pes> Pes for Counted<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.calls.count(self.pes, n_geom, deriv >= 2);
+        self.pes.evaluate(xs, n_geom, n_dof, deriv)
+    }
+}
+
 /// Minimum of the reactant surface near `start`, and the surface there.
 fn reactant_minimum<R, P>(
     pair: &mut DiabaticPair<R, P>,
     start: &[f64],
     tolerance: f64,
+    calls: &mut SurfaceCalls,
 ) -> Result<(Vec<f64>, SurfaceBatch), SiError>
 where
     R: Pes + Send,
     P: Pes,
 {
-    let report = crate::cartesian::canonical_minimum(&mut pair.reactant, start, tolerance)?;
+    let mut surface = Counted {
+        pes: &mut pair.reactant,
+        calls,
+    };
+    let report = crate::cartesian::canonical_minimum(&mut surface, start, tolerance)?;
     if out_of_bound(report.grad_norm, tolerance) {
         return Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
             gradient: report.grad_norm,
@@ -1338,7 +1400,7 @@ where
     }
     let coords = report.coords.to_vec();
     let dim = pair.masses.len();
-    let got = surface_batch(&mut pair.reactant, &coords, 1, dim)?;
+    let got = surface_batch(&mut surface, &coords, 1, dim)?;
     let norm = exact_dot_f64(&got.gradient, &got.gradient).sqrt();
     if out_of_bound(norm, tolerance) {
         return Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
@@ -1359,7 +1421,8 @@ where
     P: Pes,
 {
     let dim = pair.masses.len();
-    let (_, got) = reactant_minimum(pair, &seed.reactant, tolerance)?;
+    let mut calls = SurfaceCalls::default();
+    let (_, got) = reactant_minimum(pair, &seed.reactant, tolerance, &mut calls)?;
     let hess = &got.hessian;
     let mut weight = vec![0.0; dim * dim];
     for a in 0..dim {
@@ -1573,6 +1636,7 @@ fn finish<R, P>(
             reactant_hill: partition.hill_raw,
             segment_hill: fluctuations.segment_hill,
             iterations: on_shell.iterations,
+            calls: None,
             contributions,
         },
         coefficients: [

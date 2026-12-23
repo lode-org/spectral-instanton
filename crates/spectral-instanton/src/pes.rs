@@ -252,6 +252,13 @@ pub trait Pes {
         false
     }
 
+    /// Whether energies and gradients are answered without a surface evaluation,
+    /// as those of a surrogate are in [`Phase::Surrogate`]. A count of the
+    /// evaluations leaves them out.
+    fn values_without_surface_calls(&self) -> bool {
+        false
+    }
+
     /// Rigorously enclosed `H(x) v` for finite-space inertia certification.
     ///
     /// Each entry of `x` and `v` is an outward enclosure, not a nominal
@@ -428,6 +435,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.surface.curvature_without_surface_calls()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        self.surface.values_without_surface_calls()
     }
 
     fn enclosed_product(

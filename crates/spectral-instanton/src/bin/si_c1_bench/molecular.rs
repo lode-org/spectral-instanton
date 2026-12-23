@@ -430,6 +430,7 @@ impl Molecule {
         let refinement = PathCurvatureOptions {
             max_order: args.curvature_order,
             tolerance: args.curvature_tolerance,
+            ..PathCurvatureOptions::default()
         };
         let path = lobatto_golden_rule_path_rate(
             &mut pair,
@@ -458,15 +459,14 @@ impl Molecule {
             "lobatto_elements": [elements, elements],
             "lobatto_degree": args.degree,
             "lobatto_rate_s_inv": per_second(path.rate.rate),
-            "lobatto_action_hbar": orbit.action,
+            "lobatto_action_hbar": orbit.action(),
             "lobatto_kappa": path.rate.rate / limits.na_tst_rate,
-            "hop_time_fraction": orbit.tau / beta,
-            "residual": orbit.residual,
-            "residual_tolerance": orbit.tolerance,
-            "surrogate_passes": orbit.iterations,
-            "direct_iterations": orbit.direct_iterations,
+            "hop_time_fraction": orbit.tau() / beta,
+            "residual": orbit.residual(),
+            "residual_tolerance": orbit.tolerance(),
+            "surrogate_passes": orbit.iterations(),
+            "direct_iterations": orbit.direct_iterations(),
             "curvature_levels": levels,
-            "curvature_converged": path.converged,
             "na_tst_rate_s_inv": per_second(limits.na_tst_rate),
             "wc_rate_s_inv": per_second(limits.wc_rate),
             "wc_kappa": limits.kappa_wc,
@@ -474,13 +474,14 @@ impl Molecule {
             "orca_hessian_evals": after.hessians - before.hessians,
             "gpridge_surrogate_hessians":
                 pair.reactant.stats.gp_hessians + pair.product.stats.gp_hessians,
-            "hop_bohr": orbit.hop,
-            "turning_points_bohr": [orbit.turning_reactant, orbit.turning_product],
+            "hop_bohr": orbit.hop(),
+            "turning_points_bohr": [orbit.turning_reactant(), orbit.turning_product()],
         });
         let next = Start {
-            hop: orbit.hop,
-            split: (orbit.tau / beta).clamp(0.02, 0.98),
-            turning_points: [orbit.turning_reactant, orbit.turning_product],
+            hop: orbit.hop().to_vec(),
+            split: (orbit.tau() / beta).clamp(0.02, 0.98),
+            turning_points: [orbit.turning_reactant(), orbit.turning_product()]
+                .map(<[f64]>::to_vec),
             curvature: Some(path.curvature),
         };
         Ok((row, next))

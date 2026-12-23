@@ -264,7 +264,8 @@ pub enum GoldenRefusal {
     QuadratureBelowNyquist { required: usize, found: usize },
     /// A seed vector has a different length from the basis that was requested.
     SeedLength { expected: usize, found: usize },
-    /// `newton_tolerance` is not a positive finite number.
+    /// `newton_tolerance` is not a positive finite number, or it is above 0.1 for
+    /// a path on two Lobatto panels or on beads.
     NewtonTolerance,
     /// An orbit sample is not a finite point, so the monodromy is not built.
     NonFiniteOrbit,

@@ -20,6 +20,9 @@ const MOLECULE_STEP: f64 = 0.75;
 const SPLIT_STEP: f64 = 0.45;
 const SMALLEST_RADIUS: f64 = 1e-12;
 const RADIUS_TRIES: usize = 20;
+/// The largest residual of a path that counts as stationary. The component by
+/// `tau / (beta hbar)` is the mismatch of the energies at the hop over `k_B T`.
+pub(super) const LARGEST_TOLERANCE: f64 = 0.1;
 
 /// Action, its gradient by the path coordinates and by `tau`, and the magnitude
 /// of the terms that cancel in the `tau` component.
@@ -61,7 +64,8 @@ pub(super) struct StationaryPath<S> {
     pub residual: f64,
     /// True when that component is the one by `tau`.
     pub at_tau: bool,
-    /// The requested tolerance, or the rounding error of the gradient if larger.
+    /// The requested tolerance, or the rounding error of the gradient if larger,
+    /// which counts up to [`LARGEST_TOLERANCE`].
     pub tolerance: f64,
     pub iterations: usize,
 }
@@ -338,7 +342,7 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
             break;
         }
         let hessian = action.hessian(z, &samples)?;
-        let error = units.rounding(&hessian, z, &state);
+        let error = units.rounding(&hessian, z, &state).min(LARGEST_TOLERANCE);
         let at_rounding = error > rounding && scaled.residual <= error;
         rounding = error;
         if at_rounding {

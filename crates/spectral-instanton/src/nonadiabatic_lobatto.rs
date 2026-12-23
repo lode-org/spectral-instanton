@@ -56,7 +56,7 @@ use dtn::two_panel_determinant;
 use mesh::{
     assemble_hessian, split_allowed, total_time_curvature, LobattoAction, OrbitSamples, PanelMesh,
 };
-use newton::{find_stationary_path, NewtonOptions, StationaryPath};
+use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
 use partition::{log_unnormalized_rate, reactant_factor};
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 
@@ -83,7 +83,8 @@ pub struct LobattoGoldenOptions {
     /// Largest accepted component of the gradient of `S / hbar` by the path
     /// coordinates and by `tau / (beta hbar)`, without the rigid motions of a
     /// free molecule. It is raised to the rounding error of that gradient when
-    /// it is smaller.
+    /// it is smaller. Neither is accepted above 0.1, where the energies of the
+    /// surfaces differ by a tenth of `k_B T` at the hop.
     pub newton_tolerance: f64,
     pub max_iterations: usize,
     /// The coordinates are Cartesian and the surfaces do not change under
@@ -96,7 +97,8 @@ pub struct LobattoGoldenOptions {
     /// Smallest duration on either surface as a fraction of `beta hbar`.
     pub min_split: f64,
     /// Largest `omega |h|` of an element of the determinant. The elements of the
-    /// path are split until the stiffest mode of the panel is below it.
+    /// path are split until the stiffest mode of the panel is below it, and below
+    /// `p - 1` for elements of degree `p`, which do not resolve more.
     pub dtn_max_phase: f64,
     /// Degree of the elements of the determinant. `None` takes the degree of
     /// the path, and at least 8.
@@ -128,7 +130,7 @@ fn positive(value: f64) -> bool {
 
 impl LobattoGoldenOptions {
     fn validate(&self) -> Result<(), SiError> {
-        if !positive(self.newton_tolerance) {
+        if !(positive(self.newton_tolerance) && self.newton_tolerance <= LARGEST_TOLERANCE) {
             return Err(SiError::golden(GoldenRefusal::NewtonTolerance));
         }
         if !(positive(self.min_split) && self.min_split < 0.5 && positive(self.dtn_max_phase)) {

@@ -1282,6 +1282,53 @@ fn a_reactant_beside_its_minimum_is_refused_or_minimized() {
 }
 
 #[test]
+fn a_tolerance_that_accepts_any_path_is_refused() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let seed = wells.seed(&wells.exact(), 0.1);
+    for newton_tolerance in [f64::NAN, 0.0, -1.0, 0.11, 10.0, f64::INFINITY] {
+        let options = LobattoGoldenOptions {
+            newton_tolerance,
+            ..Default::default()
+        };
+        let refused = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options);
+        assert!(
+            matches!(
+                refused,
+                Err(SiError::Golden(GoldenRefusal::NewtonTolerance))
+            ),
+            "{newton_tolerance}: {refused:?}"
+        );
+    }
+
+    // So far from the origin two neighbouring coordinates differ by 0.5, and the
+    // rounding error of the gradient is above one.
+    let mut far = wells;
+    for centre in &mut far.centre {
+        centre[0] += 4e15;
+    }
+    let seed = far.seed(&far.exact(), 0.0);
+    let refused =
+        lobatto_golden_rule_rate(&mut far.pair(), &seed, &LobattoGoldenOptions::default());
+    let Err(SiError::Golden(
+        GoldenRefusal::HoppingPoint {
+            residual,
+            tolerance,
+            ..
+        }
+        | GoldenRefusal::StationaryTau {
+            residual,
+            tolerance,
+            ..
+        },
+    )) = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert!(residual > tolerance, "{residual} and {tolerance}");
+    assert_eq!(tolerance, 0.1);
+}
+
+#[test]
 fn a_path_of_another_period_is_refused() {
     let wells = Wells::new(1.0, 0.5, 4.0);
     let seed = wells.seed(&wells.exact(), 0.1);
@@ -1404,6 +1451,40 @@ fn the_bar_covers_the_error_of_the_determinant() {
         assert!(
             gap <= bar && bar < 0.1,
             "degree {degree}: off by {gap:.2e} with a bar of {bar:.2e}"
+        );
+    }
+}
+
+#[test]
+fn a_stiff_mode_is_resolved_at_any_degree_and_phase() {
+    // The second mode has beta omega = 200 and does not move.
+    let phase = 100.0;
+    let wells = Wells::new(1.0, 0.5, 4.0).with_mode([0.5 * phase; 2], [0.0; 2]);
+    let exact = wells.exact();
+    let seed = wells.seed(&exact, 0.1);
+    let default = LobattoGoldenOptions::default();
+    for (degree, dtn_max_phase) in [
+        (8, 10.0),
+        (8, 30.0),
+        (2, default.dtn_max_phase),
+        (3, 30.0),
+        (5, 30.0),
+        (12, 30.0),
+    ] {
+        let options = LobattoGoldenOptions {
+            dtn_degree: Some(degree),
+            dtn_max_phase,
+            ..default.clone()
+        };
+        let got = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options).unwrap();
+        // The relative error of the phase of an element is below 2^-10 for degree
+        // 2 and at least halves with every further degree.
+        let bound = phase * 2.0_f64.powi(-(degree as i32) - 8);
+        assert_close(
+            &format!("ln k with degree {degree} and phase {dtn_max_phase}"),
+            got.log_rate,
+            exact.log_rate,
+            bound,
         );
     }
 }

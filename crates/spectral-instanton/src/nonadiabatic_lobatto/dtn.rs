@@ -187,6 +187,18 @@ fn stiffest_frequency(hessians: &[Vec<f64>], masses: &[f64]) -> Result<f64, SiEr
     Ok(largest.sqrt())
 }
 
+/// Largest phase `phi = omega |h|` that an element of `degree` resolves.
+///
+/// A mode decays by `exp(-phi)` over an element, and by `exp(-phi_d)` in a chain
+/// of polynomial elements. For degree `p` and a small phase the relative error of
+/// `phi_d` is `(p! / (2p)!)^2 phi^(2p) / (4p + 2)`, Ainsworth, SIAM J. Numer. Anal.
+/// 42, 553 (2004), doi:10.1137/S0036142903423460. At `phi = p - 1` it is 7.3e-4
+/// for degree 2 and falls by more than one half with every further degree. From
+/// about `phi = 2 p` on, `phi_d` no longer grows with the phase.
+fn resolved_phase(degree: usize) -> f64 {
+    degree as f64 - 1.0
+}
+
 /// Quadrature nodes of a panel whose elements are split into equal parts, as
 /// `(element, xi)` of the unsplit elements.
 fn split_nodes(elements: usize, split: usize, nodes: &[f64]) -> Vec<(usize, f64)> {
@@ -213,9 +225,9 @@ fn split_nodes(elements: usize, split: usize, nodes: &[f64]) -> Vec<(usize, f64)
 ///
 /// The path is continuous in the panel time, so the determinant has its own
 /// mesh. Each element is split until its length times the stiffest frequency is
-/// below `dtn_max_phase`, because a polynomial cannot represent a transfer
-/// `omega / sinh(omega h)` that is far below one. `orbit_hessians` are the
-/// Hessians at the quadrature nodes of the path itself.
+/// below `dtn_max_phase` and below [`resolved_phase`], because a polynomial cannot
+/// represent a transfer `omega / sinh(omega h)` that is far below one.
+/// `orbit_hessians` are the Hessians at the quadrature nodes of the path itself.
 ///
 /// Refused with [`GoldenRefusal::OrbitIndex`] unless every fluctuation is
 /// stable. Together with a maximum of the action in `tau` this is sufficient for
@@ -239,13 +251,14 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
         degree,
         degree.saturating_add(1 + options.extra_quad_nodes.max(3)),
     )?;
+    let largest_phase = options.dtn_max_phase.min(resolved_phase(degree));
     let mut elements = [0; 2];
     let mut sweeps = Vec::with_capacity(2);
     for alpha in 0..2 {
         let count = mesh.layout.elements[alpha];
         let length = durations[alpha] / count as f64;
         let phase = length.abs() * stiffest_frequency(&orbit_hessians[alpha], &masses)?;
-        let split = (phase / options.dtn_max_phase).ceil().max(1.0) as usize;
+        let split = (phase / largest_phase).ceil().max(1.0) as usize;
         let nodes = split_nodes(count, split, &element.nodes);
         let refined;
         let hessians = if nodes == mesh.nodes(alpha) {

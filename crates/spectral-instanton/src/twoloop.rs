@@ -48,6 +48,7 @@ use crate::hill::{action_tolerance, LN_KAPPA_CERTIFICATION_BAR};
 use crate::linalg;
 use crate::orbit::{solve_orbit, OrbitSeed};
 use crate::pes::Pes;
+use crate::quad::gauss_legendre_rule;
 
 /// Largest Fourier truncation of the propagator the dense kernels hold.
 const K_TOP_LIMIT: usize = 512;
@@ -1567,45 +1568,17 @@ fn expand<P: Pes>(
     })
 }
 
-fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut x = vec![0.0; n];
-    let mut w = vec![0.0; n];
-    for i in 0..n {
-        let mut z = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        let mut dp = 1.0;
-        for _ in 0..100 {
-            let (mut p0, mut p1) = (1.0, z);
-            for k in 2..=n {
-                let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
-                p0 = p1;
-                p1 = p2;
-            }
-            let pn = if n == 1 { z } else { p1 };
-            let pm = if n == 1 { 1.0 } else { p0 };
-            dp = n as f64 * (z * pn - pm) / (z * z - 1.0);
-            let dz = pn / dp;
-            z -= dz;
-            if dz.abs() < 1e-16 {
-                break;
-            }
-        }
-        x[i] = z;
-        w[i] = 2.0 / ((1.0 - z * z) * dp * dp);
-    }
-    (x, w)
-}
-
 fn gl_integrate<F: FnMut(f64) -> Result<f64, SiError>>(
     a: f64,
     b: f64,
     n: usize,
     mut f: F,
 ) -> Result<f64, SiError> {
-    let (x, w) = gauss_legendre(n);
+    let rule = gauss_legendre_rule(n)?;
     let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
     let mut s = 0.0;
-    for i in 0..n {
-        s += w[i] * f(mid + half * x[i])?;
+    for (x, w) in rule.nodes.iter().zip(&rule.weights) {
+        s += w * f(mid + half * x)?;
     }
     Ok(half * s)
 }
@@ -1716,10 +1689,11 @@ fn lookup(nodes: &[Node], beta: f64) -> Result<&Node, SiError> {
         .map_err(|_| SiError::runtime("family node missing from the chain"))
 }
 
-fn gl_points(a: f64, b: f64, n: usize) -> Vec<f64> {
-    let (x, _) = gauss_legendre(n);
+/// The points of [`gl_integrate`], bit for bit: [`lookup`] compares for equality.
+fn gl_points(a: f64, b: f64, n: usize) -> Result<Vec<f64>, SiError> {
+    let rule = gauss_legendre_rule(n)?;
     let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
-    x.iter().map(|z| mid + half * z).collect()
+    Ok(rule.nodes.iter().map(|x| mid + half * x).collect())
 }
 
 /// The uniform estimate. `threshold` is the energy below which the
@@ -1783,11 +1757,11 @@ fn uniform_chain<P: Pes>(
 
     let mut betas: Vec<f64> = vec![anchors[0], anchors[1], beta_hi];
     for &n in &n_inner {
-        betas.extend(gl_points(anchors[0], anchors[1], n));
+        betas.extend(gl_points(anchors[0], anchors[1], n)?);
     }
     for &n in &n_outer {
-        betas.extend(gl_points(anchors[1], beta, n));
-        betas.extend(gl_points(beta, beta_hi, n));
+        betas.extend(gl_points(anchors[1], beta, n)?);
+        betas.extend(gl_points(beta, beta_hi, n)?);
     }
     betas.sort_by(f64::total_cmp);
     betas.dedup_by(|a, b| a.to_bits() == b.to_bits());
@@ -3012,22 +2986,6 @@ mod tests {
                 );
             }
             other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn gauss_legendre_integrates_polynomials_below_degree_two_n() {
-        for &n in &[1usize, 8, 12, 16, 24] {
-            let (x, w) = gauss_legendre(n);
-            for k in 0..2 * n {
-                let got: f64 = x.iter().zip(&w).map(|(z, w)| w * z.powi(k as i32)).sum();
-                let exact = if k % 2 == 0 {
-                    2.0 / (k as f64 + 1.0)
-                } else {
-                    0.0
-                };
-                assert!((got - exact).abs() < 1e-13, "n={n} k={k}: {got} vs {exact}");
-            }
         }
     }
 

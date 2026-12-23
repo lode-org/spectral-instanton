@@ -34,6 +34,8 @@ cd ../generic-pes-rate
 cargo build --release
 #+end_src
 
+The executable is =target/release/generic-pes-rate= under that directory. Its =README.md= shows an input file and a surface computed by another program.
+
 There is no workspace manifest; each crate has its own =Cargo.lock= and its own =target= directory.
 
 * Test
@@ -42,7 +44,7 @@ cd crates/spectral-instanton && cargo test
 cd ../generic-pes-rate && cargo test --release
 #+end_src
 
-The library of =generic-pes-rate= needs no system LAPACK, but its validation tests (=tests/validate.rs=) call LAPACK directly and link the system library. Run them with =--release=: two of them work on matrices of order 762 and take minutes even when optimised.
+The library of =generic-pes-rate= needs no system LAPACK, but its validation tests (=tests/validate.rs=) call LAPACK directly and link the system library. Run them with =--release=: two of them work on matrices of order 762 and take minutes even when optimised. The tests of its command (=tests/cli.rs=) run a small =python3= program.
 
 * Cargo features of =spectral-instanton=
 All features are off by default.
@@ -54,7 +56,6 @@ All features are off by default.
 | =con=         | The research programs that read =.con= geometries for CPMD and rgpot engines                                       | At run time, the engine shared library        |
 | =rgpot=       | The =RgpotPes= closure adapter                                                                                     | ---                                           |
 | =pyo3=        | The Python extension module                                                                                        | Python 3.9 or newer; build with maturin       |
-| =rayon=       | Reserved; it does not enable threading                                                                             | ---                                           |
 
 * The H + CH4 surface
 The Corchado--Bravo--Espinosa-García surface for H + CH4 is Fortran. Its sources are vendored under =crates/spectral-instanton/cbe-surface/pot=. A default build does not compile them. There are two ways to get the library:

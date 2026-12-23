@@ -75,12 +75,11 @@ gjp-native = ["gauss-jacobi-quad/native"]
 # Real-line Kemble rate from an instanton family, refused unless its
 # log-density is unimodal on the sampled energies. Opt-in.
 thimble = []
-rayon = []
 openmp = []
 mpi = []
 dlpack = []
 cuda = []
-hpc = ["rayon", "openmp", "mpi", "dlpack", "cuda", "capnp-wire"]
+hpc = ["openmp", "mpi", "dlpack", "cuda", "capnp-wire"]
 pyo3 = ["dep:pyo3"]
 conf = ["dep:rgconf"]
 # Build the H + CH4 (CBE) surface library into OUT_DIR with python3 and

@@ -8,9 +8,11 @@ use spectral_instanton::{
     coherent_range, compression_rank, delta_barrier, free_segment, lanczos, log_laplace,
     logistic_transmission, ordered_loops, phase_averaged, projected_nlo, thermal_bracket,
     thermal_coefficients, ActionChart, Amplitude, Jet, JetSource, NloOptions, NloResult,
-    ResonantBlock, Sample,
+    ResonantBlock, Sample, SiError,
 };
-use spectral_instanton::{matched_thermal, saddle_normal_form, NormalForm, Primitive};
+use spectral_instanton::{
+    gauss_legendre_rule, matched_thermal, saddle_normal_form, NormalForm, Primitive,
+};
 use std::time::Instant;
 
 /// `S = ½(h₀x² + h₁y²) + (t/6)(x³ + 3xy²) + (q/24)(x² + y²)²`, amplitude
@@ -450,8 +452,8 @@ fn normal_form_record() -> serde_json::Value {
 
 /// Exact thermal transform `(τ/ħ)∫ e^{τ(V₀−E)/ħ} T(E) dE` of `V₀ sech² x`
 /// (V₀ = 1, unit mass) by composite Gauss–Legendre quadrature.
-fn eckart_thermal(tau: f64, hbar: f64) -> f64 {
-    let (x, w) = legendre20();
+fn eckart_thermal(tau: f64, hbar: f64) -> Result<f64, SiError> {
+    let rule = gauss_legendre_rule(20)?;
     let log_t = |e: f64| {
         let c = std::f64::consts::PI * (2.0 * e).sqrt() / hbar;
         let b = 0.5 * std::f64::consts::PI * (8.0 / (hbar * hbar) - 1.0).sqrt();
@@ -462,44 +464,16 @@ fn eckart_thermal(tau: f64, hbar: f64) -> f64 {
     for (lo, hi, n) in [(1e-14, 1.0, 8000), (1.0, 1.0 + 80.0 * hbar / tau, 4000)] {
         let width = (hi - lo) / n as f64;
         for p in 0..n {
-            for (xi, wi) in x.iter().zip(&w) {
-                let e = lo + (p as f64 + xi) * width;
-                total += wi * width * (tau * (1.0 - e) / hbar + log_t(e)).exp();
+            for (x, w) in rule.nodes.iter().zip(&rule.weights) {
+                let e = lo + (p as f64 + 0.5 * (x + 1.0)) * width;
+                total += 0.5 * w * width * (tau * (1.0 - e) / hbar + log_t(e)).exp();
             }
         }
     }
-    tau / hbar * total
+    Ok(tau / hbar * total)
 }
 
-/// Twenty-point Gauss–Legendre rule on [0, 1] by Newton on P₂₀.
-fn legendre20() -> (Vec<f64>, Vec<f64>) {
-    let n = 20;
-    let mut x = Vec::with_capacity(n);
-    let mut w = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        let mut dp = 0.0;
-        for _ in 0..100 {
-            let (mut p0, mut p1) = (1.0, z);
-            for k in 2..=n {
-                let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
-                p0 = p1;
-                p1 = p2;
-            }
-            dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
-            let dz = p1 / dp;
-            z -= dz;
-            if dz.abs() < 1e-16 {
-                break;
-            }
-        }
-        x.push(0.5 * (1.0 - z));
-        w.push(1.0 / ((1.0 - z * z) * dp * dp));
-    }
-    (x, w)
-}
-
-fn matched_record() -> serde_json::Value {
+fn matched_record() -> Result<serde_json::Value, SiError> {
     let lambda = 2.0_f64.sqrt();
     let c = 2.0 * std::f64::consts::PI / lambda;
     let nf = saddle_normal_form(lambda, &[], &[0.0], &[16.0]).unwrap();
@@ -520,7 +494,7 @@ fn matched_record() -> serde_json::Value {
     for hbar in [0.16, 0.08, 0.04, 0.02] {
         for r in ratios {
             let tau = r * c;
-            let exact = eckart_thermal(tau, hbar);
+            let exact = eckart_thermal(tau, hbar)?;
             let k = matched_thermal(&blocks, lambda, tau, hbar, &prim, 8000).unwrap();
             let qnf = thermal_coefficients(&blocks, lambda, tau)
                 .ok()
@@ -533,10 +507,10 @@ fn matched_record() -> serde_json::Value {
             }));
         }
     }
-    json!({"lambda": lambda, "rows": rows})
+    Ok(json!({"lambda": lambda, "rows": rows}))
 }
 
-fn main() {
+fn main() -> Result<(), SiError> {
     let record = json!({
         "projected_nlo": nlo_ladder(),
         "reaction_measure": measure_record(),
@@ -544,7 +518,8 @@ fn main() {
         "resonant_blocks": resonant_record(),
         "ordered_loops": loops_record(),
         "normal_form": normal_form_record(),
-        "matched_thermal": matched_record(),
+        "matched_thermal": matched_record()?,
     });
     println!("{}", serde_json::to_string_pretty(&record).unwrap());
+    Ok(())
 }

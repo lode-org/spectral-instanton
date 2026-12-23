@@ -48,6 +48,7 @@ use crate::error::{Acc1xRefusal, SiError, TwoLoopRefusal};
 use crate::golden::gauss_legendre;
 use crate::hill::{action_tolerance, LN_KAPPA_CERTIFICATION_BAR};
 use crate::linalg;
+use crate::log_domain::log_cosh;
 use crate::next_order::{
     action_diagrams, apply_first_order, spectral_second_derivative, DiagramBoundary, DiagramPath,
 };
@@ -56,6 +57,7 @@ use crate::pes::Pes;
 use crate::quantum_rate::{AsymmetricEckart, Eckart};
 use crate::spectral::{cosine_path, ExternalMotion, PI};
 use crate::twoloop::{two_loop, AsymmetricEckart as TwoLoopAsymmetric};
+use rgsafemath_core::{log_add_exp_certified, log_sinh_positive, log_sum_exp_certified};
 
 /// Leading instanton, the linear order-ħ factor, and the cumulant, as
 /// `ln κ`, with the bars on those logarithms summed from the pieces named
@@ -1150,18 +1152,6 @@ pub fn converged_symmetric_scattering(
     })
 }
 
-fn log_sum_exp(terms: &[f64]) -> Result<f64, SiError> {
-    let finite: Vec<f64> = terms.iter().copied().filter(|t| t.is_finite()).collect();
-    if finite.is_empty() {
-        return Err(SiError::value("empty or non-finite log_sum_exp"));
-    }
-    let val = rgsafemath_core::log_sum_exp_certified(&finite);
-    if !val.is_finite() {
-        return Err(SiError::value("non-positive log_sum_exp sum"));
-    }
-    Ok(val)
-}
-
 fn gl_thermal_ln_kappa<P>(
     transmission: &P,
     beta: f64,
@@ -1195,7 +1185,13 @@ where
     };
     integrate_span(v_min, v_ts, panels_below)?;
     integrate_span(v_ts, e_hi, panels_above)?;
-    Ok(beta.ln() + log_sum_exp(&terms)?)
+    let log_integral = log_sum_exp_certified(&terms);
+    if !log_integral.is_finite() {
+        return Err(SiError::value(
+            "the thermal transmission integral is empty or not finite",
+        ));
+    }
+    Ok(beta.ln() + log_integral)
 }
 
 /// Converged 1D quantum scattering tunneling factor `ln κ` via the Riccati
@@ -1265,28 +1261,22 @@ pub fn exact_asymmetric_eckart_ln_kappa(
     }
     let c_val = 2.0 * barrier.mass * barrier.barrier * barrier.width * barrier.width - 0.25;
     let half_a = 0.5 * barrier.width;
-    let log_cosh = |z: f64| -> f64 {
-        let az = z.abs();
-        az + (1.0 + (-2.0 * az).exp()).ln() - std::f64::consts::LN_2
-    };
     let tx = |e: f64| -> Result<f64, SiError> {
         if e <= v_min {
             return Ok(0.0);
         }
         let a1 = half_a * (2.0 * barrier.mass * (e - v_left)).sqrt();
         let a2 = half_a * (2.0 * barrier.mass * (e - v_right)).sqrt();
-        let xp = 2.0 * PI * (a1 + a2);
-        let xm = 2.0 * PI * (a1 - a2).abs();
-        let log_num = log_cosh(xp) + (-((log_cosh(xm) - log_cosh(xp)).exp())).ln_1p();
+        // cosh 2π(a₁+a₂) − cosh 2π(a₁−a₂) = 2 sinh 2πa₁ sinh 2πa₂, which does
+        // not cancel at the upper threshold a₂ → 0.
+        let log_num = std::f64::consts::LN_2
+            + log_sinh_positive(2.0 * PI * a1)
+            + log_sinh_positive(2.0 * PI * a2);
+        let lc_p = log_cosh(2.0 * PI * (a1 + a2));
         let log_den = if c_val >= 0.0 {
-            let xd = 2.0 * PI * c_val.sqrt();
-            let lc_p = log_cosh(xp);
-            let lc_d = log_cosh(xd);
-            let m = lc_p.max(lc_d);
-            m + ((lc_p - m).exp() + (lc_d - m).exp()).ln()
+            log_add_exp_certified(lc_p, log_cosh(2.0 * PI * c_val.sqrt()))
         } else {
             let cos_d = (2.0 * PI * (-c_val).sqrt()).cos();
-            let lc_p = log_cosh(xp);
             lc_p + (cos_d * (-lc_p).exp()).ln_1p()
         };
         let p = (log_num - log_den).exp().clamp(0.0, 1.0);

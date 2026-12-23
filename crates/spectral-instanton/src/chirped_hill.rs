@@ -7,6 +7,7 @@
 //! Goswami factor corrects the fixed-energy rate from the action and period of
 //! a family of orbits.
 
+use crate::log_domain::softplus;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use std::fmt;
 
@@ -2139,15 +2140,7 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
     let s0_corr_over_hbar = bounce_action_corrected / input.hbar;
     let sigma_eff = s0_corr_over_hbar + delta_sigma_dunham;
 
-    // Stable evaluation of ln(1 + exp(σ_eff)) across the IEEE-754 float64 dynamic range:
-    let exp_cutoff = -f64::EPSILON.ln();
-    let log_one_plus_exp = if sigma_eff > exp_cutoff {
-        sigma_eff + (-sigma_eff).exp()
-    } else if sigma_eff < -exp_cutoff {
-        sigma_eff.exp()
-    } else {
-        sigma_eff.exp().ln_1p()
-    };
+    let log_one_plus_exp = softplus(sigma_eff);
 
     let log_g = s0_raw_over_hbar - log_one_plus_exp;
     let g = log_g.exp();

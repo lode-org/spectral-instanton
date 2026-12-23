@@ -10,7 +10,8 @@
 //! differ, and the path is smooth everywhere else. Each half is one panel from
 //! the hop to its turning point, divided into elements with a hierarchical
 //! Lobatto basis. The jump lies on an element boundary, so the action converges
-//! exponentially in the degree of the basis.
+//! exponentially in the degree of the basis (Babuška, Szabó and Katz, SIAM J.
+//! Numer. Anal. 18, 515 (1981), doi:10.1137/0718033).
 //!
 //! # Rate
 //!

@@ -36,12 +36,13 @@
 //! extrapolation roundoff below the Hill certificate at long periods.
 //! Störmer's two-step rule `y_{n+1} = 2y_n − y_{n−1} + h² Ŵ y_n`, started
 //! with `y_1 = y_0 + h y_0' + h²/2 Ŵ y_0`, has an error expansion in even
-//! powers of `h` (Hairer, Nørsett and Wanner I, §III.10 and §II.14), and so
+//! powers of `h` (Hairer, Nørsett and Wanner, Solving Ordinary Differential
+//! Equations I (1993), doi:10.1007/978-3-540-78862-1, §III.10 and §II.14), and so
 //! does the central difference for `y'`. On `y'' = ω² y` its growth per step
 //! is `2 asinh(hω/2)/h`, whose series in `(hω)²` converges for `hω < 2` with
 //! ratio `(hω/2)²`; the coarsest grid takes `hω_max ≤ 1`, a ratio of a
 //! quarter per order. Levels `N_j = j N₀` are extrapolated to `h = 0` by
-//! Neville's scheme (Hairer, Nørsett and Wanner I, §II.9). A diagonal gap is
+//! Neville's scheme (§II.9 of the same book). A diagonal gap is
 //! a certificate only after three contractions, each strictly below one, and
 //! only when the geometric tail of the newest extrapolant lies inside the
 //! tolerance. The tail is `gap * r / (1 - r)`, with `r` the largest
@@ -64,7 +65,19 @@
 //! The scan of that window does not stop at the first rise. A later
 //! contraction is charged when the gap undercuts every earlier gap, and a
 //! step that is not itself a contraction is not a rate.
-//! An exactly zero gap is not a ratio and is refused.
+//!
+//! Rounding ends the contraction. An extrapolant is wrong by up to
+//! `F = ε Λ (κ + |ln D_B + ln D_C|)`, `Λ` the Lebesgue constant of the
+//! extrapolation and `κ` the amplification by the reduced blocks
+//! ([`block_amplification`]), and a gap shows the step of the truncation only
+//! to within `2F`. The stored truncation piece therefore charges the tail
+//! `(gap + 2F) r / (1 - r)` and is never below `F`. Two gaps in a row inside
+//! `2F`, an exactly zero one among them, are rounding and no ratio: the tail
+//! then takes the contractions seen above `2F`. A bar that rounding sets may
+//! exceed the tolerance up to [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`]. A
+//! gap that stops falling above `2F` is not rounding and is refused as
+//! [`SectorRefusal::Stalled`], and so is a table whose `F` is more than a rate
+//! may carry.
 //!
 //! The grid breaks the time translation of the kink, so the Dirichlet
 //! zero mode `Ψ` has `S = Q_fᵀ Ω Q_b` of order `h²` instead of zero. The
@@ -78,6 +91,7 @@ use crate::chirp::ChirpGrid;
 use crate::error::{GoldenRefusal, SectorRefusal, SiError};
 use crate::linalg;
 use crate::pes::Pes;
+use crate::two_word::{logarithm, quotient};
 use std::collections::{HashMap, VecDeque};
 use twofloat::TwoFloat;
 
@@ -137,14 +151,15 @@ pub struct SectorOptions {
     /// sign guard is a rounding enclosure of that nodal map. An enclosure
     /// that contains zero is refused rather than accepted.
     pub fairgrieve_jepson: bool,
-    /// Doublings of the coarse Störmer count after [`SectorRefusal::UnboundedGap`].
+    /// Doublings of the coarse Störmer count after a table that certified
+    /// nothing, [`SectorRefusal::UnboundedGap`] or [`SectorRefusal::Stalled`].
     ///
-    /// Zero, the default, returns that refusal at once. Each doubling
+    /// Zero, the default, returns the refusal at once. Each doubling
     /// discards the uncertified Neville table and rebuilds it on twice as
     /// many panels. The gap test, the contraction floor and the tolerance
     /// are unchanged. A refused gap is never accepted: only a later table
     /// that certifies is returned, and an exhausted budget returns the last
-    /// [`SectorRefusal::UnboundedGap`].
+    /// refusal.
     pub unbounded_grid_doublings: u8,
     /// Restart cap and projected-column payload for this propagation.
     ///
@@ -269,11 +284,12 @@ pub struct SectorDet {
     /// Error bar stored with [`SectorDet::raw`].
     ///
     /// On the Neville path this is the truncation piece of the certified
-    /// extrapolant of `ln D_B + ln D_C` plus the projected-column
-    /// log-determinant bound of that level. Those parts are added with
-    /// upward rounding. On the chirp log-domain path
+    /// extrapolant of `ln D_B + ln D_C`, or its rounding floor where that is
+    /// larger, plus the projected-column log-determinant bound of that level.
+    /// Those parts are added with upward rounding. It exceeds the requested
+    /// tolerance where the floor does. On the chirp log-domain path
     /// ([`sector_ratio_logdomain`]) the stored bar is half the last accepted
-    /// gap, and that path does not add a column term.
+    /// gap, and that path adds neither a floor nor a column term.
     pub bar: f64,
     pub products: u64,
     pub levels: usize,
@@ -906,9 +922,9 @@ fn log_abs_det_precise(mut a: Vec<TwoFloat>, n: usize) -> Result<TwoFloat, SiErr
             }
         }
         let diagonal = a[column * n + column];
-        log_abs += diagonal.abs().ln();
+        log_abs += logarithm(diagonal.abs());
         for row in (column + 1)..n {
-            let factor = a[row * n + column] / diagonal;
+            let factor = quotient(a[row * n + column], diagonal);
             for entry in (column + 1)..n {
                 a[row * n + entry] = a[row * n + entry] - factor * a[column * n + entry];
             }
@@ -948,10 +964,10 @@ fn orthonormalise_precise(
                 "a propagated fluctuation column collapsed",
             ));
         }
-        log_det = log_det + norm.ln();
+        log_det = log_det + logarithm(norm);
         for a in 0..top[j].len() {
-            top[j][a] = top[j][a] / norm;
-            bottom[j][a] = bottom[j][a] / norm;
+            top[j][a] = quotient(top[j][a], norm);
+            bottom[j][a] = quotient(bottom[j][a], norm);
         }
     }
     Ok(log_det)
@@ -1042,10 +1058,10 @@ fn orthonormalise_triple(
                 "a propagated fluctuation column collapsed",
             ));
         }
-        log_det += norm.ln();
+        log_det += logarithm(norm);
         for a in 0..top[j].len() {
-            top[j][a] /= norm;
-            bottom[j][a] /= norm;
+            top[j][a] = quotient(top[j][a], norm);
+            bottom[j][a] = quotient(bottom[j][a], norm);
         }
         absorb_inverse_norm(aux, aux_log, j, norm)?;
     }
@@ -1136,7 +1152,7 @@ fn absorb_inverse_norm(
     let predicted = max_abs / norm_f;
     if aux_log[j] == 0.0 && (1.0e-200..=1.0e200).contains(&predicted) {
         for value in &mut aux[j] {
-            *value /= norm;
+            *value = quotient(*value, norm);
         }
         return Ok(());
     }
@@ -1149,9 +1165,8 @@ fn absorb_inverse_norm(
         return Err(SiError::runtime("the inverse-growth scale overflowed"));
     }
     if aux_log[j] == 0.0 {
-        let factor = TwoFloat::from(max_abs);
         for value in &mut aux[j] {
-            *value /= factor;
+            *value /= max_abs;
             if !precise(*value).is_finite() {
                 return Err(SiError::runtime("the inverse-growth column was not finite"));
             }
@@ -1262,11 +1277,11 @@ fn orthonormalise_quad(
                 "a propagated fluctuation column collapsed",
             ));
         }
-        log_det += norm.ln();
+        log_det += logarithm(norm);
         for a in 0..top[j].len() {
-            top[j][a] /= norm;
-            bottom[j][a] /= norm;
-            aux1[j][a] /= norm;
+            top[j][a] = quotient(top[j][a], norm);
+            bottom[j][a] = quotient(bottom[j][a], norm);
+            aux1[j][a] = quotient(aux1[j][a], norm);
         }
         absorb_inverse_norm(aux2, aux2_log, j, norm)?;
     }
@@ -1949,7 +1964,7 @@ where
             for a in 0..d {
                 let projected = (0..dim).fold(TwoFloat::from(0.0), |sum, i| {
                     sum + TwoFloat::from(basis[a * dim + i]) * y[i]
-                }) / TwoFloat::from(self.problem.masses[a].sqrt());
+                }) / self.problem.masses[a].sqrt();
                 high[a] = precise(projected);
                 low[a] = precise(projected - TwoFloat::from(high[a]));
             }
@@ -1964,7 +1979,7 @@ where
                 for a in 0..d {
                     *image_i += TwoFloat::from(basis[a * dim + i])
                         * (TwoFloat::from(hv_high[a]) + TwoFloat::from(hv_low[a]))
-                        / TwoFloat::from(self.problem.masses[a].sqrt());
+                        / self.problem.masses[a].sqrt();
                 }
             }
             out.push(image);
@@ -2550,7 +2565,7 @@ where
         for j in 0..y.len() {
             let mut col = vec![TwoFloat::from(0.0); dim];
             for i in 0..dim {
-                col[i] = (next[j][i] - block.prev[j][i]) / TwoFloat::from(2.0 * h);
+                col[i] = (next[j][i] - block.prev[j][i]) / (2.0 * h);
             }
             p.push(col);
         }
@@ -2754,7 +2769,7 @@ fn complement_precise(q: &[Vec<TwoFloat>], dim: usize) -> Result<Vec<TwoFloat>, 
         }
         let norm = norm2.sqrt();
         for value in &mut column {
-            *value = *value / norm;
+            *value = quotient(*value, norm);
         }
         basis.push(column.clone());
         columns.push(column);
@@ -2855,7 +2870,7 @@ fn solve_precise(
         }
         let diagonal = a[column * n + column];
         for row in (column + 1)..n {
-            let factor = a[row * n + column] / diagonal;
+            let factor = quotient(a[row * n + column], diagonal);
             if !precise(factor).is_finite() {
                 return Err(SiError::runtime(
                     "the Dirichlet-Neumann solve produced a non-finite value",
@@ -2890,7 +2905,7 @@ fn solve_precise(
                 ));
             }
         }
-        x[row] = s / a[row * n + row];
+        x[row] = quotient(s, a[row * n + row]);
         if !precise(x[row]).is_finite() {
             return Err(SiError::runtime(
                 "the Dirichlet-Neumann solve produced a non-finite value",
@@ -2919,17 +2934,45 @@ fn matmul_precise(
     out
 }
 
+/// `ln D` of one sector on one grid.
+struct SectorLogDet {
+    value: TwoFloat,
+    /// The kink frames and the grid shift `S`, from the Dirichlet call.
+    state: Option<DirichletState>,
+    /// Condition number of the reduced block.
+    cond: f64,
+    /// Magnitude of the kink's Schur complement.
+    kink_schur_abs: f64,
+    /// Error of `value` per unit roundoff, from [`block_amplification`].
+    amplification: f64,
+}
+
+/// Error of `ln |det A|` per unit roundoff in the curvature products, for a
+/// reduced block with condition number `cond` and smallest singular value
+/// `smallest`.
+///
+/// The surface returns its products in one word. In a frame that is
+/// orthonormal in `(y, y')` a component of frequency `ω` has
+/// `|y| = 1/√(1 + ω²)`, and the rounding of `ω² y` over its decay length `1/ω`
+/// moves `y'` by about `ε ω |y| ≤ ε min(ω, 1)`. The Wronskians move by as much,
+/// and `δ ln |det A| = tr(A⁻¹ δA)`. The condition number stands for the block
+/// that is rounded to one word before its singular values are taken. It
+/// alone is not enough: a block of one row has the condition number one, also
+/// where the kink has cancelled it down to `e^{−ωβ/2}`.
+fn block_amplification(cond: f64, smallest: f64, omega_max: f64) -> f64 {
+    cond.max(omega_max.min(1.0) / smallest)
+}
+
 /// `ln D` of one sector at `n_steps` panels with the match at panel `n_star`.
 ///
 /// The Dirichlet call returns the kink-frame state, including the grid shift
-/// `S`. The Neumann call subtracts that shift. The last two values are the
-/// reduced-block condition and the kink Schur magnitude.
+/// `S`. The Neumann call subtracts that shift.
 fn sector_log_det<X, P>(
     prop: &mut Propagator<'_, '_, X, P>,
     n_steps: usize,
     n_star: usize,
     dirichlet_state: Option<&DirichletState>,
-) -> Result<(TwoFloat, Option<DirichletState>, f64, f64), SiError>
+) -> Result<SectorLogDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
@@ -3046,7 +3089,9 @@ where
     let rk = kink.count;
     let use_fj = prop.options.fairgrieve_jepson;
     let mut fj_ln_sigma: Option<TwoFloat> = None;
-    let (block_cond, kink_schur_abs);
+    // `smallest` belongs to the block whose condition number is recorded. The
+    // Fairgrieve–Jepson Schur complement is a sum without cancellation.
+    let (cond, kink_schur_abs, smallest);
     let state_out = match dirichlet_state {
         None => {
             let mut s = vec![TwoFloat::from(0.0); rk * rk];
@@ -3115,13 +3160,13 @@ where
                     }
                 }
             }
-            let (cond_d, _) = block_condition_number(&a, kept)?;
+            let (cond_d, smallest_d) = block_condition_number(&a, kept)?;
             let schur_d = if use_fj {
                 s_fj.first().map(|v| precise(v.abs())).unwrap_or(0.0)
             } else {
                 s.first().map(|v| precise(v.abs())).unwrap_or(0.0)
             };
-            (block_cond, kink_schur_abs) = (cond_d, schur_d);
+            (cond, kink_schur_abs, smallest) = (cond_d, schur_d, smallest_d);
             Some(DirichletState {
                 shift: s,
                 s_fj,
@@ -3339,7 +3384,7 @@ where
                 }
                 if n_perp == 0 {
                     let (_, schur_abs) = block_condition_number(&m_n, rk)?;
-                    (block_cond, kink_schur_abs) = (1.0, schur_abs);
+                    (cond, kink_schur_abs, smallest) = (1.0, schur_abs, f64::INFINITY);
                     fj_ln_sigma = Some(log_abs_det_precise(m_n, rk)?);
                 } else {
                     let mut m00 = vec![TwoFloat::from(0.0); n_perp * n_perp];
@@ -3358,7 +3403,7 @@ where
                             sigma_fj[row * rk + col] = m_n[(n_perp + row) * kept + (n_perp + col)];
                         }
                     }
-                    let (cond_00, _) = block_condition_number(&m00, n_perp)?;
+                    let (cond_00, smallest_00) = block_condition_number(&m00, n_perp)?;
                     let ln_det_00 = log_abs_det_precise(m00.clone(), n_perp)?;
                     for col in 0..rk {
                         let mut rhs_col = vec![TwoFloat::from(0.0); n_perp];
@@ -3376,7 +3421,7 @@ where
                     }
                     let (_, schur_abs) = block_condition_number(&sigma_fj, rk)?;
                     let ln_det_schur = log_abs_det_precise(sigma_fj, rk)?;
-                    (block_cond, kink_schur_abs) = (cond_00, schur_abs);
+                    (cond, kink_schur_abs, smallest) = (cond_00, schur_abs, smallest_00);
                     fj_ln_sigma = Some(ln_det_00 + ln_det_schur);
                 }
             } else {
@@ -3399,10 +3444,16 @@ where
                         a[i * kept + j] -= s;
                     }
                 }
-                (block_cond, kink_schur_abs) = block_condition_number(&a, kept)?;
+                let (cond_n, smallest_n) = block_condition_number(&a, kept)?;
+                (cond, kink_schur_abs, smallest) = (cond_n, smallest_n, smallest_n);
             }
             None
         }
+    };
+    let amplification = if kept == 0 {
+        1.0
+    } else {
+        block_amplification(cond, smallest, problem.omega_max)
     };
     /// Empty-product identity for r == dim; the d = 1 Dirichlet sector needs it.
     const EMPTY_LOG_DETERMINANT: f64 = 0.0;
@@ -3422,7 +3473,7 @@ where
                 "the matched Wronskian lost a nonzero direction",
             ));
         }
-        magnitude.ln()
+        logarithm(magnitude)
     } else if problem.precise {
         log_abs_det_precise(a, kept)?
     } else {
@@ -3440,14 +3491,16 @@ where
         TwoFloat::from(log_product)
     };
     charge_removal_roundoff(prop, roundoff_matrix.as_deref(), kept)?;
-    Ok((
-        ln_f + ln_b
+    Ok(SectorLogDet {
+        value: ln_f
+            + ln_b
             + ln_sigma
             + TwoFloat::from(modes.log_ratio(dim)? + problem.free as f64 * half.ln()),
-        state_out,
-        block_cond,
+        state: state_out,
+        cond,
         kink_schur_abs,
-    ))
+        amplification,
+    })
 }
 
 fn matched_sector_log_det<X>(
@@ -3581,7 +3634,7 @@ where
                 "the matched Wronskian lost a nonzero direction",
             ));
         }
-        magnitude.ln()
+        logarithm(magnitude)
     } else if problem.precise {
         log_abs_det_precise(a, kept)?
     } else {
@@ -3948,9 +4001,13 @@ where
             });
         }
         if previous.is_some() && gap.partial_cmp(&last_gap) != Some(std::cmp::Ordering::Less) {
-            return Err(SiError::runtime(format!(
-                "the log-domain sector refinement stopped converging at level {level}: gap {gap:.3e} after {last_gap:.3e}"
-            )));
+            return Err(SiError::sector(SectorRefusal::Stalled {
+                level,
+                gap,
+                previous: last_gap,
+                roundoff: None,
+                tol,
+            }));
         }
         if previous.is_some() {
             last_gap = gap;
@@ -4217,7 +4274,7 @@ fn schur_estimate(
     propagated: f64,
     extra: f64,
 ) -> Result<FjSchur, SiError> {
-    let value = precise(numerator / denominator);
+    let value = precise(quotient(numerator, denominator));
     if !value.is_finite() {
         return Err(SiError::runtime(
             "Fairgrieve-Jepson kink Schur complement was not finite",
@@ -5079,6 +5136,17 @@ enum DiagonalStep {
     Stall,
 }
 
+/// What a gap says once the rounding error of the extrapolants is known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FloorStep {
+    /// The newest extrapolant is certified, to this bar.
+    Certify { bar: f64 },
+    /// The gaps are rounding, on fewer levels than a certificate needs.
+    Refine,
+    /// Nothing certifies the gap, and rounding does not explain it.
+    Above,
+}
+
 impl DiagonalGaps {
     /// The periodic sector determinant waits for [`CERTIFYING_RATIOS`] ratios.
     fn new() -> Self {
@@ -5182,7 +5250,9 @@ impl DiagonalGaps {
         }
         if 0.5 * gap <= tol && self.previous.len() >= CERTIFYING_RATIOS {
             match diagonal_gap_floor(&self.previous) {
-                None => return DiagonalStep::NonFinite,
+                // A gap of exactly zero lies behind: no series predicts the
+                // next one.
+                None => return DiagonalStep::Unbounded { floor: self.last },
                 Some(floor) if gap < floor => {
                     self.confirming = true;
                     self.last = gap;
@@ -5206,6 +5276,67 @@ impl DiagonalGaps {
         self.last = gap;
         self.previous.push(gap);
         DiagonalStep::Continue
+    }
+
+    /// Judge the `step` that [`DiagonalGaps::observe`] made of `gap` by the
+    /// rounding error `F` of the extrapolants, `roundoff`.
+    ///
+    /// The extrapolant of level `k` is `T + E_k + ρ_k` with the truncation
+    /// `E_k` and `|ρ_k| ≤ F`, so a gap is the step `|E_k − E_{k−1}|` to within
+    /// `2F`. With a contraction `q` of the steps the truncation left is
+    ///
+    /// ```text
+    /// |E_k| ≤ (gap + 2F) q / (1 − q).
+    /// ```
+    ///
+    /// The error of the determinant's logarithm is `|E_k| + F` and that of the
+    /// ratio half of it, so the larger of the two is a bar.
+    ///
+    /// A certified gap brings its own `q`. Two gaps in a row inside `2F` show
+    /// nothing but `ρ`, and further levels only sample it again: `q` is then
+    /// the largest of the last [`CERTIFYING_RATIOS`] contractions that started
+    /// above `2F`. A table that got there in fewer steps is charged no less
+    /// than `((k − 1)/k)²`, the contraction of the second-order rule without
+    /// any extrapolation, and is not decided before it has shown as many steps
+    /// as any other certificate needs.
+    fn beside_rounding(&mut self, step: DiagonalStep, gap: f64, roundoff: f64) -> FloorStep {
+        let noise = 2.0 * roundoff;
+        let left = |q: f64| (gap + noise) * q / (1.0 - q);
+        if let DiagonalStep::Certify { bar, .. } = step {
+            let tail = certified_contraction_ratio(&self.previous, gap).map_or(f64::INFINITY, left);
+            return FloorStep::Certify {
+                bar: bar.max(tail).max(roundoff),
+            };
+        }
+        if !(gap <= noise && self.last <= noise) {
+            return FloorStep::Above;
+        }
+        self.last = gap;
+        self.previous.push(gap);
+        if self.previous.len() <= CERTIFYING_RATIOS {
+            return FloorStep::Refine;
+        }
+        let level = (self.previous.len() + 1) as f64;
+        let contractions: Vec<f64> = self
+            .previous
+            .windows(2)
+            .rev()
+            .filter(|pair| pair[0] > noise)
+            .take(CERTIFYING_RATIOS)
+            .map(|pair| pair[1] / pair[0])
+            .collect();
+        let slowest = if contractions.len() < CERTIFYING_RATIOS {
+            ((level - 1.0) / level).powi(2)
+        } else {
+            0.0
+        };
+        let q = contractions.into_iter().fold(slowest, f64::max);
+        if !(q < 1.0) {
+            return FloorStep::Above;
+        }
+        FloorStep::Certify {
+            bar: left(q).max(roundoff),
+        }
     }
 }
 
@@ -5370,18 +5501,11 @@ fn held_contraction_ratio(previous: &[f64], held: usize, latest: f64) -> Option<
     Some(ratio)
 }
 
-/// Bar stored on a certified gap.
-///
-/// The geometric tail has to fit before this is called. Half `gap` is the
-/// error of the previous extrapolant, and several callers treat the stored
-/// bar as that noise. The stored bar is the tail when the tail is larger,
-/// and half the gap when the half is larger, so the certificate never
-/// quotes a remainder below the tail.
 /// Rounding floor of the extrapolated log-determinant: unit roundoff times
-/// the condition number of the sector products plus the magnitude of the
-/// value, amplified by the Lebesgue constant `Σ|ℓᵢ(0)|` of the polynomial
-/// extrapolation in `h²` through `nodes`.
-fn extrapolation_roundoff_floor(nodes: &[f64], cond: f64, value: f64) -> f64 {
+/// the larger [`block_amplification`] of the two sectors plus the magnitude
+/// of the value, amplified by the Lebesgue constant `Σ|ℓᵢ(0)|` of the
+/// polynomial extrapolation in `h²` through `nodes`.
+fn extrapolation_roundoff_floor(nodes: &[f64], amplification: f64, value: f64) -> f64 {
     let mut lebesgue = 0.0;
     for (i, &hi) in nodes.iter().enumerate() {
         let mut weight = 1.0_f64;
@@ -5392,9 +5516,16 @@ fn extrapolation_roundoff_floor(nodes: &[f64], cond: f64, value: f64) -> f64 {
         }
         lebesgue += weight.abs();
     }
-    f64::EPSILON * lebesgue * (cond.max(1.0) + value.abs())
+    f64::EPSILON * lebesgue * (amplification.max(1.0) + value.abs())
 }
 
+/// Bar stored on a certified gap.
+///
+/// The geometric tail has to fit before this is called. Half `gap` is the
+/// error of the previous extrapolant, and several callers treat the stored
+/// bar as that noise. The stored bar is the tail when the tail is larger,
+/// and half the gap when the half is larger, so the certificate never
+/// quotes a remainder below the tail.
 fn advertised_gap_bar(tail: f64, gap: f64) -> f64 {
     let half = 0.5 * gap;
     if tail > half {
@@ -5496,10 +5627,11 @@ where
         let coarse = base_coarse
             .checked_mul(scale)
             .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
+        let place = problem.tau_star / half * coarse as f64;
         let n_star = if quarter_reflection.is_some() {
             coarse / 2
         } else {
-            (problem.tau_star / half * coarse as f64).round() as usize
+            place.round() as usize
         };
         if n_star == 0 || n_star >= coarse {
             return Err(SiError::value(format!(
@@ -5507,21 +5639,30 @@ where
                 problem.tau_star
             )));
         }
+        // The zero modes are given at `τ*`. Every level matches at the same
+        // time, so an offset between the two is an error that no gap shows.
+        // A caller's node and `place` are four roundings apart at most.
+        let modes = problem.dirichlet.count + problem.neumann.count;
+        if modes > 0 && (place - n_star as f64).abs() > 4.0 * f64::EPSILON * place {
+            return Err(SiError::value(format!(
+                "the zero modes are given at {:.6e}, which is no node of the {coarse}-panel half period",
+                problem.tau_star
+            )));
+        }
         let mut h2: Vec<TwoFloat> = Vec::new();
         let mut table: Vec<TwoFloat> = Vec::new();
         let mut gaps = DiagonalGaps::new();
         let mut level = 0usize;
-        let unbounded = 'levels: loop {
+        let refusal = 'levels: loop {
             level += 1;
             // The diagonal gap bounds the coarser rows. The column term added
             // to it is only the matched pair at this level.
             prop.ln_bar = 0.0;
             let n_steps = coarse * level;
             let star = n_star * level;
-            let (ln_b, shift, dirichlet_cond, _) = sector_log_det(&mut prop, n_steps, star, None)?;
-            let (ln_c, _, neumann_cond, kink_schur_abs) =
-                sector_log_det(&mut prop, n_steps, star, shift.as_ref())?;
-            let value = ln_b + ln_c;
+            let odd = sector_log_det(&mut prop, n_steps, star, None)?;
+            let even = sector_log_det(&mut prop, n_steps, star, odd.state.as_ref())?;
+            let value = odd.value + even.value;
             if !precise(value).is_finite() {
                 return Err(SiError::runtime("a sector determinant was not finite"));
             }
@@ -5532,7 +5673,8 @@ where
             table.push(value);
             let top = table.len() - 1;
             for i in (0..top).rev() {
-                table[i] = table[i + 1] + (table[i + 1] - table[i]) * h2[top] / (h2[i] - h2[top]);
+                let correction = (table[i + 1] - table[i]) * h2[top];
+                table[i] = table[i + 1] + quotient(correction, h2[i] - h2[top]);
             }
             if let Some(previous) = previous {
                 // The gap between successive diagonal extrapolants is the error
@@ -5542,120 +5684,91 @@ where
                 // coarse levels sit outside the asymptotic range, ω h near the
                 // radius of Störmer's series, and both carry the same error.
                 let gap = precise((table[0] - previous).abs());
-                eprintln!(
-                    "sector determinant level {level}: {n_steps} panels, extrapolant {:.12e}, gap {gap:.3e}, cond {dirichlet_cond:.3e}/{neumann_cond:.3e}",
-                    precise(table[0])
+                let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
+                let roundoff = extrapolation_roundoff_floor(
+                    &nodes,
+                    odd.amplification.max(even.amplification),
+                    precise(table[0]),
                 );
+                eprintln!(
+                    "sector determinant level {level}: {n_steps} panels, extrapolant {:.12e}, gap {gap:.3e}, rounding {roundoff:.3e}, cond {:.3e}/{:.3e}",
+                    precise(table[0]),
+                    odd.cond,
+                    even.cond
+                );
+                // A diagnostic that is not finite prices nothing.
+                let roundoff = [odd.cond, even.cond, even.kink_schur_abs, roundoff]
+                    .iter()
+                    .all(|value| value.is_finite())
+                    .then_some(roundoff);
+                let before = gaps.last;
                 let step = gaps.observe(gap, tol, level);
-                match step {
-                    DiagonalStep::Certify {
-                        bar,
-                        level: certified,
-                    } => {
-                        let raw = -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
-                            + problem.removed as f64 * problem.beta.ln();
-                        if !dirichlet_cond.is_finite() {
-                            return Err(SiError::runtime(
-                                "a Störmer sector diagnostic was not finite",
-                            ));
-                        }
-                        if !neumann_cond.is_finite() {
-                            return Err(SiError::runtime(
-                                "a Störmer sector diagnostic was not finite",
-                            ));
-                        }
-                        if !kink_schur_abs.is_finite() {
-                            return Err(SiError::runtime(
-                                "a Störmer sector diagnostic was not finite",
-                            ));
-                        }
-                        let bar = summed_sector_bar(bar, prop.ln_bar)?;
-                        return Ok(SectorDet {
-                            raw,
-                            bar,
-                            products: prop.products,
-                            levels: certified,
-                            coarse_steps: coarse,
-                            dirichlet_cond: Some(dirichlet_cond),
-                            neumann_cond: Some(neumann_cond),
-                            kink_schur_abs: Some(kink_schur_abs),
-                        });
+                let bar = match step {
+                    DiagonalStep::Continue => continue,
+                    DiagonalStep::NonFinite => {
+                        return Err(SiError::sector(SectorRefusal::NonFiniteGap { level }));
                     }
                     DiagonalStep::CertifyHeld { .. } | DiagonalStep::Hold => {
                         return Err(SiError::runtime(
                             "the periodic sector determinant does not hold an early gap",
                         ));
                     }
-                    DiagonalStep::NonFinite => {
-                        return Err(SiError::sector(SectorRefusal::NonFiniteGap { level }));
+                    DiagonalStep::Certify { .. } if roundoff.is_none() => {
+                        return Err(SiError::runtime(
+                            "a Störmer sector diagnostic was not finite",
+                        ));
                     }
-                    DiagonalStep::Unbounded { .. } | DiagonalStep::Stall => {
-                        // A gap that rises, or falls off the geometric
-                        // series, is rounding once both it and the gap
-                        // before it sit under the floor that the
-                        // conditioning of the sector products and the
-                        // extrapolation weights set. Below `tol` nothing more
-                        // is needed; above it, double precision cannot do
-                        // better, so the extrapolant is certified with the
-                        // floor as its bar as long as that floor stays inside
-                        // the rate certification bar. A larger floor marks a
-                        // near-singular block, which refines the grid.
-                        let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
-                        let roundoff = extrapolation_roundoff_floor(
-                            &nodes,
-                            dirichlet_cond.max(neumann_cond),
-                            precise(table[0]),
-                        );
-                        if roundoff <= tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR)
-                            && gap <= roundoff
-                            && gaps.last <= roundoff
-                            && dirichlet_cond.is_finite()
-                            && neumann_cond.is_finite()
-                            && kink_schur_abs.is_finite()
-                        {
-                            eprintln!(
-                                "sector determinant level {level}: gap {gap:.3e} after {:.3e} under the roundoff floor {roundoff:.3e}",
-                                gaps.last
-                            );
-                            let raw = -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
-                                + problem.removed as f64 * problem.beta.ln();
-                            let bar = summed_sector_bar(roundoff, prop.ln_bar)?;
-                            return Ok(SectorDet {
-                                raw,
-                                bar,
-                                products: prop.products,
-                                levels: level,
-                                coarse_steps: coarse,
-                                dirichlet_cond: Some(dirichlet_cond),
-                                neumann_cond: Some(neumann_cond),
-                                kink_schur_abs: Some(kink_schur_abs),
-                            });
+                    DiagonalStep::Certify { .. }
+                    | DiagonalStep::Unbounded { .. }
+                    | DiagonalStep::Stall => {
+                        match roundoff.map(|roundoff| gaps.beside_rounding(step, gap, roundoff)) {
+                            Some(FloorStep::Refine) => continue,
+                            Some(FloorStep::Certify { bar }) => Some(bar),
+                            Some(FloorStep::Above) | None => None,
                         }
-                        if let DiagonalStep::Unbounded { floor } = step {
-                            break 'levels (level, gap, floor);
-                        }
-                        return Err(SiError::runtime(format!(
-                            "the sector extrapolation stopped converging at level {level}: gap {gap:.3e} after {:.3e}, roundoff floor {roundoff:.3e}, tolerance {tol:.3e}",
-                            gaps.last
-                        )));
                     }
-                    DiagonalStep::Continue => {}
+                };
+                // Double precision need not reach `tol`. The bar then says so,
+                // as long as a rate may carry it.
+                let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+                if let Some(bar) = bar.filter(|bar| *bar <= limit) {
+                    return Ok(SectorDet {
+                        raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
+                            + problem.removed as f64 * problem.beta.ln(),
+                        bar: summed_sector_bar(bar, prop.ln_bar)?,
+                        products: prop.products,
+                        levels: level,
+                        coarse_steps: coarse,
+                        dirichlet_cond: Some(odd.cond),
+                        neumann_cond: Some(even.cond),
+                        kink_schur_abs: Some(even.kink_schur_abs),
+                    });
                 }
+                break 'levels match step {
+                    DiagonalStep::Unbounded { floor } if bar.is_none() => {
+                        SectorRefusal::UnboundedGap { level, gap, floor }
+                    }
+                    // A gap that grew, or a converged table on blocks so close
+                    // to singular that its rounding is more than a rate may
+                    // carry.
+                    _ => SectorRefusal::Stalled {
+                        level,
+                        gap,
+                        previous: before,
+                        roundoff,
+                        tol,
+                    },
+                };
             }
         };
-        let (level, gap, floor) = unbounded;
         if doubling >= options.unbounded_grid_doublings {
-            return Err(SiError::sector(SectorRefusal::UnboundedGap {
-                level,
-                gap,
-                floor,
-            }));
+            return Err(SiError::sector(refusal));
         }
         doubling += 1;
         let next = coarse
             .checked_mul(2)
             .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
-        eprintln!("sector determinant: uncertified tail at {coarse} panels, doubling to {next}");
+        eprintln!("sector determinant: uncertified table at {coarse} panels, doubling to {next}");
     }
 }
 
@@ -6404,6 +6517,109 @@ mod tests {
     #[test]
     fn a_repeated_gap_stalls() {
         assert!(matches!(drive(&[1.0, 1.0], 5.0e-5), DiagonalStep::Stall));
+    }
+
+    /// Drives a table whose extrapolants round by up to `roundoff` until it is
+    /// decided, as the sector determinant does. Returns the bar, or `None`
+    /// where the table is refused.
+    fn bar_beside_rounding(
+        gaps: impl IntoIterator<Item = f64>,
+        roundoff: f64,
+        tol: f64,
+    ) -> Option<f64> {
+        let mut watch = DiagonalGaps::new();
+        for (i, gap) in gaps.into_iter().enumerate() {
+            let step = watch.observe(gap, tol, i + 2);
+            if matches!(step, DiagonalStep::Continue) {
+                continue;
+            }
+            match watch.beside_rounding(step, gap, roundoff) {
+                FloorStep::Refine => {}
+                FloorStep::Certify { bar } => return Some(bar),
+                FloorStep::Above => return None,
+            }
+        }
+        panic!("the table was never decided")
+    }
+
+    #[test]
+    fn a_table_at_its_rounding_floor_is_certified_with_a_bar_that_covers_it() {
+        // A contraction by ten from level to level leaves less than the floor.
+        let fast = [5e-3, 6e-4, 6e-5, 6e-6, 4e-7, 1.6e-7, 2.5e-7];
+        assert_eq!(bar_beside_rounding(fast, 1.8e-6, 1e-9), Some(1.8e-6));
+        // By 0.6, the levels to come may still move three quarters of `gap + 2F`.
+        let slow = (0..).map(|k| 1e-3 * 0.6_f64.powi(k)).take(12);
+        let floor = 5e-6;
+        let newest = 4e-6;
+        let bar = bar_beside_rounding(slow.chain([3e-6, newest]), floor, 1e-9).expect("a bar");
+        assert!(
+            (bar - 1.5 * (newest + 2.0 * floor)).abs() < 1e-12,
+            "{bar:e}"
+        );
+        // One contraction is no rate. The table is watched for as long as any
+        // other and charged that of the rule without extrapolation.
+        let one = [1e-7, 1e-13, 3e-13, 2e-13, 4e-13];
+        let bar = bar_beside_rounding(one, 1e-12, 1e-16).expect("a bar");
+        let second_order = (5.0_f64 / 6.0).powi(2);
+        let tail = 2.4e-12 * second_order / (1.0 - second_order);
+        assert!((bar - tail).abs() < 1e-24, "{bar:e} {tail:e}");
+        assert!(bar_beside_rounding([0.0, 0.0, 0.0, 0.0], 1e-15, 1e-9).expect("a bar") > 1e-15);
+        // Gaps that contract inside the floor by chance are no better than it.
+        let chance = [1e-3, 1e-9, 1e-10, 1e-11];
+        assert_eq!(bar_beside_rounding(chance, 1e-8, 1e-4), Some(1e-8));
+        // A certified gap may be short of the step it shows by the floor too.
+        let near = [1e-3, 5e-4, 2.5e-4, 1.25e-4];
+        let bar = bar_beside_rounding(near, 5e-5, 1e-3).expect("a bar");
+        assert!((bar - (1.25e-4 + 1e-4)).abs() < 1e-15, "{bar:e}");
+    }
+
+    #[test]
+    fn a_gap_that_rounding_does_not_explain_is_not_a_certificate() {
+        let floor = 1e-6;
+        for (gaps, tol) in [
+            (vec![1e-2, 1e-3, 2.1e-6, 2.2e-6], 1e-9),
+            (vec![1e-2, 1e-3, 1.5e-6, 2.2e-6], 1e-9),
+            (vec![1e-2, 1e-3, 1e-4, 2.2e-6, 2.3e-6], 1e-5),
+            (vec![1.25, 1.6], 5e-5),
+        ] {
+            assert_eq!(
+                bar_beside_rounding(gaps.clone(), floor, tol),
+                None,
+                "{gaps:?}"
+            );
+        }
+    }
+
+    /// Tables with a known truncation `±qᵏ` and a rounding that no pattern of
+    /// the levels predicts, at tolerances on both sides of the floor.
+    #[test]
+    fn the_bar_beside_rounding_covers_the_error_of_a_known_series() {
+        let floor = 1e-7;
+        for q in [0.01_f64, 0.1, 0.3, 0.5, 0.7] {
+            let (mut certified, mut worst) = (0, 0.0_f64);
+            for seed in 0..400 {
+                let sign = if seed % 2 == 0 { 1.0 } else { -1.0 };
+                let error = |k: usize| {
+                    let phase = (12.9898 * k as f64 + 78.233 * f64::from(seed)).sin() * 43_758.545;
+                    (sign * q).powi(k as i32) + floor * (2.0 * (phase - phase.floor()) - 1.0)
+                };
+                let tol = floor * [1e-3, 0.3, 3.0, 100.0][seed as usize / 2 % 4];
+                let mut newest = 1;
+                let gaps = (2..200).map(|k| {
+                    newest = k;
+                    (error(k) - error(k - 1)).abs()
+                });
+                if let Some(bar) = bar_beside_rounding(gaps, floor, tol) {
+                    // The ratio carries half of the logarithm's error.
+                    let covered = 0.5 * error(newest).abs() / bar;
+                    assert!(covered <= 1.0, "q {q} seed {seed}: {covered}");
+                    (certified, worst) = (certified + 1, worst.max(covered));
+                }
+            }
+            // Slow contractions meet the rounding error early and are mostly
+            // refused.
+            assert!(certified > 50 && worst > 0.1, "q {q}: {certified} {worst}");
+        }
     }
 
     /// The early hold is only for the first stored contraction. Once two
@@ -7648,175 +7864,6 @@ mod tests {
         }
     }
 
-    /// Hill ratio of `y'' = ω² y` from the documented two-step rule.
-    ///
-    /// The sector leg is the half period `β/2`. `y_{n+1} = 2 y_n − y_{n−1} + h² ω² y_n`,
-    /// started from `y_1 = y_0 + h y'_0 + h²/2 ω² y_0`, with the central end
-    /// velocity `(y_{N+1} − y_{N−1}) / (2h)`. Neville extrapolation in `h²`
-    /// does not call the sector determinant. The scalar ratio is
-    /// `−½ (ln 4 + ln|B| + ln|C|)`, which is `−ln(2 sinh(βω/2))`.
-    fn independent_stormer_oscillator_ratio(beta: f64, omega: f64) -> f64 {
-        let half = 0.5 * beta;
-        fn endpoint(y0: f64, p0: f64, omega: f64, steps: usize, half: f64) -> (f64, f64) {
-            let h = half / steps as f64;
-            let curvature = omega * omega;
-            let mut prev = y0;
-            let mut y = y0 + h * p0 + 0.5 * h * h * curvature * y0;
-            let mut p = p0;
-            for n in 1..=steps {
-                let next = 2.0 * y - prev + h * h * curvature * y;
-                if n == steps {
-                    p = (next - prev) / (2.0 * h);
-                } else {
-                    prev = y;
-                    y = next;
-                }
-            }
-            (y, p)
-        }
-        let mut h2 = Vec::new();
-        let mut table = Vec::new();
-        for level in 1..=8 {
-            let steps = 16 * level;
-            let (dirichlet, _) = endpoint(0.0, 1.0, omega, steps, half);
-            let (_, neumann_velocity) = endpoint(1.0, 0.0, omega, steps, half);
-            let h = half / steps as f64;
-            h2.push(h * h);
-            table.push(dirichlet.abs().ln() + neumann_velocity.abs().ln());
-            let top = table.len() - 1;
-            for i in (0..top).rev() {
-                table[i] = table[i + 1] + (table[i + 1] - table[i]) * h2[top] / (h2[i] - h2[top]);
-            }
-        }
-        -0.5 * (4.0_f64.ln() + table[0])
-    }
-
-    /// Default-route ratio for the separable kink, from the two-step rule alone.
-    ///
-    /// The curvature is diagonal: the kink factor
-    /// `(sin θ + 9 s sin 3θ) / (sin θ + s sin 3θ)` with `θ = κτ`, and a constant
-    /// oscillator `ω²`. Each leg normalises consecutive positions and, at the
-    /// end, the central velocity. The kink coordinate is removed with
-    /// `ln ∫ψ² − ln(ψ² + ψ′²)` at the node. Neville's `h²` table does not call
-    /// [`sector_ratio_with_options`]. Position orthonormalisation moves the
-    /// converged value off the phase-space Gel'fand–Yaglom number.
-    fn independent_default_stormer_ratio(beta: f64, shape: f64, omega: f64, kappa: f64) -> f64 {
-        let half = 0.5 * beta;
-        let coarse = (std::f64::consts::PI * half).ceil() as usize;
-        let tau_star = 0.5 * half;
-        let n_star_base = (tau_star / half * coarse as f64).round() as usize;
-        let theta = kappa * tau_star;
-        let psi = theta.sin() + shape * (3.0 * theta).sin();
-        let psi_dot = kappa * (theta.cos() + 3.0 * shape * (3.0 * theta).cos());
-        let norm = 0.5 * half * (1.0 + shape * shape);
-        let gram = psi * psi + psi_dot * psi_dot;
-        let log_ratio = norm.ln() - gram.ln();
-        let kink_curvature = |tau: f64| {
-            let theta = kappa * tau;
-            let sine = theta.sin();
-            let sine3 = (3.0 * theta).sin();
-            let factor = if sine == 0.0 && sine3 == 0.0 {
-                (1.0 + 27.0 * shape) / (1.0 + 3.0 * shape)
-            } else {
-                (sine + 9.0 * shape * sine3) / (sine + shape * sine3)
-            };
-            -kappa * kappa * factor
-        };
-        let oscillator = omega * omega;
-        let leg = |tau0: f64,
-                   h: f64,
-                   steps: usize,
-                   mut y0: f64,
-                   p0: f64,
-                   curvature_at: f64,
-                   varying: bool,
-                   dirichlet: bool|
-         -> (f64, f64, f64) {
-            let force = |tau: f64, y: f64| {
-                let curvature = if varying {
-                    kink_curvature(tau)
-                } else {
-                    curvature_at
-                };
-                curvature * y
-            };
-            let f0 = if dirichlet { 0.0 } else { force(tau0, y0) };
-            let mut prev = y0;
-            let mut cur = y0 + h * p0 + 0.5 * h * h * f0;
-            let mut log_det = 0.0;
-            let normalise = |left: &mut f64, right: &mut f64, log_det: &mut f64| {
-                let norm = (*left * *left + *right * *right).sqrt();
-                *log_det += norm.ln();
-                *left /= norm;
-                *right /= norm;
-            };
-            normalise(&mut prev, &mut cur, &mut log_det);
-            let mut next = cur;
-            for n in 1..=steps {
-                let tau = tau0 + h * n as f64;
-                next = 2.0 * cur - prev + h * h * force(tau, cur);
-                if n < steps {
-                    prev = cur;
-                    cur = next;
-                    normalise(&mut prev, &mut cur, &mut log_det);
-                }
-            }
-            y0 = cur;
-            let mut velocity = (next - prev) / (2.0 * h);
-            normalise(&mut y0, &mut velocity, &mut log_det);
-            (y0, velocity, log_det)
-        };
-        let mut h2 = Vec::new();
-        let mut table = Vec::new();
-        for level in 1..=8 {
-            let n_steps = coarse * level;
-            let n_star = n_star_base * level;
-            let h = half / n_steps as f64;
-            let mut dirichlet_log = log_ratio;
-            let mut neumann_log = 0.0;
-            for (varying, removed) in [(true, true), (false, false)] {
-                let (yf, pf, ln_f) = leg(0.0, h, n_star, 0.0, 1.0, oscillator, varying, true);
-                let (yb, pb, ln_b) = leg(
-                    half,
-                    -h,
-                    n_steps - n_star,
-                    0.0,
-                    -1.0,
-                    oscillator,
-                    varying,
-                    true,
-                );
-                let wronskian = yf * pb - pf * yb;
-                if removed {
-                    dirichlet_log += ln_f + ln_b;
-                } else {
-                    dirichlet_log += ln_f + ln_b + wronskian.abs().ln();
-                }
-                let (yf, pf, ln_f) = leg(0.0, h, n_star, 1.0, 0.0, oscillator, varying, false);
-                let (yb, pb, ln_b) = leg(
-                    half,
-                    -h,
-                    n_steps - n_star,
-                    1.0,
-                    0.0,
-                    oscillator,
-                    varying,
-                    false,
-                );
-                let wronskian = yf * pb - pf * yb;
-                neumann_log += ln_f + ln_b + wronskian.abs().ln();
-            }
-            let value = dirichlet_log + neumann_log;
-            h2.push(h * h);
-            table.push(value);
-            let top = table.len() - 1;
-            for i in (0..top).rev() {
-                table[i] = table[i + 1] + (table[i + 1] - table[i]) * h2[top] / (h2[i] - h2[top]);
-            }
-        }
-        -0.5 * (2.0 * 4.0_f64.ln() + table[0]) + beta.ln()
-    }
-
     #[test]
     fn fairgrieve_jepson_agrees_with_the_harmonic_ratio_across_integrators() {
         let beta = 4.0;
@@ -7858,7 +7905,8 @@ mod tests {
             orbit_at: |tau: f64| Ok(vec![tau, 0.0]),
             tau_star,
             // The kernel curvature peaks at frequency π, above the oscillator.
-            omega_max: std::f64::consts::PI,
+            // The next whole number puts the match time on a node.
+            omega_max: 4.0,
             dirichlet: kink(),
             neumann: SectorModes::none(),
             removed: 1,
@@ -7888,32 +7936,12 @@ mod tests {
                 options.with_fairgrieve_jepson(true),
             )
             .unwrap_or_else(|err| panic!("{integrator:?}: {err}"));
-            // Phase-space rules reach the Gel'fand–Yaglom value inside their
-            // extrapolation bar. Störmer two-step is the production default.
-            // Position orthonormalisation shifts that limit, so the reference
-            // is a separate two-step table, not `exact`. Tolerance 1e-8.
-            if integrator == SymplecticIntegrator::StormerTwoStep {
-                let transverse = independent_stormer_oscillator_ratio(beta, omega);
-                let harmonic = -crate::spectral::log_two_sinh(0.5 * beta * omega).unwrap();
-                assert!(
-                    (transverse - harmonic).abs() <= 1.0e-8,
-                    "independent Störmer transverse {transverse} closed form {harmonic}"
-                );
-                let reference = independent_default_stormer_ratio(beta, shape, omega, kappa);
-                assert!(
-                    (got.raw - reference).abs() <= 1.0e-8,
-                    "{integrator:?}: raw {} reference {reference} bar {}",
-                    got.raw,
-                    got.bar
-                );
-            } else {
-                assert!(
-                    (got.raw - exact).abs() <= got.bar,
-                    "{integrator:?}: raw {} exact {exact} bar {}",
-                    got.raw,
-                    got.bar
-                );
-            }
+            assert!(
+                (got.raw - exact).abs() <= got.bar,
+                "{integrator:?}: raw {} exact {exact} bar {}",
+                got.raw,
+                got.bar
+            );
             let dirichlet = got
                 .dirichlet_cond
                 .expect("the Störmer path records a Dirichlet condition");
@@ -7950,14 +7978,12 @@ mod tests {
                 plain_neumann > 1.0,
                 "{integrator:?}: removal Neumann condition {plain_neumann}"
             );
-            if integrator != SymplecticIntegrator::StormerTwoStep {
-                assert!(
-                    (plain.raw - exact).abs() <= plain.bar,
-                    "{integrator:?} removal: raw {} exact {exact} bar {}",
-                    plain.raw,
-                    plain.bar
-                );
-            }
+            assert!(
+                (plain.raw - exact).abs() <= plain.bar,
+                "{integrator:?} removal: raw {} exact {exact} bar {}",
+                plain.raw,
+                plain.bar
+            );
         }
     }
 
@@ -9015,42 +9041,53 @@ mod tests {
             .collect()
     }
 
-    fn pin_schur(label: &str, got: &FjSchur, value_bits: u64, error_bits: u64, exact_radius: bool) {
-        assert_eq!(
-            got.value.to_bits(),
-            value_bits,
-            "{label} value {:.17e} bits {:#x}",
+    /// One nodal quotient in 50-digit arithmetic: the same binary64 data, frames
+    /// by Gram–Schmidt and blocks by the definitions above
+    /// [`fj_grid_kink_schur`].
+    struct ExactSchur {
+        value: f64,
+        /// The enclosure of [`schur_estimate`] without its last term, the
+        /// rounding of the quotient.
+        radius: f64,
+        /// Order and condition number of the block that borders the kink.
+        border: (usize, f64),
+    }
+
+    /// Compare a quotient and its enclosure with exact arithmetic.
+    ///
+    /// *Value.* Everything before the last division carries two words, so the
+    /// numerator and the denominator are exact to the operation count times
+    /// `2⁻¹⁰⁴`, far below the last place of a binary64. The quotient is then
+    /// rounded once, and so is the decimal reference, by half a last place
+    /// each: together at most `ε |value|`.
+    ///
+    /// *Radius.* It is built from nonnegative numbers by at most `32 dim³`
+    /// sums, products and quotients, which leaves a relative error of `γ` of
+    /// that count. The one difference in it is the lower bound on the smallest
+    /// singular value of the border, `σ_min − γ_{32 n²} ‖M₀₀‖_F`. The
+    /// decomposition may move `σ_min` by its backward error, the subtracted
+    /// term itself, hence by a fraction `√n κ(M₀₀) γ_{32 n²}`. The rounding of
+    /// the quotient adds up to half a last place of the value.
+    fn assert_schur(label: &str, got: &FjSchur, dim: usize, exact: ExactSchur) {
+        let miss = (got.value - exact.value).abs();
+        assert!(
+            miss <= f64::EPSILON * exact.value.abs() && miss <= got.abs_error,
+            "{label} value {:e} against {:e}",
             got.value,
-            got.value.to_bits()
+            exact.value
         );
-        // `error_bits` is the OpenBLAS directed-rounding radius. Exact
-        // equality is the pin wherever Netlib reproduces that word (0 ulps
-        // on dim1, dim3, dim2-r1, and dim2). dim4-rot is the exception:
-        // Netlib's directed radius is `0x3d89_c9ca_4822_6b48`, three ulps
-        // above the OpenBLAS pin `0x3d89_c9ca_4822_6b45`. Three is that
-        // exact gap, so the window is three rather than four. It is
-        // one-sided (`got >= pin` and `got - pin <= 3`). Round-to-nearest
-        // sits eight ulps below the pin on OpenBLAS and four below it on
-        // Netlib; a symmetric eight-ulp check would accept those words.
-        if exact_radius {
-            assert_eq!(
-                got.abs_error.to_bits(),
-                error_bits,
-                "{label} radius {:.17e} bits {:#x}",
-                got.abs_error,
-                got.abs_error.to_bits()
-            );
-        } else {
-            let got_bits = got.abs_error.to_bits();
-            let gap = got_bits.wrapping_sub(error_bits);
-            assert!(
-                got_bits >= error_bits && gap <= 3,
-                "{label} radius {:.17e} bits {:#x} pin {:#x} one-sided gap {gap} ulps",
-                got.abs_error,
-                got_bits,
-                error_bits
-            );
-        }
+        let (n, condition) = exact.border;
+        let share = rounding_gamma(32 * dim.pow(3)).expect("few operations")
+            + (n as f64).sqrt() * condition * rounding_gamma(32 * n * n).expect("few operations");
+        let excess = got.abs_error - exact.radius;
+        assert!(
+            excess >= -share * exact.radius
+                && excess <= share * exact.radius + 0.5 * f64::EPSILON * exact.value.abs(),
+            "{label} radius {:e} against {:e}, relative {:e}",
+            got.abs_error,
+            exact.radius,
+            excess / exact.radius
+        );
     }
 
     /// One-dimensional nodal quotient of the drift–kick–drift map.
@@ -9098,7 +9135,7 @@ mod tests {
     }
 
     #[test]
-    fn fj_grid_kink_schur_pins_curved_transverse_and_rotational_quotients() {
+    fn fj_grid_kink_schur_agrees_with_curved_quotients_in_fifty_digits() {
         let one = fj_grid_kink_schur(
             &[0.25, 0.5],
             &[vec![0.4], vec![-0.2]],
@@ -9109,12 +9146,15 @@ mod tests {
             None,
         )
         .expect("one-mode curved Schur");
-        pin_schur(
+        assert_schur(
             "dim1",
             &one,
-            0xbfdf_8fd4_9109_96b8,
-            0x3d22_b3e8_d113_0d0a,
-            true,
+            1,
+            ExactSchur {
+                value: -0.493_153_707_159_176_45,
+                radius: 3.321_579_831_580_434e-14,
+                border: (0, 1.0),
+            },
         );
         let oracle = independent_one_mode_node_quotient(&[0.25, 0.5], &[0.4, -0.2]);
         assert!(
@@ -9137,12 +9177,15 @@ mod tests {
             None,
         )
         .expect("three-mode transverse Schur");
-        pin_schur(
+        assert_schur(
             "dim3",
             &transverse,
-            0xbf84_ea0a_7390_eb78,
-            0x3d63_1b68_5583_50a4,
-            true,
+            3,
+            ExactSchur {
+                value: -0.010_212_022_449_299_173,
+                radius: 5.429_783_328_394_128e-13,
+                border: (2, 7.792),
+            },
         );
 
         let rotated = fj_grid_kink_schur(
@@ -9159,12 +9202,15 @@ mod tests {
             Some((&[0.2, -0.5, 0.7, 0.1], &[0.3, 0.4, -0.2, 0.8], 1)),
         )
         .expect("four-mode rotational Schur");
-        pin_schur(
+        assert_schur(
             "dim4-rot",
             &rotated,
-            0xbfe8_30a0_fc63_c526,
-            0x3d89_c9ca_4822_6b45,
-            false,
+            4,
+            ExactSchur {
+                value: -0.755_936_139_057_812_9,
+                radius: 2.930_950_810_958_04e-12,
+                border: (2, 177.97),
+            },
         );
 
         let boundary = fj_grid_kink_schur(
@@ -9177,12 +9223,15 @@ mod tests {
             Some((&[0.4, -0.7], &[0.2, 0.5], 1)),
         )
         .expect("a rotational count one below the dimension is inside the block");
-        pin_schur(
+        assert_schur(
             "dim2-r1",
             &boundary,
-            0xbfe8_e65b_3965_05f5,
-            0x3d45_fde1_9442_c9e2,
-            true,
+            2,
+            ExactSchur {
+                value: -0.778_119_670_962_210_9,
+                radius: 1.562_376_929_775_259e-13,
+                border: (0, 1.0),
+            },
         );
 
         let absent = fj_grid_kink_schur(
@@ -9195,12 +9244,15 @@ mod tests {
             None,
         )
         .expect("no rotation");
-        pin_schur(
+        assert_schur(
             "dim2",
             &absent,
-            0x3f55_3801_bbb9_ce01,
-            0x3d4c_e617_d31f_c052,
-            true,
+            2,
+            ExactSchur {
+                value: 0.001_295_091_335_944_805_3,
+                radius: 2.053_289_179_764_508e-13,
+                border: (1, 1.0),
+            },
         );
         let empty_rotation = fj_grid_kink_schur(
             &[0.2, 0.3],

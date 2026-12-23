@@ -1,9 +1,9 @@
 //! Fluctuation determinant from Dirichlet--to--Neumann sweeps of both panels.
 //!
-//! Each panel is swept from its turning point to the hop. With the turning
-//! point held (`Lambda_D`) or free (`Lambda_N`) the sweep eliminates one element
-//! after the other, and `ln|det(-Delta)|` with `Delta = Lambda_N - Lambda_D` is a
-//! sum of logarithms of well-conditioned element pivots. Nothing is multiplied
+//! Each panel is swept from its turning point to the hop by the reduction of a
+//! chain of elements in `dtn_chain`, with the turning point held (`Lambda_D`)
+//! and free (`Lambda_N`). `ln|det(-Delta)|` with `Delta = Lambda_N - Lambda_D` is
+//! a sum of logarithms of well-conditioned element pivots. Nothing is multiplied
 //! up to `exp(-omega T)`, so a stiff mode neither underflows nor hides a soft
 //! one.
 //!
@@ -12,14 +12,15 @@
 //! even about the turning points, and the held sweep with
 //! `S_- = Lambda_D0 + Lambda_D1` counts the odd ones.
 
-use ndarray::{s, Array2};
-use rgsafemath_core::{exact_sum_f64, log_sinh_positive, ndarray_ext::gemm_dot2_nd};
+use ndarray::Array2;
+use rgsafemath_core::{exact_sum_f64, log_sinh_positive};
 
-use super::dense::{log_abs_inertia, mass_weighted, row_major, solve_mat, symmetrize};
-use super::mesh::{OrbitSamples, PanelMesh, ReferenceElement, SurfaceCalls};
+use super::dense::{log_abs_inertia, mass_weighted, row_major};
+use super::mesh::{OrbitSamples, PanelMesh, SurfaceCalls};
 use super::partition::RigidSplit;
 use super::path_curvature::{nodal_hessians, Curvature};
 use super::LobattoGoldenOptions;
+use crate::dtn_chain::{condense, sweep, Element, LobattoRef};
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
@@ -63,115 +64,38 @@ pub struct DtnStabilityRow {
     pub delta_log_scale: f64,
 }
 
-/// Vertex block of a mass-weighted element with its bubbles eliminated. The
-/// outer vertex is on the side of the turning point.
-#[derive(Clone)]
-struct CondensedElement {
-    outer: Array2<f64>,
-    coupling: Array2<f64>,
-    inner: Array2<f64>,
-    /// Bubble directions whose curvature has the wrong sign for the element.
-    unstable: usize,
-}
-
-/// Condense `A_ij = (2/h) int phi_i' phi_j' + (h/2) int phi_i phi_j W` over one
-/// element of signed length `h`. `curvatures` holds `W` at the quadrature nodes.
-fn condense_element(
-    element: &ReferenceElement,
-    h: f64,
-    curvatures: &[Array2<f64>],
-) -> Result<CondensedElement, SiError> {
-    let d = curvatures[0].nrows();
-    let shapes = element.degree + 1;
-    let mut a = Array2::<f64>::zeros((shapes * d, shapes * d));
-    for ((shape, w), curvature) in element.shapes.iter().zip(&element.weights).zip(curvatures) {
-        for i in 0..shapes {
-            for j in 0..shapes {
-                let mut block = a.slice_mut(s![i * d..(i + 1) * d, j * d..(j + 1) * d]);
-                block.scaled_add(0.5 * h * w * shape.values[i] * shape.values[j], curvature);
-                block.diag_mut().map_inplace(|v| {
-                    *v += 2.0 / h * w * shape.derivatives[i] * shape.derivatives[j]
-                });
-            }
-        }
-    }
-    let a = symmetrize(&a);
-    let hats = 2 * d;
-    let bubbles = a.slice(s![hats.., hats..]).to_owned();
-    let border = a.slice(s![hats.., ..hats]).to_owned();
-    let (_, negative) = log_abs_inertia(&bubbles)?;
-    let response = solve_mat(&bubbles, &border)?;
-    let vertices =
-        symmetrize(&(&a.slice(s![..hats, ..hats]) - &gemm_dot2_nd(border.t(), response.view())));
-    Ok(CondensedElement {
-        outer: vertices.slice(s![d.., d..]).to_owned(),
-        coupling: vertices.slice(s![d.., ..d]).to_owned(),
-        inner: vertices.slice(s![..d, ..d]).to_owned(),
-        unstable: unstable(h, negative, bubbles.nrows()),
-    })
-}
-
-/// Directions with the wrong sign of curvature. A panel of negative duration
-/// has a negative definite kinetic term, so its stable sign is the negative one.
-fn unstable(duration: f64, negative: usize, size: usize) -> usize {
-    if duration > 0.0 {
-        negative
-    } else {
-        size - negative
-    }
-}
-
 /// Boundary operators of one panel at the hop.
-struct PanelSweep {
+struct Panel {
     dirichlet: Array2<f64>,
     neumann: Array2<f64>,
     log_det_neg_delta: f64,
-    /// Unstable directions with the turning point free and held.
+    /// Unstable fluctuations with the turning point free and held.
     even: usize,
     odd: usize,
 }
 
-/// `K_ii - K_oi^T pivot^-1 K_oi`, the operator at the inner vertex.
-fn eliminate(element: &CondensedElement, pivot: &Array2<f64>) -> Result<Array2<f64>, SiError> {
-    let transfer = solve_mat(pivot, &element.coupling)?;
-    Ok(symmetrize(
-        &(&element.inner - &gemm_dot2_nd(element.coupling.t(), transfer.view())),
-    ))
-}
-
-/// Sweep the elements of one panel, given from the turning point to the hop.
-fn sweep_panel(elements: &[CondensedElement], duration: f64) -> Result<PanelSweep, SiError> {
-    let Some((first, rest)) = elements.split_first() else {
-        return Err(SiError::value("a panel sweep needs at least one element"));
-    };
-    let d = first.outer.nrows();
-    let bubbles: usize = elements.iter().map(|element| element.unstable).sum();
-    let (log_outer, negative) = log_abs_inertia(&first.outer)?;
-    let log_coupling = |element: &CondensedElement| {
-        linalg::log_abs_det_qr(&row_major(&element.coupling), d).map(|value| 2.0 * value)
-    };
-    let mut terms = vec![log_coupling(first)?, -log_outer];
-    let mut even = bubbles + unstable(duration, negative, d);
-    let mut odd = bubbles;
-    let mut dirichlet = first.inner.clone();
-    let mut neumann = eliminate(first, &first.outer)?;
-    for element in rest {
-        let held = symmetrize(&(&dirichlet + &element.outer));
-        let free = symmetrize(&(&neumann + &element.outer));
-        let (log_held, negative_held) = log_abs_inertia(&held)?;
-        let (log_free, negative_free) = log_abs_inertia(&free)?;
-        terms.extend([log_coupling(element)?, -log_held, -log_free]);
-        odd += unstable(duration, negative_held, d);
-        even += unstable(duration, negative_free, d);
-        dirichlet = eliminate(element, &held)?;
-        neumann = eliminate(element, &free)?;
-    }
-    Ok(PanelSweep {
-        dirichlet,
-        neumann,
-        log_det_neg_delta: exact_sum_f64(&terms),
-        even,
-        odd,
+/// Sweeps the elements of one panel, given from the hop to the turning point.
+///
+/// The operator of a panel is odd in its duration. The elements therefore have
+/// positive lengths for either sign of `duration`: the kinetic term is positive,
+/// a negative pivot is an unstable fluctuation, and only the boundary operators
+/// of a panel of negative duration are negated.
+fn sweep_panel(elements: &[Element], duration: f64) -> Result<Panel, SiError> {
+    let links: Vec<_> = elements
+        .iter()
+        .rev()
+        .map(|element| element.link(false))
+        .collect();
+    let chain = sweep(&links)?;
+    let last = links.len() - 1;
+    let state = &chain.states[last];
+    let bubbles: usize = elements.iter().map(|element| element.bubble_negative).sum();
+    Ok(Panel {
+        dirichlet: &state.lambda * duration.signum(),
+        neumann: (&state.lambda + &state.delta.value()) * duration.signum(),
+        log_det_neg_delta: chain.log_abs_det_delta(last).0,
+        even: bubbles + state.negative.neumann,
+        odd: bubbles + state.negative.dirichlet,
     })
 }
 
@@ -235,16 +159,13 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
     let d = mesh.layout.dim;
     let durations = mesh.half_durations(z, pair.period);
     let degree = options.dtn_degree.unwrap_or(mesh.element.degree.max(8));
-    let element = ReferenceElement::new(
-        degree,
-        degree.saturating_add(1 + options.extra_quad_nodes.max(3)),
-    )?;
+    let element = LobattoRef::new(degree, options.extra_quad_nodes.max(3))?;
     let mut elements = [0; 2];
-    let mut sweeps = Vec::with_capacity(2);
+    let mut panels = Vec::with_capacity(2);
     for alpha in 0..2 {
         let count = mesh.layout.elements[alpha];
-        let length = durations[alpha] / count as f64;
-        let phase = length.abs() * stiffest_frequency(&orbit_hessians[alpha], &masses)?;
+        let length = durations[alpha].abs() / count as f64;
+        let phase = length * stiffest_frequency(&orbit_hessians[alpha], &masses)?;
         let split = (phase / options.dtn_max_phase).ceil().max(1.0) as usize;
         let nodes = split_nodes(count, split, &element.nodes);
         let refined;
@@ -264,33 +185,37 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
             )?;
             &refined
         };
-        let mut chain = hessians
+        let chain = hessians
             .chunks_exact(element.nodes.len())
             .map(|block| {
                 let weighted = block
                     .iter()
                     .map(|hessian| mass_weighted(hessian, &masses))
                     .collect::<Result<Vec<_>, _>>()?;
-                condense_element(&element, length / split as f64, &weighted)
+                condense(&element, length / split as f64, d, &weighted)
             })
             .collect::<Result<Vec<_>, SiError>>()?;
-        chain.reverse();
         elements[alpha] = count * split;
-        sweeps.push(sweep_panel(&chain, durations[alpha])?);
+        panels.push(sweep_panel(&chain, durations[alpha])?);
     }
 
     let hop = RigidSplit::new(&z[..d], &masses, options.free_cartesian)?;
-    let s_plus = &sweeps[0].neumann + &sweeps[1].neumann;
-    let s_minus = &sweeps[0].dirichlet + &sweeps[1].dirichlet;
+    let s_plus = &panels[0].neumann + &panels[1].neumann;
+    let s_minus = &panels[0].dirichlet + &panels[1].dirichlet;
     let (log_det_s_plus, negative_plus) = log_abs_inertia(&hop.reduce(&s_plus))?;
     let (log_det_s_minus, negative_minus) = log_abs_inertia(&s_minus)?;
-    let even = sweeps[0].even + sweeps[1].even + negative_plus;
-    let odd =
-        sweeps[0].odd + sweeps[1].odd + unstable(durations[0] * durations[1], negative_minus, d);
+    let even = panels[0].even + panels[1].even + negative_plus;
+    // For durations of opposite sign a stable `S_-` is negative definite.
+    let unstable_minus = if durations[0] * durations[1] > 0.0 {
+        negative_minus
+    } else {
+        d - negative_minus
+    };
+    let odd = panels[0].odd + panels[1].odd + unstable_minus;
     if even + odd > 0 {
         return Err(SiError::golden(GoldenRefusal::OrbitIndex { even, odd }));
     }
-    let log_det_neg_delta = [sweeps[0].log_det_neg_delta, sweeps[1].log_det_neg_delta];
+    let log_det_neg_delta = [panels[0].log_det_neg_delta, panels[1].log_det_neg_delta];
     let log_prefactor_ratio = 0.5
         * exact_sum_f64(&[
             (hop.modes as f64 - 2.0 * d as f64) * LN_2,
@@ -325,7 +250,7 @@ pub fn dtn_scaling_stability_probe(
     beta_omega_values: &[f64],
     degree: usize,
 ) -> Result<Vec<DtnStabilityRow>, SiError> {
-    let element = ReferenceElement::new(degree, degree.saturating_add(4))?;
+    let element = LobattoRef::new(degree, 3)?;
     let unit = vec![Array2::<f64>::eye(1); element.nodes.len()];
     beta_omega_values
         .iter()
@@ -335,22 +260,23 @@ pub fn dtn_scaling_stability_probe(
             }
             let half = 0.25 * beta_omega;
             let count = half.ceil().max(1.0) as usize;
-            let block = condense_element(&element, half / count as f64, &unit)?;
+            let block = condense(&element, half / count as f64, 1, &unit)?;
             let exact = -(LN_2 + log_sinh_positive(0.5 * beta_omega));
             let factor = |log_delta: f64, neumann: f64, dirichlet: f64| {
                 0.5 * (2.0 * log_delta - 4.0 * LN_2 - neumann.ln() - dirichlet.ln())
             };
             let error = |value: f64| ((value - exact) / exact.abs().max(1.0)).abs();
 
-            let sweep = sweep_panel(&vec![block.clone(); count], half)?;
+            let panel = sweep_panel(&vec![block.clone(); count], half)?;
             let scaled = factor(
-                sweep.log_det_neg_delta,
-                sweep.neumann[[0, 0]],
-                sweep.dirichlet[[0, 0]],
+                panel.log_det_neg_delta,
+                panel.neumann[[0, 0]],
+                panel.dirichlet[[0, 0]],
             );
 
-            let square = block.coupling[[0, 0]].powi(2);
-            let (outer, inner) = (block.outer[[0, 0]], block.inner[[0, 0]]);
+            let link = block.link(false);
+            let square = link.oi[[0, 0]].powi(2);
+            let (outer, inner) = (link.oo[[0, 0]], link.ii[[0, 0]]);
             let mut delta = square / outer;
             let (mut dirichlet, mut neumann) = (inner, inner - delta);
             for _ in 1..count {
@@ -368,8 +294,107 @@ pub fn dtn_scaling_stability_probe(
                 scaled_rel_err: error(scaled),
                 raw_log_prefactor,
                 raw_rel_err: raw_log_prefactor.map(error),
-                delta_log_scale: sweep.log_det_neg_delta,
+                delta_log_scale: panel.log_det_neg_delta,
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use super::*;
+
+    /// Elements of one coordinate from the hop to the turning point, with the
+    /// curvature `w` at the time from the turning point.
+    fn elements(h: f64, count: usize, w: &dyn Fn(f64) -> f64) -> Result<Vec<Element>, SiError> {
+        let element = LobattoRef::new(12, 3)?;
+        (0..count)
+            .map(|e| {
+                let hop_side = (count - e) as f64 * h;
+                let samples: Vec<_> = element
+                    .nodes
+                    .iter()
+                    .map(|xi| Array2::from_elem((1, 1), w(hop_side - 0.5 * h * (xi + 1.0))))
+                    .collect();
+                condense(&element, h, 1, &samples)
+            })
+            .collect()
+    }
+
+    /// Roundoff bounds of `Lambda_D`, `Lambda_N` and `ln|det(-Delta)|`.
+    fn bounds(elements: &[Element]) -> Result<[f64; 3], SiError> {
+        let links: Vec<_> = elements.iter().rev().map(|e| e.link(false)).collect();
+        let chain = sweep(&links)?;
+        let majorant = &chain.states[links.len() - 1].majorant;
+        let log = chain.log_abs_det_delta(links.len() - 1).1;
+        Ok([majorant.dirichlet[[0, 0]], majorant.neumann[[0, 0]], log])
+    }
+
+    #[test]
+    fn a_panel_of_either_duration_has_the_closed_operators_and_counts() -> Result<(), SiError> {
+        // With the turning point held or free the field is `sinh wt` or `cosh wt`,
+        // for a negative curvature `sin wt` or `cos wt`, whose zeros inside the
+        // panel are the unstable fluctuations.
+        for curvature in [7.3, 1.0, 1e-3, -0.4, -3.1, -7.7] {
+            let omega = f64::abs(curvature).sqrt();
+            for (h, count) in [(0.3, 1), (0.31, 4), (0.17, 25)] {
+                let chain = elements(h, count, &|_| curvature)?;
+                let x = omega * h * count as f64;
+                let (held, free, log_delta, even, odd) = if curvature > 0.0 {
+                    let log_delta = (2.0 * omega).ln() - log_sinh_positive(2.0 * x);
+                    (omega / x.tanh(), omega * x.tanh(), log_delta, 0, 0)
+                } else {
+                    (
+                        omega / x.tan(),
+                        -omega * x.tan(),
+                        (2.0 * omega / (2.0 * x).sin()).abs().ln(),
+                        (x / PI + 0.5).floor() as usize,
+                        (x / PI).floor() as usize,
+                    )
+                };
+                let bounds = bounds(&chain)?;
+                for sign in [1.0, -1.0] {
+                    let panel = sweep_panel(&chain, sign * h * count as f64)?;
+                    assert_eq!((panel.even, panel.odd), (even, odd), "{curvature} {x}");
+                    let errors = [
+                        panel.dirichlet[[0, 0]] - sign * held,
+                        panel.neumann[[0, 0]] - sign * free,
+                        panel.log_det_neg_delta - log_delta,
+                    ];
+                    for (error, bound) in errors.iter().zip(bounds) {
+                        assert!(
+                            error.abs() <= bound && bound < 1e-9,
+                            "{curvature} {x}: {errors:?} {bounds:?}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_element_of_a_panel_is_at_the_turning_point() -> Result<(), SiError> {
+        // `t exp(c t^2)` and `exp(c t^2)` solve the equation for the curvatures
+        // `6c + 4c^2 t^2` and `2c + 4c^2 t^2`.
+        for c in [0.7, -0.7] {
+            for (h, count) in [(0.8, 1), (0.2, 7)] {
+                let end = h * count as f64;
+                let held = elements(h, count, &|t| 6.0 * c + (2.0 * c * t).powi(2))?;
+                let free = elements(h, count, &|t| 2.0 * c + (2.0 * c * t).powi(2))?;
+                let [bound_held, _, _] = bounds(&held)?;
+                let [_, bound_free, _] = bounds(&free)?;
+                assert!(bound_held.max(bound_free) < 1e-10);
+                let (held, free) = (sweep_panel(&held, end)?, sweep_panel(&free, end)?);
+                let error_held = held.dirichlet[[0, 0]] - (1.0 / end + 2.0 * c * end);
+                let error_free = free.neumann[[0, 0]] - 2.0 * c * end;
+                assert!(error_held.abs() <= bound_held, "{c} {end}: {error_held:e}");
+                assert!(error_free.abs() <= bound_free, "{c} {end}: {error_free:e}");
+                assert_eq!((held.odd, free.even), (0, 0));
+            }
+        }
+        Ok(())
+    }
 }

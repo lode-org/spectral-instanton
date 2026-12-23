@@ -1779,6 +1779,31 @@ fn a_tolerance_that_accepts_any_path_is_refused() {
 }
 
 #[test]
+fn a_long_path_converges_to_the_rounding_of_its_duration() {
+    // The product has a small part of the period. The rounding of `tau` is that of the
+    // whole period, also in the duration of this part.
+    for (epsilon, beta, elements, newton_tolerance) in
+        [(0.5, 400.0, 16, 1e-14), (1.5, 3000.0, 8, 1e-11)]
+    {
+        let wells = Wells::new(1.0, epsilon, beta);
+        let options = LobattoGoldenOptions {
+            elements_reactant: elements,
+            elements_product: elements,
+            newton_tolerance,
+            ..Default::default()
+        };
+        let seed = wells.seed(&wells.exact(), 0.0);
+        let orbit = lobatto_golden_rule_orbit(&mut wells.pair(), &seed, &options)
+            .unwrap_or_else(|error| panic!("beta {beta}: {error}"));
+        let (residual, tolerance) = (orbit.residual(), orbit.tolerance());
+        assert!(
+            residual <= tolerance && tolerance > newton_tolerance && tolerance < 1e-8,
+            "beta {beta}: {residual} and {tolerance}"
+        );
+    }
+}
+
+#[test]
 fn a_path_of_another_pair_is_refused() {
     let wells = Wells::new(1.0, 0.5, 4.0).with_mode([2.0; 2], [0.0; 2]);
     let seed = wells.seed(&wells.exact(), 0.1);

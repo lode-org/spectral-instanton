@@ -926,6 +926,78 @@ fn a_true_hessian_never_comes_from_the_fit() {
     assert_eq!(elsewhere, [0; 2]);
 }
 
+/// Wells of frequency one at -1 and 1 with a second mode. Its stiffness is a
+/// function of the fraction of the way from the hop at 0 to the turning point.
+/// The path stays on the first axis.
+fn channel(stiffness: fn(f64) -> f64) -> DiabaticPair<impl Pes, impl Pes> {
+    let turning = 1.0 - 1.0 / 1.0_f64.cosh();
+    let [reactant, product] = [-1.0, 1.0].map(|centre| {
+        surface_from(move |x| {
+            let (away, k) = (x[0] - centre, stiffness(x[0].abs() / turning));
+            let energy = 0.5 * (away * away + k * x[1] * x[1]);
+            (energy, vec![away, k * x[1]], vec![1.0, 0.0, 0.0, k])
+        })
+    });
+    DiabaticPair::new(reactant, product, 0.05, 1.0, vec![1.0; 2], 4.0).unwrap()
+}
+
+#[test]
+fn a_change_between_the_first_three_points_is_not_taken_for_converged() {
+    let seed = LobattoGoldenSeed {
+        hop: vec![0.1, 0.0],
+        tau: 2.1,
+        reactant: vec![-1.0, 0.0],
+        reactant_energy_override: None,
+        turning_reactant: None,
+        turning_product: None,
+    };
+    let options = LobattoGoldenOptions {
+        elements_reactant: 6,
+        elements_product: 6,
+        ..Default::default()
+    };
+    let refinement = PathCurvatureOptions::default();
+    let path_rate = |stiffness: fn(f64) -> f64| {
+        let mut pair = channel(stiffness);
+        let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, &options).unwrap();
+        lobatto_golden_rule_path_rate(
+            &mut pair,
+            &orbit,
+            &seed,
+            &options,
+            &refinement,
+            &mut true_hessians,
+        )
+    };
+
+    // The step is antisymmetric about the middle, so the parabola through three
+    // points is the line through the two at the ends.
+    let step = |fraction: f64| 4.0 + 2.4 * ((fraction - 0.5) / 0.1).tanh();
+    let full = lobatto_golden_rule_rate(&mut channel(step), &seed, &options).unwrap();
+    let sampled = path_rate(step).unwrap();
+    assert!(sampled.converged, "{:?}", sampled.levels);
+    assert_close(
+        "ln k",
+        sampled.rate.log_rate,
+        full.log_rate,
+        refinement.tolerance,
+    );
+
+    // The dip makes a fluctuation unstable. None of the first three points is
+    // in it.
+    let dip = |fraction: f64| 1.0 - 20.0 * (-((fraction - 0.25) / 0.06).powi(2)).exp();
+    let full = lobatto_golden_rule_rate(&mut channel(dip), &seed, &options);
+    for refused in [full, path_rate(dip).map(|sampled| sampled.rate)] {
+        assert!(
+            matches!(
+                refused,
+                Err(SiError::Golden(GoldenRefusal::OrbitIndex { .. }))
+            ),
+            "{refused:?}"
+        );
+    }
+}
+
 #[test]
 fn a_reactant_beside_its_minimum_is_refused_or_minimized() {
     let wells = Wells::new(1.0, 0.5, 4.0);

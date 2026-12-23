@@ -2859,6 +2859,13 @@ impl From<gauss_jacobi_quad::SpectralError> for SiError {
     }
 }
 
+/// Every variant names an argument that a rule or an interpolation refuses.
+impl From<gauss_jacobi_quad::RuleError> for SiError {
+    fn from(error: gauss_jacobi_quad::RuleError) -> Self {
+        SiError::Value(error.to_string())
+    }
+}
+
 impl From<gauss_jacobi_quad::EvaluationError<SiError>> for SiError {
     fn from(error: gauss_jacobi_quad::EvaluationError<SiError>) -> Self {
         match error {

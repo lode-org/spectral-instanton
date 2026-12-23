@@ -158,7 +158,7 @@ fn electronic_factors(nodes: &[f64]) -> Result<Vec<Factor>, SiError> {
         for side in [-1.0, 1.0] {
             let mut weights = vec![0.0; nodes.len()];
             for (y, w) in rule.nodes.iter().zip(&rule.weights) {
-                let cardinals = lagrange_cardinals(nodes, &barycentric, centre + y / intervals);
+                let cardinals = lagrange_cardinals(nodes, &barycentric, centre + y / intervals)?;
                 for (total, l) in weights.iter_mut().zip(cardinals) {
                     *total += 0.5 * w * (1.0 + 2.0 * side * y) * l;
                 }

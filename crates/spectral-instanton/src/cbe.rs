@@ -2102,6 +2102,9 @@ mod tests {
 
     #[test]
     fn a_hill_grid_that_resolves_no_cutoff_is_refined_in_place() {
+        // The products counted below need the reuse of the index's Hessians,
+        // which two tests under this lock switch off for the whole process.
+        let _serial = cbe_test_guard();
         let masses = crate::doublewell::coupled_masses();
         let d = masses.len();
         let system = crate::ColdSystem {

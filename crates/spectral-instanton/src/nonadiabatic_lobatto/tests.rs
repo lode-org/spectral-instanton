@@ -1274,6 +1274,83 @@ fn a_gradient_that_does_not_belong_to_the_path_is_refused_at_once() {
 }
 
 #[test]
+fn hessians_of_another_path_are_refused() {
+    let options = LobattoGoldenOptions::default();
+    let sample = |wells: &Wells, options: &LobattoGoldenOptions| {
+        let seed = wells.seed(&wells.exact(), 0.1);
+        let mut pair = wells.pair();
+        let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, options).unwrap();
+        lobatto_golden_rule_path_rate(
+            &mut pair,
+            &orbit,
+            &seed,
+            options,
+            &PathCurvatureOptions::default(),
+            &mut true_hessians,
+        )
+        .unwrap()
+    };
+    let wells = Wells::new(1.0, 0.5, 4.0).with_mode([2.0; 2], [0.0; 2]);
+    let seed = wells.seed(&wells.exact(), 0.1);
+    let own = sample(&wells, &options);
+    let rate_with = |curvature: &OrbitCurvature| {
+        let path = Curvature::Path(curvature);
+        lobatto_golden_rule_prefactor(&mut wells.pair(), &own.rate.orbit, &seed, &options, path)
+    };
+
+    // The same path on other elements.
+    let finer = LobattoGoldenOptions {
+        elements_reactant: 3,
+        elements_product: 3,
+        degree: 6,
+        ..options.clone()
+    };
+    let same = rate_with(&sample(&wells, &finer).curvature).unwrap();
+    assert_close("ln k", same.log_rate, own.rate.log_rate, 1e-9);
+
+    let stiffer = wells.clone().stiffer(1.5);
+    // Both have the same geometries. The second one also has the same period.
+    let slower = Wells {
+        epsilon: 0.25 * wells.epsilon,
+        beta: 2.0 * wells.beta,
+        ..wells.clone().stiffer(0.25)
+    };
+    let heavier = wells.clone().in_units(4.0);
+    let fewer = Wells::new(1.0, 0.5, 4.0);
+    for (other, reason) in [
+        (stiffer, "away from its place"),
+        (slower, "another period"),
+        (heavier, "other masses"),
+        (fewer, "1 coordinates"),
+    ] {
+        let refused = rate_with(&sample(&other, &options).curvature);
+        let Err(SiError::Value(text)) = &refused else {
+            panic!("{reason}: {refused:?}");
+        };
+        assert!(text.contains(reason), "{text}");
+    }
+
+    // For the Newton matrix the Hessians may come from another path, but not from
+    // another molecule.
+    let start = |curvature: OrbitCurvature| {
+        let options = LobattoSurrogateOptions {
+            max_surrogate_passes: 0,
+            initial_curvature: Some(curvature),
+            ..Default::default()
+        };
+        lobatto_golden_rule_surrogate_orbit(&mut wells.pair(), &seed, &options, None)
+    };
+    let warmer = Wells {
+        beta: 3.5,
+        ..wells.clone()
+    };
+    let found = start(sample(&warmer, &options).curvature).unwrap();
+    assert_close("action", found.action, own.rate.orbit.action, 1e-12);
+    let refused = start(sample(&Wells::new(1.0, 0.5, 4.0), &options).curvature);
+    assert!(matches!(refused, Err(SiError::Value(_))), "{refused:?}");
+}
+
+#[test]
 fn an_order_that_cannot_converge_is_refused_before_a_hessian() {
     let wells = Wells::new(1.0, 0.5, 4.0);
     let seed = wells.seed(&wells.exact(), 0.1);

@@ -42,6 +42,11 @@ const LENGTH_NODES: usize = 24;
 /// mean of the two at its ends, whatever lies between.
 const FIRST_ACCEPTED_ORDER: usize = 4;
 
+/// Largest distance between the geometry of a Hessian and its place on the path,
+/// as a fraction of the mass-weighted length of the path. The Hessian changes over
+/// it by about this fraction of its change along the whole path.
+const SAME_PLACE: f64 = 1e-3;
+
 /// Source of the surface Hessians along a path.
 #[derive(Debug, Clone, Copy)]
 pub enum Curvature<'a> {
@@ -49,7 +54,8 @@ pub enum Curvature<'a> {
     Surface,
     /// The fit of learning surfaces, without a call to the true ones.
     Surrogate,
-    /// True Hessians at a few points of each panel, interpolated along it.
+    /// True Hessians at a few points of each panel, interpolated along it. They
+    /// have to be those of this path.
     Path(&'a OrbitCurvature),
 }
 
@@ -85,10 +91,17 @@ pub struct CurvatureSample {
 pub type PathHessians<'a, R, P> =
     dyn FnMut(&mut DiabaticPair<R, P>, &[PathPoint]) -> Result<Vec<CurvatureSample>, SiError> + 'a;
 
-/// True Hessians at the Chebyshev--Lobatto points of both panels.
+/// True Hessians at the Chebyshev--Lobatto points of both panels, and the path
+/// they belong to.
 #[derive(Debug, Clone)]
 pub struct OrbitCurvature {
     panels: [Vec<CurvatureSample>; 2],
+    /// Geometries of the samples.
+    points: [Vec<Vec<f64>>; 2],
+    /// Masses and `beta hbar` of the path. A stationary path with the same
+    /// geometries, masses and period has the same gradients along it.
+    masses: Vec<f64>,
+    period: f64,
 }
 
 impl OrbitCurvature {
@@ -105,6 +118,51 @@ impl OrbitCurvature {
     /// Samples of one panel from the hop to the turning point.
     pub fn panel(&self, alpha: usize) -> &[CurvatureSample] {
         &self.panels[alpha]
+    }
+
+    /// Refuse Hessians of a path with another number of coordinates than `d`.
+    pub(super) fn require_dimension(&self, d: usize) -> Result<(), SiError> {
+        let found = self.masses.len();
+        if found == d {
+            return Ok(());
+        }
+        Err(SiError::value(format!(
+            "the Hessians along the path have {found} coordinates and the pair has {d}"
+        )))
+    }
+
+    /// Refuse Hessians that were not calculated on the path `z`.
+    pub(super) fn require_path(
+        &self,
+        mesh: &PanelMesh,
+        z: &[f64],
+        masses: &[f64],
+        period: f64,
+    ) -> Result<(), SiError> {
+        self.require_dimension(mesh.layout.dim)?;
+        if self.masses != masses || self.period != period {
+            return Err(SiError::value(
+                "the Hessians belong to a path with other masses or another period",
+            ));
+        }
+        let fractions = chebyshev_fractions(self.order());
+        let (mut total, mut away) = (0.0, 0.0_f64);
+        for (alpha, stored) in self.points.iter().enumerate() {
+            let length = PanelLength::new(mesh, z, masses, alpha)?;
+            total += length.total();
+            let places = length.points(&fractions)?;
+            for (place, point) in places.chunks_exact(mesh.layout.dim).zip(stored) {
+                let step: Vec<f64> = place.iter().zip(point).map(|(a, b)| a - b).collect();
+                away = away.max(weighted_square(masses, &step).sqrt());
+            }
+        }
+        if away <= SAME_PLACE * total {
+            return Ok(());
+        }
+        Err(SiError::value(format!(
+            "the Hessians belong to another path: a geometry is {away:.3e} away from its place, and \
+             the path has the length {total:.3e} in mass-weighted coordinates"
+        )))
     }
 }
 
@@ -255,6 +313,19 @@ impl<'a> PanelLength<'a> {
             }
         }
         Ok((element, 0.5 * (low + high)))
+    }
+
+    /// Coordinates at fractions of the total length, one row per point.
+    fn points(&self, fractions: &[f64]) -> Result<Vec<f64>, SiError> {
+        let nodes = self.locate_all(fractions)?;
+        path_points(self.mesh, self.z, self.alpha, &nodes)
+    }
+
+    fn locate_all(&self, fractions: &[f64]) -> Result<Vec<(usize, f64)>, SiError> {
+        fractions
+            .iter()
+            .map(|&fraction| self.locate(fraction))
+            .collect()
     }
 }
 
@@ -408,6 +479,22 @@ pub(super) fn orbit_hessians<R: Pes, P: Pes>(
     Ok([panel(0)?, panel(1)?])
 }
 
+/// Entries of one panel in the order of its points. The new ones of a doubled
+/// order lie between the `kept` ones.
+fn interleave<T>(order: usize, kept: Vec<T>, new: &mut impl Iterator<Item = T>) -> Vec<T> {
+    let doubled = !kept.is_empty();
+    let mut kept = kept.into_iter();
+    (0..=order)
+        .filter_map(|t| {
+            if doubled && t % 2 == 0 {
+                kept.next()
+            } else {
+                new.next()
+            }
+        })
+        .collect()
+}
+
 /// True Hessians of order `order` along the path `z`. Those of `coarse`, at half
 /// the order, are kept.
 pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
@@ -431,11 +518,7 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
     let mut points = Vec::with_capacity(2 * new.len());
     let mut expected = Vec::with_capacity(2 * new.len());
     for alpha in 0..2 {
-        let length = PanelLength::new(mesh, z, &pair.masses, alpha)?;
-        let nodes = new
-            .iter()
-            .map(|&fraction| length.locate(fraction))
-            .collect::<Result<Vec<_>, _>>()?;
+        let nodes = PanelLength::new(mesh, z, &pair.masses, alpha)?.locate_all(&new)?;
         points.extend(
             path_points(mesh, z, alpha, &nodes)?
                 .chunks_exact(d)
@@ -470,23 +553,16 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
         .flat_map(|(sample, gradient)| sample.gradient.iter().zip(gradient))
         .fold(0.0_f64, |gap, (a, b)| gap.max((a - b).abs()));
     let mut sampled = sampled.into_iter();
-    let [reactant, product] = match coarse {
-        Some(coarse) => coarse.panels.map(Vec::into_iter),
-        None => [Vec::new().into_iter(), Vec::new().into_iter()],
+    let mut geometries = points.into_iter().map(|point| point.coordinates);
+    let (panels, points) =
+        coarse.map_or_else(Default::default, |coarse| (coarse.panels, coarse.points));
+    let curvature = OrbitCurvature {
+        panels: panels.map(|kept| interleave(order, kept, &mut sampled)),
+        points: points.map(|kept| interleave(order, kept, &mut geometries)),
+        masses: pair.masses.clone(),
+        period: pair.period,
     };
-    let mut panel = |mut kept: std::vec::IntoIter<CurvatureSample>| -> Vec<CurvatureSample> {
-        (0..=order)
-            .filter_map(|t| {
-                if t % stride == stride - 1 {
-                    sampled.next()
-                } else {
-                    kept.next()
-                }
-            })
-            .collect()
-    };
-    let panels = [panel(reactant), panel(product)];
-    Ok((OrbitCurvature { panels }, gap))
+    Ok((curvature, gap))
 }
 
 /// Rate of a converged path from true Hessians at a few of its points.

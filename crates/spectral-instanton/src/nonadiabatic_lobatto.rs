@@ -182,7 +182,8 @@ pub struct LobattoSurrogateOptions {
     /// passes, if these have not converged. Zero turns them off.
     pub direct_iterations: usize,
     /// Hessians along a nearby path, for example at the previous temperature,
-    /// for the Newton matrix of those iterations.
+    /// for the Newton matrix of those iterations. They only propose the steps, so
+    /// the distance of that path is not checked.
     pub initial_curvature: Option<OrbitCurvature>,
 }
 
@@ -409,6 +410,9 @@ fn surrogate_orbit<R: Pes, P: Pes>(
     options.validate()?;
     let base = &options.base;
     let mesh = base.mesh(pair.masses.len())?;
+    if let Some(curvature) = &options.initial_curvature {
+        curvature.require_dimension(mesh.layout.dim)?;
+    }
     let period = pair.period;
     let mut z = mesh.seed(seed, period, base.min_split)?;
     let sampled;
@@ -531,6 +535,9 @@ pub fn lobatto_golden_rule_prefactor<R: Pes, P: Pes>(
         ));
     }
     let (mesh, z, samples) = (&orbit.mesh, &orbit.dofs, &orbit.samples);
+    if let Curvature::Path(sampled) = curvature {
+        sampled.require_path(mesh, z, &pair.masses, pair.period)?;
+    }
     let free = options.free_cartesian;
     let mut calls = orbit.calls;
     let hessian_source = hessian_sources(pair, curvature);

@@ -1,0 +1,1 @@
+`OrbitCurvature` keeps the geometries, the masses and the period of its path. `lobatto_golden_rule_prefactor` refuses Hessians of another path with `Curvature::Path`, where it gave a wrong rate. `LobattoSurrogateOptions::initial_curvature` still takes those of a neighbouring path and is refused when the number of coordinates differs.

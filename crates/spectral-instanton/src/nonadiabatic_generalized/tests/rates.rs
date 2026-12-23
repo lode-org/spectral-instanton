@@ -1,6 +1,5 @@
 //! Rates of the generalized dividing surface against exact rates and limits.
 
-use super::super::surface::DISTANCE_COST;
 use super::super::*;
 use super::{assert_close, other_units, BiasedHarmonic};
 
@@ -357,7 +356,7 @@ fn ring_polymer_finds_the_surface_of_the_panels() {
     let model = ZarotiadisDoubleHarmonic::paper_default();
     let half = 0.5 * (model.x_product_guess() - model.x_reactant_guess());
     let cost =
-        |found: &GeneralizedNaRate| found.c0_total.ln() + DISTANCE_COST * found.x_alpha_star / half;
+        |found: &GeneralizedNaRate| found.c0_total.ln() + SURFACE_COST * found.x_alpha_star / half;
     let beads = |x_alpha: Option<f64>| {
         rpi_generalized_na_rate(&model, model.beta, 0.01, 80, x_alpha).unwrap()
     };

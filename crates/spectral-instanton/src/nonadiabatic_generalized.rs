@@ -80,30 +80,33 @@ pub use refusal::{GeneralizedNaRefusal, NoRate, Refusal};
 pub use scattering::{
     exact_two_channel_scattering_rate, two_channel_cumulative_reaction_prob, ExactScatteringOptions,
 };
+pub use surface::{REFINEMENT_DEGREE, SURFACE_COST};
 
 const PI: f64 = std::f64::consts::PI;
 
-/// Positions of the dividing surface as fractions of half the distance between the
-/// guesses for the two wells.
-const SURFACES: [f64; 11] = [0.0, 0.05, 0.1, 0.16, 0.23, 0.31, 0.4, 0.5, 0.62, 0.76, 0.92];
+/// Positions of the dividing surface that an empty [`GeneralizedLobattoOptions::xa_grid`]
+/// stands for, as fractions of half the distance between the guesses for the two wells.
+pub const SURFACE_POSITIONS: [f64; 11] =
+    [0.0, 0.05, 0.1, 0.16, 0.23, 0.31, 0.4, 0.5, 0.62, 0.76, 0.92];
 
 /// Largest number of elements per panel that the refinement of a mesh reaches.
-const MOST_ELEMENTS: usize = 64;
+pub const MOST_ELEMENTS: usize = 64;
 
-/// Largest relative change of the rate when all elements are halved. The error of the
-/// rate on the finer mesh is about a seventh of it.
-const LARGEST_MESH_ERROR: f64 = 5e-3;
+/// Largest [`GeneralizedNaRate::mesh_error`], the relative change of the rate when all
+/// elements are halved. The error of the rate on the finer mesh is about a seventh of it.
+pub const LARGEST_MESH_ERROR: f64 = 5e-3;
 
-/// Largest share in `c(0)` of the paths whose part of the rate is unknown. The rate misses
-/// about this share, and it has to be small against the error of the theory, which is a
-/// tenth of the rate.
-const LARGEST_GAP: f64 = 0.01;
+/// Largest [`GeneralizedNaRate::unknown_fraction`], the share in `c(0)` of the paths whose
+/// part of the rate is unknown. The rate misses about this share, and it has to be small
+/// against the error of the theory, which is a tenth of the rate.
+pub const LARGEST_GAP: f64 = 0.01;
 
-/// Smallest action, in units of `hbar`, by which a path with two nuclear flux operators
-/// lies below the path at rest on the barrier. The expansion around a path that is closer
-/// also counts paths on the other side of the top. The number stands for the accuracy that
-/// is accepted: the rate of the reference model is 24 % too large at this depth.
-const LEAST_DEPTH: f64 = 1.6;
+/// Smallest [`GeneralizedNaRate::action_margin`], the action in units of `hbar` by which a
+/// path with two nuclear flux operators lies below the path at rest on the barrier. The
+/// expansion around a path that is closer also counts paths on the other side of the top.
+/// The number stands for the accuracy that is accepted: the rate of the reference model is
+/// 24 % too large at this depth.
+pub const LEAST_DEPTH: f64 = 1.6;
 
 /// Options for [`lobatto_generalized_na_rate`].
 #[derive(Debug, Clone)]
@@ -171,7 +174,7 @@ impl GeneralizedLobattoOptions {
     fn surfaces(&self, system: &Reduced) -> Vec<f64> {
         if self.xa_grid.is_empty() {
             let half = 0.5 * system.span();
-            SURFACES.iter().map(|x| x * half).collect()
+            SURFACE_POSITIONS.iter().map(|x| x * half).collect()
         } else {
             self.xa_grid.iter().map(|x| x / system.length).collect()
         }
@@ -235,7 +238,7 @@ pub struct GeneralizedNaRate {
     ///
     /// The rate becomes too large when this margin is small. For the model of the reference
     /// with `beta = 6`, it is 0.5 % above the exact rate at a margin of 3.0, 8 % at 2.3 and
-    /// 20 % at 1.7. A margin below 1.6 is refused.
+    /// 20 % at 1.7. A margin below [`LEAST_DEPTH`] is refused.
     pub action_margin: f64,
     /// Largest [`BranchPath::residual`].
     pub residual: f64,

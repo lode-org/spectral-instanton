@@ -1,1 +1,0 @@
-Three more changes of the interface can need an edit in calling code. `GoldenRefusal` has the new variant `OrbitIndex` and `SegmentBasis` the new variant `Lobatto`, so a `match` without a wildcard arm needs one for each. `WardRigidBasis` has the new public field `generators`. The closure given to `GpCurvaturePes::set_full_gradient_hook` has to be `Send`.

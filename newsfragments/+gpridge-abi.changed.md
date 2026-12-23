@@ -1,1 +1,0 @@
-The gpridge bridge needs C ABI 1.18, the first version with the solver field of its configuration structure. A judged refit policy selects the Cholesky factor that its appends need. A batch with the wrong number of coordinates is an error and no longer a panic.

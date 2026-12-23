@@ -18,13 +18,12 @@ use spectral_instanton::{
 };
 
 use crate::output::write_record;
+use crate::published;
 use crate::BenchError;
 
 const COUPLINGS: [f64; 17] = [
     1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 5e-2, 0.1, 0.18, 0.25, 0.35, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0,
 ];
-/// Couplings of Table I of the reference.
-const TABLE: [f64; 8] = [1e-4, 1e-3, 1e-2, 0.1, 0.25, 0.5, 1.5, 3.0];
 /// Beads of the ring polymer, divided between its four panels.
 const BEADS: usize = 300;
 /// Coupling at which `c(0)` is scanned over the position of the dividing surface.
@@ -73,7 +72,7 @@ fn rates(model: &ZarotiadisDoubleHarmonic, coupling: f64) -> Result<Value, SiErr
     let all_energies = exact_two_channel_flux_side_rate(model, coupling, &all_energies)?;
     let mut row = json!({
         "delta": coupling,
-        "in_table_1": TABLE.contains(&coupling),
+        "in_table_1": published::TABLE.iter().any(|entry| entry.delta == coupling),
         // The energies above the asymptotes.
         "qm_k_zr": exact_two_channel_scattering_rate(model, coupling, &scattering)?,
         "qm_all_energies_k_zr": all_energies.rate_zr,
@@ -131,6 +130,10 @@ pub fn run(out_dir: &Path) -> Result<(), BenchError> {
             surface(&model, x_alpha).map_err(|error| format!("x_alpha = {x_alpha}: {error}"))
         })
         .collect::<Result<_, _>>()?;
+    let table: Vec<Value> = published::TABLE
+        .par_iter()
+        .map(|entry| published::row(&model, entry))
+        .collect::<Result<_, _>>()?;
     let [(_, panels), _] = discretizations();
     let record = json!({
         "metadata": {
@@ -155,6 +158,8 @@ pub fn run(out_dir: &Path) -> Result<(), BenchError> {
         },
         "sweep": sweep,
         "surface_scan": { "delta": SCAN_COUPLING, "positions": scan },
+        // Table I of the reference in its own evaluation, and the steps to the solver.
+        "published_evaluation": table,
     });
     write_record(&out_dir.join("b2_zarotiadis_sweep.json"), &record)
 }

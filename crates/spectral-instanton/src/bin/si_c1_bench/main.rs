@@ -14,6 +14,7 @@ mod molecular;
 mod orca;
 mod output;
 mod predissociation;
+mod published;
 mod surfaces;
 
 type BenchError = Box<dyn std::error::Error + Send + Sync>;

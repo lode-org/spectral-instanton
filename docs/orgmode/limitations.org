@@ -107,4 +107,4 @@ The H + CH4 library holds Fortran global state. Only one =CbePes= may be live in
 Records made before the CODATA 2018 constant was adopted used =k_B = 3.1668152e-6= Hartree per kelvin. The same nominal temperature gives a =β= that differs by about one part in a million between the two conventions. Use =kb_convention = "pre_codata"= to reproduce an older record. The manuscript records and their =CONSTANTS.tsv= are in the paper repository and use the older value.
 
 * Platform
-Linux on x86-64 is the only tested platform. The crates cannot be published to crates.io as they stand, because several dependencies are pinned to git revisions.
+Linux on x86-64 is the only tested platform. The two crates are distributed through the repository, not through crates.io. All their dependencies come from crates.io.

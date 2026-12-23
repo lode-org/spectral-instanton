@@ -1755,8 +1755,9 @@ fn validate_hill_ratio_fields(ratio: &HillRatio) -> Result<(), SiError> {
 /// Evaluate the bordered Hill log-determinant ratio (`hill_log_ratio_bordered`)
 /// at `nq` and `2 * nq`, doubling until both grids satisfy `n_negative_kept == 1`,
 /// all ratio fields are finite, and adjacent grids agree within `tol`.
-/// Returns `(fine_ratio, total_hvps, fine_nq, observed_grid_gap)`.
-/// Refuses bad Morse indices with `SiError::Index`.
+/// Returns `(fine_ratio, total_hvps, fine_nq, observed_grid_gap)`. The gap
+/// leaves out what the residual of the caller's orbit does to the
+/// determinant. Refuses bad Morse indices with `SiError::Index`.
 pub fn verified_hill_ratio<P: Pes>(
     pes: &mut P,
     orbit: &HillVerifyOrbit<'_>,

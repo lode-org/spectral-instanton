@@ -7,7 +7,7 @@
 //! GMRES of [`crate::cold_ln_kappa`], bit for bit, and an observer alone keeps
 //! that GMRES.
 //!
-//! A preconditioner or a restart moves the run to [`rgmin_krylov::fgmres`], with the
+//! A preconditioner or a restart moves the run to [`rgmin::fgmres`], with the
 //! preconditioner applied on the right. The minimised residual is then the
 //! residual of the corrector's own equilibrated system, so the stopping test,
 //! the certified merit decrease `rel · ‖b‖` and the Newton target read the
@@ -90,13 +90,13 @@ pub enum Forcing {
     /// The quadratic-model rule of [`crate::cold_ln_kappa`].
     #[default]
     Derived,
-    /// [`rgmin_krylov::EisenstatWalker`] choice 2 after the first Newton step of
+    /// [`rgmin::EisenstatWalker`] choice 2 after the first Newton step of
     /// each corrector. Both residuals of its ratio belong to one corrector,
     /// so it is never carried across correctors, and its oversolving bound
     /// reads the Newton target `τ`. The first step, and any step where the
     /// rule leaves `(0, 1)`, keeps the derived rule. The Newton target is
     /// never changed.
-    EisenstatWalker(rgmin_krylov::EisenstatWalker),
+    EisenstatWalker(rgmin::EisenstatWalker),
 }
 
 impl Forcing {

@@ -7,12 +7,13 @@ local substitute, and the instanton code does not vendor one.
 ## rgmin
 
 `minimize_method` and the one-shot drivers return `Ok` when `maxiter` is
-spent even if `grad_norm` is still above `gtol`. The typed
-`Error::NotConverged` belongs in `rgmin` (PR #102). It is not in the
-pinned revision `b1cf899`. Until that revision lands, `relax_reactant`
-checks `report.grad_norm <= rgmin::Control::default().gtol` after
-`climb::relax_minimum` and returns `StationError::NotConverged` when the
-gradient is still above the tolerance. Callers reach a minimum through
+spent even if `grad_norm` is still above `gtol`, unless
+`Control::with_require_convergence` asks for `Error::NotConverged`. The
+session behind `climb::relax_minimum` keeps that default, so
+`relax_reactant` checks
+`report.grad_norm <= rgmin::Control::default().gtol` after it and returns
+`StationError::NotConverged` when the gradient is still above the
+tolerance. Callers reach a minimum through
 `rgmin`'s session, `climb::relax_minimum`. A function-value line search
 cannot be asked for an `O(ε)` gradient.
 

@@ -1267,6 +1267,26 @@ pub fn inertia_tensor(frame: &[f64], m_atom: &[f64]) -> [f64; 9] {
     out
 }
 
+/// `ln|det|` of the inertia tensor averaged over the `nq` Cartesian frames of
+/// `path`. `masses` has one entry per coordinate.
+pub(crate) fn log_mean_inertia(path: &[f64], nq: usize, masses: &[f64]) -> Result<f64, SiError> {
+    let d = masses.len();
+    if d == 0 || nq == 0 || path.len() != nq * d {
+        return Err(SiError::value("rotational path"));
+    }
+    let m_atom: Vec<f64> = (0..d / 3).map(|a| masses[a * 3]).collect();
+    let mut mean = [0.0; 9];
+    for frame in path.chunks_exact(d) {
+        for (sum, entry) in mean.iter_mut().zip(inertia_tensor(frame, &m_atom)) {
+            *sum += entry;
+        }
+    }
+    for entry in &mut mean {
+        *entry /= nq as f64;
+    }
+    log_abs_det3(&mean)
+}
+
 fn unique_fold_count(nq: usize) -> usize {
     nq / 2 + 1
 }

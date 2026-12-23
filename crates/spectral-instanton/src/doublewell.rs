@@ -2281,8 +2281,11 @@ mod tests {
         assert_eq!(got.calls.hessian, 1_746);
         assert_eq!(full.forces, 2_262);
         assert_eq!(full.orbit_hvps, 1_746);
-        assert_eq!(full.hvps, 2_335);
-        assert_eq!(full.forces + 2 * full.hvps, 6_932);
+        // The orbit residual is charged from one Hessian at each of 9 nodes of
+        // the half period, every eighth of the 128-node Hill grid.
+        assert_eq!(full.orbit_response.products, 9 * 18);
+        assert_eq!(full.hvps, 2_335 + 9 * 18);
+        assert_eq!(full.forces + 2 * full.hvps, 6_932 + 2 * 9 * 18);
         assert_eq!(active, 270);
     }
 

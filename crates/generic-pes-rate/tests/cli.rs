@@ -246,6 +246,7 @@ fn an_unusable_input_ends_with_status_two_and_a_reason() {
         let line = format!(r#"["sh", "-c", "{script}"]"#);
         COMMAND.replace(python, &line)
     };
+    let silent = shell("cat > /dev/null");
     fs::write(directory.join("eckart_surface.py"), SURFACE).expect("surface");
     let cases = [
         (
@@ -320,6 +321,26 @@ fn an_unusable_input_ends_with_status_two_and_a_reason() {
         (
             shell("read n; read x; echo nan 0 0 1 0 0 1; cat > /dev/null"),
             "the potential energy is not finite",
+        ),
+        (
+            format!("{silent}timeout_s = 1\n"),
+            "wrote no line in 1 s (pes.timeout_s) for geometry 1 of 1, which is `0e0 0e0`",
+        ),
+        (
+            format!("{COMMAND}timeout_s = 0.0\n"),
+            "pes.timeout_s must be a positive number",
+        ),
+        (
+            format!("{COMMAND}timeout_s = -1.0\n"),
+            "pes.timeout_s must be a positive number",
+        ),
+        (
+            format!("{COMMAND}timeout_s = nan\n"),
+            "pes.timeout_s must be a positive number",
+        ),
+        (
+            format!("{COMMAND}timeout_s = inf\n"),
+            "pes.timeout_s must be a positive number",
         ),
     ];
     for (index, (text, reason)) in cases.iter().enumerate() {
@@ -408,6 +429,52 @@ fn a_program_that_stops_leaves_the_rates_that_were_done() {
         let reason = row["refusal"]["reason"].as_str().expect("reason");
         assert!(
             reason.contains("eckart_surface.py` ended with exit status: 1 after 0 of"),
+            "{reason}"
+        );
+    }
+}
+
+/// The limit counts from line to line: the first path takes longer than that,
+/// and a program that stops in the middle of an answer is given up.
+#[test]
+fn a_silent_program_is_given_up_and_a_slow_one_is_not() {
+    let directory = empty_directory("silent");
+    let (surface, _) = SURFACE.split_once("for request in").expect("loop");
+    let answers = r#"
+import time
+
+for count, request in enumerate(sys.stdin):
+    geometries, coordinates = map(int, request.split())
+    for index in range(geometries):
+        if count == 2:
+            time.sleep(12 / geometries)
+        if count == 26 and index == 1:
+            sys.stdin.read()
+            sys.exit()
+        x, y = map(float, sys.stdin.readline().split())
+        print(*surface(x, y), flush=True)
+"#;
+    let program = format!("{surface}{answers}");
+    fs::write(directory.join("eckart_surface.py"), program).expect("surface");
+    let input = format!("{COMMAND}timeout_s = 10.0\n");
+    fs::write(directory.join("silent.toml"), input).expect("input");
+
+    let output = run(&directory, &["silent.toml"]);
+    assert_eq!(output.status.code(), Some(0), "{}", messages(&output));
+    let report = json(&output);
+    assert_eq!(report["pes"]["timeout_s"], 10.0);
+    assert_eq!(report["evaluations"]["calls"], 26);
+    let [above, warm, rest @ ..] = rows(&report) else {
+        panic!("{report}");
+    };
+    assert_closed_form(above);
+    assert_closed_form(warm);
+    assert_eq!(rest.len(), 2);
+    for row in rest {
+        assert_eq!(row["refusal"]["kind"], "surface", "{row}");
+        let reason = row["refusal"]["reason"].as_str().expect("reason");
+        assert!(
+            reason.contains("wrote no line in 10 s (pes.timeout_s) for geometry 2 of"),
             "{reason}"
         );
     }

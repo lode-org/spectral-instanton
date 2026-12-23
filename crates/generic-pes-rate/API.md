@@ -96,6 +96,7 @@ of the same name; the path in `--output` starts at the working directory.
 | `pes.saddle` | | coordinates of the saddle in bohr |
 | `pes.minima` | | a list with the coordinates of each minimum of the reactant |
 | `pes.frame` | `"internal"` | the rigid motions to remove: none for `"internal"`, translations for `"periodic"`, translations and rotations for `"molecule"` and `"linear-molecule"` |
+| `pes.timeout_s` | `86400.0` | the longest time in seconds that may pass without a line of an answer. A program that writes all lines at the end of a request needs a limit for the whole request |
 
 ## Report
 
@@ -127,7 +128,7 @@ What is null in JSON is empty there.
 | `refusal.kind` | meaning |
 |---|---|
 | `invalid-input` | the route does not serve this frame, this number of coordinates or a coordinate without a force |
-| `surface` | the program ended or answered with something else than the numbers it was asked for |
+| `surface` | the program ended, wrote no line for `pes.timeout_s` or answered with something else than the numbers it was asked for |
 | `morse-index` | the orbit has another index than one |
 | `non-convergence` | no orbit of this period was found, or its bar stayed above `1e-2` |
 | `numerical-refusal` | an eigenvalue besides that of the time translation vanishes within the rounding error |

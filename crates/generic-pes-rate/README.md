@@ -157,6 +157,12 @@ Print numbers with all their digits: the error bar does not contain the error
 of the surface. A path has up to thousands of geometries, and a program that
 computes them in parallel gains from it.
 
+A program that writes no line for `timeout_s` seconds is given up, and the
+message names the geometry that was due. The key belongs to `[pes]`. Its
+default is one day, which leaves room for electronic structure that takes hours
+a geometry. A program that writes all lines at the end of a request needs a
+limit for the whole request.
+
 ## The library
 
 Implement `Pes` for the surface. `evaluate(x, n_geom, n_dof, deriv)`

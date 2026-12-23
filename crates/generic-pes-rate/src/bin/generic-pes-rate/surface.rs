@@ -5,11 +5,13 @@
 //! and a line of coordinates for each geometry. The answer is a line for each
 //! geometry: the energy, the `d` components of the gradient and the `d²`
 //! elements of the Hessian, row by row. After the last request the standard
-//! input of the program ends.
+//! input of the program ends. A program that lets `pes.timeout_s` pass without
+//! a line of the answer is given up.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{self, Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,8 +49,14 @@ impl Surface {
                 }
                 Kind::Eckart { barrier, width }
             }
-            Potential::Command { command, .. } => {
-                Kind::Program(Some(Program::start(command, directory)?))
+            Potential::Command {
+                command, timeout_s, ..
+            } => {
+                let limit = Duration::try_from_secs_f64(*timeout_s)
+                    .ok()
+                    .filter(|limit| !limit.is_zero())
+                    .ok_or("pes.timeout_s must be a positive number of seconds")?;
+                Kind::Program(Some(Program::start(command, directory, limit)?))
             }
         };
         Ok(Self {
@@ -114,10 +122,12 @@ struct Program {
     name: String,
     child: Child,
     stdout: Option<BufReader<ChildStdout>>,
+    /// The longest wait for a line of an answer.
+    limit: Duration,
 }
 
 impl Program {
-    fn start(command: &[String], directory: &Path) -> Result<Self, String> {
+    fn start(command: &[String], directory: &Path, limit: Duration) -> Result<Self, String> {
         let [program, arguments @ ..] = command else {
             return Err("pes.command is empty".into());
         };
@@ -144,6 +154,7 @@ impl Program {
             name,
             child,
             stdout,
+            limit,
         })
     }
 
@@ -153,22 +164,41 @@ impl Program {
         else {
             return Err(format!("{} has no pipes", self.name));
         };
-        let request = request(x, d);
-        // A program that answers while it reads fills its output before the
-        // whole request fits into its input.
-        let writer = thread::spawn(move || stdin.write_all(request.as_bytes()).map(|()| stdin));
-
         let geometries = x.len() / d;
+        let request = request(x, d);
+        let waited = format!("{} s (pes.timeout_s)", self.limit.as_secs_f64());
+        // A program that answers while it reads fills its output before the
+        // whole request fits into its input. Both pipes have a thread of their
+        // own, because a wait at a pipe has no limit.
+        let (sender, written) = mpsc::channel();
+        thread::spawn(move || sender.send(stdin.write_all(request.as_bytes()).map(|()| stdin)));
+        let (sender, lines) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for _ in 0..geometries {
+                let mut line = String::new();
+                let line = stdout.read_line(&mut line).map(|_| line);
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+            stdout
+        });
+
         let expected = 1 + d + d * d;
         let mut out = PesOut::default();
-        let mut line = String::new();
-        for answered in 0..geometries {
-            line.clear();
-            let length = stdout
-                .read_line(&mut line)
+        for (answered, geometry) in x.chunks_exact(d).enumerate() {
+            let line = lines.recv_timeout(self.limit).map_err(|_| {
+                format!(
+                    "{} wrote no line in {waited} for geometry {} of {geometries}, which is `{}`; the output has to be flushed after each answer",
+                    self.name,
+                    answered + 1,
+                    words(geometry)
+                )
+            })?;
+            let line = line
                 .map_err(|error| format!("the answer of {} is unreadable: {error}", self.name))?;
-            if length == 0 {
-                drop(stdout);
+            // The end of the output.
+            if line.is_empty() {
                 let end = match self.end() {
                     Some(status) => format!("ended with {status}"),
                     None => "closed its output".into(),
@@ -199,14 +229,24 @@ impl Program {
             out.gradient.extend(&numbers[1..=d]);
             out.hessian.extend(&numbers[1 + d..]);
         }
-        if !stdout.buffer().is_empty() {
+        self.stdout = reader.join().ok();
+        if self
+            .stdout
+            .as_ref()
+            .is_some_and(|rest| !rest.buffer().is_empty())
+        {
             return Err(format!("{} wrote more lines than geometries", self.name));
         }
-        let Ok(Ok(stdin)) = writer.join() else {
-            return Err(format!("{} did not read the whole request", self.name));
+        self.child.stdin = match written.recv_timeout(self.limit) {
+            Ok(Ok(stdin)) => Some(stdin),
+            Ok(Err(_)) => return Err(format!("{} did not read the whole request", self.name)),
+            Err(_) => {
+                return Err(format!(
+                    "{} did not read the whole request in {waited}",
+                    self.name
+                ))
+            }
         };
-        self.child.stdin = Some(stdin);
-        self.stdout = Some(stdout);
         Ok((self, out))
     }
 
@@ -235,13 +275,17 @@ impl Drop for Program {
     }
 }
 
-/// Every number has the digits that give it back when it is read.
 fn request(x: &[f64], d: usize) -> String {
     let mut text = format!("{} {d}\n", x.len() / d);
     for geometry in x.chunks_exact(d) {
-        let words: Vec<String> = geometry.iter().map(|value| format!("{value:e}")).collect();
-        text.push_str(&words.join(" "));
+        text.push_str(&words(geometry));
         text.push('\n');
     }
     text
+}
+
+/// Every number has the digits that give it back when it is read.
+fn words(geometry: &[f64]) -> String {
+    let words: Vec<String> = geometry.iter().map(|value| format!("{value:e}")).collect();
+    words.join(" ")
 }

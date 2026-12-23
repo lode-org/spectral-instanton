@@ -8,7 +8,7 @@ use rgsafemath_core::{
 
 use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};
 use super::mesh::{surface_gradients, surface_hessians, SurfaceCalls};
-use super::LobattoGoldenSeed;
+use super::{LobattoGoldenOptions, LobattoGoldenSeed};
 use crate::error::{Gamma2Refusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
@@ -265,20 +265,29 @@ fn require_minimum(
     }))
 }
 
-/// `ln Z_R` at the reactant geometry of a seed, and its number of rigid motions.
+/// What the reactant of a seed contributes to the rate.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ReactantFactor {
+    /// `ln Z_R`.
+    pub log_partition: f64,
+    /// Number of rigid motions.
+    pub modes: usize,
+}
+
+/// Partition function at the reactant geometry of a seed.
 ///
 /// An energy in the seed is the energy of the minimum. Without it the geometry
 /// itself has to be the minimum.
 pub(super) fn reactant_factor<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     seed: &LobattoGoldenSeed,
-    free: bool,
-    spin_degeneracy: f64,
-    hessian: Option<&[f64]>,
+    options: &LobattoGoldenOptions,
     calls: &mut SurfaceCalls,
-) -> Result<(f64, usize), SiError> {
+) -> Result<ReactantFactor, SiError> {
     let d = pair.masses.len();
     let x = &seed.reactant;
+    let free = options.free_cartesian;
+    let hessian = options.reactant_hessian_override.as_deref();
     let (energy, hessian) = match (seed.reactant_energy_override, hessian) {
         (Some(energy), Some(hessian)) => (energy, hessian.to_vec()),
         (energy, hessian) => {
@@ -308,10 +317,13 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
         coordinates: x,
         energy,
         hessian: &hessian,
-        spin_degeneracy,
+        spin_degeneracy: options.spin_degeneracy_reactant,
     };
     let (partition, modes) = reactant_partition(&well, &pair.masses, pair.period, pair.hbar, free)?;
-    Ok((partition.log, modes))
+    Ok(ReactantFactor {
+        log_partition: partition.log,
+        modes,
+    })
 }
 
 /// `ln(k Z_R)` of Richardson, Bauer and Thoss, J. Chem. Phys. 143, 134115

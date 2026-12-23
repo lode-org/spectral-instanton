@@ -31,7 +31,9 @@ use maryada::{EnclosureOps, IntervalOps};
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
 
 use crate::error::{Gamma2Refusal, GoldenRefusal, SiError};
-use crate::nonadiabatic_lobatto::{lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenSeed};
+use crate::nonadiabatic_lobatto::{
+    lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenSeed, SurfaceCalls,
+};
 use crate::pes::{DirectionalProduct, Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{segment_monodromy, signed_log_abs_det, SegmentMonodromy};
@@ -217,6 +219,9 @@ pub struct GoldenRuleRate {
     /// point free minus the one with it held, in mass-weighted coordinates.
     pub segment_hill: [f64; 2],
     pub iterations: usize,
+    /// Evaluations of the two surfaces with [`SegmentBasis::Lobatto`], including the
+    /// search for the reactant minimum. A sine basis does not count its own.
+    pub calls: Option<SurfaceCalls>,
     pub(crate) contributions: BarParts,
 }
 
@@ -589,7 +594,13 @@ where
         return Err(SiError::golden(GoldenRefusal::VanishingCoupling));
     }
 
-    let (reactant, well) = reactant_minimum(pair, &seed.reactant, crate::hill::action_tolerance())?;
+    let mut calls = SurfaceCalls::default();
+    let (reactant, well) = reactant_minimum(
+        pair,
+        &seed.reactant,
+        crate::hill::action_tolerance(),
+        &mut calls,
+    )?;
     // The elements of the determinant have degree 8 or more on their own mesh.
     // Without a step of their own the two solves share them below that degree,
     // and the bar does not contain their error.
@@ -624,6 +635,8 @@ where
     start.turning_reactant = Some(low.orbit.turning_reactant().to_vec());
     start.turning_product = Some(low.orbit.turning_product().to_vec());
     let high = lobatto_golden_rule_rate(pair, &start, &fine)?;
+    calls += low.calls;
+    calls += high.calls;
     if !(high.log_rate.is_finite() && high.rate.is_finite()) {
         return Err(SiError::runtime("the golden-rule rate overflowed"));
     }
@@ -675,6 +688,7 @@ where
             .orbit
             .iterations()
             .saturating_add(high.orbit.iterations()),
+        calls: Some(calls),
         contributions,
     })
 }
@@ -1348,17 +1362,35 @@ struct Partition {
     hill_raw: f64,
 }
 
+/// A surface with a count of its evaluations.
+struct Counted<'a, P> {
+    pes: &'a mut P,
+    calls: &'a mut SurfaceCalls,
+}
+
+impl<P: Pes> Pes for Counted<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.calls.count(self.pes, n_geom, deriv >= 2);
+        self.pes.evaluate(xs, n_geom, n_dof, deriv)
+    }
+}
+
 /// Minimum of the reactant surface near `start`, and the surface there.
 fn reactant_minimum<R, P>(
     pair: &mut DiabaticPair<R, P>,
     start: &[f64],
     tolerance: f64,
+    calls: &mut SurfaceCalls,
 ) -> Result<(Vec<f64>, SurfaceBatch), SiError>
 where
     R: Pes + Send,
     P: Pes,
 {
-    let report = crate::cartesian::canonical_minimum(&mut pair.reactant, start, tolerance)?;
+    let mut surface = Counted {
+        pes: &mut pair.reactant,
+        calls,
+    };
+    let report = crate::cartesian::canonical_minimum(&mut surface, start, tolerance)?;
     if out_of_bound(report.grad_norm, tolerance) {
         return Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
             gradient: report.grad_norm,
@@ -1367,7 +1399,7 @@ where
     }
     let coords = report.coords.to_vec();
     let dim = pair.masses.len();
-    let got = surface_batch(&mut pair.reactant, &coords, 1, dim)?;
+    let got = surface_batch(&mut surface, &coords, 1, dim)?;
     let norm = exact_dot_f64(&got.gradient, &got.gradient).sqrt();
     if out_of_bound(norm, tolerance) {
         return Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
@@ -1388,7 +1420,8 @@ where
     P: Pes,
 {
     let dim = pair.masses.len();
-    let (_, got) = reactant_minimum(pair, &seed.reactant, tolerance)?;
+    let mut calls = SurfaceCalls::default();
+    let (_, got) = reactant_minimum(pair, &seed.reactant, tolerance, &mut calls)?;
     let hess = &got.hessian;
     let mut weight = vec![0.0; dim * dim];
     for a in 0..dim {
@@ -1602,6 +1635,7 @@ fn finish<R, P>(
             reactant_hill: partition.hill_raw,
             segment_hill: fluctuations.segment_hill,
             iterations: on_shell.iterations,
+            calls: None,
             contributions,
         },
         coefficients: [

@@ -332,15 +332,8 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
     let tau_curvature = total_time_curvature(&hessian, rigid.as_ref())?;
     let mut calls = action.calls;
 
-    let (log_partition, reactant_modes) = reactant_factor(
-        pair,
-        seed,
-        free_cartesian,
-        options.spin_degeneracy_reactant,
-        options.reactant_hessian_override.as_deref(),
-        &mut calls,
-    )?;
-    if rigid.map_or(0, |basis| basis.ncols()) != reactant_modes {
+    let reactant = reactant_factor(pair, seed, options, &mut calls)?;
+    if rigid.map_or(0, |basis| basis.ncols()) != reactant.modes {
         return Err(SiError::value(
             "the hop and the reactant minimum have different rigid motions",
         ));
@@ -348,7 +341,7 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
     let hop = z[..ring.dim].to_vec();
     let log_rate_times_zr =
         log_unnormalized_rate(pair, &hop, path.action, tau_curvature, log_fluctuation)?;
-    let log_rate = log_rate_times_zr - log_partition;
+    let log_rate = log_rate_times_zr - reactant.log_partition;
     Ok(RpiGoldenRate {
         rate: log_rate.exp(),
         log_rate,
@@ -358,7 +351,7 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
         tau: z[ring.n_coord()],
         tau_curvature,
         hop,
-        log_partition,
+        log_partition: reactant.log_partition,
         beads,
         residual: path.residual,
         iterations: path.iterations,

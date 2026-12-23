@@ -2,12 +2,14 @@
 
 use std::f64::consts::PI;
 
-use super::mesh::{surface, weighted_square};
+use rgsafemath_core::exact_dot_f64;
+
+use super::mesh::{surface, surface_hessians, weighted_square};
 use super::newton::DiscreteAction;
 use super::*;
 use crate::error::{Gamma2Refusal, PathCurvatureRefusal};
 use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis};
-use crate::pes::{CallbackPes, PesDeriv};
+use crate::pes::{CallbackPes, DirectionalProduct, PesDeriv};
 
 /// Energy, gradient and row-major Hessian at one point.
 type PointValues = (f64, Vec<f64>, Vec<f64>);
@@ -272,26 +274,35 @@ impl Wells {
         );
     }
 
-    /// Rate of the pair through [`golden_rule_rate`] with two elements of
-    /// degree 8 per surface.
-    fn golden(&self, hop: f64, tau: f64, reactant: f64) -> Result<GoldenRuleRate, SiError> {
+    /// Start of [`golden_rule_rate`] with a hop and a reactant on the first mode.
+    fn golden_seed(&self, hop: f64, tau: f64, reactant: f64) -> GoldenSeed {
         let along_first_mode = |value: f64| {
             let mut x = vec![0.0; self.masses.len()];
             x[0] = value;
             x
         };
-        let seed = GoldenSeed {
+        GoldenSeed {
             hop: along_first_mode(hop),
             tau,
             coefficients: [Vec::new(), Vec::new()],
             reactant: along_first_mode(reactant),
-        };
-        let basis = SegmentBasis::Lobatto {
-            elements: 2,
-            degree: 8,
-        };
-        golden_rule_rate(&mut self.pair(), &seed, &GoldenOptions::new(12, basis)?)
+        }
     }
+
+    /// Rate of the pair through [`golden_rule_rate`] with [`two_elements`].
+    fn golden(&self, hop: f64, tau: f64, reactant: f64) -> Result<GoldenRuleRate, SiError> {
+        let seed = self.golden_seed(hop, tau, reactant);
+        golden_rule_rate(&mut self.pair(), &seed, &two_elements())
+    }
+}
+
+/// [`golden_rule_rate`] with two elements of degree 8 per surface.
+fn two_elements() -> GoldenOptions {
+    let basis = SegmentBasis::Lobatto {
+        elements: 2,
+        degree: 8,
+    };
+    GoldenOptions::new(12, basis).unwrap()
 }
 
 #[test]
@@ -718,6 +729,10 @@ impl<S: Pes> Pes for Learner<S> {
         self.phase == Phase::Surrogate
     }
 
+    fn values_without_surface_calls(&self) -> bool {
+        self.phase == Phase::Surrogate
+    }
+
     fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
     }
@@ -731,11 +746,12 @@ fn true_hessians<R: Pes, P: Pes>(
     points
         .iter()
         .map(|point| {
-            let x = &point.coordinates;
-            let values = surface(pair, point.surface).evaluate(x, 1, x.len(), 2);
+            let (x, mut calls) = (&point.coordinates, SurfaceCalls::default());
+            let (_, gradient, hessian) =
+                surface_hessians(surface(pair, point.surface), x, x.len(), &mut calls)?;
             Ok(CurvatureSample {
-                gradient: values.gradient.unwrap(),
-                hessian: values.hessian.unwrap(),
+                gradient,
+                hessian: hessian.concat(),
             })
         })
         .collect()
@@ -938,6 +954,10 @@ impl<S: Pes, F: Pes> Pes for FittedHessian<S, F> {
         self.phase != Phase::Saddle
     }
 
+    fn values_without_surface_calls(&self) -> bool {
+        self.phase == Phase::Surrogate
+    }
+
     fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
     }
@@ -957,6 +977,225 @@ impl Wells {
         let [reactant, product] =
             [0, 1].map(|s| FittedHessian::new(self.surface(s), fit.surface(s)));
         self.pair_of(reactant, product)
+    }
+}
+
+/// Where a [`Counting`] surface takes its Hessians from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Answer {
+    /// The surface in every phase, in a batch.
+    Batch,
+    /// The surface in every phase, by products along the coordinates.
+    Products,
+    /// As `GpCurvaturePes`: the surface in [`Phase::Saddle`], otherwise a fit. In
+    /// [`Phase::Surrogate`] the energies and gradients are those of the fit too.
+    Learning,
+}
+
+/// A surface that counts what it is asked for.
+struct Counting<S> {
+    truth: S,
+    answer: Answer,
+    phase: Phase,
+    calls: SurfaceCalls,
+    products: usize,
+}
+
+impl<S> Counting<S> {
+    fn new(truth: S, answer: Answer, phase: Phase) -> Self {
+        Self {
+            truth,
+            answer,
+            phase,
+            calls: SurfaceCalls::default(),
+            products: 0,
+        }
+    }
+}
+
+impl<S: Pes> Pes for Counting<S> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        match (self.answer, self.phase) {
+            (Answer::Learning, Phase::Surrogate) => {}
+            (Answer::Learning, Phase::Orbit) => self.calls.gradients += n_geom,
+            _ if deriv < 2 => self.calls.gradients += n_geom,
+            _ => self.calls.hessians += n_geom,
+        }
+        let mut values = self.truth.evaluate(xs, n_geom, n_dof, deriv);
+        if self.answer == Answer::Products {
+            values.hessian = None;
+        }
+        values
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        self.products += 1;
+        let hessian = self.truth.evaluate(x, 1, x.len(), 2).hessian.unwrap();
+        let product = hessian
+            .chunks_exact(x.len())
+            .map(|row| exact_dot_f64(row, v))
+            .collect();
+        Ok(DirectionalProduct::quadratic(product, 0, 0.0))
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        self.answer == Answer::Learning && self.phase != Phase::Saddle
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        self.answer == Answer::Learning && self.phase == Phase::Surrogate
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.phase = phase;
+    }
+}
+
+type CountedPair<S> = DiabaticPair<Counting<S>, Counting<S>>;
+
+#[test]
+fn every_route_reports_the_evaluations_of_its_surfaces() {
+    let wells = Wells::new(1.0, 0.5, 4.0).with_mode([2.0; 2], [0.0; 2]);
+    let exact = wells.exact();
+    let seed = wells.seed(&exact, 0.1);
+    let options = LobattoGoldenOptions::default();
+    let refinement = PathCurvatureOptions::default();
+    let sampled = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options)
+        .and_then(|rate| {
+            let (pair, orbit) = (&mut wells.pair(), &rate.orbit);
+            lobatto_golden_rule_path_rate(
+                pair,
+                orbit,
+                &seed,
+                &options,
+                &refinement,
+                &mut true_hessians,
+            )
+        })
+        .unwrap();
+    // The reactant is evaluated once and not at every order.
+    let hessians = sampled.rate.calls.hessians - sampled.rate.orbit.calls().hessians;
+    assert_eq!(hessians, 1 + sampled.curvature.hessians());
+
+    for (answer, phase) in [
+        (Answer::Batch, Phase::Saddle),
+        (Answer::Products, Phase::Saddle),
+        (Answer::Learning, Phase::Saddle),
+        (Answer::Learning, Phase::Orbit),
+        (Answer::Learning, Phase::Surrogate),
+    ] {
+        let compare = |route: &str, run: &dyn Fn(&mut CountedPair<_>) -> SurfaceCalls| {
+            let [reactant, product] =
+                [0, 1].map(|s| Counting::new(wells.surface(s), answer, phase));
+            let mut pair = wells.pair_of(reactant, product);
+            let reported = run(&mut pair);
+            let mut counted = pair.reactant.calls;
+            counted += pair.product.calls;
+            assert_eq!(reported, counted, "{route}, {answer:?} from {phase:?}");
+            let products = pair.reactant.products + pair.product.products;
+            let expected = if answer == Answer::Products {
+                2 * counted.hessians
+            } else {
+                0
+            };
+            assert_eq!(products, expected, "{route}, {answer:?} from {phase:?}");
+        };
+
+        compare("path", &|pair| {
+            let orbit = lobatto_golden_rule_orbit(pair, &seed, &options);
+            orbit.unwrap().calls()
+        });
+        for (energy, hessian, dtn_max_phase) in [
+            (None, None, options.dtn_max_phase),
+            // The determinant has elements of its own.
+            (None, None, 0.5),
+            (Some(0.0), None, options.dtn_max_phase),
+            (None, Some(vec![1.0, 0.0, 0.0, 4.0]), options.dtn_max_phase),
+            (
+                Some(0.0),
+                Some(vec![1.0, 0.0, 0.0, 4.0]),
+                options.dtn_max_phase,
+            ),
+        ] {
+            let route = format!("rate with {energy:?}, {hessian:?} and phase {dtn_max_phase}");
+            let seed = LobattoGoldenSeed {
+                reactant_energy_override: energy,
+                ..seed.clone()
+            };
+            let options = LobattoGoldenOptions {
+                reactant_hessian_override: hessian,
+                dtn_max_phase,
+                ..options.clone()
+            };
+            compare(&route, &|pair| {
+                let rate = lobatto_golden_rule_rate(pair, &seed, &options);
+                rate.unwrap().calls
+            });
+        }
+        for curvature in [
+            Curvature::Surface,
+            Curvature::Surrogate,
+            Curvature::Path(&sampled.curvature),
+        ] {
+            compare("prefactor", &|pair| {
+                let orbit = lobatto_golden_rule_orbit(pair, &seed, &options).unwrap();
+                lobatto_golden_rule_prefactor(pair, &orbit, &seed, &options, curvature)
+                    .unwrap()
+                    .calls
+            });
+        }
+        compare("path rate", &|pair| {
+            let orbit = lobatto_golden_rule_orbit(pair, &seed, &options).unwrap();
+            let hessians = &mut true_hessians;
+            lobatto_golden_rule_path_rate(pair, &orbit, &seed, &options, &refinement, hessians)
+                .unwrap()
+                .rate
+                .calls
+        });
+
+        let passes = LobattoSurrogateOptions::default();
+        let no_pass = LobattoSurrogateOptions {
+            max_surrogate_passes: 0,
+            ..passes.clone()
+        };
+        let from_another_path = LobattoSurrogateOptions {
+            initial_curvature: Some(sampled.curvature.clone()),
+            ..no_pass.clone()
+        };
+        for (route, options, own_hessians) in [
+            ("passes", &passes, false),
+            ("iterations with Hessians of the fit", &no_pass, false),
+            ("iterations with Hessians along the path", &no_pass, true),
+            ("iterations with given Hessians", &from_another_path, false),
+        ] {
+            compare(route, &|pair| {
+                let mut hessians = true_hessians;
+                let hessians: Option<&mut PathHessians<'_, _, _>> = if own_hessians {
+                    Some(&mut hessians)
+                } else {
+                    None
+                };
+                lobatto_golden_rule_surrogate_orbit(pair, &seed, options, hessians)
+                    .unwrap()
+                    .calls()
+            });
+        }
+        compare("rate from the fit", &|pair| {
+            let rate = lobatto_golden_rule_surrogate_rate(pair, &seed, &passes);
+            rate.unwrap().calls
+        });
+        compare("ring polymer", &|pair| {
+            let rate = rpi_golden_rule_rate(pair, &seed, [6, 8], &options);
+            rate.unwrap().calls
+        });
+        // It needs batched Hessians.
+        if answer != Answer::Products {
+            compare("golden_rule_rate", &|pair| {
+                let seed = wells.golden_seed(-0.25, 2.8, -1.1);
+                let rate = golden_rule_rate(pair, &seed, &two_elements());
+                rate.unwrap().calls.unwrap()
+            });
+        }
     }
 }
 
@@ -1578,6 +1817,7 @@ fn both_bases_give_the_square_of_the_fluctuation_factor() {
     // On harmonic surfaces of one frequency the factor is the partition
     // function of the well.
     let partition = 0.5 / (0.5 * wells.beta).sinh();
+    assert!(sines.calls.is_none());
     for rate in [&panels, &sines] {
         assert_close("C_0 C_1 / C", rate.van_vleck, partition.powi(2), 1e-7);
         assert_close("ln Z_R", rate.reactant_hill, partition.ln(), 1e-7);

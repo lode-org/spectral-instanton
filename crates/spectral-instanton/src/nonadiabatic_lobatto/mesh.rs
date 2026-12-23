@@ -17,15 +17,30 @@ use crate::rigid::cartesian_rigid_symmetry;
 use crate::spectral::rotation_axes;
 use crate::ward::mass_center;
 
-/// Evaluations of the true surfaces, counted point by point. A fit of a learning
-/// surface is not counted.
+/// Evaluations of the true surfaces, counted point by point.
+///
+/// What a learning surface answers from its fit is not counted. A surface that
+/// does not learn is evaluated in every phase.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SurfaceCalls {
-    /// Points with an energy and a gradient.
+    /// Points without a Hessian: an energy, or an energy and a gradient.
     pub gradients: usize,
-    /// Points with a dense Hessian. A call that also returns the energy and the
-    /// gradient of the same point is one Hessian and no extra gradient.
+    /// Points with a Hessian. The energy and the gradient of the same evaluation
+    /// belong to it. So do the products along every coordinate, with which a
+    /// surface without batched Hessians answers.
     pub hessians: usize,
+}
+
+impl SurfaceCalls {
+    /// Count the evaluation that `pes` is about to make at `points` geometries in
+    /// its phase, with their Hessians if `hessian`.
+    pub(crate) fn count(&mut self, pes: &dyn Pes, points: usize, hessian: bool) {
+        if hessian && !pes.curvature_without_surface_calls() {
+            self.hessians += points;
+        } else if !pes.values_without_surface_calls() {
+            self.gradients += points;
+        }
+    }
 }
 
 impl std::ops::AddAssign for SurfaceCalls {
@@ -89,7 +104,7 @@ pub(super) fn surface_gradients(
     calls: &mut SurfaceCalls,
 ) -> Result<(Vec<f64>, Vec<f64>), SiError> {
     let count = points.len() / d;
-    calls.gradients += count;
+    calls.count(pes, count, false);
     let (energy, gradient, _) = checked_batch(pes.try_evaluate(points, count, d, 1)?, count, d)?;
     Ok((energy, gradient))
 }
@@ -103,7 +118,7 @@ pub(super) fn surface_hessians(
     calls: &mut SurfaceCalls,
 ) -> Result<SurfaceValues<Vec<Vec<f64>>>, SiError> {
     let count = points.len() / d;
-    calls.hessians += count;
+    calls.count(pes, count, true);
     let (energy, gradient, batch) =
         checked_batch(pes.try_evaluate(points, count, d, 2)?, count, d)?;
     let hessians = match batch {

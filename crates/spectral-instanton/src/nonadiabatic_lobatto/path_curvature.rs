@@ -23,8 +23,8 @@
 use super::dense::combination;
 use super::mesh::{surface, surface_hessians, weighted_square, OrbitSamples, PanelMesh, SurfaceCalls};
 use super::{
-    positive, prefactor, set_phase, LobattoGoldenOptions, LobattoGoldenOrbit, LobattoGoldenRate,
-    LobattoGoldenSeed,
+    positive, reactant_factor, set_phase, LobattoGoldenOptions, LobattoGoldenOrbit,
+    LobattoGoldenRate, LobattoGoldenSeed, PathFactor,
 };
 use crate::error::{GoldenRefusal, PathCurvatureRefusal, SiError};
 use crate::golden::DiabaticPair;
@@ -424,9 +424,8 @@ pub(super) fn nodal_hessians<R: Pes, P: Pes>(
             )
         }
         Curvature::Surrogate => {
-            let mut fit = SurfaceCalls::default();
             let (_, _, hessians) = on_the_fit(surface(pair, alpha), |pes| {
-                surface_hessians(pes, &points, d, &mut fit)
+                surface_hessians(pes, &points, d, calls)
             })?;
             (path_gradients(mesh, samples, alpha, nodes)?, hessians)
         }
@@ -571,7 +570,8 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
 /// surfaces of `pair` in [`Phase::Saddle`]. The order starts at one, with the hop
 /// and the turning point of each panel, and doubles until it is at least four and
 /// `ln k` changes by at most `refinement.tolerance`. The surfaces of `pair` are
-/// asked for the Hessian of the reactant minimum, but not for one of the path.
+/// asked for the ends of the path and once for the reactant minimum, before the
+/// first Hessian along the path, but not for one of its Hessians.
 ///
 /// Refused with [`PathCurvatureRefusal::NotConverged`] when `refinement.max_order`
 /// is reached first, and with [`PathCurvatureRefusal::GradientGap`] as soon as a
@@ -601,6 +601,7 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
     set_phase(pair, Phase::Saddle);
     let mut calls = orbit.calls;
     orbit.require_pair(pair, &mut calls)?;
+    let reactant = reactant_factor(pair, seed, options, &mut calls)?;
     let largest = orbit.steepest();
     let mut levels: Vec<CurvatureLevel> = Vec::new();
     let mut coarse = None;
@@ -631,13 +632,18 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
         }
         let last = order >= refinement.max_order;
         let path = Curvature::Path(&curvature);
-        let rate = match prefactor(pair, orbit, seed, options, path, calls) {
-            Ok(rate) => Some(rate),
+        let factor = match PathFactor::new(pair, orbit, options, path, &mut calls) {
+            Ok(factor) => Some(factor),
             Err(SiError::Golden(
                 GoldenRefusal::OrbitIndex { .. } | GoldenRefusal::NonMaximumCurvature { .. },
             )) if !last => None,
             Err(error) => return Err(error),
         };
+        let mut spent = calls;
+        spent.hessians += curvature.hessians();
+        let rate = factor
+            .map(|factor| factor.rate(pair, orbit, reactant, spent))
+            .transpose()?;
         level.log_rate = rate.as_ref().map(|rate| rate.log_rate);
         let converged = order >= FIRST_ACCEPTED_ORDER
             && levels
@@ -646,8 +652,7 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
                 .zip(level.log_rate)
                 .is_some_and(|(a, b)| (a - b).abs() <= refinement.tolerance);
         levels.push(level);
-        if let Some(mut rate) = rate.filter(|_| converged) {
-            rate.calls.hessians += curvature.hessians();
+        if let Some(rate) = rate.filter(|_| converged) {
             return Ok(PathCurvatureRate {
                 rate,
                 levels,

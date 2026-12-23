@@ -58,7 +58,7 @@ use mesh::{
     LobattoAction, OrbitSamples, PanelMesh,
 };
 use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
-use partition::{log_unnormalized_rate, reactant_factor};
+use partition::{log_unnormalized_rate, reactant_factor, ReactantFactor};
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
@@ -424,7 +424,8 @@ pub struct LobattoGoldenRate {
     pub dtn: DtnTwoPanelResult,
     /// Source of the Hessians along the path on the reactant and on the product.
     pub hessian_source: [HessianSource; 2],
-    /// Calls for the path, the determinant and the reactant.
+    /// Evaluations for the path, the determinant and the reactant. Hessians that the
+    /// caller brings along with [`Curvature::Path`] are not among them.
     pub calls: SurfaceCalls,
 }
 
@@ -542,10 +543,8 @@ fn surrogate_orbit<R: Pes, P: Pes>(
     let (mut passes, mut stalled) = (0, 0);
     while !best.converged() && passes < options.max_surrogate_passes && stalled < 3 {
         set_phase(action.pair, Phase::Surrogate);
-        let calls = action.calls;
         let mut next = z.clone();
         let solved = find_stationary_path(&mut action, &mut next, None, &fit);
-        action.calls = calls;
         set_phase(action.pair, Phase::Orbit);
         if let Err(error) = solved {
             if direct.trace.is_some() {
@@ -658,51 +657,78 @@ fn prefactor<R: Pes, P: Pes>(
     curvature: Curvature<'_>,
     mut calls: SurfaceCalls,
 ) -> Result<LobattoGoldenRate, SiError> {
-    let (mesh, z, samples) = (&orbit.mesh, &orbit.dofs, &orbit.samples);
-    let free = options.free_cartesian;
-    let hessian_source = hessian_sources(pair, curvature);
-    let hessians = orbit_hessians(pair, mesh, z, samples, curvature, free, &mut calls)?;
-    let dtn = two_panel_determinant(
-        pair, mesh, z, samples, options, curvature, &hessians, &mut calls,
-    )?;
-    let rigid = free
-        .then(|| mesh.rigid_basis(z, &pair.masses))
-        .transpose()?;
-    let second = assemble_hessian(&pair.masses, pair.period, mesh, z, samples, &hessians);
-    let tau_curvature = total_time_curvature(&second, rigid.as_ref())?;
-    let (log_partition, reactant_modes) = reactant_factor(
-        pair,
-        seed,
-        free,
-        options.spin_degeneracy_reactant,
-        options.reactant_hessian_override.as_deref(),
-        &mut calls,
-    )?;
-    if dtn.rigid_modes != reactant_modes {
-        return Err(SiError::value(
-            "the hop and the reactant minimum have different rigid motions",
-        ));
+    // A learning surface learns the reactant, so its fit answers the path first.
+    let factor = PathFactor::new(pair, orbit, options, curvature, &mut calls)?;
+    let reactant = reactant_factor(pair, seed, options, &mut calls)?;
+    factor.rate(pair, orbit, reactant, calls)
+}
+
+/// What the Hessians along a path contribute to its rate.
+struct PathFactor {
+    dtn: DtnTwoPanelResult,
+    tau_curvature: f64,
+    hessian_source: [HessianSource; 2],
+}
+
+impl PathFactor {
+    fn new<R: Pes, P: Pes>(
+        pair: &mut DiabaticPair<R, P>,
+        orbit: &LobattoGoldenOrbit,
+        options: &LobattoGoldenOptions,
+        curvature: Curvature<'_>,
+        calls: &mut SurfaceCalls,
+    ) -> Result<Self, SiError> {
+        let (mesh, z, samples) = (&orbit.mesh, &orbit.dofs, &orbit.samples);
+        let free = options.free_cartesian;
+        let hessian_source = hessian_sources(pair, curvature);
+        let hessians = orbit_hessians(pair, mesh, z, samples, curvature, free, calls)?;
+        let dtn =
+            two_panel_determinant(pair, mesh, z, samples, options, curvature, &hessians, calls)?;
+        let rigid = free
+            .then(|| mesh.rigid_basis(z, &pair.masses))
+            .transpose()?;
+        let second = assemble_hessian(&pair.masses, pair.period, mesh, z, samples, &hessians);
+        Ok(Self {
+            dtn,
+            tau_curvature: total_time_curvature(&second, rigid.as_ref())?,
+            hessian_source,
+        })
     }
-    let log_rate_times_zr = log_unnormalized_rate(
-        pair,
-        orbit.hop(),
-        orbit.action,
-        tau_curvature,
-        dtn.log_prefactor_ratio,
-    )?;
-    let log_rate = log_rate_times_zr - log_partition;
-    Ok(LobattoGoldenRate {
-        orbit: orbit.clone(),
-        rate: log_rate.exp(),
-        log_rate,
-        rate_times_zr: log_rate_times_zr.exp(),
-        log_rate_times_zr,
-        tau_curvature,
-        log_partition,
-        dtn,
-        hessian_source,
-        calls,
-    })
+
+    /// Rate of the path with the partition function of the reactant.
+    fn rate<R: Pes, P: Pes>(
+        self,
+        pair: &mut DiabaticPair<R, P>,
+        orbit: &LobattoGoldenOrbit,
+        reactant: ReactantFactor,
+        calls: SurfaceCalls,
+    ) -> Result<LobattoGoldenRate, SiError> {
+        if self.dtn.rigid_modes != reactant.modes {
+            return Err(SiError::value(
+                "the hop and the reactant minimum have different rigid motions",
+            ));
+        }
+        let log_rate_times_zr = log_unnormalized_rate(
+            pair,
+            orbit.hop(),
+            orbit.action,
+            self.tau_curvature,
+            self.dtn.log_prefactor_ratio,
+        )?;
+        let log_rate = log_rate_times_zr - reactant.log_partition;
+        Ok(LobattoGoldenRate {
+            orbit: orbit.clone(),
+            rate: log_rate.exp(),
+            log_rate,
+            rate_times_zr: log_rate_times_zr.exp(),
+            log_rate_times_zr,
+            tau_curvature: self.tau_curvature,
+            log_partition: reactant.log_partition,
+            dtn: self.dtn,
+            hessian_source: self.hessian_source,
+            calls,
+        })
+    }
 }
 
 /// [`lobatto_golden_rule_orbit`] and its prefactor from the same surfaces.

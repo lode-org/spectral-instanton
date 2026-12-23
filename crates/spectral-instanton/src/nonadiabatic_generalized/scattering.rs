@@ -48,15 +48,16 @@ impl Default for ExactScatteringOptions {
 }
 
 /// Model with lengths in `sqrt(hbar / (m omega))` and energies in `hbar omega`.
-struct Channels<'a> {
+pub(super) struct Channels<'a> {
     model: &'a ZarotiadisDoubleHarmonic,
     length: f64,
-    energy: f64,
-    coupling: f64,
+    /// Unit of energy.
+    pub(super) energy: f64,
+    pub(super) coupling: f64,
 }
 
 impl<'a> Channels<'a> {
-    fn new(model: &'a ZarotiadisDoubleHarmonic, delta: f64) -> Self {
+    pub(super) fn new(model: &'a ZarotiadisDoubleHarmonic, delta: f64) -> Self {
         let energy = model.hbar * model.omega;
         Self {
             model,
@@ -66,7 +67,12 @@ impl<'a> Channels<'a> {
         }
     }
 
-    fn potentials(&self, x: f64) -> [f64; 2] {
+    /// Distance of the wells from the crossing.
+    pub(super) fn well(&self) -> f64 {
+        self.model.x0 / self.length
+    }
+
+    pub(super) fn potentials(&self, x: f64) -> [f64; 2] {
         let x = x * self.length;
         [
             self.model.v0_jet(x).0 / self.energy,
@@ -102,7 +108,7 @@ impl<'a> Channels<'a> {
 
     /// Sector ends. The wells, where the potentials have a kink, are among them.
     fn edges(&self, opts: &ExactScatteringOptions) -> Vec<f64> {
-        let x0 = self.model.x0 / self.length;
+        let x0 = self.well();
         let x_max = opts.x_max.max(x0 + 6.0);
         let mut out = vec![-x_max];
         for (from, to, sectors) in [
@@ -127,7 +133,8 @@ struct SectorLogDeriv {
     y4: Mat2,
 }
 
-/// Star product of two adjacent intervals.
+/// Star product of two adjacent intervals (Redheffer, J. Math. and Phys. 39, 269 (1960),
+/// doi:10.1002/sapm1960391269).
 fn redheffer_compose(a: SectorLogDeriv, b: SectorLogDeriv) -> Option<SectorLogDeriv> {
     let inv = inv2x2(add2x2(a.y4, b.y1))?;
     let a2_inv = mul2x2(a.y2, inv);
@@ -292,6 +299,10 @@ fn reaction_probability(channels: &Channels, energy: f64, edges: &[f64]) -> Resu
 }
 
 /// Exact thermal rate `k Z_R = int_0^inf exp(-beta E) N(E) dE / (2 pi hbar)`.
+///
+/// It has the energies above the asymptotes.
+/// [`exact_two_channel_flux_side_rate`](super::exact_two_channel_flux_side_rate) also has
+/// those of the bound states below them.
 ///
 /// # Errors
 ///

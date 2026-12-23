@@ -16,10 +16,10 @@ use crate::quad::{barycentric_weights, lagrange_cardinals};
 /// 0.43 of the distance to the wells, and more at a stronger coupling, where the sum
 /// that is left hardly depends on the position. Without the cost, the surface would go
 /// far out there. A minimum at weak coupling is sharp and hardly moves.
-pub(super) const DISTANCE_COST: f64 = 0.3;
+pub const SURFACE_COST: f64 = 0.3;
 
 /// Degree of the polynomial through the cost around its smallest value.
-const REFINEMENT_DEGREE: usize = 8;
+pub const REFINEMENT_DEGREE: usize = 8;
 
 /// Largest amount by which the cost at the minimum of the polynomial may exceed
 /// the smallest value that was computed. The polynomial does not describe the cost
@@ -297,10 +297,10 @@ impl<'a> Branches<'a> {
         }
     }
 
-    /// `ln c(0)` with [`DISTANCE_COST`].
+    /// `ln c(0)` with [`SURFACE_COST`].
     fn cost(&self, surface: &Surface) -> f64 {
         let half = 0.5 * self.problem.system.span();
-        surface.ln_correlation() + DISTANCE_COST * surface.x_alpha / half
+        surface.ln_correlation() + SURFACE_COST * surface.x_alpha / half
     }
 
     /// A surface with fewer gaps comes first, then the one with the smaller cost. The

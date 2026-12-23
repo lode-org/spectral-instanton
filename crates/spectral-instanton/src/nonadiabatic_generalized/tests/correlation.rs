@@ -1,6 +1,7 @@
 //! `c(0)` of every pair of flux operators against the exact correlation function.
 
-use super::super::reference_element::Element;
+use super::super::flux_side::Grid;
+use super::super::scattering::Channels;
 use super::super::*;
 use crate::linalg;
 
@@ -17,8 +18,7 @@ fn product(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
     out
 }
 
-/// The model for `hbar = m = omega = 1` on nodal polynomials between walls at -7 and 7.
-/// The elements end at the kinks of the potentials and at the dividing surface.
+/// The model for `hbar = m = omega = 1` between walls at -7 and 7.
 struct Exact {
     size: usize,
     energies: Vec<f64>,
@@ -31,63 +31,14 @@ struct Exact {
 
 impl Exact {
     fn new(model: &ZarotiadisDoubleHarmonic, delta: f64, x_alpha: f64) -> Self {
-        let element = Element::new(8).unwrap();
-        let (degree, nodes) = (element.degree, element.degree + 1);
-        let mut edges: Vec<f64> = (-7..=7).map(f64::from).collect();
-        edges.retain(|x| x.abs() > x_alpha);
-        edges.extend([-x_alpha, x_alpha]);
-        edges.sort_by(f64::total_cmp);
-        edges.dedup();
-        let n = (edges.len() - 1) * degree + 1;
-        let (mut position, mut weight) = (vec![0.0; n], vec![0.0; n]);
-        // Part of the weight on the left of the surface of each diabatic state.
-        let mut left = [vec![0.0; n], vec![0.0; n]];
-        let mut stiffness = vec![0.0; n * n];
-        for (e, edge) in edges.windows(2).enumerate() {
-            let half = 0.5 * (edge[1] - edge[0]);
-            for i in 0..nodes {
-                let a = e * degree + i;
-                position[a] = edge[0] + half * (element.nodes[i] + 1.0);
-                weight[a] += half * element.weights[i];
-                for (part, surface) in left.iter_mut().zip([x_alpha, -x_alpha]) {
-                    if edge[1] <= surface {
-                        part[a] += half * element.weights[i];
-                    }
-                }
-                for j in 0..nodes {
-                    stiffness[a * n + e * degree + j] += element.stiffness[i * nodes + j] / half;
-                }
-            }
-        }
-        // The end nodes are the walls.
-        let inner = n - 2;
-        let size = 2 * inner;
-        let mut hamiltonian = vec![0.0; size * size];
-        let mut reactant = vec![0.0; size];
-        for i in 0..inner {
-            let x = position[i + 1];
-            for (s, value) in [model.v0_jet(x).0, model.v1_jet(x).0]
-                .into_iter()
-                .enumerate()
-            {
-                let row = s * inner + i;
-                for j in 0..inner {
-                    let norm = (weight[i + 1] * weight[j + 1]).sqrt();
-                    hamiltonian[row * size + s * inner + j] =
-                        0.5 * stiffness[(i + 1) * n + j + 1] / norm;
-                }
-                hamiltonian[row * (size + 1)] += value;
-                hamiltonian[row * size + (1 - s) * inner + i] = delta;
-                reactant[row] = left[s][i + 1] / weight[i + 1];
-            }
-        }
-        let (energies, states) = linalg::eigh(&hamiltonian, size).unwrap();
+        let grid = Grid::new(&Channels::new(model, delta), x_alpha, 7.0, 1.0).unwrap();
+        let (energies, states) = linalg::eigh(&grid.hamiltonian, grid.size).unwrap();
         Self {
-            size,
+            size: grid.size,
             energies,
             states,
-            hamiltonian,
-            reactant,
+            hamiltonian: grid.hamiltonian,
+            reactant: grid.product.iter().map(|p| 1.0 - p).collect(),
         }
     }
 

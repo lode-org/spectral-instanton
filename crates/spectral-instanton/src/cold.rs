@@ -2726,7 +2726,8 @@ enum CorrectionVerdict {
 }
 
 /// Norms of a Newton correction and of the simplified corrections after it,
-/// all with one Jacobian.
+/// all with one Jacobian: the simplified Newton iteration (Deuflhard, Newton
+/// Methods for Nonlinear Problems (2011), doi:10.1007/978-3-642-23899-4).
 ///
 /// `δ_0` is the Newton correction and `δ_k` the simplified correction at the
 /// point that `δ_0 … δ_{k−1}` lead to. The first pair is judged by
@@ -4460,7 +4461,9 @@ fn branch_step_resolved(
     Ok(coeff_moved || dlam > lam_threshold)
 }
 
-/// Simplified-Newton contraction diagnostic `Θ/(1−Θ) ‖δz‖` in one norm.
+/// Simplified-Newton contraction diagnostic `Θ/(1−Θ) ‖δz‖` in one norm
+/// (Deuflhard, Newton Methods for Nonlinear Problems (2011),
+/// doi:10.1007/978-3-642-23899-4).
 ///
 /// `Θ = ‖δz̄‖/‖δz‖` compares the simplified Newton correction with the
 /// Newton correction. `None` means the step is not a contraction. The

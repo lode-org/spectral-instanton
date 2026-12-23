@@ -36,12 +36,13 @@
 //! extrapolation roundoff below the Hill certificate at long periods.
 //! Störmer's two-step rule `y_{n+1} = 2y_n − y_{n−1} + h² Ŵ y_n`, started
 //! with `y_1 = y_0 + h y_0' + h²/2 Ŵ y_0`, has an error expansion in even
-//! powers of `h` (Hairer, Nørsett and Wanner I, §III.10 and §II.14), and so
+//! powers of `h` (Hairer, Nørsett and Wanner, Solving Ordinary Differential
+//! Equations I (1993), doi:10.1007/978-3-540-78862-1, §III.10 and §II.14), and so
 //! does the central difference for `y'`. On `y'' = ω² y` its growth per step
 //! is `2 asinh(hω/2)/h`, whose series in `(hω)²` converges for `hω < 2` with
 //! ratio `(hω/2)²`; the coarsest grid takes `hω_max ≤ 1`, a ratio of a
 //! quarter per order. Levels `N_j = j N₀` are extrapolated to `h = 0` by
-//! Neville's scheme (Hairer, Nørsett and Wanner I, §II.9). A diagonal gap is
+//! Neville's scheme (§II.9 of the same book). A diagonal gap is
 //! a certificate only after three contractions, each strictly below one, and
 //! only when the geometric tail of the newest extrapolant lies inside the
 //! tolerance. The tail is `gap * r / (1 - r)`, with `r` the largest

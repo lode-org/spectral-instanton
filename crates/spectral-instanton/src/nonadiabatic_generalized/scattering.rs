@@ -133,7 +133,8 @@ struct SectorLogDeriv {
     y4: Mat2,
 }
 
-/// Star product of two adjacent intervals.
+/// Star product of two adjacent intervals (Redheffer, J. Math. and Phys. 39, 269 (1960),
+/// doi:10.1002/sapm1960391269).
 fn redheffer_compose(a: SectorLogDeriv, b: SectorLogDeriv) -> Option<SectorLogDeriv> {
     let inv = inv2x2(add2x2(a.y4, b.y1))?;
     let a2_inv = mul2x2(a.y2, inv);

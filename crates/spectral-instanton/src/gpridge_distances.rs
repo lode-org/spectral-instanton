@@ -385,7 +385,13 @@ mod tests {
             fit.learn_points(&x, 1, &[energy], &gradient);
         }
 
-        let x = displaced(1.7);
+        // Close to a learned point, because a Hessian product is refused where the kernel
+        // reaches none of them.
+        let x: Vec<f64> = displaced(2.3)
+            .iter()
+            .zip(displaced(1.7))
+            .map(|(near, far)| near + 0.1 * (far - near))
+            .collect();
         let (energy, gradient) = fit.predict(&x, 1).unwrap();
         let (turned_energy, turned_gradient) = fit.predict(&turn(&x), 1).unwrap();
         assert!((energy[0] - turned_energy[0]).abs() < 1e-9);

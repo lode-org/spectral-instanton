@@ -196,7 +196,7 @@ pub use nonadiabatic_lobatto::{
     Curvature, CurvatureLevel, CurvatureSample, DtnStabilityRow, DtnTwoPanelResult, HessianSource,
     LobattoGoldenOptions, LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed,
     LobattoSurrogateOptions, NaTstWcRate, OrbitCurvature, PathCurvatureOptions, PathCurvatureRate,
-    PathHessians, PathPoint, ReactantWell, RpiGoldenRate, SurfaceCalls,
+    PathHessians, PathPoint, ReactantCheck, ReactantWell, RpiGoldenRate, SurfaceCalls,
 };
 pub use nonadiabatic_generalized::{
     bo_instanton_1d_rate_zr, exact_two_channel_scattering_rate, eyring_tst_rate_zr,

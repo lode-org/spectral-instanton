@@ -63,7 +63,7 @@ use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub use mesh::SurfaceCalls;
-pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantWell};
+pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantCheck, ReactantWell};
 pub use path_curvature::{
     lobatto_golden_rule_path_rate, Curvature, CurvatureLevel, CurvatureSample, HessianSource,
     OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
@@ -95,6 +95,8 @@ pub struct LobattoGoldenOptions {
     pub spin_degeneracy_reactant: f64,
     /// Row-major Hessian of the reactant surface at the reactant minimum.
     pub reactant_hessian_override: Option<Vec<f64>>,
+    /// How the reactant geometry of the seed is shown to be the minimum.
+    pub reactant_check: ReactantCheck,
     /// Smallest duration on either surface as a fraction of `beta hbar`.
     pub min_split: f64,
     /// Largest `omega |h|` of an element of the determinant. The elements of the
@@ -118,6 +120,7 @@ impl Default for LobattoGoldenOptions {
             free_cartesian: false,
             spin_degeneracy_reactant: 1.0,
             reactant_hessian_override: None,
+            reactant_check: ReactantCheck::Surface,
             min_split: 1e-8,
             dtn_max_phase: 2.5,
             dtn_degree: None,
@@ -226,10 +229,10 @@ pub struct LobattoGoldenSeed {
     /// Time on the reactant surface. It is negative or above `beta hbar` in the
     /// inverted regime.
     pub tau: f64,
-    /// Geometry of the reactant minimum.
+    /// Geometry of the reactant minimum, see [`ReactantCheck`].
     pub reactant: Vec<f64>,
     /// Energy of the reactant minimum. Without it the surface is evaluated at
-    /// `reactant`, which then has to be the minimum.
+    /// `reactant`.
     pub reactant_energy_override: Option<f64>,
     /// Turning point on the reactant surface, the hop when it is `None`.
     pub turning_reactant: Option<Vec<f64>>,
@@ -421,6 +424,10 @@ pub struct LobattoGoldenRate {
     pub tau_curvature: f64,
     /// `ln Z_R` with the same factors left out.
     pub log_partition: f64,
+    /// Energy of the reactant geometry above the harmonic minimum, over `k_B T`. With
+    /// the energy of that minimum `ln k` would be smaller by this number. `None` with
+    /// [`ReactantCheck::OtherSurface`].
+    pub reactant_offset: Option<f64>,
     pub dtn: DtnTwoPanelResult,
     /// Source of the Hessians along the path on the reactant and on the product.
     pub hessian_source: [HessianSource; 2],
@@ -724,6 +731,7 @@ impl PathFactor {
             log_rate_times_zr,
             tau_curvature: self.tau_curvature,
             log_partition: reactant.log_partition,
+            reactant_offset: reactant.offset,
             dtn: self.dtn,
             hessian_source: self.hessian_source,
             calls,

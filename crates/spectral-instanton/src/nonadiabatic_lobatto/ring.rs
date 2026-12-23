@@ -33,6 +33,8 @@ pub struct RpiGoldenRate {
     pub tau_curvature: f64,
     pub hop: Vec<f64>,
     pub log_partition: f64,
+    /// As [`LobattoGoldenRate::reactant_offset`](super::LobattoGoldenRate::reactant_offset).
+    pub reactant_offset: Option<f64>,
     /// Beads on the reactant and the product surface.
     pub beads: [usize; 2],
     /// Largest component of the scaled gradient at the end.
@@ -352,6 +354,7 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
         tau_curvature,
         hop,
         log_partition: reactant.log_partition,
+        reactant_offset: reactant.offset,
         beads,
         residual: path.residual,
         iterations: path.iterations,

@@ -19,7 +19,11 @@ const PI: f64 = std::f64::consts::PI;
 const LN_2: f64 = std::f64::consts::LN_2;
 
 /// Largest error of `ln Z_R` from a reactant geometry beside the minimum.
-const REACTANT_OFFSET: f64 = 1e-6;
+///
+/// It lets optimized minima of molecules pass. Three of them, with 13 and 22 atoms
+/// and B3LYP, lie 2e-8 to 5e-7 hartree above the harmonic minimum. This is at most
+/// 0.0006 of `k_B T` at 300 K and 0.0033 at 50 K.
+const REACTANT_OFFSET: f64 = 0.01;
 /// Largest error of `ln k` from a crossing point beside the minimum of the seam.
 ///
 /// It lets optimized crossing points of molecules pass. Four of them, with 13 and
@@ -239,30 +243,54 @@ fn height_above_minimum(
     ))
 }
 
-/// Refuse a reactant geometry that is not the minimum.
+/// Energy of a reactant geometry above the harmonic minimum over `k_B T`, or the
+/// refusal of one that is not the minimum.
 ///
 /// The minimum of the harmonic surface lies `1/2 g^T W^-1 g` below the
 /// geometry, which changes `ln Z_R` by that energy times `beta`.
-fn require_minimum(
+fn minimum_offset(
     x: &[f64],
     gradient: &[f64],
     hessian: &[f64],
     masses: &[f64],
     beta: f64,
     free: bool,
-) -> Result<(), SiError> {
+) -> Result<f64, SiError> {
+    if !all_finite(gradient, masses.len()) {
+        return Err(SiError::value(
+            "the gradient at the reactant minimum needs a finite number for every coordinate",
+        ));
+    }
     let split = RigidSplit::new(x, masses, free)?;
     let weighted = per_root_mass(gradient, masses);
     let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
     let (height, size) = height_above_minimum(&weighted, &split.internal, &vibrations, beta)?;
     let offset = height.abs();
     if offset <= REACTANT_OFFSET {
-        return Ok(());
+        return Ok(offset);
     }
     Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
         gradient: size,
         tolerance: size * (REACTANT_OFFSET / offset).sqrt(),
     }))
+}
+
+/// How the reactant geometry of a seed is shown to be the minimum of the surface.
+///
+/// A gradient shows it. The harmonic minimum has to lie less than `0.01 k_B T` below
+/// the geometry.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub enum ReactantCheck {
+    /// The reactant surface is asked for its gradient. This is one evaluation of its
+    /// own when the caller gives both the energy and the Hessian.
+    #[default]
+    Surface,
+    /// This is the gradient of the reactant surface there.
+    Gradient(Vec<f64>),
+    /// Nothing is checked, because the energy and the Hessian belong to another surface
+    /// than the one of the pair. The caller has to give both.
+    OtherSurface,
 }
 
 /// What the reactant of a seed contributes to the rate.
@@ -272,12 +300,12 @@ pub(super) struct ReactantFactor {
     pub log_partition: f64,
     /// Number of rigid motions.
     pub modes: usize,
+    /// Energy of the geometry above the minimum over `k_B T`, where it is checked.
+    pub offset: Option<f64>,
 }
 
-/// Partition function at the reactant geometry of a seed.
-///
-/// An energy in the seed is the energy of the minimum. Without it the geometry
-/// itself has to be the minimum.
+/// Partition function at the reactant geometry of a seed, which has to be the minimum,
+/// see [`ReactantCheck`].
 pub(super) fn reactant_factor<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     seed: &LobattoGoldenSeed,
@@ -287,14 +315,24 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
     let d = pair.masses.len();
     let x = &seed.reactant;
     let free = options.free_cartesian;
-    let hessian = options.reactant_hessian_override.as_deref();
-    let (energy, hessian) = match (seed.reactant_energy_override, hessian) {
-        (Some(energy), Some(hessian)) => (energy, hessian.to_vec()),
-        (energy, hessian) => {
-            let (at_seed, gradient, hessian) = match hessian {
+    let check = &options.reactant_check;
+    let energy = seed.reactant_energy_override;
+    let hessian = options.reactant_hessian_override.clone();
+    let (energy, gradient, hessian) = match (check, energy, hessian) {
+        (ReactantCheck::OtherSurface, Some(energy), Some(hessian)) => (energy, None, hessian),
+        (ReactantCheck::OtherSurface, ..) => {
+            return Err(SiError::value(
+                "a reactant minimum of another surface needs its energy and its Hessian",
+            ))
+        }
+        (ReactantCheck::Gradient(gradient), Some(energy), Some(hessian)) => {
+            (energy, Some(gradient.clone()), hessian)
+        }
+        (_, energy, hessian) => {
+            let (at_seed, own, hessian) = match hessian {
                 Some(hessian) => {
                     let (energy, gradient) = surface_gradients(&mut pair.reactant, x, d, calls)?;
-                    (energy, gradient, hessian.to_vec())
+                    (energy, gradient, hessian)
                 }
                 None => {
                     let (energy, gradient, hessians) =
@@ -302,15 +340,11 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
                     (energy, gradient, hessians.concat())
                 }
             };
-            let energy = match energy {
-                Some(energy) => energy,
-                None => {
-                    let beta = pair.period / pair.hbar;
-                    require_minimum(x, &gradient, &hessian, &pair.masses, beta, free)?;
-                    at_seed[0]
-                }
+            let gradient = match check {
+                ReactantCheck::Gradient(given) => given.clone(),
+                _ => own,
             };
-            (energy, hessian)
+            (energy.unwrap_or(at_seed[0]), Some(gradient), hessian)
         }
     };
     let well = ReactantWell {
@@ -320,9 +354,14 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
         spin_degeneracy: options.spin_degeneracy_reactant,
     };
     let (partition, modes) = reactant_partition(&well, &pair.masses, pair.period, pair.hbar, free)?;
+    let beta = pair.period / pair.hbar;
+    let offset = gradient
+        .map(|gradient| minimum_offset(x, &gradient, &hessian, &pair.masses, beta, free))
+        .transpose()?;
     Ok(ReactantFactor {
         log_partition: partition.log,
         modes,
+        offset,
     })
 }
 

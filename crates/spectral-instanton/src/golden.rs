@@ -32,7 +32,7 @@ use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
 
 use crate::error::{Gamma2Refusal, GoldenRefusal, SiError};
 use crate::nonadiabatic_lobatto::{
-    lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenSeed, SurfaceCalls,
+    lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenSeed, ReactantCheck, SurfaceCalls,
 };
 use crate::pes::{DirectionalProduct, Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
@@ -613,6 +613,7 @@ where
         newton_tolerance: options.newton_tolerance,
         max_iterations: options.max_iterations,
         reactant_hessian_override: Some(well.hessian),
+        reactant_check: ReactantCheck::Gradient(well.gradient),
         dtn_degree: Some(determinant),
         ..Default::default()
     };

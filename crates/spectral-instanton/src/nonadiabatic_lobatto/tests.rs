@@ -783,10 +783,10 @@ fn passes_on_a_learning_fit_reach_the_true_path() {
     let got = lobatto_golden_rule_surrogate_rate(&mut pair, &seed, &options).unwrap();
     assert_close("ln k", got.log_rate, exact.log_rate, 1e-9);
     assert_close("action", got.orbit.action(), exact.action, 1e-11);
-    // Only points of a path reach the true surfaces.
+    // Only the points of a path and the reactant reach the true surfaces.
     let batch = 2 * 2 * (8 + 1 + 3);
     let expected = SurfaceCalls {
-        gradients: batch * (got.orbit.iterations() + 1),
+        gradients: batch * (got.orbit.iterations() + 1) + 1,
         hessians: 0,
     };
     assert_eq!(got.calls, expected);
@@ -1650,6 +1650,85 @@ fn a_reactant_beside_its_minimum_is_refused_or_minimized() {
     );
     let minimized = wells.golden(-0.25, 2.8, -1.1).unwrap();
     assert_close("ln k", minimized.log_rate, exact.log_rate, 1e-10);
+}
+
+#[test]
+fn a_given_energy_does_not_hide_a_reactant_beside_its_minimum() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let exact = wells.exact();
+    let inputs = |x: f64, check: &ReactantCheck, energy: Option<f64>, force: Option<f64>| {
+        let seed = LobattoGoldenSeed {
+            reactant: vec![x],
+            reactant_energy_override: energy,
+            ..wells.seed(&exact, 0.1)
+        };
+        let options = LobattoGoldenOptions {
+            reactant_check: check.clone(),
+            reactant_hessian_override: force.map(|force| vec![force]),
+            ..Default::default()
+        };
+        (seed, options)
+    };
+    let rate = |x: f64, check: &ReactantCheck, energy, force| {
+        let (seed, options) = inputs(x, check, energy, force);
+        lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options)
+    };
+    let given = [None, Some(0.0)].map(|energy| [None, Some(1.0)].map(|force| (energy, force)));
+
+    // The minimum is at -1 and the force constant is one, so the geometry at -1.1 lies
+    // 0.02 k_B T above the minimum and the one at -1.05 lies 0.005 k_B T above it.
+    for (energy, force) in given.concat() {
+        for check in [ReactantCheck::Surface, ReactantCheck::Gradient(vec![-0.1])] {
+            let refused = rate(-1.1, &check, energy, force);
+            assert!(
+                matches!(
+                    refused,
+                    Err(SiError::Gamma2(Gamma2Refusal::ReactantOptimization { .. }))
+                ),
+                "{check:?}, {energy:?}, {force:?}: {refused:?}"
+            );
+        }
+        for check in [ReactantCheck::Surface, ReactantCheck::Gradient(vec![-0.05])] {
+            let got = rate(-1.05, &check, energy, force).unwrap();
+            assert_close("height", got.reactant_offset.unwrap(), 0.005, 1e-12);
+            let missed = if energy.is_none() { 0.005 } else { 0.0 };
+            assert_close("ln k", got.log_rate, exact.log_rate + missed, 1e-10);
+        }
+    }
+    let (seed, options) = inputs(-1.1, &ReactantCheck::Surface, Some(0.0), Some(1.0));
+    let beads = rpi_golden_rule_rate(&mut wells.pair(), &seed, [16; 2], &options);
+    assert!(matches!(beads, Err(SiError::Gamma2(_))), "{beads:?}");
+
+    // Energy and Hessian of another surface say nothing about the gradient of this one.
+    let other = ReactantCheck::OtherSurface;
+    let unchecked = rate(-1.1, &other, Some(0.0), Some(1.0)).unwrap();
+    assert_eq!(unchecked.reactant_offset, None);
+    assert_close("ln k", unchecked.log_rate, exact.log_rate, 1e-10);
+    let unusable = [vec![], vec![0.0; 2], vec![f64::NAN]].map(ReactantCheck::Gradient);
+    for (check, energy, force) in [
+        (&other, None, None),
+        (&other, Some(0.0), None),
+        (&other, None, Some(1.0)),
+        (&unusable[0], Some(0.0), Some(1.0)),
+        (&unusable[1], None, None),
+        (&unusable[2], Some(0.0), None),
+    ] {
+        let refused = rate(-1.0, check, energy, force);
+        assert!(
+            matches!(refused, Err(SiError::Value(_))),
+            "{check:?}, {energy:?}, {force:?}: {refused:?}"
+        );
+    }
+
+    // Only a gradient of the surface costs an evaluation.
+    let calls = |check: &ReactantCheck| {
+        let got = rate(-1.0, check, Some(0.0), Some(1.0));
+        got.unwrap().calls
+    };
+    let mut expected = calls(&other);
+    assert_eq!(calls(&ReactantCheck::Gradient(vec![0.0])), expected);
+    expected.gradients += 1;
+    assert_eq!(calls(&ReactantCheck::Surface), expected);
 }
 
 #[test]

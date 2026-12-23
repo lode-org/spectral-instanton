@@ -131,9 +131,9 @@ optimised.
 Tests that need the H + CH4 surface are marked ignored unless the crate is
 built with `--features cbe-surface`, which needs `python3` and `gfortran`.
 One test (`tests/golden_rule.rs`) runs a reference script and needs
-`python3` with `mpmath`, `numpy` and `scipy`. A few tests compare results
-bit for bit against values recorded with one OpenBLAS build and can fail
-with another; see [limitations](docs/orgmode/limitations.org).
+`python3` with `mpmath`, `numpy` and `scipy`. What the tests assume about
+the BLAS and the C library is listed under
+[limitations](docs/orgmode/limitations.org).
 
 ## Citing
 

@@ -74,8 +74,9 @@ Several tuning switches are process-wide (=set_amplitude_bracket=, =set_amplitud
 The H + CH4 library holds Fortran global state. Only one =CbePes= may be live in a process; opening a second is an error.
 
 * Reproducibility of the test suite
-- Some tests compare =ln κ= bit for bit with values recorded on one OpenBLAS build, and choose the expected value by whether =libopenblas= appears in =/proc/self/maps=. Another BLAS, another OpenBLAS kernel, or a platform without =/proc= can fail them with differences far inside the stopping bar. Such a failure is environmental.
-- One test asserts exact operation counts on H + CH4.
+- The last digits of a cold rate depend on the BLAS and on the mathematical library, because rounding decides where Newton's method stops. The tests compare such a rate with a reference value and allow the error bars of both.
+- One test on H + CH4 asserts the numbers of cosines, Newton steps and gradient evaluations exactly, and the number of Hessian-vector products to one Krylov iteration per Newton step.
+- =src/failopen_probe.rs= compares a few closed-form values bit for bit with the results of the GNU C library. Another mathematical library may round them differently.
 - =tests/golden_rule.rs= needs =python3= with =mpmath=, =numpy= and =scipy=.
 - Tests behind =--features gpridge= need =GPR_CAPI=.
 - Tests that need the H + CH4 surface are ignored unless the crate is built with =--features cbe-surface=.

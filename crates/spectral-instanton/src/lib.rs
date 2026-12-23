@@ -89,7 +89,7 @@ pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
 mod trace;
 pub use trace::{SolverEvent, SolverTraceSink};
 /// The forcing rule of [`Forcing::EisenstatWalker`].
-pub use rgmin_krylov::EisenstatWalker;
+pub use rgmin::EisenstatWalker;
 mod detprime;
 pub mod dft;
 pub use detprime::LOGDET_HVP;
@@ -173,6 +173,9 @@ pub use pinned_flux::{
     reactant_correction_1d_scattering, EckartAppendix, ExtrapolatedPinned, PinnedEckart,
 };
 mod golden;
+pub mod quad;
+pub mod nonadiabatic_lobatto;
+pub mod nonadiabatic_generalized;
 mod family_inversion;
 mod fluctuation_sampling;
 pub use family_inversion::{InvertedBarrier, OrbitDatum, OrbitFamily};
@@ -181,10 +184,29 @@ pub use fluctuation_sampling::{
 };
 mod goswami_factor;
 pub use goswami_factor::{dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample};
-pub use rgmin_laplace::laplace_quad::{DynamicTier, LaplaceQuadEstimate, LaplaceQuadOptions};
+pub use rgmin::laplace_quad::{DynamicTier, LaplaceQuadEstimate, LaplaceQuadOptions};
 pub use golden::{
-    certified_many_atom_diabatic, golden_rule_rate, DiabaticPair, GoldenOptions, GoldenRuleRate,
-    GoldenSeed, SegmentBasis,
+    certified_many_atom_diabatic, golden_rule_rate, golden_rule_rate_single_rung, DiabaticPair,
+    GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis,
+};
+pub use nonadiabatic_lobatto::{
+    dtn_scaling_stability_probe, lobatto_golden_rule_orbit, lobatto_golden_rule_path_rate,
+    lobatto_golden_rule_prefactor, lobatto_golden_rule_rate, lobatto_golden_rule_surrogate_orbit,
+    lobatto_golden_rule_surrogate_rate, na_tst_and_wc_rate, rpi_golden_rule_rate, CrossingPoint,
+    Curvature, CurvatureLevel, CurvatureSample, DtnStabilityRow, DtnTwoPanelResult,
+    LobattoGoldenOptions, LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed,
+    LobattoSurrogateOptions, NaTstWcRate, OrbitCurvature, PathCurvatureOptions, PathCurvatureRate,
+    PathHessians, PathPoint, ReactantWell, RpiGoldenRate, SurfaceCalls,
+};
+pub use nonadiabatic_generalized::{
+    bo_instanton_1d, bo_instanton_1d_rate_zr, exact_two_channel_scattering_rate,
+    eyring_tst_rate_zr, golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
+    rpi_generalized_na_rate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
+    GeneralizedNaRate, GeneralizedNaRefusal, ZarotiadisDoubleHarmonic,
+};
+pub use quad::{
+    gauss_jacobi_rule, gauss_legendre_rule, gauss_lobatto_rule, legendre_p_and_deriv,
+    lobatto_shapes_at, LobattoShapes, QuadratureRule,
 };
 #[cfg(test)]
 pub use gamma2::quartic_coefficient;
@@ -201,6 +223,7 @@ mod gp_local;
 #[cfg(feature = "gpridge")]
 mod gpridge;
 mod hill;
+mod hill_band;
 mod prefactor_cert;
 mod inertia;
 mod linalg;
@@ -210,6 +233,7 @@ mod metrics;
 mod net_saddle;
 mod odd_wkb;
 mod orbit;
+mod orbit_response;
 mod pbc;
 mod pes;
 mod preconditioner;
@@ -251,9 +275,9 @@ pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
 pub use cbe::{
     cbe_hill_grid, cbe_ln_kappa, hill_grid, set_hill_hessian_reuse, set_hill_interpolation,
     set_uniform_two_grid, uniform_ln_kappa, uniform_ln_kappa_with_orbit, uniform_ln_kappa_refined,
-    masses as cbe_masses, spectral_kappa, spectral_kappa_from, spectral_kappa_seeded, CbeFactor,
-    CbeHillGrid, CbeLnKappa, CbePes, AMU, HESS_STEP, HILL_REMOVE, locate_cbe_library,
-    CBE_LIBRARY_ENV,
+    uniform_ln_kappa_refined_with, masses as cbe_masses, spectral_kappa, spectral_kappa_from,
+    spectral_kappa_seeded, CbeFactor, CbeHillGrid, CbeLnKappa, CbePes, AMU, HESS_STEP, HILL_REMOVE,
+    locate_cbe_library, CBE_LIBRARY_ENV,
 };
 pub use chirp::ChirpMap;
 pub use climb::{relax_minimum, OrbitMethod, OrbitSplit, TemperatureClimb, WarmSession};
@@ -292,7 +316,8 @@ pub use transverse_gy::{
 };
 pub use fold::{exact_sum, si_graphs, tabulated_cosine, CcTable, SiGraph};
 pub use forcegate::RgpotGate;
-pub use galerkin::{set_chord_hessian_carry, set_orbit_secant_jacobian, ORBIT_STEPS};
+pub use galerkin::ORBIT_STEPS;
+pub use hill_band::HillSectorWork;
 pub use hill::{
     action_tolerance, hill_bordered_core_perturbation_bound, hill_log_ratio,
     hill_log_ratio_bordered, hill_log_ratio_bordered_translation_tail,
@@ -302,8 +327,8 @@ pub use hill::{
     SignedCorePerturbationBound, LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
 };
 pub use ward::{
-    ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_rigid_basis, FiniteDiffStencil,
-    WardHessian, WardRigidBasis,
+    ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_project_hessian,
+    ward_rigid_basis, FiniteDiffStencil, WardHessian, WardRigidBasis,
 };
 pub use prefactor_cert::{
     build_clustered_half_period_edges, certify_gy_clustered_prefactor, certify_hill_prefactor,
@@ -344,11 +369,12 @@ pub use odd_wkb::{
 };
 pub use orbit::{
     amplitude_root, bracket_amplitude, find_instanton, find_instanton_continue,
-    find_instanton_from, fluctuation_nq, intermediate_rung_factor, set_amplitude_bracket,
-    set_amplitude_root, set_intermediate_rung_factor, set_intermediate_rungs, set_root_predictor,
-    set_surrogate_stall_ratio, solve_orbit, surrogate_orbit, surrogate_stall_ratio, AmplitudeRoot,
-    Instanton, OrbitFrame, OrbitSeed, COSINE_LIMIT, INTERMEDIATE_RUNG_FACTOR,
+    find_instanton_from, fluctuation_nq, set_amplitude_bracket, set_amplitude_root,
+    set_surrogate_stall_ratio, solve_orbit, solve_orbit_with, surrogate_orbit,
+    surrogate_stall_ratio, AmplitudeRoot, Instanton, OrbitFrame, OrbitOptions, OrbitSeed,
+    COSINE_LIMIT, INTERMEDIATE_RUNG_FACTOR,
 };
+pub use orbit_response::OrbitResponse;
 pub use pbc::{displacement, prepare_cell, ring_neighbours, shifted_pairs, ShiftedPair, VerletSkin};
 pub use pes::{
     dense_hessian, cartesian_rigid_symmetry, CallbackPes, CurvatureBudget, DirectionalProduct,
@@ -401,7 +427,7 @@ pub use gp_local::{
 #[cfg(feature = "gpridge")]
 pub use gpridge::{
     set_gpridge_fixed_refits, set_gpridge_training_window, GpAtomsSpec, GpCurvaturePes, GpStats,
-    GprModelConfig, HillPolicy, RefitPolicy,
+    GpTimers, GprModelConfig, HillPolicy, RefitPolicy,
 };
 #[cfg(feature = "gpridge")]
 pub use pes::GpMeanPes;

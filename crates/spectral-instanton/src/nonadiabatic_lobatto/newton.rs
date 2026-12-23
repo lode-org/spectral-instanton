@@ -1,0 +1,430 @@
+//! Trust-region Newton iteration for a stationary path of a discrete action.
+//!
+//! The unknowns are the path coordinates `c` and the reactant duration `tau`.
+//! The iteration reduces `|g|` for the gradient of `S / hbar` by `c` and by
+//! `tau / (beta hbar)`, which is free of the units of mass, energy and time. A
+//! stationary path is a saddle of `S`, a maximum in `tau`, so the step is the
+//! Levenberg--Marquardt step on the gradient and not a descent step on `S`.
+
+use ndarray::{s, Array2, Axis};
+use rgsafemath_core::blue_norm2;
+
+use super::dense::{row_major, symmetrize};
+use super::mesh::split_allowed;
+use crate::error::{GoldenRefusal, SiError};
+use crate::linalg;
+
+/// The largest coordinate change of a free molecule in one step.
+const MOLECULE_STEP: f64 = 0.75;
+/// The largest change of `tau / (beta hbar)` in one step.
+const SPLIT_STEP: f64 = 0.45;
+const SMALLEST_RADIUS: f64 = 1e-12;
+const RADIUS_TRIES: usize = 20;
+
+/// Action, its gradient by the path coordinates and by `tau`, and the magnitude
+/// of the terms that cancel in the `tau` component.
+pub(super) struct ActionGradient {
+    pub action: f64,
+    pub gradient: Vec<f64>,
+    pub tau_magnitude: f64,
+}
+
+/// An action `S(c, tau)` on a finite basis. The last variable is `tau`.
+pub(super) trait DiscreteAction {
+    /// The path and the surfaces on it, enough for a gradient without a call.
+    type Samples;
+
+    /// `beta hbar`.
+    fn period(&self) -> f64;
+    fn hbar(&self) -> f64;
+    fn sample(&mut self, z: &[f64]) -> Result<Self::Samples, SiError>;
+    fn gradient(&self, z: &[f64], samples: &Self::Samples) -> ActionGradient;
+    fn hessian(&mut self, z: &[f64], samples: &Self::Samples) -> Result<Array2<f64>, SiError>;
+    /// Orthonormal rigid motions of the path of a free molecule.
+    fn rigid_basis(&self, z: &[f64]) -> Result<Option<Array2<f64>>, SiError>;
+}
+
+pub(super) struct NewtonOptions {
+    pub tolerance: f64,
+    pub max_iterations: usize,
+    /// Smallest duration of a panel as a fraction of the period.
+    pub min_split: f64,
+    /// Label of the progress lines on standard error.
+    pub trace: Option<&'static str>,
+}
+
+/// Where the iteration ended.
+pub(super) struct StationaryPath<S> {
+    pub samples: S,
+    pub action: f64,
+    /// Largest component of the scaled gradient without its rigid part.
+    pub residual: f64,
+    /// True when that component is the one by `tau`.
+    pub at_tau: bool,
+    /// The requested tolerance, or the rounding error of the gradient if larger.
+    pub tolerance: f64,
+    pub iterations: usize,
+}
+
+impl<S> StationaryPath<S> {
+    pub fn converged(&self) -> bool {
+        self.residual <= self.tolerance
+    }
+
+    pub fn refusal(&self) -> SiError {
+        let (residual, tolerance, iterations) = (self.residual, self.tolerance, self.iterations);
+        SiError::golden(if self.at_tau {
+            GoldenRefusal::StationaryTau {
+                residual,
+                tolerance,
+                iterations,
+            }
+        } else {
+            GoldenRefusal::HoppingPoint {
+                residual,
+                tolerance,
+                iterations,
+            }
+        })
+    }
+}
+
+/// Units of the iteration: coordinates as they are, `tau` over the period, and
+/// the action over `hbar`.
+#[derive(Clone, Copy)]
+struct Units {
+    period: f64,
+    hbar: f64,
+}
+
+struct ScaledGradient {
+    values: Vec<f64>,
+    residual: f64,
+    largest: usize,
+}
+
+impl Units {
+    fn gradient(self, gradient: &[f64], gauge: Option<&Array2<f64>>) -> ScaledGradient {
+        let n = gradient.len() - 1;
+        let mut values = gradient.to_vec();
+        remove_rigid(gauge, &mut values[..n]);
+        values[n] *= self.period;
+        for value in &mut values {
+            *value /= self.hbar;
+        }
+        let (mut residual, mut largest) = (0.0_f64, 0);
+        for (index, value) in values.iter().enumerate() {
+            if value.is_nan() || value.abs() > residual {
+                (residual, largest) = (value.abs(), index);
+            }
+            if !residual.is_finite() {
+                residual = f64::INFINITY;
+                break;
+            }
+        }
+        ScaledGradient {
+            values,
+            residual,
+            largest,
+        }
+    }
+
+    /// `P D H D P / hbar` with the projector `P` off the rigid motions.
+    fn hessian(self, hessian: &Array2<f64>, gauge: Option<&Array2<f64>>) -> Array2<f64> {
+        let n = hessian.nrows() - 1;
+        let mut scaled = hessian / self.hbar;
+        scaled.row_mut(n).map_inplace(|value| *value *= self.period);
+        scaled
+            .column_mut(n)
+            .map_inplace(|value| *value *= self.period);
+        let Some(basis) = gauge else {
+            return symmetrize(&scaled);
+        };
+        let image = scaled.slice(s![.., ..n]).dot(basis);
+        let block = basis.t().dot(&image.slice(s![..n, ..]));
+        let mut half = image;
+        let mut top = half.slice_mut(s![..n, ..]);
+        top -= &(basis.dot(&block) * 0.5);
+        let correction = half.dot(&basis.t());
+        let mut columns = scaled.slice_mut(s![.., ..n]);
+        columns -= &correction;
+        let mut rows = scaled.slice_mut(s![..n, ..]);
+        rows -= &correction.t();
+        symmetrize(&scaled)
+    }
+
+    /// Rounding error of the scaled gradient at `z`.
+    fn rounding(self, hessian: &Array2<f64>, z: &[f64], state: &ActionGradient) -> f64 {
+        let n = z.len() - 1;
+        let magnitude = |row: usize| -> f64 {
+            hessian
+                .row(row)
+                .iter()
+                .zip(&z[..n])
+                .map(|(h, value)| (h * value).abs())
+                .sum()
+        };
+        let coordinates = (0..n).map(magnitude).fold(0.0, f64::max);
+        let split = self.period * (state.tau_magnitude + magnitude(n));
+        8.0 * f64::EPSILON * coordinates.max(split) / self.hbar
+    }
+}
+
+fn remove_rigid(gauge: Option<&Array2<f64>>, coordinates: &mut [f64]) {
+    if let Some(basis) = gauge {
+        for column in basis.axis_iter(Axis(1)) {
+            let overlap: f64 = column.iter().zip(&*coordinates).map(|(q, v)| q * v).sum();
+            for (value, q) in coordinates.iter_mut().zip(&column) {
+                *value -= overlap * q;
+            }
+        }
+    }
+}
+
+/// An internal eigenvector of the scaled Hessian.
+struct Mode {
+    value: f64,
+    /// Component of the scaled gradient along the eigenvector.
+    gradient: f64,
+    column: usize,
+}
+
+struct TrustStep {
+    values: Vec<f64>,
+    length: f64,
+    damping: f64,
+    /// Decrease of `|g|^2 / 2` in the linear model.
+    predicted: f64,
+}
+
+/// The minimizer of the linear model of `|g|` inside the trust radius,
+/// `d = -sum_k lambda_k c_k / (lambda_k^2 + mu) v_k`.
+fn trust_step(modes: &[Mode], vectors: &[f64], n: usize, radius: f64) -> TrustStep {
+    let largest = modes
+        .iter()
+        .fold(0.0_f64, |m, mode| m.max(mode.value.abs()));
+    let component =
+        |mode: &Mode, damping: f64| mode.value * mode.gradient / (mode.value.powi(2) + damping);
+    let length = |damping: f64| -> f64 {
+        blue_norm2(
+            &modes
+                .iter()
+                .map(|mode| component(mode, damping))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let regular = modes.iter().all(|mode| mode.value.abs() > 1e-12 * largest);
+    let damping = if regular && length(0.0) <= radius {
+        0.0
+    } else {
+        // |d(mu)| <= |lambda c| / mu brackets the root from above.
+        let slope = blue_norm2(
+            &modes
+                .iter()
+                .map(|mode| mode.value * mode.gradient)
+                .collect::<Vec<_>>(),
+        );
+        let mut high = slope / radius;
+        let mut low = (1e-24 * largest * largest).min(1e-12 * high);
+        while low > f64::MIN_POSITIVE && length(low) < radius {
+            low *= 0.01;
+        }
+        low = low.max(f64::MIN_POSITIVE);
+        for _ in 0..64 {
+            let middle = low.sqrt() * high.sqrt();
+            if !(middle > low && middle < high) {
+                break;
+            }
+            if length(middle) > radius {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        high
+    };
+    let mut values = vec![0.0; n];
+    let mut predicted = 0.0;
+    for mode in modes {
+        let along = component(mode, damping);
+        for (row, value) in values.iter_mut().enumerate() {
+            *value -= along * vectors[row * n + mode.column];
+        }
+        let square = mode.value.powi(2);
+        predicted += 0.5 * mode.gradient.powi(2) * square * (square + 2.0 * damping)
+            / (square + damping).powi(2);
+    }
+    TrustStep {
+        values,
+        length: length(damping),
+        damping,
+        predicted,
+    }
+}
+
+fn internal_modes(
+    values: &[f64],
+    vectors: &[f64],
+    gradient: &[f64],
+    gauge: Option<&Array2<f64>>,
+) -> Vec<Mode> {
+    let n = gradient.len();
+    let along = |column: usize, direction: &mut dyn Iterator<Item = f64>| -> f64 {
+        direction
+            .enumerate()
+            .map(|(row, value)| value * vectors[row * n + column])
+            .sum()
+    };
+    let mut modes = Vec::with_capacity(n);
+    for (column, &value) in values.iter().enumerate() {
+        let rigid: f64 = gauge.map_or(0.0, |basis| {
+            basis
+                .axis_iter(Axis(1))
+                .map(|q| along(column, &mut q.iter().copied()).powi(2))
+                .sum()
+        });
+        if rigid <= 0.5 {
+            modes.push(Mode {
+                value,
+                gradient: along(column, &mut gradient.iter().copied()),
+                column,
+            });
+        }
+    }
+    modes
+}
+
+/// Iterate from `z` to a stationary path and leave it in `z`.
+///
+/// The gradient always comes from the surfaces. The Hessian may be approximate,
+/// because it only proposes the step. `start` are the samples at `z` when the
+/// caller already has them. The rigid motions of the starting path stay the
+/// gauge of the iteration, and the final residual uses those of the final path.
+pub(super) fn find_stationary_path<A: DiscreteAction>(
+    action: &mut A,
+    z: &mut [f64],
+    start: Option<A::Samples>,
+    options: &NewtonOptions,
+) -> Result<StationaryPath<A::Samples>, SiError> {
+    let period = action.period();
+    let units = Units {
+        period,
+        hbar: action.hbar(),
+    };
+    let n = z.len();
+    let mut gauge = action.rigid_basis(z)?;
+    let free = gauge.is_some();
+    let (mut radius, largest_radius) = if free { (1.5, 8.0) } else { (4.0, 64.0) };
+    let mut samples = match start {
+        Some(samples) => samples,
+        None => action.sample(z)?,
+    };
+    let mut state = action.gradient(z, &samples);
+    let mut scaled = units.gradient(&state.gradient, gauge.as_ref());
+    let mut rounding = 0.0_f64;
+    let mut iterations = 0;
+    loop {
+        let target = options.tolerance.max(rounding);
+        if scaled.residual <= target {
+            if free {
+                gauge = action.rigid_basis(z)?;
+                scaled = units.gradient(&state.gradient, gauge.as_ref());
+            }
+            if scaled.residual <= target {
+                break;
+            }
+        }
+        if iterations == options.max_iterations {
+            break;
+        }
+        let hessian = action.hessian(z, &samples)?;
+        let error = units.rounding(&hessian, z, &state);
+        let at_rounding = error > rounding && scaled.residual <= error;
+        rounding = error;
+        if at_rounding {
+            continue;
+        }
+        let matrix = units.hessian(&hessian, gauge.as_ref());
+        let (values, vectors) = linalg::eigh(&row_major(&matrix), n)?;
+        let modes = internal_modes(&values, &vectors, &scaled.values, gauge.as_ref());
+        let merit = blue_norm2(&scaled.values);
+        let slope = blue_norm2(
+            &modes
+                .iter()
+                .map(|mode| mode.value * mode.gradient)
+                .collect::<Vec<_>>(),
+        );
+        let largest = modes
+            .iter()
+            .fold(0.0_f64, |m, mode| m.max(mode.value.abs()));
+        let descends = slope > f64::EPSILON * largest * merit;
+        if !descends {
+            break; // a minimum of |g| that is not a stationary path
+        }
+
+        let mut accepted = None;
+        for _ in 0..RADIUS_TRIES {
+            if radius < SMALLEST_RADIUS {
+                break;
+            }
+            let step = trust_step(&modes, &vectors, n, radius);
+            let mut change = step.values;
+            remove_rigid(gauge.as_ref(), &mut change[..n - 1]);
+            let split_change = change[n - 1];
+            change[n - 1] *= period;
+            let reach = change[..n - 1].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            let trial: Vec<f64> = z.iter().zip(&change).map(|(a, b)| a + b).collect();
+            if split_change.abs() > SPLIT_STEP
+                || !split_allowed(trial[n - 1], period, options.min_split)
+                || (free && reach > MOLECULE_STEP)
+            {
+                radius = 0.5 * step.length.min(radius);
+                continue;
+            }
+            let trial_samples = action.sample(&trial)?;
+            let trial_state = action.gradient(&trial, &trial_samples);
+            let trial_scaled = units.gradient(&trial_state.gradient, gauge.as_ref());
+            let trial_merit = blue_norm2(&trial_scaled.values);
+            let ratio = 0.5 * (merit - trial_merit) * (merit + trial_merit) / step.predicted;
+            if ratio > 1e-4 || trial_scaled.residual <= options.tolerance.max(rounding) {
+                if ratio > 0.75 && step.damping > 0.0 {
+                    radius = (2.0 * radius).min(largest_radius);
+                } else if ratio < 0.25 {
+                    radius = 0.5 * step.length.min(radius);
+                }
+                if let Some(label) = options.trace {
+                    eprintln!(
+                        "[{label}] {:>3} mu={:.2e} ratio={ratio:+.2} step={reach:.2e} dsplit={split_change:+.2e} |g|={merit:.3e}->{trial_merit:.3e} max={:.3e}@{} S/hbar={:.8} tau/B={:.6}",
+                        iterations + 1,
+                        step.damping,
+                        trial_scaled.residual,
+                        trial_scaled.largest,
+                        trial_state.action / units.hbar,
+                        trial[n - 1] / period,
+                    );
+                }
+                accepted = Some((trial, trial_samples, trial_state, trial_scaled));
+                break;
+            }
+            radius = 0.25 * step.length.min(radius);
+        }
+        let Some((next, next_samples, next_state, next_scaled)) = accepted else {
+            break;
+        };
+        z.copy_from_slice(&next);
+        (samples, state, scaled) = (next_samples, next_state, next_scaled);
+        iterations += 1;
+    }
+    let tolerance = options.tolerance.max(rounding);
+    if free && scaled.residual > tolerance {
+        scaled = units.gradient(&state.gradient, action.rigid_basis(z)?.as_ref());
+    }
+    Ok(StationaryPath {
+        samples,
+        action: state.action,
+        residual: scaled.residual,
+        at_tau: scaled.largest + 1 == n,
+        tolerance,
+        iterations,
+    })
+}

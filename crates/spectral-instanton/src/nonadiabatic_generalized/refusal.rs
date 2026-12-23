@@ -1,0 +1,148 @@
+//! Reasons for a missing value.
+
+use std::fmt;
+
+use super::{Branch, RefusedBranch};
+use crate::error::{SiError, SpdRefusal};
+
+/// Why there is no rate.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum GeneralizedNaRefusal {
+    /// An input outside its range, or a result outside the range of `f64`.
+    Invalid(SiError),
+    /// No branch has a rate at the position `x_alpha` of the dividing surface.
+    NoRate {
+        x_alpha: f64,
+        refused: Vec<RefusedBranch>,
+    },
+    /// The action of these branches has no maximum in the imaginary time, or one that is
+    /// too close to the path at rest on the barrier. Their `share` of `c(0)` is too large
+    /// to leave them out of the rate.
+    NoMaximum {
+        branches: Vec<Branch>,
+        share: f64,
+        x_alpha: f64,
+    },
+    /// The contributions of the branches cancel.
+    Cancelled { x_alpha: f64 },
+    /// The rate still changes by the fraction `change` when the elements of a panel are
+    /// halved to this number. It is infinite when a path has no value on one of the meshes.
+    Mesh { elements: usize, change: f64 },
+}
+
+impl fmt::Display for GeneralizedNaRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(error) => write!(f, "{error}"),
+            Self::NoRate { x_alpha, refused } => {
+                write!(f, "no branch has a rate at x_alpha = {x_alpha:.6e}")?;
+                refused
+                    .iter()
+                    .try_for_each(|r| write!(f, "; {}: {}", r.branch, r.reason))
+            }
+            Self::NoMaximum {
+                branches,
+                share,
+                x_alpha,
+            } => {
+                f.write_str(
+                    "the action has no maximum in tau clear of the top of the barrier for the branches",
+                )?;
+                branches.iter().try_for_each(|b| write!(f, " {b}"))?;
+                write!(
+                    f,
+                    ", which are {:.1} % of c(0) at x_alpha = {x_alpha:.6e}",
+                    100.0 * share
+                )
+            }
+            Self::Cancelled { x_alpha } => write!(
+                f,
+                "the contributions of the branches cancel at x_alpha = {x_alpha:.6e}"
+            ),
+            Self::Mesh { elements, change } => write!(
+                f,
+                "the rate changes by {change:.1e} when the mesh is refined to {elements} elements per panel"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GeneralizedNaRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Invalid(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<SiError> for GeneralizedNaRefusal {
+    fn from(error: SiError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl From<GeneralizedNaRefusal> for SiError {
+    fn from(refusal: GeneralizedNaRefusal) -> Self {
+        match refusal {
+            GeneralizedNaRefusal::Invalid(error) => error,
+            other => Self::runtime(other.to_string()),
+        }
+    }
+}
+
+/// Why a branch has no value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Refusal {
+    /// The electronic amplitude vanishes on the path.
+    NoAmplitude,
+    /// The action has no minimum near the path.
+    Unstable,
+    /// The Newton iteration stopped with this decrement, in units of the square root of
+    /// `hbar`.
+    NotConverged { decrement: f64 },
+    /// The elements are too long for the negative curvature along the path.
+    CoarseMesh,
+    /// A matrix of the fluctuation integral was refused.
+    Algebra(String),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoAmplitude => f.write_str("the electronic amplitude vanishes on the path"),
+            Self::Unstable => f.write_str("the action has no minimum near the path"),
+            Self::NotConverged { decrement } => {
+                write!(
+                    f,
+                    "the Newton iteration stopped at decrement {decrement:.3e}"
+                )
+            }
+            Self::CoarseMesh => {
+                f.write_str("the elements are too long for the negative curvature along the path")
+            }
+            Self::Algebra(reason) => write!(f, "fluctuation matrix: {reason}"),
+        }
+    }
+}
+
+impl From<SpdRefusal> for Refusal {
+    fn from(error: SpdRefusal) -> Self {
+        Self::Algebra(SiError::Spd(error).to_string())
+    }
+}
+
+/// Why a path has no rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoRate {
+    /// The action has no maximum in the imaginary time.
+    NoMaximum,
+    /// The path stays on one diabatic state, and the projection on the other well holds
+    /// it on the dividing surface. Its time integral vanishes.
+    OneState,
+    /// A projection holds the path on the dividing surface, and most of the electronic
+    /// amplitude visits the other state. The action has no maximum in the imaginary
+    /// time, and the time integral is not zero.
+    Held,
+}

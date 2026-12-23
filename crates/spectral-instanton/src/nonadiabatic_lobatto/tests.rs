@@ -1,0 +1,1092 @@
+//! Checks against closed forms, against ring polymers, and of the refusals.
+
+use std::f64::consts::PI;
+
+use super::mesh::{surface, weighted_square};
+use super::newton::DiscreteAction;
+use super::*;
+use crate::error::Gamma2Refusal;
+use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis};
+use crate::pes::{CallbackPes, PesDeriv};
+
+/// Energy, gradient and row-major Hessian at one point.
+type PointValues = (f64, Vec<f64>, Vec<f64>);
+
+/// Batched surface from a function of one point.
+fn surface_from(
+    values: impl Fn(&[f64]) -> PointValues,
+) -> CallbackPes<impl FnMut(&[f64], usize, usize, u8) -> PesDeriv> {
+    CallbackPes::new(move |xs: &[f64], _: usize, d: usize, deriv: u8| {
+        let (mut energy, mut gradient, mut hessian) = (Vec::new(), Vec::new(), Vec::new());
+        for x in xs.chunks_exact(d) {
+            let (e, g, h) = values(x);
+            energy.push(e);
+            gradient.extend(g);
+            hessian.extend(h);
+        }
+        PesDeriv {
+            energy,
+            gradient: (deriv >= 1).then_some(gradient),
+            hessian: (deriv >= 2).then_some(hessian),
+        }
+    })
+}
+
+fn assert_close(what: &str, got: f64, expected: f64, tolerance: f64) {
+    let difference = got - expected;
+    assert!(
+        difference.abs() <= tolerance,
+        "{what}: {got} instead of {expected}, difference {difference:.2e} above {tolerance:.0e}"
+    );
+}
+
+/// Two harmonic surfaces with common normal modes. The first two coordinates
+/// may be turned by `angle` against the modes.
+#[derive(Clone)]
+struct Wells {
+    masses: Vec<f64>,
+    omega: [Vec<f64>; 2],
+    centre: [Vec<f64>; 2],
+    epsilon: f64,
+    delta: f64,
+    hbar: f64,
+    beta: f64,
+    angle: f64,
+}
+
+/// Closed form of the instanton rate.
+struct Exact {
+    log_rate: f64,
+    action: f64,
+    tau: f64,
+    hop: Vec<f64>,
+}
+
+impl Wells {
+    /// One mode of unit mass and frequency with wells at `-xi` and `xi`.
+    fn new(xi: f64, epsilon: f64, beta: f64) -> Self {
+        Self {
+            masses: vec![1.0],
+            omega: [vec![1.0], vec![1.0]],
+            centre: [vec![-xi], vec![xi]],
+            epsilon,
+            delta: 0.05,
+            hbar: 1.0,
+            beta,
+            angle: 0.0,
+        }
+    }
+
+    fn with_mode(mut self, omega: [f64; 2], centre: [f64; 2]) -> Self {
+        self.masses.push(1.0);
+        for s in 0..2 {
+            self.omega[s].push(omega[s]);
+            self.centre[s].push(centre[s]);
+        }
+        self
+    }
+
+    /// The same problem in a unit of mass, energy and action that is `scale`
+    /// times as large.
+    fn in_units(mut self, scale: f64) -> Self {
+        self.masses.iter_mut().for_each(|mass| *mass *= scale);
+        self.epsilon *= scale;
+        self.delta *= scale;
+        self.hbar *= scale;
+        self.beta /= scale;
+        self
+    }
+
+    fn turn(&self, x: &[f64], angle: f64) -> Vec<f64> {
+        let mut turned = x.to_vec();
+        if angle != 0.0 {
+            let (sin, cos) = angle.sin_cos();
+            turned[0] = cos * x[0] + sin * x[1];
+            turned[1] = cos * x[1] - sin * x[0];
+        }
+        turned
+    }
+
+    fn surface(&self, s: usize) -> CallbackPes<impl FnMut(&[f64], usize, usize, u8) -> PesDeriv> {
+        let wells = self.clone();
+        let n = self.masses.len();
+        let shift = if s == 0 { 0.0 } else { -self.epsilon };
+        let stiffness: Vec<f64> = (0..n)
+            .map(|a| self.masses[a] * self.omega[s][a].powi(2))
+            .collect();
+        let axes: Vec<Vec<f64>> = (0..n)
+            .map(|j| {
+                let mut axis = vec![0.0; n];
+                axis[j] = 1.0;
+                self.turn(&axis, self.angle)
+            })
+            .collect();
+        surface_from(move |x| {
+            let away: Vec<f64> = wells
+                .turn(x, wells.angle)
+                .iter()
+                .zip(&wells.centre[s])
+                .map(|(q, centre)| q - centre)
+                .collect();
+            let force: Vec<f64> = stiffness.iter().zip(&away).map(|(k, q)| k * q).collect();
+            let energy = shift + 0.5 * force.iter().zip(&away).map(|(f, q)| f * q).sum::<f64>();
+            let hessian = axes
+                .iter()
+                .flat_map(|row| {
+                    axes.iter().map(|column| {
+                        (0..n)
+                            .map(|a| stiffness[a] * row[a] * column[a])
+                            .sum::<f64>()
+                    })
+                })
+                .collect();
+            (energy, wells.turn(&force, -wells.angle), hessian)
+        })
+    }
+
+    fn pair(&self) -> DiabaticPair<impl Pes, impl Pes> {
+        self.pair_of(self.surface(0), self.surface(1))
+    }
+
+    fn pair_of<R: Pes, P: Pes>(&self, reactant: R, product: P) -> DiabaticPair<R, P> {
+        let period = self.beta * self.hbar;
+        DiabaticPair::new(
+            reactant,
+            product,
+            self.delta,
+            self.hbar,
+            self.masses.clone(),
+            period,
+        )
+        .unwrap()
+    }
+
+    /// Relaxed action at a split `tau` and its two derivatives.
+    ///
+    /// The folded path from `x` costs `A_s (x - c_s)^2` on surface `s` with
+    /// `A_s = m w_s tanh(w_s tau_s / 2)`, so the best hop leaves
+    /// `A_0 A_1 / (A_0 + A_1) (c_0 - c_1)^2`.
+    fn action(&self, tau: f64) -> [f64; 3] {
+        let times = [tau, self.beta * self.hbar - tau];
+        let mut sums = [-self.epsilon * times[1], self.epsilon, 0.0];
+        for (a, mass) in self.masses.iter().enumerate() {
+            let [(p, dp, ddp), (q, dq, ddq)] = [0, 1].map(|s| {
+                let w = self.omega[s][a];
+                let u = 0.5 * w * times[s];
+                let slope = 0.5 * mass * w * w * u.cosh().powi(-2);
+                let sign = if s == 0 { 1.0 } else { -1.0 };
+                (mass * w * u.tanh(), sign * slope, -w * u.tanh() * slope)
+            });
+            let distance = (self.centre[0][a] - self.centre[1][a]).powi(2);
+            let total = p + q;
+            let rise = dp * q * q + dq * p * p;
+            let bend = ddp * q * q + ddq * p * p + 2.0 * dp * dq * total;
+            sums[0] += distance * p * q / total;
+            sums[1] += distance * rise / total.powi(2);
+            sums[2] += distance * (bend / total.powi(2) - 2.0 * rise * (dp + dq) / total.powi(3));
+        }
+        sums
+    }
+
+    fn exact(&self) -> Exact {
+        let period = self.beta * self.hbar;
+        let slope = |tau: f64| self.action(tau)[1];
+        let (mut low, mut high) = (0.0, period);
+        while slope(high) > 0.0 {
+            (low, high) = (high, high + period);
+        }
+        while slope(low) < 0.0 {
+            (low, high) = (low - period, low);
+        }
+        for _ in 0..200 {
+            let middle = 0.5 * (low + high);
+            if slope(middle) > 0.0 {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let tau = 0.5 * (low + high);
+        let [action, _, curvature] = self.action(tau);
+        let log_sinh = |u: f64| u.abs() + (-0.5 * (-2.0 * u.abs()).exp_m1()).ln();
+        let mut log_rate = 0.5 * (2.0 * PI * self.hbar).ln() + 2.0 * (self.delta / self.hbar).ln()
+            - 0.5 * (-curvature).ln()
+            - action / self.hbar;
+        let mut hop = Vec::new();
+        for (a, mass) in self.masses.iter().enumerate() {
+            let w = [self.omega[0][a], self.omega[1][a]];
+            let u = [0.5 * w[0] * tau, 0.5 * w[1] * (period - tau)];
+            let even = w[0] * u[0].tanh() + w[1] * u[1].tanh();
+            let odd = w[0] / u[0].tanh() + w[1] / u[1].tanh();
+            log_rate += 0.5
+                * ((w[0] * w[1]).ln()
+                    - log_sinh(2.0 * u[0])
+                    - log_sinh(2.0 * u[1])
+                    - (even * odd).abs().ln());
+            log_rate += 2.0_f64.ln() + log_sinh(0.5 * w[0] * period);
+            let pull = [mass * w[0] * u[0].tanh(), mass * w[1] * u[1].tanh()];
+            hop.push(
+                (pull[0] * self.centre[0][a] + pull[1] * self.centre[1][a]) / (pull[0] + pull[1]),
+            );
+        }
+        Exact {
+            log_rate,
+            action,
+            tau,
+            hop,
+        }
+    }
+
+    /// A start beside the exact path, with the exact reactant minimum.
+    fn seed(&self, exact: &Exact, offset: f64) -> LobattoGoldenSeed {
+        let mut hop = exact.hop.clone();
+        hop[0] += offset;
+        LobattoGoldenSeed {
+            hop: self.turn(&hop, -self.angle),
+            tau: exact.tau + offset * self.beta * self.hbar / 4.0,
+            reactant: self.turn(&self.centre[0], -self.angle),
+            reactant_energy_override: None,
+            turning_reactant: None,
+            turning_product: None,
+        }
+    }
+
+    fn assert_exact(&self, what: &str, options: &LobattoGoldenOptions, tolerance: f64) {
+        let exact = self.exact();
+        let seed = self.seed(&exact, 0.1);
+        let got = lobatto_golden_rule_rate(&mut self.pair(), &seed, options)
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+        assert!(got.orbit.residual <= got.orbit.tolerance, "{what}");
+        assert_close(
+            &format!("{what}, ln k"),
+            got.log_rate,
+            exact.log_rate,
+            tolerance,
+        );
+        let scale = self.hbar.max(exact.action.abs());
+        assert_close(
+            &format!("{what}, action"),
+            got.orbit.action / scale,
+            exact.action / scale,
+            0.1 * tolerance,
+        );
+    }
+
+    /// Rate of the pair through [`golden_rule_rate`] with two elements of
+    /// degree 8 per surface.
+    fn golden(&self, hop: f64, tau: f64, reactant: f64) -> Result<GoldenRuleRate, SiError> {
+        let along_first_mode = |value: f64| {
+            let mut x = vec![0.0; self.masses.len()];
+            x[0] = value;
+            x
+        };
+        let seed = GoldenSeed {
+            hop: along_first_mode(hop),
+            tau,
+            coefficients: [Vec::new(), Vec::new()],
+            reactant: along_first_mode(reactant),
+        };
+        let basis = SegmentBasis::Lobatto {
+            elements: 2,
+            degree: 8,
+        };
+        golden_rule_rate(&mut self.pair(), &seed, &GoldenOptions::new(12, basis)?)
+    }
+}
+
+#[test]
+fn harmonic_rates_match_the_closed_form() {
+    let options = LobattoGoldenOptions::default();
+    // The reorganization energy is 2, so the last two are inverted.
+    for (epsilon, beta) in [
+        (0.0, 2.0),
+        (0.0, 4.0),
+        (0.0, 8.0),
+        (0.5, 4.0),
+        (6.0, 4.0),
+        (-6.0, 4.0),
+    ] {
+        Wells::new(1.0, epsilon, beta).assert_exact(
+            &format!("epsilon {epsilon}, beta {beta}"),
+            &options,
+            1e-12,
+        );
+    }
+    let mut stiffer = Wells::new(1.0, 0.3, 4.0);
+    stiffer.omega[1] = vec![1.4];
+    stiffer.assert_exact("different frequencies", &options, 1e-12);
+
+    let mut scaled = Wells::new(1.0, 0.4, 5.0);
+    scaled.masses = vec![2.5];
+    scaled.omega = [vec![1.3], vec![1.3]];
+    scaled.hbar = 0.3;
+    scaled.assert_exact("other mass, frequency and hbar", &options, 1e-12);
+
+    for epsilon in [0.5, 6.0] {
+        let mut modes = Wells::new(1.0, epsilon, 4.0)
+            .with_mode([1.7, 1.2], [0.2, -0.3])
+            .with_mode([0.6, 0.9], [-0.1, 0.4]);
+        modes.hbar = 0.8;
+        modes.assert_exact(&format!("three modes, epsilon {epsilon}"), &options, 1e-11);
+    }
+}
+
+#[test]
+fn stiff_modes_do_not_change_the_accuracy() {
+    let options = LobattoGoldenOptions::default();
+    let bare = Wells::new(1.0, 0.5, 4.0);
+    for omega in [10.0, 30.0, 100.0] {
+        let mut wells = bare.clone().with_mode([omega; 2], [0.0; 2]);
+        wells.angle = 0.6;
+        assert_close(
+            "closed form",
+            wells.exact().log_rate,
+            bare.exact().log_rate,
+            1e-12,
+        );
+        wells.assert_exact(&format!("spectator of frequency {omega}"), &options, 1e-10);
+    }
+}
+
+#[test]
+fn low_temperature_keeps_the_accuracy_of_the_path() {
+    for beta in [50.0, 100.0, 400.0] {
+        let options = LobattoGoldenOptions {
+            elements_reactant: (beta / 8.0) as usize,
+            degree: 12,
+            ..Default::default()
+        };
+        Wells::new(1.0, 0.5, beta).assert_exact(&format!("beta {beta}"), &options, 1e-9);
+    }
+}
+
+type ModelSurface = Box<dyn Fn(&[f64]) -> PointValues>;
+
+/// Harmonic well and a repulsive wall that is lower by `epsilon`.
+fn predissociation(epsilon: f64) -> [ModelSurface; 2] {
+    [
+        Box::new(|x| (0.5 * x[0] * x[0], vec![x[0]], vec![1.0])),
+        Box::new(move |x| {
+            let wall = (-0.4 * (x[0] - 5.0)).exp();
+            (2.0 * wall - epsilon, vec![-0.8 * wall], vec![0.32 * wall])
+        }),
+    ]
+}
+
+fn predissociation_seed(hop: f64, tau: f64) -> LobattoGoldenSeed {
+    LobattoGoldenSeed {
+        hop: vec![hop],
+        tau,
+        reactant: vec![0.0],
+        reactant_energy_override: None,
+        turning_reactant: None,
+        turning_product: None,
+    }
+}
+
+#[test]
+fn predissociation_converges_with_the_degree() {
+    for (epsilon, seed) in [
+        (0.0, predissociation_seed(2.3, 1.2)),
+        (20.0, predissociation_seed(-1.5, 4.2)),
+    ] {
+        let solve = |elements: usize, degree: usize| {
+            let [well, wall] = predissociation(epsilon).map(surface_from);
+            let mut pair = DiabaticPair::new(well, wall, 0.01, 1.0, vec![1.0], 3.0).unwrap();
+            let options = LobattoGoldenOptions {
+                elements_reactant: elements,
+                elements_product: elements,
+                degree,
+                ..Default::default()
+            };
+            lobatto_golden_rule_rate(&mut pair, &seed, &options).unwrap()
+        };
+        let fine = solve(4, 12);
+        let gaps = [4, 6, 8].map(|degree| (solve(1, degree).log_rate - fine.log_rate).abs());
+        assert!(gaps[2] < 1e-10, "epsilon {epsilon}: {gaps:?}");
+        assert!(gaps[1] < 0.05 * gaps[0], "epsilon {epsilon}: {gaps:?}");
+        assert_eq!(
+            fine.orbit.tau > 3.0,
+            epsilon > 10.0,
+            "tau {}",
+            fine.orbit.tau
+        );
+    }
+}
+
+/// Three atoms with an anharmonic spring between every two. Nothing holds the
+/// molecule, so it has six rigid motions.
+fn triangle(
+    lengths: [f64; 3],
+    springs: [f64; 3],
+    shift: f64,
+) -> CallbackPes<impl FnMut(&[f64], usize, usize, u8) -> PesDeriv> {
+    surface_from(move |x| {
+        let (mut energy, mut gradient, mut hessian) = (shift, vec![0.0; 9], vec![0.0; 81]);
+        for (bond, (i, j)) in [(0, 1), (0, 2), (1, 2)].into_iter().enumerate() {
+            let k = springs[bond];
+            let r: Vec<f64> = (0..3).map(|c| x[3 * i + c] - x[3 * j + c]).collect();
+            let length = weighted_square(&[1.0; 3], &r).sqrt();
+            let stretch = length - lengths[bond];
+            energy += k * stretch * stretch * (0.5 + 0.05 * stretch);
+            let force = k * stretch * (1.0 + 0.15 * stretch);
+            let stiffness = k * (1.0 + 0.3 * stretch);
+            for a in 0..3 {
+                gradient[3 * i + a] += force * r[a] / length;
+                gradient[3 * j + a] -= force * r[a] / length;
+                for b in 0..3 {
+                    let along = r[a] * r[b] / (length * length);
+                    let across = if a == b { 1.0 - along } else { -along };
+                    let block = stiffness * along + force / length * across;
+                    for (p, q, sign) in [(i, i, 1.0), (j, j, 1.0), (i, j, -1.0), (j, i, -1.0)] {
+                        hessian[(3 * p + a) * 9 + 3 * q + b] += sign * block;
+                    }
+                }
+            }
+        }
+        (energy, gradient, hessian)
+    })
+}
+
+fn triangle_pair() -> DiabaticPair<impl Pes, impl Pes> {
+    let masses = [12.0, 1.0, 16.0]
+        .iter()
+        .flat_map(|&mass| [mass; 3])
+        .collect();
+    DiabaticPair::new(
+        triangle([1.5, 2.0, 2.6], [2.0, 1.5, 1.2], 0.0),
+        triangle([2.2, 2.3, 2.0], [1.8, 1.6, 1.4], -0.1),
+        0.02,
+        1.0,
+        masses,
+        4.0,
+    )
+    .unwrap()
+}
+
+fn triangle_seed() -> LobattoGoldenSeed {
+    let reactant = vec![0.0, 0.0, 0.0, 1.5, 0.0, 0.0, -0.17, 1.9927619024861, 0.0];
+    let hop = vec![0.0, 0.0, 0.0, 1.85, 0.0, 0.0, 0.40, 2.05, 0.0];
+    LobattoGoldenSeed {
+        tau: 2.0,
+        reactant_energy_override: None,
+        turning_reactant: Some(reactant.clone()),
+        turning_product: Some(hop.clone()),
+        reactant,
+        hop,
+    }
+}
+
+fn free_molecule() -> LobattoGoldenOptions {
+    LobattoGoldenOptions {
+        free_cartesian: true,
+        spin_degeneracy_reactant: 3.0,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_free_molecule_matches_ring_polymers() {
+    let (seed, options) = (triangle_seed(), free_molecule());
+    let panels = lobatto_golden_rule_rate(&mut triangle_pair(), &seed, &options).unwrap();
+    assert_eq!(panels.dtn.rigid_modes, 6);
+    let ring = |beads: usize| {
+        rpi_golden_rule_rate(&mut triangle_pair(), &seed, [beads; 2], &options)
+            .unwrap()
+            .log_rate
+    };
+    // The ring polymer is second order in the time step.
+    let limit = (4.0 * ring(32) - ring(16)) / 3.0;
+    assert_close("ln k", panels.log_rate, limit, 5e-5);
+}
+
+#[test]
+fn rigid_motions_of_a_path_do_no_work() {
+    let mut pair = triangle_pair();
+    let options = free_molecule();
+    let mesh = options.mesh(9).unwrap();
+    let mut z = mesh
+        .seed(&triangle_seed(), pair.period, options.min_split)
+        .unwrap();
+    for (i, value) in z.iter_mut().enumerate() {
+        *value += 0.05 * (1.7 * i as f64).sin();
+    }
+    let basis = mesh.rigid_basis(&z, &pair.masses).unwrap();
+    assert_eq!(basis.ncols(), 6);
+    for (i, column) in basis.columns().into_iter().enumerate() {
+        for (j, other) in basis.columns().into_iter().enumerate() {
+            let expected = if i == j { 1.0 } else { 0.0 };
+            assert_close("orthonormal", column.dot(&other), expected, 1e-13);
+        }
+    }
+    let mut action = LobattoAction {
+        pair: &mut pair,
+        mesh: &mesh,
+        free_cartesian: true,
+        curvature: Curvature::Surface,
+        calls: SurfaceCalls::default(),
+    };
+    let samples = action.sample(&z).unwrap();
+    let gradient = action.gradient(&z, &samples).gradient;
+    let force = ndarray::ArrayView1::from(&gradient[..mesh.layout.n_coord]);
+    assert!(force.dot(&force).sqrt() > 0.1);
+    for column in basis.columns() {
+        assert_close("work of a rigid motion", column.dot(&force), 0.0, 1e-12);
+    }
+}
+
+#[test]
+fn the_determinant_is_scaled_where_the_plain_product_underflows() {
+    let rows = dtn_scaling_stability_probe(&[10.0, 100.0, 1000.0, 5000.0], 8).unwrap();
+    for row in &rows {
+        assert!(row.scaled_rel_err < 1e-12, "{row:?}");
+    }
+    // exp(-2500) is below the smallest number.
+    assert!(rows[3].raw_log_prefactor.is_none());
+}
+
+#[test]
+fn degeneracy_and_coupling_are_factors_of_the_rate() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let exact = wells.exact();
+    let seed = wells.seed(&exact, 0.1);
+    let triplet = LobattoGoldenOptions {
+        spin_degeneracy_reactant: 3.0,
+        ..Default::default()
+    };
+    let mut pair = wells
+        .pair()
+        .with_coupling_field(|hop| Ok(0.05 * (1.0 + 0.4 * hop[0])));
+    let got = lobatto_golden_rule_rate(&mut pair, &seed, &triplet).unwrap();
+    let factor = (1.0 + 0.4 * exact.hop[0]).powi(2) / 3.0;
+    assert_close("ln k", got.log_rate, exact.log_rate + factor.ln(), 1e-11);
+}
+
+#[test]
+fn the_crossing_point_gives_the_classical_and_weak_coupling_rates() {
+    let mut wells = Wells::new(1.0, 0.5, 0.05).with_mode([3.0; 2], [0.0; 2]);
+    wells.angle = 0.6;
+    let hop = wells.turn(&[-0.25, 0.0], -wells.angle);
+    let mut pair = wells.pair();
+    let at_hop = [0, 1].map(|s| surface(&mut pair, s).evaluate(&hop, 1, 2, 2));
+    let [reactant, product] = &at_hop;
+    assert_close(
+        "the surfaces cross",
+        reactant.energy[0],
+        product.energy[0],
+        1e-14,
+    );
+    let crossing = CrossingPoint {
+        coordinates: &hop,
+        energy: reactant.energy[0],
+        gradients: [
+            reactant.gradient.as_deref().unwrap(),
+            product.gradient.as_deref().unwrap(),
+        ],
+        hessians: [
+            reactant.hessian.as_deref().unwrap(),
+            product.hessian.as_deref().unwrap(),
+        ],
+        coupling: wells.delta,
+    };
+    let minimum = wells.turn(&wells.centre[0], -wells.angle);
+    let well = ReactantWell {
+        coordinates: &minimum,
+        energy: 0.0,
+        hessian: reactant.hessian.as_deref().unwrap(),
+        spin_degeneracy: 1.0,
+    };
+    let rates =
+        na_tst_and_wc_rate(&crossing, &well, &wells.masses, wells.beta, 1.0, false).unwrap();
+    // The slopes are 0.75 and -1.25 along the mode that crosses.
+    assert_close("slope difference", rates.delta_grad_mw, 2.0, 1e-13);
+    assert_close("seam frequency", rates.seam_frequencies[0], 3.0, 1e-12);
+    let onset = wells.beta.powi(3) / 24.0 * (0.75_f64 * 1.25 / 2.0).powi(2);
+    assert_close("tunnelling factor", rates.kappa_wc.ln(), onset, 1e-15);
+    // The exact rate leaves the classical one at second order in beta, with the
+    // tunnelling factor as the next term.
+    let gap = |beta: f64| {
+        let mut hotter = wells.clone();
+        hotter.beta = beta;
+        let classical =
+            na_tst_and_wc_rate(&crossing, &well, &wells.masses, beta, 1.0, false).unwrap();
+        hotter.exact().log_rate - classical.log_na_tst_rate
+    };
+    let gaps = [gap(0.02), gap(0.01)];
+    assert!(gaps[0].abs() < 2e-4, "{gaps:?}");
+    assert_close("order of the correction", gaps[0] / gaps[1], 4.0, 0.05);
+}
+
+/// A surface that learns. Its fit is wrong by a linear term, which shrinks with
+/// every batch of true values and stays above `floor`.
+struct Learner<S> {
+    truth: S,
+    phase: Phase,
+    bias: f64,
+    floor: f64,
+    true_points: usize,
+    fit_points: usize,
+}
+
+impl<S> Learner<S> {
+    fn new(truth: S, floor: f64) -> Self {
+        Self {
+            truth,
+            phase: Phase::Orbit,
+            bias: 0.15,
+            floor,
+            true_points: 0,
+            fit_points: 0,
+        }
+    }
+}
+
+impl<S: Pes> Pes for Learner<S> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        let mut values = self.truth.evaluate(xs, n_geom, n_dof, deriv);
+        if self.phase != Phase::Surrogate {
+            self.true_points += n_geom;
+            self.bias = (0.2 * self.bias).max(self.floor);
+            return values;
+        }
+        self.fit_points += n_geom;
+        for (energy, x) in values.energy.iter_mut().zip(xs.chunks_exact(n_dof)) {
+            *energy += self.bias * x[0];
+        }
+        for gradient in values
+            .gradient
+            .iter_mut()
+            .flat_map(|g| g.chunks_exact_mut(n_dof))
+        {
+            gradient[0] += self.bias;
+        }
+        values
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.phase = phase;
+    }
+}
+
+/// Hessians of the surfaces themselves.
+fn true_hessians<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    points: &[PathPoint],
+) -> Result<Vec<CurvatureSample>, SiError> {
+    points
+        .iter()
+        .map(|point| {
+            let x = &point.coordinates;
+            let values = surface(pair, point.surface).evaluate(x, 1, x.len(), 2);
+            Ok(CurvatureSample {
+                gradient: values.gradient.unwrap(),
+                hessian: values.hessian.unwrap(),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn passes_on_a_learning_fit_reach_the_true_path() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let exact = wells.exact();
+    let mut pair = wells.pair_of(
+        Learner::new(wells.surface(0), 0.0),
+        Learner::new(wells.surface(1), 0.0),
+    );
+    let seed = LobattoGoldenSeed {
+        reactant_energy_override: Some(0.0),
+        ..wells.seed(&exact, 0.25)
+    };
+    let options = LobattoSurrogateOptions {
+        base: LobattoGoldenOptions {
+            newton_tolerance: 1e-10,
+            reactant_hessian_override: Some(vec![1.0]),
+            ..Default::default()
+        },
+        max_surrogate_passes: 16,
+        surrogate_tolerance: 1e-12,
+        direct_iterations: 0,
+        ..Default::default()
+    };
+    let got = lobatto_golden_rule_surrogate_rate(&mut pair, &seed, &options).unwrap();
+    assert_close("ln k", got.log_rate, exact.log_rate, 1e-9);
+    assert_close("action", got.orbit.action, exact.action, 1e-11);
+    // Only points of a path reach the true surfaces.
+    let batch = 2 * 2 * (8 + 1 + 3);
+    let expected = SurfaceCalls {
+        gradients: batch * (got.orbit.iterations + 1),
+        hessians: 0,
+    };
+    assert_eq!(got.calls, expected);
+    assert_eq!(
+        pair.reactant.true_points + pair.product.true_points,
+        expected.gradients
+    );
+    assert!(pair.reactant.fit_points > 0 && pair.product.fit_points > 0);
+}
+
+#[test]
+fn true_gradients_finish_a_path_where_the_fit_stalls() {
+    let seed = predissociation_seed(2.3, 1.2);
+    let learners = || {
+        let [well, wall] = predissociation(0.0)
+            .map(surface_from)
+            .map(|truth| Learner::new(truth, 0.02));
+        DiabaticPair::new(well, wall, 0.01, 1.0, vec![1.0], 3.0).unwrap()
+    };
+    let stalled = LobattoSurrogateOptions {
+        direct_iterations: 0,
+        ..Default::default()
+    };
+    let refused = lobatto_golden_rule_surrogate_orbit(&mut learners(), &seed, &stalled, None);
+    assert!(
+        matches!(
+            refused,
+            Err(SiError::Golden(
+                GoldenRefusal::HoppingPoint { .. } | GoldenRefusal::StationaryTau { .. }
+            ))
+        ),
+        "{refused:?}"
+    );
+
+    let base = LobattoGoldenOptions::default();
+    let direct = lobatto_golden_rule_orbit(&mut learners(), &seed, &base).unwrap();
+    let finished = |options: &LobattoSurrogateOptions, asked: usize| {
+        let mut pair = learners();
+        let mut count = 0;
+        let mut hessians = |pair: &mut DiabaticPair<_, _>, points: &[PathPoint]| {
+            count += points.len();
+            true_hessians(pair, points)
+        };
+        let orbit =
+            lobatto_golden_rule_surrogate_orbit(&mut pair, &seed, options, Some(&mut hessians))
+                .unwrap();
+        assert!(orbit.residual <= orbit.tolerance);
+        assert!(orbit.direct_iterations > 0, "{} passes", orbit.iterations);
+        assert_eq!((count, orbit.calls.hessians), (asked, asked));
+        assert_close("action", orbit.action, direct.action, 1e-12);
+        let refinement = PathCurvatureOptions::default();
+        lobatto_golden_rule_path_rate(
+            &mut pair,
+            &orbit,
+            &seed,
+            &options.base,
+            &refinement,
+            &mut true_hessians,
+        )
+        .unwrap()
+    };
+    // Six Hessians along the path for the Newton matrix, or those of a
+    // neighbouring path.
+    let first = finished(&LobattoSurrogateOptions::default(), 6);
+    let from_neighbour = LobattoSurrogateOptions {
+        initial_curvature: Some(first.curvature.clone()),
+        ..Default::default()
+    };
+    let second = finished(&from_neighbour, 0);
+    assert_close("ln k", second.rate.log_rate, first.rate.log_rate, 1e-10);
+}
+
+#[test]
+fn a_few_hessians_along_the_path_give_the_rate() {
+    let (seed, options) = (triangle_seed(), free_molecule());
+    let mut pair = triangle_pair();
+    let exact = lobatto_golden_rule_rate(&mut pair, &seed, &options).unwrap();
+    let mut asked = 0;
+    let mut hessians = |pair: &mut DiabaticPair<_, _>, points: &[PathPoint]| {
+        asked += points.len();
+        true_hessians(pair, points)
+    };
+    let refinement = PathCurvatureOptions {
+        max_order: 16,
+        tolerance: 1e-7,
+    };
+    let sampled = lobatto_golden_rule_path_rate(
+        &mut pair,
+        &exact.orbit,
+        &seed,
+        &options,
+        &refinement,
+        &mut hessians,
+    )
+    .unwrap();
+    assert!(sampled.converged, "{:?}", sampled.levels);
+    let last = sampled.levels.last().unwrap();
+    assert_eq!(asked, last.hessians, "nested points are asked for once");
+    assert_eq!(last.hessians, 2 * (last.order + 1));
+    let gaps: Vec<f64> = sampled
+        .levels
+        .iter()
+        .map(|level| (level.log_rate.unwrap() - exact.log_rate).abs())
+        .collect();
+    assert!(
+        gaps.windows(2).all(|pair| pair[1] < 0.2 * pair[0]),
+        "{gaps:?}"
+    );
+    assert!(gaps[gaps.len() - 1] < refinement.tolerance, "{gaps:?}");
+    assert!(sampled.levels.iter().all(|level| level.gradient_gap < 1e-9));
+}
+
+/// A surface that learns energies and gradients, as `GpCurvaturePes` does. It
+/// answers a true Hessian in [`Phase::Saddle`] only. The one of its fit is 1.5
+/// times as large.
+struct FittedHessian<S> {
+    truth: S,
+    phase: Phase,
+    /// Points with a gradient and no Hessian in [`Phase::Saddle`].
+    saddle_gradients: usize,
+}
+
+impl<S: Pes> Pes for FittedHessian<S> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        let mut values = self.truth.evaluate(xs, n_geom, n_dof, deriv);
+        if self.phase != Phase::Saddle {
+            for entry in values.hessian.iter_mut().flatten() {
+                *entry *= 1.5;
+            }
+        } else if deriv == 1 {
+            self.saddle_gradients += n_geom;
+        }
+        values
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.phase = phase;
+    }
+}
+
+#[test]
+fn a_true_hessian_never_comes_from_the_fit() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let exact = wells.exact();
+    let seed = wells.seed(&exact, 0.1);
+    let learners = || {
+        let [reactant, product] = [0, 1].map(|s| FittedHessian {
+            truth: wells.surface(s),
+            phase: Phase::Saddle,
+            saddle_gradients: 0,
+        });
+        wells.pair_of(reactant, product)
+    };
+    let options = LobattoSurrogateOptions::default();
+    let mut pair = learners();
+    let orbit = lobatto_golden_rule_surrogate_orbit(&mut pair, &seed, &options, None).unwrap();
+    let refinement = PathCurvatureOptions::default();
+    let sampled = lobatto_golden_rule_path_rate(
+        &mut pair,
+        &orbit,
+        &seed,
+        &options.base,
+        &refinement,
+        &mut true_hessians,
+    )
+    .unwrap();
+    assert_close("path rate", sampled.rate.log_rate, exact.log_rate, 1e-9);
+    let direct = lobatto_golden_rule_rate(&mut pair, &seed, &options.base).unwrap();
+    assert_close("rate afterwards", direct.log_rate, exact.log_rate, 1e-9);
+
+    // The rate from the fit takes the reactant from the true surface.
+    let fitted = lobatto_golden_rule_surrogate_rate(&mut pair, &seed, &options).unwrap();
+    let log_partition = -(2.0 * (0.5 * wells.beta).sinh()).ln();
+    assert_close("ln Z_R", fitted.log_partition, log_partition, 1e-12);
+    let direct = lobatto_golden_rule_rate(&mut pair, &seed, &options.base).unwrap();
+    assert_close("rate after the fit", direct.log_rate, exact.log_rate, 1e-9);
+
+    // Without a pass on the fit the Newton matrix asks for six Hessians.
+    let no_pass = LobattoSurrogateOptions {
+        max_surrogate_passes: 0,
+        ..Default::default()
+    };
+    let mut stiffness = Vec::new();
+    let mut hessians = |pair: &mut DiabaticPair<_, _>, points: &[PathPoint]| {
+        let samples = true_hessians(pair, points)?;
+        stiffness.extend(samples.iter().map(|sample| sample.hessian[0]));
+        Ok(samples)
+    };
+    let orbit =
+        lobatto_golden_rule_surrogate_orbit(&mut learners(), &seed, &no_pass, Some(&mut hessians));
+    assert_eq!(stiffness, [1.0; 6]);
+    assert!(orbit.unwrap().direct_iterations > 0);
+
+    // Without any it takes the ones of the fit. The gradients still belong to
+    // the phase of the path.
+    let from_fit = LobattoSurrogateOptions {
+        direct_iterations: 60,
+        ..no_pass
+    };
+    let mut pair = learners();
+    let orbit = lobatto_golden_rule_surrogate_orbit(&mut pair, &seed, &from_fit, None).unwrap();
+    assert!(orbit.direct_iterations > 1);
+    assert_close("action", orbit.action, exact.action, 1e-10);
+    let elsewhere = [
+        pair.reactant.saddle_gradients,
+        pair.product.saddle_gradients,
+    ];
+    assert_eq!(elsewhere, [0; 2]);
+}
+
+/// Wells of frequency one at -1 and 1 with a second mode. Its stiffness is a
+/// function of the fraction of the way from the hop at 0 to the turning point.
+/// The path stays on the first axis.
+fn channel(stiffness: fn(f64) -> f64) -> DiabaticPair<impl Pes, impl Pes> {
+    let turning = 1.0 - 1.0 / 1.0_f64.cosh();
+    let [reactant, product] = [-1.0, 1.0].map(|centre| {
+        surface_from(move |x| {
+            let (away, k) = (x[0] - centre, stiffness(x[0].abs() / turning));
+            let energy = 0.5 * (away * away + k * x[1] * x[1]);
+            (energy, vec![away, k * x[1]], vec![1.0, 0.0, 0.0, k])
+        })
+    });
+    DiabaticPair::new(reactant, product, 0.05, 1.0, vec![1.0; 2], 4.0).unwrap()
+}
+
+#[test]
+fn a_change_between_the_first_three_points_is_not_taken_for_converged() {
+    let seed = LobattoGoldenSeed {
+        hop: vec![0.1, 0.0],
+        tau: 2.1,
+        reactant: vec![-1.0, 0.0],
+        reactant_energy_override: None,
+        turning_reactant: None,
+        turning_product: None,
+    };
+    let options = LobattoGoldenOptions {
+        elements_reactant: 6,
+        elements_product: 6,
+        ..Default::default()
+    };
+    let refinement = PathCurvatureOptions::default();
+    let path_rate = |stiffness: fn(f64) -> f64| {
+        let mut pair = channel(stiffness);
+        let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, &options).unwrap();
+        lobatto_golden_rule_path_rate(
+            &mut pair,
+            &orbit,
+            &seed,
+            &options,
+            &refinement,
+            &mut true_hessians,
+        )
+    };
+
+    // The step is antisymmetric about the middle, so the parabola through three
+    // points is the line through the two at the ends.
+    let step = |fraction: f64| 4.0 + 2.4 * ((fraction - 0.5) / 0.1).tanh();
+    let full = lobatto_golden_rule_rate(&mut channel(step), &seed, &options).unwrap();
+    let sampled = path_rate(step).unwrap();
+    assert!(sampled.converged, "{:?}", sampled.levels);
+    assert_close(
+        "ln k",
+        sampled.rate.log_rate,
+        full.log_rate,
+        refinement.tolerance,
+    );
+
+    // The dip makes a fluctuation unstable. None of the first three points is
+    // in it.
+    let dip = |fraction: f64| 1.0 - 20.0 * (-((fraction - 0.25) / 0.06).powi(2)).exp();
+    let full = lobatto_golden_rule_rate(&mut channel(dip), &seed, &options);
+    for refused in [full, path_rate(dip).map(|sampled| sampled.rate)] {
+        assert!(
+            matches!(
+                refused,
+                Err(SiError::Golden(GoldenRefusal::OrbitIndex { .. }))
+            ),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reactant_beside_its_minimum_is_refused_or_minimized() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let exact = wells.exact();
+    let seed = LobattoGoldenSeed {
+        reactant: vec![-1.1],
+        ..wells.seed(&exact, 0.1)
+    };
+    let options = LobattoGoldenOptions::default();
+    let refused = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options);
+    assert!(
+        matches!(
+            refused,
+            Err(SiError::Gamma2(Gamma2Refusal::ReactantOptimization { .. }))
+        ),
+        "{refused:?}"
+    );
+    let minimized = wells.golden(-0.25, 2.8, -1.1).unwrap();
+    assert_close("ln k", minimized.log_rate, exact.log_rate, 1e-10);
+}
+
+#[test]
+fn a_path_of_another_period_is_refused() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let seed = wells.seed(&wells.exact(), 0.1);
+    let options = LobattoGoldenOptions::default();
+    let mut pair = wells.pair();
+    let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, &options).unwrap();
+    pair.period *= 1.25;
+    let refused =
+        lobatto_golden_rule_prefactor(&mut pair, &orbit, &seed, &options, Curvature::Surface);
+    assert!(matches!(refused, Err(SiError::Value(_))), "{refused:?}");
+}
+
+#[test]
+fn an_unstable_fluctuation_is_refused() {
+    // Each soft product mode makes the trace diverge. Two of them have the sign
+    // of a stable path.
+    let one = Wells::new(1.0, -6.0, 4.0).with_mode([3.0, 0.5], [0.0; 2]);
+    let two = one.clone().with_mode([3.0, 0.5], [0.0; 2]);
+    for wells in [one, two] {
+        let refused = wells.golden(2.3, -1.08, -1.0);
+        assert!(
+            matches!(
+                refused,
+                Err(SiError::Golden(GoldenRefusal::OrbitIndex { .. }))
+            ),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn the_bar_covers_a_mesh_that_is_too_coarse() {
+    let wells = Wells::new(1.0, 0.5, 100.0);
+    let got = wells.golden(-0.25, 98.6, -1.0).unwrap();
+    let gap = (got.log_rate - wells.exact().log_rate).abs();
+    let bar = got.bar / got.rate;
+    assert!(
+        gap <= bar && bar < 1.0,
+        "off by {gap:.2e} with a bar of {bar:.2e}"
+    );
+}
+
+#[test]
+fn the_rate_does_not_depend_on_the_unit_of_energy() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let small = wells.clone().in_units(1e-12);
+    assert_close(
+        "closed form",
+        small.exact().log_rate,
+        wells.exact().log_rate,
+        1e-11,
+    );
+    let seed = LobattoGoldenSeed {
+        hop: vec![0.3],
+        tau: 2.6,
+        ..wells.seed(&wells.exact(), 0.0)
+    };
+    let got = lobatto_golden_rule_rate(&mut small.pair(), &seed, &LobattoGoldenOptions::default())
+        .unwrap();
+    assert_close("ln k", got.log_rate, wells.exact().log_rate, 1e-11);
+}
+
+#[test]
+fn a_rate_below_the_smallest_number_keeps_its_logarithm() {
+    let wells = Wells::new(20.0, 0.0, 40.0);
+    let got = wells.golden(0.01, 20.0, -20.0).unwrap();
+    assert_eq!(got.rate, 0.0);
+    assert!(got.bar > 0.0);
+    assert_close("ln k", got.log_rate, wells.exact().log_rate, 1e-3);
+}

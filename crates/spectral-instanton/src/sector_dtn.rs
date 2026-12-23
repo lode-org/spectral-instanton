@@ -82,11 +82,14 @@
 //! silently.
 
 use ndarray::Array2;
-use rgmin::quadrature::{gauss_legendre, lobatto_shapes};
+use rgsafemath_core::{
+    blue_norm2, exact_dot_f64, exact_sum_f64, log_sinh_positive, ndarray_ext::gemm_dot2_nd,
+};
 
 use crate::error::{DtnRefusal, DtnStage, SiError};
 use crate::linalg;
 use crate::pes::Pes;
+use crate::quad::{gauss_legendre_rule, lobatto_shapes_at};
 
 /// Lowest Lobatto degree of the refinement ladder: an asymptotic start
 /// validated on the proton and H + CH4 referees, not derived from the
@@ -221,7 +224,12 @@ fn symmetrized(a: &Array2<f64>) -> Array2<f64> {
 }
 
 fn frobenius(a: &Array2<f64>) -> f64 {
-    a.iter().map(|v| v * v).sum::<f64>().sqrt()
+    if let Some(slice) = a.as_slice() {
+        blue_norm2(slice)
+    } else {
+        let buf: Vec<f64> = a.iter().copied().collect();
+        blue_norm2(&buf)
+    }
 }
 
 /// Eigenvalues of a symmetric block, each certified away from zero by
@@ -238,7 +246,7 @@ fn inertia(a: &Array2<f64>, stage: DtnStage) -> Result<(usize, f64), SiError> {
         return Err(SiError::runtime("a DtN block is not finite"));
     }
     let mut negative = 0usize;
-    let mut log_abs = 0.0;
+    let mut logs = Vec::with_capacity(n);
     for value in values {
         if !value.is_finite() {
             return Err(SiError::runtime("a DtN eigenvalue is not finite"));
@@ -253,8 +261,9 @@ fn inertia(a: &Array2<f64>, stage: DtnStage) -> Result<(usize, f64), SiError> {
         if value < 0.0 {
             negative += 1;
         }
-        log_abs += value.abs().ln();
+        logs.push(value.abs().ln());
     }
+    let log_abs = exact_sum_f64(&logs);
     Ok((negative, log_abs))
 }
 
@@ -314,11 +323,11 @@ struct Reference {
 
 impl Reference {
     fn new(degree: usize) -> Result<Self, SiError> {
-        let rule = gauss_legendre(degree + 1 + EXTRA_NODES)?;
+        let rule = gauss_legendre_rule(degree + 1 + EXTRA_NODES)?;
         let mut values = Vec::with_capacity(rule.nodes.len());
         let mut derivatives = Vec::with_capacity(rule.nodes.len());
         for xi in &rule.nodes {
-            let shapes = lobatto_shapes(degree, *xi)?;
+            let shapes = lobatto_shapes_at(degree, *xi)?;
             values.push(shapes.values);
             derivatives.push(shapes.derivatives);
         }
@@ -474,14 +483,17 @@ impl Reference {
             }
             let projected = solve(&a0, &shapes)?;
             let e = vectors.column(j);
-            let mut tail = 0.0;
+            let mut tail_terms = Vec::with_capacity(self.weights.len());
             for (q, w) in self.weights.iter().enumerate() {
-                let galerkin = shapes.column(q).dot(&projected.column(q));
+                let s_col: Vec<f64> = shapes.column(q).iter().copied().collect();
+                let p_col: Vec<f64> = projected.column(q).iter().copied().collect();
+                let galerkin = exact_dot_f64(&s_col, &p_col);
                 let tau = 0.5 * (self.nodes[q] + 1.0) * h;
                 let exact = constant_green(*kappa, tau, h - tau);
                 let variation = e.dot(&curvature[q].dot(&e)) - kappa;
-                tail += 0.5 * h * w * (exact - galerkin) * variation;
+                tail_terms.push(0.5 * h * w * (exact - galerkin) * variation);
             }
+            let tail = exact_sum_f64(&tail_terms);
             total += tail - galerkin_log + mean_log - free_log;
         }
         if !total.is_finite() {
@@ -551,8 +563,10 @@ fn sweep(elements: &[Oriented]) -> Result<Vec<SweepState>, SiError> {
                 let (n_negative, n_log) = inertia(&p_n, DtnStage::Pivot)?;
                 let f_d = solve(&p_d, &element.oi)?;
                 let f_n = solve(&p_n, &element.oi)?;
-                let lambda = symmetrized(&(&element.ii - &element.oi.t().dot(&f_d)));
-                let delta = symmetrized(&f_n.t().dot(&previous.delta).dot(&f_d));
+                let lambda =
+                    symmetrized(&(&element.ii - &gemm_dot2_nd(element.oi.t(), f_d.view())));
+                let mid = gemm_dot2_nd(f_n.t(), previous.delta.view());
+                let delta = symmetrized(&gemm_dot2_nd(mid.view(), f_d.view()));
                 SweepState {
                     lambda,
                     delta,
@@ -645,17 +659,23 @@ fn match_sectors(
     let c_b = solve(&c, &b)?;
     let terms = [
         alpha.clone(),
-        -beta.t().dot(&m_n_beta),
-        -b.t().dot(&m_n_beta),
-        -beta.t().dot(&m_n_b),
-        c_b.t().dot(&gamma).dot(&m_n_b),
+        -gemm_dot2_nd(beta.t(), m_n_beta.view()),
+        -gemm_dot2_nd(b.t(), m_n_beta.view()),
+        -gemm_dot2_nd(beta.t(), m_n_b.view()),
+        gemm_dot2_nd(gemm_dot2_nd(c_b.t(), gamma.view()).view(), m_n_b.view()),
     ];
     let mut gauged = Array2::<f64>::zeros((dirichlet_count, dirichlet_count));
-    let mut scale = 0.0;
-    for term in &terms {
-        gauged += term;
-        scale += frobenius(term);
+    let mut scale_terms = Vec::with_capacity(terms.len());
+    for i in 0..dirichlet_count {
+        for j in 0..dirichlet_count {
+            let vals: Vec<f64> = terms.iter().map(|t| t[[i, j]]).collect();
+            gauged[[i, j]] = exact_sum_f64(&vals);
+        }
     }
+    for term in &terms {
+        scale_terms.push(frobenius(term));
+    }
+    let scale = exact_sum_f64(&scale_terms);
     let gauged = symmetrized(&gauged);
     let values = linalg::eigvalsh_values(&row_major(&gauged), dirichlet_count)?;
     // Each term is a product of Δ with blocks of S; relative roundoff of the
@@ -726,9 +746,9 @@ fn match_sectors(
     })
 }
 
-/// `ln sinh x` for `x > 0` without overflow.
+/// `ln sinh x` for `x > 0` without overflow, via `rgsafemath_core`.
 fn log_sinh(x: f64) -> f64 {
-    x + (-(-2.0 * x).exp()).ln_1p() - std::f64::consts::LN_2
+    log_sinh_positive(x)
 }
 
 struct Mesh {

@@ -1,6 +1,6 @@
 [package]
 name = "spectral-instanton"
-version = "0.15.1"
+version = "0.16.0"
 edition = "2021"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 description = "Spectral instanton: cosine Galerkin orbit and Hill fluctuation ratio"
@@ -10,42 +10,38 @@ repository = "https://github.com/lode-org/spectral-instanton"
 keywords = ["instanton", "tunnelling", "rate-theory", "chemistry", "spectral"]
 categories = ["science", "mathematics", "command-line-utilities"]
 rust-version = "1.89"
-# Git-pinned dependencies cannot be published to crates.io.
+# Distributed through its repository.
 publish = false
 
 [dependencies]
 dlpk = { version = "0.1.5", features = ["ndarray"] }
-eindir-core = { version = "0.6.0", git = "https://github.com/HaoZeke/eindir.git", rev = "f3c42130bb389ba6cd6e4cfdc8b2e182f4a764e9", features = ["capi"] }
-gauss-jacobi-quad = { git = "https://github.com/HaoZeke/GaussJacobiQuad.git", rev = "eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec", default-features = false, features = ["spectral"] }
+eindir-core = { version = "0.6.0", features = ["capi"] }
+# Uses rgsafemath-core 0.11 inside. No type of it crosses the interface, so it
+# can stand next to the 0.10 of rgmin, rgsaddle and this crate.
+gauss-jacobi-quad = { version = "0.6.0", default-features = false, features = ["spectral"] }
 # Dense and sparse complex LU, QR, SVD and symmetric eigensolves; the same
 # faer line rgsaddle builds on. Sequential inside: parallelism is over energies.
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 lapack = "0.19"
 libc = "0.2"
 libm = "=0.2.16"
-rgsafemath-core = "0.10.1"
+rgsafemath-core = { version = "0.10.1", features = ["ndarray"] }
 libloading = "0.8"
 rayon = "1.12.0"
-# 81f0a09 is linkcell main, package 0.4.3, with the Hilbert partition.
-linkcell = { version = "=0.4.3", git = "https://github.com/d-SEAMS/linkcell", rev = "81f0a09ad6ddff943eeff7d646911f3be06a2101", default-features = false }
+# rgsaddle pins both of these exactly; the C ABI of each may be linked once.
+linkcell = { version = "=0.4.2", default-features = false }
 minimage = { version = "=0.2.3", default-features = false, features = ["capi"] }
-# minimage stays on 0.2.3, which satisfies linkcell's 0.2 requirement.
-# b36fec64 is readcon-core 0.25.1 (CON spec v4 + ReadCon.capnp).
-readcon-core = { git = "https://github.com/lode-org/readcon-core.git", rev = "b36fec64344dc30e434dcc0afda2c3d36e30d9a3", default-features = false }
+# CON spec v4. readcon-db 0.3.2 requires this release exactly, so a program
+# that links both keeps one copy.
+readcon-core = { version = "0.26.0", default-features = false }
 # IEEE 1788.1 binary64 intervals with exact directed rounding; 0.2 needs rustc 1.89.
 maryada = "=0.2.1"
 ndarray = "0.17"
-# 205bb303 is rgmin develop on 0.7.0 with the public secant updates.
-rgmin = { version = "=0.7.0", git = "https://github.com/OmniPotentRPC/rgmin", rev = "205bb30342bb9e6284fd34cc6c4ebe6f09c6f4d1", default-features = false }
-# 597e48a3 is public rgmin develop with the restarted flexible GMRES kit,
-# used for rgmin::krylov and chirp AAA pole fits. The optimizers stay on the rgmin pin above.
-rgmin-krylov = { package = "rgmin", version = "=0.8.0", git = "https://github.com/OmniPotentRPC/rgmin", rev = "597e48a36d81477b64d12068787f8c357c0982de", default-features = false }
-# Multidimensional Laplace / INLA CCD / PSIS / Slice+Bridge quadrature (rgmin::laplace_quad).
-rgmin-laplace = { package = "rgmin", version = "=1.1.1", git = "https://github.com/OmniPotentRPC/rgmin", tag = "v1.1.1", default-features = false }
-rgsaddle = { git = "https://github.com/OmniPotentRPC/rgsaddle", rev = "436858cb2c07147a0647feb33318166aa5705992", default-features = false, features = ["faer"] }
-# Rev pin for rgsaddle 436858cb2c07147a0647feb33318166aa5705992 (feat/el15 merge, OmniPotentRPC/rgsaddle PR 229).
-# Rev pin for rgpot-core 1740711953f1ee4fa2fa5f43090aba76117773ec (develop, with PotlibcConfig V2).
-rgpot-core = { git = "https://github.com/OmniPotentRPC/rgpot", rev = "1740711953f1ee4fa2fa5f43090aba76117773ec", default-features = false, features = ["engine"] }
+rgmin = { version = "1.8.0", default-features = false }
+rgsaddle = { version = "2.1.0", default-features = false, features = ["faer"] }
+# Fixed-energy line instanton, which rgsaddle 2 no longer carries.
+rginstanton = { version = "0.7.0", default-features = false }
+rgpot-core = { version = "3.8.0", default-features = false, features = ["engine"] }
 rustfft = "6.2"
 twofloat = "0.8.4"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -64,11 +60,6 @@ rgconf = { version = "0.6", optional = true }
 [build-dependencies]
 capnpc = { version = "0.20", optional = true }
 
-# rgsaddle's crates.io eindir-core 0.6.0 and this crate's eindir-core git pin
-# must resolve to one revision so the C ABI is linked once.
-[patch.crates-io]
-eindir-core = { git = "https://github.com/HaoZeke/eindir.git", rev = "f3c42130bb389ba6cd6e4cfdc8b2e182f4a764e9" }
-
 [features]
 default = []
 con = []
@@ -79,6 +70,8 @@ certify_mpfr = ["dep:rug"]
 # Named adapters for an rgpot CPMD evaluator and a gpridge GP mean.
 rgpot = []
 gpridge = []
+# Link native Fortran libgjp_cinterp via gauss-jacobi-quad for O(n) Gauss-Jacobi/Lobatto rules.
+gjp-native = ["gauss-jacobi-quad/native"]
 # Real-line Kemble rate from an instanton family, refused unless its
 # log-density is unimodal on the sampled energies. Opt-in.
 thimble = []
@@ -209,6 +202,11 @@ path = "src/bin/si_cci_certificate.rs"
 name = "si-hpc-scaling"
 path = "src/bin/si_hpc_scaling.rs"
 required-features = ["capnp-wire"]
+
+[[bin]]
+name = "si-c1-bench"
+path = "src/bin/si_c1_bench/main.rs"
+required-features = ["gpridge"]
 
 [[test]]
 name = "nq_max_cli"

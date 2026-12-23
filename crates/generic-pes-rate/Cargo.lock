@@ -110,6 +110,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cc"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+dependencies = [
+ "find-msvc-tools",
+ "shlex",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -341,10 +351,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "find-msvc-tools"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+
+[[package]]
 name = "gauss-jacobi-quad"
-version = "0.2.6"
-source = "git+https://github.com/HaoZeke/GaussJacobiQuad.git?rev=eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec#eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56038dae1c72a7ab29e503c2c661e0b91c8cb82402477fc6fa3eee32f57a22d2"
 dependencies = [
+ "rgsafemath-core 0.11.0",
  "rustfft",
  "thiserror 1.0.69",
 ]
@@ -582,9 +600,11 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "linkcell"
-version = "0.3.5"
-source = "git+https://github.com/d-SEAMS/linkcell?rev=49f94dd2d2ff1e0d854cebc8a664599abe569156#49f94dd2d2ff1e0d854cebc8a664599abe569156"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d37b50d4e1643620f68f9f37c8a55a444a44ca4166b87b86959bfb300aca463"
 dependencies = [
+ "cc",
  "minimage",
 ]
 
@@ -618,9 +638,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "minimage"
-version = "0.1.4"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e0c930112bcf7c3606a5e4dd67c90522432cb536a250d879967d094f1803abe"
+checksum = "1d618b9714c2b6d2a72601fe8895134c44db19d5f0ba59958449d92257a0c9f4"
 
 [[package]]
 name = "multiversion"
@@ -977,8 +997,9 @@ checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
 name = "rgmin"
-version = "0.7.0"
-source = "git+https://github.com/OmniPotentRPC/rgmin?rev=f2527782713dcf4b4d5d91af9da1bba80c32bc0c#f2527782713dcf4b4d5d91af9da1bba80c32bc0c"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d184af25d700b43bdf21fe0ac78ca3cb80a6b2b140f3dc7011dc714fc1c5ec88"
 dependencies = [
  "dlpk",
  "eindir-core",
@@ -986,13 +1007,15 @@ dependencies = [
  "multiversion",
  "ndarray",
  "rand",
+ "rgsafemath-core 0.10.1",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rgsaddle"
-version = "0.6.0"
-source = "git+https://github.com/OmniPotentRPC/rgsaddle?rev=436858cb2c07147a0647feb33318166aa5705992#436858cb2c07147a0647feb33318166aa5705992"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9585823fa32664793e2f1fb4c7d3b3895894ee2556b0253cb1fce7352bcde738"
 dependencies = [
  "dlpk",
  "eindir-core",
@@ -1003,9 +1026,25 @@ dependencies = [
  "ndarray",
  "rayon",
  "rgmin",
+ "rgsafemath-core 0.10.1",
  "thiserror 2.0.21",
  "zerocopy",
 ]
+
+[[package]]
+name = "rgsafemath-core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adaa1cf73a31e31035582646a96f2a1d1d6a71975c2aca62eb8f4d606b1bae0c"
+dependencies = [
+ "ndarray",
+]
+
+[[package]]
+name = "rgsafemath-core"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "383f0e8e6700afd28e14858de57c75d8baad032df6379e163468e8bb26e898ba"
 
 [[package]]
 name = "rustfft"
@@ -1106,6 +1145,12 @@ checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
 ]
+
+[[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "strength_reduce"

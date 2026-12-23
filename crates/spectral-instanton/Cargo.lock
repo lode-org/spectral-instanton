@@ -418,7 +418,8 @@ dependencies = [
 [[package]]
 name = "eindir-core"
 version = "0.6.0"
-source = "git+https://github.com/HaoZeke/eindir.git?rev=f3c42130bb389ba6cd6e4cfdc8b2e182f4a764e9#f3c42130bb389ba6cd6e4cfdc8b2e182f4a764e9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e330e3abad9c1a597b144d40eb4b07ab3511d79f7d2cdbbcb37a44662f974db0"
 dependencies = [
  "cbindgen",
  "dlpk",
@@ -580,9 +581,11 @@ dependencies = [
 
 [[package]]
 name = "gauss-jacobi-quad"
-version = "0.2.6"
-source = "git+https://github.com/HaoZeke/GaussJacobiQuad.git?rev=eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec#eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56038dae1c72a7ab29e503c2c661e0b91c8cb82402477fc6fa3eee32f57a22d2"
 dependencies = [
+ "rgsafemath-core 0.11.0",
  "rustfft",
  "thiserror 1.0.69",
 ]
@@ -904,19 +907,12 @@ dependencies = [
 
 [[package]]
 name = "linkcell"
-version = "0.3.5"
-source = "git+https://github.com/d-SEAMS/linkcell?rev=49f94dd2d2ff1e0d854cebc8a664599abe569156#49f94dd2d2ff1e0d854cebc8a664599abe569156"
-dependencies = [
- "minimage 0.1.4",
-]
-
-[[package]]
-name = "linkcell"
-version = "0.4.3"
-source = "git+https://github.com/d-SEAMS/linkcell?rev=81f0a09ad6ddff943eeff7d646911f3be06a2101#81f0a09ad6ddff943eeff7d646911f3be06a2101"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d37b50d4e1643620f68f9f37c8a55a444a44ca4166b87b86959bfb300aca463"
 dependencies = [
  "cc",
- "minimage 0.2.3",
+ "minimage",
 ]
 
 [[package]]
@@ -979,12 +975,6 @@ name = "metrology"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7964688f2711cfbc228d8a5b50096323533bf6fc7a0e736020bc4ce64f639757"
-
-[[package]]
-name = "minimage"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e0c930112bcf7c3606a5e4dd67c90522432cb536a250d879967d094f1803abe"
 
 [[package]]
 name = "minimage"
@@ -1445,8 +1435,9 @@ dependencies = [
 
 [[package]]
 name = "readcon-core"
-version = "0.25.1"
-source = "git+https://github.com/lode-org/readcon-core.git?rev=b36fec64344dc30e434dcc0afda2c3d36e30d9a3#b36fec64344dc30e434dcc0afda2c3d36e30d9a3"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83341d917c761c49cc50c5de0114d1d168bb764fab7978115f1c3ee1a9bddf66"
 dependencies = [
  "dlpk",
  "fast-float2",
@@ -1522,22 +1513,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "rgmin"
+name = "rginstanton"
 version = "0.7.0"
-source = "git+https://github.com/OmniPotentRPC/rgmin?rev=205bb30342bb9e6284fd34cc6c4ebe6f09c6f4d1#205bb30342bb9e6284fd34cc6c4ebe6f09c6f4d1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a167f2a0027ee4d2fb8fa4e8ded7a375392a58f1893ffc60738d71219fd63ec"
 dependencies = [
- "dlpk",
- "eindir-core",
- "libm",
  "ndarray",
- "rand",
- "thiserror 2.0.21",
+ "rgmin",
+ "rgsaddle",
+ "rgsafemath-core 0.10.1",
 ]
 
 [[package]]
 name = "rgmin"
-version = "0.7.0"
-source = "git+https://github.com/OmniPotentRPC/rgmin?rev=f2527782713dcf4b4d5d91af9da1bba80c32bc0c#f2527782713dcf4b4d5d91af9da1bba80c32bc0c"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d184af25d700b43bdf21fe0ac78ca3cb80a6b2b140f3dc7011dc714fc1c5ec88"
 dependencies = [
  "dlpk",
  "eindir-core",
@@ -1545,39 +1536,15 @@ dependencies = [
  "multiversion",
  "ndarray",
  "rand",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rgmin"
-version = "0.8.0"
-source = "git+https://github.com/OmniPotentRPC/rgmin?rev=597e48a36d81477b64d12068787f8c357c0982de#597e48a36d81477b64d12068787f8c357c0982de"
-dependencies = [
- "dlpk",
- "eindir-core",
- "libm",
- "ndarray",
- "rand",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rgmin"
-version = "1.1.1"
-source = "git+https://github.com/OmniPotentRPC/rgmin?tag=v1.1.1#e16068e969183a21b973c15d4056298d502e1a57"
-dependencies = [
- "dlpk",
- "eindir-core",
- "libm",
- "ndarray",
- "rand",
+ "rgsafemath-core 0.10.1",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rgpot-core"
-version = "3.9.0"
-source = "git+https://github.com/OmniPotentRPC/rgpot?rev=1740711953f1ee4fa2fa5f43090aba76117773ec#1740711953f1ee4fa2fa5f43090aba76117773ec"
+version = "3.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c74535a45a0b7978a14c1451df8f49ce03b0bf10223d646a2e96013f8c5f57e"
 dependencies = [
  "dlpk",
  "eindir-core",
@@ -1588,18 +1555,20 @@ dependencies = [
 
 [[package]]
 name = "rgsaddle"
-version = "0.6.0"
-source = "git+https://github.com/OmniPotentRPC/rgsaddle?rev=436858cb2c07147a0647feb33318166aa5705992#436858cb2c07147a0647feb33318166aa5705992"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9585823fa32664793e2f1fb4c7d3b3895894ee2556b0253cb1fce7352bcde738"
 dependencies = [
  "dlpk",
  "eindir-core",
  "either",
  "faer",
- "linkcell 0.3.5",
- "minimage 0.1.4",
+ "linkcell",
+ "minimage",
  "ndarray",
  "rayon",
- "rgmin 0.7.0 (git+https://github.com/OmniPotentRPC/rgmin?rev=f2527782713dcf4b4d5d91af9da1bba80c32bc0c)",
+ "rgmin",
+ "rgsafemath-core 0.10.1",
  "thiserror 2.0.21",
  "zerocopy",
 ]
@@ -1609,6 +1578,15 @@ name = "rgsafemath-core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adaa1cf73a31e31035582646a96f2a1d1d6a71975c2aca62eb8f4d606b1bae0c"
+dependencies = [
+ "ndarray",
+]
+
+[[package]]
+name = "rgsafemath-core"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "383f0e8e6700afd28e14858de57c75d8baad032df6379e163468e8bb26e898ba"
 
 [[package]]
 name = "rug"
@@ -1792,7 +1770,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "spectral-instanton"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "capnp",
  "capnpc",
@@ -1806,20 +1784,19 @@ dependencies = [
  "libc",
  "libloading",
  "libm",
- "linkcell 0.4.3",
+ "linkcell",
  "maryada 0.2.1",
- "minimage 0.2.3",
+ "minimage",
  "ndarray",
  "pyo3",
  "rayon",
  "readcon-core",
  "rgconf",
- "rgmin 0.7.0 (git+https://github.com/OmniPotentRPC/rgmin?rev=205bb30342bb9e6284fd34cc6c4ebe6f09c6f4d1)",
- "rgmin 0.8.0",
- "rgmin 1.1.1",
+ "rginstanton",
+ "rgmin",
  "rgpot-core",
  "rgsaddle",
- "rgsafemath-core",
+ "rgsafemath-core 0.10.1",
  "rug",
  "rustfft",
  "serde",

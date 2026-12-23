@@ -1,0 +1,213 @@
+//! Diabatic two-state models.
+
+use crate::error::SiError;
+
+/// 1D two-state diabatic model for generalized nonadiabatic instanton rates.
+pub trait GeneralizedNaModel {
+    /// Diabatic reactant potential and derivatives `(V_0(x), V_0'(x), V_0''(x))`.
+    fn v0_jet(&self, x: f64) -> (f64, f64, f64);
+    /// Diabatic product potential and derivatives `(V_1(x), V_1'(x), V_1''(x))`.
+    fn v1_jet(&self, x: f64) -> (f64, f64, f64);
+    /// Nuclear mass `m`.
+    fn mass(&self) -> f64;
+    /// Reduced Planck constant `hbar`.
+    fn hbar(&self) -> f64;
+    /// Representative reactant-well coordinate for initial-guess seeding.
+    fn x_reactant_guess(&self) -> f64;
+    /// Representative product-well coordinate for initial-guess seeding.
+    fn x_product_guess(&self) -> f64;
+    /// Whether `V_1(x) = V_0(-x)` (enables exact symmetry reduction across branches).
+    fn is_symmetric(&self) -> bool {
+        false
+    }
+}
+
+/// Symmetric truncated double-harmonic scattering model of
+/// Zarotiadis, Lawrence, and Richardson (2025), Appendix A:
+///
+/// - `V_0(x) = 0.5 * m * omega^2 * (x + x0)^2` for `x > -x0`, else `0`
+/// - `V_1(x) = 0.5 * m * omega^2 * (x - x0)^2` for `x < x0`, else `0`
+#[derive(Debug, Clone, Copy)]
+pub struct ZarotiadisDoubleHarmonic {
+    pub hbar: f64,
+    pub mass: f64,
+    pub omega: f64,
+    pub x0: f64,
+    pub beta: f64,
+}
+
+impl ZarotiadisDoubleHarmonic {
+    /// Canonical parameters from Zarotiadis et al. (2025):
+    /// `hbar = 1, m = 1, omega = 1, x0 = 4, beta = 6`.
+    pub fn paper_default() -> Self {
+        Self {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0: 4.0,
+            beta: 6.0,
+        }
+    }
+
+    /// Reorganization energy `lambda = 2 m omega^2 x0^2`.
+    pub fn reorganization_energy(&self) -> f64 {
+        2.0 * self.mass * self.omega * self.omega * self.x0 * self.x0
+    }
+}
+
+impl GeneralizedNaModel for ZarotiadisDoubleHarmonic {
+    fn v0_jet(&self, x: f64) -> (f64, f64, f64) {
+        let k = self.mass * self.omega * self.omega;
+        if x > -self.x0 {
+            let d = x + self.x0;
+            (0.5 * k * d * d, k * d, k)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+    }
+
+    fn v1_jet(&self, x: f64) -> (f64, f64, f64) {
+        let k = self.mass * self.omega * self.omega;
+        if x < self.x0 {
+            let d = x - self.x0;
+            (0.5 * k * d * d, k * d, k)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+    }
+
+    fn mass(&self) -> f64 {
+        self.mass
+    }
+
+    fn hbar(&self) -> f64 {
+        self.hbar
+    }
+
+    fn x_reactant_guess(&self) -> f64 {
+        -0.575 * self.x0
+    }
+
+    fn x_product_guess(&self) -> f64 {
+        0.575 * self.x0
+    }
+
+    fn is_symmetric(&self) -> bool {
+        true
+    }
+}
+
+/// A model in units with `m = hbar = beta hbar = 1`.
+///
+/// The length unit is `hbar sqrt(beta / m)`, the energy unit `1 / beta` and the
+/// time unit `beta hbar`. Every tolerance of the solver is a pure number here,
+/// so a change of the units of the model changes no decision.
+#[derive(Clone, Copy)]
+pub(super) struct Reduced<'a> {
+    model: &'a dyn GeneralizedNaModel,
+    beta: f64,
+    /// Length unit in the units of the model.
+    pub(super) length: f64,
+    /// Time unit `beta hbar` in the units of the model.
+    pub(super) time: f64,
+    /// Electronic coupling `beta Delta`.
+    pub(super) coupling: f64,
+    /// Guesses for the reactant and the product well.
+    pub(super) wells: [f64; 2],
+}
+
+impl<'a> Reduced<'a> {
+    pub(super) fn new(
+        model: &'a dyn GeneralizedNaModel,
+        beta: f64,
+        delta: f64,
+    ) -> Result<Self, SiError> {
+        let positive = |value: f64| value > 0.0 && value.is_finite();
+        for (name, value) in [
+            ("beta", beta),
+            ("delta", delta),
+            ("the mass", model.mass()),
+            ("hbar", model.hbar()),
+        ] {
+            if !positive(value) {
+                return Err(SiError::value(format!(
+                    "{name} must be positive and finite, found {value}"
+                )));
+            }
+        }
+        let length = model.hbar() * (beta / model.mass()).sqrt();
+        let wells = [
+            model.x_reactant_guess() / length,
+            model.x_product_guess() / length,
+        ];
+        if !(wells[0] < wells[1]) || wells.iter().any(|x| !x.is_finite()) {
+            return Err(SiError::value(
+                "the reactant guess must lie on the left of the product guess",
+            ));
+        }
+        Ok(Self {
+            model,
+            beta,
+            length,
+            time: beta * model.hbar(),
+            coupling: beta * delta,
+            wells,
+        })
+    }
+
+    /// Value, first and second derivative of both diabatic potentials.
+    pub(super) fn states(&self, x: f64) -> [[f64; 3]; 2] {
+        let scale = |(v, dv, ddv): (f64, f64, f64)| {
+            [
+                self.beta * v,
+                self.beta * self.length * dv,
+                self.beta * self.length * self.length * ddv,
+            ]
+        };
+        let position = self.length * x;
+        [
+            scale(self.model.v0_jet(position)),
+            scale(self.model.v1_jet(position)),
+        ]
+    }
+
+    /// Position in `[low, high]` where the diabatic potentials cross, or the end with
+    /// the smaller gap when they do not. A crossing between the wells comes first.
+    pub(super) fn crossing(&self, low: f64, high: f64) -> f64 {
+        let gap = |x: f64| {
+            let [reactant, product] = self.states(x);
+            reactant[0] - product[0]
+        };
+        let wells = self.wells.map(|x| x.clamp(low, high));
+        for [mut a, mut b] in [wells, [low, high]] {
+            if !(gap(a) <= 0.0 && gap(b) >= 0.0) {
+                continue;
+            }
+            loop {
+                let middle = 0.5 * (a + b);
+                let excess = gap(middle);
+                if excess == 0.0 || middle <= a || middle >= b {
+                    return middle;
+                } else if excess < 0.0 {
+                    a = middle;
+                } else {
+                    b = middle;
+                }
+            }
+        }
+        if gap(low).abs() < gap(high).abs() {
+            low
+        } else {
+            high
+        }
+    }
+
+    pub(super) fn hbar(&self) -> f64 {
+        self.model.hbar()
+    }
+
+    /// Distance between the two well guesses, the length scale of a path.
+    pub(super) fn span(&self) -> f64 {
+        self.wells[1] - self.wells[0]
+    }
+}

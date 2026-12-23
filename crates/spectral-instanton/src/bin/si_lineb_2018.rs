@@ -2,7 +2,7 @@
 //!
 //! This is a deliberately literal implementation of Ásgeirsson, Arnaldsson,
 //! and Jónsson, J. Chem. Phys. 148, 102334 (2018).  Ten LI-NEB images are
-//! optimized by rgsaddle's host-stepped global VPO.  A cubic representation
+//! optimized by rginstanton's host-stepped global VPO.  A cubic representation
 //! of the converged path, parallel force, and finite-difference Hessians is
 //! used for inverted-potential dynamics and the HQTST Eq. (6) score.
 //!
@@ -24,10 +24,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ndarray::{Array1, Array2, ArrayView2};
-use rgsaddle::{
-    fixed_energy_mep_seed, BandSurface, FixedEnergySeed, LineNebConfig, LineNebSession,
-    LineNebStatus, SaddleError, Spline,
+use rginstanton::{
+    fixed_energy_mep_seed, FixedEnergySeed, LineNebConfig, LineNebSession, LineNebStatus,
 };
+use rgsaddle::{BandSurface, SaddleError, Spline};
 use spectral_instanton::{
     cbe_masses, coupled_masses, CbePes, CoupledWell, Pes, RgpotGate, SiError,
     AMU_IN_ELECTRON_MASSES, BOHR_PER_ANGSTROM, HARTREE_PER_EV, HESS_STEP, KB_DEFAULT,

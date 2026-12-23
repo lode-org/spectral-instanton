@@ -1,0 +1,145 @@
+#+TITLE: Nonadiabatic Lobatto Spectral-Element Instantons
+#+OPTIONS: toc:nil num:nil
+
+A reaction that passes from one diabatic surface $V_0(x)$ to another surface $V_1(x)$ through a coupling $\Delta(x)$ (electron transfer, predissociation, intersystem crossing) has an instanton of two parts. It spends the imaginary time $\tau_0 = \tau$ on the reactant surface and $\tau_1 = \beta\hbar - \tau$ on the product surface, and it hops between them at one geometry $x^{\ddagger}$. The path and its velocity are continuous at the hop. The acceleration jumps, because the gradients $\nabla V_0(x^{\ddagger})$ and $\nabla V_1(x^{\ddagger})$ differ.
+
+The path is symmetric about its two turning points, so half of each duration is enough: $T_0 = \tau / 2$ and $T_1 = (\beta\hbar - \tau) / 2$. A negative duration is the inverted regime of Heller and Richardson, J. Chem. Phys. 152, 034106 (2020), doi:10.1063/1.5137823.
+
+Three discretizations of this path converge at different speeds.
+
+- A half-range sine series on each half has no curvature at the hop, but the path has the acceleration of its surface there. The coefficients fall as $k^{-3}$ and the action converges as $n^{-3}$.
+- A ring polymer converges as $N^{-2}$ on every path, because its kinetic term is a finite difference.
+- Lobatto elements with the hop on an element boundary see a smooth function on each side. The action converges exponentially in the degree.
+
+* Two-panel Gauss--Lobatto golden-rule solver
+The module =nonadiabatic_lobatto= solves the rate in two steps that can be used on their own.
+
+| Step             | Function                                                                    | Result                       |
+|------------------+-----------------------------------------------------------------------------+------------------------------|
+| Path             | =lobatto_golden_rule_orbit=, =lobatto_golden_rule_surrogate_orbit=          | =LobattoGoldenOrbit=         |
+| Prefactor        | =lobatto_golden_rule_prefactor=, =lobatto_golden_rule_path_rate=            | =LobattoGoldenRate=          |
+| Both in one call | =lobatto_golden_rule_rate=, =lobatto_golden_rule_surrogate_rate=            | =LobattoGoldenRate=          |
+
+=golden::SegmentBasis::Lobatto { elements, degree }= sends =golden::golden_rule_rate= through the same solver. =SegmentBasis::Cosine= keeps the half-range sine series.
+
+** The path
+Each half is a panel from the hop to its turning point, divided into elements with vertex hats and integrated Legendre bubbles. The unknowns are the coefficients of the path and $\tau$.
+
+A stationary path is a saddle of the action and a maximum in $\tau$. The solver therefore reduces the norm of the gradient and not the action. The step is the Levenberg--Marquardt step inside a trust radius. The gradient is the one of $S / \hbar$ by the coordinates and by $\tau / (\beta\hbar)$, without the rigid motions of a free molecule, so the tolerance does not depend on the units of mass, energy and time. A path that does not reach the tolerance is an error and never a rate.
+
+The second derivative of the action in time along relaxed paths follows from the Hessian by a Schur complement,
+\[
+S'' = S_{\tau\tau} - h_{c\tau}^{\mathsf T} H_{cc}^{-1} h_{c\tau} < 0 .
+\]
+
+** The prefactor
+The rate of Richardson, Bauer and Thoss, J. Chem. Phys. 143, 134115 (2015), doi:10.1063/1.4932361, is
+\[
+k Z_R = \sqrt{2\pi\hbar}\, \frac{\Delta^2}{\hbar^2}\, (-S'')^{-1/2}\, F\, e^{-S/\hbar} .
+\]
+The fluctuation factor $F$ needs only operators at the hop. $\Lambda_D$ is the Dirichlet-to-Neumann operator of a panel with its turning point held, and $\Lambda_N$ the one with its turning point free. With $\mathcal D = \Lambda_N - \Lambda_D$ on each panel, $S_+ = \Lambda_{N0} + \Lambda_{N1}$ and $S_- = \Lambda_{D0} + \Lambda_{D1}$,
+\[
+F^2 = 2^{\,r - 2d}\, \frac{\det(-\mathcal D_0)\, \det(-\mathcal D_1)\, \det G}{\det{}' S_+\, \det S_-} .
+\]
+
+- *Sweeps.* Each panel is swept from its turning point to the hop. Every element has its bubbles eliminated first, then the vertices follow one after the other. $\ln\lvert\det(-\mathcal D)\rvert$ is the sum of the logarithms of the pivots. Nothing is multiplied up to $e^{-\omega T}$, so a stiff mode neither underflows nor hides a soft one. =dtn_scaling_stability_probe= compares the sum with the plain product.
+- *Mesh of the determinant.* The determinant has its own elements. They are split until the stiffest frequency of the panel times the length of an element is below =dtn_max_phase=.
+- *Index of the path.* The pivots count the unstable fluctuations that are even and odd about the turning points. The solver accepts a path without any at fixed $\tau$ and answers with =GoldenRefusal::OrbitIndex { even, odd }= otherwise. This is sufficient for the leading golden-rule rate, but not necessary. In the inverted regime the count changes by one at each branch point of the flux correlation function. A branch point can then dominate the rate, as for singlet oxygen, and this needs the theory of Ansari, Heller, Trenins and Richardson, Nat. Commun. 15, 4335 (2024), doi:10.1038/s41467-024-48463-2. With one even unstable fluctuation and a minimum of the action in $\tau$ the formula of the leading rate still has a real value, which can be right or wrong. For a harmonic well that crosses an exponential wall it agreed with the exact rate within about 3 % at small $\hbar$ when the wall was four times as steep as the well at the crossing. It was up to about 90 times too small when the wall was 1.5 times as steep and the surfaces also came close to each other beside the crossing. The index does not tell these cases apart, so the solver refuses all of them.
+- *Free molecules.* With =free_cartesian = true= the $r$ rigid motions are taken out at the hop only. $G$ is their Gram matrix there. This is exact for curved paths, because a rigid motion of the whole path is a rigid motion of its hop.
+
+** Expensive surfaces
+For electronic-structure surfaces both steps have a version that needs few calls.
+
+- =lobatto_golden_rule_surrogate_orbit= works on surfaces that learn, such as =GpCurvaturePes=. A pass solves the path on the fit and then evaluates the true energies and gradients once along it, which the fit learns. The true gradient decides about convergence. When the passes stall above the tolerance, Newton iterations with true gradients finish the path.
+- =lobatto_golden_rule_path_rate= takes the prefactor from true Hessians at a few points of the converged path. The points are the Chebyshev--Lobatto points of the mass-weighted arc length on each panel. They contain the hop and the turning point, and they are nested when the order doubles: orders 1, 2, 4 and 8 use 4, 6, 10 and 18 Hessians in total. The Hessians between them are interpolated. The change of $\ln k$ between two orders estimates the error of the lower one, and the refinement stops from order 4 on when it is below the tolerance. =PathCurvatureRate::levels= lists all orders, and =converged= is false when the largest order was reached first. Calculations of tunnelling splittings interpolate Hessians along the arc length in the same way (Cvitaš, J. Chem. Theory Comput. 14, 1487 (2018), doi:10.1021/acs.jctc.7b00881; Eraković, Vaillant and Cvitaš, J. Chem. Phys. 152, 084111 (2020), doi:10.1063/1.5145278), with a fixed number of points.
+
+The posterior mean of a Gaussian process also gives Hessians (=Curvature::Surrogate=, =lobatto_golden_rule_surrogate_rate=). Their error is not estimated, see [[file:limitations.org][Limitations]].
+
+=SurfaceCalls= counts evaluations of the true surfaces. =hessians= counts the geometries with a Hessian. =gradients= counts the geometries with an energy and a gradient only, so a geometry never counts twice.
+
+** Classical and weak-coupling limits
+=na_tst_and_wc_rate= takes the energies, gradients and Hessians at the crossing point of lowest energy and returns nonadiabatic transition-state theory, the weak-coupling tunnelling factor $\exp[(\beta k_B T_o)^3]$, and the onset temperature
+\[
+(k_B T_o)^3 = \frac{\hbar^2}{24} \left( \frac{s_0 s_1}{s_0 - s_1} \right)^2 ,
+\]
+with the mass-weighted slopes $s_0$ and $s_1$ of the two surfaces normal to the seam.
+
+** Ring polymer
+=rpi_golden_rule_rate= solves the same rate with beads. It shares neither the basis nor the determinant with the two-panel solver, so it serves as an independent check and as the second-order comparison.
+
+* Arbitrary-coupling generalized dividing-surface solver
+The module =nonadiabatic_generalized= gives the rate between two coupled diabatic states at any coupling, from the golden rule to the Born--Oppenheimer limit. It uses the generalized dividing surface of Zarotiadis, Lawrence and Richardson, J. Chem. Phys. 163, 044114 (2025), doi:10.1063/5.0279454.
+
+| Function                                                               | Result                                                       |
+|------------------------------------------------------------------------+--------------------------------------------------------------|
+| =lobatto_generalized_na_rate=                                          | The rate from four panels of Gauss--Lobatto elements         |
+| =rpi_generalized_na_rate=                                              | The same rate from a ring polymer                            |
+| =bo_instanton_1d=                                                      | The instanton rate on the lower adiabatic surface            |
+| =exact_two_channel_scattering_rate=                                    | The exact rate of the one-dimensional model of the reference |
+| =golden_rule_analytic_rate_zr=, =marcus_rate_zr=, =eyring_tst_rate_zr= | The limits of this model                                     |
+
+** The rate
+The flux through the dividing surface has two parts. The nuclear part is the flux of state 0 at $x = x_\alpha$ and of state 1 at $x = -x_\alpha$. The electronic part is the transition between the states inside $[-x_\alpha, x_\alpha]$. Two flux operators divide the ring of the imaginary time $\beta\hbar$ into $\tau$ on the reactant side and $\beta\hbar - \tau$ on the product side. A projection in the middle of each part keeps the path on its side of the surface. The action of the ring is
+\[
+S = \int_0^{\beta\hbar} \frac{m}{2}\, \dot x^2\, \mathrm{d}t - \hbar \ln \left\lvert \operatorname{tr}\left( F_1 U_1 P_R U_2 F_2 U_3 P_P U_4 \right) \right\rvert ,
+\]
+where $F_1$ and $F_2$ are the electronic matrices of the flux operators, $P_R$ and $P_P$ are the states that the projections keep, and $U_1$ to $U_4$ are the time-ordered exponentials of $-V/\hbar$ over the four panels between them. Every pair of flux operators has its own stationary path at the $\tau$ where $S$ has a maximum, and the rate is the sum over the pairs
+\[
+k Z_R = \sum_{\text{pairs}} \left( \frac{2\pi\hbar}{-S''} \right)^{1/2} c(0) .
+\]
+
+The vertices of the projections and of an electronic flux move only inside their bounds, and the Gaussian integral over the fluctuations in $c(0)$ and in $S''$ ends there. All other nodes are integrated in closed form. A nested quadrature covers the bounded vertices, of which there are at most four.
+
+Two nuclear flux operators on one state also have a path that never leaves this state. The projection on the other well holds it on the dividing surface. Its time integral vanishes, so it counts in $c(0)$ and has no rate. At weak coupling this path is the largest part of $c(0)$ when the surface is close to the crossing of the states, which moves the best surface away from the crossing.
+
+** The mesh
+The electronic part of an element is the time-ordered exponential of the potential matrix that is interpolated between its nodes. A commutator-free Magnus product of fourth order gives it (Blanes and Moan, Appl. Numer. Math. 56, 1519 (2006), doi:10.1016/j.apnum.2005.11.004). Elements of degree 1 are the primitive ring polymer.
+
+The rate is evaluated on two meshes, the second with halved elements. Both are refined until the two rates differ by less than 0.5 %, and the rate of the finer mesh is returned. Its error is about a seventh of the difference, which is =mesh_error= in the result. The number of beads of a ring polymer is not changed, and its error is proportional to the inverse square of this number.
+
+** The position of the dividing surface
+The exact rate does not depend on $x_\alpha$. The solver takes the position with the smallest
+\[
+\ln c(0) + 0.3\, \frac{x_\alpha}{X} ,
+\]
+where $X$ is half the distance between the two wells. The second term is a cost for the distance from the crossing. It is there because the expansion around the paths loses a part of $c(0)$ that grows with this distance. For the model of the reference with $\beta = 6$ and $\Delta = 3$, the exact $c(0)$ rises by 81 % from $x_\alpha = 0$ to 1.2, and its expansion falls by 1 %. At strong coupling the surface would go close to the wells without the cost, and the rate would jump by up to 14 % between neighbouring couplings.
+
+The search starts from eleven positions between zero and $0.92\,X$ and refines the best one. =xa_grid= sets other positions, which have to reach further out at weak coupling and high temperature. A surface far from the crossing leaves only the electronic flux, and the rate there is that of the golden rule.
+
+** What the result contains
+| Field                | Meaning                                                                                                      |
+|----------------------+--------------------------------------------------------------------------------------------------------------|
+| =residual=           | Largest distance of a path from its stationary point, in standard deviations of its fluctuations             |
+| =mesh_error=         | Relative change of the rate when the elements were halved                                                    |
+| =neglected_fraction= | Share of $c(0)$ of the paths without a rate                                                                  |
+| =unknown_fraction=   | The part of this share whose contribution to the rate is unknown                                             |
+| =action_margin=      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier |
+| =paths=, =refused=   | All contributions, and the branches without a value with the reason                                          |
+
+** When there is no rate
+The answer is a =GeneralizedNaRefusal= with the reason.
+
+- =NoMaximum= names the pairs of flux operators whose action has no maximum in $\tau$ clear of the top of the barrier, when they are more than 1 % of $c(0)$. This happens where the coupling leaves hardly a barrier. The path of a pair then shrinks to the path at rest on the top, and the expansion also counts paths on the other side. A margin below $1.6\,\hbar$ is refused. For the model of the reference this begins at $\Delta = 6.1$ for $\beta = 6$, at 4.7 for $\beta = 5$ and at 1.5 for $\beta = 3$.
+- =Mesh= says that 64 elements per panel do not resolve the rate, which happens at low temperature.
+- =NoRate=, =Cancelled= and =Invalid= are a surface without any path, contributions that cancel, and input outside its range.
+
+** Accuracy and limits
+The table has the ratio to the exact rate for the model of the reference with $\beta = 6$. The exact rate is the time integral of the flux correlation function.
+
+| $\Delta$  | $x_\alpha$ | rate / exact | =action_margin= |
+|-----------+------------+--------------+-----------------|
+| $10^{-4}$ |       0.72 |         0.95 |            18.2 |
+| $10^{-2}$ |       0.27 |         0.94 |            16.8 |
+| 0.25      |          0 |         0.93 |            15.3 |
+| 1.5       |          0 |         0.93 |            11.9 |
+| 3         |          0 |         0.93 |             7.3 |
+| 5         |          0 |         1.01 |             3.0 |
+| 5.5       |          0 |         1.08 |             2.3 |
+| 6         |       0.04 |         1.20 |             1.7 |
+
+=exact_two_channel_scattering_rate= has only the energies above the asymptotes. The energies below them are 2 % of the exact rate at $\Delta = 3$, 7 % at 5 and 12 % at 6, and more at a lower temperature. At $\beta = 3$ the rate is 14 % above the scattering rate for couplings between 0.25 and 1.5.
+
+The surface has one parameter, so the diabatic states have to cross near $x = 0$. The reference describes a second parameter for a crossing elsewhere, which the module does not have.
+
+* Quadrature backends
+=quad= has Gauss--Legendre (=gauss_legendre_rule=), Gauss--Lobatto--Legendre (=gauss_lobatto_rule=) and Gauss--Jacobi (=gauss_jacobi_rule=) rules. A default build computes them in Rust with compensated Newton refinement. =--features gjp-native= calls =gauss-jacobi-quad= instead.

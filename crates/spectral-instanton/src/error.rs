@@ -266,6 +266,11 @@ pub enum GoldenRefusal {
     NonFiniteOrbit,
     /// `∂²S/∂τ²` is not a strict maximum on both quadratures.
     NonMaximumCurvature { curvature: f64 },
+    /// The fixed-`τ` path has unstable fluctuations, and the solver covers only
+    /// paths without any. The counts are those that are symmetric and
+    /// antisymmetric about the turning points. In the inverted regime they are
+    /// counted after the continuation of the product time.
+    OrbitIndex { even: usize, odd: usize },
     /// A segment duration is zero, so the split is not a stationary-τ problem.
     DegenerateSplit { tau: f64, period: f64 },
     /// The gradient is inside the Newton tolerance and the action change is not.
@@ -2046,6 +2051,9 @@ impl fmt::Display for GoldenRefusal {
             GoldenRefusal::NonMaximumCurvature { curvature } => {
                 write!(f, "golden_rule_refusal:non_maximum_curvature:curvature={curvature:.8e}")
             }
+            GoldenRefusal::OrbitIndex { even, odd } => {
+                write!(f, "golden_rule_refusal:orbit_index:even={even}:odd={odd}")
+            }
             GoldenRefusal::DegenerateSplit { tau, period } => write!(
                 f,
                 "golden_rule_refusal:degenerate_split:tau={tau:.8e}:period={period:.8e}"
@@ -2770,8 +2778,8 @@ impl fmt::Display for NodalRefusal {
 
 impl std::error::Error for SiError {}
 
-impl From<rgmin_krylov::Error> for SiError {
-    fn from(error: rgmin_krylov::Error) -> Self {
+impl From<rgmin::Error> for SiError {
+    fn from(error: rgmin::Error) -> Self {
         SiError::Runtime(format!("rgmin: {error}"))
     }
 }

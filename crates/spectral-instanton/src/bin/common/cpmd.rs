@@ -21,7 +21,7 @@ use readcon_core::writer::{write_frames_to_vec, WriteError};
 
 pub const BOHR_PER_ANGSTROM: f64 = spectral_instanton::units::ANGSTROM_TO_BOHR;
 pub const HARTREE_PER_EV: f64 = spectral_instanton::units::EV_TO_HARTREE;
-// Pending rgpot #190/#192: DALTON_IN_ELECTRON_MASSES and ATOMIC_UNIT_OF_TIME_S are not exported by pinned rgpot d8b35c25.
+// Pending rgpot #190/#192: DALTON_IN_ELECTRON_MASSES and ATOMIC_UNIT_OF_TIME_S are not exported by rgpot 3.8.0.
 pub const AMU_TO_AU: f64 = 1822.8885;
 pub const AU_TIME_S: f64 = 2.4188843265857e-17;
 const ORACLE_ATTEMPTS: usize = 3;

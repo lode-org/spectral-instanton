@@ -1,0 +1,579 @@
+//! Intersystem crossing of molecules on ORCA surfaces.
+//!
+//! A ladder goes down in temperature and starts every path from the one before.
+//! A path is solved on a fit of the energies and gradients of ORCA and accepted
+//! by the gradients of ORCA. The curvature along it comes from ORCA Hessians at a
+//! few of its points.
+
+use std::fs;
+use std::path::{absolute, Path, PathBuf};
+use std::sync::Arc;
+
+use clap::{Args, ValueEnum};
+use serde_json::{json, Value};
+
+use spectral_instanton::dft::AU_TIME_S;
+use spectral_instanton::units::KB_HARTREE;
+use spectral_instanton::{
+    lobatto_golden_rule_path_rate, lobatto_golden_rule_surrogate_orbit, na_tst_and_wc_rate,
+    CrossingPoint, CurvatureSample, DiabaticPair, GpCurvaturePes, HillPolicy, LobattoGoldenOptions,
+    LobattoGoldenSeed, LobattoSurrogateOptions, NaTstWcRate, OrbitCurvature, PathCurvatureOptions,
+    PathPoint, Pes, Phase, ReactantWell, RefitPolicy, SiError, SurfaceCalls,
+};
+
+use crate::orca::{
+    evaluate, gap_after_translation, spin_orbit_coupling, Anchor, Orca, OrcaSurface, Resources,
+    Task, METHOD, SAME_GEOMETRY,
+};
+use crate::output::write_record;
+use crate::BenchError;
+
+const HARTREE_IN_KCAL_MOL: f64 = 627.509_474_063_1;
+const WAVENUMBER_IN_HARTREE: f64 = 4.556_335_252_912_0e-6;
+/// Sublevels of the triplet reactant.
+const TRIPLET: f64 = 3.0;
+/// Moves the singlet of the ring closure to the barrier of CASPT2, in hartree.
+const CASPT2_SHIFT: f64 = -0.015_692_25;
+/// Standard error of a component of an ORCA gradient in hartree per bohr.
+const GRADIENT_ERROR: f64 = 1e-5;
+/// Latest points of a surface that join its fit besides the centre.
+const FITTED_POINTS: usize = 48;
+
+/// Reactions of triplet diradicals.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum Reaction {
+    /// Ring closure of cyclopentane-1,3-diyl.
+    Unshifted,
+    /// The same with the singlet at the barrier of CASPT2.
+    Caspt2Shifted,
+    /// Closure of the cage dione with hydrogen in place of bromine.
+    HSubstituted,
+    /// Closure of the dibromo cage dione.
+    DibromoBr2,
+}
+
+/// Files and settings of a reaction.
+struct Case {
+    /// Start of the names in the cache.
+    label: &'static str,
+    /// Calculation at the minimum of the triplet.
+    minimum: &'static str,
+    /// Calculations at the crossing point, without `_T` and `_S`.
+    crossing: &'static str,
+    /// Added to the energy of the singlet, in hartree.
+    singlet_shift: f64,
+    temperatures: &'static [f64],
+}
+
+impl Reaction {
+    fn name(self) -> String {
+        self.to_possible_value()
+            .map(|value| value.get_name().to_string())
+            .unwrap_or_default()
+    }
+
+    fn case(self) -> Case {
+        let housane = Case {
+            label: "housane_unshifted",
+            minimum: "cyp_T_opt",
+            crossing: "cyp_mecp",
+            singlet_shift: 0.0,
+            temperatures: &[300.0, 200.0, 150.0, 100.0, 75.0, 50.0],
+        };
+        let cage = Case {
+            label: "cagedione_hsub",
+            minimum: "cubane_T_opt",
+            crossing: "cubane_mecp",
+            singlet_shift: 0.0,
+            temperatures: &[300.0, 200.0, 100.0, 50.0],
+        };
+        match self {
+            Self::Unshifted => housane,
+            Self::Caspt2Shifted => Case {
+                label: "housane_caspt2",
+                crossing: "shift_cyp_mecp",
+                singlet_shift: CASPT2_SHIFT,
+                ..housane
+            },
+            Self::HSubstituted => cage,
+            Self::DibromoBr2 => Case {
+                label: "cagedione_br2",
+                minimum: "cubane_Br2_T_opt",
+                crossing: "cubane_Br2_mecp",
+                ..cage
+            },
+        }
+    }
+}
+
+fn temperature(text: &str) -> Result<f64, String> {
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|value: &f64| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| "a temperature is a positive number".into())
+}
+
+/// Settings of a temperature ladder.
+#[derive(Debug, Args)]
+pub struct LadderArgs {
+    #[arg(value_enum)]
+    reaction: Reaction,
+    /// Directory with ORCA results at the minimum or at the crossing point. Can be
+    /// given more than once.
+    #[arg(long, required = true)]
+    anchors: Vec<PathBuf>,
+    /// ORCA, or a program that takes its place.
+    #[arg(long)]
+    orca: PathBuf,
+    /// Directory that keeps the results of ORCA by geometry.
+    #[arg(long)]
+    cache: PathBuf,
+    /// Directory of the running calculations.
+    #[arg(long)]
+    scratch: PathBuf,
+    /// Shared library of gpridge.
+    #[arg(long)]
+    gpridge: PathBuf,
+    /// Temperatures in kelvin, those of the reaction by default.
+    #[arg(long, value_delimiter = ',', value_parser = temperature)]
+    temperatures: Vec<f64>,
+    /// Processes of one energy and gradient.
+    #[arg(long, default_value_t = 4)]
+    gradient_processes: usize,
+    /// Energies and gradients at the same time.
+    #[arg(long, default_value_t = 1)]
+    gradient_runs: usize,
+    /// Processes of one Hessian, those of a gradient by default.
+    #[arg(long)]
+    hessian_processes: Option<usize>,
+    /// Hessians at the same time.
+    #[arg(long, default_value_t = 1)]
+    hessian_runs: usize,
+    /// Megabytes of one process (`%maxcore`).
+    #[arg(long, default_value_t = 800)]
+    memory: usize,
+    /// Elements of a panel. Below 120 K there are at least two.
+    #[arg(long, default_value_t = 1)]
+    elements: usize,
+    /// Polynomial degree of an element.
+    #[arg(long, default_value_t = 4)]
+    degree: usize,
+    /// Largest order of the curvature along the path, a power of two.
+    #[arg(long, default_value_t = 8)]
+    curvature_order: usize,
+    /// Accepted change of the logarithm of the rate between two orders.
+    #[arg(long, default_value_t = 0.01)]
+    curvature_tolerance: f64,
+}
+
+type Fit = GpCurvaturePes<OrcaSurface>;
+
+/// A molecule with energies counted from the minimum of its triplet.
+struct Molecule {
+    reactant: Anchor,
+    /// Triplet and singlet at the crossing point.
+    crossing: [Anchor; 2],
+    /// Triplet and singlet.
+    surfaces: [OrcaSurface; 2],
+    /// Energy of the crossing point.
+    barrier: f64,
+    /// Spin-orbit coupling in wavenumbers.
+    coupling: f64,
+}
+
+/// Where the path of the next temperature starts.
+struct Start {
+    hop: Vec<f64>,
+    /// Time on the triplet over the whole period.
+    split: f64,
+    turning_points: [Vec<f64>; 2],
+    curvature: Option<OrbitCurvature>,
+}
+
+/// A rate in atomic units.
+fn per_second(rate: f64) -> f64 {
+    rate / AU_TIME_S
+}
+
+fn largest_gap(a: &[f64], b: &[f64]) -> f64 {
+    a.iter()
+        .zip(b)
+        .fold(0.0, |gap: f64, (p, q)| gap.max((p - q).abs()))
+}
+
+impl Molecule {
+    fn load(args: &LadderArgs, case: &Case) -> Result<Self, BenchError> {
+        let program = fs::canonicalize(&args.orca)
+            .map_err(|error| format!("{}: {error}", args.orca.display()))?;
+        for directory in [&args.scratch, &args.cache] {
+            fs::create_dir_all(directory)
+                .map_err(|error| format!("{}: {error}", directory.display()))?;
+        }
+        let gradient = Resources {
+            processes: args.gradient_processes,
+            memory: args.memory,
+            concurrent: args.gradient_runs,
+        };
+        let orca = Arc::new(Orca {
+            program,
+            scratch: absolute(&args.scratch)?,
+            cache: absolute(&args.cache)?,
+            gradient,
+            hessian: Resources {
+                processes: args.hessian_processes.unwrap_or(args.gradient_processes),
+                concurrent: args.hessian_runs,
+                ..gradient
+            },
+        });
+
+        let mut reactant = Anchor::load(&args.anchors, case.minimum)?;
+        let state = |spin| Anchor::load(&args.anchors, &format!("{}_{spin}", case.crossing));
+        let crossing = [state("T")?, state("S")?];
+        let [triplet, singlet] = &crossing;
+        if [triplet, singlet]
+            .iter()
+            .any(|anchor| anchor.elements != reactant.elements)
+        {
+            return Err("the minimum and the crossing point are different molecules".into());
+        }
+        if gap_after_translation(&triplet.coordinates, &singlet.coordinates) >= SAME_GEOMETRY {
+            return Err("the two states of the crossing point have different geometries".into());
+        }
+        reactant.align(&triplet.coordinates);
+
+        let shifts = [
+            -reactant.point.energy,
+            case.singlet_shift - reactant.point.energy,
+        ];
+        let surface = |spin, multiplicity, shift, anchor| {
+            OrcaSurface::new(
+                &orca,
+                format!("{}_{spin}", case.label),
+                multiplicity,
+                shift,
+                anchor,
+            )
+        };
+        Ok(Self {
+            surfaces: [
+                surface("T", 3, shifts[0], triplet),
+                surface("S", 1, shifts[1], singlet),
+            ],
+            barrier: 0.5 * (triplet.point.energy + shifts[0] + singlet.point.energy + shifts[1]),
+            coupling: spin_orbit_coupling(&args.anchors, &format!("{}_soc.out", case.crossing))?,
+            reactant,
+            crossing,
+        })
+    }
+
+    /// Transition-state theory at the crossing point.
+    fn limits(&self, temperature: f64) -> Result<NaTstWcRate, SiError> {
+        let [triplet, singlet] = &self.crossing;
+        let crossing = CrossingPoint {
+            coordinates: &triplet.coordinates,
+            energy: self.barrier,
+            gradients: [&triplet.point.gradient, &singlet.point.gradient],
+            hessians: [&triplet.point.hessian, &singlet.point.hessian],
+            coupling: self.coupling * WAVENUMBER_IN_HARTREE,
+        };
+        let reactant = ReactantWell {
+            coordinates: &self.reactant.coordinates,
+            energy: 0.0,
+            hessian: &self.reactant.point.hessian,
+            spin_degeneracy: TRIPLET,
+        };
+        let beta = 1.0 / (KB_HARTREE * temperature);
+        na_tst_and_wc_rate(&crossing, &reactant, &self.reactant.masses, beta, 1.0, true)
+    }
+
+    /// A short path through the crossing point. The forces of the two states
+    /// balance there when the times on them have this ratio.
+    fn start(&self, limits: &NaTstWcRate) -> Start {
+        let (triplet, singlet) = limits.slopes_mw;
+        let hop = &self.crossing[0].coordinates;
+        let force = &self.crossing[1].point.gradient;
+        let size = force.iter().map(|g| g * g).sum::<f64>().sqrt();
+        Start {
+            hop: hop.clone(),
+            split: (singlet / (singlet - triplet)).clamp(0.1, 0.9),
+            turning_points: [
+                hop.iter()
+                    .zip(&self.reactant.coordinates)
+                    .map(|(x, r)| 0.8 * x + 0.2 * r)
+                    .collect(),
+                hop.iter()
+                    .zip(force)
+                    .map(|(x, g)| x - 0.12 * g / size)
+                    .collect(),
+            ],
+            curvature: None,
+        }
+    }
+
+    /// Fit of a surface around its Hessian next to `hop`.
+    fn fit(&self, surface: &OrcaSurface, library: &Path, hop: &[f64]) -> Result<Fit, SiError> {
+        let points = surface.points();
+        let (centre, point) = points
+            .iter()
+            .filter(|(_, point)| !point.hessian.is_empty())
+            .min_by(|(a, _), (b, _)| largest_gap(a, hop).total_cmp(&largest_gap(b, hop)))
+            .ok_or_else(|| SiError::value("a fit needs a Hessian at one point"))?;
+        let variance = GRADIENT_ERROR * GRADIENT_ERROR;
+        let mut fit = GpCurvaturePes::new_with_gradient(
+            surface.clone(),
+            library,
+            centre,
+            point.energy,
+            &point.gradient,
+            &point.hessian,
+            HillPolicy::Gp,
+            |model| {
+                model.max_iter = 200;
+                model.sigma2 = variance;
+                model.jitter_sigma2 = variance;
+            },
+        )?
+        .with_refit_policy(RefitPolicy::Judged { sigmas: 3.0 })?;
+        fit.set_phase(Phase::Orbit);
+        fit.learn_points(centre, 1, &[point.energy], &point.gradient);
+        let others: Vec<_> = points
+            .iter()
+            .filter(|(x, _)| largest_gap(x, centre) > 1e-9)
+            .collect();
+        for (x, point) in &others[others.len().saturating_sub(FITTED_POINTS)..] {
+            fit.learn_points(x, 1, &[point.energy], &point.gradient);
+        }
+        Ok(fit)
+    }
+
+    /// True Hessians at points of a path.
+    fn hessians(&self, points: &[PathPoint]) -> Result<Vec<CurvatureSample>, SiError> {
+        let batch: Vec<_> = points
+            .iter()
+            .map(|point| (&self.surfaces[point.surface], &point.coordinates[..]))
+            .collect();
+        let found = evaluate(&batch, Task::Hessian)?;
+        Ok(found
+            .into_iter()
+            .map(|point| CurvatureSample {
+                gradient: point.gradient,
+                hessian: point.hessian,
+            })
+            .collect())
+    }
+
+    fn calls(&self) -> SurfaceCalls {
+        let mut calls = self.surfaces[0].calls();
+        calls += self.surfaces[1].calls();
+        calls
+    }
+
+    /// Path and rate at one temperature.
+    fn solve(
+        &self,
+        args: &LadderArgs,
+        temperature: f64,
+        start: &Start,
+    ) -> Result<(Value, Start), SiError> {
+        let before = self.calls();
+        let limits = self.limits(temperature)?;
+        let beta = 1.0 / (KB_HARTREE * temperature);
+        let elements = if temperature < 120.0 {
+            args.elements.max(2)
+        } else {
+            args.elements
+        };
+        // A gradient enters the gradient of the action times the mean duration of
+        // an element. The largest of the many components has about three standard
+        // errors.
+        let noise = 3.0 * GRADIENT_ERROR * beta / (4.0 * elements as f64);
+        let options = LobattoSurrogateOptions {
+            base: LobattoGoldenOptions {
+                elements_reactant: elements,
+                elements_product: elements,
+                degree: args.degree,
+                extra_quad_nodes: 0,
+                newton_tolerance: noise.max(1e-3),
+                free_cartesian: true,
+                spin_degeneracy_reactant: TRIPLET,
+                reactant_hessian_override: Some(self.reactant.point.hessian.clone()),
+                min_split: 1e-4,
+                ..LobattoGoldenOptions::default()
+            },
+            max_surrogate_passes: 16,
+            max_pass_coord_step: 0.5,
+            initial_curvature: start.curvature.clone(),
+            ..LobattoSurrogateOptions::default()
+        };
+        let seed = LobattoGoldenSeed {
+            hop: start.hop.clone(),
+            tau: start.split * beta,
+            reactant: self.reactant.coordinates.clone(),
+            reactant_energy_override: Some(0.0),
+            turning_reactant: Some(start.turning_points[0].clone()),
+            turning_product: Some(start.turning_points[1].clone()),
+        };
+        let mut pair = DiabaticPair::new(
+            self.fit(&self.surfaces[0], &args.gpridge, &start.hop)?,
+            self.fit(&self.surfaces[1], &args.gpridge, &start.hop)?,
+            self.coupling * WAVENUMBER_IN_HARTREE,
+            1.0,
+            self.reactant.masses.clone(),
+            beta,
+        )?;
+        let mut hessians =
+            |_: &mut DiabaticPair<Fit, Fit>, points: &[PathPoint]| self.hessians(points);
+        let orbit =
+            lobatto_golden_rule_surrogate_orbit(&mut pair, &seed, &options, Some(&mut hessians))?;
+        let refinement = PathCurvatureOptions {
+            max_order: args.curvature_order,
+            tolerance: args.curvature_tolerance,
+        };
+        let path = lobatto_golden_rule_path_rate(
+            &mut pair,
+            &orbit,
+            &seed,
+            &options.base,
+            &refinement,
+            &mut hessians,
+        )?;
+
+        let after = self.calls();
+        let levels: Vec<Value> = path
+            .levels
+            .iter()
+            .map(|level| {
+                json!({
+                    "order": level.order,
+                    "hessians": level.hessians,
+                    "rate_s_inv": level.log_rate.map(|log_rate| per_second(log_rate.exp())),
+                    "gradient_gap": level.gradient_gap,
+                })
+            })
+            .collect();
+        let row = json!({
+            "temperature_K": temperature,
+            "lobatto_elements": [elements, elements],
+            "lobatto_degree": args.degree,
+            "lobatto_rate_s_inv": per_second(path.rate.rate),
+            "lobatto_action_hbar": orbit.action,
+            "lobatto_kappa": path.rate.rate / limits.na_tst_rate,
+            "hop_time_fraction": orbit.tau / beta,
+            "residual": orbit.residual,
+            "residual_tolerance": orbit.tolerance,
+            "surrogate_passes": orbit.iterations,
+            "direct_iterations": orbit.direct_iterations,
+            "curvature_levels": levels,
+            "curvature_converged": path.converged,
+            "na_tst_rate_s_inv": per_second(limits.na_tst_rate),
+            "wc_rate_s_inv": per_second(limits.wc_rate),
+            "wc_kappa": limits.kappa_wc,
+            "orca_energy_grad_evals": after.gradients - before.gradients,
+            "orca_hessian_evals": after.hessians - before.hessians,
+            "gpridge_surrogate_hessians":
+                pair.reactant.stats.gp_hessians + pair.product.stats.gp_hessians,
+            "hop_bohr": orbit.hop,
+            "turning_points_bohr": [orbit.turning_reactant, orbit.turning_product],
+        });
+        let next = Start {
+            hop: orbit.hop,
+            split: (orbit.tau / beta).clamp(0.02, 0.98),
+            turning_points: [orbit.turning_reactant, orbit.turning_product],
+            curvature: Some(path.curvature),
+        };
+        Ok((row, next))
+    }
+}
+
+/// Solves the ladder of a reaction and writes `b3_<reaction>.json` after every
+/// temperature. The ladder goes on after a temperature that fails, and then ends
+/// with an error.
+pub fn run(args: &LadderArgs, out_dir: &Path) -> Result<(), BenchError> {
+    let (name, case) = (args.reaction.name(), args.reaction.case());
+    let molecule = Molecule::load(args, &case)?;
+    let mut temperatures = args.temperatures.clone();
+    if temperatures.is_empty() {
+        temperatures = case.temperatures.to_vec();
+    }
+    temperatures.sort_by(|a, b| b.total_cmp(a));
+
+    // The slopes, the frequencies and the onset hold at every temperature.
+    let limits = molecule.limits(temperatures[0])?;
+    let mut start = molecule.start(&limits);
+    let mut record = json!({
+        "reaction": name,
+        "method": METHOD,
+        "elements": molecule.reactant.elements,
+        "n_atoms": molecule.reactant.elements.len(),
+        "n_dof": molecule.reactant.coordinates.len(),
+        "rigid_modes": molecule.reactant.coordinates.len() - limits.reactant_frequencies.len(),
+        "spin_degeneracy_reactant": TRIPLET,
+        "soc_cm_inv": molecule.coupling,
+        "singlet_shift_kcal_mol": case.singlet_shift * HARTREE_IN_KCAL_MOL,
+        "barrier_kcal_mol": molecule.barrier * HARTREE_IN_KCAL_MOL,
+        "t_onset_K": limits.kb_t_onset / KB_HARTREE,
+        "anchor_hessians": 3,
+        "curvature_tolerance": args.curvature_tolerance,
+    });
+    let file = out_dir.join(format!("b3_{name}.json"));
+    let (mut rows, mut failures) = (Vec::new(), Vec::new());
+    for temperature in temperatures {
+        match molecule.solve(args, temperature, &start) {
+            Ok((row, next)) => {
+                eprintln!(
+                    "{name} at {temperature} K: S/hbar = {}, k = {} s^-1",
+                    row["lobatto_action_hbar"], row["lobatto_rate_s_inv"]
+                );
+                rows.push(row);
+                start = next;
+            }
+            Err(error) => {
+                eprintln!("{name} at {temperature} K failed: {error}");
+                failures.push(json!({
+                    "temperature_K": temperature,
+                    "reason": error.to_string(),
+                }));
+            }
+        }
+        record["temperatures"] = json!(rows);
+        record["failures"] = json!(failures);
+        write_record(&file, &record)?;
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} temperatures of {name} failed", failures.len()).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reactions_keep_their_names() {
+        let names: Vec<String> = Reaction::value_variants()
+            .iter()
+            .map(|reaction| reaction.name())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "unshifted",
+                "caspt2_shifted",
+                "h_substituted",
+                "dibromo_br2"
+            ]
+        );
+    }
+
+    #[test]
+    fn temperatures_are_positive() {
+        assert_eq!(temperature(" 300"), Ok(300.0));
+        for text in ["0", "-20", "inf", "NaN", "cold"] {
+            assert!(temperature(text).is_err(), "{text}");
+        }
+    }
+}

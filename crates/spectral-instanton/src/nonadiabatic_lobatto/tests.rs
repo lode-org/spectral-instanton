@@ -1375,6 +1375,40 @@ fn the_bar_covers_a_mesh_that_is_too_coarse() {
 }
 
 #[test]
+fn the_bar_covers_the_error_of_the_determinant() {
+    // The ridge stiffens the mode across the path and does not move the path.
+    let ridge = |fraction: f64| 1.0 + 5.0 * (-((fraction - 0.5) / 0.1).powi(2)).exp();
+    let resolved = LobattoGoldenOptions {
+        elements_reactant: 24,
+        elements_product: 24,
+        degree: 10,
+        ..Default::default()
+    };
+    let resolved = lobatto_golden_rule_rate(&mut channel(ridge), &channel_seed(), &resolved)
+        .unwrap()
+        .log_rate;
+    let seed = GoldenSeed {
+        hop: vec![0.1, 0.0],
+        tau: 2.1,
+        coefficients: [Vec::new(), Vec::new()],
+        reactant: vec![-1.0, 0.0],
+    };
+    for degree in [2, 4, 6, 8] {
+        let basis = SegmentBasis::Lobatto {
+            elements: 2,
+            degree,
+        };
+        let options = GoldenOptions::new(12, basis).unwrap();
+        let got = golden_rule_rate(&mut channel(ridge), &seed, &options).unwrap();
+        let (gap, bar) = ((got.log_rate - resolved).abs(), got.bar / got.rate);
+        assert!(
+            gap <= bar && bar < 0.1,
+            "degree {degree}: off by {gap:.2e} with a bar of {bar:.2e}"
+        );
+    }
+}
+
+#[test]
 fn the_rate_does_not_depend_on_the_unit_of_energy() {
     let wells = Wells::new(1.0, 0.5, 4.0);
     let small = wells.clone().in_units(1e-12);

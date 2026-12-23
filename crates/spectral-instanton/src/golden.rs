@@ -590,6 +590,10 @@ where
     }
 
     let (reactant, well) = reactant_minimum(pair, &seed.reactant, crate::hill::action_tolerance())?;
+    // The elements of the determinant have degree 8 or more on their own mesh.
+    // Without a step of their own the two solves share them below that degree,
+    // and the bar does not contain their error.
+    let determinant = degree.max(8);
     let coarse = LobattoGoldenOptions {
         elements_reactant: elements,
         elements_product: elements,
@@ -598,10 +602,12 @@ where
         newton_tolerance: options.newton_tolerance,
         max_iterations: options.max_iterations,
         reactant_hessian_override: Some(well.hessian),
+        dtn_degree: Some(determinant),
         ..Default::default()
     };
     let fine = LobattoGoldenOptions {
         degree: degree_hi,
+        dtn_degree: Some(determinant + 2),
         ..coarse.clone()
     };
     let mut start = LobattoGoldenSeed {

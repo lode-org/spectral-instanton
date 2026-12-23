@@ -13,7 +13,15 @@
 //!
 //! Enable the `rgpot` feature for `pes::RgpotPes` and `gpridge` for `pes::GpMeanPes`.
 //! Enable the `thimble` feature for the real-line Kemble integrator.
-//! The `rayon` feature is reserved and does not change the arithmetic.
+//!
+//! Rates are computed on one thread ([`THREAD_POLICY`]). Calculations of many
+//! independent pieces use the threads of rayon: [`converged_eckart_morse`],
+//! [`GreenTransfer`], [`chirped_kernel`] and [`coherent_certificate`] as many
+//! as `RAYON_NUM_THREADS` says, [`hpc`] and [`enzyme_ad`] as many as their
+//! caller asks for. The pieces are added in a fixed order, so the number of
+//! threads does not change a result. The exceptions are the last digits of
+//! [`coherent_certificate::ldl_residual_bound`], which is a bound for any
+//! number, and of the LAPACK backends of [`hpc`], which use a threaded BLAS.
 
 mod acc1x;
 mod action;
@@ -437,7 +445,7 @@ pub use error::ThimbleRefusal;
 #[cfg(feature = "thimble")]
 pub use thimble::{thimble_rate, FamilyGrid, FamilyPoint, HalfFamily, ThimbleRate};
 
-/// Serial host arithmetic. The rayon feature does not turn this on.
+/// The threads behind a rate, as a report names them.
 pub const THREAD_POLICY: &str = "serial";
 
 pub use galerkin::{

@@ -56,7 +56,6 @@ All features are off by default.
 | =con=         | The research programs that read =.con= geometries for CPMD and rgpot engines                                       | At run time, the engine shared library        |
 | =rgpot=       | The =RgpotPes= closure adapter                                                                                     | ---                                           |
 | =pyo3=        | The Python extension module                                                                                        | Python 3.9 or newer; build with maturin       |
-| =rayon=       | Reserved; it does not enable threading                                                                             | ---                                           |
 
 * The H + CH4 surface
 The Corchado--Bravo--Espinosa-García surface for H + CH4 is Fortran. Its sources are vendored under =crates/spectral-instanton/cbe-surface/pot=. A default build does not compile them. There are two ways to get the library:

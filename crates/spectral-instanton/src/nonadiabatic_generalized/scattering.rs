@@ -48,15 +48,16 @@ impl Default for ExactScatteringOptions {
 }
 
 /// Model with lengths in `sqrt(hbar / (m omega))` and energies in `hbar omega`.
-struct Channels<'a> {
+pub(super) struct Channels<'a> {
     model: &'a ZarotiadisDoubleHarmonic,
     length: f64,
-    energy: f64,
-    coupling: f64,
+    /// Unit of energy.
+    pub(super) energy: f64,
+    pub(super) coupling: f64,
 }
 
 impl<'a> Channels<'a> {
-    fn new(model: &'a ZarotiadisDoubleHarmonic, delta: f64) -> Self {
+    pub(super) fn new(model: &'a ZarotiadisDoubleHarmonic, delta: f64) -> Self {
         let energy = model.hbar * model.omega;
         Self {
             model,
@@ -66,7 +67,12 @@ impl<'a> Channels<'a> {
         }
     }
 
-    fn potentials(&self, x: f64) -> [f64; 2] {
+    /// Distance of the wells from the crossing.
+    pub(super) fn well(&self) -> f64 {
+        self.model.x0 / self.length
+    }
+
+    pub(super) fn potentials(&self, x: f64) -> [f64; 2] {
         let x = x * self.length;
         [
             self.model.v0_jet(x).0 / self.energy,
@@ -102,7 +108,7 @@ impl<'a> Channels<'a> {
 
     /// Sector ends. The wells, where the potentials have a kink, are among them.
     fn edges(&self, opts: &ExactScatteringOptions) -> Vec<f64> {
-        let x0 = self.model.x0 / self.length;
+        let x0 = self.well();
         let x_max = opts.x_max.max(x0 + 6.0);
         let mut out = vec![-x_max];
         for (from, to, sectors) in [

@@ -34,8 +34,10 @@ pub enum GenericPesError {
     Saddle(rgsaddle::SaddleError),
     /// A checked spectral quadrature or transform rejected its input.
     Spectral(SpectralError),
-    /// Invalid caller input (dimensions, bead count, missing derivatives).
+    /// Invalid caller input (dimensions, bead count).
     InvalidInput(String),
+    /// The potential returned less than it was asked for.
+    Surface(String),
     /// A Schur-complement block required pivot regularization in a strict call.
     RegularizedPivot(String),
     /// Quasimode / inertia window certification failed.
@@ -58,6 +60,7 @@ impl Clone for GenericPesError {
             Self::Saddle(err) => Self::Saddle(err.clone()),
             Self::Spectral(err) => Self::Spectral(*err),
             Self::InvalidInput(s) => Self::InvalidInput(s.clone()),
+            Self::Surface(s) => Self::Surface(s.clone()),
             Self::RegularizedPivot(s) => Self::RegularizedPivot(s.clone()),
             Self::SpectralExclusion(s) => Self::SpectralExclusion(s.clone()),
             Self::DegenerateRotationBasis(s) => Self::DegenerateRotationBasis(s.clone()),
@@ -80,6 +83,7 @@ impl fmt::Display for GenericPesError {
             Self::Saddle(err) => write!(f, "{err}"),
             Self::Spectral(err) => write!(f, "{err}"),
             Self::InvalidInput(msg)
+            | Self::Surface(msg)
             | Self::RegularizedPivot(msg)
             | Self::SpectralExclusion(msg)
             | Self::DegenerateRotationBasis(msg)

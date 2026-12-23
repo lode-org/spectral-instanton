@@ -14,11 +14,31 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
+clap = { version = "4.6.9", features = ["derive"], optional = true }
+csv = { version = "1.4.0", optional = true }
 gauss-jacobi-quad = { git = "https://github.com/HaoZeke/GaussJacobiQuad.git", rev = "eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec", default-features = false, features = ["spectral"] }
 ndarray = "0.17"
 rgsaddle = { git = "https://github.com/OmniPotentRPC/rgsaddle", rev = "436858cb2c07147a0647feb33318166aa5705992", default-features = false, features = ["faer"] }
 # Rev pin for rgsaddle 436858cb2c07147a0647feb33318166aa5705992 (feat/el15 merge, OmniPotentRPC/rgsaddle PR 229).
 rustfft = "6.2"
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+serde_json = { version = "1.0.154", optional = true }
+toml = { version = "1.2.1", optional = true }
+
+[features]
+default = ["cli"]
+# The `generic-pes-rate` command. The library needs none of its dependencies.
+cli = ["dep:clap", "dep:csv", "dep:serde", "dep:serde_json", "dep:toml"]
 
 [lib]
 path = "src/lib.rs"
+
+[[bin]]
+name = "generic-pes-rate"
+path = "src/bin/generic-pes-rate/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["cli"]

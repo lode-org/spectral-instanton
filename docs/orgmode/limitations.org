@@ -57,7 +57,7 @@ The surrogate loop (=surrogate_orbit=) returns its last orbit together with the 
 The unbordered determinant drops a fixed number of eigenvalues of smallest magnitude: seven for a molecule. If the system has fewer true zero modes than that (a linear molecule, an atom held fixed, an orbit that keeps a symmetry), a small genuine vibration is dropped in place of a zero mode, and nothing flags it.
 
 * The cosine route of the companion crate
-These limits hold for =rate= and =rate_sweep= of =generic-pes-rate=.
+These limits hold for =rate= and =rate_sweep= of =generic-pes-rate= and for its command.
 
 - The bar is the change at the last doubling plus the rounding error. It is an estimate, not an enclosure, although it has covered the error in every comparison with a closed form.
 - The formulas above and below the crossover temperature do not meet there. For the barrier =sech² q= of unit height, mass and width they give 1.49 and 2.01 for =ln κ=. Next to the crossover neither is accurate.

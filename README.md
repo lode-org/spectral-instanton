@@ -15,7 +15,7 @@ the Snakemake workflow and the record checksums.
 | Path | What it is |
 |---|---|
 | [`crates/spectral-instanton`](crates/spectral-instanton) | The library, the `spectral-instanton` command, and optional Python bindings |
-| [`crates/generic-pes-rate`](crates/generic-pes-rate) | Rates on a potential of your own without LAPACK: a cosine orbit with an error bar for up to 64 coordinates, and a ring of beads as an independent route |
+| [`crates/generic-pes-rate`](crates/generic-pes-rate) | Rates on a potential of your own without LAPACK, as a library and as a command that asks any program for the surface: a cosine orbit with an error bar for up to 64 coordinates, and a ring of beads as an independent route |
 
 ## Prerequisites
 
@@ -131,8 +131,9 @@ optimised.
 Tests that need the H + CH4 surface are marked ignored unless the crate is
 built with `--features cbe-surface`, which needs `python3` and `gfortran`.
 One test (`tests/golden_rule.rs`) runs a reference script and needs
-`python3` with `mpmath`, `numpy` and `scipy`. What the tests assume about
-the BLAS and the C library is listed under
+`python3` with `mpmath`, `numpy` and `scipy`. The tests of the
+`generic-pes-rate` command run a small `python3` program. What the tests
+assume about the BLAS and the C library is listed under
 [limitations](docs/orgmode/limitations.org).
 
 ## Citing

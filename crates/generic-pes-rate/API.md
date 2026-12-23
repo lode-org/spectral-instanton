@@ -42,7 +42,8 @@ The whole call is refused when
   hartree/bohr,
 - the saddle has another index than one, or a minimum another than zero,
 - the saddle is not above the lowest minimum,
-- a mass or a temperature is not finite and positive.
+- a mass or a temperature is not finite and positive,
+- the potential returns less at one of these points than it was asked for.
 
 A single temperature is refused when
 
@@ -52,8 +53,95 @@ A single temperature is refused when
 - an eigenvalue besides that of the time translation vanishes within the
   rounding error,
 - the bar exceeds `1e-2`,
+- the potential returns less than it was asked for,
 - the frame is a free molecule and the temperature below the crossover, or
   there are more than 64 coordinates.
+
+# The command
+
+```
+generic-pes-rate INPUT [--temperatures KELVIN,...] [--format json|csv] [--output PATH]
+```
+
+It runs `rate_sweep` on the surface that the input file names. The README has
+an example for each kind of surface and the exchange with a program.
+
+## Input
+
+A TOML file. An unknown key is an error. An option takes the place of the key
+of the same name; the path in `--output` starts at the working directory.
+
+| key | default | meaning |
+|---|---|---|
+| `schema_version` | `1` | must be 1 |
+| `temperatures` | | kelvin; not needed beside `--temperatures` |
+| `system.name` | | a label for the report |
+| `system.masses_amu` | | dalton, one mass for each coordinate, or one for each atom if `pes.frame` is not `"internal"` |
+| `pes.kind` | | `"eckart"` or `"command"` |
+| `output.format` | `"json"` | or `"csv"` |
+| `output.path` | `"-"` | a file for the report, from the directory of the input file; `"-"` is standard output |
+
+`kind = "eckart"` is the barrier `barrier · sech²(x/width)` in one coordinate:
+
+| key | meaning |
+|---|---|
+| `pes.barrier` | hartree |
+| `pes.width` | bohr |
+
+`kind = "command"` is another program:
+
+| key | default | meaning |
+|---|---|---|
+| `pes.command` | | the program and its arguments. It runs in the directory of the input file, and a path to it starts there |
+| `pes.saddle` | | coordinates of the saddle in bohr |
+| `pes.minima` | | a list with the coordinates of each minimum of the reactant |
+| `pes.frame` | `"internal"` | the rigid motions to remove: none for `"internal"`, translations for `"periodic"`, translations and rotations for `"molecule"` and `"linear-molecule"` |
+
+## Report
+
+The JSON report is one object. Frequencies and energies are in atomic units.
+
+| field | meaning |
+|---|---|
+| `schema_version` | 1 |
+| `crate_version` | version of the program |
+| `system` | `system.name` |
+| `pes` | the table of the input file |
+| `saddle` | `unstable_frequency`, `stable_frequencies`, `barrier` and `crossover_temperature_k` |
+| `evaluations` | `calls` of the surface and `geometries` in all of them, each with a gradient and a Hessian |
+| `results` | one row per temperature, from warm to cold |
+
+| field of a row | meaning |
+|---|---|
+| `temperature_k`, `beta`, `regime` | as in `RatePoint` |
+| `status` | `"ok"` or `"refused"` |
+| `ln_kappa`, `uncertainty` | the rate and its error bar, null if it was refused |
+| `certified` | as in `RatePoint` |
+| `cosines` | null above the crossover and if the rate was refused |
+| `refusal` | null, or `kind` and `reason` |
+
+The CSV report has a header and a line per row with the columns
+`system,temperature_k,beta,regime,status,ln_kappa,uncertainty,certified,cosines,refusal_kind,refusal_reason`.
+What is null in JSON is empty there.
+
+| `refusal.kind` | meaning |
+|---|---|
+| `invalid-input` | the route does not serve this frame, this number of coordinates or a coordinate without a force |
+| `surface` | the program ended or answered with something else than the numbers it was asked for |
+| `morse-index` | the orbit has another index than one |
+| `non-convergence` | no orbit of this period was found, or its bar stayed above `1e-2` |
+| `numerical-refusal` | an eigenvalue besides that of the time translation vanishes within the rounding error |
+
+## Exit status
+
+| status | meaning |
+|---|---|
+| 0 | the report has a rate for one temperature or more |
+| 2 | the input was refused or the report could not be written |
+| 3 | every temperature was refused, and the report says why |
+
+A program that fails at the saddle or at a minimum leaves nothing to report,
+which is status 2. One that fails later leaves the rates that were done.
 
 # The ring of beads
 

@@ -257,7 +257,7 @@ fn evaluate<P: Pes>(pes: &mut P, x: &[f64], d: usize, deriv: u8) -> Result<PesOu
         (2, out.hessian.len(), n * d * d, "a Hessian"),
     ] {
         if order <= deriv && found != expected {
-            return Err(GenericPesError::InvalidInput(format!(
+            return Err(GenericPesError::Surface(format!(
                 "the potential did not return {part}: {found} values instead of {expected}"
             )));
         }
@@ -1474,6 +1474,64 @@ mod tests {
                 assert_eq!(message, "the potential energy is not finite")
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Answers a number of calls and nothing after them, always without the
+    /// second derivatives if `bare`.
+    struct Exhausted {
+        calls: usize,
+        bare: bool,
+    }
+
+    impl Pes for Exhausted {
+        fn evaluate(&mut self, x: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesOut {
+            let mut out = Eckart.evaluate(x, n_geom, n_dof, deriv);
+            if self.bare {
+                out.hessian.clear();
+            }
+            if self.calls == 0 {
+                out.energy.clear();
+            }
+            self.calls = self.calls.saturating_sub(1);
+            out
+        }
+    }
+
+    #[test]
+    fn a_surface_that_returns_too_little_is_named_in_the_refusal() {
+        let at = |q: f64| Station {
+            x: vec![q],
+            masses: vec![1.0],
+        };
+        let crossover = 2.0_f64.sqrt() / (2.0 * PI * KB_HARTREE);
+        let sweep = |calls, bare| {
+            rate_sweep(
+                &mut Exhausted { calls, bare },
+                &at(0.0),
+                &[at(-12.0)],
+                &[1.5, 0.5, 0.4].map(|ratio| ratio * crossover),
+                RigidFrame::Internal,
+            )
+        };
+        let refused = sweep(100, true);
+        assert!(
+            matches!(&refused, Err(GenericPesError::Surface(message)) if message.contains("a Hessian: 0 values instead of 1")),
+            "{refused:?}"
+        );
+        // The two stationary points and a part of the way to the first orbit.
+        let stopped = sweep(5, false).expect("the saddle and the minimum");
+        let [above, below @ ..] = &stopped.points[..] else {
+            panic!("{stopped:?}");
+        };
+        assert!(above.log_kappa.is_some(), "{above:?}");
+        assert_eq!(below.len(), 2);
+        for point in below {
+            assert!(point.log_kappa.is_none(), "{point:?}");
+            assert!(
+                matches!(&point.error, Some(GenericPesError::Surface(message)) if message.contains("an energy")),
+                "{point:?}"
+            );
         }
     }
 

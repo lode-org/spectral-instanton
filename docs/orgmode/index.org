@@ -20,8 +20,9 @@ What you get:
   energy surface;
 - an optional Python module that runs the same TOML workflow;
 - a companion crate, =generic-pes-rate=, for a potential of your own without
-  LAPACK: rates with error bars from the same kind of orbit for up to 64
-  coordinates, and a ring of beads as an independent route.
+  LAPACK, as a library and as a command that asks any program for the surface:
+  rates with error bars from the same kind of orbit for up to 64 coordinates,
+  and a ring of beads as an independent route.
 
 Every reported number carries a stopping bar, and a calculation that cannot meet
 its checks is reported as a typed refusal instead of a rate. The

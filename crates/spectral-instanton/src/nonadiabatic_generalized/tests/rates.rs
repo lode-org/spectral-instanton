@@ -1,6 +1,5 @@
 //! Rates of the generalized dividing surface against exact rates and limits.
 
-use super::super::surface::DISTANCE_COST;
 use super::super::*;
 use super::{assert_close, other_units, BiasedHarmonic};
 
@@ -85,9 +84,8 @@ fn rates_have_no_jump_between_neighbouring_couplings() {
     }
 }
 
-/// Close to the coupling at which the barrier disappears. The exact rates are time
-/// integrals of the flux correlation function. They have all energies, while the scattering
-/// rate leaves out those below the asymptotes, which are 12 % at a coupling of 6.
+/// Close to the coupling at which the barrier disappears. The exact rates have all energies,
+/// because those below the asymptotes add a fifth to the scattering rate at a coupling of 6.
 #[test]
 fn rates_stay_smooth_up_to_a_low_barrier() {
     let model = ZarotiadisDoubleHarmonic::paper_default();
@@ -95,14 +93,11 @@ fn rates_stay_smooth_up_to_a_low_barrier() {
     let [first, second] = [5.0, 5.01].map(|delta| rate(&model, delta, &opts).rate_zr);
     assert!((second / first - 1.0).abs() < 0.1, "{first:e} {second:e}");
     let mut margin = f64::INFINITY;
-    for (delta, exact) in [
-        (5.0, 3.0017e-8),
-        (5.5, 3.0195e-7),
-        (5.75, 9.9957e-7),
-        (6.0, 3.3965e-6),
-        (6.1, 5.5784e-6),
-    ] {
+    for delta in [5.0, 5.5, 5.75, 6.0, 6.1] {
         let found = rate(&model, delta, &opts);
+        let all_energies = ExactFluxSideOptions::default();
+        let exact = exact_two_channel_flux_side_rate(&model, delta, &all_energies);
+        let exact = exact.unwrap().rate_zr;
         let what = format!(
             "Delta = {delta}: {:e}, exact {exact:e}, margin {}",
             found.rate_zr, found.action_margin
@@ -117,7 +112,7 @@ fn rates_stay_smooth_up_to_a_low_barrier() {
 }
 
 /// The barrier is so low that the paths with nuclear flux are at its top. Their expansion
-/// is more than 24 % too large, and no other position of the surface helps.
+/// is more than 17 % too large, and no other position of the surface helps.
 #[test]
 fn a_barrier_that_is_too_low_is_refused() {
     let model = ZarotiadisDoubleHarmonic::paper_default();
@@ -361,7 +356,7 @@ fn ring_polymer_finds_the_surface_of_the_panels() {
     let model = ZarotiadisDoubleHarmonic::paper_default();
     let half = 0.5 * (model.x_product_guess() - model.x_reactant_guess());
     let cost =
-        |found: &GeneralizedNaRate| found.c0_total.ln() + DISTANCE_COST * found.x_alpha_star / half;
+        |found: &GeneralizedNaRate| found.c0_total.ln() + SURFACE_COST * found.x_alpha_star / half;
     let beads = |x_alpha: Option<f64>| {
         rpi_generalized_na_rate(&model, model.beta, 0.01, 80, x_alpha).unwrap()
     };

@@ -86,6 +86,7 @@ The module =nonadiabatic_generalized= gives the rate between two coupled diabati
 | =rpi_generalized_na_rate=                                              | The same rate from a ring polymer                            |
 | =bo_instanton_1d=                                                      | The instanton rate on the lower adiabatic surface            |
 | =exact_two_channel_scattering_rate=                                    | The exact rate of the one-dimensional model of the reference |
+| =exact_two_channel_flux_side_rate=                                     | The same with the energies below the asymptotes              |
 | =golden_rule_analytic_rate_zr=, =marcus_rate_zr=, =eyring_tst_rate_zr= | The limits of this model                                     |
 
 ** The rate
@@ -134,7 +135,7 @@ The answer is a =GeneralizedNaRefusal= with the reason.
 - =NoRate=, =Cancelled= and =Invalid= are a surface without any path, contributions that cancel, and input outside its range.
 
 ** Accuracy and limits
-The table has the ratio to the exact rate for the model of the reference with $\beta = 6$. The exact rate is the time integral of the flux correlation function.
+The table has the ratio to the exact rate with all energies for the model of the reference with $\beta = 6$.
 
 | $\Delta$  | $x_\alpha$ | rate / exact | =action_margin= |
 |-----------+------------+--------------+-----------------|
@@ -142,12 +143,14 @@ The table has the ratio to the exact rate for the model of the reference with $\
 | $10^{-2}$ |       0.27 |         0.94 |            16.8 |
 | 0.25      |          0 |         0.93 |            15.3 |
 | 1.5       |          0 |         0.93 |            11.9 |
-| 3         |          0 |         0.93 |             7.3 |
-| 5         |          0 |         1.01 |             3.0 |
-| 5.5       |          0 |         1.08 |             2.3 |
-| 6         |       0.04 |         1.20 |             1.7 |
+| 3         |          0 |         0.92 |             7.3 |
+| 5         |          0 |         0.98 |             3.0 |
+| 5.5       |          0 |         1.04 |             2.3 |
+| 6         |       0.04 |         1.13 |             1.7 |
 
-=exact_two_channel_scattering_rate= has only the energies above the asymptotes. The energies below them are 2 % of the exact rate at $\Delta = 3$, 7 % at 5 and 12 % at 6, and more at a lower temperature. At $\beta = 3$ the rate is 14 % above the scattering rate for couplings between 0.25 and 1.5.
+At $\beta = 3$ the rate is 13 to 14 % above the exact rate for couplings between 0.25 and 1.5.
+
+The two exact rates differ at strong coupling. =exact_two_channel_scattering_rate= has only the energies above the asymptotes. The coupling lowers the adiabatic surface behind the wells, and there are bound states below the asymptotes. =exact_two_channel_flux_side_rate= has them too. It is the plateau of the flux-side correlation function (Miller, Schwartz and Tromp, J. Chem. Phys. 79, 4889 (1983), doi:10.1063/1.445581) between hard walls. The energies below the asymptotes are 2 % of the exact rate at $\Delta = 3$, 10 % at 5 and 17 % at 6, and hardly any at $\beta = 3$. The result has the largest change over the plateau as =plateau_error=. This is 0.2 % at weak coupling, 0.7 % at $\Delta = 3$ and 2.3 % at 6, where the bound states tunnel back and forth.
 
 The surface has one parameter, so the diabatic states have to cross near $x = 0$. The reference describes a second parameter for a crossing elsewhere, which the module does not have.
 

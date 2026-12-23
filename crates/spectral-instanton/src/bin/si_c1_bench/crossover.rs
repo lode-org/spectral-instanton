@@ -6,11 +6,15 @@ use std::path::Path;
 use rayon::prelude::*;
 use serde_json::{json, Value};
 
+use spectral_instanton::nonadiabatic_generalized::{
+    LARGEST_GAP, LARGEST_MESH_ERROR, LEAST_DEPTH, REFINEMENT_DEGREE, SURFACE_COST,
+    SURFACE_POSITIONS,
+};
 use spectral_instanton::{
-    bo_instanton_1d_rate_zr, exact_two_channel_scattering_rate, eyring_tst_rate_zr,
-    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
-    ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaRate, SiError,
-    ZarotiadisDoubleHarmonic,
+    bo_instanton_1d_rate_zr, exact_two_channel_flux_side_rate, exact_two_channel_scattering_rate,
+    eyring_tst_rate_zr, golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
+    ExactFluxSideOptions, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaRate,
+    SiError, ZarotiadisDoubleHarmonic,
 };
 
 use crate::output::write_record;
@@ -65,10 +69,15 @@ fn columns(found: &GeneralizedNaRate) -> [(&'static str, Value); 15] {
 
 fn rates(model: &ZarotiadisDoubleHarmonic, coupling: f64) -> Result<Value, SiError> {
     let scattering = ExactScatteringOptions::default();
+    let all_energies = ExactFluxSideOptions::default();
+    let all_energies = exact_two_channel_flux_side_rate(model, coupling, &all_energies)?;
     let mut row = json!({
         "delta": coupling,
         "in_table_1": TABLE.contains(&coupling),
+        // The energies above the asymptotes.
         "qm_k_zr": exact_two_channel_scattering_rate(model, coupling, &scattering)?,
+        "qm_all_energies_k_zr": all_energies.rate_zr,
+        "qm_all_energies_error": all_energies.plateau_error,
         "bo_k_zr": bo_instanton_1d_rate_zr(model, coupling),
         "gr_k_zr": golden_rule_analytic_rate_zr(model, coupling),
         "marcus_k_zr": marcus_rate_zr(model, coupling),
@@ -135,6 +144,14 @@ pub fn run(out_dir: &Path) -> Result<(), BenchError> {
             "lobatto_degree": panels.degree,
             "lobatto_first_elems_per_panel": panels.elems_per_panel,
             "rpi_beads": BEADS,
+            "settings": {
+                "surface_positions": SURFACE_POSITIONS,
+                "surface_cost": SURFACE_COST,
+                "refinement_degree": REFINEMENT_DEGREE,
+                "largest_mesh_error": LARGEST_MESH_ERROR,
+                "largest_gap": LARGEST_GAP,
+                "least_depth": LEAST_DEPTH,
+            },
         },
         "sweep": sweep,
         "surface_scan": { "delta": SCAN_COUPLING, "positions": scan },

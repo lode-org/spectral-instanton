@@ -362,13 +362,12 @@ pub(crate) struct Element {
     pub coupling_error: f64,
     /// First-order bound of the spectral norm of the roundoff in `matrix`.
     pub roundoff: f64,
-    /// `|h|` times the mean norm of the curvature that the samples miss.
+    /// `h` times the mean norm of the curvature that the samples miss.
     pub unresolved: f64,
 }
 
-/// Galerkin matrix of `−∂² + W` on an element of signed length `h`, condensed
-/// onto its two vertices. `curvature` holds the symmetric `W` at the nodes of
-/// `reference`. A negative length negates the matrix.
+/// Galerkin matrix of `−∂² + W` on an element of length `h`, condensed onto its
+/// two vertices. `curvature` holds the symmetric `W` at the nodes of `reference`.
 pub(crate) fn condense(
     reference: &LobattoRef,
     h: f64,
@@ -376,15 +375,14 @@ pub(crate) fn condense(
     curvature: &[Array2<f64>],
 ) -> Result<Element, SiError> {
     let nodes = reference.nodes.len();
-    if !(h.is_finite() && h != 0.0) {
-        return Err(SiError::value("an element needs a finite nonzero length"));
+    if !(h.is_finite() && h > 0.0) {
+        return Err(SiError::value("an element needs a finite positive length"));
     }
     if dim == 0 || curvature.len() != nodes || curvature.iter().any(|w| w.dim() != (dim, dim)) {
         return Err(SiError::value(
             "the curvature samples do not fit the element",
         ));
     }
-    let length = h.abs();
     // Gershgorin bounds of −λ_min(W) and of ‖W‖ over the nodes.
     let (mut well, mut largest) = (0.0_f64, 0.0_f64);
     let mut samples = Vec::with_capacity(nodes * dim * dim);
@@ -397,12 +395,12 @@ pub(crate) fn condense(
         }
     }
     let samples = rect(samples, nodes, dim * dim)?;
-    let mass = reference.pairs.dot(&samples) * (0.5 * length);
+    let mass = reference.pairs.dot(&samples) * (0.5 * h);
     let unresolved = reference
         .last_coefficients
         .dot(&samples)
         .outer_iter()
-        .map(|coefficient| length * coefficient.iter().map(|v| v * v).sum::<f64>().sqrt())
+        .map(|coefficient| h * coefficient.iter().map(|v| v * v).sum::<f64>().sqrt())
         .fold(0.0, f64::max);
 
     let shapes = reference.degree + 1;
@@ -434,24 +432,24 @@ pub(crate) fn condense(
         }
     }
     for x in 0..dim {
-        vertex[[x, x]] += length.recip();
-        vertex[[dim + x, dim + x]] += length.recip();
-        vertex[[x, dim + x]] -= length.recip();
-        vertex[[dim + x, x]] -= length.recip();
+        vertex[[x, x]] += h.recip();
+        vertex[[dim + x, dim + x]] += h.recip();
+        vertex[[x, dim + x]] -= h.recip();
+        vertex[[dim + x, x]] -= h.recip();
     }
-    let interior = shifted(interior, 2.0 / length);
+    let interior = shifted(interior, 2.0 / h);
 
     // A field that vanishes at both vertices has ∫|u′|² ≥ (π/h)² ∫|u|², and
     // the rule integrates |u|² exactly, so with W ≥ −w the eliminated block is
     // at least (2/h)(1 − w h²/π²).
-    let floor = 2.0 / length * (1.0 - well * (length / PI).powi(2));
+    let floor = 2.0 / h * (1.0 - well * (h / PI).powi(2));
     let eliminated = resolve_above(&interior, DtnStage::Bubble, floor)?;
     let (form, size) = eliminated.form(&cross)?;
-    let matrix = symmetrized(&(vertex - form)) * h.signum();
+    let matrix = symmetrized(&(vertex - form));
 
     // Each entry is a sum over the nodes. The bound of the vertex block also
     // covers the other two, whose shapes have a smaller L² norm than a hat.
-    let assembly = gamma(nodes + 4) * (2.0 / length + length * largest);
+    let assembly = gamma(nodes + 4) * (2.0 / h + h * largest);
     let solution = if floor > 0.0 {
         (size / floor).sqrt()
     } else {
@@ -468,11 +466,7 @@ pub(crate) fn condense(
     Ok(Element {
         matrix,
         dim,
-        bubble_negative: if h > 0.0 {
-            eliminated.negative
-        } else {
-            bubbles - eliminated.negative
-        },
+        bubble_negative: eliminated.negative,
         coupling_log,
         coupling_error: (dim as f64).sqrt() * inverse * local,
         roundoff,
@@ -960,7 +954,7 @@ mod tests {
         let samples: Vec<_> = reference
             .nodes
             .iter()
-            .map(|xi| w(0.5 * (xi + 1.0) * h.abs()))
+            .map(|xi| w(0.5 * (xi + 1.0) * h))
             .collect();
         condense(&reference, h, dim, &samples)
     }
@@ -1170,25 +1164,12 @@ mod tests {
     }
 
     #[test]
-    fn a_negative_length_negates_the_element() -> Result<(), SiError> {
-        let w = |t: f64| matrix([[1.0 + t, 0.2], [0.2, -30.0]]);
-        let forward = element(8, 0.6, 2, &w)?;
-        let backward = element(8, -0.6, 2, &w)?;
-        assert_eq!(backward.matrix, -&forward.matrix);
-        assert_eq!(forward.bubble_negative, 1);
-        assert_eq!(backward.bubble_negative, 7 * 2 - 1);
-        assert_eq!(backward.coupling_log, forward.coupling_log);
-        assert_eq!(backward.roundoff, forward.roundoff);
-        Ok(())
-    }
-
-    #[test]
     fn malformed_elements_are_refused() -> Result<(), SiError> {
         assert!(matches!(LobattoRef::new(1, 3), Err(SiError::Value(_))));
         assert!(LobattoRef::new(4, usize::MAX).is_err());
         let reference = LobattoRef::new(4, 3)?;
         let samples = vec![scalar(1.0); reference.nodes.len()];
-        for h in [0.0, f64::NAN, f64::INFINITY] {
+        for h in [0.0, -0.5, f64::NAN, f64::INFINITY] {
             assert!(matches!(
                 condense(&reference, h, 1, &samples),
                 Err(SiError::Value(_))

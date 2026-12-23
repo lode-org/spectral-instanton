@@ -7,11 +7,11 @@ use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
 use super::dense::{combination, from_row_major, row_major, symmetrize};
 use super::newton::{ActionGradient, DiscreteAction};
 use super::path_curvature::{orbit_hessians, Curvature};
-use super::LobattoGoldenSeed;
+use super::{set_phase, LobattoGoldenSeed};
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
-use crate::pes::{dense_hessian, Pes, PesDeriv};
+use crate::pes::{dense_hessian, Pes, PesDeriv, Phase};
 use crate::quad::{gauss_legendre_rule, lobatto_shapes_at, LobattoShapes};
 use crate::rigid::cartesian_rigid_symmetry;
 use crate::spectral::rotation_axes;
@@ -645,6 +645,10 @@ impl<R: Pes, P: Pes> DiscreteAction for LobattoAction<'_, R, P> {
             complete,
             &mut self.calls,
         )?;
+        if matches!(self.curvature, Curvature::Surrogate) {
+            // The next samples are true gradients of the path.
+            set_phase(self.pair, Phase::Orbit);
+        }
         Ok(assemble_hessian(
             &self.pair.masses,
             self.pair.period,

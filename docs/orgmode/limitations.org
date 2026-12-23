@@ -6,6 +6,10 @@ Read this page before relying on a number from this software. It lists what the 
 * What the stopping bar is
 =stopping_bar.total= combines an extrapolation step for the determinant, the tolerance allocated to the orbit, and nominal rounding terms. It is an estimate of how far the calculation was from converged when it stopped. It is not a rigorous enclosure of the error in =ln κ=.
 
+One part of it is a bound and not an estimate: the effect of the couplings between Fourier modes that the band elimination of the Hill matrix drops. It holds for the matrix of the sampled Hessians in exact arithmetic. The rounding of the factorization is not enclosed.
+
+The bars of the uniform rates (=uniform_ln_kappa=, =cbe_ln_kappa=, =spectral_kappa_seeded=) also contain what the remaining residual of the orbit does to the determinant, the phase and the rotation, at first order and with an estimate of what that leaves out. =cbe_hill_grid= and =verified_hill_ratio= evaluate a determinant on coefficients they are given. They do not know how far these are from a solution, and their bars do not say so.
+
 It does not include:
 
 - finite-difference noise in a Hessian or a Hessian-vector product built from differences of gradients;
@@ -34,9 +38,9 @@ When a rate depends on Gaussian-process curvature, check it against true curvatu
 The golden-rule solver shows how large this error can be. On the intersystem crossing of cyclopentane-1,3-diyl at 300 K the action agreed to all digits, but the prefactor of =lobatto_golden_rule_surrogate_rate= changed by up to a factor of two with the number of observations in the fit of the hyperparameters. =lobatto_golden_rule_path_rate= takes the prefactor from true Hessians and estimates its error.
 
 * The golden-rule path rate
-- =lobatto_golden_rule_path_rate= estimates its error by the change of $\ln k$ between two orders of the interpolation. This is not a bound. Read =PathCurvatureRate::converged= and =levels= before using the rate.
+- =lobatto_golden_rule_path_rate= estimates its error by the change of $\ln k$ between two orders of the interpolation. This is not a bound: a change of the curvature that is narrower than the distance of the sampled points is not seen, and neither is a fluctuation that it makes unstable. Read =PathCurvatureRate::converged= and =levels= before using the rate.
 - =lobatto_golden_rule_rate= uses the elements it is given and reports no error of the discretization. Compare two degrees. =golden::golden_rule_rate= does this for =SegmentBasis::Lobatto=.
-- The solver covers the leading golden-rule instanton. It refuses a path with an unstable fluctuation at fixed $\tau$ and a path that is not a maximum in $\tau$. Branch points in the inverted regime and crossings close to a barrier of one surface belong to these cases.
+- The solver covers the leading golden-rule instanton. It refuses a path with an unstable fluctuation at fixed $\tau$ and a path that is not a maximum in $\tau$. Branch points in the inverted regime and crossings close to a barrier of one surface belong to these cases. A crossing on the inner side of a steep wall in the inverted regime is refused as well, although the leading rate holds there.
 
 * The soft-doublet factor is local
 =si-cbe-doublet= and =C3vDoubletJet= correct the Gaussian factor of one finite ring for one soft pair.
@@ -57,7 +61,7 @@ The surrogate loop (=surrogate_orbit=) returns its last orbit together with the 
 The unbordered determinant drops a fixed number of eigenvalues of smallest magnitude: seven for a molecule. If the system has fewer true zero modes than that (a linear molecule, an atom held fixed, an orbit that keeps a symmetry), a small genuine vibration is dropped in place of a zero mode, and nothing flags it. The bead-space crate has the same behaviour for its single removed mode, and takes =ln|λ|= over the kept eigenvalues without counting negative ones.
 
 * Translation-reduced tail and Ward completion assumptions
-- =hill_log_ratio_bordered_translation_tail= assumes exact total-translation invariance of the surface. Do not use it when atoms are pinned or an external field breaks translation symmetry.
+- A border with rigid motions beside the phase mode (=n_remove= above one) assumes exact total-translation invariance of the surface: =hill_log_ratio_bordered= leaves the translations out of the sums past the cutoff. When atoms are pinned or an external field breaks translation symmetry, pass the border of the phase mode alone. =hill_low_rank_audit= and =hill_matrix_audit= receive no masses and price the translations like any other channel, so give them a cutoff for a free molecule.
 - =hill_bordered_core_perturbation_bound= (=SignedCorePerturbationBound=) covers only the finite projected core determinant in exact arithmetic. It does not bound the exterior Matsubara tail or floating-point rounding, and refuses when $\rho \ge 1$ or the inertia changes.
 - =ward_rigid_basis=, =ward_complete_from_internal_hvps=, and =ward_hessian_from_pes= (=WardRigidBasis=, =WardHessian=, =FiniteDiffStencil=) reconstruct rigid Hessian columns from the gradient under exact rigid equivariance. Gradient noise or broken symmetry is amplified by $1/\sigma_{\min}(T)$ (=min_rigid_singular_value=) and appears in =rigid_skew= and =rigid_residual=. Pass =include_rotations = false= when rotational invariance does not hold.
 
@@ -69,7 +73,7 @@ The unbordered determinant drops a fixed number of eigenvalues of smallest magni
 - =si-morse-index --surface malonaldehyde= is not available and always reports that.
 
 * Process-wide settings
-Several tuning switches are process-wide (=set_amplitude_bracket=, =set_amplitude_root=, =set_surrogate_stall_ratio=, =set_hill_interpolation=, =set_uniform_two_grid= and others). One of them, the amplitude bracket, is consumed by the next orbit solve on any thread. Do not change them from concurrent threads, and expect results to depend on test thread count if you do.
+Several tuning switches are process-wide (=set_amplitude_bracket=, =set_amplitude_root=, =set_surrogate_stall_ratio=, =set_hill_interpolation=, =set_uniform_two_grid= and others). One of them, the amplitude bracket, is consumed by the next orbit solve on any thread. Do not change them from concurrent threads, and expect results to depend on test thread count if you do. The settings of the orbit's continuation and Newton solve are not among them: =solve_orbit_with= and =uniform_ln_kappa_refined_with= take them as =OrbitOptions=.
 
 The H + CH4 library holds Fortran global state. Only one =CbePes= may be live in a process; opening a second is an error.
 

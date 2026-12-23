@@ -1147,10 +1147,10 @@ pub fn pole_width(
         if !coordinate_moves(&values) {
             continue;
         }
-        let fit = rgmin_krylov::aaa(
+        let fit = rgmin::aaa(
             &nodes,
             &values,
-            rgmin_krylov::AaaParams::new(allowance.get(), nodes.len()),
+            rgmin::AaaParams::new(allowance.get(), nodes.len()),
         )
         .map_err(|_| SiError::value("the AAA fit of the orbit coordinate failed"))?;
         let node_fit = fit.max_residual();
@@ -1332,10 +1332,10 @@ fn refined_gap(
         if !coordinate_moves(&values) && !coordinate_moves(&fine_values) {
             continue;
         }
-        let Ok(fit) = rgmin_krylov::aaa(
+        let Ok(fit) = rgmin::aaa(
             nodes,
             &values,
-            rgmin_krylov::AaaParams::new(series.allowance.get(), nodes.len()),
+            rgmin::AaaParams::new(series.allowance.get(), nodes.len()),
         ) else {
             return f64::INFINITY;
         };

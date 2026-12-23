@@ -15,13 +15,15 @@
 //! analytic in the arc length up to both ends of the panel, and the interpolant
 //! converges geometrically in the order (Trefethen, Approximation Theory and
 //! Approximation Practice, SIAM 2019, Theorem 8.2,
-//! doi:10.1137/1.9781611975949). The change of `ln k` between two orders is
-//! therefore an estimate of the error of the lower one.
+//! doi:10.1137/1.9781611975949). Once it does, the change of `ln k` between two
+//! orders is an estimate of the error of the lower one. It is not a bound: a
+//! change of the curvature that is narrower than the distance of the points is
+//! not seen.
 
 use super::dense::combination;
 use super::mesh::{surface, surface_hessians, weighted_square, OrbitSamples, PanelMesh, SurfaceCalls};
 use super::{
-    lobatto_golden_rule_prefactor, positive, LobattoGoldenOptions, LobattoGoldenOrbit,
+    lobatto_golden_rule_prefactor, positive, set_phase, LobattoGoldenOptions, LobattoGoldenOrbit,
     LobattoGoldenRate, LobattoGoldenSeed,
 };
 use crate::error::{GoldenRefusal, SiError};
@@ -34,6 +36,11 @@ use crate::ward::ward_project_hessian;
 
 /// Quadrature nodes for the arc length inside one element.
 const LENGTH_NODES: usize = 24;
+
+/// Smallest order whose agreement with the order before it is accepted. Orders 1
+/// and 2 give the same Hessians whenever the one in the middle of a panel is the
+/// mean of the two at its ends, whatever lies between.
+const FIRST_ACCEPTED_ORDER: usize = 4;
 
 /// Source of the surface Hessians along a path.
 #[derive(Debug, Clone, Copy)]
@@ -91,7 +98,8 @@ impl OrbitCurvature {
 /// Refinement of the interpolated Hessian in [`lobatto_golden_rule_path_rate`].
 #[derive(Debug, Clone, Copy)]
 pub struct PathCurvatureOptions {
-    /// Largest order, a power of two. Order `m` uses `2 (m + 1)` Hessians.
+    /// Largest order, a power of two. Order `m` uses `2 (m + 1)` Hessians. No
+    /// order below four counts as converged.
     pub max_order: usize,
     /// Accepted change of `ln k` between two orders.
     pub tolerance: f64,
@@ -290,7 +298,7 @@ pub(super) fn nodal_hessians<R: Pes, P: Pes>(
             surface(pair, alpha).set_phase(Phase::Surrogate);
             let mut fit = SurfaceCalls::default();
             let answer = surface_hessians(surface(pair, alpha), &points, d, &mut fit);
-            surface(pair, alpha).set_phase(Phase::Orbit);
+            surface(pair, alpha).set_phase(Phase::Saddle);
             (path_gradients(mesh, samples, alpha, nodes)?, answer?.2)
         }
         Curvature::Path(sampled) => {
@@ -380,6 +388,8 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
         );
         expected.extend(path_gradients(mesh, samples, alpha, &nodes)?);
     }
+    // `hessians` may ask the surfaces of the pair.
+    set_phase(pair, Phase::Saddle);
     let sampled = hessians(pair, &points)?;
     let valid = sampled.len() == points.len()
         && sampled.iter().all(|sample| {
@@ -423,10 +433,11 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
 
 /// Rate of a converged path from true Hessians at a few of its points.
 ///
-/// `hessians` evaluates the two surfaces at the requested points. The order
-/// starts at one, with the hop and the turning point of each panel, and doubles
-/// until `ln k` changes by less than `refinement.tolerance`. The surfaces of
-/// `pair` are not asked for a Hessian of the path.
+/// `hessians` evaluates the two surfaces at the requested points, with the
+/// surfaces of `pair` in [`Phase::Saddle`]. The order starts at one, with the hop
+/// and the turning point of each panel, and doubles until it is at least four and
+/// `ln k` changes by less than `refinement.tolerance`. The surfaces of `pair` are
+/// asked for the Hessian of the reactant minimum, but not for one of the path.
 pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     orbit: &LobattoGoldenOrbit,
@@ -470,9 +481,10 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
             log_rate,
             gradient_gap,
         });
-        let converged = previous
-            .zip(log_rate)
-            .is_some_and(|(a, b)| (a - b).abs() <= refinement.tolerance);
+        let converged = order >= FIRST_ACCEPTED_ORDER
+            && previous
+                .zip(log_rate)
+                .is_some_and(|(a, b)| (a - b).abs() <= refinement.tolerance);
         if let Some(mut rate) = rate.filter(|_| converged || last) {
             rate.calls.hessians += curvature.hessians();
             return Ok(PathCurvatureRate {

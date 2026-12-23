@@ -2952,6 +2952,7 @@ fn main() -> Result<(), SiError> {
                 Ok(Instanton {
                     coeff: c.clone(),
                     tangent: vec![0.0; c.len()],
+                    correction: vec![0.0; c.len()],
                     k_count: *k,
                     n_dof: d,
                     index: 1,

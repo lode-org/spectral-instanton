@@ -218,7 +218,8 @@ fn split_nodes(elements: usize, split: usize, nodes: &[f64]) -> Vec<(usize, f64)
 /// Hessians at the quadrature nodes of the path itself.
 ///
 /// Refused with [`GoldenRefusal::OrbitIndex`] unless every fluctuation is
-/// stable, which is the condition for the leading golden-rule instanton.
+/// stable. Together with a maximum of the action in `tau` this is sufficient for
+/// the leading golden-rule instanton, but not necessary.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,

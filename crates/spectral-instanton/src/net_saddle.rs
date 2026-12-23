@@ -201,8 +201,9 @@ pub enum StationError {
     Surface(SiError),
     /// `climb::relax_minimum` stopped with `grad_norm > gtol`.
     ///
-    /// Pinned `rgmin` (`b1cf899`) returns `Ok` in that case. Strict
-    /// `Error::NotConverged` is rgmin PR #102 and is not in this revision.
+    /// `rgmin` returns `Ok` in that case unless
+    /// `Control::with_require_convergence` asks for an error, which that
+    /// session does not.
     NotConverged {
         grad_norm: f64,
         gtol: f64,
@@ -3660,8 +3661,8 @@ mod tests {
     #[test]
     fn reactant_relaxation_reports_not_converged() {
         // Deliberately inconsistent value/gradient data make every accepted
-        // point retain a gradient above rgmin's default gtol. The pinned
-        // rgmin revision returns an Ok report when its budget is exhausted;
+        // point retain a gradient above rgmin's default gtol. By default
+        // rgmin returns an Ok report when its budget is exhausted;
         // `relax_reactant` must turn that report into the typed station error.
         let pes =
             crate::pes::CallbackPes::new(|_xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8| {

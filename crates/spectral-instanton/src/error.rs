@@ -266,8 +266,8 @@ pub enum GoldenRefusal {
     NonFiniteOrbit,
     /// `∂²S/∂τ²` is not a strict maximum on both quadratures.
     NonMaximumCurvature { curvature: f64 },
-    /// The fixed-`τ` path is not the minimum that the golden-rule prefactor
-    /// needs. The counts are the unstable fluctuations that are symmetric and
+    /// The fixed-`τ` path has unstable fluctuations, and the solver covers only
+    /// paths without any. The counts are those that are symmetric and
     /// antisymmetric about the turning points. In the inverted regime they are
     /// counted after the continuation of the product time.
     OrbitIndex { even: usize, odd: usize },
@@ -2778,8 +2778,8 @@ impl fmt::Display for NodalRefusal {
 
 impl std::error::Error for SiError {}
 
-impl From<rgmin_krylov::Error> for SiError {
-    fn from(error: rgmin_krylov::Error) -> Self {
+impl From<rgmin::Error> for SiError {
+    fn from(error: rgmin::Error) -> Self {
         SiError::Runtime(format!("rgmin: {error}"))
     }
 }

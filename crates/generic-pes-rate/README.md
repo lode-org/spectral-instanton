@@ -163,6 +163,11 @@ default is one day, which leaves room for electronic structure that takes hours
 a geometry. A program that writes all lines at the end of a request needs a
 limit for the whole request.
 
+A program that is given up has five seconds to end after its input closes and
+five more after the signal `TERM`, then it is killed. Where `command` names a
+program that starts the surface, that program has to pass the signal on, as
+`uv run` does; a shell script starts the surface with `exec`.
+
 ## The library
 
 Implement `Pes` for the surface. `evaluate(x, n_geom, n_dof, deriv)`

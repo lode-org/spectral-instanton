@@ -16,10 +16,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use generic_pes_rate::{GenericPesError, Pes, PesOut};
+#[cfg(unix)]
+use rustix::process::{kill_process, Pid, Signal};
 
 use crate::input::Potential;
 
-/// How long a program may go on after its pipes are closed.
+/// How long a program may go on after its pipes are closed, and after it is
+/// told to end.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// A surface that counts what it was asked for and knows why it failed.
@@ -251,10 +254,28 @@ impl Program {
     }
 
     /// Closes the pipes and waits for the end of the program. `None` if it had
-    /// to be killed.
+    /// to be stopped.
     fn end(&mut self) -> Option<ExitStatus> {
         self.child.stdin = None;
         self.stdout = None;
+        let status = self.wait();
+        if status.is_some() {
+            return status;
+        }
+        // A program that has started the surface itself, such as `uv run`,
+        // passes this signal on. Killed at once it would leave it running.
+        #[cfg(unix)]
+        if kill_process(Pid::from_child(&self.child), Signal::TERM).is_ok() && self.wait().is_some()
+        {
+            return None;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        None
+    }
+
+    /// The status of the program if it ends within `PATIENCE`.
+    fn wait(&mut self) -> Option<ExitStatus> {
         let start = Instant::now();
         while start.elapsed() < PATIENCE {
             match self.child.try_wait() {
@@ -263,8 +284,6 @@ impl Program {
                 Err(_) => break,
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
         None
     }
 }

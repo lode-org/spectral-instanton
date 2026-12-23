@@ -494,6 +494,44 @@ for count, request in enumerate(sys.stdin):
     assert_eq!(json(&output)["pes"]["timeout_s"], 10.0);
 }
 
+/// The program of `pes.command` can have started the surface itself, as
+/// `uv run` does. The signal that ends it has to reach the surface.
+#[cfg(unix)]
+#[test]
+fn a_surface_behind_another_program_is_ended_with_it() {
+    let directory = empty_directory("behind");
+    let starter = r#"
+import signal
+import subprocess
+import sys
+
+surface = subprocess.Popen([sys.executable, "surface.py"])
+signal.signal(signal.SIGTERM, lambda *_: surface.terminate())
+sys.exit(surface.wait())
+"#;
+    let surface = r#"
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit("told to end"))
+time.sleep(600)
+"#;
+    fs::write(directory.join("eckart_surface.py"), starter).expect("starter");
+    fs::write(directory.join("surface.py"), surface).expect("surface");
+    let input = format!("{COMMAND}timeout_s = 10.0\n");
+    fs::write(directory.join("behind.toml"), input).expect("input");
+
+    let output = run(&directory, &["behind.toml"]);
+    let messages = messages(&output);
+    assert_eq!(output.status.code(), Some(2), "{messages}");
+    assert!(messages.contains("told to end"), "{messages}");
+    assert!(
+        messages.contains("wrote no line in 10 s (pes.timeout_s) for geometry 1 of 1"),
+        "{messages}"
+    );
+}
+
 /// The request has 19 kB, more than the pipe and the buffer of the program hold.
 #[cfg(target_os = "linux")]
 #[test]

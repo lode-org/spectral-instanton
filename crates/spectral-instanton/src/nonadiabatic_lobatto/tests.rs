@@ -726,6 +726,32 @@ fn passes_on_a_learning_fit_reach_the_true_path() {
     assert!(pair.reactant.fit_points > 0 && pair.product.fit_points > 0);
 }
 
+/// With the residuals of passes on fits of density-functional surfaces.
+#[test]
+fn passes_end_when_the_residual_does_not_fall() {
+    let made = |residuals: &[f64]| {
+        let mut stall = Stall::new(0.85, f64::INFINITY);
+        let end = residuals.iter().position(|&residual| {
+            stall.record(residual);
+            stall.passes == 3
+        });
+        end.map(|index| index + 1)
+    };
+    // The first path is close by chance. The second one is not, and from there the
+    // residual falls.
+    assert_eq!(made(&[0.9725, 11.52, 2.698, 1.605]), None);
+    // The residual stays where it is.
+    let level = [
+        0.5198, 0.1129, 0.03332, 0.02275, 0.01768, 0.01653, 0.01669, 0.0168,
+    ];
+    assert_eq!(made(&level), Some(8));
+    // It goes up and down.
+    let waves = [
+        6.466, 5.964, 4.585, 1.644, 1.243, 1.372, 2.638, 1.056, 1.105, 1.456, 1.53,
+    ];
+    assert_eq!(made(&waves), Some(11));
+}
+
 #[test]
 fn true_gradients_finish_a_path_where_the_fit_stalls() {
     let seed = predissociation_seed(2.3, 1.2);

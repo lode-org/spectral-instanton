@@ -300,10 +300,12 @@ fn internal_modes(
 /// because it only proposes the step. With such a Hessian, the decrease of `|g|`
 /// over the predicted one stays below one however small the step is. So a ratio far
 /// below one does not mean that the step is too long, and the trust radius grows as
-/// in the routine HYBRD of MINPACK: after a ratio of at least 0.5, and after two
-/// steps in a row with a ratio of at least 0.1. `start` are the samples at `z` when the
-/// caller already has them. The rigid motions of the starting path stay the
-/// gauge of the iteration, and the final residual uses those of the final path.
+/// in the routine HYBRD of MINPACK (Moré, Garbow and Hillstrom, User guide for
+/// MINPACK-1, ANL-80-74, 1980, doi:10.2172/6997568): after a ratio of at least 0.5,
+/// and after two steps in a row with a ratio of at least 0.1. `start` are the samples
+/// at `z` when the caller already has them. The rigid motions of the starting path
+/// stay the gauge of the iteration, and the final residual uses those of the final
+/// path.
 pub(super) fn find_stationary_path<A: DiscreteAction>(
     action: &mut A,
     z: &mut [f64],

@@ -125,8 +125,9 @@ pub use bounds::{
 };
 pub use instanton::{rate, RateError, RatePoint, Station};
 pub use logdet::{
-    assemble_cyclic, dense_logabs, dense_ring_allocations, jacobi_sym, logdet_cyclic_blocks,
-    logdet_cyclic_strict, reset_dense_ring_allocations, solve_cyclic_blocks, Spectrum,
+    assemble_cyclic, block_work, dense_logabs, dense_ring_allocations, jacobi_sym,
+    logdet_cyclic_blocks, logdet_cyclic_strict, reset_block_work, reset_dense_ring_allocations,
+    solve_cyclic_blocks, BlockWork, Spectrum,
 };
 pub use pes::{Pes, PesOut};
 pub use ring::{

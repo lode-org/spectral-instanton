@@ -13,6 +13,44 @@ use crate::GenericPesError;
 
 thread_local! {
     static DENSE_RING_ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static BLOCK_WORK: Cell<BlockWork> = const {
+        Cell::new(BlockWork { eigenproblems: 0, multiply_adds: 0 })
+    };
+}
+
+/// Operations on the blocks of a ring.
+///
+/// A ring of `P` beads and `n` coordinates is eliminated block by block, in
+/// `O(P)` eigenproblems of order `n` and `O(P n³)` multiply–adds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockWork {
+    /// Symmetric eigenproblems, with or without eigenvectors.
+    pub eigenproblems: u64,
+    /// Multiply–adds of every product that has a block as a factor. Those of
+    /// the eigensolver and of sums and products of vectors are not included.
+    pub multiply_adds: u64,
+}
+
+/// Work done on this thread since the last [`reset_block_work`]. As for
+/// [`dense_ring_allocations`], the count is exact for the caller.
+pub fn block_work() -> BlockWork {
+    BLOCK_WORK.with(|c| c.get())
+}
+
+pub fn reset_block_work() {
+    BLOCK_WORK.with(|c| c.set(BlockWork::default()));
+}
+
+fn note_eigenproblem() {
+    let mut work = block_work();
+    work.eigenproblems += 1;
+    BLOCK_WORK.with(|c| c.set(work));
+}
+
+pub(crate) fn note_multiply_adds(count: usize) {
+    let mut work = block_work();
+    work.multiply_adds += count as u64;
+    BLOCK_WORK.with(|c| c.set(work));
 }
 
 /// Number of full-ring dense matrices allocated on this thread since the
@@ -65,6 +103,7 @@ pub fn jacobi_sym(matrix: &[f64], n: usize) -> Result<Spectrum, GenericPesError>
             matrix.len()
         )))
     })?;
+    note_eigenproblem();
     let (evals, vecs) = faer_eigh(&arr)?;
     let mut scale = 0.0_f64;
     for &lam in &evals {
@@ -161,6 +200,7 @@ fn inv_and_logdet_mode(
         } else {
             1.0 / lam
         };
+        note_multiply_adds(n * n);
         let vcol = &vec_t[col * n..(col + 1) * n];
         for i in 0..n {
             let s = vcol[i] * inv_lam;
@@ -185,6 +225,7 @@ fn pivot_quality(block: &[f64], n: usize) -> Result<f64, GenericPesError> {
             block.len()
         )))
     })?;
+    note_eigenproblem();
     let evals = exact_eigvalsh(view)?;
     let mut max_abs = 0.0_f64;
     let mut min_abs = f64::INFINITY;
@@ -398,6 +439,7 @@ fn solve_open_unit(inv_f: &[Vec<f64>], n: usize, spring: f64, slot: usize) -> Ve
 
 fn matmul(a: &[f64], b: &[f64]) -> Vec<f64> {
     let n = (a.len() as f64).sqrt() as usize;
+    note_multiply_adds(n * n * n);
     let mut c = vec![0.0; n * n];
     for i in 0..n {
         for k in 0..n {
@@ -688,6 +730,7 @@ fn solve_open_rhs(inv_f: &[Vec<f64>], n: usize, spring: f64, rhs: &[f64]) -> Vec
 }
 
 fn matvec(a: &[f64], x: &[f64], n: usize) -> Vec<f64> {
+    note_multiply_adds(n * n);
     let mut y = vec![0.0; n];
     for i in 0..n {
         let mut s = 0.0;
@@ -722,6 +765,58 @@ pub fn assemble_cyclic(diag: &[Vec<f64>], n: usize, spring: f64) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_work_of_an_elimination_is_linear_in_the_beads() {
+        let n = 5usize;
+        let of = |beads: usize, run: &dyn Fn(&[Vec<f64>])| {
+            let diag: Vec<Vec<f64>> = (0..beads)
+                .map(|bead| {
+                    let mut block = vec![0.1; n * n];
+                    for a in 0..n {
+                        block[a * n + a] = 3.0 + a as f64 + 0.1 * bead as f64;
+                    }
+                    block
+                })
+                .collect();
+            reset_block_work();
+            run(&diag);
+            block_work()
+        };
+        for beads in [3usize, 4, 8, 16] {
+            // One eigenproblem per bead places the first pivot and one inverts
+            // the bead's own. The open chain is solved for the identity at both
+            // ends, by `2P − 3` products each.
+            let elimination = BlockWork {
+                eigenproblems: 2 * beads as u64,
+                multiply_adds: ((beads + 2 * (2 * beads - 3)) * n.pow(3)) as u64,
+            };
+            let determinant = of(beads, &|diag| {
+                logdet_cyclic_strict(diag, n, 0.3).expect("a definite ring");
+            });
+            assert_eq!(determinant, elimination, "{beads} beads");
+            let factor = of(beads, &|diag| {
+                factor_cyclic(diag, n, 0.3, 0.0).expect("a definite ring");
+            });
+            assert_eq!(factor, elimination, "{beads} beads");
+            // A right-hand side passes the open chain twice and the closing
+            // block once.
+            let solution = of(beads, &|diag| {
+                let factor = factor_cyclic(diag, n, 0.3, 0.0).expect("a definite ring");
+                reset_block_work();
+                factor.solve(&vec![1.0; beads * n]).expect("a solution");
+            });
+            let products = (2 * (2 * beads - 3) + 1) * n * n;
+            assert_eq!(
+                solution,
+                BlockWork {
+                    eigenproblems: 0,
+                    multiply_adds: products as u64,
+                },
+                "{beads} beads"
+            );
+        }
+    }
 
     #[test]
     fn faer_n_ge_32_paths_match_closed_form_analytic_oracles() {

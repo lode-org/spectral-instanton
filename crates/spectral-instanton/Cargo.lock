@@ -1513,7 +1513,7 @@ dependencies = [
 [[package]]
 name = "rginstanton"
 version = "0.6.0"
-source = "git+https://github.com/lode-org/rginstanton?rev=7fe2966e9129eb2e91ee3c5f533d4df87ba8edcb#7fe2966e9129eb2e91ee3c5f533d4df87ba8edcb"
+source = "git+https://github.com/lode-org/rginstanton?rev=61baf33c4733b10d0007f07231026ddd8a84758b#61baf33c4733b10d0007f07231026ddd8a84758b"
 dependencies = [
  "ndarray",
  "rgmin",
@@ -1523,8 +1523,8 @@ dependencies = [
 
 [[package]]
 name = "rgmin"
-version = "1.6.2"
-source = "git+https://github.com/OmniPotentRPC/rgmin?rev=72c6baca36f0155d529bbcf27b1d83ccfa95e0b5#72c6baca36f0155d529bbcf27b1d83ccfa95e0b5"
+version = "1.7.0"
+source = "git+https://github.com/OmniPotentRPC/rgmin?rev=dad6f40235b7fcd11443e5443f18dbccc9b4ad0e#dad6f40235b7fcd11443e5443f18dbccc9b4ad0e"
 dependencies = [
  "dlpk",
  "eindir-core",
@@ -1550,8 +1550,9 @@ dependencies = [
 
 [[package]]
 name = "rgsaddle"
-version = "2.0.0"
-source = "git+https://github.com/OmniPotentRPC/rgsaddle?rev=88b4850e070a17d336fdd5d199d3a87b73e9dff0#88b4850e070a17d336fdd5d199d3a87b73e9dff0"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9585823fa32664793e2f1fb4c7d3b3895894ee2556b0253cb1fce7352bcde738"
 dependencies = [
  "dlpk",
  "eindir-core",

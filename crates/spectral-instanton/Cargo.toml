@@ -36,14 +36,14 @@ readcon-core = { git = "https://github.com/lode-org/readcon-core.git", rev = "b3
 # IEEE 1788.1 binary64 intervals with exact directed rounding; 0.2 needs rustc 1.89.
 maryada = "=0.2.1"
 ndarray = "0.17"
-# 1.6.2 with the chord Newton, the continuation driver and the banded
-# log-determinant. The patch below gives rgsaddle the same revision.
-rgmin = { version = "1.6.2", git = "https://github.com/OmniPotentRPC/rgmin", rev = "72c6baca36f0155d529bbcf27b1d83ccfa95e0b5", default-features = false }
-# 2.0.0 on rgsafemath-core 0.10.1; the crates.io release pins 0.6.0.
-rgsaddle = { version = "2.0.0", git = "https://github.com/OmniPotentRPC/rgsaddle", rev = "88b4850e070a17d336fdd5d199d3a87b73e9dff0", default-features = false, features = ["faer"] }
-# Fixed-energy line instanton, which rgsaddle 2.0 no longer carries. 7fe2966e
-# is 0.6.0 on rgsaddle 2.0; the crates.io release holds rgsaddle 0.8.
-rginstanton = { version = "0.6.0", git = "https://github.com/lode-org/rginstanton", rev = "7fe2966e9129eb2e91ee3c5f533d4df87ba8edcb", default-features = false }
+# 1.7.0 with the chord Newton, the continuation driver and the banded
+# log-determinant, which the crates.io release 1.7.0 does not have. The patch
+# below gives rgsaddle and rginstanton the same revision.
+rgmin = { version = "1.7.0", git = "https://github.com/OmniPotentRPC/rgmin", rev = "dad6f40235b7fcd11443e5443f18dbccc9b4ad0e", default-features = false }
+rgsaddle = { version = "2.1.0", default-features = false, features = ["faer"] }
+# Fixed-energy line instanton, which rgsaddle 2 no longer carries. 61baf33c is
+# 0.6.0 on rgsaddle 2.1 and rgmin 1.7; the crates.io release holds rgsaddle 0.8.
+rginstanton = { version = "0.6.0", git = "https://github.com/lode-org/rginstanton", rev = "61baf33c4733b10d0007f07231026ddd8a84758b", default-features = false }
 # 3.9.0, with PotlibcConfig V2.
 rgpot-core = { version = "3.9.0", git = "https://github.com/OmniPotentRPC/rgpot", rev = "be682891eec99c155b0df4eedb43ee6e068355dc", default-features = false, features = ["engine"] }
 rustfft = "6.2"
@@ -64,11 +64,10 @@ rgconf = { version = "0.6", optional = true }
 [build-dependencies]
 capnpc = { version = "0.20", optional = true }
 
-# rgsaddle takes rgmin from crates.io, and rginstanton takes both. One revision
-# of each serves all crates, so their types agree and one copy is linked.
+# rgsaddle and rginstanton take rgmin from crates.io. One revision serves all
+# crates, so their types agree and one copy is linked.
 [patch.crates-io]
-rgmin = { git = "https://github.com/OmniPotentRPC/rgmin", rev = "72c6baca36f0155d529bbcf27b1d83ccfa95e0b5" }
-rgsaddle = { git = "https://github.com/OmniPotentRPC/rgsaddle", rev = "88b4850e070a17d336fdd5d199d3a87b73e9dff0" }
+rgmin = { git = "https://github.com/OmniPotentRPC/rgmin", rev = "dad6f40235b7fcd11443e5443f18dbccc9b4ad0e" }
 
 [features]
 default = []

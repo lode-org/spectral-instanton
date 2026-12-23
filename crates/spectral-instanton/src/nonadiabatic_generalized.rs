@@ -35,12 +35,13 @@ mod mat2;
 mod matrix_exponential;
 mod minimize;
 mod model;
+mod reference_element;
 mod ring;
 mod scattering;
 #[cfg(test)]
 mod tests;
 
-pub use bo_instanton::bo_instanton_1d_rate_zr;
+pub use bo_instanton::{bo_instanton_1d, bo_instanton_1d_rate_zr};
 pub use limits::{eyring_tst_rate_zr, golden_rule_analytic_rate_zr, marcus_rate_zr};
 pub use model::{GeneralizedNaModel, ZarotiadisDoubleHarmonic};
 pub use scattering::{
@@ -366,4 +367,16 @@ pub fn rpi_generalized_na_rate(
         },
     };
     lobatto_generalized_na_rate(model, beta, delta, &opts)
+}
+
+/// `exp(ln_value)`, or an error with the logarithm when it is no normal number.
+fn normal(what: &str, ln_value: f64) -> Result<f64, SiError> {
+    let value = ln_value.exp();
+    if value.is_normal() {
+        Ok(value)
+    } else {
+        Err(SiError::value(format!(
+            "{what} is exp({ln_value:.6}), outside the range of f64"
+        )))
+    }
 }

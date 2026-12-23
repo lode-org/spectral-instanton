@@ -199,8 +199,8 @@ pub use nonadiabatic_lobatto::{
     PathHessians, PathPoint, ReactantWell, RpiGoldenRate, SurfaceCalls,
 };
 pub use nonadiabatic_generalized::{
-    bo_instanton_1d_rate_zr, exact_two_channel_scattering_rate, eyring_tst_rate_zr,
-    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
+    bo_instanton_1d, bo_instanton_1d_rate_zr, exact_two_channel_scattering_rate,
+    eyring_tst_rate_zr, golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
     rpi_generalized_na_rate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
     GeneralizedNaRate, ZarotiadisDoubleHarmonic,
 };

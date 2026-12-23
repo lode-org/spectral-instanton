@@ -1,313 +1,298 @@
 //! Born--Oppenheimer instanton on the lower adiabatic surface.
+//!
+//! The instanton of a symmetric barrier runs from one turning point to the other
+//! and back. It is even around a turning point and odd around the barrier top, so
+//! a quarter of the period determines it. Among the paths with this symmetry the
+//! instanton is a minimum of the action: its unstable mode and its time shift
+//! both have another symmetry. Only the fluctuation determinant needs the whole
+//! ring.
 
-use super::dense::{dense_lu_solve, sym_eigenvalues};
-use super::element::{build_gll_element, element_reg_log_measure};
-use super::{GeneralizedNaModel, ZarotiadisDoubleHarmonic, PI};
+use super::model::Reduced;
+use super::reference_element::Element;
+use super::{normal, ZarotiadisDoubleHarmonic, PI};
+use crate::error::SiError;
+use crate::linalg;
 
-/// 1D Born--Oppenheimer instanton rate `k_BO Z_R` on the lower adiabatic surface
-/// `E_-(x) = V_bar(x) - sqrt(dV(x)^2 + Delta^2)`, computed with a folded Lobatto
-/// spectral-element half-bounce (`x_dot(0) = x_dot(B/2) = 0`), element-mean
-/// bubble regularized fluctuation determinant, and the discrete cyclic-shift zero-mode
-/// tangent norm `||dq/dt||_2`.
+/// Polynomial degree of the elements.
+const DEGREE: usize = 6;
+
+/// Smallest number of elements on a quarter of the period.
+const FEWEST_ELEMENTS: usize = 5;
+
+/// Change of `ln k` between two meshes that ends the refinement.
+const RESOLVED_RATE: f64 = 1e-6;
+
+/// Largest number of times that all elements are halved.
+const REFINEMENTS: usize = 4;
+
+/// Newton steps for one path.
+const LONGEST_SEARCH: usize = 200;
+
+/// Newton decrement of a converged path.
+const TOLERANCE: f64 = 1e-10;
+
+/// Born--Oppenheimer instanton rate `k_BO Z_R` on the lower adiabatic surface, or
+/// `None` when there is no instanton.
 ///
-/// Returns `None` when no non-trivial instanton exists (`beta |omega_ddagger| <= 2 pi`),
-/// or when `Delta` is too small for the BO surface to be physical (`Delta < 0.20`).
+/// [`bo_instanton_1d`] gives the reason.
 pub fn bo_instanton_1d_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64) -> Option<f64> {
-    let k_ho = model.mass * model.omega * model.omega;
-    if delta < 0.20 || delta >= k_ho * model.x0 * model.x0 {
-        return None;
-    }
-    // Check crossover criterion beta * hbar * |omega_ddagger| > 2 pi at x = 0.
-    // E_-''(0) = k_ho - (k_ho * x0)^2 / delta.
-    let e_dd0 = k_ho - (k_ho * model.x0).powi(2) / delta;
-    if e_dd0 >= 0.0 {
-        return None;
-    }
-    let omega_dd = (-e_dd0 / model.mass).sqrt();
-    if model.beta * model.hbar * omega_dd <= 2.0 * PI * 1.01 {
-        return None;
-    }
+    bo_instanton_1d(model, delta).ok()
+}
 
-    let adiabat_jet = |x: f64| -> (f64, f64, f64) {
-        let (v0, dv0, d2v0) = model.v0_jet(x);
-        let (v1, dv1, d2v1) = model.v1_jet(x);
-        let vb = 0.5 * (v0 + v1);
-        let dvb = 0.5 * (dv0 + dv1);
-        let d2vb = 0.5 * (d2v0 + d2v1);
-        let dv = 0.5 * (v0 - v1);
-        let ddv = 0.5 * (dv0 - dv1);
-        let d2dv = 0.5 * (d2v0 - d2v1);
-        let r = dv.hypot(delta);
-        let dr = (dv * ddv) / r;
-        let d2r = (ddv * ddv + dv * d2dv) / r - (dv * dv * ddv * ddv) / (r * r * r);
-        (vb - r, dvb - dr, d2vb - d2r)
-    };
+/// Born--Oppenheimer instanton rate `k_BO Z_R` on the lower adiabatic surface
+/// `(V_0 + V_1)/2 - sqrt((V_0 - V_1)^2/4 + Delta^2)`.
+///
+/// The mesh is graded towards the barrier top, where the surface bends over the
+/// distance `Delta / |V_0' - V_1'|`, and halved until the rate does not change.
+/// A rate therefore exists at every coupling, also where the reaction is not
+/// adiabatic.
+///
+/// # Errors
+///
+/// Input outside its range, a temperature above the crossover temperature, where
+/// no instanton exists, or a path that does not converge.
+pub fn bo_instanton_1d(model: &ZarotiadisDoubleHarmonic, delta: f64) -> Result<f64, SiError> {
+    let system = Reduced::new(model, model.beta, delta)?;
+    let surface = Adiabat { system };
+    let [barrier, _, curvature] = surface.jet(0.0);
+    let frequency = (-curvature).max(0.0).sqrt();
+    if frequency <= 2.0 * PI {
+        return Err(SiError::value(format!(
+            "no instanton: beta hbar times the barrier frequency is {frequency:.4}, not above 2 pi"
+        )));
+    }
+    // The path crosses the barrier top at most with the speed of its descent into
+    // the well.
+    let bottom = surface.jet(-model.x0 / system.length)[0];
+    let speed = (2.0 * (barrier - bottom)).sqrt();
+    let width = (0.35 / frequency).min(surface.bend() / speed);
 
-    // Discretize folded half-bounce on [0, B/2] with symmetric graded GLL elements
-    // clustered toward the avoided crossing t = B/4 so sharp cusps at small Delta
-    // remain spectrally resolved and satisfy sqrt(|W_bar|) * h << pi on every element.
-    let b_tot = model.beta * model.hbar;
-    let q_tot = 0.25 * b_tot;
-    let elems_q = 5usize;
-    let elems_half = 2 * elems_q;
-    let p = 6usize;
-    let gll = build_gll_element(p).ok()?;
-
-    let h_inner = (q_tot / (elems_q as f64))
-        .min(0.35 / omega_dd)
-        .max(1e-3 * q_tot);
-    let mut w_q = vec![q_tot / (elems_q as f64); elems_q];
-    if h_inner < 0.999 * q_tot / (elems_q as f64) {
-        let target = q_tot / h_inner;
-        let mut lo = 1.0_f64;
-        let mut hi = target.max(2.0);
-        for _ in 0..80 {
-            let mid = 0.5 * (lo + hi);
-            let mut sum = 0.0;
-            let mut pw = 1.0;
-            for _ in 0..elems_q {
-                sum += pw;
-                pw *= mid;
-            }
-            if sum < target {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+    let element = Element::new(DEGREE)?;
+    let mut lengths = quarter_mesh(width);
+    let mut before = f64::INFINITY;
+    for _ in 0..=REFINEMENTS {
+        let path = surface.quarter_path(&element, &lengths)?;
+        let ln_rate = surface.ln_rate(&element, &lengths, &path)?;
+        if (ln_rate - before).abs() < RESOLVED_RATE {
+            return normal("the rate", ln_rate - system.time.ln());
         }
-        let r = 0.5 * (lo + hi);
-        let mut pw = 1.0;
-        for j in 0..elems_q {
-            w_q[j] = h_inner * pw;
-            pw *= r;
-        }
+        before = ln_rate;
+        lengths = lengths.iter().flat_map(|h| [0.5 * h; 2]).collect();
     }
-    let mut h_half = Vec::with_capacity(elems_half);
-    for j in (0..elems_q).rev() {
-        h_half.push(w_q[j]);
-    }
-    for j in 0..elems_q {
-        h_half.push(w_q[j]);
-    }
+    Err(SiError::runtime(format!(
+        "the instanton rate still changes with {} elements on a quarter of the period",
+        lengths.len() / 2
+    )))
+}
 
-    let n_half = elems_half * p + 1;
-
-    // Initial guess: smooth cosine from -x_init to +x_init on [0, B/2].
-    let x_init = (0.65 * model.x0).min(model.x0 - 0.3);
-    let mut q = vec![0.0; n_half];
-    let mut t_start = 0.0;
-    for e in 0..elems_half {
-        let he = h_half[e];
-        for k in 0..=p {
-            let t = t_start + 0.5 * he * (gll.x[k] + 1.0);
-            q[e * p + k] = -x_init * (2.0 * PI * t / b_tot).cos();
-        }
-        t_start += he;
-    }
-
-    // Solve stationary point of folded half-action S_half(q) = sum_e [ (m/h_e) q^T Kref q + (h_e/2) sum_k w_k E_-(q_k) ]
-    // with free endpoints (Neumann x'(0) = x'(B/2) = 0) and antisymmetry pinned at midpoint q[n_half/2] = 0
-    // to eliminate the time-translation zero mode during Newton!
-    let mid_idx = n_half / 2;
-    q[mid_idx] = 0.0;
-    let free_idx: Vec<usize> = (0..n_half).filter(|&i| i != mid_idx).collect();
-    let nf = free_idx.len();
-
-    let mut converged = false;
-    for _it in 0..100 {
-        let mut grad = vec![0.0; n_half];
-        let mut hess = vec![vec![0.0; n_half]; n_half];
-        for e in 0..elems_half {
-            let off = e * p;
-            let he = h_half[e];
-            let fac = 2.0 * model.mass / he;
-            for i in 0..=p {
-                let gi = off + i;
-                let (_, dv, d2v) = adiabat_jet(q[gi]);
-                let wt = 0.5 * he * gll.w[i];
-                grad[gi] += wt * dv;
-                hess[gi][gi] += wt * d2v;
-                for j in 0..=p {
-                    let gj = off + j;
-                    let kval = fac * gll.k_ref[i][j];
-                    grad[gi] += kval * q[gj];
-                    hess[gi][gj] += kval;
-                }
-            }
-        }
-        let mut gmax = 0.0_f64;
-        let mut gf = vec![0.0; nf];
-        let mut hff = vec![vec![0.0; nf]; nf];
-        for a in 0..nf {
-            gf[a] = grad[free_idx[a]];
-            gmax = gmax.max(gf[a].abs());
-            for b in 0..nf {
-                hff[a][b] = hess[free_idx[a]][free_idx[b]];
-            }
-        }
-        if !gmax.is_finite() {
-            return None;
-        }
-        if gmax < 1e-11 {
-            converged = true;
+/// Element lengths from the turning point at time 0 to the barrier top at 1/4.
+/// They double from `width` at the barrier top.
+fn quarter_mesh(width: f64) -> Vec<f64> {
+    let longest = 0.25 / FEWEST_ELEMENTS as f64;
+    let (mut out, mut left, mut next) = (Vec::new(), 0.25, width);
+    while left > 0.0 {
+        let length = next.min(longest);
+        // The last element takes a rest that is shorter than half of it.
+        if left < 1.5 * length {
+            out.push(left);
             break;
         }
-        // Full indefinite Newton solve (bounce has 1 negative mode!).
-        let step = dense_lu_solve(&hff, &gf)?;
-        let mut alpha = 1.0;
-        let step_max = step.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
-        if step_max > 0.35 {
-            alpha = 0.35 / step_max;
-        }
-        for a in 0..nf {
-            q[free_idx[a]] -= alpha * step[a];
-        }
-        q[mid_idx] = 0.0;
+        out.push(length);
+        left -= length;
+        next *= 2.0;
     }
-    if !converged {
-        return None;
+    out.reverse();
+    out
+}
+
+/// Lower adiabatic surface in reduced units.
+struct Adiabat<'a> {
+    system: Reduced<'a>,
+}
+
+impl Adiabat<'_> {
+    /// Value, first and second derivative.
+    fn jet(&self, x: f64) -> [f64; 3] {
+        let [[v0, dv0, ddv0], [v1, dv1, ddv1]] = self.system.states(x);
+        let (gap, dgap, ddgap) = (0.5 * (v0 - v1), 0.5 * (dv0 - dv1), 0.5 * (ddv0 - ddv1));
+        let coupling = self.system.coupling;
+        let r = gap.hypot(coupling);
+        let bend = dgap * coupling / r;
+        [
+            0.5 * (v0 + v1) - r,
+            0.5 * (dv0 + dv1) - gap * dgap / r,
+            0.5 * (ddv0 + ddv1) - (bend * bend + gap * ddgap) / r,
+        ]
     }
 
-    // Check non-triviality (amplitude must exceed 0.1).
-    let amp = q.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
-    if amp < 0.1 {
-        return None;
+    /// Distance over which the two states mix at the barrier top.
+    fn bend(&self) -> f64 {
+        let [[_, dv0, _], [_, dv1, _]] = self.system.states(0.0);
+        self.system.coupling / (0.5 * (dv0 - dv1)).abs()
     }
 
-    // Unfold to full periodic ring of E_full = 2 * elems_half elements (N_ring = 2 * elems_half * p nodes).
-    let e_full = 2 * elems_half;
-    let n_ring = e_full * p;
-    let mut h_full = Vec::with_capacity(e_full);
-    h_full.extend_from_slice(&h_half);
-    h_full.extend(h_half.iter().rev().copied());
-    let mut q_ring = vec![0.0; n_ring];
-    for i in 0..n_half {
-        q_ring[i] = q[i];
-    }
-    for i in 1..(n_half - 1) {
-        q_ring[n_ring - i] = q[i];
-    }
-
-    // Compute full bounce action S_full, full ring Hessian H_ring,
-    // and element-mean regularized free measure.
-    let mut s_full = 0.0;
-    let mut h_ring = vec![vec![0.0; n_ring]; n_ring];
-    let mut log_pref_reg = 0.0;
-
-    for e in 0..e_full {
-        let he = h_full[e];
-        let mut qe = vec![0.0; p + 1];
-        for k in 0..=p {
-            qe[k] = q_ring[(e * p + k) % n_ring];
-        }
-        let mut s_kin_e = 0.0;
-        let mut s_pot_e = 0.0;
-        let fac = 2.0 * model.mass / he;
-        let mut h_bb = vec![vec![0.0; p - 1]; p - 1];
-        for i in 0..=p {
-            let gi = (e * p + i) % n_ring;
-            let (v, _, d2v) = adiabat_jet(qe[i]);
-            let wt = 0.5 * he * gll.w[i];
-            s_pot_e += wt * v;
-            h_ring[gi][gi] += wt * d2v;
-            if i >= 1 && i < p {
-                h_bb[i - 1][i - 1] += wt * d2v;
+    /// Path from the turning point to the barrier top, which minimises the action.
+    fn quarter_path(&self, element: &Element, lengths: &[f64]) -> Result<Vec<f64>, SiError> {
+        let mut path = Vec::with_capacity(lengths.len() * element.degree + 1);
+        let mut start = 0.0;
+        for h in lengths {
+            for x in &element.nodes[..element.degree] {
+                let t = start + 0.5 * h * (x + 1.0);
+                path.push(self.system.wells[0] * (2.0 * PI * t).cos());
             }
-            for j in 0..=p {
-                let gj = (e * p + j) % n_ring;
-                let kval = fac * gll.k_ref[i][j];
-                s_kin_e += 0.5 * kval * qe[i] * qe[j];
-                h_ring[gi][gj] += kval;
-                if i >= 1 && i < p && j >= 1 && j < p {
-                    h_bb[i - 1][j - 1] += kval;
+            start += h;
+        }
+        path.push(0.0);
+        let free = path.len() - 1;
+
+        let mut now = self.chain(element, lengths, &path, false);
+        let mut shift = 0.0;
+        for _ in 0..LONGEST_SEARCH {
+            let n = path.len();
+            let mut block = Vec::with_capacity(free * free);
+            for i in 0..free {
+                block.extend_from_slice(&now.hessian[i * n..i * n + free]);
+                block[i * (free + 1)] += shift * now.weights[i];
+            }
+            let Ok(factor) = linalg::factor_spd(&block, free) else {
+                shift = if shift == 0.0 { 10.0 } else { 4.0 * shift };
+                continue;
+            };
+            let step = linalg::solve_spd(&factor, &now.gradient[..free]).map_err(SiError::Spd)?;
+            let descent: f64 = step.iter().zip(&now.gradient).map(|(s, g)| s * g).sum();
+            if descent.sqrt() <= TOLERANCE && shift == 0.0 {
+                return Ok(path);
+            }
+            let largest = step.iter().fold(0.0_f64, |m, s| m.max(s.abs()));
+            let mut length = (0.1 * self.system.span() / largest).min(1.0);
+            loop {
+                let mut trial = path.clone();
+                for (x, s) in trial.iter_mut().zip(&step) {
+                    *x -= length * s;
+                }
+                let next = self.chain(element, lengths, &trial, false);
+                // Below 1e-9 the rounding error decides the comparison.
+                if descent < 1e-9 || next.action <= now.action - 1e-4 * length * descent {
+                    (path, now) = (trial, next);
+                    break;
+                }
+                length *= 0.5;
+                if length < 1e-9 {
+                    return Err(SiError::runtime(format!(
+                        "the search for the instanton stopped at decrement {:.3e}",
+                        descent.sqrt()
+                    )));
                 }
             }
+            shift = if shift > 10.0 { 0.25 * shift } else { 0.0 };
         }
-        s_full += s_kin_e + s_pot_e;
-        log_pref_reg += element_reg_log_measure(he, model.mass, model.hbar, &h_bb, &gll)?;
+        Err(SiError::runtime(format!(
+            "no instanton after {LONGEST_SEARCH} Newton steps"
+        )))
     }
 
-    // Compute the discrete cyclic-shift zero-mode tangent vector u[i] = dq/dt
-    // directly from the GLL differentiation matrix D (averaging left/right element
-    // derivatives at shared vertices). Under the path-integral coordinate measure,
-    // ||u||_2 / sqrt(det' H_ring) is an exact algebraic invariant of arbitrary mesh grading.
-    let mut u_zero = vec![0.0; n_ring];
-    let mut count = vec![0usize; n_ring];
-    for e in 0..e_full {
-        let he = h_full[e];
-        let mut qe = vec![0.0; p + 1];
-        for k in 0..=p {
-            qe[k] = q_ring[(e * p + k) % n_ring];
-        }
-        for i in 0..=p {
-            let mut dq_dxi = 0.0;
-            for j in 0..=p {
-                dq_dxi += gll.d_mat[i][j] * qe[j];
+    /// Logarithm of the rate in units of `1 / (beta hbar)`.
+    ///
+    /// The unstable mode gives half of its Gaussian integral, and `k Z_R` is
+    /// `2 Im Z / (beta hbar)`. The integral over the time shift is `beta hbar` times
+    /// the norm of the velocity in the space of the nodes. Both factors of 2 and
+    /// the period cancel.
+    fn ln_rate(&self, element: &Element, lengths: &[f64], quarter: &[f64]) -> Result<f64, SiError> {
+        let back = || lengths.iter().rev();
+        let forth = || lengths.iter();
+        let ring_lengths: Vec<f64> = forth()
+            .chain(back())
+            .chain(forth())
+            .chain(back())
+            .copied()
+            .collect();
+        let last = quarter.len() - 1;
+        let ring: Vec<f64> = (0..4 * last)
+            .map(|i| {
+                let (turn, k) = (i / last, i % last);
+                match turn {
+                    0 => quarter[k],
+                    1 => -quarter[last - k],
+                    2 => -quarter[k],
+                    _ => quarter[last - k],
+                }
+            })
+            .collect();
+        let chain = self.chain(element, &ring_lengths, &ring, true);
+        let n = ring.len();
+        let (degree, nodes) = (element.degree, element.degree + 1);
+
+        let mut velocity = vec![0.0; n];
+        let mut ln_measure = 0.0;
+        let weight: f64 = element.weights[1..degree].iter().sum();
+        for (e, h) in ring_lengths.iter().enumerate() {
+            let node = |i: usize| (e * degree + i) % n;
+            for i in 0..nodes {
+                let slope: f64 = (0..nodes)
+                    .map(|j| element.derivative[i * nodes + j] * ring[node(j)])
+                    .sum();
+                let share = if i == 0 || i == degree { 0.5 } else { 1.0 };
+                velocity[node(i)] += share * 2.0 / h * slope;
             }
-            let gi = (e * p + i) % n_ring;
-            u_zero[gi] += (2.0 / he) * dq_dxi;
-            count[gi] += 1;
+            let mean: f64 = (1..degree)
+                .map(|i| element.weights[i] * self.jet(ring[node(i)])[2])
+                .sum::<f64>()
+                / weight;
+            ln_measure += element.log_measure(*h, mean * h * h);
         }
-    }
-    for i in 0..n_ring {
-        u_zero[i] /= count[i] as f64;
-    }
-    let u_norm = u_zero.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if !(u_norm > 1e-10) {
-        return None;
-    }
-    // Verify u_zero is genuinely in the near-nullspace of H_ring.
-    let mut hu_norm2 = 0.0;
-    for i in 0..n_ring {
-        let mut s = 0.0;
-        for j in 0..n_ring {
-            s += h_ring[i][j] * u_zero[j];
+        let (ln_det, negative) = linalg::bordered_primed_logabs(&chain.hessian, n, &velocity, 1)?;
+        if negative != 1 {
+            return Err(SiError::runtime(format!(
+                "the instanton has {negative} unstable modes instead of one"
+            )));
         }
-        hu_norm2 += s * s;
-    }
-    if hu_norm2.sqrt() / u_norm > 1e-2 {
-        return None;
+        let norm = velocity.iter().map(|v| v * v).sum::<f64>().sqrt();
+        Ok(ln_measure - chain.action
+            + 0.5 * ((n - 1) as f64 * (2.0 * PI).ln() - ln_det)
+            + norm.ln())
     }
 
-    // Symmetrize H_ring and compute all eigenvalues via Jacobi.
-    let evals = sym_eigenvalues(&h_ring);
-    // Locate the zero mode (smallest |lambda|) and verify exactly 1 negative mode.
-    let mut zero_idx = 0usize;
-    let mut min_abs = f64::INFINITY;
-    for (i, &ev) in evals.iter().enumerate() {
-        if ev.abs() < min_abs {
-            min_abs = ev.abs();
-            zero_idx = i;
+    /// Action of a chain of elements with its derivatives, closed or open.
+    fn chain(&self, element: &Element, lengths: &[f64], path: &[f64], closed: bool) -> Chain {
+        let n = path.len();
+        let nodes = element.degree + 1;
+        debug_assert_eq!(n, lengths.len() * element.degree + usize::from(!closed));
+        let mut out = Chain {
+            action: 0.0,
+            gradient: vec![0.0; n],
+            hessian: vec![0.0; n * n],
+            weights: vec![0.0; n],
+        };
+        for (e, h) in lengths.iter().enumerate() {
+            let node = |i: usize| (e * element.degree + i) % n;
+            for i in 0..nodes {
+                let a = node(i);
+                out.weights[a] += 0.5 * h * element.weights[i];
+                let mut force = 0.0;
+                for j in 0..nodes {
+                    let spring = 2.0 / h * element.stiffness[i * nodes + j];
+                    force += spring * path[node(j)];
+                    out.hessian[a * n + node(j)] += spring;
+                }
+                out.action += 0.5 * path[a] * force;
+                out.gradient[a] += force;
+            }
         }
-    }
-    if min_abs > 1e-2 {
-        return None;
-    }
-    let mut neg_count = 0usize;
-    let mut log_abs_det_prime = 0.0;
-    for (i, &ev) in evals.iter().enumerate() {
-        if i == zero_idx {
-            continue;
+        for (a, (&x, w)) in path.iter().zip(&out.weights).enumerate() {
+            let [v, dv, ddv] = self.jet(x);
+            out.action += w * v;
+            out.gradient[a] += w * dv;
+            out.hessian[a * (n + 1)] += w * ddv;
         }
-        if ev < 0.0 {
-            neg_count += 1;
-        }
-        if ev.abs() < 1e-14 {
-            return None;
-        }
-        log_abs_det_prime += ev.abs().ln();
+        out
     }
-    if neg_count != 1 {
-        return None;
-    }
+}
 
-    // Analytic continuation of the single negative fluctuation mode contributes a
-    // factor of 1/2 to Im Z_ring, cancelling the factor of 2 in k Z_R = (2 / B) Im Z_ring.
-    // Dividing out the cyclic S^1 orbit length B yields the prefactor u_norm.
-    let log_rate = -s_full / model.hbar
-        + log_pref_reg
-        + 0.5 * ((n_ring - 1) as f64) * (2.0 * PI * model.hbar).ln()
-        - 0.5 * log_abs_det_prime
-        + u_norm.ln();
-    Some(log_rate.exp())
+struct Chain {
+    action: f64,
+    gradient: Vec<f64>,
+    /// Row-major.
+    hessian: Vec<f64>,
+    /// Imaginary time that belongs to every node.
+    weights: Vec<f64>,
 }

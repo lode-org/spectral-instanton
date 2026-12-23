@@ -1,25 +1,36 @@
-//! Exact two-channel scattering: Manolopoulos log-derivative propagation with
-//! Redheffer composition.
+//! Exact scattering rate of the two-channel model.
+//!
+//! The coupled equations `psi'' = W psi` are propagated as logarithmic
+//! derivatives over sectors (Manolopoulos, J. Chem. Phys. 85, 6425 (1986),
+//! doi:10.1063/1.451472). Lengths are in units of `sqrt(hbar / (m omega))` and
+//! energies in units of `hbar omega`, so `W = 2 (V - E)`.
 
 use rgsafemath_core::exact_sum_f64;
 
-use super::mat2::{add2x2, inv2x2, mul2x2, neg2x2, sub2x2};
+use super::mat2::{add2x2, inv2x2, mul2x2, neg2x2, scale2x2, sub2x2, transpose2x2, Mat2};
 use super::{GeneralizedNaModel, ZarotiadisDoubleHarmonic, PI};
 use crate::error::SiError;
+use crate::linalg;
 use crate::quad::gauss_legendre_rule;
+
+/// Largest part of the thermal integral above `u_max`.
+const LARGEST_TAIL: f64 = 1e-12;
 
 /// Options for [`exact_two_channel_scattering_rate`].
 #[derive(Debug, Clone, Copy)]
 pub struct ExactScatteringOptions {
-    /// Outer asymptotic box boundary `x_max > x0` (default `12.0`).
+    /// Distance of the outer boundaries from the crossing, in units of
+    /// `sqrt(hbar / (m omega))`. At least 6 of these units lie behind each well.
     pub x_max: f64,
-    /// Number of Manolopoulos sectors on `[-x_max, -x0]`, `[-x0, x0]`, `[x0, x_max]`.
+    /// Sectors on each side behind the wells.
     pub sectors_outer: usize,
+    /// Sectors between the wells.
     pub sectors_inner: usize,
-    /// Upper integration cutoff in `u = sqrt(E)` (default `14.0`, i.e. `E_max = 196`).
+    /// Upper end of the integral over `u = sqrt(E / (hbar omega))`.
     pub u_max: f64,
-    /// Composite Gauss--Legendre subintervals and order per subinterval in `u`.
+    /// Intervals of this integral.
     pub u_panels: usize,
+    /// Gauss--Legendre nodes in each interval.
     pub u_gl_order: usize,
 }
 
@@ -36,15 +47,87 @@ impl Default for ExactScatteringOptions {
     }
 }
 
-#[derive(Clone, Copy)]
-struct SectorLogDeriv {
-    y1: [[f64; 2]; 2],
-    y2: [[f64; 2]; 2],
-    y3: [[f64; 2]; 2],
-    y4: [[f64; 2]; 2],
+/// Model with lengths in `sqrt(hbar / (m omega))` and energies in `hbar omega`.
+struct Channels<'a> {
+    model: &'a ZarotiadisDoubleHarmonic,
+    length: f64,
+    energy: f64,
+    coupling: f64,
 }
 
-/// Redheffer star product composing adjacent sector log-derivative blocks `a` and `b`.
+impl<'a> Channels<'a> {
+    fn new(model: &'a ZarotiadisDoubleHarmonic, delta: f64) -> Self {
+        let energy = model.hbar * model.omega;
+        Self {
+            model,
+            length: (model.hbar / (model.mass * model.omega)).sqrt(),
+            energy,
+            coupling: delta / energy,
+        }
+    }
+
+    fn potentials(&self, x: f64) -> [f64; 2] {
+        let x = x * self.length;
+        [
+            self.model.v0_jet(x).0 / self.energy,
+            self.model.v1_jet(x).0 / self.energy,
+        ]
+    }
+
+    /// `W(x) = 2 (V(x) - energy)`.
+    fn wave_matrix(&self, x: f64, energy: f64) -> Mat2 {
+        let [v0, v1] = self.potentials(x);
+        let coupling = 2.0 * self.coupling;
+        [
+            [2.0 * (v0 - energy), coupling],
+            [coupling, 2.0 * (v1 - energy)],
+        ]
+    }
+
+    /// Adiabatic energies at `x`, and the states as columns.
+    fn adiabatic(&self, x: f64) -> ([f64; 2], Mat2) {
+        let [v0, v1] = self.potentials(x);
+        let half_gap = 0.5 * (v0 - v1);
+        let r = half_gap.hypot(self.coupling);
+        let (a, b) = if half_gap >= 0.0 {
+            (self.coupling, -(half_gap + r))
+        } else {
+            (r - half_gap, -self.coupling)
+        };
+        let norm = a.hypot(b);
+        let (c, s) = (a / norm, b / norm);
+        let mean = 0.5 * (v0 + v1);
+        ([mean - r, mean + r], [[c, -s], [s, c]])
+    }
+
+    /// Sector ends. The wells, where the potentials have a kink, are among them.
+    fn edges(&self, opts: &ExactScatteringOptions) -> Vec<f64> {
+        let x0 = self.model.x0 / self.length;
+        let x_max = opts.x_max.max(x0 + 6.0);
+        let mut out = vec![-x_max];
+        for (from, to, sectors) in [
+            (-x_max, -x0, opts.sectors_outer),
+            (-x0, x0, opts.sectors_inner),
+            (x0, x_max, opts.sectors_outer),
+        ] {
+            out.extend((1..=sectors).map(|i| from + (to - from) * i as f64 / sectors as f64));
+        }
+        out
+    }
+}
+
+/// Logarithmic derivatives of an interval,
+/// `-psi'(left) = y1 psi(left) + y2 psi(right)` and
+/// `psi'(right) = y3 psi(left) + y4 psi(right)`.
+#[derive(Clone, Copy)]
+struct SectorLogDeriv {
+    y1: Mat2,
+    y2: Mat2,
+    y3: Mat2,
+    y4: Mat2,
+}
+
+/// Star product of two adjacent intervals.
 fn redheffer_compose(a: SectorLogDeriv, b: SectorLogDeriv) -> Option<SectorLogDeriv> {
     let inv = inv2x2(add2x2(a.y4, b.y1))?;
     let a2_inv = mul2x2(a.y2, inv);
@@ -57,357 +140,193 @@ fn redheffer_compose(a: SectorLogDeriv, b: SectorLogDeriv) -> Option<SectorLogDe
     })
 }
 
-/// Manolopoulos (1986) improved log-derivative sector propagator on `[xa, xb]`
-/// for the 2-channel Schrodinger equation `psi'' = W(x) psi`,
-/// `W(x) = (2m / hbar^2) (V(x) - E I)`.
+/// `z coth(z)` and `z / sinh(z)` as functions of `z^2`. Negative arguments give
+/// `|z| cot(|z|)` and `|z| / sin(|z|)`.
+fn constant_wave(z2: f64) -> (f64, f64) {
+    if z2.abs() < 1e-3 {
+        (
+            1.0 + z2 * (1.0 / 3.0 - z2 * (1.0 / 45.0 - z2 * (2.0 / 945.0))),
+            1.0 - z2 * (1.0 / 6.0 - z2 * (7.0 / 360.0 - z2 * (31.0 / 15120.0))),
+        )
+    } else if z2 > 0.0 {
+        let z = z2.sqrt();
+        (z / z.tanh(), -2.0 * z * (-z).exp() / (-2.0 * z).exp_m1())
+    } else {
+        let z = (-z2).sqrt();
+        (z / z.tan(), z / z.sin())
+    }
+}
+
+/// One sector: two half sectors with the diagonal of `W` at its centre as the
+/// constant reference and Simpson weights for the rest.
 fn manolopoulos_sector(
-    model: &ZarotiadisDoubleHarmonic,
-    delta: f64,
+    channels: &Channels,
     energy: f64,
     xa: f64,
     xb: f64,
 ) -> Option<SectorLogDeriv> {
     let h = 0.5 * (xb - xa);
-    let xm = 0.5 * (xa + xb);
-    let pref = 2.0 * model.mass / (model.hbar * model.hbar);
-
-    let w_at = |x: f64| -> [[f64; 2]; 2] {
-        let v0 = model.v0_jet(x).0;
-        let v1 = model.v1_jet(x).0;
-        [
-            [pref * (v0 - energy), pref * delta],
-            [pref * delta, pref * (v1 - energy)],
-        ]
-    };
-
-    let wa = w_at(xa);
-    let wm = w_at(xm);
-    let wb = w_at(xb);
-
-    // Reference constant matrix = diagonal part of W(xm).
-    let mut y1 = [[0.0; 2]; 2];
-    let mut y2 = [[0.0; 2]; 2];
+    let centre = channels.wave_matrix(0.5 * (xa + xb), energy);
+    let mut own = [[0.0; 2]; 2];
+    let mut cross = [[0.0; 2]; 2];
     for c in 0..2 {
-        let p2 = wm[c][c];
-        if p2 > 1e-12 {
-            let p = p2.sqrt();
-            let ph = p * h;
-            let coth = if ph > 25.0 {
-                1.0
-            } else {
-                ph.cosh() / ph.sinh()
-            };
-            let csch = if ph > 300.0 { 0.0 } else { 1.0 / ph.sinh() };
-            y1[c][c] = p * coth;
-            y2[c][c] = p * csch;
-        } else if p2 < -1e-12 {
-            let p = (-p2).sqrt();
-            let ph = p * h;
-            y1[c][c] = p / ph.tan();
-            y2[c][c] = p / ph.sin();
-        } else {
-            y1[c][c] = 1.0 / h + p2 * h / 3.0;
-            y2[c][c] = 1.0 / h - p2 * h / 6.0;
-        }
+        let (diagonal, off) = constant_wave(centre[c][c] * h * h);
+        own[c][c] = diagonal / h;
+        cross[c][c] = -off / h;
     }
-    let y4 = y1;
-    let y3 = y2;
-
-    // Residual potentials Q = W - diag(W_m) at endpoints and midpoint.
-    let q_res = |w: [[f64; 2]; 2]| -> [[f64; 2]; 2] {
-        [[w[0][0] - wm[0][0], w[0][1]], [w[1][0], w[1][1] - wm[1][1]]]
+    let rest = |x: f64| {
+        let mut q = channels.wave_matrix(x, energy);
+        for c in 0..2 {
+            q[c][c] -= centre[c][c];
+        }
+        q
     };
-    let qa = q_res(wa);
-    let qm = q_res(wm);
-    let qb = q_res(wb);
-
-    // Half-sector Simpson / Manolopoulos quadrature weights:
-    // Q_c(xm) = (I - (h^2/6) Q_m)^{-1} Q_m
-    let eye = [[1.0, 0.0], [0.0, 1.0]];
-    let scale_m = h * h / 6.0;
-    let inv_m = inv2x2([
-        [eye[0][0] - scale_m * qm[0][0], -scale_m * qm[0][1]],
-        [-scale_m * qm[1][0], eye[1][1] - scale_m * qm[1][1]],
-    ])?;
-    let qc = mul2x2(inv_m, qm);
-
-    let scale_end = h / 3.0;
-    let scale_mid = (2.0 * h) / 3.0;
-
-    let half_left = SectorLogDeriv {
-        y1: add2x2(
-            y1,
-            [
-                [scale_end * qa[0][0], scale_end * qa[0][1]],
-                [scale_end * qa[1][0], scale_end * qa[1][1]],
-            ],
-        ),
-        y2,
-        y3,
-        y4: add2x2(
-            y4,
-            [
-                [scale_mid * qc[0][0], scale_mid * qc[0][1]],
-                [scale_mid * qc[1][0], scale_mid * qc[1][1]],
-            ],
-        ),
+    let end = |x: f64| add2x2(own, scale2x2(h / 3.0, rest(x)));
+    let coupling = [[0.0, centre[0][1]], [centre[1][0], 0.0]];
+    let identity = [[1.0, 0.0], [0.0, 1.0]];
+    let inverse = inv2x2(sub2x2(identity, scale2x2(h * h / 6.0, coupling)))?;
+    let middle = add2x2(own, scale2x2(2.0 * h / 3.0, mul2x2(inverse, coupling)));
+    let left = SectorLogDeriv {
+        y1: end(xa),
+        y2: cross,
+        y3: cross,
+        y4: middle,
     };
-    let half_right = SectorLogDeriv {
-        y1: add2x2(
-            y1,
-            [
-                [scale_mid * qc[0][0], scale_mid * qc[0][1]],
-                [scale_mid * qc[1][0], scale_mid * qc[1][1]],
-            ],
-        ),
-        y2,
-        y3,
-        y4: add2x2(
-            y4,
-            [
-                [scale_end * qb[0][0], scale_end * qb[0][1]],
-                [scale_end * qb[1][0], scale_end * qb[1][1]],
-            ],
-        ),
+    let right = SectorLogDeriv {
+        y1: middle,
+        y2: cross,
+        y3: cross,
+        y4: end(xb),
     };
-
-    redheffer_compose(half_left, half_right)
+    redheffer_compose(left, right)
 }
 
-/// Cumulative reaction probability `N(E)` at scattering energy `E > 0` for the
-/// 2-channel double-harmonic model using Manolopoulos log-derivative propagation.
+/// Cumulative reaction probability at the scattering energy `energy`.
+///
+/// It is zero at energies that are not positive, where no channel is open.
 pub fn two_channel_cumulative_reaction_prob(
     model: &ZarotiadisDoubleHarmonic,
     delta: f64,
     energy: f64,
     opts: &ExactScatteringOptions,
 ) -> Result<f64, SiError> {
+    let channels = Channels::new(model, delta);
+    reaction_probability(&channels, energy / channels.energy, &channels.edges(opts))
+}
+
+fn reaction_probability(channels: &Channels, energy: f64, edges: &[f64]) -> Result<f64, SiError> {
     if !(energy > 0.0) {
         return Ok(0.0);
     }
-    let x_max = opts.x_max.max(model.x0 + 6.0);
-    // Pin sector edges strictly on -x0 and +x0 so C^1 potential kinks never sit inside a sector.
-    let mut edges = Vec::with_capacity(2 * opts.sectors_outer + opts.sectors_inner + 1);
-    for i in 0..opts.sectors_outer {
-        edges.push(-x_max + (-model.x0 + x_max) * (i as f64) / (opts.sectors_outer as f64));
+    let singular = || SiError::runtime("a sector of the scattering problem is singular");
+    let mut total: Option<SectorLogDeriv> = None;
+    for w in edges.windows(2) {
+        let sector = manolopoulos_sector(channels, energy, w[0], w[1]).ok_or_else(singular)?;
+        total = Some(match total {
+            Some(before) => redheffer_compose(before, sector).ok_or_else(singular)?,
+            None => sector,
+        });
     }
-    for i in 0..opts.sectors_inner {
-        edges.push(-model.x0 + (2.0 * model.x0) * (i as f64) / (opts.sectors_inner as f64));
-    }
-    for i in 0..=opts.sectors_outer {
-        edges.push(model.x0 + (x_max - model.x0) * (i as f64) / (opts.sectors_outer as f64));
-    }
+    let total = total.ok_or_else(|| SiError::value("the scattering problem needs a sector"))?;
 
-    let mut total = manolopoulos_sector(model, delta, energy, edges[0], edges[1])
-        .ok_or_else(|| SiError::runtime("Manolopoulos initial sector singular"))?;
-    for w in edges.windows(2).skip(1) {
-        let sec = manolopoulos_sector(model, delta, energy, w[0], w[1])
-            .ok_or_else(|| SiError::runtime("Manolopoulos sector singular"))?;
-        total = redheffer_compose(total, sec)
-            .ok_or_else(|| SiError::runtime("Redheffer composition singular"))?;
-    }
+    // In the adiabatic states at the two ends a channel is a plane wave when it is
+    // open, and decays outwards when it is closed. With an incoming wave of
+    // amplitude 1 from the left in channel l, the outgoing amplitudes a and b obey
+    //   (y1 + z_left) a + y2 b  = -(y1 + i k_left) e_l,
+    //   y3 a + (y4 + z_right) b = -y3 e_l,
+    // with z = -i k for an open and z = kappa for a closed channel.
+    let (e_left, q_left) = channels.adiabatic(edges[0]);
+    let (e_right, q_right) = channels.adiabatic(edges[edges.len() - 1]);
+    let turn = |a: &Mat2, y: Mat2, b: &Mat2| mul2x2(mul2x2(transpose2x2(*a), y), *b);
+    let blocks = [
+        [
+            turn(&q_left, total.y1, &q_left),
+            turn(&q_left, total.y2, &q_right),
+        ],
+        [
+            turn(&q_right, total.y3, &q_left),
+            turn(&q_right, total.y4, &q_right),
+        ],
+    ];
+    let k2 = [
+        2.0 * (energy - e_left[0]),
+        2.0 * (energy - e_left[1]),
+        2.0 * (energy - e_right[0]),
+        2.0 * (energy - e_right[1]),
+    ];
 
-    // Asymptotic channel wavevectors at left (-x_max) and right (+x_max) boundaries.
-    // Diagonalize V(-x_max) and V(+x_max) to match exact open/closed asymptotic eigenchannels.
-    let asymp_eig = |x: f64| -> ([[f64; 2]; 2], [f64; 2]) {
-        let v0 = model.v0_jet(x).0;
-        let v1 = model.v1_jet(x).0;
-        let vbar = 0.5 * (v0 + v1);
-        let dv = 0.5 * (v0 - v1);
-        let r = dv.hypot(delta);
-        let (c, s) = if r < 1e-15 {
-            (1.0, 0.0)
-        } else if dv >= 0.0 {
-            let nrm = delta.hypot(dv + r);
-            (delta / nrm, -(dv + r) / nrm)
-        } else {
-            let nrm = (r - dv).hypot(delta);
-            ((r - dv) / nrm, -delta / nrm)
-        };
-        // Columns of Q are eigenvectors for lam0 = vbar - r, lam1 = vbar + r.
-        let q = [[c, -s], [s, c]];
-        (q, [vbar - r, vbar + r])
-    };
-
-    let (ql, el) = asymp_eig(-x_max);
-    let (qr, er) = asymp_eig(x_max);
-    let pref = 2.0 * model.mass / (model.hbar * model.hbar);
-
-    // Transform log-derivative block Y = [[Y1, Y2], [Y3, Y4]] into asymptotic eigenbases:
-    //   Yt1 = QL^T Y1 QL, Yt2 = QL^T Y2 QR, Yt3 = QR^T Y3 QL, Yt4 = QR^T Y4 QR.
-    let qlt = [[ql[0][0], ql[1][0]], [ql[0][1], ql[1][1]]];
-    let qrt = [[qr[0][0], qr[1][0]], [qr[0][1], qr[1][1]]];
-    let yt1 = mul2x2(mul2x2(qlt, total.y1), ql);
-    let yt2 = mul2x2(mul2x2(qlt, total.y2), qr);
-    let yt3 = mul2x2(mul2x2(qrt, total.y3), ql);
-    let yt4 = mul2x2(mul2x2(qrt, total.y4), qr);
-
-    // Build 4x4 complex linear system for outgoing amplitudes on open channels and
-    // evanescent decay on closed channels:
-    // At left:  psi_L = A_in + A_out,   psi_L' = i k_L A_in - i k_L A_out  (open)
-    //           psi_L = A_out,          psi_L' = +kappa_L A_out            (closed, decay as x -> -inf)
-    // At right: psi_R = B_out,          psi_R' = +i k_R B_out              (open, outgoing +x)
-    //           psi_R = B_out,          psi_R' = -kappa_R B_out            (closed, decay as x -> +inf)
-    // Log-derivative relation:
-    //   [ -psi_L' ]   [ Yt1  Yt2 ] [ psi_L ]
-    //   [ +psi_R' ] = [ Yt3  Yt4 ] [ psi_R ]
-    // Check signs! For free particle psi(x) = a e^{ikx} + b e^{-ikx}:
-    //   Manolopoulos convention: Y1 = psi'(xa)/psi(xa) when psi(xb)=0 => for psi = sin(k(xb-x)),
-    //   psi'(xa) = -k cos(k L), so -psi'(xa)/psi(xa) = +k cot(k L) = Y1!
-    //   And psi'(xb) = -k, so +psi'(xb)/psi(xa) = -k csc(k L) = -Y2 (Wait: Manolopoulos defines
-    // Redheffer composition with -u_a' = Y1 u_a + Y2 u_b, +u_b' = Y3 u_a + Y4 u_b
-    // preserves the negative off-diagonal sign (y2, y3 < 0) across arbitrary sector chaining.
-
-    // Complex 4x4 system: (Y_tot - D_out) [A_out; B_out] = (D_in - Y_tot_L) A_in
-    // Row 0..2 (left):  (Yt1 - i k_L) A_out + Yt2 B_out = -(Yt1 + i k_L) A_in (open)
-    //                   (Yt1 + kappa_L) A_out + Yt2 B_out = 0                  (closed)
-    // Row 2..4 (right): Yt3 A_out + (Yt4 - i k_R) B_out = -Yt3 A_in            (open)
-    //                   Yt3 A_out + (Yt4 + kappa_R) B_out = -Yt3 A_in          (closed)
-    let mut k_left = [0.0; 2];
-    let mut open_left = [false; 2];
-    let mut k_right = [0.0; 2];
-    let mut open_right = [false; 2];
-    let mut zl = [(0.0, 0.0); 2];
-    let mut zr = [(0.0, 0.0); 2];
-    for c in 0..2 {
-        let dl = pref * (energy - el[c]);
-        if dl > 1e-15 {
-            open_left[c] = true;
-            k_left[c] = dl.sqrt();
-            zl[c] = (0.0, -k_left[c]); // -i k_L
-        } else {
-            zl[c] = ((-dl).max(0.0).sqrt(), 0.0); // +kappa_L
-        }
-        let dr = pref * (energy - er[c]);
-        if dr > 1e-15 {
-            open_right[c] = true;
-            k_right[c] = dr.sqrt();
-            zr[c] = (0.0, -k_right[c]); // -i k_R
-        } else {
-            zr[c] = ((-dr).max(0.0).sqrt(), 0.0); // +kappa_R
-        }
-    }
-
-    // Build 4x4 complex matrix M = [[Yt1 + diag(zl), Yt2], [Yt3, Yt4 + diag(zr)]].
-    let mut mat = [[(0.0_f64, 0.0_f64); 4]; 4];
-    for i in 0..2 {
-        for j in 0..2 {
-            mat[i][j] = (yt1[i][j], 0.0);
-            mat[i][2 + j] = (yt2[i][j], 0.0);
-            mat[2 + i][j] = (yt3[i][j], 0.0);
-            mat[2 + i][2 + j] = (yt4[i][j], 0.0);
-        }
-        mat[i][i].0 += zl[i].0;
-        mat[i][i].1 += zl[i].1;
-        mat[2 + i][2 + i].0 += zr[i].0;
-        mat[2 + i][2 + i].1 += zr[i].1;
-    }
-
-    // Sum transmission |t_{r, l}|^2 * (k_r / k_l) over all open left -> open right channels.
-    let mut crp = 0.0;
-    for l in 0..2 {
-        if !open_left[l] {
-            continue;
-        }
-        let mut rhs = [(0.0, 0.0); 4];
-        for i in 0..2 {
-            rhs[i] = (-yt1[i][l], 0.0);
-            rhs[2 + i] = (-yt3[i][l], 0.0);
-        }
-        rhs[l].1 -= k_left[l]; // -(Yt1 + i k_L)
-        let sol = solve_complex_4x4(mat, rhs)?;
-        for r in 0..2 {
-            if !open_right[r] {
-                continue;
+    // Real form of the complex equations: real parts first, then imaginary parts.
+    const N: usize = 4;
+    let mut matrix = [0.0; 4 * N * N];
+    let mut incoming = [0.0; 2 * N * 2];
+    for i in 0..N {
+        for j in 0..N {
+            let y = blocks[i / 2][j / 2][i % 2][j % 2];
+            matrix[i * 2 * N + j] = y;
+            matrix[(N + i) * 2 * N + N + j] = y;
+            if j < 2 {
+                incoming[i * 2 + j] = -y;
             }
-            let b = sol[2 + r];
-            let prob = (b.0 * b.0 + b.1 * b.1) * (k_right[r] / k_left[l]);
-            crp += prob;
+        }
+        let k = k2[i].abs().sqrt();
+        if k2[i] > 0.0 {
+            matrix[i * 2 * N + N + i] += k;
+            matrix[(N + i) * 2 * N + i] -= k;
+            if i < 2 {
+                incoming[(N + i) * 2 + i] -= k;
+            }
+        } else {
+            matrix[i * 2 * N + i] += k;
+            matrix[(N + i) * 2 * N + N + i] += k;
         }
     }
-    Ok(crp)
+    let outgoing = linalg::solve_columns(&matrix, 2 * N, &incoming, 2)?;
+    let mut probability = 0.0;
+    for l in (0..2).filter(|&l| k2[l] > 0.0) {
+        for r in (2..4).filter(|&r| k2[r] > 0.0) {
+            let (re, im) = (outgoing[r * 2 + l], outgoing[(N + r) * 2 + l]);
+            probability += (re * re + im * im) * (k2[r] / k2[l]).sqrt();
+        }
+    }
+    Ok(probability)
 }
 
-fn solve_complex_4x4(
-    mut a: [[(f64, f64); 4]; 4],
-    mut b: [(f64, f64); 4],
-) -> Result<[(f64, f64); 4], SiError> {
-    let cmul = |x: (f64, f64), y: (f64, f64)| (x.0 * y.0 - x.1 * y.1, x.0 * y.1 + x.1 * y.0);
-    let cdiv = |x: (f64, f64), y: (f64, f64)| {
-        let d = y.0 * y.0 + y.1 * y.1;
-        ((x.0 * y.0 + x.1 * y.1) / d, (x.1 * y.0 - x.0 * y.1) / d)
-    };
-    let cnorm2 = |x: (f64, f64)| x.0 * x.0 + x.1 * x.1;
-
-    for col in 0..4 {
-        let mut piv = col;
-        let mut best = cnorm2(a[col][col]);
-        for row in (col + 1)..4 {
-            let n2 = cnorm2(a[row][col]);
-            if n2 > best {
-                best = n2;
-                piv = row;
-            }
-        }
-        if best < 1e-300 || !best.is_finite() {
-            return Err(SiError::runtime("complex 4x4 scattering solve singular"));
-        }
-        if piv != col {
-            a.swap(col, piv);
-            b.swap(col, piv);
-        }
-        let diag = a[col][col];
-        for row in (col + 1)..4 {
-            let f = cdiv(a[row][col], diag);
-            for k in col..4 {
-                let prod = cmul(f, a[col][k]);
-                a[row][k].0 -= prod.0;
-                a[row][k].1 -= prod.1;
-            }
-            let pb = cmul(f, b[col]);
-            b[row].0 -= pb.0;
-            b[row].1 -= pb.1;
-        }
-    }
-    let mut x = [(0.0, 0.0); 4];
-    for i in (0..4).rev() {
-        let mut s = b[i];
-        for j in (i + 1)..4 {
-            let prod = cmul(a[i][j], x[j]);
-            s.0 -= prod.0;
-            s.1 -= prod.1;
-        }
-        x[i] = cdiv(s, a[i][i]);
-    }
-    Ok(x)
-}
-
-/// Exact quantum mechanical thermal rate `k_QM Z_R = (1 / (2 pi hbar)) int_0^inf e^{-beta E} N(E) dE`
-/// using the substitution `E = u^2`, `dE = 2 u du` on `[0, u_max]`.
+/// Exact thermal rate `k Z_R = int_0^inf exp(-beta E) N(E) dE / (2 pi hbar)`.
+///
+/// # Errors
+///
+/// A singular sector, or a cutoff `u_max` that leaves out more than `1e-12` of the
+/// integral. At most two channels are open on each side, so `N(E) <= 2` bounds the
+/// part above the cutoff.
 pub fn exact_two_channel_scattering_rate(
     model: &ZarotiadisDoubleHarmonic,
     delta: f64,
     opts: &ExactScatteringOptions,
 ) -> Result<f64, SiError> {
-    let gl = gauss_legendre_rule(opts.u_gl_order)?;
-    let du = opts.u_max / (opts.u_panels as f64);
+    let channels = Channels::new(model, delta);
+    let edges = channels.edges(opts);
+    let beta = model.beta * channels.energy;
+    let rule = gauss_legendre_rule(opts.u_gl_order)?;
+    let half = 0.5 * opts.u_max / opts.u_panels as f64;
     let mut terms = Vec::with_capacity(opts.u_panels * opts.u_gl_order);
-    for p in 0..opts.u_panels {
-        let ua = (p as f64) * du;
-        let ub = ua + du;
-        let mid = 0.5 * (ua + ub);
-        let half = 0.5 * (ub - ua);
-        for k in 0..opts.u_gl_order {
-            let u = mid + half * gl.nodes[k];
-            let e = u * u;
-            let bolt = (-model.beta * e).exp();
-            if bolt < 1e-300 {
-                continue;
+    for panel in 0..opts.u_panels {
+        let centre = (2 * panel + 1) as f64 * half;
+        for (x, w) in rule.nodes.iter().zip(&rule.weights) {
+            let u = centre + half * x;
+            let weight = 2.0 * half * w * u * (-beta * u * u).exp();
+            if weight > 0.0 {
+                terms.push(weight * reaction_probability(&channels, u * u, &edges)?);
             }
-            let crp = two_channel_cumulative_reaction_prob(model, delta, e, opts)?;
-            let w_u = half * gl.weights[k];
-            terms.push(w_u * 2.0 * u * bolt * crp);
         }
     }
-    Ok(exact_sum_f64(&terms) / (2.0 * PI * model.hbar))
+    let integral = exact_sum_f64(&terms);
+    let tail = 2.0 * (-beta * opts.u_max * opts.u_max).exp() / beta;
+    if !(tail <= LARGEST_TAIL * integral) {
+        return Err(SiError::value(format!(
+            "u_max = {} leaves out up to {:.1e} of the thermal integral",
+            opts.u_max,
+            tail / integral
+        )));
+    }
+    Ok(integral * model.omega / (2.0 * PI))
 }

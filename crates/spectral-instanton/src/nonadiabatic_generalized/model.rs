@@ -1,5 +1,7 @@
 //! Diabatic two-state models.
 
+use crate::error::SiError;
+
 /// 1D two-state diabatic model for generalized nonadiabatic instanton rates.
 pub trait GeneralizedNaModel {
     /// Diabatic reactant potential and derivatives `(V_0(x), V_0'(x), V_0''(x))`.
@@ -92,5 +94,85 @@ impl GeneralizedNaModel for ZarotiadisDoubleHarmonic {
 
     fn is_symmetric(&self) -> bool {
         true
+    }
+}
+
+/// A model in units with `m = hbar = beta hbar = 1`.
+///
+/// The length unit is `hbar sqrt(beta / m)`, the energy unit `1 / beta` and the
+/// time unit `beta hbar`. Every tolerance of the solver is a pure number here,
+/// so a change of the units of the model changes no decision.
+#[derive(Clone, Copy)]
+pub(super) struct Reduced<'a> {
+    model: &'a dyn GeneralizedNaModel,
+    beta: f64,
+    /// Length unit in the units of the model.
+    pub(super) length: f64,
+    /// Time unit `beta hbar` in the units of the model.
+    pub(super) time: f64,
+    /// Electronic coupling `beta Delta`.
+    pub(super) coupling: f64,
+    /// Guesses for the reactant and the product well.
+    pub(super) wells: [f64; 2],
+}
+
+impl<'a> Reduced<'a> {
+    pub(super) fn new(
+        model: &'a dyn GeneralizedNaModel,
+        beta: f64,
+        delta: f64,
+    ) -> Result<Self, SiError> {
+        let positive = |value: f64| value > 0.0 && value.is_finite();
+        for (name, value) in [
+            ("beta", beta),
+            ("delta", delta),
+            ("the mass", model.mass()),
+            ("hbar", model.hbar()),
+        ] {
+            if !positive(value) {
+                return Err(SiError::value(format!(
+                    "{name} must be positive and finite, found {value}"
+                )));
+            }
+        }
+        let length = model.hbar() * (beta / model.mass()).sqrt();
+        let wells = [
+            model.x_reactant_guess() / length,
+            model.x_product_guess() / length,
+        ];
+        if !(wells[0] < wells[1]) || wells.iter().any(|x| !x.is_finite()) {
+            return Err(SiError::value(
+                "the reactant guess must lie on the left of the product guess",
+            ));
+        }
+        Ok(Self {
+            model,
+            beta,
+            length,
+            time: beta * model.hbar(),
+            coupling: beta * delta,
+            wells,
+        })
+    }
+
+    /// Value, first and second derivative of both diabatic potentials.
+    pub(super) fn states(&self, x: f64) -> [[f64; 3]; 2] {
+        let scale = |(v, dv, ddv): (f64, f64, f64)| {
+            [
+                self.beta * v,
+                self.beta * self.length * dv,
+                self.beta * self.length * self.length * ddv,
+            ]
+        };
+        let position = self.length * x;
+        [
+            scale(self.model.v0_jet(position)),
+            scale(self.model.v1_jet(position)),
+        ]
+    }
+
+    /// Distance between the two well guesses, the length scale of a path.
+    pub(super) fn span(&self) -> f64 {
+        self.wells[1] - self.wells[0]
     }
 }

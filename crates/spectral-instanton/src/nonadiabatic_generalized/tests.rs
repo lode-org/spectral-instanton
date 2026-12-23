@@ -1,4 +1,6 @@
+mod bo_instanton;
 mod limits;
+mod scattering;
 
 use super::branches::{BranchKind, BranchSpec};
 use super::dense::{cholesky_decomp, cholesky_logdet};
@@ -6,6 +8,21 @@ use super::element::{build_gll_element, element_reg_log_measure};
 use super::matrix_exponential::{mat_exp_2x2_jet, MatExp2x2Jet};
 use super::ring::{eval_ring, EvalCounts};
 use super::*;
+
+/// The model in other units of time and energy. The unit of length is the same.
+fn other_units(
+    model: &ZarotiadisDoubleHarmonic,
+    time: f64,
+    energy: f64,
+) -> ZarotiadisDoubleHarmonic {
+    ZarotiadisDoubleHarmonic {
+        hbar: model.hbar * energy * time,
+        mass: model.mass * energy * time * time,
+        omega: model.omega / time,
+        x0: model.x0,
+        beta: model.beta / energy,
+    }
+}
 
 #[test]
 fn mat_exp_2x2_derivatives_match_finite_difference() {
@@ -108,20 +125,6 @@ fn regularized_four_panel_harmonic_partition_function_is_exact() {
 }
 
 #[test]
-fn exact_two_channel_scattering_matches_zarotiadis_table1() {
-    let m = ZarotiadisDoubleHarmonic::paper_default();
-    let opts = ExactScatteringOptions::default();
-    for &(delta, expected) in &[(1e-4, 1.95e-22), (0.25, 1.25e-15), (3.0, 1.12e-11)] {
-        let rate = exact_two_channel_scattering_rate(&m, delta, &opts).unwrap();
-        let ratio = rate / expected;
-        assert!(
-            (ratio - 1.0).abs() < 0.03,
-            "Delta={delta}: QM rate={rate:.4e} vs Table I {expected:.2e} (ratio={ratio:.4})"
-        );
-    }
-}
-
-#[test]
 fn lobatto_generalized_na_matches_zarotiadis_table1_across_regimes() {
     let m = ZarotiadisDoubleHarmonic::paper_default();
     let opts = GeneralizedLobattoOptions::default(); // 2 elems/panel, degree 5 (40 nodes)
@@ -155,32 +158,6 @@ fn lobatto_generalized_na_matches_zarotiadis_table1_across_regimes() {
         gr_res.rate_zr,
         gr_exact
     );
-}
-
-#[test]
-fn bo_instanton_1d_matches_zarotiadis_table1() {
-    let m = ZarotiadisDoubleHarmonic::paper_default();
-    // Exact continuum 1D BO instanton rates (Miller 1975 / Richardson 2016 periodic-orbit
-    // integral k_BO Z_R = (2 pi hbar (-dT/dE))^{-1/2} exp(-S/hbar)).
-    // At Delta = 0.5, 1.5, 3.0 these match Zarotiadis et al. (2025) Table I (1.05e-13,
-    // 3.99e-13, 1.72e-11) to < 0.4%; at Delta = 0.25 the sharp avoided-crossing cusp
-    // (E_-''(0) = -63) causes N = 300 uniform RPI to overshoot the continuum limit
-    // (9.02e-14 vs Table I 1.06e-13), whereas the graded GLL bounce recovers the
-    // continuum limit to < 0.5%.
-    for &(delta, exact_bo) in &[
-        (0.25, 9.0158e-14),
-        (0.5, 1.0489e-13),
-        (1.5, 3.9784e-13),
-        (3.0, 1.7142e-11),
-    ] {
-        let k_bo = bo_instanton_1d_rate_zr(&m, delta)
-            .unwrap_or_else(|| panic!("BO instanton missing at Delta={delta}"));
-        let ratio = k_bo / exact_bo;
-        assert!(
-            (ratio - 1.0).abs() < 0.02,
-            "BO Delta={delta}: {k_bo:.4e} vs exact continuum {exact_bo:.4e} (ratio={ratio:.4})"
-        );
-    }
 }
 
 #[test]

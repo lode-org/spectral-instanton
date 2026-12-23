@@ -1333,9 +1333,8 @@ pub fn lu_logabs(a: &[f64], n: usize) -> Result<f64, SiError> {
 /// both the determinant and inertia without selecting or cutting a singular
 /// value.
 ///
-/// The solver eliminates the same matrix in a band. This is the dense
-/// factorization its tests compare against.
-#[cfg(test)]
+/// The orbit solver eliminates the same matrix in a band, and its tests compare
+/// against this dense factorization.
 pub fn bordered_primed_logabs(
     h: &[f64],
     n: usize,

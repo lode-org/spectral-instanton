@@ -221,78 +221,93 @@ fn split_nodes(elements: usize, split: usize, nodes: &[f64]) -> Vec<(usize, f64)
     refined
 }
 
-/// Determinant of the fluctuations about the path `z` at fixed `tau`.
+/// Elements of the determinant, each element of the path in equal parts.
 ///
-/// The path is continuous in the panel time, so the determinant has its own
-/// mesh. Each element is split until its length times the stiffest frequency is
-/// below `dtn_max_phase` and below [`resolved_phase`], because a polynomial cannot
-/// represent a transfer `omega / sinh(omega h)` that is far below one.
-/// `orbit_hessians` are the Hessians at the quadrature nodes of the path itself.
+/// The path is continuous in the panel time, so the determinant has its own mesh.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SweepMesh {
+    /// Elements of the path on each panel.
+    pub elements: [usize; 2],
+    /// Equal parts of each of them.
+    pub parts: [usize; 2],
+    pub degree: usize,
+    /// Quadrature nodes of an element beyond `degree + 1`.
+    pub extra_nodes: usize,
+}
+
+impl SweepMesh {
+    /// Parts whose length times the stiffest frequency is below `dtn_max_phase` and
+    /// below [`resolved_phase`], because a polynomial cannot represent a transfer
+    /// `omega / sinh(omega h)` that is far below one. `hessians` are those at the
+    /// quadrature nodes of a path of the signed half `durations`.
+    pub fn new(
+        elements: [usize; 2],
+        durations: [f64; 2],
+        masses: &[f64],
+        hessians: &[Vec<Vec<f64>>; 2],
+        path_degree: usize,
+        options: &LobattoGoldenOptions,
+    ) -> Result<Self, SiError> {
+        let degree = options.dtn_degree.unwrap_or(path_degree.max(8));
+        let largest_phase = options.dtn_max_phase.min(resolved_phase(degree));
+        let mut parts = [1; 2];
+        for alpha in 0..2 {
+            let length = durations[alpha].abs() / elements[alpha] as f64;
+            let phase = length * stiffest_frequency(&hessians[alpha], masses)?;
+            parts[alpha] = (phase / largest_phase).ceil().max(1.0) as usize;
+        }
+        Ok(Self {
+            elements,
+            parts,
+            degree,
+            extra_nodes: options.extra_quad_nodes.max(3),
+        })
+    }
+}
+
+/// Determinant of the fluctuations about a path at fixed `tau`.
+///
+/// The path is given by its `hop`, the signed half `durations` and the Cartesian
+/// Hessians along it. `hessians(alpha, nodes)` are those of one panel at points
+/// `(element, xi)` of the elements of the path.
 ///
 /// Refused with [`GoldenRefusal::OrbitIndex`] unless every fluctuation is
 /// stable. Together with a maximum of the action in `tau` this is sufficient for
 /// the leading golden-rule instanton, but not necessary.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
-    pair: &mut DiabaticPair<R, P>,
-    mesh: &PanelMesh,
-    z: &[f64],
-    samples: &OrbitSamples,
-    options: &LobattoGoldenOptions,
-    curvature: Curvature<'_>,
-    orbit_hessians: &[Vec<Vec<f64>>; 2],
-    calls: &mut SurfaceCalls,
+pub(super) fn sweep_path(
+    mesh: &SweepMesh,
+    hop: &[f64],
+    durations: [f64; 2],
+    masses: &[f64],
+    free: bool,
+    hessians: &mut dyn FnMut(usize, &[(usize, f64)]) -> Result<Vec<Vec<f64>>, SiError>,
 ) -> Result<DtnTwoPanelResult, SiError> {
-    let masses = pair.masses.clone();
-    let d = mesh.layout.dim;
-    let durations = mesh.half_durations(z, pair.period);
-    let degree = options.dtn_degree.unwrap_or(mesh.element.degree.max(8));
+    let d = masses.len();
     let element = ReferenceElement::new(
-        degree,
-        degree.saturating_add(1 + options.extra_quad_nodes.max(3)),
+        mesh.degree,
+        mesh.degree.saturating_add(1 + mesh.extra_nodes),
     )?;
-    let largest_phase = options.dtn_max_phase.min(resolved_phase(degree));
     let mut elements = [0; 2];
     let mut sweeps = Vec::with_capacity(2);
     for alpha in 0..2 {
-        let count = mesh.layout.elements[alpha];
+        let (count, split) = (mesh.elements[alpha], mesh.parts[alpha]);
+        elements[alpha] = count * split;
         let length = durations[alpha] / count as f64;
-        let phase = length.abs() * stiffest_frequency(&orbit_hessians[alpha], &masses)?;
-        let split = (phase / largest_phase).ceil().max(1.0) as usize;
-        let nodes = split_nodes(count, split, &element.nodes);
-        let refined;
-        let hessians = if nodes == mesh.nodes(alpha) {
-            &orbit_hessians[alpha]
-        } else {
-            refined = nodal_hessians(
-                pair,
-                mesh,
-                z,
-                samples,
-                alpha,
-                &nodes,
-                curvature,
-                options.free_cartesian,
-                calls,
-            )?;
-            &refined
-        };
-        let mut chain = hessians
+        let mut chain = hessians(alpha, &split_nodes(count, split, &element.nodes))?
             .chunks_exact(element.nodes.len())
             .map(|block| {
                 let weighted = block
                     .iter()
-                    .map(|hessian| mass_weighted(hessian, &masses))
+                    .map(|hessian| mass_weighted(hessian, masses))
                     .collect::<Result<Vec<_>, _>>()?;
                 condense_element(&element, length / split as f64, &weighted)
             })
             .collect::<Result<Vec<_>, SiError>>()?;
         chain.reverse();
-        elements[alpha] = count * split;
         sweeps.push(sweep_panel(&chain, durations[alpha])?);
     }
 
-    let hop = RigidSplit::new(&z[..d], &masses, options.free_cartesian)?;
+    let hop = RigidSplit::new(hop, masses, free)?;
     let s_plus = &sweeps[0].neumann + &sweeps[1].neumann;
     let s_minus = &sweeps[0].dirichlet + &sweeps[1].dirichlet;
     let (log_det_s_plus, negative_plus) = log_abs_inertia(&hop.reduce(&s_plus))?;
@@ -326,7 +341,33 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
         log_det_g_rigid_hop: hop.log_det,
         rigid_modes: hop.modes,
         elements,
-        degree,
+        degree: mesh.degree,
+    })
+}
+
+/// [`sweep_path`] for the path `z` of `mesh`, with the surface Hessians that
+/// `curvature` stands for. `orbit_hessians` are those at the quadrature nodes of the
+/// path itself.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    mesh: &PanelMesh,
+    z: &[f64],
+    samples: &OrbitSamples,
+    sweep: &SweepMesh,
+    free: bool,
+    curvature: Curvature<'_>,
+    orbit_hessians: &[Vec<Vec<f64>>; 2],
+    calls: &mut SurfaceCalls,
+) -> Result<DtnTwoPanelResult, SiError> {
+    let masses = pair.masses.clone();
+    let durations = mesh.half_durations(z, pair.period);
+    let hop = &z[..mesh.layout.dim];
+    sweep_path(sweep, hop, durations, &masses, free, &mut |alpha, nodes| {
+        if nodes == mesh.nodes(alpha) {
+            return Ok(orbit_hessians[alpha].clone());
+        }
+        nodal_hessians(pair, mesh, z, samples, alpha, nodes, curvature, free, calls)
     })
 }
 

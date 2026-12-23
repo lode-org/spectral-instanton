@@ -52,7 +52,7 @@ use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::pes::{Pes, Phase};
 
-use dtn::two_panel_determinant;
+use dtn::{two_panel_determinant, SweepMesh};
 use mesh::{
     assemble_hessian, split_allowed, surface, surface_gradients, total_time_curvature,
     LobattoAction, OrbitSamples, PanelMesh,
@@ -693,8 +693,17 @@ impl PathFactor {
         let free = options.free_cartesian;
         let hessian_source = hessian_sources(pair, curvature);
         let hessians = orbit_hessians(pair, mesh, z, samples, curvature, free, calls)?;
-        let dtn =
-            two_panel_determinant(pair, mesh, z, samples, options, curvature, &hessians, calls)?;
+        let sweep = SweepMesh::new(
+            mesh.layout.elements,
+            mesh.half_durations(z, pair.period),
+            &pair.masses,
+            &hessians,
+            mesh.layout.degree,
+            options,
+        )?;
+        let dtn = two_panel_determinant(
+            pair, mesh, z, samples, &sweep, free, curvature, &hessians, calls,
+        )?;
         let rigid = free
             .then(|| mesh.rigid_basis(z, &pair.masses))
             .transpose()?;

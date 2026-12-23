@@ -295,6 +295,19 @@ impl PanelMesh {
             .collect()
     }
 
+    /// Coordinates at [`Self::nodes`], one row per point, and their derivatives by the
+    /// reference coordinate of the element.
+    pub fn positions(&self, z: &[f64], alpha: usize) -> (Vec<f64>, Vec<f64>) {
+        let (mut x, mut dx) = (Vec::new(), Vec::new());
+        for e in 0..self.layout.elements[alpha] {
+            for shape in &self.element.shapes {
+                x.extend(self.combine(z, alpha, e, &shape.values));
+                dx.extend(self.combine(z, alpha, e, &shape.derivatives));
+            }
+        }
+        (x, dx)
+    }
+
     /// Offsets of all blocks, and whether a block is a position of the path.
     fn rigid_blocks(&self) -> Vec<(usize, bool)> {
         let layout = &self.layout;
@@ -407,6 +420,53 @@ pub(super) type OrbitSamples = [PanelSamples; 2];
 /// `sum_a m_a v_a^2`.
 pub(super) fn weighted_square(masses: &[f64], v: &[f64]) -> f64 {
     masses.iter().zip(v).map(|(m, v)| m * v * v).sum()
+}
+
+/// Action of a sampled path and its first derivatives by the path coordinates and `tau`.
+pub(super) fn assemble_gradient(
+    masses: &[f64],
+    period: f64,
+    mesh: &PanelMesh,
+    z: &[f64],
+    samples: &OrbitSamples,
+) -> ActionGradient {
+    let d = mesh.layout.dim;
+    let n = mesh.layout.n_coord;
+    let quadrature = mesh.element.nodes.len();
+    let mut gradient = vec![0.0; n + 1];
+    let (mut action, mut tau_terms) = (Vec::new(), Vec::new());
+    let mut tau_magnitude = 0.0;
+    for (alpha, panel) in samples.iter().enumerate() {
+        let (h, dh) = mesh.element_length(z, period, alpha);
+        for e in 0..mesh.layout.elements[alpha] {
+            let offsets = mesh.layout.element_offsets(alpha, e);
+            let (mut kinetic, mut potential) = (0.0, 0.0);
+            for (q, shape) in mesh.element.shapes.iter().enumerate() {
+                let point = e * quadrature + q;
+                let w = mesh.element.weights[q];
+                let dx = &panel.dx[point * d..(point + 1) * d];
+                let force = &panel.gradient[point * d..(point + 1) * d];
+                kinetic += w * (2.0 / h) * weighted_square(masses, dx);
+                potential += w * h * panel.energy[point];
+                for (i, &offset) in offsets.iter().enumerate() {
+                    let momentum = 4.0 * w / h * shape.derivatives[i];
+                    let load = w * h * shape.values[i];
+                    for a in 0..d {
+                        gradient[offset + a] += momentum * masses[a] * dx[a] + load * force[a];
+                    }
+                }
+            }
+            action.extend([kinetic, potential]);
+            tau_terms.push(dh * (potential - kinetic) / h);
+            tau_magnitude += (dh / h).abs() * (potential.abs() + kinetic.abs());
+        }
+    }
+    gradient[n] = exact_sum_f64(&tau_terms);
+    ActionGradient {
+        action: exact_sum_f64(&action),
+        gradient,
+        tau_magnitude,
+    }
 }
 
 /// Second derivatives of the action by the path coordinates and `tau`.
@@ -568,20 +628,10 @@ pub(super) struct LobattoAction<'a, R, P> {
 
 impl<R: Pes, P: Pes> LobattoAction<'_, R, P> {
     fn sample_panel(&mut self, z: &[f64], alpha: usize) -> Result<PanelSamples, SiError> {
-        let mesh = self.mesh;
-        let (mut x, mut dx) = (Vec::new(), Vec::new());
-        for e in 0..mesh.layout.elements[alpha] {
-            for shape in &mesh.element.shapes {
-                x.extend(mesh.combine(z, alpha, e, &shape.values));
-                dx.extend(mesh.combine(z, alpha, e, &shape.derivatives));
-            }
-        }
-        let (energy, gradient) = surface_gradients(
-            surface(self.pair, alpha),
-            &x,
-            mesh.layout.dim,
-            &mut self.calls,
-        )?;
+        let (x, dx) = self.mesh.positions(z, alpha);
+        let d = self.mesh.layout.dim;
+        let (energy, gradient) =
+            surface_gradients(surface(self.pair, alpha), &x, d, &mut self.calls)?;
         Ok(PanelSamples {
             x,
             dx,
@@ -607,45 +657,7 @@ impl<R: Pes, P: Pes> DiscreteAction for LobattoAction<'_, R, P> {
     }
 
     fn gradient(&self, z: &[f64], samples: &OrbitSamples) -> ActionGradient {
-        let mesh = self.mesh;
-        let masses = &self.pair.masses;
-        let d = mesh.layout.dim;
-        let n = mesh.layout.n_coord;
-        let quadrature = mesh.element.nodes.len();
-        let mut gradient = vec![0.0; n + 1];
-        let (mut action, mut tau_terms) = (Vec::new(), Vec::new());
-        let mut tau_magnitude = 0.0;
-        for (alpha, panel) in samples.iter().enumerate() {
-            let (h, dh) = mesh.element_length(z, self.pair.period, alpha);
-            for e in 0..mesh.layout.elements[alpha] {
-                let offsets = mesh.layout.element_offsets(alpha, e);
-                let (mut kinetic, mut potential) = (0.0, 0.0);
-                for (q, shape) in mesh.element.shapes.iter().enumerate() {
-                    let point = e * quadrature + q;
-                    let w = mesh.element.weights[q];
-                    let dx = &panel.dx[point * d..(point + 1) * d];
-                    let force = &panel.gradient[point * d..(point + 1) * d];
-                    kinetic += w * (2.0 / h) * weighted_square(masses, dx);
-                    potential += w * h * panel.energy[point];
-                    for (i, &offset) in offsets.iter().enumerate() {
-                        let momentum = 4.0 * w / h * shape.derivatives[i];
-                        let load = w * h * shape.values[i];
-                        for a in 0..d {
-                            gradient[offset + a] += momentum * masses[a] * dx[a] + load * force[a];
-                        }
-                    }
-                }
-                action.extend([kinetic, potential]);
-                tau_terms.push(dh * (potential - kinetic) / h);
-                tau_magnitude += (dh / h).abs() * (potential.abs() + kinetic.abs());
-            }
-        }
-        gradient[n] = exact_sum_f64(&tau_terms);
-        ActionGradient {
-            action: exact_sum_f64(&action),
-            gradient,
-            tau_magnitude,
-        }
+        assemble_gradient(&self.pair.masses, self.pair.period, self.mesh, z, samples)
     }
 
     fn hessian(&mut self, z: &[f64], samples: &OrbitSamples) -> Result<Array2<f64>, SiError> {

@@ -1,8 +1,8 @@
 //! Every geometry goes through one rgpot callback.
 //!
-//! rgpot-core, pin `d8b35c25`, returns forces. A repeated geometry is answered
-//! from the callback's cache and is not evaluated again. A Hessian-vector
-//! product is the closure installed with [`RgpotGate::set_product`]; without
+//! rgpot-core returns forces. A repeated geometry is answered from the
+//! callback's cache and is not evaluated again. A Hessian-vector product is
+//! the closure installed with [`RgpotGate::set_product`]; without
 //! one, [`RgpotGate::hvp`] refuses. A dense Hessian is the matrix installed
 //! with [`RgpotGate::set_hessian`], or otherwise the central difference of the
 //! gradient at the comparison step, counted once per matrix.

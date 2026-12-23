@@ -1,25 +1,53 @@
 //! One instanton rate for a caller-supplied potential.
 //!
-//! The cosine orbit, the certified tail stop, and the tangent Jacobian are
-//! the same rules as the Python entry point. The basis used here is the
-//! uniform cosine grid with the 3/2 dealiasing count. A sinh map that does
-//! not contract falls back to this grid there as well.
+//! Below the crossover temperature the periodic orbit is a cosine series in
+//! imaginary time. Newton's method on the action finds it, and the
+//! fluctuation determinant is taken in the same Fourier basis. The number of
+//! cosines and the window of the determinant double together until the
+//! logarithm of the rate settles; the last change is its error bar. Above the
+//! crossover the rate is the integral over a parabolic transmission.
 
-use ndarray::{ArrayView1, ArrayView2};
-use rgsaddle::eigensolve::{relative_zero_tolerance, solve_dense as rgsaddle_solve_dense};
-use rgsaddle::SaddleError;
+use std::f64::consts::PI;
 
-use crate::bead_rate::{beta_from_kelvin, KB_HARTREE};
-use crate::bounds::{tail_bound, truncation_allows_stop, ShapeBounds};
+use gauss_jacobi_quad::{cc_project, cc_synthesize, half_period_grid, log_stable_trapezoid};
+use rgsaddle::eigensolve::relative_zero_tolerance;
+
+use crate::bead_rate::{beta_from_kelvin, crossover_temperature};
+use crate::hill::{cosine_norm, parity_block, primed_log_product, Parity};
 use crate::logdet::jacobi_sym;
 use crate::pes::{Pes, PesOut};
+use crate::relative::Relative;
 use crate::ring::{
-    frame_atoms, global_translations, rigid_mode_count, rigid_translations, RigidFrame, Ring,
+    frame_atoms, global_translations, rigid_mode_count, rigid_translations, solve_linear,
+    RigidFrame, Ring,
 };
 use crate::GenericPesError;
 
-const TAIL_TOL: f64 = 1.0e-7;
-const NEWTON_TOL: f64 = 5.0e-8;
+/// Change of `ln κ` between two levels at which the refinement stops.
+const RESOLVED: f64 = 1.0e-7;
+/// Largest error bar of a published rate. A wider one is a refusal.
+const UNRESOLVED: f64 = 1.0e-2;
+/// Largest error bar of `ln κ` that is called certified.
+pub const CERTIFIED_BAR: f64 = 1.0e-6;
+/// Largest component of the gradient at a saddle or a minimum.
+const STATIONARY: f64 = 1.0e-6;
+/// Relative distance below the crossover within which a temperature counts as
+/// above it. The orbit there has an eigenvalue of about four times this, which
+/// has to stay clear of the zero of the linear solver.
+const CROSSOVER_MARGIN: f64 = 1.0e-9;
+/// Largest of the last cosines relative to the largest of all with which an
+/// orbit goes into the determinant.
+const ORBIT_TAIL: f64 = 1.0e-7;
+/// Relative length of the last Newton step. It is taken as well, so that its
+/// square remains.
+const STEP_TOL: f64 = 1.0e-7;
+const NEWTON_STEPS: usize = 25;
+/// Largest and smallest ratio of one period to the next on the way down in
+/// temperature.
+const STRIDE: f64 = 1.15;
+const SMALLEST_STRIDE: f64 = 1.005;
+/// Largest order of a dense matrix.
+const DENSE_ORDER: usize = 2048;
 
 /// Failure while constructing or scoring a cosine instanton.
 pub type RateError = GenericPesError;
@@ -31,33 +59,65 @@ pub(crate) fn require_morse_index(expected: usize, found: usize) -> Result<(), R
     Ok(())
 }
 
+/// A stationary point and the mass of each coordinate, in atomic units.
 #[derive(Clone, Debug)]
 pub struct Station {
     pub x: Vec<f64>,
     pub masses: Vec<f64>,
 }
 
+/// The rate at one temperature, or the reason why there is none.
 #[derive(Clone, Debug)]
 pub struct RatePoint {
     pub temperature_k: f64,
     pub beta: f64,
+    /// `"above"` or `"below"` the crossover temperature.
     pub regime: &'static str,
+    /// `ln κ` as defined at [`rate`].
     pub log_kappa: Option<f64>,
+    /// Numerical error of `log_kappa`. The error of the semiclassical
+    /// approximation and that of the surface are not in it.
     pub uncertainty: Option<f64>,
+    /// Cosines of the orbit on the finest level, zero above the crossover.
     pub cosines: usize,
+    /// `uncertainty` is at most [`CERTIFIED_BAR`].
     pub certified: bool,
     pub error: Option<RateError>,
 }
 
-/// `rate(pes, saddle, minima, temperatures)` in the crate.
+/// The barrier of a surface and its rates.
+#[derive(Clone, Debug)]
+pub struct RateSweep {
+    /// Frequency of the unstable mode of the saddle.
+    pub omega: f64,
+    /// Frequencies of the other modes of the saddle, without rigid motions.
+    pub stable: Vec<f64>,
+    /// Energy of the saddle above the lowest minimum.
+    pub barrier: f64,
+    /// Temperature in kelvin at which the orbit shrinks to the saddle.
+    pub crossover_k: f64,
+    /// From the warmest to the coldest temperature.
+    pub points: Vec<RatePoint>,
+}
+
+/// `ln κ` of a barrier at each temperature, from the warmest to the coldest.
 ///
-/// Temperatures are kelvin. The saddle must be index 1 and each minimum
-/// index 0 after rigid modes of a many-atom frame are removed. That projection
-/// is the Hessian index and the stable-frequency list. The Fourier Hill
-/// product drops only the eigenvalue nearest zero, the instanton
-/// time-translation mode, and does not project rigid translations or
-/// rotations. A second exact zero stays in the product and is refused.
-/// Skipping it would change the `(d - 1)` free-particle normalisation.
+/// `κ` is the factor over the rate of transition-state theory with quantum
+/// harmonic vibrations: at `ħ = 1`
+///
+/// `k = κ/(2πβ) · (Q‡/Q_r) · e^(−βV)`, `Q‡ = Π 1/(2 sinh(βω_i/2))`
+///
+/// over the stable modes `ω_i` of the saddle, with the reactant partition
+/// function `Q_r` and the energy `V` of the saddle above the lowest minimum.
+///
+/// Temperatures are kelvin, the rest is in atomic units. The saddle must be a
+/// stationary point of index one and each minimum one of index zero, both
+/// without the rigid motions of `frame`. A periodic cell is scored relative
+/// to its centre of mass. The orbit of a free molecule has a rotational factor
+/// that this route does not have, so below the crossover it is refused.
+///
+/// An orbit of another index than one ends the call. [`rate_sweep`] refuses
+/// that temperature only.
 pub fn rate<P: Pes>(
     pes: &mut P,
     saddle: &Station,
@@ -65,123 +125,70 @@ pub fn rate<P: Pes>(
     temperatures: &[f64],
     frame: RigidFrame,
 ) -> Result<Vec<RatePoint>, RateError> {
+    let points = rate_sweep(pes, saddle, minima, temperatures, frame)?.points;
+    let other_index = points.iter().find_map(|point| match &point.error {
+        Some(error @ RateError::Index { .. }) => Some(error.clone()),
+        _ => None,
+    });
+    other_index.map_or(Ok(points), Err)
+}
+
+/// [`rate`] with the data of the barrier. A temperature without a rate is a
+/// row with an `error`; the others keep theirs.
+pub fn rate_sweep<P: Pes>(
+    pes: &mut P,
+    saddle: &Station,
+    minima: &[Station],
+    temperatures: &[f64],
+    frame: RigidFrame,
+) -> Result<RateSweep, RateError> {
     if minima.is_empty() {
         return Err(GenericPesError::InvalidInput(
             "at least one reactant minimum is required".into(),
         ));
     }
-    let d = saddle.x.len();
-    if saddle.masses.len() != d {
+    if saddle.masses.len() != saddle.x.len() {
         return Err(GenericPesError::InvalidInput(
             "saddle masses do not match the coordinates".into(),
         ));
     }
-    // A zero, negative, infinite or NaN temperature has no period. Without
-    // this refusal a zero would be scored on the orbit of the previous row
-    // and labelled 0 K, and a NaN would match neither regime and vanish.
-    if let Some(bad) = temperatures
-        .iter()
-        .copied()
-        .find(|t| !(t.is_finite() && *t > 0.0))
-    {
+    checked_min_positive_mass(&saddle.masses)?;
+    // A zero, negative, infinite or NaN temperature has no period.
+    if let Some(bad) = temperatures.iter().find(|t| !(t.is_finite() && **t > 0.0)) {
         return Err(GenericPesError::InvalidInput(format!(
             "temperature {bad} K is not finite and positive"
         )));
     }
-    let (omega, barrier) = certify(pes, saddle, minima, frame)?;
-    // Stable saddle frequencies. The unstable mode stays in the instanton
-    // fluctuation, so it is not in this list. κ above the crossover is the
-    // one-dimensional parabolic transmission and does not add them: they
-    // cancel between the reactant and the saddle in that transmission
-    // coefficient when the transverse springs are the same, and the uniform
-    // integral is already that coefficient.
-    let hs = hessian_one(pes, &saddle.x)?;
-    let transverse = stable_saddle_frequencies(&hs, &saddle.masses, &saddle.x, frame)?;
-    let beta_c = 2.0 * std::f64::consts::PI / omega;
-    let t_c = 1.0 / (KB_HARTREE * beta_c);
-    let mut points = Vec::new();
-    let mut below: Vec<f64> = temperatures
+    let barrier = certify(pes, saddle, minima, frame)?;
+    let crossover_k = crossover_temperature(barrier.omega);
+    let mut falling = temperatures.to_vec();
+    falling.sort_by(|a, b| b.total_cmp(a));
+    let split = falling.partition_point(|t| *t >= crossover_k * (1.0 - CROSSOVER_MARGIN));
+    let (above, below) = falling.split_at(split);
+    let mut points: Vec<RatePoint> = above
         .iter()
-        .copied()
-        .filter(|t| *t < t_c * (1.0 - 1.0e-9))
+        .map(|&t| {
+            let kappa = uniform_kappa(barrier.omega, barrier.height, beta_from_kelvin(t));
+            publish(t, "above", kappa)
+        })
         .collect();
-    below.sort_by(|a, b| b.total_cmp(a));
-    for &temperature in temperatures {
-        if temperature >= t_c * (1.0 - 1.0e-9) {
-            let beta = beta_from_kelvin(temperature);
-            match uniform_kappa(omega, barrier, beta)
-                .and_then(|(kappa, unc)| publish_log(kappa.ln(), unc))
-            {
-                Ok((log_kappa, uncertainty)) => points.push(RatePoint {
-                    temperature_k: temperature,
-                    beta,
-                    regime: "above",
-                    log_kappa: Some(log_kappa),
-                    uncertainty: Some(uncertainty),
-                    cosines: 0,
-                    certified: true,
-                    error: None,
-                }),
-                Err(err) => points.push(RatePoint {
-                    temperature_k: temperature,
-                    beta,
-                    regime: "above",
-                    log_kappa: None,
-                    uncertainty: None,
-                    cosines: 0,
-                    certified: false,
-                    error: Some(err),
-                }),
-            }
-        }
-    }
     if !below.is_empty() {
-        // Start on the warmest requested temperature below the crossover,
-        // not colder than that, so each point is the orbit at its own period.
-        let warmest = below.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let beta_start = beta_from_kelvin(warmest).max(beta_c * (1.0 + 1.0e-3));
-        match grow(pes, &saddle.x, &saddle.masses, omega, beta_start, barrier) {
-            Ok(mut orbit) => {
-                for &temperature in &below {
-                    let beta = beta_from_kelvin(temperature);
-                    if (beta - orbit.beta).abs() > 1.0e-8 * beta {
-                        match regrow(pes, &mut orbit, &saddle.masses, beta, barrier) {
-                            Ok(()) => {}
-                            Err(err) => {
-                                points.push(fail_point(temperature, beta, err));
-                                continue;
-                            }
-                        }
-                    }
-                    match score(pes, &orbit, &saddle.masses, barrier, &transverse) {
-                        Ok((log_kappa, unc, certified)) => points.push(RatePoint {
-                            temperature_k: temperature,
-                            beta: orbit.beta,
-                            regime: "below",
-                            log_kappa: Some(log_kappa),
-                            uncertainty: Some(unc),
-                            cosines: orbit.k,
-                            certified,
-                            error: None,
-                        }),
-                        Err(error @ RateError::Index { .. }) => return Err(error),
-                        Err(error) => points.push(fail_point(temperature, beta, error)),
-                    }
-                }
-            }
-            Err(err) => {
-                for &temperature in &below {
-                    points.push(fail_point(
-                        temperature,
-                        beta_from_kelvin(temperature),
-                        err.clone(),
-                    ));
-                }
-            }
+        match below_crossover(pes, saddle, &barrier, below, frame) {
+            Ok(rows) => points.extend(rows),
+            Err(error) => points.extend(
+                below
+                    .iter()
+                    .map(|&t| publish(t, "below", Err(error.clone()))),
+            ),
         }
     }
-    points.sort_by(|a, b| b.temperature_k.total_cmp(&a.temperature_k));
-    Ok(points)
+    Ok(RateSweep {
+        omega: barrier.omega,
+        stable: barrier.stable,
+        barrier: barrier.height,
+        crossover_k,
+        points,
+    })
 }
 
 fn finite_value(value: f64, what: &str) -> Result<f64, RateError> {
@@ -192,25 +199,80 @@ fn finite_value(value: f64, what: &str) -> Result<f64, RateError> {
     }
 }
 
-/// A published log rate and its uncertainty, both finite.
-fn publish_log(log_kappa: f64, uncertainty: f64) -> Result<(f64, f64), RateError> {
-    Ok((
-        finite_value(log_kappa, "the instanton log rate")?,
-        finite_value(uncertainty, "the instanton log-rate uncertainty")?,
-    ))
+#[derive(Clone, Copy, Debug)]
+struct LogRate {
+    log_kappa: f64,
+    uncertainty: f64,
+    cosines: usize,
 }
 
-fn fail_point(temperature: f64, beta: f64, err: RateError) -> RatePoint {
-    RatePoint {
-        temperature_k: temperature,
-        beta,
-        regime: "below",
-        log_kappa: None,
-        uncertainty: None,
-        cosines: 0,
-        certified: false,
-        error: Some(err),
+impl LogRate {
+    /// Refuses an error bar with which the rate says nothing. `level` names
+    /// the finest level tried.
+    fn resolved(self, level: &str) -> Result<Self, RateError> {
+        if self.uncertainty <= UNRESOLVED {
+            Ok(self)
+        } else {
+            Err(GenericPesError::Solver(format!(
+                "ln κ is only resolved to {:.1e} with {level}",
+                self.uncertainty
+            )))
+        }
     }
+}
+
+fn publish(
+    temperature_k: f64,
+    regime: &'static str,
+    scored: Result<LogRate, RateError>,
+) -> RatePoint {
+    let scored = scored.and_then(|rate| {
+        finite_value(rate.log_kappa, "the instanton log rate")?;
+        finite_value(rate.uncertainty, "the instanton log-rate uncertainty")?;
+        Ok(rate)
+    });
+    let (rate, error) = match scored {
+        Ok(rate) => (Some(rate), None),
+        Err(error) => (None, Some(error)),
+    };
+    RatePoint {
+        temperature_k,
+        beta: beta_from_kelvin(temperature_k),
+        regime,
+        log_kappa: rate.map(|r| r.log_kappa),
+        uncertainty: rate.map(|r| r.uncertainty),
+        cosines: rate.map_or(0, |r| r.cosines),
+        certified: rate.is_some_and(|r| r.uncertainty <= CERTIFIED_BAR),
+        error,
+    }
+}
+
+/// One call of the potential, with everything that `deriv` asks for.
+fn evaluate<P: Pes>(pes: &mut P, x: &[f64], d: usize, deriv: u8) -> Result<PesOut, RateError> {
+    let n = x.len() / d;
+    let out = pes.evaluate(x, n, d, deriv);
+    for (order, found, expected, part) in [
+        (0, out.energy.len(), n, "an energy"),
+        (1, out.gradient.len(), n * d, "a gradient"),
+        (2, out.hessian.len(), n * d * d, "a Hessian"),
+    ] {
+        if order <= deriv && found != expected {
+            return Err(GenericPesError::Surface(format!(
+                "the potential did not return {part}: {found} values instead of {expected}"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// The barrier that the rates refer to.
+struct Barrier {
+    /// Of the potential at the saddle.
+    hessian: Vec<f64>,
+    omega: f64,
+    stable: Vec<f64>,
+    height: f64,
+    saddle_energy: f64,
 }
 
 fn certify<P: Pes>(
@@ -218,52 +280,75 @@ fn certify<P: Pes>(
     saddle: &Station,
     minima: &[Station],
     frame: RigidFrame,
-) -> Result<(f64, f64), RateError> {
-    let hs = hessian_one(pes, &saddle.x)?;
-    let (n_neg, _) = inertia(&hs, &saddle.masses, &saddle.x, frame)?;
-    require_morse_index(1, n_neg)?;
+) -> Result<Barrier, RateError> {
+    let (saddle_energy, hessian) = stationary_point(pes, &saddle.x, "the saddle")?;
+    let (negative, _) = inertia(&hessian, &saddle.masses, &saddle.x, frame)?;
+    require_morse_index(1, negative)?;
     let mut reactant_energy = f64::INFINITY;
-    for geo in minima {
-        if geo.x.len() != saddle.x.len() {
+    for (index, minimum) in minima.iter().enumerate() {
+        if minimum.x.len() != saddle.x.len() {
             return Err(GenericPesError::InvalidInput(
                 "a minimum does not match the saddle dimension".into(),
             ));
         }
-        let hm = hessian_one(pes, &geo.x)?;
-        let masses = if geo.masses.len() == geo.x.len() {
-            &geo.masses
+        let (energy, hessian) =
+            stationary_point(pes, &minimum.x, &format!("minimum {}", index + 1))?;
+        let masses = if minimum.masses.len() == minimum.x.len() {
+            &minimum.masses
         } else {
             &saddle.masses
         };
-        let (neg, _) = inertia(&hm, masses, &geo.x, frame)?;
-        require_morse_index(0, neg)?;
-        let e = energy_one(pes, &geo.x)?;
-        reactant_energy = reactant_energy.min(e);
+        let (negative, _) = inertia(&hessian, masses, &minimum.x, frame)?;
+        require_morse_index(0, negative)?;
+        reactant_energy = reactant_energy.min(energy);
     }
-    let e_s = energy_one(pes, &saddle.x)?;
-    let omega = unstable_omega(&hs, &saddle.masses)?;
-    let barrier = finite_value(e_s - reactant_energy, "the barrier")?;
-    Ok((omega, barrier))
+    let height = saddle_energy - reactant_energy;
+    if !(height > 0.0 && height.is_finite()) {
+        return Err(GenericPesError::InvalidInput(format!(
+            "the barrier must be finite and positive, got {height:.6e}"
+        )));
+    }
+    let (omega, _) = unstable_mode(&hessian, &saddle.masses)?;
+    let stable = stable_saddle_frequencies(&hessian, &saddle.masses, &saddle.x, frame)?;
+    Ok(Barrier {
+        hessian,
+        omega,
+        stable,
+        height,
+        saddle_energy,
+    })
 }
 
-fn energy_one<P: Pes>(pes: &mut P, x: &[f64]) -> Result<f64, RateError> {
-    let out = pes.evaluate(x, 1, x.len(), 0);
-    match out.energy.first().copied() {
-        Some(energy) => finite_value(energy, "the potential energy"),
-        None => Err(GenericPesError::InvalidInput(
-            "the potential returned no energy".into(),
-        )),
+/// Energy and Hessian of a point that the caller declares stationary.
+fn stationary_point<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    what: &str,
+) -> Result<(f64, Vec<f64>), RateError> {
+    let out = evaluate(pes, x, x.len(), 2)?;
+    let energy = finite_value(out.energy[0], "the potential energy")?;
+    let slope = checked_max_abs(&out.gradient, "the gradient of a stationary point")?;
+    if slope > STATIONARY {
+        return Err(GenericPesError::InvalidInput(format!(
+            "{what} is not a stationary point: the largest component of its gradient is {slope:.3e}, more than {STATIONARY:.0e} hartree/bohr"
+        )));
     }
+    Ok((energy, out.hessian))
 }
 
-fn hessian_one<P: Pes>(pes: &mut P, x: &[f64]) -> Result<Vec<f64>, RateError> {
-    let out = pes.evaluate(x, 1, x.len(), 2);
-    if out.hessian.len() != x.len() * x.len() {
-        return Err(GenericPesError::InvalidInput(
-            "the potential did not return a Hessian".into(),
-        ));
+/// `scale · M^(-1/2) ½(H + Hᵀ) M^(-1/2)` of one or more geometries.
+fn mass_weighted(hessian: &[f64], masses: &[f64], scale: f64) -> Vec<f64> {
+    let d = masses.len();
+    let mut out = Vec::with_capacity(hessian.len());
+    for h in hessian.chunks_exact(d * d) {
+        for a in 0..d {
+            for b in 0..d {
+                let mean = 0.5 * (h[a * d + b] + h[b * d + a]);
+                out.push(scale * mean / (masses[a] * masses[b]).sqrt());
+            }
+        }
     }
-    Ok(out.hessian)
+    out
 }
 
 /// Orthonormal mass-weighted translation basis for a many-atom Cartesian frame.
@@ -551,12 +636,7 @@ fn inertia(
     frame: RigidFrame,
 ) -> Result<(usize, usize), RateError> {
     let d = x.len();
-    let mut hw = vec![0.0; d * d];
-    for a in 0..d {
-        for b in 0..d {
-            hw[a * d + b] = hess[a * d + b] / (masses[a] * masses[b]).sqrt();
-        }
-    }
+    let mut hw = mass_weighted(hess, masses, 1.0);
     let rigid_basis = rigid_translation_basis(masses, x, frame)?;
     project_out_basis(&mut hw, d, &rigid_basis);
     let external = rigid_basis.len();
@@ -598,13 +678,7 @@ fn stable_saddle_frequencies(
     frame: RigidFrame,
 ) -> Result<Vec<f64>, RateError> {
     let d = x.len();
-    let mut hw = vec![0.0; d * d];
-    for a in 0..d {
-        for b in 0..d {
-            hw[a * d + b] =
-                0.5 * (hess[a * d + b] + hess[b * d + a]) / (masses[a] * masses[b]).sqrt();
-        }
-    }
+    let mut hw = mass_weighted(hess, masses, 1.0);
     let rigid_basis = rigid_translation_basis(masses, x, frame)?;
     project_out_basis(&mut hw, d, &rigid_basis);
     let external = rigid_basis.len();
@@ -643,110 +717,282 @@ fn transverse_log_sinh(omega: &[f64], beta: f64) -> f64 {
     sum
 }
 
-fn unstable_omega(hess: &[f64], masses: &[f64]) -> Result<f64, RateError> {
+/// Frequency of the unstable mode of a saddle and its mass-weighted unit
+/// vector.
+fn unstable_mode(hessian: &[f64], masses: &[f64]) -> Result<(f64, Vec<f64>), RateError> {
     let d = masses.len();
-    let mut hw = vec![0.0; d * d];
-    for a in 0..d {
-        for b in 0..d {
-            hw[a * d + b] =
-                0.5 * (hess[a * d + b] + hess[b * d + a]) / (masses[a] * masses[b]).sqrt();
-        }
-    }
-    let spec = jacobi_sym(&hw, d)?;
-    ensure_finite_eigenvalues(&spec.eigenvalues, "unstable saddle frequency")?;
-    let scale = checked_max_abs(&spec.eigenvalues, "unstable saddle frequency")?;
-    let zero_tol = relative_zero_tolerance(scale, d);
-    let mut lam = spec.eigenvalues[0];
-    for &ev in &spec.eigenvalues {
-        if ev < lam {
-            lam = ev;
-        }
-    }
-    if lam >= -zero_tol {
-        return Err(GenericPesError::InvalidInput(
-            "the saddle has no unstable mode".into(),
-        ));
-    }
-    Ok((-lam).sqrt())
+    let spectrum = jacobi_sym(&mass_weighted(hessian, masses, 1.0), d)?;
+    let scale = checked_max_abs(&spectrum.eigenvalues, "unstable mode")?;
+    let lowest = (0..d)
+        .min_by(|&i, &j| spectrum.eigenvalues[i].total_cmp(&spectrum.eigenvalues[j]))
+        .filter(|&i| spectrum.eigenvalues[i] < -relative_zero_tolerance(scale, d))
+        .ok_or_else(|| GenericPesError::InvalidInput("the saddle has no unstable mode".into()))?;
+    let mode = (0..d).map(|a| spectrum.vectors[a * d + lowest]).collect();
+    Ok(((-spectrum.eigenvalues[lowest]).sqrt(), mode))
 }
 
-fn wigner_bell(beta: f64, omega: f64) -> (f64, f64) {
-    let u = beta * omega;
-    let wigner = 1.0 + u * u / 24.0;
-    let bell = if u < 2.0 * std::f64::consts::PI * (1.0 - 1.0e-8) {
-        (0.5 * u) / (0.5 * u).sin()
-    } else {
-        f64::INFINITY
-    };
-    (wigner, bell)
-}
-
-/// One-dimensional parabolic transmission, `β e^{βV} ∫ P(E) e^{-βE} dE`.
+/// `ln κ` for the transmission `P = 1/(1 + e^(2π(V − E)/ω))` of a parabolic
+/// barrier, `κ = β e^(βV) ∫₀^∞ P(E) e^(−βE) dE`.
 ///
-/// Transverse saddle and reactant vibrations are not part of this integral.
-/// They cancel in the transmission coefficient when the springs match, and
-/// the instanton side adds the stable-saddle factor separately so the two
-/// regimes use one convention.
-fn uniform_kappa(omega: f64, barrier: f64, beta: f64) -> Result<(f64, f64), RateError> {
-    let _ = wigner_bell(beta, omega);
-    if !(barrier > 0.0 && barrier.is_finite()) {
-        return Err(GenericPesError::InvalidInput(format!(
-            "the barrier must be finite and positive, got {barrier:.6e}"
-        )));
-    }
-    let lo = -beta * barrier;
-    let hi = 40.0;
+/// The stable modes of the saddle are in the definition of `κ` and do not
+/// enter. The number of panels doubles until the result settles.
+fn uniform_kappa(omega: f64, height: f64, beta: f64) -> Result<LogRate, RateError> {
+    /// Logarithm of an integrand beside a result of order one.
+    const NEGLIGIBLE: f64 = -40.0;
+    // In x = β(E − V).
     let log_integrand = |x: f64| {
-        let drop = -x / beta;
-        let expo = (2.0 * std::f64::consts::PI / omega) * drop;
-        let log_p = if expo > 60.0 {
-            -expo
-        } else if expo < -60.0 {
-            0.0
+        let opacity = -2.0 * PI * x / (beta * omega);
+        let log_transmission = if opacity > 0.0 {
+            -opacity - (-opacity).exp().ln_1p()
         } else {
-            -((1.0 + expo.exp()).ln())
+            -opacity.exp().ln_1p()
         };
-        log_p - x
+        log_transmission - x
     };
-    let mut lo = lo;
-    if log_integrand(lo) < -40.0 {
-        let mut left = lo;
-        let mut right = 0.0;
+    let mut lower = -beta * height;
+    if log_integrand(lower) < NEGLIGIBLE {
+        let mut inside = 0.0;
         for _ in 0..50 {
-            let mid = 0.5 * (left + right);
-            if log_integrand(mid) < -40.0 {
-                left = mid;
+            let middle = 0.5 * (lower + inside);
+            if log_integrand(middle) < NEGLIGIBLE {
+                lower = middle;
             } else {
-                right = mid;
+                inside = middle;
             }
         }
-        lo = left;
     }
-    let integrate =
-        |n: usize, lo: f64| gauss_jacobi_quad::log_stable_trapezoid(lo, hi, n, log_integrand);
-    let coarse = integrate(80, lo)?;
-    let fine = integrate(160, lo)?;
-    if coarse <= 0.0 || fine <= 0.0 {
-        return Err(GenericPesError::Solver(
-            "the uniform integral vanished".into(),
-        ));
+    let log_integral = |panels: usize| -> Result<f64, RateError> {
+        let value = log_stable_trapezoid(lower, -NEGLIGIBLE, panels, log_integrand)?;
+        checked_log_positive(value, "the uniform integral")
+    };
+    let mut panels = 80;
+    let mut log_kappa = log_integral(panels)?;
+    let mut change = f64::INFINITY;
+    while change > RESOLVED && panels < 80 << 14 {
+        panels *= 2;
+        let finer = log_integral(panels)?;
+        change = (finer - log_kappa).abs();
+        log_kappa = finer;
     }
-    let unc = (fine.ln() - coarse.ln()).abs();
-    if unc > 1.0e-3 {
-        let finer = integrate(320, lo)?;
-        return Ok((finer, (finer.ln() - fine.ln()).abs()));
+    LogRate {
+        log_kappa,
+        uncertainty: change + panels as f64 * f64::EPSILON,
+        cosines: 0,
     }
-    Ok((fine, unc))
+    .resolved(&format!("{panels} panels"))
 }
 
+/// The rows below the crossover, from warm to cold.
+fn below_crossover<P: Pes>(
+    pes: &mut P,
+    saddle: &Station,
+    barrier: &Barrier,
+    temperatures: &[f64],
+    frame: RigidFrame,
+) -> Result<Vec<RatePoint>, RateError> {
+    let (x, masses) = (&saddle.x, &saddle.masses);
+    match frame {
+        RigidFrame::Internal => {
+            follow_orbit(pes, x, masses, &barrier.hessian, barrier, temperatures)
+        }
+        RigidFrame::Periodic => {
+            let translations = rigid_translation_basis(masses, x, frame)?;
+            let mut relative = Relative::new(pes, x, masses, &translations)?;
+            let d = relative.dimension();
+            let hessian = relative.restrict_hessian(&barrier.hessian);
+            let (x, masses) = (vec![0.0; d], vec![1.0; d]);
+            follow_orbit(&mut relative, &x, &masses, &hessian, barrier, temperatures)
+        }
+        RigidFrame::Molecule { .. } => Err(GenericPesError::InvalidInput(
+            "below the crossover the orbit of a free molecule has a rotational factor that this route does not have; the `spectral-instanton` command has it (`molecule = true`)".into(),
+        )),
+    }
+}
+
+/// Follows the orbit from the crossover to each period in turn.
+fn follow_orbit<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    masses: &[f64],
+    hessian: &[f64],
+    barrier: &Barrier,
+    temperatures: &[f64],
+) -> Result<Vec<RatePoint>, RateError> {
+    let d = x.len();
+    let bound = barrier.stable.len() + 1;
+    if bound != d {
+        return Err(GenericPesError::InvalidInput(format!(
+            "{} of {d} coordinates are free at the saddle; below the crossover each needs a force",
+            d - bound
+        )));
+    }
+    let largest = DENSE_ORDER / (2 * FIRST_WINDOW);
+    if d > largest {
+        return Err(GenericPesError::InvalidInput(format!(
+            "{d} coordinates are more than the {largest} of the dense orbit matrices; the ring of beads has no such limit"
+        )));
+    }
+    let mut near = Branch::new(x, masses, hessian, barrier.height)?;
+    let mut far = None;
+    let rows = temperatures.iter().map(|&temperature| {
+        let beta = beta_from_kelvin(temperature);
+        let scored = near
+            .orbit(pes, beta)
+            .and_then(|orbit| match orbit {
+                Some(orbit) => Ok(orbit),
+                None => far
+                    .get_or_insert_with(|| near.last().clone())
+                    .follow(pes, masses, beta),
+            })
+            .and_then(|orbit| score(pes, &orbit, masses, barrier.saddle_energy, &barrier.stable));
+        publish(temperature, "below", scored)
+    });
+    Ok(rows.collect())
+}
+
+/// Cosines of the smallest orbits.
+const FIRST_COSINES: usize = 4;
+/// Size of the first orbit and of the seed that stands for the saddle, in
+/// units of the half-width of the barrier.
+const FIRST_SIZE: f64 = 0.3;
+const SEED: f64 = 1.0e-6;
+/// Period up to which orbits are looked up on the [`Branch`], in units of the
+/// one at the crossover.
+const NEAR_SADDLE: f64 = 1.5;
+/// Fourier indices of the smallest determinant.
+const FIRST_WINDOW: usize = 16;
+
+/// The orbits that leave a saddle at the crossover, from small to large.
+///
+/// Next to the saddle the period hardly tells one orbit from the next, and
+/// where a barrier is steeper than its parabola it falls before it rises. So
+/// the size is prescribed here, which is the part of the first cosine along
+/// the unstable mode, and the period comes out.
+struct Branch<'a> {
+    masses: &'a [f64],
+    /// Mass-weighted unit vector.
+    mode: Vec<f64>,
+    /// The first one is the seed, with the period of the crossover.
+    orbits: Vec<Orbit>,
+}
+
+impl<'a> Branch<'a> {
+    fn new(x: &[f64], masses: &'a [f64], hessian: &[f64], height: f64) -> Result<Self, RateError> {
+        let d = x.len();
+        let (omega, mode) = unstable_mode(hessian, masses)?;
+        // Where the parabola at the saddle has come down by the barrier.
+        let width = (2.0 * height).sqrt() / omega;
+        let mut coeff = vec![0.0; FIRST_COSINES * d];
+        coeff[..d].copy_from_slice(x);
+        for a in 0..d {
+            coeff[d + a] = SEED * width * mode[a] / masses[a].sqrt();
+        }
+        let seed = Orbit {
+            coeff,
+            k: FIRST_COSINES,
+            beta: 2.0 * PI / omega,
+        };
+        Ok(Self {
+            masses,
+            mode,
+            orbits: vec![seed],
+        })
+    }
+
+    fn last(&self) -> &Orbit {
+        &self.orbits[self.orbits.len() - 1]
+    }
+
+    /// The orbit that is `growth` times as large as one of the branch.
+    fn grown<P: Pes>(&self, pes: &mut P, orbit: &Orbit, growth: f64) -> Result<Orbit, RateError> {
+        let held = Held::Size(&self.mode);
+        let start = orbit.scaled(&self.orbits[0], growth);
+        newton(pes, start, self.masses, held)?.resolved(pes, self.masses, held)
+    }
+
+    /// Adds orbits until the period is `beta` or [`NEAR_SADDLE`] times that
+    /// of the crossover, whichever is less, or somewhat longer.
+    fn extend<P: Pes>(&mut self, pes: &mut P, beta: f64) -> Result<(), RateError> {
+        let goal = beta.min(NEAR_SADDLE * self.orbits[0].beta);
+        let mut growth = if self.orbits.len() == 1 {
+            FIRST_SIZE / SEED
+        } else {
+            1.6
+        };
+        for _ in 0..40 {
+            if self.last().beta >= goal {
+                return Ok(());
+            }
+            match self.grown(pes, self.last(), growth) {
+                Ok(next) => {
+                    self.orbits.push(next);
+                    growth = 1.6;
+                }
+                Err(RateError::Solver(_) | RateError::Saddle(_)) if growth > 1.01 => {
+                    growth = growth.sqrt();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(GenericPesError::Solver(format!(
+            "the orbits that leave the saddle end at the period {:.6e}, before {beta:.6e}",
+            self.last().beta
+        )))
+    }
+
+    /// The orbit of period `beta`, or nothing if that is beyond the branch.
+    fn orbit<P: Pes>(&mut self, pes: &mut P, beta: f64) -> Result<Option<Orbit>, RateError> {
+        self.extend(pes, beta)?;
+        if self.last().beta < beta {
+            return Ok(None);
+        }
+        for _ in 0..10 {
+            // The largest orbits with the period between them.
+            let shorter = self.orbits.iter().rposition(|orbit| orbit.beta < beta);
+            let small = shorter.unwrap_or(0);
+            let [small, large] = [small, small + 1].map(|i| &self.orbits[i]);
+            // ln β is nearly linear in the square of the size.
+            let share = (beta / small.beta).ln() / (large.beta / small.beta).ln();
+            let [least, most] = [small, large].map(|orbit| orbit.size(self.masses, &self.mode));
+            let ratio = least / most;
+            let growth = (ratio.powi(2) + share * (1.0 - ratio.powi(2))).sqrt();
+            let mut start = large.scaled(&self.orbits[0], growth);
+            start.beta = beta;
+            let found = newton(pes, start, self.masses, Held::Period)
+                .and_then(|orbit| orbit.resolved(pes, self.masses, Held::Period));
+            match found {
+                Err(RateError::Solver(_) | RateError::Saddle(_)) => {
+                    let middle = self.grown(pes, large, ratio.sqrt())?;
+                    self.orbits.insert(shorter.unwrap_or(0) + 1, middle);
+                }
+                found => return found.map(Some),
+            }
+        }
+        Err(GenericPesError::Solver(format!(
+            "no orbit of the period {beta:.6e} between its neighbours next to the saddle"
+        )))
+    }
+}
+
+/// `x(τ) = Σ_(n<k) c_n cos(2πnτ/β)`, a path from one turning point to the
+/// other and back. `coeff` has one row of coordinates for each cosine.
+#[derive(Clone, Debug)]
 struct Orbit {
     coeff: Vec<f64>,
     k: usize,
     beta: f64,
-    shape: ShapeBounds,
-    certified: bool,
 }
 
+/// What a Newton step leaves unchanged.
+#[derive(Clone, Copy)]
+enum Held<'a> {
+    Period,
+    /// The [`Orbit::size`] along a mass-weighted unit vector.
+    Size(&'a [f64]),
+}
+
+/// Panels of the half period on which products of three series of `k` cosines
+/// have no aliased part in the first `k`.
 fn dealias_m(k: usize) -> usize {
     if k <= 1 {
         return 2;
@@ -754,303 +1000,235 @@ fn dealias_m(k: usize) -> usize {
     ((3 * k - 1) / 2).max(2)
 }
 
-fn residual<P: Pes>(
-    pes: &mut P,
-    coeff: &[f64],
-    k: usize,
-    d: usize,
-    beta: f64,
-    masses: &[f64],
-) -> Result<Vec<f64>, RateError> {
-    let m = dealias_m(k);
-    let x = gauss_jacobi_quad::direct_cosine_synthesize(coeff, k, d, m)?;
-    let out: PesOut = pes.evaluate(&x, m + 1, d, 1);
-    if out.gradient.len() != x.len() {
-        return Err(GenericPesError::InvalidInput(
-            "the potential did not return a gradient".into(),
-        ));
-    }
-    let mut force = gauss_jacobi_quad::direct_project(&out.gradient, m, k, d, beta)?;
-    let omega = 2.0 * std::f64::consts::PI / beta;
-    for mode in 1..k {
-        let spring = (omega * mode as f64).powi(2) * (beta / 2.0);
-        for a in 0..d {
-            force[mode * d + a] += masses[a] * spring * coeff[mode * d + a];
-        }
-    }
-    Ok(force)
+fn norm(vector: &[f64]) -> f64 {
+    vector.iter().map(|v| v * v).sum::<f64>().sqrt()
 }
 
-fn grow<P: Pes>(
-    pes: &mut P,
-    x_ts: &[f64],
-    masses: &[f64],
-    omega: f64,
-    beta: f64,
-    barrier: f64,
-) -> Result<Orbit, RateError> {
-    let d = x_ts.len();
-    let mode = unstable_mode(pes, x_ts, masses)?;
-    let amp = bracket(pes, x_ts, &mode, masses, beta)?;
-    let mass_min = checked_min_positive_mass(masses)?;
-    let shape = ShapeBounds {
-        hess: omega * omega * mass_min,
-        hess_lip: omega * omega * omega,
-        gap: omega * omega * 1.0e-3,
-    };
-    let _ = barrier;
-    let mut k = 4usize;
-    let cap = matsubara_cap(beta, shape.hess, mass_min);
-    let mut coeff = vec![0.0; k * d];
-    for a in 0..d {
-        coeff[a] = x_ts[a];
-        coeff[d + a] = amp * mode[a];
+impl Orbit {
+    /// The part of the first cosine along a mass-weighted unit vector.
+    fn size(&self, masses: &[f64], mode: &[f64]) -> f64 {
+        let first = self.coeff[masses.len()..].iter().zip(masses).zip(mode);
+        first.map(|((c, m), u)| m.sqrt() * c * u).sum()
     }
-    loop {
-        coeff = newton(pes, &coeff, k, masses, beta)?;
-        let bound = tail_bound(&coeff, k, beta, masses, shape);
-        if truncation_allows_stop(&bound, TAIL_TOL) || k >= cap {
-            return Ok(Orbit {
-                coeff,
-                k,
-                beta,
-                shape,
-                certified: truncation_allows_stop(&bound, TAIL_TOL),
-            });
+
+    /// Mass-weighted length of each cosine.
+    fn lengths(&self, masses: &[f64]) -> Vec<f64> {
+        self.coeff
+            .chunks_exact(masses.len())
+            .map(|row| {
+                let square: f64 = row.iter().zip(masses).map(|(c, m)| m * c * c).sum();
+                square.sqrt()
+            })
+            .collect()
+    }
+
+    /// The largest of the last quarter of the cosines, and of the last two at
+    /// least because an orbit may have only odd ones, relative to the largest.
+    fn tail(&self, masses: &[f64]) -> f64 {
+        let lengths = self.lengths(masses);
+        let largest = |part: &[f64]| part.iter().fold(0.0_f64, |m, v| m.max(*v));
+        largest(&lengths[self.k - (self.k / 4).max(2)..]) / largest(&lengths[1..])
+    }
+
+    /// `length` times a step in the coordinates of [`Linearised`] and in
+    /// `ln β²`.
+    fn moved(&self, masses: &[f64], step: &[f64], stretch: f64, length: f64) -> Self {
+        let d = masses.len();
+        let coeff = self.coeff.iter().zip(step).enumerate();
+        Self {
+            coeff: coeff
+                .map(|(i, (c, z))| c + length * cosine_norm(i / d) * z / masses[i % d].sqrt())
+                .collect(),
+            k: self.k,
+            beta: self.beta * (0.5 * length * stretch).exp(),
         }
-        let next = (k * 2).min(cap);
-        let mut grown = vec![0.0; next * d];
-        grown[..k * d].copy_from_slice(&coeff[..k * d]);
-        coeff = grown;
-        k = next;
+    }
+
+    /// An orbit about the same saddle with a first cosine `growth` times as
+    /// large. For a small orbit the `n`-th cosine goes with the `n`-th power of
+    /// the size; the short ones are held back.
+    fn scaled(&self, seed: &Self, growth: f64) -> Self {
+        let d = self.coeff.len() / self.k;
+        let coeff = self.coeff.iter().enumerate().map(|(i, c)| match i / d {
+            0 => seed.coeff[i] + (c - seed.coeff[i]) * growth.powi(2),
+            n => c * growth.powi(n.min(FIRST_COSINES) as i32),
+        });
+        Self {
+            coeff: coeff.collect(),
+            k: self.k,
+            beta: seed.beta * (self.beta / seed.beta).powf(growth.powi(2)),
+        }
+    }
+
+    /// The orbit with twice the cosines.
+    fn doubled<P: Pes>(
+        &self,
+        pes: &mut P,
+        masses: &[f64],
+        held: Held<'_>,
+    ) -> Result<Self, RateError> {
+        let mut start = self.clone();
+        start.coeff.resize(2 * self.coeff.len(), 0.0);
+        start.k = 2 * self.k;
+        newton(pes, start, masses, held)
+    }
+
+    /// Doubles the cosines until the last ones are small, as long as
+    /// [`score`] can double them once more.
+    fn resolved<P: Pes>(
+        self,
+        pes: &mut P,
+        masses: &[f64],
+        held: Held<'_>,
+    ) -> Result<Self, RateError> {
+        let mut orbit = self;
+        while orbit.tail(masses) > ORBIT_TAIL && 4 * orbit.coeff.len() <= DENSE_ORDER {
+            orbit = orbit.doubled(pes, masses, held)?;
+        }
+        Ok(orbit)
+    }
+
+    /// Moves to the period `beta`, in shorter steps where Newton's method
+    /// fails. After an error the orbit is that of the last period reached.
+    fn follow<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        masses: &[f64],
+        beta: f64,
+    ) -> Result<Self, RateError> {
+        let mut stride = STRIDE;
+        while self.beta != beta {
+            let mut start = self.clone();
+            start.beta = beta.clamp(self.beta / stride, self.beta * stride);
+            let next = newton(pes, start, masses, Held::Period)
+                .and_then(|orbit| orbit.resolved(pes, masses, Held::Period));
+            match next {
+                Ok(orbit) => {
+                    *self = orbit;
+                    stride = stride.powi(2).min(STRIDE);
+                }
+                Err(RateError::Solver(_) | RateError::Saddle(_)) if stride > SMALLEST_STRIDE => {
+                    stride = stride.sqrt();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(self.clone())
     }
 }
 
-fn regrow<P: Pes>(
-    pes: &mut P,
-    orbit: &mut Orbit,
-    masses: &[f64],
-    beta: f64,
-    barrier: f64,
-) -> Result<(), RateError> {
-    let _ = barrier;
-    let d = masses.len();
-    let mass_min = checked_min_positive_mass(masses)?;
-    // One dense factorization, one unknown per coordinate.
-    let cap = matsubara_cap(beta, orbit.shape.hess, mass_min).min(256 / d.max(1));
-    while (orbit.beta - beta).abs() > 1.0e-8 * beta.max(orbit.beta) {
-        let next_beta = if beta > orbit.beta {
-            (orbit.beta * 1.15).min(beta)
-        } else {
-            (orbit.beta / 1.15).max(beta)
+/// An orbit with the gradient and the Hessian of its action `S`.
+///
+/// In the coordinates `z` with `√m_a c_(n,a) = C_n z_(n,a)`, `C_n` being
+/// [`cosine_norm`], and in units of `β/2s²`, `s = β/2π`, the gradient is
+/// `C_n 2s² ⟨∂V/∂x_a cos nθ⟩/√m_a + n² z_(n,a)`, and the Hessian is the even
+/// block of `n² + W̃`.
+struct Linearised {
+    orbit: Orbit,
+    gradient: Vec<f64>,
+    /// The part of the potential in `gradient`, which is its derivative with
+    /// respect to `ln β²`.
+    pull: Vec<f64>,
+    hessian: Vec<f64>,
+}
+
+impl Linearised {
+    fn new<P: Pes>(pes: &mut P, orbit: Orbit, masses: &[f64]) -> Result<Self, RateError> {
+        let (d, k) = (masses.len(), orbit.k);
+        let panels = dealias_m(k);
+        let path = cc_synthesize(&orbit.coeff, k, d, panels)?;
+        let out = evaluate(pes, &path, d, 2)?;
+        let scale = (orbit.beta / (2.0 * PI)).powi(2);
+        let curvature = mass_weighted(&out.hessian, masses, scale);
+        let moments = cc_project(&curvature, panels, panels + 1, d * d, 1.0)?;
+        let pull: Vec<f64> = cc_project(&out.gradient, panels, k, d, 1.0)?
+            .iter()
+            .enumerate()
+            .map(|(i, mean)| 2.0 * scale * cosine_norm(i / d) * mean / masses[i % d].sqrt())
+            .collect();
+        let gradient = pull
+            .iter()
+            .zip(&orbit.coeff)
+            .enumerate()
+            .map(|(i, (pull, c))| pull + ((i / d) * (i / d)) as f64 * masses[i % d].sqrt() * c)
+            .collect();
+        Ok(Self {
+            gradient,
+            pull,
+            hessian: parity_block(&moments, panels, d, Parity::Even, k - 1),
+            orbit,
+        })
+    }
+
+    /// The Newton step in `z` and in `ln β²`.
+    fn step(&self, masses: &[f64], held: Held<'_>) -> Result<(Vec<f64>, f64), RateError> {
+        let mut step: Vec<f64> = self.gradient.iter().map(|g| -g).collect();
+        let Held::Size(mode) = held else {
+            solve_linear(&self.hessian, &mut step)?;
+            return Ok((step, 0.0));
         };
-        orbit.coeff = newton(pes, &orbit.coeff, orbit.k, masses, next_beta)?;
-        orbit.beta = next_beta;
-        let bound = tail_bound(&orbit.coeff, orbit.k, orbit.beta, masses, orbit.shape);
-        orbit.certified = truncation_allows_stop(&bound, TAIL_TOL);
-        if orbit.certified || orbit.k >= cap {
-            continue;
+        // One unknown and one equation more. The unknown is `ln β²` times the
+        // size, so that its column does not vanish with the orbit.
+        let (d, order) = (masses.len(), step.len());
+        let size = self.orbit.size(masses, mode);
+        let mut bordered = Vec::with_capacity((order + 1) * (order + 1));
+        for (row, pull) in self.hessian.chunks_exact(order).zip(&self.pull) {
+            bordered.extend_from_slice(row);
+            bordered.push(pull / size);
         }
-        let next = (orbit.k * 2).min(cap);
-        if next == orbit.k {
-            continue;
-        }
-        let mut grown = vec![0.0; next * d];
-        grown[..orbit.k * d].copy_from_slice(&orbit.coeff);
-        match newton(pes, &grown, next, masses, orbit.beta) {
-            Ok(coeff) => {
-                orbit.coeff = coeff;
-                orbit.k = next;
-                let bound = tail_bound(&orbit.coeff, orbit.k, orbit.beta, masses, orbit.shape);
-                orbit.certified = truncation_allows_stop(&bound, TAIL_TOL);
-            }
-            Err(_) => {
-                // The coarser orbit still satisfies its own residual.
-            }
-        }
+        bordered.resize((order + 1) * (order + 1), 0.0);
+        bordered[order * (order + 1) + d..][..d].copy_from_slice(mode);
+        step.push(0.0);
+        solve_linear(&bordered, &mut step)?;
+        let stretch = step.pop().unwrap_or(0.0) / size;
+        Ok((step, stretch))
     }
-    Ok(())
 }
 
+/// Newton's method for a stationary point of the action. A step is halved
+/// until the gradient falls, and never longer than the orbit.
 fn newton<P: Pes>(
     pes: &mut P,
-    coeff: &[f64],
-    k: usize,
+    start: Orbit,
     masses: &[f64],
-    beta: f64,
-) -> Result<Vec<f64>, RateError> {
-    let d = masses.len();
-    let n = k * d;
-    if n > 256 {
-        return Err(GenericPesError::Solver(format!(
-            "dense Newton stops at {n} unknowns; the cosine count is past that"
-        )));
-    }
-    let mut coeff = coeff.to_vec();
-    for _ in 0..25 {
-        let r = residual(pes, &coeff, k, d, beta, masses)?;
-        let norm = checked_max_abs(&r, "Newton residual")?;
-        if norm < NEWTON_TOL {
-            return Ok(coeff);
-        }
-        let mut jac = vec![0.0; n * n];
-        let step = 1.0e-6 * (1.0 + coeff.iter().map(|v| v * v).sum::<f64>().sqrt());
-        for col in 0..n {
-            coeff[col] += step;
-            let moved = residual(pes, &coeff, k, d, beta, masses)?;
-            coeff[col] -= step;
-            for row in 0..n {
-                jac[row * n + col] = (moved[row] - r[row]) / step;
-            }
-        }
-        let mut rhs: Vec<f64> = r.iter().map(|v| -v).collect();
-        solve_dense(&jac, &mut rhs)?;
-        let mut length = 1.0;
-        let mut accepted = false;
-        for _half in 0..8 {
-            let mut trial = coeff.clone();
-            for i in 0..n {
-                trial[i] += length * rhs[i];
-            }
-            let tr = residual(pes, &trial, k, d, beta, masses)?;
-            let tnorm = checked_max_abs(&tr, "Newton trial residual")?;
-            if tnorm < norm {
-                coeff = trial;
-                accepted = true;
-                break;
-            }
-            length *= 0.5;
-        }
-        if !accepted {
-            return Err(GenericPesError::Solver(format!(
-                "Newton rejected at residual {norm:.3e} with {k} cosines"
-            )));
-        }
-    }
-    Err(GenericPesError::Solver(format!(
-        "Newton stopped before the residual tolerance with {k} cosines"
-    )))
-}
-
-fn solve_dense(a: &[f64], rhs: &mut [f64]) -> Result<(), RateError> {
-    let n = rhs.len();
-    let Some(cells) = n.checked_mul(n) else {
-        return Err(GenericPesError::Saddle(SaddleError::Shape(format!(
-            "dense system size {n} overflows"
-        ))));
-    };
-    let a_view = ArrayView2::from_shape((n, n), a).map_err(|_| {
-        GenericPesError::Saddle(SaddleError::Shape(format!(
-            "expected {cells} entries for {n}x{n} matrix, got {}",
-            a.len()
-        )))
-    })?;
-    let b_view = ArrayView1::from_shape(n, rhs).map_err(|_| {
-        GenericPesError::Saddle(SaddleError::Shape(format!(
-            "expected {n} entries in rhs, got {}",
-            rhs.len()
-        )))
-    })?;
-    let sol = rgsaddle_solve_dense(a_view, b_view)?;
-    rhs.copy_from_slice(sol.as_slice().ok_or_else(|| {
-        GenericPesError::Saddle(SaddleError::Solver("non-contiguous solution".into()))
-    })?);
-    Ok(())
-}
-
-fn unstable_mode<P: Pes>(pes: &mut P, x: &[f64], masses: &[f64]) -> Result<Vec<f64>, RateError> {
-    let hess = hessian_one(pes, x)?;
-    let d = x.len();
-    let mut hw = vec![0.0; d * d];
-    for a in 0..d {
-        for b in 0..d {
-            hw[a * d + b] =
-                0.5 * (hess[a * d + b] + hess[b * d + a]) / (masses[a] * masses[b]).sqrt();
-        }
-    }
-    let spec = jacobi_sym(&hw, d)?;
-    ensure_finite_eigenvalues(&spec.eigenvalues, "unstable mode")?;
-    let scale = checked_max_abs(&spec.eigenvalues, "unstable mode")?;
-    let zero_tol = relative_zero_tolerance(scale, d);
-    let mut k = 0usize;
-    for i in 1..d {
-        if spec.eigenvalues[i] < spec.eigenvalues[k] {
-            k = i;
-        }
-    }
-    if spec.eigenvalues[k] >= -zero_tol {
-        return Err(GenericPesError::InvalidInput(
-            "the saddle has no unstable mode".into(),
-        ));
-    }
-    let mut mode = vec![0.0; d];
-    for a in 0..d {
-        mode[a] = spec.vectors[a * d + k] / masses[a].sqrt();
-    }
-    let norm = mode.iter().map(|v| v * v).sum::<f64>().sqrt();
-    for v in &mut mode {
-        *v /= norm;
-    }
-    Ok(mode)
-}
-
-fn bracket<P: Pes>(
-    pes: &mut P,
-    x: &[f64],
-    mode: &[f64],
-    masses: &[f64],
-    beta: f64,
-) -> Result<f64, RateError> {
-    let d = x.len();
-    let slope = |amp: f64, pes: &mut P| -> Result<f64, RateError> {
-        let mut coeff = vec![0.0; 2 * d];
-        for a in 0..d {
-            coeff[a] = x[a];
-            coeff[d + a] = amp * mode[a];
-        }
-        let r = residual(pes, &coeff, 2, d, beta, masses)?;
-        Ok((0..d).map(|a| r[d + a] * mode[a]).sum())
-    };
-    let mut lo = 1.0e-3;
-    let mut hi = lo;
-    let mut guard = 0;
-    while slope(hi, pes)? < 0.0 {
-        lo = hi;
-        hi *= 2.0;
-        guard += 1;
-        if guard > 40 {
+    held: Held<'_>,
+) -> Result<Orbit, RateError> {
+    let mut here = Linearised::new(pes, start, masses)?;
+    for _ in 0..NEWTON_STEPS {
+        let extent = norm(&here.orbit.lengths(masses)[1..]);
+        if extent == 0.0 {
             return Err(GenericPesError::Solver(
-                "the unstable cosine did not turn the action up".into(),
+                "the path came to rest on the saddle".into(),
             ));
         }
-    }
-    for _ in 0..40 {
-        let mid = 0.5 * (lo + hi);
-        if slope(mid, pes)? < 0.0 {
-            lo = mid;
-        } else {
-            hi = mid;
+        let (step, stretch) = here.step(masses, held)?;
+        let relative = (norm(&step) / extent).max(stretch.abs());
+        if relative <= STEP_TOL {
+            return Ok(here.orbit.moved(masses, &step, stretch, 1.0));
         }
+        let residual = norm(&here.gradient);
+        let mut length = relative.max(1.0).recip();
+        let mut halvings = 0;
+        here = loop {
+            let trial = here.orbit.moved(masses, &step, stretch, length);
+            let trial = Linearised::new(pes, trial, masses)?;
+            if norm(&trial.gradient) < residual {
+                break trial;
+            }
+            if halvings == 7 {
+                return Err(GenericPesError::Solver(format!(
+                    "Newton's method stalls at the residual {residual:.3e} before a step of relative length {relative:.1e}, with {} cosines",
+                    here.orbit.k
+                )));
+            }
+            halvings += 1;
+            length *= 0.5;
+        };
     }
-    Ok(0.5 * (lo + hi))
-}
-
-fn matsubara_cap(beta: f64, hess: f64, mass_min: f64) -> usize {
-    let curv = hess.abs() / mass_min.max(1.0e-30);
-    let j0 = ((beta * curv.max(0.0).sqrt()) / (2.0 * std::f64::consts::PI))
-        .ceil()
-        .max(1.0) as usize;
-    (j0 * 32).clamp(16, 256)
-}
-
-fn checked_log_abs(value: f64, context: &str) -> Result<f64, RateError> {
-    let magnitude = value.abs();
-    if !magnitude.is_normal() {
-        return Err(RateError::Numerical(format!(
-            "{context} is zero, subnormal, or non-finite"
-        )));
-    }
-    Ok(magnitude.ln())
+    Err(GenericPesError::Solver(format!(
+        "Newton stopped before the step tolerance with {} cosines",
+        here.orbit.k
+    )))
 }
 
 fn checked_log_positive(value: f64, context: &str) -> Result<f64, RateError> {
@@ -1062,221 +1240,101 @@ fn checked_log_positive(value: f64, context: &str) -> Result<f64, RateError> {
     Ok(value.ln())
 }
 
-/// Primed log-determinant of the Fourier Hill matrix, and the number of
-/// negative eigenvalues kept in that product.
-///
-/// The product skips one eigenvalue, the one nearest zero. That is the
-/// instanton time-translation mode. Rigid translations and rotations of a
-/// many-atom frame are not removed here; they are removed only when the
-/// saddle and minimum indices are counted. The matching free-particle term
-/// in the caller subtracts `d - 1` coordinates.
-fn fourier_fluctuation<P: Pes>(
-    pes: &mut P,
-    coeff: &[f64],
-    k: usize,
-    beta: f64,
-    masses: &[f64],
-) -> Result<(f64, usize), RateError> {
-    let d = masses.len();
-    let nq = if d == 1 {
-        512.max(8 * k)
-    } else {
-        256.max(8 * k)
-    };
-    let mut x = vec![0.0; nq * d];
-    for j in 0..nq {
-        let theta = 2.0 * std::f64::consts::PI * j as f64 / nq as f64;
-        let fold = if theta <= std::f64::consts::PI {
-            theta
-        } else {
-            2.0 * std::f64::consts::PI - theta
-        };
-        for a in 0..d {
-            let mut s = 0.0;
-            for mode in 0..k {
-                s += coeff[mode * d + a] * (mode as f64 * fold).cos();
-            }
-            x[j * d + a] = s;
-        }
-    }
-    let out = pes.evaluate(&x, nq, d, 2);
-    if out.hessian.len() != nq * d * d {
-        return Err(GenericPesError::InvalidInput("hessian missing".into()));
-    }
-    // The transverse oscillator's Matsubara product only closes against
-    // ln(2 sinh(βω/2)) once the window reaches the curvature scale.
-    let modes = if d == 1 {
-        128usize.min(nq / 4).max(8)
-    } else {
-        let curvature_modes =
-            ((16.0 * beta / (2.0 * std::f64::consts::PI)).ceil() as usize).max(16);
-        curvature_modes.min(nq / 4).min(80)
-    };
-    if d * (2 * modes + 1) > 400 {
-        return Err(GenericPesError::InvalidInput(
-            "fluctuation matrix is larger than the dense Hill window".into(),
-        ));
-    }
-    let n_mode = 2 * modes + 1;
-    let n = d * n_mode;
-    let mut matrix = vec![0.0; n * n];
-    let mut spectrum = vec![0.0; nq * d * d];
-    for j in 0..nq {
-        for a in 0..d {
-            for b in 0..d {
-                let mut acc = 0.0;
-                for t in 0..nq {
-                    let ang = -2.0 * std::f64::consts::PI * (t * j) as f64 / nq as f64;
-                    let h = out.hessian[(t * d + a) * d + b] / (masses[a] * masses[b]).sqrt();
-                    acc += h * ang.cos();
-                }
-                spectrum[(j * d + a) * d + b] = acc / nq as f64;
-            }
-        }
-    }
-    for j in 0..n_mode {
-        let j_mode = j as isize - modes as isize;
-        let nu2 = (2.0 * std::f64::consts::PI * j_mode as f64 / beta).powi(2);
-        for a in 0..d {
-            matrix[(j * d + a) * n + (j * d + a)] += nu2;
-        }
-        for i in 0..n_mode {
-            let i_mode = i as isize - modes as isize;
-            let mut lag = j_mode - i_mode;
-            lag = ((lag % nq as isize) + nq as isize) % nq as isize;
-            for a in 0..d {
-                for b in 0..d {
-                    matrix[(j * d + a) * n + (i * d + b)] +=
-                        spectrum[(lag as usize * d + a) * d + b];
-                }
-            }
-        }
-    }
-    let spec = jacobi_sym(&matrix, n)?;
-    ensure_finite_eigenvalues(&spec.eigenvalues, "Fourier Hill fluctuation")?;
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| {
-        spec.eigenvalues[i]
-            .abs()
-            .total_cmp(&spec.eigenvalues[j].abs())
-    });
-    let mut logdet = 0.0;
-    let mut n_negative_kept = 0usize;
-    for &idx in order.iter().skip(1) {
-        logdet += checked_log_abs(spec.eigenvalues[idx], "retained Hill eigenvalue")?;
-        if spec.eigenvalues[idx] < 0.0 {
-            n_negative_kept += 1;
-        }
-    }
-    let mut free = 0.0;
-    for mode in 1..=modes {
-        let nu = 2.0 * std::f64::consts::PI * mode as f64 / beta;
-        free += d as f64 * 2.0 * (nu * nu).ln();
-    }
-    // The finite Hill window omits Matsubara indices past `modes`. Their
-    // product against the mean curvature is the closed sinh (or sin) tail.
-    // Without it a cold but still smooth instanton is high by the omitted
-    // half-ratio, which on sech² at b=2 is 0.028.
-    let mut mean = vec![0.0; d * d];
-    for a in 0..d {
-        for b in 0..d {
-            mean[a * d + b] = spectrum[a * d + b];
-        }
-    }
-    let mean_ev = jacobi_sym(&mean, d)?;
-    ensure_finite_eigenvalues(&mean_ev.eigenvalues, "mean Hill curvature")?;
-    let mean_scale = checked_max_abs(&mean_ev.eigenvalues, "mean Hill curvature")?;
-    let mean_zero = relative_zero_tolerance(mean_scale, d);
-    let mut tail = 0.0;
-    for &omega2 in &mean_ev.eigenvalues {
-        let mut partial = 0.0;
-        for mode in 1..=modes {
-            let nu = 2.0 * std::f64::consts::PI * mode as f64 / beta;
-            partial += checked_log_abs(nu * nu + omega2, "retained Matsubara tail eigenvalue")?
-                - (nu * nu).ln();
-        }
-        let full = if omega2 > mean_zero {
-            let arg = 0.5 * beta * omega2.sqrt();
-            let sinh = arg.sinh();
-            if sinh.is_finite() {
-                checked_log_positive(sinh / arg, "stable closed Hill tail")?
-            } else {
-                log_two_sinh(arg) - std::f64::consts::LN_2 - arg.ln()
-            }
-        } else if omega2 < -mean_zero {
-            let arg = 0.5 * beta * (-omega2).sqrt();
-            checked_log_abs(arg.sin() / arg, "unstable closed Hill tail")?
-        } else {
-            0.0
-        };
-        tail += 2.0 * (full - partial);
-    }
-    Ok((logdet - free + tail, n_negative_kept))
-}
-
+/// `ln κ` of an orbit. Its cosines and the window of the determinant double
+/// together until the change of the result is small or no more than its
+/// rounding error, which grows with the window.
 fn score<P: Pes>(
     pes: &mut P,
     orbit: &Orbit,
     masses: &[f64],
-    v_barrier: f64,
-    transverse: &[f64],
-) -> Result<(f64, f64, bool), RateError> {
+    saddle_energy: f64,
+    stable: &[f64],
+) -> Result<LogRate, RateError> {
     let d = masses.len();
-    let k = orbit.k;
-    let beta = orbit.beta;
-    // Kinetic B from the cosine series, the uniform-grid identity.
-    let omega = 2.0 * std::f64::consts::PI / beta;
-    let mut b_int = 0.0;
-    for mode in 1..k {
-        for a in 0..d {
-            let c = orbit.coeff[mode * d + a];
-            b_int += masses[a] * (omega * mode as f64).powi(2) * (beta / 2.0) * c * c;
-        }
+    let mut orbit = orbit.clone();
+    let mut window = orbit.k.max(FIRST_WINDOW);
+    let mut last = score_on(pes, &orbit, masses, saddle_energy, stable, window);
+    let mut change = f64::INFINITY;
+    let settled = |last: &Result<(f64, f64), RateError>, change: f64| matches!(last, Ok((_, rounding)) if change <= rounding.max(RESOLVED));
+    while !settled(&last, change) && 2 * window * d <= DENSE_ORDER && finer_window_may_help(&last) {
+        orbit = orbit.doubled(pes, masses, Held::Period)?;
+        window *= 2;
+        let next = score_on(pes, &orbit, masses, saddle_energy, stable, window);
+        change = match (&last, &next) {
+            (Ok((coarse, _)), Ok((fine, _))) => (fine - coarse).abs(),
+            _ => f64::INFINITY,
+        };
+        last = next;
     }
-    let m = dealias_m(k);
-    let (_, _, weight) = gauss_jacobi_quad::half_period_grid(m, beta)?;
-    let mut pot = 0.0;
-    let x = gauss_jacobi_quad::direct_cosine_synthesize(&orbit.coeff, k, d, m)?;
-    let out = pes.evaluate(&x, m + 1, d, 0);
-    if out.energy.len() != m + 1 {
-        return Err(GenericPesError::InvalidInput(
-            "the potential did not return an energy".into(),
-        ));
+    let (log_kappa, rounding) = last?;
+    LogRate {
+        log_kappa,
+        uncertainty: change + rounding,
+        cosines: orbit.k,
     }
-    for energy in &out.energy {
-        finite_value(*energy, "the potential energy")?;
+    .resolved(&format!("{} cosines and {window} Fourier indices", orbit.k))
+}
+
+/// A longer window lets more eigenvalues fall below zero and none rise above
+/// it, so an index above one is final.
+fn finer_window_may_help(last: &Result<(f64, f64), RateError>) -> bool {
+    matches!(
+        last,
+        Ok(_) | Err(RateError::SpectralExclusion(_) | RateError::Index { found: 0, .. })
+    )
+}
+
+/// `ln κ` with the determinant on the Fourier indices up to `window`, and its
+/// rounding error.
+///
+/// `ln κ = −½ D − (d − 1) ln 2π + ½ ln 2πB − S + Σ ln(2 sinh(βω_i/2))` with
+/// the primed product `D` of [`primed_log_product`], `B = ∫ m ẋ² dτ` and the
+/// action `S = ∫ (V − V‡) dτ + ½B`.
+fn score_on<P: Pes>(
+    pes: &mut P,
+    orbit: &Orbit,
+    masses: &[f64],
+    saddle_energy: f64,
+    stable: &[f64],
+    window: usize,
+) -> Result<(f64, f64), RateError> {
+    let (d, beta) = (masses.len(), orbit.beta);
+    let panels = 2 * window;
+    let path = cc_synthesize(&orbit.coeff, orbit.k, d, panels)?;
+    let out = evaluate(pes, &path, d, 2)?;
+    let (_, _, weights) = half_period_grid(panels, beta)?;
+    let mut potential = 0.0;
+    for (energy, weight) in out.energy.iter().zip(&weights) {
+        let above = finite_value(*energy, "the potential energy")? - saddle_energy;
+        potential += weight * above;
     }
-    for j in 0..=m {
-        pot += weight[j] * (out.energy[j] - v_barrier);
-    }
-    let action = pot + 0.5 * b_int;
-    let bound = tail_bound(&orbit.coeff, k, beta, masses, orbit.shape);
-    // Gel'fand–Yaglom on a short Fourier Hill matrix of the mass-weighted
-    // curvature. The zero mode is the single eigenvalue nearest zero. Rigid
-    // translations and rotations are not projected out of this matrix.
-    let (fluct, n_negative_kept) = fourier_fluctuation(pes, &orbit.coeff, k, beta, masses)?;
-    require_morse_index(1, n_negative_kept)?;
-    let phase =
-        0.5 * checked_log_positive(2.0 * std::f64::consts::PI * b_int, "instanton phase norm")?;
-    let raw = -0.5 * fluct - ((d as f64) - 1.0) * beta.ln();
-    // `raw` compares the fluctuation with a free particle in every coordinate.
-    // The unstable mode stays in that determinant. Each stable saddle
-    // frequency contributes ln(2 sinh(βω/2)) once, which is the transverse
-    // factor of the classical-TST transmission coefficient. In one dimension
-    // the sum is empty.
-    let log_kappa = raw + phase - action + transverse_log_sinh(transverse, beta);
-    let unc = if bound.stable {
-        bound.ln_kappa
-    } else {
-        TAIL_TOL
-    };
-    let (log_kappa, unc) = publish_log(log_kappa, unc)?;
-    Ok((log_kappa, unc, orbit.certified && bound.stable))
+    let mut velocity: Vec<f64> = orbit.coeff[d..]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| masses[i % d].sqrt() * (i / d + 1) as f64 * c)
+        .collect();
+    velocity.resize(window * d, 0.0);
+    let kinetic = 2.0 * PI * PI / beta * velocity.iter().map(|v| v * v).sum::<f64>();
+    let curvature = mass_weighted(&out.hessian, masses, (beta / (2.0 * PI)).powi(2));
+    let product = primed_log_product(&curvature, d, window, &velocity)?;
+    let phase = 0.5 * checked_log_positive(2.0 * PI * kinetic, "instanton phase norm")?;
+    let vibrations = transverse_log_sinh(stable, beta);
+    let log_kappa = -0.5 * product.value - (d as f64 - 1.0) * (2.0 * PI).ln() + phase
+        - (potential + 0.5 * kinetic)
+        + vibrations;
+    let largest = out
+        .energy
+        .iter()
+        .fold(saddle_energy.abs(), |m, e| m.max(e.abs()));
+    let rounding =
+        0.5 * product.rounding + f64::EPSILON * (beta * largest + kinetic + vibrations.abs());
+    Ok((log_kappa, rounding))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bead_rate::KB_HARTREE;
 
     struct Eckart;
 
@@ -1419,6 +1477,64 @@ mod tests {
         }
     }
 
+    /// Answers a number of calls and nothing after them, always without the
+    /// second derivatives if `bare`.
+    struct Exhausted {
+        calls: usize,
+        bare: bool,
+    }
+
+    impl Pes for Exhausted {
+        fn evaluate(&mut self, x: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesOut {
+            let mut out = Eckart.evaluate(x, n_geom, n_dof, deriv);
+            if self.bare {
+                out.hessian.clear();
+            }
+            if self.calls == 0 {
+                out.energy.clear();
+            }
+            self.calls = self.calls.saturating_sub(1);
+            out
+        }
+    }
+
+    #[test]
+    fn a_surface_that_returns_too_little_is_named_in_the_refusal() {
+        let at = |q: f64| Station {
+            x: vec![q],
+            masses: vec![1.0],
+        };
+        let crossover = 2.0_f64.sqrt() / (2.0 * PI * KB_HARTREE);
+        let sweep = |calls, bare| {
+            rate_sweep(
+                &mut Exhausted { calls, bare },
+                &at(0.0),
+                &[at(-12.0)],
+                &[1.5, 0.5, 0.4].map(|ratio| ratio * crossover),
+                RigidFrame::Internal,
+            )
+        };
+        let refused = sweep(100, true);
+        assert!(
+            matches!(&refused, Err(GenericPesError::Surface(message)) if message.contains("a Hessian: 0 values instead of 1")),
+            "{refused:?}"
+        );
+        // The two stationary points and a part of the way to the first orbit.
+        let stopped = sweep(5, false).expect("the saddle and the minimum");
+        let [above, below @ ..] = &stopped.points[..] else {
+            panic!("{stopped:?}");
+        };
+        assert!(above.log_kappa.is_some(), "{above:?}");
+        assert_eq!(below.len(), 2);
+        for point in below {
+            assert!(point.log_kappa.is_none(), "{point:?}");
+            assert!(
+                matches!(&point.error, Some(GenericPesError::Surface(message)) if message.contains("an energy")),
+                "{point:?}"
+            );
+        }
+    }
+
     #[test]
     fn above_crossover_is_finite_and_the_saddle_is_index_one() {
         let saddle = Station {
@@ -1451,11 +1567,13 @@ mod tests {
         assert_eq!(points.len(), 2);
         let above = points.iter().find(|p| p.regime == "above").expect("above");
         let log_kappa = above.log_kappa.expect("kappa");
-        // Same uniform transmission as the Python entry on this sech^2 barrier.
+        let exact = closed_uniform(1.5, above.beta);
+        let bar = above.uncertainty.expect("bar");
         assert!(
-            (log_kappa - 0.6751043683475159).abs() < 1.0e-9,
-            "{log_kappa}"
+            (log_kappa - exact).abs() <= bar,
+            "{log_kappa} {exact} {bar:.2e}"
         );
+        assert!(above.certified);
         assert!(above.error.is_none());
         let below = points.iter().find(|p| p.regime == "below").expect("below");
         // sech² is the symmetric Eckart barrier with α = π√2. At b=2 the
@@ -1602,10 +1720,12 @@ mod tests {
         )
         .expect("above");
         let above_log = above[0].log_kappa.expect("uniform");
-        // Same uniform number as the one-dimensional sech² barrier.
+        // The uniform rate of the barrier alone.
+        let exact = closed_uniform(1.5, above[0].beta);
+        let bar = above[0].uncertainty.expect("bar");
         assert!(
-            (above_log - 0.6751043683475159).abs() < 1.0e-9,
-            "{above_log}"
+            (above_log - exact).abs() <= bar,
+            "{above_log} {exact} {bar:.2e}"
         );
         for (point, ratio) in points.iter().zip(ratios.iter()) {
             let b = 1.0 / ratio;
@@ -2033,12 +2153,6 @@ mod tests {
             coeff: vec![0.0, 0.0],
             k: 2,
             beta: 4.0,
-            shape: ShapeBounds {
-                hess: 100.0,
-                hess_lip: 0.0,
-                gap: 1.0,
-            },
-            certified: true,
         };
         let mut pes = Bifurcated;
         let result = score(&mut pes, &orbit, &[1.0], 0.0, &[]);
@@ -2049,64 +2163,146 @@ mod tests {
         }
     }
 
+    /// The transmission of [`uniform_kappa`] at `u = T/T_c`: the whole energy
+    /// axis gives `(π/u)/sin(π/u)`, the part below the reactant is a
+    /// geometric series.
+    fn closed_uniform(u: f64, beta_v: f64) -> f64 {
+        let whole = (PI / u) / (PI / u).sin();
+        let below: f64 = (1..60)
+            .map(|k| {
+                let rate = f64::from(k) * u - 1.0;
+                let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
+                sign * (-rate * beta_v).exp() / rate
+            })
+            .sum();
+        (whole - below).ln()
+    }
+
     #[test]
-    fn determinant_log_refuses_zero_and_subnormal_factors() {
-        for value in [0.0, f64::MIN_POSITIVE / 2.0] {
-            let error = checked_log_abs(value, "test eigenvalue").expect_err("singular factor");
-            assert!(matches!(
-                error,
-                RateError::Numerical(message)
-                    if message == "test eigenvalue is zero, subnormal, or non-finite"
-            ));
+    fn rate_sweep_keeps_the_rows_beside_an_orbit_of_another_index() {
+        let at = |q: f64| Station {
+            x: vec![q, 0.0],
+            masses: vec![1.0, 1.0],
+        };
+        let crossover = 2.0_f64.sqrt() / (2.0 * PI * KB_HARTREE);
+        // The second coordinate is bound along the small orbits only.
+        let temperatures = [0.5, 1.5, 0.995].map(|ratio| ratio * crossover);
+        let sweep = rate_sweep(
+            &mut BifurcatingEckart,
+            &at(0.0),
+            &[at(-12.0)],
+            &temperatures,
+            RigidFrame::Internal,
+        )
+        .expect("sweep");
+        assert!((sweep.omega - 2.0_f64.sqrt()).abs() < 1.0e-14);
+        assert!((sweep.crossover_k - crossover).abs() < 1.0e-9 * crossover);
+        assert!((sweep.barrier - 1.0).abs() < 1.0e-9);
+        assert_eq!(sweep.stable, [1.0]);
+        let [above, small, large] = &sweep.points[..] else {
+            panic!("{:?}", sweep.points);
+        };
+        assert_eq!(
+            [above.regime, small.regime, large.regime],
+            ["above", "below", "below"]
+        );
+        assert!(above.log_kappa.is_some() && small.log_kappa.is_some());
+        assert!(large.log_kappa.is_none() && large.uncertainty.is_none() && !large.certified);
+        assert!(
+            matches!(large.error, Some(RateError::Index { expected: 1, found }) if found > 1),
+            "{large:?}"
+        );
+    }
+
+    /// `−½x² + 0.9y² + 0.3x²y − 0.2xy² + ¼x⁴`.
+    struct Coupled;
+
+    impl Pes for Coupled {
+        fn evaluate(&mut self, x: &[f64], _n_geom: usize, _n_dof: usize, _deriv: u8) -> PesOut {
+            let mut out = PesOut {
+                energy: Vec::new(),
+                gradient: Vec::new(),
+                hessian: Vec::new(),
+            };
+            for q in x.chunks_exact(2) {
+                let (x, y) = (q[0], q[1]);
+                out.energy.push(
+                    -0.5 * x * x + 0.9 * y * y + 0.3 * x * x * y - 0.2 * x * y * y
+                        + 0.25 * x.powi(4),
+                );
+                out.gradient.extend([
+                    -x + 0.6 * x * y - 0.2 * y * y + x.powi(3),
+                    1.8 * y + 0.3 * x * x - 0.4 * x * y,
+                ]);
+                let mixed = 0.6 * x - 0.4 * y;
+                out.hessian
+                    .extend([-1.0 + 0.6 * y + 3.0 * x * x, mixed, mixed, 1.8 - 0.4 * x]);
+            }
+            out
         }
     }
 
-    /// The Hill product drops one zero. A second spatial zero stays in the
-    /// product: the free-particle term is `d - 1`, so dropping another zero
-    /// would move every one-dimensional rate.
     #[test]
-    fn fourier_fluctuation_skips_one_zero_and_keeps_the_next() {
-        struct Diagonal {
-            curvature: [f64; 3],
-        }
-
-        impl Pes for Diagonal {
-            fn evaluate(&mut self, _x: &[f64], n_geom: usize, n_dof: usize, _deriv: u8) -> PesOut {
-                let mut hessian = vec![0.0; n_geom * n_dof * n_dof];
-                for geometry in 0..n_geom {
-                    for axis in 0..self.curvature.len() {
-                        hessian[(geometry * n_dof + axis) * n_dof + axis] = self.curvature[axis];
-                    }
-                }
-                PesOut {
-                    energy: vec![0.0; n_geom],
-                    gradient: vec![0.0; n_geom * n_dof],
-                    hessian,
-                }
+    fn the_newton_matrix_is_the_derivative_of_the_gradient() {
+        let masses = [1.0, 3.7];
+        let orbit = Orbit {
+            coeff: vec![0.1, -0.05, 0.9, 0.3, 0.07, 0.11, -0.04, 0.02],
+            k: 4,
+            beta: 7.3,
+        };
+        let order = orbit.coeff.len();
+        let here = Linearised::new(&mut Coupled, orbit.clone(), &masses).expect("orbit");
+        let h = 1.0e-4;
+        let slope = |step: &[f64], stretch: f64| -> Vec<f64> {
+            let [up, down] = [h, -h].map(|length| {
+                let moved = orbit.moved(&masses, step, stretch, length);
+                Linearised::new(&mut Coupled, moved, &masses)
+                    .expect("moved orbit")
+                    .gradient
+            });
+            up.iter()
+                .zip(&down)
+                .map(|(u, d)| (u - d) / (2.0 * h))
+                .collect()
+        };
+        for column in 0..order {
+            let mut step = vec![0.0; order];
+            step[column] = 1.0;
+            for (row, expected) in slope(&step, 0.0).iter().enumerate() {
+                let found = here.hessian[row * order + column];
+                assert!(
+                    (found - expected).abs() < 1.0e-7,
+                    "{row} {column}: {found} {expected}"
+                );
             }
         }
+        for (found, expected) in here.pull.iter().zip(slope(&vec![0.0; order], 1.0)) {
+            assert!(
+                (found - expected).abs() < 1.0e-7,
+                "period: {found} {expected}"
+            );
+        }
+    }
 
-        let coeff = vec![0.0; 6];
-        let masses = [1.0; 3];
-        let mut one_zero = Diagonal {
-            curvature: [0.0, 1.0, 4.0],
+    #[test]
+    fn a_point_with_a_force_is_not_a_saddle_or_a_minimum() {
+        let at = |q: f64| Station {
+            x: vec![q],
+            masses: vec![1.0],
         };
-        let (one_logdet, one_negative) =
-            fourier_fluctuation(&mut one_zero, &coeff, 2, 1.0, &masses).expect("one skipped zero");
-        assert!(one_logdet.is_finite());
-        assert_eq!(one_negative, 0);
-
-        let mut two_zeros = Diagonal {
-            curvature: [0.0, 0.0, 4.0],
-        };
-        let (two_logdet, two_negative) =
-            fourier_fluctuation(&mut two_zeros, &coeff, 2, 1.0, &masses)
-                .expect("the second near-zero is a retained finite factor");
-        assert_eq!(two_negative, 0);
-        let gap = one_logdet - two_logdet;
-        assert!(
-            gap > 10.0,
-            "second zero was not retained: one {one_logdet} two {two_logdet}"
-        );
+        for (saddle, minimum, named) in [(1.0e-4, -12.0, "the saddle"), (0.0, -5.0, "minimum 1")] {
+            let refused = rate(
+                &mut Eckart,
+                &at(saddle),
+                &[at(minimum)],
+                &[300.0],
+                RigidFrame::Internal,
+            );
+            assert!(
+                matches!(&refused, Err(GenericPesError::InvalidInput(message))
+                    if message.starts_with(named) && message.contains("not a stationary point")),
+                "{refused:?}"
+            );
+        }
     }
 }

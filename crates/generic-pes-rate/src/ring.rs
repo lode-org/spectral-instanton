@@ -303,7 +303,7 @@ pub fn optimize<P: Pes>(
     Ok(refine_index1(ring, pes, translations, tol)?.stationarity)
 }
 
-fn solve_linear(matrix: &[f64], rhs: &mut [f64]) -> Result<(), GenericPesError> {
+pub(crate) fn solve_linear(matrix: &[f64], rhs: &mut [f64]) -> Result<(), GenericPesError> {
     let n = rhs.len();
     let Some(cells) = n.checked_mul(n) else {
         return Err(GenericPesError::Saddle(SaddleError::Shape(format!(

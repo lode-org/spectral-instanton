@@ -1,0 +1,1 @@
+The fluctuation determinant of `nonadiabatic_lobatto` reduces its panels with the same chain of elements as the cold solver, 3 to 18 times faster per panel. Its determinants move by at most 6e-14 in `ln A` on the paths of the tests. A block whose inertia is inside its rounding is refused as `DtnRefusal::InertiaUnresolved`, which names the stage, the value and the margin.

@@ -50,7 +50,7 @@ pub(crate) fn cbe_test_guard() -> std::sync::MutexGuard<'static, ()> {
     CBE_TEST_LOCK.lock().expect("CBE test lock")
 }
 
-// Pending rgpot #190/#192: DALTON_IN_ELECTRON_MASSES is not exported by pinned rgpot d8b35c25.
+// Pending rgpot #190/#192: DALTON_IN_ELECTRON_MASSES is not exported by rgpot 3.8.0.
 pub const AMU: f64 = 1822.8885;
 pub const HESS_STEP: f64 = 1e-5;
 
@@ -2102,6 +2102,9 @@ mod tests {
 
     #[test]
     fn a_hill_grid_that_resolves_no_cutoff_is_refined_in_place() {
+        // The products counted below need the reuse of the index's Hessians,
+        // which two tests under this lock switch off for the whole process.
+        let _serial = cbe_test_guard();
         let masses = crate::doublewell::coupled_masses();
         let d = masses.len();
         let system = crate::ColdSystem {

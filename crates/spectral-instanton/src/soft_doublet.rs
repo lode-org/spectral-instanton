@@ -45,6 +45,7 @@
 //! J. Espinosa-García and J. C. Corchado, J. Chem. Phys. 130, 184314 (2009),
 //! for the H + CH4 surface on which the doublet was found.
 
+use crate::quad::gauss_legendre_rule;
 use crate::soft_mode::erfcx;
 use crate::{linalg, SiError};
 use std::f64::consts::PI;
@@ -85,38 +86,6 @@ pub fn i0e(x: f64) -> f64 {
         }
         sum / (2.0 * PI * x).sqrt()
     }
-}
-
-/// Gauss–Legendre nodes and weights on `[−1, 1]` by Newton's method.
-fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut x = vec![0.0; n];
-    let mut w = vec![0.0; n];
-    for i in 0..n.div_ceil(2) {
-        let mut z = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        let mut dp = 1.0;
-        for _ in 0..100 {
-            let mut p0 = 1.0;
-            let mut p1 = z;
-            for k in 2..=n {
-                let kf = k as f64;
-                let p2 = ((2.0 * kf - 1.0) * z * p1 - (kf - 1.0) * p0) / kf;
-                p0 = p1;
-                p1 = p2;
-            }
-            dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
-            let dz = p1 / dp;
-            z -= dz;
-            if dz.abs() < 1e-15 {
-                break;
-            }
-        }
-        x[i] = -z;
-        x[n - 1 - i] = z;
-        let weight = 2.0 / ((1.0 - z * z) * dp * dp);
-        w[i] = weight;
-        w[n - 1 - i] = weight;
-    }
-    (x, w)
 }
 
 /// Action jet of a soft `E` doublet on a `C3v` orbit through fourth degree,
@@ -235,13 +204,13 @@ impl C3vDoubletJet {
             return Err(SiError::value("invalid doublet carrier tolerance or hbar"));
         }
         let radius = self.tail_radius(hbar, tol);
-        let (x, w) = gauss_legendre(16);
+        let rule = gauss_legendre_rule(16)?;
         let integrate = |panels: usize| -> f64 {
             let h = radius / panels as f64;
             let mut sum = 0.0;
             for p in 0..panels {
                 let a = p as f64 * h;
-                for (xi, wi) in x.iter().zip(&w) {
+                for (xi, wi) in rule.nodes.iter().zip(&rule.weights) {
                     let r = a + 0.5 * h * (xi + 1.0);
                     sum += 0.5 * h * wi * self.ln_radial(r, hbar, 0.0).exp();
                 }
@@ -309,7 +278,7 @@ impl C3vDoubletJet {
             ..*self
         };
         let radius = confined.tail_radius(hbar, tol);
-        let (x, w) = gauss_legendre(16);
+        let rule = gauss_legendre_rule(16)?;
         let couple = s2 / (8.0 * hbar * hbar);
         let second = |panels: usize| -> f64 {
             let h = radius / panels as f64;
@@ -317,7 +286,7 @@ impl C3vDoubletJet {
             let mut lw = Vec::with_capacity(panels * 16);
             for p in 0..panels {
                 let a = p as f64 * h;
-                for (xi, wi) in x.iter().zip(&w) {
+                for (xi, wi) in rule.nodes.iter().zip(&rule.weights) {
                     let ri = a + 0.5 * h * (xi + 1.0);
                     r.push(ri);
                     lw.push((0.5 * h * wi).ln() + self.ln_radial(ri, hbar, couple));
@@ -671,15 +640,6 @@ mod tests {
         let below = i0e(15.0);
         let above = i0e(15.0 + 1e-9);
         assert!((below / above - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn gauss_legendre_is_exact_to_degree_31() {
-        let (x, w) = gauss_legendre(16);
-        let moment = |p: i32| -> f64 { x.iter().zip(&w).map(|(xi, wi)| wi * xi.powi(p)).sum() };
-        assert!((moment(0) - 2.0).abs() < 1e-14);
-        assert!(moment(7).abs() < 1e-14);
-        assert!((moment(30) - 2.0 / 31.0).abs() < 1e-14);
     }
 
     #[test]

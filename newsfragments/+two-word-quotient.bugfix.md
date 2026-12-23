@@ -1,0 +1,1 @@
+The propagated sector determinants keep both words of a quotient and of a logarithm. `twofloat` 0.8.4 loses the second word of `TwoFloat / TwoFloat`, and its logarithm is wrong by up to 1.6e-11 for an argument above √2. Strict cold rates move by up to 7e-9 in `ln κ`, each towards its independent reference.

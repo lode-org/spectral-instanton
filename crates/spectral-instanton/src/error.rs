@@ -242,7 +242,10 @@ pub enum MorseIndexRefusal {
 }
 
 /// A golden-rule refusal with the data the caller needs to tell the cases apart.
+/// A `match` in another crate needs a wildcard arm, because later versions can
+/// refuse more cases.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum GoldenRefusal {
     HoppingPoint {
         residual: f64,

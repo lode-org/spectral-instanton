@@ -26,6 +26,8 @@
 //! benchmark.
 
 mod bo_instanton;
+#[cfg(test)]
+mod boundary;
 mod branch_rate;
 mod branches;
 mod dense;
@@ -35,7 +37,11 @@ mod mat2;
 mod matrix_exponential;
 mod minimize;
 mod model;
+#[cfg(test)]
+mod nested;
 mod reference_element;
+#[cfg(test)]
+mod refusal;
 mod ring;
 mod scattering;
 #[cfg(test)]
@@ -51,6 +57,8 @@ pub use scattering::{
 use branch_rate::eval_branch_rate;
 use branches::{build_branches, BranchKind, BranchSpec};
 use element::{build_gll_element, GllElement};
+#[cfg(test)]
+use refusal::Refusal;
 use ring::EvalCounts;
 
 use crate::error::SiError;

@@ -1,4 +1,5 @@
 mod bo_instanton;
+mod boundary;
 mod limits;
 mod scattering;
 
@@ -8,6 +9,14 @@ use super::element::{build_gll_element, element_reg_log_measure};
 use super::matrix_exponential::{mat_exp_2x2_jet, MatExp2x2Jet};
 use super::ring::{eval_ring, EvalCounts};
 use super::*;
+
+/// Compare with the error `tolerance` for values below 1, and relative to larger ones.
+fn assert_close(found: f64, expected: f64, tolerance: f64, what: &str) {
+    assert!(
+        (found - expected).abs() <= tolerance * expected.abs().max(1.0),
+        "{what}: {found:.15e} against {expected:.15e}"
+    );
+}
 
 /// The model in other units of time and energy. The unit of length is the same.
 fn other_units(

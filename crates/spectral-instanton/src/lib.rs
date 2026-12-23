@@ -190,11 +190,13 @@ pub use golden::{
     GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis,
 };
 pub use nonadiabatic_lobatto::{
-    dtn_scaling_stability_probe, lobatto_golden_rule_rate, lobatto_golden_rule_reeval_rate,
-    lobatto_golden_rule_surrogate_rate, na_tst_and_wc_rate, reactant_log_partition,
-    rigid_generator_matrix, rpi_golden_rule_rate, two_panel_diabatic_dtn, DtnStabilityRow,
-    DtnTwoPanelResult, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
-    LobattoSurrogateOptions, NaTstWcRate, RpiGoldenRate,
+    dtn_scaling_stability_probe, lobatto_golden_rule_orbit, lobatto_golden_rule_path_rate,
+    lobatto_golden_rule_prefactor, lobatto_golden_rule_rate, lobatto_golden_rule_surrogate_orbit,
+    lobatto_golden_rule_surrogate_rate, na_tst_and_wc_rate, rpi_golden_rule_rate, CrossingPoint,
+    Curvature, CurvatureLevel, CurvatureSample, DtnStabilityRow, DtnTwoPanelResult,
+    LobattoGoldenOptions, LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed,
+    LobattoSurrogateOptions, NaTstWcRate, OrbitCurvature, PathCurvatureOptions, PathCurvatureRate,
+    PathHessians, PathPoint, ReactantWell, RpiGoldenRate, SurfaceCalls,
 };
 pub use nonadiabatic_generalized::{
     bo_instanton_1d_rate_zr, exact_two_channel_scattering_rate, eyring_tst_rate_zr,
@@ -325,8 +327,8 @@ pub use hill::{
     SignedCorePerturbationBound, LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
 };
 pub use ward::{
-    ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_rigid_basis, FiniteDiffStencil,
-    WardHessian, WardRigidBasis,
+    ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_project_hessian,
+    ward_rigid_basis, FiniteDiffStencil, WardHessian, WardRigidBasis,
 };
 pub use prefactor_cert::{
     build_clustered_half_period_edges, certify_gy_clustered_prefactor, certify_hill_prefactor,
@@ -424,9 +426,8 @@ pub use gp_local::{
 };
 #[cfg(feature = "gpridge")]
 pub use gpridge::{
-    set_gpridge_fixed_refits, set_gpridge_training_window, DiabaticGpPes, DiabaticGpStats,
-    DiabaticGpTimers, GpAtomsSpec, GpCurvaturePes, GpStats, GpTimers, GprModelConfig, HillPolicy,
-    RefitPolicy,
+    set_gpridge_fixed_refits, set_gpridge_training_window, GpAtomsSpec, GpCurvaturePes, GpStats,
+    GpTimers, GprModelConfig, HillPolicy, RefitPolicy,
 };
 #[cfg(feature = "gpridge")]
 pub use pes::GpMeanPes;

@@ -35,6 +35,13 @@ With =kind = "gpridge"= and in the =si-gpridge-*= examples, a Gaussian process i
 
 When a rate depends on Gaussian-process curvature, check it against true curvature on at least one temperature before using it.
 
+The golden-rule solver shows how large this error can be. On the intersystem crossing of cyclopentane-1,3-diyl at 300 K the action agreed to all digits, but the prefactor of =lobatto_golden_rule_surrogate_rate= changed by up to a factor of two with the number of observations in the fit of the hyperparameters. =lobatto_golden_rule_path_rate= takes the prefactor from true Hessians and estimates its error.
+
+* The golden-rule path rate
+- =lobatto_golden_rule_path_rate= estimates its error by the change of $\ln k$ between two orders of the interpolation. This is not a bound: a change of the curvature that is narrower than the distance of the sampled points is not seen, and neither is a fluctuation that it makes unstable. Read =PathCurvatureRate::converged= and =levels= before using the rate.
+- =lobatto_golden_rule_rate= uses the elements it is given and reports no error of the discretization. Compare two degrees. =golden::golden_rule_rate= does this for =SegmentBasis::Lobatto=.
+- The solver covers the leading golden-rule instanton. It refuses a path with an unstable fluctuation at fixed $\tau$ and a path that is not a maximum in $\tau$. Branch points in the inverted regime and crossings close to a barrier of one surface belong to these cases. A crossing on the inner side of a steep wall in the inverted regime is refused as well, although the leading rate holds there.
+
 * The soft-doublet factor is local
 =si-cbe-doublet= and =C3vDoubletJet= correct the Gaussian factor of one finite ring for one soft pair.
 

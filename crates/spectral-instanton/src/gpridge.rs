@@ -21,7 +21,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use libloading::{Library, Symbol};
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
 
 use crate::error::SiError;
 
@@ -153,59 +152,6 @@ impl GpTimers {
 
     pub fn total(&self) -> Duration {
         self.fit + self.predict + self.variance + self.curvature + self.oracle
-    }
-}
-
-/// Combined oracle and GP statistics across both surfaces of a [`DiabaticGpPes`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DiabaticGpStats {
-    pub reactant: GpStats,
-    pub product: GpStats,
-    pub total_true_energy_calls: u64,
-    pub total_true_gradient_calls: u64,
-    pub total_true_hessian_calls: u64,
-    pub total_gp_hessians: u64,
-    pub total_observations: u64,
-}
-
-impl DiabaticGpStats {
-    /// Aggregate statistics from a reactant and product [`GpStats`] pair.
-    pub fn from_pair(reactant: GpStats, product: GpStats) -> Self {
-        Self {
-            total_true_energy_calls: reactant
-                .true_energy_calls
-                .saturating_add(product.true_energy_calls),
-            total_true_gradient_calls: reactant
-                .true_gradient_calls
-                .saturating_add(product.true_gradient_calls),
-            total_true_hessian_calls: reactant
-                .true_hessian_calls
-                .saturating_add(product.true_hessian_calls),
-            total_gp_hessians: reactant.gp_hessians.saturating_add(product.gp_hessians),
-            total_observations: reactant.observations.saturating_add(product.observations),
-            reactant,
-            product,
-        }
-    }
-}
-
-/// Combined wall-time breakdown across both surfaces of a [`DiabaticGpPes`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DiabaticGpTimers {
-    pub reactant: GpTimers,
-    pub product: GpTimers,
-    pub total: Duration,
-}
-
-impl DiabaticGpTimers {
-    /// Aggregate wall-time timers from a reactant and product [`GpTimers`] pair.
-    pub fn from_pair(reactant: GpTimers, product: GpTimers) -> Self {
-        let total = reactant.total().saturating_add(product.total());
-        Self {
-            reactant,
-            product,
-            total,
-        }
     }
 }
 
@@ -604,12 +550,8 @@ impl Capi {
     }
 }
 
-/// Quadratic expansion at the reference geometry that the process learns the
-/// residual of.
-///
-/// At a stationary saddle point `g` is zero. At a non-stationary anchor such as
-/// a minimum-energy crossing point (MECP), each diabatic surface carries a
-/// non-zero reference gradient `g = ∇V(x_ref)`.
+/// Quadratic expansion at a reference point that the process learns the residual
+/// of. The gradient is zero at a saddle and not at a crossing point.
 struct SaddleQuadratic {
     x: Vec<f64>,
     e: f64,
@@ -618,41 +560,14 @@ struct SaddleQuadratic {
 }
 
 impl SaddleQuadratic {
-    /// The expansion at `x` with zero reference gradient. Only the symmetric
-    /// part of `h` is kept: the energy `½ dxᵀ H dx` and the gradient `H dx` are
-    /// derivatives of one another for a symmetric `H` alone. A symmetric `h`
-    /// comes back unchanged to the bit, and a mean that would overflow is
-    /// formed so that it does not ([`symmetric_mean`]). An entry whose
-    /// symmetric part is not finite refuses the expansion; none is built from
-    /// it.
+    /// The expansion at a stationary `x`. Only the symmetric part of `h` is
+    /// kept: the energy `½ dxᵀ H dx` and the gradient `H dx` are derivatives
+    /// of one another for a symmetric `H` alone. A symmetric `h` comes back
+    /// unchanged to the bit, and a mean that would overflow is formed so that
+    /// it does not ([`symmetric_mean`]). An entry whose symmetric part is not
+    /// finite refuses the expansion; none is built from it.
     fn new(x: &[f64], e: f64, h: &[f64]) -> Result<Self, SiError> {
-        let zero = vec![0.0; x.len()];
-        Self::with_gradient(x, e, &zero, h)
-    }
-
-    /// Quadratic expansion at `(x, e)` with a general (possibly non-zero)
-    /// reference gradient `g` and reference Hessian `h`:
-    /// `V_q(x') = e + gᵀ(x' - x) + ½ (x' - x)ᵀ H_sym (x' - x)`.
-    ///
-    /// Only the symmetric part of `h` is kept via [`symmetric_mean`].
-    fn with_gradient(x: &[f64], e: f64, g: &[f64], h: &[f64]) -> Result<Self, SiError> {
         let d = x.len();
-        if x.iter().any(|v| !v.is_finite()) || !e.is_finite() {
-            return Err(SiError::value(
-                "saddle reference contains non-finite values",
-            ));
-        }
-        if g.len() != d {
-            return Err(SiError::value("reference gradient length must match x_ref"));
-        }
-        if g.iter().any(|v| !v.is_finite()) {
-            return Err(SiError::value(
-                "reference gradient contains non-finite entries",
-            ));
-        }
-        if d.checked_mul(d) != Some(h.len()) {
-            return Err(SiError::value("reference Hessian length must be n_dof^2"));
-        }
         let mut symmetric = vec![0.0; d * d];
         for i in 0..d {
             for j in 0..d {
@@ -662,57 +577,22 @@ impl SaddleQuadratic {
         Ok(Self {
             x: x.to_vec(),
             e,
-            g: g.to_vec(),
+            g: vec![0.0; d],
             h: symmetric,
-        })
-    }
-
-    /// Linear prior expansion at `(x, e)` with optional reference gradient `g`
-    /// and zero reference Hessian (used when no dense Hessian is supplied).
-    fn linear(x: &[f64], e: f64, g: Option<&[f64]>) -> Result<Self, SiError> {
-        let d = x.len();
-        if x.iter().any(|v| !v.is_finite()) || !e.is_finite() {
-            return Err(SiError::value(
-                "saddle reference contains non-finite values",
-            ));
-        }
-        let grad = match g {
-            Some(g_ref) => {
-                if g_ref.len() != d {
-                    return Err(SiError::value("reference gradient length must match x_ref"));
-                }
-                if g_ref.iter().any(|v| !v.is_finite()) {
-                    return Err(SiError::value(
-                        "reference gradient contains non-finite entries",
-                    ));
-                }
-                g_ref.to_vec()
-            }
-            None => vec![0.0; d],
-        };
-        let hh = d
-            .checked_mul(d)
-            .ok_or_else(|| SiError::value("saddle Hessian size overflowed"))?;
-        Ok(Self {
-            x: x.to_vec(),
-            e,
-            g: grad,
-            h: vec![0.0; hh],
         })
     }
 
     fn energy_gradient(&self, x: &[f64]) -> (f64, Vec<f64>) {
         let d = self.x.len();
-        assert_eq!(x.len(), d, "SaddleQuadratic: geometry length mismatch");
         let dx: Vec<f64> = (0..d).map(|a| x[a] - self.x[a]).collect();
         let mut hdx = vec![0.0; d];
         for a in 0..d {
             let row = &self.h[a * d..(a + 1) * d];
-            hdx[a] = exact_dot_f64(row, &dx);
+            hdx[a] = row.iter().zip(&dx).map(|(h, s)| h * s).sum();
         }
-        let linear = exact_dot_f64(&self.g, &dx);
-        let quadratic = 0.5 * exact_dot_f64(&dx, &hdx);
-        let e = exact_sum_f64(&[self.e, linear, quadratic]);
+        let e = self.e
+            + self.g.iter().zip(&dx).map(|(g, s)| g * s).sum::<f64>()
+            + 0.5 * dx.iter().zip(&hdx).map(|(s, t)| s * t).sum::<f64>();
         let g: Vec<f64> = (0..d).map(|a| self.g[a] + hdx[a]).collect();
         (e, g)
     }
@@ -723,7 +603,7 @@ type FullGradientHook<O> = Box<dyn FnMut(&mut O, &[f64]) -> Result<Vec<f64>, SiE
 struct GpInitSpec<'a> {
     x_ts: &'a [f64],
     e_ts: f64,
-    g_ref: Option<&'a [f64]>,
+    g_ts: &'a [f64],
     h_ts: Option<&'a [f64]>,
     policy: HillPolicy,
     fixed_tail: Vec<f64>,
@@ -924,10 +804,31 @@ impl<O: Pes> GpCurvaturePes<O> {
         policy: HillPolicy,
         config: impl FnOnce(&mut GprModelConfig),
     ) -> Result<Self, SiError> {
+        let g_ts = vec![0.0; x_ts.len()];
+        Self::new_with_gradient(oracle, capi, x_ts, e_ts, &g_ts, h_ts, policy, config)
+    }
+
+    /// Like [`Self::new`] at a point with the gradient `g_ts`, such as a crossing
+    /// point of two surfaces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_gradient(
+        oracle: O,
+        capi: &Path,
+        x_ts: &[f64],
+        e_ts: f64,
+        g_ts: &[f64],
+        h_ts: &[f64],
+        policy: HillPolicy,
+        config: impl FnOnce(&mut GprModelConfig),
+    ) -> Result<Self, SiError> {
         let n_dof = x_ts.len();
-        if n_dof == 0 || n_dof % 3 != 0 || n_dof.checked_mul(n_dof) != Some(h_ts.len()) {
+        if n_dof == 0
+            || !n_dof.is_multiple_of(3)
+            || g_ts.len() != n_dof
+            || n_dof.checked_mul(n_dof) != Some(h_ts.len())
+        {
             return Err(SiError::value(
-                "saddle: n_dof must be positive 3 n_atoms and h_ts n_dof^2",
+                "saddle: n_dof must be 3 n_atoms, g_ts n_dof and h_ts n_dof^2",
             ));
         }
         let capi = Capi::open(capi)?;
@@ -935,110 +836,8 @@ impl<O: Pes> GpCurvaturePes<O> {
         let init = GpInitSpec {
             x_ts,
             e_ts,
-            g_ref: None,
+            g_ts,
             h_ts: Some(h_ts),
-            policy,
-            fixed_tail: Vec::new(),
-            gp_dof: n_dof,
-        };
-        Self::finish_init(oracle, capi, atoms, init, config)
-    }
-
-    /// Like [`Self::new`], but with a non-zero reference gradient `g_ref` at a
-    /// non-stationary anchor geometry `x_ref` (such as a minimum-energy
-    /// crossing point where each diabatic surface has a non-vanishing gradient
-    /// `∇V(x_ref)`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_gradient(
-        oracle: O,
-        capi: &Path,
-        x_ref: &[f64],
-        e_ref: f64,
-        g_ref: &[f64],
-        h_ref: &[f64],
-        policy: HillPolicy,
-        config: impl FnOnce(&mut GprModelConfig),
-    ) -> Result<Self, SiError> {
-        let n_dof = x_ref.len();
-        if n_dof == 0
-            || n_dof % 3 != 0
-            || g_ref.len() != n_dof
-            || n_dof.checked_mul(n_dof) != Some(h_ref.len())
-        {
-            return Err(SiError::value(
-                "reference: n_dof must be 3 n_atoms, g_ref n_dof, and h_ref n_dof^2",
-            ));
-        }
-        if x_ref.iter().any(|v| !v.is_finite()) || !e_ref.is_finite() {
-            return Err(SiError::value(
-                "saddle reference contains non-finite values",
-            ));
-        }
-        if g_ref.iter().any(|v| !v.is_finite()) {
-            return Err(SiError::value(
-                "reference gradient contains non-finite entries",
-            ));
-        }
-        if h_ref.iter().any(|v| !v.is_finite()) {
-            return Err(SiError::value("saddle Hessian contains non-finite entries"));
-        }
-        let capi = Capi::open(capi)?;
-        let atoms = build_atoms_handle(&capi, n_dof / 3, None)?;
-        let init = GpInitSpec {
-            x_ts: x_ref,
-            e_ts: e_ref,
-            g_ref: Some(g_ref),
-            h_ts: Some(h_ref),
-            policy,
-            fixed_tail: Vec::new(),
-            gp_dof: n_dof,
-        };
-        Self::finish_init(oracle, capi, atoms, init, config)
-    }
-
-    /// Like [`Self::new_with_gradient`], but passes explicit atomic species and
-    /// atomic numbers via [`GpAtomsSpec`] so `gpridge` assigns distinct
-    /// pair-type ARD lengthscales (e.g., separate C--C, C--H, C--O, C--Br
-    /// inverse-distance scales instead of collapsing all pairs to one type).
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_gradient_and_atoms(
-        oracle: O,
-        capi: &Path,
-        x_ref: &[f64],
-        e_ref: f64,
-        g_ref: &[f64],
-        h_ref: &[f64],
-        spec: &GpAtomsSpec,
-        policy: HillPolicy,
-        config: impl FnOnce(&mut GprModelConfig),
-    ) -> Result<Self, SiError> {
-        let n_dof = x_ref.len();
-        if n_dof == 0
-            || n_dof % 3 != 0
-            || g_ref.len() != n_dof
-            || n_dof.checked_mul(n_dof) != Some(h_ref.len())
-            || !spec.fixed_tail.is_empty()
-        {
-            return Err(SiError::value(
-                "reference: n_dof must be 3 n_atoms, g_ref n_dof, h_ref n_dof^2, and fixed_tail empty",
-            ));
-        }
-        if x_ref.iter().any(|v| !v.is_finite())
-            || !e_ref.is_finite()
-            || g_ref.iter().any(|v| !v.is_finite())
-            || h_ref.iter().any(|v| !v.is_finite())
-        {
-            return Err(SiError::value(
-                "saddle reference contains non-finite entries",
-            ));
-        }
-        let capi = Capi::open(capi)?;
-        let atoms = build_atoms_handle(&capi, n_dof / 3, Some(spec))?;
-        let init = GpInitSpec {
-            x_ts: x_ref,
-            e_ts: e_ref,
-            g_ref: Some(g_ref),
-            h_ts: Some(h_ref),
             policy,
             fixed_tail: Vec::new(),
             gp_dof: n_dof,
@@ -1058,7 +857,7 @@ impl<O: Pes> GpCurvaturePes<O> {
         config: impl FnOnce(&mut GprModelConfig),
     ) -> Result<Self, SiError> {
         let n_dof = x_ts.len();
-        if n_dof == 0 || n_dof % 3 != 0 || spec.fixed_tail.len() % 3 != 0 {
+        if n_dof == 0 || !n_dof.is_multiple_of(3) || !spec.fixed_tail.len().is_multiple_of(3) {
             return Err(SiError::value(
                 "saddle and fixed tail must be positive multiples of 3",
             ));
@@ -1074,56 +873,7 @@ impl<O: Pes> GpCurvaturePes<O> {
         let init = GpInitSpec {
             x_ts,
             e_ts,
-            g_ref: None,
-            h_ts: None,
-            policy,
-            fixed_tail: spec.fixed_tail.clone(),
-            gp_dof,
-        };
-        Self::finish_init(oracle, capi, atoms, init, config)
-    }
-
-    /// Like [`Self::without_saddle_hessian`], but with a non-zero reference
-    /// gradient `g_ref` at a non-stationary anchor `(x_ref, e_ref)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn without_hessian_with_gradient(
-        oracle: O,
-        capi: &Path,
-        x_ref: &[f64],
-        e_ref: f64,
-        g_ref: &[f64],
-        spec: &GpAtomsSpec,
-        policy: HillPolicy,
-        config: impl FnOnce(&mut GprModelConfig),
-    ) -> Result<Self, SiError> {
-        let n_dof = x_ref.len();
-        if n_dof == 0 || n_dof % 3 != 0 || spec.fixed_tail.len() % 3 != 0 || g_ref.len() != n_dof {
-            return Err(SiError::value(
-                "reference, gradient, and fixed tail must match n_dof = 3 n_atoms",
-            ));
-        }
-        if x_ref.iter().any(|v| !v.is_finite()) || !e_ref.is_finite() {
-            return Err(SiError::value(
-                "saddle reference contains non-finite values",
-            ));
-        }
-        if g_ref.iter().any(|v| !v.is_finite()) {
-            return Err(SiError::value(
-                "reference gradient contains non-finite entries",
-            ));
-        }
-        if spec.fixed_tail.iter().any(|v| !v.is_finite()) {
-            return Err(SiError::value("fixed tail contains non-finite coordinates"));
-        }
-        let gp_dof = n_dof
-            .checked_add(spec.fixed_tail.len())
-            .ok_or_else(|| SiError::value("gp_dof overflowed"))?;
-        let capi = Capi::open(capi)?;
-        let atoms = build_atoms_handle(&capi, gp_dof / 3, Some(spec))?;
-        let init = GpInitSpec {
-            x_ts: x_ref,
-            e_ts: e_ref,
-            g_ref: Some(g_ref),
+            g_ts: &vec![0.0; n_dof],
             h_ts: None,
             policy,
             fixed_tail: spec.fixed_tail.clone(),
@@ -1150,17 +900,11 @@ impl<O: Pes> GpCurvaturePes<O> {
                 "saddle reference contains non-finite values",
             ));
         }
-        if let Some(g) = init.g_ref {
-            if g.len() != n_dof {
-                unsafe { (capi.atoms_destroy)(atoms) };
-                return Err(SiError::value("reference gradient length must match x_ref"));
-            }
-            if g.iter().any(|v| !v.is_finite()) {
-                unsafe { (capi.atoms_destroy)(atoms) };
-                return Err(SiError::value(
-                    "reference gradient contains non-finite entries",
-                ));
-            }
+        if init.g_ts.iter().any(|v| !v.is_finite()) {
+            unsafe { (capi.atoms_destroy)(atoms) };
+            return Err(SiError::value(
+                "the reference gradient contains non-finite entries",
+            ));
         }
         if let Some(h) = init.h_ts {
             if h.iter().any(|v| !v.is_finite()) {
@@ -1202,21 +946,25 @@ impl<O: Pes> GpCurvaturePes<O> {
             return Err(SiError::runtime(msg));
         }
         let has_saddle_hessian = init.h_ts.is_some();
-        let saddle_res = match (init.g_ref, init.h_ts) {
-            (Some(g), Some(h)) => SaddleQuadratic::with_gradient(init.x_ts, init.e_ts, g, h),
-            (None, Some(h)) => SaddleQuadratic::new(init.x_ts, init.e_ts, h),
-            (g, None) => SaddleQuadratic::linear(init.x_ts, init.e_ts, g),
-        };
-        let saddle = match saddle_res {
-            Ok(saddle) => saddle,
-            Err(err) => {
-                unsafe {
-                    (capi.model_destroy)(model);
-                    (capi.atoms_destroy)(atoms);
+        let mut saddle = match init.h_ts {
+            Some(h) => match SaddleQuadratic::new(init.x_ts, init.e_ts, h) {
+                Ok(saddle) => saddle,
+                Err(err) => {
+                    unsafe {
+                        (capi.model_destroy)(model);
+                        (capi.atoms_destroy)(atoms);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
+            },
+            None => SaddleQuadratic {
+                x: init.x_ts.to_vec(),
+                e: init.e_ts,
+                g: vec![0.0; n_dof],
+                h: vec![0.0; n_dof * n_dof],
+            },
         };
+        saddle.g = init.g_ts.to_vec();
         Ok(Self {
             oracle,
             capi,
@@ -1320,12 +1068,6 @@ impl<O: Pes> GpCurvaturePes<O> {
         F: FnMut(&mut O, &[f64]) -> Result<Vec<f64>, SiError> + Send + 'static,
     {
         self.full_gradient_hook = Some(Box::new(hook));
-    }
-
-    /// Reference gradient stored in the quadratic prior (`0` for stationary
-    /// saddle anchors, `∇V(x_ref)` for non-stationary anchors such as an MECP).
-    pub fn reference_gradient(&self) -> &[f64] {
-        &self.saddle.g
     }
 
     /// True energies and gradients known from elsewhere (an earlier run's
@@ -2640,151 +2382,6 @@ impl<O: Pes> Pes for GpCurvaturePes<O> {
 // whenever `O: Send`.
 unsafe impl<O: Pes + Send> Send for GpCurvaturePes<O> {}
 
-type CouplingField = Box<dyn FnMut(&[f64]) -> Result<f64, SiError> + Send>;
-
-/// Coupled two-state Gaussian-process surface for nonadiabatic / spin-orbit
-/// intersystem crossing (ISC) instanton workflows.
-///
-/// Each diabatic state owns an independent [`GpCurvaturePes`] whose quadratic
-/// prior may carry a non-zero reference gradient at an MECP or crossing anchor.
-/// The electronic coupling is either the constant `delta` or a smooth
-/// position-dependent `coupling_field` evaluated at the hopping geometry.
-pub struct DiabaticGpPes<R: Pes, P: Pes> {
-    pub reactant: GpCurvaturePes<R>,
-    pub product: GpCurvaturePes<P>,
-    coupling_field: Option<CouplingField>,
-    pub delta: f64,
-}
-
-impl<R: Pes, P: Pes> DiabaticGpPes<R, P> {
-    /// Pair two independent [`GpCurvaturePes`] surfaces with constant diabatic
-    /// coupling `delta`.
-    pub fn new(
-        reactant: GpCurvaturePes<R>,
-        product: GpCurvaturePes<P>,
-        delta: f64,
-    ) -> Result<Self, SiError> {
-        if !delta.is_finite() {
-            return Err(SiError::value("the diabatic coupling is not finite"));
-        }
-        if reactant.n_dof() != product.n_dof() {
-            return Err(SiError::value(format!(
-                "DiabaticGpPes: reactant n_dof ({}) differs from product n_dof ({})",
-                reactant.n_dof(),
-                product.n_dof()
-            )));
-        }
-        Ok(Self {
-            reactant,
-            product,
-            coupling_field: None,
-            delta,
-        })
-    }
-
-    /// Attach a coordinate-dependent coupling callback `Δ(x)` (for example,
-    /// spin-orbit coupling evaluated at the hopping geometry).
-    pub fn with_coupling_field<F>(mut self, mut field: F) -> Self
-    where
-        F: FnMut(&[f64]) -> Result<f64, SiError> + Send + 'static,
-    {
-        self.coupling_field = Some(Box::new(move |x| {
-            let value = field(x)?;
-            if !value.is_finite() {
-                return Err(SiError::value(
-                    "the diabatic coupling at the hop is not finite",
-                ));
-            }
-            Ok(value)
-        }));
-        self
-    }
-
-    pub fn n_dof(&self) -> usize {
-        self.reactant.n_dof()
-    }
-
-    pub fn has_coupling_field(&self) -> bool {
-        self.coupling_field.is_some()
-    }
-
-    /// Forward `phase` to both diabatic surfaces.
-    pub fn set_phase(&mut self, phase: Phase) {
-        self.reactant.set_phase(phase);
-        self.product.set_phase(phase);
-    }
-
-    /// Evaluate `Δ(x)` using the attached coupling field, or return the
-    /// constant `delta` when no coordinate-dependent field is set.
-    pub fn evaluate_coupling(&mut self, x: &[f64]) -> Result<f64, SiError> {
-        if x.len() != self.reactant.n_dof() {
-            return Err(SiError::value(
-                "evaluate_coupling: coordinate length mismatch",
-            ));
-        }
-        if x.iter().any(|v| !v.is_finite()) {
-            return Err(SiError::value("evaluate_coupling: geometry is not finite"));
-        }
-        match self.coupling_field.as_mut() {
-            Some(field) => {
-                let value = field(x)?;
-                if !value.is_finite() {
-                    return Err(SiError::value(
-                        "the diabatic coupling at the hop is not finite",
-                    ));
-                }
-                Ok(value)
-            }
-            None => {
-                if !self.delta.is_finite() {
-                    return Err(SiError::value("the diabatic coupling is not finite"));
-                }
-                Ok(self.delta)
-            }
-        }
-    }
-
-    /// Combined oracle and surrogate statistics across both diabatic surfaces.
-    pub fn combined_stats(&self) -> DiabaticGpStats {
-        DiabaticGpStats::from_pair(self.reactant.stats, self.product.stats)
-    }
-
-    /// Combined wall-time breakdown across both diabatic surfaces.
-    pub fn combined_timers(&self) -> DiabaticGpTimers {
-        DiabaticGpTimers::from_pair(self.reactant.timers, self.product.timers)
-    }
-
-    /// Convert into a [`crate::golden::DiabaticPair`] suitable for golden-rule
-    /// and nonadiabatic instanton solvers, transferring any attached coupling
-    /// field cleanly.
-    pub fn into_diabatic_pair(
-        self,
-        hbar: f64,
-        masses: Vec<f64>,
-        period: f64,
-    ) -> Result<crate::golden::DiabaticPair<GpCurvaturePes<R>, GpCurvaturePes<P>>, SiError> {
-        if masses.len() != self.reactant.n_dof() {
-            return Err(SiError::value(format!(
-                "DiabaticGpPes::into_diabatic_pair: masses length ({}) differs from n_dof ({})",
-                masses.len(),
-                self.reactant.n_dof()
-            )));
-        }
-        let mut pair = crate::golden::DiabaticPair::new(
-            self.reactant,
-            self.product,
-            self.delta,
-            hbar,
-            masses,
-            period,
-        )?;
-        if let Some(mut field) = self.coupling_field {
-            pair = pair.with_coupling_field(move |x: &[f64]| field(x));
-        }
-        Ok(pair)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -3474,13 +3071,11 @@ mod tests {
         let x0 = dimer(1.2, 0.02);
         let quadratic = SaddleQuadratic::new(&x0, 0.0, &h).expect("finite expansion");
         let x: Vec<f64> = (0..d).map(|a| x0[a] + 0.05 * (a as f64 + 1.0)).collect();
-        let dx: Vec<f64> = (0..d).map(|b| x[b] - x0[b]).collect();
         let (_, g) = quadratic.energy_gradient(&x);
         for a in 0..d {
-            let sym_row: Vec<f64> = (0..d)
-                .map(|b| 0.5 * (h[a * d + b] + h[b * d + a]))
-                .collect();
-            let expected = exact_dot_f64(&sym_row, &dx);
+            let expected: f64 = (0..d)
+                .map(|b| 0.5 * (h[a * d + b] + h[b * d + a]) * (x[b] - x0[b]))
+                .sum();
             assert_eq!(g[a], expected);
         }
     }
@@ -3747,6 +3342,11 @@ mod tests {
         .expect("gpridge")
         .with_refit_policy(policy)
         .expect("the gpridge under test passes the ABI gate");
+        // A judged fit selects the Cholesky factor. The default keeps none.
+        if !cholesky {
+            let select = pes.capi.model_set_hssvd_backend.expect("symbol");
+            assert_eq!(unsafe { select(pes.model, 0) }, GPR_SUCCESS);
+        }
         let (xs, energy, gradient) = rows(&four());
         pes.learn_points(&xs, 4, &energy, &gradient);
         pes.hessian(&x_ts).expect("first fit");
@@ -4315,404 +3915,49 @@ mod tests {
     }
 
     #[test]
-    fn saddle_quadratic_with_gradient_matches_exact_energy_gradient_and_symmetry() {
-        let d = 6;
-        let h = asymmetric(d);
-        let x_ref = dimer(1.2, 0.02);
-        let e_ref = -12.345;
-        let g_ref = [1.5, -2.25, 0.75, -1.5, 2.25, -0.75];
-        let quadratic =
-            SaddleQuadratic::with_gradient(&x_ref, e_ref, &g_ref, &h).expect("mecp quadratic");
+    fn an_expansion_with_a_gradient_is_consistent() {
+        let x0 = dimer(1.2, 0.02);
+        let slope = [1.5, -2.25, 0.75, -1.5, 2.25, -0.75];
+        let mut quadratic = SaddleQuadratic::new(&x0, -12.5, &asymmetric(6)).expect("finite");
+        quadratic.g = slope.to_vec();
+        assert_eq!(quadratic.energy_gradient(&x0), (-12.5, slope.to_vec()));
 
-        for i in 0..d {
-            for j in 0..d {
-                assert_eq!(quadratic.h[i * d + j], quadratic.h[j * d + i]);
-            }
-        }
-
-        let (e0, g0) = quadratic.energy_gradient(&x_ref);
-        assert_eq!(e0, e_ref);
-        assert_eq!(g0, g_ref);
-
-        let x: Vec<f64> = (0..d).map(|a| x_ref[a] + 0.07 * (a as f64 - 2.5)).collect();
-        let dx: Vec<f64> = (0..d).map(|a| x[a] - x_ref[a]).collect();
+        let x: Vec<f64> = (0..6).map(|a| x0[a] + 0.07 * (a as f64 - 2.5)).collect();
         let (_, g) = quadratic.energy_gradient(&x);
         let step = 1.0 / 1024.0;
-        for a in 0..d {
-            let sym_row: Vec<f64> = (0..d)
-                .map(|b| 0.5 * (h[a * d + b] + h[b * d + a]))
-                .collect();
-            let expected_g = g_ref[a] + exact_dot_f64(&sym_row, &dx);
-            assert_eq!(g[a], expected_g);
-
-            let mut up = x.clone();
-            let mut down = x.clone();
-            up[a] += step;
-            down[a] -= step;
-            let (e_up, _) = quadratic.energy_gradient(&up);
-            let (e_down, _) = quadratic.energy_gradient(&down);
-            let derivative = (e_up - e_down) / (2.0 * step);
-            assert!(
-                (derivative - g[a]).abs() <= 1e-12 * (1.0 + g[a].abs()),
-                "coordinate {a}: energy slope {derivative:e}, gradient {:e}",
-                g[a]
-            );
+        for a in 0..6 {
+            let energy = |shift: f64| {
+                let mut moved = x.clone();
+                moved[a] += shift;
+                quadratic.energy_gradient(&moved).0
+            };
+            let derivative = (energy(step) - energy(-step)) / (2.0 * step);
+            assert!((derivative - g[a]).abs() <= 1e-11, "coordinate {a}");
         }
-
-        // Opposite collinear diabatic gradients at a shared MECP anchor split
-        // the energy gap linearly along the gradient difference vector.
-        let neg_g: Vec<f64> = g_ref.iter().map(|v| -v).collect();
-        let state_p =
-            SaddleQuadratic::with_gradient(&x_ref, e_ref, &neg_g, &h).expect("product quadratic");
-        let eps = 1.0e-3;
-        let x_eps: Vec<f64> = (0..d).map(|a| x_ref[a] + eps * g_ref[a]).collect();
-        let (e_r, _) = quadratic.energy_gradient(&x_eps);
-        let (e_p, _) = state_p.energy_gradient(&x_eps);
-        let g_norm2 = exact_dot_f64(&g_ref, &g_ref);
-        let expected_gap = 2.0 * eps * g_norm2;
-        assert!(((e_r - e_p) - expected_gap).abs() <= 1e-12 * expected_gap.abs());
-
-        // Compensated dot product preserves small terms under large cancellation.
-        let cancel_g = [1.0e16, 1.0, -1.0e16];
-        let cancel_q = SaddleQuadratic::with_gradient(&[0.0; 3], 0.0, &cancel_g, &[0.0; 9])
-            .expect("cancellation quadratic");
-        let (e_cancel, g_cancel) = cancel_q.energy_gradient(&[1.0, 1.0e-4, 1.0]);
-        assert_eq!(e_cancel, 1.0e-4);
-        assert_eq!(g_cancel, cancel_g);
     }
 
     #[test]
-    fn saddle_quadratic_with_gradient_and_linear_validate_inputs() {
-        let x_ref = [0.0, 0.0, 0.0];
-        let g_ref = [2.0, -3.0, 5.0];
-        let h_ref = saddle_hessian(3);
-
-        assert!(matches!(
-            SaddleQuadratic::with_gradient(&x_ref, 0.0, &[1.0, 2.0], &h_ref),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            SaddleQuadratic::with_gradient(&x_ref, 0.0, &[1.0, f64::NAN, 0.0], &h_ref),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            SaddleQuadratic::with_gradient(&x_ref, 0.0, &g_ref, &[0.0; 4]),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            SaddleQuadratic::with_gradient(&[f64::NAN, 0.0, 0.0], 0.0, &g_ref, &h_ref),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            SaddleQuadratic::with_gradient(&x_ref, f64::NEG_INFINITY, &g_ref, &h_ref),
-            Err(SiError::Value(_))
-        ));
-
-        let lin = SaddleQuadratic::linear(&x_ref, 10.0, Some(&g_ref)).expect("linear with grad");
-        let (e_lin, g_lin) = lin.energy_gradient(&[1.0, 2.0, 3.0]);
-        assert_eq!(e_lin, 21.0);
-        assert_eq!(g_lin, g_ref);
-
-        let zero_lin = SaddleQuadratic::linear(&x_ref, 10.0, None).expect("zero linear");
-        let (e_zero, g_zero) = zero_lin.energy_gradient(&[1.0, 2.0, 3.0]);
-        assert_eq!(e_zero, 10.0);
-        assert_eq!(g_zero, [0.0, 0.0, 0.0]);
-
-        assert!(matches!(
-            SaddleQuadratic::linear(&x_ref, 0.0, Some(&[1.0, 2.0])),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            SaddleQuadratic::linear(&x_ref, 0.0, Some(&[1.0, f64::INFINITY, 0.0])),
-            Err(SiError::Value(_))
-        ));
-    }
-
-    #[test]
-    fn new_with_gradient_and_without_hessian_with_gradient_reject_bad_inputs_before_dlopen() {
+    fn a_reference_of_the_wrong_shape_is_refused() {
         let missing = Path::new("/nonexistent/libgpridge.so");
-        let x3 = [0.0, 0.0, 0.0];
-        let g3 = [1.0, -1.0, 0.5];
-        let h3 = saddle_hessian(3);
-
-        assert!(matches!(
-            GpCurvaturePes::new_with_gradient(
+        for (x, g, h) in [(0, 0, 0), (4, 4, 16), (3, 2, 9), (3, 3, 4)] {
+            let (x, g, h) = (vec![0.0; x], vec![0.0; g], vec![0.0; h]);
+            let refused = GpCurvaturePes::new_with_gradient(
                 Rest,
                 missing,
-                &[],
+                &x,
                 0.0,
-                &[],
-                &[],
-                HillPolicy::Gp,
-                |_| {}
-            ),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            GpCurvaturePes::new_with_gradient(
-                Rest,
-                missing,
-                &[0.0; 4],
-                0.0,
-                &[0.0; 4],
-                &[0.0; 16],
+                &g,
+                &h,
                 HillPolicy::Gp,
                 |_| {},
-            ),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            GpCurvaturePes::new_with_gradient(
-                Rest,
-                missing,
-                &x3,
-                0.0,
-                &[1.0, 2.0],
-                &h3,
-                HillPolicy::Gp,
-                |_| {},
-            ),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            GpCurvaturePes::new_with_gradient(
-                Rest,
-                missing,
-                &x3,
-                0.0,
-                &g3,
-                &[0.0; 4],
-                HillPolicy::Gp,
-                |_| {},
-            ),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            GpCurvaturePes::new_with_gradient(
-                Rest,
-                missing,
-                &x3,
-                0.0,
-                &[1.0, f64::NAN, 0.0],
-                &h3,
-                HillPolicy::Gp,
-                |_| {},
-            ),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            GpCurvaturePes::new_with_gradient(
-                Rest,
-                missing,
-                &x3,
-                f64::NAN,
-                &g3,
-                &h3,
-                HillPolicy::Gp,
-                |_| {},
-            ),
-            Err(SiError::Value(_))
-        ));
-
-        let spec = GpAtomsSpec {
-            atom_types: vec![0],
-            atomic_nrs: vec![1],
-            fixed_tail: Vec::new(),
-        };
-        assert!(matches!(
-            GpCurvaturePes::without_hessian_with_gradient(
-                Rest,
-                missing,
-                &[],
-                0.0,
-                &[],
-                &spec,
-                HillPolicy::Gp,
-                |_| {},
-            ),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            GpCurvaturePes::without_hessian_with_gradient(
-                Rest,
-                missing,
-                &x3,
-                0.0,
-                &[1.0, 2.0],
-                &spec,
-                HillPolicy::Gp,
-                |_| {},
-            ),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            GpCurvaturePes::without_hessian_with_gradient(
-                Rest,
-                missing,
-                &x3,
-                0.0,
-                &[1.0, f64::INFINITY, 0.0],
-                &spec,
-                HillPolicy::Gp,
-                |_| {},
-            ),
-            Err(SiError::Value(_))
-        ));
+            );
+            assert!(matches!(refused, Err(SiError::Value(_))));
+        }
     }
 
     #[test]
-    fn diabatic_gp_stats_and_timers_aggregate_reactant_and_product() {
-        let s_r = GpStats {
-            true_energy_calls: 11,
-            true_gradient_calls: 7,
-            true_hessian_calls: 2,
-            gp_hessians: 19,
-            observations: 13,
-            fits: 3,
-            ..GpStats::default()
-        };
-        let s_p = GpStats {
-            true_energy_calls: 23,
-            true_gradient_calls: 17,
-            true_hessian_calls: 5,
-            gp_hessians: 29,
-            observations: 31,
-            fits: 4,
-            ..GpStats::default()
-        };
-        let combined = DiabaticGpStats::from_pair(s_r, s_p);
-        assert_eq!(combined.reactant, s_r);
-        assert_eq!(combined.product, s_p);
-        assert_eq!(combined.total_true_energy_calls, 34);
-        assert_eq!(combined.total_true_gradient_calls, 24);
-        assert_eq!(combined.total_true_hessian_calls, 7);
-        assert_eq!(combined.total_gp_hessians, 48);
-        assert_eq!(combined.total_observations, 44);
-
-        let t_r = GpTimers {
-            fit: Duration::from_millis(10),
-            predict: Duration::from_millis(20),
-            variance: Duration::from_millis(30),
-            curvature: Duration::from_millis(40),
-            oracle: Duration::from_millis(50),
-        };
-        let t_p = GpTimers {
-            fit: Duration::from_millis(5),
-            predict: Duration::from_millis(15),
-            variance: Duration::from_millis(25),
-            curvature: Duration::from_millis(35),
-            oracle: Duration::from_millis(45),
-        };
-        let timers = DiabaticGpTimers::from_pair(t_r, t_p);
-        assert_eq!(timers.reactant, t_r);
-        assert_eq!(timers.product, t_p);
-        assert_eq!(timers.total, Duration::from_millis(275));
-    }
-
-    #[test]
-    fn diabatic_gp_pes_routes_phase_coupling_stats_timers_and_pair_conversion() {
+    fn a_surface_can_move_to_another_thread() {
         fn assert_send<T: Send>() {}
         assert_send::<GpCurvaturePes<Silent>>();
-        assert_send::<DiabaticGpPes<Silent, Silent>>();
-        assert_send::<crate::golden::DiabaticPair<GpCurvaturePes<Silent>, GpCurvaturePes<Silent>>>(
-        );
-
-        assert!(matches!(
-            DiabaticGpPes::new(variance_stub_pes(), variance_stub_pes(), f64::NAN),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            DiabaticGpPes::new(variance_stub_pes(), variance_stub_pes(), f64::INFINITY),
-            Err(SiError::Value(_))
-        ));
-
-        let mut mismatched = variance_stub_pes();
-        mismatched.n_dof = 6;
-        assert!(matches!(
-            DiabaticGpPes::new(variance_stub_pes(), mismatched, 0.01),
-            Err(SiError::Value(_))
-        ));
-
-        let mut reactant = variance_stub_pes();
-        let mut product = variance_stub_pes();
-        reactant.stats.true_energy_calls = 4;
-        reactant.stats.true_gradient_calls = 3;
-        reactant.stats.true_hessian_calls = 1;
-        reactant.stats.gp_hessians = 8;
-        reactant.stats.observations = 5;
-        reactant.timers.fit = Duration::from_millis(12);
-        reactant.timers.oracle = Duration::from_millis(18);
-
-        product.stats.true_energy_calls = 6;
-        product.stats.true_gradient_calls = 5;
-        product.stats.true_hessian_calls = 2;
-        product.stats.gp_hessians = 9;
-        product.stats.observations = 7;
-        product.timers.predict = Duration::from_millis(7);
-        product.timers.curvature = Duration::from_millis(13);
-
-        let mut diabatic = DiabaticGpPes::new(reactant, product, 0.015).expect("diabatic");
-        assert_eq!(diabatic.n_dof(), 3);
-        assert!(!diabatic.has_coupling_field());
-
-        let stats = diabatic.combined_stats();
-        assert_eq!(stats.total_true_energy_calls, 10);
-        assert_eq!(stats.total_true_gradient_calls, 8);
-        assert_eq!(stats.total_true_hessian_calls, 3);
-        assert_eq!(stats.total_gp_hessians, 17);
-        assert_eq!(stats.total_observations, 12);
-
-        let timers = diabatic.combined_timers();
-        assert_eq!(timers.total, Duration::from_millis(50));
-
-        diabatic.set_phase(Phase::Hill);
-        assert_eq!(diabatic.reactant.phase, Phase::Hill);
-        assert_eq!(diabatic.product.phase, Phase::Hill);
-        diabatic.set_phase(Phase::Surrogate);
-        assert_eq!(diabatic.reactant.phase, Phase::Surrogate);
-        assert_eq!(diabatic.product.phase, Phase::Surrogate);
-
-        assert_eq!(
-            diabatic
-                .evaluate_coupling(&[1.0, 2.0, 3.0])
-                .expect("const delta"),
-            0.015
-        );
-        assert!(matches!(
-            diabatic.evaluate_coupling(&[1.0, 2.0]),
-            Err(SiError::Value(_))
-        ));
-        assert!(matches!(
-            diabatic.evaluate_coupling(&[f64::NAN, 0.0, 0.0]),
-            Err(SiError::Value(_))
-        ));
-
-        let mut diabatic = diabatic.with_coupling_field(|x| Ok(0.01 + 0.005 * x[0]));
-        assert!(diabatic.has_coupling_field());
-        let soc = diabatic
-            .evaluate_coupling(&[2.0, 0.0, 0.0])
-            .expect("field delta");
-        assert!((soc - 0.02).abs() <= 1e-15);
-
-        let bad_masses = DiabaticGpPes::new(variance_stub_pes(), variance_stub_pes(), 0.01)
-            .expect("diabatic")
-            .into_diabatic_pair(1.0, vec![1.0, 1.0], 10.0);
-        assert!(matches!(bad_masses, Err(SiError::Value(_))));
-
-        let mut bad_field = DiabaticGpPes::new(variance_stub_pes(), variance_stub_pes(), 0.01)
-            .expect("diabatic")
-            .with_coupling_field(|_| Ok(f64::NAN));
-        assert!(matches!(
-            bad_field.evaluate_coupling(&[0.0, 0.0, 0.0]),
-            Err(SiError::Value(_))
-        ));
-
-        let pair = diabatic
-            .into_diabatic_pair(1.0, vec![1.0, 2.0, 3.0], 10.0)
-            .expect("diabatic pair");
-        assert_eq!(pair.delta, 0.015);
-        assert_eq!(pair.hbar, 1.0);
-        assert_eq!(pair.masses, vec![1.0, 2.0, 3.0]);
-        assert_eq!(pair.period, 10.0);
     }
 }

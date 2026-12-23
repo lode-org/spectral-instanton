@@ -215,7 +215,7 @@ required-features = ["capnp-wire"]
 
 [[bin]]
 name = "si-c1-bench"
-path = "src/bin/si_c1_bench.rs"
+path = "src/bin/si_c1_bench/main.rs"
 required-features = ["gpridge"]
 
 [[test]]

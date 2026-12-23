@@ -434,6 +434,11 @@ where
 /// The mode term is the step a margin can hide, not the cubic remainder of
 /// an extrapolation. A hop, a time split, a missing panel or a tolerance
 /// that is not positive and finite is [`SiError::Golden`], not a rate.
+///
+/// [`SegmentBasis::Lobatto`] solves at its degree and at two more. The bar is
+/// the difference of the two solves in the same parts. A bar as large as the
+/// rate is refused with [`Gamma2Refusal::InsufficientRefinement`]. A rate below
+/// the smallest number is zero and keeps its `log_rate`.
 pub fn golden_rule_rate<R, P>(
     pair: &mut DiabaticPair<R, P>,
     seed: &GoldenSeed,
@@ -505,7 +510,7 @@ where
 }
 
 fn turning_point_from_coefficients(hop: &[f64], coeff: &[f64], dim: usize) -> Option<Vec<f64>> {
-    if coeff.is_empty() || dim == 0 || coeff.len() % dim != 0 {
+    if coeff.is_empty() || dim == 0 || !coeff.len().is_multiple_of(dim) {
         return None;
     }
     if coeff.iter().any(|v| !v.is_finite()) {
@@ -564,95 +569,83 @@ where
         return Err(SiError::golden(GoldenRefusal::VanishingCoupling));
     }
 
-    let extra_quad_nodes = options.quadrature.saturating_sub(degree + 1);
-    let opts_lo = LobattoGoldenOptions {
+    let (reactant, well) = reactant_minimum(pair, &seed.reactant, crate::hill::action_tolerance())?;
+    let coarse = LobattoGoldenOptions {
         elements_reactant: elements,
         elements_product: elements,
         degree,
-        extra_quad_nodes,
+        extra_quad_nodes: options.quadrature.saturating_sub(degree + 1),
         newton_tolerance: options.newton_tolerance,
         max_iterations: options.max_iterations,
+        reactant_hessian_override: Some(well.hessian),
         ..Default::default()
     };
-    let opts_hi = LobattoGoldenOptions {
+    let fine = LobattoGoldenOptions {
         degree: degree_hi,
-        ..opts_lo.clone()
+        ..coarse.clone()
     };
-
-    let seed_lo = LobattoGoldenSeed {
+    let mut start = LobattoGoldenSeed {
         hop: seed.hop.clone(),
         tau: seed.tau,
-        reactant: seed.reactant.clone(),
-        reactant_energy_override: None,
+        reactant,
+        reactant_energy_override: Some(well.energy[0]),
         turning_reactant: turning_point_from_coefficients(&seed.hop, &seed.coefficients[0], dim),
         turning_product: turning_point_from_coefficients(&seed.hop, &seed.coefficients[1], dim),
     };
-
-    let low = lobatto_golden_rule_rate(pair, &seed_lo, &opts_lo)?;
-    let seed_hi = LobattoGoldenSeed {
-        hop: low.hop.clone(),
-        tau: low.tau,
-        reactant: seed.reactant.clone(),
-        reactant_energy_override: None,
-        turning_reactant: Some(low.turning_reactant.clone()),
-        turning_product: Some(low.turning_product.clone()),
-    };
-    let high = lobatto_golden_rule_rate(pair, &seed_hi, &opts_hi)?;
-
-    let rate_lo = low.rate;
-    let log_rate_hi = high.log_rate;
-    let rate_hi = high.rate;
-    if !(log_rate_hi.is_finite() && rate_hi.is_finite() && rate_hi > 0.0) {
+    let low = lobatto_golden_rule_rate(pair, &start, &coarse)?;
+    start.hop.clone_from(&low.orbit.hop);
+    start.tau = low.orbit.tau;
+    start.turning_reactant = Some(low.orbit.turning_reactant.clone());
+    start.turning_product = Some(low.orbit.turning_product.clone());
+    let high = lobatto_golden_rule_rate(pair, &start, &fine)?;
+    if !(high.log_rate.is_finite() && high.rate.is_finite()) {
         return Err(SiError::runtime("the golden-rule rate overflowed"));
     }
 
-    let hbar = pair.hbar;
-    if !high.dtn.log_prefactor_ratio.is_finite() {
-        return Err(SiError::runtime(
-            "a van Vleck log-determinant is not finite",
-        ));
-    }
-    let van_vleck = (2.0 * high.dtn.log_prefactor_ratio).exp();
-
-    let action_gap = (high.action - low.action).abs() / hbar;
+    let action_gap = (high.orbit.action - low.orbit.action).abs() / pair.hbar;
     let curvature_gap =
         0.5 * (high.tau_curvature - low.tau_curvature).abs() / high.tau_curvature.abs();
-    let dtn_gap = (high.dtn.log_prefactor_ratio - low.dtn.log_prefactor_ratio).abs();
-    let reactant_gap = (high.log_partition - low.log_partition).abs();
-    let seg0_gap = 0.5 * (high.dtn.log_det_neg_delta[0] - low.dtn.log_det_neg_delta[0]).abs();
-    let seg1_gap = 0.5 * (high.dtn.log_det_neg_delta[1] - low.dtn.log_det_neg_delta[1]).abs();
-    let newton_gap = high.gradient_norm / hbar;
-    let n_dof = (1usize)
+    let segment_gap = |alpha: usize| {
+        0.5 * (high.dtn.log_det_neg_delta[alpha] - low.dtn.log_det_neg_delta[alpha]).abs()
+    };
+    let coordinates = (1usize)
         .saturating_add(elements.saturating_mul(2).saturating_mul(degree_hi))
         .saturating_mul(dim);
-    let roundoff_floor = (n_dof as f64) * 64.0 * f64::EPSILON * rate_hi.abs();
-    let mode_gap = (rate_hi - rate_lo).abs() + roundoff_floor;
-
-    let contributions = BarParts {
+    // The two degrees are compared through `ln k`, which exists where `k` is
+    // below the smallest number.
+    let step =
+        (low.log_rate - high.log_rate).exp_m1().abs() + coordinates as f64 * 64.0 * f64::EPSILON;
+    let mut contributions = BarParts {
         action: action_gap,
         curvature: curvature_gap,
-        monodromy: dtn_gap,
-        reactant_hill: reactant_gap,
-        segment_hill_0: seg0_gap,
-        segment_hill_1: seg1_gap,
-        newton: newton_gap,
-        mode_gap,
+        monodromy: (high.dtn.log_prefactor_ratio - low.dtn.log_prefactor_ratio).abs(),
+        reactant_hill: (high.log_partition - low.log_partition).abs(),
+        segment_hill_0: segment_gap(0),
+        segment_hill_1: segment_gap(1),
+        newton: high.orbit.residual,
+        mode_gap: step,
     };
-    let bar = contributions.rate_bar(rate_hi)?;
+    if contributions.rate_bar(1.0)? >= 1.0 {
+        return Err(SiError::gamma2(Gamma2Refusal::InsufficientRefinement {
+            stage: "golden-rule Lobatto degree".into(),
+        }));
+    }
+    contributions.mode_gap = step * high.rate;
+    let bar = contributions.rate_bar(high.rate)?.max(f64::MIN_POSITIVE);
 
     Ok(GoldenRuleRate {
-        rate: rate_hi,
+        rate: high.rate,
         bar,
-        log_rate: log_rate_hi,
-        action: high.action,
-        tau: high.tau,
-        hop: high.hop,
+        log_rate: high.log_rate,
+        action: high.orbit.action,
+        tau: high.orbit.tau,
+        hop: high.orbit.hop,
         log_partition: high.log_partition,
         tau_curvature: high.tau_curvature,
-        van_vleck,
+        van_vleck: (2.0 * high.dtn.log_prefactor_ratio).exp(),
         reactant_hill: high.log_partition,
         segment_hill: high.dtn.log_det_neg_delta,
-        iterations: low.iterations.saturating_add(high.iterations),
+        iterations: low.orbit.iterations.saturating_add(high.orbit.iterations),
         contributions,
     })
 }
@@ -1326,17 +1319,17 @@ struct Partition {
     hill_raw: f64,
 }
 
-fn reactant_partition<R, P>(
+/// Minimum of the reactant surface near `start`, and the surface there.
+fn reactant_minimum<R, P>(
     pair: &mut DiabaticPair<R, P>,
-    seed: &GoldenSeed,
+    start: &[f64],
     tolerance: f64,
-) -> Result<Partition, SiError>
+) -> Result<(Vec<f64>, SurfaceBatch), SiError>
 where
     R: Pes + Send,
     P: Pes,
 {
-    let report =
-        crate::cartesian::canonical_minimum(&mut pair.reactant, &seed.reactant, tolerance)?;
+    let report = crate::cartesian::canonical_minimum(&mut pair.reactant, start, tolerance)?;
     if out_of_bound(report.grad_norm, tolerance) {
         return Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
             gradient: report.grad_norm,
@@ -1353,6 +1346,20 @@ where
             tolerance,
         }));
     }
+    Ok((coords, got))
+}
+
+fn reactant_partition<R, P>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &GoldenSeed,
+    tolerance: f64,
+) -> Result<Partition, SiError>
+where
+    R: Pes + Send,
+    P: Pes,
+{
+    let dim = pair.masses.len();
+    let (_, got) = reactant_minimum(pair, &seed.reactant, tolerance)?;
     let hess = &got.hessian;
     let mut weight = vec![0.0; dim * dim];
     for a in 0..dim {

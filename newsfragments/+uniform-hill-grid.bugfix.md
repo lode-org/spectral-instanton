@@ -1,1 +1,0 @@
-The uniform rates refine their Hill grid when no cutoff meets the tolerance on it, up to eight times the grid that the bandwidth of the orbit asks for, and measure only the new nodes. They refused such an orbit before, while `spectral_kappa_seeded` refined. The coupled proton well at 50.5 K needs four times the first grid, although at 50 K that grid is enough.

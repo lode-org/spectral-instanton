@@ -430,6 +430,7 @@ impl Molecule {
         let refinement = PathCurvatureOptions {
             max_order: args.curvature_order,
             tolerance: args.curvature_tolerance,
+            ..PathCurvatureOptions::default()
         };
         let path = lobatto_golden_rule_path_rate(
             &mut pair,
@@ -466,7 +467,6 @@ impl Molecule {
             "surrogate_passes": orbit.iterations,
             "direct_iterations": orbit.direct_iterations,
             "curvature_levels": levels,
-            "curvature_converged": path.converged,
             "na_tst_rate_s_inv": per_second(limits.na_tst_rate),
             "wc_rate_s_inv": per_second(limits.wc_rate),
             "wc_kappa": limits.kappa_wc,

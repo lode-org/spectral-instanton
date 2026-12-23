@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::mpfr_error::{MpfrChebError, MpfrSectorError};
+use crate::nonadiabatic_lobatto::CurvatureLevel;
 
 #[derive(Debug, Clone, Copy)]
 pub enum CollectiveGenerator {
@@ -298,6 +299,33 @@ pub enum GoldenRefusal {
     /// `DiabaticPair::from_rgpot` pairs two caller-supplied evaluators. It does
     /// not certify a molecule, and this crate has no such pair.
     ManyAtomUncertified,
+}
+
+/// Why [`lobatto_golden_rule_path_rate`](crate::lobatto_golden_rule_path_rate)
+/// does not return a rate.
+///
+/// `levels` are the orders of the interpolated Hessian that were tried. The
+/// display text lists them too, so a log keeps what the Hessians have cost.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum PathCurvatureRefusal {
+    /// The largest order was reached, and `ln k` still changes by more than
+    /// `tolerance`, or the order before the last has no stable path to compare
+    /// with.
+    NotConverged {
+        levels: Vec<CurvatureLevel>,
+        tolerance: f64,
+    },
+    /// A gradient of the Hessian calculations is further from the gradient of
+    /// the path than `tolerance` times `largest`, the largest component of the
+    /// gradient along the path. The calculation has found another electronic
+    /// state, or the elements of the path are too long to interpolate its
+    /// gradient.
+    GradientGap {
+        levels: Vec<CurvatureLevel>,
+        largest: f64,
+        tolerance: f64,
+    },
 }
 
 /// The sector-determinant extrapolation refused to certify a gap.
@@ -1070,6 +1098,8 @@ pub enum SiError {
     Coupled(CoupledRefusal),
     MorseIndex(MorseIndexRefusal),
     Golden(GoldenRefusal),
+    /// The golden-rule rate from interpolated Hessians has no value.
+    PathCurvature(PathCurvatureRefusal),
     Prefactor(PrefactorRefusal),
     Sector(SectorRefusal),
     /// The Dirichlet-to-Neumann fluctuation step refused.
@@ -1600,6 +1630,9 @@ impl SiError {
     pub fn golden(refusal: GoldenRefusal) -> Self {
         SiError::Golden(refusal)
     }
+    pub fn path_curvature(refusal: PathCurvatureRefusal) -> Self {
+        SiError::PathCurvature(refusal)
+    }
     pub fn prefactor(refusal: PrefactorRefusal) -> Self {
         SiError::Prefactor(refusal)
     }
@@ -2084,6 +2117,40 @@ impl fmt::Display for GoldenRefusal {
     }
 }
 
+impl fmt::Display for PathCurvatureRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let levels = match self {
+            PathCurvatureRefusal::NotConverged { levels, tolerance } => {
+                write!(
+                    f,
+                    "golden_rule_refusal:path_curvature_not_converged:tolerance={tolerance:.8e}"
+                )?;
+                levels
+            }
+            PathCurvatureRefusal::GradientGap {
+                levels,
+                largest,
+                tolerance,
+            } => {
+                write!(
+                    f,
+                    "golden_rule_refusal:path_gradient_gap:largest={largest:.8e}:tolerance={tolerance:.8e}"
+                )?;
+                levels
+            }
+        };
+        for level in levels {
+            write!(f, ":order={}:hessians={}", level.order, level.hessians)?;
+            match level.log_rate {
+                Some(log_rate) => write!(f, ":ln_k={log_rate:.8e}")?,
+                None => f.write_str(":ln_k=none")?,
+            }
+            write!(f, ":gradient_gap={:.8e}", level.gradient_gap)?;
+        }
+        Ok(())
+    }
+}
+
 fn fmt_optional_tolerance(value: Option<f64>) -> String {
     match value {
         Some(tolerance) => format!("{tolerance:.8e}"),
@@ -2246,6 +2313,7 @@ impl fmt::Display for SiError {
             SiError::Coupled(refusal) => refusal.fmt(f),
             SiError::MorseIndex(refusal) => refusal.fmt(f),
             SiError::Golden(refusal) => refusal.fmt(f),
+            SiError::PathCurvature(refusal) => refusal.fmt(f),
             SiError::Prefactor(refusal) => refusal.fmt(f),
             SiError::Sector(refusal) => refusal.fmt(f),
             SiError::Dtn(refusal) => refusal.fmt(f),
@@ -2910,6 +2978,48 @@ mod tests {
             }
             assert_eq!(SiError::cold_continuation(failure).to_string(), text);
         }
+    }
+
+    #[test]
+    fn a_path_curvature_refusal_displays_its_variant_and_every_level() {
+        let levels = vec![
+            CurvatureLevel {
+                order: 1,
+                hessians: 4,
+                log_rate: None,
+                gradient_gap: 2.5e-6,
+            },
+            CurvatureLevel {
+                order: 2,
+                hessians: 6,
+                log_rate: Some(-12.5),
+                gradient_gap: 0.125,
+            },
+        ];
+        let listed = ":order=1:hessians=4:ln_k=none:gradient_gap=2.50000000e-6\
+                      :order=2:hessians=6:ln_k=-1.25000000e1:gradient_gap=1.25000000e-1";
+        assert_eq!(
+            SiError::path_curvature(PathCurvatureRefusal::NotConverged {
+                levels: levels.clone(),
+                tolerance: 0.01,
+            })
+            .to_string(),
+            format!(
+                "golden_rule_refusal:path_curvature_not_converged:tolerance=1.00000000e-2{listed}"
+            )
+        );
+        assert_eq!(
+            SiError::path_curvature(PathCurvatureRefusal::GradientGap {
+                levels,
+                largest: 0.5,
+                tolerance: 0.01,
+            })
+            .to_string(),
+            format!(
+                "golden_rule_refusal:path_gradient_gap:largest=5.00000000e-1\
+                 :tolerance=1.00000000e-2{listed}"
+            )
+        );
     }
 
     #[test]

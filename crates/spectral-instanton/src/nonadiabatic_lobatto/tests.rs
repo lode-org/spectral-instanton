@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use super::mesh::{surface, weighted_square};
 use super::newton::DiscreteAction;
 use super::*;
-use crate::error::Gamma2Refusal;
+use crate::error::{Gamma2Refusal, PathCurvatureRefusal};
 use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis};
 use crate::pes::{CallbackPes, PesDeriv};
 
@@ -792,6 +792,19 @@ fn true_gradients_finish_a_path_where_the_fit_stalls() {
     assert_close("ln k", second.rate.log_rate, first.rate.log_rate, 1e-10);
 }
 
+/// The last two orders of a rate agree, and the last one is at least four.
+fn assert_agreement(sampled: &PathCurvatureRate, refinement: &PathCurvatureOptions) {
+    let [.., coarse, fine] = &sampled.levels[..] else {
+        panic!("a single order: {:?}", sampled.levels);
+    };
+    let change = fine.log_rate.unwrap() - coarse.log_rate.unwrap();
+    assert!(
+        fine.order >= 4 && change.abs() <= refinement.tolerance,
+        "{:?}",
+        sampled.levels
+    );
+}
+
 #[test]
 fn a_few_hessians_along_the_path_give_the_rate() {
     let (seed, options) = (triangle_seed(), free_molecule());
@@ -805,6 +818,7 @@ fn a_few_hessians_along_the_path_give_the_rate() {
     let refinement = PathCurvatureOptions {
         max_order: 16,
         tolerance: 1e-7,
+        ..Default::default()
     };
     let sampled = lobatto_golden_rule_path_rate(
         &mut pair,
@@ -815,7 +829,7 @@ fn a_few_hessians_along_the_path_give_the_rate() {
         &mut hessians,
     )
     .unwrap();
-    assert!(sampled.converged, "{:?}", sampled.levels);
+    assert_agreement(&sampled, &refinement);
     let last = sampled.levels.last().unwrap();
     assert_eq!(asked, last.hessians, "nested points are asked for once");
     assert_eq!(last.hessians, 2 * (last.order + 1));
@@ -1038,53 +1052,67 @@ fn channel(stiffness: fn(f64) -> f64) -> DiabaticPair<impl Pes, impl Pes> {
     DiabaticPair::new(reactant, product, 0.05, 1.0, vec![1.0; 2], 4.0).unwrap()
 }
 
-#[test]
-fn a_change_between_the_first_three_points_is_not_taken_for_converged() {
-    let seed = LobattoGoldenSeed {
+fn channel_seed() -> LobattoGoldenSeed {
+    LobattoGoldenSeed {
         hop: vec![0.1, 0.0],
         tau: 2.1,
         reactant: vec![-1.0, 0.0],
         reactant_energy_override: None,
         turning_reactant: None,
         turning_product: None,
-    };
+    }
+}
+
+/// Path rate of [`channel`] and the rate with a Hessian at every node.
+fn channel_rates(
+    stiffness: fn(f64) -> f64,
+    elements: usize,
+    refinement: &PathCurvatureOptions,
+) -> (
+    Result<PathCurvatureRate, SiError>,
+    Result<LobattoGoldenRate, SiError>,
+) {
     let options = LobattoGoldenOptions {
-        elements_reactant: 6,
-        elements_product: 6,
+        elements_reactant: elements,
+        elements_product: elements,
         ..Default::default()
     };
-    let refinement = PathCurvatureOptions::default();
-    let path_rate = |stiffness: fn(f64) -> f64| {
-        let mut pair = channel(stiffness);
-        let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, &options).unwrap();
-        lobatto_golden_rule_path_rate(
-            &mut pair,
-            &orbit,
-            &seed,
-            &options,
-            &refinement,
-            &mut true_hessians,
-        )
-    };
+    let (mut pair, seed) = (channel(stiffness), channel_seed());
+    let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, &options).unwrap();
+    let sampled = lobatto_golden_rule_path_rate(
+        &mut pair,
+        &orbit,
+        &seed,
+        &options,
+        refinement,
+        &mut true_hessians,
+    );
+    let full =
+        lobatto_golden_rule_prefactor(&mut pair, &orbit, &seed, &options, Curvature::Surface);
+    (sampled, full)
+}
 
+#[test]
+fn a_change_between_the_first_three_points_is_not_taken_for_converged() {
+    let refinement = PathCurvatureOptions::default();
     // The step is antisymmetric about the middle, so the parabola through three
     // points is the line through the two at the ends.
     let step = |fraction: f64| 4.0 + 2.4 * ((fraction - 0.5) / 0.1).tanh();
-    let full = lobatto_golden_rule_rate(&mut channel(step), &seed, &options).unwrap();
-    let sampled = path_rate(step).unwrap();
-    assert!(sampled.converged, "{:?}", sampled.levels);
+    let (sampled, full) = channel_rates(step, 6, &refinement);
+    let sampled = sampled.unwrap();
+    assert_agreement(&sampled, &refinement);
     assert_close(
         "ln k",
         sampled.rate.log_rate,
-        full.log_rate,
+        full.unwrap().log_rate,
         refinement.tolerance,
     );
 
     // The dip makes a fluctuation unstable. None of the first three points is
     // in it.
     let dip = |fraction: f64| 1.0 - 20.0 * (-((fraction - 0.25) / 0.06).powi(2)).exp();
-    let full = lobatto_golden_rule_rate(&mut channel(dip), &seed, &options);
-    for refused in [full, path_rate(dip).map(|sampled| sampled.rate)] {
+    let (sampled, full) = channel_rates(dip, 6, &refinement);
+    for refused in [full, sampled.map(|sampled| sampled.rate)] {
         assert!(
             matches!(
                 refused,
@@ -1092,6 +1120,143 @@ fn a_change_between_the_first_three_points_is_not_taken_for_converged() {
             ),
             "{refused:?}"
         );
+    }
+}
+
+#[test]
+fn a_path_rate_that_did_not_converge_is_refused_with_its_orders() {
+    // A narrow ridge across the path in the middle of each panel.
+    let ridge = |fraction: f64| 4.0 + 60.0 * (-((fraction - 0.5) / 0.05).powi(2)).exp();
+    let refinement = PathCurvatureOptions::default();
+    let (refused, full) = channel_rates(ridge, 12, &refinement);
+    let Err(SiError::PathCurvature(PathCurvatureRefusal::NotConverged { levels, tolerance })) =
+        refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(tolerance, refinement.tolerance);
+    let orders: Vec<_> = levels
+        .iter()
+        .map(|level| (level.order, level.hessians))
+        .collect();
+    assert_eq!(orders, [(1, 4), (2, 6), (4, 10), (8, 18)]);
+    let [.., coarse, fine] = [1, 2, 3].map(|at: usize| levels[at].log_rate.unwrap());
+    assert!((fine - coarse).abs() > tolerance, "{levels:?}");
+    // The last order is off by more than the tolerance, and more points repair it.
+    let full = full.unwrap().log_rate;
+    assert!((fine - full).abs() > tolerance, "{fine} and {full}");
+    let more = PathCurvatureOptions {
+        max_order: 128,
+        ..refinement
+    };
+    let (sampled, _) = channel_rates(ridge, 12, &more);
+    let sampled = sampled.unwrap();
+    assert_agreement(&sampled, &more);
+    assert_close("ln k", sampled.rate.log_rate, full, tolerance);
+}
+
+#[test]
+fn a_gradient_that_does_not_belong_to_the_path_is_refused_at_once() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let options = LobattoGoldenOptions::default();
+    let refinement = PathCurvatureOptions::default();
+    // The decision does not depend on the unit of energy.
+    for scale in [1.0, 1e-12] {
+        let wells = wells.clone().in_units(scale);
+        let seed = wells.seed(&wells.exact(), 0.1);
+        let mut pair = wells.pair();
+        let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, &options).unwrap();
+        // The calculation number `at` finds a state with another slope.
+        let mut path_rate = |at: usize, jump: f64| {
+            let mut asked = 0;
+            let mut hessians = |pair: &mut DiabaticPair<_, _>, points: &[PathPoint]| {
+                let mut samples = true_hessians(pair, points)?;
+                if let Some(sample) = at.checked_sub(asked).and_then(|at| samples.get_mut(at)) {
+                    sample.gradient[0] += jump;
+                }
+                asked += points.len();
+                Ok(samples)
+            };
+            let got = lobatto_golden_rule_path_rate(
+                &mut pair,
+                &orbit,
+                &seed,
+                &options,
+                &refinement,
+                &mut hessians,
+            );
+            (got, asked)
+        };
+        // The slope of the product at the hop is the largest one.
+        let steepest = 1.25 * scale;
+        for (at, orders) in [(0, 1), (3, 1), (5, 2), (9, 3)] {
+            let (refused, asked) = path_rate(at, 0.02 * steepest);
+            let Err(SiError::PathCurvature(PathCurvatureRefusal::GradientGap {
+                levels,
+                largest,
+                tolerance,
+            })) = refused
+            else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(tolerance, refinement.gradient_tolerance);
+            assert_close("largest component", largest / steepest, 1.0, 0.01);
+            assert_eq!(
+                (levels.len(), asked),
+                (orders, 2 * ((1 << (orders - 1)) + 1))
+            );
+            let (last, before) = levels.split_last().unwrap();
+            assert_close("gap", last.gradient_gap / steepest, 0.02, 1e-9);
+            assert!(last.log_rate.is_none(), "{levels:?}");
+            assert!(before.iter().all(|level| level.log_rate.is_some()));
+
+            let (accepted, _) = path_rate(at, 0.005 * steepest);
+            let gaps: Vec<f64> = accepted
+                .unwrap()
+                .levels
+                .iter()
+                .map(|level| level.gradient_gap / steepest)
+                .collect();
+            assert_close("gap", gaps[orders - 1], 0.005, 1e-9);
+        }
+    }
+}
+
+#[test]
+fn an_order_that_cannot_converge_is_refused_before_a_hessian() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let seed = wells.seed(&wells.exact(), 0.1);
+    let options = LobattoGoldenOptions::default();
+    let mut pair = wells.pair();
+    let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, &options).unwrap();
+    let default = PathCurvatureOptions::default();
+    for refinement in [
+        PathCurvatureOptions {
+            max_order: 2,
+            ..default
+        },
+        PathCurvatureOptions {
+            max_order: 6,
+            ..default
+        },
+        PathCurvatureOptions {
+            tolerance: 0.0,
+            ..default
+        },
+        PathCurvatureOptions {
+            gradient_tolerance: 0.0,
+            ..default
+        },
+    ] {
+        let refused = lobatto_golden_rule_path_rate(
+            &mut pair,
+            &orbit,
+            &seed,
+            &options,
+            &refinement,
+            &mut |_: &mut DiabaticPair<_, _>, _: &[PathPoint]| panic!("a Hessian was asked for"),
+        );
+        assert!(matches!(refused, Err(SiError::Value(_))), "{refused:?}");
     }
 }
 

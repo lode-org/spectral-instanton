@@ -26,7 +26,7 @@ use super::{
     lobatto_golden_rule_prefactor, positive, set_phase, LobattoGoldenOptions, LobattoGoldenOrbit,
     LobattoGoldenRate, LobattoGoldenSeed,
 };
-use crate::error::{GoldenRefusal, SiError};
+use crate::error::{GoldenRefusal, PathCurvatureRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::pes::{Pes, Phase};
 use crate::quad::{
@@ -111,11 +111,21 @@ impl OrbitCurvature {
 /// Refinement of the interpolated Hessian in [`lobatto_golden_rule_path_rate`].
 #[derive(Debug, Clone, Copy)]
 pub struct PathCurvatureOptions {
-    /// Largest order, a power of two. Order `m` uses `2 (m + 1)` Hessians. No
-    /// order below four counts as converged.
+    /// Largest order, a power of two and at least four. Order `m` uses
+    /// `2 (m + 1)` Hessians. No order below four counts as converged.
     pub max_order: usize,
     /// Accepted change of `ln k` between two orders.
     pub tolerance: f64,
+    /// Accepted [`CurvatureLevel::gradient_gap`] as a fraction of the largest
+    /// component of the gradient along the path.
+    ///
+    /// The default of 0.01 comes from density-functional calculations (B3LYP) of
+    /// a molecule with 13 atoms on paths with elements of degree 4. The gap was
+    /// 7e-5 to 2e-4 of the largest component at 300 K. It grows with the length
+    /// of the elements in imaginary time, because the gradient of the path is
+    /// interpolated between its quadrature nodes, and reached 3.6e-3 at 50 K. The
+    /// default leaves a factor of almost three.
+    pub gradient_tolerance: f64,
 }
 
 impl Default for PathCurvatureOptions {
@@ -123,20 +133,22 @@ impl Default for PathCurvatureOptions {
         Self {
             max_order: 8,
             tolerance: 0.01,
+            gradient_tolerance: 0.01,
         }
     }
 }
 
 /// One order of the interpolated Hessian.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CurvatureLevel {
     pub order: usize,
     pub hessians: usize,
-    /// `None` when this order does not give a stable path yet.
+    /// `None` when this order has no stable path, and for the last order of a
+    /// [`PathCurvatureRefusal::GradientGap`].
     pub log_rate: Option<f64>,
-    /// Largest difference between a gradient of the Hessian calculations and
-    /// the gradient of the path at the same point. A jump to another electronic
-    /// state shows up here.
+    /// Largest difference between a component of the gradient at the new points
+    /// of this order and the gradient of the path there. A jump to another
+    /// electronic state shows up here.
     pub gradient_gap: f64,
 }
 
@@ -144,10 +156,9 @@ pub struct CurvatureLevel {
 #[derive(Debug, Clone)]
 pub struct PathCurvatureRate {
     pub rate: LobattoGoldenRate,
+    /// All orders. The last two agree within the tolerance.
     pub levels: Vec<CurvatureLevel>,
-    /// True when the last two orders agree within the tolerance and the last one
-    /// is at least four.
-    pub converged: bool,
+    /// Hessians of the last order.
     pub curvature: OrbitCurvature,
 }
 
@@ -483,8 +494,14 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
 /// `hessians` evaluates the two surfaces at the requested points, with the
 /// surfaces of `pair` in [`Phase::Saddle`]. The order starts at one, with the hop
 /// and the turning point of each panel, and doubles until it is at least four and
-/// `ln k` changes by less than `refinement.tolerance`. The surfaces of `pair` are
+/// `ln k` changes by at most `refinement.tolerance`. The surfaces of `pair` are
 /// asked for the Hessian of the reactant minimum, but not for one of the path.
+///
+/// Refused with [`PathCurvatureRefusal::NotConverged`] when `refinement.max_order`
+/// is reached first, and with [`PathCurvatureRefusal::GradientGap`] as soon as a
+/// gradient from `hessians` does not belong to the path. Both carry the orders
+/// that were tried. A path that is unstable at the largest order is refused as in
+/// [`lobatto_golden_rule_prefactor`].
 pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     orbit: &LobattoGoldenOrbit,
@@ -493,11 +510,21 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
     refinement: &PathCurvatureOptions,
     hessians: &mut PathHessians<'_, R, P>,
 ) -> Result<PathCurvatureRate, SiError> {
-    if !refinement.max_order.is_power_of_two() || !positive(refinement.tolerance) {
-        return Err(SiError::value(
-            "the order of the path curvature is a power of two and its tolerance is positive",
-        ));
+    let valid = refinement.max_order.is_power_of_two()
+        && refinement.max_order >= FIRST_ACCEPTED_ORDER
+        && positive(refinement.tolerance)
+        && positive(refinement.gradient_tolerance);
+    if !valid {
+        return Err(SiError::value(format!(
+            "the largest order of the path curvature is a power of two from {FIRST_ACCEPTED_ORDER} on, \
+             and its tolerances are positive"
+        )));
     }
+    let largest = orbit
+        .samples
+        .iter()
+        .flat_map(|panel| &panel.gradient)
+        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
     let mut levels: Vec<CurvatureLevel> = Vec::new();
     let mut coarse = None;
     let mut order = 1;
@@ -511,6 +538,20 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
             coarse.take(),
             hessians,
         )?;
+        let mut level = CurvatureLevel {
+            order,
+            hessians: curvature.hessians(),
+            log_rate: None,
+            gradient_gap,
+        };
+        if gradient_gap > refinement.gradient_tolerance * largest {
+            levels.push(level);
+            return Err(SiError::path_curvature(PathCurvatureRefusal::GradientGap {
+                levels,
+                largest,
+                tolerance: refinement.gradient_tolerance,
+            }));
+        }
         let last = order >= refinement.max_order;
         let path = Curvature::Path(&curvature);
         let rate = match lobatto_golden_rule_prefactor(pair, orbit, seed, options, path) {
@@ -520,26 +561,29 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
             )) if !last => None,
             Err(error) => return Err(error),
         };
-        let log_rate = rate.as_ref().map(|rate| rate.log_rate);
-        let previous = levels.last().and_then(|level| level.log_rate);
-        levels.push(CurvatureLevel {
-            order,
-            hessians: curvature.hessians(),
-            log_rate,
-            gradient_gap,
-        });
+        level.log_rate = rate.as_ref().map(|rate| rate.log_rate);
         let converged = order >= FIRST_ACCEPTED_ORDER
-            && previous
-                .zip(log_rate)
+            && levels
+                .last()
+                .and_then(|coarser| coarser.log_rate)
+                .zip(level.log_rate)
                 .is_some_and(|(a, b)| (a - b).abs() <= refinement.tolerance);
-        if let Some(mut rate) = rate.filter(|_| converged || last) {
+        levels.push(level);
+        if let Some(mut rate) = rate.filter(|_| converged) {
             rate.calls.hessians += curvature.hessians();
             return Ok(PathCurvatureRate {
                 rate,
                 levels,
-                converged,
                 curvature,
             });
+        }
+        if last {
+            return Err(SiError::path_curvature(
+                PathCurvatureRefusal::NotConverged {
+                    levels,
+                    tolerance: refinement.tolerance,
+                },
+            ));
         }
         coarse = Some(curvature);
         order *= 2;

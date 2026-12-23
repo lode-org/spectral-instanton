@@ -42,9 +42,9 @@ use crate::error::{
     Acc1xRefusal, BudgetRefusal, CheckpointRefusal, CollectiveGenerator, ContinuationFailure,
     CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal, GoldenRefusal, InertiaStage,
     KrylovRefusal, MorseIndexRefusal, NextOrderRefusal, NodalRefusal, NumericRefusal,
-    PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal, ShapeContext,
-    ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal, TwoLoopRefusal, Uncertified, MissingBound,
-    CertifiedQuantity,
+    PathCurvatureRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal,
+    ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal, TwoLoopRefusal, Uncertified,
+    MissingBound, CertifiedQuantity,
 };
 use crate::hvp_cheb::HillHessian;
 use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
@@ -54,6 +54,7 @@ use crate::linalg;
 use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
 };
+use crate::nonadiabatic_lobatto::CurvatureLevel;
 use crate::pes::{Pes, Phase};
 use crate::sector_det::{self, SectorModes, SectorProblem};
 use crate::sector_dtn::{self, DtnDet, DtnModes, DtnProblem};
@@ -13113,6 +13114,73 @@ fn read_golden(inp: &mut Get<'_>) -> Result<GoldenRefusal, SiError> {
     }
 }
 
+fn write_path_curvature(out: &mut Put, refusal: &PathCurvatureRefusal) -> Result<(), SiError> {
+    let levels = match refusal {
+        PathCurvatureRefusal::NotConverged { levels, tolerance } => {
+            out.u8(1);
+            out.f64(*tolerance);
+            levels
+        }
+        PathCurvatureRefusal::GradientGap {
+            levels,
+            largest,
+            tolerance,
+        } => {
+            out.u8(2);
+            out.f64(*largest);
+            out.f64(*tolerance);
+            levels
+        }
+    };
+    put_usize(out, levels.len())?;
+    for level in levels {
+        put_usize(out, level.order)?;
+        put_usize(out, level.hessians)?;
+        out.opt_f64(level.log_rate);
+        out.f64(level.gradient_gap);
+    }
+    Ok(())
+}
+
+fn read_curvature_levels(inp: &mut Get<'_>) -> Result<Vec<CurvatureLevel>, SiError> {
+    let n = get_usize(inp)?;
+    // Two counts, a flag and a gap: a level without a rate has 25 bytes.
+    count_fits(inp, n, 25)?;
+    (0..n)
+        .map(|_| {
+            Ok(CurvatureLevel {
+                order: get_usize(inp)?,
+                hessians: get_usize(inp)?,
+                log_rate: inp.opt_f64()?,
+                gradient_gap: inp.f64()?,
+            })
+        })
+        .collect()
+}
+
+fn read_path_curvature(inp: &mut Get<'_>) -> Result<PathCurvatureRefusal, SiError> {
+    match inp.u8()? {
+        1 => {
+            let tolerance = inp.f64()?;
+            Ok(PathCurvatureRefusal::NotConverged {
+                levels: read_curvature_levels(inp)?,
+                tolerance,
+            })
+        }
+        2 => {
+            let (largest, tolerance) = (inp.f64()?, inp.f64()?);
+            Ok(PathCurvatureRefusal::GradientGap {
+                levels: read_curvature_levels(inp)?,
+                largest,
+                tolerance,
+            })
+        }
+        _ => Err(SiError::runtime(
+            "cold checkpoint path curvature tag is unknown",
+        )),
+    }
+}
+
 fn write_spectral(out: &mut Put, err: &gauss_jacobi_quad::SpectralError) -> Result<(), SiError> {
     use gauss_jacobi_quad::SpectralError;
     match err {
@@ -14898,6 +14966,10 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
             out.u8(76);
             put_text(out, route)?;
         }
+        SiError::PathCurvature(refusal) => {
+            out.u8(77);
+            write_path_curvature(out, refusal)?;
+        }
         #[cfg(feature = "thimble")]
         SiError::Thimble(_) => {
             return Err(SiError::runtime(
@@ -15883,6 +15955,7 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
             };
             Ok(SiError::UnpricedColumnRoundoff { route })
         }
+        77 => Ok(SiError::path_curvature(read_path_curvature(inp)?)),
         12 => Ok(SiError::uncertified(read_uncertified(inp)?)),
         _ => Err(SiError::runtime("cold checkpoint error tag is unknown")),
     }
@@ -16653,6 +16726,10 @@ pub(crate) mod tests {
             SiError::Gamma2(refusal) => cover_gamma(refusal),
             SiError::Coupled(refusal) => cover_coupled(refusal),
             SiError::Golden(refusal) => cover_golden(refusal),
+            SiError::PathCurvature(
+                PathCurvatureRefusal::NotConverged { .. }
+                | PathCurvatureRefusal::GradientGap { .. },
+            ) => {}
             SiError::Numeric(refusal) => cover_numeric(refusal),
             SiError::Checkpoint(refusal) => cover_checkpoint(refusal),
             SiError::Spectral(refusal) => cover_spectral(refusal),
@@ -17037,6 +17114,28 @@ pub(crate) mod tests {
             SiError::golden(GoldenRefusal::ManyAtomUncertified),
             SiError::golden(GoldenRefusal::VanishingCoupling),
             SiError::golden(GoldenRefusal::OrbitIndex { even: 1, odd: 2 }),
+            SiError::path_curvature(PathCurvatureRefusal::NotConverged {
+                levels: vec![
+                    CurvatureLevel {
+                        order: 2,
+                        hessians: 6,
+                        log_rate: None,
+                        gradient_gap: 2.5e-6,
+                    },
+                    CurvatureLevel {
+                        order: 4,
+                        hessians: 10,
+                        log_rate: Some(-12.5),
+                        gradient_gap: 1.25e-6,
+                    },
+                ],
+                tolerance: 0.01,
+            }),
+            SiError::path_curvature(PathCurvatureRefusal::GradientGap {
+                levels: Vec::new(),
+                largest: 0.04,
+                tolerance: 0.01,
+            }),
             SiError::morse_border(3, 1),
             SiError::numeric(NumericRefusal::NonFiniteResidual),
             SiError::numeric(NumericRefusal::NonFiniteStoredRate),

@@ -294,8 +294,8 @@ pub use error::{
     Acc1xRefusal, BudgetRefusal, CertifiedQuantity, CheckpointRefusal, ContinuationFailure,
     CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal, GoldenRefusal,
     GoldenRuleRefusal, InertiaStage, KrylovRefusal, MorseIndexRefusal, NextOrderRefusal,
-    NodalRefusal, NumericRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal,
-    SectorRefusal, ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal,
+    NodalRefusal, NumericRefusal, PathCurvatureRefusal, PreconditionerRefusal, PrefactorRefusal,
+    RpiPcRefusal, SectorRefusal, ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal,
     TwoLoopRefusal, Uncertified, MissingBound,
 };
 #[cfg(feature = "certify_mpfr")]

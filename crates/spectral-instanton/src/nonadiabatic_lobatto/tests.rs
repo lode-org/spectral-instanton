@@ -11,6 +11,8 @@ use crate::error::Gamma2Refusal;
 use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis};
 use crate::pes::{CallbackPes, PesDeriv};
 
+mod broken;
+
 /// Energy, gradient and row-major Hessian at one point.
 type PointValues = (f64, Vec<f64>, Vec<f64>);
 
@@ -416,16 +418,22 @@ fn predissociation_converges_with_the_degree() {
     }
 }
 
-/// Three atoms with an anharmonic spring between every two. Nothing holds the
-/// molecule, so it has six rigid motions.
-fn triangle(
-    lengths: [f64; 3],
-    springs: [f64; 3],
+/// Atoms with an anharmonic spring between every two, in the order of the pairs
+/// `(0, 1), (0, 2), ..., (1, 2), ...`. Nothing holds the molecule, so it has six rigid
+/// motions.
+fn molecule<const PAIRS: usize>(
+    atoms: usize,
+    lengths: [f64; PAIRS],
+    springs: [f64; PAIRS],
     shift: f64,
 ) -> CallbackPes<impl FnMut(&[f64], usize, usize, u8) -> PesDeriv> {
+    let n = 3 * atoms;
+    let pairs = (0..atoms).flat_map(|i| (i + 1..atoms).map(move |j| (i, j)));
+    let pairs: Vec<(usize, usize)> = pairs.collect();
+    assert_eq!(pairs.len(), PAIRS);
     surface_from(move |x| {
-        let (mut energy, mut gradient, mut hessian) = (shift, vec![0.0; 9], vec![0.0; 81]);
-        for (bond, (i, j)) in [(0, 1), (0, 2), (1, 2)].into_iter().enumerate() {
+        let (mut energy, mut gradient, mut hessian) = (shift, vec![0.0; n], vec![0.0; n * n]);
+        for (bond, &(i, j)) in pairs.iter().enumerate() {
             let k = springs[bond];
             let r: Vec<f64> = (0..3).map(|c| x[3 * i + c] - x[3 * j + c]).collect();
             let length = weighted_square(&[1.0; 3], &r).sqrt();
@@ -441,7 +449,7 @@ fn triangle(
                     let across = if a == b { 1.0 - along } else { -along };
                     let block = stiffness * along + force / length * across;
                     for (p, q, sign) in [(i, i, 1.0), (j, j, 1.0), (i, j, -1.0), (j, i, -1.0)] {
-                        hessian[(3 * p + a) * 9 + 3 * q + b] += sign * block;
+                        hessian[(3 * p + a) * n + 3 * q + b] += sign * block;
                     }
                 }
             }
@@ -456,8 +464,8 @@ fn triangle_pair() -> DiabaticPair<impl Pes, impl Pes> {
         .flat_map(|&mass| [mass; 3])
         .collect();
     DiabaticPair::new(
-        triangle([1.5, 2.0, 2.6], [2.0, 1.5, 1.2], 0.0),
-        triangle([2.2, 2.3, 2.0], [1.8, 1.6, 1.4], -0.1),
+        molecule(3, [1.5, 2.0, 2.6], [2.0, 1.5, 1.2], 0.0),
+        molecule(3, [2.2, 2.3, 2.0], [1.8, 1.6, 1.4], -0.1),
         0.02,
         1.0,
         masses,

@@ -38,6 +38,7 @@
 //! from the surfaces, from the fit of learning surfaces, or from a few true
 //! Hessians along the path, see [`Curvature`].
 
+mod broken;
 mod dense;
 mod dtn;
 mod mesh;
@@ -60,6 +61,7 @@ use newton::{find_stationary_path, NewtonOptions, StationaryPath};
 use partition::{log_unnormalized_rate, reactant_factor};
 use path_curvature::{orbit_hessians, sample_path_curvature};
 
+pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub use mesh::SurfaceCalls;
 pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantWell};
@@ -451,15 +453,29 @@ fn surrogate_orbit<R: Pes, P: Pes>(
     options.validate()?;
     let base = &options.base;
     let mesh = base.mesh(pair.masses.len())?;
+    let z = mesh.seed(seed, pair.period, base.min_split)?;
+    surrogate_orbit_from(pair, mesh, z, options, hessians, SurfaceCalls::default())
+}
+
+/// Passes that start at the path coordinates `z`. `calls` are the evaluations of the
+/// surfaces before them.
+fn surrogate_orbit_from<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    mesh: PanelMesh,
+    mut z: Vec<f64>,
+    options: &LobattoSurrogateOptions,
+    hessians: Option<&mut PathHessians<'_, R, P>>,
+    calls: SurfaceCalls,
+) -> Result<LobattoGoldenOrbit, SiError> {
+    let base = &options.base;
     let period = pair.period;
-    let mut z = mesh.seed(seed, period, base.min_split)?;
     let sampled;
     let mut action = LobattoAction {
         pair,
         mesh: &mesh,
         free_cartesian: base.free_cartesian,
         curvature: Curvature::Surface,
-        calls: SurfaceCalls::default(),
+        calls,
     };
     let direct = base.newton();
     let measure = NewtonOptions {

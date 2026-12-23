@@ -294,6 +294,43 @@ fn internal_modes(
     modes
 }
 
+/// The internal fluctuation of a path with the lowest curvature at fixed `tau`.
+pub(super) struct Fluctuation {
+    /// Change of the path coordinates. Its largest component is one.
+    pub direction: Vec<f64>,
+    /// Second derivative of `S / hbar` along `direction`.
+    pub curvature: f64,
+}
+
+/// Lowest internal eigenvector of the second derivatives of `S` by the path
+/// coordinates. The rigid motions of the path are not internal.
+pub(super) fn lowest_fluctuation<A: DiscreteAction>(
+    action: &mut A,
+    z: &[f64],
+    samples: &A::Samples,
+) -> Result<Fluctuation, SiError> {
+    let n = z.len() - 1;
+    let units = Units {
+        period: action.period(),
+        hbar: action.hbar(),
+    };
+    let gauge = action.rigid_basis(z)?;
+    let matrix = units.hessian(&action.hessian(z, samples)?, gauge.as_ref());
+    let at_fixed_tau = matrix.slice(s![..n, ..n]).to_owned();
+    let (values, vectors) = linalg::eigh(&row_major(&at_fixed_tau), n)?;
+    let lowest = internal_modes(&values, &vectors, &vec![0.0; n], gauge.as_ref())
+        .into_iter()
+        .min_by(|a, b| a.value.total_cmp(&b.value))
+        .ok_or_else(|| SiError::value("the path has no internal coordinate"))?;
+    let mut direction: Vec<f64> = (0..n).map(|row| vectors[row * n + lowest.column]).collect();
+    let largest = direction.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    direction.iter_mut().for_each(|value| *value /= largest);
+    Ok(Fluctuation {
+        direction,
+        curvature: lowest.value / (largest * largest),
+    })
+}
+
 /// Iterate from `z` to a stationary path and leave it in `z`.
 ///
 /// The gradient always comes from the surfaces. The Hessian may be approximate,

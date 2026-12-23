@@ -17,6 +17,7 @@ The module =nonadiabatic_lobatto= solves the rate in two steps that can be used 
 | Step             | Function                                                                    | Result                       |
 |------------------+-----------------------------------------------------------------------------+------------------------------|
 | Path             | =lobatto_golden_rule_orbit=, =lobatto_golden_rule_surrogate_orbit=          | =LobattoGoldenOrbit=         |
+| Broken symmetry  | =lobatto_golden_rule_broken_orbit=                                          | =LobattoGoldenOrbit=         |
 | Prefactor        | =lobatto_golden_rule_prefactor=, =lobatto_golden_rule_path_rate=            | =LobattoGoldenRate=          |
 | Both in one call | =lobatto_golden_rule_rate=, =lobatto_golden_rule_surrogate_rate=            | =LobattoGoldenRate=          |
 
@@ -46,6 +47,15 @@ F^2 = 2^{\,r - 2d}\, \frac{\det(-\mathcal D_0)\, \det(-\mathcal D_1)\, \det G}{\
 - *Mesh of the determinant.* The determinant has its own elements. They are split until the stiffest frequency of the panel times the length of an element is below =dtn_max_phase=.
 - *Index of the path.* The pivots count the unstable fluctuations that are even and odd about the turning points. The solver accepts a path without any at fixed $\tau$ and answers with =GoldenRefusal::OrbitIndex { even, odd }= otherwise. This is sufficient for the leading golden-rule rate, but not necessary. In the inverted regime the count changes by one at each branch point of the flux correlation function. A branch point can then dominate the rate, as for singlet oxygen, and this needs the theory of Ansari, Heller, Trenins and Richardson, Nat. Commun. 15, 4335 (2024), doi:10.1038/s41467-024-48463-2. With one even unstable fluctuation and a minimum of the action in $\tau$ the formula of the leading rate still has a real value, which can be right or wrong. For a harmonic well that crosses an exponential wall it agreed with the exact rate within about 3 % at small $\hbar$ when the wall was four times as steep as the well at the crossing. It was up to about 90 times too small when the wall was 1.5 times as steep and the surfaces also came close to each other beside the crossing. The index does not tell these cases apart, so the solver refuses all of them.
 - *Free molecules.* With =free_cartesian = true= the $r$ rigid motions are taken out at the hop only. $G$ is their Gram matrix there. This is exact for curved paths, because a rigid motion of the whole path is a rigid motion of its hop.
+
+** A path that leaves a common symmetry
+Both surfaces can have a symmetry in common, such as a mirror plane, which the path keeps at high temperature. When the temperature falls, the even fluctuation out of the symmetry can become unstable, and the solver refuses the path with =even = 1=. With the amplitude $a$ of this fluctuation the action is
+\[
+S(a) = S(0) + \tfrac{1}{2} \lambda a^2 + \tfrac{1}{4} c a^4, \qquad \lambda < 0 < c,
+\]
+and two paths of lower action lie on both sides, near $a = \pm\sqrt{-\lambda / c}$. =lobatto_golden_rule_broken_orbit= starts from the refused path and finds one of them. The symmetry maps it on the other one. Both have the same rate, and their contributions to $k Z_R$ add.
+
+The harmonic rate of such a path needs a distance to its image, and it has no limit for $\lambda \to 0$. Compared with the integral of $e^{-S(a)/\hbar}$, the two harmonic peaks are too large by 50 % where the action of the refused path is higher by $0.1\hbar$ and by 17 % at $0.25\hbar$. From $0.5\hbar$ on they agree within 12 %. The difference of the two actions must also be larger than its error. =LobattoGoldenOrbit::action_error= gives this error for independent errors of the surface energies.
 
 ** Expensive surfaces
 For electronic-structure surfaces both steps have a version that needs few calls.

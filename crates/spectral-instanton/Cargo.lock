@@ -1434,8 +1434,9 @@ dependencies = [
 
 [[package]]
 name = "readcon-core"
-version = "0.25.1"
-source = "git+https://github.com/lode-org/readcon-core.git?rev=b36fec64344dc30e434dcc0afda2c3d36e30d9a3#b36fec64344dc30e434dcc0afda2c3d36e30d9a3"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83341d917c761c49cc50c5de0114d1d168bb764fab7978115f1c3ee1a9bddf66"
 dependencies = [
  "dlpk",
  "fast-float2",

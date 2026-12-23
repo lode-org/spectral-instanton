@@ -1,0 +1,1 @@
+`gauss_jacobi_rule` returns every weight to full relative accuracy. A weight was the square of an eigenvector component and had no correct digit below about 1e-32 of the moment. With 64 nodes and both exponents 512 the outermost weights came out 2e13 times too large. An integral of a function of moderate size was right to 1e-12.

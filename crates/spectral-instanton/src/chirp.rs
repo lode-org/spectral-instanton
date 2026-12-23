@@ -1089,7 +1089,7 @@ pub struct RefinedPoleWidth {
     pub map: ChirpMap,
     /// AAA support count.
     pub support: usize,
-    /// Node-fit residual plus the accepted refinement residual.
+    /// Largest miss of the fits, at their nodes and at twice as many.
     pub residual: f64,
 }
 
@@ -1097,8 +1097,9 @@ pub struct RefinedPoleWidth {
 ///
 /// The sample starts at one Chebyshev node per retained cosine and doubles
 /// until the barycentric residual on an independent refinement is at most
-/// the orbit allowance. AAA is the only fit. A residual that does not
-/// strictly fall, a non-finite sample, or a pole the chirp map refuses is
+/// the orbit allowance. AAA is the only fit, on no more support points than
+/// the sample determines. A residual that does not strictly fall, a
+/// non-finite sample, or a pole the chirp map refuses is
 /// [`SiError::value`]. The kinetic map is not returned in those cases.
 pub fn pole_fitted_map(
     coeff: &[f64],
@@ -1147,12 +1148,8 @@ pub fn pole_width(
         if !coordinate_moves(&values) {
             continue;
         }
-        let fit = rgmin_krylov::aaa(
-            &nodes,
-            &values,
-            rgmin_krylov::AaaParams::new(allowance.get(), nodes.len()),
-        )
-        .map_err(|_| SiError::value("the AAA fit of the orbit coordinate failed"))?;
+        let fit = rational_fit(&nodes, &values, allowance)
+            .map_err(|_| SiError::value("the AAA fit of the orbit coordinate failed"))?;
         let node_fit = fit.max_residual();
         if !(node_fit.is_finite() && node_fit <= allowance.get()) {
             continue;
@@ -1187,11 +1184,31 @@ pub fn pole_width(
             best = Some(RefinedPoleWidth {
                 map: candidate,
                 support: fit.len(),
-                residual: node_fit + gap,
+                residual: gap,
             });
         }
     }
     best.ok_or_else(|| SiError::value("the orbit coordinate has no refinement-checked pole width"))
+}
+
+/// The AAA fit of one coordinate that its samples determine.
+///
+/// The weights of `m` support points span the null space of a Loewner matrix
+/// with `n - m` rows, which has one direction only up to `m = (n + 1) / 2`.
+/// With more support points the quotient reproduces every sample, and its
+/// values between them and its poles are those of whichever null vector the
+/// elimination returns.
+fn rational_fit(
+    nodes: &[f64],
+    values: &[f64],
+    allowance: OrbitAllowance,
+) -> rgmin_krylov::Result<rgmin_krylov::Barycentric> {
+    let support = nodes.len().div_ceil(2);
+    rgmin_krylov::aaa(
+        nodes,
+        values,
+        rgmin_krylov::AaaParams::new(allowance.get(), support),
+    )
 }
 
 fn coordinate_moves(values: &[f64]) -> bool {
@@ -1332,11 +1349,7 @@ fn refined_gap(
         if !coordinate_moves(&values) && !coordinate_moves(&fine_values) {
             continue;
         }
-        let Ok(fit) = rgmin_krylov::aaa(
-            nodes,
-            &values,
-            rgmin_krylov::AaaParams::new(series.allowance.get(), nodes.len()),
-        ) else {
+        let Ok(fit) = rational_fit(nodes, &values, series.allowance) else {
             return f64::INFINITY;
         };
         if !fit.max_residual().is_finite() {
@@ -1399,10 +1412,6 @@ fn trusted_sigma(poles: &[TrustedPole], u_star: f64, theta_star: f64) -> Option<
 
 #[cfg(test)]
 mod tests {
-    /// Units in the last place a pinned value may move between BLAS and libm
-    /// builds.
-    const PIN_ULPS: u64 = 1 << 12;
-
     use super::*;
 
     /// Two finite kinetic nodes sum `b_int` past the overflow line while the
@@ -2532,11 +2541,17 @@ mod tests {
         let (fine_nodes, fine_samples) =
             sample_on_chebyshev(k_count * 2, &series_one).expect("fine");
         let gap = refined_gap(&nodes, &samples, &fine_nodes, &fine_samples, &series_one);
-        // 6.320896706339996, the barycentric gap of this geometric cosine.
-        let pin = f64::from_bits(4_618_802_715_440_217_954);
+        // The fit stops at three of the six nodes: a fourth support point would
+        // leave two samples for four weights. The value is
+        // scripts/chirp_pole_mpmath.py in 60 digits, and the bound the
+        // first-order effect of rounding: 2.1e3 times the largest error of a
+        // sample (2.4e-13, a phase good to 200 roundings times the mode
+        // number), 1.0e4 times that of a node (10 roundings) and 5.4e3 times
+        // the relative backward error of the singular vector (180 roundings).
+        let (exact, bound) = (8.988_863_738_883_213, 6.3e-10);
         assert!(
-            crate::ulps_apart(gap, pin) <= PIN_ULPS,
-            "gap {gap:e} against {pin:e}"
+            (gap - exact).abs() <= bound,
+            "gap {gap:e} against {exact:e}"
         );
         let mut two = vec![0.0; k_count * 2];
         for k in 0..k_count {
@@ -2707,25 +2722,35 @@ mod tests {
         );
         assert_eq!(width.support, 8);
         assert!(width.residual <= allowance.get());
-        // σ = 0.9494419606842784 at θ* whose bits are 0x3fe2152a8474a28a.
-        for (got, pin) in [
-            (width.map.sigma, 4_606_727_032_465_971_675_u64),
-            (width.map.theta_star, 0x3fe2152a8474a28a),
+        // Values of scripts/chirp_pole_mpmath.py in 60 digits, each with the
+        // first-order effect of rounding on it. The largest error of a sample
+        // is 4.3e-13 (a phase good to 200 roundings times the mode number),
+        // that of a node 10 roundings, and the relative backward error of the
+        // singular vector 1280. The distance of the pole moves by 245, 3.3e3
+        // and 1.8e3 times these: the fit has 8 support points of 16 nodes and
+        // its singular values 2.9e-6 and 7.0e-2 are the closest. The residual is
+        // the gap of the other coordinate and moves by 16, 510 and 87 times
+        // these. The centre is a quotient of positive sums.
+        for (name, got, exact, bound) in [
+            ("sigma", width.map.sigma, 0.949_441_960_684_209_4, 3.2e-10),
+            (
+                "theta",
+                width.map.theta_star,
+                0.565_083_750_440_935_2,
+                6.5e-14,
+            ),
+            (
+                "residual",
+                width.residual,
+                2.927_078_952_015_749_7e-4,
+                2e-11,
+            ),
         ] {
-            let pin = f64::from_bits(pin);
             assert!(
-                crate::ulps_apart(got, pin) <= PIN_ULPS,
-                "{got:e} against {pin:e}"
+                (got - exact).abs() <= bound,
+                "{name} {got:e} against {exact:e}"
             );
         }
-        // Node-fit residual plus the accepted refinement gap.
-        let pin = f64::from_bits(0x3f33a4b511397800);
-        assert!(
-            crate::ulps_apart(width.residual, pin) <= PIN_ULPS,
-            "residual {:e} ({:x}) against {pin:e}",
-            width.residual,
-            width.residual.to_bits()
-        );
         let fitted = pole_fitted_map(&both, k_count, &[1.0, 1.0], &grid, allowance).expect("map");
         assert_eq!(fitted.sigma, width.map.sigma);
         assert_eq!(fitted.theta_star, width.map.theta_star);

@@ -17,7 +17,6 @@ use gauss_jacobi_quad::SpectralError;
 #[path = "rate.rs"]
 mod bead_rate;
 mod block_score;
-mod bounds;
 mod hill;
 mod instanton;
 mod logdet;
@@ -127,11 +126,6 @@ pub use bead_rate::{
     AU_TIME_S, KB_HARTREE,
 };
 pub use block_score::spring_ring_kept_log;
-pub use bounds::{
-    blind_cosine_stop, double_well_shape, eckart_shape, first_certified_count, orbit_shape,
-    set_blind_cosine_stop, set_orbit_shape, tail_bound, truncation_allows_stop, ShapeBounds,
-    TailBound,
-};
 pub use instanton::{rate, rate_sweep, RateError, RatePoint, RateSweep, Station, CERTIFIED_BAR};
 pub use logdet::{
     assemble_cyclic, block_work, dense_logabs, dense_ring_allocations, jacobi_sym,

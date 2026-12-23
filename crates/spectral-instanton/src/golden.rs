@@ -49,8 +49,11 @@ pub enum SegmentBasis {
     Cosine,
     /// The same polynomials on `φ`, pulled back by the chirp `s(φ)`.
     Chirped { sigma: f64 },
-    /// Two-panel Gauss--Lobatto--Legendre spectral-element basis with
-    /// Dirichlet--to--Neumann fluctuation determinant.
+    /// Elements with a hierarchical Lobatto basis: a hat function per vertex and
+    /// integrated Legendre polynomials inside. Each surface has one panel of
+    /// `elements` elements of polynomial `degree`, and the hop is their common
+    /// vertex. The path, its determinant from Dirichlet-to-Neumann sweeps and the
+    /// rate come from [`crate::nonadiabatic_lobatto`].
     Lobatto { elements: usize, degree: usize },
 }
 

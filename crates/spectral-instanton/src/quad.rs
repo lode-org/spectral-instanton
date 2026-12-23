@@ -1,12 +1,19 @@
-//! Certified Gauss--Legendre, Gauss--Lobatto--Legendre, and Gauss--Jacobi
-//! quadrature rules and hierarchical Lobatto shape functions.
+//! Gauss--Legendre, Gauss--Lobatto--Legendre, and Gauss--Jacobi quadrature
+//! rules and hierarchical Lobatto shape functions.
 //!
 //! When built with `--features gjp-native`, every Gauss--Legendre,
 //! Gauss--Lobatto--Legendre, and Gauss--Jacobi rule dispatches directly to the
 //! compiled Fortran 2018 `GaussJacobiQuad` C ABI (`libgjp_cinterp`) via
 //! `gauss_jacobi_quad::{gauss_jacobi, gauss_lobatto}`. Without `gjp-native`,
-//! this module provides compensated pure-Rust Newton-refined rules verified
-//! with `rgsafemath_core::exact_sum_f64`.
+//! the two Legendre rules come from Newton iterations on the three-term
+//! recurrence in plain `f64`, and the Gauss--Jacobi rule from the eigenvectors
+//! of the Jacobi matrix (Golub and Welsch, Math. Comput. 23, 221 (1969),
+//! doi:10.1090/S0025-5718-69-99647-1).
+//!
+//! Both builds refuse a rule whose nodes do not increase, whose weights are not
+//! positive or whose weights have the wrong sum. A Legendre rule that is exact for
+//! squares also needs the right first two moments. These sums are correctly
+//! rounded (`rgsafemath_core::exact_sum_f64`).
 
 use rgsafemath_core::exact_sum_f64;
 

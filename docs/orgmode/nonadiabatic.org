@@ -55,7 +55,7 @@ For electronic-structure surfaces both steps have a version that needs few calls
 
 The posterior mean of a Gaussian process also gives Hessians (=Curvature::Surrogate=, =lobatto_golden_rule_surrogate_rate=). Their error is not estimated, see [[file:limitations.org][Limitations]].
 
-=SurfaceCalls= counts evaluations of the true surfaces. =hessians= counts the geometries with a Hessian. =gradients= counts the geometries with an energy and a gradient only, so a geometry never counts twice.
+=SurfaceCalls= counts evaluations of the true surfaces. An evaluation with a Hessian includes the energy and the gradient and is counted once, under =hessians=. =gradients= counts the evaluations without a Hessian. A geometry that is evaluated again is counted again: the determinant asks for Hessians at geometries where the path already has gradients.
 
 ** Classical and weak-coupling limits
 =na_tst_and_wc_rate= takes the energies, gradients and Hessians at the crossing point of lowest energy and returns nonadiabatic transition-state theory, the weak-coupling tunnelling factor $\exp[(\beta k_B T_o)^3]$, and the onset temperature
@@ -71,4 +71,4 @@ with the mass-weighted slopes $s_0$ and $s_1$ of the two surfaces normal to the 
 =nonadiabatic_generalized::lobatto_generalized_na_rate= follows the generalized dividing surface of Zarotiadis, Lawrence and Richardson, J. Chem. Phys. 163, 044114 (2025), doi:10.1063/5.0279454. It puts the two-state propagator on a ring of four panels between the two flux operators and the two projections, and chooses the parameter $x_\alpha$ of the dividing surface by the variational principle. The limits are Fermi's golden rule for $\Delta \to 0$ and the Born--Oppenheimer rate for $\Delta \to \infty$. =exact_two_channel_scattering_rate= gives the exact rate of a one-dimensional model for comparison.
 
 * Quadrature backends
-=quad= has Gauss--Legendre (=gauss_legendre_rule=), Gauss--Lobatto--Legendre (=gauss_lobatto_rule=) and Gauss--Jacobi (=gauss_jacobi_rule=) rules. A default build computes them in Rust with compensated Newton refinement. =--features gjp-native= calls =gauss-jacobi-quad= instead.
+=quad= has Gauss--Legendre (=gauss_legendre_rule=), Gauss--Lobatto--Legendre (=gauss_lobatto_rule=) and Gauss--Jacobi (=gauss_jacobi_rule=) rules. A default build computes them in Rust. The Gauss--Legendre and Gauss--Lobatto nodes come from Newton iterations on the three-term recurrence of the Legendre polynomials. The Gauss--Jacobi nodes and weights come from the eigenvectors of the Jacobi matrix (Golub and Welsch, Math. Comput. 23, 221 (1969), doi:10.1090/S0025-5718-69-99647-1). Every rule is checked before it is returned: the nodes increase, the weights are positive and have the right sum, and a Legendre rule that is exact for squares has the right first two moments. =--features gjp-native= calls =gauss-jacobi-quad= instead, with the same checks.

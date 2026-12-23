@@ -617,6 +617,57 @@ fn the_crossing_point_gives_the_classical_and_weak_coupling_rates() {
     assert_close("order of the correction", gaps[0] / gaps[1], 4.0, 0.05);
 }
 
+#[test]
+fn a_crossing_point_beside_the_minimum_of_the_seam_is_refused() {
+    // The seam runs along the second mode through the hop at -0.25.
+    let (stiffness, beta) = (9.0, 2.0);
+    let mut wells = Wells::new(1.0, 0.5, beta).with_mode([3.0; 2], [0.0; 2]);
+    wells.angle = 0.6;
+    let mut pair = wells.pair();
+    let minimum = wells.turn(&wells.centre[0], -wells.angle);
+    let mut rate = |along: f64| {
+        let point = wells.turn(&[-0.25, along], -wells.angle);
+        let [reactant, product] = [0, 1].map(|s| surface(&mut pair, s).evaluate(&point, 1, 2, 2));
+        let [reactant_hessian, product_hessian] =
+            [&reactant, &product].map(|at| at.hessian.as_deref().unwrap());
+        let crossing = CrossingPoint {
+            coordinates: &point,
+            energy: reactant.energy[0],
+            gradients: [&reactant, &product].map(|at| at.gradient.as_deref().unwrap()),
+            hessians: [reactant_hessian, product_hessian],
+            coupling: wells.delta,
+        };
+        let well = ReactantWell {
+            coordinates: &minimum,
+            energy: 0.0,
+            hessian: reactant_hessian,
+            spin_degeneracy: 1.0,
+        };
+        na_tst_and_wc_rate(&crossing, &well, &wells.masses, beta, 1.0, false)
+    };
+    let height = |along: f64| 0.5 * beta * stiffness * along * along;
+    let lowest = rate(0.0).unwrap();
+    assert_close("height of the minimum", lowest.seam_offset, 0.0, 1e-28);
+    let beside = rate(0.07).unwrap();
+    assert_close("height", beside.seam_offset, height(0.07), 1e-14);
+    assert_close(
+        "ln k at the minimum",
+        beside.log_na_tst_rate + beside.seam_offset,
+        lowest.log_na_tst_rate,
+        1e-13,
+    );
+    for along in [0.08, -0.5, 2.0] {
+        let refused = rate(along);
+        let Err(SiError::Value(text)) = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(
+            text.contains(&format!("{:.3e} k_B T", height(along))),
+            "{text}"
+        );
+    }
+}
+
 /// A surface that learns. Its fit is wrong by a linear term, which shrinks with
 /// every batch of true values and stays above `floor`.
 struct Learner<S> {

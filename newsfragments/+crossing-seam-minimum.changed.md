@@ -1,0 +1,1 @@
+`na_tst_and_wc_rate` refuses a crossing point that lies more than 0.05 of `k_B T` above the harmonic minimum of the seam. The new field `NaTstWcRate::seam_offset` holds this energy, which is the error of `ln k`. `NaTstWcRate` is `#[non_exhaustive]`.

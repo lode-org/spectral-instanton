@@ -20,6 +20,12 @@ const LN_2: f64 = std::f64::consts::LN_2;
 
 /// Largest error of `ln Z_R` from a reactant geometry beside the minimum.
 const REACTANT_OFFSET: f64 = 1e-6;
+/// Largest error of `ln k` from a crossing point beside the minimum of the seam.
+///
+/// It lets optimized crossing points of molecules pass. Four of them, with 13 and
+/// 22 atoms and B3LYP, lie 9e-8 to 1.9e-6 hartree above the minimum. This is at
+/// most 0.002 of `k_B T` at 300 K and 0.012 at 50 K.
+const CROSSING_OFFSET: f64 = 0.05;
 
 /// Rigid and internal directions of one geometry in mass-weighted coordinates.
 pub(super) struct RigidSplit {
@@ -99,6 +105,7 @@ pub struct CrossingPoint<'a> {
 
 /// Result of [`na_tst_and_wc_rate`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct NaTstWcRate {
     /// Rate of nonadiabatic transition-state theory.
     pub na_tst_rate: f64,
@@ -113,6 +120,10 @@ pub struct NaTstWcRate {
     pub kb_t_onset: f64,
     /// Energy of the crossing point above the reactant minimum.
     pub barrier: f64,
+    /// Energy of the crossing point above the harmonic minimum of the seam, over
+    /// `k_B T`. The logarithm of the rate at that minimum is larger by this
+    /// number.
+    pub seam_offset: f64,
     /// Norm of the difference of the mass-weighted gradients.
     pub delta_grad_mw: f64,
     /// Mass-weighted slopes of the reactant and the product along the normal of
@@ -199,6 +210,35 @@ fn reactant_partition(
     Ok((partition, split.modes))
 }
 
+/// `M^-1/2 g`, the gradient by mass-weighted coordinates.
+fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
+    gradient
+        .iter()
+        .zip(masses)
+        .map(|(g, m)| g / m.sqrt())
+        .collect()
+}
+
+/// `beta / 2 g^T W^-1 g` in the span of `basis`, the energy of a geometry above the
+/// harmonic minimum over `k_B T`, and the norm of `g` in that span. `vibrations` is
+/// `W` between the columns of `basis`.
+fn height_above_minimum(
+    gradient: &[f64],
+    basis: &Array2<f64>,
+    vibrations: &Array2<f64>,
+    beta: f64,
+) -> Result<(f64, f64), SiError> {
+    let force: Vec<f64> = basis
+        .axis_iter(Axis(1))
+        .map(|direction| exact_dot_f64(&direction.to_vec(), gradient))
+        .collect();
+    let shift = linalg::solve(&row_major(vibrations), force.len(), &force)?;
+    Ok((
+        0.5 * beta * exact_dot_f64(&force, &shift),
+        blue_norm2(&force),
+    ))
+}
+
 /// Refuse a reactant geometry that is not the minimum.
 ///
 /// The minimum of the harmonic surface lies `1/2 g^T W^-1 g` below the
@@ -212,23 +252,13 @@ fn require_minimum(
     free: bool,
 ) -> Result<(), SiError> {
     let split = RigidSplit::new(x, masses, free)?;
-    let weighted: Vec<f64> = gradient
-        .iter()
-        .zip(masses)
-        .map(|(g, m)| g / m.sqrt())
-        .collect();
-    let force: Vec<f64> = split
-        .internal
-        .axis_iter(Axis(1))
-        .map(|direction| exact_dot_f64(&direction.to_vec(), &weighted))
-        .collect();
+    let weighted = per_root_mass(gradient, masses);
     let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
-    let shift = linalg::solve(&row_major(&vibrations), force.len(), &force)?;
-    let offset = (0.5 * beta * exact_dot_f64(&force, &shift)).abs();
+    let (height, size) = height_above_minimum(&weighted, &split.internal, &vibrations, beta)?;
+    let offset = height.abs();
     if offset <= REACTANT_OFFSET {
         return Ok(());
     }
-    let size = blue_norm2(&force);
     Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
         gradient: size,
         tolerance: size * (REACTANT_OFFSET / offset).sqrt(),
@@ -309,7 +339,9 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
 /// potentials.
 ///
 /// Along the seam the surface is `lambda V_R + (1 - lambda) V_P` with the
-/// multiplier `lambda` that makes the crossing point stationary.
+/// multiplier `lambda` that makes the crossing point stationary. A point whose
+/// gradient along the seam does not vanish is no such point. It is refused when
+/// the harmonic minimum of the seam lies more than `0.05 k_B T` lower.
 pub fn na_tst_and_wc_rate(
     crossing: &CrossingPoint<'_>,
     reactant: &ReactantWell<'_>,
@@ -341,13 +373,9 @@ pub fn na_tst_and_wc_rate(
         ));
     }
 
-    let weighted = crossing.gradients.map(|gradient| -> Vec<f64> {
-        gradient
-            .iter()
-            .zip(masses)
-            .map(|(g, m)| g / m.sqrt())
-            .collect()
-    });
+    let weighted = crossing
+        .gradients
+        .map(|gradient| per_root_mass(gradient, masses));
     let difference: Vec<f64> = weighted[0]
         .iter()
         .zip(&weighted[1])
@@ -391,12 +419,20 @@ pub fn na_tst_and_wc_rate(
     )?;
     let curvature = mass_weighted(crossing.hessians[0], masses)? * lambda
         + mass_weighted(crossing.hessians[1], masses)? * (1.0 - lambda);
-    let crossing_part = harmonic_partition(
-        &split,
-        &congruence(&curvature, &seam),
-        period,
-        "crossing seam",
-    )?;
+    let vibrations = congruence(&curvature, &seam);
+    let crossing_part = harmonic_partition(&split, &vibrations, period, "crossing seam")?;
+    let mean: Vec<f64> = weighted[0]
+        .iter()
+        .zip(&weighted[1])
+        .map(|(r, p)| lambda * r + (1.0 - lambda) * p)
+        .collect();
+    let (seam_offset, _) = height_above_minimum(&mean, &seam, &vibrations, beta)?;
+    if seam_offset > CROSSING_OFFSET {
+        return Err(SiError::value(format!(
+            "the crossing point lies {seam_offset:.3e} k_B T above the minimum of the seam, \
+             and at most {CROSSING_OFFSET} is accepted"
+        )));
+    }
 
     let log_na_tst_rate = exact_sum_f64(&[
         0.5 * (2.0 * PI / (beta * hbar * hbar)).ln(),
@@ -421,6 +457,7 @@ pub fn na_tst_and_wc_rate(
         t_onset_over_t,
         kb_t_onset,
         barrier: crossing.energy - reactant.energy,
+        seam_offset,
         delta_grad_mw,
         slopes_mw: (slope_r, slope_p),
         seam_frequencies: crossing_part.frequencies,

@@ -64,6 +64,8 @@ The posterior mean of a Gaussian process also gives Hessians (=Curvature::Surrog
 \]
 with the mass-weighted slopes $s_0$ and $s_1$ of the two surfaces normal to the seam.
 
+The point has to be the minimum of the seam. Its gradient along the seam gives the energy of the harmonic minimum, and a point that lies more than $0.05\, k_B T$ above it is refused. =NaTstWcRate::seam_offset= is this energy over $k_B T$, which is also what $\ln k$ misses. Optimized crossing points of molecules have some of it: four of them, with 13 and 22 atoms and B3LYP, lie up to $0.002\, k_B T$ above the minimum at 300 K and up to $0.012\, k_B T$ at 50 K.
+
 ** Ring polymer
 =rpi_golden_rule_rate= solves the same rate with beads. It shares neither the basis nor the determinant with the two-panel solver, so it serves as an independent check and as the second-order comparison.
 

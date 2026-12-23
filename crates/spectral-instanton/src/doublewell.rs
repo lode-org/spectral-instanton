@@ -2247,6 +2247,24 @@ mod tests {
             .expect("CBE 300 K spectral_kappa");
         let full = crate::cbe::cbe_ln_kappa(&mut pes, &x_ts, e_ts, temp_pre_codata)
             .expect("CBE 300 K cbe_ln_kappa");
+        // The same rate without the Hessians of the orbit's Jacobian: every
+        // node of the Hill grid is measured, as `spectral_kappa` does.
+        let measured = crate::cbe::uniform_ln_kappa_with_orbit(
+            &mut pes,
+            &crate::ColdSystem {
+                masses: &crate::cbe::masses(),
+                x_ts: &x_ts,
+                e_ts,
+                molecule: true,
+                periodic: false,
+            },
+            temp_pre_codata,
+            |_, _| {
+                crate::galerkin::clear_orbit_hessians();
+                Ok(())
+            },
+        )
+        .expect("CBE 300 K with every Hill Hessian measured");
         let ln_kappa = got.log_kappa;
         let gap = (ln_kappa - referee_ln_kappa).abs();
         let seed =
@@ -2264,12 +2282,26 @@ mod tests {
             full.hvps,
             seed.len()
         );
-        // The two entry points repeat one solve. On an AVX-512 host their
-        // answers differed by 32 units in the last place, so they are held
-        // to a relative 1e-12 and not to the bit.
+        // On the same Hessians the two entry points do the same arithmetic.
+        assert_eq!(measured.products, 65 * 18);
+        assert_eq!(
+            ln_kappa.to_bits(),
+            measured.log_kappa.to_bits(),
+            "spectral_kappa {ln_kappa:.17e} against the uniform route {:.17e}",
+            measured.log_kappa
+        );
+        // `cbe_ln_kappa` keeps the Hessians of 33 nodes, whose geometries come
+        // from a cosine transform and not from the direct sum. That moves the
+        // exact determinant by 1e-15 and the computed one by its rounding: the
+        // logarithms of 18 * 37 + 7 pivots add up to -4085.3, and each addition
+        // rounds by at most 2^-53 of the partial sum. Half of that logarithm
+        // enters either rate, so the two differ by one such bound.
+        assert_eq!(got.modes, 18);
+        let additions = f64::from(18 * 37 + 7);
+        let summation = additions * 0.5 * f64::EPSILON * 4_085.3;
         assert!(
-            (ln_kappa - full.log_kappa).abs() <= 1.0e-12 * ln_kappa.abs(),
-            "spectral_kappa {ln_kappa:.17e} against cbe_ln_kappa {:.17e}",
+            (ln_kappa - full.log_kappa).abs() <= summation,
+            "spectral_kappa {ln_kappa:.17e} against cbe_ln_kappa {:.17e}, allowance {summation:e}",
             full.log_kappa
         );
         assert!(gap < 5.0e-9, "CBE 300 K pre-CODATA gap {gap}");

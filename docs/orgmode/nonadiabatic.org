@@ -72,7 +72,78 @@ The point has to be the minimum of the seam. Its gradient along the seam gives t
 =rpi_golden_rule_rate= solves the same rate with beads. It shares neither the basis nor the determinant with the two-panel solver, so it serves as an independent check and as the second-order comparison.
 
 * Arbitrary-coupling generalized dividing-surface solver
-=nonadiabatic_generalized::lobatto_generalized_na_rate= follows the generalized dividing surface of Zarotiadis, Lawrence and Richardson, J. Chem. Phys. 163, 044114 (2025), doi:10.1063/5.0279454. It puts the two-state propagator on a ring of four panels between the two flux operators and the two projections, and chooses the parameter $x_\alpha$ of the dividing surface by the variational principle. The limits are Fermi's golden rule for $\Delta \to 0$ and the Born--Oppenheimer rate for $\Delta \to \infty$. =exact_two_channel_scattering_rate= gives the exact rate of a one-dimensional model for comparison.
+The module =nonadiabatic_generalized= gives the rate between two coupled diabatic states at any coupling, from the golden rule to the Born--Oppenheimer limit. It uses the generalized dividing surface of Zarotiadis, Lawrence and Richardson, J. Chem. Phys. 163, 044114 (2025), doi:10.1063/5.0279454.
+
+| Function                                                               | Result                                                       |
+|------------------------------------------------------------------------+--------------------------------------------------------------|
+| =lobatto_generalized_na_rate=                                          | The rate from four panels of Gauss--Lobatto elements         |
+| =rpi_generalized_na_rate=                                              | The same rate from a ring polymer                            |
+| =bo_instanton_1d=                                                      | The instanton rate on the lower adiabatic surface            |
+| =exact_two_channel_scattering_rate=                                    | The exact rate of the one-dimensional model of the reference |
+| =golden_rule_analytic_rate_zr=, =marcus_rate_zr=, =eyring_tst_rate_zr= | The limits of this model                                     |
+
+** The rate
+The flux through the dividing surface has two parts. The nuclear part is the flux of state 0 at $x = x_\alpha$ and of state 1 at $x = -x_\alpha$. The electronic part is the transition between the states inside $[-x_\alpha, x_\alpha]$. Two flux operators divide the ring of the imaginary time $\beta\hbar$ into $\tau$ on the reactant side and $\beta\hbar - \tau$ on the product side. A projection in the middle of each part keeps the path on its side of the surface. The action of the ring is
+\[
+S = \int_0^{\beta\hbar} \frac{m}{2}\, \dot x^2\, \mathrm{d}t - \hbar \ln \left\lvert \operatorname{tr}\left( F_1 U_1 P_R U_2 F_2 U_3 P_P U_4 \right) \right\rvert ,
+\]
+where $F_1$ and $F_2$ are the electronic matrices of the flux operators, $P_R$ and $P_P$ are the states that the projections keep, and $U_1$ to $U_4$ are the time-ordered exponentials of $-V/\hbar$ over the four panels between them. Every pair of flux operators has its own stationary path at the $\tau$ where $S$ has a maximum, and the rate is the sum over the pairs
+\[
+k Z_R = \sum_{\text{pairs}} \left( \frac{2\pi\hbar}{-S''} \right)^{1/2} c(0) .
+\]
+
+The vertices of the projections and of an electronic flux move only inside their bounds, and the Gaussian integral over the fluctuations in $c(0)$ and in $S''$ ends there. All other nodes are integrated in closed form. A nested quadrature covers the bounded vertices, of which there are at most four.
+
+Two nuclear flux operators on one state also have a path that never leaves this state. The projection on the other well holds it on the dividing surface. Its time integral vanishes, so it counts in $c(0)$ and has no rate. At weak coupling this path is the largest part of $c(0)$ when the surface is close to the crossing of the states, which moves the best surface away from the crossing.
+
+** The mesh
+The electronic part of an element is the time-ordered exponential of the potential matrix that is interpolated between its nodes. A commutator-free Magnus product of fourth order gives it (Blanes and Moan, Appl. Numer. Math. 56, 1519 (2006), doi:10.1016/j.apnum.2005.11.004). Elements of degree 1 are the primitive ring polymer.
+
+The rate is evaluated on two meshes, the second with halved elements. Both are refined until the two rates differ by less than 0.5 %, and the rate of the finer mesh is returned. Its error is about a seventh of the difference, which is =mesh_error= in the result. The number of beads of a ring polymer is not changed, and its error is proportional to the inverse square of this number.
+
+** The position of the dividing surface
+The exact rate does not depend on $x_\alpha$. The solver takes the position with the smallest
+\[
+\ln c(0) + 0.3\, \frac{x_\alpha}{X} ,
+\]
+where $X$ is half the distance between the two wells. The second term is a cost for the distance from the crossing. It is there because the expansion around the paths loses a part of $c(0)$ that grows with this distance. For the model of the reference with $\beta = 6$ and $\Delta = 3$, the exact $c(0)$ rises by 81 % from $x_\alpha = 0$ to 1.2, and its expansion falls by 1 %. At strong coupling the surface would go close to the wells without the cost, and the rate would jump by up to 14 % between neighbouring couplings.
+
+The search starts from eleven positions between zero and $0.92\,X$ and refines the best one. =xa_grid= sets other positions, which have to reach further out at weak coupling and high temperature. A surface far from the crossing leaves only the electronic flux, and the rate there is that of the golden rule.
+
+** What the result contains
+| Field                | Meaning                                                                                                      |
+|----------------------+--------------------------------------------------------------------------------------------------------------|
+| =residual=           | Largest distance of a path from its stationary point, in standard deviations of its fluctuations             |
+| =mesh_error=         | Relative change of the rate when the elements were halved                                                    |
+| =neglected_fraction= | Share of $c(0)$ of the paths without a rate                                                                  |
+| =unknown_fraction=   | The part of this share whose contribution to the rate is unknown                                             |
+| =action_margin=      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier |
+| =paths=, =refused=   | All contributions, and the branches without a value with the reason                                          |
+
+** When there is no rate
+The answer is a =GeneralizedNaRefusal= with the reason.
+
+- =NoMaximum= names the pairs of flux operators whose action has no maximum in $\tau$ clear of the top of the barrier, when they are more than 1 % of $c(0)$. This happens where the coupling leaves hardly a barrier. The path of a pair then shrinks to the path at rest on the top, and the expansion also counts paths on the other side. A margin below $1.6\,\hbar$ is refused. For the model of the reference this begins at $\Delta = 6.1$ for $\beta = 6$, at 4.7 for $\beta = 5$ and at 1.5 for $\beta = 3$.
+- =Mesh= says that 64 elements per panel do not resolve the rate, which happens at low temperature.
+- =NoRate=, =Cancelled= and =Invalid= are a surface without any path, contributions that cancel, and input outside its range.
+
+** Accuracy and limits
+The table has the ratio to the exact rate for the model of the reference with $\beta = 6$. The exact rate is the time integral of the flux correlation function.
+
+| $\Delta$  | $x_\alpha$ | rate / exact | =action_margin= |
+|-----------+------------+--------------+-----------------|
+| $10^{-4}$ |       0.72 |         0.95 |            18.2 |
+| $10^{-2}$ |       0.27 |         0.94 |            16.8 |
+| 0.25      |          0 |         0.93 |            15.3 |
+| 1.5       |          0 |         0.93 |            11.9 |
+| 3         |          0 |         0.93 |             7.3 |
+| 5         |          0 |         1.01 |             3.0 |
+| 5.5       |          0 |         1.08 |             2.3 |
+| 6         |       0.04 |         1.20 |             1.7 |
+
+=exact_two_channel_scattering_rate= has only the energies above the asymptotes. The energies below them are 2 % of the exact rate at $\Delta = 3$, 7 % at 5 and 12 % at 6, and more at a lower temperature. At $\beta = 3$ the rate is 14 % above the scattering rate for couplings between 0.25 and 1.5.
+
+The surface has one parameter, so the diabatic states have to cross near $x = 0$. The reference describes a second parameter for a crossing elsewhere, which the module does not have.
 
 * Quadrature backends
 =quad= has Gauss--Legendre (=gauss_legendre_rule=), Gauss--Lobatto--Legendre (=gauss_lobatto_rule=) and Gauss--Jacobi (=gauss_jacobi_rule=) rules. A default build computes them in Rust. The Gauss--Legendre and Gauss--Lobatto nodes come from Newton iterations on the three-term recurrence of the Legendre polynomials. The Gauss--Jacobi nodes and weights come from the eigenvectors of the Jacobi matrix (Golub and Welsch, Math. Comput. 23, 221 (1969), doi:10.1090/S0025-5718-69-99647-1). Every rule is checked before it is returned: the nodes increase, the weights are positive and have the right sum, and a Legendre rule that is exact for squares has the right first two moments. =--features gjp-native= calls =gauss-jacobi-quad= instead, with the same checks.

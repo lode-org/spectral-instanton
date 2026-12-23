@@ -653,10 +653,13 @@ pub struct ColdRate {
     ///
     /// `δz` is the fixed-β Newton correction and `δz̄` is the simplified
     /// correction with that same Jacobian, so `Θ = ‖δz̄‖/‖δz‖` uses one norm.
-    /// This is a convergence monitor. It is not a Newton–Kantorovich
-    /// certificate: there is no bound on `‖J^{-1}‖`, no affine Lipschitz
-    /// constant, no `h < 1/2` test and no existence ball, and the simplified
-    /// solve is inexact.
+    /// A strict solve ([`CertifyOptions::strict`]) whose first simplified
+    /// correction misses its target takes more of them and reports
+    /// `rms/(1−Θ)`, the root mean square of the last ones with the slope `Θ`
+    /// between them. Strict or not, this is a convergence monitor. It is not a
+    /// Newton–Kantorovich certificate: there is no bound on `‖J^{-1}‖`, no
+    /// affine Lipschitz constant, no `h < 1/2` test and no existence ball, and
+    /// the simplified solve is inexact.
     pub contraction_diagnostic: f64,
     /// Negative inertia of the projected second variation.
     ///
@@ -2653,6 +2656,187 @@ enum Outcome {
     Rejected,
 }
 
+/// The most corrections one window of a [`CorrectionSequence`] holds.
+///
+/// The root mean square of `n` draws of one scale scatters by `1/√(2n)` of
+/// that scale, an eighth for 32.
+const WINDOW_CORRECTIONS: usize = 32;
+
+/// The fewest corrections of a window from which a stall is read.
+///
+/// The slope between successive corrections that do not depend on each other
+/// scatters by `1/√(n − 1)` for `n` corrections, so eight tell such a scatter
+/// from a slope of one.
+const STALL_CORRECTIONS: usize = 8;
+
+const NOT_A_CONTRACTION: &str = "the converged fixed-beta residual is not a contraction";
+
+/// Why a fixed-β linear solve returned no correction.
+enum LinearFailure {
+    /// MINRES ended above its forcing term: the softest direction of the
+    /// Jacobian is not resolved in this arithmetic.
+    Unresolved(String),
+    Failed(SiError),
+}
+
+impl From<SiError> for LinearFailure {
+    fn from(error: SiError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<LinearFailure> for SiError {
+    fn from(failure: LinearFailure) -> Self {
+        match failure {
+            LinearFailure::Unresolved(reason) => SiError::runtime(reason),
+            LinearFailure::Failed(error) => error,
+        }
+    }
+}
+
+/// The Newton correction at a fixed-β point, the trial point it leads to and
+/// the simplified Newton correction there, both with the Jacobian of the point.
+struct CorrectionPair {
+    trial: Point,
+    trial_local: Local,
+    newton: Vec<f64>,
+    simplified: Vec<f64>,
+}
+
+/// What a [`CorrectionSequence`] says after one more correction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CorrectionVerdict {
+    /// The point the last correction was measured at is this close to the
+    /// orbit, and that is inside the target.
+    Settled(f64),
+    /// One more correction decides.
+    Open,
+    /// No further correction with this Jacobian brings the window inside the
+    /// target.
+    Stalled {
+        /// Root mean square of the corrections in the window.
+        size: f64,
+        corrections: usize,
+        /// Slope between successive corrections of the window.
+        slope: f64,
+    },
+}
+
+/// Norms of a Newton correction and of the simplified corrections after it,
+/// all with one Jacobian.
+///
+/// `δ_0` is the Newton correction and `δ_k` the simplified correction at the
+/// point that `δ_0 … δ_{k−1}` lead to. The first pair is judged by
+/// [`contraction_diagnostic`]. When it misses the target, a window of
+/// corrections decides. While each correction is at most half the one before,
+/// the window is the last two. The first one that is not ends the
+/// contraction. Either one Jacobian contracts too slowly, which the slope
+/// below shows, or the residual is at its rounding, and that rounding over
+/// the softest eigenvalue of the Jacobian makes every further correction a
+/// draw of one scale. A single draw meets or misses a target of that scale
+/// by chance, so the window keeps its first correction from there on and
+/// grows.
+///
+/// A window settles when `rms/(1 − Θ)` is inside the target. `rms` is the root
+/// mean square of its corrections, and `Θ = Σ⟨δ_k, δ_{k−1}⟩ / Σ‖δ_{k−1}‖²`,
+/// at least zero, the least-squares slope between successive ones.
+struct CorrectionSequence {
+    target: f64,
+    /// Corrections measured after the Newton correction.
+    simplified: usize,
+    last: f64,
+    contracting: bool,
+    /// Corrections in the window, and the sum of their squares.
+    window: usize,
+    squares: f64,
+    /// `Σ⟨δ_k, δ_{k−1}⟩` and `Σ‖δ_{k−1}‖²` over the pairs of the window.
+    overlap: f64,
+    energy: f64,
+}
+
+impl CorrectionSequence {
+    fn new(target: f64, newton: f64) -> Self {
+        Self {
+            target,
+            simplified: 0,
+            last: newton,
+            contracting: true,
+            window: 1,
+            squares: newton * newton,
+            overlap: 0.0,
+            energy: 0.0,
+        }
+    }
+
+    /// One more correction of norm `size`, with its product with the one
+    /// before.
+    fn push(&mut self, size: f64, overlap: f64) -> Result<CorrectionVerdict, SiError> {
+        if !overlap.is_finite() {
+            return Err(SiError::runtime("a Newton correction was not finite"));
+        }
+        let before = self.last;
+        let single = contraction_diagnostic(before, size)?;
+        self.last = size;
+        self.simplified += 1;
+        if self.contracting {
+            self.contracting = size <= HALVING * before;
+            self.window = 2;
+            self.squares = before * before + size * size;
+            self.overlap = overlap;
+            self.energy = before * before;
+        } else {
+            self.window += 1;
+            self.squares += size * size;
+            self.overlap += overlap;
+            self.energy += before * before;
+        }
+        if self.simplified == 1 {
+            if let Some(estimate) = single {
+                if estimate <= self.target {
+                    return Ok(CorrectionVerdict::Settled(estimate));
+                }
+            }
+        }
+        let rms = (self.squares / self.window as f64).sqrt();
+        let slope = if self.energy > 0.0 {
+            (self.overlap / self.energy).max(0.0)
+        } else {
+            0.0
+        };
+        if slope < 1.0 && rms <= (1.0 - slope) * self.target {
+            return Ok(CorrectionVerdict::Settled(rms / (1.0 - slope)));
+        }
+        // The sum only grows, so a window whose sum is above the one of
+        // `WINDOW_CORRECTIONS` corrections at the target never settles.
+        let limit = WINDOW_CORRECTIONS as f64 * self.target * self.target;
+        let hopeless = self.window >= STALL_CORRECTIONS && self.squares > limit;
+        if !self.contracting && (hopeless || self.window >= WINDOW_CORRECTIONS) {
+            return Ok(CorrectionVerdict::Stalled {
+                size: rms,
+                corrections: self.window,
+                slope,
+            });
+        }
+        Ok(CorrectionVerdict::Open)
+    }
+}
+
+/// How the terminal stage of a strict fixed-β corrector ends.
+enum TerminalStage {
+    /// `point` meets the residual target, and its corrections are inside the
+    /// target with the estimate `diagnostic` of its distance from the orbit.
+    Settled {
+        point: Point,
+        local: Local,
+        diagnostic: f64,
+    },
+    /// One Jacobian does not carry the start to the orbit; a Newton step
+    /// decides. `diagnostic` is [`contraction_diagnostic`] of the first pair.
+    Newton { diagnostic: Option<f64> },
+    /// The corrections do not define the orbit to the target.
+    Refused(String),
+}
+
 fn trust_region_event(
     newton_step: usize,
     actual_reduction: f64,
@@ -2758,6 +2942,34 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     }
 
     fn classify_fixed_index(&mut self, point: &Point, local: &Local) -> Result<(), SiError> {
+        let (found, resolution) = self.fixed_index(point, local)?;
+        classify_refusal_index(found, resolution)
+    }
+
+    /// The refusal of a stationary fixed-β point whose corrections do not
+    /// settle for `reason`. A Morse index other than one is the refusal; an
+    /// index one that its nested sequence leaves open is added to `reason`.
+    fn unsettled_refusal(&mut self, point: &Point, local: &Local, reason: String) -> SiError {
+        let (found, resolution) = match self.fixed_index(point, local) {
+            Ok(index) => index,
+            Err(error) => return error,
+        };
+        if let (1, Err(SiError::Runtime(open))) = (found, &resolution) {
+            return SiError::runtime(format!("{reason}; {open}"));
+        }
+        match classify_refusal_index(found, resolution) {
+            Ok(()) => SiError::runtime(reason),
+            Err(error) => error,
+        }
+    }
+
+    /// The projected Morse index of a fixed-β point, and whether the nested
+    /// Morse sequence resolves its lowest eigenvalue.
+    fn fixed_index(
+        &mut self,
+        point: &Point,
+        local: &Local,
+    ) -> Result<(usize, Result<f64, SiError>), SiError> {
         let (found, _, resolution, products, _, _) = projected_morse_index(
             self.pes,
             self.system.masses,
@@ -2770,7 +2982,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             .hessian
             .checked_add(products)
             .ok_or_else(|| SiError::runtime("the Hessian-product count overflowed"))?;
-        classify_refusal_index(found, resolution)
+        Ok((found, resolution))
     }
 
     fn carried_curvature(&mut self, eval: &ChirpEval) -> Result<NodalCurvature, SiError> {
@@ -2882,6 +3094,20 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         rhs: &[f64],
         rel: f64,
     ) -> Result<Vec<f64>, SiError> {
+        self.try_solve(local, pre, k_count, rhs, rel)
+            .map_err(SiError::from)
+    }
+
+    /// [`Machine::solve`] with a failure that tells a system MINRES does not
+    /// resolve from every other error.
+    fn try_solve(
+        &mut self,
+        local: &Local,
+        pre: &Precond,
+        k_count: usize,
+        rhs: &[f64],
+        rel: f64,
+    ) -> Result<Vec<f64>, LinearFailure> {
         let d = self.d();
         let masses = self.system.masses;
         let recycled = self.solve_guess.take();
@@ -2928,16 +3154,17 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             if guess.len() != rhs.len() {
                 return Err(SiError::runtime(
                     "the recycled orbit correction has the wrong dimension",
-                ));
+                )
+                .into());
             }
             let scaled_rhs = pre.apply(rhs);
             let image = matvec(&guess)?;
             let scaled_image = pre.apply(&image);
             let image2 = dot(&scaled_image, &scaled_image);
             if image2.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-                return Err(SiError::runtime(
-                    "the recycled orbit correction has a zero image",
-                ));
+                return Err(
+                    SiError::runtime("the recycled orbit correction has a zero image").into(),
+                );
             }
             // The coefficient that minimises the norm MINRES minimises, so
             // the projected residual cannot exceed the right-hand side.
@@ -2984,17 +3211,17 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 x
             }
             MinresOutcome::Breakdown { residual, .. } => {
-                return Err(SiError::runtime(format!(
+                return Err(LinearFailure::Unresolved(format!(
                     "orbit MINRES broke down at residual {residual:.3e}"
                 )))
             }
             MinresOutcome::Exhausted { residual, .. } => {
-                return Err(SiError::runtime(format!(
+                return Err(LinearFailure::Unresolved(format!(
                     "orbit MINRES exhausted its Krylov space at residual {residual:.3e}"
                 )))
             }
             MinresOutcome::OnTrustBoundary(_) => {
-                return Err(SiError::runtime("open MINRES reported a trust boundary"))
+                return Err(SiError::runtime("open MINRES reported a trust boundary").into())
             }
         };
         for (value, recycled) in x.iter_mut().zip(initial) {
@@ -3334,13 +3561,44 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         trial: &Local,
         k_count: usize,
         rel: f64,
-    ) -> Result<Vec<f64>, SiError> {
+    ) -> Result<Vec<f64>, LinearFailure> {
         let mut rhs = self.scaled(&trial.eval.residual, k_count);
         project(&mut rhs, &local.rigid);
         for value in &mut rhs {
             *value = -*value;
         }
-        self.solve(local, pre, k_count, &rhs, rel)
+        self.try_solve(local, pre, k_count, &rhs, rel)
+    }
+
+    /// `point` moved by the mass-weighted correction `dq`.
+    fn moved(&self, point: &Point, dq: &[f64]) -> Point {
+        let mut moved = point.clone();
+        for (coeff, step) in moved.coeff.iter_mut().zip(self.scaled(dq, point.k_count)) {
+            *coeff += step;
+        }
+        moved
+    }
+
+    /// The Newton correction at `point` and the simplified correction at the
+    /// trial point it leads to, solved to relative accuracy `rel`.
+    fn correction_pair(
+        &mut self,
+        point: &Point,
+        local: &Local,
+        pre: &Precond,
+        rel: f64,
+    ) -> Result<CorrectionPair, LinearFailure> {
+        let rhs: Vec<f64> = local.rq.iter().map(|v| -v).collect();
+        let newton = self.try_solve(local, pre, point.k_count, &rhs, rel)?;
+        let trial = self.moved(point, &newton);
+        let trial_local = self.local(&trial)?;
+        let simplified = self.simplified_fixed(local, pre, &trial_local, point.k_count, rel)?;
+        Ok(CorrectionPair {
+            trial,
+            trial_local,
+            newton,
+            simplified,
+        })
     }
 
     /// Preconditioned residual-contraction pre-screen `Θ_res/(1−Θ_res) ‖δz‖`,
@@ -3390,9 +3648,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// Contraction diagnostic of one fixed-β correction at `point`.
     ///
     /// The Jacobian and the simplified correction are built here, on this
-    /// basis. The point is not moved. `None` means the step is not a contraction.
-    /// The preconditioner is built for this call alone; a corrector that
-    /// already holds one uses [`Machine::contraction_cached`].
+    /// basis. The point is not moved, so the value describes the trial point
+    /// of the correction. `None` means the step is not a contraction. The
+    /// preconditioner is built for this call alone, and only when the target
+    /// is valid and the residual is not zero; a strict corrector measures its
+    /// corrections in [`Machine::terminal_stage`].
     fn contraction_at(
         &mut self,
         point: &Point,
@@ -3400,29 +3660,6 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         quadratic: Option<f64>,
         target: f64,
         _strict: bool,
-    ) -> Result<Option<f64>, SiError> {
-        self.contraction_cached(point, local, quadratic, target, &mut None)
-    }
-
-    /// [`Machine::contraction_at`] with the corrector's preconditioner.
-    ///
-    /// `built` is the corrector's own slot: a preconditioner already in it is
-    /// the one used, and one built here is left in it for the Newton steps
-    /// that follow, so a corrector builds at most one. With the saddle blocks
-    /// the two are the same operator, since they depend on the grid, which a
-    /// fixed-β corrector does not move. With the nodal Hessian the held
-    /// operator is the one assembled at the orbit of the corrector's first
-    /// Newton step, which is also the operator of that corrector's Newton
-    /// steps; it conditions the Krylov solves of the diagnostic and does not
-    /// enter the Jacobian products. Nothing is built when the point has a zero
-    /// residual or the target is refused.
-    fn contraction_cached(
-        &mut self,
-        point: &Point,
-        local: &Local,
-        quadratic: Option<f64>,
-        target: f64,
-        built: &mut Option<Precond>,
     ) -> Result<Option<f64>, SiError> {
         if !(target.is_finite() && target > 0.0) {
             return Err(SiError::runtime(
@@ -3434,24 +3671,113 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             return Ok(Some(0.0));
         }
         let rel = forcing_tolerance(g, target, quadratic, true)?;
-        if built.is_none() {
-            *built = Some(self.precond(local, point.k_count)?);
+        let pre = self.precond(local, point.k_count)?;
+        let pair = self.correction_pair(point, local, &pre, rel)?;
+        contraction_diagnostic(
+            self.correction_norm(&pair.newton, 0.0, point.k_count),
+            self.correction_norm(&pair.simplified, 0.0, point.k_count),
+        )
+    }
+
+    /// The terminal stage of a strict fixed-β corrector whose residual meets
+    /// `target`: it corrects `point` until the corrections, not the residual
+    /// alone, are inside the target.
+    ///
+    /// The residual does not bound the distance from the orbit: the softest
+    /// eigenvalue of the Jacobian, the separation of kink and antikink, falls
+    /// as `e^{−ωβ/2}`, and a residual of `10^{−12}` leaves the point
+    /// `10^{−6}` away at 50 K in the proton-transfer well. The stage takes the
+    /// Newton correction and simplified corrections with the Jacobian of
+    /// `point`, judges them by a [`CorrectionSequence`], and returns the point
+    /// at which the last one was measured, so that the diagnostic describes
+    /// the point returned.
+    ///
+    /// The forcing term is at most `√ε`. A looser one lets MINRES stop on the
+    /// stiff directions before the soft one enters its Krylov space, and the
+    /// correction then misses the only direction in which the point is wrong.
+    ///
+    /// `pre` is the corrector's own preconditioner, so a corrector builds at
+    /// most one. With the saddle blocks it is the same operator at every
+    /// iterate, since the blocks depend on the grid, which a fixed-β corrector
+    /// does not move. With the nodal Hessian it is the one assembled at the
+    /// orbit of the corrector's first linear solve; it conditions the Krylov
+    /// solves and does not enter the Jacobian products.
+    fn terminal_stage(
+        &mut self,
+        point: &Point,
+        local: &Local,
+        pre: &Precond,
+        quadratic: Option<f64>,
+        target: f64,
+    ) -> Result<TerminalStage, SiError> {
+        let g = inf_norm(&local.rq)?;
+        let rel = forcing_tolerance(g, target, quadratic, true)?.min(f64::EPSILON.sqrt());
+        match self.terminal_corrections(point, local, pre, target, rel) {
+            Ok(stage) => Ok(stage),
+            Err(LinearFailure::Unresolved(reason)) => Ok(TerminalStage::Refused(format!(
+                "the softest direction of the fixed-beta Jacobian is not resolved in this arithmetic: {reason}"
+            ))),
+            Err(LinearFailure::Failed(error)) => Err(error),
         }
-        let Some(pre) = built.as_ref() else {
-            return Err(SiError::runtime("the corrector has no preconditioner"));
-        };
-        let rhs: Vec<f64> = local.rq.iter().map(|v| -v).collect();
-        let dq = self.solve(local, pre, point.k_count, &rhs, rel)?;
-        let dc = self.scaled(&dq, point.k_count);
-        let mut trial = point.clone();
-        for (coeff, step) in trial.coeff.iter_mut().zip(&dc) {
-            *coeff += *step;
+    }
+
+    fn terminal_corrections(
+        &mut self,
+        point: &Point,
+        local: &Local,
+        pre: &Precond,
+        target: f64,
+        rel: f64,
+    ) -> Result<TerminalStage, LinearFailure> {
+        let k_count = point.k_count;
+        let CorrectionPair {
+            mut trial,
+            mut trial_local,
+            newton,
+            simplified,
+        } = self.correction_pair(point, local, pre, rel)?;
+        let step = self.correction_norm(&newton, 0.0, k_count);
+        let diagnostic =
+            contraction_diagnostic(step, self.correction_norm(&simplified, 0.0, k_count))?;
+        let mut sequence = CorrectionSequence::new(target, step);
+        let (mut before, mut last) = (newton, simplified);
+        loop {
+            if inf_norm(&trial_local.rq)? > target {
+                return Ok(match diagnostic {
+                    Some(_) => TerminalStage::Newton { diagnostic },
+                    None => TerminalStage::Refused(NOT_A_CONTRACTION.into()),
+                });
+            }
+            let size = self.correction_norm(&last, 0.0, k_count);
+            let overlap = self.metric_dot(&before, &last, k_count);
+            match sequence.push(size, overlap)? {
+                CorrectionVerdict::Settled(diagnostic) => {
+                    return Ok(TerminalStage::Settled {
+                        point: trial,
+                        local: trial_local,
+                        diagnostic,
+                    })
+                }
+                CorrectionVerdict::Open => {}
+                CorrectionVerdict::Stalled { slope, .. } if slope >= 1.0 => {
+                    return Ok(TerminalStage::Refused(NOT_A_CONTRACTION.into()))
+                }
+                CorrectionVerdict::Stalled { slope, .. } if slope > HALVING => {
+                    return Ok(TerminalStage::Newton { diagnostic })
+                }
+                CorrectionVerdict::Stalled {
+                    size, corrections, ..
+                } => {
+                    return Ok(TerminalStage::Refused(format!(
+                        "the fixed-beta corrections of the orbit stop falling at {size:.3e}, the root mean square of the last {corrections}, above the target {target:.3e}: the rounding of the residual over the softest eigenvalue of the Jacobian"
+                    )))
+                }
+            }
+            trial = self.moved(&trial, &last);
+            trial_local = self.local(&trial)?;
+            let next = self.simplified_fixed(local, pre, &trial_local, k_count, rel)?;
+            before = std::mem::replace(&mut last, next);
         }
-        let trial_local = self.local(&trial)?;
-        let correction = self.simplified_fixed(local, pre, &trial_local, point.k_count, rel)?;
-        let step = self.correction_norm(&dq, 0.0, point.k_count);
-        let simplified = self.correction_norm(&correction, 0.0, point.k_count);
-        contraction_diagnostic(step, simplified)
     }
 
     /// Newton from `start` to `target` in the mass-scaled max norm.
@@ -3469,9 +3795,12 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// diagnostic `Θ/(1−Θ) ‖δz‖` in the path metric of [`Machine::metric_dot`]:
     /// `δz` is the Newton correction and `Θ = ‖δz̄‖/‖δz‖` is the simplified
     /// correction at the same Jacobian. That quantity is a monitor, not an
-    /// a-posteriori error bound. A resumed fixed-β iteration whose carried
-    /// diagnostic misses the target in force returns [`SiError::Resumed`]
-    /// and does not take another Newton step.
+    /// a-posteriori error bound. A strict corrector at an iterate that meets
+    /// the residual target without that diagnostic moves it to the orbit in
+    /// [`Machine::terminal_stage`] and accepts the point it was moved to. A
+    /// resumed fixed-β iteration whose carried diagnostic misses the target in
+    /// force returns [`SiError::Resumed`] and does not take another Newton
+    /// step.
     fn correct(&mut self, start: Point, params: CorrectParams<'_, '_>) -> Result<Outcome, SiError> {
         let carry = self.carry;
         let fixed = matches!(&params.constraint, Constraint::Fixed);
@@ -3538,7 +3867,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let mut iteration = 0usize;
         loop {
             self.refresh(&mut local)?;
-            let g = inf_norm(&local.rq)?;
+            let mut g = inf_norm(&local.rq)?;
             if let Some(sink) = self.trace.as_deref_mut() {
                 sink.record(&SolverEvent::NonlinearResidual {
                     newton_step: iteration,
@@ -3562,19 +3891,31 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 }
             }
             if strict && matches!(constraint, Constraint::Fixed) && g <= target && !settled {
-                diagnostic =
-                    self.contraction_cached(&point, &local, quadratic, target, &mut built)?;
-                match diagnostic {
-                    Some(value) => settled = value <= target,
-                    None => {
-                        // A converged residual whose fixed-beta Newton map is
-                        // not a contraction cannot define a rate. The residual
-                        // has reached its own bar, so this point is stationary
-                        // enough to classify before returning the refusal.
-                        self.classify_fixed_index(&point, &local)?;
-                        return Err(SiError::runtime(
-                            "the converged fixed-beta residual is not a contraction",
-                        ));
+                if built.is_none() {
+                    built = Some(self.precond(&local, point.k_count)?);
+                }
+                let Some(pre) = built.as_ref() else {
+                    return Err(SiError::runtime("the corrector has no preconditioner"));
+                };
+                match self.terminal_stage(&point, &local, pre, quadratic, target)? {
+                    TerminalStage::Settled {
+                        point: orbit,
+                        local: orbit_local,
+                        diagnostic: distance,
+                    } => {
+                        point = orbit;
+                        local = orbit_local;
+                        g = inf_norm(&local.rq)?;
+                        diagnostic = Some(distance);
+                        settled = true;
+                    }
+                    TerminalStage::Newton { diagnostic: first } => diagnostic = first,
+                    // A converged residual whose corrections do not settle
+                    // cannot define a rate. The residual has reached its own
+                    // bar, so this point is stationary enough to classify
+                    // before returning the refusal.
+                    TerminalStage::Refused(reason) => {
+                        return Err(self.unsettled_refusal(&point, &local, reason))
                     }
                 }
             }
@@ -9020,7 +9361,7 @@ fn march_to<P: Pes>(
                 if terminal {
                     target = tol / (start.coeff.len() as f64).sqrt();
                     let lifted_residual = inf_norm(&fine.rq)?;
-                    if lifted_residual <= target {
+                    if lifted_residual <= target && !strict {
                         match machine.contraction_at(&start, &fine, quadratic, target, strict)? {
                             Some(value) if value <= target => {
                                 carried_diagnostic = Some(value);
@@ -9030,9 +9371,11 @@ fn march_to<P: Pes>(
                             )),
                         }
                     } else {
-                        // The lifted residual is still above the tightened
-                        // target, so Newton continues on the fine Jacobian
-                        // and forms its own diagnostic there.
+                        // Newton continues on the fine Jacobian and forms its
+                        // own diagnostic there: the lifted residual is still
+                        // above the tightened target, or the corrector is
+                        // strict and its terminal stage measures the
+                        // corrections of the fine basis.
                         resume = false;
                     }
                 }

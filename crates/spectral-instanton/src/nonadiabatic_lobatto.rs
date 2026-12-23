@@ -515,6 +515,11 @@ pub fn lobatto_golden_rule_prefactor<R: Pes, P: Pes>(
     curvature: Curvature<'_>,
 ) -> Result<LobattoGoldenRate, SiError> {
     options.validate()?;
+    if pair.period != orbit.period {
+        return Err(SiError::value(
+            "the path belongs to a pair with another period",
+        ));
+    }
     let (mesh, z, samples) = (&orbit.mesh, &orbit.dofs, &orbit.samples);
     let free = options.free_cartesian;
     let mut calls = orbit.calls;

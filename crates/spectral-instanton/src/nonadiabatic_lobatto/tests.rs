@@ -1020,6 +1020,19 @@ fn a_reactant_beside_its_minimum_is_refused_or_minimized() {
 }
 
 #[test]
+fn a_path_of_another_period_is_refused() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let seed = wells.seed(&wells.exact(), 0.1);
+    let options = LobattoGoldenOptions::default();
+    let mut pair = wells.pair();
+    let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, &options).unwrap();
+    pair.period *= 1.25;
+    let refused =
+        lobatto_golden_rule_prefactor(&mut pair, &orbit, &seed, &options, Curvature::Surface);
+    assert!(matches!(refused, Err(SiError::Value(_))), "{refused:?}");
+}
+
+#[test]
 fn an_unstable_fluctuation_is_refused() {
     // Each soft product mode makes the trace diverge. Two of them have the sign
     // of a stable path.

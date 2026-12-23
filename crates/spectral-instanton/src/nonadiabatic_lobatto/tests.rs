@@ -538,6 +538,35 @@ fn rigid_motions_of_a_path_do_no_work() {
 }
 
 #[test]
+fn errors_of_the_energies_add_up_in_the_action() {
+    let mut pair = triangle_pair();
+    let options = LobattoGoldenOptions {
+        elements_product: 3,
+        ..free_molecule()
+    };
+    let orbit = lobatto_golden_rule_orbit(&mut pair, &triangle_seed(), &options).unwrap();
+    let action = LobattoAction {
+        pair: &mut pair,
+        mesh: &orbit.mesh,
+        free_cartesian: true,
+        curvature: Curvature::Surface,
+        calls: SurfaceCalls::default(),
+    };
+    let error = 1e-3;
+    let mut squares = 0.0;
+    for alpha in 0..2 {
+        for node in 0..orbit.samples[alpha].energy.len() {
+            let mut samples = orbit.samples.clone();
+            samples[alpha].energy[node] += error;
+            let changed = action.gradient(&orbit.dofs, &samples).action;
+            squares += (changed - orbit.action).powi(2);
+        }
+    }
+    let expected = orbit.action_error(error);
+    assert_close("error of the action", squares.sqrt(), expected, 1e-11);
+}
+
+#[test]
 fn the_determinant_is_scaled_where_the_plain_product_underflows() {
     let rows = dtn_scaling_stability_probe(&[10.0, 100.0, 1000.0, 5000.0], 8).unwrap();
     for row in &rows {

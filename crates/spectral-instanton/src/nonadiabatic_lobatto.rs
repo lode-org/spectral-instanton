@@ -273,6 +273,18 @@ impl LobattoGoldenOrbit {
             .collect()
     }
 
+    /// Standard error of the action when the surface energies at the quadrature nodes
+    /// have independent errors with the standard deviation `energy_error`.
+    pub fn action_error(&self, energy_error: f64) -> f64 {
+        let square = |alpha: usize| -> f64 {
+            let (length, _) = self.mesh.element_length(&self.dofs, self.period, alpha);
+            let weights = &self.mesh.element.weights;
+            let element: f64 = weights.iter().map(|w| (length * w).powi(2)).sum();
+            self.mesh.layout.elements[alpha] as f64 * element
+        };
+        energy_error * (square(0) + square(1)).sqrt()
+    }
+
     /// Orbit of a converged path, or the refusal of one that is not.
     fn new(
         mesh: PanelMesh,

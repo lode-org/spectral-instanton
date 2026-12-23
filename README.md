@@ -28,8 +28,8 @@ A default build needs:
   liblapack-dev libblas-dev` (or `libopenblas-dev`). On Fedora:
   `lapack-devel blas-devel`. On Arch: `lapack blas`.
 - A C compiler and CMake, which two dependencies use in their build scripts.
-- `git`, and network access on the first build: four dependencies are
-  fetched from GitHub at pinned revisions.
+- Network access on the first build, which fetches the dependencies from
+  crates.io.
 
 Nothing else is needed. In particular a default build does not need
 gfortran, Python, or a C++ compiler. The H + CH4, malonaldehyde, gpridge

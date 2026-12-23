@@ -10,18 +10,14 @@ repository = "https://github.com/lode-org/spectral-instanton"
 keywords = ["instanton", "ring-polymer", "tunnelling", "rate-theory", "chemistry"]
 categories = ["science", "mathematics"]
 rust-version = "1.89"
-# Git-pinned dependencies cannot be published to crates.io.
+# Distributed through its repository.
 publish = false
 
 [dependencies]
-gauss-jacobi-quad = { version = "0.5.1", git = "https://github.com/HaoZeke/GaussJacobiQuad.git", rev = "a78c9f0e714f2693a7d175ddcb1f91db4588a921", default-features = false, features = ["spectral"] }
+gauss-jacobi-quad = { version = "0.6.0", default-features = false, features = ["spectral"] }
 ndarray = "0.17"
 rgsaddle = { version = "2.1.0", default-features = false, features = ["faer"] }
 rustfft = "6.2"
-
-# The revision of rgmin that the spectral-instanton crate uses.
-[patch.crates-io]
-rgmin = { git = "https://github.com/OmniPotentRPC/rgmin", rev = "dad6f40235b7fcd11443e5443f18dbccc9b4ad0e" }
 
 [lib]
 path = "src/lib.rs"

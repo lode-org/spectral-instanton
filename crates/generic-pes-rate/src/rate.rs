@@ -15,10 +15,10 @@ pub const AU_TIME_S: f64 = 2.4188843265857e-17;
 /// Boltzmann constant in Hartree per kelvin, `3.1668115634556e-6` (CODATA
 /// 2018), pinned as a bit pattern.
 ///
-/// It is `rgpot::units::KB_HARTREE` in `CppCore/rgpot/units.hpp` at `rgpot`
-/// revision `d8b35c25402a56c2f0cd9ccb3c0d95693be7723d`, the revision the
-/// sibling `spectral-instanton` crate pins. It is checked in so that a build
-/// needs neither a C++ compiler nor an `rgpot` checkout.
+/// It is `rgpot::units::KB_HARTREE` in `CppCore/rgpot/units.hpp` of `rgpot`
+/// 3.8.0, the release the sibling `spectral-instanton` crate builds on. It is
+/// checked in so that a build needs neither a C++ compiler nor an `rgpot`
+/// checkout.
 pub const KB_HARTREE: f64 = f64::from_bits(0x3eca90ad11890cbc);
 pub const AMU_AU: f64 = 1822.8885;
 

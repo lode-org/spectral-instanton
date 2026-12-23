@@ -19,8 +19,9 @@ What you get:
 - a Rust library with the same routes and a =Pes= trait for your own potential
   energy surface;
 - an optional Python module that runs the same TOML workflow;
-- a companion crate, =generic-pes-rate=, with a finite-bead ring-polymer rate
-  for comparison.
+- a companion crate, =generic-pes-rate=, for a potential of your own without
+  LAPACK: rates with error bars from the same kind of orbit for up to 64
+  coordinates, and a ring of beads as an independent route.
 
 Every reported number carries a stopping bar, and a calculation that cannot meet
 its checks is reported as a typed refusal instead of a rate. The

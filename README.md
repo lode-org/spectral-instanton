@@ -15,7 +15,7 @@ the Snakemake workflow and the record checksums.
 | Path | What it is |
 |---|---|
 | [`crates/spectral-instanton`](crates/spectral-instanton) | The library, the `spectral-instanton` command, and optional Python bindings |
-| [`crates/generic-pes-rate`](crates/generic-pes-rate) | A finite-bead ring-polymer rate for a caller-supplied potential |
+| [`crates/generic-pes-rate`](crates/generic-pes-rate) | Rates on a potential of your own without LAPACK: a cosine orbit with an error bar for up to 64 coordinates, and a ring of beads as an independent route |
 
 ## Prerequisites
 
@@ -114,7 +114,7 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
   repository root.
 - [Changelog](CHANGELOG.md).
 - [`crates/generic-pes-rate`](crates/generic-pes-rate/README.md): the
-  bead-space companion crate.
+  companion crate for a potential of your own.
 - [Reproduce the benchmark tables and figures](https://github.com/HaoZeke/spectral_instanton_repro).
 
 ## Tests

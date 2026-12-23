@@ -1,11 +1,22 @@
 # generic-pes-rate
 
-Finite-bead ring-polymer instanton rates for a potential that the caller
-supplies. It is the bead-space companion of the
-[`spectral-instanton`](../spectral-instanton) crate in the same repository:
-the instanton is a ring of beads optimised on the ring action, not the
-cosine spectral orbit, and the fluctuation factor is the ring-polymer
-determinant at the same bead count and `β`.
+Instanton rates on a potential that the caller supplies. This is the small
+companion of [`spectral-instanton`](../spectral-instanton) in the same
+repository: it needs no LAPACK and no C++ compiler, and a surface is anything
+that returns energies, gradients and Hessians.
+
+There are two independent routes to a rate.
+
+- **A cosine orbit.** `rate` and `rate_sweep` write the periodic orbit as a
+  cosine series, take its fluctuation determinant in the same Fourier basis,
+  and double both until `ln κ` settles. Each rate has an error bar. The
+  matrices are dense, so this is for up to 64 coordinates.
+- **A ring of beads.** `refine_index1` and `continue_beta` optimise a ring on
+  its action, and `barrier_factor` or `rate_from_well` scores it with the
+  determinant of the ring at the same number of beads. The ring is factored
+  bead by bead, which reaches hundreds of coordinates. The error falls with
+  the square of the number of beads; compare rings of different size to see
+  it.
 
 ## Building
 
@@ -21,7 +32,8 @@ cargo test --release
 ```
 
 Run the tests with `--release`. Two validation tests in `tests/validate.rs`
-work on matrices of order 762 and take minutes even when optimised.
+work on matrices of order 762 and take minutes even when optimised. That
+file compares with LAPACK and links the system library.
 
 ## Using it
 
@@ -37,19 +49,56 @@ point. `saddle` and each entry of `minima` are a `Station` (coordinates
 and masses), temperatures are in kelvin and must be finite and positive,
 and `frame` says which rigid modes to remove: `RigidFrame::Internal` for model
 coordinates, `RigidFrame::Molecule { linear }` for a free molecule, or
-`RigidFrame::Periodic` (translations only) for a periodic cell. The saddle must be index
-one and every minimum index zero, otherwise the call is refused. It
-returns one `RatePoint` per temperature with `log_kappa`, an
-uncertainty, the regime (`"above"` or `"below"` the crossover), the cosine
-count of the warm start and whether the value is certified; a temperature
-that could not be scored carries its error instead of a value.
+`RigidFrame::Periodic` (translations only) for a periodic cell. The saddle
+must be a stationary point of index one and every minimum one of index zero,
+otherwise the call is refused.
 
-The lower-level pieces are public as well: `cosine_warm_start`,
+It returns one `RatePoint` per temperature, from warm to cold: `log_kappa`,
+its error bar `uncertainty`, the regime (`"above"` or `"below"` the
+crossover), the number of cosines of the orbit and `certified`, which says
+that the bar is at most `CERTIFIED_BAR = 1e-6`. A temperature that could not
+be scored carries its error instead of a value. `rate_sweep` returns the same
+rows with the frequencies of the saddle, the height of the barrier and the
+crossover temperature.
+
+`κ` is the factor over transition-state theory with quantum harmonic
+vibrations. At `ħ = 1` the rate is
+
+```
+k = κ/(2πβ) · (Q‡/Q_r) · exp(−βV),    Q‡ = Π 1/(2 sinh(βω_i/2))
+```
+
+with the stable frequencies `ω_i` of the saddle, the partition function `Q_r`
+of the reactant and the energy `V` of the saddle above the lowest minimum. A
+rate in atomic units divided by `AU_TIME_S` is one in reciprocal seconds.
+
+The bar is the numerical error of `ln κ` for this surface. Neither the error
+of the semiclassical approximation nor that of the surface is in it.
+
+## Limits of the cosine route
+
+- The two formulas do not meet at the crossover temperature. Above it `κ` is
+  the integral over the transmission of a parabolic barrier, below it the
+  steepest-descent instanton. For the barrier `sech² q` they differ there by
+  0.5 in `ln κ`, and next to the crossover neither is accurate.
+- A barrier that is steeper than its parabola has periodic orbits also above
+  the crossover temperature. They are not looked for.
+- A free molecule is refused below the crossover, because the rotational
+  factor of the orbit is missing. The `spectral-instanton` command has it.
+- An orbit between two equal wells rests in both of them. Its negative
+  eigenvalue falls like `exp(−βω/2)`, `ω` being the frequency of the wells,
+  and the bar grows with its reciprocal. From about `βω = 55` on the
+  temperature is refused.
+
+## More
+
+The lower-level pieces of the ring are public: `cosine_warm_start`,
 `refine_index1` and `continue_beta` build and continue a stationary ring,
 `barrier_factor` and `rate_from_well` score it, and the `logdet_*` and
-`dense_logabs` functions evaluate the cyclic block determinants.
-`API.md` describes the refinement and scoring rules, and `THEORY.md` the
-formulas.
+`dense_logabs` functions evaluate the cyclic block determinants. `block_work`
+counts the arithmetic that a ring costs. `API.md` describes the inputs,
+outputs and refusals of both routes, and `THEORY.md` the formulas and the
+checks.
 
 Run `cargo doc --open` for the full API reference.
 

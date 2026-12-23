@@ -213,20 +213,25 @@ fn inv_and_logdet_mode(
     Ok((inv, spec.log_abs_det, spec.n_negative, n_reg))
 }
 
-fn pivot_quality(block: &[f64], n: usize) -> Result<f64, GenericPesError> {
+/// Eigenvalues of a symmetric `n × n` matrix in ascending order.
+pub(crate) fn eigenvalues(matrix: &[f64], n: usize) -> Result<Vec<f64>, GenericPesError> {
     let Some(cells) = n.checked_mul(n) else {
         return Err(GenericPesError::Saddle(SaddleError::Shape(format!(
             "matrix dimension {n} overflows"
         ))));
     };
-    let view = ArrayView2::from_shape((n, n), block).map_err(|_| {
+    let view = ArrayView2::from_shape((n, n), matrix).map_err(|_| {
         GenericPesError::Saddle(SaddleError::Shape(format!(
             "expected {cells} entries for {n}x{n} matrix, got {}",
-            block.len()
+            matrix.len()
         )))
     })?;
     note_eigenproblem();
-    let evals = exact_eigvalsh(view)?;
+    Ok(exact_eigvalsh(view)?.to_vec())
+}
+
+fn pivot_quality(block: &[f64], n: usize) -> Result<f64, GenericPesError> {
+    let evals = eigenvalues(block, n)?;
     let mut max_abs = 0.0_f64;
     let mut min_abs = f64::INFINITY;
     for &lam in &evals {

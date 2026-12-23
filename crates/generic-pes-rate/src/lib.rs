@@ -1,7 +1,14 @@
-//! Finite-bead ring-polymer instanton rate for a caller-supplied potential.
+//! Instanton rates on a caller-supplied potential, by two independent routes.
 //!
-//! This is not the cosine spectral instanton. `find_instanton` stays with the
-//! controller. Bead positions are optimized on the ring action.
+//! [`rate`] and [`rate_sweep`] write the periodic orbit as a cosine series,
+//! take its fluctuation determinant in the same Fourier basis and return
+//! `ln κ` with an error bar. Their matrices are dense, for up to 64
+//! coordinates.
+//!
+//! [`refine_index1`] and [`continue_beta`] optimise a ring of beads on its
+//! action, and [`barrier_factor`] or [`rate_from_well`] scores it with the
+//! determinant of the ring at the same number of beads. The ring is factored
+//! bead by bead, which reaches hundreds of coordinates.
 
 use std::fmt;
 
@@ -11,9 +18,11 @@ use gauss_jacobi_quad::SpectralError;
 mod bead_rate;
 mod block_score;
 mod bounds;
+mod hill;
 mod instanton;
 mod logdet;
 mod pes;
+mod relative;
 mod ring;
 mod separation;
 mod structured;
@@ -123,7 +132,7 @@ pub use bounds::{
     set_blind_cosine_stop, set_orbit_shape, tail_bound, truncation_allows_stop, ShapeBounds,
     TailBound,
 };
-pub use instanton::{rate, RateError, RatePoint, Station};
+pub use instanton::{rate, rate_sweep, RateError, RatePoint, RateSweep, Station, CERTIFIED_BAR};
 pub use logdet::{
     assemble_cyclic, block_work, dense_logabs, dense_ring_allocations, jacobi_sym,
     logdet_cyclic_blocks, logdet_cyclic_strict, reset_block_work, reset_dense_ring_allocations,

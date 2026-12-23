@@ -10,15 +10,15 @@ repository = "https://github.com/lode-org/spectral-instanton"
 keywords = ["instanton", "tunnelling", "rate-theory", "chemistry", "spectral"]
 categories = ["science", "mathematics", "command-line-utilities"]
 rust-version = "1.89"
-# Git-pinned dependencies cannot be published to crates.io.
+# Distributed through its repository.
 publish = false
 
 [dependencies]
 dlpk = { version = "0.1.5", features = ["ndarray"] }
 eindir-core = { version = "0.6.0", features = ["capi"] }
-# a78c9f0e is 0.5.1 on rgsafemath-core 0.10.1. The crates.io release requires
-# rgsafemath-core 0.6.0 and would add a second copy.
-gauss-jacobi-quad = { version = "0.5.1", git = "https://github.com/HaoZeke/GaussJacobiQuad.git", rev = "a78c9f0e714f2693a7d175ddcb1f91db4588a921", default-features = false, features = ["spectral"] }
+# Uses rgsafemath-core 0.11 inside. No type of it crosses the interface, so it
+# can stand next to the 0.10 of rgmin, rgsaddle and this crate.
+gauss-jacobi-quad = { version = "0.6.0", default-features = false, features = ["spectral"] }
 # Dense and sparse complex LU, QR, SVD and symmetric eigensolves; the same
 # faer line rgsaddle builds on. Sequential inside: parallelism is over energies.
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
@@ -37,16 +37,11 @@ readcon-core = { version = "0.26.0", default-features = false }
 # IEEE 1788.1 binary64 intervals with exact directed rounding; 0.2 needs rustc 1.89.
 maryada = "=0.2.1"
 ndarray = "0.17"
-# 1.7.0 with the chord Newton, the continuation driver and the banded
-# log-determinant, which the crates.io release 1.7.0 does not have. The patch
-# below gives rgsaddle and rginstanton the same revision.
-rgmin = { version = "1.7.0", git = "https://github.com/OmniPotentRPC/rgmin", rev = "dad6f40235b7fcd11443e5443f18dbccc9b4ad0e", default-features = false }
+rgmin = { version = "1.8.0", default-features = false }
 rgsaddle = { version = "2.1.0", default-features = false, features = ["faer"] }
-# Fixed-energy line instanton, which rgsaddle 2 no longer carries. 61baf33c is
-# 0.6.0 on rgsaddle 2.1 and rgmin 1.7; the crates.io release holds rgsaddle 0.8.
-rginstanton = { version = "0.6.0", git = "https://github.com/lode-org/rginstanton", rev = "61baf33c4733b10d0007f07231026ddd8a84758b", default-features = false }
-# 3.9.0, with PotlibcConfig V2.
-rgpot-core = { version = "3.9.0", git = "https://github.com/OmniPotentRPC/rgpot", rev = "be682891eec99c155b0df4eedb43ee6e068355dc", default-features = false, features = ["engine"] }
+# Fixed-energy line instanton, which rgsaddle 2 no longer carries.
+rginstanton = { version = "0.7.0", default-features = false }
+rgpot-core = { version = "3.8.0", default-features = false, features = ["engine"] }
 rustfft = "6.2"
 twofloat = "0.8.4"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -64,11 +59,6 @@ rgconf = { version = "0.6", optional = true }
 
 [build-dependencies]
 capnpc = { version = "0.20", optional = true }
-
-# rgsaddle and rginstanton take rgmin from crates.io. One revision serves all
-# crates, so their types agree and one copy is linked.
-[patch.crates-io]
-rgmin = { git = "https://github.com/OmniPotentRPC/rgmin", rev = "dad6f40235b7fcd11443e5443f18dbccc9b4ad0e" }
 
 [features]
 default = []

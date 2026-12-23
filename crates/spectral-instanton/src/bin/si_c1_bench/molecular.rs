@@ -23,8 +23,8 @@ use spectral_instanton::{
 };
 
 use crate::orca::{
-    evaluate, gap_after_translation, spin_orbit_coupling, Anchor, Orca, OrcaSurface, Resources,
-    Task, METHOD, SAME_GEOMETRY,
+    evaluate, gap_after_translation, spin_orbit_coupling, Anchor, Orca, OrcaPoint, OrcaSurface,
+    Resources, Task, METHOD, SAME_GEOMETRY,
 };
 use crate::output::write_record;
 use crate::BenchError;
@@ -39,6 +39,8 @@ const CASPT2_SHIFT: f64 = -0.015_692_25;
 const GRADIENT_ERROR: f64 = 1e-5;
 /// Latest points of a surface that join its fit besides the centre.
 const FITTED_POINTS: usize = 48;
+/// Smallest change of a coordinate between two of them, in bohr.
+const POINT_SPACING: f64 = 0.02;
 
 /// Reactions of triplet diradicals.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -400,8 +402,9 @@ impl Molecule {
         }
     }
 
-    /// Fit of a surface around its Hessian next to `hop`.
-    fn fit(&self, surface: &OrcaSurface, library: &Path, hop: &[f64]) -> Result<Fit, SiError> {
+    /// Fit of the triplet (0) or the singlet (1) around its Hessian next to `hop`.
+    fn fit(&self, spin: usize, library: &Path, hop: &[f64]) -> Result<Fit, SiError> {
+        let surface = &self.surfaces[spin];
         let points = surface.points();
         let (centre, point) = points
             .iter()
@@ -423,14 +426,24 @@ impl Molecule {
                 model.jitter_sigma2 = variance;
             },
         )?
-        .with_refit_policy(RefitPolicy::Judged { sigmas: 3.0 })?;
+        .with_refit_policy(RefitPolicy::Judged { sigmas: 3.0 })?
+        .with_distance_expansion()?;
         fit.set_phase(Phase::Orbit);
         fit.learn_points(centre, 1, &[point.energy], &point.gradient);
-        let others: Vec<_> = points
-            .iter()
-            .filter(|(x, _)| largest_gap(x, centre) > 1e-9)
-            .collect();
-        for (x, point) in &others[others.len().saturating_sub(FITTED_POINTS)..] {
+        if spin == 0 {
+            // The path of a low temperature ends near the minimum.
+            let minimum = &self.reactant;
+            fit.learn_points(&minimum.coordinates, 1, &[0.0], &minimum.point.gradient);
+        }
+        let mut chosen: Vec<&(Vec<f64>, OrcaPoint)> = Vec::new();
+        for known in points.iter().rev() {
+            let near = |x: &[f64]| largest_gap(&known.0, x) <= POINT_SPACING;
+            if !near(centre) && !chosen.iter().any(|(x, _)| near(x)) {
+                chosen.push(known);
+            }
+        }
+        chosen.truncate(FITTED_POINTS);
+        for (x, point) in chosen.into_iter().rev() {
             fit.learn_points(x, 1, &[point.energy], &point.gradient);
         }
         Ok(fit)
@@ -515,8 +528,8 @@ impl Molecule {
             turning_product: Some(start.turning_points[1].clone()),
         };
         let mut pair = DiabaticPair::new(
-            self.fit(&self.surfaces[0], &args.gpridge, &start.hop)?,
-            self.fit(&self.surfaces[1], &args.gpridge, &start.hop)?,
+            self.fit(0, &args.gpridge, &start.hop)?,
+            self.fit(1, &args.gpridge, &start.hop)?,
             self.coupling * WAVENUMBER_IN_HARTREE,
             1.0,
             self.reactant.masses.clone(),

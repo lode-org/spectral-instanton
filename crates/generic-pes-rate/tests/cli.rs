@@ -547,13 +547,9 @@ fn a_program_that_leaves_its_request_unread_is_given_up() {
     assert_ne!(program, SURFACE);
     let program = program.replace(LOOP, &format!("{NARROW}\nimport time\n\n{LOOP}"));
     fs::write(directory.join("eckart_surface.py"), program).expect("surface");
-    let input = format!("{COMMAND}timeout_s = 10.0\n");
-    fs::write(directory.join("unread.toml"), input).expect("input");
+    fs::write(directory.join("unread.toml"), COMMAND).expect("input");
 
     let output = run(&directory, &["unread.toml", "--temperatures", "11.5"]);
     assert_eq!(output.status.code(), Some(3), "{}", messages(&output));
-    assert_refused_by_the_surface(
-        &rows(&json(&output))[0],
-        "did not read the whole request in 10 s (pes.timeout_s)",
-    );
+    assert_refused_by_the_surface(&rows(&json(&output))[0], "did not read the whole request");
 }

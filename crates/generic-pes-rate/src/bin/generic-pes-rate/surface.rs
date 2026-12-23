@@ -21,8 +21,9 @@ use rustix::process::{kill_process, Pid, Signal};
 
 use crate::input::Potential;
 
-/// How long a program may go on after its pipes are closed, and after it is
-/// told to end.
+/// How long a program may take for what needs no computation: to read the rest
+/// of a request that it has answered, to end once its pipes are closed, and to
+/// end once it is told to.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// A surface that counts what it was asked for and knows why it failed.
@@ -169,7 +170,6 @@ impl Program {
         };
         let geometries = x.len() / d;
         let request = request(x, d);
-        let waited = format!("{} s (pes.timeout_s)", self.limit.as_secs_f64());
         // A program that answers while it reads fills its output before the
         // whole request fits into its input. Both pipes have a thread of their
         // own, because a wait at a pipe has no limit.
@@ -192,8 +192,9 @@ impl Program {
         for (answered, geometry) in x.chunks_exact(d).enumerate() {
             let line = lines.recv_timeout(self.limit).map_err(|_| {
                 format!(
-                    "{} wrote no line in {waited} for geometry {} of {geometries}, which is `{}`; the output has to be flushed after each answer",
+                    "{} wrote no line in {} s (pes.timeout_s) for geometry {} of {geometries}, which is `{}`; the output has to be flushed after each answer",
                     self.name,
+                    self.limit.as_secs_f64(),
                     answered + 1,
                     words(geometry)
                 )
@@ -240,16 +241,10 @@ impl Program {
         {
             return Err(format!("{} wrote more lines than geometries", self.name));
         }
-        self.child.stdin = match written.recv_timeout(self.limit) {
-            Ok(Ok(stdin)) => Some(stdin),
-            Ok(Err(_)) => return Err(format!("{} did not read the whole request", self.name)),
-            Err(_) => {
-                return Err(format!(
-                    "{} did not read the whole request in {waited}",
-                    self.name
-                ))
-            }
+        let Ok(Ok(stdin)) = written.recv_timeout(PATIENCE) else {
+            return Err(format!("{} did not read the whole request", self.name));
         };
+        self.child.stdin = Some(stdin);
         Ok((self, out))
     }
 

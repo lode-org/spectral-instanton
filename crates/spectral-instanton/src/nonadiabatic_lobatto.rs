@@ -508,9 +508,10 @@ fn surrogate_orbit<R: Pes, P: Pes>(
 /// is unstable, and with [`GoldenRefusal::NonMaximumCurvature`] when the action
 /// is not a maximum in `tau`. A path that passes both has the index of the
 /// leading golden-rule instanton. The converse does not hold. A path with one
-/// unstable even fluctuation and a minimum in `tau` has that index too and is
-/// refused. It occurs in the inverted regime at a crossing on the inner side of
-/// a steep wall.
+/// unstable even fluctuation and a minimum in `tau` has that index too. It occurs
+/// in the inverted regime at a crossing on the inner side of a steep wall, behind
+/// a branch point of the flux correlation function, and is refused because its
+/// rate can be far too small.
 pub fn lobatto_golden_rule_prefactor<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     orbit: &LobattoGoldenOrbit,

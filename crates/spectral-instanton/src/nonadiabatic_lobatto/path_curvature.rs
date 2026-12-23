@@ -132,7 +132,8 @@ pub struct CurvatureLevel {
 pub struct PathCurvatureRate {
     pub rate: LobattoGoldenRate,
     pub levels: Vec<CurvatureLevel>,
-    /// True when the last two orders agree within the tolerance.
+    /// True when the last two orders agree within the tolerance and the last one
+    /// is at least four.
     pub converged: bool,
     pub curvature: OrbitCurvature,
 }

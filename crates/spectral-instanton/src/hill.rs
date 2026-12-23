@@ -2971,6 +2971,20 @@ fn sym_real(a: &[f64], n: usize) -> Vec<f64> {
     s
 }
 
+/// `sum_{k > cut} k^-s` for `s` = 2, 4 and 6 by the Euler--Maclaurin formula at
+/// the midpoint `u = cut + 1/2`. The first terms left out are of order `u^-7`.
+fn inverse_power_tails(cut: usize) -> [f64; 3] {
+    let inv_u = 1.0 / (cut as f64 + 0.5);
+    let inv_u2 = inv_u * inv_u;
+    let inv_u3 = inv_u2 * inv_u;
+    let inv_u5 = inv_u3 * inv_u2;
+    [
+        inv_u - inv_u3 / 12.0 + 7.0 * inv_u5 / 240.0,
+        inv_u3 / 3.0 - inv_u5 / 6.0,
+        inv_u5 / 5.0,
+    ]
+}
+
 /// Overflow-free `2 * [ln(sinh(a)/a) - sum_{k=1}^M ln|(nu_k^2 + omega2)/nu_k^2|]`.
 ///
 /// Unlike `sinh_tail`, this uses `log_two_sinh` so arbitrarily large
@@ -3003,14 +3017,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
             let kf = k as f64;
             sum += (a2 / (kf * kf)).ln_1p();
         }
-        let u = k_cut as f64 + 0.5;
-        let inv_u = 1.0 / u;
-        let inv_u2 = inv_u * inv_u;
-        let inv_u3 = inv_u2 * inv_u;
-        let inv_u5 = inv_u3 * inv_u2;
-        let s2 = inv_u - inv_u3 / 12.0 + 7.0 * inv_u5 / 240.0;
-        let s4 = inv_u3 / 3.0 - inv_u5 / 6.0;
-        let s6 = inv_u5 / 5.0;
+        let [s2, s4, s6] = inverse_power_tails(k_cut);
         let asym = a2 * s2 - 0.5 * a2 * a2 * s4 + (a2 * a2 * a2 / 3.0) * s6;
         let tail = 2.0 * (sum + asym);
         if !tail.is_finite() {
@@ -3093,9 +3100,8 @@ pub(crate) fn positive_exterior_green_sum(
             let kf = k as f64;
             sum += 1.0 / (kf * kf + a2);
         }
-        let u = k_cut as f64 + 0.5;
-        let u2 = u * u;
-        let asym = 1.0 / u - a2 / (3.0 * u * u2) + (a2 * a2) / (5.0 * u * u2 * u2);
+        let [s2, s4, s6] = inverse_power_tails(k_cut);
+        let asym = s2 - a2 * s4 + a2 * a2 * s6;
         let value = 2.0 * fac * (sum + asym);
         if !value.is_finite() {
             return Err(prefactor_numerical("exterior Green sum was not finite"));
@@ -3694,6 +3700,33 @@ mod sinh_tail_tests {
             (stable_pole - brute_pole).abs() < trunc + roundoff,
             "negative pole stable={stable_pole} brute={brute_pole} trunc={trunc}"
         );
+    }
+
+    #[test]
+    fn the_exterior_green_sum_matches_its_closed_form() {
+        // With beta = 2 pi the sum over all modes is pi coth(pi w) / w - 1 / w^2.
+        let beta = 2.0 * PI;
+        for omega2 in [0.0_f64, 0.3, 2.0, 5.0] {
+            let root = omega2.sqrt();
+            let full = if omega2 == 0.0 {
+                PI * PI / 3.0
+            } else {
+                PI / (root * (PI * root).tanh()) - 1.0 / omega2
+            };
+            for modes in [12_usize, 40, 200] {
+                let kept: f64 = (1..=modes)
+                    .rev()
+                    .map(|k| 2.0 / ((k * k) as f64 + omega2))
+                    .sum();
+                let got = super::positive_exterior_green_sum(omega2, beta, modes).expect("sum");
+                // `full` and `kept` cancel to a remainder of order 1 / modes.
+                assert!(
+                    (got - (full - kept)).abs() < 1.0e-13,
+                    "omega2={omega2} modes={modes}: {got} against {}",
+                    full - kept
+                );
+            }
+        }
     }
 }
 

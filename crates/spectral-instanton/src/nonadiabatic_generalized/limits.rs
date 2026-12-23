@@ -1,5 +1,7 @@
 //! Limiting rates in closed form: Marcus, Eyring and the golden rule.
 
+use rgsafemath_core::log_sinh_positive;
+
 use super::{ZarotiadisDoubleHarmonic, PI};
 
 /// Classical Marcus theory `k_Marcus Z_R` for the symmetric double-harmonic model.
@@ -31,16 +33,26 @@ pub fn eyring_tst_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64) -> Optio
     Some((-model.beta * v_ddagger).exp() / (2.0 * PI * model.beta * model.hbar))
 }
 
-/// Exact analytic golden-rule instanton rate `k_GR Z_R` on untruncated harmonic wells:
-/// `S = 2 m omega x0^2 tanh(omega beta hbar / 4)`,
-/// `-d^2 S / dtau^2 = 2 m omega^3 x0^2 / sinh(omega beta hbar / 2)`,
-/// `k_GR Z_R = (Delta^2 / hbar^2) * sqrt(2 pi hbar / (-S'')) / (2 sinh(omega beta hbar / 2)) * exp(-S / hbar)`.
+/// Golden-rule instanton rate `k_GR Z_R` on harmonic wells without truncation.
+///
+/// With `u = omega beta hbar / 2`, the action `S = 2 m omega x0^2 tanh(u / 2)` and
+/// `-d^2 S / dtau^2 = 2 m omega^3 x0^2 / sinh(u)`,
+/// ```text
+/// k_GR Z_R = (Delta / hbar)^2 sqrt(2 pi hbar / -S'') exp(-S / hbar) / (2 sinh(u))
+///          = (Delta / hbar)^2 sqrt(pi hbar / (m omega^3 x0^2 sinh(u))) exp(-S / hbar) / 2.
+/// ```
+/// `sinh(u)` exceeds the range of `f64` at `u > 710`, so the product is a sum of
+/// logarithms.
 pub fn golden_rule_analytic_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64) -> f64 {
-    let b = model.beta * model.hbar;
-    let w = model.omega;
-    let s = 2.0 * model.mass * w * model.x0 * model.x0 * (0.25 * w * b).tanh();
-    let neg_s2 = 2.0 * model.mass * w * w * w * model.x0 * model.x0 / (0.5 * w * b).sinh();
-    let c0 = (delta * delta / (model.hbar * model.hbar)) / (2.0 * (0.5 * w * b).sinh())
-        * (-s / model.hbar).exp();
-    (2.0 * PI * model.hbar / neg_s2).sqrt() * c0
+    let ZarotiadisDoubleHarmonic {
+        hbar,
+        mass,
+        omega,
+        x0,
+        beta,
+    } = *model;
+    let u = 0.5 * omega * beta * hbar;
+    let action = 2.0 * mass * omega * x0 * x0 * (0.5 * u).tanh();
+    let ln_width = (PI * hbar / (mass * omega.powi(3) * x0 * x0)).ln() - log_sinh_positive(u);
+    (2.0 * (delta / hbar).ln() + 0.5 * ln_width - 2.0_f64.ln() - action / hbar).exp()
 }

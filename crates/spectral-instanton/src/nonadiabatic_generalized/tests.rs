@@ -1,3 +1,5 @@
+mod limits;
+
 use super::branches::{BranchKind, BranchSpec};
 use super::dense::{cholesky_decomp, cholesky_logdet};
 use super::element::{build_gll_element, element_reg_log_measure};

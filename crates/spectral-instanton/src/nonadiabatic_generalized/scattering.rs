@@ -300,6 +300,10 @@ fn reaction_probability(channels: &Channels, energy: f64, edges: &[f64]) -> Resu
 
 /// Exact thermal rate `k Z_R = int_0^inf exp(-beta E) N(E) dE / (2 pi hbar)`.
 ///
+/// It has the energies above the asymptotes.
+/// [`exact_two_channel_flux_side_rate`](super::exact_two_channel_flux_side_rate) also has
+/// those of the bound states below them.
+///
 /// # Errors
 ///
 /// A singular sector, or a cutoff `u_max` that leaves out more than `1e-12` of the

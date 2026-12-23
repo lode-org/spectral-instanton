@@ -35,8 +35,10 @@
 //! have to cross near `x = 0`. The reference gives a second parameter for a crossing
 //! elsewhere, which is not implemented.
 //!
-//! For a one-dimensional model the module also has the exact scattering rate, the
-//! Born--Oppenheimer instanton, and the Marcus, Eyring and golden-rule rates.
+//! For a one-dimensional model the module also has two exact rates, the
+//! Born--Oppenheimer instanton, and the Marcus, Eyring and golden-rule rates. The exact
+//! scattering rate has the energies above the asymptotes, and the exact rate from the
+//! flux-side correlation function has all energies.
 
 mod bo_instanton;
 mod boundary;
@@ -105,7 +107,7 @@ pub const LARGEST_GAP: f64 = 0.01;
 /// path with two nuclear flux operators lies below the path at rest on the barrier. The
 /// expansion around a path that is closer also counts paths on the other side of the top.
 /// The number stands for the accuracy that is accepted: the rate of the reference model is
-/// 24 % too large at this depth.
+/// 14 to 17 % too large at this depth.
 pub const LEAST_DEPTH: f64 = 1.6;
 
 /// Options for [`lobatto_generalized_na_rate`].
@@ -237,8 +239,8 @@ pub struct GeneralizedNaRate {
     /// infinite without such a path.
     ///
     /// The rate becomes too large when this margin is small. For the model of the reference
-    /// with `beta = 6`, it is 0.5 % above the exact rate at a margin of 3.0, 8 % at 2.3 and
-    /// 20 % at 1.7. A margin below [`LEAST_DEPTH`] is refused.
+    /// with `beta = 6`, it is 2 % below the exact rate at a margin of 3.0, 4 % above it at
+    /// 2.3 and 13 % above it at 1.7. A margin below [`LEAST_DEPTH`] is refused.
     pub action_margin: f64,
     /// Largest [`BranchPath::residual`].
     pub residual: f64,

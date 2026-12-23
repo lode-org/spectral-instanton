@@ -112,7 +112,7 @@ fn rates_stay_smooth_up_to_a_low_barrier() {
 }
 
 /// The barrier is so low that the paths with nuclear flux are at its top. Their expansion
-/// is more than 24 % too large, and no other position of the surface helps.
+/// is more than 17 % too large, and no other position of the surface helps.
 #[test]
 fn a_barrier_that_is_too_low_is_refused() {
     let model = ZarotiadisDoubleHarmonic::paper_default();

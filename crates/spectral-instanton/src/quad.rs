@@ -507,6 +507,30 @@ mod tests {
     }
 
     #[test]
+    fn gauss_legendre_integrates_polynomials_below_degree_two_n() {
+        for n in [1usize, 8, 12, 16, 24] {
+            let rule = gauss_legendre_rule(n).unwrap();
+            for power in 0..2 * n {
+                let got: f64 = rule
+                    .nodes
+                    .iter()
+                    .zip(&rule.weights)
+                    .map(|(x, w)| w * x.powi(power as i32))
+                    .sum();
+                let exact = if power % 2 == 0 {
+                    2.0 / (power as f64 + 1.0)
+                } else {
+                    0.0
+                };
+                assert!(
+                    (got - exact).abs() < 1e-14,
+                    "n={n} power={power}: {got} against {exact}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn lobatto_bubbles_are_kinetically_orthonormal() {
         let p = 8;
         let gl = gauss_legendre_rule(p + 2).unwrap();

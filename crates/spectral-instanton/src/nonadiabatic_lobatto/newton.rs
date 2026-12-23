@@ -297,7 +297,11 @@ fn internal_modes(
 /// Iterate from `z` to a stationary path and leave it in `z`.
 ///
 /// The gradient always comes from the surfaces. The Hessian may be approximate,
-/// because it only proposes the step. `start` are the samples at `z` when the
+/// because it only proposes the step. With such a Hessian, the decrease of `|g|`
+/// over the predicted one stays below one however small the step is. So a ratio far
+/// below one does not mean that the step is too long, and the trust radius grows as
+/// in the routine HYBRD of MINPACK: after a ratio of at least 0.5, and after two
+/// steps in a row with a ratio of at least 0.1. `start` are the samples at `z` when the
 /// caller already has them. The rigid motions of the starting path stay the
 /// gauge of the iteration, and the final residual uses those of the final path.
 pub(super) fn find_stationary_path<A: DiscreteAction>(
@@ -315,6 +319,7 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
     let mut gauge = action.rigid_basis(z)?;
     let free = gauge.is_some();
     let (mut radius, largest_radius) = if free { (1.5, 8.0) } else { (4.0, 64.0) };
+    let mut good_steps = 0;
     let mut samples = match start {
         Some(samples) => samples,
         None => action.sample(z)?,
@@ -400,14 +405,19 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
                 );
             }
             if better {
-                if ratio > 0.75 && step.damping > 0.0 {
-                    radius = (2.0 * radius).min(largest_radius);
-                } else if ratio < 0.25 {
+                if ratio < 0.1 {
+                    good_steps = 0;
                     radius = 0.5 * step.length.min(radius);
+                } else {
+                    good_steps += 1;
+                    if ratio >= 0.5 || good_steps > 1 {
+                        radius = radius.max(2.0 * step.length).min(largest_radius);
+                    }
                 }
                 accepted = Some((trial, trial_samples, trial_state, trial_scaled));
                 break;
             }
+            good_steps = 0;
             radius = 0.25 * step.length.min(radius);
         }
         let Some((next, next_samples, next_state, next_scaled)) = accepted else {

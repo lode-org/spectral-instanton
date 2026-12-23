@@ -2,8 +2,10 @@
 
 use std::f64::consts::PI;
 
+use ndarray::{arr1, Array2};
+
 use super::mesh::{surface, weighted_square};
-use super::newton::DiscreteAction;
+use super::newton::{ActionGradient, DiscreteAction};
 use super::*;
 use crate::error::Gamma2Refusal;
 use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis};
@@ -750,6 +752,63 @@ fn passes_end_when_the_residual_does_not_fall() {
         6.466, 5.964, 4.585, 1.644, 1.243, 1.372, 2.638, 1.056, 1.105, 1.456, 1.53,
     ];
     assert_eq!(made(&waves), Some(11));
+}
+
+/// `S = c^2 / 2 - (tau - 1/2)^2 / 2`, with 2.2 times the curvature along `c` in the
+/// Hessian. A short step then lowers the gradient by 1 / 2.2 of what the Hessian
+/// predicts, and a step to the zero of the linear model by 0.7 of it.
+struct TooStiff {
+    gradients: usize,
+}
+
+impl DiscreteAction for TooStiff {
+    type Samples = ();
+
+    fn period(&self) -> f64 {
+        1.0
+    }
+
+    fn hbar(&self) -> f64 {
+        1.0
+    }
+
+    fn sample(&mut self, _: &[f64]) -> Result<(), SiError> {
+        self.gradients += 1;
+        Ok(())
+    }
+
+    fn gradient(&self, z: &[f64], (): &()) -> ActionGradient {
+        ActionGradient {
+            action: 0.5 * (z[0].powi(2) - (z[1] - 0.5).powi(2)),
+            gradient: vec![z[0], 0.5 - z[1]],
+            tau_magnitude: 0.5,
+        }
+    }
+
+    fn hessian(&mut self, _: &[f64], (): &()) -> Result<Array2<f64>, SiError> {
+        Ok(Array2::from_diag(&arr1(&[2.2, -1.0])))
+    }
+
+    fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
+        Ok(None)
+    }
+}
+
+/// The path starts 75 trust radii away. With a radius that keeps its size, it needs
+/// as many steps to come near.
+#[test]
+fn the_radius_grows_with_a_hessian_that_is_not_exact() {
+    let mut action = TooStiff { gradients: 0 };
+    let mut z = [300.0, 0.5];
+    let options = NewtonOptions {
+        tolerance: 1e-2,
+        max_iterations: 200,
+        min_split: 1e-4,
+        trace: None,
+    };
+    let path = find_stationary_path(&mut action, &mut z, None, &options).unwrap();
+    assert!(path.converged(), "residual {}", path.residual);
+    assert!(action.gradients <= 25, "{} gradients", action.gradients);
 }
 
 #[test]

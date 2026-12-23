@@ -1191,6 +1191,11 @@ pub fn set_uniform_two_grid(enabled: bool) {
     TWO_GRID_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// How often a uniform rate doubles its Hill grid when no cutoff fits below
+/// the Nyquist index. [`hill_grid`] starts from the bandwidth of the orbit, so
+/// a Hessian that asks for more than this is not smooth along it.
+const HILL_GRID_DOUBLINGS: u32 = 3;
+
 /// Measure the refined route's fluctuation Hessians on coarser nested grids
 /// and interpolate them in the cosine basis of the orbit. Off by default.
 static HILL_INTERPOLATION: std::sync::atomic::AtomicBool =
@@ -1395,8 +1400,8 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
     let orbit_forces = counter.gradient;
     let orbit_hvps = counter.hessian;
     let hill_start = std::time::Instant::now();
-    let nq = hill_grid(&inst.coeff, inst.k_count, d, masses, beta, tol)?;
-    let bordered = |w: &[f64]| {
+    let mut nq = hill_grid(&inst.coeff, inst.k_count, d, masses, beta, tol)?;
+    let bordered = |w: &[f64], nq: usize| {
         hill::hill_log_ratio_bordered(
             w,
             nq,
@@ -1410,11 +1415,6 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
             true,
         )
     };
-    // Nested grids n | nq: the Hessians of a grid are every (n/m)-th node of
-    // the next finer one, so a refinement measures only the new midpoints.
-    let mut measured_nodes = 0usize;
-    let mut interpolation_error = 0.0f64;
-    let mut chosen: Option<hill::HillRatio> = None;
     // The bordered Jacobian of the final orbit index measured Hessians at
     // τ_t = β t / (2m) on this orbit. Node j of an n-point Hill grid sits at
     // β j / n, so it is one of those when 2m j is a multiple of n.
@@ -1462,66 +1462,72 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
         }
         Ok((out, missing.len()))
     };
-    if HILL_INTERPOLATION.load(std::sync::atomic::Ordering::Relaxed) && nq >= 32 {
-        let accept = 0.25 * hill::ln_kappa_target();
-        let mut n = nq / 4;
-        let distinct: Vec<usize> = (0..=n / 2).collect();
-        let (mut fine, fresh) = node_hessians(&mut *pes, n, &distinct)?;
-        measured_nodes = fresh;
-        let interpolated = |samples: &[f64], m: usize| {
-            spectral::mass_weighted_full(
-                &spectral::interpolate_even_samples(samples, m, nq, d * d),
-                nq,
-                masses,
-            )
-        };
-        let every_other = |samples: &[f64]| -> Vec<f64> {
-            samples
-                .chunks(d * d)
-                .step_by(2)
-                .flatten()
-                .copied()
-                .collect()
-        };
-        let mut coarse_ratio = bordered(&interpolated(&every_other(&fine), n / 2))?;
-        while n < nq {
-            let fine_ratio = bordered(&interpolated(&fine, n))?;
-            let change = (fine_ratio.raw - coarse_ratio.raw).abs();
-            if change <= accept && fine_ratio.n_negative_kept == coarse_ratio.n_negative_kept {
-                interpolation_error = change;
-                chosen = Some(fine_ratio);
-                break;
+    let block = d * d;
+    let on_grid = |values: &[f64], n: usize, nq: usize| {
+        if n == nq {
+            spectral::mass_weighted_full(values, nq, masses)
+        } else {
+            let between = spectral::interpolate_even_samples(values, n, nq, block);
+            spectral::mass_weighted_full(&between, nq, masses)
+        }
+    };
+    // Nested grids n | nq: the Hessians of a grid are every (n/m)-th node of
+    // the next finer one, so a refinement measures only the new midpoints.
+    let interpolate = HILL_INTERPOLATION.load(std::sync::atomic::Ordering::Relaxed) && nq >= 32;
+    let accept = 0.25 * hill::ln_kappa_target();
+    let finest = nq << HILL_GRID_DOUBLINGS;
+    let mut n = if interpolate { nq / 4 } else { nq };
+    let half: Vec<usize> = (0..=n / 2).collect();
+    let (mut fine, mut measured_nodes) = node_hessians(&mut *pes, n, &half)?;
+    let mut coarser: Option<hill::HillRatio> = None;
+    let mut interpolation_error = 0.0_f64;
+    let ratio = loop {
+        let samples = on_grid(&fine, n, nq);
+        // Interpolated samples are compared with those of half as many nodes.
+        let pair = bordered(&samples, nq).and_then(|ratio| {
+            let before = if n == nq {
+                None
+            } else if coarser.is_some() {
+                coarser.take()
+            } else {
+                let every_other: Vec<f64> =
+                    fine.chunks(block).step_by(2).flatten().copied().collect();
+                Some(bordered(&on_grid(&every_other, n / 2, nq), nq)?)
+            };
+            Ok((ratio, before))
+        });
+        match pair {
+            Ok((ratio, None)) => break ratio,
+            Ok((ratio, Some(before))) => {
+                let change = (ratio.raw - before.raw).abs();
+                if change <= accept && ratio.n_negative_kept == before.n_negative_kept {
+                    interpolation_error = change;
+                    break ratio;
+                }
+                coarser = Some(ratio);
             }
-            // Measure only the midpoints of the finer grid and interleave
-            // them with the Hessians already taken.
-            let odd: Vec<usize> = (1..n).step_by(2).collect();
-            let (mids, fresh) = node_hessians(&mut *pes, 2 * n, &odd)?;
-            measured_nodes += fresh;
-            let block = d * d;
-            let mut merged = Vec::with_capacity((n + 1) * block);
-            for j in 0..=n {
-                if j % 2 == 0 {
-                    merged.extend_from_slice(&fine[(j / 2) * block..(j / 2 + 1) * block]);
-                } else {
-                    merged.extend_from_slice(&mids[(j / 2) * block..(j / 2 + 1) * block]);
+            // The cutoff needs modes that this grid does not resolve.
+            Err(SiError::Coarse(_)) if nq < finest => {
+                nq *= 2;
+                coarser = None;
+                if interpolate {
+                    continue;
                 }
             }
-            fine = merged;
-            coarse_ratio = fine_ratio;
-            n *= 2;
+            Err(error) => return Err(error),
         }
-        if chosen.is_none() {
-            chosen = Some(bordered(&spectral::mass_weighted_full(&fine, nq, masses))?);
+        // Measure only the midpoints and interleave them with the Hessians
+        // already taken.
+        let odd: Vec<usize> = (1..n).step_by(2).collect();
+        let (midpoints, fresh) = node_hessians(&mut *pes, 2 * n, &odd)?;
+        measured_nodes += fresh;
+        let mut merged = Vec::with_capacity((n + 1) * block);
+        for j in 0..=n {
+            let from = if j % 2 == 0 { &fine } else { &midpoints };
+            merged.extend_from_slice(&from[(j / 2) * block..(j / 2 + 1) * block]);
         }
-    }
-    let ratio = match chosen {
-        Some(ratio) => ratio,
-        None => {
-            let distinct: Vec<usize> = (0..=nq / 2).collect();
-            let (h_u, fresh) = node_hessians(&mut *pes, nq, &distinct)?;
-            measured_nodes = fresh;
-            bordered(&spectral::mass_weighted_full(&h_u, nq, masses))?
-        }
+        fine = merged;
+        n *= 2;
     };
     if std::env::var("SI_PROFILE_HILL").is_ok() {
         eprintln!(
@@ -2005,6 +2011,74 @@ mod tests {
         let evaluated = pes.evaluate(&saddle, 1, saddle.len(), 0);
         let energy = *evaluated.energy.first().expect("saddle energy");
         (pes, saddle, energy)
+    }
+
+    #[test]
+    fn a_hill_grid_that_resolves_no_cutoff_is_refined_in_place() {
+        let masses = crate::doublewell::coupled_masses();
+        let d = masses.len();
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut pes = crate::doublewell::CoupledWell::new(1.0);
+        let temperature = spectral::pre_codata_kelvin(50.5);
+        let beta = 1.0 / (KB_DEFAULT * temperature);
+        let rate = uniform_ln_kappa(&mut pes, &system, temperature).expect("rate");
+        let index_nodes = crate::galerkin::latest_orbit_hessians(&rate.coeff, rate.k_count, beta)
+            .map_or(0, |(m, _)| m + 1);
+        let mut determinant = |nq: usize| {
+            let half: Vec<usize> = (0..=nq / 2).collect();
+            let hessians = spectral::hessians_at_nodes(
+                &rate.coeff,
+                rate.k_count,
+                beta,
+                d,
+                &mut pes,
+                nq,
+                &half,
+            )
+            .expect("Hessians");
+            hill::hill_log_ratio_bordered(
+                &spectral::mass_weighted_full(&hessians, nq, &masses),
+                nq,
+                d,
+                beta,
+                &rate.coeff,
+                rate.k_count,
+                &masses,
+                1,
+                None,
+                true,
+            )
+        };
+        let first = hill_grid(
+            &rate.coeff,
+            rate.k_count,
+            d,
+            &masses,
+            beta,
+            action_tolerance(),
+        )
+        .expect("grid");
+        assert_eq!(rate.nodes, 4 * first);
+        for nodes in [first, 2 * first] {
+            let refused = determinant(nodes);
+            assert!(matches!(refused, Err(SiError::Coarse(_))), "{refused:?}");
+        }
+        // Every node is measured once: those of the refused grids and those
+        // of the orbit's index are on the accepted grid.
+        assert_eq!(index_nodes, 2 * rate.k_count + 1);
+        assert_eq!(
+            rate.products as usize,
+            (rate.nodes / 2 + 1 - index_nodes) * d
+        );
+        let finer = determinant(2 * rate.nodes).expect("determinant");
+        let gap = (finer.raw - rate.log_det).abs();
+        assert!(gap <= finer.third_order.abs() + rate.bar, "{gap:e}");
     }
 
     /// The core matrices of the orbits at 150 K and 100 K, 3,762 and 6,426

@@ -10,15 +10,16 @@ use std::path::{absolute, Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, ValueEnum};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use spectral_instanton::dft::AU_TIME_S;
 use spectral_instanton::units::KB_HARTREE;
 use spectral_instanton::{
     lobatto_golden_rule_path_rate, lobatto_golden_rule_surrogate_orbit, na_tst_and_wc_rate,
-    CrossingPoint, CurvatureSample, DiabaticPair, GpCurvaturePes, HillPolicy, LobattoGoldenOptions,
-    LobattoGoldenSeed, LobattoSurrogateOptions, NaTstWcRate, OrbitCurvature, PathCurvatureOptions,
-    PathPoint, Pes, Phase, ReactantWell, RefitPolicy, SiError, SurfaceCalls,
+    CrossingPoint, CurvatureLevel, CurvatureSample, DiabaticPair, GpCurvaturePes, HillPolicy,
+    LobattoGoldenOptions, LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed,
+    LobattoSurrogateOptions, NaTstWcRate, OrbitCurvature, PathCurvatureOptions, PathCurvatureRate,
+    PathHessians, PathPoint, Pes, Phase, ReactantWell, RefitPolicy, SiError, SurfaceCalls,
 };
 
 use crate::orca::{
@@ -170,6 +171,9 @@ pub struct LadderArgs {
 
 type Fit = GpCurvaturePes<OrcaSurface>;
 
+/// Results of one temperature by name.
+type Row = Map<String, Value>;
+
 /// A molecule with energies counted from the minimum of its triplet.
 struct Molecule {
     reactant: Anchor,
@@ -201,6 +205,90 @@ fn largest_gap(a: &[f64], b: &[f64]) -> f64 {
     a.iter()
         .zip(b)
         .fold(0.0, |gap: f64, (p, q)| gap.max((p - q).abs()))
+}
+
+/// Adds the fields of an object to a row.
+fn add(row: &mut Row, fields: Value) {
+    if let Value::Object(fields) = fields {
+        row.extend(fields);
+    }
+}
+
+/// A stationary path. Its nodes are listed from the hop to the turning point,
+/// first on the triplet and then on the singlet. Their times count from the hop,
+/// in atomic units.
+fn path_fields(orbit: &LobattoGoldenOrbit, period: f64) -> Value {
+    let [reactant, product] = [0, 1].map(|surface| {
+        let nodes = orbit.path(surface).into_iter();
+        nodes.unzip::<f64, Vec<f64>, Vec<_>, Vec<_>>()
+    });
+    json!({
+        "lobatto_action_hbar": orbit.action,
+        "hop_time_fraction": orbit.tau / period,
+        "residual": orbit.residual,
+        "residual_tolerance": orbit.tolerance,
+        "surrogate_passes": orbit.iterations,
+        "direct_iterations": orbit.direct_iterations,
+        "hop_bohr": orbit.hop,
+        "turning_points_bohr": [orbit.turning_reactant, orbit.turning_product],
+        "path_times_au": [reactant.0, product.0],
+        "path_bohr": [reactant.1, product.1],
+    })
+}
+
+/// Orders of the interpolated Hessian.
+fn level_fields(levels: &[CurvatureLevel]) -> Value {
+    levels
+        .iter()
+        .map(|level| {
+            json!({
+                "order": level.order,
+                "hessians": level.hessians,
+                "rate_s_inv": level.log_rate.map(|log_rate| per_second(log_rate.exp())),
+                "gradient_gap": level.gradient_gap,
+            })
+        })
+        .collect()
+}
+
+/// A rate and its terms. In atomic units, with the action `S` and the coupling
+/// `Delta` in hartree,
+/// ```text
+/// ln k = ln(2 pi) / 2 + 2 ln Delta - ln(-tau_curvature) / 2 + log_fluctuation
+///        - S - log_reactant_partition.
+/// ```
+fn rate_fields(rate: &LobattoGoldenRate) -> Value {
+    json!({
+        "lobatto_rate_s_inv": per_second(rate.rate),
+        "tau_curvature": rate.tau_curvature,
+        "log_fluctuation": rate.dtn.log_prefactor_ratio,
+        "log_reactant_partition": rate.log_partition,
+    })
+}
+
+/// Path and rate on a pair of surfaces with `hbar = 1`. Each result goes to `row`
+/// as soon as it is known, so the row of a path without a rate has the path.
+fn solve_pair<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &LobattoGoldenSeed,
+    options: &LobattoSurrogateOptions,
+    refinement: &PathCurvatureOptions,
+    hessians: &mut PathHessians<'_, R, P>,
+    row: &mut Row,
+) -> Result<PathCurvatureRate, SiError> {
+    let orbit = lobatto_golden_rule_surrogate_orbit(pair, seed, options, Some(&mut *hessians))?;
+    add(row, path_fields(&orbit, pair.period));
+    let path =
+        lobatto_golden_rule_path_rate(pair, &orbit, seed, &options.base, refinement, hessians)?;
+    add(row, rate_fields(&path.rate));
+    add(
+        row,
+        json!({
+            "curvature_levels": level_fields(&path.levels),
+            "curvature_converged": path.converged,
+        }),
+    );
+    Ok(path)
 }
 
 impl Molecule {
@@ -370,14 +458,15 @@ impl Molecule {
         calls
     }
 
-    /// Path and rate at one temperature.
+    /// Path and rate at one temperature, and the start of the next one. A
+    /// temperature that fails leaves in `row` what was found before.
     fn solve(
         &self,
         args: &LadderArgs,
         temperature: f64,
         start: &Start,
-    ) -> Result<(Value, Start), SiError> {
-        let before = self.calls();
+        row: &mut Row,
+    ) -> Result<Start, SiError> {
         let limits = self.limits(temperature)?;
         let beta = 1.0 / (KB_HARTREE * temperature);
         let elements = if temperature < 120.0 {
@@ -385,6 +474,16 @@ impl Molecule {
         } else {
             args.elements
         };
+        add(
+            row,
+            json!({
+                "lobatto_elements": [elements, elements],
+                "lobatto_degree": args.degree,
+                "na_tst_rate_s_inv": per_second(limits.na_tst_rate),
+                "wc_rate_s_inv": per_second(limits.wc_rate),
+                "wc_kappa": limits.kappa_wc,
+            }),
+        );
         // A gradient enters the gradient of the action times the mean duration of
         // an element. The largest of the many components has about three standard
         // errors.
@@ -423,73 +522,45 @@ impl Molecule {
             self.reactant.masses.clone(),
             beta,
         )?;
-        let mut hessians =
-            |_: &mut DiabaticPair<Fit, Fit>, points: &[PathPoint]| self.hessians(points);
-        let orbit =
-            lobatto_golden_rule_surrogate_orbit(&mut pair, &seed, &options, Some(&mut hessians))?;
         let refinement = PathCurvatureOptions {
             max_order: args.curvature_order,
             tolerance: args.curvature_tolerance,
         };
-        let path = lobatto_golden_rule_path_rate(
-            &mut pair,
-            &orbit,
-            &seed,
-            &options.base,
-            &refinement,
-            &mut hessians,
-        )?;
-
+        let mut hessians =
+            |_: &mut DiabaticPair<Fit, Fit>, points: &[PathPoint]| self.hessians(points);
+        let before = self.calls();
+        let solved = solve_pair(&mut pair, &seed, &options, &refinement, &mut hessians, row);
         let after = self.calls();
-        let levels: Vec<Value> = path
-            .levels
-            .iter()
-            .map(|level| {
-                json!({
-                    "order": level.order,
-                    "hessians": level.hessians,
-                    "rate_s_inv": level.log_rate.map(|log_rate| per_second(log_rate.exp())),
-                    "gradient_gap": level.gradient_gap,
-                })
-            })
-            .collect();
-        let row = json!({
-            "temperature_K": temperature,
-            "lobatto_elements": [elements, elements],
-            "lobatto_degree": args.degree,
-            "lobatto_rate_s_inv": per_second(path.rate.rate),
-            "lobatto_action_hbar": orbit.action,
-            "lobatto_kappa": path.rate.rate / limits.na_tst_rate,
-            "hop_time_fraction": orbit.tau / beta,
-            "residual": orbit.residual,
-            "residual_tolerance": orbit.tolerance,
-            "surrogate_passes": orbit.iterations,
-            "direct_iterations": orbit.direct_iterations,
-            "curvature_levels": levels,
-            "curvature_converged": path.converged,
-            "na_tst_rate_s_inv": per_second(limits.na_tst_rate),
-            "wc_rate_s_inv": per_second(limits.wc_rate),
-            "wc_kappa": limits.kappa_wc,
-            "orca_energy_grad_evals": after.gradients - before.gradients,
-            "orca_hessian_evals": after.hessians - before.hessians,
-            "gpridge_surrogate_hessians":
-                pair.reactant.stats.gp_hessians + pair.product.stats.gp_hessians,
-            "hop_bohr": orbit.hop,
-            "turning_points_bohr": [orbit.turning_reactant, orbit.turning_product],
-        });
-        let next = Start {
+        add(
+            row,
+            json!({
+                "orca_energy_grad_evals": after.gradients - before.gradients,
+                "orca_hessian_evals": after.hessians - before.hessians,
+                "gpridge_surrogate_hessians":
+                    pair.reactant.stats.gp_hessians + pair.product.stats.gp_hessians,
+            }),
+        );
+        let PathCurvatureRate {
+            rate, curvature, ..
+        } = solved?;
+        add(
+            row,
+            json!({ "lobatto_kappa": rate.rate / limits.na_tst_rate }),
+        );
+        let orbit = rate.orbit;
+        Ok(Start {
             hop: orbit.hop,
             split: (orbit.tau / beta).clamp(0.02, 0.98),
             turning_points: [orbit.turning_reactant, orbit.turning_product],
-            curvature: Some(path.curvature),
-        };
-        Ok((row, next))
+            curvature: Some(curvature),
+        })
     }
 }
 
 /// Solves the ladder of a reaction and writes `b3_<reaction>.json` after every
 /// temperature. The ladder goes on after a temperature that fails, and then ends
-/// with an error.
+/// with an error. The record has the results of such a temperature up to the
+/// failure and its reason.
 pub fn run(args: &LadderArgs, out_dir: &Path) -> Result<(), BenchError> {
     let (name, case) = (args.reaction.name(), args.reaction.case());
     let molecule = Molecule::load(args, &case)?;
@@ -520,8 +591,10 @@ pub fn run(args: &LadderArgs, out_dir: &Path) -> Result<(), BenchError> {
     let file = out_dir.join(format!("b3_{name}.json"));
     let (mut rows, mut failures) = (Vec::new(), Vec::new());
     for temperature in temperatures {
-        match molecule.solve(args, temperature, &start) {
-            Ok((row, next)) => {
+        let mut row = Row::new();
+        add(&mut row, json!({ "temperature_K": temperature }));
+        match molecule.solve(args, temperature, &start, &mut row) {
+            Ok(next) => {
                 eprintln!(
                     "{name} at {temperature} K: S/hbar = {}, k = {} s^-1",
                     row["lobatto_action_hbar"], row["lobatto_rate_s_inv"]
@@ -531,10 +604,8 @@ pub fn run(args: &LadderArgs, out_dir: &Path) -> Result<(), BenchError> {
             }
             Err(error) => {
                 eprintln!("{name} at {temperature} K failed: {error}");
-                failures.push(json!({
-                    "temperature_K": temperature,
-                    "reason": error.to_string(),
-                }));
+                add(&mut row, json!({ "reason": error.to_string() }));
+                failures.push(row);
             }
         }
         record["temperatures"] = json!(rows);
@@ -551,6 +622,99 @@ pub fn run(args: &LadderArgs, out_dir: &Path) -> Result<(), BenchError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surfaces::{model_surface, Count, Jet};
+
+    /// Two minima at `(-1, -1)` and `(-1, 1)`.
+    fn two_wells(x: &[f64]) -> Jet {
+        let (along, across) = (x[0] + 1.0, x[1] * x[1] - 1.0);
+        (
+            0.5 * along * along + 0.125 * across * across,
+            vec![along, 0.5 * across * x[1]],
+            vec![1.0, 0.0, 0.0, 1.5 * x[1] * x[1] - 0.5],
+        )
+    }
+
+    /// One minimum at `(1, 0)`, as high as the saddle between the two wells.
+    fn one_well(x: &[f64]) -> Jet {
+        let along = x[0] - 1.0;
+        (
+            0.5 * (along * along + x[1] * x[1]) + 0.125,
+            vec![along, x[1]],
+            vec![1.0, 0.0, 0.0, 1.0],
+        )
+    }
+
+    /// The path along `y = 0` at the inverse temperature `beta`.
+    fn symmetric_path(beta: f64, row: &mut Row) -> Result<PathCurvatureRate, SiError> {
+        let surface = |jet: fn(&[f64]) -> Jet| model_surface(jet, Count::default());
+        let mut pair = DiabaticPair::new(
+            surface(two_wells),
+            surface(one_well),
+            0.01,
+            1.0,
+            vec![1.0; 2],
+            beta,
+        )?;
+        let seed = LobattoGoldenSeed {
+            hop: vec![0.0, 0.0],
+            tau: 0.5 * beta,
+            reactant: vec![-1.0, 1.0],
+            reactant_energy_override: Some(0.0),
+            turning_reactant: Some(vec![-0.5, 0.0]),
+            turning_product: Some(vec![0.5, 0.0]),
+        };
+        let options = LobattoSurrogateOptions {
+            base: LobattoGoldenOptions {
+                newton_tolerance: 1e-8,
+                ..LobattoGoldenOptions::default()
+            },
+            ..LobattoSurrogateOptions::default()
+        };
+        let mut hessians = |_: &mut DiabaticPair<_, _>, points: &[PathPoint]| {
+            let sample = |point: &PathPoint| {
+                let jet = [two_wells, one_well][point.surface];
+                let (_, gradient, hessian) = jet(&point.coordinates);
+                CurvatureSample { gradient, hessian }
+            };
+            Ok(points.iter().map(sample).collect())
+        };
+        let refinement = PathCurvatureOptions::default();
+        solve_pair(&mut pair, &seed, &options, &refinement, &mut hessians, row)
+    }
+
+    #[test]
+    fn the_terms_of_a_row_add_up_to_its_rate() {
+        let mut row = Row::new();
+        symmetric_path(2.0, &mut row).unwrap();
+        let value = |name: &str| row[name].as_f64().unwrap();
+        let sum = 0.5 * std::f64::consts::TAU.ln() + 2.0 * 0.01_f64.ln()
+            - 0.5 * (-value("tau_curvature")).ln()
+            + value("log_fluctuation")
+            - value("lobatto_action_hbar")
+            - value("log_reactant_partition");
+        let log_rate = (value("lobatto_rate_s_inv") * AU_TIME_S).ln();
+        assert!((sum - log_rate).abs() < 1e-12, "{sum} and {log_rate}");
+        let last = row["curvature_levels"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["rate_s_inv"], row["lobatto_rate_s_inv"]);
+    }
+
+    #[test]
+    fn a_path_without_a_rate_stays_in_its_row() {
+        let mut row = Row::new();
+        let error = symmetric_path(6.0, &mut row).unwrap_err().to_string();
+        let unstable = "golden_rule_refusal:orbit_index:even=1:odd=0";
+        assert!(error.starts_with(unstable), "{error}");
+        assert!(!row.contains_key("lobatto_rate_s_inv"));
+        for surface in 0..2 {
+            let times = row["path_times_au"][surface].as_array().unwrap();
+            let nodes = row["path_bohr"][surface].as_array().unwrap();
+            assert!(!nodes.is_empty() && nodes.len() == times.len());
+            for node in nodes {
+                let across = node[1].as_f64().unwrap();
+                assert!(across.abs() < 1e-12, "{across}");
+            }
+        }
+    }
 
     #[test]
     fn reactions_keep_their_names() {

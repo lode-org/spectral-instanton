@@ -1,5 +1,10 @@
 //! Born--Oppenheimer instanton on the lower adiabatic surface.
 //!
+//! The rate is that of the instanton on one surface (Miller, J. Chem. Phys. 62, 1899
+//! (1975), doi:10.1063/1.430676), here on a discretized ring (Richardson and Althorpe,
+//! J. Chem. Phys. 131, 214106 (2009), doi:10.1063/1.3267318). Richardson, J. Chem. Phys.
+//! 144, 114106 (2016), doi:10.1063/1.4943866, derives it from first principles.
+//!
 //! The instanton of a symmetric barrier runs from one turning point to the other
 //! and back. It is even around a turning point and odd around the barrier top, so
 //! a quarter of the period determines it. Among the paths with this symmetry the

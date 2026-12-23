@@ -4,7 +4,9 @@ use rgsafemath_core::log_sinh_positive;
 
 use super::{ZarotiadisDoubleHarmonic, PI};
 
-/// Classical Marcus theory `k_Marcus Z_R` for the symmetric double-harmonic model.
+/// Classical Marcus theory `k_Marcus Z_R` for the symmetric double-harmonic model, with the
+/// activation energy `lambda / 4` (Marcus, J. Chem. Phys. 24, 966 (1956),
+/// doi:10.1063/1.1742723).
 ///
 /// With `Z_R^cl = 1 / (beta hbar omega)` and `k_Marcus = (Delta^2 / hbar) sqrt(pi beta / lambda) exp(-beta lambda / 4)`:
 /// `k_Marcus Z_R = (Delta^2 / (beta hbar^2 omega)) sqrt(pi beta / lambda) exp(-beta lambda / 4)`.
@@ -18,7 +20,8 @@ pub fn marcus_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64) -> f64 {
 }
 
 /// Classical Eyring transition-state theory `k_Eyring Z_R = (1 / (2 pi beta hbar)) exp(-beta V_ad^ddagger)`
-/// on the lower adiabatic surface `E_-(x) = V_bar(x) - sqrt(dV(x)^2 + Delta^2)`.
+/// on the lower adiabatic surface `E_-(x) = V_bar(x) - sqrt(dV(x)^2 + Delta^2)`
+/// (Eyring, J. Chem. Phys. 3, 107 (1935), doi:10.1063/1.1749604).
 /// Returns `None` when the adiabatic barrier vanishes (`Delta >= m omega^2 x0^2` or `V_ad^ddagger <= 0`).
 pub fn eyring_tst_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64) -> Option<f64> {
     let k = model.mass * model.omega * model.omega;

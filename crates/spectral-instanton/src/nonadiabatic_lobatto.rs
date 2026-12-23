@@ -380,7 +380,22 @@ fn limit_pass(from: &[f64], to: &mut [f64], reach: f64, period: f64, min_split: 
 /// the true gradient. If the passes stall above the tolerance, Newton iterations
 /// with true gradients finish the path. Their matrix uses `initial_curvature`,
 /// else six Hessians from `hessians`, else the fit.
+///
+/// The surfaces are left in [`Phase::Saddle`], the phase of a new surface, also
+/// after a refusal. In every other phase a learning surface may answer a Hessian
+/// from its fit.
 pub fn lobatto_golden_rule_surrogate_orbit<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &LobattoGoldenSeed,
+    options: &LobattoSurrogateOptions,
+    hessians: Option<&mut PathHessians<'_, R, P>>,
+) -> Result<LobattoGoldenOrbit, SiError> {
+    let orbit = surrogate_orbit(pair, seed, options, hessians);
+    set_phase(pair, Phase::Saddle);
+    orbit
+}
+
+fn surrogate_orbit<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     seed: &LobattoGoldenSeed,
     options: &LobattoSurrogateOptions,
@@ -467,6 +482,7 @@ pub fn lobatto_golden_rule_surrogate_orbit<R: Pes, P: Pes>(
                     None,
                     hessians,
                 )?;
+                set_phase(action.pair, Phase::Orbit);
                 action.calls.hessians += curvature.hessians();
                 sampled = curvature;
                 Curvature::Path(&sampled)

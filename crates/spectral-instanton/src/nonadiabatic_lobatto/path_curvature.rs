@@ -21,7 +21,7 @@
 use super::dense::combination;
 use super::mesh::{surface, surface_hessians, weighted_square, OrbitSamples, PanelMesh, SurfaceCalls};
 use super::{
-    lobatto_golden_rule_prefactor, positive, LobattoGoldenOptions, LobattoGoldenOrbit,
+    lobatto_golden_rule_prefactor, positive, set_phase, LobattoGoldenOptions, LobattoGoldenOrbit,
     LobattoGoldenRate, LobattoGoldenSeed,
 };
 use crate::error::{GoldenRefusal, SiError};
@@ -290,7 +290,7 @@ pub(super) fn nodal_hessians<R: Pes, P: Pes>(
             surface(pair, alpha).set_phase(Phase::Surrogate);
             let mut fit = SurfaceCalls::default();
             let answer = surface_hessians(surface(pair, alpha), &points, d, &mut fit);
-            surface(pair, alpha).set_phase(Phase::Orbit);
+            surface(pair, alpha).set_phase(Phase::Saddle);
             (path_gradients(mesh, samples, alpha, nodes)?, answer?.2)
         }
         Curvature::Path(sampled) => {
@@ -380,6 +380,8 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
         );
         expected.extend(path_gradients(mesh, samples, alpha, &nodes)?);
     }
+    // `hessians` may ask the surfaces of the pair.
+    set_phase(pair, Phase::Saddle);
     let sampled = hessians(pair, &points)?;
     let valid = sampled.len() == points.len()
         && sampled.iter().all(|sample| {

@@ -5129,6 +5129,21 @@ mod coalescing_and_translation_tail_tests {
             short.modes
         );
 
+        // Each channel carries one harmonic `h`. Three of `±h` never add up to
+        // zero, so the third-order diagram of the channels vanishes. What is
+        // computed is rounding of either sign, which is also the sign of the
+        // charge: only its magnitude can be compared.
+        let hat = fft_axis0(&samples, nq, inner).expect("harmonics");
+        let mean: Vec<f64> = blk_c(&hat, 0, inner).iter().map(|z| z.re).collect();
+        let (omega, rot) = linalg::eigh(&sym_real(&mean, inner), inner).expect("mean curvatures");
+        let (_, shell, _) = vertex_shell(&hat, nq, inner);
+        let diagram = third_order(&hat, nq, &omega, &rot, beta, short.modes, shell);
+        assert!(
+            diagram.abs() <= f64::EPSILON * short.coupling.abs(),
+            "diagram {diagram:e} beside the pair sum {:e}",
+            short.coupling
+        );
+
         for noise in [0.0, 1.0e-17, -1.0e-17] {
             let (w, coeff, masses, k_count, beta) = triatomic_orbit_fixture(nq, noise);
             let free =
@@ -5138,7 +5153,7 @@ mod coalescing_and_translation_tail_tests {
             for (name, got, want) in [
                 ("tail", free.tail, short.tail),
                 ("coupling", free.coupling, short.coupling),
-                ("charge", free.third_order, short.third_order),
+                ("charge", free.third_order.abs(), short.third_order.abs()),
             ] {
                 assert!(
                     (got - want).abs() <= 1.0e-12,

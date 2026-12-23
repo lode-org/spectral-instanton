@@ -1,0 +1,1 @@
+`LobattoGoldenOptions::newton_tolerance` above 0.1 is refused with `GoldenRefusal::NewtonTolerance`, and the rounding error of the gradient raises the tolerance up to 0.1 only. The elements of the determinant are split until the phase of the stiffest mode is below `p - 1` for degree `p`, also when `dtn_max_phase` is larger.

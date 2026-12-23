@@ -1,0 +1,1 @@
+The fields of `LobattoGoldenOrbit` are private, and methods with the same names read them. `lobatto_golden_rule_prefactor` and `lobatto_golden_rule_path_rate` refuse a path of a pair with other masses, another period, another `hbar` or other surfaces, where they gave a wrong rate. The comparison takes two energies with gradients per surface.

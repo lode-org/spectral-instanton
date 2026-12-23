@@ -53,20 +53,21 @@ use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::pes::{Pes, Phase};
 
-use dtn::two_panel_determinant;
+use dtn::{two_panel_determinant, SweepMesh};
 use mesh::{
-    assemble_hessian, split_allowed, total_time_curvature, LobattoAction, OrbitSamples, PanelMesh,
+    assemble_hessian, split_allowed, surface, surface_gradients, total_time_curvature,
+    LobattoAction, OrbitSamples, PanelMesh,
 };
-use newton::{find_stationary_path, NewtonOptions, StationaryPath};
-use partition::{log_unnormalized_rate, reactant_factor};
-use path_curvature::{orbit_hessians, sample_path_curvature};
+use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
+use partition::{log_unnormalized_rate, reactant_factor, ReactantFactor};
+use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub use mesh::SurfaceCalls;
-pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantWell};
+pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantCheck, ReactantWell};
 pub use path_curvature::{
-    lobatto_golden_rule_path_rate, Curvature, CurvatureLevel, CurvatureSample, OrbitCurvature,
-    PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
+    lobatto_golden_rule_path_rate, Curvature, CurvatureLevel, CurvatureSample, HessianSource,
+    OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
 };
 pub use ring::{rpi_golden_rule_rate, RpiGoldenRate};
 
@@ -84,7 +85,8 @@ pub struct LobattoGoldenOptions {
     /// Largest accepted component of the gradient of `S / hbar` by the path
     /// coordinates and by `tau / (beta hbar)`, without the rigid motions of a
     /// free molecule. It is raised to the rounding error of that gradient when
-    /// it is smaller.
+    /// it is smaller. Neither is accepted above 0.1, where the energies of the
+    /// surfaces differ by a tenth of `k_B T` at the hop.
     pub newton_tolerance: f64,
     pub max_iterations: usize,
     /// The coordinates are Cartesian and the surfaces do not change under
@@ -94,10 +96,13 @@ pub struct LobattoGoldenOptions {
     pub spin_degeneracy_reactant: f64,
     /// Row-major Hessian of the reactant surface at the reactant minimum.
     pub reactant_hessian_override: Option<Vec<f64>>,
+    /// How the reactant geometry of the seed is shown to be the minimum.
+    pub reactant_check: ReactantCheck,
     /// Smallest duration on either surface as a fraction of `beta hbar`.
     pub min_split: f64,
     /// Largest `omega |h|` of an element of the determinant. The elements of the
-    /// path are split until the stiffest mode of the panel is below it.
+    /// path are split until the stiffest mode of the panel is below it, and below
+    /// `p - 1` for elements of degree `p`, which do not resolve more.
     pub dtn_max_phase: f64,
     /// Degree of the elements of the determinant. `None` takes the degree of
     /// the path, and at least 8.
@@ -116,6 +121,7 @@ impl Default for LobattoGoldenOptions {
             free_cartesian: false,
             spin_degeneracy_reactant: 1.0,
             reactant_hessian_override: None,
+            reactant_check: ReactantCheck::Surface,
             min_split: 1e-8,
             dtn_max_phase: 2.5,
             dtn_degree: None,
@@ -129,7 +135,7 @@ fn positive(value: f64) -> bool {
 
 impl LobattoGoldenOptions {
     fn validate(&self) -> Result<(), SiError> {
-        if !positive(self.newton_tolerance) {
+        if !(positive(self.newton_tolerance) && self.newton_tolerance <= LARGEST_TOLERANCE) {
             return Err(SiError::golden(GoldenRefusal::NewtonTolerance));
         }
         if !(positive(self.min_split) && self.min_split < 0.5 && positive(self.dtn_max_phase)) {
@@ -181,7 +187,8 @@ pub struct LobattoSurrogateOptions {
     /// passes, if these have not converged. Zero turns them off.
     pub direct_iterations: usize,
     /// Hessians along a nearby path, for example at the previous temperature,
-    /// for the Newton matrix of those iterations.
+    /// for the Newton matrix of those iterations. They only propose the steps, so
+    /// the distance of that path is not checked.
     pub initial_curvature: Option<OrbitCurvature>,
 }
 
@@ -223,10 +230,10 @@ pub struct LobattoGoldenSeed {
     /// Time on the reactant surface. It is negative or above `beta hbar` in the
     /// inverted regime.
     pub tau: f64,
-    /// Geometry of the reactant minimum.
+    /// Geometry of the reactant minimum, see [`ReactantCheck`].
     pub reactant: Vec<f64>,
     /// Energy of the reactant minimum. Without it the surface is evaluated at
-    /// `reactant`, which then has to be the minimum.
+    /// `reactant`.
     pub reactant_energy_override: Option<f64>,
     /// Turning point on the reactant surface, the hop when it is `None`.
     pub turning_reactant: Option<Vec<f64>>,
@@ -234,50 +241,102 @@ pub struct LobattoGoldenSeed {
     pub turning_product: Option<Vec<f64>>,
 }
 
-/// A stationary path.
+/// Largest difference between a pair and the surfaces that a path was found on: of
+/// an energy over `k_B T`, and of a component of the gradient over the largest one
+/// along the path. An energy that is off by it changes `S / hbar` by at most 0.01.
+const SAME_SURFACE: f64 = 0.01;
+
+/// A stationary path, with the surfaces along it and the masses and units of its
+/// pair.
 #[derive(Debug, Clone)]
 pub struct LobattoGoldenOrbit {
-    /// Coefficients of the path, then `tau`.
-    pub dofs: Vec<f64>,
-    /// Action `S` of the whole period.
-    pub action: f64,
-    /// Time on the reactant surface.
-    pub tau: f64,
-    pub hop: Vec<f64>,
-    pub turning_reactant: Vec<f64>,
-    pub turning_product: Vec<f64>,
-    /// Largest component of the scaled gradient, see
-    /// [`LobattoGoldenOptions::newton_tolerance`].
-    pub residual: f64,
-    /// Tolerance that the residual meets.
-    pub tolerance: f64,
-    /// Newton iterations, or passes on a fit.
-    pub iterations: usize,
-    /// Newton iterations with true gradients after the passes on a fit.
-    pub direct_iterations: usize,
-    pub calls: SurfaceCalls,
+    dofs: Vec<f64>,
+    action: f64,
+    residual: f64,
+    tolerance: f64,
+    iterations: usize,
+    direct_iterations: usize,
+    calls: SurfaceCalls,
+    masses: Vec<f64>,
+    hbar: f64,
     period: f64,
     mesh: PanelMesh,
     samples: OrbitSamples,
 }
 
 impl LobattoGoldenOrbit {
+    /// Coefficients of the path, then `tau`.
+    pub fn dofs(&self) -> &[f64] {
+        &self.dofs
+    }
+
+    /// Action `S` of the whole period.
+    pub fn action(&self) -> f64 {
+        self.action
+    }
+
+    /// Time on the reactant surface.
+    pub fn tau(&self) -> f64 {
+        self.dofs[self.mesh.layout.n_coord]
+    }
+
+    /// Geometry of the hop.
+    pub fn hop(&self) -> &[f64] {
+        &self.dofs[..self.mesh.layout.dim]
+    }
+
+    /// Turning point on the reactant surface.
+    pub fn turning_reactant(&self) -> &[f64] {
+        self.mesh.turning_point(&self.dofs, 0)
+    }
+
+    /// Turning point on the product surface.
+    pub fn turning_product(&self) -> &[f64] {
+        self.mesh.turning_point(&self.dofs, 1)
+    }
+
+    /// Largest component of the scaled gradient, see
+    /// [`LobattoGoldenOptions::newton_tolerance`].
+    pub fn residual(&self) -> f64 {
+        self.residual
+    }
+
+    /// Tolerance that the residual meets.
+    pub fn tolerance(&self) -> f64 {
+        self.tolerance
+    }
+
+    /// Newton iterations, or passes on a fit.
+    pub fn iterations(&self) -> usize {
+        self.iterations
+    }
+
+    /// Newton iterations with true gradients after the passes on a fit.
+    pub fn direct_iterations(&self) -> usize {
+        self.direct_iterations
+    }
+
+    /// Calls for the path.
+    pub fn calls(&self) -> SurfaceCalls {
+        self.calls
+    }
+
     /// Times from the hop and coordinates at the quadrature nodes of one panel,
     /// `0` for the reactant and `1` for the product.
     pub fn path(&self, alpha: usize) -> Vec<(f64, Vec<f64>)> {
         self.mesh
             .times(&self.dofs, self.period, alpha)
             .into_iter()
-            .zip(self.samples[alpha].x.chunks_exact(self.hop.len()))
+            .zip(self.samples[alpha].x.chunks_exact(self.mesh.layout.dim))
             .map(|(time, x)| (time, x.to_vec()))
             .collect()
     }
 
     /// Orbit of a converged path, or the refusal of one that is not.
-    fn new(
+    fn new<R, P>(
+        pair: &DiabaticPair<R, P>,
         mesh: PanelMesh,
         z: Vec<f64>,
-        period: f64,
         path: StationaryPath<OrbitSamples>,
         calls: SurfaceCalls,
     ) -> Result<Self, SiError> {
@@ -286,25 +345,74 @@ impl LobattoGoldenOrbit {
         }
         Ok(Self {
             action: path.action,
-            tau: z[mesh.layout.n_coord],
-            hop: z[..mesh.layout.dim].to_vec(),
-            turning_reactant: mesh.turning_point(&z, 0).to_vec(),
-            turning_product: mesh.turning_point(&z, 1).to_vec(),
             residual: path.residual,
             tolerance: path.tolerance,
             iterations: path.iterations,
             direct_iterations: 0,
             calls,
             dofs: z,
-            period,
+            masses: pair.masses.clone(),
+            hbar: pair.hbar,
+            period: pair.period,
             mesh,
             samples: path.samples,
         })
+    }
+
+    /// Largest component of the gradient along the path.
+    fn steepest(&self) -> f64 {
+        self.samples
+            .iter()
+            .flat_map(|panel| &panel.gradient)
+            .fold(0.0, |largest, value| largest.max(value.abs()))
+    }
+
+    /// Refuse a pair that the path was not found on.
+    ///
+    /// Each surface is asked for the energy and the gradient at the two ends of its
+    /// panel, in the phase it is in.
+    fn require_pair<R: Pes, P: Pes>(
+        &self,
+        pair: &mut DiabaticPair<R, P>,
+        calls: &mut SurfaceCalls,
+    ) -> Result<(), SiError> {
+        if pair.masses != self.masses || (pair.period, pair.hbar) != (self.period, self.hbar) {
+            return Err(SiError::value(
+                "the path belongs to a pair with other masses, another period or another hbar",
+            ));
+        }
+        let d = self.masses.len();
+        let largest_gap = |a: &[f64], b: &[f64]| {
+            a.iter()
+                .zip(b)
+                .fold(0.0_f64, |gap, (a, b)| gap.max((a - b).abs()))
+        };
+        let (mut energy_gap, mut gradient_gap) = (0.0_f64, 0.0_f64);
+        for (alpha, panel) in self.samples.iter().enumerate() {
+            let last = panel.energy.len() - 1;
+            let ends = |rows: &[f64], width: usize| -> Vec<f64> {
+                [&rows[..width], &rows[last * width..]].concat()
+            };
+            let (energy, gradient) =
+                surface_gradients(surface(pair, alpha), &ends(&panel.x, d), d, calls)?;
+            energy_gap = energy_gap.max(largest_gap(&energy, &ends(&panel.energy, 1)));
+            gradient_gap = gradient_gap.max(largest_gap(&gradient, &ends(&panel.gradient, d)));
+        }
+        let (thermal, steepest) = (self.hbar / self.period, self.steepest());
+        if energy_gap <= SAME_SURFACE * thermal && gradient_gap <= SAME_SURFACE * steepest {
+            return Ok(());
+        }
+        Err(SiError::value(format!(
+            "the path belongs to other surfaces: at its ends an energy differs by {energy_gap:.3e}, with \
+             k_B T = {thermal:.3e}, and a component of the gradient by {gradient_gap:.3e}, where the \
+             largest one along the path is {steepest:.3e}"
+        )))
     }
 }
 
 /// Golden-rule rate of a stationary path.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LobattoGoldenRate {
     pub orbit: LobattoGoldenOrbit,
     pub rate: f64,
@@ -317,8 +425,15 @@ pub struct LobattoGoldenRate {
     pub tau_curvature: f64,
     /// `ln Z_R` with the same factors left out.
     pub log_partition: f64,
+    /// Energy of the reactant geometry above the harmonic minimum, over `k_B T`. With
+    /// the energy of that minimum `ln k` would be smaller by this number. `None` with
+    /// [`ReactantCheck::OtherSurface`].
+    pub reactant_offset: Option<f64>,
     pub dtn: DtnTwoPanelResult,
-    /// Calls for the path, the determinant and the reactant.
+    /// Source of the Hessians along the path on the reactant and on the product.
+    pub hessian_source: [HessianSource; 2],
+    /// Evaluations for the path, the determinant and the reactant. Hessians that the
+    /// caller brings along with [`Curvature::Path`] are not among them.
     pub calls: SurfaceCalls,
 }
 
@@ -350,7 +465,7 @@ pub fn lobatto_golden_rule_orbit<R: Pes, P: Pes>(
     };
     let path = find_stationary_path(&mut action, &mut z, None, &options.newton())?;
     let calls = action.calls;
-    LobattoGoldenOrbit::new(mesh, z, period, path, calls)
+    LobattoGoldenOrbit::new(pair, mesh, z, path, calls)
 }
 
 /// Shorten the change of one pass to `reach` in every coordinate and to a third
@@ -382,6 +497,10 @@ fn limit_pass(from: &[f64], to: &mut [f64], reach: f64, period: f64, min_split: 
 /// with true gradients finish the path. Their matrix uses `initial_curvature`,
 /// else six Hessians from `hessians`, else the fit.
 ///
+/// Laude, Calderini, Tew and Richardson, Faraday Discuss. 212, 237 (2018),
+/// doi:10.1039/c8fd00085a, find an instanton on a Gaussian process that learns along the
+/// path. Their process also learns Hessians, and its own path is the result.
+///
 /// The surfaces are left in [`Phase::Saddle`], the phase of a new surface, also
 /// after a refusal. In every other phase a learning surface may answer a Hessian
 /// from its fit.
@@ -405,6 +524,9 @@ fn surrogate_orbit<R: Pes, P: Pes>(
     options.validate()?;
     let base = &options.base;
     let mesh = base.mesh(pair.masses.len())?;
+    if let Some(curvature) = &options.initial_curvature {
+        curvature.require_dimension(mesh.layout.dim)?;
+    }
     let period = pair.period;
     let mut z = mesh.seed(seed, period, base.min_split)?;
     let sampled;
@@ -433,10 +555,8 @@ fn surrogate_orbit<R: Pes, P: Pes>(
     let (mut passes, mut stalled) = (0, 0);
     while !best.converged() && passes < options.max_surrogate_passes && stalled < 3 {
         set_phase(action.pair, Phase::Surrogate);
-        let calls = action.calls;
         let mut next = z.clone();
         let solved = find_stationary_path(&mut action, &mut next, None, &fit);
-        action.calls = calls;
         set_phase(action.pair, Phase::Orbit);
         if let Err(error) = solved {
             if direct.trace.is_some() {
@@ -498,12 +618,20 @@ fn surrogate_orbit<R: Pes, P: Pes>(
         direct_iterations = best.iterations;
     }
     let calls = action.calls;
-    let mut orbit = LobattoGoldenOrbit::new(mesh, z, period, best, calls)?;
+    let mut orbit = LobattoGoldenOrbit::new(pair, mesh, z, best, calls)?;
     (orbit.iterations, orbit.direct_iterations) = (passes, direct_iterations);
     Ok(orbit)
 }
 
 /// Rate of a stationary path with surface Hessians from `curvature`.
+///
+/// The path has to belong to `pair`. The masses, the period and `hbar` have to be
+/// those of the pair it was found on, and each surface is asked for its energy and
+/// gradient at the hop side and at the turning point of its panel. An energy that
+/// differs by more than 0.01 `k_B T`, or a gradient by more than 0.01 of the largest
+/// component along the path, is refused. With [`Curvature::Surrogate`] and
+/// [`Curvature::Path`] the surfaces are in [`Phase::Saddle`] for this check and for
+/// the reactant, and stay in it.
 ///
 /// Refused with [`GoldenRefusal::OrbitIndex`] when a fluctuation at fixed `tau`
 /// is unstable, and with [`GoldenRefusal::NonMaximumCurvature`] when the action
@@ -521,55 +649,108 @@ pub fn lobatto_golden_rule_prefactor<R: Pes, P: Pes>(
     curvature: Curvature<'_>,
 ) -> Result<LobattoGoldenRate, SiError> {
     options.validate()?;
-    if pair.period != orbit.period {
-        return Err(SiError::value(
-            "the path belongs to a pair with another period",
-        ));
+    if !matches!(curvature, Curvature::Surface) {
+        set_phase(pair, Phase::Saddle);
     }
-    let (mesh, z, samples) = (&orbit.mesh, &orbit.dofs, &orbit.samples);
-    let free = options.free_cartesian;
     let mut calls = orbit.calls;
-    let hessians = orbit_hessians(pair, mesh, z, samples, curvature, free, &mut calls)?;
-    let dtn = two_panel_determinant(
-        pair, mesh, z, samples, options, curvature, &hessians, &mut calls,
-    )?;
-    let rigid = free
-        .then(|| mesh.rigid_basis(z, &pair.masses))
-        .transpose()?;
-    let second = assemble_hessian(&pair.masses, pair.period, mesh, z, samples, &hessians);
-    let tau_curvature = total_time_curvature(&second, rigid.as_ref())?;
-    let (log_partition, reactant_modes) = reactant_factor(
-        pair,
-        seed,
-        free,
-        options.spin_degeneracy_reactant,
-        options.reactant_hessian_override.as_deref(),
-        &mut calls,
-    )?;
-    if dtn.rigid_modes != reactant_modes {
-        return Err(SiError::value(
-            "the hop and the reactant minimum have different rigid motions",
-        ));
+    orbit.require_pair(pair, &mut calls)?;
+    if let Curvature::Path(sampled) = curvature {
+        sampled.require_path(&orbit.mesh, &orbit.dofs, &pair.masses, pair.period)?;
     }
-    let log_rate_times_zr = log_unnormalized_rate(
-        pair,
-        &orbit.hop,
-        orbit.action,
-        tau_curvature,
-        dtn.log_prefactor_ratio,
-    )?;
-    let log_rate = log_rate_times_zr - log_partition;
-    Ok(LobattoGoldenRate {
-        orbit: orbit.clone(),
-        rate: log_rate.exp(),
-        log_rate,
-        rate_times_zr: log_rate_times_zr.exp(),
-        log_rate_times_zr,
-        tau_curvature,
-        log_partition,
-        dtn,
-        calls,
-    })
+    prefactor(pair, orbit, seed, options, curvature, calls)
+}
+
+/// Rate of a path that belongs to `pair`, with `calls` before the first Hessian.
+fn prefactor<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    orbit: &LobattoGoldenOrbit,
+    seed: &LobattoGoldenSeed,
+    options: &LobattoGoldenOptions,
+    curvature: Curvature<'_>,
+    mut calls: SurfaceCalls,
+) -> Result<LobattoGoldenRate, SiError> {
+    // A learning surface learns the reactant, so its fit answers the path first.
+    let factor = PathFactor::new(pair, orbit, options, curvature, &mut calls)?;
+    let reactant = reactant_factor(pair, seed, options, &mut calls)?;
+    factor.rate(pair, orbit, reactant, calls)
+}
+
+/// What the Hessians along a path contribute to its rate.
+struct PathFactor {
+    dtn: DtnTwoPanelResult,
+    tau_curvature: f64,
+    hessian_source: [HessianSource; 2],
+}
+
+impl PathFactor {
+    fn new<R: Pes, P: Pes>(
+        pair: &mut DiabaticPair<R, P>,
+        orbit: &LobattoGoldenOrbit,
+        options: &LobattoGoldenOptions,
+        curvature: Curvature<'_>,
+        calls: &mut SurfaceCalls,
+    ) -> Result<Self, SiError> {
+        let (mesh, z, samples) = (&orbit.mesh, &orbit.dofs, &orbit.samples);
+        let free = options.free_cartesian;
+        let hessian_source = hessian_sources(pair, curvature);
+        let hessians = orbit_hessians(pair, mesh, z, samples, curvature, free, calls)?;
+        let sweep = SweepMesh::new(
+            mesh.layout.elements,
+            mesh.half_durations(z, pair.period),
+            &pair.masses,
+            &hessians,
+            mesh.layout.degree,
+            options,
+        )?;
+        let dtn = two_panel_determinant(
+            pair, mesh, z, samples, &sweep, free, curvature, &hessians, calls,
+        )?;
+        let rigid = free
+            .then(|| mesh.rigid_basis(z, &pair.masses))
+            .transpose()?;
+        let second = assemble_hessian(&pair.masses, pair.period, mesh, z, samples, &hessians);
+        Ok(Self {
+            dtn,
+            tau_curvature: total_time_curvature(&second, rigid.as_ref())?,
+            hessian_source,
+        })
+    }
+
+    /// Rate of the path with the partition function of the reactant.
+    fn rate<R: Pes, P: Pes>(
+        self,
+        pair: &mut DiabaticPair<R, P>,
+        orbit: &LobattoGoldenOrbit,
+        reactant: ReactantFactor,
+        calls: SurfaceCalls,
+    ) -> Result<LobattoGoldenRate, SiError> {
+        if self.dtn.rigid_modes != reactant.modes {
+            return Err(SiError::value(
+                "the hop and the reactant minimum have different rigid motions",
+            ));
+        }
+        let log_rate_times_zr = log_unnormalized_rate(
+            pair,
+            orbit.hop(),
+            orbit.action,
+            self.tau_curvature,
+            self.dtn.log_prefactor_ratio,
+        )?;
+        let log_rate = log_rate_times_zr - reactant.log_partition;
+        Ok(LobattoGoldenRate {
+            orbit: orbit.clone(),
+            rate: log_rate.exp(),
+            log_rate,
+            rate_times_zr: log_rate_times_zr.exp(),
+            log_rate_times_zr,
+            tau_curvature: self.tau_curvature,
+            log_partition: reactant.log_partition,
+            reactant_offset: reactant.offset,
+            dtn: self.dtn,
+            hessian_source: self.hessian_source,
+            calls,
+        })
+    }
 }
 
 /// [`lobatto_golden_rule_orbit`] and its prefactor from the same surfaces.
@@ -579,7 +760,7 @@ pub fn lobatto_golden_rule_rate<R: Pes, P: Pes>(
     options: &LobattoGoldenOptions,
 ) -> Result<LobattoGoldenRate, SiError> {
     let orbit = lobatto_golden_rule_orbit(pair, seed, options)?;
-    lobatto_golden_rule_prefactor(pair, &orbit, seed, options, Curvature::Surface)
+    prefactor(pair, &orbit, seed, options, Curvature::Surface, orbit.calls)
 }
 
 /// [`lobatto_golden_rule_surrogate_orbit`] and its prefactor from the fit.
@@ -593,5 +774,6 @@ pub fn lobatto_golden_rule_surrogate_rate<R: Pes, P: Pes>(
     options: &LobattoSurrogateOptions,
 ) -> Result<LobattoGoldenRate, SiError> {
     let orbit = lobatto_golden_rule_surrogate_orbit(pair, seed, options, None)?;
-    lobatto_golden_rule_prefactor(pair, &orbit, seed, &options.base, Curvature::Surrogate)
+    let (base, fit) = (&options.base, Curvature::Surrogate);
+    prefactor(pair, &orbit, seed, base, fit, orbit.calls)
 }

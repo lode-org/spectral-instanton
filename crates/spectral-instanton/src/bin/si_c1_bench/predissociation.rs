@@ -70,10 +70,10 @@ fn regime(bias: f64, hop: f64, tau: f64) -> Result<Value, SiError> {
     record["semiclassical_ref"] = json!({
         "elements": elements,
         "degree": degree,
-        "action": reference.orbit.action,
-        "tau": reference.orbit.tau,
+        "action": reference.orbit.action(),
+        "tau": reference.orbit.tau(),
         "tau_curvature": reference.tau_curvature,
-        "hop": reference.orbit.hop[0],
+        "hop": reference.orbit.hop()[0],
         "rate": reference.rate,
         "log_rate": reference.log_rate,
     });

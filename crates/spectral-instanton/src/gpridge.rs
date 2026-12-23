@@ -11,6 +11,12 @@
 //! quadratic expansion at the saddle, so far from data its curvature returns
 //! to the saddle Hessian.
 //!
+//! Laude, Calderini, Tew and Richardson, Faraday Discuss. 212, 237 (2018),
+//! doi:10.1039/c8fd00085a, find instantons on such a process, which there also learns
+//! Hessians. The kernel of gpridge takes the inverse distances of the atoms, Koistinen,
+//! Ásgeirsson, Vehtari and Jónsson, J. Chem. Theory Comput. 15, 6738 (2019),
+//! doi:10.1021/acs.jctc.9b00692.
+//!
 //! [`HillPolicy`] says whether the fluctuation Hessians of the Hill
 //! determinant come from the process too, or from `O`. The saddle Hessian is
 //! always the true one. The C API is loaded at run time from the shared
@@ -2297,6 +2303,10 @@ impl<O: Pes> Pes for GpCurvaturePes<O> {
         !self.curvature_from_surface()
     }
 
+    fn values_without_surface_calls(&self) -> bool {
+        self.phase == Phase::Surrogate
+    }
+
     /// The posterior always has a directional derivative. In the phases
     /// that read the surface the answer is the surface's own, so a caller
     /// falls back to `product` on a surface with forces and products only.
@@ -2610,6 +2620,37 @@ mod tests {
             .try_evaluate(&[0.0, 0.0, 0.0], 1, 3, 2)
             .expect_err("surrogate batch");
         assert!(matches!(forwarded, SiError::NonFiniteCurvature));
+    }
+
+    /// What a surface says about a phase is what its ledger counts there.
+    #[test]
+    fn a_phase_says_which_values_need_no_true_call() {
+        for phase in [Phase::Saddle, Phase::Orbit, Phase::Hill, Phase::Surrogate] {
+            for (policy, orbit_from_surface) in [
+                (HillPolicy::Gp, false),
+                (HillPolicy::True, false),
+                (HillPolicy::Gp, true),
+            ] {
+                for order in 0..=2 {
+                    let mut pes =
+                        variance_stub_configured(stub_batch_checked, stub_variance, Vec::new());
+                    pes.gp_dof = 3;
+                    pes.fixed_tail.clear();
+                    (pes.phase, pes.policy) = (phase, policy);
+                    pes.orbit_from_surface = orbit_from_surface;
+                    let values = u64::from(!pes.values_without_surface_calls());
+                    let hessians = u64::from(!pes.curvature_without_surface_calls());
+                    // `Silent` has no gradient to learn, and is counted all the same.
+                    let _ = pes.try_evaluate(&[0.0; 3], 1, 3, order);
+                    let expected = (values, if order == 2 { hessians } else { 0 });
+                    assert_eq!(
+                        (pes.stats.true_energy_calls, pes.stats.true_hessian_calls),
+                        expected,
+                        "{phase:?}, {policy:?}, {orbit_from_surface}, order {order}"
+                    );
+                }
+            }
+        }
     }
 
     struct Silent;

@@ -13098,6 +13098,11 @@ fn write_golden(out: &mut Put, refusal: &GoldenRefusal) -> Result<(), SiError> {
         // Tag 15 is appended so tags 1-14 stay the bytes already written.
         // A zero coupling is this refusal, not a stored rate.
         GoldenRefusal::VanishingCoupling => out.u8(15),
+        GoldenRefusal::OrbitIndex { even, odd } => {
+            out.u8(16);
+            put_usize(out, *even)?;
+            put_usize(out, *odd)?;
+        }
     }
     Ok(())
 }
@@ -13144,6 +13149,10 @@ fn read_golden(inp: &mut Get<'_>) -> Result<GoldenRefusal, SiError> {
         13 => Ok(GoldenRefusal::TailUnverified),
         14 => Ok(GoldenRefusal::ManyAtomUncertified),
         15 => Ok(GoldenRefusal::VanishingCoupling),
+        16 => Ok(GoldenRefusal::OrbitIndex {
+            even: get_usize(inp)?,
+            odd: get_usize(inp)?,
+        }),
         _ => Err(SiError::runtime("cold checkpoint golden tag is unknown")),
     }
 }
@@ -16653,6 +16662,7 @@ pub(crate) mod tests {
             GoldenRefusal::TailUnverified => {}
             GoldenRefusal::ManyAtomUncertified => {}
             GoldenRefusal::VanishingCoupling => {}
+            GoldenRefusal::OrbitIndex { .. } => {}
         }
     }
 
@@ -17133,6 +17143,7 @@ pub(crate) mod tests {
             SiError::golden(GoldenRefusal::TailUnverified),
             SiError::golden(GoldenRefusal::ManyAtomUncertified),
             SiError::golden(GoldenRefusal::VanishingCoupling),
+            SiError::golden(GoldenRefusal::OrbitIndex { even: 1, odd: 2 }),
             SiError::morse_border(3, 1),
             SiError::numeric(NumericRefusal::NonFiniteResidual),
             SiError::numeric(NumericRefusal::NonFiniteStoredRate),

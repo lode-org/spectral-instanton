@@ -38,7 +38,7 @@ use spectral_instanton::transmission_enclosure::{
 use spectral_instanton::variational_schur::{
     build_variational_schur_basis, hutchpp_positive_trace_split, open_channel_unitarity_bound,
 };
-use spectral_instanton::{dense_solve, eigvalsh_values, InvertedBarrier};
+use spectral_instanton::{dense_solve, eigvalsh_values, InvertedBarrier, SiError};
 use std::f64::consts::PI;
 
 struct Lcg(u64);
@@ -627,8 +627,8 @@ fn run_ohtst_response_record() -> Value {
     })
 }
 
-fn run_kubo_mori_and_compression_record() -> Value {
-    let pauli = pauli_composition_benchmark();
+fn run_kubo_mori_and_compression_record() -> Result<Value, SiError> {
+    let pauli = pauli_composition_benchmark()?;
     let spec = |e: f64| {
         let a0 = 0.4 * (-0.5 * e).exp();
         let b0 = -0.5 / (1.0 + e);
@@ -658,7 +658,7 @@ fn run_kubo_mori_and_compression_record() -> Value {
             "worst_rel_width_pct": 100.0 * worst_rel_width,
         }));
     }
-    json!({
+    Ok(json!({
         "pauli": {
             "naive_product_factor": pauli.naive_product_factor,
             "joint_factor": pauli.joint_factor,
@@ -669,7 +669,7 @@ fn run_kubo_mori_and_compression_record() -> Value {
             "path_attribution": pauli.path_attribution,
         },
         "gauss_lobatto_compression": comp_rows,
-    })
+    }))
 }
 
 fn run_variational_schur_and_dissipative_record() -> Value {
@@ -861,7 +861,7 @@ fn run_isotope_channel_goal_record() -> Value {
     })
 }
 
-fn main() {
+fn main() -> Result<(), SiError> {
     let record = json!({
         "schema": "spectral-instanton.disciplinary-transfers.v4",
         "feshbach_schur": run_feshbach_record(),
@@ -872,7 +872,7 @@ fn main() {
         "temporal_inversion_nlo": run_temporal_inversion_record(),
         "moment_abel_tomography": run_moment_tomography_record(),
         "ohtst_response": run_ohtst_response_record(),
-        "kubo_mori_composition": run_kubo_mori_and_compression_record(),
+        "kubo_mori_composition": run_kubo_mori_and_compression_record()?,
         "hpc_dissipative_enclosures": run_variational_schur_and_dissipative_record(),
         "isotope_channel_goal": run_isotope_channel_goal_record(),
     });
@@ -880,4 +880,5 @@ fn main() {
         "{}",
         serde_json::to_string_pretty(&record).expect("serialize json")
     );
+    Ok(())
 }

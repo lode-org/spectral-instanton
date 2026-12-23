@@ -30,7 +30,9 @@
 //!   doi:10.1039/D2FD00063F.
 
 use crate::error::SiError;
+use crate::golden::gauss_legendre;
 use crate::linalg;
+use crate::quad::gauss_legendre_rule;
 
 /// Logarithmic mean `Λ(p, q) = (p − q) / (ln p − ln q)` for `p, q > 0`,
 /// using the exact smooth Taylor limit near `p = q`.
@@ -248,48 +250,10 @@ fn pauli_eval_at(e_grid: &[f64], s: f64, t: f64) -> (f64, f64, f64, f64) {
     (zf.ln(), ga, gb, cov_ab)
 }
 
-fn gauss_legendre_01(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut nodes = vec![0.0; n];
-    let mut weights = vec![0.0; n];
-    let m = n.div_ceil(2);
-    for i in 0..m {
-        let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        for _ in 0..30 {
-            let mut p1 = 1.0;
-            let mut p2 = 0.0;
-            for j in 1..=n {
-                let p3 = p2;
-                p2 = p1;
-                p1 = ((2 * j - 1) as f64 * z * p2 - (j - 1) as f64 * p3) / j as f64;
-            }
-            let pp = n as f64 * (z * p1 - p2) / (z * z - 1.0);
-            let dz = p1 / pp;
-            z -= dz;
-            if dz.abs() < 1e-15 {
-                break;
-            }
-        }
-        let mut p1 = 1.0;
-        let mut p2 = 0.0;
-        for j in 1..=n {
-            let p3 = p2;
-            p2 = p1;
-            p1 = ((2 * j - 1) as f64 * z * p2 - (j - 1) as f64 * p3) / j as f64;
-        }
-        let pp = n as f64 * (z * p1 - p2) / (z * z - 1.0);
-        let w = 2.0 / ((1.0 - z * z) * pp * pp);
-        nodes[i] = 0.5 * (1.0 - z);
-        nodes[n - 1 - i] = 0.5 * (1.0 + z);
-        weights[i] = 0.5 * w;
-        weights[n - 1 - i] = 0.5 * w;
-    }
-    (nodes, weights)
-}
-
 /// Run the two-channel noncommuting Pauli composition benchmark, verifying the
 /// exact unit-square Kubo–Mori covariance interaction identity and path
 /// attribution.
-pub fn pauli_composition_benchmark() -> PauliCompositionResult {
+pub fn pauli_composition_benchmark() -> Result<PauliCompositionResult, SiError> {
     let n_e = 2401usize;
     let e_grid: Vec<f64> = (0..n_e)
         .map(|i| 12.0 * i as f64 / (n_e - 1) as f64)
@@ -299,14 +263,14 @@ pub fn pauli_composition_benchmark() -> PauliCompositionResult {
     let lb = pauli_eval_at(&e_grid, 0.0, 1.0).0 - l0;
     let ljoint = pauli_eval_at(&e_grid, 1.0, 1.0).0 - l0;
 
-    let (nodes, weights) = gauss_legendre_01(16);
+    let rule = gauss_legendre(16)?;
     let mut cov_int = 0.0;
     let mut attr = [0.0, 0.0];
-    for (&s, &ws) in nodes.iter().zip(&weights) {
+    for (&s, &ws) in rule.phi.iter().zip(&rule.weight) {
         let (_, ga, gb, _) = pauli_eval_at(&e_grid, s, s);
         attr[0] += ws * ga;
         attr[1] += ws * gb;
-        for (&t, &wt) in nodes.iter().zip(&weights) {
+        for (&t, &wt) in rule.phi.iter().zip(&rule.weight) {
             let (_, _, _, cab) = pauli_eval_at(&e_grid, s, t);
             cov_int += ws * wt * cab;
         }
@@ -314,7 +278,7 @@ pub fn pauli_composition_benchmark() -> PauliCompositionResult {
     let exact_inter = ljoint - la - lb;
     let naive_prod = (la + lb).exp();
     let joint_val = ljoint.exp();
-    PauliCompositionResult {
+    Ok(PauliCompositionResult {
         log_factor_a: la,
         log_factor_b: lb,
         log_factor_joint: ljoint,
@@ -325,7 +289,7 @@ pub fn pauli_composition_benchmark() -> PauliCompositionResult {
         cov_integral_interaction: cov_int,
         interaction_abs_diff: (exact_inter - cov_int).abs(),
         path_attribution: attr,
-    }
+    })
 }
 
 /// Fourth-order positive panel moment compression for a nonnegative measure on
@@ -440,7 +404,7 @@ pub fn compress_positive_spectrum<F: Fn(f64) -> f64>(
     if !(lo.is_finite() && hi.is_finite() && hi > lo && n_panels >= 1) {
         return Err(SiError::value("invalid spectrum compression range"));
     }
-    let (nodes01, weights01) = gauss_legendre_01(32);
+    let rule = gauss_legendre_rule(32)?;
     let mut panels = Vec::with_capacity(n_panels);
     let step = (hi - lo) / n_panels as f64;
     for k in 0..n_panels {
@@ -449,9 +413,8 @@ pub fn compress_positive_spectrum<F: Fn(f64) -> f64>(
         let mid = 0.5 * (a + b);
         let rad = 0.5 * (b - a);
         let mut m = [0.0; 4];
-        for (&u01, &w01) in nodes01.iter().zip(&weights01) {
-            let x = 2.0 * u01 - 1.0;
-            let dm = (2.0 * rad * w01) * spec(mid + rad * x);
+        for (&x, &w) in rule.nodes.iter().zip(&rule.weights) {
+            let dm = rad * w * spec(mid + rad * x);
             m[0] += dm;
             m[1] += dm * x;
             m[2] += dm * x * x;
@@ -468,7 +431,7 @@ mod tests {
 
     #[test]
     fn pauli_noncommutative_composition_matches_kubo_mori_interaction_and_attribution() {
-        let res = pauli_composition_benchmark();
+        let res = pauli_composition_benchmark().unwrap();
         assert!((res.naive_product_factor - 1.4775624354).abs() < 1e-6);
         assert!((res.joint_factor - 1.2451782036).abs() < 1e-6);
         assert!((res.naive_relative_error - 0.186627).abs() < 1e-4);
@@ -601,7 +564,7 @@ mod tests {
         let mut prev_w = f64::INFINITY;
         for n in [16usize, 32, 64, 128, 256] {
             let panels = compress_positive_spectrum(spec, 0.0, 12.0, n).unwrap();
-            let (nodes01, weights01) = gauss_legendre_01(32);
+            let rule = gauss_legendre(32).unwrap();
             let step = 12.0 / n as f64;
             let mut max_rel = 0.0_f64;
             for &beta in &betas {
@@ -611,7 +574,7 @@ mod tests {
                     lo_s += l;
                     hi_s += u;
                     let a = k as f64 * step;
-                    for (&u01, &w01) in nodes01.iter().zip(&weights01) {
+                    for (&u01, &w01) in rule.phi.iter().zip(&rule.weight) {
                         let e = a + step * u01;
                         ref_s += step * w01 * spec(e) * (-beta * e).exp();
                     }

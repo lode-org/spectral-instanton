@@ -580,9 +580,11 @@ dependencies = [
 
 [[package]]
 name = "gauss-jacobi-quad"
-version = "0.2.6"
-source = "git+https://github.com/HaoZeke/GaussJacobiQuad.git?rev=eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec#eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa488acc76f648389a5ab17567940afbf5222f4c562569e7df3f522fca638eb5"
 dependencies = [
+ "rgsafemath-core 0.6.0",
  "rustfft",
  "thiserror 1.0.69",
 ]
@@ -1606,9 +1608,18 @@ dependencies = [
 
 [[package]]
 name = "rgsafemath-core"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "211033e69f9db0b923ecbaece998e45d74c61405461b1f45ec2f546c7b709814"
+
+[[package]]
+name = "rgsafemath-core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adaa1cf73a31e31035582646a96f2a1d1d6a71975c2aca62eb8f4d606b1bae0c"
+dependencies = [
+ "ndarray",
+]
 
 [[package]]
 name = "rug"
@@ -1819,7 +1830,7 @@ dependencies = [
  "rgmin 1.1.1",
  "rgpot-core",
  "rgsaddle",
- "rgsafemath-core",
+ "rgsafemath-core 0.10.1",
  "rug",
  "rustfft",
  "serde",

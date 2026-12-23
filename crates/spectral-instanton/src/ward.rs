@@ -25,6 +25,7 @@ use crate::error::SiError;
 use crate::linalg;
 use crate::pes::Pes;
 use crate::rigid::{cartesian_rigid_symmetry, periodic_rigid_symmetry};
+use crate::soft_doublet::ward_hessian;
 
 /// Centered finite-difference gradient stencil used for directional Hessian
 /// columns.
@@ -69,6 +70,9 @@ pub struct WardRigidBasis {
     pub q: Vec<f64>,
     /// Kept positive singular values of `T`, descending, length `rank`.
     pub sigma: Vec<f64>,
+    /// Combination `Z_r Σ_r⁻¹` of the generators `T` that gives `U = T Z_r Σ_r⁻¹`,
+    /// row-major `(generators, rank)` with the three translations first.
+    pub generators: Vec<f64>,
     /// Exact rigid-column images `C = W U = B Z Σ⁻¹`, row-major `(d, rank)`.
     pub c: Vec<f64>,
     /// Unit Cartesian internal displacement directions `z_j / ‖z_j‖`,
@@ -76,6 +80,44 @@ pub struct WardRigidBasis {
     pub unit_cartesian_dirs: Vec<f64>,
     /// Euclidean norms `‖M^{-1/2} Q_j‖_2` for each internal direction `j`.
     pub cartesian_norms: Vec<f64>,
+}
+
+impl WardRigidBasis {
+    /// Rigid-column images `C = W U` for any gradient at this geometry,
+    /// row-major `(d, rank)`.
+    pub fn columns(&self, gradient: &[f64], masses: &[f64]) -> Result<Vec<f64>, SiError> {
+        let (d, rank) = (self.d, self.rank);
+        if gradient.len() != d || masses.len() != d {
+            return Err(SiError::value(
+                "Ward rigid columns need one gradient and one mass per coordinate",
+            ));
+        }
+        let mut columns = vec![0.0; d * rank];
+        if self.generators.len() == 3 * rank {
+            return Ok(columns); // translations only: H a = 0
+        }
+        for atom in 0..d / 3 {
+            let inverse_root = masses[3 * atom].sqrt().recip();
+            let force = [
+                gradient[3 * atom],
+                gradient[3 * atom + 1],
+                gradient[3 * atom + 2],
+            ];
+            for axis in 0..3 {
+                let rotated = cross_axis(axis, force);
+                for col in 0..rank {
+                    let weight = inverse_root * self.generators[(3 + axis) * rank + col];
+                    for (component, value) in rotated.iter().enumerate() {
+                        columns[(3 * atom + component) * rank + col] += weight * value;
+                    }
+                }
+            }
+        }
+        if columns.iter().any(|v| !v.is_finite()) {
+            return Err(SiError::runtime("Ward rigid-column completion overflowed"));
+        }
+        Ok(columns)
+    }
 }
 
 /// Completed Cartesian and mass-weighted Hessians with Ward diagnostics.
@@ -127,6 +169,22 @@ fn validate_cartesian_masses(
     Ok(d / 3)
 }
 
+/// Centre of mass of `3N` Cartesian coordinates with one mass per coordinate.
+pub(crate) fn mass_center(x: &[f64], masses: &[f64]) -> Result<[f64; 3], SiError> {
+    let mut total_mass = 0.0;
+    let mut center = [0.0; 3];
+    for (point, mass) in x.chunks_exact(3).zip(masses.chunks_exact(3)) {
+        total_mass += mass[0];
+        for (slot, value) in center.iter_mut().zip(point) {
+            *slot += mass[0] * value;
+        }
+    }
+    if !(total_mass.is_finite() && total_mass > 0.0) {
+        return Err(SiError::value("nonfinite total molecular mass"));
+    }
+    Ok(center.map(|value| value / total_mass))
+}
+
 fn cross_axis(axis: usize, v: [f64; 3]) -> [f64; 3] {
     match axis {
         0 => [0.0, -v[2], v[1]],
@@ -163,21 +221,7 @@ pub fn ward_rigid_basis(
         3usize
     };
 
-    let mut total_mass = 0.0;
-    let mut com = [0.0; 3];
-    for atom in 0..atoms {
-        let m = masses[3 * atom];
-        total_mass += m;
-        for axis in 0..3 {
-            com[axis] += m * x[3 * atom + axis];
-        }
-    }
-    if !(total_mass.is_finite() && total_mass > 0.0) {
-        return Err(SiError::value("nonfinite total molecular mass"));
-    }
-    for slot in &mut com {
-        *slot /= total_mass;
-    }
+    let com = mass_center(x, masses)?;
 
     let mut root = vec![0.0; d];
     for i in 0..d {
@@ -185,19 +229,12 @@ pub fn ward_rigid_basis(
     }
 
     let mut t_mat = vec![0.0; d * n_gen];
-    let mut b_mat = vec![0.0; d * n_gen];
     for atom in 0..atoms {
         let sr = root[3 * atom];
-        let inv_sr = sr.recip();
         let r = [
             x[3 * atom] - com[0],
             x[3 * atom + 1] - com[1],
             x[3 * atom + 2] - com[2],
-        ];
-        let g = [
-            gradient[3 * atom],
-            gradient[3 * atom + 1],
-            gradient[3 * atom + 2],
         ];
         for axis in 0..3 {
             t_mat[(3 * atom + axis) * n_gen + axis] = sr;
@@ -205,10 +242,8 @@ pub fn ward_rigid_basis(
         if n_gen == 6 {
             for axis in 0..3 {
                 let rot = cross_axis(axis, r);
-                let gr = cross_axis(axis, g);
                 for comp in 0..3 {
                     t_mat[(3 * atom + comp) * n_gen + 3 + axis] = sr * rot[comp];
-                    b_mat[(3 * atom + comp) * n_gen + 3 + axis] = inv_sr * gr[comp];
                 }
             }
         }
@@ -240,20 +275,13 @@ pub fn ward_rigid_basis(
     }
     let sigma = s_vals[..rank].to_vec();
 
-    // C = B * Z_r * Sigma_r^{-1} where Z_r has columns equal to the leading
-    // `rank` rows of V^T (`vt_full` is row-major n_gen x n_gen).
-    let mut c_mat = vec![0.0; d * rank];
-    for row in 0..d {
+    // Z_r has columns equal to the leading `rank` rows of V^T (`vt_full` is
+    // row-major n_gen x n_gen).
+    let mut generators = vec![0.0; n_gen * rank];
+    for k in 0..n_gen {
         for col in 0..rank {
-            let mut acc = 0.0;
-            for k in 0..n_gen {
-                acc += b_mat[row * n_gen + k] * vt_full[col * n_gen + k];
-            }
-            c_mat[row * rank + col] = acc / sigma[col];
+            generators[k * rank + col] = vt_full[col * n_gen + k] / sigma[col];
         }
-    }
-    if c_mat.iter().any(|v| !v.is_finite()) {
-        return Err(SiError::runtime("Ward rigid-column completion overflowed"));
     }
 
     // Internal Cartesian displacement directions z_j = M^{-1/2} Q_j normalized
@@ -277,16 +305,61 @@ pub fn ward_rigid_basis(
         }
     }
 
-    Ok(WardRigidBasis {
+    let mut basis = WardRigidBasis {
         d,
         rank,
         u,
         q,
         sigma,
-        c: c_mat,
+        generators,
+        c: Vec::new(),
         unit_cartesian_dirs,
         cartesian_norms,
-    })
+    };
+    basis.c = basis.columns(gradient, masses)?;
+    Ok(basis)
+}
+
+/// Nearest Cartesian Hessian that obeys the translation and rotation identities
+/// of a free molecule at the geometry `x`.
+///
+/// `gradient` is any gradient at `x`. Its net force and net torque are removed
+/// first, because the rigid block `Uᵀ C` is symmetric only without them. The
+/// internal block of `hessian` is kept, and the rigid rows and columns are the
+/// exact ones, so an invariant Hessian is a fixed point. A fitted or numerical
+/// Hessian breaks the identities, and a breach `ε` enters the determinant of a
+/// long orbit as `ε T²` for each rigid direction.
+pub fn ward_project_hessian(
+    x: &[f64],
+    gradient: &[f64],
+    masses: &[f64],
+    hessian: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = x.len();
+    if gradient.len() != d || hessian.len() != d * d {
+        return Err(SiError::value(
+            "Ward projection needs a gradient and a square Hessian",
+        ));
+    }
+    let basis = ward_rigid_basis(x, &vec![0.0; d], masses, true)?;
+    let root: Vec<f64> = masses.iter().map(|m| m.sqrt()).collect();
+    let mut force: Vec<f64> = gradient.iter().zip(&root).map(|(g, s)| g / s).collect();
+    linalg::project_out(&basis.u, d, basis.rank, &mut force);
+    let internal: Vec<f64> = force.iter().zip(&root).map(|(f, s)| f * s).collect();
+    let columns = basis.columns(&internal, masses)?;
+    let mut weighted = hessian.to_vec();
+    for (row, line) in weighted.chunks_exact_mut(d).enumerate() {
+        for (value, s) in line.iter_mut().zip(&root) {
+            *value /= root[row] * s;
+        }
+    }
+    let mut projected = ward_hessian(&weighted, d, &basis.u, basis.rank, &columns, 1e-10)?;
+    for (row, line) in projected.chunks_exact_mut(d).enumerate() {
+        for (value, s) in line.iter_mut().zip(&root) {
+            *value *= root[row] * s;
+        }
+    }
+    Ok(projected)
 }
 
 /// Complete the full Cartesian and mass-weighted Hessians from directional
@@ -910,5 +983,61 @@ mod tests {
         // 4. Coincident geometry must be refused.
         let x_bad = [0.0; 9];
         assert!(ward_rigid_basis(&x_bad, &g_lin, &m_lin, true).is_err());
+    }
+
+    #[test]
+    fn ward_projection_keeps_an_invariant_hessian_and_repairs_a_noisy_one() {
+        let mut rng = Lcg(20261222);
+        for atoms in 2..=6usize {
+            let d = 3 * atoms;
+            let mol = QuarticMolecule {
+                atoms,
+                c: (0..atoms * atoms).map(|_| rng.uniform(0.3, 1.2)).collect(),
+                t: (0..atoms * atoms).map(|_| rng.uniform(0.8, 2.0)).collect(),
+                calls: 0,
+            };
+            let x: Vec<f64> = (0..d).map(|_| rng.uniform(-1.5, 1.5)).collect();
+            let masses: Vec<f64> = (0..atoms)
+                .flat_map(|_| [rng.uniform(1.0, 20.0); 3])
+                .collect();
+            let (gradient, exact) = mol.exact_grad_hess(&x);
+
+            // The gradient away from a stationary point is part of the identity.
+            let kept = ward_project_hessian(&x, &gradient, &masses, &exact).unwrap();
+            assert!(frob_diff(&kept, &exact) < 1e-12 * frob(&exact));
+
+            // Noise in the Hessian and in the gradient, both without symmetry.
+            let mut noisy = exact.clone();
+            for row in 0..d {
+                for col in 0..=row {
+                    let shift = 1e-3 * rng.normal();
+                    noisy[row * d + col] += shift;
+                    noisy[col * d + row] = noisy[row * d + col];
+                }
+            }
+            let rough: Vec<f64> = gradient.iter().map(|g| g + 1e-5 * rng.normal()).collect();
+            let repaired = ward_project_hessian(&x, &rough, &masses, &noisy).unwrap();
+            let basis = ward_rigid_basis(&x, &gradient, &masses, true).unwrap();
+            let rigid_error = |hessian: &[f64]| -> f64 {
+                let mut worst = 0.0_f64;
+                for row in 0..d {
+                    for col in 0..basis.rank {
+                        let image: f64 = (0..d)
+                            .map(|k| {
+                                hessian[row * d + k] / (masses[row] * masses[k]).sqrt()
+                                    * basis.u[k * basis.rank + col]
+                            })
+                            .sum();
+                        worst = worst.max((image - basis.c[row * basis.rank + col]).abs());
+                    }
+                }
+                worst
+            };
+            assert!(rigid_error(&exact) < 1e-12);
+            assert!(rigid_error(&noisy) > 1e-5);
+            // What is left on the rigid directions is the gradient error.
+            assert!(rigid_error(&repaired) < 2e-5);
+            assert!(frob_diff(&repaired, &exact) < frob_diff(&noisy, &exact));
+        }
     }
 }

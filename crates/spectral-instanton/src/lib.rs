@@ -173,6 +173,9 @@ pub use pinned_flux::{
     reactant_correction_1d_scattering, EckartAppendix, ExtrapolatedPinned, PinnedEckart,
 };
 mod golden;
+pub mod quad;
+pub mod nonadiabatic_lobatto;
+pub mod nonadiabatic_generalized;
 mod family_inversion;
 mod fluctuation_sampling;
 pub use family_inversion::{InvertedBarrier, OrbitDatum, OrbitFamily};
@@ -183,8 +186,27 @@ mod goswami_factor;
 pub use goswami_factor::{dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample};
 pub use rgmin_laplace::laplace_quad::{DynamicTier, LaplaceQuadEstimate, LaplaceQuadOptions};
 pub use golden::{
-    certified_many_atom_diabatic, golden_rule_rate, DiabaticPair, GoldenOptions, GoldenRuleRate,
-    GoldenSeed, SegmentBasis,
+    certified_many_atom_diabatic, golden_rule_rate, golden_rule_rate_single_rung, DiabaticPair,
+    GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis,
+};
+pub use nonadiabatic_lobatto::{
+    dtn_scaling_stability_probe, lobatto_golden_rule_orbit, lobatto_golden_rule_path_rate,
+    lobatto_golden_rule_prefactor, lobatto_golden_rule_rate, lobatto_golden_rule_surrogate_orbit,
+    lobatto_golden_rule_surrogate_rate, na_tst_and_wc_rate, rpi_golden_rule_rate, CrossingPoint,
+    Curvature, CurvatureLevel, CurvatureSample, DtnStabilityRow, DtnTwoPanelResult,
+    LobattoGoldenOptions, LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed,
+    LobattoSurrogateOptions, NaTstWcRate, OrbitCurvature, PathCurvatureOptions, PathCurvatureRate,
+    PathHessians, PathPoint, ReactantWell, RpiGoldenRate, SurfaceCalls,
+};
+pub use nonadiabatic_generalized::{
+    bo_instanton_1d_rate_zr, exact_two_channel_scattering_rate, eyring_tst_rate_zr,
+    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
+    rpi_generalized_na_rate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
+    GeneralizedNaRate, ZarotiadisDoubleHarmonic,
+};
+pub use quad::{
+    gauss_jacobi_rule, gauss_legendre_rule, gauss_lobatto_rule, legendre_p_and_deriv,
+    lobatto_shapes_at, LobattoShapes, QuadratureRule,
 };
 #[cfg(test)]
 pub use gamma2::quartic_coefficient;
@@ -302,8 +324,8 @@ pub use hill::{
     SignedCorePerturbationBound, LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
 };
 pub use ward::{
-    ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_rigid_basis, FiniteDiffStencil,
-    WardHessian, WardRigidBasis,
+    ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_project_hessian,
+    ward_rigid_basis, FiniteDiffStencil, WardHessian, WardRigidBasis,
 };
 pub use prefactor_cert::{
     build_clustered_half_period_edges, certify_gy_clustered_prefactor, certify_hill_prefactor,
@@ -401,7 +423,7 @@ pub use gp_local::{
 #[cfg(feature = "gpridge")]
 pub use gpridge::{
     set_gpridge_fixed_refits, set_gpridge_training_window, GpAtomsSpec, GpCurvaturePes, GpStats,
-    GprModelConfig, HillPolicy, RefitPolicy,
+    GpTimers, GprModelConfig, HillPolicy, RefitPolicy,
 };
 #[cfg(feature = "gpridge")]
 pub use pes::GpMeanPes;

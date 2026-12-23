@@ -1,0 +1,429 @@
+//! Harmonic partition functions, the golden-rule rate expression, and the
+//! classical and weak-coupling limits at the crossing point.
+
+use ndarray::{concatenate, Array2, Axis};
+use rgsafemath_core::{
+    blue_norm2, exact_dot_f64, exact_sum_f64, log_sinh_positive, ndarray_ext::gemm_dot2_nd,
+};
+
+use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};
+use super::mesh::{surface_gradients, surface_hessians, SurfaceCalls};
+use super::LobattoGoldenSeed;
+use crate::error::{Gamma2Refusal, SiError};
+use crate::golden::DiabaticPair;
+use crate::linalg;
+use crate::pes::Pes;
+use crate::ward::ward_rigid_basis;
+
+const PI: f64 = std::f64::consts::PI;
+const LN_2: f64 = std::f64::consts::LN_2;
+
+/// Largest error of `ln Z_R` from a reactant geometry beside the minimum.
+const REACTANT_OFFSET: f64 = 1e-6;
+
+/// Rigid and internal directions of one geometry in mass-weighted coordinates.
+pub(super) struct RigidSplit {
+    /// Number `r` of rigid motions.
+    pub modes: usize,
+    /// `ln det G` of the Gram matrix of the mass-weighted rigid motions.
+    pub log_det: f64,
+    /// Orthonormal rigid directions, one per column.
+    pub rigid: Array2<f64>,
+    /// Orthonormal internal directions, one per column.
+    pub internal: Array2<f64>,
+}
+
+impl RigidSplit {
+    /// Without `free` the coordinates have no rigid motion.
+    pub fn new(x: &[f64], masses: &[f64], free: bool) -> Result<Self, SiError> {
+        let d = masses.len();
+        if !free {
+            return Ok(Self {
+                modes: 0,
+                log_det: 0.0,
+                rigid: Array2::zeros((d, 0)),
+                internal: Array2::eye(d),
+            });
+        }
+        let basis = ward_rigid_basis(x, &vec![0.0; d], masses, true)?;
+        let logs: Vec<f64> = basis.sigma.iter().map(|sigma| 2.0 * sigma.ln()).collect();
+        Ok(Self {
+            modes: basis.rank,
+            log_det: exact_sum_f64(&logs),
+            rigid: from_row_major(d, basis.rank, basis.u)?,
+            internal: from_row_major(d, d - basis.rank, basis.q)?,
+        })
+    }
+
+    /// The block of `a` between internal directions.
+    pub fn reduce(&self, a: &Array2<f64>) -> Array2<f64> {
+        if self.modes == 0 {
+            symmetrize(a)
+        } else {
+            congruence(a, &self.internal)
+        }
+    }
+}
+
+/// `Q^T A Q` of a symmetric `A`.
+fn congruence(a: &Array2<f64>, basis: &Array2<f64>) -> Array2<f64> {
+    symmetrize(&gemm_dot2_nd(
+        gemm_dot2_nd(basis.t(), a.view()).view(),
+        basis.view(),
+    ))
+}
+
+/// Reactant minimum to second order.
+#[derive(Debug, Clone, Copy)]
+pub struct ReactantWell<'a> {
+    pub coordinates: &'a [f64],
+    pub energy: f64,
+    /// Row-major Cartesian Hessian.
+    pub hessian: &'a [f64],
+    /// Electronic degeneracy `g_R` of the reactant state.
+    pub spin_degeneracy: f64,
+}
+
+/// Minimum-energy crossing point of two surfaces to second order. The reactant
+/// comes first in each pair.
+#[derive(Debug, Clone, Copy)]
+pub struct CrossingPoint<'a> {
+    pub coordinates: &'a [f64],
+    pub energy: f64,
+    pub gradients: [&'a [f64]; 2],
+    /// Row-major Cartesian Hessians.
+    pub hessians: [&'a [f64]; 2],
+    /// Diabatic coupling at the crossing point.
+    pub coupling: f64,
+}
+
+/// Result of [`na_tst_and_wc_rate`].
+#[derive(Debug, Clone)]
+pub struct NaTstWcRate {
+    /// Rate of nonadiabatic transition-state theory.
+    pub na_tst_rate: f64,
+    pub log_na_tst_rate: f64,
+    /// `kappa_wc * na_tst_rate`.
+    pub wc_rate: f64,
+    /// `exp((T_o / T)^3)`, the tunnelling factor of crossed linear potentials.
+    pub kappa_wc: f64,
+    /// `T_o / T = beta k_B T_o`.
+    pub t_onset_over_t: f64,
+    /// `k_B T_o` in the energy unit of the surfaces.
+    pub kb_t_onset: f64,
+    /// Energy of the crossing point above the reactant minimum.
+    pub barrier: f64,
+    /// Norm of the difference of the mass-weighted gradients.
+    pub delta_grad_mw: f64,
+    /// Mass-weighted slopes of the reactant and the product along the normal of
+    /// the seam.
+    pub slopes_mw: (f64, f64),
+    /// Frequencies inside the seam.
+    pub seam_frequencies: Vec<f64>,
+    pub reactant_frequencies: Vec<f64>,
+}
+
+struct HarmonicPartition {
+    log: f64,
+    frequencies: Vec<f64>,
+}
+
+/// `-(r/2) ln(beta hbar) + 1/2 ln det G - sum_j ln(2 sinh(beta hbar omega_j / 2))`.
+///
+/// `omega_j^2` are the eigenvalues of `vibrations`. The volume and the angular
+/// factor of the rigid motions are left out, because they cancel in a rate.
+fn harmonic_partition(
+    split: &RigidSplit,
+    vibrations: &Array2<f64>,
+    period: f64,
+    place: &str,
+) -> Result<HarmonicPartition, SiError> {
+    let mut terms = vec![-0.5 * split.modes as f64 * period.ln(), 0.5 * split.log_det];
+    let mut frequencies = Vec::with_capacity(vibrations.nrows());
+    for curvature in linalg::eigvalsh_values(&row_major(vibrations), vibrations.nrows())? {
+        if !(curvature.is_finite() && curvature > 0.0) {
+            return Err(SiError::runtime(format!(
+                "the {place} has a vibration with the curvature {curvature:.3e}"
+            )));
+        }
+        let frequency = curvature.sqrt();
+        terms.push(-(LN_2 + log_sinh_positive(0.5 * period * frequency)));
+        frequencies.push(frequency);
+    }
+    Ok(HarmonicPartition {
+        log: exact_sum_f64(&terms),
+        frequencies,
+    })
+}
+
+fn all_finite(values: &[f64], length: usize) -> bool {
+    values.len() == length && values.iter().all(|value| value.is_finite())
+}
+
+fn positive(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+/// `ln Z_R = ln g_R - beta V_R` plus [`harmonic_partition`], and the number of
+/// rigid motions of the reactant.
+fn reactant_partition(
+    well: &ReactantWell<'_>,
+    masses: &[f64],
+    period: f64,
+    hbar: f64,
+    free: bool,
+) -> Result<(HarmonicPartition, usize), SiError> {
+    let d = masses.len();
+    let valid = d > 0
+        && masses.iter().all(|&mass| positive(mass))
+        && all_finite(well.coordinates, d)
+        && all_finite(well.hessian, d * d)
+        && well.energy.is_finite()
+        && positive(well.spin_degeneracy)
+        && positive(period)
+        && positive(hbar);
+    if !valid {
+        return Err(SiError::value(
+            "a reactant partition function needs a finite geometry, energy and Hessian of one size, \
+             and positive masses, degeneracy, temperature and hbar",
+        ));
+    }
+    let split = RigidSplit::new(well.coordinates, masses, free)?;
+    let vibrations = split.reduce(&mass_weighted(well.hessian, masses)?);
+    let mut partition = harmonic_partition(&split, &vibrations, period, "reactant minimum")?;
+    partition.log = exact_sum_f64(&[
+        well.spin_degeneracy.ln(),
+        -well.energy * period / hbar,
+        partition.log,
+    ]);
+    Ok((partition, split.modes))
+}
+
+/// Refuse a reactant geometry that is not the minimum.
+///
+/// The minimum of the harmonic surface lies `1/2 g^T W^-1 g` below the
+/// geometry, which changes `ln Z_R` by that energy times `beta`.
+fn require_minimum(
+    x: &[f64],
+    gradient: &[f64],
+    hessian: &[f64],
+    masses: &[f64],
+    beta: f64,
+    free: bool,
+) -> Result<(), SiError> {
+    let split = RigidSplit::new(x, masses, free)?;
+    let weighted: Vec<f64> = gradient
+        .iter()
+        .zip(masses)
+        .map(|(g, m)| g / m.sqrt())
+        .collect();
+    let force: Vec<f64> = split
+        .internal
+        .axis_iter(Axis(1))
+        .map(|direction| exact_dot_f64(&direction.to_vec(), &weighted))
+        .collect();
+    let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
+    let shift = linalg::solve(&row_major(&vibrations), force.len(), &force)?;
+    let offset = (0.5 * beta * exact_dot_f64(&force, &shift)).abs();
+    if offset <= REACTANT_OFFSET {
+        return Ok(());
+    }
+    let size = blue_norm2(&force);
+    Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
+        gradient: size,
+        tolerance: size * (REACTANT_OFFSET / offset).sqrt(),
+    }))
+}
+
+/// `ln Z_R` at the reactant geometry of a seed, and its number of rigid motions.
+///
+/// An energy in the seed is the energy of the minimum. Without it the geometry
+/// itself has to be the minimum.
+pub(super) fn reactant_factor<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &LobattoGoldenSeed,
+    free: bool,
+    spin_degeneracy: f64,
+    hessian: Option<&[f64]>,
+    calls: &mut SurfaceCalls,
+) -> Result<(f64, usize), SiError> {
+    let d = pair.masses.len();
+    let x = &seed.reactant;
+    let (energy, hessian) = match (seed.reactant_energy_override, hessian) {
+        (Some(energy), Some(hessian)) => (energy, hessian.to_vec()),
+        (energy, hessian) => {
+            let (at_seed, gradient, hessian) = match hessian {
+                Some(hessian) => {
+                    let (energy, gradient) = surface_gradients(&mut pair.reactant, x, d, calls)?;
+                    (energy, gradient, hessian.to_vec())
+                }
+                None => {
+                    let (energy, gradient, hessians) =
+                        surface_hessians(&mut pair.reactant, x, d, calls)?;
+                    (energy, gradient, hessians.concat())
+                }
+            };
+            let energy = match energy {
+                Some(energy) => energy,
+                None => {
+                    let beta = pair.period / pair.hbar;
+                    require_minimum(x, &gradient, &hessian, &pair.masses, beta, free)?;
+                    at_seed[0]
+                }
+            };
+            (energy, hessian)
+        }
+    };
+    let well = ReactantWell {
+        coordinates: x,
+        energy,
+        hessian: &hessian,
+        spin_degeneracy,
+    };
+    let (partition, modes) = reactant_partition(&well, &pair.masses, pair.period, pair.hbar, free)?;
+    Ok((partition.log, modes))
+}
+
+/// `ln(k Z_R)` of Richardson, Bauer and Thoss, J. Chem. Phys. 143, 134115
+/// (2015), Eqs. (50) and (51), from the action, its curvature by `tau`, and the
+/// logarithm of the fluctuation factor.
+pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    hop: &[f64],
+    action: f64,
+    tau_curvature: f64,
+    log_fluctuation: f64,
+) -> Result<f64, SiError> {
+    let coupling = pair.resolve_coupling(hop)?;
+    Ok(exact_sum_f64(&[
+        0.5 * (2.0 * PI * pair.hbar).ln(),
+        2.0 * (coupling.abs() / pair.hbar).ln(),
+        -0.5 * (-tau_curvature).ln(),
+        log_fluctuation,
+        -action / pair.hbar,
+    ]))
+}
+
+/// Nonadiabatic transition-state theory at a minimum-energy crossing point, and
+/// the weak-coupling rate with the tunnelling factor of crossed linear
+/// potentials.
+///
+/// Along the seam the surface is `lambda V_R + (1 - lambda) V_P` with the
+/// multiplier `lambda` that makes the crossing point stationary.
+pub fn na_tst_and_wc_rate(
+    crossing: &CrossingPoint<'_>,
+    reactant: &ReactantWell<'_>,
+    masses: &[f64],
+    beta: f64,
+    hbar: f64,
+    free_cartesian: bool,
+) -> Result<NaTstWcRate, SiError> {
+    let d = masses.len();
+    let period = beta * hbar;
+    let (reactant_part, reactant_modes) =
+        reactant_partition(reactant, masses, period, hbar, free_cartesian)?;
+    let valid = all_finite(crossing.coordinates, d)
+        && crossing
+            .gradients
+            .iter()
+            .all(|gradient| all_finite(gradient, d))
+        && crossing
+            .hessians
+            .iter()
+            .all(|hessian| all_finite(hessian, d * d))
+        && crossing.energy.is_finite()
+        && crossing.coupling.is_finite()
+        && crossing.coupling != 0.0;
+    if !valid {
+        return Err(SiError::value(
+            "a crossing point needs a finite geometry, energy, gradients and Hessians of one size, \
+             and a nonzero coupling",
+        ));
+    }
+
+    let weighted = crossing.gradients.map(|gradient| -> Vec<f64> {
+        gradient
+            .iter()
+            .zip(masses)
+            .map(|(g, m)| g / m.sqrt())
+            .collect()
+    });
+    let difference: Vec<f64> = weighted[0]
+        .iter()
+        .zip(&weighted[1])
+        .map(|(r, p)| r - p)
+        .collect();
+    let delta_grad_mw = blue_norm2(&difference);
+    if !positive(delta_grad_mw) {
+        return Err(SiError::value(
+            "the surfaces need different gradients at the crossing point",
+        ));
+    }
+    let normal: Vec<f64> = difference
+        .iter()
+        .map(|value| value / delta_grad_mw)
+        .collect();
+    let slope_r = exact_dot_f64(&normal, &weighted[0]);
+    let slope_p = exact_dot_f64(&normal, &weighted[1]);
+    let lambda = -slope_p / (slope_r - slope_p);
+
+    let split = RigidSplit::new(crossing.coordinates, masses, free_cartesian)?;
+    if split.modes != reactant_modes {
+        return Err(SiError::value(
+            "the crossing point and the reactant minimum have different rigid motions",
+        ));
+    }
+    let excluded = concatenate(
+        Axis(1),
+        &[split.rigid.view(), from_row_major(d, 1, normal)?.view()],
+    )
+    .map_err(|_| SiError::runtime("the excluded directions have the wrong size"))?;
+    let (_, rank) = linalg::orthonormal_span(&row_major(&excluded), d, excluded.ncols())?;
+    if rank != excluded.ncols() {
+        return Err(SiError::value(
+            "the normal of the seam is a rigid motion of the crossing point",
+        ));
+    }
+    let seam = from_row_major(
+        d,
+        d - rank,
+        linalg::orthonormal_complement(&row_major(&excluded), d, rank)?,
+    )?;
+    let curvature = mass_weighted(crossing.hessians[0], masses)? * lambda
+        + mass_weighted(crossing.hessians[1], masses)? * (1.0 - lambda);
+    let crossing_part = harmonic_partition(
+        &split,
+        &congruence(&curvature, &seam),
+        period,
+        "crossing seam",
+    )?;
+
+    let log_na_tst_rate = exact_sum_f64(&[
+        0.5 * (2.0 * PI / (beta * hbar * hbar)).ln(),
+        2.0 * crossing.coupling.abs().ln(),
+        -hbar.ln(),
+        -delta_grad_mw.ln(),
+        crossing_part.log,
+        -reactant_part.log,
+        -beta * crossing.energy,
+    ]);
+    let na_tst_rate = log_na_tst_rate.exp();
+    // (k_B T_o)^3 = (hbar^2 / 24) (s_R s_P / (s_R - s_P))^2
+    let kb_t_onset =
+        (hbar * hbar / 24.0 * (slope_r * slope_p / (slope_r - slope_p)).powi(2)).cbrt();
+    let t_onset_over_t = beta * kb_t_onset;
+    let kappa_wc = t_onset_over_t.powi(3).exp();
+    Ok(NaTstWcRate {
+        na_tst_rate,
+        log_na_tst_rate,
+        wc_rate: na_tst_rate * kappa_wc,
+        kappa_wc,
+        t_onset_over_t,
+        kb_t_onset,
+        barrier: crossing.energy - reactant.energy,
+        delta_grad_mw,
+        slopes_mw: (slope_r, slope_p),
+        seam_frequencies: crossing_part.frequencies,
+        reactant_frequencies: reactant_part.frequencies,
+    })
+}

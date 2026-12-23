@@ -19,6 +19,7 @@
 - [Environment variables](https://lode-org.github.io/spectral-instanton/environment.html)
 - [The method on one page](https://lode-org.github.io/spectral-instanton/method.html)
 - [Dunham–Kemble Goswami factor](https://lode-org.github.io/spectral-instanton/goswami.html)
+- [Nonadiabatic Lobatto spectral-element instantons](https://lode-org.github.io/spectral-instanton/nonadiabatic.html)
 - [GPRidge curvature surrogate (ABI 1.18–1.26)](https://lode-org.github.io/spectral-instanton/gpridge-abi.html)
 - [Limitations](https://lode-org.github.io/spectral-instanton/limitations.html)
 - [Changelog](https://lode-org.github.io/spectral-instanton/changelog.html)

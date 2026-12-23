@@ -769,6 +769,77 @@ pub fn qr_thin(a: &[f64], m: usize, n: usize) -> Result<(Vec<f64>, Vec<f64>), Si
     Ok((q_row, r_row))
 }
 
+/// Compute `ln |det(A)|` for a general real square `n x n` row-major matrix via
+/// Householder QR (`lapack::dgeqrf`), summing `ln |R_ii|` with compensated summation.
+pub fn log_abs_det_qr(a: &[f64], n: usize) -> Result<f64, SiError> {
+    if n == 0 {
+        return Ok(0.0);
+    }
+    let Some(cells) = n.checked_mul(n) else {
+        return Err(SiError::value("QR log-det dimension overflows"));
+    };
+    if a.len() != cells {
+        return Err(SiError::value("QR log-det matrix length is not n * n"));
+    }
+    if a.iter().any(|v| !v.is_finite()) {
+        return Err(SiError::value("QR log-det matrix input is not finite"));
+    }
+    let mut acol = to_col(a, n, n);
+    let mut tau = vec![0.0; n];
+    let mut work = [0.0];
+    let mut info = 0i32;
+    unsafe {
+        lapack::dgeqrf(
+            n as i32, n as i32, &mut acol, n as i32, &mut tau, &mut work, -1, &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dgeqrf query info {info}")));
+    }
+    let lwork = lapack_lwork(work[0])?;
+    let mut work = vec![0.0; lwork as usize];
+    info = 0;
+    unsafe {
+        lapack::dgeqrf(
+            n as i32, n as i32, &mut acol, n as i32, &mut tau, &mut work, lwork, &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dgeqrf info {info}")));
+    }
+    let mut max_diag = 0.0_f64;
+    for i in 0..n {
+        let d = acol[i * n + i].abs();
+        if !d.is_finite() {
+            return Err(SiError::runtime("QR log-det diagonal is not finite"));
+        }
+        if d > max_diag {
+            max_diag = d;
+        }
+    }
+    if max_diag == 0.0 {
+        return Err(SiError::runtime(
+            "QR log-det matrix is identically singular",
+        ));
+    }
+    let tol = (n as f64) * 64.0 * EPS * max_diag;
+    let mut logs = Vec::with_capacity(n);
+    for i in 0..n {
+        let d = acol[i * n + i].abs();
+        if d <= tol {
+            return Err(SiError::runtime(format!(
+                "QR log-det singular or near-zero diagonal {d:.3e} (tol {tol:.3e})"
+            )));
+        }
+        logs.push(d.ln());
+    }
+    let log_det = rgsafemath_core::exact_sum_f64(&logs);
+    if !log_det.is_finite() {
+        return Err(SiError::runtime("QR log-det sum is not finite"));
+    }
+    Ok(log_det)
+}
+
 /// Orthonormal columns spanning `a` (m, n), at the NumPy `matrix_rank` cutoff.
 pub fn orthonormal_span(a: &[f64], m: usize, n: usize) -> Result<(Vec<f64>, usize), SiError> {
     if m == 0 || n == 0 {

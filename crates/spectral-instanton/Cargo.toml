@@ -16,14 +16,14 @@ publish = false
 [dependencies]
 dlpk = { version = "0.1.5", features = ["ndarray"] }
 eindir-core = { version = "0.6.0", git = "https://github.com/HaoZeke/eindir.git", rev = "f3c42130bb389ba6cd6e4cfdc8b2e182f4a764e9", features = ["capi"] }
-gauss-jacobi-quad = { git = "https://github.com/HaoZeke/GaussJacobiQuad.git", rev = "eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec", default-features = false, features = ["spectral"] }
+gauss-jacobi-quad = { version = "0.5.1", default-features = false, features = ["spectral"] }
 # Dense and sparse complex LU, QR, SVD and symmetric eigensolves; the same
 # faer line rgsaddle builds on. Sequential inside: parallelism is over energies.
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 lapack = "0.19"
 libc = "0.2"
 libm = "=0.2.16"
-rgsafemath-core = "0.10.1"
+rgsafemath-core = { version = "0.10.1", features = ["ndarray"] }
 libloading = "0.8"
 rayon = "1.12.0"
 # 81f0a09 is linkcell main, package 0.4.3, with the Hilbert partition.
@@ -79,6 +79,8 @@ certify_mpfr = ["dep:rug"]
 # Named adapters for an rgpot CPMD evaluator and a gpridge GP mean.
 rgpot = []
 gpridge = []
+# Link native Fortran libgjp_cinterp via gauss-jacobi-quad for O(n) Gauss-Jacobi/Lobatto rules.
+gjp-native = ["gauss-jacobi-quad/native"]
 # Real-line Kemble rate from an instanton family, refused unless its
 # log-density is unimodal on the sampled energies. Opt-in.
 thimble = []
@@ -209,6 +211,11 @@ path = "src/bin/si_cci_certificate.rs"
 name = "si-hpc-scaling"
 path = "src/bin/si_hpc_scaling.rs"
 required-features = ["capnp-wire"]
+
+[[bin]]
+name = "si-c1-bench"
+path = "src/bin/si_c1_bench/main.rs"
+required-features = ["gpridge"]
 
 [[test]]
 name = "nq_max_cli"

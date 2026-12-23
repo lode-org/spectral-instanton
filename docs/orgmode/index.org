@@ -47,6 +47,7 @@ Start with [[file:install.org][installation]], then the
 
    method
    goswami
+   nonadiabatic
    gpridge-abi
    limitations
 

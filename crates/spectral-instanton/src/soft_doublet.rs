@@ -473,7 +473,8 @@ pub fn logdet_interpolation_bound(cell: f64, m1: f64, m2: f64, gap: f64) -> Resu
 /// ```
 ///
 /// Refused when the columns of `q` are not orthonormal or `qᵀ y` is not
-/// symmetric to `tol` of its norm: an invariant potential makes it so.
+/// symmetric to `tol` of the largest column norm of `y`: an invariant potential
+/// makes it so.
 pub fn ward_hessian(
     h: &[f64],
     n: usize,
@@ -492,7 +493,9 @@ pub fn ward_hessian(
         (0..n).map(|r| a[r * k + i] * b[r * k + j]).sum()
     };
     let mut qty = vec![0.0; k * k];
-    let mut scale: f64 = 0.0;
+    let scale = (0..k)
+        .map(|j| col_dot(y, j, y, j).sqrt())
+        .fold(f64::MIN_POSITIVE, f64::max);
     for i in 0..k {
         for j in 0..k {
             let gram = col_dot(q, i, q, j);
@@ -501,12 +504,11 @@ pub fn ward_hessian(
                 return Err(SiError::value("the rigid directions are not orthonormal"));
             }
             qty[i * k + j] = col_dot(q, i, y, j);
-            scale = scale.max(qty[i * k + j].abs());
         }
     }
     for i in 0..k {
         for j in 0..i {
-            if (qty[i * k + j] - qty[j * k + i]).abs() > tol * scale.max(f64::MIN_POSITIVE) {
+            if (qty[i * k + j] - qty[j * k + i]).abs() > tol * scale {
                 return Err(SiError::runtime(
                     "the Ward columns are not symmetric on the rigid directions",
                 ));

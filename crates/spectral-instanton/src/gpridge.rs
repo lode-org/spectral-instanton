@@ -142,11 +142,11 @@ impl GpTimers {
     /// The time spent since `earlier`, a copy taken before.
     pub fn since(&self, earlier: &GpTimers) -> GpTimers {
         GpTimers {
-            fit: self.fit - earlier.fit,
-            predict: self.predict - earlier.predict,
-            variance: self.variance - earlier.variance,
-            curvature: self.curvature - earlier.curvature,
-            oracle: self.oracle - earlier.oracle,
+            fit: self.fit.saturating_sub(earlier.fit),
+            predict: self.predict.saturating_sub(earlier.predict),
+            variance: self.variance.saturating_sub(earlier.variance),
+            curvature: self.curvature.saturating_sub(earlier.curvature),
+            oracle: self.oracle.saturating_sub(earlier.oracle),
         }
     }
 
@@ -208,7 +208,9 @@ const GPR_ERR_UNSUPPORTED: c_int = -10;
 /// HS-SVD, 2 selects the Cholesky posterior.
 const GPR_HSSVD_BACKEND_CHOLESKY: c_int = 2;
 const GPR_C_ABI_MAJOR: c_int = 1;
-const GPR_C_ABI_MINOR: c_int = 12;
+/// Minimum required ABI minor: `GprModelConfig` includes the trailing
+/// `use_hssvd_backend` field introduced in gpridge C ABI 1.18.
+const GPR_C_ABI_MINOR: c_int = 18;
 const GPRIDGE_REVISION: &str = "6307825d3e56e0e4cb0c5ad55f106f312bbe2808";
 /// The ABI minor that publishes `gpr_model_append_fixed_checked`, the call
 /// [`RefitPolicy::Judged`] appends with (gpridge develop, ABI 1.13).
@@ -246,6 +248,7 @@ fn validate_model_config(cfg: &GprModelConfig) -> Result<(), SiError> {
         || cfg.tp_hyperprior_a < 0.0
         || cfg.tp_hyperprior_b < 0.0
         || cfg.max_iter < 0
+        || !(0..=2).contains(&cfg.use_hssvd_backend)
     {
         return Err(SiError::value(
             "GprModelConfig contains out-of-range parameter",
@@ -422,6 +425,7 @@ struct Capi {
     model_predict_hessian_action_checked: ModelPredictHessianActionChecked,
     model_prediction_supported_checked: ModelPredictionSupportedChecked,
     model_predict_variance_checked: Option<ModelPredictVarianceChecked>,
+    #[cfg_attr(not(test), allow(dead_code))]
     model_predict_batch: ModelPredictBatch,
     model_predict_batch_checked: ModelPredictBatchChecked,
     model_mean_hessian_batch_checked: Option<ModelMeanHessianBatchChecked>,
@@ -546,7 +550,8 @@ impl Capi {
     }
 }
 
-/// Quadratic expansion at the saddle that the process learns the residual of.
+/// Quadratic expansion at a reference point that the process learns the residual
+/// of. The gradient is zero at a saddle and not at a crossing point.
 struct SaddleQuadratic {
     x: Vec<f64>,
     e: f64,
@@ -555,9 +560,9 @@ struct SaddleQuadratic {
 }
 
 impl SaddleQuadratic {
-    /// The expansion at `x`. Only the symmetric part of `h` is kept: the
-    /// energy `½ dxᵀ H dx` and the gradient `H dx` are derivatives of one
-    /// another for a symmetric `H` alone. A symmetric `h` comes back
+    /// The expansion at a stationary `x`. Only the symmetric part of `h` is
+    /// kept: the energy `½ dxᵀ H dx` and the gradient `H dx` are derivatives
+    /// of one another for a symmetric `H` alone. A symmetric `h` comes back
     /// unchanged to the bit, and a mean that would overflow is formed so that
     /// it does not ([`symmetric_mean`]). An entry whose symmetric part is not
     /// finite refuses the expansion; none is built from it.
@@ -593,11 +598,12 @@ impl SaddleQuadratic {
     }
 }
 
-type FullGradientHook<O> = Box<dyn FnMut(&mut O, &[f64]) -> Result<Vec<f64>, SiError>>;
+type FullGradientHook<O> = Box<dyn FnMut(&mut O, &[f64]) -> Result<Vec<f64>, SiError> + Send>;
 
 struct GpInitSpec<'a> {
     x_ts: &'a [f64],
     e_ts: f64,
+    g_ts: &'a [f64],
     h_ts: Option<&'a [f64]>,
     policy: HillPolicy,
     fixed_tail: Vec<f64>,
@@ -798,10 +804,31 @@ impl<O: Pes> GpCurvaturePes<O> {
         policy: HillPolicy,
         config: impl FnOnce(&mut GprModelConfig),
     ) -> Result<Self, SiError> {
+        let g_ts = vec![0.0; x_ts.len()];
+        Self::new_with_gradient(oracle, capi, x_ts, e_ts, &g_ts, h_ts, policy, config)
+    }
+
+    /// Like [`Self::new`] at a point with the gradient `g_ts`, such as a crossing
+    /// point of two surfaces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_gradient(
+        oracle: O,
+        capi: &Path,
+        x_ts: &[f64],
+        e_ts: f64,
+        g_ts: &[f64],
+        h_ts: &[f64],
+        policy: HillPolicy,
+        config: impl FnOnce(&mut GprModelConfig),
+    ) -> Result<Self, SiError> {
         let n_dof = x_ts.len();
-        if n_dof % 3 != 0 || h_ts.len() != n_dof * n_dof {
+        if n_dof == 0
+            || !n_dof.is_multiple_of(3)
+            || g_ts.len() != n_dof
+            || n_dof.checked_mul(n_dof) != Some(h_ts.len())
+        {
             return Err(SiError::value(
-                "saddle: n_dof must be 3 n_atoms and h_ts n_dof^2",
+                "saddle: n_dof must be 3 n_atoms, g_ts n_dof and h_ts n_dof^2",
             ));
         }
         let capi = Capi::open(capi)?;
@@ -809,6 +836,7 @@ impl<O: Pes> GpCurvaturePes<O> {
         let init = GpInitSpec {
             x_ts,
             e_ts,
+            g_ts,
             h_ts: Some(h_ts),
             policy,
             fixed_tail: Vec::new(),
@@ -829,9 +857,9 @@ impl<O: Pes> GpCurvaturePes<O> {
         config: impl FnOnce(&mut GprModelConfig),
     ) -> Result<Self, SiError> {
         let n_dof = x_ts.len();
-        if n_dof % 3 != 0 || spec.fixed_tail.len() % 3 != 0 {
+        if n_dof == 0 || !n_dof.is_multiple_of(3) || !spec.fixed_tail.len().is_multiple_of(3) {
             return Err(SiError::value(
-                "saddle and fixed tail must be multiples of 3",
+                "saddle and fixed tail must be positive multiples of 3",
             ));
         }
         if spec.fixed_tail.iter().any(|v| !v.is_finite()) {
@@ -845,6 +873,7 @@ impl<O: Pes> GpCurvaturePes<O> {
         let init = GpInitSpec {
             x_ts,
             e_ts,
+            g_ts: &vec![0.0; n_dof],
             h_ts: None,
             policy,
             fixed_tail: spec.fixed_tail.clone(),
@@ -869,6 +898,12 @@ impl<O: Pes> GpCurvaturePes<O> {
             unsafe { (capi.atoms_destroy)(atoms) };
             return Err(SiError::value(
                 "saddle reference contains non-finite values",
+            ));
+        }
+        if init.g_ts.iter().any(|v| !v.is_finite()) {
+            unsafe { (capi.atoms_destroy)(atoms) };
+            return Err(SiError::value(
+                "the reference gradient contains non-finite entries",
             ));
         }
         if let Some(h) = init.h_ts {
@@ -911,7 +946,7 @@ impl<O: Pes> GpCurvaturePes<O> {
             return Err(SiError::runtime(msg));
         }
         let has_saddle_hessian = init.h_ts.is_some();
-        let saddle = match init.h_ts {
+        let mut saddle = match init.h_ts {
             Some(h) => match SaddleQuadratic::new(init.x_ts, init.e_ts, h) {
                 Ok(saddle) => saddle,
                 Err(err) => {
@@ -929,6 +964,7 @@ impl<O: Pes> GpCurvaturePes<O> {
                 h: vec![0.0; n_dof * n_dof],
             },
         };
+        saddle.g = init.g_ts.to_vec();
         Ok(Self {
             oracle,
             capi,
@@ -969,6 +1005,17 @@ impl<O: Pes> GpCurvaturePes<O> {
                 ));
             }
             self.capi.enable_judging()?;
+            // Judged refits append to a dense Cholesky factor; switch away from
+            // the default HS-SVD backend so `gpr_model_append_fixed_checked` is supported.
+            if let Some(set) = self.capi.model_set_hssvd_backend {
+                let rc = unsafe { set(self.model, GPR_HSSVD_BACKEND_CHOLESKY) };
+                if rc != GPR_SUCCESS {
+                    return Err(SiError::runtime(format!(
+                        "gpr_model_set_hssvd_backend(Cholesky): {}",
+                        self.capi.error()
+                    )));
+                }
+            }
         }
         self.refit = policy;
         Ok(self)
@@ -1018,7 +1065,7 @@ impl<O: Pes> GpCurvaturePes<O> {
 
     pub fn set_full_gradient_hook<F>(&mut self, hook: F)
     where
-        F: FnMut(&mut O, &[f64]) -> Result<Vec<f64>, SiError> + 'static,
+        F: FnMut(&mut O, &[f64]) -> Result<Vec<f64>, SiError> + Send + 'static,
     {
         self.full_gradient_hook = Some(Box::new(hook));
     }
@@ -1333,7 +1380,10 @@ impl<O: Pes> GpCurvaturePes<O> {
     ) -> Result<(), SiError> {
         let d = self.n_dof;
         let gd = self.gp_dof;
-        if xs_mobile.len() != n * d || energy.len() != n || gradient_full.len() != n * gd {
+        if n.checked_mul(d) != Some(xs_mobile.len())
+            || energy.len() != n
+            || n.checked_mul(gd) != Some(gradient_full.len())
+        {
             return Err(SiError::value("learn_full_points dimension mismatch"));
         }
         if xs_mobile.iter().any(|v| !v.is_finite())
@@ -1551,7 +1601,8 @@ impl<O: Pes> GpCurvaturePes<O> {
     /// A contradicted row, a row that cannot be judged, or a refused append
     /// refits cold on every row.
     fn fit_judged(&mut self, api: JudgeApi, sigmas: f64) -> Result<(), SiError> {
-        if unsafe { (api.n_observations)(self.model) } != self.held as c_int {
+        let held_c = checked_c_int(self.held, "held_rows")?;
+        if unsafe { (api.n_observations)(self.model) } != held_c {
             return self.fit_cold();
         }
         while self.held < self.rows_e.len() {
@@ -1573,6 +1624,7 @@ impl<O: Pes> GpCurvaturePes<O> {
     /// refits cold. It is not acceptance. The row is `gp_dof` wide.
     fn row_is_explained(&mut self, api: JudgeApi, r: usize, sigmas: f64) -> Result<bool, SiError> {
         let d = self.gp_dof;
+        let d_c = checked_c_int(d, "gp_dof")?;
         let x = &self.rows_x[r * d..(r + 1) * d];
         let (mut e, mut var_e) = ([0.0], [0.0]);
         let (mut g, mut var_g) = (vec![0.0; d], vec![0.0; d]);
@@ -1590,7 +1642,7 @@ impl<O: Pes> GpCurvaturePes<O> {
                 var_g.as_mut_ptr(),
                 d,
                 1,
-                d as c_int,
+                d_c,
             )
         };
         if rc != GPR_SUCCESS {
@@ -1617,6 +1669,8 @@ impl<O: Pes> GpCurvaturePes<O> {
     /// neither lost nor counted twice.
     fn append_row(&mut self, api: JudgeApi, r: usize) -> Result<bool, SiError> {
         let d = self.gp_dof;
+        let d_c = checked_c_int(d, "gp_dof")?;
+        let next_held_c = checked_c_int(r + 1, "held_rows")?;
         let x = &self.rows_x[r * d..(r + 1) * d];
         let e = &self.rows_e[r..r + 1];
         let g = &self.rows_g[r * d..(r + 1) * d];
@@ -1630,13 +1684,13 @@ impl<O: Pes> GpCurvaturePes<O> {
                 g.as_ptr(),
                 d,
                 1,
-                d as c_int,
+                d_c,
             )
         };
         match rc {
             GPR_SUCCESS => {
                 let stored = unsafe { (api.n_observations)(self.model) };
-                if stored != (r + 1) as c_int {
+                if stored != next_held_c {
                     self.held = 0;
                     return Err(SiError::runtime(format!(
                         "gpr_model_append_fixed_checked: the model holds {stored} rows after row {r} was appended"
@@ -1742,15 +1796,23 @@ impl<O: Pes> GpCurvaturePes<O> {
                 "GpCurvaturePes::hessian is disabled when initialized without_saddle_hessian; use Pes::directional",
             ));
         }
-        if x.len() != self.n_dof || x.iter().any(|v| !v.is_finite()) {
+        let d = self.n_dof;
+        if self.gp_dof != d {
+            return Err(SiError::runtime(
+                "GpCurvaturePes::hessian requires gp_dof == n_dof (no fixed tail)",
+            ));
+        }
+        if x.len() != d || x.iter().any(|v| !v.is_finite()) {
             return Err(SiError::value(
                 "hessian query length or non-finite coordinate",
             ));
         }
         self.fit()?;
-        let d = self.n_dof;
         let d_c = checked_c_int(d, "n_dof")?;
-        let mut h = vec![0.0; d * d];
+        let d2 = d
+            .checked_mul(d)
+            .ok_or_else(|| SiError::value("hessian size overflow"))?;
+        let mut h = vec![0.0; d2];
         let started = Instant::now();
         let rc = unsafe {
             (self.capi.model_predict_hessian)(self.model, x.as_ptr(), h.as_mut_ptr(), d_c)
@@ -1827,12 +1889,18 @@ impl<O: Pes> GpCurvaturePes<O> {
     /// when present and `gp_dof == n_dof`, falling back to per-point `hessian()`.
     pub fn hessian_batch(&mut self, xs: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
         let d = self.n_dof;
-        if xs.len() != n * d {
+        if n.checked_mul(d) != Some(xs.len()) {
             return Err(SiError::value("hessian_batch coordinate length mismatch"));
         }
         if n == 0 {
             return Ok(Vec::new());
         }
+        let d2 = d
+            .checked_mul(d)
+            .ok_or_else(|| SiError::value("hessian_batch d^2 overflow"))?;
+        let total_h = n
+            .checked_mul(d2)
+            .ok_or_else(|| SiError::value("hessian_batch n * d^2 overflow"))?;
         if let (true, true, Some(batch_fn)) = (
             self.has_saddle_hessian,
             self.gp_dof == d && !self.rows_e.is_empty(),
@@ -1846,7 +1914,7 @@ impl<O: Pes> GpCurvaturePes<O> {
             self.fit()?;
             let n_c = checked_c_int(n, "n_points")?;
             let d_c = checked_c_int(d, "n_dof")?;
-            let mut h = vec![0.0; n * d * d];
+            let mut h = vec![0.0; total_h];
             let started = Instant::now();
             let rc = unsafe {
                 batch_fn(
@@ -1869,7 +1937,7 @@ impl<O: Pes> GpCurvaturePes<O> {
                     return Err(SiError::NonFiniteCurvature);
                 }
                 for m in 0..n {
-                    for (v, s) in h[m * d * d..(m + 1) * d * d].iter_mut().zip(&self.saddle.h) {
+                    for (v, s) in h[m * d2..(m + 1) * d2].iter_mut().zip(&self.saddle.h) {
                         *v += s;
                     }
                 }
@@ -1880,7 +1948,7 @@ impl<O: Pes> GpCurvaturePes<O> {
                 return Ok(h);
             }
         }
-        let mut h = Vec::with_capacity(n * d * d);
+        let mut h = Vec::with_capacity(total_h);
         for i in 0..n {
             h.extend_from_slice(&self.hessian(&xs[i * d..(i + 1) * d])?);
         }
@@ -1895,12 +1963,22 @@ impl<O: Pes> GpCurvaturePes<O> {
         weight_matrix: &[f64],
     ) -> Result<f64, SiError> {
         let d = self.n_dof;
+        if self.gp_dof != d {
+            return Err(SiError::runtime(
+                "hessian_trace_variance requires gp_dof == n_dof",
+            ));
+        }
         if x.len() != d
-            || weight_matrix.len() != d * d
+            || d.checked_mul(d) != Some(weight_matrix.len())
             || x.iter().chain(weight_matrix).any(|v| !v.is_finite())
         {
             return Err(SiError::value(
                 "hessian_trace_variance invalid geometry or weight_matrix",
+            ));
+        }
+        if self.rows_e.is_empty() {
+            return Err(SiError::runtime(
+                "hessian_trace_variance requires at least one training observation",
             ));
         }
         self.fit()?;
@@ -1944,15 +2022,21 @@ impl<O: Pes> GpCurvaturePes<O> {
     /// Surrogate energies and gradients: the saddle quadratic plus the
     /// posterior mean of the residual, for `n` geometries.
     pub fn predict(&mut self, xs: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+        let d = self.n_dof;
+        let expected_len = n
+            .checked_mul(d)
+            .ok_or_else(|| SiError::value("predict batch size overflow"))?;
+        if xs.len() != expected_len {
+            return Err(SiError::value("predict coordinate length mismatch"));
+        }
         if xs.iter().any(|v| !v.is_finite()) {
             return Err(SiError::NonFinite {
                 quantity: std::borrow::Cow::Borrowed("gpridge prediction input"),
             });
         }
         self.fit()?;
-        let d = self.n_dof;
         let mut e = vec![0.0; n];
-        let mut g = vec![0.0; n * d];
+        let mut g = vec![0.0; expected_len];
         if self.rows_e.is_empty() {
             // Nothing fitted: the prior alone, the saddle quadratic.
         } else if self.gp_dof != d {
@@ -2016,25 +2100,35 @@ impl<O: Pes> GpCurvaturePes<O> {
             // its gradient, which for a 1025-node orbit against ~1700
             // training points outgrows the node's memory.
             const PREDICT_BLOCK: usize = 64;
+            let d_c = checked_c_int(d, "n_dof")?;
             let started = Instant::now();
             let mut start = 0;
             while start < n {
                 let m = PREDICT_BLOCK.min(n - start);
+                let m_c = checked_c_int(m, "predict_batch")?;
+                let x_block = &xs[start * d..(start + m) * d];
+                let e_block = &mut e[start..start + m];
+                let g_block = &mut g[start * d..(start + m) * d];
                 let rc = unsafe {
-                    (self.capi.model_predict_batch)(
+                    (self.capi.model_predict_batch_checked)(
                         self.model,
-                        xs[start * d..].as_ptr(),
-                        e[start..].as_mut_ptr(),
-                        g[start * d..].as_mut_ptr(),
+                        x_block.as_ptr(),
+                        x_block.len(),
+                        e_block.as_mut_ptr(),
+                        e_block.len(),
+                        g_block.as_mut_ptr(),
+                        g_block.len(),
                         std::ptr::null_mut(),
+                        0,
                         std::ptr::null_mut(),
-                        m as c_int,
-                        d as c_int,
+                        0,
+                        m_c,
+                        d_c,
                     )
                 };
                 if rc != GPR_SUCCESS {
                     return Err(SiError::runtime(format!(
-                        "gpr_model_predict_batch: {}",
+                        "gpr_model_predict_batch_checked: {}",
                         self.capi.error()
                     )));
                 }
@@ -2102,10 +2196,17 @@ impl<O: Pes> GpCurvaturePes<O> {
         n_dof: usize,
         deriv: u8,
     ) -> Result<PesDeriv, SiError> {
-        assert_eq!(
-            n_dof, self.n_dof,
-            "GpCurvaturePes: n_dof differs from the saddle"
-        );
+        if n_dof != self.n_dof {
+            return Err(SiError::value(format!(
+                "GpCurvaturePes: n_dof ({n_dof}) differs from the saddle ({})",
+                self.n_dof
+            )));
+        }
+        if n_geom.checked_mul(n_dof) != Some(xs.len()) {
+            return Err(SiError::value(
+                "GpCurvaturePes: coordinate batch length mismatch",
+            ));
+        }
         match (deriv, self.phase) {
             (_, Phase::Surrogate) => self.surrogate_batch(xs, n_geom, deriv),
             (0, _) => {
@@ -2272,6 +2373,14 @@ impl<O: Pes> Pes for GpCurvaturePes<O> {
         self.oracle.rigid_symmetry(x, masses)
     }
 }
+
+// SAFETY: `GpCurvaturePes` uniquely owns its opaque `atoms` and `model` C API
+// handles, accesses them exclusively through `&mut self` (the type is
+// intentionally `!Sync`), and destroys both in `Drop`. `Capi` stores a
+// `libloading::Library` (which is `Send + Sync`) plus raw function pointers;
+// `full_gradient_hook` requires `Send`, and all remaining fields are `Send`
+// whenever `O: Send`.
+unsafe impl<O: Pes + Send> Send for GpCurvaturePes<O> {}
 
 #[cfg(test)]
 mod tests {
@@ -3233,6 +3342,11 @@ mod tests {
         .expect("gpridge")
         .with_refit_policy(policy)
         .expect("the gpridge under test passes the ABI gate");
+        // A judged fit selects the Cholesky factor. The default keeps none.
+        if !cholesky {
+            let select = pes.capi.model_set_hssvd_backend.expect("symbol");
+            assert_eq!(unsafe { select(pes.model, 0) }, GPR_SUCCESS);
+        }
         let (xs, energy, gradient) = rows(&four());
         pes.learn_points(&xs, 4, &energy, &gradient);
         pes.hessian(&x_ts).expect("first fit");
@@ -3798,5 +3912,52 @@ mod tests {
             .hessian_trace_variance(&xs[..6], &eye)
             .expect("ABI 1.26 Hessian trace variance");
         assert!(var.is_finite() && var >= 0.0, "trace variance {var}");
+    }
+
+    #[test]
+    fn an_expansion_with_a_gradient_is_consistent() {
+        let x0 = dimer(1.2, 0.02);
+        let slope = [1.5, -2.25, 0.75, -1.5, 2.25, -0.75];
+        let mut quadratic = SaddleQuadratic::new(&x0, -12.5, &asymmetric(6)).expect("finite");
+        quadratic.g = slope.to_vec();
+        assert_eq!(quadratic.energy_gradient(&x0), (-12.5, slope.to_vec()));
+
+        let x: Vec<f64> = (0..6).map(|a| x0[a] + 0.07 * (a as f64 - 2.5)).collect();
+        let (_, g) = quadratic.energy_gradient(&x);
+        let step = 1.0 / 1024.0;
+        for a in 0..6 {
+            let energy = |shift: f64| {
+                let mut moved = x.clone();
+                moved[a] += shift;
+                quadratic.energy_gradient(&moved).0
+            };
+            let derivative = (energy(step) - energy(-step)) / (2.0 * step);
+            assert!((derivative - g[a]).abs() <= 1e-11, "coordinate {a}");
+        }
+    }
+
+    #[test]
+    fn a_reference_of_the_wrong_shape_is_refused() {
+        let missing = Path::new("/nonexistent/libgpridge.so");
+        for (x, g, h) in [(0, 0, 0), (4, 4, 16), (3, 2, 9), (3, 3, 4)] {
+            let (x, g, h) = (vec![0.0; x], vec![0.0; g], vec![0.0; h]);
+            let refused = GpCurvaturePes::new_with_gradient(
+                Rest,
+                missing,
+                &x,
+                0.0,
+                &g,
+                &h,
+                HillPolicy::Gp,
+                |_| {},
+            );
+            assert!(matches!(refused, Err(SiError::Value(_))));
+        }
+    }
+
+    #[test]
+    fn a_surface_can_move_to_another_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<GpCurvaturePes<Silent>>();
     }
 }

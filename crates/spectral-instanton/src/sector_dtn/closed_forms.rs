@@ -26,9 +26,13 @@ use std::f64::consts::{LN_2, PI};
 use ndarray::{arr1, arr2, s, Array1, Array2};
 use rgsafemath_core::log_sinh_positive;
 
-use crate::error::{DtnRefusal, DtnStage, SiError};
+use crate::error::{DtnRefusal, DtnStage, SectorRefusal, SiError};
+use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::pes::{Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
+use crate::sector_det::{
+    sector_ratio_with_options, SectorDet, SectorModes, SectorOptions, SectorProblem,
+};
 use crate::sector_dtn::{dtn_ratio, DtnDet, DtnModes, DtnProblem};
 
 type Function = Box<dyn Fn(f64) -> f64>;
@@ -315,6 +319,100 @@ impl Pes for Surface<'_> {
     }
 }
 
+/// A problem in the coordinates the solvers meet: unequal masses, and a
+/// second rotation inside the propagated subspace, `basis = Q_kept Rᵀ`.
+struct Posed<'p> {
+    problem: &'p Problem,
+    masses: Vec<f64>,
+    outer: Array2<f64>,
+    inner: Array2<f64>,
+    basis: Vec<f64>,
+    kept: Vec<usize>,
+    kinks: Vec<usize>,
+    rotations: Vec<usize>,
+    stiff: Option<usize>,
+}
+
+impl<'p> Posed<'p> {
+    fn new(problem: &'p Problem) -> Self {
+        let d = problem.directions.len();
+        let of = |wanted: fn(&Zero) -> bool| -> Vec<usize> {
+            (0..d)
+                .filter(|j| wanted(&problem.directions[*j].zero))
+                .collect()
+        };
+        let kept = of(|zero| !matches!(zero, Zero::Free));
+        let dim = kept.len();
+        let (outer, inner) = (frame(d, 0.3), frame(dim, 1.1));
+        let mut basis = vec![0.0; d * dim];
+        for a in 0..d {
+            for column in 0..dim {
+                basis[a * dim + column] = (0..dim)
+                    .map(|k| outer[[a, kept[k]]] * inner[[column, k]])
+                    .sum();
+            }
+        }
+        Self {
+            problem,
+            masses: (0..d).map(|a| 1.0 + 2.5 * a as f64).collect(),
+            outer,
+            inner,
+            basis,
+            kept,
+            kinks: of(|zero| matches!(zero, Zero::Dirichlet)),
+            rotations: of(|zero| matches!(zero, Zero::Neumann)),
+            stiff: of(|zero| matches!(zero, Zero::None)).first().copied(),
+        }
+    }
+
+    fn at(&self, tau: f64) -> Vec<f64> {
+        let mut x = vec![0.0; self.masses.len()];
+        x[0] = tau;
+        x
+    }
+
+    /// The unit vector of a direction in the propagated coordinates.
+    fn along(&self, row: usize, j: usize) -> f64 {
+        self.kept
+            .iter()
+            .position(|kept| *kept == j)
+            .map_or(0.0, |k| self.inner[[row, k]])
+    }
+
+    fn columns(&self, which: &[usize], lean: f64, tau: f64) -> Vec<f64> {
+        let dim = self.kept.len();
+        let mut out = vec![0.0; dim * which.len()];
+        for (c, j) in which.iter().enumerate() {
+            for row in 0..dim {
+                let aside = self
+                    .stiff
+                    .map_or(0.0, |stiff| lean.sin() * self.along(row, stiff));
+                out[row * which.len() + c] = self.problem.scale
+                    * (self.problem.directions[*j].mode)(tau)
+                    * (lean.cos() * self.along(row, *j) + aside);
+            }
+        }
+        out
+    }
+
+    fn norm(&self, which: &[usize]) -> Vec<f64> {
+        let mut out = vec![0.0; which.len() * which.len()];
+        for (c, j) in which.iter().enumerate() {
+            out[c * which.len() + c] =
+                self.problem.scale.powi(2) * self.problem.directions[*j].norm;
+        }
+        out
+    }
+
+    fn surface(&self) -> Surface<'_> {
+        Surface {
+            problem: self.problem,
+            frame: &self.outer,
+            masses: &self.masses,
+        }
+    }
+}
+
 impl Problem {
     /// Meshed by the largest curvature frequency, matched at `T/2`.
     fn new(beta: f64, omega_max: f64, directions: Vec<Direction>) -> Self {
@@ -343,84 +441,82 @@ impl Problem {
     }
 
     fn solve(&self, tol: f64) -> Result<DtnDet, SiError> {
-        let d = self.directions.len();
-        let masses: Vec<f64> = (0..d).map(|a| 1.0 + 2.5 * a as f64).collect();
-        let outer = frame(d, 0.3);
-        let of = |wanted: fn(&Zero) -> bool| -> Vec<usize> {
-            (0..d)
-                .filter(|j| wanted(&self.directions[*j].zero))
-                .collect()
-        };
-        let kept = of(|zero| !matches!(zero, Zero::Free));
-        let kinks = of(|zero| matches!(zero, Zero::Dirichlet));
-        let rotations = of(|zero| matches!(zero, Zero::Neumann));
-        let stiff = of(|zero| matches!(zero, Zero::None)).first().copied();
-        let dim = kept.len();
-        // A second rotation inside the propagated subspace: `basis = Q_kept Rᵀ`.
-        let inner = frame(dim, 1.1);
-        let mut basis = vec![0.0; d * dim];
-        for a in 0..d {
-            for column in 0..dim {
-                basis[a * dim + column] = (0..dim)
-                    .map(|k| outer[[a, kept[k]]] * inner[[column, k]])
-                    .sum();
-            }
-        }
-        // The unit vector of a direction in the propagated coordinates.
-        let along = |row: usize, j: usize| -> f64 {
-            kept.iter()
-                .position(|kept| *kept == j)
-                .map_or(0.0, |k| inner[[row, k]])
-        };
-        let columns = |which: &[usize], lean: f64, tau: f64| -> Vec<f64> {
-            let mut out = vec![0.0; dim * which.len()];
-            for (c, j) in which.iter().enumerate() {
-                for row in 0..dim {
-                    let aside = stiff.map_or(0.0, |stiff| lean.sin() * along(row, stiff));
-                    out[row * which.len() + c] = self.scale
-                        * (self.directions[*j].mode)(tau)
-                        * (lean.cos() * along(row, *j) + aside);
-                }
-            }
-            out
-        };
-        let norm = |which: &[usize]| -> Vec<f64> {
-            let mut out = vec![0.0; which.len() * which.len()];
-            for (c, j) in which.iter().enumerate() {
-                out[c * which.len() + c] = self.scale * self.scale * self.directions[*j].norm;
-            }
-            out
-        };
+        let posed = Posed::new(self);
         let problem = DtnProblem {
             beta: self.beta,
-            masses: &masses,
-            basis: &basis,
-            dim,
-            free: d - dim,
-            orbit_at: |tau: f64| {
-                let mut x = vec![0.0; d];
-                x[0] = tau;
-                Ok(x)
-            },
+            masses: &posed.masses,
+            basis: &posed.basis,
+            dim: posed.kept.len(),
+            free: self.directions.len() - posed.kept.len(),
+            orbit_at: |tau: f64| Ok(posed.at(tau)),
             modes_at: |tau: f64| {
                 Ok(DtnModes {
-                    dirichlet: columns(&kinks, 0.0, tau),
-                    neumann: columns(&rotations, self.lean, tau),
+                    dirichlet: posed.columns(&posed.kinks, 0.0, tau),
+                    neumann: posed.columns(&posed.rotations, self.lean, tau),
                 })
             },
-            dirichlet_count: kinks.len(),
-            neumann_count: rotations.len(),
-            dirichlet_norm: norm(&kinks),
-            neumann_norm: norm(&rotations),
+            dirichlet_count: posed.kinks.len(),
+            neumann_count: posed.rotations.len(),
+            dirichlet_norm: posed.norm(&posed.kinks),
+            neumann_norm: posed.norm(&posed.rotations),
             tau_star: self.tau_star,
             omega_max: self.omega_max,
         };
-        let mut surface = Surface {
-            problem: self,
-            frame: &outer,
-            masses: &masses,
+        dtn_ratio(&problem, &mut posed.surface(), tol)
+    }
+
+    /// Panels of the coarsest grid of [`Problem::shoot`]. The zero modes are
+    /// given at `τ* = T/2`, a node of every grid when this number is even.
+    fn panels(&self) -> usize {
+        2 * (0.25 * self.omega_max * self.beta).ceil() as usize
+    }
+
+    /// The same ratio by the propagated determinant of
+    /// [`crate::sector_det::sector_ratio`]. Every zero mode here is even about
+    /// `T/2`, so its velocity vanishes there.
+    fn shoot(&self, panels: usize, tol: f64, doublings: u8) -> Result<SectorDet, SiError> {
+        assert_eq!(self.tau_star, 0.25 * self.beta);
+        let posed = Posed::new(self);
+        let modes = |which: &[usize]| SectorModes {
+            psi: posed.columns(which, 0.0, self.tau_star),
+            psi_dot: vec![0.0; posed.kept.len() * which.len()],
+            norm: posed.norm(which),
+            count: which.len(),
         };
-        dtn_ratio(&problem, &mut surface, tol)
+        let free = self.directions.len() - posed.kept.len();
+        let problem = SectorProblem {
+            beta: self.beta,
+            masses: &posed.masses,
+            basis: &posed.basis,
+            dim: posed.kept.len(),
+            free,
+            orbit_at: |tau: f64| Ok(posed.at(tau)),
+            tau_star: self.tau_star,
+            omega_max: (panels as f64 - 0.5) / (0.5 * self.beta),
+            dirichlet: modes(&posed.kinks),
+            neumann: modes(&posed.rotations),
+            removed: posed.kinks.len() + posed.rotations.len() + free,
+            precise: true,
+        };
+        let options = SectorOptions {
+            unbounded_grid_doublings: doublings,
+            ..SectorOptions::default()
+        };
+        sector_ratio_with_options(&problem, &mut posed.surface(), tol, options)
+    }
+
+    /// Asserts that the bar of a propagated determinant covers its error, and
+    /// returns the error.
+    fn covered_by(&self, name: &str, det: &SectorDet) -> f64 {
+        let error = (det.raw - self.exact()).abs();
+        assert!(
+            error <= det.bar,
+            "{name}: {} differs from {} by {error:e}, bar {:e}",
+            det.raw,
+            self.exact(),
+            det.bar
+        );
+        error
     }
 
     /// Solves, asserts the index and that the reported bar covers the error,
@@ -1002,5 +1098,138 @@ fn a_kink_that_turns_matches_the_hill_determinant() -> Result<(), SiError> {
         let bar = det.estimate + crate::hill::logdet_tolerance();
         assert!((det.raw - hill).abs() <= bar, "{} vs {hill}", det.raw);
     }
+    Ok(())
+}
+
+// The propagated determinant, whose extrapolation ends at its own rounding
+// error where the tolerance is below it.
+
+#[test]
+fn a_shot_determinant_carries_its_rounding_error_in_the_bar() -> Result<(), SiError> {
+    let omega = 1.0;
+    let mut problems = Vec::new();
+    for beta in [5.0, 20.0, 80.0, 320.0, 1280.0] {
+        let one = vec![harmonic(omega, beta)];
+        let two = vec![harmonic(omega, beta), harmonic(0.6 * omega, beta)];
+        problems.push((format!("spring {beta}"), Problem::new(beta, omega, one)));
+        problems.push((format!("springs {beta}"), Problem::new(beta, omega, two)));
+    }
+    for k1 in [0.4, 0.1, 1e-2, 1e-4] {
+        let (kink, beta) = pendulum(omega, k1);
+        let alone = Problem::new(beta, omega, vec![kink]);
+        problems.push((format!("kink {beta}"), alone));
+        let directions = vec![
+            pendulum(omega, k1).0,
+            harmonic(1.3 * omega, beta),
+            rotation(0.3, beta),
+        ];
+        let turning = Problem::new(beta, 1.3 * omega, directions);
+        problems.push((format!("kink and rotation {beta}"), turning));
+    }
+    for beta in [7.0, 14.0, 30.0, 60.0, 120.0] {
+        let directions = vec![eckart(omega, beta), harmonic(1.3 * omega, beta)];
+        let barrier = Problem::new(beta, 1.3 * omega, directions);
+        problems.push((format!("barrier {beta}"), barrier));
+    }
+    let (mut beyond, mut worst) = (0, 0.0_f64);
+    for (name, problem) in problems {
+        // What a rate asks for, and two tolerances that rounding meets first.
+        for tol in [5e-5, 1e-9, 1e-14] {
+            let name = format!("{name} at {tol:e}");
+            let det = match problem.shoot(problem.panels(), tol, 0) {
+                Ok(det) => det,
+                Err(SiError::Sector(
+                    SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. },
+                )) if tol < 5e-5 => continue,
+                Err(other) => panic!("{name}: {other}"),
+            };
+            assert!(det.bar <= tol.max(LN_KAPPA_CERTIFICATION_BAR), "{name}");
+            worst = worst.max(problem.covered_by(&name, &det) / det.bar);
+            beyond += usize::from(det.bar > tol);
+        }
+    }
+    assert!(beyond > 20 && worst > 1e-3, "{beyond} {worst:e}");
+    Ok(())
+}
+
+#[test]
+fn a_kink_is_refused_where_rounding_exceeds_what_a_rate_may_carry() {
+    // The even block holds the negative mode of the kink, whose eigenvalue
+    // falls as `exp(−βω/2)`. The rounding error grows by its inverse.
+    for k1 in [1e-6, 1e-8, 1e-10] {
+        let (kink, beta) = pendulum(1.0, k1);
+        let problem = Problem::new(beta, 1.3, vec![kink, harmonic(1.3, beta)]);
+        let refused = problem.shoot(problem.panels(), 5e-5, 0);
+        assert!(
+            matches!(
+                refused,
+                Err(SiError::Sector(SectorRefusal::Stalled {
+                    roundoff: Some(roundoff),
+                    ..
+                })) if roundoff > LN_KAPPA_CERTIFICATION_BAR
+            ),
+            "β {beta}: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_jump_or_a_cusp_stalls_above_rounding_and_is_refused() {
+    // The error depends on where between two nodes the jump falls. It has no
+    // expansion in `h²`, and the gaps do not contract.
+    let beta = 16.0;
+    for (shape, levels, slopes) in [
+        ("cusp", [2.0, 2.0], [3.0, 3.0]),
+        ("jump", [1.0, 6.0], [0.0, 0.0]),
+        ("jump and bend", [0.5, 2.0], [1.5, 0.2]),
+    ] {
+        for at in [3.9, 4.1, 4.33, 5.0] {
+            let problem = Problem::new(beta, 3.5, vec![bent(levels, slopes, at, beta)]);
+            let refused = problem.shoot(problem.panels(), 5e-5, 0);
+            assert!(
+                matches!(
+                    refused,
+                    Err(SiError::Sector(SectorRefusal::Stalled {
+                        gap,
+                        roundoff: Some(roundoff),
+                        ..
+                    })) if gap > 1e6 * roundoff
+                ),
+                "{shape} at {at}: {refused:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_finer_grid_certifies_a_table_that_began_outside_its_series() -> Result<(), SiError> {
+    let (kink, beta) = pendulum(1.0, 0.1);
+    let problem = Problem::new(beta, 1.3, vec![kink, harmonic(0.4, beta), free()]);
+    let panels = problem.panels();
+    let refused = problem.shoot(panels, 5e-5, 0);
+    assert!(
+        matches!(
+            refused,
+            Err(SiError::Sector(SectorRefusal::Stalled { level: 3, .. }))
+        ),
+        "{refused:?}"
+    );
+    let det = problem.shoot(panels, 5e-5, 1)?;
+    problem.covered_by("twice the panels", &det);
+    assert!(det.coarse_steps == 2 * panels && det.bar <= 5e-5);
+    Ok(())
+}
+
+#[test]
+fn zero_modes_between_two_nodes_are_refused() -> Result<(), SiError> {
+    let (kink, beta) = pendulum(1.0, 0.1);
+    let kink = Problem::new(beta, 1.0, vec![kink]);
+    let odd = kink.panels() + 1;
+    let refused = kink.shoot(odd, 5e-5, 0);
+    assert!(matches!(refused, Err(SiError::Value(_))), "{refused:?}");
+    // Without a zero mode every node matches.
+    let spring = Problem::new(beta, 1.0, vec![harmonic(1.0, beta)]);
+    let det = spring.shoot(odd, 5e-5, 0)?;
+    spring.covered_by("spring", &det);
     Ok(())
 }

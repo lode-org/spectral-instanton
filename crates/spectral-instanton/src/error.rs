@@ -314,6 +314,22 @@ pub enum SectorRefusal {
     /// cancellation: a geometric series cannot undercut the floor, and a
     /// faster remainder is certified when the next gap still shrinks.
     UnboundedGap { level: usize, gap: f64, floor: f64 },
+    /// The determinant stopped converging at `level`: `gap` is not smaller
+    /// than `previous`, the gap before it.
+    ///
+    /// `roundoff` is the rounding error of the extrapolant there. Two gaps in
+    /// a row below it are its rounding and are certified with a bar that
+    /// covers it. This is the refusal of a gap above it, which is a remainder
+    /// without a rate, and of a `roundoff` that is itself more than `tol` and
+    /// more than a rate may carry. It is absent where the determinant does not
+    /// price it.
+    Stalled {
+        level: usize,
+        gap: f64,
+        previous: f64,
+        roundoff: Option<f64>,
+        tol: f64,
+    },
     /// `dgesdd` did not certify a singular value strictly above the column defect.
     ///
     /// `lower` is the singular value after the backward-error allowance is
@@ -2033,6 +2049,17 @@ impl fmt::Display for SectorRefusal {
                 f,
                 "sector_refusal:unbounded_gap:level={level}:gap={gap:.6e}:floor={floor:.6e}"
             ),
+            SectorRefusal::Stalled {
+                level,
+                gap,
+                previous,
+                roundoff,
+                tol,
+            } => write!(
+                f,
+                "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}",
+                fmt_optional_tolerance(*roundoff)
+            ),
             SectorRefusal::Uncertified { injected, lower } => write!(
                 f,
                 "sector_refusal:uncertified:injected={injected:.6e}:lower={lower:.6e}"
@@ -2889,6 +2916,24 @@ mod tests {
         assert_eq!(
             unbounded.to_string(),
             "sector_refusal:unbounded_gap:level=6:gap=2.500000e-5:floor=1.250000e-5"
+        );
+        let stalled = |roundoff| {
+            SiError::sector(SectorRefusal::Stalled {
+                level: 4,
+                gap: 1.6,
+                previous: 1.25,
+                roundoff,
+                tol: 5.0e-5,
+            })
+            .to_string()
+        };
+        assert_eq!(
+            stalled(Some(2.5e-9)),
+            "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=2.50000000e-9:tol=5.000000e-5"
+        );
+        assert_eq!(
+            stalled(None),
+            "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=absent:tol=5.000000e-5"
         );
         let uncertified = SiError::sector(SectorRefusal::Uncertified {
             injected: 1.25,

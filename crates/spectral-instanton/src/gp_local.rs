@@ -1286,8 +1286,8 @@ pub fn local_gp_rate<O: Pes>(
 }
 
 /// Whether a failed solve is recorded as a refusal of this round instead of
-/// ending the run. A sector refusal is one: it is the typed form of the
-/// non-finite or unbounded gap that used to arrive as `Runtime`.
+/// ending the run. A sector refusal is one: the extrapolation of a determinant
+/// left a gap that is not finite, not bounded, or no longer falls.
 fn is_recorded_refusal(error: &SiError) -> bool {
     matches!(
         error,
@@ -1374,6 +1374,15 @@ mod tests {
     #[test]
     fn a_sector_refusal_is_recorded_like_the_runtime_refusal_it_replaced() {
         assert!(is_recorded_refusal(&SiError::runtime("stalled gap")));
+        assert!(is_recorded_refusal(&SiError::sector(
+            SectorRefusal::Stalled {
+                level: 5,
+                gap: 2.0e-4,
+                previous: 1.0e-4,
+                roundoff: None,
+                tol: 5.0e-5,
+            }
+        )));
         assert!(is_recorded_refusal(&SiError::sector(
             SectorRefusal::NonFiniteGap { level: 3 }
         )));

@@ -14739,6 +14739,20 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
                     out.f64(*injected);
                     out.f64(*lower);
                 }
+                SectorRefusal::Stalled {
+                    level,
+                    gap,
+                    previous,
+                    roundoff,
+                    tol,
+                } => {
+                    out.u8(4);
+                    put_usize(out, *level)?;
+                    out.f64(*gap);
+                    out.f64(*previous);
+                    out.opt_f64(*roundoff);
+                    out.f64(*tol);
+                }
             }
         }
         SiError::UnresolvedKinkSign { value, radius } => {
@@ -15813,6 +15827,13 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
             3 => Ok(SiError::sector(SectorRefusal::Uncertified {
                 injected: inp.f64()?,
                 lower: inp.f64()?,
+            })),
+            4 => Ok(SiError::sector(SectorRefusal::Stalled {
+                level: get_usize(inp)?,
+                gap: inp.f64()?,
+                previous: inp.f64()?,
+                roundoff: inp.opt_f64()?,
+                tol: inp.f64()?,
             })),
             _ => Err(SiError::runtime("cold checkpoint sector tag is unknown")),
         },
@@ -16906,6 +16927,7 @@ pub(crate) mod tests {
         match refusal {
             SectorRefusal::NonFiniteGap { .. }
             | SectorRefusal::UnboundedGap { .. }
+            | SectorRefusal::Stalled { .. }
             | SectorRefusal::Uncertified { .. } => {}
         }
     }
@@ -17523,6 +17545,20 @@ pub(crate) mod tests {
                 level: 5,
                 gap: 2.0e-4,
                 floor: 1.0e-4,
+            }),
+            SiError::sector(SectorRefusal::Stalled {
+                level: 6,
+                gap: 2.0e-3,
+                previous: 1.0e-3,
+                roundoff: Some(3.0e-9),
+                tol: 5.0e-5,
+            }),
+            SiError::sector(SectorRefusal::Stalled {
+                level: 7,
+                gap: 2.0e-3,
+                previous: 1.0e-3,
+                roundoff: None,
+                tol: 5.0e-5,
             }),
             SiError::UnresolvedKinkSign {
                 value: 1.5,
@@ -23769,8 +23805,8 @@ pub(crate) mod tests {
                 }) if temperature <= 20.0 => eprintln!(
                     "{temperature} K typed Morse-index refusal: expected {expected}, found {found}"
                 ),
-                Err(SiError::Runtime(ref message)) if temperature <= 20.0 => {
-                    eprintln!("{temperature} K non-index refusal: {message}")
+                Err(error @ (SiError::Runtime(_) | SiError::Sector(_))) if temperature <= 20.0 => {
+                    eprintln!("{temperature} K non-index refusal: {error}")
                 }
                 Err(SiError::Value(ref message))
                     if temperature == 100.0 && message == partition_refusal =>
@@ -26506,18 +26542,20 @@ pub(crate) mod tests {
                 "proton {temp} K pre-CODATA shooting negative {negative} osc {oscillations} maslov {maslov} wall {wall_s:.6}"
             );
         }
-        // Strict 10 K refuses when the fixed-beta contraction certificate
-        // cannot establish a terminal Newton step.
-        assert!(matches!(
-            try_proton_rate_at(spectral::pre_codata_kelvin(10.0), None),
-            Err(SiError::Runtime(_))
-        ));
-        // Strict 5 K refuses when sector extrapolation cannot certify the
-        // determinant at the available refinement levels.
-        assert!(matches!(
-            try_proton_rate_at(spectral::pre_codata_kelvin(5.0), None),
-            Err(SiError::Runtime(_))
-        ));
+        // Colder orbits are refused: the projected Morse basis does not resolve
+        // their index, and the rounding error of their propagated determinant
+        // is more than a rate may carry.
+        for kelvin in [
+            spectral::pre_codata_kelvin(10.0),
+            spectral::pre_codata_kelvin(5.0),
+            20.0,
+        ] {
+            let refused = try_proton_rate_at(kelvin, None);
+            assert!(
+                matches!(refused, Err(SiError::Runtime(_) | SiError::Sector(_))),
+                "{kelvin} K: {refused:?}"
+            );
+        }
 
         for temp in [150.0, 100.0, 50.0] {
             let rate = proton_rate_at(temp, None);
@@ -26527,10 +26565,6 @@ pub(crate) mod tests {
                 rate.log_kappa, rate.bar, rate.k_count, rate.forces, rate.hvps, rate.newton_steps
             );
         }
-        assert!(matches!(
-            try_proton_rate_at(20.0, None),
-            Err(SiError::Runtime(_))
-        ));
     }
 
     #[test]

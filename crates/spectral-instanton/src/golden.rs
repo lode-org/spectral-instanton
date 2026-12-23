@@ -63,11 +63,17 @@ pub enum SegmentBasis {
 /// hiding behind a failed iteration.
 #[derive(Debug, Clone)]
 pub struct GoldenOptions {
+    /// Sines on a segment. [`SegmentBasis::Lobatto`] ignores it, because its
+    /// elements and their degree set the size of the basis.
     pub modes: usize,
     pub basis: SegmentBasis,
+    /// Gauss--Legendre nodes of a segment. With [`SegmentBasis::Lobatto`] they are
+    /// those of one element at `degree`, and the solve at `degree + 2` has two more.
     pub quadrature: usize,
     pub newton_tolerance: f64,
     pub max_iterations: usize,
+    /// Accepted error of the monodromy of a segment. [`SegmentBasis::Lobatto`]
+    /// ignores it, because its determinant has no monodromy.
     pub monodromy_tolerance: f64,
 }
 
@@ -194,10 +200,21 @@ pub struct GoldenRuleRate {
     pub action: f64,
     pub tau: f64,
     pub hop: Vec<f64>,
+    /// `ln Z_R`, with the energy of the reactant minimum.
     pub log_partition: f64,
     pub tau_curvature: f64,
+    /// `C_0 C_1 / C`, the square of the fluctuation factor of the rate. It comes
+    /// from the monodromies of the segments with a sine basis and from the
+    /// Dirichlet-to-Neumann operators at the hop with [`SegmentBasis::Lobatto`].
     pub van_vleck: f64,
+    /// With a sine basis the Hill log ratio of the reactant well, which is `ln Z_R`
+    /// without the energy of the minimum. With [`SegmentBasis::Lobatto`] the same
+    /// value as `log_partition`.
     pub reactant_hill: f64,
+    /// With a sine basis the Hill log ratio of each segment, which only the bar
+    /// uses. With [`SegmentBasis::Lobatto`] `ln|det(-Delta)|` of each panel, where
+    /// `Delta` is the Dirichlet-to-Neumann operator at the hop with the turning
+    /// point free minus the one with it held, in mass-weighted coordinates.
     pub segment_hill: [f64; 2],
     pub iterations: usize,
     pub(crate) contributions: BarParts,

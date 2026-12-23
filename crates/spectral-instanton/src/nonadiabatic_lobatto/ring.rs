@@ -180,8 +180,9 @@ impl<R: Pes, P: Pes> RingAction<'_, R, P> {
             }
         }
         if negative != expected {
+            let [reactant, product] = self.ring.beads;
             return Err(SiError::runtime(format!(
-                "the ring polymer has {negative} negative fluctuations and a stable one has {expected}"
+                "the ring polymer with {reactant} and {product} beads has {negative} negative fluctuations and a stable one has {expected}"
             )));
         }
         Ok(0.5 * exact_sum_f64(&terms))

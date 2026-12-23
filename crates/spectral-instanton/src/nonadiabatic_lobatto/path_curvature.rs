@@ -53,6 +53,19 @@ pub enum Curvature<'a> {
     Path(&'a OrbitCurvature),
 }
 
+/// Where the Hessians of one surface along a path come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HessianSource {
+    /// The surface itself, at every node.
+    Surface,
+    /// The fit of a surface that learns, at every node. No bar contains the
+    /// error of its curvature.
+    Surrogate,
+    /// True Hessians at `order + 1` points of the panel, interpolated along it.
+    Path { order: usize },
+}
+
 /// A point of a path and the surface it lies on.
 #[derive(Debug, Clone)]
 pub struct PathPoint {
@@ -268,6 +281,39 @@ fn path_points(
     Ok(points)
 }
 
+/// Answer of a surface in [`Phase::Surrogate`], which is left in [`Phase::Saddle`].
+fn on_the_fit<T>(pes: &mut dyn Pes, ask: impl FnOnce(&mut dyn Pes) -> T) -> T {
+    pes.set_phase(Phase::Surrogate);
+    let answer = ask(pes);
+    pes.set_phase(Phase::Saddle);
+    answer
+}
+
+/// Sources of the Hessians that `curvature` stands for on the two surfaces. A
+/// surface that does not learn answers itself in every phase.
+pub(super) fn hessian_sources<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    curvature: Curvature<'_>,
+) -> [HessianSource; 2] {
+    [0, 1].map(|alpha| {
+        let pes = surface(pair, alpha);
+        let fitted = match curvature {
+            Curvature::Surface => pes.curvature_without_surface_calls(),
+            Curvature::Surrogate => on_the_fit(pes, |pes| pes.curvature_without_surface_calls()),
+            Curvature::Path(sampled) => {
+                return HessianSource::Path {
+                    order: sampled.order(),
+                }
+            }
+        };
+        if fitted {
+            HessianSource::Surrogate
+        } else {
+            HessianSource::Surface
+        }
+    })
+}
+
 /// Cartesian Hessians at points `(element, xi)` of one panel.
 ///
 /// `complete` replaces the rigid rows and columns by the exact ones of a free
@@ -296,11 +342,11 @@ pub(super) fn nodal_hessians<R: Pes, P: Pes>(
             )
         }
         Curvature::Surrogate => {
-            surface(pair, alpha).set_phase(Phase::Surrogate);
             let mut fit = SurfaceCalls::default();
-            let answer = surface_hessians(surface(pair, alpha), &points, d, &mut fit);
-            surface(pair, alpha).set_phase(Phase::Saddle);
-            (path_gradients(mesh, samples, alpha, nodes)?, answer?.2)
+            let (_, _, hessians) = on_the_fit(surface(pair, alpha), |pes| {
+                surface_hessians(pes, &points, d, &mut fit)
+            })?;
+            (path_gradients(mesh, samples, alpha, nodes)?, hessians)
         }
         Curvature::Path(sampled) => {
             let fractions = chebyshev_fractions(sampled.order());

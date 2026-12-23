@@ -663,6 +663,10 @@ impl<S: Pes> Pes for Learner<S> {
         values
     }
 
+    fn curvature_without_surface_calls(&self) -> bool {
+        self.phase == Phase::Surrogate
+    }
+
     fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
     }
@@ -829,26 +833,40 @@ fn a_few_hessians_along_the_path_give_the_rate() {
 }
 
 /// A surface that learns energies and gradients, as `GpCurvaturePes` does. It
-/// answers a true Hessian in [`Phase::Saddle`] only. The one of its fit is 1.5
-/// times as large.
-struct FittedHessian<S> {
+/// answers a true Hessian in [`Phase::Saddle`] only. The one of its fit belongs
+/// to another surface.
+struct FittedHessian<S, F> {
     truth: S,
+    fit: F,
     phase: Phase,
     /// Points with a gradient and no Hessian in [`Phase::Saddle`].
     saddle_gradients: usize,
 }
 
-impl<S: Pes> Pes for FittedHessian<S> {
+impl<S, F> FittedHessian<S, F> {
+    fn new(truth: S, fit: F) -> Self {
+        Self {
+            truth,
+            fit,
+            phase: Phase::Saddle,
+            saddle_gradients: 0,
+        }
+    }
+}
+
+impl<S: Pes, F: Pes> Pes for FittedHessian<S, F> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         let mut values = self.truth.evaluate(xs, n_geom, n_dof, deriv);
         if self.phase != Phase::Saddle {
-            for entry in values.hessian.iter_mut().flatten() {
-                *entry *= 1.5;
-            }
+            values.hessian = self.fit.evaluate(xs, n_geom, n_dof, deriv).hessian;
         } else if deriv == 1 {
             self.saddle_gradients += n_geom;
         }
         values
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        self.phase != Phase::Saddle
     }
 
     fn set_phase(&mut self, phase: Phase) {
@@ -856,17 +874,96 @@ impl<S: Pes> Pes for FittedHessian<S> {
     }
 }
 
+impl Wells {
+    /// The same wells with all curvatures `factor` times as large.
+    fn stiffer(mut self, factor: f64) -> Self {
+        for omega in self.omega.iter_mut().flatten() {
+            *omega *= factor.sqrt();
+        }
+        self
+    }
+
+    /// Both surfaces learn, and the curvature of their fit is the one of `fit`.
+    fn fitted_pair(&self, fit: &Self) -> DiabaticPair<impl Pes, impl Pes> {
+        let [reactant, product] =
+            [0, 1].map(|s| FittedHessian::new(self.surface(s), fit.surface(s)));
+        self.pair_of(reactant, product)
+    }
+}
+
+#[test]
+fn a_rate_names_the_source_of_its_hessians() {
+    use HessianSource::{Path, Surface, Surrogate};
+
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let seed = wells.seed(&wells.exact(), 0.1);
+    let options = LobattoSurrogateOptions::default();
+    // Only the reactant learns. The product is itself in every phase.
+    let learner = FittedHessian::new(wells.surface(0), wells.surface(0));
+    let mut pair = wells.pair_of(learner, wells.surface(1));
+    let direct = lobatto_golden_rule_rate(&mut pair, &seed, &options.base).unwrap();
+    assert_eq!(direct.hessian_source, [Surface; 2]);
+    let fitted = lobatto_golden_rule_surrogate_rate(&mut pair, &seed, &options).unwrap();
+    assert_eq!(fitted.hessian_source, [Surrogate, Surface]);
+
+    let refinement = PathCurvatureOptions::default();
+    let sampled = lobatto_golden_rule_path_rate(
+        &mut pair,
+        &direct.orbit,
+        &seed,
+        &options.base,
+        &refinement,
+        &mut true_hessians,
+    )
+    .unwrap();
+    let order = sampled.levels.last().unwrap().order;
+    assert_eq!(sampled.rate.hessian_source, [Path { order }; 2]);
+
+    // The surfaces as they are include a surface that is left on its fit.
+    pair.reactant.set_phase(Phase::Orbit);
+    let left = lobatto_golden_rule_prefactor(
+        &mut pair,
+        &direct.orbit,
+        &seed,
+        &options.base,
+        Curvature::Surface,
+    )
+    .unwrap();
+    assert_eq!(left.hessian_source, [Surrogate, Surface]);
+}
+
+#[test]
+fn a_wrong_curvature_across_the_path_shifts_the_rate_from_a_fit() {
+    // 1400 per centimetre at 300 K is `beta hbar omega = 6.714`.
+    let omega = 6.714 / 4.0;
+    let across =
+        |factor: f64| Wells::new(1.0, 0.5, 4.0).with_mode([omega * factor.sqrt(); 2], [0.0; 2]);
+    let wells = across(1.0);
+    let exact = wells.exact().log_rate;
+    let seed = wells.seed(&wells.exact(), 0.1);
+    let options = LobattoSurrogateOptions::default();
+    let shift = |factor: f64| {
+        let mut pair = wells.fitted_pair(&across(factor));
+        let fitted = lobatto_golden_rule_surrogate_rate(&mut pair, &seed, &options).unwrap();
+        fitted.log_rate - exact
+    };
+    for factor in [0.8_f64, 0.9, 1.1, 1.5] {
+        let half = 0.5 * omega * wells.beta;
+        let expected = half.sinh().ln() - (factor.sqrt() * half).sinh().ln();
+        assert_close("change of ln k", shift(factor), expected, 1e-9);
+    }
+    assert_close("10 % too large", shift(1.1), -0.16, 0.005);
+}
+
 #[test]
 fn a_true_hessian_never_comes_from_the_fit() {
     let wells = Wells::new(1.0, 0.5, 4.0);
     let exact = wells.exact();
     let seed = wells.seed(&exact, 0.1);
+    let stiffer = wells.clone().stiffer(1.5);
     let learners = || {
-        let [reactant, product] = [0, 1].map(|s| FittedHessian {
-            truth: wells.surface(s),
-            phase: Phase::Saddle,
-            saddle_gradients: 0,
-        });
+        let [reactant, product] =
+            [0, 1].map(|s| FittedHessian::new(wells.surface(s), stiffer.surface(s)));
         wells.pair_of(reactant, product)
     };
     let options = LobattoSurrogateOptions::default();
@@ -1038,7 +1135,7 @@ fn an_unstable_fluctuation_is_refused() {
     // of a stable path.
     let one = Wells::new(1.0, -6.0, 4.0).with_mode([3.0, 0.5], [0.0; 2]);
     let two = one.clone().with_mode([3.0, 0.5], [0.0; 2]);
-    for wells in [one, two] {
+    for wells in [&one, &two] {
         let refused = wells.golden(2.3, -1.08, -1.0);
         assert!(
             matches!(
@@ -1046,6 +1143,56 @@ fn an_unstable_fluctuation_is_refused() {
                 Err(SiError::Golden(GoldenRefusal::OrbitIndex { .. }))
             ),
             "{refused:?}"
+        );
+    }
+    // A ring polymer of that path counts it too, and says with how many beads,
+    // because too few beads can miscount a stable path.
+    let seed = LobattoGoldenSeed {
+        hop: vec![2.3, 0.0],
+        tau: -1.08,
+        ..one.seed(&one.exact(), 0.0)
+    };
+    let refused = rpi_golden_rule_rate(
+        &mut one.pair(),
+        &seed,
+        [12, 48],
+        &LobattoGoldenOptions::default(),
+    );
+    let text = refused.unwrap_err().to_string();
+    assert!(text.contains("with 12 and 48 beads"), "{text}");
+}
+
+#[test]
+fn both_bases_give_the_square_of_the_fluctuation_factor() {
+    let wells = Wells::new(1.0, 0.5, 4.0);
+    let panels = wells.golden(-0.25, 2.8, -1.0).unwrap();
+    let seed = GoldenSeed {
+        hop: vec![-0.25],
+        tau: 2.8,
+        coefficients: [vec![0.0; 12], vec![0.0; 12]],
+        reactant: vec![-1.0],
+    };
+    let sines = GoldenOptions::new(12, SegmentBasis::Cosine).unwrap();
+    let sines = golden_rule_rate(&mut wells.pair(), &seed, &sines).unwrap();
+    // On harmonic surfaces of one frequency the factor is the partition
+    // function of the well.
+    let partition = 0.5 / (0.5 * wells.beta).sinh();
+    for rate in [&panels, &sines] {
+        assert_close("C_0 C_1 / C", rate.van_vleck, partition.powi(2), 1e-7);
+        assert_close("ln Z_R", rate.reactant_hill, partition.ln(), 1e-7);
+    }
+    // The operators at the hop are `tanh(T / 2)` and `1 / tanh(T / 2)` for a
+    // segment of duration `T`.
+    for (found, duration) in panels
+        .segment_hill
+        .iter()
+        .zip([panels.tau, 4.0 - panels.tau])
+    {
+        assert_close(
+            "ln|det(-Delta)|",
+            *found,
+            (2.0 / duration.sinh()).ln(),
+            1e-9,
         );
     }
 }

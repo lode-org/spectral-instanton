@@ -58,14 +58,14 @@ use mesh::{
 };
 use newton::{find_stationary_path, NewtonOptions, StationaryPath};
 use partition::{log_unnormalized_rate, reactant_factor};
-use path_curvature::{orbit_hessians, sample_path_curvature};
+use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub use mesh::SurfaceCalls;
 pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantWell};
 pub use path_curvature::{
-    lobatto_golden_rule_path_rate, Curvature, CurvatureLevel, CurvatureSample, OrbitCurvature,
-    PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
+    lobatto_golden_rule_path_rate, Curvature, CurvatureLevel, CurvatureSample, HessianSource,
+    OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
 };
 pub use ring::{rpi_golden_rule_rate, RpiGoldenRate};
 
@@ -304,6 +304,7 @@ impl LobattoGoldenOrbit {
 
 /// Golden-rule rate of a stationary path.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LobattoGoldenRate {
     pub orbit: LobattoGoldenOrbit,
     pub rate: f64,
@@ -317,6 +318,8 @@ pub struct LobattoGoldenRate {
     /// `ln Z_R` with the same factors left out.
     pub log_partition: f64,
     pub dtn: DtnTwoPanelResult,
+    /// Source of the Hessians along the path on the reactant and on the product.
+    pub hessian_source: [HessianSource; 2],
     /// Calls for the path, the determinant and the reactant.
     pub calls: SurfaceCalls,
 }
@@ -528,6 +531,7 @@ pub fn lobatto_golden_rule_prefactor<R: Pes, P: Pes>(
     let (mesh, z, samples) = (&orbit.mesh, &orbit.dofs, &orbit.samples);
     let free = options.free_cartesian;
     let mut calls = orbit.calls;
+    let hessian_source = hessian_sources(pair, curvature);
     let hessians = orbit_hessians(pair, mesh, z, samples, curvature, free, &mut calls)?;
     let dtn = two_panel_determinant(
         pair, mesh, z, samples, options, curvature, &hessians, &mut calls,
@@ -567,6 +571,7 @@ pub fn lobatto_golden_rule_prefactor<R: Pes, P: Pes>(
         tau_curvature,
         log_partition,
         dtn,
+        hessian_source,
         calls,
     })
 }

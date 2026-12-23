@@ -10,7 +10,7 @@ determinant at the same bead count and `β`.
 ## Building
 
 The crate needs a Rust toolchain (1.89 or newer) and network access on the
-first build for two git-pinned dependencies. It needs no system LAPACK, no
+first build for the dependencies from crates.io. It needs no system LAPACK, no
 C++ compiler and no other checkout: the Boltzmann constant it uses is
 pinned in `src/rate.rs`.
 

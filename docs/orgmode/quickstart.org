@@ -6,7 +6,7 @@ Prerequisites for the two analytic examples (Eckart and proton):
 
 - Linux on x86-64, and a Rust toolchain through rustup. The crate pins Rust 1.89.0 in =rust-toolchain.toml=; rustup installs it on first use.
 - A system LAPACK and BLAS (=liblapack-dev libblas-dev= on Debian or Ubuntu), a C compiler, CMake, and =git=.
-- Network access on the first build, for the git-pinned dependencies.
+- Network access on the first build, for the dependencies from crates.io.
 
 No cargo feature is needed for them, and no Fortran, Python or C++.
 

@@ -1,13 +1,13 @@
 //! CODATA 2018 constants, pinned as bit patterns.
 //!
-//! The six values are those of `rgpot::units` in `CppCore/rgpot/units.hpp`
-//! at `rgpot` revision `d8b35c25402a56c2f0cd9ccb3c0d95693be7723d`, the
-//! revision `Cargo.toml` pins for `rgpot-core`. They are checked in so that a
-//! build needs no C++ compiler and no header lookup; the test below holds
-//! each bit pattern to the decimal literal that header states.
+//! The six values are those of `rgpot::units` in `CppCore/rgpot/units.hpp` of
+//! `rgpot` 3.8.0, the release that `Cargo.toml` names for `rgpot-core`. They
+//! are checked in so that a build needs no C++ compiler and no header lookup;
+//! the test below holds each bit pattern to the decimal literal that header
+//! states.
 //!
 //! `DALTON_IN_ELECTRON_MASSES` and `ATOMIC_UNIT_OF_TIME_S` are not exported
-//! by `rgpot` `d8b35c25`.
+//! by `rgpot` 3.8.0.
 
 /// Bohr radius in angstrom, `0.529177210903`.
 pub const BOHR_TO_ANGSTROM: f64 = f64::from_bits(0x3fe0ef050bd3bd7a);

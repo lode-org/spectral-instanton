@@ -65,9 +65,15 @@
 //!
 //! - The degree. With exact integrals the condensed matrices converge
 //!   monotonically: exponentially for an analytic curvature, like `p⁻³` with a
-//!   jump inside an element. If the error falls by a factor `r` from one degree
-//!   to the next, the change is at least `1/r − 1` times what is left. The bar
-//!   takes `r = 1/2` or the fall of `p⁻²`, whichever is slower.
+//!   jump inside an element. If the relative error of a pivot or a coupling
+//!   falls by a factor `r` from one degree to the next, a change `g` of its
+//!   logarithm leaves at most `−ln(1 − (eᵍ − 1) r/(1 − r))`, which is
+//!   `g r/(1 − r)` for a small one. From `g = ln 1/r` on nothing is bounded:
+//!   the coupling across an element many decay lengths long is exponentially
+//!   small, the polynomials give far more, and the logarithms of two degrees
+//!   lie closer to each other than to their limit. The bound is convex in `g`
+//!   and so holds for the sum of the logarithms as well. The bar takes
+//!   `r = 1/2` or the fall of `p⁻²`, whichever is slower.
 //! - The samples. The error of a quadrature across a kink changes sign with
 //!   the degree, so two degrees can agree by accident. The bar is `g` times the
 //!   curvature that the samples of each element leave unresolved.
@@ -107,10 +113,11 @@
 //! each eigenvalue's sign are first-order error bounds, not interval
 //! certificates.
 //!
-//! `ω_max` should bound the curvature over the whole orbit. The caller supplies
-//! it; [`crate::cold`] reads it off the saddle and the two turning points. A
-//! lower value costs accuracy, which the bar shows, not correctness: every
-//! bubble block is inertia-counted.
+//! `ω_max` should bound the curvature over the whole orbit; an element of
+//! length `h ≤ 1/ω_max` is then at most one decay length long. The caller
+//! supplies it; [`crate::cold`] reads it off the saddle and the two turning
+//! points. A lower value costs accuracy, which the bar shows, not correctness:
+//! every bubble block is inertia-counted.
 //!
 //! References:
 //! - Gel'fand and Yaglom, J. Math. Phys. 1, 48 (1960),
@@ -1028,11 +1035,16 @@ where
 }
 
 /// Bound of the error left at `degree` after the change `gap` from the degree
-/// before it; see the module notes.
+/// before it, infinite where that change bounds nothing; see the module notes.
 fn degree_remainder(gap: f64, degree: usize) -> f64 {
     let now = (degree as f64).powi(2);
     let before = ((degree - DEGREE_STEP) as f64).powi(2);
-    gap * (before / (now - before)).max(1.0)
+    let part = (before / (now - before)).max(1.0) * gap.exp_m1();
+    if part < 1.0 {
+        -(-part).ln_1p()
+    } else {
+        f64::INFINITY
+    }
 }
 
 /// The Hill ratio and the Morse index of the periodic second variation.
@@ -1168,14 +1180,25 @@ mod tests {
             let mut falls: Vec<f64> = [2.0, 3.0, 7.5].map(|s| (before / now).powf(s)).to_vec();
             falls.extend([0.5, 0.1, -0.5, -0.9, 0.0]);
             for fall in falls {
-                // Error 1 at the lower degree and `fall` at the higher one.
-                let remainder = degree_remainder((1.0 - fall).abs(), degree);
-                assert!(
-                    remainder >= fall.abs() * (1.0 - 1e-14),
-                    "degree {degree} fall {fall}: {remainder}"
-                );
+                // The relative error of a factor at the lower degree, and
+                // `fall` times that at the higher one.
+                for error in [1e-9, 0.2, 1.0, 1e3, -0.2, -0.9] {
+                    let left = fall * error;
+                    if left <= -1.0 {
+                        continue;
+                    }
+                    let gap = (f64::ln_1p(error) - left.ln_1p()).abs();
+                    let remainder = degree_remainder(gap, degree);
+                    // The roundoff of the change counts `1 + left` times.
+                    let roundoff = 1e-14 * (1.0 + left.abs());
+                    assert!(
+                        remainder >= left.ln_1p().abs() * (1.0 - roundoff),
+                        "degree {degree} fall {fall} error {error}: {remainder}"
+                    );
+                }
             }
             assert!(degree_remainder(0.1, degree) < 0.9);
+            assert_eq!(degree_remainder(1.0, degree), f64::INFINITY);
         }
     }
 

@@ -952,6 +952,17 @@ pub struct SpdFactor {
     factor: Vec<f64>,
 }
 
+impl SpdFactor {
+    /// `ln det A` from the diagonal of the Cholesky factor. It is zero for an
+    /// empty matrix.
+    pub fn log_det(&self) -> f64 {
+        let logs: Vec<f64> = (0..self.n)
+            .map(|i| self.factor[i * (self.n + 1)].ln())
+            .collect();
+        2.0 * rgsafemath_core::exact_sum_f64(&logs)
+    }
+}
+
 /// Factor a finite symmetric positive-definite matrix once.
 ///
 /// A non-finite entry is a [`SpdRefusal::NonFiniteMatrix`]. LAPACK `dpotrf`
@@ -1333,9 +1344,8 @@ pub fn lu_logabs(a: &[f64], n: usize) -> Result<f64, SiError> {
 /// both the determinant and inertia without selecting or cutting a singular
 /// value.
 ///
-/// The solver eliminates the same matrix in a band. This is the dense
-/// factorization its tests compare against.
-#[cfg(test)]
+/// The orbit solver eliminates the same matrix in a band, and its tests compare
+/// against this dense factorization.
 pub fn bordered_primed_logabs(
     h: &[f64],
     n: usize,
@@ -1961,6 +1971,18 @@ mod tests {
                 assert!((tv - lv).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn log_det_of_a_cholesky_factor() {
+        let a = [4.0, 1.0, 0.5, 1.0, 3.0, 0.2, 0.5, 0.2, 2.0];
+        let found = factor_spd(&a, 3).unwrap().log_det();
+        assert!((found - 21.29_f64.ln()).abs() < 1e-14);
+        // The determinant 1e300 is a product of factors whose partial products overflow.
+        let large = [1e200, 0.0, 0.0, 0.0, 1e200, 0.0, 0.0, 0.0, 1e-100];
+        let found = factor_spd(&large, 3).unwrap().log_det();
+        assert!((found - 300.0 * 10.0_f64.ln()).abs() < 1e-12);
+        assert_eq!(factor_spd(&[], 0).unwrap().log_det(), 0.0);
     }
 
     #[test]

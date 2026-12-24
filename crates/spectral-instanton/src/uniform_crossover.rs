@@ -970,6 +970,8 @@ impl EckartFamily {
         acc.ln_kappa()
     }
 
+    /// `sign κ_n erfc(∓φ)/2` for the orbit nearest to `β`, `κ_n = bare exp(φ²)`.
+    /// Its boundary term `±bare/(2φ√π)` is part of [`Self::stable_pair`].
     fn add_focused_erfc(
         self,
         acc: &mut ScaledSum,
@@ -994,46 +996,20 @@ impl EckartFamily {
             beta * (2.0 * PI / point.w2).sqrt() / (n as f64).sqrt(),
             "orbit bare prefactor",
         )?;
-        let log_kappa = bare.ln() + delta_n;
         let sign = orbit_sign(n);
-        let above = lt(beta, n as f64 * self.beta_c);
+        if lt(beta, n as f64 * self.beta_c) {
+            // `exp(φ²) erfc(φ)` is at most 1 also where `exp(φ²)` overflows.
+            let tail = rgsafemath_core::erfcx_certified(phi);
+            return acc.add_linear(sign * bare * tail / 2.0);
+        }
+        let log_kappa = bare.ln() + delta_n;
         if lt(log_kappa, f64::MAX.ln()) {
             let kappa_n = bare * delta_n.exp();
-            let tail = if above {
-                libm::erfc(phi)
-            } else {
-                libm::erfc(-phi)
-            };
+            let tail = rgsafemath_core::erfc_certified(-phi);
             acc.add_linear(sign * kappa_n * tail / 2.0)
-        } else if above {
-            // `erfc(φ)/2` is not 1 on this side. The weight that overflows is
-            // `bare e^{ΔS}`; the connection that remains is `bare * gap / 2`.
-            self.add_above_tail(acc, sign, bare, phi)
         } else {
             acc.add_signed_log(sign, log_kappa)
         }
-    }
-
-    /// `sign * bare * gap(φ) / 2` in value or, when that product overflows, in log.
-    fn add_above_tail(
-        self,
-        acc: &mut ScaledSum,
-        sign: f64,
-        bare: f64,
-        phi: f64,
-    ) -> Result<(), UniformRefusal> {
-        let gap = erfcx_gap(phi)?;
-        let value = sign * bare * gap / 2.0;
-        if value.is_finite() {
-            return acc.add_linear(value);
-        }
-        if !bare.is_finite() || bare == 0.0 || !gap.is_finite() || gap == 0.0 {
-            return Err(UniformRefusal::NonFinite {
-                what: "above-crossover connection",
-            });
-        }
-        let log_abs = bare.abs().ln() + gap.abs().ln() - 2.0_f64.ln();
-        acc.add_signed_log(sign * gap.signum(), log_abs)
     }
 
     fn orbit_log(self, beta: f64, n: u32) -> Result<(f64, f64), UniformRefusal> {
@@ -1918,6 +1894,26 @@ mod tests {
     }
 
     #[test]
+    fn the_focused_sum_is_the_direct_sum_where_the_orbit_weight_overflows() {
+        // At `T = 1.5 T_c` the first orbit is above its crossover and the pole
+        // of the parabolic rate is far away, so both sums keep their digits.
+        // `ΔS` of that orbit is a sixth of the opacity.
+        let ratio = 1.5;
+        for opacity in [3000.0, 6000.0] {
+            let family = EckartFamily::new(0.0, opacity).expect("symmetric");
+            let beta = family.beta_c / ratio;
+            let delta_s = family.orbit_at(beta).expect("orbit").delta_s;
+            assert!((delta_s - opacity / 6.0).abs() < 1.0e-12 * opacity);
+            let direct = family.uniform_kappa(beta).expect("direct sum").ln();
+            let focused = family.uniform_ln_stable(beta).expect("focused sum");
+            assert!(
+                (focused - direct).abs() < 1.0e-12,
+                "opacity {opacity}: focused {focused} direct {direct}"
+            );
+        }
+    }
+
+    #[test]
     fn above_crossover_overflow_uses_the_erfc_tail() {
         let family = EckartFamily::new(0.0, 12.0).expect("symmetric");
         let ratio = 100.0;
@@ -1938,6 +1934,10 @@ mod tests {
             "branch log {} followed the instanton log {log_kappa}",
             acc.log_scale
         );
+        let phi = point.delta_s.sqrt();
+        let tail = (bare * rgsafemath_core::erfcx_certified(phi) / 2.0).ln();
+        let got = acc.ln_kappa().expect("one positive term");
+        assert!((got - tail).abs() < 1.0e-13, "tail {got} expected {tail}");
         assert!(matches!(
             family.uniform_ln_kappa(ratio),
             Err(UniformRefusal::Uncontrolled { .. })

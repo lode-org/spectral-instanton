@@ -544,12 +544,9 @@ pub fn na_tst_and_wc_rate(
         + mass_weighted(crossing.hessians[1], masses)? * (1.0 - lambda);
     let vibrations = congruence(&curvature, &seam);
     let crossing_part = harmonic_partition(&split, &vibrations, period, "crossing seam")?;
-    let mean: Vec<f64> = weighted[0]
-        .iter()
-        .zip(&weighted[1])
-        .map(|(r, p)| lambda * r + (1.0 - lambda) * p)
-        .collect();
-    let (seam_offset, _) = height_above_minimum(&mean, &seam, &vibrations, beta)?;
+    // The gradients differ along the normal only, so along the seam each of them is the one
+    // of `lambda V_R + (1 - lambda) V_P`.
+    let (seam_offset, _) = height_above_minimum(&weighted[0], &seam, &vibrations, beta)?;
     if seam_offset > CROSSING_OFFSET {
         return Err(SiError::value(format!(
             "the crossing point lies {seam_offset:.3e} k_B T above the minimum of the seam, \

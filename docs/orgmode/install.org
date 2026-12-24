@@ -75,7 +75,7 @@ Then build this crate with the feature in the same shell. The build takes the fi
 3. the answer of =pkg-config= for =gjp_cinterp=;
 4. the library on the search path of the linker.
 
-It links the runtime library of =gfortran= too. A program does not remember the directory of the library, so =LD_LIBRARY_PATH= is needed whenever it starts, unless the library is installed.
+It links the runtime library of =gfortran= too. The build does not write the directory of the library into a program. =LD_LIBRARY_PATH= is therefore needed whenever the program starts, unless the library is installed or the linker of the toolchain adds the directory by itself.
 
 * The H + CH4 surface
 The Corchado--Bravo--Espinosa-García surface for H + CH4 is Fortran. Its sources are vendored under =crates/spectral-instanton/cbe-surface/pot=. A default build does not compile them. There are two ways to get the library:

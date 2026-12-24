@@ -1038,12 +1038,13 @@ checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
 name = "rgmin"
-version = "2.1.0"
+version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e92bf79c78e7a23dd796d2a6f505e59f9f80a56ee725f8bb196c4052b2f93c3"
+checksum = "1bf956f3d0da1f95580613dfe42dceef8e89256403a57e374e544603049d8631"
 dependencies = [
  "dlpk",
  "eindir-core",
+ "gauss-jacobi-quad",
  "libm",
  "multiversion",
  "ndarray",

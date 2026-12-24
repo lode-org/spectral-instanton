@@ -169,11 +169,22 @@ pub(crate) struct HillCoreDeterminant {
 }
 
 impl HillCoreDeterminant {
-    /// Bound on the error of `log_abs_det`. The part of the dropped couplings
-    /// takes the inverse as computed. What rounding does to that part is the
-    /// product of the two and is left out.
+    /// Bound on the error of `log_abs_det`.
+    ///
+    /// `rounding` bounds the factorization. `dropped` bounds the couplings the
+    /// band leaves out and is computed from the inverse of the factored
+    /// matrix. A relative error `r` of that inverse multiplies the dropped
+    /// part by `1 / (1 - r)` when `r < 1`. When `dropped` is zero the bound is
+    /// exactly `rounding`. When `r >= 1` the inverse is not known and the
+    /// bound is infinite.
     pub(crate) fn error(&self) -> f64 {
-        self.dropped + self.rounding
+        if self.dropped == 0.0 {
+            self.rounding
+        } else if self.rounding < 1.0 {
+            self.dropped / (1.0 - self.rounding) + self.rounding
+        } else {
+            f64::INFINITY
+        }
     }
 }
 

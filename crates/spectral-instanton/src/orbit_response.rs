@@ -49,6 +49,9 @@
 //! - N. A. Pierce and M. B. Giles, SIAM Rev. 42, 247 (2000),
 //!   doi:10.1137/S0036144598349423: the same term as a correction, whose
 //!   remainder is of second order.
+//! - L. N. Trefethen and J. A. C. Weideman, SIAM Rev. 56, 385 (2014),
+//!   doi:10.1137/130932132: the error of a mean over a uniform grid is the sum
+//!   of the coefficients that the grid aliases.
 
 use std::f64::consts::PI;
 
@@ -79,9 +82,9 @@ const STEP: f64 = 1e-4;
 /// charged and nothing is measured.
 const NEGLIGIBLE: f64 = 1e-2;
 
-/// Change of the time average between two node counts that is accepted, over
-/// the bar or the average, whichever is larger, and error of a difference to
-/// one side that is accepted, over the bar.
+/// Estimated error of the time average that is accepted, over the bar or the
+/// change of the rate, whichever is larger, and error of a difference to one
+/// side that is accepted, over the bar.
 const RESOLVED: f64 = 0.1;
 
 /// The first grid of the time average has this many times fewer nodes than
@@ -104,10 +107,10 @@ pub struct OrbitResponse {
     /// What the determinant term may be off by. On the norm-product path this
     /// is that product, a bound when the slope is the measured difference
     /// quotient of a Hessian that is linear in the step, and an estimate when
-    /// the Hessian bends. On the averaged path it is the tail
-    /// `next² / (change − next)` of a geometric series when the last two
-    /// changes contract, which bounds the error if later ratios do not grow,
-    /// and the larger of those two changes otherwise, which is an estimate.
+    /// the Hessian bends. On the averaged path it is twice the largest cosine
+    /// coefficient in the upper half of the spectrum that the accepted grid
+    /// resolves, an estimate of the coefficients above it, and zero on the
+    /// grid of the determinant.
     pub margin: f64,
     /// Surface products spent on the derivative of the Hessian.
     pub products: u64,
@@ -279,7 +282,7 @@ pub(crate) fn orbit_response<P: Pes>(
             .collect()
     };
     let mut sizes = norm_sizes(steepest, &greens)?;
-    let mut size = period_mean(&sizes, 1);
+    let mut size = period_mean(&sizes);
     if size <= NEGLIGIBLE * rest {
         // The along-orbit slope can miss a direction the orbit never travels.
         // One difference along the correction is the change of this step.
@@ -290,7 +293,7 @@ pub(crate) fn orbit_response<P: Pes>(
             if slope > steepest {
                 steepest = slope;
                 sizes = norm_sizes(steepest, &greens)?;
-                size = period_mean(&sizes, 1);
+                size = period_mean(&sizes);
             }
         }
         if size <= NEGLIGIBLE * rest {
@@ -339,44 +342,18 @@ pub(crate) fn orbit_response<P: Pes>(
     };
     let mut values = change_at(&at, &greens)?;
     let (determinant, margin) = loop {
-        let mean = period_mean(&values, 1);
+        let mean = period_mean(&values);
         if nodes == nq {
             // The mean over this grid is the derivative of the determinant
             // that was computed.
             break (mean, 0.0);
         }
-        let change = (mean - period_mean(&values, 2)).abs();
-        if change <= RESOLVED * rest.max(mean.abs()) {
-            if nodes * 2 > nq {
-                break (mean, change);
-            }
-            // One more refinement. The change that met the test can be
-            // smaller than the error of the accepted mean.
-            let stride = nq / nodes;
-            let finer_at: Vec<usize> = (0..nodes / 2).map(|j| j * stride + stride / 2).collect();
-            let finer_greens = finer_at
-                .iter()
-                .map(|&t| green(t))
-                .collect::<Result<Vec<_>, _>>()?;
-            let between = change_at(&finer_at, &finer_greens)?;
-            let last = values[values.len() - 1];
-            let finer_values: Vec<f64> = values
-                .iter()
-                .zip(&between)
-                .flat_map(|(node, next)| [*node, *next])
-                .chain([last])
-                .collect();
-            let finer_mean = period_mean(&finer_values, 1);
-            let next = (finer_mean - mean).abs();
-            let margin = if next < change {
-                // The error of the finer mean, when every later ratio of
-                // changes stays at most next/change: next^2 / (change - next).
-                next * next / (change - next)
-            } else {
-                // The changes did not contract. This margin is an estimate.
-                next.max(change)
-            };
-            break (finer_mean, margin);
+        let tail = highest_cosines(&values);
+        // The determinant and the phase of a step nearly cancel, so the sum is
+        // the measure and not the determinant alone.
+        let changed = (mean + phase + rotation).abs();
+        if tail <= RESOLVED * rest.max(changed) {
+            break (mean, tail);
         }
         let stride = nq / nodes;
         at = (0..nodes / 2).map(|j| j * stride + stride / 2).collect();
@@ -440,16 +417,45 @@ fn coarsest_grid(nq: usize) -> usize {
 }
 
 /// Mean over the period of an even function from its values on the first half
-/// of a uniform grid, turning points included, taking every `stride`-th node.
-fn period_mean(values: &[f64], stride: usize) -> f64 {
-    let half = (values.len() - 1) / stride;
-    let sum: f64 = (0..=half)
-        .map(|j| {
+/// of a uniform grid, turning points included.
+fn period_mean(values: &[f64]) -> f64 {
+    cosine_mean(values, |_| 1.0)
+}
+
+/// Mean over the period of an even function times `cosine`, which takes the
+/// number of a node.
+fn cosine_mean(values: &[f64], cosine: impl Fn(usize) -> f64) -> f64 {
+    let half = values.len() - 1;
+    let sum: f64 = values
+        .iter()
+        .enumerate()
+        .map(|(j, value)| {
             let copies = if j == 0 || j == half { 1.0 } else { 2.0 };
-            copies * values[j * stride]
+            copies * cosine(j) * value
         })
         .sum();
     sum / (2 * half) as f64
+}
+
+/// Twice the largest cosine coefficient in the upper half of the spectrum
+/// that the grid of `values` resolves, for an even function given as in
+/// [`period_mean`].
+///
+/// A mean over `N` uniform nodes is off by twice the sum of the coefficients
+/// at the multiples of `N` (Trefethen and Weideman). They lie above the
+/// resolved ones, and the envelope of the highest resolved ones estimates
+/// them. One coefficient alone, which is what the change from `N / 2` to `N`
+/// nodes measures, can be small by chance: a step has a part in every cosine
+/// of its orbit, and these parts do not fall off in order.
+fn highest_cosines(values: &[f64]) -> f64 {
+    let half = values.len() - 1;
+    let nodes = 2 * half;
+    let turn: Vec<f64> = (0..nodes)
+        .map(|j| (2.0 * PI * j as f64 / nodes as f64).cos())
+        .collect();
+    (half / 2 + 1..=half)
+        .map(|mode| 2.0 * cosine_mean(values, |j| turn[mode * j % nodes]).abs())
+        .fold(0.0, f64::max)
 }
 
 /// Difference quotient of the Hessian along `ahead`, which is `scale` times
@@ -921,6 +927,25 @@ mod tests {
         // stays inside the rounding of the mass weighting, so nothing is charged.
         assert_eq!((got.determinant, got.margin, got.products), (0.0, 0.0, 0));
         assert!((got.charge() / stretch - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_margin_reads_the_upper_half_of_the_resolved_spectrum() {
+        let grid = |nodes: usize, function: &dyn Fn(f64) -> f64| -> Vec<f64> {
+            (0..=nodes / 2)
+                .map(|j| function(2.0 * PI * j as f64 / nodes as f64))
+                .collect()
+        };
+        // Sixteen nodes resolve the cosines up to 8. The sixth and the seventh
+        // lie in the upper half, the third does not.
+        let smooth = |x: f64| 1.0 + 0.5 * (3.0 * x).cos();
+        let rough = |x: f64| smooth(x) + 2e-3 * (6.0 * x).cos() - 3e-3 * (7.0 * x).cos();
+        assert!(highest_cosines(&grid(16, &smooth)) < 1e-15);
+        assert!((highest_cosines(&grid(16, &rough)) - 3e-3).abs() < 1e-15);
+        assert!((period_mean(&grid(16, &rough)) - 1.0).abs() < 1e-15);
+        // Eight nodes fold the seventh cosine onto the first and the sixth
+        // onto the second. The third is then in the upper half.
+        assert!((highest_cosines(&grid(8, &rough)) - 0.5).abs() < 1e-15);
     }
 
     #[test]

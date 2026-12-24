@@ -686,22 +686,6 @@ pub extern "C" fn spectral_set_ln_kappa_target(target: f64) -> i32 {
     }
 }
 
-#[cfg(feature = "gpridge")]
-/// Train the GP on the most recent `rows` observations; zero (the default)
-/// trains on all of them.
-#[no_mangle]
-pub extern "C" fn spectral_set_gpridge_training_window(rows: usize) {
-    spectral_instanton::set_gpridge_training_window(rows);
-}
-
-#[cfg(feature = "gpridge")]
-/// After the first fit, append new rows at the fitted hyperparameters
-/// (nonzero) instead of refitting them on every change (zero, the default).
-#[no_mangle]
-pub extern "C" fn spectral_set_gpridge_fixed_refits(enabled: i32) {
-    spectral_instanton::set_gpridge_fixed_refits(enabled != 0);
-}
-
 /// Measure the uniform route's fluctuation Hessians on nested coarser grids
 /// and interpolate them in the orbit's cosine basis (nonzero), or at every
 /// Hill node (zero, the default).

@@ -52,11 +52,10 @@ use spectral_instanton::{
         DftPes, HillVerifyOrbit, TA_H_DIFFUSION_FACTOR_CM2,
     },
     dealias_m, fluctuation_nq, hill_grid, imaginary_mode, kinetic_integrals, potential_integral,
-    production_prefactor_with_limit, set_amplitude_bracket, set_amplitude_root, solve_orbit,
-    surrogate_orbit, thermal_phase, vibrational_spectrum, AmplitudeRoot, CallCounter, CbePes,
-    ColdGridMap, ColdOptions, ColdSystem, CoupledWell, GpCurvaturePes, HillPolicy, Instanton,
-    OrbitFrame, OrbitSeed, Pes, PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError,
-    KB_DEFAULT,
+    production_prefactor_with_limit, solve_orbit_with, surrogate_orbit, thermal_phase,
+    vibrational_spectrum, AmplitudeRoot, CallCounter, CbePes, ColdGridMap, ColdOptions, ColdSystem,
+    CoupledWell, GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions, OrbitSeed, Pes,
+    PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError, KB_DEFAULT,
 };
 
 fn arg(name: &str) -> Option<String> {
@@ -805,6 +804,7 @@ fn surrogate_ladder<P: Pes + 'static>(
     mode: &[f64],
     out: &Path,
     settings: LadderSettings,
+    options: &OrbitOptions,
 ) -> Result<(), SiError> {
     use spectral_instanton::{
         action_tolerance, bracket_amplitude, initial_coefficients, OrbitMethod, RgpotGate,
@@ -902,9 +902,11 @@ fn surrogate_ladder<P: Pes + 'static>(
             &mut gate,
             &mut counter,
             action_tolerance(),
+            options,
         )?;
         let coeff = initial_coefficients(x_ts, mode, amplitude, 2);
         let mut climb = TemperatureClimb::new(gate, masses, motion, energy, coeff, 2, mode);
+        climb.set_rigid_generators(options.rigid_generators);
         climb.set_method(OrbitMethod::Newton);
         climb.set_saddle(x_ts);
         climb.polish_here(beta0)?;
@@ -1077,6 +1079,7 @@ fn shared_cbe_climb(
         &mut gate,
         &mut counter,
         action_tolerance(),
+        &OrbitOptions::default(),
     )?;
     let coeff = initial_coefficients(&x_ts, &mode, amplitude, 2);
     let mut climb = TemperatureClimb::new(
@@ -2043,7 +2046,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                     beta_from: *beta_prev,
                 },
             };
-            let initial_inst = solve_orbit(
+            let initial_inst = solve_orbit_with(
                 &surr_seed,
                 &OrbitFrame {
                     masses: &masses,
@@ -2054,6 +2057,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 &mut pes,
                 &mut counter,
                 action_tolerance(),
+                &OrbitOptions::default(),
             )?;
             let seed_orbit = OrbitSeed::Orbit {
                 coeff: &initial_inst.coeff,
@@ -2069,6 +2073,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 &mut counter,
                 tol,
                 surrogate_passes,
+                &OrbitOptions::default(),
                 |pass, orbit, res| {
                     eprintln!(
                         "Ta+H {temp} K pass {pass}: k={} true_res={res:.3e} tol={tol:.3e}",
@@ -2081,7 +2086,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             } else {
                 pes.set_freeze_learning(true);
                 pes.set_phase(Phase::Orbit);
-                let direct_res = solve_orbit(
+                let direct_res = solve_orbit_with(
                     &OrbitSeed::Orbit {
                         coeff: &inst.coeff,
                         k: inst.k_count,
@@ -2095,6 +2100,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                     &mut pes,
                     &mut counter,
                     tol,
+                    &OrbitOptions::default(),
                 );
                 pes.set_freeze_learning(false);
                 direct_res?
@@ -2619,9 +2625,14 @@ fn main() -> Result<(), SiError> {
     };
     let nq_max = arg("--nq-max");
     // Every slope of the amplitude bracket is one CPMD batch: take the secant root.
-    if !std::env::args().any(|a| a == "--bisection") {
-        set_amplitude_root(AmplitudeRoot::Secant);
-    }
+    let mut orbit_options = OrbitOptions {
+        amplitude_root: if std::env::args().any(|a| a == "--bisection") {
+            AmplitudeRoot::Bisection
+        } else {
+            AmplitudeRoot::Secant
+        },
+        ..OrbitOptions::default()
+    };
     // A bracket measured by an earlier host on this saddle: lo,slope_lo,hi,slope_hi.
     if let Some(b) = arg("--amplitude-bracket") {
         let v: Vec<f64> = b
@@ -2637,7 +2648,7 @@ fn main() -> Result<(), SiError> {
             4,
             "--amplitude-bracket takes lo,slope_lo,hi,slope_hi"
         );
-        set_amplitude_bracket(Some((v[0], v[1], v[2], v[3])));
+        orbit_options.amplitude_bracket = Some((v[0], v[1], v[2], v[3]));
     }
 
     let frame = con_or_exit(read_con(&saddle_path));
@@ -2851,10 +2862,9 @@ fn main() -> Result<(), SiError> {
         cfg.jitter_sigma2 = gp_jitter;
     })
     .expect("gpridge curvature");
-    // The ladder returns from this process. The rigid-generator opt-out has
-    // to be in place before that return; the frame below is what the ladder
-    // projects, and the flag only turns that projection off.
-    spectral_instanton::set_rigid_generators(std::env::args().any(|a| a == "--rigid-generators"));
+    // The ladder returns from this process. The frame below is what it
+    // projects, and the flag turns that projection on.
+    orbit_options.rigid_generators = std::env::args().any(|a| a == "--rigid-generators");
     let motion = cell_frame(&frame).unwrap_or_else(|err| panic!("cpmd frame: {err}"));
     if std::env::args().any(|flag| flag == "--ladder") {
         let settings = LadderSettings {
@@ -2863,7 +2873,16 @@ fn main() -> Result<(), SiError> {
                 nodes_ceiling: hill_nodes_ceiling,
             },
         };
-        if let Err(err) = surrogate_ladder(pes, &x_ts, &masses, e_ts, &mode, &out, settings) {
+        if let Err(err) = surrogate_ladder(
+            pes,
+            &x_ts,
+            &masses,
+            e_ts,
+            &mode,
+            &out,
+            settings,
+            &orbit_options,
+        ) {
             panic!("cpmd ladder: {err}");
         }
         return Ok(());
@@ -2937,9 +2956,7 @@ fn main() -> Result<(), SiError> {
         .unwrap_or(8);
     let direct = std::env::args().any(|a| a == "--direct");
     if let Some(r) = arg("--surrogate-stall-ratio") {
-        spectral_instanton::set_surrogate_stall_ratio(
-            r.parse().expect("--surrogate-stall-ratio X"),
-        );
+        orbit_options.stall_ratio = r.parse().expect("--surrogate-stall-ratio X");
     }
     let seed_final = std::env::args().any(|a| a == "--seed-final");
     let found: Result<Instanton, SiError> = if seed_final {
@@ -2949,16 +2966,7 @@ fn main() -> Result<(), SiError> {
                 eprintln!(
                     "seed taken as the converged orbit: {k} cosines, index 1 from the earlier host"
                 );
-                Ok(Instanton {
-                    coeff: c.clone(),
-                    tangent: vec![0.0; c.len()],
-                    correction: vec![0.0; c.len()],
-                    k_count: *k,
-                    n_dof: d,
-                    index: 1,
-                    from_saddle: false,
-                    newton: Vec::new(),
-                })
+                Instanton::from_converged(c.clone(), *k, d, 1)
             }
             None => Err(SiError::value(
                 "--seed-final needs --seed-coeff and --seed-k",
@@ -2967,7 +2975,7 @@ fn main() -> Result<(), SiError> {
     } else if direct {
         // Every residual on the true surface, the Jacobian from the surrogate.
         pes.set_phase(Phase::Orbit);
-        solve_orbit(
+        solve_orbit_with(
             &orbit_seed,
             &OrbitFrame {
                 masses: &masses,
@@ -2978,6 +2986,7 @@ fn main() -> Result<(), SiError> {
             &mut pes,
             &mut counter,
             tol,
+            &orbit_options,
         )
     } else {
         // Surrogate loop: the orbit is solved on the fitted surface, where a
@@ -2994,6 +3003,7 @@ fn main() -> Result<(), SiError> {
             &mut counter,
             tol,
             passes,
+            &orbit_options,
             |pass, inst, _gmax| {
                 save_f64_or_exit(
                     &out_dir.join(format!("orbit_pass{pass}_coeff_bohr.f64")),
@@ -3013,7 +3023,7 @@ fn main() -> Result<(), SiError> {
                 inst.k_count
             );
             pes.set_phase(Phase::Orbit);
-            solve_orbit(
+            solve_orbit_with(
                 &OrbitSeed::Orbit {
                     coeff: &inst.coeff,
                     k: inst.k_count,
@@ -3027,6 +3037,7 @@ fn main() -> Result<(), SiError> {
                 &mut pes,
                 &mut counter,
                 tol,
+                &orbit_options,
             )
         })
     };

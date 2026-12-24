@@ -16,7 +16,7 @@ None of these is needed for the analytic examples.
 * Read by tests only
 | Variable                                                                         | Tests                                                             | Meaning                                                                                                                       |
 |----------------------------------------------------------------------------------+-------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------|
-| =GPR_CAPI=                                                                       | Tests behind =--features gpridge=; =tests/cpmd_ladder.rs=         | Path of the gpridge C API shared library. The tests behind =--features gpridge= fail when it is unset.                        |
+| =GPR_CAPI=                                                                       | Tests behind =--features gpridge=; =tests/cpmd_ladder.rs=         | Path of the gpridge C API shared library. The tests that need it are ignored, and fail without it when they are run.          |
 | =CPMD_ENGINE=, =CPMD_PARAMS=, =CPMD_SADDLE=, =CPMD_HESSIAN=, =CPMD_TEMPERATURES= | =tests/cpmd_ladder.rs= (ignored by default)                       | The CPMD engine library, its parameter file, the saddle geometry, the saddle Hessian, and a comma-separated temperature list. |
 | =SI_LOGDOMAIN_BENCHMARK_SAMPLES=                                                 | One ignored benchmark test                                        | Number of timing samples.                                                                                                     |
 | =BORDERED_REPLAY_TSV=                                                            | =cold::tests::bordered_replay_counts= (needs the H + CH4 surface) | When set, the test also writes its per-system table to this path.                                                             |
@@ -24,8 +24,10 @@ None of these is needed for the analytic examples.
 | =SICD_*=, =SI_STUB_NATOMS=                                                       | Checkpoint and CPMD-driver unit tests                             | Set by the tests themselves for the child processes they start. Do not set them.                                              |
 
 * Read at build time
-| Variable | Meaning                                                                                         |
-|----------+-------------------------------------------------------------------------------------------------|
-| =PYTHON= | The interpreter the =cbe-surface= feature runs. Default =python3=. Not read by a default build. |
+| Variable                        | Meaning                                                                                                          |
+|---------------------------------+------------------------------------------------------------------------------------------------------------------|
+| =PYTHON=                        | The interpreter the =cbe-surface= feature runs. Default =python3=. Not read by a default build.                  |
+| =GJP_CINTERP=                   | The shared library =libgjp_cinterp= that the =gjp-native= feature links, see [[file:install.org][Installation]]. |
+| =GJP_CINTERP_DIR=, =GJP_PREFIX= | A directory with this library, or with =lib= below it, when =GJP_CINTERP= is unset.                              |
 
 A default build reads no other variable of its own. Earlier versions read =CXX=, =CARGO_HOME= and =HOME= to find and compile a header from a dependency checkout; that step is gone, and the constants it produced are checked in.

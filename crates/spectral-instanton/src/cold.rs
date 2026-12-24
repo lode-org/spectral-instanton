@@ -23,12 +23,9 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-static CHECKPOINT_TMP: AtomicU64 = AtomicU64::new(0);
 
 use rgmin::root::RootError;
 use rgmin::rtr::RtrRadius;
@@ -63,6 +60,7 @@ use crate::trace::{SolverEvent, SolverTraceSink};
 
 mod checkpoint;
 mod jacobi;
+use checkpoint::replace_file;
 pub use checkpoint::{read_cold_ladder_checkpoint, write_cold_ladder_checkpoint, ColdCheckpoint};
 pub use jacobi::{cold_ln_kappa_jacobi, jacobi_orbit, JacobiOrbit, JacobiRate, PeriodTransfer};
 
@@ -12195,60 +12193,6 @@ fn open_sealed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
     Ok((version, payload))
 }
 
-fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), SiError> {
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    if !parent.is_dir() {
-        return Err(SiError::value(format!(
-            "the checkpoint directory {} does not exist",
-            parent.display()
-        )));
-    }
-    for _attempt in 0..8 {
-        let n = CHECKPOINT_TMP.fetch_add(1, Ordering::Relaxed);
-        let mut name = path.as_os_str().to_os_string();
-        name.push(format!(".{}.{n}.tmp", std::process::id()));
-        let tmp = PathBuf::from(&name);
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(SiError::runtime(format!("write {}: {err}", tmp.display())));
-            }
-        };
-        let wrote = file.write_all(bytes).and_then(|_| file.sync_all());
-        if let Err(err) = wrote {
-            let _ = fs::remove_file(&tmp);
-            return Err(SiError::runtime(format!("write {}: {err}", tmp.display())));
-        }
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(SiError::runtime(format!(
-                "rename {} to {}: {err}",
-                tmp.display(),
-                path.display()
-            )));
-        }
-        let dir = match File::open(parent) {
-            Ok(dir) => dir,
-            Err(err) => {
-                return Err(SiError::runtime(format!(
-                    "sync {}: {err}",
-                    parent.display()
-                )));
-            }
-        };
-        dir.sync_all()
-            .map_err(|err| SiError::runtime(format!("sync {}: {err}", parent.display())))?;
-        return Ok(());
-    }
-    Err(SiError::runtime(
-        "the checkpoint temporary name was not free",
-    ))
-}
-
 fn route_tag(route: ColdLadderRoute) -> u8 {
     match route {
         ColdLadderRoute::Independent => 0,
@@ -13451,6 +13395,14 @@ fn write_golden(out: &mut Put, refusal: &GoldenRefusal) -> Result<(), SiError> {
             put_usize(out, *even)?;
             put_usize(out, *odd)?;
         }
+        GoldenRefusal::CoarsePath {
+            error,
+            curvature_change,
+        } => {
+            out.u8(17);
+            out.f64(*error);
+            out.f64(*curvature_change);
+        }
     }
     Ok(())
 }
@@ -13500,6 +13452,10 @@ fn read_golden(inp: &mut Get<'_>) -> Result<GoldenRefusal, SiError> {
         16 => Ok(GoldenRefusal::OrbitIndex {
             even: get_usize(inp)?,
             odd: get_usize(inp)?,
+        }),
+        17 => Ok(GoldenRefusal::CoarsePath {
+            error: inp.f64()?,
+            curvature_change: inp.f64()?,
         }),
         _ => Err(SiError::runtime("cold checkpoint golden tag is unknown")),
     }
@@ -16717,6 +16673,7 @@ fn non_descending_temperature(betas: &[f64]) -> Option<SiError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::path::PathBuf;
     use crate::bordered::BorderedPreconditioner;
     use crate::doublewell::{coupled_masses, CoupledWell};
     use crate::newton::NewtonHistory;
@@ -17083,6 +17040,7 @@ pub(crate) mod tests {
             GoldenRefusal::ManyAtomUncertified => {}
             GoldenRefusal::VanishingCoupling => {}
             GoldenRefusal::OrbitIndex { .. } => {}
+            GoldenRefusal::CoarsePath { .. } => {}
         }
     }
 
@@ -17568,6 +17526,10 @@ pub(crate) mod tests {
             SiError::golden(GoldenRefusal::ManyAtomUncertified),
             SiError::golden(GoldenRefusal::VanishingCoupling),
             SiError::golden(GoldenRefusal::OrbitIndex { even: 1, odd: 2 }),
+            SiError::golden(GoldenRefusal::CoarsePath {
+                error: f64::INFINITY,
+                curvature_change: 0.3,
+            }),
             SiError::path_curvature(PathCurvatureRefusal::NotConverged {
                 levels: vec![
                     CurvatureLevel {
@@ -21640,7 +21602,7 @@ pub(crate) mod tests {
             return Err(SiError::runtime("a checkpoint temporary was left behind"));
         }
         let file = parent.join("out");
-        let n = CHECKPOINT_TMP.load(Ordering::Relaxed);
+        let n = checkpoint::checkpoint_tmp_current();
         let mut occupied = file.as_os_str().to_os_string();
         occupied.push(format!(".{}.{n}.tmp", std::process::id()));
         let occupied = PathBuf::from(occupied);

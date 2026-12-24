@@ -165,7 +165,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::gpridge::HillPolicy;
+    use crate::gpridge::{GpTraining, HillPolicy};
     use crate::pes::{PesDeriv, Phase};
 
     struct Rest;
@@ -421,15 +421,18 @@ mod tests {
         for i in 0..d {
             h_ts[i * d + i] = (i + 1) as f64;
         }
-        // Before construction: the switch also selects the Cholesky backend.
-        crate::gpridge::set_gpridge_fixed_refits(true);
-        let mut pes = GpCurvaturePes::new(
+        // The Cholesky backend is selected when the model is built.
+        let mut pes = GpCurvaturePes::new_with_training(
             Rest,
             Path::new(&capi),
             &x_ts,
             0.0,
             &h_ts,
             HillPolicy::Gp,
+            GpTraining {
+                window: 0,
+                fixed_refits: true,
+            },
             |_| {},
         )
         .expect("gpridge");
@@ -458,7 +461,6 @@ mod tests {
         let (xs, energy, gradient) = rows(4..6);
         pes.learn_points(&xs, energy.len(), &energy, &gradient);
         let appended = pes.hessian(&x_ts);
-        crate::gpridge::set_gpridge_fixed_refits(false);
         appended.expect("appended fit");
         assert_eq!(pes.stats.fits, 1, "one full fit");
         assert_eq!(pes.stats.fixed_appends, 1, "the later rows were appended");

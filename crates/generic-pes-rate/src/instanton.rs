@@ -706,7 +706,7 @@ fn stable_saddle_frequencies(
 /// `(2 sinh x).ln()` overflows to infinity past `x ≈ 710`, which a stiff
 /// mode reaches at low temperature.
 pub(crate) fn log_two_sinh(x: f64) -> f64 {
-    x + (-(-2.0 * x).exp_m1()).ln()
+    rgsafemath_core::log_sinh_positive(x) + std::f64::consts::LN_2
 }
 
 fn transverse_log_sinh(omega: &[f64], beta: f64) -> f64 {

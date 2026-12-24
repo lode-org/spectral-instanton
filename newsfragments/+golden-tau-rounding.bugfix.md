@@ -1,0 +1,1 @@
+The two-panel golden-rule solver counts the rounding of `tau` in the rounding error of its gradient. A long path with a short product part had converged and was still refused with `GoldenRefusal::StationaryTau`, for example at `beta hbar omega = 3000` with the default tolerance.

@@ -1,0 +1,1 @@
+The manual of the golden-rule solver says what the convergence of a path does not show, that linear and bent geometries cannot be combined, and that `rate_times_zr` overflows with total electronic energies.

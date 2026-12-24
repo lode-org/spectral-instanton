@@ -162,14 +162,15 @@ impl Units {
         symmetrize(&scaled)
     }
 
-    /// Rounding error of the scaled gradient at `z`.
+    /// Rounding error of the scaled gradient at `z`. The rounding of `tau` belongs to it,
+    /// because the duration of the product panel is the rest of the period.
     fn rounding(self, hessian: &Array2<f64>, z: &[f64], state: &ActionGradient) -> f64 {
         let n = z.len() - 1;
         let magnitude = |row: usize| -> f64 {
             hessian
                 .row(row)
                 .iter()
-                .zip(&z[..n])
+                .zip(z)
                 .map(|(h, value)| (h * value).abs())
                 .sum()
         };

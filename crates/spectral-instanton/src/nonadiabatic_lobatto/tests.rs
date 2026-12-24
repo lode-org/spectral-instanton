@@ -13,6 +13,7 @@ use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed,
 use crate::pes::{CallbackPes, DirectionalProduct, PesDeriv};
 
 mod broken;
+mod error_bars;
 
 /// Energy, gradient and row-major Hessian at one point.
 type PointValues = (f64, Vec<f64>, Vec<f64>);
@@ -374,7 +375,7 @@ fn low_temperature_keeps_the_accuracy_of_the_path() {
     }
 }
 
-type ModelSurface = Box<dyn Fn(&[f64]) -> PointValues>;
+type ModelSurface = Box<dyn Fn(&[f64]) -> PointValues + Send>;
 
 /// Harmonic well and a repulsive wall that is lower by `epsilon`.
 fn predissociation(epsilon: f64) -> [ModelSurface; 2] {
@@ -553,6 +554,209 @@ fn rigid_motions_of_a_path_do_no_work() {
     for column in basis.columns() {
         assert_close("work of a rigid motion", column.dot(&force), 0.0, 1e-12);
     }
+}
+
+/// `surface` with a constant force on every coordinate.
+fn with_push(mut surface: impl Pes, push: [f64; 9]) -> impl Pes {
+    CallbackPes::new(move |xs: &[f64], n: usize, d: usize, deriv: u8| {
+        let mut values = surface.evaluate(xs, n, d, deriv);
+        for (energy, x) in values.energy.iter_mut().zip(xs.chunks_exact(d)) {
+            *energy += exact_dot_f64(x, &push);
+        }
+        for row in values
+            .gradient
+            .iter_mut()
+            .flat_map(|g| g.chunks_exact_mut(d))
+        {
+            row.iter_mut().zip(push).for_each(|(g, f)| *g += f);
+        }
+        values
+    })
+}
+
+fn pushed_triangle_pair([reactant, product]: [[f64; 9]; 2]) -> DiabaticPair<impl Pes, impl Pes> {
+    let pair = triangle_pair();
+    let (reactant, product) = (
+        with_push(pair.reactant, reactant),
+        with_push(pair.product, product),
+    );
+    DiabaticPair::new(reactant, product, 0.02, 1.0, pair.masses, 4.0).unwrap()
+}
+
+/// The surfaces were refused because they hold the molecule.
+fn assert_not_free<T: std::fmt::Debug>(what: &str, refused: Result<T, SiError>) {
+    let Err(SiError::Value(text)) = &refused else {
+        panic!("{what}: {refused:?}");
+    };
+    assert!(
+        text.contains("no net force and no torque"),
+        "{what}: {text}"
+    );
+}
+
+#[test]
+fn surfaces_that_push_a_free_molecule_are_refused() {
+    let (seed, options) = (triangle_seed(), free_molecule());
+    let none = [0.0; 9];
+    let one_atom = [0.0, 0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0];
+    // An acceleration of all atoms, and its opposite. The latter two add up to almost
+    // nothing along the path.
+    let field = |a: f64| [12.0 * a, 0.0, 0.0, a, 0.0, 0.0, 16.0 * a, 0.0, 0.0];
+    // No net force, and a torque about an axis in the plane of the atoms.
+    let torque = [0.0, 0.0, 0.3, 0.0, 0.0, -0.3, 0.0, 0.0, 0.0];
+    for (what, pushes) in [
+        ("one atom", [one_atom; 2]),
+        ("a field", [field(0.05); 2]),
+        ("opposite fields", [field(0.05), field(-0.05)]),
+        ("a torque", [torque; 2]),
+        ("a torque on the product", [none, torque]),
+    ] {
+        let pair = || pushed_triangle_pair(pushes);
+        assert_not_free(
+            what,
+            lobatto_golden_rule_orbit(&mut pair(), &seed, &options),
+        );
+        assert_not_free(
+            what,
+            rpi_golden_rule_rate(&mut pair(), &seed, [16; 2], &options),
+        );
+    }
+
+    // A small one is reported. All of the field is rigid, and the heaviest atom has the
+    // largest part.
+    for (acceleration, tolerance) in [(0.0, 1e-13), (1e-4, 1e-9)] {
+        let mut pair = pushed_triangle_pair([field(acceleration); 2]);
+        let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, &options).unwrap();
+        let expected = 16.0 * acceleration / orbit.steepest();
+        assert_close(
+            "rigid part",
+            orbit.rigid_force().unwrap(),
+            expected,
+            tolerance,
+        );
+    }
+}
+
+#[test]
+fn a_trapped_path_is_no_path_of_a_free_molecule() {
+    let places = [0.0, 0.3, 1.1, -0.4, 0.2, 0.7, 1.3, -0.9];
+    let wells = places
+        .iter()
+        .fold(Wells::new(1.0, 0.5, 4.0), |wells, &place| {
+            wells.with_mode([1.5; 2], [place; 2])
+        });
+    let seed = wells.seed(&wells.exact(), 0.1);
+    let options = LobattoGoldenOptions::default();
+    let own = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options).unwrap();
+    assert_eq!(own.orbit.rigid_force(), None);
+    let free = LobattoGoldenOptions {
+        free_cartesian: true,
+        ..options
+    };
+    let mut pair = wells.pair();
+    let (orbit, surfaces) = (&own.orbit, Curvature::Surface);
+    let prefactor = lobatto_golden_rule_prefactor(&mut pair, orbit, &seed, &free, surfaces);
+    assert_not_free("the prefactor", prefactor);
+    let refinement = PathCurvatureOptions::default();
+    let sampled = lobatto_golden_rule_path_rate(
+        &mut pair,
+        orbit,
+        &seed,
+        &free,
+        &refinement,
+        &mut true_hessians,
+    );
+    assert_not_free("the path rate", sampled);
+    let passes = LobattoSurrogateOptions {
+        base: free,
+        ..Default::default()
+    };
+    let beside = lobatto_golden_rule_broken_orbit(&mut pair, orbit, &passes, 4, &mut true_hessians);
+    assert_not_free("the path beside it", beside);
+}
+
+/// Crossing point at `hop` with the values of both surfaces there.
+fn crossing_at<'a>(hop: &'a [f64], values: &'a [PesDeriv; 2]) -> CrossingPoint<'a> {
+    CrossingPoint {
+        coordinates: hop,
+        energy: 0.1,
+        gradients: values.each_ref().map(|at| at.gradient.as_deref().unwrap()),
+        hessians: values.each_ref().map(|at| at.hessian.as_deref().unwrap()),
+        coupling: 0.02,
+    }
+}
+
+#[test]
+fn a_crossing_point_of_a_free_molecule_has_no_net_force() {
+    let seed = triangle_seed();
+    let minimum = triangle_pair().reactant.evaluate(&seed.reactant, 1, 9, 2);
+    let reactant = ReactantWell {
+        coordinates: &seed.reactant,
+        energy: 0.0,
+        hessian: minimum.hessian.as_deref().unwrap(),
+        spin_degeneracy: 1.0,
+    };
+    let (none, push) = ([0.0; 9], [0.0, 0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    for (pushes, reason) in [
+        // The hop is not the minimum of the seam, which is checked after the forces.
+        ([none; 2], "above the minimum of the seam"),
+        ([push; 2], "no net force and no torque"),
+        ([none, push], "no net force and no torque"),
+    ] {
+        let mut pair = pushed_triangle_pair(pushes);
+        let at_hop = [0, 1].map(|s| surface(&mut pair, s).evaluate(&seed.hop, 1, 9, 2));
+        let crossing = crossing_at(&seed.hop, &at_hop);
+        let refused = na_tst_and_wc_rate(&crossing, &reactant, &pair.masses, 4.0, 1.0, true);
+        let text = refused.unwrap_err().to_string();
+        assert!(text.contains(reason), "{text}");
+    }
+}
+
+#[test]
+fn linear_and_bent_geometries_are_not_combined() {
+    let expect = |refused: SiError, reason: &str| {
+        let text = refused.to_string();
+        assert!(text.contains(reason), "{text}");
+    };
+    let linear = vec![0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 3.0, 0.0, 0.0];
+    let hessian: Vec<f64> = (0..81)
+        .map(|k| if k % 10 == 0 { 1.0 } else { 0.0 })
+        .collect();
+
+    // A linear minimum. It belongs to another surface, so the one of the pair is not asked.
+    let seed = LobattoGoldenSeed {
+        reactant: linear.clone(),
+        reactant_energy_override: Some(0.0),
+        ..triangle_seed()
+    };
+    let options = LobattoGoldenOptions {
+        reactant_hessian_override: Some(hessian.clone()),
+        reactant_check: ReactantCheck::OtherSurface,
+        ..free_molecule()
+    };
+    let panels = lobatto_golden_rule_rate(&mut triangle_pair(), &seed, &options);
+    expect(panels.unwrap_err(), "different rigid motions");
+    let ring = rpi_golden_rule_rate(&mut triangle_pair(), &seed, [8; 2], &options);
+    expect(ring.unwrap_err(), "different rigid motions");
+    let mut pair = triangle_pair();
+    let at_hop = [0, 1].map(|s| surface(&mut pair, s).evaluate(&seed.hop, 1, 9, 2));
+    let reactant = ReactantWell {
+        coordinates: &linear,
+        energy: 0.0,
+        hessian: &hessian,
+        spin_degeneracy: 1.0,
+    };
+    let crossing = crossing_at(&seed.hop, &at_hop);
+    let classical = na_tst_and_wc_rate(&crossing, &reactant, &pair.masses, 4.0, 1.0, true);
+    expect(classical.unwrap_err(), "different rigid motions");
+
+    // A linear turning point.
+    let start = LobattoGoldenSeed {
+        turning_reactant: Some(linear.clone()),
+        ..triangle_seed()
+    };
+    let path = lobatto_golden_rule_orbit(&mut triangle_pair(), &start, &free_molecule());
+    expect(path.unwrap_err(), "share one rigid symmetry");
 }
 
 #[test]
@@ -984,17 +1188,20 @@ fn true_gradients_finish_a_path_where_the_fit_stalls() {
     assert_close("ln k", second.rate.log_rate, first.rate.log_rate, 1e-10);
 }
 
-/// The last two orders of a rate agree, and the last one is at least four.
+/// The last two orders of a rate agree, and the last one is at least four. Their
+/// difference is the error of the rate from its Hessians.
 fn assert_agreement(sampled: &PathCurvatureRate, refinement: &PathCurvatureOptions) {
     let [.., coarse, fine] = &sampled.levels[..] else {
         panic!("a single order: {:?}", sampled.levels);
     };
-    let change = fine.log_rate.unwrap() - coarse.log_rate.unwrap();
+    let change = (fine.log_rate.unwrap() - coarse.log_rate.unwrap()).abs();
     assert!(
-        fine.order >= 4 && change.abs() <= refinement.tolerance,
+        fine.order >= 4 && change <= refinement.tolerance,
         "{:?}",
         sampled.levels
     );
+    assert_eq!(sampled.rate.error.hessians, Some(change));
+    assert!(sampled.rate.error.total().unwrap() >= change);
 }
 
 #[test]
@@ -1332,8 +1539,10 @@ fn a_rate_names_the_source_of_its_hessians() {
     let mut pair = wells.pair_of(learner, wells.surface(1));
     let direct = lobatto_golden_rule_rate(&mut pair, &seed, &options.base).unwrap();
     assert_eq!(direct.hessian_source, [Surface; 2]);
+    assert_eq!(direct.error.hessians, Some(0.0));
     let fitted = lobatto_golden_rule_surrogate_rate(&mut pair, &seed, &options).unwrap();
     assert_eq!(fitted.hessian_source, [Surrogate, Surface]);
+    assert_eq!((fitted.error.hessians, fitted.error.total()), (None, None));
 
     let refinement = PathCurvatureOptions::default();
     let sampled = lobatto_golden_rule_path_rate(
@@ -1347,6 +1556,18 @@ fn a_rate_names_the_source_of_its_hessians() {
     .unwrap();
     let order = sampled.levels.last().unwrap().order;
     assert_eq!(sampled.rate.hessian_source, [Path { order }; 2]);
+    assert_agreement(&sampled, &refinement);
+
+    // Nothing is known about Hessians along the path that the caller brings along.
+    let given = Curvature::Path(&sampled.curvature);
+    let brought =
+        lobatto_golden_rule_prefactor(&mut pair, &direct.orbit, &seed, &options.base, given)
+            .unwrap();
+    assert_eq!(brought.hessian_source, [Path { order }; 2]);
+    assert_eq!(
+        (brought.error.hessians, brought.error.total()),
+        (None, None)
+    );
 
     // The surfaces as they are include a surface that is left on its fit.
     pair.reactant.set_phase(Phase::Orbit);
@@ -1811,7 +2032,7 @@ fn a_given_energy_does_not_hide_a_reactant_beside_its_minimum() {
         }
         for check in [ReactantCheck::Surface, ReactantCheck::Gradient(vec![-0.05])] {
             let got = rate(-1.05, &check, energy, force).unwrap();
-            assert_close("height", got.reactant_offset.unwrap(), 0.005, 1e-12);
+            assert_close("height", got.error.reactant.unwrap(), 0.005, 1e-12);
             let missed = if energy.is_none() { 0.005 } else { 0.0 };
             assert_close("ln k", got.log_rate, exact.log_rate + missed, 1e-10);
         }
@@ -1823,7 +2044,10 @@ fn a_given_energy_does_not_hide_a_reactant_beside_its_minimum() {
     // Energy and Hessian of another surface say nothing about the gradient of this one.
     let other = ReactantCheck::OtherSurface;
     let unchecked = rate(-1.1, &other, Some(0.0), Some(1.0)).unwrap();
-    assert_eq!(unchecked.reactant_offset, None);
+    assert_eq!(
+        (unchecked.error.reactant, unchecked.error.total()),
+        (None, None)
+    );
     assert_close("ln k", unchecked.log_rate, exact.log_rate, 1e-10);
     let unusable = [vec![], vec![0.0; 2], vec![f64::NAN]].map(ReactantCheck::Gradient);
     for (check, energy, force) in [
@@ -1897,6 +2121,31 @@ fn a_tolerance_that_accepts_any_path_is_refused() {
     };
     assert!(residual > tolerance, "{residual} and {tolerance}");
     assert_eq!(tolerance, 0.1);
+}
+
+#[test]
+fn a_long_path_converges_to_the_rounding_of_its_duration() {
+    // The product has a small part of the period. The rounding of `tau` is that of the
+    // whole period, also in the duration of this part.
+    for (epsilon, beta, elements, newton_tolerance) in
+        [(0.5, 400.0, 16, 1e-14), (1.5, 3000.0, 8, 1e-11)]
+    {
+        let wells = Wells::new(1.0, epsilon, beta);
+        let options = LobattoGoldenOptions {
+            elements_reactant: elements,
+            elements_product: elements,
+            newton_tolerance,
+            ..Default::default()
+        };
+        let seed = wells.seed(&wells.exact(), 0.0);
+        let orbit = lobatto_golden_rule_orbit(&mut wells.pair(), &seed, &options)
+            .unwrap_or_else(|error| panic!("beta {beta}: {error}"));
+        let (residual, tolerance) = (orbit.residual(), orbit.tolerance());
+        assert!(
+            residual <= tolerance && tolerance > newton_tolerance && tolerance < 1e-8,
+            "beta {beta}: {residual} and {tolerance}"
+        );
+    }
 }
 
 #[test]

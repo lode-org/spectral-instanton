@@ -406,7 +406,7 @@ pub(super) fn split_allowed(tau: f64, period: f64, min_split: f64) -> bool {
 /// Path points of one panel, element by element from the hop to the turning
 /// point, and the surface there.
 #[derive(Debug, Clone)]
-pub(super) struct PanelSamples {
+pub(crate) struct PanelSamples {
     /// Coordinates, one row per point.
     pub x: Vec<f64>,
     /// Derivative of the coordinates by the reference coordinate of the element.
@@ -415,7 +415,7 @@ pub(super) struct PanelSamples {
     pub gradient: Vec<f64>,
 }
 
-pub(super) type OrbitSamples = [PanelSamples; 2];
+pub(crate) type OrbitSamples = [PanelSamples; 2];
 
 /// `sum_a m_a v_a^2`.
 pub(super) fn weighted_square(masses: &[f64], v: &[f64]) -> f64 {
@@ -614,6 +614,22 @@ pub(super) fn total_time_curvature(
             curvature,
         }))
     }
+}
+
+/// [`total_time_curvature`] of a sampled path. `curvatures[alpha][point]` is the
+/// Cartesian Hessian at a sampled point.
+pub(super) fn path_time_curvature(
+    masses: &[f64],
+    period: f64,
+    mesh: &PanelMesh,
+    z: &[f64],
+    samples: &OrbitSamples,
+    curvatures: &[Vec<Vec<f64>>; 2],
+    free: bool,
+) -> Result<f64, SiError> {
+    let rigid = free.then(|| mesh.rigid_basis(z, masses)).transpose()?;
+    let hessian = assemble_hessian(masses, period, mesh, z, samples, curvatures);
+    total_time_curvature(&hessian, rigid.as_ref())
 }
 
 /// Full-period action of a two-panel Lobatto path.

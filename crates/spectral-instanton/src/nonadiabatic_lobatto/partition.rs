@@ -1,13 +1,15 @@
 //! Harmonic partition functions, the golden-rule rate expression, and the
 //! classical and weak-coupling limits at the crossing point.
 
-use ndarray::{concatenate, Array2, Axis};
+use ndarray::{concatenate, Array1, Array2, Axis};
 use rgsafemath_core::{
-    blue_norm2, exact_dot_f64, exact_sum_f64, log_sinh_positive, ndarray_ext::gemm_dot2_nd,
+    blue_norm2, exact_dot_f64, exact_sum_f64, gamma, log_sinh_positive, ndarray_ext::gemm_dot2_nd,
 };
 
 use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};
-use super::mesh::{surface_gradients, surface_hessians, SurfaceCalls};
+use super::mesh::{
+    orthonormal_columns, path_rigid_generators, surface_gradients, surface_hessians, SurfaceCalls,
+};
 use super::{LobattoGoldenOptions, LobattoGoldenSeed};
 use crate::error::{Gamma2Refusal, SiError};
 use crate::golden::DiabaticPair;
@@ -30,6 +32,12 @@ const REACTANT_OFFSET: f64 = 0.01;
 /// 22 atoms and B3LYP, lie 9e-8 to 1.9e-6 hartree above the minimum. This is at
 /// most 0.002 of `k_B T` at 300 K and 0.012 at 50 K.
 const CROSSING_OFFSET: f64 = 0.05;
+/// Largest rigid part of the gradients of a free molecule over their largest component.
+///
+/// The integration grid of an electronic-structure method leaves a net torque. At four
+/// crossing points with 13 and 22 atoms and B3LYP the rigid part is 0.00007 to 0.0013 of
+/// the largest component.
+const RIGID_FORCE: f64 = 0.01;
 
 /// Rigid and internal directions of one geometry in mass-weighted coordinates.
 pub(super) struct RigidSplit {
@@ -140,13 +148,16 @@ pub struct NaTstWcRate {
 
 struct HarmonicPartition {
     log: f64,
+    /// Bound of the rounding error of `log` from the curvatures, to first order.
+    rounding: f64,
     frequencies: Vec<f64>,
 }
 
 /// `-(r/2) ln(beta hbar) + 1/2 ln det G - sum_j ln(2 sinh(beta hbar omega_j / 2))`.
 ///
-/// `omega_j^2` are the eigenvalues of `vibrations`. The volume and the angular
-/// factor of the rigid motions are left out, because they cancel in a rate.
+/// `omega_j^2` are the eigenvalues of `vibrations`. One that is inside its rounding
+/// error is refused. The volume and the angular factor of the rigid motions are left
+/// out, because they cancel in a rate.
 fn harmonic_partition(
     split: &RigidSplit,
     vibrations: &Array2<f64>,
@@ -154,19 +165,29 @@ fn harmonic_partition(
     place: &str,
 ) -> Result<HarmonicPartition, SiError> {
     let mut terms = vec![-0.5 * split.modes as f64 * period.ln(), 0.5 * split.log_det];
-    let mut frequencies = Vec::with_capacity(vibrations.nrows());
-    for curvature in linalg::eigvalsh_values(&row_major(vibrations), vibrations.nrows())? {
-        if !(curvature.is_finite() && curvature > 0.0) {
+    let n = vibrations.nrows();
+    let mut frequencies = Vec::with_capacity(n);
+    let mut rounding = 0.0;
+    let entries = row_major(vibrations);
+    // The backward error of the eigensolver and the rounding of the entries.
+    let margin = (n as f64 * linalg::EPS + gamma(4)) * blue_norm2(&entries);
+    for curvature in linalg::eigvalsh_values(&entries, n)? {
+        if !(curvature.is_finite() && curvature > margin) {
             return Err(SiError::runtime(format!(
-                "the {place} has a vibration with the curvature {curvature:.3e}"
+                "the {place} has a vibration with the curvature {curvature:.3e}, which has a rounding \
+                 error of up to {margin:.1e}"
             )));
         }
         let frequency = curvature.sqrt();
-        terms.push(-(LN_2 + log_sinh_positive(0.5 * period * frequency)));
+        let phase = 0.5 * period * frequency;
+        terms.push(-(LN_2 + log_sinh_positive(phase)));
+        // d ln sinh(phase) = phase coth(phase) d ln(curvature) / 2
+        rounding -= 0.5 * phase / phase.tanh() * (-margin / curvature).ln_1p();
         frequencies.push(frequency);
     }
     Ok(HarmonicPartition {
         log: exact_sum_f64(&terms),
+        rounding,
         frequencies,
     })
 }
@@ -221,6 +242,41 @@ fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
         .zip(masses)
         .map(|(g, m)| g / m.sqrt())
         .collect()
+}
+
+/// Largest component of the rigid part of the gradients of a free molecule over the
+/// largest component of the gradients, or the refusal of one above [`RIGID_FORCE`].
+///
+/// `surfaces` has the points and the gradients of both surfaces, one row per point. With
+/// the orthonormal rigid motions `U` of a point in mass-weighted coordinates, the rigid
+/// part of its gradient is `M^1/2 U U^T M^-1/2 g`. It is what the net force and the net
+/// torque leave.
+pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Result<f64, SiError> {
+    let d = masses.len();
+    let (mut rigid, mut largest) = (0.0_f64, 0.0_f64);
+    for (points, gradients) in surfaces {
+        for (x, gradient) in points.chunks_exact(d).zip(gradients.chunks_exact(d)) {
+            let mut motions = path_rigid_generators(x, masses, &[(0, true)], d)?;
+            for (mut row, mass) in motions.rows_mut().into_iter().zip(masses) {
+                row *= mass.sqrt();
+            }
+            let motions = orthonormal_columns(&motions)?;
+            let force = Array1::from(per_root_mass(gradient, masses));
+            let part = motions.dot(&motions.t().dot(&force));
+            for ((part, mass), value) in part.iter().zip(masses).zip(gradient) {
+                rigid = rigid.max((part * mass.sqrt()).abs());
+                largest = largest.max(value.abs());
+            }
+        }
+    }
+    let fraction = if rigid > 0.0 { rigid / largest } else { 0.0 };
+    if fraction <= RIGID_FORCE {
+        return Ok(fraction);
+    }
+    Err(SiError::value(format!(
+        "the surfaces of a free molecule have no net force and no torque, but the rigid part of these \
+         gradients is {fraction:.3e} of their largest component, and at most {RIGID_FORCE} is accepted"
+    )))
 }
 
 /// `beta / 2 g^T W^-1 g` in the span of `basis`, the energy of a geometry above the
@@ -298,6 +354,8 @@ pub enum ReactantCheck {
 pub(super) struct ReactantFactor {
     /// `ln Z_R`.
     pub log_partition: f64,
+    /// Bound of its rounding error.
+    pub rounding: f64,
     /// Number of rigid motions.
     pub modes: usize,
     /// Energy of the geometry above the minimum over `k_B T`, where it is checked.
@@ -360,6 +418,7 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
         .transpose()?;
     Ok(ReactantFactor {
         log_partition: partition.log,
+        rounding: partition.rounding,
         modes,
         offset,
     })
@@ -399,6 +458,9 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
 /// multiplier `lambda` that makes the crossing point stationary. A point whose
 /// gradient along the seam does not vanish is no such point. It is refused when
 /// the harmonic minimum of the seam lies more than `0.05 k_B T` lower.
+///
+/// With `free_cartesian` the surfaces must not change under translations and rotations.
+/// Gradients with a rigid part above 0.01 of their largest component are refused.
 pub fn na_tst_and_wc_rate(
     crossing: &CrossingPoint<'_>,
     reactant: &ReactantWell<'_>,
@@ -428,6 +490,10 @@ pub fn na_tst_and_wc_rate(
             "a crossing point needs a finite geometry, energy, gradients and Hessians of one size, \
              and a nonzero coupling",
         ));
+    }
+    if free_cartesian {
+        let at = |gradient| (crossing.coordinates, gradient);
+        rigid_force(crossing.gradients.map(at), masses)?;
     }
 
     let weighted = crossing
@@ -478,12 +544,9 @@ pub fn na_tst_and_wc_rate(
         + mass_weighted(crossing.hessians[1], masses)? * (1.0 - lambda);
     let vibrations = congruence(&curvature, &seam);
     let crossing_part = harmonic_partition(&split, &vibrations, period, "crossing seam")?;
-    let mean: Vec<f64> = weighted[0]
-        .iter()
-        .zip(&weighted[1])
-        .map(|(r, p)| lambda * r + (1.0 - lambda) * p)
-        .collect();
-    let (seam_offset, _) = height_above_minimum(&mean, &seam, &vibrations, beta)?;
+    // The gradients differ along the normal only, so along the seam each of them is the one
+    // of `lambda V_R + (1 - lambda) V_P`.
+    let (seam_offset, _) = height_above_minimum(&weighted[0], &seam, &vibrations, beta)?;
     if seam_offset > CROSSING_OFFSET {
         return Err(SiError::value(format!(
             "the crossing point lies {seam_offset:.3e} k_B T above the minimum of the seam, \
@@ -520,4 +583,36 @@ pub fn na_tst_and_wc_rate(
         seam_frequencies: crossing_part.frequencies,
         reactant_frequencies: reactant_part.frequencies,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ndarray::array;
+
+    use super::*;
+
+    #[test]
+    fn a_soft_vibration_has_an_error_bound_or_is_refused() {
+        // Two modes with the curvatures `soft` and 1, turned against the coordinates.
+        let split = RigidSplit::new(&[0.0; 2], &[1.0; 2], false).unwrap();
+        let (sin, cos) = 0.6_f64.sin_cos();
+        for power in 1..=18 {
+            let soft = 10.0_f64.powi(-power);
+            let mixed = (soft - 1.0) * sin * cos;
+            let block = array![
+                [soft * cos * cos + sin * sin, mixed],
+                [mixed, soft * sin * sin + cos * cos]
+            ];
+            let exact = -2.0 * LN_2 - log_sinh_positive(2.0 * soft.sqrt()) - log_sinh_positive(2.0);
+            match harmonic_partition(&split, &block, 4.0, "well") {
+                Ok(found) => {
+                    let error = (found.log - exact).abs();
+                    let bound = found.rounding;
+                    assert!(error <= bound, "{soft:e}: {error:.2e} above {bound:.2e}");
+                    assert!(power < 17, "{soft:e}: {bound:.2e}");
+                }
+                Err(refused) => assert!(power > 13, "{soft:e}: {refused}"),
+            }
+        }
+    }
 }

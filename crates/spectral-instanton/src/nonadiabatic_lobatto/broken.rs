@@ -78,7 +78,7 @@ fn broken_orbit<R: Pes, P: Pes>(
     }
     set_phase(pair, Phase::Saddle);
     let mut calls = SurfaceCalls::default();
-    orbit.require_pair(pair, &mut calls)?;
+    orbit.require_pair(pair, options.base.free_cartesian, &mut calls)?;
     let (mesh, z, samples) = (&orbit.mesh, &orbit.dofs, &orbit.samples);
     let (curvature, _) = sample_path_curvature(pair, mesh, z, samples, order, None, hessians)?;
     calls.hessians += curvature.hessians();

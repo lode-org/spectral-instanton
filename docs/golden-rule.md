@@ -263,12 +263,20 @@ The bound is not an Euler–Maclaurin estimate of an arbitrary function of
 multiple of the same remainder. A failed finer solve is an error, not a
 dropped term.
 
+`golden_rule_rate_single_rung` has one number of modes and no tail to certify.
+Its mode term is an estimate. The surfaces are expanded about the path from their
+values at the quadrature nodes, and the path is solved again on Lobatto elements
+of a high degree. A change \(\epsilon\) of \(\ln k\) gives the term
+\(|k|(\mathrm{e}^{\epsilon}-1)\). This takes no evaluation of a surface. Too few
+modes for such an estimate are `GoldenRefusal::CoarsePath`.
+
 With `SegmentBasis::Lobatto` the pair is solved at `degree` and at `degree + 2`,
 and the higher degree is returned. The bar is the sum of the differences between
 the two solves in the action, the curvature, the fluctuation factor, the reactant
 partition function and the determinants of the panels, the residual of the Newton
-iteration, and the relative change of the rate. A bar as large as the rate is
-`Gamma2Refusal::InsufficientRefinement`.
+iteration, a bound of the rounding error of the fluctuation factor and of the
+partition function, and the relative change of the rate. A bar as large as the rate
+is `Gamma2Refusal::InsufficientRefinement`.
 
 No diabatic many-atom surface is shipped with a seed and a referee.
 `certified_many_atom_diabatic` is `GoldenRefusal::ManyAtomUncertified`.

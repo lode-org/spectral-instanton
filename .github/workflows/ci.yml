@@ -81,6 +81,39 @@ jobs:
           --lib --test prefactor_tail_mesh --
           orbit_response:: hill orbit:: galerkin:: cbe:: doublewell::
 
+  # No other job compiles the programs and the modules behind `gpridge`. Their
+  # tests that call the gpridge library stay ignored, because it is a separate
+  # project. The check of `gjp-native` does not link, so it needs no library.
+  features:
+    name: features gpridge and gjp-native
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/spectral-instanton
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install LAPACK, BLAS and CMake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y liblapack-dev libopenblas-dev cmake
+      - name: Install Rust 1.89.0
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          rustup override set 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/spectral-instanton
+      - name: Check the native quadrature rules
+        run: cargo check --locked --all-targets --features gjp-native
+      - name: Test the library with gpridge
+        run: >-
+          cargo test --release --locked --no-fail-fast --features con,gpridge
+          --lib -- gpridge gp_local::
+      - name: Test the programs and the examples with gpridge
+        run: >-
+          cargo test --release --locked --no-fail-fast --features con,gpridge
+          --bins --examples --test nq_max_cli --test ta_h
+
   lint:
     name: fmt and clippy (${{ matrix.crate }})
     runs-on: ubuntu-latest

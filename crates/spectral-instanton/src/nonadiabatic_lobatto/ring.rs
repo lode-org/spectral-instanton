@@ -14,7 +14,7 @@ use super::mesh::{
     surface_hessians, total_time_curvature, SurfaceCalls,
 };
 use super::newton::{find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions};
-use super::partition::{log_unnormalized_rate, reactant_factor};
+use super::partition::{log_unnormalized_rate, reactant_factor, rigid_force};
 use super::{LobattoGoldenOptions, LobattoGoldenSeed};
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
@@ -26,6 +26,7 @@ use crate::pes::Pes;
 pub struct RpiGoldenRate {
     pub rate: f64,
     pub log_rate: f64,
+    /// As [`LobattoGoldenRate::rate_times_zr`](super::LobattoGoldenRate::rate_times_zr).
     pub rate_times_zr: f64,
     pub log_rate_times_zr: f64,
     pub action: f64,
@@ -33,7 +34,7 @@ pub struct RpiGoldenRate {
     pub tau_curvature: f64,
     pub hop: Vec<f64>,
     pub log_partition: f64,
-    /// As [`LobattoGoldenRate::reactant_offset`](super::LobattoGoldenRate::reactant_offset).
+    /// As [`LogRateError::reactant`](super::LogRateError::reactant).
     pub reactant_offset: Option<f64>,
     /// Beads on the reactant and the product surface.
     pub beads: [usize; 2],
@@ -327,6 +328,11 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
     let path = find_stationary_path(&mut action, &mut z, None, &newton)?;
     if !path.converged() {
         return Err(path.refusal());
+    }
+    if free_cartesian {
+        let chains = path.samples.each_ref();
+        let surfaces = chains.map(|chain| (&chain.points[..], &chain.gradient[..]));
+        rigid_force(surfaces, &action.pair.masses)?;
     }
     let hessian = action.hessian(&z, &path.samples)?;
     let log_fluctuation = action.log_fluctuation(&z, &hessian)?;

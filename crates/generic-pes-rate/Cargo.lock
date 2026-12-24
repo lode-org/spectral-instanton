@@ -533,6 +533,7 @@ dependencies = [
  "gauss-jacobi-quad",
  "ndarray",
  "rgsaddle",
+ "rgsafemath-core",
  "rustfft",
  "rustix",
  "serde",

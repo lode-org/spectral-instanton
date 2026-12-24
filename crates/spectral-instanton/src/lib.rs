@@ -101,7 +101,6 @@ pub use trace::{SolverEvent, SolverTraceSink};
 pub use rgmin::EisenstatWalker;
 mod detprime;
 pub mod dft;
-pub use detprime::LOGDET_HVP;
 mod doublewell;
 mod error;
 #[cfg(feature = "certify_mpfr")]
@@ -130,6 +129,8 @@ pub mod ohtst_response;
 pub mod kubo_mori;
 pub mod variational_schur;
 pub mod dissipative_hill;
+mod complex_special;
+mod spd_chol;
 pub mod transmission_enclosure;
 pub mod isotope_transport;
 pub mod channel_operator;
@@ -204,9 +205,9 @@ pub use nonadiabatic_lobatto::{
     lobatto_golden_rule_surrogate_orbit, lobatto_golden_rule_surrogate_rate, na_tst_and_wc_rate,
     rpi_golden_rule_rate, CrossingPoint, Curvature, CurvatureLevel, CurvatureSample,
     DtnStabilityRow, DtnTwoPanelResult, HessianSource, LobattoGoldenOptions, LobattoGoldenOrbit,
-    LobattoGoldenRate, LobattoGoldenSeed, LobattoSurrogateOptions, NaTstWcRate, OrbitCurvature,
-    PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint, ReactantCheck, ReactantWell,
-    RpiGoldenRate, SurfaceCalls,
+    LobattoGoldenRate, LobattoGoldenSeed, LobattoSurrogateOptions, LogRateError, NaTstWcRate,
+    OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
+    ReactantCheck, ReactantWell, RpiGoldenRate, SurfaceCalls,
 };
 pub use nonadiabatic_generalized::{
     bo_instanton_1d, bo_instanton_1d_rate_zr, exact_two_channel_flux_side_rate,
@@ -381,11 +382,10 @@ pub use odd_wkb::{
     LogisticEckart, OddRate, OddRefusal, Periods, Phase as OddPhase, PhaseSum, ThermalOptions,
 };
 pub use orbit::{
-    amplitude_root, bracket_amplitude, find_instanton, find_instanton_continue,
-    find_instanton_from, fluctuation_nq, set_amplitude_bracket, set_amplitude_root,
-    set_surrogate_stall_ratio, solve_orbit, solve_orbit_with, surrogate_orbit,
-    surrogate_stall_ratio, AmplitudeRoot, Instanton, OrbitFrame, OrbitOptions, OrbitSeed,
-    COSINE_LIMIT, INTERMEDIATE_RUNG_FACTOR,
+    bracket_amplitude, find_instanton, find_instanton_continue, find_instanton_from,
+    find_instanton_with, fluctuation_nq, solve_orbit, solve_orbit_with, surrogate_orbit,
+    AmplitudeRoot, Instanton, OrbitFrame, OrbitOptions, OrbitSeed, COSINE_LIMIT,
+    INTERMEDIATE_RUNG_FACTOR,
 };
 pub use orbit_response::OrbitResponse;
 pub use pbc::{displacement, prepare_cell, ring_neighbours, shifted_pairs, ShiftedPair, VerletSkin};
@@ -439,8 +439,8 @@ pub use gp_local::{
 };
 #[cfg(feature = "gpridge")]
 pub use gpridge::{
-    set_gpridge_fixed_refits, set_gpridge_training_window, GpAtomsSpec, GpCurvaturePes, GpStats,
-    GpTimers, GprModelConfig, HillPolicy, RefitPolicy,
+    GpAtomsSpec, GpCurvaturePes, GpStats, GpTraining, GpTimers, GprModelConfig, HillPolicy,
+    RefitPolicy,
 };
 #[cfg(feature = "gpridge")]
 pub use pes::GpMeanPes;
@@ -457,8 +457,7 @@ pub const THREAD_POLICY: &str = "serial";
 pub use galerkin::{
     bordered_matvec, certify_cosine_galerkin_index_whole_space, cosine_index_seed, dealias_m,
     galerkin_cc, jacobian_matvec, krylov_bordered_solve, potential_integral, projected_residual,
-    quadrature_self_check, reorthogonalize, rigid_generators, rigid_generators_enabled,
-    set_rigid_generators, KrylovSolve,
+    quadrature_self_check, reorthogonalize, rigid_generators, MeasuredHessians, KrylovSolve,
 };
 
 #[cfg(test)]

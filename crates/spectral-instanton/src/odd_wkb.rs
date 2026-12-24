@@ -295,7 +295,9 @@ fn line_jet<P: Pes>(
 }
 
 /// Bisects `[low, high]`, `holds(low)` and not `holds(high)`, to `f64`
-/// resolution and returns the last point that holds.
+/// resolution and returns the last point that holds. It stays separate: the
+/// other searches return a midpoint, use a fixed step count, or classify a
+/// radicand.
 fn bisect_holds(mut low: f64, mut high: f64, holds: impl Fn(f64) -> bool) -> f64 {
     loop {
         let mid = 0.5 * (low + high);

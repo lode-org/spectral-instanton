@@ -195,13 +195,7 @@ cargo build --release --bin spectral-instanton --features gpridge
 
 =kind = "gpridge"= in =[pes]= adds =capi= (the path of that library), =saddle_hessian=, and a nested =oracle= table whose kind is =rgpot= or =cbe=. The Gaussian process supplies curvature while the oracle remains the energy and force surface. Fit, observation, prediction, true-call and Hessian statistics are emitted with each row. Without the feature, a =gpridge= configuration is refused at run time.
 
-The tests that call this library are ignored by default, and read its path from the =GPR_CAPI= environment variable. This runs those of the adapter:
-
-#+begin_src sh
-GPR_CAPI=/path/to/libgpr_optim.so cargo test --release --features gpridge --lib gpridge -- --ignored
-#+end_src
-
-Read the limitations page of the documentation (=docs/orgmode/limitations.org= in the repository) before using Gaussian process curvature in a rate.
+The tests that call this library are ignored by default, and read its path from the =GPR_CAPI= environment variable. The page on [[file:gpridge-abi.org][the gpridge interface]] has the commands. Read the limitations page of the documentation (=docs/orgmode/limitations.org= in the repository) before using Gaussian process curvature in a rate.
 
 * Optional: CPMD
 *Needs:* the crate built with =--features con,gpridge=, a CPMD engine shared library and its parameter file, the gpridge C API library, and a saddle geometry in =.con= format. None of these inputs is in the repository. The entry point is the =si-gpridge-cpmd= program (=cargo run --release --features con,gpridge --bin si-gpridge-cpmd -- ...=); its module documentation (=src/bin/si_gpridge_cpmd.rs=) lists the flags. The ignored test =tests/cpmd_ladder.rs= reads =CPMD_ENGINE=, =CPMD_PARAMS=, =CPMD_SADDLE=, =CPMD_HESSIAN=, =CPMD_TEMPERATURES= and =GPR_CAPI= from the environment.

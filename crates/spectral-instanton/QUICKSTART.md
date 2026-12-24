@@ -251,13 +251,8 @@ Hessian statistics are emitted with each row. Without the feature, a
 `gpridge` configuration is refused at run time.
 
 The tests that call this library are ignored by default, and read its path
-from the `GPR_CAPI` environment variable. This runs those of the adapter:
-
-```sh
-GPR_CAPI=/path/to/libgpr_optim.so cargo test --release --features gpridge --lib gpridge -- --ignored
-```
-
-Read the limitations page of the documentation
+from the `GPR_CAPI` environment variable. `docs/orgmode/gpridge-abi.org` in the
+repository has the commands. Read the limitations page of the documentation
 (`docs/orgmode/limitations.org` in the repository) before using Gaussian process
 curvature in a rate.
 

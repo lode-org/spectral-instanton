@@ -17,6 +17,7 @@ The module =nonadiabatic_lobatto= solves the rate in two steps that can be used 
 | Step             | Function                                                                    | Result                       |
 |------------------+-----------------------------------------------------------------------------+------------------------------|
 | Path             | =lobatto_golden_rule_orbit=, =lobatto_golden_rule_surrogate_orbit=          | =LobattoGoldenOrbit=         |
+| Broken symmetry  | =lobatto_golden_rule_broken_orbit=                                          | =LobattoGoldenOrbit=         |
 | Prefactor        | =lobatto_golden_rule_prefactor=, =lobatto_golden_rule_path_rate=            | =LobattoGoldenRate=          |
 | Both in one call | =lobatto_golden_rule_rate=, =lobatto_golden_rule_surrogate_rate=            | =LobattoGoldenRate=          |
 
@@ -27,7 +28,7 @@ Each half is a panel from the hop to its turning point, divided into elements wi
 
 A stationary path is a saddle of the action and a maximum in $\tau$. The solver therefore reduces the norm of the gradient and not the action. The step is the Levenberg--Marquardt step (Levenberg, Q. Appl. Math. 2, 164 (1944), doi:10.1090/qam/10666; Marquardt, J. Soc. Ind. Appl. Math. 11, 431 (1963), doi:10.1137/0111030). Its damping makes it as long as the trust radius when the Newton step is longer (Moré and Sorensen, SIAM J. Sci. Stat. Comput. 4, 553 (1983), doi:10.1137/0904038). The gradient is the one of $S / \hbar$ by the coordinates and by $\tau / (\beta\hbar)$, without the rigid motions of a free molecule, so the tolerance does not depend on the units of mass, energy and time. A tolerance below the rounding error of the gradient is raised to that error, and =LobattoGoldenOrbit::tolerance= holds the value that was used. It never exceeds 0.1, which for $\tau$ is a difference of the two energies at the hop of $0.1\, k_B T$. A path that does not reach the tolerance is an error and never a rate. The path keeps the energies and gradients along it, and the masses, the period and $\hbar$ of its pair. A rate for a path that was found separately needs the same pair: each surface is evaluated at the two ends of its panel, and the path is refused when an energy differs by more than $0.01\, k_B T$ or a component of the gradient by more than 0.01 of the largest one along the path.
 
-Convergence shows that the path is stationary on its elements, and no more. Whether the elements are fine enough, whether the path is stable at fixed $\tau$ and whether the action has a maximum in $\tau$ is checked with the prefactor, so a path from =lobatto_golden_rule_orbit= can still be refused there. When there are several stationary paths, the start decides which one is found. The solver does not look for the others.
+Convergence shows that the path is stationary on its elements, and no more. Whether the elements are fine enough, whether the path is stable at fixed $\tau$ and whether the action has a maximum in $\tau$ is checked with the prefactor, so a path from =lobatto_golden_rule_orbit= can still be refused there. When there are several stationary paths, the start decides which one is found. Only =lobatto_golden_rule_broken_orbit= looks for another one, beside a path that is unstable at fixed $\tau$.
 
 The second derivative of the action in time along relaxed paths follows from the Hessian by a Schur complement,
 \[
@@ -73,6 +74,15 @@ A mode that is the same on both surfaces has no part in the rate, but its roundi
 The estimate was compared with closed forms for 448 random pairs of harmonic wells with one to three modes, $\beta\hbar\omega$ between 0.4 and 300 and the default elements. It covered every error. The median ratio of the estimate to the error was 1.0 and the largest 1.8, among the 180 pairs with an error above $10^{-9}$.
 
 =golden_rule_rate_single_rung= has the same estimate for its number of modes. =golden_rule_rate= compares several numbers of modes, or two degrees of the elements.
+
+** A path that leaves a common symmetry
+Both surfaces can have a symmetry in common, such as a mirror plane, which the path keeps at high temperature. When the temperature falls, the even fluctuation out of the symmetry can become unstable, and the solver refuses the path with =even = 1=. With the amplitude $a$ of this fluctuation the action is
+\[
+S(a) = S(0) + \tfrac{1}{2} \lambda a^2 + \tfrac{1}{4} c a^4, \qquad \lambda < 0 < c,
+\]
+and two paths of lower action lie on both sides, near $a = \pm\sqrt{-\lambda / c}$. =lobatto_golden_rule_broken_orbit= starts from the refused path and finds one of them. The symmetry maps it on the other one. Both have the same rate, and their contributions to $k Z_R$ add.
+
+The harmonic rate of such a path needs a distance to its image, and it has no limit for $\lambda \to 0$. Compared with the integral of $e^{-S(a)/\hbar}$, the two harmonic peaks are too large by 50 % where the action of the refused path is higher by $0.1\hbar$ and by 17 % at $0.25\hbar$. From $0.5\hbar$ on they agree within 12 %. The difference of the two actions must also be larger than its error. =LobattoGoldenOrbit::action_error= gives this error for independent errors of the surface energies.
 
 ** Expensive surfaces
 For electronic-structure surfaces both steps have a version that needs few calls.

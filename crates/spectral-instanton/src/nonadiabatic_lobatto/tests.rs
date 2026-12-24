@@ -2,15 +2,17 @@
 
 use std::f64::consts::PI;
 
+use ndarray::{arr1, Array2};
 use rgsafemath_core::exact_dot_f64;
 
 use super::mesh::{surface, surface_hessians, weighted_square};
-use super::newton::DiscreteAction;
+use super::newton::{ActionGradient, DiscreteAction};
 use super::*;
 use crate::error::{Gamma2Refusal, PathCurvatureRefusal};
 use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis};
 use crate::pes::{CallbackPes, DirectionalProduct, PesDeriv};
 
+mod broken;
 mod error_bars;
 
 /// Energy, gradient and row-major Hessian at one point.
@@ -427,16 +429,22 @@ fn predissociation_converges_with_the_degree() {
     }
 }
 
-/// Three atoms with an anharmonic spring between every two. Nothing holds the
-/// molecule, so it has six rigid motions.
-fn triangle(
-    lengths: [f64; 3],
-    springs: [f64; 3],
+/// Atoms with an anharmonic spring between every two, in the order of the pairs
+/// `(0, 1), (0, 2), ..., (1, 2), ...`. Nothing holds the molecule, so it has six rigid
+/// motions.
+fn molecule<const PAIRS: usize>(
+    atoms: usize,
+    lengths: [f64; PAIRS],
+    springs: [f64; PAIRS],
     shift: f64,
 ) -> CallbackPes<impl FnMut(&[f64], usize, usize, u8) -> PesDeriv> {
+    let n = 3 * atoms;
+    let pairs = (0..atoms).flat_map(|i| (i + 1..atoms).map(move |j| (i, j)));
+    let pairs: Vec<(usize, usize)> = pairs.collect();
+    assert_eq!(pairs.len(), PAIRS);
     surface_from(move |x| {
-        let (mut energy, mut gradient, mut hessian) = (shift, vec![0.0; 9], vec![0.0; 81]);
-        for (bond, (i, j)) in [(0, 1), (0, 2), (1, 2)].into_iter().enumerate() {
+        let (mut energy, mut gradient, mut hessian) = (shift, vec![0.0; n], vec![0.0; n * n]);
+        for (bond, &(i, j)) in pairs.iter().enumerate() {
             let k = springs[bond];
             let r: Vec<f64> = (0..3).map(|c| x[3 * i + c] - x[3 * j + c]).collect();
             let length = weighted_square(&[1.0; 3], &r).sqrt();
@@ -452,7 +460,7 @@ fn triangle(
                     let across = if a == b { 1.0 - along } else { -along };
                     let block = stiffness * along + force / length * across;
                     for (p, q, sign) in [(i, i, 1.0), (j, j, 1.0), (i, j, -1.0), (j, i, -1.0)] {
-                        hessian[(3 * p + a) * 9 + 3 * q + b] += sign * block;
+                        hessian[(3 * p + a) * n + 3 * q + b] += sign * block;
                     }
                 }
             }
@@ -467,8 +475,8 @@ fn triangle_pair() -> DiabaticPair<impl Pes, impl Pes> {
         .flat_map(|&mass| [mass; 3])
         .collect();
     DiabaticPair::new(
-        triangle([1.5, 2.0, 2.6], [2.0, 1.5, 1.2], 0.0),
-        triangle([2.2, 2.3, 2.0], [1.8, 1.6, 1.4], -0.1),
+        molecule(3, [1.5, 2.0, 2.6], [2.0, 1.5, 1.2], 0.0),
+        molecule(3, [2.2, 2.3, 2.0], [1.8, 1.6, 1.4], -0.1),
         0.02,
         1.0,
         masses,
@@ -746,6 +754,35 @@ fn linear_and_bent_geometries_are_not_combined() {
 }
 
 #[test]
+fn errors_of_the_energies_add_up_in_the_action() {
+    let mut pair = triangle_pair();
+    let options = LobattoGoldenOptions {
+        elements_product: 3,
+        ..free_molecule()
+    };
+    let orbit = lobatto_golden_rule_orbit(&mut pair, &triangle_seed(), &options).unwrap();
+    let action = LobattoAction {
+        pair: &mut pair,
+        mesh: &orbit.mesh,
+        free_cartesian: true,
+        curvature: Curvature::Surface,
+        calls: SurfaceCalls::default(),
+    };
+    let error = 1e-3;
+    let mut squares = 0.0;
+    for alpha in 0..2 {
+        for node in 0..orbit.samples[alpha].energy.len() {
+            let mut samples = orbit.samples.clone();
+            samples[alpha].energy[node] += error;
+            let changed = action.gradient(&orbit.dofs, &samples).action;
+            squares += (changed - orbit.action).powi(2);
+        }
+    }
+    let expected = orbit.action_error(error);
+    assert_close("error of the action", squares.sqrt(), expected, 1e-11);
+}
+
+#[test]
 fn the_determinant_is_scaled_where_the_plain_product_underflows() {
     let rows = dtn_scaling_stability_probe(&[10.0, 100.0, 1000.0, 5000.0], 8).unwrap();
     for row in &rows {
@@ -994,6 +1031,89 @@ fn passes_on_a_learning_fit_reach_the_true_path() {
         expected.gradients
     );
     assert!(pair.reactant.fit_points > 0 && pair.product.fit_points > 0);
+}
+
+/// With the residuals of passes on fits of density-functional surfaces.
+#[test]
+fn passes_end_when_the_residual_does_not_fall() {
+    let made = |residuals: &[f64]| {
+        let mut stall = Stall::new(0.85, f64::INFINITY);
+        let end = residuals.iter().position(|&residual| {
+            stall.record(residual);
+            stall.passes == 3
+        });
+        end.map(|index| index + 1)
+    };
+    // The first path is close by chance. The second one is not, and from there the
+    // residual falls.
+    assert_eq!(made(&[0.9725, 11.52, 2.698, 1.605]), None);
+    // The residual stays where it is.
+    let level = [
+        0.5198, 0.1129, 0.03332, 0.02275, 0.01768, 0.01653, 0.01669, 0.0168,
+    ];
+    assert_eq!(made(&level), Some(8));
+    // It goes up and down.
+    let waves = [
+        6.466, 5.964, 4.585, 1.644, 1.243, 1.372, 2.638, 1.056, 1.105, 1.456, 1.53,
+    ];
+    assert_eq!(made(&waves), Some(11));
+}
+
+/// `S = c^2 / 2 - (tau - 1/2)^2 / 2`, with 2.2 times the curvature along `c` in the
+/// Hessian. A short step then lowers the gradient by 1 / 2.2 of what the Hessian
+/// predicts, and a step to the zero of the linear model by 0.7 of it.
+struct TooStiff {
+    gradients: usize,
+}
+
+impl DiscreteAction for TooStiff {
+    type Samples = ();
+
+    fn period(&self) -> f64 {
+        1.0
+    }
+
+    fn hbar(&self) -> f64 {
+        1.0
+    }
+
+    fn sample(&mut self, _: &[f64]) -> Result<(), SiError> {
+        self.gradients += 1;
+        Ok(())
+    }
+
+    fn gradient(&self, z: &[f64], (): &()) -> ActionGradient {
+        ActionGradient {
+            action: 0.5 * (z[0].powi(2) - (z[1] - 0.5).powi(2)),
+            gradient: vec![z[0], 0.5 - z[1]],
+            tau_magnitude: 0.5,
+        }
+    }
+
+    fn hessian(&mut self, _: &[f64], (): &()) -> Result<Array2<f64>, SiError> {
+        Ok(Array2::from_diag(&arr1(&[2.2, -1.0])))
+    }
+
+    fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
+        Ok(None)
+    }
+}
+
+/// The path starts 75 trust radii away. With a radius that keeps its size, it needs
+/// as many steps to come near.
+#[test]
+fn the_radius_grows_with_a_hessian_that_is_not_exact() {
+    let mut action = TooStiff { gradients: 0 };
+    let mut z = [300.0, 0.5];
+    let options = NewtonOptions {
+        tolerance: 1e-2,
+        max_iterations: 200,
+        min_split: 1e-4,
+        trace: None,
+    };
+    let path = find_stationary_path(&mut action, &mut z, None, &options).unwrap();
+    assert!(path.converged(), "residual {}", path.residual);
+    assert!(action.gradients <= 25, "{} gradients", action.gradients);
 }
 
 #[test]

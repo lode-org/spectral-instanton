@@ -9,7 +9,8 @@
 //! `gpr_model_predict_hessian_action_checked` on that vector and adds the
 //! saddle matrix times the same vector. The process is trained on the residual of the
 //! quadratic expansion at the saddle, so far from data its curvature returns
-//! to the saddle Hessian.
+//! to the saddle Hessian. [`GpCurvaturePes::with_distance_expansion`] expands in the
+//! distances of the atoms, for a molecule that turns.
 //!
 //! Laude, Calderini, Tew and Richardson, Faraday Discuss. 212, 237 (2018),
 //! doi:10.1039/c8fd00085a, find instantons on such a process, which there also learns
@@ -21,6 +22,7 @@
 //! determinant come from the process too, or from `O`. The saddle Hessian is
 //! always the true one. The C API is loaded at run time from the shared
 //! library gpridge builds, so this crate links nothing from gpridge.
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::Path;
@@ -56,6 +58,10 @@ use crate::pes::{symmetric_mean, DirectionalProduct, Pes, PesDeriv, Phase};
 
 #[path = "gpridge_directional.rs"]
 mod gpridge_directional;
+#[path = "gpridge_distances.rs"]
+mod gpridge_distances;
+
+use gpridge_distances::DistanceExpansion;
 
 /// Whether the C API fits a second derivative. `gpr_model_train` takes
 /// energies and gradients only (ABI 1.12), so a Hessian of the process is a
@@ -563,6 +569,9 @@ struct SaddleQuadratic {
     e: f64,
     g: Vec<f64>,
     h: Vec<f64>,
+    /// The same expansion in the distances of the atoms, in place of the one in
+    /// their coordinates.
+    distances: Option<DistanceExpansion>,
 }
 
 impl SaddleQuadratic {
@@ -585,10 +594,23 @@ impl SaddleQuadratic {
             e,
             g: vec![0.0; d],
             h: symmetric,
+            distances: None,
         })
     }
 
+    /// Row-major second derivatives at `x`.
+    fn hessian(&self, x: &[f64]) -> Cow<'_, [f64]> {
+        match &self.distances {
+            Some(distances) => distances.hessian(x).into(),
+            None => self.h.as_slice().into(),
+        }
+    }
+
     fn energy_gradient(&self, x: &[f64]) -> (f64, Vec<f64>) {
+        if let Some(distances) = &self.distances {
+            let (energy, gradient) = distances.energy_gradient(x);
+            return (self.e + energy, gradient);
+        }
         let d = self.x.len();
         let dx: Vec<f64> = (0..d).map(|a| x[a] - self.x[a]).collect();
         let mut hdx = vec![0.0; d];
@@ -968,6 +990,7 @@ impl<O: Pes> GpCurvaturePes<O> {
                 e: init.e_ts,
                 g: vec![0.0; n_dof],
                 h: vec![0.0; n_dof * n_dof],
+                distances: None,
             },
         };
         saddle.g = init.g_ts.to_vec();
@@ -1024,6 +1047,20 @@ impl<O: Pes> GpCurvaturePes<O> {
             }
         }
         self.refit = policy;
+        Ok(self)
+    }
+
+    /// Learn the residual of a second-order expansion in the distances of the atoms
+    /// instead of their coordinates. The surface is a free molecule in Cartesian
+    /// coordinates with a Hessian at the reference, and has learned no point yet.
+    /// Refused for a flat reference, whose distances do not fix it to first order.
+    pub fn with_distance_expansion(mut self) -> Result<Self, SiError> {
+        if !(self.rows_e.is_empty() && self.has_saddle_hessian && self.fixed_tail.is_empty()) {
+            return Err(SiError::value(
+                "an expansion in distances needs a free molecule with a Hessian and no points",
+            ));
+        }
+        self.saddle.distances = Some(DistanceExpansion::new(&self.saddle)?);
         Ok(self)
     }
 
@@ -1833,7 +1870,7 @@ impl<O: Pes> GpCurvaturePes<O> {
         if h.iter().any(|v| !v.is_finite()) {
             return Err(SiError::NonFiniteCurvature);
         }
-        for (v, s) in h.iter_mut().zip(&self.saddle.h) {
+        for (v, s) in h.iter_mut().zip(self.saddle.hessian(x).iter()) {
             *v += s;
         }
         // 1e308 + 1e308 overflows after both blocks were finite.
@@ -1943,7 +1980,8 @@ impl<O: Pes> GpCurvaturePes<O> {
                     return Err(SiError::NonFiniteCurvature);
                 }
                 for m in 0..n {
-                    for (v, s) in h[m * d2..(m + 1) * d2].iter_mut().zip(&self.saddle.h) {
+                    let expansion = self.saddle.hessian(&xs[m * d..(m + 1) * d]);
+                    for (v, s) in h[m * d2..(m + 1) * d2].iter_mut().zip(expansion.iter()) {
                         *v += s;
                     }
                 }
@@ -2723,6 +2761,7 @@ mod tests {
                 e: 0.0,
                 g: vec![0.0; 3],
                 h: vec![0.0; 9],
+                distances: None,
             },
             held: 0,
             rows_x: Vec::new(),

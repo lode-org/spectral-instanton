@@ -1,0 +1,1 @@
+The Newton iteration on a golden-rule path lets its trust radius grow after a step with at least half of the predicted decrease, and after two steps in a row with at least a tenth of it. It asked for three quarters. Hessians of a fit often do not reach that however short the step is, so after one rejected step the iteration kept its small radius.

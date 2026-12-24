@@ -1,0 +1,1 @@
+`lobatto_golden_rule_surrogate_orbit` compares the residual of a pass with the smaller one of the two passes before it to see whether the passes have stalled. It took the best residual of all passes, so a first path that was close by chance ended passes whose residual was falling. `LobattoSurrogateOptions::stall_ratio` is the factor of this comparison.

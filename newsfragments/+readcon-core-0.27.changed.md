@@ -1,0 +1,1 @@
+The functions of `dlpack` that take or return a `ConFrame` use `readcon-core` 0.27.3, so a caller needs the same release line. `readcon-db` 0.4 asks for it too, and a program that links both keeps one copy.

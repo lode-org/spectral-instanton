@@ -274,8 +274,9 @@ With `SegmentBasis::Lobatto` the pair is solved at `degree` and at `degree + 2`,
 and the higher degree is returned. The bar is the sum of the differences between
 the two solves in the action, the curvature, the fluctuation factor, the reactant
 partition function and the determinants of the panels, the residual of the Newton
-iteration, and the relative change of the rate. A bar as large as the rate is
-`Gamma2Refusal::InsufficientRefinement`.
+iteration, a bound of the rounding error of the fluctuation factor and of the
+partition function, and the relative change of the rate. A bar as large as the rate
+is `Gamma2Refusal::InsufficientRefinement`.
 
 No diabatic many-atom surface is shipped with a seed and a referee.
 `certified_many_atom_diabatic` is `GoldenRefusal::ManyAtomUncertified`.

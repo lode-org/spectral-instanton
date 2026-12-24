@@ -18,21 +18,16 @@ fn covered(what: &str, got: &LobattoGoldenRate, exact: f64) -> [f64; 2] {
     [gap, error]
 }
 
-/// Rate of `bare` with one more mode of the frequency `omega` on both surfaces, turned by
-/// `angle` into the first one. The fluctuation factor of that mode cancels its partition
-/// function, so the exact rate is the one of `bare`.
-fn with_spectator(
-    bare: &Wells,
-    omega: f64,
-    angle: f64,
-) -> (Result<LobattoGoldenRate, SiError>, f64) {
+/// `bare` with one more mode of the frequency `omega` on both surfaces, turned by `angle`
+/// into the first one, the seed of its path, and its exact `ln k`. The fluctuation factor
+/// of that mode cancels its partition function, so the rate is the one of `bare`.
+fn with_spectator(bare: &Wells, omega: f64, angle: f64) -> (Wells, LobattoGoldenSeed, f64) {
     let mut exact = bare.exact();
     exact.hop.push(0.0);
     let mut wells = bare.clone().with_mode([omega; 2], [0.0; 2]);
     wells.angle = angle;
     let seed = wells.seed(&exact, 0.0);
-    let got = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &Default::default());
-    (got, exact.log_rate)
+    (wells, seed, exact.log_rate)
 }
 
 /// One to three modes with random frequencies and centres and a random bias, and a start
@@ -165,28 +160,54 @@ fn the_error_covers_the_rounding_of_a_mode_that_cancels_at_the_hop() {
     // Between a soft mode and one that is stiff in the inverted regime.
     let normal = Wells::new(1.0, 0.5, 4.0);
     let inverted = Wells::new(1.0, 20.0, 4.0);
+    let rate = |bare: &Wells, omega: f64, angle: f64| {
+        let (wells, seed, exact) = with_spectator(bare, omega, angle);
+        let got = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &Default::default());
+        (got, exact)
+    };
     for angle in [0.0, 0.6] {
-        for phase in [1e-1, 1e-2, 1e-3, 1e-4, 3e-5, 1e-5] {
-            let omega = phase / normal.beta;
-            let (got, exact) = with_spectator(&normal, omega, angle);
-            covered(
-                &format!("omega {omega:.1e} at {angle}"),
-                &got.unwrap(),
-                exact,
-            );
+        let soft = [1e-1, 1e-2, 1e-3, 1e-4, 3e-5, 1e-5].map(|phase| (&normal, phase / normal.beta));
+        let stiff = [2.0, 6.0, 8.0, 10.0].map(|omega| (&inverted, omega));
+        for (bare, omega) in soft.into_iter().chain(stiff) {
+            let (got, exact) = rate(bare, omega, angle);
+            let what = format!("omega {omega:.1e} at {angle}");
+            covered(&what, &got.unwrap(), exact);
         }
-        for omega in [2.0, 6.0, 8.0, 10.0] {
-            let (got, exact) = with_spectator(&inverted, omega, angle);
-            covered(&format!("omega {omega} at {angle}"), &got.unwrap(), exact);
-        }
-        for (wells, omega) in [(&normal, 1e-9), (&inverted, 60.0)] {
-            let (refused, _) = with_spectator(wells, omega, angle);
+        for (bare, omega) in [(&normal, 1e-9), (&inverted, 60.0)] {
+            let (refused, _) = rate(bare, omega, angle);
             assert!(
                 matches!(
                     refused,
                     Err(SiError::Dtn(DtnRefusal::InertiaUnresolved { .. }))
                 ),
                 "omega {omega} at {angle}: {refused:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_bar_of_two_degrees_covers_the_rounding_at_the_hop() {
+    // The rates of the two degrees can agree better than their rounding errors allow.
+    let normal = Wells::new(1.0, 0.5, 4.0);
+    let inverted = Wells::new(1.0, 20.0, 4.0);
+    let soft = [1e-4, 2.5e-5, 1.25e-5, 5e-6].map(|omega| (&normal, omega));
+    let stiff = [7.0, 8.0, 9.0, 10.0].map(|omega| (&inverted, omega));
+    for angle in [0.0, 0.6] {
+        for (bare, omega) in soft.into_iter().chain(stiff) {
+            let (wells, seed, exact) = with_spectator(bare, omega, angle);
+            let seed = GoldenSeed {
+                hop: seed.hop,
+                tau: seed.tau,
+                coefficients: [Vec::new(), Vec::new()],
+                reactant: seed.reactant,
+            };
+            let got = golden_rule_rate(&mut wells.pair(), &seed, &two_elements()).unwrap();
+            let gap = (exact - got.log_rate).exp_m1().abs() * got.rate;
+            assert!(
+                gap <= got.bar,
+                "omega {omega:.1e} at {angle}: off by {gap:.3e}, with the bar {:.3e}",
+                got.bar
             );
         }
     }

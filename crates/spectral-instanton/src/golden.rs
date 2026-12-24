@@ -719,7 +719,8 @@ where
     let mut contributions = BarParts {
         action: action_gap,
         curvature: curvature_gap,
-        monodromy: (high.dtn.log_prefactor_ratio - low.dtn.log_prefactor_ratio).abs(),
+        monodromy: (high.dtn.log_prefactor_ratio - low.dtn.log_prefactor_ratio).abs()
+            + high.error.rounding,
         reactant_hill: (high.log_partition - low.log_partition).abs(),
         segment_hill_0: segment_gap(0),
         segment_hill_1: segment_gap(1),

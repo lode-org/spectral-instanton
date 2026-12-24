@@ -350,7 +350,7 @@ fn path_gradients(
 }
 
 /// Coordinates at points `(element, xi)` of a panel, one row per point.
-fn path_points(
+pub(super) fn path_points(
     mesh: &PanelMesh,
     z: &[f64],
     alpha: usize,
@@ -577,8 +577,8 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
 /// Refused with [`PathCurvatureRefusal::NotConverged`] when `refinement.max_order`
 /// is reached first, and with [`PathCurvatureRefusal::GradientGap`] as soon as a
 /// gradient from `hessians` does not belong to the path. Both carry the orders
-/// that were tried. A path of another pair, and one that is unstable at the largest
-/// order, are refused as in
+/// that were tried. A path of another pair, one that is unstable at the largest
+/// order, and one with elements that are too coarse are refused as in
 /// [`lobatto_golden_rule_prefactor`](super::lobatto_golden_rule_prefactor).
 pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
@@ -643,17 +643,20 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
         let mut spent = calls;
         spent.hessians += curvature.hessians();
         let rate = factor
+            .as_ref()
             .map(|factor| factor.rate(pair, orbit, reactant, spent))
             .transpose()?;
         level.log_rate = rate.as_ref().map(|rate| rate.log_rate);
-        let converged = order >= FIRST_ACCEPTED_ORDER
-            && levels
-                .last()
-                .and_then(|coarser| coarser.log_rate)
-                .zip(level.log_rate)
-                .is_some_and(|(a, b)| (a - b).abs() <= refinement.tolerance);
+        let change = levels
+            .last()
+            .and_then(|coarser| coarser.log_rate)
+            .zip(level.log_rate)
+            .map(|(a, b)| (a - b).abs())
+            .filter(|&change| order >= FIRST_ACCEPTED_ORDER && change <= refinement.tolerance);
         levels.push(level);
-        if let Some(rate) = rate.filter(|_| converged) {
+        if let (Some(factor), Some(mut rate), Some(change)) = (factor, rate, change) {
+            factor.estimate(pair, options.free_cartesian, &mut rate)?;
+            rate.error.hessians = Some(change);
             return Ok(PathCurvatureRate {
                 rate,
                 levels,

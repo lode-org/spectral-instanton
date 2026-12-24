@@ -37,7 +37,8 @@
 //! the stationary path, and [`lobatto_golden_rule_prefactor`] adds the
 //! determinant and the reactant. The surface Hessians of the second step come
 //! from the surfaces, from the fit of learning surfaces, or from a few true
-//! Hessians along the path, see [`Curvature`].
+//! Hessians along the path, see [`Curvature`]. Every rate has an estimate of its
+//! error, see [`LogRateError`].
 
 mod broken;
 mod dense;
@@ -46,6 +47,7 @@ mod mesh;
 mod newton;
 mod partition;
 mod path_curvature;
+mod refine;
 mod ring;
 #[cfg(test)]
 mod tests;
@@ -56,21 +58,24 @@ use crate::pes::{Pes, Phase};
 
 use dtn::{two_panel_determinant, SweepMesh};
 use mesh::{
-    assemble_hessian, split_allowed, surface, surface_gradients, total_time_curvature,
-    LobattoAction, OrbitSamples, PanelMesh,
+    path_time_curvature, split_allowed, surface, surface_gradients, LobattoAction, OrbitSamples,
+    PanelMesh,
 };
 use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
 use partition::{log_unnormalized_rate, reactant_factor, ReactantFactor};
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
+use refine::Tube;
 
 pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
+pub(crate) use mesh::PanelSamples;
 pub use mesh::SurfaceCalls;
 pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantCheck, ReactantWell};
 pub use path_curvature::{
     lobatto_golden_rule_path_rate, Curvature, CurvatureLevel, CurvatureSample, HessianSource,
     OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
 };
+pub(crate) use refine::{path_error, StoredPath};
 pub use ring::{rpi_golden_rule_rate, RpiGoldenRate};
 
 /// Discretization, tolerances and physics of a two-panel solve.
@@ -425,6 +430,40 @@ impl LobattoGoldenOrbit {
     }
 }
 
+/// Estimated error of `ln k` in parts that are added.
+///
+/// They are estimates and not bounds. The surfaces are interpolated between the
+/// quadrature nodes of the path, so a change of a Hessian that is narrower than the
+/// distance of the nodes is not seen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct LogRateError {
+    /// Elements and quadrature nodes of the path, and the gradient that its solve has
+    /// left. The path is solved again on finer elements, with an expansion of the surfaces
+    /// about it that comes from the energies, gradients and Hessians at its nodes. This
+    /// takes no evaluation of a surface.
+    pub path: f64,
+    /// Elements of the determinant. It is compared with those of two and of four more
+    /// degrees, which take the Hessians between the nodes of the path.
+    pub determinant: f64,
+    /// Hessians between the points where they are known. It is zero with
+    /// [`HessianSource::Surface`] and the change of `ln k` in the last refinement of
+    /// [`lobatto_golden_rule_path_rate`]. It is `None` with Hessians from a fit and with
+    /// those that the caller brings along in [`Curvature::Path`].
+    pub hessians: Option<f64>,
+    /// Energy of the reactant geometry above the harmonic minimum, over `k_B T`. With
+    /// the energy of that minimum `ln k` would be smaller by this number. `None` with
+    /// [`ReactantCheck::OtherSurface`].
+    pub reactant: Option<f64>,
+}
+
+impl LogRateError {
+    /// Sum of the parts, or `None` when one of them is not known.
+    pub fn total(&self) -> Option<f64> {
+        Some(self.path + self.determinant + self.hessians? + self.reactant?)
+    }
+}
+
 /// Golden-rule rate of a stationary path.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -440,10 +479,8 @@ pub struct LobattoGoldenRate {
     pub tau_curvature: f64,
     /// `ln Z_R` with the same factors left out.
     pub log_partition: f64,
-    /// Energy of the reactant geometry above the harmonic minimum, over `k_B T`. With
-    /// the energy of that minimum `ln k` would be smaller by this number. `None` with
-    /// [`ReactantCheck::OtherSurface`].
-    pub reactant_offset: Option<f64>,
+    /// Estimated error of `ln k`.
+    pub error: LogRateError,
     pub dtn: DtnTwoPanelResult,
     /// Source of the Hessians along the path on the reactant and on the product.
     pub hessian_source: [HessianSource; 2],
@@ -701,6 +738,10 @@ fn surrogate_orbit_from<R: Pes, P: Pes>(
 /// in the inverted regime at a crossing on the inner side of a steep wall, behind
 /// a branch point of the flux correlation function, and is refused because its
 /// rate can be far too small.
+///
+/// Refused with [`GoldenRefusal::CoarsePath`] when the elements are too coarse for an
+/// error of the path in [`LogRateError`]: on finer elements no path is found, `S''`
+/// changes by more than a quarter, or the error is one or more.
 pub fn lobatto_golden_rule_prefactor<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     orbit: &LobattoGoldenOrbit,
@@ -727,12 +768,28 @@ fn prefactor<R: Pes, P: Pes>(
     seed: &LobattoGoldenSeed,
     options: &LobattoGoldenOptions,
     curvature: Curvature<'_>,
-    mut calls: SurfaceCalls,
+    calls: SurfaceCalls,
 ) -> Result<LobattoGoldenRate, SiError> {
+    let (factor, mut rate) = path_rate(pair, orbit, seed, options, curvature, calls)?;
+    factor.estimate(pair, options.free_cartesian, &mut rate)?;
+    Ok(rate)
+}
+
+/// Rate without the errors of its path and its determinant, and the factor that
+/// estimates them.
+fn path_rate<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    orbit: &LobattoGoldenOrbit,
+    seed: &LobattoGoldenSeed,
+    options: &LobattoGoldenOptions,
+    curvature: Curvature<'_>,
+    mut calls: SurfaceCalls,
+) -> Result<(PathFactor, LobattoGoldenRate), SiError> {
     // A learning surface learns the reactant, so its fit answers the path first.
     let factor = PathFactor::new(pair, orbit, options, curvature, &mut calls)?;
     let reactant = reactant_factor(pair, seed, options, &mut calls)?;
-    factor.rate(pair, orbit, reactant, calls)
+    let rate = factor.rate(pair, orbit, reactant, calls)?;
+    Ok((factor, rate))
 }
 
 /// What the Hessians along a path contribute to its rate.
@@ -740,6 +797,10 @@ struct PathFactor {
     dtn: DtnTwoPanelResult,
     tau_curvature: f64,
     hessian_source: [HessianSource; 2],
+    /// Hessians at the quadrature nodes of the path.
+    hessians: [Vec<Vec<f64>>; 2],
+    /// Elements of the determinant.
+    sweep: SweepMesh,
 }
 
 impl PathFactor {
@@ -765,20 +826,21 @@ impl PathFactor {
         let dtn = two_panel_determinant(
             pair, mesh, z, samples, &sweep, free, curvature, &hessians, calls,
         )?;
-        let rigid = free
-            .then(|| mesh.rigid_basis(z, &pair.masses))
-            .transpose()?;
-        let second = assemble_hessian(&pair.masses, pair.period, mesh, z, samples, &hessians);
+        let tau_curvature =
+            path_time_curvature(&pair.masses, pair.period, mesh, z, samples, &hessians, free)?;
         Ok(Self {
             dtn,
-            tau_curvature: total_time_curvature(&second, rigid.as_ref())?,
+            tau_curvature,
             hessian_source,
+            hessians,
+            sweep,
         })
     }
 
-    /// Rate of the path with the partition function of the reactant.
+    /// Rate of the path with the partition function of the reactant. The errors of the
+    /// path and of the determinant are infinite until [`Self::estimate`] replaces them.
     fn rate<R: Pes, P: Pes>(
-        self,
+        &self,
         pair: &mut DiabaticPair<R, P>,
         orbit: &LobattoGoldenOrbit,
         reactant: ReactantFactor,
@@ -797,6 +859,13 @@ impl PathFactor {
             self.dtn.log_prefactor_ratio,
         )?;
         let log_rate = log_rate_times_zr - reactant.log_partition;
+        let everywhere = self.hessian_source == [HessianSource::Surface; 2];
+        let error = LogRateError {
+            path: f64::INFINITY,
+            determinant: f64::INFINITY,
+            hessians: everywhere.then_some(0.0),
+            reactant: reactant.offset,
+        };
         Ok(LobattoGoldenRate {
             orbit: orbit.clone(),
             rate: log_rate.exp(),
@@ -805,11 +874,46 @@ impl PathFactor {
             log_rate_times_zr,
             tau_curvature: self.tau_curvature,
             log_partition: reactant.log_partition,
-            reactant_offset: reactant.offset,
-            dtn: self.dtn,
+            error,
+            dtn: self.dtn.clone(),
             hessian_source: self.hessian_source,
             calls,
         })
+    }
+
+    /// Errors of the path and of the determinant of `rate`, or the refusal of a path
+    /// that is too coarse.
+    fn estimate<R: Pes, P: Pes>(
+        &self,
+        pair: &mut DiabaticPair<R, P>,
+        free: bool,
+        rate: &mut LobattoGoldenRate,
+    ) -> Result<(), SiError> {
+        let orbit = &rate.orbit;
+        let path = StoredPath {
+            masses: &orbit.masses,
+            period: orbit.period,
+            hbar: orbit.hbar,
+            free,
+            hop: orbit.hop(),
+            tau: orbit.tau(),
+            action: orbit.action,
+            tau_curvature: self.tau_curvature,
+            nodes: &orbit.mesh.element.nodes,
+            samples: &orbit.samples,
+            hessians: &self.hessians,
+            clock: &|time| Ok((time, 1.0)),
+        };
+        let (tube, degree) = (Tube::new(&path)?, orbit.mesh.layout.degree);
+        let determinant = tube.determinant_error(&self.sweep, self.dtn.log_prefactor_ratio)?;
+        let finest = SweepMesh {
+            degree: self.sweep.degree + 4,
+            ..self.sweep
+        };
+        let mut coupling = |hop: &[f64]| pair.resolve_coupling(hop);
+        rate.error.path = tube.path_error(&finest, [1; 2], degree, &mut coupling)?;
+        rate.error.determinant = determinant;
+        Ok(())
     }
 }
 
@@ -821,6 +925,19 @@ pub fn lobatto_golden_rule_rate<R: Pes, P: Pes>(
 ) -> Result<LobattoGoldenRate, SiError> {
     let orbit = lobatto_golden_rule_orbit(pair, seed, options)?;
     prefactor(pair, &orbit, seed, options, Curvature::Surface, orbit.calls)
+}
+
+/// [`lobatto_golden_rule_rate`] for a caller that compares two meshes. The errors of the
+/// path and of the determinant are infinite, and no mesh is refused as too coarse.
+pub(crate) fn lobatto_rate_of_one_mesh<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &LobattoGoldenSeed,
+    options: &LobattoGoldenOptions,
+) -> Result<LobattoGoldenRate, SiError> {
+    let orbit = lobatto_golden_rule_orbit(pair, seed, options)?;
+    let surfaces = Curvature::Surface;
+    let (_, rate) = path_rate(pair, &orbit, seed, options, surfaces, orbit.calls)?;
+    Ok(rate)
 }
 
 /// [`lobatto_golden_rule_surrogate_orbit`] and its prefactor from the fit.

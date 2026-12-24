@@ -276,6 +276,10 @@ pub enum GoldenRefusal {
     /// antisymmetric about the turning points. In the inverted regime they are
     /// counted after the continuation of the product time.
     OrbitIndex { even: usize, odd: usize },
+    /// The elements or modes of the path are too few, or of too low a degree. On finer
+    /// elements `ln k` changes by about `error` and `∂²S/∂τ²` by the fraction
+    /// `curvature_change`. Both are infinite when no finer path is found.
+    CoarsePath { error: f64, curvature_change: f64 },
     /// A segment duration is zero, so the split is not a stationary-τ problem.
     DegenerateSplit { tau: f64, period: f64 },
     /// The gradient is inside the Newton tolerance and the action change is not.
@@ -2150,6 +2154,13 @@ impl fmt::Display for GoldenRefusal {
             GoldenRefusal::OrbitIndex { even, odd } => {
                 write!(f, "golden_rule_refusal:orbit_index:even={even}:odd={odd}")
             }
+            GoldenRefusal::CoarsePath {
+                error,
+                curvature_change,
+            } => write!(
+                f,
+                "golden_rule_refusal:coarse_path:error={error:.3e}:curvature_change={curvature_change:.3e}"
+            ),
             GoldenRefusal::DegenerateSplit { tau, period } => write!(
                 f,
                 "golden_rule_refusal:degenerate_split:tau={tau:.8e}:period={period:.8e}"

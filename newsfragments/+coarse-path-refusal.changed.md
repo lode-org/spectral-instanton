@@ -1,0 +1,1 @@
+The rates of `nonadiabatic_lobatto` refuse a path whose elements are too coarse for an estimate of its error with the new `GoldenRefusal::CoarsePath`. Two wells of equal depth gave a rate that was 1.7 times too large at `beta hbar omega = 42` with the default elements.

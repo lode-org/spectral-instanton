@@ -4,8 +4,8 @@ use serde_json::{json, Value};
 
 use spectral_instanton::{
     golden_rule_rate_single_rung, lobatto_golden_rule_rate, rpi_golden_rule_rate, DiabaticPair,
-    GoldenOptions, GoldenSeed, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed, Pes,
-    SegmentBasis, SiError,
+    GoldenOptions, GoldenRefusal, GoldenSeed, LobattoGoldenOptions, LobattoGoldenRate,
+    LobattoGoldenSeed, Pes, SegmentBasis, SiError,
 };
 
 use crate::surfaces::{model_surface, Count, Jet};
@@ -32,20 +32,33 @@ pub struct Sizes<'a> {
     pub tolerance: f64,
 }
 
-/// Adds the result, its errors and its calls to the description of its size. A
-/// Hessian comes with the energy and the gradient of its geometry, which are not
-/// counted again.
-fn row(mut size: Value, count: &Count, found: [f64; 3], reference: &LobattoGoldenRate) -> Value {
-    let [action, tau, rate] = found;
+/// Adds the calls of a size to its description, and its action, `tau` and rate with
+/// their errors. A size that is too coarse for an estimate of its error has the
+/// refusal instead. A Hessian comes with the energy and the gradient of its geometry,
+/// which are not counted again.
+fn row(
+    mut size: Value,
+    count: &Count,
+    found: Result<[f64; 3], SiError>,
+    reference: &LobattoGoldenRate,
+) -> Result<Value, SiError> {
     let calls = count.read();
-    size["action"] = json!(action);
-    size["tau"] = json!(tau);
-    size["rate"] = json!(rate);
-    size["action_rel_err"] = json!((action / reference.orbit.action() - 1.0).abs());
-    size["rate_rel_err"] = json!((rate / reference.rate - 1.0).abs());
     size["energy_grad_evals"] = json!(calls.gradients);
     size["hessian_evals"] = json!(calls.hessians);
-    size
+    match found {
+        Ok([action, tau, rate]) => {
+            size["action"] = json!(action);
+            size["tau"] = json!(tau);
+            size["rate"] = json!(rate);
+            size["action_rel_err"] = json!((action / reference.orbit.action() - 1.0).abs());
+            size["rate_rel_err"] = json!((rate / reference.rate - 1.0).abs());
+        }
+        Err(error @ SiError::Golden(GoldenRefusal::CoarsePath { .. })) => {
+            size["refused"] = json!(error.to_string());
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(size)
 }
 
 impl<R, P> Problem<R, P>
@@ -87,15 +100,15 @@ where
             dtn_degree: Some(degree),
             ..LobattoGoldenOptions::default()
         };
-        let found = lobatto_golden_rule_rate(&mut self.pair(&count)?, &self.seed, &options)?;
+        let found = lobatto_golden_rule_rate(&mut self.pair(&count)?, &self.seed, &options)
+            .map(|found| [found.orbit.action(), found.orbit.tau(), found.rate]);
         let size = json!({
             "elements_reactant": reactant,
             "elements_product": product,
             "degree": degree,
             "total_dofs": self.masses.len() * (1 + (reactant + product) * degree),
         });
-        let values = [found.orbit.action(), found.orbit.tau(), found.rate];
-        Ok(row(size, &count, values, reference))
+        row(size, &count, found, reference)
     }
 
     fn cosine(&self, reference: &LobattoGoldenRate, modes: usize) -> Result<Value, SiError> {
@@ -118,17 +131,13 @@ where
             coefficients: [panel(&seed.turning_reactant), panel(&seed.turning_product)],
             reactant: seed.reactant.clone(),
         };
-        let found = golden_rule_rate_single_rung(&mut self.pair(&count)?, &start, &options)?;
+        let found = golden_rule_rate_single_rung(&mut self.pair(&count)?, &start, &options)
+            .map(|found| [found.action, found.tau, found.rate]);
         let size = json!({
             "modes": modes,
             "total_dofs": seed.hop.len() * (1 + 2 * modes),
         });
-        Ok(row(
-            size,
-            &count,
-            [found.action, found.tau, found.rate],
-            reference,
-        ))
+        row(size, &count, found, reference)
     }
 
     fn ring(
@@ -143,18 +152,14 @@ where
             ..LobattoGoldenOptions::default()
         };
         let mut pair = self.pair(&count)?;
-        let found = rpi_golden_rule_rate(&mut pair, &self.seed, [beads; 2], &options)?;
+        let found = rpi_golden_rule_rate(&mut pair, &self.seed, [beads; 2], &options)
+            .map(|found| [found.action, found.tau, found.rate]);
         let size = json!({
             "n_beads_total": 2 * beads,
             "n_beads_reactant": beads,
             "n_beads_product": beads,
         });
-        Ok(row(
-            size,
-            &count,
-            [found.action, found.tau, found.rate],
-            reference,
-        ))
+        row(size, &count, found, reference)
     }
 
     /// Solves the path at all sizes from the same start and compares it with

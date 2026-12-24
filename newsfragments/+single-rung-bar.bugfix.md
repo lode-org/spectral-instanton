@@ -1,0 +1,1 @@
+The bar of `golden_rule_rate_single_rung` contains the error of its number of modes. It was 5e-8 of the rate where four modes were off by 0.9 %. Too few modes are refused with `GoldenRefusal::CoarsePath`.

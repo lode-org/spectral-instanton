@@ -13,6 +13,7 @@ use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed,
 use crate::pes::{CallbackPes, DirectionalProduct, PesDeriv};
 
 mod broken;
+mod error_bars;
 
 /// Energy, gradient and row-major Hessian at one point.
 type PointValues = (f64, Vec<f64>, Vec<f64>);
@@ -984,17 +985,20 @@ fn true_gradients_finish_a_path_where_the_fit_stalls() {
     assert_close("ln k", second.rate.log_rate, first.rate.log_rate, 1e-10);
 }
 
-/// The last two orders of a rate agree, and the last one is at least four.
+/// The last two orders of a rate agree, and the last one is at least four. Their
+/// difference is the error of the rate from its Hessians.
 fn assert_agreement(sampled: &PathCurvatureRate, refinement: &PathCurvatureOptions) {
     let [.., coarse, fine] = &sampled.levels[..] else {
         panic!("a single order: {:?}", sampled.levels);
     };
-    let change = fine.log_rate.unwrap() - coarse.log_rate.unwrap();
+    let change = (fine.log_rate.unwrap() - coarse.log_rate.unwrap()).abs();
     assert!(
-        fine.order >= 4 && change.abs() <= refinement.tolerance,
+        fine.order >= 4 && change <= refinement.tolerance,
         "{:?}",
         sampled.levels
     );
+    assert_eq!(sampled.rate.error.hessians, Some(change));
+    assert!(sampled.rate.error.total().unwrap() >= change);
 }
 
 #[test]
@@ -1332,8 +1336,10 @@ fn a_rate_names_the_source_of_its_hessians() {
     let mut pair = wells.pair_of(learner, wells.surface(1));
     let direct = lobatto_golden_rule_rate(&mut pair, &seed, &options.base).unwrap();
     assert_eq!(direct.hessian_source, [Surface; 2]);
+    assert_eq!(direct.error.hessians, Some(0.0));
     let fitted = lobatto_golden_rule_surrogate_rate(&mut pair, &seed, &options).unwrap();
     assert_eq!(fitted.hessian_source, [Surrogate, Surface]);
+    assert_eq!((fitted.error.hessians, fitted.error.total()), (None, None));
 
     let refinement = PathCurvatureOptions::default();
     let sampled = lobatto_golden_rule_path_rate(
@@ -1347,6 +1353,18 @@ fn a_rate_names_the_source_of_its_hessians() {
     .unwrap();
     let order = sampled.levels.last().unwrap().order;
     assert_eq!(sampled.rate.hessian_source, [Path { order }; 2]);
+    assert_agreement(&sampled, &refinement);
+
+    // Nothing is known about Hessians along the path that the caller brings along.
+    let given = Curvature::Path(&sampled.curvature);
+    let brought =
+        lobatto_golden_rule_prefactor(&mut pair, &direct.orbit, &seed, &options.base, given)
+            .unwrap();
+    assert_eq!(brought.hessian_source, [Path { order }; 2]);
+    assert_eq!(
+        (brought.error.hessians, brought.error.total()),
+        (None, None)
+    );
 
     // The surfaces as they are include a surface that is left on its fit.
     pair.reactant.set_phase(Phase::Orbit);
@@ -1811,7 +1829,7 @@ fn a_given_energy_does_not_hide_a_reactant_beside_its_minimum() {
         }
         for check in [ReactantCheck::Surface, ReactantCheck::Gradient(vec![-0.05])] {
             let got = rate(-1.05, &check, energy, force).unwrap();
-            assert_close("height", got.reactant_offset.unwrap(), 0.005, 1e-12);
+            assert_close("height", got.error.reactant.unwrap(), 0.005, 1e-12);
             let missed = if energy.is_none() { 0.005 } else { 0.0 };
             assert_close("ln k", got.log_rate, exact.log_rate + missed, 1e-10);
         }
@@ -1823,7 +1841,10 @@ fn a_given_energy_does_not_hide_a_reactant_beside_its_minimum() {
     // Energy and Hessian of another surface say nothing about the gradient of this one.
     let other = ReactantCheck::OtherSurface;
     let unchecked = rate(-1.1, &other, Some(0.0), Some(1.0)).unwrap();
-    assert_eq!(unchecked.reactant_offset, None);
+    assert_eq!(
+        (unchecked.error.reactant, unchecked.error.total()),
+        (None, None)
+    );
     assert_close("ln k", unchecked.log_rate, exact.log_rate, 1e-10);
     let unusable = [vec![], vec![0.0; 2], vec![f64::NAN]].map(ReactantCheck::Gradient);
     for (check, energy, force) in [
@@ -1897,6 +1918,31 @@ fn a_tolerance_that_accepts_any_path_is_refused() {
     };
     assert!(residual > tolerance, "{residual} and {tolerance}");
     assert_eq!(tolerance, 0.1);
+}
+
+#[test]
+fn a_long_path_converges_to_the_rounding_of_its_duration() {
+    // The product has a small part of the period. The rounding of `tau` is that of the
+    // whole period, also in the duration of this part.
+    for (epsilon, beta, elements, newton_tolerance) in
+        [(0.5, 400.0, 16, 1e-14), (1.5, 3000.0, 8, 1e-11)]
+    {
+        let wells = Wells::new(1.0, epsilon, beta);
+        let options = LobattoGoldenOptions {
+            elements_reactant: elements,
+            elements_product: elements,
+            newton_tolerance,
+            ..Default::default()
+        };
+        let seed = wells.seed(&wells.exact(), 0.0);
+        let orbit = lobatto_golden_rule_orbit(&mut wells.pair(), &seed, &options)
+            .unwrap_or_else(|error| panic!("beta {beta}: {error}"));
+        let (residual, tolerance) = (orbit.residual(), orbit.tolerance());
+        assert!(
+            residual <= tolerance && tolerance > newton_tolerance && tolerance < 1e-8,
+            "beta {beta}: {residual} and {tolerance}"
+        );
+    }
 }
 
 #[test]

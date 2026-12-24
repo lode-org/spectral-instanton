@@ -13451,6 +13451,14 @@ fn write_golden(out: &mut Put, refusal: &GoldenRefusal) -> Result<(), SiError> {
             put_usize(out, *even)?;
             put_usize(out, *odd)?;
         }
+        GoldenRefusal::CoarsePath {
+            error,
+            curvature_change,
+        } => {
+            out.u8(17);
+            out.f64(*error);
+            out.f64(*curvature_change);
+        }
     }
     Ok(())
 }
@@ -13500,6 +13508,10 @@ fn read_golden(inp: &mut Get<'_>) -> Result<GoldenRefusal, SiError> {
         16 => Ok(GoldenRefusal::OrbitIndex {
             even: get_usize(inp)?,
             odd: get_usize(inp)?,
+        }),
+        17 => Ok(GoldenRefusal::CoarsePath {
+            error: inp.f64()?,
+            curvature_change: inp.f64()?,
         }),
         _ => Err(SiError::runtime("cold checkpoint golden tag is unknown")),
     }
@@ -17083,6 +17095,7 @@ pub(crate) mod tests {
             GoldenRefusal::ManyAtomUncertified => {}
             GoldenRefusal::VanishingCoupling => {}
             GoldenRefusal::OrbitIndex { .. } => {}
+            GoldenRefusal::CoarsePath { .. } => {}
         }
     }
 
@@ -17568,6 +17581,10 @@ pub(crate) mod tests {
             SiError::golden(GoldenRefusal::ManyAtomUncertified),
             SiError::golden(GoldenRefusal::VanishingCoupling),
             SiError::golden(GoldenRefusal::OrbitIndex { even: 1, odd: 2 }),
+            SiError::golden(GoldenRefusal::CoarsePath {
+                error: f64::INFINITY,
+                curvature_change: 0.3,
+            }),
             SiError::path_curvature(PathCurvatureRefusal::NotConverged {
                 levels: vec![
                     CurvatureLevel {

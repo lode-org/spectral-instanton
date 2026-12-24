@@ -667,6 +667,12 @@ fn a_trapped_path_is_no_path_of_a_free_molecule() {
         &mut true_hessians,
     );
     assert_not_free("the path rate", sampled);
+    let passes = LobattoSurrogateOptions {
+        base: free,
+        ..Default::default()
+    };
+    let beside = lobatto_golden_rule_broken_orbit(&mut pair, orbit, &passes, 4, &mut true_hessians);
+    assert_not_free("the path beside it", beside);
 }
 
 /// Crossing point at `hop` with the values of both surfaces there.

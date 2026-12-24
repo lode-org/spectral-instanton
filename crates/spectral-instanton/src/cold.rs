@@ -60,7 +60,13 @@ use crate::trace::{SolverEvent, SolverTraceSink};
 
 mod checkpoint;
 mod jacobi;
-use checkpoint::replace_file;
+use checkpoint::{
+    checkpoint_path_ready, curvature_tag, determinant_from_tag, determinant_tag, fluctuation_tag,
+    grid_from_tag, grid_tag, open_ladder as open_sealed, replace_file, require_finite_stored,
+    route_from_tag, route_tag, seal_version,
+};
+#[cfg(test)]
+use checkpoint::{crc32, version_crc};
 pub use checkpoint::{read_cold_ladder_checkpoint, write_cold_ladder_checkpoint, ColdCheckpoint};
 pub use jacobi::{cold_ln_kappa_jacobi, jacobi_orbit, JacobiOrbit, JacobiRate, PeriodTransfer};
 
@@ -11925,26 +11931,6 @@ fn snapshot_request(path: Option<&Path>, at: Option<u64>, stations: usize) -> Re
     }
 }
 
-fn checkpoint_path_ready(path: &Path) -> Result<(), SiError> {
-    if path.as_os_str().is_empty() {
-        return Err(SiError::value("the checkpoint path is empty"));
-    }
-    if path.is_dir() {
-        return Err(SiError::value("the checkpoint path is a directory"));
-    }
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    if !parent.is_dir() {
-        return Err(SiError::value(format!(
-            "the checkpoint directory {} does not exist",
-            parent.display()
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 fn hold_for_signal(written: u64) {
     let Ok(raw) = std::env::var("SICD_HOLD_AFTER") else {
@@ -12082,18 +12068,6 @@ fn count_fits(inp: &Get<'_>, count: usize, element: usize) -> Result<(), SiError
     Ok(())
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
-}
-
 fn seal(payload: &[u8]) -> Vec<u8> {
     // Version 7 stores the periodic flag after the molecule flag.
     // Version 6 stores the fluctuation route after the determinant and
@@ -12144,69 +12118,6 @@ fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> 
         10
     } else {
         9
-    }
-}
-
-fn version_crc(version: u32, payload: &[u8]) -> u32 {
-    let mut covered = Vec::with_capacity(4 + payload.len());
-    covered.extend_from_slice(&version.to_le_bytes());
-    covered.extend_from_slice(payload);
-    crc32(&covered)
-}
-
-fn seal_version(version: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + payload.len());
-    out.extend_from_slice(b"SICD");
-    out.extend_from_slice(&version.to_le_bytes());
-    out.extend_from_slice(&version_crc(version, payload).to_le_bytes());
-    out.extend_from_slice(payload);
-    out
-}
-
-fn open_sealed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
-    if bytes.len() < 12 {
-        return Err(SiError::runtime("cold checkpoint file is truncated"));
-    }
-    if &bytes[..4] != b"SICD" {
-        return Err(SiError::runtime("cold checkpoint magic is not SICD"));
-    }
-    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let stored = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let payload = &bytes[12..];
-    if version_crc(version, payload) != stored {
-        return Err(SiError::runtime("cold checkpoint checksum does not match"));
-    }
-    if version != 3
-        && version != 4
-        && version != 5
-        && version != 6
-        && version != 7
-        && version != 8
-        && version != 9
-        && version != 10
-        && version != 12
-    {
-        return Err(SiError::runtime(format!(
-            "cold checkpoint version {version} is not 3, 4, 5, 6, 7, 8, 9, 10, or 12"
-        )));
-    }
-    Ok((version, payload))
-}
-
-fn route_tag(route: ColdLadderRoute) -> u8 {
-    match route {
-        ColdLadderRoute::Independent => 0,
-        ColdLadderRoute::BetaRecycled => 1,
-        ColdLadderRoute::BetaTangent => 2,
-    }
-}
-
-fn route_from_tag(tag: u8) -> Result<ColdLadderRoute, SiError> {
-    match tag {
-        0 => Ok(ColdLadderRoute::Independent),
-        1 => Ok(ColdLadderRoute::BetaRecycled),
-        2 => Ok(ColdLadderRoute::BetaTangent),
-        _ => Err(SiError::runtime("cold checkpoint route tag is unknown")),
     }
 }
 
@@ -12754,14 +12665,6 @@ fn read_rate(
     };
     require_stored_rate(&rate)?;
     Ok(rate)
-}
-
-fn require_finite_stored(value: f64) -> Result<(), SiError> {
-    if value.is_finite() {
-        Ok(())
-    } else {
-        Err(SiError::numeric(NumericRefusal::NonFiniteStoredRate))
-    }
 }
 
 fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
@@ -16385,45 +16288,6 @@ fn same_bits(stored: &[f64], live: &[f64]) -> bool {
         .all(|(stored, live)| stored.to_bits() == live.to_bits())
 }
 
-fn grid_tag(map: ColdGridMap) -> u8 {
-    match map {
-        ColdGridMap::KineticMoments => 0,
-        ColdGridMap::CosineDecay => 1,
-        ColdGridMap::NearestPole => 2,
-    }
-}
-
-fn grid_from_tag(tag: u8) -> Result<ColdGridMap, SiError> {
-    match tag {
-        0 => Ok(ColdGridMap::KineticMoments),
-        1 => Ok(ColdGridMap::CosineDecay),
-        2 => Ok(ColdGridMap::NearestPole),
-        _ => Err(SiError::runtime("cold checkpoint grid map is unknown")),
-    }
-}
-
-fn determinant_tag(determinant: ColdDeterminant) -> u8 {
-    match determinant {
-        ColdDeterminant::UniformStormer => 0,
-        ColdDeterminant::ChirpLogDomain => 1,
-    }
-}
-
-fn determinant_from_tag(tag: u8) -> Result<ColdDeterminant, SiError> {
-    match tag {
-        0 => Ok(ColdDeterminant::UniformStormer),
-        1 => Ok(ColdDeterminant::ChirpLogDomain),
-        _ => Err(SiError::runtime("cold checkpoint determinant is unknown")),
-    }
-}
-
-fn fluctuation_tag(fluctuation: ColdFluctuation) -> u8 {
-    match fluctuation {
-        ColdFluctuation::Shooting => 0,
-        ColdFluctuation::DtnPanels => 1,
-    }
-}
-
 fn fluctuation_from_tag(tag: u8) -> Result<ColdFluctuation, SiError> {
     match tag {
         0 => Ok(ColdFluctuation::Shooting),
@@ -16431,13 +16295,6 @@ fn fluctuation_from_tag(tag: u8) -> Result<ColdFluctuation, SiError> {
         _ => Err(SiError::runtime(
             "cold checkpoint fluctuation route is unknown",
         )),
-    }
-}
-
-fn curvature_tag(curvature: ColdCurvature) -> u8 {
-    match curvature {
-        ColdCurvature::Surface => 0,
-        ColdCurvature::Carried => 1,
     }
 }
 

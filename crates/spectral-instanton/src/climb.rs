@@ -533,6 +533,7 @@ struct ActionObjective<'a, F> {
     beta: f64,
     masses: &'a [f64],
     motion: crate::spectral::ExternalMotion,
+    rigid: bool,
     e_ref: f64,
     bounds: Bounds<f64>,
 }
@@ -658,9 +659,14 @@ where
                     hess[(i, j)] = jac[i * n + j] / (si * sj);
                 }
             }
-            if let Ok((q, rank)) =
-                rigid_metric(&coeff, self.k_count, self.beta, self.masses, self.motion)
-            {
+            if let Ok((q, rank)) = rigid_metric(
+                &coeff,
+                self.k_count,
+                self.beta,
+                self.masses,
+                self.motion,
+                self.rigid,
+            ) {
                 // Translations and rotations are bordered out of the Newton
                 // system. A unit penalty keeps them from being the mode RFO climbs.
                 pin_subspace(&mut hess, &q, rank);
@@ -829,6 +835,10 @@ pub struct TemperatureClimb<F> {
     /// was taken. Diagnostics only: no step reads it.
     newton: Vec<NewtonIterate>,
     linear: LinearLog,
+    /// Border translations and rotations out of the action residual.
+    rigid_generators: bool,
+    /// Bead products spent in [`Self::orbit_log`]'s path-averaged spectrum.
+    logdet_products: u64,
 }
 
 impl<F> TemperatureClimb<F>
@@ -865,7 +875,19 @@ where
             newton_first: None,
             newton: Vec::new(),
             linear: LinearLog::default(),
+            rigid_generators: true,
+            logdet_products: 0,
         }
+    }
+
+    /// Bead products of the path-averaged spectra this climb has built.
+    pub fn logdet_products(&self) -> u64 {
+        self.logdet_products
+    }
+
+    /// Border translations and rotations out of this climb's residual and index.
+    pub fn set_rigid_generators(&mut self, enabled: bool) {
+        self.rigid_generators = enabled;
     }
 
     /// Newton steps of every polish, in the order taken.
@@ -971,7 +993,15 @@ where
                 .gate
                 .lock()
                 .map_err(|_| SiError::runtime("a shared surface lock was poisoned"))?;
-            crate::orbit::cosine_morse_index(coeff, k, beta, &self.masses, self.motion, &mut *gate)?
+            crate::orbit::cosine_morse_index(
+                coeff,
+                k,
+                beta,
+                &self.masses,
+                self.motion,
+                &mut *gate,
+                self.rigid_generators,
+            )?
         };
         if found != 1 {
             return Err(SiError::index(1, found));
@@ -1031,7 +1061,15 @@ where
                         retune_action(&mut model.hess, k_now, d, model.beta, beta);
                         model.beta = beta;
                         model.transport = None;
-                        repin_packed(&mut model.hess, &coeff, k_now, beta, &masses, self.motion)?;
+                        repin_packed(
+                            &mut model.hess,
+                            &coeff,
+                            k_now,
+                            beta,
+                            &masses,
+                            self.motion,
+                            self.rigid_generators,
+                        )?;
                     }
                 }
             }
@@ -1106,7 +1144,10 @@ where
                 .gate
                 .lock()
                 .map_err(|_| SiError::runtime("a shared surface lock was poisoned"))?;
-            crate::detprime::mean_spectrum(coeff, k, beta, &masses, &mut *gate, nq)?
+            let (spectrum, products) =
+                crate::detprime::mean_spectrum(coeff, k, beta, &masses, &mut *gate, nq)?;
+            self.logdet_products = self.logdet_products.saturating_add(products);
+            spectrum
         };
         let (raw, slope) = crate::detprime::matsubara_raw(&spectrum, beta, n_remove)?;
         Ok((-action + phase + raw, slope))
@@ -1265,6 +1306,7 @@ where
             beta,
             masses: &self.masses,
             motion: self.motion,
+            rigid: self.rigid_generators,
             e_ref: self.e_ref,
             bounds: open_bounds(dim),
         };
@@ -1555,6 +1597,7 @@ where
             beta,
             masses: &self.masses,
             motion: self.motion,
+            rigid: self.rigid_generators,
             e_ref: self.e_ref,
             bounds: open_bounds(self.k * self.masses.len()),
         }
@@ -2062,8 +2105,15 @@ where
         let seed = self.seed;
         let opened = gate_calls(&self.gate);
         let mut y = to_weighted(&self.coeff, &self.masses);
-        let (mut residual, mut raw, mut generators, mut rank) =
-            residual_parts(&self.gate, self.k, beta, &self.masses, self.motion, &y)?;
+        let (mut residual, mut raw, mut generators, mut rank) = residual_parts(
+            &self.gate,
+            self.k,
+            beta,
+            &self.masses,
+            self.motion,
+            self.rigid_generators,
+            &y,
+        )?;
         let mut previous = inf_norm(&residual, "the Krylov action infinity residual")?;
         self.ensure_preconditioner(beta, &y)?;
         let mut accepted = 0usize;
@@ -2112,6 +2162,7 @@ where
                         beta,
                         &masses_now,
                         motion,
+                        self.rigid_generators,
                         &y_now,
                         &raw_now,
                         &gens,
@@ -2139,6 +2190,7 @@ where
                 beta,
                 &self.masses,
                 self.motion,
+                self.rigid_generators,
                 &y,
                 &raw,
                 &generators,
@@ -2158,8 +2210,15 @@ where
                     *slot = origin + fraction * component;
                 }
                 let before = gate_calls(&self.gate);
-                let parts =
-                    residual_parts(&self.gate, self.k, beta, &self.masses, self.motion, &y)?;
+                let parts = residual_parts(
+                    &self.gate,
+                    self.k,
+                    beta,
+                    &self.masses,
+                    self.motion,
+                    self.rigid_generators,
+                    &y,
+                )?;
                 let used = gate_calls(&self.gate) - before;
                 if fraction == 1.0 {
                     self.split.newton_steps += 1;
@@ -2491,12 +2550,13 @@ fn repin_packed(
     beta: f64,
     masses: &[f64],
     motion: crate::spectral::ExternalMotion,
+    rigid: bool,
 ) -> Result<(), SiError> {
     let n = k_count * masses.len();
     if hess.len() != n * n {
         return Ok(());
     }
-    let (generators, rank) = rigid_metric(coeff, k_count, beta, masses, motion)?;
+    let (generators, rank) = rigid_metric(coeff, k_count, beta, masses, motion, rigid)?;
     if rank == 0 {
         return Ok(());
     }
@@ -2653,9 +2713,10 @@ fn rigid_metric(
     beta: f64,
     masses: &[f64],
     motion: crate::spectral::ExternalMotion,
+    rigid: bool,
 ) -> Result<(Vec<f64>, usize), SiError> {
     let m = dealias_m(k_count);
-    let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion)?;
+    let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion, rigid)?;
     if rank == 0 {
         return Ok((q, rank));
     }
@@ -2748,8 +2809,15 @@ where
         false,
         m,
     )?;
-    let (generators, rank) =
-        galerkin::rigid_generators(coeff, obj.k_count, obj.beta, obj.masses, m, obj.motion)?;
+    let (generators, rank) = galerkin::rigid_generators(
+        coeff,
+        obj.k_count,
+        obj.beta,
+        obj.masses,
+        m,
+        obj.motion,
+        obj.rigid,
+    )?;
     let (projected, _) = galerkin::projected_residual(
         &got.residual,
         obj.k_count,
@@ -2933,6 +3001,7 @@ fn residual_parts<F>(
     beta: f64,
     masses: &[f64],
     motion: crate::spectral::ExternalMotion,
+    rigid: bool,
     y: &[f64],
 ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, usize), SiError>
 where
@@ -2954,7 +3023,7 @@ where
     )?;
     drop(locked);
     let raw = scale_by_mass(&got.residual, masses);
-    let (generators, rank) = rigid_metric(&coeff, k, beta, masses, motion)?;
+    let (generators, rank) = rigid_metric(&coeff, k, beta, masses, motion, rigid)?;
     let mut projected = raw.clone();
     crate::linalg::project_out(&generators, projected.len(), rank, &mut projected);
     Ok((projected, raw, generators, rank))
@@ -2966,6 +3035,7 @@ fn central_product<F>(
     beta: f64,
     masses: &[f64],
     motion: crate::spectral::ExternalMotion,
+    rigid: bool,
     y: &[f64],
     _center: &[f64],
     generators: &[f64],
@@ -2986,8 +3056,8 @@ where
         *down -= step * component;
     }
     let before = gate_calls(gate);
-    let (_, upper, _, _) = residual_parts(gate, k, beta, masses, motion, &plus)?;
-    let (_, lower, _, _) = residual_parts(gate, k, beta, masses, motion, &minus)?;
+    let (_, upper, _, _) = residual_parts(gate, k, beta, masses, motion, rigid, &plus)?;
+    let (_, lower, _, _) = residual_parts(gate, k, beta, masses, motion, rigid, &minus)?;
     let calls = gate_calls(gate) - before;
     let mut product: Vec<f64> = upper
         .iter()
@@ -3857,6 +3927,7 @@ mod fail_closed_tests {
             beta: -1.0,
             masses: &masses,
             motion: crate::spectral::ExternalMotion::None,
+            rigid: true,
             e_ref: 0.0,
             bounds: open_bounds(2),
         };

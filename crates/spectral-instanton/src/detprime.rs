@@ -10,12 +10,7 @@ use rustfft::num_complex::Complex;
 #[cfg(test)]
 use rustfft::FftPlanner;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use crate::error::SiError;
-
-/// Bead products in the path-averaged spectrum.
-pub static LOGDET_HVP: AtomicU64 = AtomicU64::new(0);
 use crate::linalg::{self, EPS};
 use crate::pes::Pes;
 use crate::spectral::{cosine_path, PI};
@@ -60,7 +55,7 @@ pub fn mean_spectrum<P: Pes>(
     masses: &[f64],
     pes: &mut P,
     nq: usize,
-) -> Result<Vec<f64>, SiError> {
+) -> Result<(Vec<f64>, u64), SiError> {
     let d = masses.len();
     if nq < 2 || d == 0 || coeff.len() != k_count * d {
         return Err(SiError::value("fluctuation grid"));
@@ -69,6 +64,7 @@ pub fn mean_spectrum<P: Pes>(
     let path = cosine_path(coeff, k_count, d, beta, &tau);
     // A cosine orbit obeys x(τ) = x(β − τ). Bead nq − i repeats bead i,
     // and the images at τ = 0 and at the half period are fixed points.
+    let mut products = 0u64;
     let mut apply = |vector: &[f64]| -> Result<Vec<f64>, SiError> {
         let mut acc = vec![0.0; d];
         let mut beads = 0u64;
@@ -82,7 +78,7 @@ pub fn mean_spectrum<P: Pes>(
                 acc[a] += weight * image[a];
             }
         }
-        LOGDET_HVP.fetch_add(beads, Ordering::Relaxed);
+        products += beads;
         let scale = nq as f64;
         for value in &mut acc {
             *value /= scale;
@@ -99,7 +95,8 @@ pub fn mean_spectrum<P: Pes>(
     for value in &mut start {
         *value /= norm;
     }
-    lanczos_from(&mut apply, &start, d)
+    let spectrum = lanczos_from(&mut apply, &start, d)?;
+    Ok((spectrum, products))
 }
 
 /// Free-ring normalization of a constant curvature.
@@ -538,7 +535,7 @@ mod tests {
         let nq = 8usize;
         let masses = [1.0, 1.0];
         let mut pes = AlongPosition;
-        let got = mean_spectrum(&coeff, k, beta, &masses, &mut pes, nq).expect("spectrum");
+        let (got, _) = mean_spectrum(&coeff, k, beta, &masses, &mut pes, nq).expect("spectrum");
         let tau: Vec<f64> = (0..nq).map(|i| i as f64 * beta / nq as f64).collect();
         let path = cosine_path(&coeff, k, d, beta, &tau);
         let mut average = vec![0.0; d];

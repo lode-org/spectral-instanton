@@ -866,6 +866,9 @@ fn search_certified(model: &Model, left: f64, right: f64) -> Result<f64, SiError
     Err(KembleRefusal::Radicand { energy: left }.into())
 }
 
+/// Sixty steps of a three-way radicand class. A negative class is an error
+/// and the result is the high end. It stays separate from the sign brackets
+/// and the predicate searches.
 fn bisect_certified(model: &Model, mut low: f64, mut high: f64) -> Result<f64, SiError> {
     for _ in 0..60 {
         let Some(mid) = separated(low, high) else {

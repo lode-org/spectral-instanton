@@ -1,0 +1,1 @@
+`hill_log_ratio_bordered` refuses a non-finite `log_ratio`, `raw` or `third_order`, including a Matsubara pole in the tail. The orbit index is refused as `UnresolvedMorse`, with the eigenvalue and the bound, when the backward error of the factorization or the residual of the orbit leaves the sign open. One chord step is taken before that refusal.

@@ -605,6 +605,9 @@ pub fn paired_gradient_optimal_radius(nu: f64) -> Result<f64, SiError> {
 }
 
 /// Composite Simpson rule on an odd number of equally spaced samples.
+///
+/// The weights are [`crate::coherent_certificate::simpson_weights`] on the
+/// same nodes, so the integral is the dot product with that rule.
 pub fn simpson_uniform(samples: &[f64], spacing: f64) -> Result<f64, SiError> {
     let n = samples.len();
     if n < 3 || n % 2 == 0 || !spacing.is_finite() {
@@ -612,11 +615,8 @@ pub fn simpson_uniform(samples: &[f64], spacing: f64) -> Result<f64, SiError> {
             "Simpson's rule needs an odd number of at least three samples",
         ));
     }
-    let mut sum = samples[0] + samples[n - 1];
-    for (i, v) in samples.iter().enumerate().take(n - 1).skip(1) {
-        sum += if i % 2 == 1 { 4.0 * v } else { 2.0 * v };
-    }
-    Ok(sum * spacing / 3.0)
+    let weights = crate::coherent_certificate::simpson_weights(n, 0.0, spacing * (n - 1) as f64)?;
+    Ok(samples.iter().zip(&weights).map(|(v, w)| v * w).sum())
 }
 
 #[cfg(test)]
@@ -973,6 +973,23 @@ mod tests {
         assert!(at(ro) < 3.0);
         assert!(paired_gradient_curvature_gain(0.0, 0.0).is_err());
         assert!(paired_gradient_optimal_radius(0.0).is_err());
+    }
+
+    #[test]
+    fn simpson_uniform_matches_the_weight_rule() {
+        let h = 0.25_f64;
+        let samples: Vec<f64> = (0..9).map(|i| (i as f64 * h).powi(3)).collect();
+        let uniform = simpson_uniform(&samples, h).unwrap();
+        let weights =
+            crate::coherent_certificate::simpson_weights(samples.len(), 0.0, 2.0).unwrap();
+        let dotted: f64 = samples.iter().zip(&weights).map(|(v, w)| v * w).sum();
+        let gap = (uniform - dotted).abs();
+        let scale = uniform.abs().max(dotted.abs());
+        let relative = if scale == 0.0 { gap } else { gap / scale };
+        eprintln!("uniform {uniform:.16e}");
+        eprintln!("weights {dotted:.16e}");
+        eprintln!("relative {relative:.16e}");
+        assert_eq!(uniform.to_bits(), dotted.to_bits());
     }
 
     #[test]

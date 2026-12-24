@@ -377,26 +377,14 @@ pub struct ThermalForm {
     pub transverse_cubic: Vec<f64>,
 }
 
-/// `sinh(x)/x`, with its series below `|x| = 1`.
+/// `sinh(x)/x`. The value is the first component of the certified pair.
 fn sinhc(x: f64) -> f64 {
-    if x.abs() >= 1.0 {
-        return x.sinh() / x;
-    }
-    let (mut term, mut sum, x2) = (1.0, 1.0, x * x);
-    let mut k = 1.0;
-    loop {
-        term *= x2 / ((2.0 * k) * (2.0 * k + 1.0));
-        sum += term;
-        if term <= f64::EPSILON * sum {
-            return sum;
-        }
-        k += 1.0;
-    }
+    rgsafemath_core::sinhc_pair_certified(x).0
 }
 
 /// `ln sinh(x)` for `x > 0`.
 fn ln_sinh(x: f64) -> f64 {
-    x + (-(-2.0 * x).exp_m1()).ln() - std::f64::consts::LN_2
+    rgsafemath_core::log_sinh_positive(x)
 }
 
 impl ThermalForm {

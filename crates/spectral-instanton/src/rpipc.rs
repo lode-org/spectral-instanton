@@ -571,36 +571,17 @@ fn cholesky_inverse(a: &[f64], m: usize, stage: &'static str) -> Result<(Vec<f64
             stage: stage.into(),
         }));
     }
-    let mut factor = a.to_vec();
-    let mut info = 0i32;
-    let order =
-        i32::try_from(m).map_err(|_| SiError::value("RPI+PC Hessian exceeds LAPACK range"))?;
-    unsafe {
-        lapack::dpotrf(b'L', order, &mut factor, order, &mut info);
+    if i32::try_from(m).is_err() {
+        return Err(SiError::value("RPI+PC Hessian exceeds LAPACK range"));
     }
-    if info != 0 {
-        return Err(refuse(RpiPcRefusal::NotMinimum {
+    let factor = crate::spd_chol::lower(a, m).map_err(|refusal| {
+        refuse(RpiPcRefusal::NotMinimum {
             stage: stage.into(),
-            info,
-        }));
-    }
-    let logdet = 2.0 * (0..m).map(|k| factor[k * m + k].ln()).sum::<f64>();
-    unsafe {
-        lapack::dpotri(b'L', order, &mut factor, order, &mut info);
-    }
-    if info != 0 {
-        return Err(refuse(RpiPcRefusal::NotMinimum {
-            stage: stage.into(),
-            info,
-        }));
-    }
-    // Column-major lower storage is the row-major upper triangle.
-    for row in 0..m {
-        for col in 0..row {
-            factor[row * m + col] = factor[col * m + row];
-        }
-    }
-    Ok((factor, finite(logdet, stage)?))
+            info: i32::try_from(refusal.column + 1).unwrap_or(i32::MAX),
+        })
+    })?;
+    let logdet = crate::spd_chol::log_det(&factor, m);
+    Ok((crate::spd_chol::inverse(&factor, m), finite(logdet, stage)?))
 }
 
 /// `P G Pᵀ`, the Green function on full bead coordinates.

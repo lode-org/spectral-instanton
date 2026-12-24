@@ -1228,7 +1228,7 @@ pub fn evaluate_hill_rung<P: Pes>(
                 nq,
             )?;
             let hvps = (nq / 2 + 1) as u64 * d as u64;
-            let ratio = hill_log_ratio_harmonic_tail(&w, nq, orbit, modes)?;
+            let ratio = hill_log_ratio_harmonic_tail(&w, nq, orbit, modes, None)?;
             Ok(PrefactorMeshRung {
                 nodes: nq,
                 spacing: beta / nq as f64,
@@ -1253,7 +1253,7 @@ pub fn evaluate_hill_rung<P: Pes>(
                 nq,
             )?;
             let hvps = (nq / 2 + 1) as u64 * d as u64;
-            let ratio = hill_log_ratio_local_harmonic(&w, nq, orbit, modes)?;
+            let ratio = hill_log_ratio_local_harmonic(&w, nq, orbit, modes, None)?;
             Ok(PrefactorMeshRung {
                 nodes: nq,
                 spacing: beta / nq as f64,
@@ -3644,7 +3644,7 @@ mod tests {
         };
         for nq in [64usize, 128, 256] {
             let samples = vec![-9.0; nq];
-            match hill_log_ratio_harmonic_tail(&samples, nq, &orbit, modes) {
+            match hill_log_ratio_harmonic_tail(&samples, nq, &orbit, modes, None) {
                 Err(SiError::Prefactor(PrefactorRefusal::NegativeTurningCurvature {
                     eigenvalue,
                 })) => {

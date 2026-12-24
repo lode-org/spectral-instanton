@@ -43,6 +43,15 @@ const DTN_RECORD_NOT_SEALED: &str =
 
 static CHECKPOINT_TMP: AtomicU64 = AtomicU64::new(0);
 
+fn next_checkpoint_tmp() -> u64 {
+    CHECKPOINT_TMP.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn checkpoint_tmp_current() -> u64 {
+    CHECKPOINT_TMP.load(Ordering::Relaxed)
+}
+
 /// Where [`write_cold_ladder_checkpoint`] puts a sealed ladder.
 ///
 /// The named path appears only after the sealed bytes are in place.
@@ -410,7 +419,13 @@ fn open_sealed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
     Ok((version, payload))
 }
 
-fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), SiError> {
+/// Puts `bytes` at `path` in one step: a temporary in the same directory is
+/// written, synchronized and renamed, and the directory is synchronized.
+///
+/// Its name holds the process and a number that no other write of the process
+/// draws. A name that is already taken, such as the leftover of an ended
+/// process, stays as it is and the next number is tried.
+pub(super) fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), SiError> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -422,7 +437,7 @@ fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), SiError> {
         )));
     }
     loop {
-        let n = CHECKPOINT_TMP.fetch_add(1, Ordering::Relaxed);
+        let n = next_checkpoint_tmp();
         let mut name = path.as_os_str().to_os_string();
         name.push(format!(".{}.{n}.tmp", std::process::id()));
         let tmp = PathBuf::from(&name);
@@ -1350,7 +1365,7 @@ mod tests {
         std::env::temp_dir().join(format!(
             "sicd-{name}-{}-{}",
             std::process::id(),
-            CHECKPOINT_TMP.fetch_add(1, Ordering::Relaxed)
+            next_checkpoint_tmp()
         ))
     }
 

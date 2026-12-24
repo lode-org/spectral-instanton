@@ -32,28 +32,19 @@ use libloading::{Library, Symbol};
 
 use crate::error::SiError;
 
-/// Rows the GP trains on: the most recent this many observations, or all of
-/// them at zero (the default). A refit solves an n(d+1) system and optimises
-/// hyperparameters on it, so a window bounds its cost while the newest rows,
-/// those on and near the current orbit, keep the local curvature.
-static TRAINING_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Train on the most recent `rows` observations; zero trains on all of them.
-pub fn set_gpridge_training_window(rows: usize) {
-    TRAINING_WINDOW.store(rows, std::sync::atomic::Ordering::Relaxed);
+/// How a Gaussian process chooses the rows of a refit.
+///
+/// `window` zero trains on every row. A positive window keeps the most recent
+/// rows, which sit on and near the current orbit. `fixed_refits` appends later
+/// rows at the first fit's hyperparameters and selects the Cholesky backend
+/// that update needs. A library that cannot extend the posterior in place
+/// falls back to a full fit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpTraining {
+    pub window: usize,
+    pub fixed_refits: bool,
 }
 
-/// After the first fit, condition the process on new rows at its fitted
-/// hyperparameters (gpr_model_append_fixed_checked, a Cholesky block update)
-/// instead of resetting and re-optimising them on every row. A library that
-/// cannot extend the posterior in place falls back to a full fit.
-static FIXED_REFITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Append later rows at the first fit's hyperparameters (true) or refit all
-/// of them on every change (false, the default).
-pub fn set_gpridge_fixed_refits(enabled: bool) {
-    FIXED_REFITS.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
 use crate::pes::{symmetric_mean, DirectionalProduct, Pes, PesDeriv, Phase};
 
 #[path = "gpridge_directional.rs"]
@@ -116,7 +107,7 @@ pub struct GpStats {
     pub gp_predictions: u64,
     pub fits: u64,
     /// Refits that appended rows at fixed hyperparameters (see
-    /// [`set_gpridge_fixed_refits`]); `fits` counts the full ones.
+    /// [`GpTraining::fixed_refits`]); `fits` counts the full ones.
     pub fixed_appends: u64,
     pub observations: u64,
     /// Rows with a non-finite geometry, energy or gradient. They did not join
@@ -636,6 +627,7 @@ struct GpInitSpec<'a> {
     policy: HillPolicy,
     fixed_tail: Vec<f64>,
     gp_dof: usize,
+    training: GpTraining,
 }
 
 /// The true surface for values and gradients, gpridge for curvature.
@@ -656,6 +648,8 @@ pub struct GpCurvaturePes<O: Pes> {
     saddle: SaddleQuadratic,
     /// Rows the model holds; the rows after them are waiting.
     held: usize,
+    training_window: usize,
+    fixed_refits: bool,
     rows_x: Vec<f64>,
     rows_e: Vec<f64>,
     rows_g: Vec<f64>,
@@ -832,8 +826,34 @@ impl<O: Pes> GpCurvaturePes<O> {
         policy: HillPolicy,
         config: impl FnOnce(&mut GprModelConfig),
     ) -> Result<Self, SiError> {
+        Self::new_with_training(
+            oracle,
+            capi,
+            x_ts,
+            e_ts,
+            h_ts,
+            policy,
+            GpTraining::default(),
+            config,
+        )
+    }
+
+    /// [`Self::new`] with the refit window and the fixed-hyperparameter update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_training(
+        oracle: O,
+        capi: &Path,
+        x_ts: &[f64],
+        e_ts: f64,
+        h_ts: &[f64],
+        policy: HillPolicy,
+        training: GpTraining,
+        config: impl FnOnce(&mut GprModelConfig),
+    ) -> Result<Self, SiError> {
         let g_ts = vec![0.0; x_ts.len()];
-        Self::new_with_gradient(oracle, capi, x_ts, e_ts, &g_ts, h_ts, policy, config)
+        Self::new_with_gradient_trained(
+            oracle, capi, x_ts, e_ts, &g_ts, h_ts, policy, training, config,
+        )
     }
 
     /// Like [`Self::new`] at a point with the gradient `g_ts`, such as a crossing
@@ -847,6 +867,31 @@ impl<O: Pes> GpCurvaturePes<O> {
         g_ts: &[f64],
         h_ts: &[f64],
         policy: HillPolicy,
+        config: impl FnOnce(&mut GprModelConfig),
+    ) -> Result<Self, SiError> {
+        Self::new_with_gradient_trained(
+            oracle,
+            capi,
+            x_ts,
+            e_ts,
+            g_ts,
+            h_ts,
+            policy,
+            GpTraining::default(),
+            config,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_gradient_trained(
+        oracle: O,
+        capi: &Path,
+        x_ts: &[f64],
+        e_ts: f64,
+        g_ts: &[f64],
+        h_ts: &[f64],
+        policy: HillPolicy,
+        training: GpTraining,
         config: impl FnOnce(&mut GprModelConfig),
     ) -> Result<Self, SiError> {
         let n_dof = x_ts.len();
@@ -869,6 +914,7 @@ impl<O: Pes> GpCurvaturePes<O> {
             policy,
             fixed_tail: Vec::new(),
             gp_dof: n_dof,
+            training,
         };
         Self::finish_init(oracle, capi, atoms, init, config)
     }
@@ -906,6 +952,7 @@ impl<O: Pes> GpCurvaturePes<O> {
             policy,
             fixed_tail: spec.fixed_tail.clone(),
             gp_dof,
+            training: GpTraining::default(),
         };
         Self::finish_init(oracle, capi, atoms, init, config)
     }
@@ -958,11 +1005,9 @@ impl<O: Pes> GpCurvaturePes<O> {
         // Fixed refits extend a dense Cholesky factor, which the HS-SVD
         // backend does not keep. A library without the switch keeps its
         // default and falls back to full fits.
-        if let (GPR_SUCCESS, true, Some(set)) = (
-            rc,
-            FIXED_REFITS.load(std::sync::atomic::Ordering::Relaxed),
-            capi.model_set_hssvd_backend,
-        ) {
+        if let (GPR_SUCCESS, true, Some(set)) =
+            (rc, init.training.fixed_refits, capi.model_set_hssvd_backend)
+        {
             rc = unsafe { set(model, GPR_HSSVD_BACKEND_CHOLESKY) };
         }
         if rc != GPR_SUCCESS {
@@ -1009,6 +1054,8 @@ impl<O: Pes> GpCurvaturePes<O> {
             phase: Phase::Saddle,
             saddle,
             held: 0,
+            training_window: init.training.window,
+            fixed_refits: init.training.fixed_refits,
             rows_x: Vec::new(),
             rows_e: Vec::new(),
             rows_g: Vec::new(),
@@ -1497,10 +1544,10 @@ impl<O: Pes> GpCurvaturePes<O> {
             return self.retrain_all();
         }
         let total = self.rows_e.len();
-        let window = TRAINING_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
+        let window = self.training_window;
         let d = self.gp_dof;
         if let (true, 0, true, Some(append)) = (
-            FIXED_REFITS.load(std::sync::atomic::Ordering::Relaxed),
+            self.fixed_refits,
             window,
             self.fitted_rows > 0 && self.fitted_rows < total,
             self.capi.model_append_fixed_checked,
@@ -2764,6 +2811,8 @@ mod tests {
                 distances: None,
             },
             held: 0,
+            training_window: 0,
+            fixed_refits: false,
             rows_x: Vec::new(),
             rows_e,
             rows_g: Vec::new(),

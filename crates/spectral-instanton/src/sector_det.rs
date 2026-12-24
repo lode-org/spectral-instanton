@@ -892,7 +892,7 @@ fn precise(value: TwoFloat) -> f64 {
 }
 
 /// `ln |det A|` by partial-pivoted elimination without discarding low words.
-fn log_abs_det_precise(mut a: Vec<TwoFloat>, n: usize) -> Result<TwoFloat, SiError> {
+pub(crate) fn log_abs_det_precise(mut a: Vec<TwoFloat>, n: usize) -> Result<TwoFloat, SiError> {
     if a.len() != n * n {
         return Err(SiError::value(
             "the precise determinant matrix has the wrong shape",

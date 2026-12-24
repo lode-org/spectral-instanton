@@ -12,20 +12,7 @@
 //! the CPU backend.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-
-static GPU_OVERRIDE_ENABLED: AtomicBool = AtomicBool::new(true);
-
-/// Enable or disable implicit GPU offload (e.g. inside head-to-head CPU legs).
-pub fn set_gpu_enabled(enabled: bool) {
-    GPU_OVERRIDE_ENABLED.store(enabled, Ordering::Relaxed);
-}
-
-/// Returns `true` when implicit GPU offload is enabled by the caller.
-pub fn gpu_enabled() -> bool {
-    GPU_OVERRIDE_ENABLED.load(Ordering::Relaxed)
-}
 
 use libloading::Library;
 use ndarray::{Array1, Array2, ArrayView2};

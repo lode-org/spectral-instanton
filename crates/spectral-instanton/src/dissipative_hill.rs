@@ -101,51 +101,8 @@ impl OhmicRationalApproximant {
     }
 }
 
-/// Real digamma function `ψ(x) = Γ'(x) / Γ(x)` for `x > 0` accurate to `< 1e-15`.
-pub fn digamma_real(mut x: f64) -> f64 {
-    let mut acc = 0.0;
-    while x < 10.0 {
-        acc -= 1.0 / x;
-        x += 1.0;
-    }
-    let inv = 1.0 / x;
-    let inv2 = inv * inv;
-    acc + x.ln()
-        - 0.5 * inv
-        - inv2
-            * (1.0 / 12.0
-                - inv2 * (1.0 / 120.0 - inv2 * (1.0 / 252.0 - inv2 * (1.0 / 240.0 - inv2 / 132.0))))
-}
-
-/// Real part of digamma `Re ψ(z)` for complex `z = re + i im` with `re > 0`,
-/// accurate to `< 1e-14`.
-fn digamma_complex(mut re: f64, im: f64) -> (f64, f64) {
-    let (mut acc_re, mut acc_im) = (0.0, 0.0);
-    while re < 10.0 {
-        let denom = re * re + im * im;
-        acc_re -= re / denom;
-        acc_im += im / denom;
-        re += 1.0;
-    }
-    let r2 = re * re + im * im;
-    let ln_re = 0.5 * r2.ln();
-    let ln_im = im.atan2(re);
-    // z^{-1}, z^{-2}, z^{-4}, z^{-6}, z^{-8}
-    let cmul = |(a, b): (f64, f64), (c, d): (f64, f64)| (a * c - b * d, a * d + b * c);
-    let inv = (re / r2, -im / r2);
-    let inv2 = cmul(inv, inv);
-    let inv4 = cmul(inv2, inv2);
-    let inv6 = cmul(inv4, inv2);
-    let inv8 = cmul(inv4, inv4);
-    let series_re = -(1.0 / 12.0) * inv2.0 + (1.0 / 120.0) * inv4.0 - (1.0 / 252.0) * inv6.0
-        + (1.0 / 240.0) * inv8.0;
-    let series_im = -(1.0 / 12.0) * inv2.1 + (1.0 / 120.0) * inv4.1 - (1.0 / 252.0) * inv6.1
-        + (1.0 / 240.0) * inv8.1;
-    (
-        acc_re + ln_re - 0.5 * inv.0 + series_re,
-        acc_im + ln_im - 0.5 * inv.1 + series_im,
-    )
-}
+pub use crate::complex_special::digamma_real;
+use crate::complex_special::digamma_complex;
 
 /// Exact infinite sum `Σ_{k > m_cut} (a² k² + γ a k + ω_r²)⁻¹` for `a > 0, γ ≥ 0, ω_r² > 0`.
 pub fn dissipative_high_tail_sum(m_cut: usize, a: f64, gamma: f64, omega_r2: f64) -> f64 {

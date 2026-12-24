@@ -171,6 +171,8 @@ pub struct ChirpedPhaseSpaceKernel {
     /// Log marginal likelihood at the fitted hyperparameters.
     log_marginal: f64,
     ready: bool,
+    /// Use a GPU factor when one is available and the matrix is large enough.
+    gpu: bool,
 }
 
 impl ChirpedPhaseSpaceKernel {
@@ -209,7 +211,13 @@ impl ChirpedPhaseSpaceKernel {
             signal_variance: 1.0,
             log_marginal: f64::NEG_INFINITY,
             ready: false,
+            gpu: true,
         })
+    }
+
+    /// Choose whether [`Self::fit`] may factor the covariance on a GPU.
+    pub fn set_gpu(&mut self, enabled: bool) {
+        self.gpu = enabled;
     }
 
     /// Align the longitudinal lengthscale $\ell_\parallel$ with the unit
@@ -580,7 +588,7 @@ impl ChirpedPhaseSpaceKernel {
         }
 
         let ys: Vec<f64> = y.iter().zip(&scale).map(|(yi, si)| yi / si).collect();
-        let chol = cholesky_lower(&ks, n_total)?;
+        let chol = cholesky_lower(&ks, n_total, self.gpu)?;
         let alpha_s = cholesky_solve(&chol, &ys, n_total);
         let alpha: Vec<f64> = alpha_s.iter().zip(&scale).map(|(a, s)| a / s).collect();
 
@@ -1376,6 +1384,8 @@ pub struct ChirpedPathHessianKernel {
     /// Profiled elementwise signal variance `(d * d,)`.
     sigma2: Vec<f64>,
     ready: bool,
+    /// Use a GPU factor when one is available and the matrix is large enough.
+    gpu: bool,
 }
 
 impl ChirpedPathHessianKernel {
@@ -1397,6 +1407,7 @@ impl ChirpedPathHessianKernel {
             alpha: Vec::new(),
             sigma2: vec![0.0; d * d],
             ready: false,
+            gpu: true,
         })
     }
 
@@ -1529,7 +1540,7 @@ impl ChirpedPathHessianKernel {
                 continue;
             }
             let kern = self.design_matrix(ell);
-            let Ok(chol) = cholesky_lower(&kern, n) else {
+            let Ok(chol) = cholesky_lower(&kern, n, self.gpu) else {
                 continue;
             };
             let logdet: f64 = 2.0 * (0..n).map(|i| chol[i * n + i].ln()).sum::<f64>();
@@ -1555,7 +1566,7 @@ impl ChirpedPathHessianKernel {
         let n = self.n_samples();
         let d2 = self.d * self.d;
         let kern = self.design_matrix(ell);
-        let chol = cholesky_lower(&kern, n)?;
+        let chol = cholesky_lower(&kern, n, self.gpu)?;
         let mut alpha = vec![0.0; n * d2];
         let mut sigma2 = vec![0.0; d2];
         for col in 0..d2 {
@@ -1630,62 +1641,21 @@ impl ChirpedPathHessianKernel {
     }
 }
 
-fn cholesky_lower(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
+fn cholesky_lower(a: &[f64], n: usize, gpu: bool) -> Result<Vec<f64>, SiError> {
     if n == 0 {
         return Ok(Vec::new());
     }
-    if n >= crate::gpu::MIN_GPU_DENSE_ORDER
-        && crate::gpu::gpu_enabled()
-        && crate::gpu::gpu_available()
-    {
+    if gpu && n >= crate::gpu::MIN_GPU_DENSE_ORDER && crate::gpu::gpu_available() {
         if let Ok(l) = crate::gpu::gpu_cholesky_lower(a, n) {
             return Ok(l);
         }
     }
-    if n >= 64 {
-        if let Ok(n_i32) = i32::try_from(n) {
-            // Row-major symmetric A equals col-major A; col-major upper factor U
-            // (U^T U = A) read row-major is lower-triangular L = U^T (L L^T = A).
-            let mut buf = a.to_vec();
-            let mut info: i32 = 0;
-            unsafe {
-                lapack::dpotrf(b'U', n_i32, &mut buf, n_i32, &mut info);
-            }
-            if info == 0 {
-                for r in 0..n {
-                    for c in (r + 1)..n {
-                        buf[r * n + c] = 0.0;
-                    }
-                }
-                if buf.iter().all(|v| v.is_finite()) {
-                    return Ok(buf);
-                }
-            }
-            return Err(SiError::runtime(
-                "cholesky_lower: covariance matrix is not positive definite",
-            ));
-        }
-    }
-    let mut l = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = a[i * n + j];
-            for k in 0..j {
-                sum -= l[i * n + k] * l[j * n + k];
-            }
-            if i == j {
-                if !(sum.is_finite() && sum > 0.0) {
-                    return Err(SiError::runtime(
-                        "cholesky_lower: covariance matrix is not positive definite",
-                    ));
-                }
-                l[i * n + i] = sum.sqrt();
-            } else {
-                l[i * n + j] = sum / l[j * n + j];
-            }
-        }
-    }
-    Ok(l)
+    crate::spd_chol::lower(a, n).map_err(|refusal| {
+        SiError::runtime(format!(
+            "cholesky_lower: covariance matrix is not positive definite (pivot {:.3e} in column {})",
+            refusal.pivot, refusal.column
+        ))
+    })
 }
 
 fn cholesky_forward_subst(l: &[f64], b: &[f64], n: usize) -> Vec<f64> {

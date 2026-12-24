@@ -196,7 +196,7 @@ pub fn log_two_sinh(x: f64) -> Result<f64, SiError> {
             "a stable frequency did not give a positive sinh argument",
         ));
     }
-    let value = x + (-(-2.0 * x).exp_m1()).ln();
+    let value = rgsafemath_core::log_sinh_positive(x) + std::f64::consts::LN_2;
     if !value.is_finite() {
         return Err(SiError::runtime("ln(2 sinh) was not finite"));
     }

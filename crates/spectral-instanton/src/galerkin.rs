@@ -186,20 +186,11 @@ pub fn potential_integral<P: Pes>(
     Ok(s)
 }
 
-static RIGID_GENERATORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Whether the orbit's translations and rotations are treated as symmetries of
-/// the action and bordered out of the Newton system and the index. True for a
-/// free molecule; false for a mobile block anchored to a fixed environment,
-/// where those directions are ordinary coordinates with their own residuals.
-pub fn set_rigid_generators(enabled: bool) {
-    RIGID_GENERATORS.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn rigid_generators_enabled() -> bool {
-    RIGID_GENERATORS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
+/// Whether the orbit's translations and rotations are bordered out of the
+/// Newton system and the index. True for a free molecule. False for a mobile
+/// block anchored to a fixed environment, where those directions are ordinary
+/// coordinates with their own residuals. [`crate::OrbitOptions::rigid_generators`]
+/// carries the choice of a solve; this function takes the same choice.
 pub fn rigid_generators(
     coeff: &[f64],
     k_count: usize,
@@ -207,12 +198,13 @@ pub fn rigid_generators(
     masses: &[f64],
     m: usize,
     motion: crate::spectral::ExternalMotion,
+    enabled: bool,
 ) -> Result<(Vec<f64>, usize), SiError> {
     let d = masses.len();
     let n = k_count * d;
-    // The process flag is an extra opt-out. The frame is the molecule switch.
+    // The flag is an extra opt-out. The frame is the molecule switch.
     // A coordinate count divisible by three does not turn the projection on.
-    if !rigid_generators_enabled() {
+    if !enabled {
         return Ok((vec![], 0));
     }
     if matches!(motion, crate::spectral::ExternalMotion::Molecule { .. })
@@ -1408,6 +1400,42 @@ pub struct NewtonOut {
     pub residual: f64,
     /// One record per outer iteration, including a step the line search rejected.
     pub iterates: Vec<NewtonIterate>,
+    /// Cartesian Hessians of the last Jacobian this solve measured, or the
+    /// ones in [`ChordControls::carried`] when it measured none.
+    pub hessians: Option<MeasuredHessians>,
+}
+
+/// Cartesian Hessians measured for one bordered orbit Jacobian.
+///
+/// `columns` holds the unsymmetrised products at the `m + 1` half-period
+/// nodes, laid out as `[(t d + row) d + column]`.
+#[derive(Clone, Debug)]
+pub struct MeasuredHessians {
+    pub m: usize,
+    pub beta: f64,
+    pub k_count: usize,
+    pub coeff: Vec<f64>,
+    pub columns: Vec<f64>,
+}
+
+impl MeasuredHessians {
+    /// Whether these products were measured on this orbit. The comparison is bitwise.
+    pub fn matches(&self, coeff: &[f64], k_count: usize, beta: f64) -> bool {
+        self.k_count == k_count
+            && self.beta.to_bits() == beta.to_bits()
+            && self.coeff.len() == coeff.len()
+            && self
+                .coeff
+                .iter()
+                .zip(coeff)
+                .all(|(left, right)| left.to_bits() == right.to_bits())
+    }
+
+    fn fits_grid(&self, m: usize, d: usize, beta: f64) -> bool {
+        self.m == m
+            && self.columns.len() == (m + 1) * d * d
+            && self.beta.to_bits() == beta.to_bits()
+    }
 }
 
 /// `α ‖δc‖_∞`, `α ‖δc‖₂` and `α ‖M^{1/2} δc‖₂` of a coefficient correction
@@ -1925,9 +1953,33 @@ fn build_soft_scale<P: Pes>(
     })
 }
 
-/// Bunch-Kaufman factor of the bordered orbit Jacobian at `coeff`, and the
-/// count of its negative eigenvalues. The `rank` columns of `q` are the
-/// constraints.
+/// Inertia of a symmetric matrix whose sign is trusted only outside the
+/// backward error of the factorization.
+pub(crate) struct BorderedInertia {
+    pub factor: linalg::SymFactor,
+    /// Negative eigenvalues when [`Self::resolved`], otherwise a lower bound.
+    pub negative: usize,
+    /// True when every eigenvalue lies outside the backward-error radius.
+    pub resolved: bool,
+    /// Radius that contains every eigenvalue whose sign was not certified.
+    pub backward: f64,
+    /// Absolute value of the eigenvalue of least magnitude.
+    pub smallest_abs: f64,
+    /// True when `smallest_abs` is an eigenvalue of the solved matrix.
+    pub converged: bool,
+    pub unresolved: usize,
+    pub certified_negative: usize,
+    /// Infinity norm of the matrix.
+    pub norm_inf: f64,
+}
+
+/// Factor of the bordered orbit Jacobian at `coeff`. The `rank` columns of
+/// `q` are the constraints. The inertia comes from the symmetric eigensolver.
+/// A sign is counted only when the eigenvalue lies outside
+/// [`rgsaddle::eigensolve::relative_zero_tolerance`] of the largest entry,
+/// the same radius the dense determinant uses. A sign inside that radius is
+/// reported with `resolved` false rather than counted. The factor is the one
+/// later solves use.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn factor_bordered<P: Pes>(
     coeff: &[f64],
@@ -1939,12 +1991,61 @@ pub(crate) fn factor_bordered<P: Pes>(
     rank: usize,
     pes: &mut P,
     counter: &mut CallCounter,
-) -> Result<(linalg::SymFactor, usize), SiError> {
+) -> Result<(BorderedInertia, MeasuredHessians), SiError> {
     let d = masses.len();
     let width = k_count * d + rank;
-    let matrix = bordered_matrix(coeff, m, k_count, d, beta, masses, q, rank, pes, counter)?;
-    let (_, negative) = linalg::ldl_logabs_inertia(&matrix, width, 0.0)?;
-    Ok((linalg::factor_symmetric(&matrix, width)?, negative))
+    let (matrix, measured) =
+        bordered_matrix(coeff, m, k_count, d, beta, masses, q, rank, pes, counter)?;
+    Ok((symmetric_inertia(&matrix, width)?, measured))
+}
+
+/// Certify the inertia of a symmetric matrix stored row-major.
+pub(crate) fn symmetric_inertia(matrix: &[f64], width: usize) -> Result<BorderedInertia, SiError> {
+    let factor = linalg::factor_symmetric(matrix, width)?;
+    let mut norm_inf = 0.0_f64;
+    if width > 0 {
+        for row in matrix.chunks(width) {
+            let sum: f64 = row.iter().map(|value| value.abs()).sum();
+            norm_inf = norm_inf.max(sum);
+        }
+    }
+    // The same backward error the dense determinant uses: `scale * n * eps`,
+    // the first-order bound on an inner product of length `n`. An eigenvalue
+    // inside it has no sign.
+    let mut scale = 0.0_f64;
+    for value in matrix {
+        scale = scale.max(value.abs());
+    }
+    let backward = rgsaddle::eigensolve::relative_zero_tolerance(scale, width);
+    let evals = linalg::eigvalsh(matrix, width)?;
+    let mut negative = 0usize;
+    let mut unresolved = 0usize;
+    let mut smallest = f64::INFINITY;
+    for value in evals {
+        let magnitude = value.abs();
+        if magnitude < smallest {
+            smallest = magnitude;
+        }
+        if magnitude <= backward {
+            unresolved += 1;
+        } else if value < 0.0 {
+            negative += 1;
+        }
+    }
+    if !smallest.is_finite() {
+        smallest = 0.0;
+    }
+    Ok(BorderedInertia {
+        factor,
+        negative,
+        resolved: unresolved == 0,
+        backward,
+        smallest_abs: smallest,
+        converged: true,
+        unresolved,
+        certified_negative: negative,
+        norm_inf,
+    })
 }
 
 /// `Σ_t w_t cos(kθ_t) cos(lθ_t) C_t[a, b]` for every `k, l < k_count`, as a
@@ -1992,63 +2093,6 @@ fn cosine_pair_block(
     block
 }
 
-/// Cartesian Hessians of the latest bordered orbit Jacobian on this thread.
-struct OrbitHessians {
-    coeff: Vec<f64>,
-    k_count: usize,
-    beta: f64,
-    m: usize,
-    columns: Vec<f64>,
-}
-
-thread_local! {
-    static LATEST_ORBIT_HESSIANS: std::cell::RefCell<Option<OrbitHessians>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Forget the Hessians kept by the latest bordered orbit Jacobian.
-pub(crate) fn clear_orbit_hessians() {
-    LATEST_ORBIT_HESSIANS.with(|slot| slot.borrow_mut().take());
-}
-
-/// The Hessians the latest bordered orbit Jacobian measured, when that
-/// Jacobian was taken on exactly this orbit: `m` and the unsymmetrised
-/// products at the `m + 1` half-period nodes `τ_t = β t / (2m)`, laid out
-/// as `[(t d + row) d + column]`. Any other orbit, basis, or period gives
-/// `None`; the comparison is bitwise.
-pub(crate) fn latest_orbit_hessians(
-    coeff: &[f64],
-    k_count: usize,
-    beta: f64,
-) -> Option<(usize, Vec<f64>)> {
-    LATEST_ORBIT_HESSIANS.with(|slot| {
-        let slot = slot.borrow();
-        let kept = slot.as_ref()?;
-        let same = kept.k_count == k_count
-            && kept.beta.to_bits() == beta.to_bits()
-            && kept.coeff.len() == coeff.len()
-            && kept
-                .coeff
-                .iter()
-                .zip(coeff)
-                .all(|(a, b)| a.to_bits() == b.to_bits());
-        same.then(|| (kept.m, kept.columns.clone()))
-    })
-}
-
-/// The latest measured Hessians when they sit on the `m + 1` nodes of this
-/// grid at this period, whatever orbit they were measured on.
-fn carried_orbit_hessians(m: usize, d: usize, beta: f64) -> Option<Vec<f64>> {
-    LATEST_ORBIT_HESSIANS.with(|slot| {
-        let slot = slot.borrow();
-        let kept = slot.as_ref()?;
-        let fits = kept.m == m
-            && kept.columns.len() == (m + 1) * d * d
-            && kept.beta.to_bits() == beta.to_bits();
-        fits.then(|| kept.columns.clone())
-    })
-}
-
 /// Galerkin Jacobian from one directional product per cartesian direction,
 /// bordered with the rigid generators and factored once.
 fn bordered_matrix<P: Pes>(
@@ -2062,7 +2106,7 @@ fn bordered_matrix<P: Pes>(
     rank: usize,
     pes: &mut P,
     counter: &mut CallCounter,
-) -> Result<Vec<f64>, SiError> {
+) -> Result<(Vec<f64>, MeasuredHessians), SiError> {
     let (theta, _, _) = cc_grid(m, beta)?;
     let nodes = theta.len();
     let x = crate::dct::cc_synthesize(coeff, k_count, d, m)?;
@@ -2081,16 +2125,17 @@ fn bordered_matrix<P: Pes>(
             }
         }
     }
-    LATEST_ORBIT_HESSIANS.with(|slot| {
-        *slot.borrow_mut() = Some(OrbitHessians {
-            coeff: coeff.to_vec(),
-            k_count,
-            beta,
-            m,
-            columns: columns.clone(),
-        });
-    });
-    bordered_from_columns(&columns, m, k_count, d, beta, masses, q, rank)
+    let measured = MeasuredHessians {
+        m,
+        beta,
+        k_count,
+        coeff: coeff.to_vec(),
+        columns: columns.clone(),
+    };
+    Ok((
+        bordered_from_columns(&columns, m, k_count, d, beta, masses, q, rank)?,
+        measured,
+    ))
 }
 
 /// Bordered Galerkin Jacobian assembled from Hessians at the phase nodes.
@@ -2372,7 +2417,7 @@ pub fn bordered_negatives<P: Pes>(
 }
 
 /// Controls of [`newton_cc`] beside its tolerance and its quadrature.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ChordControls {
     /// Residual below which a step that does not lower it, or the step limit,
     /// ends the iteration at the current orbit: the residual has reached the
@@ -2392,6 +2437,25 @@ pub struct ChordControls {
     /// Assemble the first factor from the Hessians of the previous solve. See
     /// [`crate::OrbitOptions::carry_hessians`].
     pub carry: bool,
+    /// Border translations and rotations out of the residual and the index.
+    /// The default is on. See [`crate::OrbitOptions::rigid_generators`].
+    pub rigid: bool,
+    /// Hessians a previous measurement left for [`Self::carry`].
+    pub carried: Option<MeasuredHessians>,
+}
+
+impl Default for ChordControls {
+    fn default() -> Self {
+        Self {
+            floor: None,
+            chord_m: None,
+            residual: None,
+            secant: false,
+            carry: false,
+            rigid: true,
+            carried: None,
+        }
+    }
 }
 
 /// Where the Hessians of one Jacobian level come from. The number is the
@@ -2430,6 +2494,9 @@ struct CosineNewton<'a, P> {
     tol: f64,
     levels: Vec<Curvature>,
     secant: bool,
+    rigid: bool,
+    carried: Option<MeasuredHessians>,
+    measured: Option<MeasuredHessians>,
     pes: &'a mut P,
     counter: &'a mut CallCounter,
     iterates: Vec<NewtonIterate>,
@@ -2444,6 +2511,7 @@ impl<P: Pes> CosineNewton<'_, P> {
             self.masses,
             self.m,
             self.motion,
+            self.rigid,
         )?;
         let (r, norm) = projected_residual(
             residual,
@@ -2494,15 +2562,27 @@ impl<P: Pes> ChordProblem for CosineNewton<'_, P> {
         let (k_count, beta, masses) = (self.k_count, self.beta, self.masses);
         let (matrix, source) = match self.levels[level] {
             Curvature::Carried(m) => {
-                let Some(columns) = carried_orbit_hessians(m, d, beta) else {
+                let Some(kept) = self
+                    .carried
+                    .as_ref()
+                    .filter(|kept| kept.fits_grid(m, d, beta))
+                else {
                     return Ok(None);
                 };
-                let matrix =
-                    bordered_from_columns(&columns, m, k_count, d, beta, masses, &at.q, at.rank)?;
+                let matrix = bordered_from_columns(
+                    &kept.columns,
+                    m,
+                    k_count,
+                    d,
+                    beta,
+                    masses,
+                    &at.q,
+                    at.rank,
+                )?;
                 (matrix, JacobianSource::Carried)
             }
             Curvature::Measured(m) => {
-                let matrix = bordered_matrix(
+                let (matrix, measured) = bordered_matrix(
                     x,
                     m,
                     k_count,
@@ -2514,6 +2594,7 @@ impl<P: Pes> ChordProblem for CosineNewton<'_, P> {
                     self.pes,
                     self.counter,
                 )?;
+                self.measured = Some(measured);
                 (matrix, JacobianSource::Measured)
             }
         };
@@ -2662,6 +2743,8 @@ pub fn newton_cc<P: Pes>(
         residual,
         secant,
         carry,
+        rigid,
+        carried,
     } = controls;
     let chord_m = chord_m.unwrap_or(m);
     let mut levels = Vec::new();
@@ -2681,6 +2764,9 @@ pub fn newton_cc<P: Pes>(
         tol,
         levels,
         secant,
+        rigid,
+        carried,
+        measured: None,
         pes,
         counter,
         iterates: Vec::new(),
@@ -2714,6 +2800,7 @@ pub fn newton_cc<P: Pes>(
         coeff: solved.x,
         residual: solved.measure,
         iterates: problem.iterates,
+        hessians: problem.measured.or(problem.carried),
     })
 }
 
@@ -3700,6 +3787,7 @@ mod matvec_tests {
 
         let (carried, reused) = solve(ChordControls {
             carry: true,
+            carried: plain.hessians.clone(),
             ..Default::default()
         });
         assert_eq!(reused.hessian, 0);
@@ -3735,6 +3823,7 @@ mod matvec_tests {
             &mut unused,
         )
         .expect("Jacobian");
+        let (jacobian, _) = jacobian;
         let smallest = linalg::eigvalsh_values(&jacobian, n)
             .expect("spectrum")
             .iter()
@@ -4359,6 +4448,7 @@ mod matvec_tests {
                 &masses,
                 m,
                 crate::spectral::ExternalMotion::None,
+                true,
             )
             .expect("generators");
             assert_eq!(rank, 0, "d={d}");
@@ -4372,7 +4462,7 @@ mod matvec_tests {
     /// translations.
     #[test]
     fn a_fixed_cell_projects_nothing_and_a_mobile_cell_projects_translations() {
-        assert!(rigid_generators_enabled());
+        assert!(crate::OrbitOptions::default().rigid_generators);
         let mobile_atoms = 3usize;
         let d = mobile_atoms * 3;
         let coeff = vec![0.2; d];
@@ -4381,12 +4471,12 @@ mod matvec_tests {
         let anchored = crate::spectral::cell_motion(mobile_atoms + 4, mobile_atoms).expect("cell");
         assert_eq!(anchored, crate::spectral::ExternalMotion::None);
         let (_anchored_q, anchored_rank) =
-            rigid_generators(&coeff, 1, 1.0, &masses, m, anchored).expect("anchored");
+            rigid_generators(&coeff, 1, 1.0, &masses, m, anchored, true).expect("anchored");
         assert_eq!(anchored_rank, 0);
         let free = crate::spectral::cell_motion(mobile_atoms, mobile_atoms).expect("mobile");
         assert_eq!(free, crate::spectral::ExternalMotion::Periodic);
         let (_free_q, free_rank) =
-            rigid_generators(&coeff, 1, 1.0, &masses, m, free).expect("periodic");
+            rigid_generators(&coeff, 1, 1.0, &masses, m, free, true).expect("periodic");
         let translations = crate::spectral::rigid_modes(free, mobile_atoms).count();
         assert_eq!(free_rank, translations);
         let refused = rigid_generators(
@@ -4396,6 +4486,7 @@ mod matvec_tests {
             &[1.0, 1.0, 1.0, 1.0],
             m,
             crate::spectral::ExternalMotion::Molecule { linear: false },
+            true,
         );
         assert!(matches!(refused, Err(SiError::Value(_))));
         let (_none, none_rank) = rigid_generators(
@@ -4405,6 +4496,7 @@ mod matvec_tests {
             &[1.0, 1.0, 1.0, 1.0],
             m,
             crate::spectral::ExternalMotion::None,
+            true,
         )
         .expect("a fixed frame is not a molecule");
         assert_eq!(none_rank, 0);
@@ -4424,6 +4516,7 @@ mod matvec_tests {
                     &masses,
                     m,
                     crate::spectral::ExternalMotion::Molecule { linear: true },
+                    true,
                 )
                 .expect("generators");
                 assert_eq!(rank, 5, "atoms {atoms} bond {bond:?}");
@@ -4501,5 +4594,34 @@ mod matvec_tests {
             other => panic!("unexpected GMRES event {other:?}"),
         }
         assert!(sweeps.next().is_none());
+    }
+}
+
+#[cfg(test)]
+mod inertia_tests {
+    use super::symmetric_inertia;
+
+    #[test]
+    fn a_resolved_diagonal_keeps_its_negative_count() {
+        let matrix = vec![-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0];
+        let inertia = symmetric_inertia(&matrix, 3).expect("factor");
+        assert!(
+            inertia.resolved,
+            "negative {} backward {:e}",
+            inertia.negative, inertia.backward
+        );
+        assert_eq!(inertia.negative, 1);
+        assert!(inertia.smallest_abs > inertia.backward);
+    }
+
+    #[test]
+    fn an_eigenvalue_inside_the_backward_error_is_not_counted() {
+        let matrix = vec![-1.0, 0.0, 0.0, 0.0, 1.0e-18, 0.0, 0.0, 0.0, 2.0];
+        let inertia = symmetric_inertia(&matrix, 3).expect("factor");
+        assert!(
+            !inertia.resolved,
+            "a pivot inside rounding was counted: negative {} backward {:e} eigenvalue {:e}",
+            inertia.negative, inertia.backward, inertia.smallest_abs
+        );
     }
 }

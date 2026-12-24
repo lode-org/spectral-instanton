@@ -583,7 +583,10 @@ fn divided(coefficients: &[f64], root: f64) -> Vec<f64> {
     factor
 }
 
-/// Where `inside` turns from true to false between `from` and `to`.
+/// Where `inside` turns from true to false between `from` and `to`, after
+/// one hundred steps, returning the midpoint. It stays in this crate: the
+/// predicate search in the other crate returns the last point that holds
+/// and runs until the midpoint is no longer strictly inside.
 fn bisect(mut from: f64, mut to: f64, inside: impl Fn(f64) -> bool) -> f64 {
     for _ in 0..100 {
         let middle = 0.5 * (from + to);

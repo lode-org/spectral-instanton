@@ -2249,7 +2249,7 @@ mod tests {
             .expect("CBE 300 K cbe_ln_kappa");
         // The same rate without the Hessians of the orbit's Jacobian: every
         // node of the Hill grid is measured, as `spectral_kappa` does.
-        let measured = crate::cbe::uniform_ln_kappa_with_orbit(
+        let measured = crate::cbe::uniform_ln_kappa_dropping_hessians(
             &mut pes,
             &crate::ColdSystem {
                 masses: &crate::cbe::masses(),
@@ -2259,10 +2259,6 @@ mod tests {
                 periodic: false,
             },
             temp_pre_codata,
-            |_, _| {
-                crate::galerkin::clear_orbit_hessians();
-                Ok(())
-            },
         )
         .expect("CBE 300 K with every Hill Hessian measured");
         let ln_kappa = got.log_kappa;

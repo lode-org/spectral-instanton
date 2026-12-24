@@ -54,8 +54,8 @@ use spectral_instanton::{
     dealias_m, fluctuation_nq, hill_grid, imaginary_mode, kinetic_integrals, potential_integral,
     production_prefactor_with_limit, solve_orbit_with, surrogate_orbit, thermal_phase,
     vibrational_spectrum, AmplitudeRoot, CallCounter, CbePes, ColdGridMap, ColdOptions, ColdSystem,
-    CoupledWell, GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions, OrbitSeed, Pes,
-    PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError, KB_DEFAULT,
+    CoupledWell, GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions,
+    OrbitSeed, Pes, PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError, KB_DEFAULT,
 };
 
 fn arg(name: &str) -> Option<String> {
@@ -2578,6 +2578,7 @@ fn main() -> Result<(), SiError> {
             Path::new(&saddle),
             PrefactorLimit {
                 nodes_ceiling: hill_nodes_ceiling,
+                ..PrefactorLimit::default()
             },
         ) {
             Ok(()) => return Ok(()),
@@ -2614,8 +2615,8 @@ fn main() -> Result<(), SiError> {
     // larger of that floor and the analytic tolerance.
     let gradient_noise = parse_gradient_noise(arg("--gradient-noise").as_deref(), 2.0e-5)?;
     let hill_modes = arg("--hill-modes");
-    // Optional replacement for the process ln κ target, used by the Hill
-    // prefactor below. Absent, the analytic target stays in force.
+    // Optional tolerance of the log-determinant of the Hill prefactor below.
+    // Absent, its grid refines down to the rounding.
     let hill_tol: Option<f64> = match arg("--hill-tol") {
         Some(raw) => Some(
             raw.parse::<f64>()
@@ -2871,6 +2872,7 @@ fn main() -> Result<(), SiError> {
             motion,
             limit: PrefactorLimit {
                 nodes_ceiling: hill_nodes_ceiling,
+                ..PrefactorLimit::default()
             },
         };
         if let Err(err) = surrogate_ladder(
@@ -3092,9 +3094,6 @@ fn main() -> Result<(), SiError> {
     // Fixed-environment score: phase mode only, 2 sinh over the stable saddle modes.
     // ln kappa takes the adaptively certified full Hill prefactor.
     pes.set_phase(Phase::Hill);
-    if let Some(hill_tol) = hill_tol {
-        spectral_instanton::set_ln_kappa_target(Some(hill_tol))?;
-    }
     let (n_remove, nq) = cpmd_hill_controls(k, hill_modes.as_deref(), nq_max.as_deref())?;
     let produced = match production_prefactor_with_limit(
         &inst.coeff,
@@ -3105,6 +3104,7 @@ fn main() -> Result<(), SiError> {
         n_remove,
         PrefactorLimit {
             nodes_ceiling: hill_nodes_ceiling,
+            tolerance: hill_tol,
         },
     ) {
         Ok(produced) => produced,
@@ -3265,6 +3265,7 @@ mod ladder_ceiling_tests {
                 1,
                 PrefactorLimit {
                     nodes_ceiling: ceiling,
+                    ..PrefactorLimit::default()
                 },
             )
         };
@@ -3368,6 +3369,7 @@ mod shared_cbe_tests {
             &saddle,
             PrefactorLimit {
                 nodes_ceiling: Some(1),
+                ..PrefactorLimit::default()
             },
         )
         .expect_err("a one-node ceiling admits no doubled grid");

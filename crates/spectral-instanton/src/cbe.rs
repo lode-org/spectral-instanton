@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::counter::CallCounter;
 use crate::error::SiError;
-use crate::hill::{self, action_tolerance};
+use crate::hill;
 use crate::newton::NewtonIterate;
 use crate::orbit::{self, Instanton};
 use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse};
@@ -42,9 +42,10 @@ impl<T> PoisonTolerantMutex<T> {
 #[cfg(test)]
 pub(crate) static CBE_TEST_LOCK: PoisonTolerantMutex<()> = PoisonTolerantMutex::new(());
 
-/// Holds [`CBE_TEST_LOCK`] for a test that opens libcbe, whose `prepot()`
-/// common block is not re-entrant. The lock only serialises the library,
-/// so a panic in another holder does not invalidate it.
+/// Holds [`CBE_TEST_LOCK`] for a test that opens libcbe, of which a process
+/// may hold one handle, or that changes the BLAS thread count, which belongs
+/// to the whole process. The lock guards no data, so a panic in another
+/// holder does not invalidate it.
 #[cfg(test)]
 pub(crate) fn cbe_test_guard() -> std::sync::MutexGuard<'static, ()> {
     CBE_TEST_LOCK.lock().expect("CBE test lock")
@@ -899,6 +900,7 @@ pub fn spectral_kappa_from<P: Pes>(
         0,
         None,
         &orbit::OrbitOptions::default(),
+        &hill::HillOptions::default(),
     )
 }
 
@@ -915,7 +917,9 @@ pub fn spectral_kappa_seeded<P: Pes>(
     surrogate_passes: usize,
     tolerance: Option<f64>,
     options: &orbit::OrbitOptions,
+    hill: &hill::HillOptions,
 ) -> Result<CbeFactor, SiError> {
+    hill.check()?;
     let masses = masses();
     let mut counter = CallCounter::default();
     pes.set_phase(Phase::Saddle);
@@ -934,11 +938,11 @@ pub fn spectral_kappa_seeded<P: Pes>(
         rayleigh += component * slope;
     }
     let beta = 1.0 / (KB_DEFAULT * temperature);
-    let tol = tolerance.unwrap_or_else(action_tolerance);
+    let tol = tolerance.unwrap_or_else(|| hill.action_tolerance());
     pes.set_phase(Phase::Orbit);
     // The same cosine acceptance as the uniform route, so both routes give
     // the same orbit from the same saddle.
-    let options = orbit_options_for_spectrum(options, &spectrum);
+    let options = orbit_options_for_spectrum(options, &spectrum, hill);
     let orbit_seed = match seed {
         Some((coeff, k, t_from)) => orbit::OrbitSeed::OrbitAt {
             coeff,
@@ -1022,6 +1026,7 @@ pub fn spectral_kappa_seeded<P: Pes>(
             &mut counter,
             nq,
             Some((&inst.correction, tol)),
+            hill.logdet_tolerance(),
         ) {
             Ok(s) => break s,
             Err(SiError::Coarse(_)) => {
@@ -1154,6 +1159,7 @@ pub fn cbe_hill_grid<P: Pes>(
         &mut counter,
         nodes,
         None,
+        hill::logdet_tolerance(),
     )?;
     let hill_hvps = (nodes / 2 + 1) as u64 * masses.len() as u64;
     let hvps = saddle_hvps
@@ -1226,20 +1232,10 @@ pub(crate) fn uniform_ln_kappa_dropping_hessians<P: Pes>(
         0,
         None,
         &orbit::OrbitOptions::default(),
+        &hill::HillOptions::default(),
         |_, _| Ok(()),
         true,
     )
-}
-
-/// Process-wide switch for the two-grid cosine acceptance of the uniform
-/// route. On by default.
-static TWO_GRID_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Let [`uniform_ln_kappa_refined`] accept a cosine count by the second-order
-/// estimate of [`orbit::OrbitOptions::two_grid_curvature`] instead of solving
-/// again at twice the count.
-pub fn set_uniform_two_grid(enabled: bool) {
-    TWO_GRID_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// How often a uniform rate doubles its Hill grid when no cutoff fits below
@@ -1247,40 +1243,15 @@ pub fn set_uniform_two_grid(enabled: bool) {
 /// a Hessian that asks for more than this is not smooth along it.
 const HILL_GRID_DOUBLINGS: u32 = 3;
 
-/// Measure the refined route's fluctuation Hessians on coarser nested grids
-/// and interpolate them in the cosine basis of the orbit. Off by default.
-static HILL_INTERPOLATION: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Let [`uniform_ln_kappa_refined`] measure its fluctuation Hessians on an
-/// eighth, a quarter or half of its Hill grid when the Hill log-determinant
-/// interpolated from two nested grids agrees to a quarter of the ln κ target;
-/// otherwise it measures every node, as when this is off.
-pub fn set_hill_interpolation(enabled: bool) {
-    HILL_INTERPOLATION.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Take the fluctuation Hessians the final orbit index already measured
-/// instead of measuring those nodes again. On by default.
-static HILL_HESSIAN_REUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Let [`uniform_ln_kappa_refined`] reuse, in its Hill stage, the Cartesian
-/// Hessians the bordered Jacobian of the final orbit index measured on the
-/// same orbit. Those nodes lie on the Hill grid whenever twice the Galerkin
-/// node count divides it; the rest are measured as before. Turning this off
-/// measures every Hill node, as releases through 0.12.0 did.
-pub fn set_hill_hessian_reuse(enabled: bool) {
-    HILL_HESSIAN_REUSE.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Twice the largest saddle eigenvalue bounds the curvature along the orbit
-/// when the uniform two-grid switch is on. The switch off forces the bound off.
+/// when [`hill::HillOptions::two_grid`] is on. The switch off forces the bound off.
 fn orbit_options_for_spectrum(
     options: &orbit::OrbitOptions,
     spectrum: &[f64],
+    hill: &hill::HillOptions,
 ) -> orbit::OrbitOptions {
     let mut options = *options;
-    if TWO_GRID_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+    if hill.two_grid {
         let largest = spectrum
             .iter()
             .fold(0.0_f64, |acc, value| acc.max(value.abs()));
@@ -1307,12 +1278,14 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
         minimum_cosines,
         seed,
         &orbit::OrbitOptions::default(),
+        &hill::HillOptions::default(),
         observe,
     )
 }
 
 /// [`uniform_ln_kappa_refined`] with a choice of how its orbit solves spend
-/// their work.
+/// their work and of the Hill route.
+#[allow(clippy::too_many_arguments)]
 pub fn uniform_ln_kappa_refined_with<P: Pes>(
     pes: &mut P,
     system: &crate::ColdSystem<'_>,
@@ -1320,6 +1293,7 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
     minimum_cosines: usize,
     seed: Option<(&[f64], usize)>,
     options: &orbit::OrbitOptions,
+    hill: &hill::HillOptions,
     observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
 ) -> Result<CbeLnKappa, SiError> {
     rate_on_uniform_orbit(
@@ -1329,6 +1303,7 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
         minimum_cosines,
         seed,
         options,
+        hill,
         observe,
         false,
     )
@@ -1342,9 +1317,11 @@ fn rate_on_uniform_orbit<P: Pes>(
     minimum_cosines: usize,
     seed: Option<(&[f64], usize)>,
     options: &orbit::OrbitOptions,
+    hill: &hill::HillOptions,
     observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
     drop_hessians: bool,
 ) -> Result<CbeLnKappa, SiError> {
+    hill.check()?;
     if minimum_cosines > orbit::COSINE_LIMIT {
         return Err(SiError::value("requested orbit exceeds the cosine limit"));
     }
@@ -1400,13 +1377,13 @@ fn rate_on_uniform_orbit<P: Pes>(
         rayleigh += component * slope;
     }
     let beta = 1.0 / (KB_DEFAULT * temperature);
-    let tol = action_tolerance();
+    let tol = hill.action_tolerance();
     let log_2sinh = saddle_log_2sinh(&spectrum, beta)?;
     pes.set_phase(Phase::Orbit);
     // The two-grid acceptance needs a curvature bound along the orbit. The
     // saddle spectrum is the one at hand; the factor covers geometries whose
     // curvature exceeds it. The caller enables the test.
-    let options = orbit_options_for_spectrum(options, &spectrum);
+    let options = orbit_options_for_spectrum(options, &spectrum, hill);
     let frame = orbit::OrbitFrame { masses, motion };
     let correct = |coeff: &[f64], k: usize, pes: &mut P, counter: &mut CallCounter| {
         let floor = minimum_cosines.max(k);
@@ -1477,6 +1454,7 @@ fn rate_on_uniform_orbit<P: Pes>(
         inst,
         counter,
         pes,
+        hill,
     )
 }
 
@@ -1503,6 +1481,7 @@ fn uniform_rate_on_orbit<P: Pes>(
     inst: Instanton,
     mut counter: CallCounter,
     pes: &mut P,
+    hill: &hill::HillOptions,
 ) -> Result<CbeLnKappa, SiError> {
     let UniformSetting {
         masses,
@@ -1515,7 +1494,8 @@ fn uniform_rate_on_orbit<P: Pes>(
         ..
     } = *setting;
     let d = masses.len();
-    let tol = action_tolerance();
+    let tol = hill.action_tolerance();
+    let eta = hill.logdet_tolerance();
     pes.set_phase(Phase::Hill);
     // The mean-curvature kink keeps only the path-averaged eigenvalues, so it
     // misses the Fourier coupling of W(τ). The Hill matrix is that coupling.
@@ -1527,7 +1507,7 @@ fn uniform_rate_on_orbit<P: Pes>(
     let hill_start = std::time::Instant::now();
     let mut nq = hill_grid(&inst.coeff, inst.k_count, d, masses, beta, tol)?;
     let bordered = |w: &[f64], nq: usize| {
-        hill::hill_log_ratio_bordered(
+        hill::hill_log_ratio_bordered_tol(
             w,
             nq,
             d,
@@ -1538,12 +1518,13 @@ fn uniform_rate_on_orbit<P: Pes>(
             n_remove,
             None,
             true,
+            eta,
         )
     };
     // The bordered Jacobian of the final orbit index measured Hessians at
     // τ_t = β t / (2m) on this orbit. Node j of an n-point Hill grid sits at
     // β j / n, so it is one of those when 2m j is a multiple of n.
-    let kept = if HILL_HESSIAN_REUSE.load(std::sync::atomic::Ordering::Relaxed) {
+    let kept = if hill.hessian_reuse {
         inst.hessians.as_ref().and_then(|measured| {
             measured
                 .matches(&inst.coeff, inst.k_count, beta)
@@ -1602,8 +1583,8 @@ fn uniform_rate_on_orbit<P: Pes>(
     };
     // Nested grids n | nq: the Hessians of a grid are every (n/m)-th node of
     // the next finer one, so a refinement measures only the new midpoints.
-    let interpolate = HILL_INTERPOLATION.load(std::sync::atomic::Ordering::Relaxed) && nq >= 32;
-    let accept = 0.25 * hill::ln_kappa_target();
+    let interpolate = hill.interpolation && nq >= 32;
+    let accept = 0.25 * hill.target();
     let finest = nq << HILL_GRID_DOUBLINGS;
     let mut n = if interpolate { nq / 4 } else { nq };
     let half: Vec<usize> = (0..=n / 2).collect();
@@ -1876,6 +1857,7 @@ fn score_at<P: Pes>(
     counter: &mut CallCounter,
     nq: usize,
     correction: Option<(&[f64], f64)>,
+    eta: f64,
 ) -> Result<Scored, SiError> {
     let (kinetic, b_int) = spectral::kinetic_integrals(coeff, k_count, 18, beta, masses);
     let phase = spectral::thermal_phase(b_int)?;
@@ -1889,7 +1871,7 @@ fn score_at<P: Pes>(
     let action = sum * (beta / nq as f64) + kinetic;
     let info = ts_from_spectrum(x_ts, spectrum, masses, beta)?;
     let log_rot = rotational_piece(&x, nq, masses, x_ts)?;
-    let h = hill::hill_log_ratio_bordered(
+    let h = hill::hill_log_ratio_bordered_tol(
         &w,
         nq,
         18,
@@ -1900,6 +1882,7 @@ fn score_at<P: Pes>(
         HILL_REMOVE,
         None,
         true,
+        eta,
     )?;
     if h.n_negative_kept != 1 {
         return Err(SiError::index(1, h.n_negative_kept));
@@ -1945,6 +1928,7 @@ fn score_at<P: Pes>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hill::action_tolerance;
     use crate::pes::Pes;
 
     #[test]
@@ -2172,9 +2156,8 @@ mod tests {
 
     #[test]
     fn a_hill_grid_that_resolves_no_cutoff_is_refined_in_place() {
-        // The products counted below need the reuse of the index's Hessians,
-        // which two tests under this lock switch off for the whole process.
-        let _serial = cbe_test_guard();
+        // The products counted below are those of the default Hill route,
+        // which reuses the index Hessians.
         let masses = crate::doublewell::coupled_masses();
         let d = masses.len();
         let system = crate::ColdSystem {
@@ -2306,7 +2289,14 @@ mod tests {
                 newton: Vec::new(),
                 hessians: Some(hessians),
             };
-            uniform_rate_on_orbit(&setting, inst, CallCounter::default(), pes).expect("rate")
+            uniform_rate_on_orbit(
+                &setting,
+                inst,
+                CallCounter::default(),
+                pes,
+                &hill::HillOptions::default(),
+            )
+            .expect("rate")
         };
         let (k, fine) = (published.k_count, 2 * published.k_count);
         let mut start = published.coeff.clone();
@@ -2688,7 +2678,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "cold 18-DOF CBE solve at 50 K takes about 38 minutes under CBE_TEST_LOCK"]
+    #[ignore = "cold 18-DOF CBE solve at 50 K takes about 38 minutes"]
     fn shared_50_kelvin_orbit_load_bears_the_public_index_gates() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let (mut pes, saddle, energy) = physical_cbe();
@@ -2775,7 +2765,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "cold 18-DOF CBE solve at 40 K takes about 28 minutes under CBE_TEST_LOCK"]
+    #[ignore = "cold 18-DOF CBE solve at 40 K takes about 28 minutes"]
     fn cbe_ln_kappa_refuses_the_40_kelvin_collinear_orbit() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let (mut pes, saddle, energy) = physical_cbe();
@@ -2818,6 +2808,7 @@ mod tests {
         energy: f64,
         temperature: f64,
         options: &orbit::OrbitOptions,
+        hill: &hill::HillOptions,
     ) -> Result<CbeLnKappa, SiError> {
         uniform_ln_kappa_refined_with(
             pes,
@@ -2832,6 +2823,7 @@ mod tests {
             0,
             None,
             options,
+            hill,
             |_, _| Ok(()),
         )
     }
@@ -2850,8 +2842,15 @@ mod tests {
             root_predictor: true,
             ..Default::default()
         };
-        let rooted =
-            cbe_ln_kappa_with(&mut pes, &saddle, energy, temperature, &options).expect("rooted");
+        let rooted = cbe_ln_kappa_with(
+            &mut pes,
+            &saddle,
+            energy,
+            temperature,
+            &options,
+            &hill::HillOptions::default(),
+        )
+        .expect("rooted");
         let cost = |row: &CbeLnKappa| row.forces + 2 * row.hvps;
         eprintln!(
             "150 K gradient equivalents: beta-linear {} root {}; ln kappa {:.12} {:.12}",
@@ -2885,8 +2884,15 @@ mod tests {
             carry_hessians: true,
             ..Default::default()
         };
-        let carried =
-            cbe_ln_kappa_with(&mut pes, &saddle, energy, temperature, &options).expect("carried");
+        let carried = cbe_ln_kappa_with(
+            &mut pes,
+            &saddle,
+            energy,
+            temperature,
+            &options,
+            &hill::HillOptions::default(),
+        )
+        .expect("carried");
         let cost = |row: &CbeLnKappa| row.forces + 2 * row.hvps;
         eprintln!(
             "150 K gradient equivalents: measured {} carried {}; ln kappa {:.12} {:.12}",
@@ -2914,13 +2920,27 @@ mod tests {
     #[cfg(feature = "cbe-surface")]
     fn the_refined_saddle_orbit_shares_33_hessians_with_the_300_kelvin_hill_grid() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
-        let _restore = HillReuseScope;
         let (mut pes, saddle, energy) = physical_cbe();
         let temperature = spectral::pre_codata_kelvin(300.0);
-        set_hill_hessian_reuse(false);
-        let measured = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("measured");
-        set_hill_hessian_reuse(true);
-        let reused = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("reused");
+        let orbit = orbit::OrbitOptions::default();
+        let measured = cbe_ln_kappa_with(
+            &mut pes,
+            &saddle,
+            energy,
+            temperature,
+            &orbit,
+            &hill::HillOptions::default().with_hessian_reuse(false),
+        )
+        .expect("measured");
+        let reused = cbe_ln_kappa_with(
+            &mut pes,
+            &saddle,
+            energy,
+            temperature,
+            &orbit,
+            &hill::HillOptions::default(),
+        )
+        .expect("reused");
         assert_eq!(saddle.len(), 18);
         assert_eq!(reused.k_count, 16);
         assert_eq!(reused.nodes, 128);
@@ -2938,15 +2958,6 @@ mod tests {
         assert!(shift < 1e-10, "ln kappa moved by {shift:e}");
     }
 
-    /// Restores the Hill Hessian reuse on drop.
-    struct HillReuseScope;
-
-    impl Drop for HillReuseScope {
-        fn drop(&mut self) {
-            set_hill_hessian_reuse(true);
-        }
-    }
-
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
@@ -2954,13 +2965,27 @@ mod tests {
     )]
     fn the_hill_stage_reuses_the_final_index_hessians_at_150_kelvin() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
-        let _restore = HillReuseScope;
         let (mut pes, saddle, energy) = physical_cbe();
         let temperature = spectral::pre_codata_kelvin(150.0);
-        set_hill_hessian_reuse(false);
-        let measured = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("measured");
-        set_hill_hessian_reuse(true);
-        let reused = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("reused");
+        let orbit = orbit::OrbitOptions::default();
+        let measured = cbe_ln_kappa_with(
+            &mut pes,
+            &saddle,
+            energy,
+            temperature,
+            &orbit,
+            &hill::HillOptions::default().with_hessian_reuse(false),
+        )
+        .expect("measured");
+        let reused = cbe_ln_kappa_with(
+            &mut pes,
+            &saddle,
+            energy,
+            temperature,
+            &orbit,
+            &hill::HillOptions::default(),
+        )
+        .expect("reused");
         // The final index takes its Jacobian at 2k + 1 half-period nodes,
         // every other distinct node of the Hill grid.
         let d = saddle.len() as u64;
@@ -3919,9 +3944,12 @@ mod tests {
             },
             ..Default::default()
         };
-        if let Ok(target) = std::env::var("SI_PROFILE_TARGET") {
-            hill::set_ln_kappa_target(Some(target.parse().expect("target"))).expect("target");
-        }
+        let target = std::env::var("SI_PROFILE_TARGET")
+            .ok()
+            .map(|target| target.parse().expect("target"));
+        let hill_base = hill::HillOptions::default()
+            .with_ln_kappa_target(target)
+            .expect("target");
         let factors: Vec<f64> = std::env::var("SI_PROFILE_RUNG_FACTORS")
             .ok()
             .map(|v| v.split(',').map(|f| f.parse().expect("factor")).collect())
@@ -3960,8 +3988,7 @@ mod tests {
                 rung_factor: rung,
                 ..shared
             };
-            set_uniform_two_grid(two_grid);
-            set_hill_interpolation(interp);
+            let hill = hill_base.with_two_grid(two_grid).with_interpolation(interp);
             for &(t, reference) in &cases {
                 if std::env::var("SI_PROFILE_BRACKET").is_ok() {
                     // The bracket of the cubic (a - 14/5)^3 on [1, 3].
@@ -3971,7 +3998,8 @@ mod tests {
                     options.amplitude_bracket = None;
                 }
                 let start = std::time::Instant::now();
-                let got = cbe_ln_kappa_with(&mut pes, &saddle, energy, t * kb_ratio, &options);
+                let got =
+                    cbe_ln_kappa_with(&mut pes, &saddle, energy, t * kb_ratio, &options, &hill);
                 let wall = start.elapsed().as_secs_f64();
                 if let Ok(r) = &got {
                     if std::env::var("SI_PROFILE_NEWTON").is_ok() {
@@ -4009,7 +4037,5 @@ mod tests {
                 }
             }
         }
-        set_uniform_two_grid(true);
-        set_hill_interpolation(false);
     }
 }

@@ -33,36 +33,106 @@ pub const LN_KAPPA_TARGET: f64 = 1e-7;
 pub const LN_KAPPA_CERTIFICATION_BAR: f64 = 1e-4;
 const PI: f64 = std::f64::consts::PI;
 
-/// Bits of a process-wide `ln κ` target that replaces [`LN_KAPPA_TARGET`],
-/// or zero for none. Set with [`set_ln_kappa_target`].
-static LN_KAPPA_TARGET_OVERRIDE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Replace [`LN_KAPPA_TARGET`] for [`logdet_tolerance`] and
-/// [`action_tolerance`] in this process, or restore it with `None`.
+/// Choices of one Hill-route solve. Two solves that share a process each keep
+/// the choices they were given.
 ///
-/// A comparison at a matched rate error sets the target the other methods
-/// reach. The certification bar and the constant stay unchanged.
-pub fn set_ln_kappa_target(target: Option<f64>) -> Result<(), SiError> {
-    let bits = match target {
-        None => 0,
-        Some(value) if value.is_finite() && value > 0.0 => value.to_bits(),
-        Some(_) => {
-            return Err(SiError::value(
-                "the ln kappa target must be finite and positive",
-            ))
-        }
-    };
-    LN_KAPPA_TARGET_OVERRIDE.store(bits, std::sync::atomic::Ordering::Relaxed);
-    Ok(())
+/// The defaults are the values the former process switches stored: two-grid
+/// acceptance on, interpolation of the fluctuation Hessians off, reuse of the
+/// index Hessians on, and [`LN_KAPPA_TARGET`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct HillOptions {
+    /// Accept a cosine count by the second-order estimate of
+    /// [`crate::orbit::OrbitOptions::two_grid_curvature`] instead of solving
+    /// again at twice the count.
+    pub two_grid: bool,
+    /// Measure the fluctuation Hessians on nested coarser grids and interpolate
+    /// them in the cosine basis of the orbit.
+    pub interpolation: bool,
+    /// Reuse the Cartesian Hessians the bordered Jacobian of the final orbit
+    /// index measured, instead of measuring those nodes again.
+    pub hessian_reuse: bool,
+    /// `ln κ` target of this solve. `None` selects [`LN_KAPPA_TARGET`].
+    pub ln_kappa_target: Option<f64>,
 }
 
-/// The `ln κ` target in force: [`LN_KAPPA_TARGET`] unless overridden.
-pub fn ln_kappa_target() -> f64 {
-    match LN_KAPPA_TARGET_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => LN_KAPPA_TARGET,
-        bits => f64::from_bits(bits),
+impl Default for HillOptions {
+    fn default() -> Self {
+        Self {
+            two_grid: true,
+            interpolation: false,
+            hessian_reuse: true,
+            ln_kappa_target: None,
+        }
     }
+}
+
+impl HillOptions {
+    /// Accept the cosine count by the two-grid estimate when `enabled` is set.
+    pub fn with_two_grid(mut self, enabled: bool) -> Self {
+        self.two_grid = enabled;
+        self
+    }
+
+    /// Interpolate fluctuation Hessians from nested grids when `enabled` is set.
+    pub fn with_interpolation(mut self, enabled: bool) -> Self {
+        self.interpolation = enabled;
+        self
+    }
+
+    /// Reuse the index Hessians in the Hill stage when `enabled` is set.
+    pub fn with_hessian_reuse(mut self, enabled: bool) -> Self {
+        self.hessian_reuse = enabled;
+        self
+    }
+
+    /// Set this solve's `ln κ` target. `None` keeps [`LN_KAPPA_TARGET`].
+    ///
+    /// # Errors
+    ///
+    /// A target that is not finite and positive.
+    pub fn with_ln_kappa_target(mut self, target: Option<f64>) -> Result<Self, SiError> {
+        self.ln_kappa_target = target;
+        self.check()?;
+        Ok(self)
+    }
+
+    /// Refuse a target that is not finite and positive.
+    ///
+    /// # Errors
+    ///
+    /// The message is `the ln kappa target must be finite and positive`.
+    pub fn check(self) -> Result<(), SiError> {
+        match self.ln_kappa_target {
+            None => Ok(()),
+            Some(value) if value.is_finite() && value > 0.0 => Ok(()),
+            Some(_) => Err(SiError::value(
+                "the ln kappa target must be finite and positive",
+            )),
+        }
+    }
+
+    /// The `ln κ` target of this solve.
+    pub fn target(self) -> f64 {
+        self.ln_kappa_target.unwrap_or(LN_KAPPA_TARGET)
+    }
+
+    /// Log-determinant tolerance of this solve: the target itself.
+    pub fn logdet_tolerance(self) -> f64 {
+        self.target()
+    }
+
+    /// Orbit allowance of this solve: half the target.
+    pub fn action_tolerance(self) -> f64 {
+        0.5 * self.target()
+    }
+}
+
+/// The library `ln κ` target, [`LN_KAPPA_TARGET`].
+///
+/// A solve that carries [`HillOptions`] uses that value instead.
+pub fn ln_kappa_target() -> f64 {
+    LN_KAPPA_TARGET
 }
 
 pub fn logdet_tolerance() -> f64 {
@@ -1296,11 +1366,14 @@ fn coupling_logdet_tail(
     modes: usize,
     nmax: Option<usize>,
     j_cut: Option<usize>,
+    eta: f64,
 ) -> Result<f64, SiError> {
     let d = omega.len();
+    // An omitted lag uses the tolerance of this solve. The library constant
+    // would ignore a caller that asked for a different target.
     let nmax = match nmax {
         Some(n) => n,
-        None => fourier_vertex_nmax(hat, nq, beta, logdet_tolerance(), omega, rot)?,
+        None => fourier_vertex_nmax(hat, nq, beta, eta, omega, rot)?,
     };
     let mut acc = 0.0;
     for n in 1..=nmax {
@@ -2301,6 +2374,36 @@ pub fn hill_log_ratio_bordered(
     modes: Option<usize>,
     coupling_tail: bool,
 ) -> Result<HillRatio, SiError> {
+    hill_log_ratio_bordered_tol(
+        w_samples,
+        nq,
+        d,
+        beta,
+        coeff,
+        k_count,
+        masses,
+        n_remove,
+        modes,
+        coupling_tail,
+        logdet_tolerance(),
+    )
+}
+
+/// [`hill_log_ratio_bordered`] with the log-determinant tolerance of one solve.
+#[allow(clippy::too_many_arguments)]
+pub fn hill_log_ratio_bordered_tol(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    n_remove: usize,
+    modes: Option<usize>,
+    coupling_tail: bool,
+    eta: f64,
+) -> Result<HillRatio, SiError> {
     hill_log_ratio_tol_impl::<1>(
         w_samples,
         nq,
@@ -2309,7 +2412,7 @@ pub fn hill_log_ratio_bordered(
         n_remove,
         modes,
         coupling_tail,
-        logdet_tolerance(),
+        eta,
         Some((coeff, k_count, masses)),
     )
 }
@@ -2779,8 +2882,17 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
             power_sum += frobenius_sq_c(blk_c(tail_hat, n, dt));
         }
         let j_cut = matsubara_j_cut(beta, power_sum, eta);
-        coupling =
-            coupling_logdet_tail(tail_hat, nq, &omega, &rot, beta, modes, None, Some(j_cut))?;
+        coupling = coupling_logdet_tail(
+            tail_hat,
+            nq,
+            &omega,
+            &rot,
+            beta,
+            modes,
+            None,
+            Some(j_cut),
+            eta,
+        )?;
         if let Some(sel) = &selection {
             // This cutoff is accepted with the power tail and both remainders under
             // tolerance.
@@ -3510,8 +3622,17 @@ pub(crate) fn hill_harmonic_tail_from_fourier(
     for i in 0..d * d {
         acc0 += delta_mean_rot[i].norm_sqr() * ext0[i];
     }
-    let coupling_nonzero =
-        coupling_logdet_tail(hat, nq, &ref_omega, &rot, beta, modes, None, Some(j_cut))?;
+    let coupling_nonzero = coupling_logdet_tail(
+        hat,
+        nq,
+        &ref_omega,
+        &rot,
+        beta,
+        modes,
+        None,
+        Some(j_cut),
+        eta,
+    )?;
     let coupling_tail = -0.5 * acc0 + coupling_nonzero;
 
     let (_, v_nmax, _) = vertex_shell(hat, nq, d);
@@ -3617,6 +3738,7 @@ pub fn hill_log_ratio_local_harmonic(
         modes,
         None,
         Some(j_cut),
+        logdet_tolerance(),
     )?;
     // Subtract `-0.5 * sum_{n!=0} ||W_hat_n||_F^2 * 2 sum_{k>M} 1/nu_k^4` already inside `local_tail`.
     if j_cut <= modes {
@@ -4990,10 +5112,21 @@ fn fourier_vertex_soft_positive_survives_large_stiff_bin() {
     }
     let n = fourier_vertex_nmax(&hat, nq, beta, LN_KAPPA_TARGET, &omega, &rot)
         .expect("valid Fourier inputs");
-    let omitted = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 2, None, None)
-        .expect("valid auto coupling");
-    let forced = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 2, Some(17), None)
-        .expect("valid reference coupling");
+    let omitted =
+        coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 2, None, None, LN_KAPPA_TARGET)
+            .expect("valid auto coupling");
+    let forced = coupling_logdet_tail(
+        &hat,
+        nq,
+        &omega,
+        &rot,
+        beta,
+        2,
+        Some(17),
+        None,
+        LN_KAPPA_TARGET,
+    )
+    .expect("valid reference coupling");
     let raw_gap = (omitted - forced).abs() * 0.5;
     eprintln!("vertex cutoff = {n}; raw coupling error = {raw_gap:.17e}");
     assert!(n >= 17 && raw_gap <= LN_KAPPA_TARGET);
@@ -5018,10 +5151,30 @@ fn fourier_vertex_does_not_price_lag_17_as_lag_2() {
     assert!(omitted_bubble_bound(power, 17, beta, omega[1]) < LN_KAPPA_TARGET);
     let n = fourier_vertex_nmax(&hat, nq, beta, LN_KAPPA_TARGET, &omega, &rot)
         .expect("valid Fourier inputs");
-    let short = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 2, Some(n), None)
-        .expect("valid short coupling");
-    let long = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 2, Some(17), None)
-        .expect("valid long coupling");
+    let short = coupling_logdet_tail(
+        &hat,
+        nq,
+        &omega,
+        &rot,
+        beta,
+        2,
+        Some(n),
+        None,
+        LN_KAPPA_TARGET,
+    )
+    .expect("valid short coupling");
+    let long = coupling_logdet_tail(
+        &hat,
+        nq,
+        &omega,
+        &rot,
+        beta,
+        2,
+        Some(17),
+        None,
+        LN_KAPPA_TARGET,
+    )
+    .expect("valid long coupling");
     let raw_gap = (short - long).abs() * 0.5;
     eprintln!("lag-weighted vertex cutoff = {n}; raw coupling error = {raw_gap:.17e}");
     assert!(n == 1 && raw_gap > 0.0 && raw_gap <= LN_KAPPA_TARGET);
@@ -5474,8 +5627,18 @@ mod coalescing_and_translation_tail_tests {
         let tail: f64 = omega.iter().map(|&om| sinh_tail(om, beta, 8)).sum();
         let (_, shell, _) = vertex_shell(&hat, nq, d);
         let every_lag = Some(nq / 2 - 1);
-        let coupling = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 8, every_lag, None)
-            .expect("pair sums")
+        let coupling = coupling_logdet_tail(
+            &hat,
+            nq,
+            &omega,
+            &rot,
+            beta,
+            8,
+            every_lag,
+            None,
+            logdet_tolerance(),
+        )
+        .expect("pair sums")
             + third_order(&hat, nq, &omega, &rot, beta, 8, shell);
         assert!(
             (red_clean.tail - tail).abs() < 1.0e-12,

@@ -16,6 +16,7 @@ mod output;
 mod predissociation;
 mod published;
 mod surfaces;
+mod symmetry;
 
 type BenchError = Box<dyn std::error::Error + Send + Sync>;
 

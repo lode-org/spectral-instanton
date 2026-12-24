@@ -267,10 +267,10 @@ fn too_coarse(error: f64, curvature_change: f64) -> SiError {
 }
 
 /// A finer path that does not exist or is refused leaves the stored one without an
-/// error.
+/// error. An eigenvalue inside its rounding error is no matter of the elements.
 fn or_too_coarse<T>(finer: Result<T, SiError>) -> Result<T, SiError> {
     finer.map_err(|error| match error {
-        SiError::Golden(_) | SiError::Dtn(_) => too_coarse(f64::INFINITY, f64::INFINITY),
+        SiError::Golden(_) => too_coarse(f64::INFINITY, f64::INFINITY),
         other => other,
     })
 }

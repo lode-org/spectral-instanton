@@ -43,7 +43,9 @@ python3 ../../scripts/make_gpridge_abi_figure.py \
   ../../docs/measurements/gpridge-abi-126.tsv \
   ../../docs/_static/figures
 
-# Run all unit and live libgpridge.so tests
-cargo test --locked --release --features gpridge gpridge::tests
-cargo test --locked --release --features gpridge gpridge::tests -- --ignored
+# Run the tests that need no library, and then those that call libgpridge.so
+cargo test --locked --release --features gpridge --lib -- gpridge gp_local::
+cargo test --locked --release --features gpridge --lib -- gpridge gp_local:: --ignored --skip cbe
 #+end_src
+
+The skipped test needs the H + CH4 surface, that is =--features cbe-surface=.

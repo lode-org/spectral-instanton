@@ -62,7 +62,7 @@ use mesh::{
     PanelMesh,
 };
 use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
-use partition::{log_unnormalized_rate, reactant_factor, ReactantFactor};
+use partition::{log_unnormalized_rate, reactant_factor, rigid_force, ReactantFactor};
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 use refine::Tube;
 
@@ -97,7 +97,8 @@ pub struct LobattoGoldenOptions {
     pub newton_tolerance: f64,
     pub max_iterations: usize,
     /// The coordinates are Cartesian and the surfaces do not change under
-    /// translations and rotations.
+    /// translations and rotations. Surfaces that do are refused, see
+    /// [`LobattoGoldenOrbit::rigid_force`].
     pub free_cartesian: bool,
     /// Electronic degeneracy `g_R` of the reactant state.
     pub spin_degeneracy_reactant: f64,
@@ -270,6 +271,7 @@ pub struct LobattoGoldenOrbit {
     period: f64,
     mesh: PanelMesh,
     samples: OrbitSamples,
+    rigid_force: Option<f64>,
 }
 
 impl LobattoGoldenOrbit {
@@ -314,6 +316,17 @@ impl LobattoGoldenOrbit {
         self.tolerance
     }
 
+    /// Largest component of the rigid part of the gradient along the path, over the
+    /// largest component of the gradient there. `None` for a path without
+    /// [`LobattoGoldenOptions::free_cartesian`].
+    ///
+    /// A net force and a net torque make it, for example those of an integration grid. It
+    /// is not in [`Self::residual`]. More than 0.01 is refused, because such a molecule is
+    /// not free.
+    pub fn rigid_force(&self) -> Option<f64> {
+        self.rigid_force
+    }
+
     /// Newton iterations, or passes on a fit.
     pub fn iterations(&self) -> usize {
         self.iterations
@@ -352,18 +365,24 @@ impl LobattoGoldenOrbit {
         energy_error * (square(0) + square(1)).sqrt()
     }
 
-    /// Orbit of a converged path, or the refusal of one that is not.
+    /// Orbit of a converged path, or the refusal of one that is not. `free` is
+    /// [`LobattoGoldenOptions::free_cartesian`].
     fn new<R, P>(
         pair: &DiabaticPair<R, P>,
         mesh: PanelMesh,
         z: Vec<f64>,
         path: StationaryPath<OrbitSamples>,
         calls: SurfaceCalls,
+        free: bool,
     ) -> Result<Self, SiError> {
         if !path.converged() {
             return Err(path.refusal());
         }
+        let rigid_force = free
+            .then(|| rigid_force_along(&path.samples, &pair.masses))
+            .transpose()?;
         Ok(Self {
+            rigid_force,
             action: path.action,
             residual: path.residual,
             tolerance: path.tolerance,
@@ -387,15 +406,20 @@ impl LobattoGoldenOrbit {
             .fold(0.0, |largest, value| largest.max(value.abs()))
     }
 
-    /// Refuse a pair that the path was not found on.
+    /// Refuse a pair that the path was not found on, and with `free` a path of surfaces
+    /// that hold the molecule.
     ///
     /// Each surface is asked for the energy and the gradient at the two ends of its
     /// panel, in the phase it is in.
     fn require_pair<R: Pes, P: Pes>(
         &self,
         pair: &mut DiabaticPair<R, P>,
+        free: bool,
         calls: &mut SurfaceCalls,
     ) -> Result<(), SiError> {
+        if free && self.rigid_force.is_none() {
+            rigid_force_along(&self.samples, &self.masses)?;
+        }
         if pair.masses != self.masses || (pair.period, pair.hbar) != (self.period, self.hbar) {
             return Err(SiError::value(
                 "the path belongs to a pair with other masses, another period or another hbar",
@@ -430,11 +454,20 @@ impl LobattoGoldenOrbit {
     }
 }
 
+/// [`rigid_force`] of a sampled path.
+fn rigid_force_along(samples: &OrbitSamples, masses: &[f64]) -> Result<f64, SiError> {
+    let surfaces = samples.each_ref();
+    rigid_force(
+        surfaces.map(|panel| (&panel.x[..], &panel.gradient[..])),
+        masses,
+    )
+}
+
 /// Estimated error of `ln k` in parts that are added.
 ///
-/// They are estimates and not bounds. The surfaces are interpolated between the
-/// quadrature nodes of the path, so a change of a Hessian that is narrower than the
-/// distance of the nodes is not seen.
+/// Except for [`Self::rounding`] they are estimates and not bounds. The surfaces are
+/// interpolated between the quadrature nodes of the path, so a change of a Hessian that
+/// is narrower than the distance of the nodes is not seen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct LogRateError {
@@ -446,6 +479,10 @@ pub struct LogRateError {
     /// Elements of the determinant. It is compared with those of two and of four more
     /// degrees, which take the Hessians between the nodes of the path.
     pub determinant: f64,
+    /// Rounding of the determinant and of `Z_R`, as a bound of first order. It is large
+    /// for a mode whose frequency is close to zero, and in the inverted regime for a stiff
+    /// mode that is the same on both surfaces.
+    pub rounding: f64,
     /// Hessians between the points where they are known. It is zero with
     /// [`HessianSource::Surface`] and the change of `ln k` in the last refinement of
     /// [`lobatto_golden_rule_path_rate`]. It is `None` with Hessians from a fit and with
@@ -460,7 +497,7 @@ pub struct LogRateError {
 impl LogRateError {
     /// Sum of the parts, or `None` when one of them is not known.
     pub fn total(&self) -> Option<f64> {
-        Some(self.path + self.determinant + self.hessians? + self.reactant?)
+        Some(self.path + self.determinant + self.rounding + self.hessians? + self.reactant?)
     }
 }
 
@@ -472,8 +509,10 @@ pub struct LobattoGoldenRate {
     pub rate: f64,
     pub log_rate: f64,
     /// `k Z_R`, without the volume of the translations and the angular factor
-    /// of the rotations.
+    /// of the rotations. It has the factor `exp(-beta E)` of the reactant energy `E`
+    /// and overflows with total electronic energies.
     pub rate_times_zr: f64,
+    /// `ln(k Z_R)`, which is finite with total electronic energies too.
     pub log_rate_times_zr: f64,
     /// `S''`, the second derivative of the action by `tau` along relaxed paths.
     pub tau_curvature: f64,
@@ -517,7 +556,7 @@ pub fn lobatto_golden_rule_orbit<R: Pes, P: Pes>(
     };
     let path = find_stationary_path(&mut action, &mut z, None, &options.newton())?;
     let calls = action.calls;
-    LobattoGoldenOrbit::new(pair, mesh, z, path, calls)
+    LobattoGoldenOrbit::new(pair, mesh, z, path, calls, options.free_cartesian)
 }
 
 /// Shorten the change of one pass to `reach` in every coordinate and to a third
@@ -715,7 +754,7 @@ fn surrogate_orbit_from<R: Pes, P: Pes>(
         direct_iterations = best.iterations;
     }
     let calls = action.calls;
-    let mut orbit = LobattoGoldenOrbit::new(pair, mesh, z, best, calls)?;
+    let mut orbit = LobattoGoldenOrbit::new(pair, mesh, z, best, calls, base.free_cartesian)?;
     (orbit.iterations, orbit.direct_iterations) = (passes, direct_iterations);
     Ok(orbit)
 }
@@ -754,7 +793,7 @@ pub fn lobatto_golden_rule_prefactor<R: Pes, P: Pes>(
         set_phase(pair, Phase::Saddle);
     }
     let mut calls = orbit.calls;
-    orbit.require_pair(pair, &mut calls)?;
+    orbit.require_pair(pair, options.free_cartesian, &mut calls)?;
     if let Curvature::Path(sampled) = curvature {
         sampled.require_path(&orbit.mesh, &orbit.dofs, &pair.masses, pair.period)?;
     }
@@ -863,6 +902,7 @@ impl PathFactor {
         let error = LogRateError {
             path: f64::INFINITY,
             determinant: f64::INFINITY,
+            rounding: self.dtn.rounding + reactant.rounding,
             hessians: everywhere.then_some(0.0),
             reactant: reactant.offset,
         };

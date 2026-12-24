@@ -1,6 +1,8 @@
 //! The estimated error of a rate against its true error.
 
 use super::*;
+use crate::error::DtnRefusal;
+use crate::golden::golden_rule_rate_single_rung;
 use crate::golden::tests::HarnessRng;
 
 /// Rounding error of `ln k` in these tests.
@@ -15,6 +17,18 @@ fn covered(what: &str, got: &LobattoGoldenRate, exact: f64) -> [f64; 2] {
         got.error
     );
     [gap, error]
+}
+
+/// `bare` with one more mode of the frequency `omega` on both surfaces, turned by `angle`
+/// into the first one, the seed of its path, and its exact `ln k`. The fluctuation factor
+/// of that mode cancels its partition function, so the rate is the one of `bare`.
+fn with_spectator(bare: &Wells, omega: f64, angle: f64) -> (Wells, LobattoGoldenSeed, f64) {
+    let mut exact = bare.exact();
+    exact.hop.push(0.0);
+    let mut wells = bare.clone().with_mode([omega; 2], [0.0; 2]);
+    wells.angle = angle;
+    let seed = wells.seed(&exact, 0.0);
+    (wells, seed, exact.log_rate)
 }
 
 /// One to three modes with random frequencies and centres and a random bias, and a start
@@ -143,6 +157,64 @@ fn a_coarse_path_has_a_large_error_or_is_refused() {
 }
 
 #[test]
+fn the_error_covers_the_rounding_of_a_mode_that_cancels_at_the_hop() {
+    // Between a soft mode and one that is stiff in the inverted regime.
+    let normal = Wells::new(1.0, 0.5, 4.0);
+    let inverted = Wells::new(1.0, 20.0, 4.0);
+    let rate = |bare: &Wells, omega: f64, angle: f64| {
+        let (wells, seed, exact) = with_spectator(bare, omega, angle);
+        let got = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &Default::default());
+        (got, exact)
+    };
+    for angle in [0.0, 0.6] {
+        let soft = [1e-1, 1e-2, 1e-3, 1e-4, 3e-5, 1e-5].map(|phase| (&normal, phase / normal.beta));
+        let stiff = [2.0, 6.0, 8.0, 10.0].map(|omega| (&inverted, omega));
+        for (bare, omega) in soft.into_iter().chain(stiff) {
+            let (got, exact) = rate(bare, omega, angle);
+            let what = format!("omega {omega:.1e} at {angle}");
+            covered(&what, &got.unwrap(), exact);
+        }
+        for (bare, omega) in [(&normal, 1e-9), (&inverted, 60.0)] {
+            let (refused, _) = rate(bare, omega, angle);
+            assert!(
+                matches!(
+                    refused,
+                    Err(SiError::Dtn(DtnRefusal::InertiaUnresolved { .. }))
+                ),
+                "omega {omega} at {angle}: {refused:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_bar_of_two_degrees_covers_the_rounding_at_the_hop() {
+    // The rates of the two degrees can agree better than their rounding errors allow.
+    let normal = Wells::new(1.0, 0.5, 4.0);
+    let inverted = Wells::new(1.0, 20.0, 4.0);
+    let soft = [1e-4, 2.5e-5, 1.25e-5, 5e-6].map(|omega| (&normal, omega));
+    let stiff = [7.0, 8.0, 9.0, 10.0].map(|omega| (&inverted, omega));
+    for angle in [0.0, 0.6] {
+        for (bare, omega) in soft.into_iter().chain(stiff) {
+            let (wells, seed, exact) = with_spectator(bare, omega, angle);
+            let seed = GoldenSeed {
+                hop: seed.hop,
+                tau: seed.tau,
+                coefficients: [Vec::new(), Vec::new()],
+                reactant: seed.reactant,
+            };
+            let got = golden_rule_rate(&mut wells.pair(), &seed, &two_elements()).unwrap();
+            let gap = (exact - got.log_rate).exp_m1().abs() * got.rate;
+            assert!(
+                gap <= got.bar,
+                "omega {omega:.1e} at {angle}: off by {gap:.3e}, with the bar {:.3e}",
+                got.bar
+            );
+        }
+    }
+}
+
+#[test]
 fn the_error_covers_anharmonic_surfaces() {
     let mesh = |elements: usize, degree: usize, extra_quad_nodes: usize| LobattoGoldenOptions {
         elements_reactant: elements,
@@ -185,6 +257,49 @@ fn the_error_covers_anharmonic_surfaces() {
         };
         lobatto_golden_rule_rate(&mut triangle_pair(), &triangle_seed(), &options)
     });
+}
+
+#[test]
+fn the_bar_of_a_single_rung_covers_a_chirped_basis_on_a_wall() {
+    // The nodes of a chirped basis stand at other times than those of the cosine one. The
+    // expansion of a harmonic surface is exact about any point and does not show the times.
+    let [well, wall] = predissociation(0.0).map(surface_from);
+    let mut pair = DiabaticPair::new(well, wall, 0.01, 1.0, vec![1.0], 3.0).unwrap();
+    let options = LobattoGoldenOptions {
+        elements_reactant: 4,
+        elements_product: 4,
+        degree: 12,
+        ..Default::default()
+    };
+    let seed = predissociation_seed(2.3, 1.2);
+    let fine = lobatto_golden_rule_rate(&mut pair, &seed, &options).unwrap();
+    let hop = fine.orbit.hop()[0];
+    let ends = [
+        fine.orbit.turning_reactant()[0],
+        fine.orbit.turning_product()[0],
+    ];
+    for sigma in [1.0, 0.5] {
+        for modes in [4, 8] {
+            let seed = GoldenSeed {
+                hop: vec![hop],
+                tau: fine.orbit.tau(),
+                coefficients: ends.map(|end| {
+                    let mut series = vec![0.0; modes];
+                    series[0] = end - hop;
+                    series
+                }),
+                reactant: vec![0.0],
+            };
+            let options = GoldenOptions::new(modes, SegmentBasis::Chirped { sigma }).unwrap();
+            let got = golden_rule_rate_single_rung(&mut pair, &seed, &options).unwrap();
+            let gap = (fine.log_rate - got.log_rate).exp_m1().abs() * got.rate;
+            assert!(
+                gap <= got.bar && got.bar < 1.1 * gap,
+                "sigma {sigma}, {modes} modes: off by {gap:.3e}, with the bar {:.3e}",
+                got.bar
+            );
+        }
+    }
 }
 
 #[test]

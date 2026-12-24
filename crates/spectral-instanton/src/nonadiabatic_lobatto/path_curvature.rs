@@ -601,7 +601,7 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
     options.validate()?;
     set_phase(pair, Phase::Saddle);
     let mut calls = orbit.calls;
-    orbit.require_pair(pair, &mut calls)?;
+    orbit.require_pair(pair, options.free_cartesian, &mut calls)?;
     let reactant = reactant_factor(pair, seed, options, &mut calls)?;
     let largest = orbit.steepest();
     let mut levels: Vec<CurvatureLevel> = Vec::new();

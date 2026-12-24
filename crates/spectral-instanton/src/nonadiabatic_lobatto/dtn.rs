@@ -250,11 +250,13 @@ impl SweepMesh {
     }
 }
 
+/// Cartesian Hessians of a panel at points `(element, xi)` of the elements of a path.
+type PanelHessians<'a> = dyn FnMut(usize, &[(usize, f64)]) -> Result<Vec<Vec<f64>>, SiError> + 'a;
+
 /// Determinant of the fluctuations about a path at fixed `tau`.
 ///
-/// The path is given by its `hop`, the signed half `durations` and the Cartesian
-/// Hessians along it. `hessians(alpha, nodes)` are those of one panel at points
-/// `(element, xi)` of the elements of the path.
+/// The path is given by its `hop`, the signed half `durations` and the Hessians
+/// along it.
 ///
 /// Refused with [`GoldenRefusal::OrbitIndex`] unless every fluctuation is
 /// stable. Together with a maximum of the action in `tau` this is sufficient for
@@ -267,7 +269,7 @@ pub(super) fn sweep_path(
     durations: [f64; 2],
     masses: &[f64],
     free: bool,
-    hessians: &mut dyn FnMut(usize, &[(usize, f64)]) -> Result<Vec<Vec<f64>>, SiError>,
+    hessians: &mut PanelHessians<'_>,
 ) -> Result<DtnTwoPanelResult, SiError> {
     let d = masses.len();
     let element = LobattoRef::new(mesh.degree, mesh.extra_nodes)?;

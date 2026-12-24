@@ -250,8 +250,8 @@ fn ge(left: f64, right: f64) -> bool {
 
 fn kahan(sum: &mut f64, corr: &mut f64, term: f64) {
     let adjusted = term - *corr;
-    let next = *sum + adjusted;
-    *corr = (next - *sum) - adjusted;
+    let (next, err) = rgsafemath_core::two_sum(*sum, adjusted);
+    *corr = -err;
     *sum = next;
 }
 

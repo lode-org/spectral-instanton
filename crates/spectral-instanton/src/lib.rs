@@ -129,6 +129,7 @@ pub mod ohtst_response;
 pub mod kubo_mori;
 pub mod variational_schur;
 pub mod dissipative_hill;
+mod complex_special;
 pub mod transmission_enclosure;
 pub mod isotope_transport;
 pub mod channel_operator;

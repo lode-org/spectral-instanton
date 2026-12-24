@@ -73,7 +73,7 @@ use crate::resurgence::{gk15, median_borel_pade, MedianSum, Refusal};
 type C = Complex<f64>;
 
 const PI: f64 = std::f64::consts::PI;
-const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+use crate::complex_special::{digamma_one_plus, ln_gamma_one_plus};
 
 /// Why no period, phase or rate is returned.
 #[derive(Debug, Clone)]
@@ -1515,81 +1515,6 @@ pub fn instanton_periods<P: Pes>(
     }
 }
 
-/// `ln Γ(1 + z)` for `|z| < 1` from `-γ z + Σ_{k≥2} ζ(k) (-z)^k / k`,
-/// summed until a term no longer changes the sum, and `Σ |term|`.
-fn ln_gamma_one_plus(z: C) -> Result<(C, f64), OddRefusal> {
-    if z.norm().is_nan() || z.norm() >= 1.0 {
-        return Err(OddRefusal::Shape("the ln Γ series needs |z| < 1"));
-    }
-    let mut sum = C::new(-EULER_GAMMA, 0.0) * z;
-    let mut magnitude = sum.norm();
-    let mut power = -z;
-    let mut k = 2;
-    loop {
-        power *= -z;
-        let term = power * (zeta(k) / k as f64);
-        let next = sum + term;
-        magnitude += term.norm();
-        if next == sum {
-            return Ok((sum, magnitude));
-        }
-        sum = next;
-        k += 1;
-    }
-}
-
-/// `ψ(1 + z) = -γ + Σ_{k≥2} (-1)^k ζ(k) z^{k-1}` for `|z| < 1`, summed
-/// until a term no longer changes the sum.
-fn digamma_one_plus(z: C) -> Result<C, OddRefusal> {
-    if z.norm().is_nan() || z.norm() >= 1.0 {
-        return Err(OddRefusal::Shape("the ψ series needs |z| < 1"));
-    }
-    let mut sum = C::new(-EULER_GAMMA, 0.0);
-    let mut power = C::new(1.0, 0.0);
-    let mut k = 2;
-    loop {
-        power *= -z;
-        let next = sum - power * zeta(k);
-        if next == sum {
-            return Ok(sum);
-        }
-        sum = next;
-        k += 1;
-    }
-}
-
-/// `ζ(k)`, `k ≥ 2`, by Euler–Maclaurin at `N = 12` through `B_12`. The first
-/// omitted term, `B_14 (k)_{13} / (14! N^{k+13})`, is below `10^{-16} ζ(k)`
-/// at `k = 2` and falls with `k`.
-fn zeta(k: usize) -> f64 {
-    let s = k as f64;
-    let n = 12.0f64;
-    let mut sum = 0.0;
-    for m in 1..12 {
-        sum += (m as f64).powf(-s);
-    }
-    sum += n.powf(1.0 - s) / (s - 1.0) + 0.5 * n.powf(-s);
-    let bernoulli = [
-        1.0 / 6.0,
-        -1.0 / 30.0,
-        1.0 / 42.0,
-        -1.0 / 30.0,
-        5.0 / 66.0,
-        -691.0 / 2730.0,
-    ];
-    let mut rising = s;
-    let mut factorial = 2.0;
-    let mut power = n.powf(-s - 1.0);
-    for (j, b) in bernoulli.iter().enumerate() {
-        sum += b / factorial * rising * power;
-        let next = 2 * j + 2;
-        rising *= (s + next as f64 - 1.0) * (s + next as f64);
-        factorial *= (next + 1) as f64 * (next + 2) as f64;
-        power /= n * n;
-    }
-    sum
-}
-
 /// Ground-pair root of the Dunne–Ünsal condition (arXiv:1401.5202, eq. (42)),
 ///
 /// ```text
@@ -1626,7 +1551,7 @@ pub fn weber_ground_shift(
     let mut x = target;
     let mut previous = f64::INFINITY;
     loop {
-        let (log_gamma, log_gamma_magnitude) = ln_gamma_one_plus(-x)?;
+        let (log_gamma, log_gamma_magnitude) = ln_gamma_one_plus(-x).map_err(OddRefusal::Shape)?;
         let base = (-sigma * x - log_gamma).exp();
         let value = x * base - target;
         let noise = f64::EPSILON
@@ -1638,7 +1563,9 @@ pub fn weber_ground_shift(
         if value.norm() <= noise {
             return Ok(x);
         }
-        let slope = base * (C::new(1.0, 0.0) - sigma * x + x * digamma_one_plus(-x)?);
+        let slope = base
+            * (C::new(1.0, 0.0) - sigma * x
+                + x * digamma_one_plus(-x).map_err(OddRefusal::Shape)?);
         let step = value / slope;
         if step.norm().is_nan() || step.norm() >= previous {
             return Err(OddRefusal::Iteration("the Weber root"));
@@ -1831,6 +1758,7 @@ impl Pes for GaussianBarrier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::complex_special::EULER_GAMMA;
     use crate::quantum_rate::{exact_eckart_rate, Eckart};
 
     fn symmetric(opacity: f64) -> (LogisticEckart, f64, f64) {
@@ -2317,7 +2245,7 @@ mod tests {
             (6, PI.powi(6) / 945.0),
         ];
         for (k, value) in exact {
-            let relative = (zeta(k) - value).abs() / value;
+            let relative = (crate::complex_special::zeta(k) - value).abs() / value;
             eprintln!("ζ({k}) relative error {relative:.2e}");
             assert!(relative <= 4.0 * f64::EPSILON, "ζ({k}) {relative:e}");
         }

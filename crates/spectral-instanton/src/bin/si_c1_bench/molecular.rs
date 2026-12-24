@@ -25,7 +25,7 @@ use spectral_instanton::{
     CurvatureSample, DiabaticPair, GoldenRefusal, GpCurvaturePes, HillPolicy, LobattoGoldenOptions,
     LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed, LobattoSurrogateOptions, NaTstWcRate,
     OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathCurvatureRefusal, PathHessians,
-    PathPoint, Pes, Phase, ReactantWell, RefitPolicy, SiError, SurfaceCalls,
+    PathPoint, Pes, Phase, ReactantCheck, ReactantWell, RefitPolicy, SiError, SurfaceCalls,
 };
 
 use crate::orca::{
@@ -676,6 +676,7 @@ impl Molecule {
                 free_cartesian: true,
                 spin_degeneracy_reactant: TRIPLET,
                 reactant_hessian_override: Some(self.reactant.point.hessian.clone()),
+                reactant_check: ReactantCheck::Gradient(self.reactant.point.gradient.clone()),
                 min_split: 1e-4,
                 ..LobattoGoldenOptions::default()
             },

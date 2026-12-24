@@ -8,7 +8,9 @@
 //!
 //! The file is little-endian. Twelve header bytes are the magic `SICD`, the
 //! version `u32`, and the ISO-HDLC CRC-32 of those version bytes followed by
-//! the payload. The payload is the model digest, the system (masses, saddle,
+//! the payload. The ladder codec in the parent module reads the same header,
+//! checksum and option tags, and keeps its own version list. The payload is
+//! the model digest, the system (masses, saddle,
 //! energy, molecule flag, periodic flag), the cold options, the route, every
 //! beta, and one finite rate per stored station. A station count below the
 //! temperature count is a prefix. This unit does not solve the stations that
@@ -153,7 +155,7 @@ fn finite_input(value: f64, quantity: &'static str) -> Result<(), SiError> {
     }
 }
 
-fn require_finite_stored(value: f64) -> Result<(), SiError> {
+pub(super) fn require_finite_stored(value: f64) -> Result<(), SiError> {
     if value.is_finite() {
         Ok(())
     } else {
@@ -217,7 +219,7 @@ fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
     Ok(())
 }
 
-fn checkpoint_path_ready(path: &Path) -> Result<(), SiError> {
+pub(super) fn checkpoint_path_ready(path: &Path) -> Result<(), SiError> {
     if path.as_os_str().is_empty() {
         return Err(SiError::value("the checkpoint path is empty"));
     }
@@ -366,7 +368,7 @@ fn get_usize(inp: &mut Get<'_>) -> Result<usize, SiError> {
 }
 
 /// ISO-HDLC CRC-32, the checksum of PNG and of the SICD header.
-fn crc32(bytes: &[u8]) -> u32 {
+pub(super) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in bytes {
         crc ^= u32::from(byte);
@@ -378,7 +380,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn version_crc(version: u32, payload: &[u8]) -> u32 {
+pub(super) fn version_crc(version: u32, payload: &[u8]) -> u32 {
     let mut covered = Vec::with_capacity(4 + payload.len());
     covered.extend_from_slice(&version.to_le_bytes());
     covered.extend_from_slice(payload);
@@ -389,7 +391,7 @@ fn seal(payload: &[u8]) -> Vec<u8> {
     seal_version(SICD_VERSION, payload)
 }
 
-fn seal_version(version: u32, payload: &[u8]) -> Vec<u8> {
+pub(super) fn seal_version(version: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + payload.len());
     out.extend_from_slice(SICD_MAGIC);
     out.extend_from_slice(&version.to_le_bytes());
@@ -398,7 +400,8 @@ fn seal_version(version: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn open_sealed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
+/// Magic, version word and checksum. The caller names the versions it reads.
+fn framed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
     if bytes.len() < 12 {
         return Err(SiError::runtime("cold checkpoint file is truncated"));
     }
@@ -411,10 +414,32 @@ fn open_sealed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
     if version_crc(version, payload) != stored {
         return Err(SiError::runtime("cold checkpoint checksum does not match"));
     }
+    Ok((version, payload))
+}
+
+fn refuse_version(version: u32, accepted: &str) -> SiError {
+    SiError::runtime(format!(
+        "cold checkpoint version {version} is not {accepted}"
+    ))
+}
+
+fn open_sealed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
+    let (version, payload) = framed(bytes)?;
     if version != SICD_VERSION && version != SICD_VERSION_HISTORICAL {
-        return Err(SiError::runtime(format!(
-            "cold checkpoint version {version} is not {SICD_VERSION_HISTORICAL} or {SICD_VERSION}"
-        )));
+        return Err(refuse_version(
+            version,
+            &format!("{SICD_VERSION_HISTORICAL} or {SICD_VERSION}"),
+        ));
+    }
+    Ok((version, payload))
+}
+
+/// Ladder files use versions 3 through 10 and version 12. Versions 2 and 11
+/// are this module's prefix layout, so a ladder reader refuses them.
+pub(super) fn open_ladder(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
+    let (version, payload) = framed(bytes)?;
+    if !matches!(version, 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12) {
+        return Err(refuse_version(version, "3, 4, 5, 6, 7, 8, 9, 10, or 12"));
     }
     Ok((version, payload))
 }
@@ -469,7 +494,7 @@ pub(super) fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), SiError> {
     }
 }
 
-fn route_tag(route: ColdLadderRoute) -> u8 {
+pub(super) fn route_tag(route: ColdLadderRoute) -> u8 {
     match route {
         ColdLadderRoute::Independent => 0,
         ColdLadderRoute::BetaRecycled => 1,
@@ -477,7 +502,7 @@ fn route_tag(route: ColdLadderRoute) -> u8 {
     }
 }
 
-fn route_from_tag(tag: u8) -> Result<ColdLadderRoute, SiError> {
+pub(super) fn route_from_tag(tag: u8) -> Result<ColdLadderRoute, SiError> {
     match tag {
         0 => Ok(ColdLadderRoute::Independent),
         1 => Ok(ColdLadderRoute::BetaRecycled),
@@ -486,7 +511,7 @@ fn route_from_tag(tag: u8) -> Result<ColdLadderRoute, SiError> {
     }
 }
 
-fn grid_tag(map: ColdGridMap) -> u8 {
+pub(super) fn grid_tag(map: ColdGridMap) -> u8 {
     match map {
         ColdGridMap::KineticMoments => 0,
         ColdGridMap::CosineDecay => 1,
@@ -494,7 +519,7 @@ fn grid_tag(map: ColdGridMap) -> u8 {
     }
 }
 
-fn grid_from_tag(tag: u8) -> Result<ColdGridMap, SiError> {
+pub(super) fn grid_from_tag(tag: u8) -> Result<ColdGridMap, SiError> {
     match tag {
         0 => Ok(ColdGridMap::KineticMoments),
         1 => Ok(ColdGridMap::CosineDecay),
@@ -503,14 +528,14 @@ fn grid_from_tag(tag: u8) -> Result<ColdGridMap, SiError> {
     }
 }
 
-fn determinant_tag(determinant: ColdDeterminant) -> u8 {
+pub(super) fn determinant_tag(determinant: ColdDeterminant) -> u8 {
     match determinant {
         ColdDeterminant::UniformStormer => 0,
         ColdDeterminant::ChirpLogDomain => 1,
     }
 }
 
-fn determinant_from_tag(tag: u8) -> Result<ColdDeterminant, SiError> {
+pub(super) fn determinant_from_tag(tag: u8) -> Result<ColdDeterminant, SiError> {
     match tag {
         0 => Ok(ColdDeterminant::UniformStormer),
         1 => Ok(ColdDeterminant::ChirpLogDomain),
@@ -518,7 +543,7 @@ fn determinant_from_tag(tag: u8) -> Result<ColdDeterminant, SiError> {
     }
 }
 
-fn fluctuation_tag(fluctuation: ColdFluctuation) -> u8 {
+pub(super) fn fluctuation_tag(fluctuation: ColdFluctuation) -> u8 {
     match fluctuation {
         ColdFluctuation::Shooting => 0,
         ColdFluctuation::DtnPanels => 1,
@@ -535,7 +560,7 @@ fn fluctuation_from_tag(tag: u8) -> Result<ColdFluctuation, SiError> {
     }
 }
 
-fn curvature_tag(curvature: ColdCurvature) -> u8 {
+pub(super) fn curvature_tag(curvature: ColdCurvature) -> u8 {
     match curvature {
         ColdCurvature::Surface => 0,
         ColdCurvature::Carried => 1,

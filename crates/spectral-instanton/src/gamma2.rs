@@ -12,6 +12,7 @@
 //! is `−½ ln(b−1) + π²/(4γ)`.
 
 use crate::chirp::ChirpMap;
+use crate::outward::{add_up, div_down, div_up, mul_down, mul_up, sqrt_down, sqrt_up, sub_down};
 use crate::cold::{AmplitudeMode, ColdMap, ColdRate};
 use crate::error::{CollectiveGenerator, Gamma2Refusal, SiError};
 use crate::linalg;
@@ -839,6 +840,7 @@ fn refuse_certified_tail(
 /// The samples may be a plateau or an oscillation whose Richardson gaps
 /// shrink. Those observations are not a tail bound for a general `Pes`, so
 /// the request is refused.
+#[cfg(test)]
 pub(crate) fn certified_observed_tail(values: &[f64]) -> Result<f64, SiError> {
     if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
         return Err(SiError::gamma2(Gamma2Refusal::NumericalEnclosure {
@@ -1791,54 +1793,6 @@ fn certify_deterministic_tail_from<P: Pes>(
 struct BasisEnclosure {
     gram_error: f64,
     norm_upper: f64,
-}
-
-fn add_up(left: f64, right: f64) -> f64 {
-    if left == 0.0 && right == 0.0 {
-        0.0
-    } else {
-        (left + right).next_up()
-    }
-}
-
-fn mul_up(left: f64, right: f64) -> f64 {
-    if (left == 0.0 || right == 0.0) && left.is_finite() && right.is_finite() {
-        0.0
-    } else {
-        (left * right).next_up()
-    }
-}
-
-fn sqrt_up(value: f64) -> f64 {
-    if value == 0.0 {
-        0.0
-    } else {
-        value.sqrt().next_up()
-    }
-}
-
-fn sqrt_down(value: f64) -> f64 {
-    value.sqrt().next_down()
-}
-
-fn sub_down(left: f64, right: f64) -> f64 {
-    (left - right).next_down()
-}
-
-fn mul_down(left: f64, right: f64) -> f64 {
-    (left * right).next_down()
-}
-
-fn div_up(numerator: f64, denominator: f64) -> f64 {
-    if numerator == 0.0 && denominator.is_finite() && denominator != 0.0 {
-        0.0
-    } else {
-        (numerator / denominator).next_up()
-    }
-}
-
-fn div_down(numerator: f64, denominator: f64) -> f64 {
-    (numerator / denominator).next_down()
 }
 
 fn bounded_dot(left: &[f64], right: &[f64]) -> Result<(f64, f64), SiError> {

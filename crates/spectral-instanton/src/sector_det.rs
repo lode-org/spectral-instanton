@@ -4144,7 +4144,7 @@ fn propagation_abs_estimate(
 
 /// Outward sum of two nonnegative shares.
 ///
-/// Finite addition rounds upward, so the result is at least the real sum.
+/// The sum stays at or above the exact sum. An exact sum is unchanged.
 /// A non-finite or negative share is not a radius: the result is infinite
 /// and [`FjSchur::resolved`] refuses it. Both shares zero stay zero. A
 /// comparison with `<=` against either share would turn that exact zero
@@ -4161,53 +4161,48 @@ fn outward_add(left: f64, right: f64) -> f64 {
     if invalid_share(left) || invalid_share(right) {
         return f64::INFINITY;
     }
-    if left == 0.0 && right == 0.0 {
-        return 0.0;
-    }
-    let sum = left + right;
+    let sum = crate::outward::add_up(left, right);
     if !sum.is_finite() || sum < left || sum < right {
-        return f64::INFINITY;
+        f64::INFINITY
+    } else {
+        sum
     }
-    sum.next_up()
 }
 
 fn outward_mul(left: f64, right: f64) -> f64 {
     if invalid_share(left) || invalid_share(right) {
         return f64::INFINITY;
     }
-    if left == 0.0 || right == 0.0 {
-        return 0.0;
+    let product = crate::outward::mul_up(left, right);
+    if product.is_finite() {
+        product
+    } else {
+        f64::INFINITY
     }
-    let product = left * right;
-    if !product.is_finite() {
-        return f64::INFINITY;
-    }
-    product.next_up()
 }
 
 fn outward_sub_down(left: f64, right: f64) -> f64 {
     if !left.is_finite() || !right.is_finite() {
         return f64::NEG_INFINITY;
     }
-    let difference = left - right;
-    if !difference.is_finite() {
-        return f64::NEG_INFINITY;
+    let difference = crate::outward::sub_down(left, right);
+    if difference.is_nan() {
+        f64::NEG_INFINITY
+    } else {
+        difference
     }
-    difference.next_down()
 }
 
 fn outward_div(numerator: f64, denominator: f64) -> f64 {
     if invalid_share(numerator) || !denominator.is_finite() || denominator <= 0.0 {
         return f64::INFINITY;
     }
-    if numerator == 0.0 {
-        return 0.0;
+    let quotient = crate::outward::div_up(numerator, denominator);
+    if quotient.is_finite() {
+        quotient
+    } else {
+        f64::INFINITY
     }
-    let quotient = numerator / denominator;
-    if !quotient.is_finite() {
-        return f64::INFINITY;
-    }
-    quotient.next_up()
 }
 
 /// Absolute bounds for a TwoFloat whose real value is `hi + lo`.
@@ -5536,6 +5531,7 @@ fn advertised_gap_bar(tail: f64, gap: f64) -> f64 {
 }
 
 /// The Hill ratio of [`crate::hill::hill_log_ratio`] to `±tol`.
+#[allow(dead_code)]
 pub fn sector_ratio<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
@@ -8867,11 +8863,11 @@ mod tests {
     fn schur_estimate_accepts_a_zero_share_equal_shares_and_a_radius_equal_to_the_value() {
         // `<` is false when the shares are equal, including a zero share.
         // `<=` and `==` are true there and turn the widened sum into +∞.
-        // An exact dyadic sum rounds upward by one ulp.
-        assert_eq!(widened_nonnegative_sum(0.0, 0.25), 0.25_f64.next_up());
-        assert_eq!(widened_nonnegative_sum(0.25, 0.0), 0.25_f64.next_up());
+        // An exact dyadic sum stays at that sum.
+        assert_eq!(widened_nonnegative_sum(0.0, 0.25), 0.25);
+        assert_eq!(widened_nonnegative_sum(0.25, 0.0), 0.25);
         assert_eq!(widened_nonnegative_sum(0.0, 0.0), 0.0);
-        assert_eq!(widened_nonnegative_sum(0.25, 0.25), 0.5_f64.next_up());
+        assert_eq!(widened_nonnegative_sum(0.25, 0.25), 0.5);
 
         // p = 1/8, x = 0, |N| = 1, |D| = 2.
         // R = (1/8)/(2 − 1/8) + (1/8)/(2 (2 − 1/8)) = 1/10.
@@ -10225,7 +10221,8 @@ mod tests {
         let roundoff = 2.0_f64.powi(-30);
         let sum = summed_sector_bar(tail, roundoff).unwrap();
         let nearest = tail + roundoff;
-        assert_eq!(sum.to_bits(), nearest.next_up().to_bits());
+        // `2^{-20} + 2^{-30}` is an exact binary64 sum, so the bar keeps it.
+        assert_eq!(sum.to_bits(), nearest.to_bits());
         assert!(sum > tail);
         assert!(sum > roundoff);
         match summed_sector_bar(-tail, roundoff) {
@@ -10248,8 +10245,8 @@ mod tests {
     #[test]
     fn a_unit_tail_keeps_the_sub_ulp_column_piece() {
         let piece = column_roundoff_ln_bound(2.0_f64.powi(-60), 1.0, 1).unwrap();
-        // `0x1.0000000000004p-60`
-        assert_eq!(piece.to_bits(), 0x3c30000000000004);
+        // `0x1.0000000000001p-60`
+        assert_eq!(piece.to_bits(), 0x3c30000000000001);
         let nearest = 1.0_f64 + piece;
         assert_eq!(nearest.to_bits(), 1.0_f64.to_bits());
         let stored = summed_sector_bar(1.0, piece).unwrap();

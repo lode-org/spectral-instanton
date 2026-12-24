@@ -1,0 +1,1 @@
+Bounds that are built from sums, products, quotients and square roots move outward by one binary64 step only where the exact rounding error has the wrong sign. An exact value stays exact, so stored bars are at most one step per operation tighter than before.

@@ -175,47 +175,41 @@ fn rho_pow_lower(rho: f64, n: usize) -> Option<(f64, f64)> {
 /// Lower bound of `ρ − 1`. Subtraction is exact on `(1, 2]` by Sterbenz.
 #[cfg(any(feature = "certify_mpfr", test))]
 fn rho_gap_lower(rho: f64) -> f64 {
-    if rho <= 2.0 {
-        rho - 1.0
-    } else {
-        f64::next_down(rho - 1.0)
-    }
+    // Sterbenz makes `rho - 1` exact on `(1, 2]`. Elsewhere the difference
+    // moves down only when the rounded value sits above the exact gap.
+    crate::outward::sub_down(rho, 1.0)
 }
 
 /// Upper bound of `a + b`. A zero low word leaves the high word unchanged.
 #[cfg(any(feature = "certify_mpfr", test))]
 fn sum_upper(high: f64, low: f64) -> Option<f64> {
-    if low == 0.0 {
-        return high.is_finite().then_some(high);
-    }
-    let sum = high + low;
-    if !sum.is_finite() {
+    if !high.is_finite() || !low.is_finite() {
         return None;
     }
-    let up = f64::next_up(sum);
-    up.is_finite().then_some(up)
+    if !(high + low).is_finite() {
+        return None;
+    }
+    let sum = crate::outward::add_up(high, low);
+    sum.is_finite().then_some(sum)
 }
 
 /// Lower bound of `a + b`. A zero low word leaves the high word unchanged.
 #[cfg(any(feature = "certify_mpfr", test))]
 fn sum_lower(high: f64, low: f64) -> Option<f64> {
-    if low == 0.0 {
-        return high.is_finite().then_some(high);
-    }
-    let sum = high + low;
-    if !sum.is_finite() {
+    if !high.is_finite() || !low.is_finite() {
         return None;
     }
-    let down = f64::next_down(sum);
-    down.is_finite().then_some(down)
+    if !(high + low).is_finite() {
+        return None;
+    }
+    let sum = crate::outward::sub_down(high, -low);
+    sum.is_finite().then_some(sum)
 }
 
 /// Upper bound of `(nh + nl) / (dh + dl)`.
 ///
-/// The numerator is rounded up and the denominator down, then the division
-/// is rounded up. Forming `q0 * dl` keeps only the error of `q0 * dh`.
-/// That drops the low-word product error once the product is subnormal.
-/// One `next_up` of the short residual then sits below the quotient.
+/// The numerator is rounded up and the denominator down, then the quotient
+/// moves up only when that division sits below the exact ratio.
 #[cfg(any(feature = "certify_mpfr", test))]
 fn quotient_up(num: (f64, f64), den: (f64, f64)) -> Option<f64> {
     let numerator = sum_upper(num.0, num.1)?;
@@ -223,12 +217,8 @@ fn quotient_up(num: (f64, f64), den: (f64, f64)) -> Option<f64> {
     if !(numerator >= 0.0 && denominator > 0.0) {
         return None;
     }
-    let quotient = numerator / denominator;
-    if !quotient.is_finite() {
-        return None;
-    }
-    let up = f64::next_up(quotient);
-    up.is_finite().then_some(up)
+    let quotient = crate::outward::div_up(numerator, denominator);
+    quotient.is_finite().then_some(quotient)
 }
 
 /// `4 M ρ^{−n} / (ρ − 1)`, rounded outward.
@@ -277,7 +267,7 @@ pub(crate) fn add_up(a: f64, b: f64) -> Result<f64, SiError> {
             CertifiedQuantity::OutwardSum,
         )));
     }
-    let result = f64::next_up(a + b);
+    let result = crate::outward::add_up(a, b);
     if !result.is_finite() {
         return Err(SiError::uncertified(Uncertified::Overflow(
             CertifiedQuantity::OutwardSum,
@@ -292,7 +282,7 @@ pub(crate) fn mul_up(a: f64, b: f64) -> Result<f64, SiError> {
             CertifiedQuantity::OutwardProduct,
         )));
     }
-    let result = f64::next_up(a * b);
+    let result = crate::outward::mul_up(a, b);
     if !result.is_finite() {
         return Err(SiError::uncertified(Uncertified::Overflow(
             CertifiedQuantity::OutwardProduct,
@@ -646,8 +636,12 @@ mod tests {
                 CertifiedQuantity::OutwardProduct
             )))
         ));
-        assert_eq!(add_up(1.0, 1.0).expect("sum"), f64::next_up(2.0));
-        assert_eq!(mul_up(1.5, 2.0).expect("product"), f64::next_up(3.0));
+        assert_eq!(add_up(1.0, 1.0).expect("sum"), 2.0);
+        assert_eq!(mul_up(1.5, 2.0).expect("product"), 3.0);
+        assert_eq!(
+            add_up(1.0, f64::EPSILON / 2.0).expect("tie"),
+            f64::next_up(1.0)
+        );
     }
 
     #[test]
@@ -1048,17 +1042,26 @@ mod tests {
         let tight_scale = comparison(&[7.0], 1.0, &tight).expect("comparison");
         let tight_tolerance = 2573485501354549.0;
         let tight_degree =
-            chebyshev_degree(&tight, tight_tolerance, &tight_scale, 1).expect("degree 37");
-        // The exact tail at degree 36 is still at or below the scaled tolerance.
-        // The outward bar at that degree is not, so the search returns 37.
+            chebyshev_degree(&tight, tight_tolerance, &tight_scale, 1).expect("degree 36");
+        // Degree 36 meets the tolerance. One step above that bar does not, and
+        // degree 35 stays above the tolerance, so the search returns 36.
         let scaled = f64::next_down(tight_tolerance * 7.0);
         assert!(tail_covers(scaled, tight.rho, 36, tight.max_norm));
+        assert!(!tail_covers(scaled, tight.rho, 35, tight.max_norm));
+        let remainder36 = chebyshev_remainder(&tight, 36).expect("degree 36 remainder");
+        assert_eq!(remainder36.to_bits(), 4850376798678024121);
+        assert!(outward_remainder_meets(remainder36, tight_tolerance, 7.0));
         assert!(!outward_remainder_meets(
-            chebyshev_remainder(&tight, 36).expect("degree 36 remainder"),
+            remainder36.next_up(),
             tight_tolerance,
             7.0
         ));
-        assert_eq!(tight_degree, 37);
+        assert!(!outward_remainder_meets(
+            chebyshev_remainder(&tight, 35).expect("degree 35 remainder"),
+            tight_tolerance,
+            7.0
+        ));
+        assert_eq!(tight_degree, 36);
         assert!(tail_covers(
             chebyshev_remainder(&tight, tight_degree).expect("accepted remainder"),
             tight.rho,

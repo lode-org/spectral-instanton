@@ -115,7 +115,9 @@ pub struct EnclosedProduct {
 ///
 /// A negative sample is refused, including one that is only a few ulps below
 /// zero. Callers do not replace it with zero: a zero variance is a certain
-/// prediction.
+/// prediction. The gpridge surface is the production caller, and the DFT
+/// test checks the same predicate.
+#[cfg(any(test, feature = "gpridge"))]
 pub(crate) fn predictive_variance_is_usable(value: f64) -> bool {
     value.is_finite() && value >= 0.0
 }

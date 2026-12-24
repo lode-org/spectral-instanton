@@ -1276,7 +1276,15 @@ fn suffix_bound_add(a: f64, b: f64) -> f64 {
     if b == 0.0 {
         return a;
     }
-    (a + b).next_up()
+    if !a.is_finite() || !b.is_finite() {
+        return (a + b).next_up();
+    }
+    let sum = crate::outward::add_up(a, b);
+    if sum.is_finite() {
+        sum
+    } else {
+        f64::INFINITY
+    }
 }
 
 /// At index m, store the power and pair charge of harmonics strictly past m.

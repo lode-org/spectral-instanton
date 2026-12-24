@@ -1707,108 +1707,6 @@ where
         Ok((self.require_step(y, beta, rhs, eta, outcome)?, hit))
     }
 
-    /// Negative Ritz values of the action Hessian, from Lanczos on products.
-    /// The operator is not stored.
-    fn ritz_inertia(&self, y: &[f64], beta: f64) -> Result<(usize, f64, Vec<Vec<f64>>), SiError> {
-        let n = y.len();
-        if n == 0 {
-            return Err(SiError::value("the action Hessian has no dimension"));
-        }
-        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(n);
-        let mut first = vec![0.0; n];
-        first[0] = 1.0;
-        basis.push(first);
-        let mut alpha = vec![0.0; n];
-        let mut beta_coeff = vec![0.0; n - 1];
-        let mut built = 0usize;
-        let mut lowest = 0.0_f64;
-        let mut seen = false;
-        for j in 0..n {
-            let mut w = self.product_at(y, beta, &basis[j]);
-            if w.len() != n {
-                return Err(SiError::value("action product length"));
-            }
-            alpha[j] = dot(&basis[j], &w);
-            for (slot, value) in w.iter_mut().zip(&basis[j]) {
-                *slot -= alpha[j] * value;
-            }
-            if j > 0 {
-                let previous = beta_coeff[j - 1];
-                for (slot, value) in w.iter_mut().zip(&basis[j - 1]) {
-                    *slot -= previous * value;
-                }
-            }
-            built = j + 1;
-            let (negative_now, lowest_now, floor_now, closest) =
-                ritz_pair(&alpha, &beta_coeff, built)?;
-            let norm_now = finite_norm(l2(&w), "the Lanczos residual norm")?;
-            if negative_now > 0 && closest > floor_now && norm_now <= closest {
-                lowest = lowest_now;
-                seen = true;
-                break;
-            }
-            lowest = lowest_now;
-            seen = true;
-            if j + 1 == n {
-                break;
-            }
-            let norm = finite_norm(l2(&w), "the Lanczos residual norm")?;
-            let roundoff = (n as f64) * f64::EPSILON * (1.0 + alpha[j].abs());
-            if !(norm > roundoff) {
-                break;
-            }
-            beta_coeff[j] = norm;
-            for value in &mut w {
-                *value /= norm;
-            }
-            basis.push(w);
-        }
-        if !seen {
-            return Err(SiError::runtime("Lanczos returned no Ritz values"));
-        }
-        let (evals, vecs) = {
-            let mut tri = vec![0.0; built * built];
-            for j in 0..built {
-                tri[j * built + j] = alpha[j];
-                if j + 1 < built {
-                    tri[j * built + j + 1] = beta_coeff[j];
-                    tri[(j + 1) * built + j] = beta_coeff[j];
-                }
-            }
-            crate::linalg::eigh(&tri, built)?
-        };
-        let mut scale = 0.0_f64;
-        for value in &evals {
-            let magnitude = finite_norm(value.abs(), "the Ritz-value scale")?;
-            if magnitude > scale {
-                scale = magnitude;
-            }
-        }
-        let floor = (built as f64) * f64::EPSILON * scale;
-        let mut soft = Vec::new();
-        for (col, value) in evals.iter().enumerate() {
-            if *value < -floor {
-                let mut mode = vec![0.0; n];
-                for row in 0..n {
-                    let mut sum = 0.0;
-                    for k in 0..built {
-                        sum += basis[k][row] * vecs[k * built + col];
-                    }
-                    mode[row] = sum;
-                }
-                let norm = finite_norm(l2(&mode), "the negative Ritz-vector norm")?;
-                if !(norm > 0.0) {
-                    return Err(SiError::runtime("a negative Ritz vector has no length"));
-                }
-                for component in &mut mode {
-                    *component /= norm;
-                }
-                soft.push(mode);
-            }
-        }
-        Ok((soft.len(), lowest, soft))
-    }
-
     fn open_direction(
         &self,
         y: &[f64],
@@ -1987,18 +1885,6 @@ where
                 *slot += component;
             }
         }
-    }
-
-    fn linear_inf(&self, y: &[f64], beta: f64, x: &[f64], rhs: &[f64]) -> Result<f64, SiError> {
-        let product = self.product_at(y, beta, x);
-        let mut peak = 0.0_f64;
-        for (got, want) in product.iter().zip(rhs) {
-            let magnitude = finite_norm((got - want).abs(), "the linear infinity residual")?;
-            if magnitude > peak {
-                peak = magnitude;
-            }
-        }
-        Ok(peak)
     }
 
     /// Cauchy step of the squared residual. `H(Hg)` is one extra product,
@@ -2368,36 +2254,9 @@ struct ActionModel {
     hess: Vec<f64>,
     k: usize,
     beta: f64,
-    fresh: bool,
-    /// Mass-weighted point the Hessian was last aligned to.
-    anchor_y: Vec<f64>,
     /// Point before a same-dimension prolongation. The next polish forms
     /// the secant against the residual there.
     transport: Option<Vec<f64>>,
-}
-
-impl ActionModel {
-    fn from_point<F>(obj: &ActionObjective<'_, F>, x: ArrayView1<f64>, beta: f64, k: usize) -> Self
-    where
-        F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send,
-    {
-        let dense = obj.hessian(x);
-        let n = dense.nrows();
-        let mut hess = vec![0.0; n * n];
-        for row in 0..n {
-            for column in 0..n {
-                hess[row * n + column] = dense[(row, column)];
-            }
-        }
-        Self {
-            hess,
-            k,
-            beta,
-            fresh: true,
-            anchor_y: Vec::new(),
-            transport: None,
-        }
-    }
 }
 
 fn gate_calls<F>(gate: &Mutex<RgpotGate<F>>) -> u64
@@ -2405,11 +2264,6 @@ where
     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send,
 {
     gate.lock().unwrap_or_else(|err| err.into_inner()).calls()
-}
-
-fn self_split_rebuild(split: &mut OrbitSplit, forces: u64) {
-    split.rebuilds += 1;
-    split.rebuild_forces += forces;
 }
 
 fn linear_solution(
@@ -2448,17 +2302,6 @@ fn linear_solution(
     }
 }
 
-fn linear_or_boundary(
-    outcome: galerkin::MinresOutcome,
-    tol: f64,
-    rhs_norm: f64,
-) -> Result<Vec<f64>, SiError> {
-    match outcome {
-        galerkin::MinresOutcome::OnTrustBoundary(x) => Ok(x),
-        other => linear_solution(other, tol, rhs_norm),
-    }
-}
-
 /// `K + ν_1² I`. The free ring is singular on the constant cosine, so every
 /// mode is shifted by the first positive Matsubara stiffness.
 fn free_ring_stiffness(beta: f64, k: usize, n_dof: usize) -> Result<Vec<f64>, SiError> {
@@ -2488,50 +2331,6 @@ fn project_out_many(vector: &mut [f64], modes: &[Vec<f64>]) {
             *slot -= coeff * basis;
         }
     }
-}
-
-fn ritz_pair(alpha: &[f64], beta: &[f64], built: usize) -> Result<(usize, f64, f64, f64), SiError> {
-    if built == 0 {
-        return Err(SiError::runtime("Lanczos returned no Ritz values"));
-    }
-    let mut tri = vec![0.0; built * built];
-    for j in 0..built {
-        tri[j * built + j] = alpha[j];
-        if j + 1 < built {
-            tri[j * built + j + 1] = beta[j];
-            tri[(j + 1) * built + j] = beta[j];
-        }
-    }
-    let (evals, _) = crate::linalg::eigh(&tri, built)?;
-    let mut scale = 0.0_f64;
-    for value in &evals {
-        let magnitude = finite_norm(value.abs(), "the Ritz-value scale")?;
-        if magnitude > scale {
-            scale = magnitude;
-        }
-    }
-    let floor = (built as f64) * f64::EPSILON * scale;
-    let mut lowest = match evals.first() {
-        Some(value) => *value,
-        None => return Err(SiError::runtime("Lanczos returned no Ritz values")),
-    };
-    let mut negative = 0usize;
-    let mut closest = 0.0_f64;
-    let mut have_closest = false;
-    for value in &evals {
-        if *value < lowest {
-            lowest = *value;
-        }
-        if *value < -floor {
-            negative += 1;
-            let magnitude = value.abs();
-            if !have_closest || magnitude < closest {
-                closest = magnitude;
-                have_closest = true;
-            }
-        }
-    }
-    Ok((negative, lowest, floor, closest))
 }
 
 fn kinetic_y(beta: f64, mode: usize) -> f64 {
@@ -2643,8 +2442,6 @@ fn embed_hessian(
         hess,
         k: k_new,
         beta,
-        fresh: false,
-        anchor_y: Vec::new(),
         transport: None,
     })
 }
@@ -2685,26 +2482,6 @@ fn distance(left: &[f64], right: &[f64]) -> f64 {
         .map(|d| d * d)
         .sum::<f64>()
         .sqrt()
-}
-
-/// Minimiser of the quadratic model of the squared residual along `Bs`.
-/// The fraction is below one when the full step overshoots that minimum.
-fn cauchy_fraction(gradient: &[f64], predicted: &[f64]) -> Option<f64> {
-    let mut slope = 0.0;
-    let mut curve = 0.0;
-    for (g, h) in gradient.iter().zip(predicted) {
-        slope += g * h;
-        curve += h * h;
-    }
-    if !(curve > 0.0 && curve.is_finite() && slope.is_finite()) {
-        return None;
-    }
-    let alpha = -slope / curve;
-    if alpha > 0.0 && alpha < 1.0 {
-        Some(alpha)
-    } else {
-        None
-    }
 }
 
 fn rigid_metric(
@@ -2940,10 +2717,6 @@ impl ActionPreconditioner {
 
     fn inv_sqrt(&self, direction: &[f64]) -> Vec<f64> {
         self.map_scales(direction, true)
-    }
-
-    fn apply(&self, direction: &[f64]) -> Vec<f64> {
-        self.map_scales(direction, false)
     }
 
     fn map_scales(&self, direction: &[f64], inverse: bool) -> Vec<f64> {
@@ -3821,8 +3594,6 @@ mod orbit_tests {
             hess: vec![4.0],
             k: 1,
             beta: 2.0,
-            fresh: true,
-            anchor_y: Vec::new(),
             transport: None,
         };
         let saddle = [3.0];

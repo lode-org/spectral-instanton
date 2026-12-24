@@ -199,13 +199,14 @@ pub use golden::{
     GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis,
 };
 pub use nonadiabatic_lobatto::{
-    dtn_scaling_stability_probe, lobatto_golden_rule_orbit, lobatto_golden_rule_path_rate,
-    lobatto_golden_rule_prefactor, lobatto_golden_rule_rate, lobatto_golden_rule_surrogate_orbit,
-    lobatto_golden_rule_surrogate_rate, na_tst_and_wc_rate, rpi_golden_rule_rate, CrossingPoint,
-    Curvature, CurvatureLevel, CurvatureSample, DtnStabilityRow, DtnTwoPanelResult, HessianSource,
-    LobattoGoldenOptions, LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed,
-    LobattoSurrogateOptions, NaTstWcRate, OrbitCurvature, PathCurvatureOptions, PathCurvatureRate,
-    PathHessians, PathPoint, ReactantCheck, ReactantWell, RpiGoldenRate, SurfaceCalls,
+    dtn_scaling_stability_probe, lobatto_golden_rule_broken_orbit, lobatto_golden_rule_orbit,
+    lobatto_golden_rule_path_rate, lobatto_golden_rule_prefactor, lobatto_golden_rule_rate,
+    lobatto_golden_rule_surrogate_orbit, lobatto_golden_rule_surrogate_rate, na_tst_and_wc_rate,
+    rpi_golden_rule_rate, CrossingPoint, Curvature, CurvatureLevel, CurvatureSample,
+    DtnStabilityRow, DtnTwoPanelResult, HessianSource, LobattoGoldenOptions, LobattoGoldenOrbit,
+    LobattoGoldenRate, LobattoGoldenSeed, LobattoSurrogateOptions, NaTstWcRate, OrbitCurvature,
+    PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint, ReactantCheck, ReactantWell,
+    RpiGoldenRate, SurfaceCalls,
 };
 pub use nonadiabatic_generalized::{
     bo_instanton_1d, bo_instanton_1d_rate_zr, exact_two_channel_flux_side_rate,

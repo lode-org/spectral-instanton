@@ -1,0 +1,1 @@
+`GpCurvaturePes::with_distance_expansion` expands the prior mean of a free molecule to second order in the distances of its atoms instead of their Cartesian coordinates. The fit then turns with the molecule. The gradient of the Cartesian expansion has a false torque away from the reference, which the kernel cannot learn because it does not change under a rotation.

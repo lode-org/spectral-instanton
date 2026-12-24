@@ -303,12 +303,55 @@ fn internal_modes(
     modes
 }
 
+/// The internal fluctuation of a path with the lowest curvature at fixed `tau`.
+pub(super) struct Fluctuation {
+    /// Change of the path coordinates. Its largest component is one.
+    pub direction: Vec<f64>,
+    /// Second derivative of `S / hbar` along `direction`.
+    pub curvature: f64,
+}
+
+/// Lowest internal eigenvector of the second derivatives of `S` by the path
+/// coordinates. The rigid motions of the path are not internal.
+pub(super) fn lowest_fluctuation<A: DiscreteAction>(
+    action: &mut A,
+    z: &[f64],
+    samples: &A::Samples,
+) -> Result<Fluctuation, SiError> {
+    let n = z.len() - 1;
+    let units = Units {
+        period: action.period(),
+        hbar: action.hbar(),
+    };
+    let gauge = action.rigid_basis(z)?;
+    let matrix = units.hessian(&action.hessian(z, samples)?, gauge.as_ref());
+    let at_fixed_tau = matrix.slice(s![..n, ..n]).to_owned();
+    let (values, vectors) = linalg::eigh(&row_major(&at_fixed_tau), n)?;
+    let lowest = internal_modes(&values, &vectors, &vec![0.0; n], gauge.as_ref())
+        .into_iter()
+        .min_by(|a, b| a.value.total_cmp(&b.value))
+        .ok_or_else(|| SiError::value("the path has no internal coordinate"))?;
+    let mut direction: Vec<f64> = (0..n).map(|row| vectors[row * n + lowest.column]).collect();
+    let largest = direction.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    direction.iter_mut().for_each(|value| *value /= largest);
+    Ok(Fluctuation {
+        direction,
+        curvature: lowest.value / (largest * largest),
+    })
+}
+
 /// Iterate from `z` to a stationary path and leave it in `z`.
 ///
 /// The gradient always comes from the surfaces. The Hessian may be approximate,
-/// because it only proposes the step. `start` are the samples at `z` when the
-/// caller already has them. The rigid motions of the starting path stay the
-/// gauge of the iteration, and the final residual uses those of the final path.
+/// because it only proposes the step. With such a Hessian, the decrease of `|g|`
+/// over the predicted one stays below one however small the step is. So a ratio far
+/// below one does not mean that the step is too long, and the trust radius grows as
+/// in the routine HYBRD of MINPACK (Moré, Garbow and Hillstrom, User guide for
+/// MINPACK-1, ANL-80-74, 1980, doi:10.2172/6997568): after a ratio of at least 0.5,
+/// and after two steps in a row with a ratio of at least 0.1. `start` are the samples
+/// at `z` when the caller already has them. The rigid motions of the starting path
+/// stay the gauge of the iteration, and the final residual uses those of the final
+/// path.
 pub(super) fn find_stationary_path<A: DiscreteAction>(
     action: &mut A,
     z: &mut [f64],
@@ -324,6 +367,7 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
     let mut gauge = action.rigid_basis(z)?;
     let free = gauge.is_some();
     let (mut radius, largest_radius) = if free { (1.5, 8.0) } else { (4.0, 64.0) };
+    let mut good_steps = 0;
     let mut samples = match start {
         Some(samples) => samples,
         None => action.sample(z)?,
@@ -395,26 +439,33 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
             let trial_scaled = units.gradient(&trial_state.gradient, gauge.as_ref());
             let trial_merit = blue_norm2(&trial_scaled.values);
             let ratio = 0.5 * (merit - trial_merit) * (merit + trial_merit) / step.predicted;
-            if ratio > 1e-4 || trial_scaled.residual <= options.tolerance.max(rounding) {
-                if ratio > 0.75 && step.damping > 0.0 {
-                    radius = (2.0 * radius).min(largest_radius);
-                } else if ratio < 0.25 {
+            let better = ratio > 1e-4 || trial_scaled.residual <= options.tolerance.max(rounding);
+            if let Some(label) = options.trace {
+                let rejected = if better { "" } else { " rejected" };
+                eprintln!(
+                    "[{label}] {:>3} mu={:.2e} ratio={ratio:+.2} step={reach:.2e} dsplit={split_change:+.2e} |g|={merit:.3e}->{trial_merit:.3e} max={:.3e}@{} S/hbar={:.8} tau/B={:.6}{rejected}",
+                    iterations + 1,
+                    step.damping,
+                    trial_scaled.residual,
+                    trial_scaled.largest,
+                    trial_state.action / units.hbar,
+                    trial[n - 1] / period,
+                );
+            }
+            if better {
+                if ratio < 0.1 {
+                    good_steps = 0;
                     radius = 0.5 * step.length.min(radius);
-                }
-                if let Some(label) = options.trace {
-                    eprintln!(
-                        "[{label}] {:>3} mu={:.2e} ratio={ratio:+.2} step={reach:.2e} dsplit={split_change:+.2e} |g|={merit:.3e}->{trial_merit:.3e} max={:.3e}@{} S/hbar={:.8} tau/B={:.6}",
-                        iterations + 1,
-                        step.damping,
-                        trial_scaled.residual,
-                        trial_scaled.largest,
-                        trial_state.action / units.hbar,
-                        trial[n - 1] / period,
-                    );
+                } else {
+                    good_steps += 1;
+                    if ratio >= 0.5 || good_steps > 1 {
+                        radius = radius.max(2.0 * step.length).min(largest_radius);
+                    }
                 }
                 accepted = Some((trial, trial_samples, trial_state, trial_scaled));
                 break;
             }
+            good_steps = 0;
             radius = 0.25 * step.length.min(radius);
         }
         let Some((next, next_samples, next_state, next_scaled)) = accepted else {

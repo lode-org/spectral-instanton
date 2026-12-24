@@ -93,10 +93,11 @@ pub(super) fn directional<O: Pes>(
         }
     }
     if surface.has_saddle_hessian {
+        let expansion = surface.saddle.hessian(x);
         for row in 0..d {
             let mut sum = 0.0;
             for column in 0..d {
-                let term = surface.saddle.h[row * d + column] * v[column];
+                let term = expansion[row * d + column] * v[column];
                 sum += term;
                 scale = scale.max(term.abs());
                 ops = account(ops, 2)?;

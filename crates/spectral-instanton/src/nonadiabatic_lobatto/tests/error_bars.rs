@@ -1,6 +1,7 @@
 //! The estimated error of a rate against its true error.
 
 use super::*;
+use crate::error::DtnRefusal;
 use crate::golden::tests::HarnessRng;
 
 /// Rounding error of `ln k` in these tests.
@@ -15,6 +16,23 @@ fn covered(what: &str, got: &LobattoGoldenRate, exact: f64) -> [f64; 2] {
         got.error
     );
     [gap, error]
+}
+
+/// Rate of `bare` with one more mode of the frequency `omega` on both surfaces, turned by
+/// `angle` into the first one. The fluctuation factor of that mode cancels its partition
+/// function, so the exact rate is the one of `bare`.
+fn with_spectator(
+    bare: &Wells,
+    omega: f64,
+    angle: f64,
+) -> (Result<LobattoGoldenRate, SiError>, f64) {
+    let mut exact = bare.exact();
+    exact.hop.push(0.0);
+    let mut wells = bare.clone().with_mode([omega; 2], [0.0; 2]);
+    wells.angle = angle;
+    let seed = wells.seed(&exact, 0.0);
+    let got = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &Default::default());
+    (got, exact.log_rate)
 }
 
 /// One to three modes with random frequencies and centres and a random bias, and a start
@@ -140,6 +158,38 @@ fn a_coarse_path_has_a_large_error_or_is_refused() {
     let (finer, exact) = well_rate([1.0, 0.0, 42.0], 4);
     let [_, error] = covered("four elements", &finer.unwrap(), exact.log_rate);
     assert!(error < 1e-4, "{error}");
+}
+
+#[test]
+fn the_error_covers_the_rounding_of_a_mode_that_cancels_at_the_hop() {
+    // Between a soft mode and one that is stiff in the inverted regime.
+    let normal = Wells::new(1.0, 0.5, 4.0);
+    let inverted = Wells::new(1.0, 20.0, 4.0);
+    for angle in [0.0, 0.6] {
+        for phase in [1e-1, 1e-2, 1e-3, 1e-4, 3e-5, 1e-5] {
+            let omega = phase / normal.beta;
+            let (got, exact) = with_spectator(&normal, omega, angle);
+            covered(
+                &format!("omega {omega:.1e} at {angle}"),
+                &got.unwrap(),
+                exact,
+            );
+        }
+        for omega in [2.0, 6.0, 8.0, 10.0] {
+            let (got, exact) = with_spectator(&inverted, omega, angle);
+            covered(&format!("omega {omega} at {angle}"), &got.unwrap(), exact);
+        }
+        for (wells, omega) in [(&normal, 1e-9), (&inverted, 60.0)] {
+            let (refused, _) = with_spectator(wells, omega, angle);
+            assert!(
+                matches!(
+                    refused,
+                    Err(SiError::Dtn(DtnRefusal::InertiaUnresolved { .. }))
+                ),
+                "omega {omega} at {angle}: {refused:?}"
+            );
+        }
+    }
 }
 
 #[test]

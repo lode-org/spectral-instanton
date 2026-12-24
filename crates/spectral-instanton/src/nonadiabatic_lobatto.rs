@@ -450,9 +450,9 @@ fn rigid_force_along(samples: &OrbitSamples, masses: &[f64]) -> Result<f64, SiEr
 
 /// Estimated error of `ln k` in parts that are added.
 ///
-/// They are estimates and not bounds. The surfaces are interpolated between the
-/// quadrature nodes of the path, so a change of a Hessian that is narrower than the
-/// distance of the nodes is not seen.
+/// Except for [`Self::rounding`] they are estimates and not bounds. The surfaces are
+/// interpolated between the quadrature nodes of the path, so a change of a Hessian that
+/// is narrower than the distance of the nodes is not seen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct LogRateError {
@@ -464,6 +464,10 @@ pub struct LogRateError {
     /// Elements of the determinant. It is compared with those of two and of four more
     /// degrees, which take the Hessians between the nodes of the path.
     pub determinant: f64,
+    /// Rounding of the determinant and of `Z_R`, as a bound of first order. It is large
+    /// for a mode whose frequency is close to zero, and in the inverted regime for a stiff
+    /// mode that is the same on both surfaces.
+    pub rounding: f64,
     /// Hessians between the points where they are known. It is zero with
     /// [`HessianSource::Surface`] and the change of `ln k` in the last refinement of
     /// [`lobatto_golden_rule_path_rate`]. It is `None` with Hessians from a fit and with
@@ -478,7 +482,7 @@ pub struct LogRateError {
 impl LogRateError {
     /// Sum of the parts, or `None` when one of them is not known.
     pub fn total(&self) -> Option<f64> {
-        Some(self.path + self.determinant + self.hessians? + self.reactant?)
+        Some(self.path + self.determinant + self.rounding + self.hessians? + self.reactant?)
     }
 }
 
@@ -836,6 +840,7 @@ impl PathFactor {
         let error = LogRateError {
             path: f64::INFINITY,
             determinant: f64::INFINITY,
+            rounding: self.dtn.rounding + reactant.rounding,
             hessians: everywhere.then_some(0.0),
             reactant: reactant.offset,
         };

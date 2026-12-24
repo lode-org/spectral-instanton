@@ -3,7 +3,7 @@
 
 use ndarray::{concatenate, Array1, Array2, Axis};
 use rgsafemath_core::{
-    blue_norm2, exact_dot_f64, exact_sum_f64, log_sinh_positive, ndarray_ext::gemm_dot2_nd,
+    blue_norm2, exact_dot_f64, exact_sum_f64, gamma, log_sinh_positive, ndarray_ext::gemm_dot2_nd,
 };
 
 use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};
@@ -148,13 +148,16 @@ pub struct NaTstWcRate {
 
 struct HarmonicPartition {
     log: f64,
+    /// Bound of the rounding error of `log` from the curvatures, to first order.
+    rounding: f64,
     frequencies: Vec<f64>,
 }
 
 /// `-(r/2) ln(beta hbar) + 1/2 ln det G - sum_j ln(2 sinh(beta hbar omega_j / 2))`.
 ///
-/// `omega_j^2` are the eigenvalues of `vibrations`. The volume and the angular
-/// factor of the rigid motions are left out, because they cancel in a rate.
+/// `omega_j^2` are the eigenvalues of `vibrations`. One that is inside its rounding
+/// error is refused. The volume and the angular factor of the rigid motions are left
+/// out, because they cancel in a rate.
 fn harmonic_partition(
     split: &RigidSplit,
     vibrations: &Array2<f64>,
@@ -162,19 +165,29 @@ fn harmonic_partition(
     place: &str,
 ) -> Result<HarmonicPartition, SiError> {
     let mut terms = vec![-0.5 * split.modes as f64 * period.ln(), 0.5 * split.log_det];
-    let mut frequencies = Vec::with_capacity(vibrations.nrows());
-    for curvature in linalg::eigvalsh_values(&row_major(vibrations), vibrations.nrows())? {
-        if !(curvature.is_finite() && curvature > 0.0) {
+    let n = vibrations.nrows();
+    let mut frequencies = Vec::with_capacity(n);
+    let mut rounding = 0.0;
+    let entries = row_major(vibrations);
+    // The backward error of the eigensolver and the rounding of the entries.
+    let margin = (n as f64 * linalg::EPS + gamma(4)) * blue_norm2(&entries);
+    for curvature in linalg::eigvalsh_values(&entries, n)? {
+        if !(curvature.is_finite() && curvature > margin) {
             return Err(SiError::runtime(format!(
-                "the {place} has a vibration with the curvature {curvature:.3e}"
+                "the {place} has a vibration with the curvature {curvature:.3e}, which has a rounding \
+                 error of up to {margin:.1e}"
             )));
         }
         let frequency = curvature.sqrt();
-        terms.push(-(LN_2 + log_sinh_positive(0.5 * period * frequency)));
+        let phase = 0.5 * period * frequency;
+        terms.push(-(LN_2 + log_sinh_positive(phase)));
+        // d ln sinh(phase) = phase coth(phase) d ln(curvature) / 2
+        rounding -= 0.5 * phase / phase.tanh() * (-margin / curvature).ln_1p();
         frequencies.push(frequency);
     }
     Ok(HarmonicPartition {
         log: exact_sum_f64(&terms),
+        rounding,
         frequencies,
     })
 }
@@ -341,6 +354,8 @@ pub enum ReactantCheck {
 pub(super) struct ReactantFactor {
     /// `ln Z_R`.
     pub log_partition: f64,
+    /// Bound of its rounding error.
+    pub rounding: f64,
     /// Number of rigid motions.
     pub modes: usize,
     /// Energy of the geometry above the minimum over `k_B T`, where it is checked.
@@ -403,6 +418,7 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
         .transpose()?;
     Ok(ReactantFactor {
         log_partition: partition.log,
+        rounding: partition.rounding,
         modes,
         offset,
     })
@@ -570,4 +586,36 @@ pub fn na_tst_and_wc_rate(
         seam_frequencies: crossing_part.frequencies,
         reactant_frequencies: reactant_part.frequencies,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ndarray::array;
+
+    use super::*;
+
+    #[test]
+    fn a_soft_vibration_has_an_error_bound_or_is_refused() {
+        // Two modes with the curvatures `soft` and 1, turned against the coordinates.
+        let split = RigidSplit::new(&[0.0; 2], &[1.0; 2], false).unwrap();
+        let (sin, cos) = 0.6_f64.sin_cos();
+        for power in 1..=18 {
+            let soft = 10.0_f64.powi(-power);
+            let mixed = (soft - 1.0) * sin * cos;
+            let block = array![
+                [soft * cos * cos + sin * sin, mixed],
+                [mixed, soft * sin * sin + cos * cos]
+            ];
+            let exact = -2.0 * LN_2 - log_sinh_positive(2.0 * soft.sqrt()) - log_sinh_positive(2.0);
+            match harmonic_partition(&split, &block, 4.0, "well") {
+                Ok(found) => {
+                    let error = (found.log - exact).abs();
+                    let bound = found.rounding;
+                    assert!(error <= bound, "{soft:e}: {error:.2e} above {bound:.2e}");
+                    assert!(power < 17, "{soft:e}: {bound:.2e}");
+                }
+                Err(refused) => assert!(power > 13, "{soft:e}: {refused}"),
+            }
+        }
+    }
 }

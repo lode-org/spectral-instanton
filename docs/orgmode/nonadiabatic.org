@@ -50,18 +50,21 @@ F^2 = 2^{\,r - 2d}\, \frac{\det(-\mathcal D_0)\, \det(-\mathcal D_1)\, \det G}{\
 The harmonic partition function $Z_R$ needs the minimum of the reactant surface. The gradient at the reactant geometry of the seed gives the energy of the harmonic minimum, and a geometry that lies more than $0.01\, k_B T$ above it is refused. =LogRateError::reactant= is this energy over $k_B T$. Optimized minima of molecules have some of it: three of them, with 13 and 22 atoms and B3LYP, lie up to $0.0006\, k_B T$ above the harmonic minimum at 300 K and up to $0.0033\, k_B T$ at 50 K. An energy or a Hessian from the caller replaces the one of the surface, but the check stays. Its gradient comes from the surface, or from the caller with =ReactantCheck::Gradient=. =ReactantCheck::OtherSurface= leaves the check out when the energy and the Hessian belong to another surface than the path, for example to a better electronic-structure method.
 
 ** The error of the rate
-=LobattoGoldenRate::error= estimates the error of $\ln k$ in four parts. =LogRateError::total= is their sum.
+=LobattoGoldenRate::error= estimates the error of $\ln k$ in five parts. =LogRateError::total= is their sum.
 
 | Part          | What it is the error of                                                                          |
 |---------------+--------------------------------------------------------------------------------------------------|
 | =path=        | The elements and the quadrature nodes of the path, and what its iteration has left               |
 | =determinant= | The elements of the fluctuation determinant                                                      |
+| =rounding=    | The rounding error of this determinant and of $Z_R$, as a bound of first order                   |
 | =hessians=    | The Hessians between the points of =lobatto_golden_rule_path_rate=, from its last two orders     |
 | =reactant=    | The reactant geometry, by its energy above the harmonic minimum over $k_B T$                     |
 
 The first two parts need no further evaluation of a surface. The energies, gradients and Hessians at the quadrature nodes expand each surface to second order about the path. On this expansion the path is solved twice more, with two and with four more degrees on every element. The estimate is the change of $\ln k$ from the first path to the finest one, the change that the different Hessians beside the first path make, and the rest of the geometric series that the two steps begin. Comparing a solution with one from a larger space of the same hierarchical basis is the estimate of Bank and Smith, SIAM J. Numer. Anal. 30, 921 (1993), doi:10.1137/0730048. The determinant is compared with those of two and of four more degrees in the same way.
 
 A path that is too coarse for such an estimate is refused with =GoldenRefusal::CoarsePath=: no finer path is found, $S''$ changes by more than a quarter, or the error of $\ln k$ is one or more. More elements or a higher degree help. Two wells of equal depth need them first. Their $-S''$ falls as $\exp(-\beta\hbar\omega/2)$ with the frequency $\omega$ of the wells, and the error of the path does not fall with it. With the default of two elements of degree 8 per panel the rate is off by 8 % at $\beta\hbar\omega = 40$ and refused at 42. Three elements leave 0.2 % there, and four leave 0.003 %.
+
+A mode that is the same on both surfaces has no part in the rate, but its rounding error has one. When the mode is soft, its part of $S_+$ is about $\omega^2 \beta\hbar / 2$ and comes from entries of the elements that are far larger. For two harmonic wells and such a mode with $\beta\hbar\omega = 10^{-5}$, $\ln k$ was off by $2 \times 10^{-5}$ and =rounding= was $4 \times 10^{-3}$. In the inverted regime the operators of the two panels have opposite signs, and for a stiff mode both sums fall as $\exp(-\omega\lvert\beta\hbar - \tau\rvert)$. With an exponent of 20, $\ln k$ was off by $4 \times 10^{-9}$ and =rounding= was $10^{-5}$. A sum whose rounding error can change the sign of an eigenvalue is refused with =DtnRefusal::InertiaUnresolved=. This begins at about $\beta\hbar\omega = 10^{-6}$ for the soft mode and at an exponent of about 30 for the stiff one.
 
 The estimate was compared with closed forms for 448 random pairs of harmonic wells with one to three modes, $\beta\hbar\omega$ between 0.4 and 300 and the default elements. It covered every error. The median ratio of the estimate to the error was 1.0 and the largest 1.8, among the 180 pairs with an error above $10^{-9}$.
 

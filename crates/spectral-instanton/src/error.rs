@@ -1840,8 +1840,10 @@ pub enum DtnRefusal {
     /// `ψ·ψ'` has no sign change around the kink, so the gauge cannot be centred.
     GaugeUnbracketed { lower: f64, upper: f64 },
     /// Degree refinement stopped before the determinant reached `tol`. `gap`
-    /// and `drift` are changes of the logarithm of both sector determinants;
-    /// `tol` is for the logarithm of the ratio, half of it.
+    /// is the last change of the logarithms of the factors of both sector
+    /// determinants, added without their signs, and `drift` that of their
+    /// product between the matching vertices; `tol` is for the logarithm of the
+    /// ratio, half of it.
     NotConverged {
         levels: usize,
         gap: f64,

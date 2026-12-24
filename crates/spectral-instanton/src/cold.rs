@@ -32926,6 +32926,25 @@ pub(crate) mod tests {
         assert!(under_total < line);
     }
 
+    /// A validated bar on the certification line plus a spectrum bar below
+    /// half an ulp of it has the nearest sum of the line. The outward sum
+    /// steps over it and refuses.
+    #[test]
+    fn a_sub_ulp_spectrum_bar_on_the_line_is_refused() {
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let spectrum_bar = 1.0e-30;
+        assert_eq!((limit + spectrum_bar).to_bits(), limit.to_bits());
+        let total = summed_certification_bar(limit, spectrum_bar, 0.0, limit);
+        let expected = format!(
+            "cold ln kappa bar {:.6e} exceeds certification bar {limit:.6e}",
+            limit.next_up()
+        );
+        assert!(
+            matches!(&total, Err(SiError::Runtime(message)) if *message == expected),
+            "summed_certification_bar {total:?}"
+        );
+    }
+
     #[test]
     fn the_default_march_allowance_is_5e_5() {
         assert_eq!(cold_budget_half(), 5.0e-5);

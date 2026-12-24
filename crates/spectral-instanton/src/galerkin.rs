@@ -2792,7 +2792,9 @@ pub fn newton_cc<P: Pes>(
             ChordError::Rejected { measure, .. } => SiError::runtime(format!(
                 "Newton step rejected down to one eighth at residual {measure:.3e} with {k_count} cosines"
             )),
-            ChordError::StepLimit { .. } => SiError::runtime("Newton did not finish"),
+            ChordError::StepLimit { attempts, measure } => {
+                SiError::orbit_search(measure, attempts)
+            }
             other => SiError::runtime(other.to_string()),
         },
     )?;

@@ -64,6 +64,7 @@ fn compare<P: Pes>(
                 0,
                 None,
                 &options,
+                &spectral_instanton::HillOptions::default(),
                 |_, _| Ok(()),
             )
         };

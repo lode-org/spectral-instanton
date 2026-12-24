@@ -1189,6 +1189,12 @@ pub enum SiError {
         grad_norm: f64,
         gtol: f64,
     },
+    /// The orbit search stopped with `residual` still above its tolerance
+    /// after `steps` trials.
+    OrbitSearch {
+        residual: f64,
+        steps: usize,
+    },
     /// A requested quarter-orbit reflection was not admitted.
     Symmetry(SymmetryRefusal),
     /// The assembled orbit Jacobian was not accepted as a preconditioner.
@@ -1607,6 +1613,9 @@ impl SiError {
     }
     pub fn optimizer_not_converged(grad_norm: f64, gtol: f64) -> Self {
         SiError::OptimizerNotConverged { grad_norm, gtol }
+    }
+    pub fn orbit_search(residual: f64, steps: usize) -> Self {
+        SiError::OrbitSearch { residual, steps }
     }
     pub fn next_order(refusal: NextOrderRefusal) -> Self {
         SiError::NextOrder(refusal)
@@ -2443,6 +2452,10 @@ impl fmt::Display for SiError {
                     "optimizer stopped at gradient {grad_norm:.3e} above tolerance {gtol:.3e}"
                 )
             }
+            SiError::OrbitSearch { residual, steps } => write!(
+                f,
+                "orbit search stopped after {steps} steps at residual {residual:.16e}"
+            ),
             SiError::Symmetry(refusal) => write!(f, "{refusal}"),
             SiError::Nodal(refusal) => write!(f, "{refusal}"),
             SiError::UntrainedCurvature { source } => write!(

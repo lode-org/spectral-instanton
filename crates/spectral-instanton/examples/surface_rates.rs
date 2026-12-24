@@ -3,12 +3,13 @@
 
 use spectral_instanton::{
     cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_with_orbit, cold_orbit_from_uniform,
-    uniform_ln_kappa_refined_with, ColdOptions, ColdSystem, OrbitOptions, Pes, PesDeriv, Phase,
-    SiError, KB_DEFAULT,
+    uniform_ln_kappa_refined_with, ColdOptions, ColdSystem, HillOptions, OrbitOptions, Pes,
+    PesDeriv, Phase, SiError, KB_DEFAULT,
 };
 use spectral_instanton::{cosine_path, ChirpMap};
 use std::f64::consts::{PI, TAU};
 use std::ffi::c_char;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{panic, ptr, slice};
 
@@ -675,23 +676,42 @@ pub unsafe extern "C" fn spectral_surface_chirped_orbit(
     status
 }
 
-/// Set the process-wide `ln κ` target of the uniform route; zero restores the
-/// library constant. Returns nonzero for a negative or nonfinite value.
+thread_local! {
+    static HILL_TWO_GRID: Cell<bool> = const { Cell::new(true) };
+    static HILL_INTERPOLATION: Cell<bool> = const { Cell::new(false) };
+    static HILL_TARGET: Cell<Option<f64>> = const { Cell::new(None) };
+}
+
+fn hill_for_this_thread() -> Result<HillOptions, SiError> {
+    let two_grid = HILL_TWO_GRID.with(Cell::get);
+    let interpolation = HILL_INTERPOLATION.with(Cell::get);
+    let target = HILL_TARGET.with(Cell::get);
+    HillOptions::default()
+        .with_two_grid(two_grid)
+        .with_interpolation(interpolation)
+        .with_ln_kappa_target(target)
+}
+
+/// Set the `ln κ` target of later uniform solves on this thread; zero restores
+/// the library constant. Returns nonzero for a negative or nonfinite value.
 #[no_mangle]
 pub extern "C" fn spectral_set_ln_kappa_target(target: f64) -> i32 {
     let value = if target == 0.0 { None } else { Some(target) };
-    match spectral_instanton::set_ln_kappa_target(value) {
-        Ok(()) => 0,
+    match HillOptions::default().with_ln_kappa_target(value) {
+        Ok(options) => {
+            HILL_TARGET.with(|cell| cell.set(options.ln_kappa_target));
+            0
+        }
         Err(_) => 1,
     }
 }
 
-/// Measure the uniform route's fluctuation Hessians on nested coarser grids
-/// and interpolate them in the orbit's cosine basis (nonzero), or at every
-/// Hill node (zero, the default).
+/// Measure later uniform solves on this thread with fluctuation Hessians on
+/// nested coarser grids, interpolated in the orbit's cosine basis (nonzero),
+/// or at every Hill node (zero, the default).
 #[no_mangle]
 pub extern "C" fn spectral_set_hill_interpolation(enabled: i32) {
-    spectral_instanton::set_hill_interpolation(enabled != 0);
+    HILL_INTERPOLATION.with(|cell| cell.set(enabled != 0));
 }
 
 /// The choice of [`spectral_set_orbit_secant_jacobian`].
@@ -705,11 +725,12 @@ pub extern "C" fn spectral_set_orbit_secant_jacobian(enabled: i32) {
     ORBIT_SECANT_JACOBIAN.store(enabled != 0, Ordering::Relaxed);
 }
 
-/// Accept the uniform route's cosine count by its two-grid action estimate
-/// (nonzero) or by solving again at twice the count (zero, the default).
+/// Accept later uniform solves on this thread by the two-grid action estimate
+/// (nonzero) or by solving again at twice the count (zero). The library
+/// default is the estimate.
 #[no_mangle]
 pub extern "C" fn spectral_set_uniform_two_grid(enabled: i32) {
-    spectral_instanton::set_uniform_two_grid(enabled != 0);
+    HILL_TWO_GRID.with(|cell| cell.set(enabled != 0));
 }
 
 /// The supplied physical-time cosine coefficients, when a seed is present.
@@ -822,6 +843,7 @@ unsafe fn solve<P: Pes>(
             secant_jacobian: ORBIT_SECANT_JACOBIAN.load(Ordering::Relaxed),
             ..Default::default()
         };
+        let hill = hill_for_this_thread()?;
         let r = uniform_ln_kappa_refined_with(
             surface,
             &system,
@@ -829,6 +851,7 @@ unsafe fn solve<P: Pes>(
             minimum_cosines,
             seed,
             &options,
+            &hill,
             |c, k| record(c, k, None),
         )?;
         unsafe {

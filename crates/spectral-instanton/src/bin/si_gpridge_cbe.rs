@@ -162,6 +162,7 @@ fn main() {
         surrogate_passes,
         tolerance,
         &orbit_options,
+        &spectral_instanton::HillOptions::default(),
     );
     let wall = t0.elapsed().as_secs_f64();
     let stats = pes.stats;

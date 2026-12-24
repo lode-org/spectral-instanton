@@ -273,6 +273,7 @@ fn ta_h_verified_hill_ratio_accepts_analytic_double_well_instanton() {
     let mut counter = CallCounter::default();
     let hill_orbit = HillVerifyOrbit {
         coeff: &inst.coeff,
+        correction: &vec![0.0; inst.coeff.len()],
         k_count: inst.k_count,
         beta,
         masses: &masses,
@@ -280,12 +281,13 @@ fn ta_h_verified_hill_ratio_accepts_analytic_double_well_instanton() {
         tol: 1e-4,
         motion: ExternalMotion::None,
     };
-    let (ratio, _hvps, nodes, gap) =
+    let verified =
         verified_hill_ratio(&mut well, &hill_orbit, &mut counter).expect("verified_hill_ratio");
-    assert_eq!(ratio.n_negative_kept, 1);
-    assert!(nodes >= 128);
-    assert!(ratio.raw.is_finite());
-    assert!(gap.is_finite() && gap <= 1e-4);
+    assert_eq!(verified.ratio.n_negative_kept, 1);
+    assert!(verified.nodes >= 128);
+    assert!(verified.ratio.raw.is_finite());
+    assert!(verified.grid_gap.is_finite() && verified.grid_gap <= 1e-4);
+    assert!(verified.orbit_response.charge() <= 1e-4);
     let err = enforce_monotonic_instanton_policy(Some((120.0, 20.5 + 5.0e-4)), 100.0, 25.0, 1.0e-3)
         .expect_err("cooling inversion");
     match err {

@@ -14264,6 +14264,7 @@ const PREFACTOR_TEXTS: &[&str] = &[
     "directional HVP length mismatch",
     "exterior Green sum was not finite",
     "exterior zero-mode cutoff did not exceed retained modes",
+    "exterior_green_sum requires finite curvature and positive beta",
     "failed to complete orthonormal complement",
     "harmonic-tail Hill ratio was not finite",
     "harmonic-tail Hill requires even nq >= 4 and matching sample buffer",
@@ -14310,6 +14311,8 @@ const PREFACTOR_TEXTS: &[&str] = &[
     "sinh_tail_stable was not finite",
     "tail_order must be at least 1",
     "tau_star must lie strictly inside (0, beta/2)",
+    "the Green function has a pole",
+    "the exterior Green function has a pole",
     "the propagated basis does not fit the coordinates",
     "theoretical_order must be finite and positive",
     "tolerance must be finite and positive",
@@ -15364,6 +15367,11 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
             out.u8(76);
             put_text(out, route)?;
         }
+        SiError::OrbitSearch { residual, steps } => {
+            out.u8(78);
+            out.f64(*residual);
+            put_usize(out, *steps)?;
+        }
         SiError::PathCurvature(refusal) => {
             out.u8(77);
             write_path_curvature(out, refusal)?;
@@ -16361,6 +16369,7 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
             Ok(SiError::UnpricedColumnRoundoff { route })
         }
         77 => Ok(SiError::path_curvature(read_path_curvature(inp)?)),
+        78 => Ok(SiError::orbit_search(inp.f64()?, get_usize(inp)?)),
         12 => Ok(SiError::uncertified(read_uncertified(inp)?)),
         _ => Err(SiError::runtime("cold checkpoint error tag is unknown")),
     }
@@ -17200,7 +17209,8 @@ pub(crate) mod tests {
             | SiError::CosineLimit { .. }
             | SiError::UnstableReactant { .. }
             | SiError::InconsistentCurvature { .. }
-            | SiError::UnpricedColumnRoundoff { .. } => {}
+            | SiError::UnpricedColumnRoundoff { .. }
+            | SiError::OrbitSearch { .. } => {}
             SiError::Budget(refusal) => cover_budget(refusal),
             SiError::Prefactor(refusal) => cover_prefactor(refusal),
             #[cfg(feature = "thimble")]
@@ -18128,6 +18138,7 @@ pub(crate) mod tests {
             SiError::UnpricedColumnRoundoff {
                 route: "fairgrieve-jepson",
             },
+            SiError::orbit_search(1.25e-6, 0),
             SiError::sector(SectorRefusal::Uncertified {
                 injected: 1.0e-8,
                 lower: 0.0,

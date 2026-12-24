@@ -25,6 +25,10 @@ pub struct Instanton {
     /// rigid motion. The action responds to it at second order and the
     /// fluctuation determinant at first order.
     pub correction: Vec<f64>,
+    /// Second-order change of the action along `correction`: half the product
+    /// of the residual with it. `None` when no residual was measured for
+    /// `coeff`.
+    pub action_change: Option<f64>,
     pub k_count: usize,
     pub n_dof: usize,
     /// Negative eigenvalues of the projected Jacobian, after the border count.
@@ -48,7 +52,7 @@ impl Instanton {
     ///
     /// Nothing is solved here. The distance to the solution is taken as zero,
     /// so the error bar of a rate on this orbit leaves out the residual the
-    /// earlier run stopped at.
+    /// earlier run stopped at, and `action_change` is `None`.
     pub fn from_converged(
         coeff: Vec<f64>,
         k_count: usize,
@@ -67,6 +71,7 @@ impl Instanton {
         Ok(Self {
             tangent: vec![0.0; coeff.len()],
             correction: vec![0.0; coeff.len()],
+            action_change: None,
             coeff,
             k_count,
             n_dof,
@@ -364,7 +369,8 @@ fn bracket_amplitude_with<P: Pes>(
     {
         guard += 1;
         if guard > 200 {
-            break;
+            let residual = (hi - lo) * (-f_lo).max(f_hi);
+            return Err(SiError::orbit_search(residual, guard));
         }
         let mid = match root {
             AmplitudeRoot::Bisection => 0.5 * (lo + hi),
@@ -402,6 +408,12 @@ fn bracket_amplitude_with<P: Pes>(
             }
             side = 1;
         }
+    }
+    let residual = (hi - lo) * (-f_lo).max(f_hi);
+    // A secant seed may stop on a two-percent bracket. Every other stop
+    // still above the tolerance is an unfinished search.
+    if residual > tol && !seed_width_ok(lo, hi) {
+        return Err(SiError::orbit_search(residual, guard));
     }
     eprintln!(
         "amplitude {:.4e} after {guard} {:?} steps",
@@ -858,6 +870,8 @@ pub(crate) struct Linearization {
     pub tangent: Vec<f64>,
     /// See [`Instanton::correction`].
     pub correction: Vec<f64>,
+    /// See [`Instanton::action_change`].
+    pub action_change: f64,
     /// Hessians measured for this index.
     pub hessians: galerkin::MeasuredHessians,
 }
@@ -888,6 +902,15 @@ fn first_order_correction(
 ) -> Result<Vec<f64>, SiError> {
     let rhs = residual.iter().map(|entry| -entry).collect();
     solve_constrained(factor, rhs, q, rank)
+}
+
+/// Change of the action along the first-order `correction` of `residual`.
+///
+/// The action has the gradient `R` and the Hessian `J`. On the step
+/// `d = -J^-1 R` it changes by `R d + d J d / 2 = R d / 2`.
+fn action_along(residual: &[f64], correction: &[f64]) -> f64 {
+    let product: f64 = residual.iter().zip(correction).map(|(r, d)| r * d).sum();
+    0.5 * product
 }
 
 /// Index, period derivative and first-order correction of an orbit, from one
@@ -935,10 +958,12 @@ pub(crate) fn linearize_orbit<P: Pes>(
         .zip(&spring)
         .map(|(residual, spring)| -((residual - 2.0 * spring) / beta))
         .collect();
+    let correction = first_order_correction(&factor, &g.residual, &q, rank)?;
     Ok(Linearization {
         index: signed_index(index)?,
         tangent: solve_constrained(&factor, along_period, &q, rank)?,
-        correction: first_order_correction(&factor, &g.residual, &q, rank)?,
+        action_change: action_along(&g.residual, &correction),
+        correction,
         hessians,
     })
 }
@@ -955,6 +980,7 @@ struct CosineSolve {
     index: i32,
     tangent: Vec<f64>,
     correction: Vec<f64>,
+    action_change: f64,
     newton: Vec<NewtonIterate>,
     hessians: galerkin::MeasuredHessians,
 }
@@ -965,6 +991,7 @@ impl CosineSolve {
             coeff: self.coeff,
             tangent: self.tangent,
             correction: self.correction,
+            action_change: Some(self.action_change),
             k_count: self.k_count,
             n_dof,
             index: self.index,
@@ -1092,10 +1119,13 @@ impl<P: Pes> NaturalBranch for BetaBranch<'_, P> {
                     contraction: None,
                 })
             }
-            Err(SiError::Runtime(e)) => {
+            Err(e @ (SiError::Runtime(_) | SiError::OrbitSearch { .. })) => {
+                // A runtime failure and an orbit search that stops above its
+                // residual both shorten this step. The halved period is the
+                // next attempt.
                 eprintln!("continuation step failed ({e}); halving");
                 Ok(Advance::Shorten {
-                    cause: SiError::Runtime(e),
+                    cause: e,
                     contraction: None,
                 })
             }
@@ -1225,6 +1255,7 @@ fn converge_then_index<P: Pes>(
         index,
         tangent,
         correction,
+        action_change,
         hessians,
     } = linearize_orbit(
         &kept,
@@ -1242,6 +1273,7 @@ fn converge_then_index<P: Pes>(
         index,
         tangent,
         correction,
+        action_change,
         newton,
         hessians,
     })
@@ -1688,6 +1720,7 @@ fn certify_returned_orbit<P: Pes>(
     }
     orbit.index = signed_index(index)?;
     orbit.correction = first_order_correction(&factor, residual, &q, rank)?;
+    orbit.action_change = Some(action_along(residual, &orbit.correction));
     orbit.hessians = Some(hessians);
     Ok(orbit)
 }
@@ -1845,6 +1878,7 @@ fn orbit_from_seed<P: Pes>(
                 index,
                 tangent,
                 correction,
+                action_change,
                 hessians,
             } = linearize_orbit(
                 &coeff,
@@ -1862,6 +1896,7 @@ fn orbit_from_seed<P: Pes>(
                 index,
                 tangent,
                 correction,
+                action_change,
                 newton,
                 hessians,
             })?;
@@ -2026,7 +2061,9 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
             criteria,
         ) {
             Ok(orbit) => return Ok(orbit.into_instanton(frame.masses.len(), true)),
-            Err(SiError::Runtime(e)) => {
+            Err(e @ (SiError::Runtime(_) | SiError::OrbitSearch { .. })) => {
+                // A direct solve that stops above its residual continues from
+                // half beta, as a runtime failure of that solve does.
                 eprintln!("direct solve failed ({e}); continuing in beta from half beta");
             }
             Err(e) => return Err(e),
@@ -2059,7 +2096,8 @@ fn resolved_cosines(coeff: &[f64], k: usize, masses: &[f64], beta: f64, eta: f64
     (keep, tail(keep))
 }
 
-/// The orbit cut to its [`resolved_cosines`].
+/// The orbit cut to its [`resolved_cosines`]. The residual of the shorter
+/// series is another one, so its change of the action is left open.
 fn truncate_to_tail(inst: Instanton, masses: &[f64], beta: f64, eta: f64) -> Instanton {
     let d = masses.len();
     let k = inst.k_count;
@@ -2079,6 +2117,7 @@ fn truncate_to_tail(inst: Instanton, masses: &[f64], beta: f64, eta: f64) -> Ins
         k_count: keep,
         tangent: cut(inst.tangent),
         correction: cut(inst.correction),
+        action_change: None,
         ..inst
     }
 }
@@ -2089,7 +2128,8 @@ fn truncate_to_tail(inst: Instanton, masses: &[f64], beta: f64, eta: f64) -> Ins
 /// potential folds into its fit) and measures the true projected residual.
 /// Passes stop when that residual is at or below `tol_true`; the orbit of
 /// the last pass is returned either way, with the residual it reached.
-/// Above `tol_true` its index and its correction are those of the surrogate.
+/// Above `tol_true` its index, its correction and its change of the action are
+/// those of the surrogate.
 pub fn surrogate_orbit<P: Pes>(
     seed: &OrbitSeed,
     masses: &[f64],
@@ -2583,6 +2623,42 @@ mod orbit_options_tests {
                 "{options:?}: action {value} {action}"
             );
         }
+    }
+
+    /// The action of the solution less the action of a moved orbit, against
+    /// half the product of residual and correction. The remainder is of third
+    /// order in the step, so a tenth of the step leaves a tenth of the share.
+    #[test]
+    fn the_action_changes_by_half_the_residual_along_the_correction() {
+        let well = Well::new();
+        let (orbit, _) = well.solve(&OrbitOptions::default());
+        let mut orbit = orbit.expect("coupled well orbit");
+        let (settled, _) = well.measure(&orbit);
+        let left = orbit.action_change.expect("a solved orbit has a residual");
+        assert!(left.abs() < 1e-12 * settled.abs(), "{left:e}");
+
+        let solution = orbit.coeff.clone();
+        let mut share = |size: f64| {
+            for (i, (c, at)) in orbit.coeff.iter_mut().zip(&solution).enumerate() {
+                *c = at + size * (0.7 * i as f64).cos() / (1.0 + i as f64);
+            }
+            let change = settled - well.measure(&orbit).0;
+            let at = linearize_orbit(
+                &orbit.coeff,
+                orbit.k_count,
+                well.beta,
+                &well.masses,
+                spectral::ExternalMotion::None,
+                &mut CoupledWell::new(1.0),
+                &mut CallCounter::default(),
+                true,
+            )
+            .expect("linearization of the moved orbit");
+            (at.action_change / change - 1.0).abs()
+        };
+        let (coarse, fine) = (share(1e-2), share(1e-3));
+        assert!(coarse < 0.1, "{coarse:e}");
+        assert!(fine < 0.3 * coarse, "{fine:e} against {coarse:e}");
     }
 
     #[test]
@@ -4553,6 +4629,7 @@ mod crossover_tests {
             .expect("two cosines of three coordinates");
         assert_eq!((orbit.k_count, orbit.n_dof, orbit.index), (2, 3, 1));
         assert_eq!(orbit.correction, vec![0.0; 6]);
+        assert_eq!(orbit.action_change, None);
         for (coeff, k_count, n_dof) in [
             (vec![1.0; 5], 2, 3),
             (vec![1.0; 6], usize::MAX, 3),
@@ -4646,6 +4723,61 @@ mod crossover_tests {
             }) => {}
             Err(error) => panic!("solve_orbit returned {error}"),
             Ok(_) => panic!("solve_orbit accepted an index above one"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod amplitude_stop {
+    use super::bracket_amplitude_with;
+    use crate::counter::CallCounter;
+    use crate::pes::{Pes, PesDeriv};
+
+    struct Untouched;
+
+    impl Pes for Untouched {
+        fn evaluate(&mut self, _xs: &[f64], n_geom: usize, _n_dof: usize, _deriv: u8) -> PesDeriv {
+            PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+    }
+
+    /// The bracket is one ulp wide and the slope leaves the residual above the
+    /// tolerance, so no amplitude solves the orbit.
+    #[test]
+    fn an_amplitude_above_the_tolerance_is_refused() {
+        let lo = 1.0;
+        let hi = 1.0 + f64::EPSILON;
+        let slope = 1.0e10;
+        let tol = 1.0e-6;
+        let residual = (hi - lo) * slope;
+        assert!(residual > tol, "residual {residual:.3e}");
+        assert!(hi - lo <= f64::EPSILON * hi);
+        let err = bracket_amplitude_with(
+            super::AmplitudeRoot::Bisection,
+            Some((lo, -slope, hi, slope)),
+            &[0.0],
+            &[1.0],
+            &[1.0],
+            1.0,
+            -100.0,
+            &mut Untouched,
+            &mut CallCounter::default(),
+            tol,
+        )
+        .expect_err("residual above the tolerance");
+        match err {
+            crate::error::SiError::OrbitSearch {
+                residual: got,
+                steps,
+            } => {
+                assert_eq!(steps, 0);
+                assert_eq!(got.to_bits(), residual.to_bits(), "{got:.16e}");
+            }
+            other => panic!("the error dropped the residual: {other}"),
         }
     }
 }

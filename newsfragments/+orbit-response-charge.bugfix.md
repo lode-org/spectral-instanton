@@ -1,0 +1,1 @@
+A step of the orbit below one ulp of its extent is charged at that size instead of as zero. Before the norm product is called negligible, one Hessian difference is taken along the correction. When the last two changes of the time average contract, the margin is the tail of a geometric series with that ratio; otherwise the margin is the larger change and is an estimate.

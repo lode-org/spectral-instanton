@@ -94,17 +94,20 @@ const COARSENING: usize = 8;
 /// The change is charged to the bar and not added to the rate.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct OrbitResponse {
-    /// Change of the fluctuation determinant, `-(1/2) ln|det|`. Zero when
-    /// [`Self::products`] is zero: `margin` then limits it.
+    /// Change of the fluctuation determinant, `-(1/2) ln|det|`. Zero when the
+    /// derivative was not formed: `margin` then limits it.
     pub determinant: f64,
     /// Change of the phase `(1/2) ln(2 pi B)`.
     pub phase: f64,
     /// Change of the rotational factor. Zero without free rotations.
     pub rotation: f64,
-    /// What the determinant term may be off by: its change between the last
-    /// two node counts, the errors of the Green's function and of the
-    /// difference of Hessians, and the terms of second order; or the product
-    /// of norms that shows the term is negligible.
+    /// What the determinant term may be off by. On the norm-product path this
+    /// is that product, a bound when the slope is the measured difference
+    /// quotient of a Hessian that is linear in the step, and an estimate when
+    /// the Hessian bends. On the averaged path it is the tail
+    /// `next² / (change − next)` of a geometric series when the last two
+    /// changes contract, which bounds the error if later ratios do not grow,
+    /// and the larger of those two changes otherwise, which is an estimate.
     pub margin: f64,
     /// Surface products spent on the derivative of the Hessian.
     pub products: u64,
@@ -168,13 +171,18 @@ pub(crate) fn orbit_response<P: Pes>(
         .zip(path[..d].iter().cycle())
         .fold(0.0_f64, |m, (x, start)| m.max((x - start).abs()));
     let reach = step.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-    if reach <= f64::EPSILON * extent {
-        // The coordinates of the orbit do not resolve such a step.
+    // A step below one ulp of the extent is still charged, at that size.
+    // The phase uses a finite probe in the same direction whenever the step
+    // is not identically zero.
+    let floor = f64::EPSILON * extent;
+    if reach == 0.0 && floor == 0.0 {
         return Ok(OrbitResponse::default());
     }
-    // A longer step along the same direction keeps the difference of two
-    // Hessians above their rounding.
-    let scale = (STEP * extent / reach).max(1.0);
+    let scale = if reach > 0.0 {
+        (STEP * extent / reach).max(1.0)
+    } else {
+        1.0
+    };
     let displaced = |sign: f64| -> Vec<f64> {
         coeff
             .iter()
@@ -249,20 +257,46 @@ pub(crate) fn orbit_response<P: Pes>(
     let length = |x: &mut dyn Iterator<Item = f64>| -> f64 {
         x.zip(masses).map(|(x, m)| m * x * x).sum::<f64>().sqrt()
     };
-    let steepest = steepest_change(w, &path, nq, d, length);
-    let sizes = at
-        .iter()
-        .zip(&greens)
-        .map(|(&t, g)| {
-            let nuclear: f64 = linalg::eigvalsh(g, d)?.iter().map(|v| v.abs()).sum();
-            let moved = length(&mut step[t * d..][..d].iter().copied());
-            Ok(0.5 * nuclear * steepest * moved)
-        })
-        .collect::<Result<Vec<f64>, SiError>>()?;
-    let size = period_mean(&sizes, 1);
+    let mut steepest = steepest_change(w, &path, nq, d, &length);
+    let mass_span = masses.iter().sum::<f64>().sqrt();
+    let charged_length = |t: usize| {
+        let moved = length(&mut step[t * d..][..d].iter().copied());
+        if reach > floor {
+            moved
+        } else if reach > 0.0 {
+            moved * (floor / reach)
+        } else {
+            floor * mass_span
+        }
+    };
+    let norm_sizes = |steepest: f64, greens: &[Vec<f64>]| -> Result<Vec<f64>, SiError> {
+        at.iter()
+            .zip(greens)
+            .map(|(&t, g)| {
+                let nuclear: f64 = linalg::eigvalsh(g, d)?.iter().map(|v| v.abs()).sum();
+                Ok(0.5 * nuclear * steepest * charged_length(t))
+            })
+            .collect()
+    };
+    let mut sizes = norm_sizes(steepest, &greens)?;
+    let mut size = period_mean(&sizes, 1);
     if size <= NEGLIGIBLE * rest {
-        response.margin = size;
-        return Ok(response);
+        // The along-orbit slope can miss a direction the orbit never travels.
+        // One difference along the correction is the change of this step.
+        if let Some(slope) = slope_along_correction(
+            &ahead, k_count, beta, d, nq, masses, w, scale, &step, &length, pes,
+        )? {
+            response.products += d as u64;
+            if slope > steepest {
+                steepest = slope;
+                sizes = norm_sizes(steepest, &greens)?;
+                size = period_mean(&sizes, 1);
+            }
+        }
+        if size <= NEGLIGIBLE * rest {
+            response.margin = size;
+            return Ok(response);
+        }
     }
     // The Hessian bends along the step. The bend is even in the step and
     // leaves a difference over both sides of the orbit.
@@ -313,7 +347,36 @@ pub(crate) fn orbit_response<P: Pes>(
         }
         let change = (mean - period_mean(&values, 2)).abs();
         if change <= RESOLVED * rest.max(mean.abs()) {
-            break (mean, change);
+            if nodes * 2 > nq {
+                break (mean, change);
+            }
+            // One more refinement. The change that met the test can be
+            // smaller than the error of the accepted mean.
+            let stride = nq / nodes;
+            let finer_at: Vec<usize> = (0..nodes / 2).map(|j| j * stride + stride / 2).collect();
+            let finer_greens = finer_at
+                .iter()
+                .map(|&t| green(t))
+                .collect::<Result<Vec<_>, _>>()?;
+            let between = change_at(&finer_at, &finer_greens)?;
+            let last = values[values.len() - 1];
+            let finer_values: Vec<f64> = values
+                .iter()
+                .zip(&between)
+                .flat_map(|(node, next)| [*node, *next])
+                .chain([last])
+                .collect();
+            let finer_mean = period_mean(&finer_values, 1);
+            let next = (finer_mean - mean).abs();
+            let margin = if next < change {
+                // The error of the finer mean, when every later ratio of
+                // changes stays at most next/change: next^2 / (change - next).
+                next * next / (change - next)
+            } else {
+                // The changes did not contract. This margin is an estimate.
+                next.max(change)
+            };
+            break (finer_mean, margin);
         }
         let stride = nq / nodes;
         at = (0..nodes / 2).map(|j| j * stride + stride / 2).collect();
@@ -387,6 +450,67 @@ fn period_mean(values: &[f64], stride: usize) -> f64 {
         })
         .sum();
     sum / (2 * half) as f64
+}
+
+/// Difference quotient of the Hessian along `ahead`, which is `scale` times
+/// the correction. The value is `||ΔW|| / length` at the node where the
+/// correction is longest. It equals the slope when the Hessian is linear in
+/// the step. When the Hessian bends, it is an estimate of that slope. A gap
+/// inside the rounding of the mass weighting is not a slope, and the function
+/// returns `None`.
+fn slope_along_correction<P: Pes>(
+    ahead: &[f64],
+    k_count: usize,
+    beta: f64,
+    d: usize,
+    nq: usize,
+    masses: &[f64],
+    w: &[f64],
+    scale: f64,
+    step: &[f64],
+    length: impl Fn(&mut dyn Iterator<Item = f64>) -> f64,
+    pes: &mut P,
+) -> Result<Option<f64>, SiError> {
+    let (t_star, longest) = step
+        .chunks_exact(d)
+        .enumerate()
+        .take(nq)
+        .map(|(t, chunk)| (t, length(&mut chunk.iter().copied())))
+        .fold(
+            (0usize, 0.0_f64),
+            |best, next| {
+                if next.1 > best.1 {
+                    next
+                } else {
+                    best
+                }
+            },
+        );
+    if !(longest > 0.0 && scale.is_finite() && scale > 0.0) {
+        return Ok(None);
+    }
+    let moved = spectral::hessians_at_nodes(ahead, k_count, beta, d, pes, nq, &[t_star])?;
+    let cells = d * d;
+    let orbit = &w[t_star * cells..][..cells];
+    let mut diff = 0.0;
+    let mut stored = 0.0;
+    for k in 0..cells {
+        // Product, square root and division. Higham's Theorem 3.1 bounds
+        // their relative error by gamma_3, so a gap inside that is the
+        // rounding of the mass weighting and not a slope.
+        let weighted = moved[k] / (masses[k / d] * masses[k % d]).sqrt();
+        let gap = weighted - orbit[k];
+        diff += gap * gap;
+        stored += orbit[k] * orbit[k];
+    }
+    let gap = diff.sqrt();
+    let unit = 0.5 * f64::EPSILON;
+    let gamma = 3.0 * unit / (1.0 - 3.0 * unit);
+    if !(gap > gamma * stored.sqrt()) {
+        return Ok(None);
+    }
+    let slope = gap / (scale * longest);
+    Ok(slope.is_finite().then_some(slope))
 }
 
 /// Largest change of the Hessian per length between neighbours of the grid.
@@ -632,14 +756,92 @@ mod tests {
         let step = proton.step(1e-9);
         let measured = proton.response(&step, 0.0);
         let estimated = proton.response(&step, 1.0);
-        assert_eq!(estimated.products, 0);
+        // One node of the correction is measured before the norm product is accepted.
+        assert_eq!(estimated.products, 2);
         assert_eq!(estimated.determinant, 0.0);
         assert_eq!(estimated.phase, measured.phase);
         assert!(estimated.margin >= measured.determinant.abs() + measured.margin);
         assert!(estimated.margin <= NEGLIGIBLE);
-        // Steps that the coordinates do not resolve move nothing.
-        let none = proton.response(&proton.step(1e-17), 0.0);
-        assert_eq!(none, OrbitResponse::default());
+        // A step below one ulp of the extent still moves a soft eigenvalue.
+        // The charge is the norm product at that ulp, so the margin is not zero.
+        let none = proton.response(&proton.step(1e-17), 1.0);
+        assert!(
+            none.margin > 0.0,
+            "a sub-resolution step was dropped: {none:?}"
+        );
+    }
+
+    /// A Hessian that is constant on the orbit and changes across it.
+    ///
+    /// `V = -x^2/2 + w y^2/2 + g y^3/6` with `w = 0.04` and `g = 2`. The
+    /// orbit stays at `y = 0`, so the along-orbit slope of the Hessian is
+    /// zero. A step in `y` still moves `H_yy` by `g`.
+    struct AcrossOrbit {
+        w: f64,
+        g: f64,
+    }
+
+    impl Pes for AcrossOrbit {
+        fn evaluate(&mut self, _: &[f64], n_geom: usize, _: usize, _: u8) -> PesDeriv {
+            PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let hyy = self.w + self.g * x[1];
+            Ok(vec![-v[0], hyy * v[1]])
+        }
+    }
+
+    #[test]
+    fn a_step_across_the_orbit_is_not_charged_as_zero() {
+        let (w_curv, g) = (0.04, 2.0);
+        let masses = [1.0, 1.0];
+        // Just above the crossover of the x curvature, so the barrier is not a pole.
+        let beta = 1.01 * 2.0 * PI;
+        let k_count = 2usize;
+        let d = 2usize;
+        let nq = 32usize;
+        // A short swing in x. y stays zero, so H is constant along the path.
+        let coeff = [0.0, 0.0, 0.2, 0.0];
+        let mut samples = vec![0.0; nq * d * d];
+        for hessian in samples.chunks_exact_mut(d * d) {
+            hessian[0] = -1.0;
+            hessian[3] = w_curv;
+        }
+        let step = [0.0, 1.0e-4, 0.0, 0.0];
+        let mut surface = AcrossOrbit { w: w_curv, g };
+        let got = orbit_response(
+            &HillOrbit {
+                coeff: &coeff,
+                k_count,
+                masses: &masses,
+                beta,
+                n_remove: 1,
+            },
+            &step,
+            &HillSamples {
+                w: &samples,
+                nq,
+                modes: 4,
+            },
+            1.0,
+            &mut surface,
+        )
+        .expect("response");
+        // The orbit never travels in y, so the along-orbit slope is zero.
+        // The old path returned a zero response for this step.
+        assert!(
+            got.products >= d as u64,
+            "the correction was not measured: {got:?}"
+        );
+        assert!(
+            got.charge() > 0.0,
+            "a cross-orbit step was charged as zero: {got:?}"
+        );
     }
 
     /// Refuses every request.
@@ -648,6 +850,31 @@ mod tests {
     impl Pes for Closed {
         fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
             panic!("the surface was asked");
+        }
+    }
+
+    /// Cartesian Hessian whose mass-weighted form is `0.7` on the diagonal.
+    struct ConstantHessian {
+        masses: Vec<f64>,
+    }
+
+    impl Pes for ConstantHessian {
+        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            panic!("the surface was asked for a value");
+        }
+
+        fn product(&mut self, _: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let d = self.masses.len();
+            let mut image = vec![0.0; d];
+            for row in 0..d {
+                for column in 0..d {
+                    if row == column {
+                        let scale = (self.masses[row] * self.masses[column]).sqrt();
+                        image[row] += 0.7 * scale * v[column];
+                    }
+                }
+            }
+            Ok(image)
         }
     }
 
@@ -683,14 +910,34 @@ mod tests {
                 modes: 7,
             },
             1.0,
-            &mut Closed,
+            &mut ConstantHessian {
+                masses: masses.to_vec(),
+            },
         )
         .expect("response");
         assert!((got.phase / stretch - 1.0).abs() < 1e-6, "{got:?}");
         assert!((got.rotation / stretch - 3.0).abs() < 1e-6, "{got:?}");
-        // The Hessian is the same everywhere.
+        // The Hessian is the same everywhere. Rebuilding it along the step
+        // stays inside the rounding of the mass weighting, so nothing is charged.
         assert_eq!((got.determinant, got.margin, got.products), (0.0, 0.0, 0));
         assert!((got.charge() / stretch - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_time_average_margin_covers_one_more_grid() {
+        let mut proton = Proton::at(450.0);
+        let step = proton.step(1.0e-5);
+        proton.nq = 128;
+        let coarse = proton.response(&step, 0.0);
+        proton.nq = 512;
+        let fine = proton.response(&step, 0.0);
+        let gap = (coarse.determinant - fine.determinant).abs();
+        assert!(
+            coarse.margin >= gap,
+            "margin {:e} under the grid gap {:e}: coarse {coarse:?} fine {fine:?}",
+            coarse.margin,
+            gap
+        );
     }
 
     #[test]

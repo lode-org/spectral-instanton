@@ -1377,6 +1377,31 @@ pub fn primed_logabs(
     n: usize,
     n_remove: usize,
 ) -> Result<(f64, usize, Vec<f64>), SiError> {
+    let primed = primed_determinant(a, n, n_remove, 0.0)?;
+    Ok((primed.log_abs, primed.negative, primed.removed))
+}
+
+/// `ln|det|` of a symmetric matrix without the eigenvalues nearest zero.
+pub struct PrimedDeterminant {
+    pub log_abs: f64,
+    pub negative: usize,
+    /// The eigenvalues that were left out.
+    pub removed: Vec<f64>,
+    /// Bound on the error of `log_abs`.
+    pub rounding: f64,
+}
+
+/// [`primed_logabs`] with a bound on its error, for a matrix whose entries are
+/// already off by an error matrix of spectral norm `input`.
+///
+/// No eigenvalue moves by more than the sum of that norm and of the backward
+/// error of the solver (Weyl), and `|ln(1 + x)| <= -ln(1 - |x|)`.
+pub fn primed_determinant(
+    a: &[f64],
+    n: usize,
+    n_remove: usize,
+    input: f64,
+) -> Result<PrimedDeterminant, SiError> {
     let evals = eigvalsh(a, n)?;
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&i, &j| evals[i].abs().total_cmp(&evals[j].abs()));
@@ -1391,8 +1416,9 @@ pub fn primed_logabs(
     for value in a {
         scale = scale.max(value.abs());
     }
-    let margin = rgsaddle::eigensolve::relative_zero_tolerance(scale, n);
-    let mut logabs = 0.0;
+    let margin = rgsaddle::eigensolve::relative_zero_tolerance(scale, n) + input;
+    let mut logabs = 0.0_f64;
+    let mut rounding = 0.0;
     let mut n_neg = 0usize;
     let mut unresolved = 0usize;
     let mut smallest_abs = f64::INFINITY;
@@ -1410,7 +1436,10 @@ pub fn primed_logabs(
             smallest_abs = smallest_abs.min(magnitude);
             continue;
         }
-        logabs += magnitude.ln();
+        let term = magnitude.ln();
+        logabs += term;
+        // One unit for the logarithm and half a unit for the sum.
+        rounding += 0.5 * EPS * (2.0 * term.abs() + logabs.abs()) - (-margin / magnitude).ln_1p();
         if value < 0.0 {
             n_neg += 1;
         }
@@ -1423,7 +1452,12 @@ pub fn primed_logabs(
             smallest_abs,
         ));
     }
-    Ok((logabs, n_neg, dropped))
+    Ok(PrimedDeterminant {
+        log_abs: logabs,
+        negative: n_neg,
+        removed: dropped,
+        rounding,
+    })
 }
 
 /// log|det| from a dense LU via `rgsaddle::eigensolve::dense_logabsdet`.

@@ -1,0 +1,1 @@
+The exterior log tail and the exterior Green sum include the power `a^8`. The previous truncation left that term out, so "to rounding" was not true for a large curvature and many modes. The sums for the lower powers still leave out the order `u^-7`.

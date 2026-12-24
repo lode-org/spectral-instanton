@@ -1953,9 +1953,33 @@ fn build_soft_scale<P: Pes>(
     })
 }
 
-/// Bunch-Kaufman factor of the bordered orbit Jacobian at `coeff`, and the
-/// count of its negative eigenvalues. The `rank` columns of `q` are the
-/// constraints.
+/// Inertia of a symmetric matrix whose sign is trusted only outside the
+/// backward error of the factorization.
+pub(crate) struct BorderedInertia {
+    pub factor: linalg::SymFactor,
+    /// Negative eigenvalues when [`Self::resolved`], otherwise a lower bound.
+    pub negative: usize,
+    /// True when every eigenvalue lies outside the backward-error radius.
+    pub resolved: bool,
+    /// Radius that contains every eigenvalue whose sign was not certified.
+    pub backward: f64,
+    /// Absolute value of the eigenvalue of least magnitude.
+    pub smallest_abs: f64,
+    /// True when `smallest_abs` is an eigenvalue of the solved matrix.
+    pub converged: bool,
+    pub unresolved: usize,
+    pub certified_negative: usize,
+    /// Infinity norm of the matrix.
+    pub norm_inf: f64,
+}
+
+/// Factor of the bordered orbit Jacobian at `coeff`. The `rank` columns of
+/// `q` are the constraints. The inertia comes from the symmetric eigensolver.
+/// A sign is counted only when the eigenvalue lies outside
+/// [`rgsaddle::eigensolve::relative_zero_tolerance`] of the largest entry,
+/// the same radius the dense determinant uses. A sign inside that radius is
+/// reported with `resolved` false rather than counted. The factor is the one
+/// later solves use.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn factor_bordered<P: Pes>(
     coeff: &[f64],
@@ -1967,17 +1991,61 @@ pub(crate) fn factor_bordered<P: Pes>(
     rank: usize,
     pes: &mut P,
     counter: &mut CallCounter,
-) -> Result<(linalg::SymFactor, usize, MeasuredHessians), SiError> {
+) -> Result<(BorderedInertia, MeasuredHessians), SiError> {
     let d = masses.len();
     let width = k_count * d + rank;
     let (matrix, measured) =
         bordered_matrix(coeff, m, k_count, d, beta, masses, q, rank, pes, counter)?;
-    let (_, negative) = linalg::ldl_logabs_inertia(&matrix, width, 0.0)?;
-    Ok((
-        linalg::factor_symmetric(&matrix, width)?,
+    Ok((symmetric_inertia(&matrix, width)?, measured))
+}
+
+/// Certify the inertia of a symmetric matrix stored row-major.
+pub(crate) fn symmetric_inertia(matrix: &[f64], width: usize) -> Result<BorderedInertia, SiError> {
+    let factor = linalg::factor_symmetric(matrix, width)?;
+    let mut norm_inf = 0.0_f64;
+    if width > 0 {
+        for row in matrix.chunks(width) {
+            let sum: f64 = row.iter().map(|value| value.abs()).sum();
+            norm_inf = norm_inf.max(sum);
+        }
+    }
+    // The same backward error the dense determinant uses: `scale * n * eps`,
+    // the first-order bound on an inner product of length `n`. An eigenvalue
+    // inside it has no sign.
+    let mut scale = 0.0_f64;
+    for value in matrix {
+        scale = scale.max(value.abs());
+    }
+    let backward = rgsaddle::eigensolve::relative_zero_tolerance(scale, width);
+    let evals = linalg::eigvalsh(matrix, width)?;
+    let mut negative = 0usize;
+    let mut unresolved = 0usize;
+    let mut smallest = f64::INFINITY;
+    for value in evals {
+        let magnitude = value.abs();
+        if magnitude < smallest {
+            smallest = magnitude;
+        }
+        if magnitude <= backward {
+            unresolved += 1;
+        } else if value < 0.0 {
+            negative += 1;
+        }
+    }
+    if !smallest.is_finite() {
+        smallest = 0.0;
+    }
+    Ok(BorderedInertia {
+        factor,
         negative,
-        measured,
-    ))
+        resolved: unresolved == 0,
+        backward,
+        smallest_abs: smallest,
+        converged: true,
+        unresolved,
+        certified_negative: negative,
+        norm_inf,
+    })
 }
 
 /// `Σ_t w_t cos(kθ_t) cos(lθ_t) C_t[a, b]` for every `k, l < k_count`, as a
@@ -4526,5 +4594,34 @@ mod matvec_tests {
             other => panic!("unexpected GMRES event {other:?}"),
         }
         assert!(sweeps.next().is_none());
+    }
+}
+
+#[cfg(test)]
+mod inertia_tests {
+    use super::symmetric_inertia;
+
+    #[test]
+    fn a_resolved_diagonal_keeps_its_negative_count() {
+        let matrix = vec![-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0];
+        let inertia = symmetric_inertia(&matrix, 3).expect("factor");
+        assert!(
+            inertia.resolved,
+            "negative {} backward {:e}",
+            inertia.negative, inertia.backward
+        );
+        assert_eq!(inertia.negative, 1);
+        assert!(inertia.smallest_abs > inertia.backward);
+    }
+
+    #[test]
+    fn an_eigenvalue_inside_the_backward_error_is_not_counted() {
+        let matrix = vec![-1.0, 0.0, 0.0, 0.0, 1.0e-18, 0.0, 0.0, 0.0, 2.0];
+        let inertia = symmetric_inertia(&matrix, 3).expect("factor");
+        assert!(
+            !inertia.resolved,
+            "a pivot inside rounding was counted: negative {} backward {:e} eigenvalue {:e}",
+            inertia.negative, inertia.backward, inertia.smallest_abs
+        );
     }
 }

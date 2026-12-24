@@ -440,6 +440,7 @@ impl Pes for CbePes {
     }
 }
 
+#[non_exhaustive]
 pub struct CbeFactor {
     pub instanton: Instanton,
     pub kappa: f64,
@@ -1051,6 +1052,7 @@ pub fn spectral_kappa_seeded<P: Pes>(
 /// Full ln kappa on CBE: the cosine orbit, the kink prefactor, the phase,
 /// the stable saddle vibrations, and the rotational piece of the molecular factor.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CbeLnKappa {
     /// Uniform cosine coefficients, ordered by mode then coordinate.
     pub coeff: Vec<f64>,
@@ -1665,8 +1667,14 @@ fn uniform_rate_on_orbit<P: Pes>(
         );
         for sector in &ratio.sectors {
             eprintln!(
-                "HILL sector rows={} eliminated={} widest={} flops={:.3e} dropped={:.2e}",
-                sector.rows, sector.eliminated, sector.widest, sector.flops, sector.dropped
+                "HILL sector rows={} eliminated={} widest={} flops={:.3e} dropped={:.2e} \
+                 rounding={:.2e}",
+                sector.rows,
+                sector.eliminated,
+                sector.widest,
+                sector.flops,
+                sector.dropped,
+                sector.rounding
             );
         }
     }
@@ -1895,6 +1903,9 @@ fn score_at<P: Pes>(
     )?;
     if h.n_negative_kept != 1 {
         return Err(SiError::index(1, h.n_negative_kept));
+    }
+    if !(h.log_ratio.is_finite() && h.raw.is_finite() && h.third_order.is_finite()) {
+        return Err(SiError::runtime("the Hill ratio is not finite"));
     }
     let logk = h.raw + phase + log_rot + info.log_2sinh - action;
     let bar = h.third_order.abs();
@@ -2511,17 +2522,16 @@ mod tests {
             let error = (band.log_abs_det - dense).abs();
             let flops: f64 = band.sectors.iter().map(|sector| sector.flops).sum();
             eprintln!(
-                "{temperature} K, {rows} rows: band {band_time:.3?} {flops:.2e} flops, dense {dense_time:.3?} {:.2e} flops, error {error:.2e}, bound {:.2e}, {:?}",
+                "{temperature} K, {rows} rows: band {band_time:.3?} {flops:.2e} flops, dense {dense_time:.3?} {:.2e} flops, error {error:.2e}, bounds {:.2e} and {:.2e}, {:?}",
                 ((rows + rank) as f64).powi(3) / 3.0,
                 band.dropped,
+                band.rounding,
                 band.sectors
             );
-            // The dropped couplings outweigh the rounding of either route by
-            // two orders of magnitude here.
             assert!(
-                error <= band.dropped,
+                error <= band.error(),
                 "error {error:.3e} exceeds the bound {:.3e}",
-                band.dropped
+                band.error()
             );
             assert!(band.dropped <= 0.1 * tolerance);
             assert_eq!((band.negative, negative), (1, 1));

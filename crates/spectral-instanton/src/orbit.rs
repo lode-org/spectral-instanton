@@ -16,6 +16,7 @@ use crate::spectral::{self, PI};
 /// Largest cosine count `converge_cosines` will build.
 pub const COSINE_LIMIT: usize = 4096;
 
+#[non_exhaustive]
 pub struct Instanton {
     pub coeff: Vec<f64>,
     pub tangent: Vec<f64>,
@@ -658,10 +659,153 @@ pub(crate) fn cosine_morse_index<P: Pes>(
 ) -> Result<usize, SiError> {
     let mut counter = CallCounter::default();
     let m = dealias_m(k_count);
+    let residual =
+        galerkin::galerkin_cc(coeff, k_count, beta, masses, pes, &mut counter, false, m)?;
+    counted_index(
+        coeff,
+        k_count,
+        beta,
+        masses,
+        motion,
+        rigid,
+        &residual.residual,
+        pes,
+        &mut counter,
+    )
+    .map(|counted| counted.index)
+}
+
+struct CountedOrbit {
+    factor: linalg::SymFactor,
+    index: usize,
+    q: Vec<f64>,
+    rank: usize,
+    /// Hessians of the orbit that was counted, not of the stepped point.
+    hessians: galerkin::MeasuredHessians,
+}
+
+/// Index of the projected Jacobian.
+///
+/// The count is returned only when the backward error of the factorization
+/// leaves every sign decided. When the smallest eigenvalue also lies inside
+/// the estimate of the change the residual causes, one chord step is taken.
+/// The estimate is `||J||_∞ ||δ|| / ||c||`, which treats the Jacobian as
+/// varying by its own norm over one orbit. It is an estimate: a steeper
+/// third derivative moves the Jacobian further, and a flatter one moves it
+/// less. A resolved factorization at the stepped point is accepted when its
+/// smallest eigenvalue moved by less than its own magnitude. A factorization
+/// that already placed every eigenvalue outside its backward error keeps
+/// that count, because the estimate is not a bound. Any other result is
+/// [`SiError::UnresolvedMorse`].
+fn counted_index<P: Pes>(
+    coeff: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    rigid: bool,
+    residual: &[f64],
+    pes: &mut P,
+    counter: &mut CallCounter,
+) -> Result<CountedOrbit, SiError> {
+    let m = dealias_m(k_count);
     let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion, rigid)?;
-    let (_, negative, _) =
-        galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, &mut counter)?;
-    unconstrained_index(negative, rank)
+    let (bordered, hessians) =
+        galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, counter)?;
+    if let Some(index) = clear_index(&bordered, residual, coeff, &q, rank)? {
+        return Ok(CountedOrbit {
+            factor: bordered.factor,
+            index,
+            q,
+            rank,
+            hessians,
+        });
+    }
+    let correction = first_order_correction(&bordered.factor, residual, &q, rank)?;
+    let mut moved = coeff.to_vec();
+    for (value, step) in moved.iter_mut().zip(&correction) {
+        *value += *step;
+    }
+    let (q2, rank2) = galerkin::rigid_generators(&moved, k_count, beta, masses, m, motion, rigid)?;
+    let (next, _) =
+        galerkin::factor_bordered(&moved, m, k_count, beta, masses, &q2, rank2, pes, counter)?;
+    // The estimate that asked for this step is not a bound. The movement it
+    // produced is the change of the smallest eigenvalue, and a resolved
+    // factorization has every sign outside its backward error.
+    let shift = (next.smallest_abs - bordered.smallest_abs).abs();
+    if next.resolved && (!next.converged || next.smallest_abs > shift) {
+        let index = unconstrained_index(next.negative, rank2)?;
+        return Ok(CountedOrbit {
+            factor: bordered.factor,
+            index,
+            q,
+            rank,
+            hessians,
+        });
+    }
+    // The estimate that asked for the step is not a bound. A factorization
+    // that already placed every eigenvalue outside its backward error keeps
+    // that count.
+    if bordered.resolved {
+        let index = unconstrained_index(bordered.negative, rank)?;
+        return Ok(CountedOrbit {
+            factor: bordered.factor,
+            index,
+            q,
+            rank,
+            hessians,
+        });
+    }
+    Err(SiError::unresolved_morse(
+        next.certified_negative.saturating_sub(rank2),
+        next.unresolved.max(1),
+        next.backward.max(shift),
+        next.smallest_abs,
+    ))
+}
+
+fn clear_index(
+    bordered: &galerkin::BorderedInertia,
+    residual: &[f64],
+    coeff: &[f64],
+    q: &[f64],
+    rank: usize,
+) -> Result<Option<usize>, SiError> {
+    if !bordered.resolved || !bordered.converged {
+        return Ok(None);
+    }
+    let caused = jacobian_change_estimate(bordered, residual, coeff, q, rank)?;
+    if bordered.smallest_abs <= caused {
+        return Ok(None);
+    }
+    Ok(Some(unconstrained_index(bordered.negative, rank)?))
+}
+
+/// `||J||_∞ ||δ|| / ||c||`, with `δ` the correction of `residual`.
+fn jacobian_change_estimate(
+    bordered: &galerkin::BorderedInertia,
+    residual: &[f64],
+    coeff: &[f64],
+    q: &[f64],
+    rank: usize,
+) -> Result<f64, SiError> {
+    let correction = first_order_correction(&bordered.factor, residual, q, rank)?;
+    let step = correction
+        .iter()
+        .map(|value| value * value)
+        .sum::<f64>()
+        .sqrt();
+    let extent = coeff.iter().map(|value| value * value).sum::<f64>().sqrt();
+    let caused = if extent > 0.0 && step.is_finite() && extent.is_finite() {
+        bordered.norm_inf * step / extent
+    } else {
+        bordered.norm_inf
+    };
+    Ok(if caused.is_finite() {
+        caused
+    } else {
+        f64::INFINITY
+    })
 }
 
 /// The orbit index behind the negative count of the bordered Jacobian: each
@@ -727,7 +871,6 @@ pub(crate) fn linearize_orbit<P: Pes>(
     let d = masses.len();
     let m = dealias_m(k_count);
     let g = galerkin::galerkin_cc(coeff, k_count, beta, masses, pes, counter, false, m)?;
-    let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion, rigid)?;
     let n = k_count * d;
     let omega = 2.0 * PI / beta;
     let mut spring = vec![0.0; n];
@@ -737,8 +880,19 @@ pub(crate) fn linearize_orbit<P: Pes>(
             spring[k * d + a] = masses[a] * fac * coeff[k * d + a];
         }
     }
-    let (factor, negative, hessians) =
-        galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, counter)?;
+    let counted = counted_index(
+        coeff,
+        k_count,
+        beta,
+        masses,
+        motion,
+        rigid,
+        &g.residual,
+        pes,
+        counter,
+    )?;
+    let index = counted.index;
+    let (factor, q, rank, hessians) = (counted.factor, counted.q, counted.rank, counted.hessians);
     // The period derivative answers minus the partial derivative of the
     // residual along the period.
     let along_period = g
@@ -748,7 +902,7 @@ pub(crate) fn linearize_orbit<P: Pes>(
         .map(|(residual, spring)| -((residual - 2.0 * spring) / beta))
         .collect();
     Ok(Linearization {
-        index: signed_index(unconstrained_index(negative, rank)?)?,
+        index: signed_index(index)?,
         tangent: solve_constrained(&factor, along_period, &q, rank)?,
         correction: first_order_correction(&factor, &g.residual, &q, rank)?,
         hessians,
@@ -1482,11 +1636,19 @@ fn certify_returned_orbit<P: Pes>(
     rigid: bool,
 ) -> Result<Instanton, SiError> {
     let k = orbit.k_count;
-    let m = dealias_m(k);
-    let (q, rank) = galerkin::rigid_generators(&orbit.coeff, k, beta, masses, m, motion, rigid)?;
-    let (factor, negative, hessians) =
-        galerkin::factor_bordered(&orbit.coeff, m, k, beta, masses, &q, rank, pes, counter)?;
-    let index = unconstrained_index(negative, rank)?;
+    let counted = counted_index(
+        &orbit.coeff,
+        k,
+        beta,
+        masses,
+        motion,
+        rigid,
+        residual,
+        pes,
+        counter,
+    )?;
+    let (factor, q, rank, hessians) = (counted.factor, counted.q, counted.rank, counted.hessians);
+    let index = counted.index;
     if index != 1 {
         return Err(SiError::index(1, index));
     }

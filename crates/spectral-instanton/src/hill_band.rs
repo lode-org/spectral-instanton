@@ -121,6 +121,7 @@ use rustfft::num_complex::Complex;
 
 use crate::error::SiError;
 use crate::linalg;
+use crate::outward::{add_up, mul_up, sqrt_up};
 
 /// Largest imaginary part, relative to the largest real one, of an even
 /// Hessian. The imaginary parts are its odd part in time. What is dropped of
@@ -521,44 +522,6 @@ fn total_norm(hat: &[Complex<f64>], cells: usize, square: fn(&Complex<f64>) -> f
     hat.chunks_exact(cells)
         .map(|block| block.iter().map(square).sum::<f64>().sqrt())
         .sum()
-}
-
-/// Sum that stays at or above the exact sum. An `f64` sum that is already
-/// exact is kept; a rounded sum moves to the next value above it.
-pub(crate) fn add_up(left: f64, right: f64) -> f64 {
-    let sum = left + right;
-    if (sum - left) == right && (sum - right) == left {
-        sum
-    } else {
-        sum.next_up()
-    }
-}
-
-/// Smallest product whose rounding error is still an `f64`: the error reaches
-/// down to `2^-106` of the product, and the smallest `f64` is `2^-1074`.
-const SMALLEST_SPLIT: f64 = f64::MIN_POSITIVE / (f64::EPSILON * f64::EPSILON);
-
-/// Product that stays at or above the exact product. The fused difference is
-/// the rounding error itself, so an exact product is kept.
-fn mul_up(left: f64, right: f64) -> f64 {
-    let product = left * right;
-    let short = left.mul_add(right, -product) > 0.0 || product.abs() < SMALLEST_SPLIT;
-    if short && left != 0.0 && right != 0.0 {
-        product.next_up()
-    } else {
-        product
-    }
-}
-
-/// Square root that stays at or above the exact root.
-fn sqrt_up(square: f64) -> f64 {
-    let root = square.sqrt();
-    let short = root.mul_add(root, -square) < 0.0 || square < SMALLEST_SPLIT;
-    if short && square > 0.0 {
-        root.next_up()
-    } else {
-        root
-    }
 }
 
 /// Bounds on the spectral, nuclear and Frobenius norm of a symmetric matrix

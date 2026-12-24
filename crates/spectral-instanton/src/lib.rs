@@ -26,6 +26,7 @@
 mod acc1x;
 mod action;
 mod bound;
+mod outward;
 mod cartesian;
 mod cbe;
 pub mod cbe_ring;

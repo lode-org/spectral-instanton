@@ -321,17 +321,6 @@ impl CoupledWell {
     }
 }
 
-fn majorant_next_up(value: f64) -> f64 {
-    if value.is_nan() || value == f64::INFINITY {
-        value
-    } else if value == -0.0 {
-        f64::from_bits(1)
-    } else {
-        let bits = value.to_bits();
-        f64::from_bits(if value >= 0.0 { bits + 1 } else { bits - 1 })
-    }
-}
-
 impl Pes for CoupledWell {
     fn set_phase(&mut self, phase: crate::Phase) {
         self.phase = phase;
@@ -491,12 +480,10 @@ impl Pes for CoupledWell {
                 CertifiedQuantity::CoupledRealOrbit,
             )));
         }
-        let next_up = majorant_next_up;
-        let next_down = |value: f64| -next_up(-value);
-        let add_up = |a: f64, b: f64| next_up(a + b);
-        let mul_up = |a: f64, b: f64| next_up(a * b);
-        let mul_down = |a: f64, b: f64| next_down(a * b);
-        let div_up = |a: f64, b: f64| next_up(a / b);
+        let add_up = crate::outward::add_up;
+        let mul_up = crate::outward::mul_up;
+        let mul_down = crate::outward::mul_down;
+        let div_up = crate::outward::div_up;
         let mut coordinate = [0.0_f64; 2];
         for k in 0..orbit.k_count {
             for (axis, bound) in coordinate.iter_mut().enumerate() {
@@ -505,7 +492,7 @@ impl Pes for CoupledWell {
         }
         let x = coordinate[0];
         let y = coordinate[1];
-        let sqrt_v0 = next_down(self.v0.sqrt());
+        let sqrt_v0 = crate::outward::sqrt_down(self.v0);
         if sqrt_v0.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Err(SiError::uncertified(Uncertified::Invalid(
                 CertifiedQuantity::CoupledEnergyScale,
@@ -545,15 +532,14 @@ impl Pes for CoupledWell {
                 CertifiedQuantity::CoupledBernsteinOrbit,
             )));
         }
-        let next_up = majorant_next_up;
-        let next_down = |value: f64| -next_up(-value);
-        let add_up = |a: f64, b: f64| next_up(a + b);
-        let sub_up = |a: f64, b: f64| next_up(a - b);
-        let mul_up = |a: f64, b: f64| next_up(a * b);
-        let mul_down = |a: f64, b: f64| next_down(a * b);
-        let div_up = |a: f64, b: f64| next_up(a / b);
-        let div_down = |a: f64, b: f64| next_down(a / b);
-        let sqrt_up = |value: f64| next_up(value.sqrt());
+        let next_up = f64::next_up;
+        let add_up = crate::outward::add_up;
+        let sub_up = |a: f64, b: f64| add_up(a, -b);
+        let mul_up = crate::outward::mul_up;
+        let mul_down = crate::outward::mul_down;
+        let div_up = crate::outward::div_up;
+        let div_down = crate::outward::div_down;
+        let sqrt_up = crate::outward::sqrt_up;
         // On E_rho, |Im theta| <= pi (rho - rho^-1) / 4. Continue the real
         // asinh argument along the vertical segment. Its distance from either
         // branch point is at least 1 - q, where q = (exp(|Im theta|) - 1) / sigma.
@@ -578,7 +564,7 @@ impl Pes for CoupledWell {
                 CertifiedQuantity::ChirpSpan,
             )));
         }
-        let denominator = mul_down(next_down(1.0 - q), span);
+        let denominator = mul_down(crate::outward::sub_down(1.0, q), span);
         let displacement = div_up(mul_up(2.0, q), denominator);
         let major_axis = add_up(1.0, displacement);
         let root = sqrt_up(sub_up(mul_up(major_axis, major_axis), 1.0));
@@ -598,7 +584,7 @@ impl Pes for CoupledWell {
         }
         let x = coordinate[0];
         let y_coord = coordinate[1];
-        let sqrt_v0 = next_down(self.v0.sqrt());
+        let sqrt_v0 = crate::outward::sqrt_down(self.v0);
         if sqrt_v0.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Err(SiError::uncertified(Uncertified::Invalid(
                 CertifiedQuantity::CoupledEnergyScale,

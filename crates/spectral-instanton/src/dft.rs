@@ -25,7 +25,7 @@ use crate::gpridge::{GpAtomsSpec, GpCurvaturePes};
 #[cfg(feature = "gpridge")]
 use crate::hill::action_tolerance;
 use crate::hill::{hill_log_ratio_bordered, HillOrbit, HillRatio};
-use crate::hill_band::add_up;
+use crate::outward::add_up;
 #[cfg(feature = "gpridge")]
 use crate::index::vibrational_spectrum;
 use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse};

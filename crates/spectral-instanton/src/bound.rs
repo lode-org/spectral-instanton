@@ -558,15 +558,15 @@ pub(crate) fn add_bar(left: f64, right: f64) -> f64 {
     if !sum.is_finite() {
         return sum;
     }
-    let exact = (sum - left) == right && (sum - right) == left;
-    if exact {
-        sum
-    } else if sum > 0.0 {
-        sum.next_up()
-    } else if sum < 0.0 {
-        sum.next_down()
+    let up = crate::outward::add_up(left, right);
+    if up > 0.0 {
+        return up;
+    }
+    let down = crate::outward::sub_down(left, -right);
+    if down < 0.0 {
+        down
     } else {
-        0.0_f64.next_up()
+        0.0
     }
 }
 

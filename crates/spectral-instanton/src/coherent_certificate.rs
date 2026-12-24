@@ -636,30 +636,20 @@ pub fn galerkin_closed_schur(
     })
 }
 
-/// Composite Simpson weights on `n` (odd) equispaced points over `[a, b]`.
+/// Composite Simpson weights on `n` (odd) equispaced points over `[a, b]`,
+/// each rounded once.
 ///
 /// # Errors
 ///
-/// An even count or fewer than three points.
+/// An even count, fewer than three points, or an end point that is not finite.
 pub fn simpson_weights(n: usize, a: f64, b: f64) -> Result<Vec<f64>, SiError> {
     if n < 3 || n % 2 == 0 {
         return Err(SiError::value(
             "composite Simpson needs an odd count of at least three",
         ));
     }
-    let h = (b - a) / (n - 1) as f64;
-    let mut w = vec![0.0; n];
-    for (i, wi) in w.iter_mut().enumerate() {
-        *wi = h / 3.0
-            * if i == 0 || i == n - 1 {
-                1.0
-            } else if i % 2 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-    }
-    Ok(w)
+    rgsafemath_core::simpson_weights_certified(n - 1, a, b)
+        .map_err(|_| SiError::value("composite Simpson needs finite end points"))
 }
 
 /// One temperature row of [`thermal_enclosure`].

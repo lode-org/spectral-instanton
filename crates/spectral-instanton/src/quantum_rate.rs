@@ -412,8 +412,8 @@ pub struct ErrorFunctionTruncation {
 
 /// Evaluate the uncertified error-function energy-integral truncation `ln Φ(z)`.
 ///
-/// `erfc` is `libm::erfc`, the pure-Rust math already on the stack through
-/// `maryada`. It is not a C `libm` call.
+/// The upper tail and the density of the normal distribution are those of
+/// `rgsafemath_core`, each rounded once.
 pub fn error_function_crossover_truncation(
     base_ln_kappa: f64,
     base_bar: f64,
@@ -435,19 +435,16 @@ pub fn error_function_crossover_truncation(
             "error-function crossover truncation requires finite rate, non-negative bars, and positive z and opacity",
         ));
     }
-    let arg = z / std::f64::consts::SQRT_2;
-    let tail_half = 0.5 * libm::erfc(arg);
+    let tail_half = rgsafemath_core::normal_sf_certified(z);
     if !tail_half.is_finite()
         || tail_half.partial_cmp(&0.0) == Some(std::cmp::Ordering::Less)
         || tail_half.partial_cmp(&0.5) == Some(std::cmp::Ordering::Greater)
     {
-        return Err(SiError::runtime(
-            "erfc evaluation left the [0, 1] tail interval",
-        ));
+        return Err(SiError::runtime("the normal tail left [0, 1/2]"));
     }
     let phi_cdf = 1.0 - tail_half;
     let delta_ln_kappa = (-tail_half).ln_1p();
-    let normal_pdf = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    let normal_pdf = rgsafemath_core::normal_pdf_certified(z);
     let d_ln_phi_dz = normal_pdf / phi_cdf;
     let parameter_bar = (d_ln_phi_dz * sigma_z).abs();
     let roundoff_bar = (8.0 + z * z) * f64::EPSILON * delta_ln_kappa.abs().next_up();
@@ -1076,10 +1073,10 @@ mod tests {
             effective_opacity,
         )
         .expect("valid truncation");
-        let expected_tail_half = 0.5 * libm::erfc(z / std::f64::consts::SQRT_2);
+        let expected_tail_half = rgsafemath_core::normal_sf_certified(z);
         let expected_phi = 1.0 - expected_tail_half;
         let expected_delta = (-expected_tail_half).ln_1p();
-        let expected_pdf = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
+        let expected_pdf = rgsafemath_core::normal_pdf_certified(z);
         let expected_param_bar = ((expected_pdf / expected_phi) * sigma_z).abs();
         let expected_roundoff_bar = (8.0 + z * z) * f64::EPSILON * expected_delta.abs().next_up();
         let expected_model_bar = std::f64::consts::PI * std::f64::consts::PI

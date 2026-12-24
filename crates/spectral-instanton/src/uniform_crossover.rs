@@ -405,7 +405,7 @@ impl EckartFamily {
             let kappa_n = bare * delta_n.exp();
             finite(kappa_n, "orbit instanton weight")?;
             let boundary = sign * bare / (2.0 * phi * PI.sqrt());
-            let erfc_term = sign * kappa_n * libm::erfc(-phi) / 2.0;
+            let erfc_term = sign * kappa_n * rgsafemath_core::erfc_certified(-phi) / 2.0;
             finite(boundary + erfc_term, "orbit connection")
         } else {
             // Above this orbit's own crossover the boundary and the erfc
@@ -1211,9 +1211,9 @@ fn above_connection(sign: f64, bare: f64, phi: f64) -> Result<f64, UniformRefusa
 
 /// `erfcx(φ) - 1/(φ √π)`.
 ///
-/// The direct product `exp(φ²) erfc(φ)` is used while both factors are finite.
-/// Its absolute error is a rounding of `exp(φ²) erfc(φ)` plus a rounding of the
-/// leading `1/(φ √π)`. Past the overflow of `exp(φ²)` the continued fraction
+/// Up to `φ² = ln(f64::MAX)` the gap is the difference of the two terms. For
+/// large `φ` it is `1/(2φ²)` of either of them, so their roundings reach
+/// `4 φ² ε` of the gap, at most 7e-13. Past that `φ` the continued fraction
 ///
 /// `erfcx(φ) = lead / D`, `D = 1 + (1/2)/(φ² + 1/(1 + (3/2)/(φ² + 2/(1+⋯))))`
 ///
@@ -1222,44 +1222,24 @@ fn above_connection(sign: f64, bare: f64, phi: f64) -> Result<f64, UniformRefusa
 /// `-lead * tail / (1+tail)`. The algebraically identical
 /// `lead * (1-(1+tail))/(1+tail)` rounds a representable tail to zero, and
 /// that result is a typed non-finite refusal whenever the first asymptotic
-/// term `-lead/(2φ²)` is a nonzero finite value. Successive even convergents
-/// bracket the value, so the error is the last convergent step. The switch is
-/// whichever bound is smaller; there is no fixed `φ` cutoff.
+/// term `-lead/(2φ²)` is a nonzero finite value. The depth grows until two
+/// successive even convergents agree to rounding.
 fn erfcx_gap(phi: f64) -> Result<f64, UniformRefusal> {
     if !phi.is_finite() || !gt(phi, 0.0) {
         return Err(UniformRefusal::NonFinite {
             what: "erfcx argument",
         });
     }
-    if let Some((value, _)) = direct_erfcx_gap(phi) {
-        return Ok(value);
+    if phi * phi > f64::MAX.ln() {
+        return continued_erfcx_gap(phi);
     }
-    continued_erfcx_gap(phi).map(|(value, _)| value)
+    finite(
+        rgsafemath_core::erfcx_certified(phi) - 1.0 / (phi * PI.sqrt()),
+        "erfcx gap",
+    )
 }
 
-fn direct_erfcx_gap(phi: f64) -> Option<(f64, f64)> {
-    let expo = phi * phi;
-    if expo > f64::MAX.ln() {
-        return None;
-    }
-    let erfc = libm::erfc(phi);
-    if erfc == 0.0 {
-        return None;
-    }
-    let scaled = expo.exp() * erfc;
-    let lead = 1.0 / (phi * PI.sqrt());
-    if !scaled.is_finite() || !lead.is_finite() {
-        return None;
-    }
-    let gap = scaled - lead;
-    if !gap.is_finite() {
-        return None;
-    }
-    let err = f64::EPSILON * (scaled.abs() + lead.abs());
-    Some((gap, err))
-}
-
-fn continued_erfcx_gap(phi: f64) -> Result<(f64, f64), UniformRefusal> {
+fn continued_erfcx_gap(phi: f64) -> Result<f64, UniformRefusal> {
     let mut previous: Option<f64> = None;
     let mut depth = 2u32;
     loop {
@@ -1267,7 +1247,7 @@ fn continued_erfcx_gap(phi: f64) -> Result<(f64, f64), UniformRefusal> {
         if let Some(before) = previous {
             let step = (gap - before).abs();
             if step <= f64::EPSILON * (1.0 + gap.abs()) {
-                return Ok((gap, step));
+                return Ok(gap);
             }
         }
         previous = Some(gap);

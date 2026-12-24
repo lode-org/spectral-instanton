@@ -606,8 +606,13 @@ pub fn paired_gradient_optimal_radius(nu: f64) -> Result<f64, SiError> {
 
 /// Composite Simpson rule on an odd number of equally spaced samples.
 ///
-/// The weights are [`crate::coherent_certificate::simpson_weights`] on the
-/// same nodes, so the integral is the dot product with that rule.
+/// The weights are those of [`crate::coherent_certificate::simpson_weights`]
+/// on the same nodes, and the weighted sum is rounded once.
+///
+/// # Errors
+///
+/// An even count, fewer than three samples, or a sample, a spacing or an
+/// integral that is not finite.
 pub fn simpson_uniform(samples: &[f64], spacing: f64) -> Result<f64, SiError> {
     let n = samples.len();
     if n < 3 || n % 2 == 0 || !spacing.is_finite() {
@@ -615,8 +620,8 @@ pub fn simpson_uniform(samples: &[f64], spacing: f64) -> Result<f64, SiError> {
             "Simpson's rule needs an odd number of at least three samples",
         ));
     }
-    let weights = crate::coherent_certificate::simpson_weights(n, 0.0, spacing * (n - 1) as f64)?;
-    Ok(samples.iter().zip(&weights).map(|(v, w)| v * w).sum())
+    rgsafemath_core::simpson_sum_certified(samples, spacing)
+        .map_err(|_| SiError::value("Simpson's rule needs finite samples with a finite integral"))
 }
 
 #[cfg(test)]
@@ -983,13 +988,16 @@ mod tests {
         let weights =
             crate::coherent_certificate::simpson_weights(samples.len(), 0.0, 2.0).unwrap();
         let dotted: f64 = samples.iter().zip(&weights).map(|(v, w)| v * w).sum();
-        let gap = (uniform - dotted).abs();
-        let scale = uniform.abs().max(dotted.abs());
-        let relative = if scale == 0.0 { gap } else { gap / scale };
-        eprintln!("uniform {uniform:.16e}");
-        eprintln!("weights {dotted:.16e}");
-        eprintln!("relative {relative:.16e}");
-        assert_eq!(uniform.to_bits(), dotted.to_bits());
+        // The samples are exact multiples of 1/64, so the sum that is rounded
+        // once is the integral of the cubic. The dot product rounds each of its
+        // nine terms.
+        assert_eq!(uniform, 4.0);
+        assert!(
+            (uniform - dotted).abs() <= 9.0 * f64::EPSILON * uniform,
+            "sum {uniform} dot product {dotted}"
+        );
+        assert!(simpson_uniform(&[0.0, f64::NAN, 0.0], h).is_err());
+        assert!(crate::coherent_certificate::simpson_weights(3, 0.0, f64::INFINITY).is_err());
     }
 
     #[test]

@@ -1182,8 +1182,7 @@ fn analyse(curve: &Curve, beta: f64, log_kappa_rpi: f64) -> Result<Analysis, SiE
     let log_kappa_family = beta.ln() + beta * (curve.barrier - b.eps[0]) - b.phi[0]
         + 0.5 * (2.0 * PI * slope_beta).ln();
     let z = (curve.barrier - b.energy[0]) / slope_beta.sqrt();
-    let log_kappa_truncated =
-        log_kappa_rpi + (0.5 * libm::erfc(-z / std::f64::consts::SQRT_2)).ln();
+    let log_kappa_truncated = log_kappa_rpi + rgsafemath_core::normal_cdf_certified(z).ln();
 
     Ok(Analysis {
         log_kappa,

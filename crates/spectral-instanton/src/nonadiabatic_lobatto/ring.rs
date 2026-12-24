@@ -26,6 +26,7 @@ use crate::pes::Pes;
 pub struct RpiGoldenRate {
     pub rate: f64,
     pub log_rate: f64,
+    /// As [`LobattoGoldenRate::rate_times_zr`](super::LobattoGoldenRate::rate_times_zr).
     pub rate_times_zr: f64,
     pub log_rate_times_zr: f64,
     pub action: f64,

@@ -661,6 +661,17 @@ fn a_trapped_path_is_no_path_of_a_free_molecule() {
     assert_not_free("the path rate", sampled);
 }
 
+/// Crossing point at `hop` with the values of both surfaces there.
+fn crossing_at<'a>(hop: &'a [f64], values: &'a [PesDeriv; 2]) -> CrossingPoint<'a> {
+    CrossingPoint {
+        coordinates: hop,
+        energy: 0.1,
+        gradients: values.each_ref().map(|at| at.gradient.as_deref().unwrap()),
+        hessians: values.each_ref().map(|at| at.hessian.as_deref().unwrap()),
+        coupling: 0.02,
+    }
+}
+
 #[test]
 fn a_crossing_point_of_a_free_molecule_has_no_net_force() {
     let seed = triangle_seed();
@@ -680,17 +691,58 @@ fn a_crossing_point_of_a_free_molecule_has_no_net_force() {
     ] {
         let mut pair = pushed_triangle_pair(pushes);
         let at_hop = [0, 1].map(|s| surface(&mut pair, s).evaluate(&seed.hop, 1, 9, 2));
-        let crossing = CrossingPoint {
-            coordinates: &seed.hop,
-            energy: 0.1,
-            gradients: at_hop.each_ref().map(|at| at.gradient.as_deref().unwrap()),
-            hessians: at_hop.each_ref().map(|at| at.hessian.as_deref().unwrap()),
-            coupling: 0.02,
-        };
+        let crossing = crossing_at(&seed.hop, &at_hop);
         let refused = na_tst_and_wc_rate(&crossing, &reactant, &pair.masses, 4.0, 1.0, true);
         let text = refused.unwrap_err().to_string();
         assert!(text.contains(reason), "{text}");
     }
+}
+
+#[test]
+fn linear_and_bent_geometries_are_not_combined() {
+    let expect = |refused: SiError, reason: &str| {
+        let text = refused.to_string();
+        assert!(text.contains(reason), "{text}");
+    };
+    let linear = vec![0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 3.0, 0.0, 0.0];
+    let hessian: Vec<f64> = (0..81)
+        .map(|k| if k % 10 == 0 { 1.0 } else { 0.0 })
+        .collect();
+
+    // A linear minimum. It belongs to another surface, so the one of the pair is not asked.
+    let seed = LobattoGoldenSeed {
+        reactant: linear.clone(),
+        reactant_energy_override: Some(0.0),
+        ..triangle_seed()
+    };
+    let options = LobattoGoldenOptions {
+        reactant_hessian_override: Some(hessian.clone()),
+        reactant_check: ReactantCheck::OtherSurface,
+        ..free_molecule()
+    };
+    let panels = lobatto_golden_rule_rate(&mut triangle_pair(), &seed, &options);
+    expect(panels.unwrap_err(), "different rigid motions");
+    let ring = rpi_golden_rule_rate(&mut triangle_pair(), &seed, [8; 2], &options);
+    expect(ring.unwrap_err(), "different rigid motions");
+    let mut pair = triangle_pair();
+    let at_hop = [0, 1].map(|s| surface(&mut pair, s).evaluate(&seed.hop, 1, 9, 2));
+    let reactant = ReactantWell {
+        coordinates: &linear,
+        energy: 0.0,
+        hessian: &hessian,
+        spin_degeneracy: 1.0,
+    };
+    let crossing = crossing_at(&seed.hop, &at_hop);
+    let classical = na_tst_and_wc_rate(&crossing, &reactant, &pair.masses, 4.0, 1.0, true);
+    expect(classical.unwrap_err(), "different rigid motions");
+
+    // A linear turning point.
+    let start = LobattoGoldenSeed {
+        turning_reactant: Some(linear.clone()),
+        ..triangle_seed()
+    };
+    let path = lobatto_golden_rule_orbit(&mut triangle_pair(), &start, &free_molecule());
+    expect(path.unwrap_err(), "share one rigid symmetry");
 }
 
 #[test]

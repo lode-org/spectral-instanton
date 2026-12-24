@@ -494,8 +494,10 @@ pub struct LobattoGoldenRate {
     pub rate: f64,
     pub log_rate: f64,
     /// `k Z_R`, without the volume of the translations and the angular factor
-    /// of the rotations.
+    /// of the rotations. It has the factor `exp(-beta E)` of the reactant energy `E`
+    /// and overflows with total electronic energies.
     pub rate_times_zr: f64,
+    /// `ln(k Z_R)`, which is finite with total electronic energies too.
     pub log_rate_times_zr: f64,
     /// `S''`, the second derivative of the action by `tau` along relaxed paths.
     pub tau_curvature: f64,

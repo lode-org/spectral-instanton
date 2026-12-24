@@ -525,7 +525,7 @@ fn total_norm(hat: &[Complex<f64>], cells: usize, square: fn(&Complex<f64>) -> f
 
 /// Sum that stays at or above the exact sum. An `f64` sum that is already
 /// exact is kept; a rounded sum moves to the next value above it.
-fn add_up(left: f64, right: f64) -> f64 {
+pub(crate) fn add_up(left: f64, right: f64) -> f64 {
     let sum = left + right;
     if (sum - left) == right && (sum - right) == left {
         sum
@@ -2320,7 +2320,10 @@ mod tests {
             let below = TwoFloat::new_mul(root, root) < TwoFloat::from(square);
             rounded_square_misses += usize::from(below && root * root >= square);
             let up = sqrt_up(square);
-            assert!(TwoFloat::new_mul(up, up) >= TwoFloat::from(square), "{square}");
+            assert!(
+                TwoFloat::new_mul(up, up) >= TwoFloat::from(square),
+                "{square}"
+            );
             assert!(up == root || below, "{square}");
         }
         assert!(rounded_square_misses > 0);

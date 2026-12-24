@@ -49,13 +49,13 @@ use spectral_instanton::{
         active_curvature_refine, certify_production_saddle, enforce_monotonic_instanton_policy,
         ln_kappa_from_ts_product, probe_displacement_bohr, reactant_log_2sinh,
         reactant_rigid_count, spectrum_log_2sinh, verified_hill_ratio, CrystalFrame, CrystalLayout,
-        DftPes, HillVerifyOrbit, TA_H_DIFFUSION_FACTOR_CM2,
+        DftPes, HillVerifyOrbit, VerifiedHill, TA_H_DIFFUSION_FACTOR_CM2,
     },
     dealias_m, fluctuation_nq, hill_grid, imaginary_mode, kinetic_integrals, potential_integral,
     production_prefactor_with_limit, solve_orbit_with, surrogate_orbit, thermal_phase,
     vibrational_spectrum, AmplitudeRoot, CallCounter, CbePes, ColdGridMap, ColdOptions, ColdSystem,
-    CoupledWell, GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions,
-    OrbitSeed, Pes, PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError, KB_DEFAULT,
+    CoupledWell, GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions, OrbitSeed, Pes,
+    PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError, KB_DEFAULT,
 };
 
 fn arg(name: &str) -> Option<String> {
@@ -2158,6 +2158,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             let hill_verify_tol = action_tolerance() + noise_floor;
             let hill_orbit = HillVerifyOrbit {
                 coeff: &final_inst.coeff,
+                correction: &final_inst.correction,
                 k_count: k,
                 beta,
                 masses: &masses,
@@ -2165,11 +2166,21 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 tol: hill_verify_tol,
                 motion,
             };
-            let (ratio, hill_hvps, hill_nodes, hill_grid_gap) =
-                verified_hill_ratio(&mut pes, &hill_orbit, &mut counter)?;
+            let VerifiedHill {
+                ratio,
+                products: hill_hvps,
+                nodes: hill_nodes,
+                grid_gap: hill_grid_gap,
+                orbit_response,
+                ..
+            } = verified_hill_ratio(&mut pes, &hill_orbit, &mut counter)?;
             // `spec_ts` is the spectrum taken before orbit training. The
             // published bar includes that product's shift against the surface
-            // Hill just used.
+            // Hill just used, and what the residual of the orbit that was
+            // kept does to the action, the determinant and the phase.
+            let orbit_charge = final_inst
+                .action_change
+                .map(|change| change.abs() + orbit_response.charge());
             let (certification, published) = certify_production_saddle(
                 hill_grid_gap,
                 hill_verify_tol,
@@ -2178,6 +2189,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 beta,
                 &spec_ts.eigenvalues,
                 &spec_ts_live.eigenvalues,
+                orbit_charge,
             )?;
             pes.set_freeze_learning(false);
             let accepted = certification.accepted();

@@ -24,9 +24,11 @@ use crate::galerkin::reorthogonalize;
 use crate::gpridge::{GpAtomsSpec, GpCurvaturePes};
 #[cfg(feature = "gpridge")]
 use crate::hill::action_tolerance;
-use crate::hill::{hill_log_ratio_bordered, HillRatio};
+use crate::hill::{hill_log_ratio_bordered, HillOrbit, HillRatio};
+use crate::hill_band::add_up;
 #[cfg(feature = "gpridge")]
 use crate::index::vibrational_spectrum;
+use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse};
 use crate::pbc::{displacement, prepare_cell};
 #[cfg(feature = "gpridge")]
 use crate::pes::Phase;
@@ -1524,6 +1526,9 @@ pub fn active_curvature_refine<O: Pes>(
 pub enum HillCertification {
     Certified,
     SurrogateNoiseLimited,
+    /// The caller did not supply an orbit residual, so the bar leaves that
+    /// error out.
+    Incomplete,
 }
 
 impl HillCertification {
@@ -1535,6 +1540,7 @@ impl HillCertification {
         match self {
             Self::Certified => "certified",
             Self::SurrogateNoiseLimited => "surrogate-noise-limited",
+            Self::Incomplete => "incomplete",
         }
     }
 }
@@ -1634,8 +1640,16 @@ pub fn certify_ts_surface(
 ///
 /// Production passes the eigenvalues taken before `solve_orbit` and the
 /// eigenvalues of the surface Hill just used. The returned bar is the one
-/// [`certify_ts_surface`] compared with the certification line, so the
-/// saddle-product shift is not omitted from it.
+/// [`certify_ts_surface`] compared with the certification line, plus
+/// `orbit_charge`: what the remaining residual of the orbit does to the rate,
+/// the size of [`crate::Instanton::action_change`] and
+/// [`OrbitResponse::charge`]. `None` leaves that part out and marks the
+/// certificate incomplete.
+///
+/// # Errors
+///
+/// An orbit charge that is negative or not finite, and what
+/// [`certify_ts_surface`] refuses.
 pub fn certify_production_saddle(
     hill_gap: f64,
     noise_allowance: f64,
@@ -1644,17 +1658,31 @@ pub fn certify_production_saddle(
     beta: f64,
     pre_eigenvalues: &[f64],
     trained_eigenvalues: &[f64],
+    orbit_charge: Option<f64>,
 ) -> Result<(HillCertification, f64), SiError> {
     let (stale, _) = spectrum_log_2sinh(pre_eigenvalues, beta, 1)?;
     let (trained, _) = spectrum_log_2sinh(trained_eigenvalues, beta, 1)?;
-    certify_ts_surface(
+    let (_certification, published) = certify_ts_surface(
         hill_gap,
         noise_allowance,
         refinement_err_u,
         krylov_allowance,
         stale,
         trained,
-    )
+    )?;
+    let Some(charge) = orbit_charge else {
+        return Ok((HillCertification::Incomplete, published));
+    };
+    if !(charge.is_finite() && charge >= 0.0) {
+        return Err(SiError::value(
+            "the charge for the orbit residual is not a finite number above zero",
+        ));
+    }
+    let grown = add_up(published, charge);
+    if !grown.is_finite() {
+        return Err(SiError::NonFiniteCurvature);
+    }
+    Ok((certify_hill_gap(grown, noise_allowance)?, grown))
 }
 
 /// Published ln κ bar: the Hill grid gap, every refinement `err_u`, and the
@@ -1726,6 +1754,8 @@ pub fn refuse_unbordered_mobile_cell(
 #[derive(Clone, Copy)]
 pub struct HillVerifyOrbit<'a> {
     pub coeff: &'a [f64],
+    /// First-order distance to the solution, [`crate::Instanton::correction`].
+    pub correction: &'a [f64],
     pub k_count: usize,
     pub beta: f64,
     pub masses: &'a [f64],
@@ -1735,6 +1765,23 @@ pub struct HillVerifyOrbit<'a> {
     /// the phase mode. A fully mobile periodic cell also removes its
     /// translations.
     pub motion: crate::spectral::ExternalMotion,
+}
+
+/// What [`verified_hill_ratio`] measured.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct VerifiedHill {
+    /// The ratio on the finer of the two grids that agree.
+    pub ratio: HillRatio,
+    /// Hessian products of every grid and of the orbit response.
+    pub products: u64,
+    /// Nodes of the finer grid.
+    pub nodes: usize,
+    /// Difference of the ratio between the two grids.
+    pub grid_gap: f64,
+    /// What the remaining residual of the orbit does to the determinant, the
+    /// phase and the rotational factor.
+    pub orbit_response: OrbitResponse,
 }
 
 fn validate_hill_ratio_fields(ratio: &HillRatio) -> Result<(), SiError> {
@@ -1754,15 +1801,14 @@ fn validate_hill_ratio_fields(ratio: &HillRatio) -> Result<(), SiError> {
 
 /// Evaluate the bordered Hill log-determinant ratio (`hill_log_ratio_bordered`)
 /// at `nq` and `2 * nq`, doubling until both grids satisfy `n_negative_kept == 1`,
-/// all ratio fields are finite, and adjacent grids agree within `tol`.
-/// Returns `(fine_ratio, total_hvps, fine_nq, observed_grid_gap)`. The gap
-/// leaves out what the residual of the caller's orbit does to the
-/// determinant. Refuses bad Morse indices with `SiError::Index`.
+/// all ratio fields are finite, and adjacent grids agree within `tol`. The
+/// finer grid then measures what the residual of the caller's orbit does to
+/// the rate. Refuses bad Morse indices with `SiError::Index`.
 pub fn verified_hill_ratio<P: Pes>(
     pes: &mut P,
     orbit: &HillVerifyOrbit<'_>,
     counter: &mut CallCounter,
-) -> Result<(HillRatio, u64, usize, f64), SiError> {
+) -> Result<VerifiedHill, SiError> {
     const MAX_HILL_NODES: usize = 1 << 14;
     let coeff = orbit.coeff;
     let k_count = orbit.k_count;
@@ -1774,7 +1820,8 @@ pub fn verified_hill_ratio<P: Pes>(
     if d == 0
         || k_count == 0
         || coeff.len() != k_count.saturating_mul(d)
-        || coeff.iter().any(|v| !v.is_finite())
+        || orbit.correction.len() != coeff.len()
+        || coeff.iter().chain(orbit.correction).any(|v| !v.is_finite())
         || masses.iter().any(|m| !m.is_finite() || *m <= 0.0)
         || !beta.is_finite()
         || beta <= 0.0
@@ -1796,7 +1843,7 @@ pub fn verified_hill_ratio<P: Pes>(
                     counter: &mut CallCounter,
                     total_hvps: &mut u64,
                     grid_nq: usize|
-     -> Result<HillRatio, SiError> {
+     -> Result<(HillRatio, Vec<f64>), SiError> {
         let (w, _) = fluctuation_samples(coeff, k_count, beta, masses, pes, counter, grid_nq)?;
         let products = ((grid_nq / 2 + 1) as u64)
             .checked_mul(d as u64)
@@ -1811,7 +1858,7 @@ pub fn verified_hill_ratio<P: Pes>(
         if ratio.n_negative_kept != 1 {
             return Err(SiError::index(1, ratio.n_negative_kept));
         }
-        Ok(ratio)
+        Ok((ratio, w))
     };
 
     let mut coarse = loop {
@@ -1819,7 +1866,7 @@ pub fn verified_hill_ratio<P: Pes>(
             return Err(SiError::coarse("Hill grid exceeded MAX_HILL_NODES"));
         }
         match eval_one(pes, counter, &mut total_hvps, nq) {
-            Ok(ratio) => break ratio,
+            Ok((ratio, _)) => break ratio,
             Err(SiError::Coarse(_)) => {
                 nq = nq
                     .checked_mul(2)
@@ -1839,13 +1886,38 @@ pub fn verified_hill_ratio<P: Pes>(
             ));
         }
         match eval_one(pes, counter, &mut total_hvps, fine_nq) {
-            Ok(fine) => {
-                let observed_gap = (fine.raw - coarse.raw).abs();
-                if !observed_gap.is_finite() {
+            Ok((fine, w)) => {
+                let grid_gap = (fine.raw - coarse.raw).abs();
+                if !grid_gap.is_finite() {
                     return Err(SiError::NonFiniteCurvature);
                 }
-                if observed_gap <= tol {
-                    return Ok((fine, total_hvps, fine_nq, observed_gap));
+                if grid_gap <= tol {
+                    let response = orbit_response(
+                        &HillOrbit {
+                            coeff,
+                            k_count,
+                            masses,
+                            beta,
+                            n_remove,
+                        },
+                        orbit.correction,
+                        &HillSamples {
+                            w: &w,
+                            nq: fine_nq,
+                            modes: fine.modes,
+                        },
+                        grid_gap + tol,
+                        pes,
+                    )?;
+                    return Ok(VerifiedHill {
+                        ratio: fine,
+                        products: total_hvps
+                            .checked_add(response.products)
+                            .ok_or_else(|| SiError::runtime("HVP count overflowed"))?,
+                        nodes: fine_nq,
+                        grid_gap,
+                        orbit_response: response,
+                    });
                 }
                 coarse = fine;
                 nq = fine_nq;
@@ -1857,7 +1929,7 @@ pub fn verified_hill_ratio<P: Pes>(
                         return Err(SiError::coarse("Hill grid exceeded MAX_HILL_NODES"));
                     }
                     match eval_one(pes, counter, &mut total_hvps, nq) {
-                        Ok(ratio) => break ratio,
+                        Ok((ratio, _)) => break ratio,
                         Err(SiError::Coarse(_)) => {
                             nq = nq
                                 .checked_mul(2)
@@ -1918,6 +1990,7 @@ pub fn enforce_monotonic_instanton_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::pes::DirectionalProduct;
 
     #[test]
@@ -2265,8 +2338,16 @@ mod tests {
         let allowance = crate::hill::action_tolerance();
         let bare = published_ln_kappa_bar(0.0, &err_u, allowance).expect("bar without the shift");
         assert!((bare - 5.0e-8).abs() <= 1.0e-18, "{bare}");
-        let split =
-            certify_production_saddle(0.0, allowance, &err_u, allowance, beta, &pre, &trained);
+        let split = certify_production_saddle(
+            0.0,
+            allowance,
+            &err_u,
+            allowance,
+            beta,
+            &pre,
+            &trained,
+            Some(0.0),
+        );
         assert!(matches!(
             split,
             Err(SiError::InconsistentTsProduct { shift }) if (shift - 1.578875).abs() < 1.0e-9
@@ -2287,6 +2368,7 @@ mod tests {
             beta,
             &pre,
             &nudged,
+            Some(0.0),
         )
         .expect("tiny shift");
         assert!(cert.accepted());
@@ -2414,6 +2496,7 @@ mod tests {
         let mut counter = CallCounter::default();
         let orbit = HillVerifyOrbit {
             coeff: &coeff,
+            correction: &[0.0, 0.0],
             k_count: 2,
             beta,
             masses: &masses,
@@ -2722,6 +2805,7 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            Some(0.0),
         )
         .expect("gap 0 and err_u 0");
         assert_eq!(bare.0, HillCertification::Certified);
@@ -2738,6 +2822,7 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            Some(0.0),
         )
         .expect_err("force noise exceeds the allowance");
         assert!(matches!(
@@ -2779,5 +2864,170 @@ mod tests {
         ));
         assert!(refuse_unbordered_mobile_cell(motion, 4, 6).is_ok());
         assert!(refuse_unbordered_mobile_cell(crate::spectral::ExternalMotion::None, 1, 6).is_ok());
+    }
+
+    /// The charge is larger than the Hill gap, the refinement and the Krylov
+    /// allowance, and the published bar grows by it.
+    #[test]
+    fn the_charge_for_the_orbit_is_a_part_of_the_published_bar() {
+        let beta = 1.0;
+        let eigenvalues = [-1.0, 1.0];
+        let gap = 0.25;
+        let err_u = [0.25];
+        let krylov = 0.25;
+        let allowance = 4.0;
+        let charge = 1.0_f64;
+        assert!(charge > gap && charge > err_u[0] && charge > krylov);
+        let (_, bare) = certify_production_saddle(
+            gap,
+            allowance,
+            &err_u,
+            krylov,
+            beta,
+            &eigenvalues,
+            &eigenvalues,
+            Some(0.0),
+        )
+        .expect("bar without the orbit");
+        let (cert, published) = certify_production_saddle(
+            gap,
+            allowance,
+            &err_u,
+            krylov,
+            beta,
+            &eigenvalues,
+            &eigenvalues,
+            Some(charge),
+        )
+        .expect("bar with the orbit");
+        assert_eq!((published - bare).to_bits(), charge.to_bits());
+        assert!(!cert.accepted());
+        let missing = certify_production_saddle(
+            gap,
+            allowance,
+            &err_u,
+            krylov,
+            beta,
+            &eigenvalues,
+            &eigenvalues,
+            None,
+        )
+        .expect("no residual");
+        assert_eq!(missing.0, HillCertification::Incomplete);
+        assert_eq!(missing.1.to_bits(), bare.to_bits());
+        assert!(!missing.0.accepted());
+    }
+
+    #[test]
+    fn a_charge_for_the_orbit_that_is_no_size_is_refused() {
+        for charge in [f64::NAN, f64::INFINITY, -1.0] {
+            let err = certify_production_saddle(
+                0.0,
+                1.0,
+                &[0.0],
+                0.0,
+                1.0,
+                &[-1.0, 1.0],
+                &[-1.0, 1.0],
+                Some(charge),
+            )
+            .expect_err("certificate");
+            assert_eq!(
+                err.to_string(),
+                "the charge for the orbit residual is not a finite number above zero"
+            );
+        }
+    }
+
+    /// The rate on the solution less the rate on a moved orbit, against the
+    /// change and the charge the moved orbit carries.
+    #[test]
+    fn the_charge_covers_the_rate_of_a_moved_orbit() {
+        let motion = crate::spectral::ExternalMotion::None;
+        let beta = 1.0 / (crate::KB_DEFAULT * 300.0);
+        let masses = crate::coupled_masses();
+        let solved = crate::solve_orbit(
+            &crate::OrbitSeed::Saddle {
+                x_ts: &[0.0, 0.0],
+                rayleigh: -0.16,
+                mode: &[1.0, 0.0],
+            },
+            &crate::OrbitFrame {
+                masses: &masses,
+                motion,
+            },
+            1.0,
+            beta,
+            &mut crate::CoupledWell::new(1.0),
+            &mut CallCounter::default(),
+            crate::action_tolerance(),
+        )
+        .expect("coupled well orbit");
+        let (k_count, d) = (solved.k_count, solved.n_dof);
+        let rate = |coeff: &[f64]| {
+            let mut well = crate::CoupledWell::new(1.0);
+            let mut counter = CallCounter::default();
+            let at = crate::orbit::linearize_orbit(
+                coeff,
+                k_count,
+                beta,
+                &masses,
+                motion,
+                &mut well,
+                &mut counter,
+                true,
+            )
+            .expect("linearization");
+            let verified = verified_hill_ratio(
+                &mut well,
+                &HillVerifyOrbit {
+                    coeff,
+                    correction: &at.correction,
+                    k_count,
+                    beta,
+                    masses: &masses,
+                    min_nq: 256,
+                    tol: 1e-6,
+                    motion,
+                },
+                &mut counter,
+            )
+            .expect("Hill ratio");
+            let (kinetic, weight) =
+                crate::spectral::kinetic_integrals(coeff, k_count, d, beta, &masses);
+            let potential = crate::galerkin::potential_integral(
+                coeff,
+                k_count,
+                beta,
+                &mut well,
+                &mut counter,
+                1.0,
+                crate::galerkin::dealias_m(k_count),
+            )
+            .expect("potential part");
+            let phase = crate::spectral::thermal_phase(weight).expect("phase");
+            let ln_rate = verified.ratio.raw + phase - kinetic - potential;
+            (ln_rate, at.action_change, verified.orbit_response)
+        };
+        let (settled, at_rest, rest) = rate(&solved.coeff);
+        let rest = at_rest.abs() + rest.charge();
+        assert!(rest < 1e-6, "{rest:e}");
+        let moved: Vec<f64> = solved
+            .coeff
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c + 1e-3 * (0.7 * i as f64).cos() / (1.0 + i as f64))
+            .collect();
+        let (off, action, response) = rate(&moved);
+        let change = settled - off;
+        let predicted = response.determinant + response.phase - action;
+        let charge = action.abs() + response.charge();
+        assert!(change.abs() > 100.0 * rest, "{change:e} against {rest:e}");
+        assert!(
+            (change - predicted).abs() < 0.1 * change.abs(),
+            "{change:e} against {predicted:e}: {response:?}"
+        );
+        assert!(change.abs() <= charge, "{change:e} against {charge:e}");
+        assert!(response.products > 0);
     }
 }

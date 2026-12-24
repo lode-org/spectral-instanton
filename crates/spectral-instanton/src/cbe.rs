@@ -2268,6 +2268,7 @@ mod tests {
                 index,
                 tangent,
                 correction,
+                action_change,
                 hessians,
             } = orbit::linearize_orbit(
                 &coeff,
@@ -2284,6 +2285,7 @@ mod tests {
                 coeff,
                 tangent,
                 correction,
+                action_change: Some(action_change),
                 k_count,
                 n_dof: d,
                 index,

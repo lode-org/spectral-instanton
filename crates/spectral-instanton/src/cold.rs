@@ -14379,23 +14379,6 @@ fn finish_with_hill<P: Pes>(
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("ln κ was not finite"));
     }
-    let action_roundoff = (k_count as f64).sqrt()
-        * (grid.nodes() as f64)
-        * f64::EPSILON
-        * (action.abs() + b_int + beta * system.e_ts.abs());
-    let phase_roundoff = 2.0 * f64::EPSILON * phase.abs();
-    let rot_roundoff = log_rot.bar;
-    let mut saddle_roundoff = crate::bound::widen_bar(2.0 * f64::EPSILON * log_2sinh.abs());
-    let saddle_round = (d as f64) * f64::EPSILON * highest;
-    for &lam in &saddle.values {
-        if lam > 0.0 {
-            let w = lam.sqrt();
-            let u = 0.5 * beta * w;
-            let coth = (1.0 + (-2.0 * u).exp()) / -((-2.0 * u).exp_m1());
-            let term = (beta / (4.0 * w)) * coth * saddle_round;
-            saddle_roundoff = crate::bound::add_bar(saddle_roundoff, crate::bound::widen_bar(term));
-        }
-    }
     // The share also covers what the finite basis leaves, which no correction
     // shows, so a smaller measured error does not lower the bar.
     let orbit_bar = tol.max(orbit_error);
@@ -14413,70 +14396,28 @@ fn finish_with_hill<P: Pes>(
     } else {
         noise_bar
     };
-    let priced = local.eval.action_width;
-    if !(priced.is_finite() && priced >= 0.0) {
-        return Err(SiError::numeric(NumericRefusal::UncertifiedRate));
-    }
-    let action_piece = if action_roundoff.is_finite() && action_roundoff >= 0.0 {
-        crate::bound::charge_action(action_roundoff, priced)?
-    } else {
-        action_roundoff
-    };
-    let priced_raised =
-        action_roundoff.is_finite() && action_roundoff >= 0.0 && priced > action_roundoff;
-    let roundoff_bar =
-        crate::bound::sum_bar(&[action_piece, phase_roundoff, rot_roundoff, saddle_roundoff]);
-    let heuristic_roundoff = crate::bound::sum_bar(&[
-        action_roundoff,
-        phase_roundoff,
-        rot_roundoff,
-        saddle_roundoff,
-    ]);
-    let exceeds_share = strict && orbit_bar.max(det_bar) > 0.5 * limit;
-    // The noise of the products has a limit of its own.
-    let refuse_total = |total: f64| -> Result<(), SiError> {
-        if !total.is_finite() || exceeds_share || total - noise_bar > limit {
-            Err(SiError::runtime(format!(
-                "cold ln kappa bar {total:.6e} exceeds certification bar {limit:.6e}"
-            )))
-        } else {
-            Ok(())
-        }
-    };
-    let priced_split =
-        crate::bound::publish_cold_split(det_bar, orbit_bar, roundoff_bar, symmetry_bar);
-    let split = match refuse_total(priced_split.total) {
-        Ok(()) => priced_split,
-        Err(error) if priced_raised => {
-            let heuristic = crate::bound::publish_cold_split(
-                det_bar,
-                orbit_bar,
-                heuristic_roundoff,
-                symmetry_bar,
-            );
-            match refuse_total(heuristic.total) {
-                Ok(()) => return Err(SiError::numeric(NumericRefusal::UncertifiedRate)),
-                Err(_) => return Err(error),
-            }
-        }
-        Err(error) => return Err(error),
-    };
-    let bar = match summed_certification_bar(split.total, spectrum_bar, noise_bar, limit) {
-        Ok(bar) => bar,
-        Err(error) if priced_raised => {
-            let heuristic = crate::bound::publish_cold_split(
-                det_bar,
-                orbit_bar,
-                heuristic_roundoff,
-                symmetry_bar,
-            );
-            match summed_certification_bar(heuristic.total, spectrum_bar, noise_bar, limit) {
-                Ok(_) => return Err(SiError::numeric(NumericRefusal::UncertifiedRate)),
-                Err(_) => return Err(error),
-            }
-        }
-        Err(error) => return Err(error),
-    };
+    let (split, bar) = certify_cold_bar(&ColdBarInputs {
+        dim: d,
+        k_count,
+        nodes: grid.nodes(),
+        action,
+        b_int,
+        e_ts: system.e_ts,
+        beta,
+        phase,
+        log_2sinh,
+        rot_roundoff: log_rot.bar,
+        saddle_values: &saddle.values,
+        curvature_scale: highest,
+        priced: local.eval.action_width,
+        det_bar,
+        orbit_bar,
+        noise_bar,
+        symmetry_bar,
+        spectrum_bar,
+        strict,
+        limit,
+    })?;
     let hvps = saddle
         .products
         .checked_add(orbit_hvps)
@@ -14806,6 +14747,149 @@ fn averaged_inertia(
     let average_bar =
         weighted_matrix_bar + rounding_gamma(operations)? * frobenius(&accumulation_scale);
     Ok((avg, average_bar))
+}
+
+/// Rounding pieces of one cold rate and the bars [`certify_cold_bar`] sums.
+#[derive(Clone, Copy)]
+struct ColdBarInputs<'a> {
+    dim: usize,
+    k_count: usize,
+    nodes: usize,
+    action: f64,
+    b_int: f64,
+    e_ts: f64,
+    beta: f64,
+    phase: f64,
+    log_2sinh: f64,
+    rot_roundoff: f64,
+    saddle_values: &'a [f64],
+    curvature_scale: f64,
+    /// Absolute error of the reported action from the chirp boundary.
+    priced: f64,
+    det_bar: f64,
+    orbit_bar: f64,
+    /// Part of the total that the noise of the products sets. It has a limit
+    /// of its own and does not count against `limit`.
+    noise_bar: f64,
+    symmetry_bar: f64,
+    spectrum_bar: f64,
+    strict: bool,
+    /// Upper limit on the certified ln κ bar.
+    limit: f64,
+}
+
+/// The certified split and total bar of one cold rate.
+///
+/// The action, phase, rotor and saddle roundoff pieces are widened and summed
+/// outward. The priced action width replaces the action roundoff when it is
+/// larger. A total that certifies only on the unpriced action roundoff is
+/// [`NumericRefusal::UncertifiedRate`]. A total above the caller's
+/// `limit` is refused. `noise_bar` does not count against that limit.
+fn certify_cold_bar(
+    inputs: &ColdBarInputs<'_>,
+) -> Result<(crate::bound::ColdBarSplit, f64), SiError> {
+    let ColdBarInputs {
+        dim,
+        k_count,
+        nodes,
+        action,
+        b_int,
+        e_ts,
+        beta,
+        phase,
+        log_2sinh,
+        rot_roundoff,
+        saddle_values,
+        curvature_scale,
+        priced,
+        det_bar,
+        orbit_bar,
+        noise_bar,
+        symmetry_bar,
+        spectrum_bar,
+        strict,
+        limit,
+    } = *inputs;
+    let action_roundoff = (k_count as f64).sqrt()
+        * (nodes as f64)
+        * f64::EPSILON
+        * (action.abs() + b_int + beta * e_ts.abs());
+    let phase_roundoff = 2.0 * f64::EPSILON * phase.abs();
+    let mut saddle_roundoff = crate::bound::widen_bar(2.0 * f64::EPSILON * log_2sinh.abs());
+    let saddle_round = (dim as f64) * f64::EPSILON * curvature_scale;
+    for &lam in saddle_values {
+        if lam > 0.0 {
+            let w = lam.sqrt();
+            let u = 0.5 * beta * w;
+            let coth = (1.0 + (-2.0 * u).exp()) / -((-2.0 * u).exp_m1());
+            let term = (beta / (4.0 * w)) * coth * saddle_round;
+            saddle_roundoff = crate::bound::add_bar(saddle_roundoff, crate::bound::widen_bar(term));
+        }
+    }
+    if !(priced.is_finite() && priced >= 0.0) {
+        return Err(SiError::numeric(NumericRefusal::UncertifiedRate));
+    }
+    let action_piece = if action_roundoff.is_finite() && action_roundoff >= 0.0 {
+        crate::bound::charge_action(action_roundoff, priced)?
+    } else {
+        action_roundoff
+    };
+    let priced_raised =
+        action_roundoff.is_finite() && action_roundoff >= 0.0 && priced > action_roundoff;
+    let roundoff_bar =
+        crate::bound::sum_bar(&[action_piece, phase_roundoff, rot_roundoff, saddle_roundoff]);
+    let heuristic_roundoff = crate::bound::sum_bar(&[
+        action_roundoff,
+        phase_roundoff,
+        rot_roundoff,
+        saddle_roundoff,
+    ]);
+    let exceeds_share = strict && orbit_bar.max(det_bar) > 0.5 * limit;
+    // The noise of the products has a limit of its own.
+    let refuse_total = |total: f64| -> Result<(), SiError> {
+        if !total.is_finite() || exceeds_share || total - noise_bar > limit {
+            Err(SiError::runtime(format!(
+                "cold ln kappa bar {total:.6e} exceeds certification bar {limit:.6e}"
+            )))
+        } else {
+            Ok(())
+        }
+    };
+    let priced_split =
+        crate::bound::publish_cold_split(det_bar, orbit_bar, roundoff_bar, symmetry_bar);
+    let split = match refuse_total(priced_split.total) {
+        Ok(()) => priced_split,
+        Err(error) if priced_raised => {
+            let heuristic = crate::bound::publish_cold_split(
+                det_bar,
+                orbit_bar,
+                heuristic_roundoff,
+                symmetry_bar,
+            );
+            match refuse_total(heuristic.total) {
+                Ok(()) => return Err(SiError::numeric(NumericRefusal::UncertifiedRate)),
+                Err(_) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    let bar = match summed_certification_bar(split.total, spectrum_bar, noise_bar, limit) {
+        Ok(bar) => bar,
+        Err(error) if priced_raised => {
+            let heuristic = crate::bound::publish_cold_split(
+                det_bar,
+                orbit_bar,
+                heuristic_roundoff,
+                symmetry_bar,
+            );
+            match summed_certification_bar(heuristic.total, spectrum_bar, noise_bar, limit) {
+                Ok(_) => return Err(SiError::numeric(NumericRefusal::UncertifiedRate)),
+                Err(_) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((split, bar))
 }
 
 /// Add the saddle spectrum bar and refuse a total above `limit`. `noise_bar`,

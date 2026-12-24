@@ -125,7 +125,7 @@ fn resolved_phase(degree: usize) -> f64 {
 
 /// Quadrature nodes of a panel whose elements are split into equal parts, as
 /// `(element, xi)` of the unsplit elements.
-fn split_nodes(elements: usize, split: usize, nodes: &[f64]) -> Vec<(usize, f64)> {
+pub(super) fn split_nodes(elements: usize, split: usize, nodes: &[f64]) -> Vec<(usize, f64)> {
     let mut refined = Vec::with_capacity(elements * split * nodes.len());
     for element in 0..elements {
         for part in 0..split {

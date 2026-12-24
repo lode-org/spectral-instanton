@@ -33,7 +33,7 @@ pub struct RpiGoldenRate {
     pub tau_curvature: f64,
     pub hop: Vec<f64>,
     pub log_partition: f64,
-    /// As [`LobattoGoldenRate::reactant_offset`](super::LobattoGoldenRate::reactant_offset).
+    /// As [`LogRateError::reactant`](super::LogRateError::reactant).
     pub reactant_offset: Option<f64>,
     /// Beads on the reactant and the product surface.
     pub beads: [usize; 2],

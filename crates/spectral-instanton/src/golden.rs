@@ -32,7 +32,7 @@ use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
 
 use crate::error::{Gamma2Refusal, GoldenRefusal, SiError};
 use crate::nonadiabatic_lobatto::{
-    lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenSeed, ReactantCheck, SurfaceCalls,
+    lobatto_rate_of_one_mesh, LobattoGoldenOptions, LobattoGoldenSeed, ReactantCheck, SurfaceCalls,
 };
 use crate::pes::{DirectionalProduct, Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
@@ -630,12 +630,12 @@ where
         turning_reactant: turning_point_from_coefficients(&seed.hop, &seed.coefficients[0], dim),
         turning_product: turning_point_from_coefficients(&seed.hop, &seed.coefficients[1], dim),
     };
-    let low = lobatto_golden_rule_rate(pair, &start, &coarse)?;
+    let low = lobatto_rate_of_one_mesh(pair, &start, &coarse)?;
     start.hop = low.orbit.hop().to_vec();
     start.tau = low.orbit.tau();
     start.turning_reactant = Some(low.orbit.turning_reactant().to_vec());
     start.turning_product = Some(low.orbit.turning_product().to_vec());
-    let high = lobatto_golden_rule_rate(pair, &start, &fine)?;
+    let high = lobatto_rate_of_one_mesh(pair, &start, &fine)?;
     calls += low.calls;
     calls += high.calls;
     if !(high.log_rate.is_finite() && high.rate.is_finite()) {
@@ -2531,7 +2531,7 @@ fn validate_options(options: &GoldenOptions) -> Result<(), SiError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::error::GoldenRefusal;
 
@@ -3477,7 +3477,7 @@ mod tests {
         }
     }
 
-    struct HarnessRng(u64);
+    pub(crate) struct HarnessRng(pub(crate) u64);
 
     impl HarnessRng {
         fn next(&mut self) -> u64 {
@@ -3488,11 +3488,11 @@ mod tests {
             z ^ (z >> 31)
         }
 
-        fn uni(&mut self) -> f64 {
+        pub(crate) fn uni(&mut self) -> f64 {
             (self.next() >> 11) as f64 / (1u64 << 53) as f64
         }
 
-        fn range(&mut self, a: f64, b: f64) -> f64 {
+        pub(crate) fn range(&mut self, a: f64, b: f64) -> f64 {
             a + (b - a) * self.uni()
         }
 

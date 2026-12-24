@@ -78,6 +78,7 @@ pub fn action_tolerance() -> f64 {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct HillRatio {
     pub log_ratio: f64,
     pub raw: f64,
@@ -2051,6 +2052,26 @@ struct Cutoff {
     matsubara_remainder: f64,
 }
 
+/// Name the explicit cutoff when a near-zero mean curvature is what stops
+/// the search. The audits keep the translations, so a free molecule has no
+/// automatic cutoff even though the rate route removes those channels.
+fn explicit_cutoff_hint(omega: &[f64]) -> String {
+    let scale = omega
+        .iter()
+        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    let smallest = omega
+        .iter()
+        .fold(f64::INFINITY, |least, value| least.min(value.abs()));
+    let level = rgsaddle::eigensolve::relative_zero_tolerance(scale, omega.len());
+    if smallest <= level {
+        format!(
+            "; the smallest mean curvature {smallest:.6e} is within {level:.6e} of zero, so pass an explicit cutoff: this audit keeps the translations when it chooses one"
+        )
+    } else {
+        String::new()
+    }
+}
+
 fn select_modes(
     hat: &[Complex<f64>],
     nq: usize,
@@ -2181,12 +2202,14 @@ fn select_modes(
         Some(i) => Ok(tried.swap_remove(i)),
         // The harmonics that a finer grid adds carry rounding noise at least,
         // so a curvature at a pole keeps its infinite price on every grid.
-        None if suffix[mode_limit - 1].bubble.is_infinite() => Err(SiError::runtime(
-            "no Hill cutoff below the sample Nyquist index meets the tolerance: an omitted harmonic couples to a mean curvature at a Matsubara pole",
-        )),
-        None => Err(SiError::coarse(
-            "no Hill cutoff below the sample Nyquist index meets the tolerance",
-        )),
+        None if suffix[mode_limit - 1].bubble.is_infinite() => Err(SiError::runtime(format!(
+            "no Hill cutoff below the sample Nyquist index meets the tolerance: an omitted harmonic couples to a mean curvature at a Matsubara pole{}",
+            explicit_cutoff_hint(omega)
+        ))),
+        None => Err(SiError::coarse(format!(
+            "no Hill cutoff below the sample Nyquist index meets the tolerance{}",
+            explicit_cutoff_hint(omega)
+        ))),
     }
 }
 
@@ -2258,11 +2281,14 @@ pub(crate) fn hill_log_ratio_with_index<const EXPECTED_INDEX: usize>(
 /// A border that holds more than the phase mode states that the surface is
 /// invariant under total translations. The three translations are then null
 /// vectors of every sampled Hessian, and the sums over the modes past the
-/// cutoff run in their orthogonal complement. What the samples hold on the
-/// translations is rounding noise, and a curvature at zero would put an
-/// infinite price on an omitted harmonic that couples to it. Do not pass such
-/// a border when an atom is pinned or an external field acts. The retained
-/// section and its normalization keep all coordinates.
+/// cutoff run in their orthogonal complement. The function refuses unequal
+/// masses within an atom. It also refuses when `||W t|| / ||W||` for one of
+/// the three translations is above the rounding level of a dot product of
+/// length `d`: a pinned atom or an external field moves those channels, and
+/// dropping them would drop physical curvature. A curvature at zero would put
+/// an infinite price on an omitted harmonic that couples to it. The retained
+/// section and its normalization keep all coordinates. A non-finite
+/// `log_ratio`, `raw` or `third_order` is refused.
 pub fn hill_log_ratio_bordered(
     w_samples: &[f64],
     nq: usize,
@@ -2320,6 +2346,55 @@ pub fn hill_log_ratio_bordered_translation_tail(
         modes,
         coupling_tail,
     )
+}
+
+/// Refuse a Hessian that a translation moves by more than rounding.
+///
+/// `t` is the mass-weighted Cartesian translation, normalized. A
+/// translation-invariant surface has `W t = 0`. The computed product is then
+/// only the rounding of a dot product of length `d`, which Higham's Theorem
+/// 3.1 bounds by `gamma_d = d u / (1 - d u)` times `||W||`. A larger ratio
+/// means the translation is a physical direction, and stripping it from the
+/// tail would drop that curvature.
+fn refuse_translation_leak(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    masses: &[f64],
+) -> Result<(), SiError> {
+    let atoms = d / 3;
+    let total: f64 = masses.iter().step_by(3).sum();
+    let mut w2 = 0.0;
+    let mut wt2 = 0.0;
+    for node in 0..nq {
+        let w = &w_samples[node * d * d..(node + 1) * d * d];
+        w2 += w.iter().map(|value| value * value).sum::<f64>();
+        for axis in 0..3 {
+            let mut column = 0.0;
+            for i in 0..d {
+                let mut dot = 0.0;
+                for atom in 0..atoms {
+                    let j = 3 * atom + axis;
+                    dot += w[i * d + j] * masses[j].sqrt();
+                }
+                column += dot * dot;
+            }
+            wt2 += column;
+        }
+    }
+    let ratio = if w2 > 0.0 && total > 0.0 {
+        (wt2 / (total * w2)).sqrt()
+    } else {
+        0.0
+    };
+    let width = d as f64;
+    let gamma = width * f64::EPSILON / (1.0 - width * f64::EPSILON);
+    if !(ratio.is_finite() && ratio <= gamma) {
+        return Err(SiError::runtime(format!(
+            "the Hessian is not translation invariant: ||W t||/||W|| is {ratio:.6e}, above the rounding level {gamma:.6e}"
+        )));
+    }
+    Ok(())
 }
 
 /// Householder on atom indices, tensored with the three Cartesian axes.
@@ -2670,7 +2745,9 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     let reduced_hat = match phase {
         Some((_, _, masses)) if n_remove > 1 => {
             let _ = hill_border_motion(d, n_remove)?;
-            Some(translation_free_harmonics(&hat, masses, d, nq)?)
+            let reduced = translation_free_harmonics(&hat, masses, d, nq)?;
+            refuse_translation_leak(w_samples, nq, d, masses)?;
+            Some(reduced)
         }
         _ => None,
     };
@@ -2727,6 +2804,9 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     logdet_inst += coupling;
     let log_ratio = logdet_inst - free + tail;
     let raw = -0.5 * log_ratio - (d as f64 - n_remove as f64) * beta.ln();
+    if !(log_ratio.is_finite() && raw.is_finite() && third.is_finite()) {
+        return Err(SiError::runtime("the Hill ratio is not finite"));
+    }
     if n_neg != EXPECTED_INDEX {
         return Err(SiError::index(EXPECTED_INDEX, n_neg));
     }
@@ -2980,17 +3060,23 @@ fn sym_real(a: &[f64], n: usize) -> Vec<f64> {
     s
 }
 
-/// `sum_{k > cut} k^-s` for `s` = 2, 4 and 6 by the Euler--Maclaurin formula at
-/// the midpoint `u = cut + 1/2`. The first terms left out are of order `u^-7`.
-fn inverse_power_tails(cut: usize) -> [f64; 3] {
+/// `sum_{k > cut} k^-s` for `s` = 2, 4, 6 and 8 by the Euler--Maclaurin formula
+/// at the midpoint `u = cut + 1/2`. The sums for `s` = 2, 4 and 6 leave out
+/// the terms of order `u^-7`. The sum for `s` = 8 runs through `u^-11`, so a
+/// logarithm can include its `a^8` term, and leaves out `u^-13`.
+fn inverse_power_tails(cut: usize) -> [f64; 4] {
     let inv_u = 1.0 / (cut as f64 + 0.5);
     let inv_u2 = inv_u * inv_u;
     let inv_u3 = inv_u2 * inv_u;
     let inv_u5 = inv_u3 * inv_u2;
+    let inv_u7 = inv_u5 * inv_u2;
+    let inv_u9 = inv_u7 * inv_u2;
+    let inv_u11 = inv_u9 * inv_u2;
     [
         inv_u - inv_u3 / 12.0 + 7.0 * inv_u5 / 240.0,
         inv_u3 / 3.0 - inv_u5 / 6.0,
         inv_u5 / 5.0,
+        inv_u7 / 7.0 - inv_u9 / 3.0 + 7.0 * inv_u11 / 8.0,
     ]
 }
 
@@ -3026,8 +3112,11 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
             let kf = k as f64;
             sum += (a2 / (kf * kf)).ln_1p();
         }
-        let [s2, s4, s6] = inverse_power_tails(k_cut);
-        let asym = a2 * s2 - 0.5 * a2 * a2 * s4 + (a2 * a2 * a2 / 3.0) * s6;
+        let [s2, s4, s6, s8] = inverse_power_tails(k_cut);
+        let a4 = a2 * a2;
+        let a6 = a4 * a2;
+        // `ln(1 + a2/k^2)` through `a^8`. The next power is `a^10`.
+        let asym = a2 * s2 - 0.5 * a4 * s4 + (a6 / 3.0) * s6 - 0.25 * a4 * a4 * s8;
         let tail = 2.0 * (sum + asym);
         if !tail.is_finite() {
             return Err(prefactor_numerical("sinh_tail_stable was not finite"));
@@ -3109,8 +3198,10 @@ pub(crate) fn positive_exterior_green_sum(
             let kf = k as f64;
             sum += 1.0 / (kf * kf + a2);
         }
-        let [s2, s4, s6] = inverse_power_tails(k_cut);
-        let asym = s2 - a2 * s4 + a2 * a2 * s6;
+        let [s2, s4, s6, s8] = inverse_power_tails(k_cut);
+        let a4 = a2 * a2;
+        // `1/(k^2 + a2)` through `a^6`. The next power is `a^8`.
+        let asym = s2 - a2 * s4 + a4 * s6 - a4 * a2 * s8;
         let value = 2.0 * fac * (sum + asym);
         if !value.is_finite() {
             return Err(prefactor_numerical("exterior Green sum was not finite"));
@@ -3305,11 +3396,17 @@ pub struct HillOrbit<'a> {
 /// resonances and keeping `Delta W(tau) = W(tau) - W_ref` localized on the kink.
 /// A negative turning-point eigenvalue is [`PrefactorRefusal::NegativeTurningCurvature`].
 /// An exact zero stays the free-particle reference.
+///
+/// `expected_index` is the count of negative eigenvalues the caller requires.
+/// `Some` refuses any other `n_negative_kept`. `None` returns the ratio for
+/// whatever count was found, and the caller compares `n_negative_kept` before
+/// using `raw`.
 pub fn hill_log_ratio_harmonic_tail(
     w_samples: &[f64],
     nq: usize,
     orbit: &HillOrbit<'_>,
     modes: usize,
+    expected_index: Option<usize>,
 ) -> Result<HarmonicTailHillRatio, SiError> {
     let d = orbit.masses.len();
     if nq < 4 || !nq.is_multiple_of(2) || d == 0 || w_samples.len() != nq * d * d {
@@ -3325,7 +3422,17 @@ pub fn hill_log_ratio_harmonic_tail(
         w_ref[i] = 0.5 * (w0[i] + whalf[i]);
     }
     let w_ref = sym_real(&w_ref, d);
-    hill_harmonic_tail_from_fourier(&hat, &w_ref, nq, orbit, modes, logdet_tolerance())
+    let ratio =
+        hill_harmonic_tail_from_fourier(&hat, &w_ref, nq, orbit, modes, logdet_tolerance())?;
+    require_kept_index(expected_index, ratio.n_negative_kept)?;
+    Ok(ratio)
+}
+
+fn require_kept_index(expected: Option<usize>, found: usize) -> Result<(), SiError> {
+    match expected {
+        Some(expected) if expected != found => Err(SiError::index(expected, found)),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn hill_harmonic_tail_from_fourier(
@@ -3443,11 +3550,17 @@ pub(crate) fn hill_harmonic_tail_from_fourier(
 /// asymptotic Matsubara tail averaged along the orbit:
 /// `T_local(M) = (1/beta) integral_0^beta sum_a sinh_tail(omega_a^2(tau), beta, M) dtau`,
 /// plus the exact cross-boundary exterior coupling correction.
+///
+/// `expected_index` is the count of negative eigenvalues the caller requires.
+/// `Some` refuses any other `n_negative_kept`. `None` returns the ratio for
+/// whatever count was found, and the caller compares `n_negative_kept` before
+/// using `raw`.
 pub fn hill_log_ratio_local_harmonic(
     w_samples: &[f64],
     nq: usize,
     orbit: &HillOrbit<'_>,
     modes: usize,
+    expected_index: Option<usize>,
 ) -> Result<HarmonicTailHillRatio, SiError> {
     let d = orbit.masses.len();
     let beta = orbit.beta;
@@ -3547,6 +3660,7 @@ pub fn hill_log_ratio_local_harmonic(
             "local-harmonic Hill ratio was not finite",
         ));
     }
+    require_kept_index(expected_index, section.core.negative)?;
     Ok(HarmonicTailHillRatio {
         log_ratio,
         raw,
@@ -5211,12 +5325,135 @@ mod coalescing_and_translation_tail_tests {
         assert!(matches!(refusal, SiError::Coarse(_)), "{refusal:?}");
     }
 
+    /// A curvature at a Matsubara pole has no finite ratio.
+    #[test]
+    fn a_matsubara_pole_does_not_return_an_infinite_ratio() {
+        let beta = 2.0 * PI;
+        let d = 3usize;
+        let nq = 32usize;
+        let curvatures = [-1.0, 0.8, 5.0];
+        let mut samples = vec![0.0; nq * d * d];
+        for node in 0..nq {
+            for (axis, curvature) in curvatures.iter().enumerate() {
+                samples[node * d * d + axis * d + axis] = *curvature;
+            }
+        }
+        // Both parities of mode 1 are exact zeros of the section. Removing
+        // them leaves a finite determinant, and `sinh_tail` still prices the
+        // mean curvature -1 at infinity.
+        let ratio = hill_log_ratio_with_index::<1>(&samples, nq, d, beta, 2, Some(4), false);
+        let text = ratio
+            .expect_err("a pole must not come back as a ratio")
+            .to_string();
+        assert!(
+            text.contains("not finite"),
+            "the refusal must name the non-finite ratio: {text}"
+        );
+        // A phase border removes only one parity. The other zero stays in
+        // the section, inside its own backward error.
+        let mut coeff = vec![0.0; 2 * d];
+        coeff[d] = 1.0;
+        let masses = [1.0; 3];
+        match hill_log_ratio_bordered(&samples, nq, d, beta, &coeff, 2, &masses, 1, Some(4), false)
+        {
+            Err(SiError::UnresolvedMorse { smallest_abs, .. }) => {
+                assert_eq!(smallest_abs, 0.0);
+            }
+            other => panic!("the remaining zero must be refused, got {other:?}"),
+        }
+    }
+
+    /// A harmonic tail whose index is not the one asked for is a refusal.
+    #[test]
+    fn a_harmonic_tail_refuses_an_unexpected_index() {
+        let nq = 64usize;
+        let beta = 2.0 * PI;
+        let mut samples = vec![0.0; nq];
+        for (node, sample) in samples.iter_mut().enumerate() {
+            let theta = 2.0 * PI * node as f64 / nq as f64;
+            *sample = 1.0 + 0.2 * theta.cos();
+        }
+        let coeff = [0.0];
+        let masses = [1.0];
+        let orbit = HillOrbit {
+            coeff: &coeff,
+            k_count: 1,
+            masses: &masses,
+            beta,
+            n_remove: 0,
+        };
+        // Two modes sit under the exterior cutoff of this oscillation, and
+        // every curvature is positive, so the kept count is zero.
+        let found = hill_log_ratio_harmonic_tail(&samples, nq, &orbit, 2, None)
+            .expect("positive curvature")
+            .n_negative_kept;
+        assert_eq!(found, 0);
+        let ratio = hill_log_ratio_harmonic_tail(&samples, nq, &orbit, 2, Some(1));
+        match ratio {
+            Err(SiError::Index {
+                expected: 1,
+                found: 0,
+                ..
+            }) => {}
+            other => panic!("index 0 must be refused, got {other:?}"),
+        }
+    }
+
+    /// The log tail through `a^6` leaves an `a^8` term. The allowance is the
+    /// next power, computed here, not a fixed tolerance.
+    #[test]
+    fn the_log_tail_keeps_the_eighth_power() {
+        let beta = 2.0 * PI;
+        for (modes, a) in [(1000usize, 490.0), (100usize, 49.0)] {
+            let omega2 = a * a;
+            let got = sinh_tail_stable(omega2, beta, modes).expect("tail");
+            let arg = 0.5 * beta * a;
+            let full = crate::spectral::log_two_sinh(arg).expect("log sinh")
+                - std::f64::consts::LN_2
+                - arg.ln();
+            let mut partial = 0.0;
+            for k in 1..=modes {
+                let nu = 2.0 * PI * k as f64 / beta;
+                let nu2 = nu * nu;
+                partial += (nu2 + omega2).ln() - nu2.ln();
+            }
+            let closed = 2.0 * (full - partial);
+            let err = (got - closed).abs();
+            let extension = f64::EPSILON.powf(-1.0 / 6.0).ceil() as usize;
+            let k_cut = modes * 8 + extension;
+            let u = k_cut as f64 + 0.5;
+            let s10 = 1.0 / (9.0 * u.powi(9));
+            let next = 2.0 * (a.powi(10) / 5.0) * s10;
+            assert!(
+                err <= next,
+                "M={modes} a={a}: err {err:e} above the next term {next:e}"
+            );
+        }
+    }
+
+    /// An audit that keeps a translation says so, and names the explicit cutoff.
+    #[test]
+    fn an_audit_of_a_free_molecule_names_the_explicit_cutoff() {
+        let nq = 64usize;
+        let d = 9usize;
+        let (samples, _, _, _, beta) = triatomic_orbit_fixture(nq, 0.0);
+        let low = hill_low_rank_audit(&samples, nq, d, beta, None);
+        let matrix = hill_matrix_audit(&samples, nq, d, beta, 0, None, false);
+        for refusal in [low.err(), matrix.err()] {
+            let text = refusal.expect("translations stay in the audit").to_string();
+            assert!(
+                text.contains("explicit cutoff"),
+                "the refusal must name the cutoff: {text}"
+            );
+        }
+    }
+
     #[test]
     fn translation_tail_matches_clean_bordered_and_eliminates_translation_noise() {
         let nq = 64;
         let d = 9;
         let (w_clean, coeff, masses, k_count, beta) = triatomic_orbit_fixture(nq, 0.0);
-        let (w_noisy, _, _, _, _) = triatomic_orbit_fixture(nq, 1.0e-8);
+        let (w_noisy, _, _, _, _) = triatomic_orbit_fixture(nq, 1.0e-17);
         let red_clean = hill_log_ratio_bordered_translation_tail(
             &w_clean,
             nq,
@@ -5273,9 +5510,29 @@ mod coalescing_and_translation_tail_tests {
             true,
         )
         .expect("noisy reduced");
-        // Exterior coupling & tail are completely invariant to pure translation noise.
+        // A shift inside the rounding level leaves the tail and the coupling.
         assert!((red_clean.tail - red_noisy.tail).abs() < 1.0e-14);
         assert!((red_clean.coupling - red_noisy.coupling).abs() < 1.0e-14);
+        // A translation that the Hessian actually feels is a physical channel.
+        for noise in [1.0e-8, 0.01, 0.5, 5.0] {
+            let (w_broken, _, _, _, _) = triatomic_orbit_fixture(nq, noise);
+            let refused = hill_log_ratio_bordered_translation_tail(
+                &w_broken,
+                nq,
+                d,
+                beta,
+                &coeff,
+                k_count,
+                &masses,
+                7,
+                Some(8),
+                true,
+            );
+            assert!(
+                refused.is_err(),
+                "translation noise {noise} was accepted: {refused:?}"
+            );
+        }
 
         // Refusals: n_remove <= 1 or invalid masses.
         assert!(hill_log_ratio_bordered_translation_tail(

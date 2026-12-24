@@ -440,6 +440,7 @@ impl Pes for CbePes {
     }
 }
 
+#[non_exhaustive]
 pub struct CbeFactor {
     pub instanton: Instanton,
     pub kappa: f64,
@@ -1051,6 +1052,7 @@ pub fn spectral_kappa_seeded<P: Pes>(
 /// Full ln kappa on CBE: the cosine orbit, the kink prefactor, the phase,
 /// the stable saddle vibrations, and the rotational piece of the molecular factor.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CbeLnKappa {
     /// Uniform cosine coefficients, ordered by mode then coordinate.
     pub coeff: Vec<f64>,
@@ -1901,6 +1903,9 @@ fn score_at<P: Pes>(
     )?;
     if h.n_negative_kept != 1 {
         return Err(SiError::index(1, h.n_negative_kept));
+    }
+    if !(h.log_ratio.is_finite() && h.raw.is_finite() && h.third_order.is_finite()) {
+        return Err(SiError::runtime("the Hill ratio is not finite"));
     }
     let logk = h.raw + phase + log_rot + info.log_2sinh - action;
     let bar = h.third_order.abs();

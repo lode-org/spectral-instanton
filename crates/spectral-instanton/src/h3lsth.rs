@@ -556,6 +556,7 @@ mod tests {
             &masses,
             crate::galerkin::dealias_m(1),
             spectral::ExternalMotion::Molecule { linear: false },
+            true,
         );
         assert!(
             matches!(

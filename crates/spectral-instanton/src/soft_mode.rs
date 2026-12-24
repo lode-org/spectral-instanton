@@ -61,30 +61,9 @@ pub fn ln_erfcx(z: f64) -> Result<f64, SiError> {
     }
     if z < 0. {
         // erfcx(z) = 2 exp(z²) − erfcx(−z), and erfcx(−z) exp(−z²) ≤ 1.
-        let rest = (-z * z + ln_erfcx(-z)?).exp();
-        return Ok(z * z + (2. - rest).ln());
+        return Ok(z * z + (2. - (-z * z).exp() * erfcx(-z)).ln());
     }
-    // erfc stays a normal number to z = 25, where its subnormal range is
-    // still far away; past that the series is accurate to rounding.
-    if z < 25. {
-        let e = libm::erfc(z);
-        if e > 0. {
-            return Ok(z * z + e.ln());
-        }
-    }
-    // Asymptotic series 1/(z√π) Σ (−1)^k (2k−1)!!/(2z²)^k, stopped at its
-    // smallest term; for z ≥ 25 that term is below 1e-270.
-    let x = 1. / (2. * z * z);
-    let (mut term, mut sum) = (1., 1.);
-    for k in 1..40 {
-        let next = -term * (2 * k - 1) as f64 * x;
-        if next.abs() >= term.abs() || next == 0. {
-            break;
-        }
-        term = next;
-        sum += term;
-    }
-    Ok(sum.ln() - (z * PI.sqrt()).ln())
+    Ok(erfcx(z).ln())
 }
 
 /// `ln ∫ exp[−(a r²/2 + b r⁴/4)/ħ] d²x` for `b > 0` and `ħ > 0`.

@@ -57,6 +57,7 @@
 //! when the amplitude is constant.
 
 use crate::SiError;
+use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder};
 
 /// One node of the chain: diagonal block, coupling to the next node, and
 /// the symmetric site vertices `S⁽³⁾` (`d³`) and `S⁽⁴⁾` (`d⁴`), row-major.
@@ -211,49 +212,23 @@ fn transpose(a: &[f64], m: usize, n: usize) -> Vec<f64> {
     t
 }
 
-/// Lower Cholesky factor of a symmetric positive definite `n × n` block.
-fn cholesky(a: &[f64], n: usize, what: &str) -> Result<Vec<f64>, SiError> {
-    crate::spd_chol::lower(a, n).map_err(|refusal| {
-        SiError::runtime(format!(
-            "{what} is not positive definite (pivot {:.3e} in column {})",
-            refusal.pivot, refusal.column
-        ))
-    })
+/// Cholesky factor of a symmetric positive definite `n × n` block.
+fn cholesky(a: &[f64], n: usize, what: &str) -> Result<SpdFactor, SiError> {
+    crate::spd_chol::symmetric_part(a, n)
+        .map_err(|refusal| SiError::runtime(format!("{what} is not positive definite: {refusal}")))
 }
 
-/// `L⁻¹ B` for lower-triangular `L` (`n × n`) and `B` (`n × m`).
-fn lower_solve(l: &[f64], b: &[f64], n: usize, m: usize) -> Vec<f64> {
+fn unsolved(error: SpdFactorError) -> SiError {
+    SiError::runtime(format!("a solve with a Cholesky factor failed: {error}"))
+}
+
+/// `A⁻¹ B` for a row-major `B` with `m` columns.
+fn spd_solve(factor: &SpdFactor, b: &[f64], m: usize) -> Result<Vec<f64>, SiError> {
     let mut x = b.to_vec();
-    for i in 0..n {
-        for c in 0..m {
-            let mut s = x[i * m + c];
-            for k in 0..i {
-                s -= l[i * n + k] * x[k * m + c];
-            }
-            x[i * m + c] = s / l[i * n + i];
-        }
-    }
-    x
-}
-
-/// `L⁻ᵀ B`.
-fn upper_solve(l: &[f64], b: &[f64], n: usize, m: usize) -> Vec<f64> {
-    let mut x = b.to_vec();
-    for i in (0..n).rev() {
-        for c in 0..m {
-            let mut s = x[i * m + c];
-            for k in i + 1..n {
-                s -= l[k * n + i] * x[k * m + c];
-            }
-            x[i * m + c] = s / l[i * n + i];
-        }
-    }
-    x
-}
-
-/// `A⁻¹ B` through a Cholesky factor.
-fn spd_solve(l: &[f64], b: &[f64], n: usize, m: usize) -> Vec<f64> {
-    upper_solve(l, &lower_solve(l, b, n, m), n, m)
+    factor
+        .solve(&mut x, m, StorageOrder::RowMajor)
+        .map_err(unsolved)?;
+    Ok(x)
 }
 
 fn symmetric_eig_extremes(a: &[f64], n: usize) -> Result<(f64, f64), SiError> {
@@ -366,11 +341,7 @@ impl GreenTransfer {
                     *x += y;
                 }
             }
-            let l = cholesky(&gram, gauge_rank, "collective gauge Gram")?;
-            logabsdet -= 2.
-                * (0..gauge_rank)
-                    .map(|i| l[i * gauge_rank + i].ln())
-                    .sum::<f64>();
+            logabsdet -= cholesky(&gram, gauge_rank, "collective gauge Gram")?.log_det();
         }
 
         let extra = match border {
@@ -392,7 +363,7 @@ impl GreenTransfer {
         let start = usize::from(cyclic);
         let mut anchors: Vec<usize> = if cyclic { vec![0] } else { vec![] };
         let mut open: Vec<usize> = Vec::new();
-        let mut pivot_chol: Vec<Vec<f64>> = Vec::new();
+        let mut pivot_chol: Vec<SpdFactor> = Vec::new();
         let mut reach: Vec<Vec<f64>> = Vec::new();
         for i in start..n {
             let p = open.len();
@@ -435,11 +406,11 @@ impl GreenTransfer {
             };
             if i + 1 < n {
                 let k = &nodes[i].coupling;
-                reach.push(spd_solve(&l, k, d, d).iter().map(|x| -x).collect());
+                reach.push(spd_solve(&l, k, d)?.iter().map(|x| -x).collect());
             } else {
                 reach.push(vec![0.; d * d]);
             }
-            logabsdet += 2. * (0..d).map(|j| l[j * d + j].ln()).sum::<f64>();
+            logabsdet += l.log_det();
             pivot_chol.push(l);
             open.push(i);
         }
@@ -452,32 +423,34 @@ impl GreenTransfer {
         for (p, &i) in anchors.iter().enumerate() {
             anchor_position[i] = Some(p);
         }
-        // Backward covariance g_p and its Cholesky factor.
-        let mut g = vec![Vec::new(); m];
+        // Backward covariance g_p, its lower factor L_p and the transfer
+        // P_p = L_p⁻¹ R_p L_{p+1}.
         let mut g_chol = vec![Vec::new(); m];
+        let mut open_transfer = vec![vec![0.0; d * d]; m];
+        let mut transfer_norm_sq = 0.0_f64;
+        let mut next_g = Vec::new();
         for p in (0..m).rev() {
-            let inv = spd_solve(&pivot_chol[p], &crate::linalg::eye(d), d, d);
-            let mut gp = inv;
+            let mut gp = pivot_chol[p].inverse().map_err(unsolved)?;
             if p + 1 < m {
-                let rg = matmul(&reach[p], &g[p + 1], d, d, d);
+                let rg = matmul(&reach[p], &next_g, d, d, d);
                 let rgr = matmul(&rg, &transpose(&reach[p], d, d), d, d, d);
                 for (x, y) in gp.iter_mut().zip(&rgr) {
                     *x += y;
                 }
             }
-            g_chol[p] = cholesky(&gp, d, "an open-chain covariance block")?;
-            g[p] = gp;
-        }
-        // P_p = L_p⁻¹ R_p L_{p+1}.
-        let mut open_transfer = vec![vec![0.0; d * d]; m];
-        let mut transfer_norm_sq = 0.0_f64;
-        for p in 0..m.saturating_sub(1) {
-            let rl = matmul(&reach[p], &g_chol[p + 1], d, d, d);
-            let pp = lower_solve(&g_chol[p], &rl, d, d);
-            let ppt = matmul(&pp, &transpose(&pp, d, d), d, d, d);
-            let (_, hi) = symmetric_eig_extremes(&ppt, d)?;
-            transfer_norm_sq = transfer_norm_sq.max(hi);
-            open_transfer[p] = pp;
+            let factor = cholesky(&gp, d, "an open-chain covariance block")?;
+            if p + 1 < m {
+                let mut pp = matmul(&reach[p], &g_chol[p + 1], d, d, d);
+                factor
+                    .forward(&mut pp, d, StorageOrder::RowMajor)
+                    .map_err(unsolved)?;
+                let ppt = matmul(&pp, &transpose(&pp, d, d), d, d, d);
+                let (_, hi) = symmetric_eig_extremes(&ppt, d)?;
+                transfer_norm_sq = transfer_norm_sq.max(hi);
+                open_transfer[p] = pp;
+            }
+            g_chol[p] = factor.lower(StorageOrder::RowMajor);
+            next_g = gp;
         }
         // Anchor/gauge border. Eliminate the positive open chain once.
         let mut anchor_conditioning = 1.;
@@ -516,7 +489,7 @@ impl GreenTransfer {
             }
             let mut x = vec![vec![0.; d * w]; m];
             for p in (0..m).rev() {
-                let mut xp = spd_solve(&pivot_chol[p], &y[p], d, w);
+                let mut xp = spd_solve(&pivot_chol[p], &y[p], w)?;
                 if p + 1 < m {
                     let add = matmul(&reach[p], &x[p + 1], d, d, w);
                     for (a, b) in xp.iter_mut().zip(&add) {
@@ -606,9 +579,14 @@ impl GreenTransfer {
             } else {
                 let (lo, hi) = symmetric_eig_extremes(&s, w)?;
                 anchor_conditioning = lo / hi;
-                let cs = cholesky(&s, w, "the anchor Schur complement")?;
-                logabsdet += 2. * (0..w).map(|i| cs[i * w + i].ln()).sum::<f64>();
-                transpose(&lower_solve(&cs, &crate::linalg::eye(w), w, w), w, w)
+                let factor = cholesky(&s, w, "the anchor Schur complement")?;
+                logabsdet += factor.log_det();
+                // L⁻ᵀ: its product with its own transpose is the inverse.
+                let mut whitening = crate::linalg::eye(w);
+                factor
+                    .backward(&mut whitening, w, StorageOrder::RowMajor)
+                    .map_err(unsolved)?;
+                whitening
             };
             // Only physical anchor rows: gauge multipliers are not integrated.
             for (k, &i) in anchors.iter().enumerate() {
@@ -1454,8 +1432,9 @@ pub fn forced_orbit_laplacian(d: usize, nodes: &[ChainNode], cyclic: bool) -> Re
             }
         }
     }
-    let lh = cholesky(&h, dim, "the dense Hessian")?;
-    let g = spd_solve(&lh, &crate::linalg::eye(dim), dim, dim);
+    let g = cholesky(&h, dim, "the dense Hessian")?
+        .inverse()
+        .map_err(unsolved)?;
     let cubic = |i: usize, a: usize, b: usize, c: usize| nodes[i].cubic[(a * d + b) * d + c];
     // H_{,a} = S3[x_{,a}] is node-diagonal: (H_{,a})_i[bc] = Σ_e S3_i[bce] G[(i,e), a].
     // H_{,ab} = S4[x_{,a}, x_{,b}] + S3[x_{,ab}], x_{,ab} = −G S3[x_{,a}, x_{,b}].
@@ -1619,8 +1598,7 @@ mod tests {
                 }
             }
         }
-        let lh = cholesky(&h, dim, "dense").unwrap();
-        let mut g = spd_solve(&lh, &crate::linalg::eye(dim), dim, dim);
+        let mut g = cholesky(&h, dim, "dense").unwrap().inverse().unwrap();
         if let Some(bd) = border {
             let k = bd.signs.len();
             for i in 0..n {

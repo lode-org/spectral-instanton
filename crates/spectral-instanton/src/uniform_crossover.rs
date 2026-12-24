@@ -405,7 +405,7 @@ impl EckartFamily {
             let kappa_n = bare * delta_n.exp();
             finite(kappa_n, "orbit instanton weight")?;
             let boundary = sign * bare / (2.0 * phi * PI.sqrt());
-            let erfc_term = sign * kappa_n * libm::erfc(-phi) / 2.0;
+            let erfc_term = sign * kappa_n * rgsafemath_core::erfc_certified(-phi) / 2.0;
             finite(boundary + erfc_term, "orbit connection")
         } else {
             // Above this orbit's own crossover the boundary and the erfc
@@ -970,6 +970,8 @@ impl EckartFamily {
         acc.ln_kappa()
     }
 
+    /// `sign κ_n erfc(∓φ)/2` for the orbit nearest to `β`, `κ_n = bare exp(φ²)`.
+    /// Its boundary term `±bare/(2φ√π)` is part of [`Self::stable_pair`].
     fn add_focused_erfc(
         self,
         acc: &mut ScaledSum,
@@ -994,46 +996,20 @@ impl EckartFamily {
             beta * (2.0 * PI / point.w2).sqrt() / (n as f64).sqrt(),
             "orbit bare prefactor",
         )?;
-        let log_kappa = bare.ln() + delta_n;
         let sign = orbit_sign(n);
-        let above = lt(beta, n as f64 * self.beta_c);
+        if lt(beta, n as f64 * self.beta_c) {
+            // `exp(φ²) erfc(φ)` is at most 1 also where `exp(φ²)` overflows.
+            let tail = rgsafemath_core::erfcx_certified(phi);
+            return acc.add_linear(sign * bare * tail / 2.0);
+        }
+        let log_kappa = bare.ln() + delta_n;
         if lt(log_kappa, f64::MAX.ln()) {
             let kappa_n = bare * delta_n.exp();
-            let tail = if above {
-                libm::erfc(phi)
-            } else {
-                libm::erfc(-phi)
-            };
+            let tail = rgsafemath_core::erfc_certified(-phi);
             acc.add_linear(sign * kappa_n * tail / 2.0)
-        } else if above {
-            // `erfc(φ)/2` is not 1 on this side. The weight that overflows is
-            // `bare e^{ΔS}`; the connection that remains is `bare * gap / 2`.
-            self.add_above_tail(acc, sign, bare, phi)
         } else {
             acc.add_signed_log(sign, log_kappa)
         }
-    }
-
-    /// `sign * bare * gap(φ) / 2` in value or, when that product overflows, in log.
-    fn add_above_tail(
-        self,
-        acc: &mut ScaledSum,
-        sign: f64,
-        bare: f64,
-        phi: f64,
-    ) -> Result<(), UniformRefusal> {
-        let gap = erfcx_gap(phi)?;
-        let value = sign * bare * gap / 2.0;
-        if value.is_finite() {
-            return acc.add_linear(value);
-        }
-        if !bare.is_finite() || bare == 0.0 || !gap.is_finite() || gap == 0.0 {
-            return Err(UniformRefusal::NonFinite {
-                what: "above-crossover connection",
-            });
-        }
-        let log_abs = bare.abs().ln() + gap.abs().ln() - 2.0_f64.ln();
-        acc.add_signed_log(sign * gap.signum(), log_abs)
     }
 
     fn orbit_log(self, beta: f64, n: u32) -> Result<(f64, f64), UniformRefusal> {
@@ -1211,9 +1187,9 @@ fn above_connection(sign: f64, bare: f64, phi: f64) -> Result<f64, UniformRefusa
 
 /// `erfcx(φ) - 1/(φ √π)`.
 ///
-/// The direct product `exp(φ²) erfc(φ)` is used while both factors are finite.
-/// Its absolute error is a rounding of `exp(φ²) erfc(φ)` plus a rounding of the
-/// leading `1/(φ √π)`. Past the overflow of `exp(φ²)` the continued fraction
+/// Up to `φ² = ln(f64::MAX)` the gap is the difference of the two terms. For
+/// large `φ` it is `1/(2φ²)` of either of them, so their roundings reach
+/// `4 φ² ε` of the gap, at most 7e-13. Past that `φ` the continued fraction
 ///
 /// `erfcx(φ) = lead / D`, `D = 1 + (1/2)/(φ² + 1/(1 + (3/2)/(φ² + 2/(1+⋯))))`
 ///
@@ -1222,44 +1198,24 @@ fn above_connection(sign: f64, bare: f64, phi: f64) -> Result<f64, UniformRefusa
 /// `-lead * tail / (1+tail)`. The algebraically identical
 /// `lead * (1-(1+tail))/(1+tail)` rounds a representable tail to zero, and
 /// that result is a typed non-finite refusal whenever the first asymptotic
-/// term `-lead/(2φ²)` is a nonzero finite value. Successive even convergents
-/// bracket the value, so the error is the last convergent step. The switch is
-/// whichever bound is smaller; there is no fixed `φ` cutoff.
+/// term `-lead/(2φ²)` is a nonzero finite value. The depth grows until two
+/// successive even convergents agree to rounding.
 fn erfcx_gap(phi: f64) -> Result<f64, UniformRefusal> {
     if !phi.is_finite() || !gt(phi, 0.0) {
         return Err(UniformRefusal::NonFinite {
             what: "erfcx argument",
         });
     }
-    if let Some((value, _)) = direct_erfcx_gap(phi) {
-        return Ok(value);
+    if phi * phi > f64::MAX.ln() {
+        return continued_erfcx_gap(phi);
     }
-    continued_erfcx_gap(phi).map(|(value, _)| value)
+    finite(
+        rgsafemath_core::erfcx_certified(phi) - 1.0 / (phi * PI.sqrt()),
+        "erfcx gap",
+    )
 }
 
-fn direct_erfcx_gap(phi: f64) -> Option<(f64, f64)> {
-    let expo = phi * phi;
-    if expo > f64::MAX.ln() {
-        return None;
-    }
-    let erfc = libm::erfc(phi);
-    if erfc == 0.0 {
-        return None;
-    }
-    let scaled = expo.exp() * erfc;
-    let lead = 1.0 / (phi * PI.sqrt());
-    if !scaled.is_finite() || !lead.is_finite() {
-        return None;
-    }
-    let gap = scaled - lead;
-    if !gap.is_finite() {
-        return None;
-    }
-    let err = f64::EPSILON * (scaled.abs() + lead.abs());
-    Some((gap, err))
-}
-
-fn continued_erfcx_gap(phi: f64) -> Result<(f64, f64), UniformRefusal> {
+fn continued_erfcx_gap(phi: f64) -> Result<f64, UniformRefusal> {
     let mut previous: Option<f64> = None;
     let mut depth = 2u32;
     loop {
@@ -1267,7 +1223,7 @@ fn continued_erfcx_gap(phi: f64) -> Result<(f64, f64), UniformRefusal> {
         if let Some(before) = previous {
             let step = (gap - before).abs();
             if step <= f64::EPSILON * (1.0 + gap.abs()) {
-                return Ok((gap, step));
+                return Ok(gap);
             }
         }
         previous = Some(gap);
@@ -1938,6 +1894,26 @@ mod tests {
     }
 
     #[test]
+    fn the_focused_sum_is_the_direct_sum_where_the_orbit_weight_overflows() {
+        // At `T = 1.5 T_c` the first orbit is above its crossover and the pole
+        // of the parabolic rate is far away, so both sums keep their digits.
+        // `ΔS` of that orbit is a sixth of the opacity.
+        let ratio = 1.5;
+        for opacity in [3000.0, 6000.0] {
+            let family = EckartFamily::new(0.0, opacity).expect("symmetric");
+            let beta = family.beta_c / ratio;
+            let delta_s = family.orbit_at(beta).expect("orbit").delta_s;
+            assert!((delta_s - opacity / 6.0).abs() < 1.0e-12 * opacity);
+            let direct = family.uniform_kappa(beta).expect("direct sum").ln();
+            let focused = family.uniform_ln_stable(beta).expect("focused sum");
+            assert!(
+                (focused - direct).abs() < 1.0e-12,
+                "opacity {opacity}: focused {focused} direct {direct}"
+            );
+        }
+    }
+
+    #[test]
     fn above_crossover_overflow_uses_the_erfc_tail() {
         let family = EckartFamily::new(0.0, 12.0).expect("symmetric");
         let ratio = 100.0;
@@ -1958,6 +1934,10 @@ mod tests {
             "branch log {} followed the instanton log {log_kappa}",
             acc.log_scale
         );
+        let phi = point.delta_s.sqrt();
+        let tail = (bare * rgsafemath_core::erfcx_certified(phi) / 2.0).ln();
+        let got = acc.ln_kappa().expect("one positive term");
+        assert!((got - tail).abs() < 1.0e-13, "tail {got} expected {tail}");
         assert!(matches!(
             family.uniform_ln_kappa(ratio),
             Err(UniformRefusal::Uncontrolled { .. })

@@ -1,0 +1,1 @@
+The crate uses `rgsafemath-core` 0.12, whose logarithms and error functions round differently from those of 0.10. Of the programs, `si-net-saddle` changes numbers by at most 4e-15 and `si-acc1x` an action by 2e-15; their error bars change by less than 1e-7 of their size.

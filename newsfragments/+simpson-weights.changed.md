@@ -1,1 +1,1 @@
-`simpson_uniform` integrates with `simpson_weights` instead of a second coefficient loop. On `x³` at nine nodes of spacing `0.25` the two copies differed by a relative `1.1102230246251565e-16` (`4` against `3.9999999999999996`).
+`simpson_weights` and `simpson_uniform` come from `rgsafemath-core`: every weight is rounded once, and so is the weighted sum. The integral of `x³` at nine nodes of spacing `0.25` is `4` exactly. An end point, a sample or an integral that is not finite is an error.

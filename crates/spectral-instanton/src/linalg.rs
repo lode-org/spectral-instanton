@@ -946,13 +946,21 @@ pub fn solve_symmetric(factor: &SymFactor, rhs: &[f64]) -> Result<Vec<f64>, SiEr
 }
 
 /// Cholesky factor `A = L Lᵀ` of a symmetric positive definite matrix.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct SpdFactor {
     n: usize,
     factor: Vec<f64>,
 }
 
 impl SpdFactor {
+    /// The factor whose row-major lower triangle is `lower`.
+    pub(crate) fn from_lower(lower: &[f64], n: usize) -> Self {
+        Self {
+            n,
+            factor: to_col(lower, n, n),
+        }
+    }
+
     /// Order of `A`.
     pub fn order(&self) -> usize {
         self.n

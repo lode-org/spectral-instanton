@@ -278,7 +278,7 @@ pub(crate) fn hill_core_determinant(
         let before = total.log_abs_det;
         total.log_abs_det += factored.log_abs_det - gram;
         total.negative += negative;
-        total.dropped += factored.work.dropped;
+        total.dropped = add_up(total.dropped, factored.work.dropped);
         // Two sums, and a Gram matrix that is the identity up to rounding.
         let pairs = (sector.rank * (sector.rank + 1)) as f64;
         total.rounding += factored.work.rounding
@@ -476,10 +476,14 @@ impl Harmonics {
                 // A coupling holds [re, -im; im, re], and the triangle
                 // inequality splits a complex coefficient into its parts.
                 let other = symmetric_norms(&linalg::eigvalsh(&out.im[n * cells..][..cells], d)?);
+                // The triangle inequality is an upper bound only when each
+                // sum and product rounds upward.
+                // `SQRT_2` lies above the root of two.
+                let squares = add_up(mul_up(norms.2, norms.2), mul_up(other.2, other.2));
                 norms = (
-                    norms.0 + other.0,
-                    2.0 * (norms.1 + other.1),
-                    SQRT_2 * norms.2.hypot(other.2),
+                    add_up(norms.0, other.0),
+                    mul_up(2.0, add_up(norms.1, other.1)),
+                    mul_up(SQRT_2, sqrt_up(squares)),
                 );
             }
             (out.spectral[n], out.nuclear[n], out.frobenius[n]) = norms;
@@ -519,24 +523,68 @@ fn total_norm(hat: &[Complex<f64>], cells: usize, square: fn(&Complex<f64>) -> f
         .sum()
 }
 
-/// Spectral, nuclear and Frobenius norm of a symmetric matrix.
-fn symmetric_norms(eigenvalues: &[f64]) -> (f64, f64, f64) {
-    let mut norms = (0.0_f64, 0.0, 0.0);
-    for value in eigenvalues {
-        norms.0 = norms.0.max(value.abs());
-        norms.1 += value.abs();
-        norms.2 += value * value;
+/// Sum that stays at or above the exact sum. An `f64` sum that is already
+/// exact is kept; a rounded sum moves to the next value above it.
+pub(crate) fn add_up(left: f64, right: f64) -> f64 {
+    let sum = left + right;
+    if (sum - left) == right && (sum - right) == left {
+        sum
+    } else {
+        sum.next_up()
     }
-    (norms.0, norms.1, norms.2.sqrt())
+}
+
+/// Smallest product whose rounding error is still an `f64`: the error reaches
+/// down to `2^-106` of the product, and the smallest `f64` is `2^-1074`.
+const SMALLEST_SPLIT: f64 = f64::MIN_POSITIVE / (f64::EPSILON * f64::EPSILON);
+
+/// Product that stays at or above the exact product. The fused difference is
+/// the rounding error itself, so an exact product is kept.
+fn mul_up(left: f64, right: f64) -> f64 {
+    let product = left * right;
+    let short = left.mul_add(right, -product) > 0.0 || product.abs() < SMALLEST_SPLIT;
+    if short && left != 0.0 && right != 0.0 {
+        product.next_up()
+    } else {
+        product
+    }
+}
+
+/// Square root that stays at or above the exact root.
+fn sqrt_up(square: f64) -> f64 {
+    let root = square.sqrt();
+    let short = root.mul_add(root, -square) < 0.0 || square < SMALLEST_SPLIT;
+    if short && square > 0.0 {
+        root.next_up()
+    } else {
+        root
+    }
+}
+
+/// Bounds on the spectral, nuclear and Frobenius norm of a symmetric matrix
+/// from its computed eigenvalues.
+///
+/// Each eigenvalue counts with the backward error of the eigensolver, and
+/// every sum, product and root rounds upward.
+fn symmetric_norms(eigenvalues: &[f64]) -> (f64, f64, f64) {
+    let largest = eigenvalues.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let error = rgsaddle::eigensolve::relative_zero_tolerance(largest, eigenvalues.len());
+    let (mut nuclear, mut squares) = (0.0_f64, 0.0_f64);
+    for value in eigenvalues {
+        let bound = add_up(value.abs(), error);
+        nuclear = add_up(nuclear, bound);
+        squares = add_up(squares, mul_up(bound, bound));
+    }
+    (add_up(largest, error), nuclear, sqrt_up(squares))
 }
 
 /// Bound on a norm of the coupling between the modes `j` and `l` from that
-/// norm of the coefficients.
+/// norm of the coefficients. The sum and the constant factor round upward.
 fn coupling(norms: &[f64], j: usize, l: usize) -> f64 {
     if j == 0 || l == 0 {
-        SQRT_2 * norms[j + l]
+        mul_up(SQRT_2, norms[j + l])
     } else {
-        norms[j.abs_diff(l)] + norms[j + l]
+        add_up(norms[j.abs_diff(l)], norms[j + l])
     }
 }
 
@@ -1049,7 +1097,8 @@ impl<'a> Sector<'a> {
             let mut l = self.first;
             while l < j {
                 let norm = coupling(&self.harmonics.frobenius, j, l);
-                sum += norm * norm * scale[j] * scale[l];
+                // An underestimated sum would drop a coupling the share still holds.
+                sum = add_up(sum, mul_up(mul_up(norm, norm), mul_up(scale[j], scale[l])));
                 if sum > share {
                     break;
                 }
@@ -1439,7 +1488,8 @@ impl<'a> Sector<'a> {
                 }
             }
         }
-        Ok(log_det_change(inverse, &nuclear, &frobenius, count)?.total)
+        let change = log_det_change(inverse, &nuclear, &frobenius, count)?;
+        Ok(add_up(change.first_order, change.remainder))
     }
 }
 
@@ -1454,7 +1504,7 @@ mod tests {
     use twofloat::TwoFloat;
 
     use super::*;
-    use crate::hill::{fft_axis0, orthonormalize_kernel, positive_exterior_green_sum, real_hill_matrix};
+    use crate::hill::{fft_axis0, orthonormalize_kernel, exterior_green_sum, real_hill_matrix};
     use crate::sector_det::log_abs_det_precise;
 
     /// Frequencies are the integers.
@@ -2113,7 +2163,7 @@ mod tests {
                 } else if curvature > 0.0 {
                     // The sum over all integers is pi coth(pi w) / w.
                     let root = curvature.sqrt();
-                    let above = positive_exterior_green_sum(curvature, BETA, modes).expect("tail");
+                    let above = exterior_green_sum(curvature, BETA, modes).expect("tail");
                     PI / (root * (PI * root).tanh()) - above
                 } else {
                     let modes = (1..=modes).map(|k| 2.0 / ((k * k) as f64 + curvature));
@@ -2249,5 +2299,54 @@ mod tests {
             ..case.core()
         };
         assert!(refused(vanished, 1e-7).contains("Gram matrix of the analytic kernel"));
+    }
+
+    /// The square of `1 + eps` is `1 + 2 eps + eps²`. The plain product drops
+    /// the last term, and dividing by one factor still returns the other.
+    #[test]
+    fn a_product_and_a_root_round_outward() {
+        let value = 1.0 + f64::EPSILON;
+        let exact = TwoFloat::new_mul(value, value);
+        assert_eq!((value * value / value).to_bits(), value.to_bits());
+        assert!(TwoFloat::from(value * value) < exact);
+        assert!(TwoFloat::from(mul_up(value, value)) >= exact);
+        assert_eq!(mul_up(1.5, 2.0).to_bits(), 3.0_f64.to_bits());
+        assert_eq!(mul_up(0.0, 3.0).to_bits(), 0.0_f64.to_bits());
+        assert!(mul_up(1.0e-200, 1.0e-200) > 0.0);
+
+        let mut rounded_square_misses = 0;
+        for square in (2..100).map(f64::from) {
+            let root = square.sqrt();
+            let below = TwoFloat::new_mul(root, root) < TwoFloat::from(square);
+            rounded_square_misses += usize::from(below && root * root >= square);
+            let up = sqrt_up(square);
+            assert!(
+                TwoFloat::new_mul(up, up) >= TwoFloat::from(square),
+                "{square}"
+            );
+            assert!(up == root || below, "{square}");
+        }
+        assert!(rounded_square_misses > 0);
+        assert_eq!(sqrt_up(0.0).to_bits(), 0.0_f64.to_bits());
+    }
+
+    /// `1 + eps/2` is the sum whose nearest `f64` is `1`, below the exact sum.
+    #[test]
+    fn the_nuclear_norm_rounds_outward_when_the_plain_sum_does_not() {
+        let terms = [1.0, f64::EPSILON / 2.0];
+        let plain: f64 = terms.iter().map(|value| value.abs()).sum();
+        let exact = TwoFloat::from(1.0) + TwoFloat::from(f64::EPSILON / 2.0);
+        assert!(
+            TwoFloat::from(plain) < exact,
+            "plain {plain:.17e} is not below the exact sum"
+        );
+        let up = add_up(terms[0], terms[1]);
+        let (_, nuclear, _) = symmetric_norms(&terms);
+        for bound in [up, nuclear] {
+            assert!(
+                TwoFloat::from(bound) >= exact,
+                "{bound:.17e} lies below the exact sum"
+            );
+        }
     }
 }

@@ -57,7 +57,7 @@ use std::f64::consts::PI;
 
 use crate::error::SiError;
 use crate::hill::{
-    analytic_kernel_vectors, fft_axis0, hill_border_motion, positive_exterior_green_sum, HillOrbit,
+    analytic_kernel_vectors, fft_axis0, hill_border_motion, exterior_green_sum, HillOrbit,
 };
 use crate::hill_band::{HillCore, HillCoreInverse};
 use crate::linalg;
@@ -237,7 +237,8 @@ pub(crate) fn orbit_response<P: Pes>(
         let mut g = inverse.at(grid[t])?;
         let (curvatures, axes) = linalg::eigh(hessian(t), d)?;
         for (axis, curvature) in curvatures.iter().enumerate() {
-            let above = positive_exterior_green_sum(curvature.max(0.0), beta, highest)?;
+            // A negative curvature keeps its tail. A pole is a refusal.
+            let above = exterior_green_sum(*curvature, beta, highest)?;
             for (row, line) in g.chunks_exact_mut(d).enumerate() {
                 for (column, value) in line.iter_mut().enumerate() {
                     *value += above * axes[row * d + axis] * axes[column * d + axis];
@@ -838,8 +839,8 @@ mod tests {
             &mut surface,
         )
         .expect("response");
-        // The orbit never travels in y, so the along-orbit slope is zero.
-        // The old path returned a zero response for this step.
+        // The orbit never travels in y, so the along-orbit slope is zero and
+        // says nothing about this step.
         assert!(
             got.products >= d as u64,
             "the correction was not measured: {got:?}"

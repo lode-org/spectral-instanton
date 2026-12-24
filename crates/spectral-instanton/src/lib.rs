@@ -287,11 +287,10 @@ pub use acc1x::{
 pub use action::{action_solver_step, choose_action_stepper, ActionStepper};
 pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
 pub use cbe::{
-    cbe_hill_grid, cbe_ln_kappa, hill_grid, set_hill_hessian_reuse, set_hill_interpolation,
-    set_uniform_two_grid, uniform_ln_kappa, uniform_ln_kappa_with_orbit, uniform_ln_kappa_refined,
-    uniform_ln_kappa_refined_with, masses as cbe_masses, spectral_kappa, spectral_kappa_from,
-    spectral_kappa_seeded, CbeFactor, CbeHillGrid, CbeLnKappa, CbePes, AMU, HESS_STEP, HILL_REMOVE,
-    locate_cbe_library, CBE_LIBRARY_ENV,
+    cbe_hill_grid, cbe_ln_kappa, hill_grid, uniform_ln_kappa, uniform_ln_kappa_with_orbit,
+    uniform_ln_kappa_refined, uniform_ln_kappa_refined_with, masses as cbe_masses, spectral_kappa,
+    spectral_kappa_from, spectral_kappa_seeded, CbeFactor, CbeHillGrid, CbeLnKappa, CbePes, AMU,
+    HESS_STEP, HILL_REMOVE, locate_cbe_library, CBE_LIBRARY_ENV,
 };
 pub use chirp::ChirpMap;
 pub use climb::{relax_minimum, OrbitMethod, OrbitSplit, TemperatureClimb, WarmSession};
@@ -336,7 +335,7 @@ pub use hill::{
     action_tolerance, hill_bordered_core_perturbation_bound, hill_log_ratio,
     hill_log_ratio_bordered, hill_log_ratio_bordered_translation_tail,
     hill_log_ratio_harmonic_tail, hill_log_ratio_local_harmonic, hill_log_ratio_tol,
-    hill_low_rank_audit, hill_matrix_audit, logdet_tolerance, ln_kappa_target, set_ln_kappa_target,
+    hill_low_rank_audit, hill_matrix_audit, logdet_tolerance, ln_kappa_target, HillOptions,
     HarmonicTailHillRatio, HillAudit, HillLowRankAudit, HillOrbit, HillRatio,
     SignedCorePerturbationBound, LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
 };

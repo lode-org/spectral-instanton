@@ -76,6 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         0,
         Some(action_tolerance()),
         &spectral_instanton::OrbitOptions::default(),
+        &spectral_instanton::HillOptions::default(),
     )?;
     let seed_wall = seed_started.elapsed().as_secs_f64();
     if seed.nq != first_nodes {

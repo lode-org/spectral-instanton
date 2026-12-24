@@ -46,6 +46,7 @@ fn known(e: &SiError) -> &'static str {
         | SiError::AsymmetricOperator { .. }
         | SiError::RouteUnavailable { .. }
         | SiError::OptimizerNotConverged { .. }
+        | SiError::OrbitSearch { .. }
         | SiError::Symmetry { .. }
         | SiError::Nodal { .. }
         | SiError::UntrainedCurvature { .. }
@@ -220,6 +221,7 @@ fn variants_on_this_enum_are_not_filed_as_later() {
             lower: 0.0,
         }),
         SiError::uncertified(Uncertified::Invalid(CertifiedQuantity::BernsteinEllipse)),
+        SiError::orbit_search(1.25e-6, 0),
     ];
     for error in &current {
         assert_eq!(known(error), "known", "{error}");

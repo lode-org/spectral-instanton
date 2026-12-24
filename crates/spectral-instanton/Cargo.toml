@@ -16,8 +16,6 @@ publish = false
 [dependencies]
 dlpk = { version = "0.1.5", features = ["ndarray"] }
 eindir-core = { version = "0.6.0", features = ["capi"] }
-# Uses rgsafemath-core 0.11 inside. No type of it crosses the interface, so it
-# can stand next to the 0.10 of rgmin, rgsaddle and this crate.
 gauss-jacobi-quad = { version = "0.6.0", default-features = false, features = ["spectral"] }
 # Dense and sparse complex LU, QR, SVD and symmetric eigensolves; the same
 # faer line rgsaddle builds on. Sequential inside: parallelism is over energies.
@@ -25,7 +23,8 @@ faer = { version = "0.24.4", default-features = false, features = ["std", "spars
 lapack = "0.19"
 libc = "0.2"
 libm = "=0.2.16"
-rgsafemath-core = { version = "0.10.1", features = ["ndarray"] }
+# rgmin 1.8 and rgsaddle 2.1 have 0.10 inside. No type of it crosses an interface.
+rgsafemath-core = { version = "0.11", features = ["ndarray"] }
 libloading = "0.8"
 rayon = "1.12.0"
 # rgsaddle pins both of these exactly; the C ABI of each may be linked once.

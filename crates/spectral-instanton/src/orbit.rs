@@ -43,6 +43,40 @@ pub struct Instanton {
 }
 
 impl Instanton {
+    /// The orbit an earlier run converged. `coeff` holds `k_count` cosines of
+    /// `n_dof` coordinates, and `index` is the count that run found.
+    ///
+    /// Nothing is solved here. The distance to the solution is taken as zero,
+    /// so the error bar of a rate on this orbit leaves out the residual the
+    /// earlier run stopped at.
+    pub fn from_converged(
+        coeff: Vec<f64>,
+        k_count: usize,
+        n_dof: usize,
+        index: i32,
+    ) -> Result<Self, SiError> {
+        if coeff.is_empty() || k_count.checked_mul(n_dof) != Some(coeff.len()) {
+            return Err(SiError::value(format!(
+                "{} coefficients are not {k_count} cosines of {n_dof} coordinates",
+                coeff.len()
+            )));
+        }
+        if !coeff.iter().all(|c| c.is_finite()) {
+            return Err(SiError::value("a cosine coefficient is not finite"));
+        }
+        Ok(Self {
+            tangent: vec![0.0; coeff.len()],
+            correction: vec![0.0; coeff.len()],
+            coeff,
+            k_count,
+            n_dof,
+            index,
+            from_saddle: false,
+            newton: Vec::new(),
+            hessians: None,
+        })
+    }
+
     /// The per-iteration Newton record, in the order the steps were taken.
     pub fn newton_history(&self) -> &[NewtonIterate] {
         &self.newton
@@ -4514,20 +4548,29 @@ mod crossover_tests {
     }
 
     #[test]
+    fn a_converged_orbit_has_one_coefficient_for_each_cosine_and_coordinate() {
+        let orbit = Instanton::from_converged(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3, 1)
+            .expect("two cosines of three coordinates");
+        assert_eq!((orbit.k_count, orbit.n_dof, orbit.index), (2, 3, 1));
+        assert_eq!(orbit.correction, vec![0.0; 6]);
+        for (coeff, k_count, n_dof) in [
+            (vec![1.0; 5], 2, 3),
+            (vec![1.0; 6], usize::MAX, 3),
+            (Vec::new(), 0, 3),
+            (vec![1.0, f64::NAN], 2, 1),
+        ] {
+            assert!(matches!(
+                Instanton::from_converged(coeff, k_count, n_dof, 1),
+                Err(SiError::Value(_))
+            ));
+        }
+    }
+
+    #[test]
     fn returned_orbit_replaces_a_stale_index_with_a_typed_refusal() {
         let masses = [1.0];
         let mut pes = Quadratic { curvature: 1.0 };
-        let stale = Instanton {
-            coeff: vec![0.0, 0.0],
-            tangent: vec![0.0, 0.0],
-            correction: vec![0.0, 0.0],
-            k_count: 2,
-            n_dof: 1,
-            index: 1,
-            from_saddle: false,
-            newton: Vec::new(),
-            hessians: None,
-        };
+        let stale = Instanton::from_converged(vec![0.0, 0.0], 2, 1, 1).expect("two cosines");
         let mut counter = crate::counter::CallCounter::default();
         assert!(matches!(
             certify_returned_orbit(

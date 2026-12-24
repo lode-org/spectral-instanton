@@ -52,7 +52,7 @@ use spectral_instanton::{
         DftPes, HillVerifyOrbit, TA_H_DIFFUSION_FACTOR_CM2,
     },
     dealias_m, fluctuation_nq, hill_grid, imaginary_mode, kinetic_integrals, potential_integral,
-    production_prefactor_with_limit, solve_orbit, solve_orbit_with, surrogate_orbit, thermal_phase,
+    production_prefactor_with_limit, solve_orbit_with, surrogate_orbit, thermal_phase,
     vibrational_spectrum, AmplitudeRoot, CallCounter, CbePes, ColdGridMap, ColdOptions, ColdSystem,
     CoupledWell, GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions, OrbitSeed, Pes,
     PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError, KB_DEFAULT,
@@ -2966,17 +2966,7 @@ fn main() -> Result<(), SiError> {
                 eprintln!(
                     "seed taken as the converged orbit: {k} cosines, index 1 from the earlier host"
                 );
-                Ok(Instanton {
-                    coeff: c.clone(),
-                    tangent: vec![0.0; c.len()],
-                    correction: vec![0.0; c.len()],
-                    k_count: *k,
-                    n_dof: d,
-                    index: 1,
-                    from_saddle: false,
-                    newton: Vec::new(),
-                    hessians: None,
-                })
+                Instanton::from_converged(c.clone(), *k, d, 1)
             }
             None => Err(SiError::value(
                 "--seed-final needs --seed-coeff and --seed-k",

@@ -364,7 +364,8 @@ fn bracket_amplitude_with<P: Pes>(
     {
         guard += 1;
         if guard > 200 {
-            break;
+            let residual = (hi - lo) * (-f_lo).max(f_hi);
+            return Err(SiError::orbit_search(residual, guard));
         }
         let mid = match root {
             AmplitudeRoot::Bisection => 0.5 * (lo + hi),
@@ -402,6 +403,12 @@ fn bracket_amplitude_with<P: Pes>(
             }
             side = 1;
         }
+    }
+    let residual = (hi - lo) * (-f_lo).max(f_hi);
+    // A secant seed may stop on a two-percent bracket. Every other stop
+    // still above the tolerance is an unfinished search.
+    if residual > tol && !seed_width_ok(lo, hi) {
+        return Err(SiError::orbit_search(residual, guard));
     }
     eprintln!(
         "amplitude {:.4e} after {guard} {:?} steps",
@@ -4646,6 +4653,61 @@ mod crossover_tests {
             }) => {}
             Err(error) => panic!("solve_orbit returned {error}"),
             Ok(_) => panic!("solve_orbit accepted an index above one"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod amplitude_stop {
+    use super::bracket_amplitude_with;
+    use crate::counter::CallCounter;
+    use crate::pes::{Pes, PesDeriv};
+
+    struct Untouched;
+
+    impl Pes for Untouched {
+        fn evaluate(&mut self, _xs: &[f64], n_geom: usize, _n_dof: usize, _deriv: u8) -> PesDeriv {
+            PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+    }
+
+    /// The bracket is one ulp wide and the slope leaves the residual above the
+    /// tolerance, so no amplitude solves the orbit.
+    #[test]
+    fn an_amplitude_above_the_tolerance_is_refused() {
+        let lo = 1.0;
+        let hi = 1.0 + f64::EPSILON;
+        let slope = 1.0e10;
+        let tol = 1.0e-6;
+        let residual = (hi - lo) * slope;
+        assert!(residual > tol, "residual {residual:.3e}");
+        assert!(hi - lo <= f64::EPSILON * hi);
+        let err = bracket_amplitude_with(
+            super::AmplitudeRoot::Bisection,
+            Some((lo, -slope, hi, slope)),
+            &[0.0],
+            &[1.0],
+            &[1.0],
+            1.0,
+            -100.0,
+            &mut Untouched,
+            &mut CallCounter::default(),
+            tol,
+        )
+        .expect_err("residual above the tolerance");
+        match err {
+            crate::error::SiError::OrbitSearch {
+                residual: got,
+                steps,
+            } => {
+                assert_eq!(steps, 0);
+                assert_eq!(got.to_bits(), residual.to_bits(), "{got:.16e}");
+            }
+            other => panic!("the error dropped the residual: {other}"),
         }
     }
 }

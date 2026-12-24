@@ -1106,6 +1106,8 @@ impl CbeLnKappa {
 #[derive(Debug, Clone)]
 pub struct CbeHillGrid {
     pub log_kappa: f64,
+    /// Error of the determinant alone. The response of the rate to the error
+    /// of the orbit is not part of it, so it certifies no rate.
     pub bar: f64,
     pub action: f64,
     pub log_det: f64,

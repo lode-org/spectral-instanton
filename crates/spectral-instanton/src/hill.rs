@@ -36,9 +36,8 @@ const PI: f64 = std::f64::consts::PI;
 /// Choices of one Hill-route solve. Two solves that share a process each keep
 /// the choices they were given.
 ///
-/// The defaults are the values the former process switches stored: two-grid
-/// acceptance on, interpolation of the fluctuation Hessians off, reuse of the
-/// index Hessians on, and [`LN_KAPPA_TARGET`].
+/// The defaults are two-grid acceptance on, interpolation of the fluctuation
+/// Hessians off, reuse of the index Hessians on, and [`LN_KAPPA_TARGET`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct HillOptions {
@@ -160,8 +159,9 @@ pub struct HillRatio {
     pub tail: f64,
     pub coupling: f64,
     /// Error budget of the log-determinant, charged by its magnitude: the
-    /// omitted terms of the tail, the bound on the couplings the bordered core
-    /// drops, and `rounding`. The sign is that of the third-order diagram.
+    /// third-order diagram, the omitted terms of the tail, the bound on the
+    /// couplings the bordered core drops, and `rounding`. The sign is that of
+    /// the diagram.
     pub third_order: f64,
     /// Bound on the rounding error of the log-determinant of the section. The
     /// eigenvalue nearest zero sets it, so it grows as `exp(omega beta / 2)`
@@ -345,13 +345,17 @@ fn sinh_tail(omega2: f64, beta: f64, modes: usize) -> f64 {
     2.0 * (full - partial)
 }
 
-fn g_scalar(j: i32, omega: f64, nu: f64) -> f64 {
+/// `1/(ν j² + ω)`. `None` is a pole. A zero curvature at `j = 0` is the mode
+/// the Hill window removes, so that term is zero and is not a pole.
+fn g_scalar(j: i32, omega: f64, nu: f64) -> Option<f64> {
     let j2 = (j as f64) * (j as f64);
     let den = nu * j2 + omega;
     if den.abs() > EPS * (nu * j2 + omega.abs()) {
-        1.0 / den
+        Some(1.0 / den)
+    } else if omega == 0.0 && j == 0 {
+        Some(0.0)
     } else {
-        0.0
+        None
     }
 }
 
@@ -702,8 +706,15 @@ fn exterior_pair_laurent(
         {
             return Err(());
         }
-        peeled += g_scalar(ji, omega_a, nu) * g_scalar(shifted, omega_b, nu)
-            + g_scalar(ji, omega_b, nu) * g_scalar(shifted, omega_a, nu);
+        let (Some(forward_a), Some(forward_b), Some(backward_b), Some(backward_a)) = (
+            g_scalar(ji, omega_a, nu),
+            g_scalar(shifted, omega_b, nu),
+            g_scalar(ji, omega_b, nu),
+            g_scalar(shifted, omega_a, nu),
+        ) else {
+            return Err(());
+        };
+        peeled += forward_a * forward_b + backward_b * backward_a;
     }
     let jf = j_eff as f64;
     let rho = 0.5 * (1.0 / r_max + 1.0 / jf);
@@ -836,7 +847,12 @@ fn exterior_matrix_closed(n: i32, omega: &[f64], beta: f64, modes: usize) -> Opt
                         let mut interior = 0.0;
                         let mut j = lo;
                         while j <= hi {
-                            interior += g_scalar(j, omega[a], nu) * g_scalar(j - n, omega[b], nu);
+                            let (Some(left), Some(right)) =
+                                (g_scalar(j, omega[a], nu), g_scalar(j - n, omega[b], nu))
+                            else {
+                                return None;
+                            };
+                            interior += left * right;
                             j += 1;
                         }
                         full - interior
@@ -863,9 +879,9 @@ fn exterior_matrix(
     beta: f64,
     modes: usize,
     j_cut: Option<usize>,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, SiError> {
     if let Some(closed) = exterior_matrix_closed(n, omega, beta, modes) {
-        return closed;
+        return Ok(closed);
     }
     exterior_matrix_integral(n, omega, beta, modes, j_cut)
 }
@@ -876,7 +892,7 @@ fn exterior_matrix_integral(
     beta: f64,
     modes: usize,
     j_cut: Option<usize>,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, SiError> {
     let d = omega.len();
     let j_cut = resolved_j_cut(modes, j_cut) as i32;
     let modes_i = modes as i32;
@@ -897,9 +913,12 @@ fn exterior_matrix_integral(
     let mut ext = vec![0.0; d * d];
     for &jj in &js {
         for a in 0..d {
-            let ga = g_scalar(jj, omega[a], nu);
+            let ga = g_scalar(jj, omega[a], nu)
+                .ok_or_else(|| prefactor_invalid("the Green function has a pole"))?;
             for b in 0..d {
-                ext[a * d + b] += ga * g_scalar(jj - n, omega[b], nu);
+                let gb = g_scalar(jj - n, omega[b], nu)
+                    .ok_or_else(|| prefactor_invalid("the Green function has a pole"))?;
+                ext[a * d + b] += ga * gb;
             }
         }
     }
@@ -924,7 +943,7 @@ fn exterior_matrix_integral(
                     + m7 / jf.powi(7));
         }
     }
-    ext
+    Ok(ext)
 }
 
 /// Second order bubble of positive omitted power at one lag.
@@ -1391,7 +1410,7 @@ fn coupling_logdet_tail(
             if !any {
                 continue;
             }
-            let ext = exterior_matrix(nn, omega, beta, modes, j_cut);
+            let ext = exterior_matrix(nn, omega, beta, modes, j_cut)?;
             for i in 0..d * d {
                 acc += mag2[i] * ext[i];
             }
@@ -1832,6 +1851,54 @@ fn third_order(
     let mut cache = RotatedHarmonics::new(omega.len());
     cache.ensure(hat, nq, rot, 2 * nmax);
     third_order_cached(&cache, omega, beta, modes, nmax)
+}
+
+/// Magnitude an explicit cutoff charges: the diagram, the power tail past
+/// `modes`, and the vertex and Matsubara remainders of that diagram.
+#[allow(clippy::too_many_arguments)]
+fn explicit_cutoff_charge(
+    hat: &[Complex<f64>],
+    nq: usize,
+    omega: &[f64],
+    rot: &[f64],
+    beta: f64,
+    modes: usize,
+    diagram: f64,
+    v_nmax: usize,
+) -> f64 {
+    let (norms, _, _) = vertex_shell(hat, nq, omega.len());
+    let n_avail = nq / 2 - 1;
+    let n_hi = (n_avail.saturating_sub(1)).min(v_nmax.saturating_mul(2));
+    let long = if n_hi > v_nmax {
+        third_order(hat, nq, omega, rot, beta, modes, n_hi)
+    } else {
+        diagram
+    };
+    let delta = (long - diagram).abs();
+    let nxt = n_hi.saturating_mul(2);
+    let vertex_remainder = if delta == 0.0 || nxt == 0 || nxt > norms.len() || n_hi == 0 {
+        0.0
+    } else if norms[n_hi - 1] > 0.0 && norms[nxt - 1] < norms[n_hi - 1] {
+        let ratio = norms[nxt - 1] / norms[n_hi - 1];
+        if ratio < 1.0 {
+            delta * ratio / (1.0 - ratio)
+        } else {
+            delta
+        }
+    } else {
+        delta
+    };
+    let mut cache = RotatedHarmonics::new(omega.len());
+    cache.ensure(hat, nq, rot, 2 * n_hi.max(1));
+    let matsubara_remainder = diagram_matsubara_bound_cached(&cache, omega, beta, modes, n_hi);
+    let suffix = fourier_tail_suffix(hat, nq, omega, rot, beta);
+    let tail = suffix.get(modes).copied().unwrap_or(FourierTail {
+        power: f64::INFINITY,
+        bubble: f64::INFINITY,
+    });
+    let scale = (beta / (2.0 * PI)).powi(4);
+    let massless = 0.5 * tail.power * scale * (2.0 / (3.0 * (modes as f64).powi(3)));
+    massless.max(tail.bubble) + diagram.abs() + vertex_remainder + matsubara_remainder
 }
 
 fn third_order_cached(
@@ -2906,9 +2973,15 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
             coupling += diagram;
             third = magnitude.copysign(diagram);
         } else {
+            // The diagram enters the log determinant. The stored magnitude
+            // also holds the power tail and both remainders this cutoff leaves
+            // out, which an automatic cutoff already charges.
             let (_, v_nmax, _) = vertex_shell(tail_hat, nq, dt);
-            third = third_order(tail_hat, nq, &omega, &rot, beta, modes, v_nmax);
-            coupling += third;
+            let diagram = third_order(tail_hat, nq, &omega, &rot, beta, modes, v_nmax);
+            coupling += diagram;
+            third =
+                explicit_cutoff_charge(tail_hat, nq, &omega, &rot, beta, modes, diagram, v_nmax)
+                    .copysign(diagram);
         }
     }
     // Callers charge the magnitude, so the error of the section adds to it.
@@ -3283,36 +3356,42 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
     Ok(tail)
 }
 
-/// Closed-form exterior Green's trace `2 * sum_{k=M+1}^inf 1 / (nu_k^2 + omega2)`
-/// for non-negative `omega2 >= 0` (exact free-particle limit at `omega2 = 0`).
-pub(crate) fn positive_exterior_green_sum(
-    omega2: f64,
-    beta: f64,
-    modes: usize,
-) -> Result<f64, SiError> {
-    if !(omega2.is_finite() && omega2 >= 0.0 && beta.is_finite() && beta > 0.0) {
+/// Exterior Green's trace `2 * sum_{k=M+1}^inf 1 / (nu_k^2 + omega2)`.
+///
+/// A negative curvature uses the same sum. The power series covers a small
+/// `|a|`, and the closed form is `coth` for a positive curvature and `cot`
+/// for a negative one. A denominator on a Matsubara frequency is a pole.
+pub(crate) fn exterior_green_sum(omega2: f64, beta: f64, modes: usize) -> Result<f64, SiError> {
+    if !(omega2.is_finite() && beta.is_finite() && beta > 0.0) {
         return Err(prefactor_invalid(
-            "positive_exterior_green_sum requires non-negative finite curvature and positive beta",
+            "exterior_green_sum requires finite curvature and positive beta",
         ));
     }
-    let omega = omega2.sqrt();
-    let a = beta * omega / (2.0 * PI);
+    let magnitude = omega2.abs().sqrt();
     let fac = (beta / (2.0 * PI)).powi(2);
+    let a = beta * magnitude / (2.0 * PI);
+    // Signed: `1/(nu_k^2 + omega2) = fac / (k^2 + omega2 * fac)`.
+    let a2 = omega2 * fac;
+    let pole = || prefactor_invalid("the exterior Green function has a pole");
     if omega2 == 0.0 || a < 0.25 * modes as f64 {
         let asymptotic_extension = f64::EPSILON.powf(-1.0 / 6.0).ceil() as usize;
         let k_cut = modes
             .checked_mul(8)
             .and_then(|scaled| scaled.checked_add(asymptotic_extension))
             .ok_or_else(|| prefactor_numerical("Matsubara cutoff overflowed"))?;
-        let a2 = a * a;
         let mut sum = 0.0;
         for k in (modes + 1)..=k_cut {
             let kf = k as f64;
-            sum += 1.0 / (kf * kf + a2);
+            let den = kf * kf + a2;
+            if den.abs() <= EPS * (kf * kf + a2.abs()) {
+                return Err(pole());
+            }
+            sum += 1.0 / den;
         }
         let [s2, s4, s6, s8] = inverse_power_tails(k_cut);
         let a4 = a2 * a2;
-        // `1/(k^2 + a2)` through `a^6`. The next power is `a^8`.
+        // `1/(k^2 + a2)` through `a^6`, with `a2` carrying the sign. The next
+        // power is `a^8`.
         let asym = s2 - a2 * s4 + a4 * s6 - a4 * a2 * s8;
         let value = 2.0 * fac * (sum + asym);
         if !value.is_finite() {
@@ -3320,17 +3399,31 @@ pub(crate) fn positive_exterior_green_sum(
         }
         return Ok(value);
     }
-    let arg = 0.5 * beta * omega;
-    let coth = if arg > 20.0 {
-        1.0 + 2.0 * (-2.0 * arg).exp()
+    let full = if omega2 > 0.0 {
+        let arg = 0.5 * beta * magnitude;
+        let coth = if arg > 20.0 {
+            1.0 + 2.0 * (-2.0 * arg).exp()
+        } else {
+            arg.cosh() / arg.sinh()
+        };
+        0.5 * beta * coth / magnitude - 1.0 / omega2
     } else {
-        arg.cosh() / arg.sinh()
+        // `coth(i phi) = -i cot(phi)` continues the positive sum to `-w^2`.
+        let phi = 0.5 * beta * magnitude;
+        let sine = phi.sin();
+        if !(sine.is_finite() && sine.abs() > 1.0e-10) {
+            return Err(pole());
+        }
+        -0.5 * beta * (phi.cos() / sine) / magnitude - 1.0 / omega2
     };
-    let full = 0.5 * beta * coth / omega - 1.0 / omega2;
     let mut partial = 0.0;
     for k in 1..=modes {
         let nu = 2.0 * PI * k as f64 / beta;
-        partial += 2.0 / (nu * nu + omega2);
+        let den = nu * nu + omega2;
+        if den.abs() <= EPS * (nu * nu + omega2.abs()) {
+            return Err(pole());
+        }
+        partial += 2.0 / den;
     }
     let value = full - partial;
     if !value.is_finite() {
@@ -3607,7 +3700,7 @@ pub(crate) fn hill_harmonic_tail_from_fourier(
     let mut first_order_tail = 0.0;
     for a in 0..d {
         harmonic_tail += sinh_tail_stable(ref_omega[a], beta, modes)?;
-        let g_ext = positive_exterior_green_sum(ref_omega[a], beta, modes)?;
+        let g_ext = exterior_green_sum(ref_omega[a], beta, modes)?;
         first_order_tail += delta_mean_rot[a * d + a].re * g_ext;
     }
 
@@ -3972,7 +4065,7 @@ mod sinh_tail_tests {
                     .rev()
                     .map(|k| 2.0 / ((k * k) as f64 + omega2))
                     .sum();
-                let got = super::positive_exterior_green_sum(omega2, beta, modes).expect("sum");
+                let got = super::exterior_green_sum(omega2, beta, modes).expect("sum");
                 // `full` and `kept` cancel to a remainder of order 1 / modes.
                 assert!(
                     (got - (full - kept)).abs() < 1.0e-13,
@@ -4072,9 +4165,10 @@ mod exterior_pair {
         while j <= j_max {
             if j < lo || j > hi {
                 for a in 0..d {
-                    let ga = g_scalar(j, omega[a], nu);
+                    let ga = g_scalar(j, omega[a], nu).expect("the direct sum has no pole");
                     for b in 0..d {
-                        ext[a * d + b] += ga * g_scalar(j - n, omega[b], nu);
+                        ext[a * d + b] +=
+                            ga * g_scalar(j - n, omega[b], nu).expect("the direct sum has no pole");
                     }
                 }
             }
@@ -4121,19 +4215,71 @@ mod exterior_pair {
 
     #[test]
     fn a_matsubara_pole_keeps_the_integral_tail() {
+        // The pole sits inside the Hill window, so the exterior sum is the
+        // integral of the frequencies outside that window.
         let beta = 20.0;
         let nu = (2.0 * PI / beta).powi(2);
         let omega = [-nu * 9.0];
         let modes = 4usize;
         let n = 1i32;
         assert!(exterior_matrix_closed(n, &omega, beta, modes).is_none());
-        let kept = exterior_matrix(n, &omega, beta, modes, Some(64));
-        let integral = exterior_matrix_integral(n, &omega, beta, modes, Some(64));
+        let kept = exterior_matrix(n, &omega, beta, modes, Some(64)).expect("exterior");
+        let integral =
+            exterior_matrix_integral(n, &omega, beta, modes, Some(64)).expect("integral");
         assert_eq!(kept, integral);
     }
 
+    /// A denominator in the summed range is a pole, not a zero term.
     #[test]
-    fn a_matsubara_pole_outside_the_hill_window_keeps_the_integral_tail() {
+    fn a_green_function_pole_is_not_finite() {
+        let beta = 20.0;
+        let nu = (2.0 * PI / beta).powi(2);
+        let omega = -nu * 9.0;
+        assert!(
+            g_scalar(3, omega, nu).is_none(),
+            "a pole was replaced by a finite Green function"
+        );
+        let err = exterior_matrix(1, &[omega], beta, 1, Some(64)).expect_err("pole");
+        assert!(
+            err.to_string().contains("pole"),
+            "a pole was replaced by a finite Green function: {err}"
+        );
+    }
+
+    /// A negative curvature keeps its exterior sum. Replacing it by zero
+    /// makes that sum the free-particle sum.
+    #[test]
+    fn a_negative_curvature_keeps_its_exterior_green_sum() {
+        let beta = 1.0;
+        let modes = 8usize;
+        let zero = exterior_green_sum(0.0, beta, modes).expect("free particle");
+        let negative = exterior_green_sum(-0.01, beta, modes).expect("negative curvature");
+        assert_ne!(negative.to_bits(), zero.to_bits());
+        let last = 200_000usize;
+        let mut direct = 0.0;
+        for k in (modes + 1)..=last {
+            let nu = 2.0 * PI * k as f64 / beta;
+            direct += 2.0 / (nu * nu - 0.01);
+        }
+        // The loop stops at `last`. The tail is the integral from there minus
+        // half the endpoint, which is the infinite sum through `O(1/last^3)`.
+        let fac = (beta / (2.0 * PI)).powi(2);
+        let a2 = 0.01 * fac;
+        let n = last as f64;
+        let s = a2.sqrt();
+        let endpoint = 1.0 / (n * n - a2);
+        let integral = (1.0 / (2.0 * s)) * ((n + s) / (n - s)).ln();
+        direct += 2.0 * fac * (integral - 0.5 * endpoint);
+        let gap = (negative - direct).abs();
+        eprintln!("negative exterior {negative:.16e} direct {direct:.16e} gap {gap:.3e}");
+        assert!(
+            gap <= 1.0e-10 * direct.abs(),
+            "exterior sum {negative:.16e} against the tail {direct:.16e}"
+        );
+    }
+
+    #[test]
+    fn a_matsubara_pole_outside_the_hill_window_is_refused() {
         let beta = 20.0;
         let nu = (2.0 * PI / beta).powi(2);
         let seed = [0.0];
@@ -4144,9 +4290,8 @@ mod exterior_pair {
         let j_cut = pole.unsigned_abs() as usize + modes;
         assert!(pole.unsigned_abs() as usize > modes);
         assert!(exterior_matrix_closed(n, &omega, beta, modes).is_none());
-        let kept = exterior_matrix(n, &omega, beta, modes, Some(j_cut));
-        let integral = exterior_matrix_integral(n, &omega, beta, modes, Some(j_cut));
-        assert_eq!(kept, integral);
+        let err = exterior_matrix(n, &omega, beta, modes, Some(j_cut)).expect_err("pole");
+        assert!(err.to_string().contains("pole"), "{err}");
     }
 
     #[test]
@@ -4157,7 +4302,8 @@ mod exterior_pair {
         let n = 2i32;
         let j_cut = 32usize;
         let closed = exterior_matrix_closed(n, &omega, beta, modes).expect("closed");
-        let integral = exterior_matrix_integral(n, &omega, beta, modes, Some(j_cut));
+        let integral =
+            exterior_matrix_integral(n, &omega, beta, modes, Some(j_cut)).expect("integral");
         let mut worst = 0.0_f64;
         for (left, right) in closed.iter().zip(&integral) {
             worst = worst.max((left - right).abs());
@@ -4872,6 +5018,38 @@ mod fourier_tail_public {
         assert!(
             gap < 1.0e-5,
             "modes 2 and modes 31 raw differ by {gap:.16e}"
+        );
+    }
+
+    /// An explicit cutoff still has to charge the power tail it does not sum.
+    #[test]
+    fn an_explicit_cutoff_charges_the_omitted_tail() {
+        let nq = 128usize;
+        let beta = 1.0;
+        let mean = 1.0e-4;
+        let amp = 3.0211478628385816e-2;
+        let harmonic = 17usize;
+        let mut samples = vec![mean; nq];
+        for (t, sample) in samples.iter_mut().enumerate() {
+            let angle = 2.0 * PI * (t as f64) / (nq as f64);
+            *sample += amp * (harmonic as f64 * angle).cos();
+        }
+        let modes = 2usize;
+        let ratio = hill_log_ratio_with_index::<0>(&samples, nq, 1, beta, 0, Some(modes), true)
+            .expect("modes 2");
+        let hat = fft_axis0(&samples, nq, 1).expect("harmonics");
+        let omega = [hat[0].re];
+        let rot = [1.0];
+        let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+        let scale = (beta / (2.0 * PI)).powi(4);
+        let tail = suffix[modes];
+        let massless = 0.5 * tail.power * scale * (2.0 / (3.0 * (modes as f64).powi(3)));
+        let bound = massless.max(tail.bubble);
+        assert!(bound > 0.0, "the harmonic has to leave a power tail");
+        assert!(
+            ratio.third_order.abs() >= bound,
+            "bar {:.6e} leaves out the power tail {bound:.6e}",
+            ratio.third_order.abs()
         );
     }
 

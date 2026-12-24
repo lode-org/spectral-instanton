@@ -4825,7 +4825,9 @@ mod tests {
         }
     }
 
-    /// Bisection of a sign-changing bracket `a < b` to double-double resolution.
+    /// Bisection of a sign-changing `TwoFloat` bracket to the last midpoint that
+    /// is strictly inside the bracket. It stays separate: the other searches
+    /// use `f64`, a fixed step count, a three-way class, or a predicate.
     fn bisect(
         mut a: TwoFloat,
         mut b: TwoFloat,

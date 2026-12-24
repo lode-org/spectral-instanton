@@ -36,6 +36,9 @@ pub struct Instanton {
     /// A cosine doubling starts a new Newton solve, so [`NewtonIterate::iteration`]
     /// restarts at zero there.
     pub newton: Vec<NewtonIterate>,
+    /// Cartesian Hessians of the Jacobian that produced `index`. The Hill
+    /// determinant reuses a node that sits on this grid.
+    pub hessians: Option<galerkin::MeasuredHessians>,
 }
 
 impl Instanton {
@@ -93,6 +96,23 @@ pub struct OrbitOptions {
     /// carried factor whose step is rejected, or contracts by less than a
     /// half, is replaced by a measured one. Off by default.
     pub carry_hessians: bool,
+    /// Root finder for the two-cosine amplitude. Bisection is the default.
+    pub amplitude_root: AmplitudeRoot,
+    /// A bracket already measured on this surface, `(lo, slope_lo, hi, slope_hi)`,
+    /// with a falling slope at `lo` and a rising one at `hi`. The solve that
+    /// receives it starts there. The caller passes it on each such solve.
+    pub amplitude_bracket: Option<(f64, f64, f64, f64)>,
+    /// Upper bound on the mass-weighted curvature along the orbit, in the
+    /// solver's atomic units. `None` solves every doubled cosine count.
+    pub two_grid_curvature: Option<f64>,
+    /// Fraction of the previous surrogate pass's true residual above which
+    /// the pass counts as stalled. The default is 0.8, and a value outside
+    /// `(0, 1]` is refused.
+    pub stall_ratio: f64,
+    /// Border translations and rotations out of the Newton system and the
+    /// index. On by default. A mobile block anchored to a fixed environment
+    /// sets this off: those directions then keep their own residuals.
+    pub rigid_generators: bool,
 }
 
 impl Default for OrbitOptions {
@@ -104,26 +124,37 @@ impl Default for OrbitOptions {
             root_predictor: false,
             secant_jacobian: false,
             carry_hessians: false,
+            amplitude_root: AmplitudeRoot::Bisection,
+            amplitude_bracket: None,
+            two_grid_curvature: None,
+            stall_ratio: 0.8,
+            rigid_generators: true,
         }
     }
 }
 
 impl OrbitOptions {
     fn check(&self) -> Result<(), SiError> {
-        if self.rung_factor.is_finite() && self.rung_factor >= 1.0 {
-            Ok(())
-        } else {
-            Err(SiError::value(format!(
+        if !(self.rung_factor.is_finite() && self.rung_factor >= 1.0) {
+            return Err(SiError::value(format!(
                 "the rung factor {} must be finite and at least one",
                 self.rung_factor
-            )))
+            )));
         }
+        if !(self.stall_ratio.is_finite() && self.stall_ratio > 0.0 && self.stall_ratio <= 1.0) {
+            return Err(SiError::value(format!(
+                "the stall ratio {} must lie in (0, 1]",
+                self.stall_ratio
+            )));
+        }
+        Ok(())
     }
 
     fn chord(&self) -> ChordControls {
         ChordControls {
             secant: self.secant_jacobian,
             carry: self.carry_hessians,
+            rigid: self.rigid_generators,
             ..ChordControls::default()
         }
     }
@@ -177,35 +208,6 @@ pub enum AmplitudeRoot {
     Secant,
 }
 
-static AMPLITUDE_ROOT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Select the amplitude root finder for every later `find_instanton`.
-pub fn set_amplitude_root(root: AmplitudeRoot) {
-    AMPLITUDE_ROOT.store(root as u8, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// A bracket already measured on this surface: `(lo, slope_lo, hi, slope_hi)`
-/// with a falling slope at `lo` and a rising one at `hi`. The next
-/// `find_instanton` from the saddle starts its secant steps there instead of
-/// climbing the doubling ladder; the entry is consumed by that call.
-static AMPLITUDE_BRACKET: std::sync::Mutex<Option<(f64, f64, f64, f64)>> =
-    std::sync::Mutex::new(None);
-
-pub fn set_amplitude_bracket(bracket: Option<(f64, f64, f64, f64)>) {
-    *AMPLITUDE_BRACKET.lock().unwrap() = bracket;
-}
-
-fn take_amplitude_bracket() -> Option<(f64, f64, f64, f64)> {
-    AMPLITUDE_BRACKET.lock().unwrap().take()
-}
-
-pub fn amplitude_root() -> AmplitudeRoot {
-    match AMPLITUDE_ROOT.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => AmplitudeRoot::Secant,
-        _ => AmplitudeRoot::Bisection,
-    }
-}
-
 fn slope_amp<P: Pes>(
     amp: f64,
     x_ts: &[f64],
@@ -235,10 +237,11 @@ pub fn bracket_amplitude<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
     tol: f64,
+    options: &OrbitOptions,
 ) -> Result<f64, SiError> {
     bracket_amplitude_with(
-        amplitude_root(),
-        take_amplitude_bracket(),
+        options.amplitude_root,
+        options.amplitude_bracket,
         x_ts,
         mode,
         masses,
@@ -251,7 +254,7 @@ pub fn bracket_amplitude<P: Pes>(
 }
 
 /// [`bracket_amplitude`] with the root finder and the measured bracket given
-/// by the caller instead of read from the process-wide settings.
+/// by the caller.
 #[allow(clippy::too_many_arguments)]
 fn bracket_amplitude_with<P: Pes>(
     root: AmplitudeRoot,
@@ -393,29 +396,6 @@ fn lift(coeff: &[f64], k_count: usize, d: usize, k_new: usize) -> Vec<f64> {
     out
 }
 
-thread_local! {
-    /// Curvature bound for the two-grid acceptance in [`converge_cosines`],
-    /// or `None` when the test is off. Per thread, so a solve on one thread
-    /// never changes the acceptance of a solve on another. See
-    /// [`set_two_grid_curvature`].
-    static TWO_GRID_CURVATURE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
-}
-
-/// Accept a cosine count from a second-order estimate instead of solving the
-/// orbit again at twice the count, or turn the test off with `None`, for
-/// solves on the calling thread.
-///
-/// `bound` is an upper bound on the magnitude of the mass-weighted Hessian
-/// eigenvalues along the orbit, in the solver's atomic units. Off by default.
-pub fn set_two_grid_curvature(bound: Option<f64>) {
-    let bound = bound.filter(|value| value.is_finite() && *value > 0.0);
-    TWO_GRID_CURVATURE.with(|cell| cell.set(bound));
-}
-
-fn two_grid_curvature() -> Option<f64> {
-    TWO_GRID_CURVATURE.with(|cell| cell.get())
-}
-
 struct TwoGridEstimate {
     change: f64,
     corrected: Vec<f64>,
@@ -450,6 +430,7 @@ fn two_grid_action_change<P: Pes>(
     curvature: f64,
     motion: crate::spectral::ExternalMotion,
     tol: f64,
+    rigid: bool,
 ) -> Result<Option<TwoGridEstimate>, SiError> {
     let d = masses.len();
     let wide = match k.checked_mul(2) {
@@ -475,7 +456,7 @@ fn two_grid_action_change<P: Pes>(
     // Newton test. A kinetic correction here can introduce a tail larger
     // than the trimming threshold and double the next predictor for no gain.
     let (q, rank) =
-        galerkin::rigid_generators(&lifted, wide, beta, masses, dealias_m(wide), motion)?;
+        galerkin::rigid_generators(&lifted, wide, beta, masses, dealias_m(wide), motion, rigid)?;
     let (_, norm) = galerkin::projected_residual(&g.residual, wide, d, &q, rank, masses)?;
     let mut change = 0.0;
     for j in k..wide {
@@ -525,6 +506,7 @@ fn determinant_step<P: Pes>(
     counter: &mut CallCounter,
     criteria: ConvergenceCriteria,
     initial_residual: Option<Vec<f64>>,
+    carried: Option<galerkin::MeasuredHessians>,
 ) -> Result<galerkin::NewtonOut, SiError> {
     let ConvergenceCriteria {
         tol,
@@ -552,6 +534,7 @@ fn determinant_step<P: Pes>(
             floor: Some(tol),
             chord_m,
             residual: initial_residual,
+            carried,
             ..options.chord()
         },
     )?;
@@ -570,6 +553,7 @@ struct AcceptedCosines {
     newton: Vec<NewtonIterate>,
     /// Residual at the uncorrected lift, with its added modes all zero.
     lifted_residual: Option<Vec<f64>>,
+    hessians: Option<galerkin::MeasuredHessians>,
 }
 
 fn converge_cosines<P: Pes>(
@@ -591,25 +575,20 @@ fn converge_cosines<P: Pes>(
     let mut k = k_in;
     let mut coeff = coeff_in.to_vec();
     let mut newton = Vec::new();
+    let mut carried = None;
     loop {
         let m = dealias_m(k);
         let lifted = lift(&coeff, coeff.len() / d, d, k);
+        let controls = ChordControls {
+            residual: lifted_residual.take(),
+            carried,
+            ..options.chord()
+        };
         let solved = galerkin::newton_cc(
-            &lifted,
-            k,
-            beta,
-            masses,
-            motion,
-            pes,
-            counter,
-            tol,
-            m,
-            ChordControls {
-                residual: lifted_residual.take(),
-                ..options.chord()
-            },
+            &lifted, k, beta, masses, motion, pes, counter, tol, m, controls,
         )?;
         newton.extend(solved.iterates);
+        carried = solved.hessians;
         coeff = solved.coeff;
         let (kinetic, _) = spectral::kinetic_integrals(&coeff, k, d, beta, masses);
         let action =
@@ -629,12 +608,22 @@ fn converge_cosines<P: Pes>(
                     k_count: k,
                     newton,
                     lifted_residual: None,
+                    hessians: carried,
                 });
             }
         }
-        if let Some(curvature) = two_grid_curvature() {
+        if let Some(curvature) = options.two_grid_curvature {
             if let Some(estimate) = two_grid_action_change(
-                &coeff, k, beta, masses, pes, counter, curvature, motion, tol,
+                &coeff,
+                k,
+                beta,
+                masses,
+                pes,
+                counter,
+                curvature,
+                motion,
+                tol,
+                options.rigid_generators,
             )? {
                 let change = estimate.change;
                 eprintln!("cosines {k}: two-grid action change {change:.2e} against {tol:.1e}");
@@ -645,6 +634,7 @@ fn converge_cosines<P: Pes>(
                         k_count: 2 * k,
                         newton,
                         lifted_residual,
+                        hessians: carried,
                     });
                 }
             }
@@ -664,11 +654,12 @@ pub(crate) fn cosine_morse_index<P: Pes>(
     masses: &[f64],
     motion: crate::spectral::ExternalMotion,
     pes: &mut P,
+    rigid: bool,
 ) -> Result<usize, SiError> {
     let mut counter = CallCounter::default();
     let m = dealias_m(k_count);
-    let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion)?;
-    let (_, negative) =
+    let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion, rigid)?;
+    let (_, negative, _) =
         galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, &mut counter)?;
     unconstrained_index(negative, rank)
 }
@@ -689,6 +680,8 @@ pub(crate) struct Linearization {
     pub tangent: Vec<f64>,
     /// See [`Instanton::correction`].
     pub correction: Vec<f64>,
+    /// Hessians measured for this index.
+    pub hessians: galerkin::MeasuredHessians,
 }
 
 /// Solve `J x = rhs` with a bordered factor, where neither side has a part
@@ -729,11 +722,12 @@ pub(crate) fn linearize_orbit<P: Pes>(
     motion: crate::spectral::ExternalMotion,
     pes: &mut P,
     counter: &mut CallCounter,
+    rigid: bool,
 ) -> Result<Linearization, SiError> {
     let d = masses.len();
     let m = dealias_m(k_count);
     let g = galerkin::galerkin_cc(coeff, k_count, beta, masses, pes, counter, false, m)?;
-    let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion)?;
+    let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion, rigid)?;
     let n = k_count * d;
     let omega = 2.0 * PI / beta;
     let mut spring = vec![0.0; n];
@@ -743,7 +737,7 @@ pub(crate) fn linearize_orbit<P: Pes>(
             spring[k * d + a] = masses[a] * fac * coeff[k * d + a];
         }
     }
-    let (factor, negative) =
+    let (factor, negative, hessians) =
         galerkin::factor_bordered(coeff, m, k_count, beta, masses, &q, rank, pes, counter)?;
     // The period derivative answers minus the partial derivative of the
     // residual along the period.
@@ -757,6 +751,7 @@ pub(crate) fn linearize_orbit<P: Pes>(
         index: signed_index(unconstrained_index(negative, rank)?)?,
         tangent: solve_constrained(&factor, along_period, &q, rank)?,
         correction: first_order_correction(&factor, &g.residual, &q, rank)?,
+        hessians,
     })
 }
 
@@ -773,6 +768,7 @@ struct CosineSolve {
     tangent: Vec<f64>,
     correction: Vec<f64>,
     newton: Vec<NewtonIterate>,
+    hessians: galerkin::MeasuredHessians,
 }
 
 impl CosineSolve {
@@ -786,6 +782,7 @@ impl CosineSolve {
             index: self.index,
             from_saddle,
             newton: self.newton,
+            hessians: Some(self.hessians),
         }
     }
 }
@@ -812,6 +809,7 @@ fn from_saddle<P: Pes>(
         pes,
         counter,
         criteria.tol,
+        &criteria.options,
     )?;
     let coeff = spectral::initial_coefficients(x_ts, mode, amp, 2);
     converge_then_index(&coeff, 2, beta, masses, motion, pes, counter, criteria)
@@ -988,6 +986,7 @@ fn converge_then_index<P: Pes>(
         k_count: kc,
         mut newton,
         lifted_residual,
+        hessians: carried,
     } = converge_cosines(predicted, k, target, masses, motion, pes, counter, criteria)?;
     // The two-grid action change is quadratic in the missing modes. A
     // determinant responds at first order, including in the retained modes.
@@ -1029,6 +1028,7 @@ fn converge_then_index<P: Pes>(
             counter,
             criteria,
             initial_residual,
+            carried,
         )?;
         kept = refined.coeff;
         newton.extend(refined.iterates);
@@ -1037,7 +1037,17 @@ fn converge_then_index<P: Pes>(
         index,
         tangent,
         correction,
-    } = linearize_orbit(&kept, kk, target, masses, motion, pes, counter)?;
+        hessians,
+    } = linearize_orbit(
+        &kept,
+        kk,
+        target,
+        masses,
+        motion,
+        pes,
+        counter,
+        criteria.options.rigid_generators,
+    )?;
     Ok(CosineSolve {
         coeff: kept,
         k_count: kk,
@@ -1045,6 +1055,7 @@ fn converge_then_index<P: Pes>(
         tangent,
         correction,
         newton,
+        hessians,
     })
 }
 
@@ -1409,6 +1420,36 @@ pub fn find_instanton<P: Pes>(
     counter: &mut CallCounter,
     tol: f64,
 ) -> Result<Instanton, SiError> {
+    find_instanton_with(
+        x_ts,
+        e_ts,
+        rayleigh,
+        mode,
+        masses,
+        motion,
+        beta,
+        pes,
+        counter,
+        tol,
+        &OrbitOptions::default(),
+    )
+}
+
+/// [`find_instanton`] with the orbit settings of `options`.
+#[allow(clippy::too_many_arguments)]
+pub fn find_instanton_with<P: Pes>(
+    x_ts: &[f64],
+    e_ts: f64,
+    rayleigh: f64,
+    mode: &[f64],
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+    options: &OrbitOptions,
+) -> Result<Instanton, SiError> {
     find_instanton_any_index(
         SaddleContinuation {
             goal: SaddleGoal::Orbit,
@@ -1420,7 +1461,7 @@ pub fn find_instanton<P: Pes>(
             motion,
             beta,
             tol,
-            options: OrbitOptions::default(),
+            options: *options,
         },
         pes,
         counter,
@@ -1438,11 +1479,12 @@ fn certify_returned_orbit<P: Pes>(
     motion: crate::spectral::ExternalMotion,
     pes: &mut P,
     counter: &mut CallCounter,
+    rigid: bool,
 ) -> Result<Instanton, SiError> {
     let k = orbit.k_count;
     let m = dealias_m(k);
-    let (q, rank) = galerkin::rigid_generators(&orbit.coeff, k, beta, masses, m, motion)?;
-    let (factor, negative) =
+    let (q, rank) = galerkin::rigid_generators(&orbit.coeff, k, beta, masses, m, motion, rigid)?;
+    let (factor, negative, hessians) =
         galerkin::factor_bordered(&orbit.coeff, m, k, beta, masses, &q, rank, pes, counter)?;
     let index = unconstrained_index(negative, rank)?;
     if index != 1 {
@@ -1450,6 +1492,7 @@ fn certify_returned_orbit<P: Pes>(
     }
     orbit.index = signed_index(index)?;
     orbit.correction = first_order_correction(&factor, residual, &q, rank)?;
+    orbit.hessians = Some(hessians);
     Ok(orbit)
 }
 
@@ -1606,7 +1649,17 @@ fn orbit_from_seed<P: Pes>(
                 index,
                 tangent,
                 correction,
-            } = linearize_orbit(&coeff, k_count, beta_from, masses, motion, pes, counter)?;
+                hessians,
+            } = linearize_orbit(
+                &coeff,
+                k_count,
+                beta_from,
+                masses,
+                motion,
+                pes,
+                counter,
+                criteria.options.rigid_generators,
+            )?;
             let start = admitted(CosineSolve {
                 coeff,
                 k_count,
@@ -1614,6 +1667,7 @@ fn orbit_from_seed<P: Pes>(
                 tangent,
                 correction,
                 newton,
+                hessians,
             })?;
             let orbit = continue_in_beta(
                 BetaBranch {
@@ -1747,8 +1801,9 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
     tol: f64,
+    options: &OrbitOptions,
 ) -> Result<Instanton, SiError> {
-    let options = OrbitOptions::default();
+    let options = *options;
     if let OrbitSeed::Saddle {
         x_ts,
         rayleigh,
@@ -1832,25 +1887,6 @@ fn truncate_to_tail(inst: Instanton, masses: &[f64], beta: f64, eta: f64) -> Ins
     }
 }
 
-static STALL_RATIO_BITS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0x3FE999999999999A);
-
-/// The fraction of the previous pass's true residual above which a surrogate
-/// pass counts as stalled and the orbit finishes on the direct route. Default
-/// 0.8. A smaller value switches sooner: each true batch then drives a Newton
-/// step on the true residual instead of another refit of the surrogate.
-pub fn set_surrogate_stall_ratio(ratio: f64) {
-    assert!(
-        ratio > 0.0 && ratio <= 1.0,
-        "stall ratio {ratio} outside (0, 1]"
-    );
-    STALL_RATIO_BITS.store(ratio.to_bits(), std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn surrogate_stall_ratio() -> f64 {
-    f64::from_bits(STALL_RATIO_BITS.load(std::sync::atomic::Ordering::Relaxed))
-}
-
 /// The orbit through a learning surrogate. Each pass solves the orbit on the
 /// surrogate (`Phase::Surrogate`, where a step costs nothing), then asks the
 /// true surface once at the orbit nodes (`Phase::Orbit`, which a learning
@@ -1868,8 +1904,10 @@ pub fn surrogate_orbit<P: Pes>(
     counter: &mut CallCounter,
     tol_true: f64,
     passes: usize,
+    options: &OrbitOptions,
     mut on_pass: impl FnMut(usize, &Instanton, f64),
 ) -> Result<(Instanton, f64), SiError> {
+    options.check()?;
     let d = masses.len();
     let mut current: Option<(Vec<f64>, usize)> = None;
     // The orbit of the last pass with its true residual and the norm of it.
@@ -1923,6 +1961,7 @@ pub fn surrogate_orbit<P: Pes>(
                     pes,
                     counter,
                     tol_true,
+                    options,
                 ))
             }
             Some((c, k)) => Some(solve_orbit_any_index(
@@ -1933,6 +1972,7 @@ pub fn surrogate_orbit<P: Pes>(
                 pes,
                 counter,
                 tol_true,
+                options,
             )),
             None => None,
         };
@@ -1951,6 +1991,7 @@ pub fn surrogate_orbit<P: Pes>(
                     pes,
                     counter,
                     tol_true,
+                    options,
                 ) {
                     Ok(i) => i,
                     Err(e) => {
@@ -2005,8 +2046,15 @@ pub fn surrogate_orbit<P: Pes>(
             false,
             m,
         )?;
-        let (q, rank) =
-            galerkin::rigid_generators(&inst.coeff, inst.k_count, beta, masses, m, motion)?;
+        let (q, rank) = galerkin::rigid_generators(
+            &inst.coeff,
+            inst.k_count,
+            beta,
+            masses,
+            m,
+            motion,
+            options.rigid_generators,
+        )?;
         let (_, gmax) =
             galerkin::projected_residual(&g.residual, inst.k_count, d, &q, rank, masses)?;
         eprintln!(
@@ -2025,7 +2073,7 @@ pub fn surrogate_orbit<P: Pes>(
         // already reproduces the surface near the orbit and the remaining
         // error is the fit's own; the direct route (true residual, surrogate
         // Jacobian) finishes from here.
-        let ratio = surrogate_stall_ratio();
+        let ratio = options.stall_ratio;
         let stalled = matches!(&result, Some((_, _, prev)) if gmax > ratio * *prev);
         result = Some((inst, g.residual, gmax));
         if done {
@@ -2045,7 +2093,16 @@ pub fn surrogate_orbit<P: Pes>(
         // the direct solve. Refusing here would skip that fallback.
         Some((inst, residual, gmax)) if gmax <= tol_true => {
             pes.set_phase(Phase::Orbit);
-            let inst = certify_returned_orbit(inst, &residual, beta, masses, motion, pes, counter)?;
+            let inst = certify_returned_orbit(
+                inst,
+                &residual,
+                beta,
+                masses,
+                motion,
+                pes,
+                counter,
+                options.rigid_generators,
+            )?;
             Ok((inst, gmax))
         }
         Some((inst, _, gmax)) => Ok((inst, gmax)),
@@ -2134,7 +2191,11 @@ pub fn fluctuation_nq(k_count: usize) -> usize {
 mod stall_ratio_tests {
     #[test]
     fn default_stall_ratio_is_four_fifths() {
-        assert_eq!(super::surrogate_stall_ratio(), 0.8);
+        assert_eq!(super::OrbitOptions::default().stall_ratio, 0.8);
+        assert_eq!(
+            super::OrbitOptions::default().stall_ratio.to_bits(),
+            0x3FE999999999999A
+        );
     }
 }
 
@@ -2592,6 +2653,7 @@ mod surrogate_fallback_tests {
             &mut counter,
             tol,
             2,
+            &super::OrbitOptions::default(),
             |_, _, _| {},
         )
         .expect("an unconverged surrogate must stay Ok so the direct fallback can run");
@@ -4163,9 +4225,11 @@ mod crossover_tests {
         let mut pes = crate::doublewell::DoubleWell::new(1.0);
         let mut counter = crate::counter::CallCounter::default();
         let top = pes.evaluate(&[0.0], 1, 1, 0).energy[0];
-        let saved = super::two_grid_curvature();
-        super::set_two_grid_curvature(Some(2.0 * rayleigh.abs()));
-        let result = super::find_instanton(
+        let options = super::OrbitOptions {
+            two_grid_curvature: Some(2.0 * rayleigh.abs()),
+            ..super::OrbitOptions::default()
+        };
+        let result = super::find_instanton_with(
             &[0.0],
             top,
             rayleigh,
@@ -4176,8 +4240,8 @@ mod crossover_tests {
             &mut pes,
             &mut counter,
             tol,
+            &options,
         );
-        super::set_two_grid_curvature(saved);
         let orbit = result.expect("continued quartic orbit");
         assert!(!orbit.from_saddle);
         let k = orbit.k_count;
@@ -4202,7 +4266,7 @@ mod crossover_tests {
             "residual {residual:e}"
         );
         let at = |coeff: &[f64], pes: &mut _, counter: &mut _| {
-            super::linearize_orbit(coeff, k, beta, &[1.0], motion, pes, counter)
+            super::linearize_orbit(coeff, k, beta, &[1.0], motion, pes, counter, true)
                 .expect("recompute at the returned orbit")
         };
         let again = at(&orbit.coeff, &mut pes, &mut counter);
@@ -4281,6 +4345,7 @@ mod crossover_tests {
             &masses,
             crate::spectral::ExternalMotion::None,
             &mut pes,
+            true,
         )
         .expect("two-dimensional cosine index");
         assert_eq!(index, 2);
@@ -4299,6 +4364,7 @@ mod crossover_tests {
             index: 1,
             from_saddle: false,
             newton: Vec::new(),
+            hessians: None,
         };
         let mut counter = crate::counter::CallCounter::default();
         assert!(matches!(
@@ -4310,6 +4376,7 @@ mod crossover_tests {
                 crate::spectral::ExternalMotion::None,
                 &mut pes,
                 &mut counter,
+                true,
             ),
             Err(SiError::Index {
                 expected: 1,

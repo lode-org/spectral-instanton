@@ -228,7 +228,7 @@ where
         wall_s: wall - cursor.wall,
         cosines: climb.cosines(),
     };
-    let logdet = spectral_instanton::LOGDET_HVP.load(std::sync::atomic::Ordering::Relaxed);
+    let logdet = climb.logdet_products();
     eprintln!(
         "stage T {} ln {:.8e} bar {:.3e} steps {} forces {} hvp {} logdet_hvp {} wall_s {:.3} cosines {}",
         stage.temperature,
@@ -511,6 +511,7 @@ fn one_sample(
         &mut gate,
         &mut counter,
         spectral_instanton::action_tolerance(),
+        &spectral_instanton::OrbitOptions::default(),
     ) {
         Ok(amplitude) => amplitude,
         Err(err) => {

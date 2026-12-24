@@ -213,28 +213,12 @@ fn transpose(a: &[f64], m: usize, n: usize) -> Vec<f64> {
 
 /// Lower Cholesky factor of a symmetric positive definite `n × n` block.
 fn cholesky(a: &[f64], n: usize, what: &str) -> Result<Vec<f64>, SiError> {
-    let mut l = vec![0.0; n * n];
-    for j in 0..n {
-        let mut s = a[j * n + j];
-        for k in 0..j {
-            s -= l[j * n + k] * l[j * n + k];
-        }
-        if !(s > 0.0 && s.is_finite()) {
-            return Err(SiError::runtime(format!(
-                "{what} is not positive definite (pivot {s:.3e} in column {j})"
-            )));
-        }
-        let ljj = s.sqrt();
-        l[j * n + j] = ljj;
-        for i in j + 1..n {
-            let mut s = 0.5 * (a[i * n + j] + a[j * n + i]);
-            for k in 0..j {
-                s -= l[i * n + k] * l[j * n + k];
-            }
-            l[i * n + j] = s / ljj;
-        }
-    }
-    Ok(l)
+    crate::spd_chol::lower(a, n).map_err(|refusal| {
+        SiError::runtime(format!(
+            "{what} is not positive definite (pivot {:.3e} in column {})",
+            refusal.pivot, refusal.column
+        ))
+    })
 }
 
 /// `L⁻¹ B` for lower-triangular `L` (`n × n`) and `B` (`n × m`).

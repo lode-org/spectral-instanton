@@ -1,5 +1,5 @@
-// Decoupled spectator modes and the tunnelling factor. This test toggles the
-// process-wide rigid-generator convention, so it lives in its own binary.
+// Decoupled spectator modes and the tunnelling factor. The orbit solve leaves
+// translations in the residual: the transverse springs are not symmetries.
 use spectral_instanton::DoubleWell;
 
 /// The rate assembly of the host: ln kappa = h.raw + phase + sum ln 2sinh - action,
@@ -14,8 +14,8 @@ fn assemble_kappa<P: spectral_instanton::Pes>(
     beta: f64,
 ) -> (f64, f64, f64) {
     use spectral_instanton::{
-        fluctuation_nq, fluctuation_samples, hill_log_ratio_tol, kinetic_integrals, solve_orbit,
-        CallCounter, OrbitFrame, OrbitSeed,
+        fluctuation_nq, fluctuation_samples, hill_log_ratio_tol, kinetic_integrals,
+        solve_orbit_with, CallCounter, OrbitFrame, OrbitOptions, OrbitSeed,
     };
     let d = masses.len();
     let mut counter = CallCounter::default();
@@ -30,7 +30,11 @@ fn assemble_kappa<P: spectral_instanton::Pes>(
         rayleigh,
         mode,
     };
-    let inst = solve_orbit(
+    let options = OrbitOptions {
+        rigid_generators: false,
+        ..OrbitOptions::default()
+    };
+    let inst = solve_orbit_with(
         &seed,
         &OrbitFrame {
             masses,
@@ -41,6 +45,7 @@ fn assemble_kappa<P: spectral_instanton::Pes>(
         pes,
         &mut counter,
         1e-10,
+        &options,
     )
     .expect("orbit");
     let k = inst.k_count;
@@ -72,7 +77,6 @@ fn decoupled_spectator_modes_leave_kappa_unchanged() {
     // against the explicit saddle sum.
     // The transverse springs anchor the particle: its translations are not
     // symmetries of the action and must not be bordered out.
-    spectral_instanton::set_rigid_generators(false);
     let beta = 40.0;
     let mut line = DoubleWell::new(1.0);
     eprintln!("spectator test: line");
@@ -108,5 +112,4 @@ fn decoupled_spectator_modes_leave_kappa_unchanged() {
         ln_k1 > 0.0,
         "tunnelling factor below crossover must exceed one: {ln_k1}"
     );
-    spectral_instanton::set_rigid_generators(true);
 }

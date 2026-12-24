@@ -90,31 +90,10 @@ fn sinhc_pair(h: f64) -> Result<(f64, f64), SiError> {
             "sinhc squared argument {h2:.6e} overflowed"
         )));
     }
-    let mut value = 1.0_f64;
-    let mut slope = 0.0_f64;
-    let mut e = 1.0_f64 / 6.0;
-    let mut n = 1.0_f64;
-    loop {
-        let term = e * h2;
-        let slope_term = 2.0 * n * e;
-        if !term.is_finite() || !slope_term.is_finite() || !value.is_finite() || !slope.is_finite()
-        {
-            return Err(SiError::runtime(
-                "sinhc power series overflowed before settling",
-            ));
-        }
-        let settled = term <= f64::EPSILON * value && slope_term <= f64::EPSILON * slope;
-        value += term;
-        slope += slope_term;
-        if settled {
-            break;
-        }
-        n += 1.0;
-        e *= h2 / ((2.0 * n) * (2.0 * n + 1.0));
-    }
+    let (value, slope) = rgsafemath_core::sinhc_pair_certified(h);
     if !value.is_finite() || !slope.is_finite() {
         return Err(SiError::runtime(
-            "sinhc power series produced a non-finite value",
+            "sinhc power series overflowed before settling",
         ));
     }
     Ok((value, slope))

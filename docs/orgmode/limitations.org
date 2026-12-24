@@ -95,7 +95,7 @@ These limits hold for =rate= and =rate_sweep= of =generic-pes-rate= and for its 
 - =si-morse-index --surface malonaldehyde= is not available and always reports that.
 
 * Process-wide settings
-Several tuning switches are process-wide (=set_amplitude_bracket=, =set_amplitude_root=, =set_surrogate_stall_ratio=, =set_hill_interpolation=, =set_uniform_two_grid= and others). One of them, the amplitude bracket, is consumed by the next orbit solve on any thread. Do not change them from concurrent threads, and expect results to depend on test thread count if you do. The settings of the orbit's continuation and Newton solve are not among them: =solve_orbit_with= and =uniform_ln_kappa_refined_with= take them as =OrbitOptions=.
+=set_hill_interpolation=, =set_uniform_two_grid= and =set_hill_hessian_reuse= are still process-wide. Do not change them from concurrent threads. The amplitude root, the measured amplitude bracket, the surrogate stall ratio, the two-grid curvature bound and the rigid-generator border travel with =OrbitOptions= on =solve_orbit_with=, =find_instanton_with= and =uniform_ln_kappa_refined_with=. A temperature climb takes the border from =TemperatureClimb::set_rigid_generators=. A Gaussian-process refit takes its window from =GpTraining= on =GpCurvaturePes::new_with_training=. A chirped kernel takes GPU factorisation from =ChirpedPhaseSpaceKernel::set_gpu=.
 
 The H + CH4 library holds Fortran global state. Only one =CbePes= may be live in a process; opening a second is an error.
 

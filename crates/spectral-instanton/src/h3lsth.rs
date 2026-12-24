@@ -182,6 +182,9 @@ fn to_angstrom(bohr: &[f64]) -> Vec<f64> {
     bohr.iter().map(|value| value * BOHR_TO_ANGSTROM).collect()
 }
 
+/// Sign bracket in `f64` for seventy steps. The slope may refuse, and the
+/// result is the final midpoint. It stays separate from the double-double
+/// search, the predicate searches and the three-way radicand search.
 fn bisect_root(
     label: &str,
     mut lo: f64,
@@ -556,6 +559,7 @@ mod tests {
             &masses,
             crate::galerkin::dealias_m(1),
             spectral::ExternalMotion::Molecule { linear: false },
+            true,
         );
         assert!(
             matches!(

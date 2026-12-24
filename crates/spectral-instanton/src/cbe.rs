@@ -888,7 +888,17 @@ pub fn spectral_kappa_from<P: Pes>(
     temperature: f64,
     nq_start: Option<usize>,
 ) -> Result<CbeFactor, SiError> {
-    spectral_kappa_seeded(pes, x_ts, e_ts, temperature, nq_start, None, 0, None)
+    spectral_kappa_seeded(
+        pes,
+        x_ts,
+        e_ts,
+        temperature,
+        nq_start,
+        None,
+        0,
+        None,
+        &orbit::OrbitOptions::default(),
+    )
 }
 
 /// The same factor, with the orbit continued in beta from `seed`: a converged
@@ -903,6 +913,7 @@ pub fn spectral_kappa_seeded<P: Pes>(
     seed: Option<(&[f64], usize, f64)>,
     surrogate_passes: usize,
     tolerance: Option<f64>,
+    options: &orbit::OrbitOptions,
 ) -> Result<CbeFactor, SiError> {
     let masses = masses();
     let mut counter = CallCounter::default();
@@ -926,7 +937,7 @@ pub fn spectral_kappa_seeded<P: Pes>(
     pes.set_phase(Phase::Orbit);
     // The same cosine acceptance as the uniform route, so both routes give
     // the same orbit from the same saddle.
-    let _two_grid = TwoGridScope::new(&spectrum);
+    let options = orbit_options_for_spectrum(options, &spectrum);
     let orbit_seed = match seed {
         Some((coeff, k, t_from)) => orbit::OrbitSeed::OrbitAt {
             coeff,
@@ -940,7 +951,7 @@ pub fn spectral_kappa_seeded<P: Pes>(
         },
     };
     let inst = if surrogate_passes == 0 {
-        orbit::solve_orbit(
+        orbit::solve_orbit_with(
             &orbit_seed,
             &orbit::OrbitFrame {
                 masses: &masses,
@@ -951,6 +962,7 @@ pub fn spectral_kappa_seeded<P: Pes>(
             pes,
             &mut counter,
             tol,
+            &options,
         )?
     } else {
         let (surrogate, gmax) = orbit::surrogate_orbit(
@@ -963,6 +975,7 @@ pub fn spectral_kappa_seeded<P: Pes>(
             &mut counter,
             tol,
             surrogate_passes,
+            &options,
             |_, _, _| {},
         )?;
         if gmax <= tol {
@@ -970,7 +983,7 @@ pub fn spectral_kappa_seeded<P: Pes>(
         } else {
             // Above tolerance the surrogate is not certified. The direct
             // solve certifies the orbit it returns.
-            orbit::solve_orbit(
+            orbit::solve_orbit_with(
                 &orbit::OrbitSeed::Orbit {
                     coeff: &surrogate.coeff,
                     k: surrogate.k_count,
@@ -984,6 +997,7 @@ pub fn spectral_kappa_seeded<P: Pes>(
                 pes,
                 &mut counter,
                 tol,
+                &options,
             )?
         }
     };
@@ -1195,13 +1209,33 @@ pub fn uniform_ln_kappa_with_orbit<P: Pes>(
     uniform_ln_kappa_refined(pes, system, temperature, 0, None, observe)
 }
 
+/// The uniform rate with the orbit Jacobian's Hessians left unused, so the
+/// Hill stage measures every node.
+#[cfg(test)]
+pub(crate) fn uniform_ln_kappa_dropping_hessians<P: Pes>(
+    pes: &mut P,
+    system: &crate::ColdSystem<'_>,
+    temperature: f64,
+) -> Result<CbeLnKappa, SiError> {
+    rate_on_uniform_orbit(
+        pes,
+        system,
+        temperature,
+        0,
+        None,
+        &orbit::OrbitOptions::default(),
+        |_, _| Ok(()),
+        true,
+    )
+}
+
 /// Process-wide switch for the two-grid cosine acceptance of the uniform
 /// route. On by default.
 static TWO_GRID_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Let [`uniform_ln_kappa_refined`] accept a cosine count by the second-order
-/// estimate of `orbit::set_two_grid_curvature` instead of solving again at
-/// twice the count.
+/// estimate of [`orbit::OrbitOptions::two_grid_curvature`] instead of solving
+/// again at twice the count.
 pub fn set_uniform_two_grid(enabled: bool) {
     TWO_GRID_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1237,27 +1271,22 @@ pub fn set_hill_hessian_reuse(enabled: bool) {
     HILL_HESSIAN_REUSE.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Sets the orbit's curvature bound for one solve and clears it on drop.
-struct TwoGridScope;
-
-impl TwoGridScope {
-    /// Twice the largest saddle eigenvalue magnitude bounds the curvature
-    /// along the orbit.
-    const MARGIN: f64 = 2.0;
-
-    fn new(spectrum: &[f64]) -> Self {
-        if TWO_GRID_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-            let largest = spectrum.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            orbit::set_two_grid_curvature(Some(Self::MARGIN * largest));
-        }
-        TwoGridScope
+/// Twice the largest saddle eigenvalue bounds the curvature along the orbit
+/// when the uniform two-grid switch is on. The switch off forces the bound off.
+fn orbit_options_for_spectrum(
+    options: &orbit::OrbitOptions,
+    spectrum: &[f64],
+) -> orbit::OrbitOptions {
+    let mut options = *options;
+    if TWO_GRID_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        let largest = spectrum
+            .iter()
+            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+        options.two_grid_curvature = Some(2.0 * largest);
+    } else {
+        options.two_grid_curvature = None;
     }
-}
-
-impl Drop for TwoGridScope {
-    fn drop(&mut self) {
-        orbit::set_two_grid_curvature(None);
-    }
+    options
 }
 
 /// Solve at a requested cosine floor, optionally starting from a measured even orbit.
@@ -1290,6 +1319,29 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
     seed: Option<(&[f64], usize)>,
     options: &orbit::OrbitOptions,
     observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
+) -> Result<CbeLnKappa, SiError> {
+    rate_on_uniform_orbit(
+        pes,
+        system,
+        temperature,
+        minimum_cosines,
+        seed,
+        options,
+        observe,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rate_on_uniform_orbit<P: Pes>(
+    pes: &mut P,
+    system: &crate::ColdSystem<'_>,
+    temperature: f64,
+    minimum_cosines: usize,
+    seed: Option<(&[f64], usize)>,
+    options: &orbit::OrbitOptions,
+    observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
+    drop_hessians: bool,
 ) -> Result<CbeLnKappa, SiError> {
     if minimum_cosines > orbit::COSINE_LIMIT {
         return Err(SiError::value("requested orbit exceeds the cosine limit"));
@@ -1333,8 +1385,6 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
         spectral::rigid_modes(motion, atoms).with_phase()
     };
     let mut counter = CallCounter::default();
-    // Only Hessians measured inside this solve may reach its Hill stage.
-    crate::galerkin::clear_orbit_hessians();
     pes.set_phase(Phase::Saddle);
     let (mode, spectrum, saddle_products) = unstable_direction(pes, x_ts, masses, motion)?;
     let mut rayleigh_calls = CallCounter::default();
@@ -1354,7 +1404,7 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
     // The two-grid acceptance needs a curvature bound along the orbit. The
     // saddle spectrum is the one at hand; the factor covers geometries whose
     // curvature exceeds it. The caller enables the test.
-    let _two_grid = TwoGridScope::new(&spectrum);
+    let options = orbit_options_for_spectrum(options, &spectrum);
     let frame = orbit::OrbitFrame { masses, motion };
     let correct = |coeff: &[f64], k: usize, pes: &mut P, counter: &mut CallCounter| {
         let floor = minimum_cosines.max(k);
@@ -1374,7 +1424,7 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
             pes,
             counter,
             tol,
-            options,
+            &options,
         )
     };
     let inst = if let Some((coeff, k)) = seed {
@@ -1392,7 +1442,7 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
             pes,
             &mut counter,
             tol,
-            options,
+            &options,
         )?;
         if initial.k_count < minimum_cosines {
             correct(&initial.coeff, initial.k_count, pes, &mut counter)?
@@ -1400,6 +1450,10 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
             initial
         }
     };
+    let mut inst = inst;
+    if drop_hessians {
+        inst.hessians = None;
+    }
     observe(&inst.coeff, inst.k_count)?;
     let found =
         usize::try_from(inst.index).map_err(|_| SiError::runtime("the orbit index is negative"))?;
@@ -1488,7 +1542,11 @@ fn uniform_rate_on_orbit<P: Pes>(
     // τ_t = β t / (2m) on this orbit. Node j of an n-point Hill grid sits at
     // β j / n, so it is one of those when 2m j is a multiple of n.
     let kept = if HILL_HESSIAN_REUSE.load(std::sync::atomic::Ordering::Relaxed) {
-        crate::galerkin::latest_orbit_hessians(&inst.coeff, inst.k_count, beta)
+        inst.hessians.as_ref().and_then(|measured| {
+            measured
+                .matches(&inst.coeff, inst.k_count, beta)
+                .then(|| (measured.m, measured.columns.clone()))
+        })
     } else {
         None
     };
@@ -2077,8 +2135,9 @@ mod tests {
         load[2] = 1.;
         load[5] = 1.;
         let norm = |motion| {
-            let (basis, rank) = crate::rigid_generators(&coefficients, 2, 10., &[1.; 6], 4, motion)
-                .expect("rigid generators");
+            let (basis, rank) =
+                crate::rigid_generators(&coefficients, 2, 10., &[1.; 6], 4, motion, true)
+                    .expect("rigid generators");
             crate::projected_residual(&load, 2, 6, &basis, rank, &[1.; 6])
                 .expect("finite projected residual")
                 .1
@@ -2118,8 +2177,7 @@ mod tests {
         let temperature = spectral::pre_codata_kelvin(50.5);
         let beta = 1.0 / (KB_DEFAULT * temperature);
         let rate = uniform_ln_kappa(&mut pes, &system, temperature).expect("rate");
-        let index_nodes = crate::galerkin::latest_orbit_hessians(&rate.coeff, rate.k_count, beta)
-            .map_or(0, |(m, _)| m + 1);
+        let index_nodes = 2 * rate.k_count + 1;
         let mut determinant = |nq: usize| {
             let half: Vec<usize> = (0..=nq / 2).collect();
             let hessians = spectral::hessians_at_nodes(
@@ -2214,8 +2272,18 @@ mod tests {
                 index,
                 tangent,
                 correction,
-            } = orbit::linearize_orbit(&coeff, k_count, beta, masses, motion, pes, &mut counter)
-                .expect("linearization");
+                hessians,
+            } = orbit::linearize_orbit(
+                &coeff,
+                k_count,
+                beta,
+                masses,
+                motion,
+                pes,
+                &mut counter,
+                true,
+            )
+            .expect("linearization");
             let inst = Instanton {
                 coeff,
                 tangent,
@@ -2225,6 +2293,7 @@ mod tests {
                 index,
                 from_saddle: false,
                 newton: Vec::new(),
+                hessians: Some(hessians),
             };
             uniform_rate_on_orbit(&setting, inst, CallCounter::default(), pes).expect("rate")
         };
@@ -2261,8 +2330,8 @@ mod tests {
             let raw = galerkin::galerkin_cc(coeff, k, beta, masses, pes, calls, false, m)
                 .expect("residual")
                 .residual;
-            let (q, rank) =
-                galerkin::rigid_generators(coeff, k, beta, masses, m, motion).expect("generators");
+            let (q, rank) = galerkin::rigid_generators(coeff, k, beta, masses, m, motion, true)
+                .expect("generators");
             galerkin::projected_residual(&raw, k, d, &q, rank, masses)
                 .expect("projection")
                 .1
@@ -2498,6 +2567,7 @@ mod tests {
             pes,
             &mut counter,
             action_tolerance(),
+            &orbit::OrbitOptions::default(),
         )
     }
 
@@ -3785,6 +3855,7 @@ mod tests {
             &masses,
             crate::galerkin::dealias_m(1),
             spectral::ExternalMotion::Molecule { linear: false },
+            true,
         );
         assert!(
             matches!(
@@ -3831,13 +3902,15 @@ mod tests {
             secant_jacobian: set("SI_PROFILE_SECANT_JACOBIAN"),
             carry_hessians: set("SI_PROFILE_HESSIAN_CARRY"),
             root_predictor: set("SI_PROFILE_ROOT_PREDICTOR"),
+            amplitude_root: if std::env::var("SI_PROFILE_SECANT").is_ok() {
+                crate::orbit::AmplitudeRoot::Secant
+            } else {
+                crate::orbit::AmplitudeRoot::Bisection
+            },
             ..Default::default()
         };
         if let Ok(target) = std::env::var("SI_PROFILE_TARGET") {
             hill::set_ln_kappa_target(Some(target.parse().expect("target"))).expect("target");
-        }
-        if std::env::var("SI_PROFILE_SECANT").is_ok() {
-            crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Secant);
         }
         let factors: Vec<f64> = std::env::var("SI_PROFILE_RUNG_FACTORS")
             .ok()
@@ -3871,7 +3944,7 @@ mod tests {
             }
         }
         for (rung, (rungs, sqrt), two_grid, interp) in runs {
-            let options = orbit::OrbitOptions {
+            let mut options = orbit::OrbitOptions {
                 rungs,
                 sqrt_spacing: sqrt,
                 rung_factor: rung,
@@ -3881,10 +3954,11 @@ mod tests {
             set_hill_interpolation(interp);
             for &(t, reference) in &cases {
                 if std::env::var("SI_PROFILE_BRACKET").is_ok() {
-                    // The bracket the secant unit test once left behind for
-                    // its cubic (a - 14/5)^3 on [1, 3].
+                    // The bracket of the cubic (a - 14/5)^3 on [1, 3].
                     let slope = |a: f64| (a - 2.8_f64).powi(3);
-                    crate::orbit::set_amplitude_bracket(Some((1.0, slope(1.0), 3.0, slope(3.0))));
+                    options.amplitude_bracket = Some((1.0, slope(1.0), 3.0, slope(3.0)));
+                } else {
+                    options.amplitude_bracket = None;
                 }
                 let start = std::time::Instant::now();
                 let got = cbe_ln_kappa_with(&mut pes, &saddle, energy, t * kb_ratio, &options);
@@ -3925,7 +3999,6 @@ mod tests {
                 }
             }
         }
-        crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Bisection);
         set_uniform_two_grid(true);
         set_hill_interpolation(false);
     }

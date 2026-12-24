@@ -24,8 +24,8 @@ use spectral_instanton::{
     lobatto_golden_rule_surrogate_orbit, na_tst_and_wc_rate, CrossingPoint, CurvatureLevel,
     CurvatureSample, DiabaticPair, GoldenRefusal, GpCurvaturePes, HillPolicy, LobattoGoldenOptions,
     LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed, LobattoSurrogateOptions, NaTstWcRate,
-    OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint, Pes, Phase,
-    ReactantWell, RefitPolicy, SiError, SurfaceCalls,
+    OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathCurvatureRefusal, PathHessians,
+    PathPoint, Pes, Phase, ReactantWell, RefitPolicy, SiError, SurfaceCalls,
 };
 
 use crate::orca::{
@@ -420,7 +420,8 @@ impl Problem<'_> {
         }
     }
 
-    /// Rate of a path and its images.
+    /// Rate of a path and its images. The orders of a rate that does not converge stay in
+    /// `row`.
     fn rate<R: Pes, P: Pes>(
         &self,
         pair: &mut DiabaticPair<R, P>,
@@ -429,16 +430,26 @@ impl Problem<'_> {
         row: &mut Row,
     ) -> Result<(PathCurvatureRate, usize), SiError> {
         let (seed, base) = (&self.seed, &self.options.base);
-        let path =
-            lobatto_golden_rule_path_rate(pair, orbit, seed, base, &self.refinement, hessians)?;
         let count = self.symmetry.images(&landmarks(orbit)).count;
-        add(row, rate_fields(&path.rate, count as f64));
-        add(
-            row,
-            json!({
-                "curvature_levels": level_fields(&path.levels, count as f64),
-            }),
-        );
+        let paths = count as f64;
+        let found =
+            lobatto_golden_rule_path_rate(pair, orbit, seed, base, &self.refinement, hessians);
+        let levels = match &found {
+            Ok(path) => Some(&path.levels),
+            Err(SiError::PathCurvature(
+                PathCurvatureRefusal::NotConverged { levels, .. }
+                | PathCurvatureRefusal::GradientGap { levels, .. },
+            )) => Some(levels),
+            Err(_) => None,
+        };
+        if let Some(levels) = levels {
+            add(
+                row,
+                json!({ "curvature_levels": level_fields(levels, paths) }),
+            );
+        }
+        let path = found?;
+        add(row, rate_fields(&path.rate, paths));
         Ok((path, count))
     }
 }
@@ -816,12 +827,22 @@ mod tests {
         )
     }
 
-    /// Path and rate between the wells with `scale` times their masses and energies, at the
-    /// inverse temperature `beta`. The passes start at `y = across`.
     fn between_wells(
         scale: f64,
         beta: f64,
         across: f64,
+        row: &mut Row,
+    ) -> Result<(PathCurvatureRate, usize), SiError> {
+        refined_between_wells(scale, beta, across, PathCurvatureOptions::default(), row)
+    }
+
+    /// Path and rate between the wells with `scale` times their masses and energies, at the
+    /// inverse temperature `beta`. The passes start at `y = across`.
+    fn refined_between_wells(
+        scale: f64,
+        beta: f64,
+        across: f64,
+        refinement: PathCurvatureOptions,
         row: &mut Row,
     ) -> Result<(PathCurvatureRate, usize), SiError> {
         let scaled = move |surface: usize, x: &[f64]| -> Jet {
@@ -850,7 +871,7 @@ mod tests {
                 },
                 ..LobattoSurrogateOptions::default()
             },
-            refinement: PathCurvatureOptions::default(),
+            refinement,
             symmetry: &Symmetry(vec![Box::new(turn)]),
         };
         let mut hessians = |_: &mut DiabaticPair<_, _>, points: &[PathPoint]| {
@@ -927,6 +948,24 @@ mod tests {
         assert_close(&upper["action_difference_hbar"], scale * 0.041339061, 1e-4);
         let reason = upper["reason"].as_str().unwrap();
         assert!(reason.contains("orbit_index:even=1:odd=0"), "{reason}");
+    }
+
+    #[test]
+    fn the_orders_of_a_rate_that_does_not_converge_stay_in_its_row() {
+        let (mut converged, mut refused) = (Row::new(), Row::new());
+        between_wells(50.0, 8.0, 0.0, &mut converged).unwrap();
+        let refinement = PathCurvatureOptions {
+            tolerance: 1e-15,
+            ..PathCurvatureOptions::default()
+        };
+        let error = refined_between_wells(50.0, 8.0, 0.0, refinement, &mut refused).unwrap_err();
+        assert!(matches!(error, SiError::PathCurvature(_)), "{error}");
+        assert!(!refused.contains_key("lobatto_rate_s_inv"));
+        let levels = |row: &Row| row["curvature_levels"].as_array().unwrap().clone();
+        let (accepted, all) = (levels(&converged), levels(&refused));
+        let orders: Vec<&Value> = all.iter().map(|level| &level["order"]).collect();
+        assert_eq!(orders, [1, 2, 4, 8]);
+        assert_eq!(accepted, all[..accepted.len()]);
     }
 
     /// The passes start beside the mirror line and end on the path off it.

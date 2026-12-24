@@ -48,6 +48,7 @@ use crate::chirped_hill::{ChirpSchedule, ChirpedHillConfig};
 use crate::error::SiError;
 use crate::linalg;
 use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
+use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder};
 
 /// Exact fourth-order covariance $\operatorname{Cov}(u^\top H_w(w_L) v,\; p^\top H_w(w_R) q)$
 /// for the unit squared-exponential kernel $k(\delta) = \exp(-\tfrac{1}{2}\|\delta\|^2)$
@@ -160,8 +161,9 @@ pub struct ChirpedPhaseSpaceKernel {
     /// Residual gradients $\nabla_z v(z_a)$ in mass-weighted coordinates.
     gradients: Vec<f64>,
     forms: Vec<HessianFormObservation>,
-    /// Equilibrated Cholesky factor $L$ (lower triangular, row-major $N_{\mathrm{rows}} \times N_{\mathrm{rows}}$).
-    chol: Vec<f64>,
+    /// Factor of the equilibrated covariance. It is absent before a fit and
+    /// after every change of the data or of the settings.
+    factor: Option<CovarianceFactor>,
     /// Equilibration diagonal $D = \operatorname{diag}(\text{scale})$.
     scale: Vec<f64>,
     /// Unscaled posterior weights $\alpha = K^{-1} y = D^{-1} \alpha_s$.
@@ -170,7 +172,6 @@ pub struct ChirpedPhaseSpaceKernel {
     signal_variance: f64,
     /// Log marginal likelihood at the fitted hyperparameters.
     log_marginal: f64,
-    ready: bool,
     /// Use a GPU factor when one is available and the matrix is large enough.
     gpu: bool,
 }
@@ -205,12 +206,11 @@ impl ChirpedPhaseSpaceKernel {
             energies: Vec::new(),
             gradients: Vec::new(),
             forms: Vec::new(),
-            chol: Vec::new(),
+            factor: None,
             scale: Vec::new(),
             alpha: Vec::new(),
             signal_variance: 1.0,
             log_marginal: f64::NEG_INFINITY,
-            ready: false,
             gpu: true,
         })
     }
@@ -236,7 +236,7 @@ impl ChirpedPhaseSpaceKernel {
             ));
         }
         self.kink_direction = Some(direction.iter().map(|v| v / norm).collect());
-        self.ready = false;
+        self.factor = None;
         Ok(self)
     }
 
@@ -266,7 +266,7 @@ impl ChirpedPhaseSpaceKernel {
         self.sigma_g = sigma_g;
         self.sigma_h = sigma_h;
         self.jitter = jitter;
-        self.ready = false;
+        self.factor = None;
         Ok(self)
     }
 
@@ -385,7 +385,7 @@ impl ChirpedPhaseSpaceKernel {
             added += 1;
         }
         if added > 0 {
-            self.ready = false;
+            self.factor = None;
         }
         Ok(added)
     }
@@ -418,7 +418,7 @@ impl ChirpedPhaseSpaceKernel {
             v: v.to_vec(),
             value,
         });
-        self.ready = false;
+        self.factor = None;
         Ok(())
     }
 
@@ -588,22 +588,20 @@ impl ChirpedPhaseSpaceKernel {
         }
 
         let ys: Vec<f64> = y.iter().zip(&scale).map(|(yi, si)| yi / si).collect();
-        let chol = cholesky_lower(&ks, n_total, self.gpu)?;
-        let alpha_s = cholesky_solve(&chol, &ys, n_total);
+        let factor = CovarianceFactor::new(&ks, n_total, self.gpu)?;
+        let alpha_s = factor.solve(&ys, 1)?;
         let alpha: Vec<f64> = alpha_s.iter().zip(&scale).map(|(a, s)| a / s).collect();
 
         let quad: f64 = ys.iter().zip(&alpha_s).map(|(yi, ai)| yi * ai).sum();
-        let logdet_chol: f64 = (0..n_total).map(|i| chol[i * n_total + i].ln()).sum();
         let logdet_scale: f64 = scale.iter().map(|s| s.ln()).sum();
-        let logdet = 2.0 * (logdet_chol + logdet_scale);
+        let logdet = factor.log_det() + 2.0 * logdet_scale;
         let n_f64 = n_total as f64;
         self.signal_variance = (quad / n_f64).max(1.0e-18);
         self.log_marginal =
             -0.5 * quad - 0.5 * logdet - 0.5 * n_f64 * (2.0 * std::f64::consts::PI).ln();
-        self.chol = chol;
+        self.factor = Some(factor);
         self.scale = scale;
         self.alpha = alpha;
-        self.ready = true;
         Ok(self.log_marginal)
     }
 
@@ -629,7 +627,7 @@ impl ChirpedPhaseSpaceKernel {
                 }
                 self.length_parallel = lp;
                 self.length_transverse = lt;
-                self.ready = false;
+                self.factor = None;
                 if let Ok(score) = self.fit() {
                     if score > best_score {
                         best_score = score;
@@ -641,7 +639,7 @@ impl ChirpedPhaseSpaceKernel {
         }
         self.length_parallel = best_par;
         self.length_transverse = best_perp;
-        self.ready = false;
+        self.factor = None;
         let lml = self.fit()?;
         Ok((best_par, best_perp, lml))
     }
@@ -653,7 +651,7 @@ impl ChirpedPhaseSpaceKernel {
         z_q: &[f64],
         want_hessian: bool,
     ) -> Result<(f64, Vec<f64>, Option<Vec<f64>>), SiError> {
-        if !self.ready {
+        if self.factor.is_none() {
             return Err(SiError::runtime(
                 "ChirpedPhaseSpaceKernel::predict_point: call fit() first",
             ));
@@ -855,21 +853,20 @@ impl ChirpedPhaseSpaceKernel {
     /// Posterior variance of the residual energy and of each mass-weighted
     /// gradient component at $z_q$.
     pub fn predict_variance_point(&self, z_q: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
-        if !self.ready {
+        let Some(factor) = &self.factor else {
             return Err(SiError::runtime(
                 "ChirpedPhaseSpaceKernel::predict_variance_point: call fit() first",
             ));
-        }
+        };
         if z_q.len() != self.d || z_q.iter().any(|v| !v.is_finite()) {
             return Err(SiError::value(
                 "ChirpedPhaseSpaceKernel::predict_variance_point: invalid query point",
             ));
         }
         let d = self.d;
-        let n_total = self.scale.len();
         let c_e = self.cross_vector(z_q, None);
         let c_e_scaled: Vec<f64> = c_e.iter().zip(&self.scale).map(|(c, s)| c / s).collect();
-        let v_e = cholesky_forward_subst(&self.chol, &c_e_scaled, n_total);
+        let v_e = factor.half_solve(c_e_scaled)?;
         let quad_e: f64 = v_e.iter().map(|x| x * x).sum();
         let var_e = self.signal_variance * (1.0 - quad_e).max(0.0);
 
@@ -881,7 +878,7 @@ impl ChirpedPhaseSpaceKernel {
             let prior_gg: f64 = sw.iter().map(|x| x * x).sum();
             let c_g = self.cross_vector(z_q, Some(c));
             let c_g_scaled: Vec<f64> = c_g.iter().zip(&self.scale).map(|(cg, s)| cg / s).collect();
-            let v_g = cholesky_forward_subst(&self.chol, &c_g_scaled, n_total);
+            let v_g = factor.half_solve(c_g_scaled)?;
             let quad_g: f64 = v_g.iter().map(|x| x * x).sum();
             var_g.push(self.signal_variance * (prior_gg - quad_g).max(0.0));
         }
@@ -892,11 +889,11 @@ impl ChirpedPhaseSpaceKernel {
     /// for a symmetric $d \times d$ matrix $A$, computed from the fourth-order
     /// derivative covariance of the chirped phase-space kernel.
     pub fn hessian_trace_variance(&self, z_q: &[f64], a_matrix: &[f64]) -> Result<f64, SiError> {
-        if !self.ready {
+        let Some(factor) = &self.factor else {
             return Err(SiError::runtime(
                 "ChirpedPhaseSpaceKernel::hessian_trace_variance: call fit() first",
             ));
-        }
+        };
         let d = self.d;
         if z_q.len() != d
             || a_matrix.len() != d * d
@@ -977,7 +974,7 @@ impl ChirpedPhaseSpaceKernel {
         }
 
         let cross_scaled: Vec<f64> = cross.iter().zip(&self.scale).map(|(c, s)| c / s).collect();
-        let v = cholesky_forward_subst(&self.chol, &cross_scaled, n_total);
+        let v = factor.half_solve(cross_scaled)?;
         let explained: f64 = v.iter().map(|x| x * x).sum();
         Ok(self.signal_variance * (prior_var - explained).max(0.0))
     }
@@ -995,11 +992,11 @@ impl ChirpedPhaseSpaceKernel {
         z_nodes: &[f64],
         quadratic_energies: &[f64],
     ) -> Result<ChirpedActionQuadrature, SiError> {
-        if !self.ready {
+        let Some(factor) = &self.factor else {
             return Err(SiError::runtime(
                 "ChirpedPhaseSpaceKernel::chirped_action_bayesian_quadrature: call fit() first",
             ));
-        }
+        };
         let m_quad = 2 * config.n_modes + 1;
         let d = self.d;
         if z_nodes.len() != m_quad * d || quadratic_energies.len() != m_quad {
@@ -1036,7 +1033,6 @@ impl ChirpedPhaseSpaceKernel {
 
         // Compute the full M x M posterior energy covariance Sigma_{EE,post}
         // to integrate Var[S_V] = w_quad^T Sigma_{EE,post} w_quad exactly!
-        let n_total = self.scale.len();
         let w_queries: Vec<Vec<f64>> = (0..m_quad)
             .map(|m| self.to_w(&z_nodes[m * d..(m + 1) * d]))
             .collect();
@@ -1045,9 +1041,9 @@ impl ChirpedPhaseSpaceKernel {
             .map(|m| {
                 let c_e = self.cross_vector(&z_nodes[m * d..(m + 1) * d], None);
                 let c_scaled: Vec<f64> = c_e.iter().zip(&self.scale).map(|(c, s)| c / s).collect();
-                cholesky_forward_subst(&self.chol, &c_scaled, n_total)
+                factor.half_solve(c_scaled)
             })
-            .collect();
+            .collect::<Result<_, SiError>>()?;
 
         let mut var_sv: f64 = 0.0;
         for m in 0..m_quad {
@@ -1378,12 +1374,13 @@ pub struct ChirpedPathHessianKernel {
     warped_angles: Vec<f64>,
     /// Stored flattened $d \times d$ Hessians, row-major `(n_samples, d * d)`.
     values: Vec<f64>,
-    chol: Vec<f64>,
+    /// Factor of the covariance. It is absent before a fit and after every
+    /// change of the data.
+    factor: Option<CovarianceFactor>,
     /// Posterior weights `(n_samples, d * d)`.
     alpha: Vec<f64>,
     /// Profiled elementwise signal variance `(d * d,)`.
     sigma2: Vec<f64>,
-    ready: bool,
     /// Use a GPU factor when one is available and the matrix is large enough.
     gpu: bool,
 }
@@ -1403,10 +1400,9 @@ impl ChirpedPathHessianKernel {
             jitter: 1.0e-10,
             warped_angles: Vec::new(),
             values: Vec::new(),
-            chol: Vec::new(),
+            factor: None,
             alpha: Vec::new(),
             sigma2: vec![0.0; d * d],
-            ready: false,
             gpu: true,
         })
     }
@@ -1497,7 +1493,7 @@ impl ChirpedPathHessianKernel {
             added += 1;
         }
         if added > 0 {
-            self.ready = false;
+            self.factor = None;
         }
         Ok(added)
     }
@@ -1516,6 +1512,20 @@ impl ChirpedPathHessianKernel {
         kern
     }
 
+    /// Weights `K⁻¹ Y` of the stored Hessians and `yᵀ K⁻¹ y` for each of their
+    /// `d * d` elements.
+    fn weights(&self, factor: &CovarianceFactor) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+        let d2 = self.d * self.d;
+        let alpha = factor.solve(&self.values, d2)?;
+        let mut quad = vec![0.0; d2];
+        for (values, weights) in self.values.chunks_exact(d2).zip(alpha.chunks_exact(d2)) {
+            for ((sum, y), a) in quad.iter_mut().zip(values).zip(weights) {
+                *sum += y * a;
+            }
+        }
+        Ok((alpha, quad))
+    }
+
     /// Fit the warped cosine lengthscale $\ell_\xi$ by profiled marginal
     /// likelihood over `grid` (or the default geometric grid on $[0.05, 1.5]$).
     pub fn fit(&mut self, grid: Option<&[f64]>) -> Result<f64, SiError> {
@@ -1532,7 +1542,6 @@ impl ChirpedPathHessianKernel {
         }
         let default_grid = [0.05, 0.081, 0.131, 0.212, 0.343, 0.556, 0.900, 1.458];
         let candidates = grid.unwrap_or(&default_grid);
-        let d2 = self.d * self.d;
         let mut best_ell = 0.4;
         let mut best_score = f64::NEG_INFINITY;
         for &ell in candidates {
@@ -1540,16 +1549,16 @@ impl ChirpedPathHessianKernel {
                 continue;
             }
             let kern = self.design_matrix(ell);
-            let Ok(chol) = cholesky_lower(&kern, n, self.gpu) else {
+            let Ok(factor) = CovarianceFactor::new(&kern, n, self.gpu) else {
                 continue;
             };
-            let logdet: f64 = 2.0 * (0..n).map(|i| chol[i * n + i].ln()).sum::<f64>();
+            let Ok((_, quad)) = self.weights(&factor) else {
+                continue;
+            };
+            let logdet = factor.log_det();
             let mut score = 0.0;
-            for col in 0..d2 {
-                let y_col: Vec<f64> = (0..n).map(|r| self.values[r * d2 + col]).collect();
-                let alpha_col = cholesky_solve(&chol, &y_col, n);
-                let quad: f64 = y_col.iter().zip(&alpha_col).map(|(y, a)| y * a).sum();
-                let s2 = (quad / (n as f64)).max(1.0e-18);
+            for q in quad {
+                let s2 = (q / (n as f64)).max(1.0e-18);
                 score += -0.5 * (n as f64) * s2.ln() - 0.5 * logdet;
             }
             if score > best_score {
@@ -1564,24 +1573,11 @@ impl ChirpedPathHessianKernel {
 
     fn factor_at(&mut self, ell: f64) -> Result<(), SiError> {
         let n = self.n_samples();
-        let d2 = self.d * self.d;
-        let kern = self.design_matrix(ell);
-        let chol = cholesky_lower(&kern, n, self.gpu)?;
-        let mut alpha = vec![0.0; n * d2];
-        let mut sigma2 = vec![0.0; d2];
-        for col in 0..d2 {
-            let y_col: Vec<f64> = (0..n).map(|r| self.values[r * d2 + col]).collect();
-            let a_col = cholesky_solve(&chol, &y_col, n);
-            let quad: f64 = y_col.iter().zip(&a_col).map(|(y, a)| y * a).sum();
-            sigma2[col] = (quad / (n as f64)).max(0.0);
-            for r in 0..n {
-                alpha[r * d2 + col] = a_col[r];
-            }
-        }
-        self.chol = chol;
+        let factor = CovarianceFactor::new(&self.design_matrix(ell), n, self.gpu)?;
+        let (alpha, quad) = self.weights(&factor)?;
+        self.sigma2 = quad.iter().map(|q| (q / (n as f64)).max(0.0)).collect();
         self.alpha = alpha;
-        self.sigma2 = sigma2;
-        self.ready = true;
+        self.factor = Some(factor);
         Ok(())
     }
 
@@ -1589,9 +1585,14 @@ impl ChirpedPathHessianKernel {
     /// posterior standard deviation over matrix elements at physical imaginary
     /// times `query_taus`.
     pub fn predict_at_taus(&mut self, query_taus: &[f64]) -> Result<(Vec<f64>, Vec<f64>), SiError> {
-        if !self.ready {
+        if self.factor.is_none() {
             self.fit(None)?;
         }
+        let Some(factor) = &self.factor else {
+            return Err(SiError::runtime(
+                "ChirpedPathHessianKernel::predict_at_taus: the fit left no factor",
+            ));
+        };
         let n = self.n_samples();
         let nq = query_taus.len();
         let d2 = self.d * self.d;
@@ -1623,13 +1624,13 @@ impl ChirpedPathHessianKernel {
                         mean[col] += kr * row[col];
                     }
                 }
-                let solved = cholesky_forward_subst(&self.chol, &cross, n);
+                let solved = factor.half_solve(cross)?;
                 let var_unit = (1.0 - solved.iter().map(|x| x * x).sum::<f64>()).max(0.0);
                 let mean_sigma2 = self.sigma2.iter().sum::<f64>() / (d2 as f64);
                 let std = (var_unit * mean_sigma2).sqrt();
-                (mean, std)
+                Ok((mean, std))
             })
-            .collect();
+            .collect::<Result<_, SiError>>()?;
 
         let mut all_means = Vec::with_capacity(nq * d2);
         let mut all_stds = Vec::with_capacity(nq);
@@ -1641,52 +1642,114 @@ impl ChirpedPathHessianKernel {
     }
 }
 
-fn cholesky_lower(a: &[f64], n: usize, gpu: bool) -> Result<Vec<f64>, SiError> {
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    if gpu && n >= crate::gpu::MIN_GPU_DENSE_ORDER && crate::gpu::gpu_available() {
-        if let Ok(l) = crate::gpu::gpu_cholesky_lower(a, n) {
-            return Ok(l);
-        }
-    }
-    crate::spd_chol::lower(a, n).map_err(|refusal| {
-        SiError::runtime(format!(
-            "cholesky_lower: covariance matrix is not positive definite (pivot {:.3e} in column {})",
-            refusal.pivot, refusal.column
-        ))
-    })
+/// Cholesky factor `A = L Lᵀ` of a covariance, made on the host or on a GPU.
+#[derive(Debug, Clone)]
+enum CovarianceFactor {
+    Host(SpdFactor),
+    Gpu(linalg::SpdFactor),
 }
 
-fn cholesky_forward_subst(l: &[f64], b: &[f64], n: usize) -> Vec<f64> {
-    let mut y = vec![0.0; n];
-    for i in 0..n {
-        let mut sum = b[i];
-        for k in 0..i {
-            sum -= l[i * n + k] * y[k];
+impl CovarianceFactor {
+    /// With `gpu` a device factors a matrix that is large enough for it. The
+    /// host does it when there is no device or when the device fails.
+    fn new(a: &[f64], n: usize, gpu: bool) -> Result<Self, SiError> {
+        if gpu && n >= crate::gpu::MIN_GPU_DENSE_ORDER && crate::gpu::gpu_available() {
+            if let Ok(lower) = crate::gpu::gpu_cholesky_lower(a, n) {
+                return Ok(Self::Gpu(linalg::SpdFactor::from_lower(&lower, n)));
+            }
         }
-        y[i] = sum / l[i * n + i];
+        crate::spd_chol::symmetric_part(a, n)
+            .map(Self::Host)
+            .map_err(|refusal| {
+                SiError::runtime(format!(
+                    "the covariance matrix is not positive definite: {refusal}"
+                ))
+            })
     }
-    y
+
+    fn log_det(&self) -> f64 {
+        match self {
+            Self::Host(factor) => factor.log_det(),
+            Self::Gpu(factor) => factor.log_det(),
+        }
+    }
+
+    /// `L⁻¹ b`.
+    fn half_solve(&self, mut b: Vec<f64>) -> Result<Vec<f64>, SiError> {
+        match self {
+            Self::Host(factor) => {
+                factor
+                    .forward(&mut b, 1, StorageOrder::RowMajor)
+                    .map_err(unsolved)?;
+                Ok(b)
+            }
+            Self::Gpu(factor) => {
+                linalg::half_solve_spd_columns(factor, &b, 1).map_err(SiError::Spd)
+            }
+        }
+    }
+
+    /// `A⁻¹ B` for a row-major `B` with `columns` columns.
+    fn solve(&self, b: &[f64], columns: usize) -> Result<Vec<f64>, SiError> {
+        match self {
+            Self::Host(factor) => {
+                let mut x = b.to_vec();
+                factor
+                    .solve(&mut x, columns, StorageOrder::RowMajor)
+                    .map_err(unsolved)?;
+                Ok(x)
+            }
+            Self::Gpu(factor) => {
+                linalg::solve_spd_columns(factor, b, columns).map_err(SiError::Spd)
+            }
+        }
+    }
 }
 
-fn cholesky_solve(l: &[f64], b: &[f64], n: usize) -> Vec<f64> {
-    let y = cholesky_forward_subst(l, b, n);
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut sum = y[i];
-        for k in (i + 1)..n {
-            sum -= l[k * n + i] * x[k];
-        }
-        x[i] = sum / l[i * n + i];
-    }
-    x
+fn unsolved(error: SpdFactorError) -> SiError {
+    SiError::runtime(format!(
+        "a solve with the covariance factor failed: {error}"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chirped_hill::ChirpSchedule;
+
+    #[test]
+    fn both_arms_of_the_covariance_factor_agree() {
+        let n = 12;
+        let mut a = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let gap = (i as f64 - j as f64) / 2.0;
+                a[i * n + j] = (-0.5 * gap * gap).exp();
+            }
+            a[i * n + i] += 0.05;
+        }
+        let shared = crate::spd_chol::symmetric_part(&a, n).unwrap();
+        let lower = shared.lower(StorageOrder::RowMajor);
+        let device = CovarianceFactor::Gpu(linalg::SpdFactor::from_lower(&lower, n));
+        let host = CovarianceFactor::Host(shared);
+        let b: Vec<f64> = (0..3 * n).map(|k| (0.7 * k as f64).sin()).collect();
+        // The eigenvalues lie between 0.05 and 5.1, so two solutions of order
+        // 12 differ by less than 12 * 5.1 / 0.05 units of rounding of an entry
+        // that stays below 70.
+        let close = |left: &[f64], right: &[f64]| {
+            assert_eq!(left.len(), right.len());
+            for (x, y) in left.iter().zip(right) {
+                assert!((x - y).abs() < 1.0e-11, "{x:e} against {y:e}");
+            }
+        };
+        close(&[host.log_det()], &[device.log_det()]);
+        close(
+            &host.half_solve(b[..n].to_vec()).unwrap(),
+            &device.half_solve(b[..n].to_vec()).unwrap(),
+        );
+        close(&host.solve(&b, 3).unwrap(), &device.solve(&b, 3).unwrap());
+        assert!(host.solve(&b, 2).is_err() && device.solve(&b, 2).is_err());
+    }
 
     #[test]
     fn chirped_phase_space_kernel_interpolates_energy_gradient_and_hessian_forms() {

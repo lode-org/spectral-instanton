@@ -20,6 +20,7 @@ use crate::cold::ColdRate;
 use crate::error::{RpiPcRefusal, SiError};
 use crate::linalg;
 use crate::pes::{Pes, Phase};
+use rgsafemath_core::SpdFactorError;
 
 const PI: f64 = std::f64::consts::PI;
 const MAX_NEWTON: usize = 64;
@@ -566,22 +567,24 @@ fn reduce_dense(ring: &Ring, offsets: &[usize], m: usize, blocks: &[Block]) -> V
 
 /// Inverse and `ln det` of a symmetric positive-definite matrix.
 fn cholesky_inverse(a: &[f64], m: usize, stage: &'static str) -> Result<(Vec<f64>, f64), SiError> {
-    if a.iter().any(|v| !v.is_finite()) {
-        return Err(refuse(RpiPcRefusal::NonFinite {
+    let non_finite = || {
+        refuse(RpiPcRefusal::NonFinite {
             stage: stage.into(),
-        }));
-    }
-    if i32::try_from(m).is_err() {
-        return Err(SiError::value("RPI+PC Hessian exceeds LAPACK range"));
-    }
-    let factor = crate::spd_chol::lower(a, m).map_err(|refusal| {
-        refuse(RpiPcRefusal::NotMinimum {
-            stage: stage.into(),
-            info: i32::try_from(refusal.column + 1).unwrap_or(i32::MAX),
         })
+    };
+    if a.iter().any(|v| !v.is_finite()) {
+        return Err(non_finite());
+    }
+    let factor = crate::spd_chol::symmetric_part(a, m).map_err(|refusal| match refusal {
+        SpdFactorError::Pivot { column, .. } => refuse(RpiPcRefusal::NotMinimum {
+            stage: stage.into(),
+            info: i32::try_from(column + 1).unwrap_or(i32::MAX),
+        }),
+        SpdFactorError::NonFinite { .. } => non_finite(),
+        SpdFactorError::Shape => SiError::value("the RPI+PC Hessian does not fit its ring"),
     })?;
-    let logdet = crate::spd_chol::log_det(&factor, m);
-    Ok((crate::spd_chol::inverse(&factor, m), finite(logdet, stage)?))
+    let inverse = factor.inverse().map_err(|_| non_finite())?;
+    Ok((inverse, finite(factor.log_det(), stage)?))
 }
 
 /// `P G Pᵀ`, the Green function on full bead coordinates.

@@ -4711,7 +4711,9 @@ mod accepted_tail_charge {
         let explicit =
             hill_log_ratio_with_index::<0>(&samples, nq, 1, beta, 0, Some(sel.modes), true)
                 .expect("explicit modes");
-        let expected_gap = -0.5 * (sel.third_order - explicit.third_order);
+        // An explicit cutoff stores the power tail in `third_order`.
+        // The log determinant adds the diagram, which is the coupling.
+        let expected_gap = -0.5 * (ratio.coupling - explicit.coupling);
         let raw_gap = ratio.raw - explicit.raw;
         let scale = 1.0 + ratio.raw.abs() + explicit.raw.abs();
         assert!(

@@ -1119,10 +1119,13 @@ impl<P: Pes> NaturalBranch for BetaBranch<'_, P> {
                     contraction: None,
                 })
             }
-            Err(SiError::Runtime(e)) => {
+            Err(e @ (SiError::Runtime(_) | SiError::OrbitSearch { .. })) => {
+                // A runtime failure and an orbit search that stops above its
+                // residual both shorten this step. The halved period is the
+                // next attempt.
                 eprintln!("continuation step failed ({e}); halving");
                 Ok(Advance::Shorten {
-                    cause: SiError::Runtime(e),
+                    cause: e,
                     contraction: None,
                 })
             }
@@ -2058,7 +2061,9 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
             criteria,
         ) {
             Ok(orbit) => return Ok(orbit.into_instanton(frame.masses.len(), true)),
-            Err(SiError::Runtime(e)) => {
+            Err(e @ (SiError::Runtime(_) | SiError::OrbitSearch { .. })) => {
+                // A direct solve that stops above its residual continues from
+                // half beta, as a runtime failure of that solve does.
                 eprintln!("direct solve failed ({e}); continuing in beta from half beta");
             }
             Err(e) => return Err(e),

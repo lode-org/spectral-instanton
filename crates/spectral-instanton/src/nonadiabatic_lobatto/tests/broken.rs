@@ -84,7 +84,11 @@ fn assert_ring_rate<R: Pes, P: Pes>(
 #[test]
 fn a_path_leaves_the_mirror_line_where_it_is_unstable() {
     let beta = 6.0;
-    let mut pair = mirrored(two_wells(), one_well(), beta);
+    let mut pair = mirrored(
+        Counting::new(two_wells(), Answer::Batch, Phase::Saddle),
+        Counting::new(one_well(), Answer::Batch, Phase::Saddle),
+        beta,
+    );
     let seed = on_the_line(beta);
     let options = LobattoSurrogateOptions::default();
     let kept = lobatto_golden_rule_orbit(&mut pair, &seed, &options.base).unwrap();
@@ -110,11 +114,20 @@ fn a_path_leaves_the_mirror_line_where_it_is_unstable() {
         "{refused:?}"
     );
 
-    let order = 8;
+    let (order, mut along_the_path) = (8, 0);
+    let mut hessians = |pair: &mut DiabaticPair<_, _>, points: &[PathPoint]| {
+        along_the_path += points.len();
+        true_hessians(pair, points)
+    };
+    pair.reactant.calls = SurfaceCalls::default();
+    pair.product.calls = SurfaceCalls::default();
     let left =
-        lobatto_golden_rule_broken_orbit(&mut pair, &kept, &options, order, &mut true_hessians)
-            .unwrap();
-    assert_eq!(left.calls.hessians, 2 * (order + 1));
+        lobatto_golden_rule_broken_orbit(&mut pair, &kept, &options, order, &mut hessians).unwrap();
+    assert_eq!(along_the_path, 2 * (order + 1));
+    // The passes ask these surfaces for Hessians too, because they do not learn.
+    let mut asked = pair.reactant.calls;
+    asked += pair.product.calls;
+    assert_eq!(left.calls(), asked);
     assert_close("action", left.action, 2.553345135, 1e-7);
     assert_close("tau", left.tau(), 2.82567451, 1e-6);
     let side = left.hop()[1].signum();

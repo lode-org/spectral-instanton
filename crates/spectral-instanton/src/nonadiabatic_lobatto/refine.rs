@@ -36,6 +36,7 @@ use super::mesh::{
 };
 use super::newton::{find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions};
 use super::path_curvature::path_points;
+use super::LobattoGoldenOptions;
 use crate::error::{GoldenRefusal, SiError};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 
@@ -643,6 +644,21 @@ impl DiscreteAction for TubeAction<'_> {
             .then(|| self.mesh.rigid_basis(z, self.path.masses))
             .transpose()
     }
+}
+
+/// Error of `ln k` from the basis of a stored path with one element per panel.
+///
+/// The elements of the finer paths have the length that the determinant needs at
+/// degree 8. The basis may be another one than that of Lobatto elements.
+pub(crate) fn path_error(
+    path: &StoredPath<'_>,
+    coupling: &mut dyn FnMut(&[f64]) -> Result<f64, SiError>,
+) -> Result<f64, SiError> {
+    let durations = [0.5 * path.tau, 0.5 * (path.period - path.tau)];
+    let options = LobattoGoldenOptions::default();
+    let (masses, hessians, degree) = (path.masses, path.hessians, options.degree);
+    let sweep = SweepMesh::new([1; 2], durations, masses, hessians, degree, &options)?;
+    Tube::new(path)?.path_error(&sweep, sweep.parts, degree, coupling)
 }
 
 #[cfg(test)]

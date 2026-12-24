@@ -65,6 +65,8 @@ A path that is too coarse for such an estimate is refused with =GoldenRefusal::C
 
 The estimate was compared with closed forms for 448 random pairs of harmonic wells with one to three modes, $\beta\hbar\omega$ between 0.4 and 300 and the default elements. It covered every error. The median ratio of the estimate to the error was 1.0 and the largest 1.8, among the 180 pairs with an error above $10^{-9}$.
 
+=golden_rule_rate_single_rung= has the same estimate for its number of modes. =golden_rule_rate= compares several numbers of modes, or two degrees of the elements.
+
 ** Expensive surfaces
 For electronic-structure surfaces both steps have a version that needs few calls.
 

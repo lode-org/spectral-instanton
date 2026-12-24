@@ -263,6 +263,13 @@ The bound is not an Euler–Maclaurin estimate of an arbitrary function of
 multiple of the same remainder. A failed finer solve is an error, not a
 dropped term.
 
+`golden_rule_rate_single_rung` has one number of modes and no tail to certify.
+Its mode term is an estimate. The surfaces are expanded about the path from their
+values at the quadrature nodes, and the path is solved again on Lobatto elements
+of a high degree. A change \(\epsilon\) of \(\ln k\) gives the term
+\(|k|(\mathrm{e}^{\epsilon}-1)\). This takes no evaluation of a surface. Too few
+modes for such an estimate are `GoldenRefusal::CoarsePath`.
+
 With `SegmentBasis::Lobatto` the pair is solved at `degree` and at `degree + 2`,
 and the higher degree is returned. The bar is the sum of the differences between
 the two solves in the action, the curvature, the fluctuation factor, the reactant

@@ -5,10 +5,14 @@
 //! Matsubara product and completed by the sinh tail of the mean curvature,
 //! is the same ratio `hill_log_ratio` returns in hill.py.
 
+use rgmin::vecops::Acc;
 use rustfft::num_complex::Complex;
 
 use crate::error::{PrefactorRefusal, SiError};
-use crate::hill_band::{hill_core_determinant, HillCore, HillCoreDeterminant, HillSectorWork};
+use crate::hill_band::{
+    harmonic_error, hill_core_determinant, HillCore, HillCoreDeterminant, HillSectorWork,
+    FREQUENCY, UNIT,
+};
 use crate::linalg::{self, EPS};
 
 fn prefactor_invalid(detail: &'static str) -> SiError {
@@ -3227,7 +3231,8 @@ fn hill_section(
             "quadrature grid is too coarse for a Hill section",
         ));
     }
-    let (core, removed) = if let Some((coeff, k_count, masses)) = phase {
+    let frequency_sq = |k: usize| (2.0 * PI * k as f64 / beta).powi(2);
+    let (mut core, removed) = if let Some((coeff, k_count, masses)) = phase {
         if d != masses.len() {
             return Err(prefactor_invalid("analytic phase mode dimensions"));
         }
@@ -3246,22 +3251,28 @@ fn hill_section(
         let re: Vec<f64> = hat.iter().map(|z| z.re).collect();
         let im: Vec<f64> = hat.iter().map(|z| z.im).collect();
         let real = real_hill_matrix(&re, &im, nq, d, beta, modes, 2 * modes);
-        let (log_abs_det, negative, removed) =
-            linalg::primed_logabs(&real, d * (2 * modes + 1), n_remove)?;
+        let input = harmonic_error(hat, d * d) + FREQUENCY * frequency_sq(modes);
+        let primed = linalg::primed_determinant(&real, d * (2 * modes + 1), n_remove, input)?;
         let core = HillCoreDeterminant {
-            log_abs_det,
-            negative,
+            log_abs_det: primed.log_abs,
+            negative: primed.negative,
             dropped: 0.0,
+            rounding: primed.rounding,
             sectors: Vec::new(),
         };
-        (core, removed)
+        (core, primed.removed)
     };
-    let mut free = 0.0;
+    let (mut free, mut size) = (Acc::new(), 0.0);
     for k in 1..=modes {
-        let nu2 = (2.0 * PI * k as f64 / beta).powi(2);
-        free += 2.0 * nu2.ln();
+        let term = 2.0 * frequency_sq(k).ln();
+        free.add(term);
+        size += term.abs();
     }
-    free *= d as f64;
+    let free = free.value() * d as f64;
+    // The squares and their logarithms, then the few sums that lead from the
+    // two determinants to the rate.
+    core.rounding += d as f64 * (2.0 * modes as f64 * FREQUENCY + 3.0 * UNIT * size)
+        + 4.0 * UNIT * (free.abs() + core.log_abs_det.abs());
     Ok(HillSection {
         core,
         free,

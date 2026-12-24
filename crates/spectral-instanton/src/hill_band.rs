@@ -40,8 +40,49 @@
 //!
 //! The bound is part of the result and the widths are chosen so that it stays
 //! within the tolerance of the caller. When no choice saves work, or none
-//! meets the tolerance, the sector is factored as a dense matrix and nothing
-//! is dropped.
+//! meets the tolerance, every coupling is kept and nothing is dropped.
+//!
+//! # What rounding costs
+//!
+//! The factor of the high modes `H` and the Schur complement `S` of the rest
+//! come out as those of a matrix `A + E`. With `u` the unit roundoff, `s_a`
+//! the norm of row `a` of the factor, `p` panels of `w` columns and
+//! `m = p + w + 4`,
+//!
+//! ```text
+//! |E_ab| <= m u s_a s_b + p u |S_ab|
+//! ```
+//!
+//! (Higham, Theorem 10.3, for the products and subtractions of each entry).
+//! The frequencies add a relative error of the diagonal, and the transform
+//! that gave the `W_n` adds the matrix of a function of `tau` that is small in
+//! every point. The remainder is brought to entries of order one by a diagonal
+//! `D` and diagonalized, `D S D = Q Theta Q^T`. Then
+//!
+//! ```text
+//! (A + E)^-1 = [H^-1, 0; 0, 0] + sum_i y_i y_i^T / theta_i,
+//! y_i = [-H^-1 C; I] D q_i,
+//! ```
+//!
+//! with the couplings `C` between `H` and the rest. Each part of `E` obeys
+//! `|y_i^T E y_j| <= e_i e_j` with a number `e_i` that follows from `s`, the
+//! frequencies and the norms of the blocks of `y_i`. With `h` the same for the
+//! first term,
+//!
+//! ```text
+//! y = h + sum_i e_i^2 / |theta_i|
+//! ```
+//!
+//! bounds the trace and the Frobenius norm in the series above, so the change
+//! of `log|det|` is at most `y + y^2 / (2 (1 - y))` and no eigenvalue crosses
+//! zero while `y < 1`. That is part of the result too. At `y >= 1` rounding
+//! decides the sign of an eigenvalue, the count of negative directions is
+//! unknown, and the section is refused as [`SiError::UnresolvedMorse`].
+//!
+//! The largest term belongs to the softest eigenvalue, the separation of kink
+//! and antikink, which falls as `exp(-omega beta / 2)`. An error relative to
+//! the norm of the whole matrix would leave its sign open long before rounding
+//! does. The numbers `e_i` see the few low modes that its eigenvector holds.
 //!
 //! # Choice of method
 //!
@@ -58,21 +99,23 @@
 //! - E. V. Haynsworth, Linear Algebra Appl. 1, 73 (1968),
 //!   doi:10.1016/0024-3795(68)90050-5: the inertia of a partitioned matrix is
 //!   that of its leading block plus that of the Schur complement.
-//! - J. R. Bunch and L. Kaufman, Math. Comp. 31, 163 (1977),
-//!   doi:10.1090/S0025-5718-1977-0428694-0: the factorization of the dense
-//!   remainder.
 //! - B. Simon, Adv. Math. 24, 244 (1977), doi:10.1016/0001-8708(77)90057-3:
 //!   determinants of trace-class perturbations of the identity.
 //! - R. A. Horn and C. R. Johnson, Matrix Analysis, 2nd ed., Cambridge
 //!   University Press (2012), doi:10.1017/CBO9781139020411: the bounds of
 //!   Collatz and Wielandt on the largest eigenvalue of a nonnegative matrix.
+//! - N. J. Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed.,
+//!   SIAM (2002), doi:10.1137/1.9780898718027: the backward error of the
+//!   Cholesky factorization and of the fast Fourier transform.
 //! - G. V. Dunne, J. Phys. A 41, 304006 (2008),
 //!   doi:10.1088/1751-8113/41/30/304006: functional determinants from
 //!   initial-value problems.
 
-use std::f64::consts::{PI, SQRT_2};
+use std::f64::consts::{LN_2, PI, SQRT_2};
 
+use ndarray::{Array1, ArrayView1};
 use rgmin::banded::{elimination_flops, BandedOptions, BandedSymmetric};
+use rgmin::vecops::{axpy, dot_slice, nrm2_slice, Acc};
 use rgmin::{block_inverse_bounds, log_det_change, partitioned_inverse_bounds, CertificateError};
 use rustfft::num_complex::Complex;
 
@@ -80,9 +123,8 @@ use crate::error::SiError;
 use crate::linalg;
 
 /// Largest imaginary part, relative to the largest real one, of an even
-/// Hessian. Imaginary parts couple cosines to sines only, so they enter the
-/// determinant at second order: `1e-12` times the condition of a sector,
-/// squared.
+/// Hessian. The imaginary parts are its odd part in time. What is dropped of
+/// them is charged like rounding.
 const EVEN: f64 = 1e-12;
 
 /// Share of the log-determinant tolerance that dropped couplings may take.
@@ -94,8 +136,21 @@ const SHARE: f64 = 0.1;
 /// estimate. The rest is room for orbits where the two are further apart.
 const AIM: f64 = 0.2;
 
-/// Choices of the widths before the dense factorization takes over.
+/// Choices of the widths before every coupling is kept.
 const PASSES: usize = 3;
+
+/// Unit roundoff.
+pub(crate) const UNIT: f64 = 0.5 * f64::EPSILON;
+
+/// Relative rounding of the `nu_j^2` on the diagonal: `pi`, a product and a
+/// quotient for `nu_j`, all doubled by the square, the square itself and the
+/// sum with the mean Hessian.
+pub(crate) const FREQUENCY: f64 = 7.0 * UNIT;
+
+/// Smallest share of its diagonal that the lower bound on the eigenvalues of
+/// an eliminated mode keeps. A mode below it can hold an eigenvalue near zero,
+/// and those are resolved one by one in the remainder.
+const CLEAR: f64 = 1e-3;
 
 /// Log-determinant of the core with its kernel removed.
 #[derive(Debug, Clone)]
@@ -106,24 +161,39 @@ pub(crate) struct HillCoreDeterminant {
     pub negative: usize,
     /// Bound on the change of `log_abs_det` from the dropped couplings.
     pub dropped: f64,
+    /// Bound on the rounding error of `log_abs_det`.
+    pub rounding: f64,
     /// One entry per parity sector, cosines first, or a single one when the
     /// Hessian is not even in time.
     pub sectors: Vec<HillSectorWork>,
 }
 
+impl HillCoreDeterminant {
+    /// Bound on the error of `log_abs_det`. The part of the dropped couplings
+    /// takes the inverse as computed. What rounding does to that part is the
+    /// product of the two and is left out.
+    pub(crate) fn error(&self) -> f64 {
+        self.dropped + self.rounding
+    }
+}
+
 /// How one parity sector of the bordered Hill core was factored.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct HillSectorWork {
     /// Rows without the border.
     pub rows: usize,
-    /// Rows eliminated in the band. Zero for a dense factorization.
+    /// Rows eliminated in the band. Zero when every coupling was kept.
     pub eliminated: usize,
     /// Largest distance between two coupled modes that was kept.
     pub widest: usize,
     /// Floating-point operations of the factorization.
     pub flops: f64,
-    /// Bound on the change of the log-determinant from this sector.
+    /// Bound on the change of the log-determinant from the couplings that were
+    /// dropped in this sector.
     pub dropped: f64,
+    /// Bound on the rounding error of the log-determinant of this sector.
+    pub rounding: f64,
 }
 
 /// Fourier coefficients of the Hessian and the vectors of the border.
@@ -158,7 +228,8 @@ impl HillCore<'_> {
 }
 
 /// Factor the core with an error of at most a tenth of `tolerance` from
-/// dropped couplings.
+/// dropped couplings. The rounding error is bounded, and a core with an
+/// eigenvalue whose sign it decides is refused.
 pub(crate) fn hill_core_determinant(
     core: &HillCore<'_>,
     tolerance: f64,
@@ -175,23 +246,35 @@ pub(crate) fn hill_core_determinant(
         log_abs_det: 0.0,
         negative: 0,
         dropped: 0.0,
+        rounding: 0.0,
         sectors: Vec::with_capacity(sectors.len()),
     };
     for sector in &sectors {
         let gram = sector.gram_log_det()?;
-        let factored = match sector.banded(limit)? {
-            Some(factored) => factored,
-            None => sector.dense()?,
-        };
+        let factored = sector.factor(limit)?;
+        if let Some(open) = factored.open {
+            return Err(SiError::unresolved_morse(
+                total.negative + factored.negative.saturating_sub(sector.rank),
+                open.count,
+                open.rounding,
+                open.size,
+            ));
+        }
         let negative = factored
             .negative
             .checked_sub(sector.rank)
             .ok_or_else(|| SiError::runtime("an analytic kernel border has no negative partner"))?;
+        let before = total.log_abs_det;
         total.log_abs_det += factored.log_abs_det - gram;
         total.negative += negative;
         total.dropped += factored.work.dropped;
+        // Two sums, and a Gram matrix that is the identity up to rounding.
+        let pairs = (sector.rank * (sector.rank + 1)) as f64;
+        total.rounding += factored.work.rounding
+            + UNIT * (2.0 * pairs + factored.log_abs_det.abs() + before.abs());
         total.sectors.push(factored.work);
     }
+    total.rounding += UNIT * total.log_abs_det.abs();
     Ok(total)
 }
 
@@ -321,6 +404,9 @@ struct Harmonics {
     /// Imaginary parts, symmetrized. Empty when the sines are factored on
     /// their own.
     im: Vec<f64>,
+    /// Bound on the spectral norm of what rounding added to the Hessian, as a
+    /// function of `tau`, on its way to the coefficients and to the blocks.
+    rounding: f64,
     /// Smallest eigenvalue of `W_0`.
     floor: f64,
     /// Norms of the coupling a coefficient makes between two modes.
@@ -354,11 +440,14 @@ impl Harmonics {
         if re.iter().chain(&im).any(|v| !v.is_finite()) {
             return Err(SiError::value("Hill Fourier coefficients must be finite"));
         }
+        let mut rounding = harmonic_error(core.hat, cells);
         if separable && largest(&im) <= EVEN * largest(&re) {
+            rounding += total_norm(core.hat, cells, |z| z.im * z.im);
             im.clear();
         }
         let mut out = Self {
             d,
+            rounding,
             floor: 0.0,
             spectral: vec![0.0; count],
             nuclear: vec![0.0; count],
@@ -390,6 +479,33 @@ impl Harmonics {
     fn even(&self) -> bool {
         self.im.is_empty()
     }
+}
+
+/// Bound on the rounding error of the harmonics of a function on `nodes`
+/// points, as the largest value of the function of `tau` they add, relative to
+/// the largest value of the function itself.
+///
+/// Three roundings weigh a Hessian with the masses, three more make a block of
+/// the matrix from two coefficients. The transform adds a relative error that
+/// grows with the logarithm of the grid (Higham, Theorem 24.2, for the root
+/// mean square). `the_transform_stays_within_its_rounding` measures it for the
+/// grids of the tests, with prime factors up to 1009.
+pub(crate) fn harmonic_rounding(nodes: usize) -> f64 {
+    UNIT * (6.0 + 2.0 * (nodes.max(2) as f64).log2())
+}
+
+/// Bound on the spectral norm of what rounding has added to a Hessian by the
+/// time its coefficients `hat`, blocks of `cells` numbers, make the matrix.
+pub(crate) fn harmonic_error(hat: &[Complex<f64>], cells: usize) -> f64 {
+    harmonic_rounding(hat.len() / cells) * total_norm(hat, cells, Complex::norm_sqr)
+}
+
+/// Sum of the Frobenius norms of all harmonics, which is not below the largest
+/// norm that the function has along the orbit.
+fn total_norm(hat: &[Complex<f64>], cells: usize, square: fn(&Complex<f64>) -> f64) -> f64 {
+    hat.chunks_exact(cells)
+        .map(|block| block.iter().map(square).sum::<f64>().sqrt())
+        .sum()
 }
 
 /// Spectral, nuclear and Frobenius norm of a symmetric matrix.
@@ -435,9 +551,176 @@ enum Part {
 
 struct Factored {
     log_abs_det: f64,
-    /// Negative directions of the bordered matrix.
+    /// Negative directions of the bordered matrix. With `open` set, only those
+    /// that rounding cannot turn.
     negative: usize,
+    open: Option<Open>,
     work: HillSectorWork,
+}
+
+/// Eigenvalues whose sign rounding decides.
+#[derive(Clone, Copy)]
+struct Open {
+    count: usize,
+    /// Rounding error and size of the least certain one, as curvatures along
+    /// its vector.
+    rounding: f64,
+    size: f64,
+}
+
+/// A sector with its high modes eliminated.
+struct Reduced {
+    remainder: Remainder,
+    log_abs_det: f64,
+    negative: usize,
+    open: Option<Open>,
+    /// Bound on the rounding error of `log_abs_det`.
+    rounding: f64,
+    flops: f64,
+}
+
+/// An eigenvalue `theta` of the remainder and what rounding can add to it.
+struct Share {
+    theta: f64,
+    error: f64,
+    /// Squared norm of its vector over all modes.
+    whole: f64,
+}
+
+impl Share {
+    fn relative(&self) -> f64 {
+        self.error / self.theta.abs()
+    }
+}
+
+/// What rounding does to the log-determinant and to the count of negative
+/// directions.
+struct Rounding {
+    bound: f64,
+    negative: usize,
+    open: Option<Open>,
+}
+
+impl Rounding {
+    /// `block` is the part of the eliminated modes in the sum `y` of the
+    /// module documentation, `logarithms` the sum of the sizes of all
+    /// logarithms. Each of those and its sum are off by at most three units.
+    fn new(block: f64, shares: &[Share], logarithms: f64) -> Self {
+        let y = block + shares.iter().map(Share::relative).sum::<f64>();
+        let negative = shares.iter().filter(|share| share.theta < 0.0);
+        if y < 1.0 {
+            return Self {
+                bound: y + 0.5 * y * y / (1.0 - y) + 3.0 * UNIT * logarithms,
+                negative: negative.count(),
+                open: None,
+            };
+        }
+        // Vectors whose shares add up to less than one span a space on which
+        // the exact matrix is negative too.
+        let mut sure: Vec<f64> = negative.map(Share::relative).collect();
+        sure.sort_by(f64::total_cmp);
+        let mut sum = 0.0;
+        let negative = sure
+            .iter()
+            .take_while(|&&share| {
+                sum += share;
+                sum < 1.0
+            })
+            .count();
+        let undecided = |relative: f64| usize::from(!(relative < 1.0));
+        let mut open = Open {
+            count: undecided(block),
+            rounding: block,
+            size: 1.0,
+        };
+        let mut largest = block;
+        for share in shares {
+            let relative = share.relative();
+            open.count += undecided(relative);
+            // In this order NaN is the largest value.
+            if relative.total_cmp(&largest).is_gt() {
+                largest = relative;
+                open.rounding = share.error / share.whole;
+                open.size = share.theta.abs() / share.whole;
+            }
+        }
+        open.count = open.count.max(1);
+        Self {
+            bound: f64::INFINITY,
+            negative,
+            open: Some(open),
+        }
+    }
+}
+
+/// Spectrum of the Schur complement `S`, scaled to entries of order one by
+/// powers of two on the diagonal of `D`.
+struct Remainder {
+    order: usize,
+    /// Eigenvalues `theta` of `D S D`, ascending.
+    values: Vec<f64>,
+    /// `D q` for each unit eigenvector `q`, one row each.
+    vectors: Vec<f64>,
+    log_abs_det: f64,
+    /// Sum of the sizes of the logarithms in `log_abs_det`.
+    logarithms: f64,
+    /// Bound on `|q_i^T F q_j|` for the error `F` of the scaled matrix.
+    rounding: f64,
+}
+
+impl Remainder {
+    /// `powers` holds the exponents of `D`. The entries of `schur` are the
+    /// results of `panels` subtractions.
+    fn new(mut schur: Vec<f64>, powers: &[i32], panels: usize) -> Result<Self, SiError> {
+        let order = powers.len();
+        let scale: Vec<f64> = powers.iter().map(|&k| 2.0_f64.powi(k)).collect();
+        let (mut largest, mut widest) = (0.0_f64, 0.0_f64);
+        for (line, &row) in schur.chunks_exact_mut(order.max(1)).zip(&scale) {
+            let mut sum = 0.0;
+            for (entry, &column) in line.iter_mut().zip(&scale) {
+                *entry *= row * column;
+                largest = largest.max(entry.abs());
+                sum += entry.abs();
+            }
+            widest = widest.max(sum);
+        }
+        let (values, columns) = linalg::eigh(&schur, order)?;
+        let mut vectors = vec![0.0; order * order];
+        for (row, line) in columns.chunks_exact(order.max(1)).enumerate() {
+            for (k, &entry) in line.iter().enumerate() {
+                vectors[k * order + row] = scale[row] * entry;
+            }
+        }
+        let scaled = -2.0 * powers.iter().map(|&k| f64::from(k)).sum::<f64>() * LN_2;
+        let (mut sum, mut logarithms) = (Acc::from_value(scaled), scaled.abs());
+        for value in &values {
+            let term = value.abs().ln();
+            sum.add(term);
+            logarithms += term.abs();
+        }
+        Ok(Self {
+            order,
+            values,
+            vectors,
+            log_abs_det: sum.value(),
+            logarithms,
+            rounding: rgsaddle::eigensolve::relative_zero_tolerance(largest, order)
+                + panels as f64 * UNIT * widest,
+        })
+    }
+
+    /// The inverse of `S`, row-major.
+    fn inverse(&self) -> Vec<f64> {
+        (0..self.order)
+            .flat_map(|row| {
+                let mut line = Array1::zeros(self.order);
+                for (vector, value) in self.vectors.chunks_exact(self.order).zip(&self.values) {
+                    axpy(vector[row] / value, ArrayView1::from(vector), &mut line);
+                }
+                line
+            })
+            .collect()
+    }
 }
 
 /// The rows of one parity, or of both, highest mode first.
@@ -594,7 +877,7 @@ impl<'a> Sector<'a> {
         let mut gram = vec![0.0; self.rank * self.rank];
         for (a, left) in self.border.chunks_exact(rows).enumerate() {
             for (b, right) in self.border.chunks_exact(rows).enumerate() {
-                gram[a * self.rank + b] = left.iter().zip(right).map(|(x, y)| x * y).sum();
+                gram[a * self.rank + b] = dot_slice(left, right);
             }
         }
         linalg::lu_logabs(&gram, self.rank)
@@ -630,21 +913,38 @@ impl<'a> Sector<'a> {
         a
     }
 
-    /// Factor the bordered sector as a dense matrix.
-    fn dense(&self) -> Result<Factored, SiError> {
-        let rows = self.rows();
-        let order = rows + self.rank;
-        let (log_abs_det, negative) =
-            linalg::ldl_logabs_inertia_in_place(&mut self.bordered(), order, 0.0)?;
+    /// Diagonal entries of the rows of a mode.
+    fn diagonal(&self, mode: usize) -> Vec<f64> {
+        let size = self.rows_of(mode);
+        let mut block = vec![0.0; size * size];
+        self.block(mode, mode, &mut block);
+        block.into_iter().step_by(size + 1).collect()
+    }
+
+    /// `log|det|` and the negative directions of the bordered sector. Dropped
+    /// couplings change the logarithm by at most `limit`.
+    fn factor(&self, limit: f64) -> Result<Factored, SiError> {
+        let core = self.lowest_dominated();
+        if let Some(core) = core {
+            if let Some(factored) = self.banded(core, limit)? {
+                return Ok(factored);
+            }
+        }
+        // Without a mode whose diagonal outweighs its couplings nothing is
+        // eliminated, and every eigenvalue is resolved.
+        let kept = vec![self.first; self.top + 1];
+        let reduced = self.reduce(core.unwrap_or(self.top + 1), &kept)?;
         Ok(Factored {
-            log_abs_det,
-            negative,
+            log_abs_det: reduced.log_abs_det,
+            negative: reduced.negative,
+            open: reduced.open,
             work: HillSectorWork {
-                rows,
+                rows: self.rows(),
                 eliminated: 0,
                 widest: self.top - self.first,
-                flops: dense_flops(order),
+                flops: reduced.flops,
                 dropped: 0.0,
+                rounding: reduced.rounding,
             },
         })
     }
@@ -661,25 +961,33 @@ impl<'a> Sector<'a> {
 
     /// Lowest mode from which on the diagonal outweighs the couplings: with
     /// both scaled to a unit diagonal, the largest eigenvalue of the norms of
-    /// the couplings is at most one half.
+    /// the couplings is at most one half. Fewer modes have fewer couplings, so
+    /// every higher mode has the property too.
     fn lowest_dominated(&self) -> Option<usize> {
-        (self.first..=self.top).find(|&core| self.dominated(core))
+        let (mut low, mut high) = (self.first, self.top + 1);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.dominated(middle) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        (high <= self.top).then_some(high)
     }
 
     fn dominated(&self, core: usize) -> bool {
-        let scale: Vec<f64> = (core..=self.top)
-            .map(|mode| self.floor(mode))
-            .map(|floor| {
-                if floor > 0.0 {
-                    floor.sqrt().recip()
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        if scale.contains(&0.0) {
+        let clear = |mode: usize| {
+            let size = self.frequency(mode).powi(2) + self.harmonics.spectral[0];
+            let floor = self.floor(mode);
+            floor > 0.0 && floor >= CLEAR * size
+        };
+        if !(core..=self.top).all(clear) {
             return false;
         }
+        let scale: Vec<f64> = (core..=self.top)
+            .map(|mode| self.floor(mode).sqrt().recip())
+            .collect();
         // For a nonnegative matrix Y and a positive vector x the largest
         // eigenvalue lies between the extremes of (Y x)_i / x_i (Collatz and
         // Wielandt). A few steps of the power method close that interval.
@@ -742,18 +1050,16 @@ impl<'a> Sector<'a> {
         lowest
     }
 
-    /// Eliminate the high modes in a band. `None` when the dense
-    /// factorization is cheaper or the bound cannot be met.
-    fn banded(&self, limit: f64) -> Result<Option<Factored>, SiError> {
+    /// Eliminate the high modes in a band. `None` when it is cheaper to keep
+    /// every coupling, when no choice of the widths meets `limit`, and when
+    /// rounding leaves a sign open, which only the full matrix can report.
+    fn banded(&self, core: usize, limit: f64) -> Result<Option<Factored>, SiError> {
         let modes = (self.top + 1 - self.first) as f64;
         let certificate = 4.0 * modes.powi(3);
-        let dense = dense_flops(self.rows() + self.rank);
-        if certificate >= dense {
+        let whole = dense_flops(self.rows() + self.rank);
+        if certificate >= whole {
             return Ok(None);
         }
-        let Some(core) = self.lowest_dominated() else {
-            return Ok(None);
-        };
         // A mode below the core has about the inverse of the free operator.
         // The constant mode has none and counts as half a step.
         let half = 0.5 * self.frequency(1);
@@ -769,39 +1075,32 @@ impl<'a> Sector<'a> {
         let mut aim = AIM * limit;
         for _ in 0..PASSES {
             let kept = self.kept(&scale, core, aim);
-            let reach = self.reach(&kept, core);
-            let leading = self.end(core);
-            let remainder = self.rows() - leading + self.rank;
-            let flops = elimination_flops(&reach, self.rank, leading) + dense_flops(remainder);
-            if flops + certificate >= dense {
+            let leading = self.leading(core);
+            // Both routes resolve the same remainder.
+            let remainder = dense_flops(self.rows() - leading + self.rank);
+            let band = elimination_flops(&self.reach(&kept, core), self.rank, leading);
+            if band + remainder + certificate >= whole {
                 return Ok(None);
             }
-            let factored = self
-                .assemble(&kept, &reach)?
-                .log_det(leading)
-                .map_err(|e| SiError::runtime(format!("banded Hill elimination: {e}")))?;
-            if factored.ambiguous > 0 {
+            let reduced = self.reduce(core, &kept)?;
+            if reduced.open.is_some() {
                 return Ok(None);
             }
-            let remainder = match &factored.remaining {
-                Some(remaining) => remaining
-                    .inverse()
-                    .map_err(|e| SiError::runtime(format!("banded Hill remainder: {e}")))?,
-                None => Vec::new(),
-            };
-            let inverse = self.inverse_norms(core, &kept, &remainder)?;
+            let inverse = self.inverse_norms(core, &kept, &reduced.remainder.inverse())?;
             match self.change(&kept, &inverse) {
                 Ok(change) if change <= limit => {
                     let widest = (self.first..=self.top).map(|j| j - kept[j].max(self.first));
                     return Ok(Some(Factored {
-                        log_abs_det: factored.log_abs_det,
-                        negative: factored.negative,
+                        log_abs_det: reduced.log_abs_det,
+                        negative: reduced.negative,
+                        open: None,
                         work: HillSectorWork {
                             rows: self.rows(),
                             eliminated: leading,
                             widest: widest.max().unwrap_or(0),
-                            flops: flops + certificate,
+                            flops: reduced.flops + certificate,
                             dropped: change,
+                            rounding: reduced.rounding,
                         },
                     }));
                 }
@@ -816,6 +1115,182 @@ impl<'a> Sector<'a> {
             aim *= 0.1;
         }
         Ok(None)
+    }
+
+    /// Rows of the modes from `core` on.
+    fn leading(&self, core: usize) -> usize {
+        if core > self.top {
+            0
+        } else {
+            self.end(core)
+        }
+    }
+
+    /// Eliminate the modes from `core` on, with the couplings in `kept`, and
+    /// resolve the eigenvalues of what is left.
+    fn reduce(&self, core: usize, kept: &[usize]) -> Result<Reduced, SiError> {
+        let leading = self.leading(core);
+        let reach = self.reach(kept, core);
+        let eliminated = self
+            .assemble(kept, &reach)?
+            .eliminate(leading)
+            .map_err(|e| SiError::runtime(format!("Hill elimination: {e}")))?;
+        let order = eliminated.order;
+        let below = || (self.first..core).rev();
+
+        // An entry is the result of at most `panels` products, each of `panel`
+        // terms. Inside a panel the products have one term. The block of the
+        // border is one product over all eliminated rows.
+        let panel = BandedOptions::default().panel;
+        let panels = leading.div_ceil(panel);
+        let depth = (panel + panels + 4) as f64;
+        let corner = (leading as f64 / depth).max(1.0);
+
+        // Norms of the rows of the factor, from what they took off the
+        // diagonal.
+        let mut factor: Vec<f64> = below().flat_map(|mode| self.diagonal(mode)).collect();
+        let modes = factor.len();
+        factor.resize(order, 0.0);
+        for (row, entry) in factor.iter_mut().enumerate() {
+            let weight = if row < modes { 1.0 } else { corner };
+            let taken = *entry - eliminated.schur[row * (order + 1)];
+            *entry = (weight * taken.max(0.0)).sqrt();
+        }
+
+        // The rows of a mode get entries of order one. A kernel vector is
+        // scaled against the lowest mode.
+        let power = |mode: usize| {
+            let size = self.frequency(mode.max(1)).powi(2) + self.harmonics.spectral[0];
+            -(0.5 * size.log2()).round() as i32
+        };
+        let mut powers: Vec<i32> = below()
+            .flat_map(|mode| std::iter::repeat_n(power(mode), self.rows_of(mode)))
+            .collect();
+        powers.resize(order, -power(self.first));
+        let remainder = Remainder::new(eliminated.schur, &powers, panels)?;
+
+        let mut log_abs_det = Acc::from_value(eliminated.log_det);
+        log_abs_det.add(remainder.log_abs_det);
+        let rounding = self.rounding(core, &factor, depth * UNIT, &remainder)?;
+        let high = (self.top + 1 - core) as f64;
+        let rest = (core - self.first + self.rank) as f64;
+        Ok(Reduced {
+            log_abs_det: log_abs_det.value(),
+            negative: rounding.negative,
+            open: rounding.open,
+            rounding: rounding.bound,
+            flops: elimination_flops(&reach, self.rank, leading)
+                + 9.0 * (order as f64).powi(3)
+                + high.powi(3) / 3.0
+                + 2.0 * high.powi(2) * rest,
+            remainder,
+        })
+    }
+
+    /// Bound on the rounding error of the log-determinant, as derived in the
+    /// module documentation. `factor` holds the norms of the rows of the
+    /// factor below the eliminated block, `steps` the relative error of its
+    /// products.
+    fn rounding(
+        &self,
+        core: usize,
+        factor: &[f64],
+        steps: f64,
+        remainder: &Remainder,
+    ) -> Result<Rounding, SiError> {
+        let harmonics = self.harmonics;
+        let above = || (core..=self.top).rev();
+        let below = || (self.first..core).rev();
+        let high = self.top + 1 - core;
+        let square = |mode: usize| self.frequency(mode).powi(2);
+        let floors: Vec<f64> = above().map(|mode| self.floor(mode)).collect();
+        let traces: Vec<f64> = above()
+            .map(|mode| self.diagonal(mode).iter().sum())
+            .collect();
+
+        // The eliminated block. Its diagonal outweighs its couplings, so the
+        // inverse of a mode is at most twice that of its own block.
+        let (mut block, mut reach) = (0.0, 0.0);
+        let mut logarithms = remainder.logarithms;
+        for ((mode, floor), trace) in above().zip(&floors).zip(&traces) {
+            let rows = self.rows_of(mode) as f64;
+            block += 2.0 * rows / floor * (harmonics.rounding + FREQUENCY * square(mode));
+            reach += (2.0 * trace / floor).sqrt();
+            logarithms += rows * (0.5 * floor).ln().abs().max(trace.ln().abs());
+        }
+        block += steps * (self.width() as f64).sqrt() * reach * reach;
+
+        // Norms of `H^-1 C`, one row for each mode and each kernel vector of
+        // the remainder. The inverse of the matrix of the norms bounds the
+        // norms of the inverse.
+        let mut norms = vec![0.0; high * high];
+        for ((line, row), floor) in norms
+            .chunks_exact_mut(high.max(1))
+            .zip(above())
+            .zip(&floors)
+        {
+            for (entry, column) in line.iter_mut().zip(above()) {
+                *entry = if row == column {
+                    *floor
+                } else {
+                    -coupling(&harmonics.spectral, row, column)
+                };
+            }
+        }
+        let norms = linalg::factor_positive_definite(&norms, high)?;
+        let mut solved = Vec::with_capacity(high * (core - self.first + self.rank));
+        for column in below() {
+            let source: Vec<f64> = above()
+                .map(|mode| coupling(&harmonics.spectral, mode, column))
+                .collect();
+            solved.extend(linalg::solve_positive_definite(&norms, &source)?);
+        }
+        for vector in self.border.chunks_exact(self.rows()) {
+            let source: Vec<f64> = above()
+                .map(|mode| nrm2_slice(&vector[self.start(mode)..self.end(mode)]))
+                .collect();
+            solved.extend(linalg::solve_positive_definite(&norms, &source)?);
+        }
+
+        let offset = self.leading(core);
+        let mut shares = Vec::with_capacity(remainder.order);
+        for (vector, theta) in remainder
+            .vectors
+            .chunks_exact(remainder.order.max(1))
+            .zip(&remainder.values)
+        {
+            let (modes, border) = vector.split_at(self.rows() - offset);
+            let low: Vec<f64> = below()
+                .map(|mode| nrm2_slice(&modes[self.start(mode) - offset..self.end(mode) - offset]))
+                .collect();
+            let mut top = Array1::zeros(high);
+            let sizes = low.iter().copied().chain(border.iter().map(|v| v.abs()));
+            for (line, size) in solved.chunks_exact(high.max(1)).zip(sizes) {
+                axpy(size, ArrayView1::from(line), &mut top);
+            }
+            let (mut whole, mut kinetic) = (0.0, 0.0);
+            for (mode, size) in above().zip(&top).chain(below().zip(&low)) {
+                whole += size * size;
+                kinetic += square(mode) * size * size;
+            }
+            let mut products = 0.0;
+            for (size, trace) in top.iter().zip(&traces) {
+                products += size * trace.sqrt();
+            }
+            for (entry, row) in vector.iter().zip(factor) {
+                products += entry.abs() * row;
+            }
+            let error = harmonics.rounding * whole
+                + FREQUENCY * kinetic
+                + steps * products * products
+                + remainder.rounding;
+            shares.push(Share {
+                theta: *theta,
+                error,
+                whole,
+            });
+        }
+        Ok(Rounding::new(block, &shares, logarithms))
     }
 
     /// End of each row of the envelope.
@@ -965,9 +1440,11 @@ fn dense_flops(order: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use ndarray::{Array2, ArrayView2};
+    use twofloat::TwoFloat;
 
     use super::*;
-    use crate::hill::{orthonormalize_kernel, positive_exterior_green_sum, real_hill_matrix};
+    use crate::hill::{fft_axis0, orthonormalize_kernel, positive_exterior_green_sum, real_hill_matrix};
+    use crate::sector_det::log_abs_det_precise;
 
     /// Frequencies are the integers.
     const BETA: f64 = 2.0 * PI;
@@ -1024,7 +1501,47 @@ mod tests {
         rank: usize,
     }
 
+    /// The axes `I - 2 u u^T` of a random reflection, one per column, and the
+    /// matrix with the curvatures `mean` along them.
+    fn turned(rng: &mut Lcg, mean: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let d = mean.len();
+        let mut u: Vec<f64> = (0..d).map(|_| rng.next()).collect();
+        let norm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+        u.iter_mut().for_each(|x| *x /= norm);
+        let axis = |i: usize, k: usize| f64::from(u8::from(i == k)) - 2.0 * u[i] * u[k];
+        let cells = |entry: &dyn Fn(usize, usize) -> f64| -> Vec<f64> {
+            (0..d * d).map(|cell| entry(cell / d, cell % d)).collect()
+        };
+        (
+            cells(&axis),
+            cells(&|i, j| (0..d).map(|k| axis(i, k) * mean[k] * axis(j, k)).sum()),
+        )
+    }
+
     impl Case {
+        /// A Hessian without time dependence, with the curvatures `mean` along
+        /// random axes. The kernel vector is `sin tau` along the first axis.
+        fn constant(rng: &mut Lcg, mean: &[f64], modes: usize) -> Self {
+            let (d, nq) = (mean.len(), 4 * modes + 4);
+            let (axes, matrix) = turned(rng, mean);
+            let mut hat = vec![Complex::new(0.0, 0.0); nq * d * d];
+            for (entry, value) in hat.iter_mut().zip(&matrix) {
+                entry.re = *value;
+            }
+            let mut kernel = vec![0.0; d * (2 * modes + 1)];
+            for (entry, line) in kernel[2 * d..3 * d].iter_mut().zip(axes.chunks_exact(d)) {
+                *entry = line[0];
+            }
+            Self {
+                hat,
+                nq,
+                d,
+                modes,
+                kernel,
+                rank: 1,
+            }
+        }
+
         /// Mean curvatures `mean` along random axes, harmonics that fall off
         /// as `decay^n` and random orthonormal kernel vectors.
         fn random(
@@ -1038,15 +1555,8 @@ mod tests {
             let d = mean.len();
             let (nq, cells) = (4 * modes + 4, d * d);
             let mut hat = vec![Complex::new(0.0, 0.0); nq * cells];
-            // The reflection I - 2 u u^T turns the axes.
-            let mut u: Vec<f64> = (0..d).map(|_| rng.next()).collect();
-            let norm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
-            u.iter_mut().for_each(|x| *x /= norm);
-            let axis = |i: usize, k: usize| f64::from(u8::from(i == k)) - 2.0 * u[i] * u[k];
-            for i in 0..d {
-                for j in 0..d {
-                    hat[i * d + j].re = (0..d).map(|k| axis(i, k) * mean[k] * axis(j, k)).sum();
-                }
+            for (entry, value) in hat.iter_mut().zip(&turned(rng, mean).1) {
+                entry.re = *value;
             }
             for n in 1..nq / 2 {
                 let size = decay.powi(n as i32);
@@ -1119,52 +1629,108 @@ mod tests {
             let im: Vec<f64> = self.hat.iter().map(|z| z.im).collect();
             real_hill_matrix(&re, &im, self.nq, self.d, BETA, self.modes, 2 * self.modes)
         }
+
+        /// The matrix with its border in doubled precision, from
+        /// `<W cos n tau> = re W_n` and `<W sin n tau> = -im W_n`.
+        fn bordered(&self) -> Vec<TwoFloat> {
+            // SQRT_2 and what it leaves out.
+            let root = TwoFloat::new_add(SQRT_2, -9.667293313452913e-17);
+            let (n, d) = (self.rows(), self.d);
+            let order = n + self.rank;
+            let harmonic = |mode: isize, row: usize, column: usize| {
+                let block = mode.rem_euclid(self.nq as isize) as usize * d * d;
+                let (a, b) = (
+                    self.hat[block + row * d + column],
+                    self.hat[block + column * d + row],
+                );
+                (
+                    TwoFloat::new_add(a.re, b.re) * 0.5,
+                    TwoFloat::new_add(a.im, b.im) * 0.5,
+                )
+            };
+            let mut a = vec![TwoFloat::from(0.0); order * order];
+            for row in 0..n {
+                let (j, row_sine) = mode_of(row / d);
+                for column in 0..n {
+                    let (l, column_sine) = mode_of(column / d);
+                    let (near, far) = (j as isize - l as isize, (j + l) as isize);
+                    let (near, far) = (
+                        harmonic(near, row % d, column % d),
+                        harmonic(far, row % d, column % d),
+                    );
+                    let value = match (row_sine, column_sine) {
+                        (false, false) => near.0 + far.0,
+                        (true, true) => near.0 - far.0,
+                        (false, true) => near.1 - far.1,
+                        (true, false) => -near.1 - far.1,
+                    };
+                    // The constant function is a cosine over sqrt(2).
+                    a[row * order + column] = match (j, l) {
+                        (0, 0) => value * 0.5,
+                        (0, _) | (_, 0) => value * 0.5 * root,
+                        _ => value,
+                    };
+                }
+                a[row * order + row] += (j * j) as f64;
+                for b in 0..self.rank {
+                    let value = TwoFloat::from(self.kernel[row * self.rank + b]);
+                    a[row * order + n + b] = value;
+                    a[(n + b) * order + row] = value;
+                }
+            }
+            a
+        }
     }
 
-    /// The same determinant from the spectrum of the projected matrix.
+    /// The same determinant from elimination in doubled precision.
     struct Reference {
-        log_abs_det: f64,
+        log_abs_det: TwoFloat,
         negative: usize,
-        /// Bound on the rounding error of either route: a relative error of
-        /// `n eps` in the entries of the matrix scaled to a unit diagonal, over
-        /// the `n` rows, times the condition number of that matrix.
-        rounding: f64,
     }
 
     fn reference(case: &Case) -> Reference {
-        let n = case.rows();
-        let m = n - case.rank;
-        let q = linalg::orthonormal_complement(&case.kernel, n, case.rank).expect("complement");
-        let q = Array2::from_shape_vec((n, m), q).expect("complement shape");
+        let (n, rank) = (case.rows(), case.rank);
         let matrix = case.matrix();
+        let bordered = case.bordered();
+        for (row, line) in bordered.chunks_exact(n + rank).take(n).enumerate() {
+            for (got, want) in line.iter().zip(&matrix[row * n..][..n]) {
+                let size = want.abs() + 1.0;
+                assert!((got.hi() - want).abs() <= 8.0 * UNIT * size, "{got} {want}");
+            }
+        }
+        let mut gram = vec![TwoFloat::from(0.0); rank * rank];
+        for vector in case.kernel.chunks_exact(rank.max(1)) {
+            for (line, &x) in gram.chunks_exact_mut(rank).zip(vector) {
+                for (entry, &y) in line.iter_mut().zip(vector) {
+                    *entry += TwoFloat::new_mul(x, y);
+                }
+            }
+        }
+        let log_abs_det = log_abs_det_precise(bordered, n + rank).expect("bordered matrix")
+            - log_abs_det_precise(gram, rank).expect("Gram matrix");
+
+        let m = n - rank;
+        let q = linalg::orthonormal_complement(&case.kernel, n, rank).expect("complement");
+        let q = Array2::from_shape_vec((n, m), q).expect("complement shape");
         let h = ArrayView2::from_shape((n, n), &matrix).expect("matrix shape");
-        let projected = q.t().dot(&h.dot(&q));
-        // A congruence keeps the inertia and shifts log|det| by its own.
-        let scale: Vec<f64> = projected.diag().iter().map(|v| v.abs().sqrt()).collect();
-        let scaled: Vec<f64> = projected
-            .indexed_iter()
-            .map(|((i, j), v)| v / (scale[i] * scale[j]))
-            .collect();
-        let eigen = linalg::eigvalsh_values(&scaled, m).expect("spectrum");
-        let sizes = || eigen.iter().map(|v| v.abs());
-        let condition = sizes().fold(0.0, f64::max) / sizes().fold(f64::INFINITY, f64::min);
+        let projected: Vec<f64> = q.t().dot(&h.dot(&q)).iter().copied().collect();
+        let eigen = linalg::eigvalsh_values(&projected, m).expect("spectrum");
         Reference {
-            log_abs_det: sizes().map(f64::ln).sum::<f64>()
-                + 2.0 * scale.iter().map(|v| v.ln()).sum::<f64>(),
+            log_abs_det,
             negative: eigen.iter().filter(|v| **v < 0.0).count(),
-            rounding: (m * m) as f64 * linalg::EPS * condition,
         }
     }
 
     /// Factor the core and return it with its distance from `want`.
     fn covered(case: &Case, want: &Reference, tolerance: f64) -> (HillCoreDeterminant, f64) {
         let got = hill_core_determinant(&case.core(), tolerance).expect("core determinant");
-        let error = (got.log_abs_det - want.log_abs_det).abs();
+        let error = (want.log_abs_det - got.log_abs_det).abs().hi();
         assert!(
-            error <= got.dropped + want.rounding,
-            "error {error:.3e} exceeds the bound {:.3e} and the rounding {:.3e}",
+            error <= got.error(),
+            "error {error:.3e} exceeds the bounds {:.3e} for the dropped couplings and {:.3e} \
+             for the rounding",
             got.dropped,
-            want.rounding
+            got.rounding
         );
         assert_eq!(got.negative, want.negative, "negative directions");
         assert!(
@@ -1268,7 +1834,7 @@ mod tests {
                         let reach = got.sectors.iter().map(|s| s.widest).max();
                         assert!(reach >= Some(widest), "a tighter tolerance kept less");
                         widest = reach.unwrap_or(0);
-                        measured += usize::from(error > 10.0 * want.rounding);
+                        measured += usize::from(error > got.rounding);
                     }
                 }
             }
@@ -1316,14 +1882,197 @@ mod tests {
             }
         }
         // Every factor is a product or a quotient or two away from its value.
+        let error = (got.log_abs_det - want).abs();
         assert!(
-            (got.log_abs_det - want).abs() <= 4.0 * linalg::EPS * size,
-            "{} against {want}",
-            got.log_abs_det
+            error <= (4.0 * linalg::EPS * size).min(got.rounding),
+            "{} against {want}, bound {:.3e}",
+            got.log_abs_det,
+            got.rounding
         );
         assert_eq!(got.negative, 1);
         assert_eq!(got.dropped, 0.0);
         assert!(got.sectors.iter().all(|s| s.eliminated > 0));
+    }
+
+    #[test]
+    fn the_rounding_covers_a_soft_eigenvalue() {
+        // On a circle of length 2 pi the first curvature leaves `soft` for the
+        // cosine and the sine of the lowest mode. The border removes the sine.
+        let mut rng = Lcg(31);
+        for modes in [12, 36] {
+            for soft in [1e-8, -1e-8, 1e-10, -1e-10, 1e-12, -1e-12] {
+                let mean = [-1.0 + soft, 0.3, 0.8, 2.0, 5.0, 20.0];
+                let case = Case::constant(&mut rng, &mean, modes);
+                let got = hill_core_determinant(&case.core(), 1e-7).expect("core determinant");
+                let mut want = Acc::from_value(f64::ln(soft.abs()));
+                for (axis, curvature) in mean.iter().enumerate() {
+                    want.add(curvature.abs().ln());
+                    for mode in 1..=modes {
+                        if (axis, mode) != (0, 1) {
+                            want.add(2.0 * ((mode * mode) as f64 + curvature).ln());
+                        }
+                    }
+                }
+                let error = (got.log_abs_det - want.value()).abs();
+                assert!(
+                    error <= got.rounding,
+                    "{modes} modes, {soft:e}: error {error:.3e}, bound {:.3e}",
+                    got.rounding
+                );
+                assert_eq!(got.negative, 1 + usize::from(soft < 0.0));
+                assert_eq!(got.dropped, 0.0);
+                println!(
+                    "modes {modes} soft {soft:e} error {error:.3e} bound {:.3e} in units {:.1}",
+                    got.rounding,
+                    got.rounding * soft.abs() / UNIT
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_sign_that_rounding_decides_is_refused() {
+        // The mode `cos tau` has no curvature here, and the constant one along
+        // the same axis is negative.
+        let mut rng = Lcg(29);
+        for modes in [12, 36] {
+            for _ in 0..12 {
+                let mean = [-1.0, 0.3, 0.8, 2.0, 5.0, 20.0];
+                let case = Case::constant(&mut rng, &mean, modes);
+                match hill_core_determinant(&case.core(), 1e-7) {
+                    Err(SiError::UnresolvedMorse {
+                        certified_negative: 1,
+                        unresolved: 1,
+                        tolerance,
+                        smallest_abs,
+                    }) => assert!(smallest_abs <= tolerance, "{smallest_abs:e} {tolerance:e}"),
+                    other => panic!("{modes} modes: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_signs_that_rounding_cannot_turn_are_counted() {
+        let share = |theta: f64, error: f64| Share {
+            theta,
+            error,
+            whole: 4.0,
+        };
+        let closed = Rounding::new(0.125, &[share(-2.0, 0.25), share(1.0, 0.25)], 0.0);
+        assert!(closed.open.is_none());
+        assert_eq!(closed.negative, 1);
+        assert_eq!(closed.bound, 0.5 + 0.5 * 0.25 / 0.5);
+        // Two of the three negative ones keep their sign together. The third
+        // could lose it, and none does so on its own.
+        let shares = [
+            share(-2.0, 0.25),
+            share(-1.0, 0.75),
+            share(-1.0, 0.5),
+            share(4.0, 0.5),
+        ];
+        let open = Rounding::new(0.0, &shares, 0.0);
+        assert_eq!(open.negative, 2);
+        assert!(open.bound.is_infinite());
+        let least = open.open.expect("an undecided sign");
+        assert_eq!((least.count, least.rounding, least.size), (1, 0.1875, 0.25));
+        // An eigenvalue of zero and one that is not a number have no sign.
+        let shares = [share(0.0, 0.25), share(-1.0, 0.25), share(f64::NAN, 0.25)];
+        let open = Rounding::new(0.0, &shares, 0.0);
+        assert_eq!(open.negative, 1);
+        assert_eq!(open.open.map(|open| open.count), Some(2));
+    }
+
+    /// `(a, b)` for the complex number `a + i b` in doubled precision.
+    type Pair = (TwoFloat, TwoFloat);
+
+    fn product(x: Pair, y: Pair) -> Pair {
+        (x.0 * y.0 - x.1 * y.1, x.0 * y.1 + x.1 * y.0)
+    }
+
+    /// `exp(-2 pi i / n)`.
+    fn root_of_unity(n: usize) -> Pair {
+        let start = Complex::from_polar(1.0, -2.0 * PI / n as f64);
+        let start = (TwoFloat::from(start.re), TwoFloat::from(start.im));
+        let mut power = (TwoFloat::from(1.0), TwoFloat::from(0.0));
+        for bit in (0..usize::BITS - n.leading_zeros()).rev() {
+            power = product(power, power);
+            if (n >> bit) & 1 == 1 {
+                power = product(power, start);
+            }
+        }
+        // One step of Newton's method for `z^n = 1` squares the error.
+        let defect = ((power.0 - 1.0) / n as f64, power.1 / n as f64);
+        let step = product(start, defect);
+        (start.0 - step.0, start.1 - step.1)
+    }
+
+    #[test]
+    fn the_transform_stays_within_its_rounding() {
+        let mut rng = Lcg(37);
+        for nodes in [52, 64, 97, 105, 243, 256, 509, 1000, 1009, 1024] {
+            // A smooth function, sampled and rounded.
+            let shape: Vec<(f64, f64)> = (0..12)
+                .map(|n| (rng.next() * 0.6_f64.powi(n), PI * rng.next()))
+                .collect();
+            let samples: Vec<f64> = (0..nodes)
+                .map(|node| {
+                    let tau = 2.0 * PI * node as f64 / nodes as f64;
+                    let term = |(n, (size, phase)): (usize, &(f64, f64))| {
+                        size * (n as f64 * tau + phase).cos()
+                    };
+                    shape.iter().enumerate().map(term).sum()
+                })
+                .collect();
+            let got = fft_axis0(&samples, nodes, 1).expect("transform");
+
+            // What the transform adds to each coefficient.
+            let root = root_of_unity(nodes);
+            let mut turn = (TwoFloat::from(1.0), TwoFloat::from(0.0));
+            let mut added = Vec::with_capacity(nodes);
+            for value in &got {
+                let mut sum = (TwoFloat::from(0.0), TwoFloat::from(0.0));
+                // Horner's scheme from the last sample on.
+                for &sample in samples.iter().rev() {
+                    sum = product(sum, turn);
+                    sum.0 += sample;
+                }
+                added.push(Complex::new(
+                    (TwoFloat::from(value.re) - sum.0 / nodes as f64).hi(),
+                    (TwoFloat::from(value.im) - sum.1 / nodes as f64).hi(),
+                ));
+                turn = product(turn, root);
+            }
+
+            // The largest value of the function of `tau` with these
+            // coefficients, from four points per node: between points a
+            // polynomial of degree `nodes / 2` is larger by at most
+            // `1 / cos(pi / 8)`.
+            let points = 4 * nodes;
+            let mut largest = 0.0_f64;
+            for point in 0..points {
+                let mut sum = 0.0;
+                for (n, value) in added.iter().enumerate() {
+                    let mode = if 2 * n > nodes { points + n - nodes } else { n };
+                    let angle = 2.0 * PI * ((mode * point) % points) as f64 / points as f64;
+                    sum += value.re * angle.cos() - value.im * angle.sin();
+                }
+                largest = largest.max(sum.abs());
+            }
+            largest /= (PI / 8.0).cos();
+            let size: f64 = got.iter().map(|value| value.norm()).sum();
+            // Six of the units belong to the masses and to the blocks.
+            let bound = (harmonic_rounding(nodes) - 6.0 * UNIT) * size;
+            println!(
+                "{nodes} nodes: {:.2} units of {:.2}",
+                largest / size / UNIT,
+                bound / size / UNIT
+            );
+            assert!(
+                largest > 0.0 && largest <= bound,
+                "{nodes} nodes: {largest:e}, {bound:e}"
+            );
+        }
     }
 
     #[test]

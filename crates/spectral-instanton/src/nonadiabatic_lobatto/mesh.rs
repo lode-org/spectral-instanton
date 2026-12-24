@@ -259,7 +259,7 @@ impl PanelMesh {
     }
 
     /// Signed length of one element of a panel, and its derivative by `tau`.
-    fn element_length(&self, z: &[f64], period: f64, alpha: usize) -> (f64, f64) {
+    pub fn element_length(&self, z: &[f64], period: f64, alpha: usize) -> (f64, f64) {
         let count = self.layout.elements[alpha] as f64;
         let rate = if alpha == 0 { 0.5 } else { -0.5 };
         (self.half_durations(z, period)[alpha] / count, rate / count)

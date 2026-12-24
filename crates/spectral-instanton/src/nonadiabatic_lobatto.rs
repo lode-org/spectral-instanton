@@ -39,6 +39,7 @@
 //! from the surfaces, from the fit of learning surfaces, or from a few true
 //! Hessians along the path, see [`Curvature`].
 
+mod broken;
 mod dense;
 mod dtn;
 mod mesh;
@@ -62,6 +63,7 @@ use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERA
 use partition::{log_unnormalized_rate, reactant_factor, ReactantFactor};
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 
+pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub use mesh::SurfaceCalls;
 pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantCheck, ReactantWell};
@@ -180,8 +182,9 @@ pub struct LobattoSurrogateOptions {
     /// Largest change of a coordinate in one pass. It keeps the path near the
     /// data while the fit has few of them.
     pub max_pass_coord_step: f64,
-    /// A pass has stalled when the residual stays above this fraction of the
-    /// best one. Three stalled passes in a row end the passes.
+    /// A pass has stalled when its residual is above this fraction of the smaller
+    /// one of the two passes before it. Three stalled passes in a row end the
+    /// passes.
     pub stall_ratio: f64,
     /// Newton iterations with the gradients of the true surfaces after the
     /// passes, if these have not converged. Zero turns them off.
@@ -330,6 +333,18 @@ impl LobattoGoldenOrbit {
             .zip(self.samples[alpha].x.chunks_exact(self.mesh.layout.dim))
             .map(|(time, x)| (time, x.to_vec()))
             .collect()
+    }
+
+    /// Standard error of the action when the surface energies at the quadrature nodes
+    /// have independent errors with the standard deviation `energy_error`.
+    pub fn action_error(&self, energy_error: f64) -> f64 {
+        let square = |alpha: usize| -> f64 {
+            let (length, _) = self.mesh.element_length(&self.dofs, self.period, alpha);
+            let weights = &self.mesh.element.weights;
+            let element: f64 = weights.iter().map(|w| (length * w).powi(2)).sum();
+            self.mesh.layout.elements[alpha] as f64 * element
+        };
+        energy_error * (square(0) + square(1)).sqrt()
     }
 
     /// Orbit of a converged path, or the refusal of one that is not.
@@ -488,6 +503,40 @@ fn limit_pass(from: &[f64], to: &mut [f64], reach: f64, period: f64, min_split: 
     }
 }
 
+/// Counts the passes in a row that do not lower the residual.
+///
+/// A pass is measured by the smaller residual of the two passes before it, so a
+/// residual that goes up and down does not count as falling. The best residual
+/// of all passes is no measure. A path can come close to the true one while the
+/// fit around it is still wrong, and the next passes then start higher and fall.
+struct Stall {
+    ratio: f64,
+    /// Residuals of the last two passes, the later one second.
+    last: [f64; 2],
+    passes: usize,
+}
+
+impl Stall {
+    /// `residual` is the one of the path before the first pass.
+    fn new(ratio: f64, residual: f64) -> Self {
+        Self {
+            ratio,
+            last: [residual; 2],
+            passes: 0,
+        }
+    }
+
+    fn record(&mut self, residual: f64) {
+        let [before, previous] = self.last;
+        self.passes = if residual <= self.ratio * previous.min(before) {
+            0
+        } else {
+            self.passes + 1
+        };
+        self.last = [previous, residual];
+    }
+}
+
 /// Stationary path of the true surfaces found on surfaces that learn.
 ///
 /// Every pass solves the path on the fit in [`Phase::Surrogate`], without a call
@@ -527,15 +576,29 @@ fn surrogate_orbit<R: Pes, P: Pes>(
     if let Some(curvature) = &options.initial_curvature {
         curvature.require_dimension(mesh.layout.dim)?;
     }
+    let z = mesh.seed(seed, pair.period, base.min_split)?;
+    surrogate_orbit_from(pair, mesh, z, options, hessians, SurfaceCalls::default())
+}
+
+/// Passes that start at the path coordinates `z`. `calls` are the evaluations of the
+/// surfaces before them.
+fn surrogate_orbit_from<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    mesh: PanelMesh,
+    mut z: Vec<f64>,
+    options: &LobattoSurrogateOptions,
+    hessians: Option<&mut PathHessians<'_, R, P>>,
+    calls: SurfaceCalls,
+) -> Result<LobattoGoldenOrbit, SiError> {
+    let base = &options.base;
     let period = pair.period;
-    let mut z = mesh.seed(seed, period, base.min_split)?;
     let sampled;
     let mut action = LobattoAction {
         pair,
         mesh: &mesh,
         free_cartesian: base.free_cartesian,
         curvature: Curvature::Surface,
-        calls: SurfaceCalls::default(),
+        calls,
     };
     let direct = base.newton();
     let measure = NewtonOptions {
@@ -552,8 +615,9 @@ fn surrogate_orbit<R: Pes, P: Pes>(
     set_phase(action.pair, Phase::Orbit);
     let mut best = find_stationary_path(&mut action, &mut z, None, &measure)?;
     let mut reach = options.max_pass_coord_step;
-    let (mut passes, mut stalled) = (0, 0);
-    while !best.converged() && passes < options.max_surrogate_passes && stalled < 3 {
+    let mut stall = Stall::new(options.stall_ratio, best.residual);
+    let mut passes = 0;
+    while !best.converged() && passes < options.max_surrogate_passes && stall.passes < 3 {
         set_phase(action.pair, Phase::Surrogate);
         let mut next = z.clone();
         let solved = find_stationary_path(&mut action, &mut next, None, &fit);
@@ -576,11 +640,7 @@ fn surrogate_orbit<R: Pes, P: Pes>(
                 action.calls.gradients,
             );
         }
-        stalled = if trial.residual <= options.stall_ratio * best.residual {
-            0
-        } else {
-            stalled + 1
-        };
+        stall.record(trial.residual);
         if trial.residual < best.residual {
             (best, z) = (trial, next);
             reach = (1.5 * reach).min(options.max_pass_coord_step);

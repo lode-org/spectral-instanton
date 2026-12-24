@@ -77,7 +77,8 @@ pub struct Resources {
 #[derive(Debug)]
 pub struct Orca {
     pub program: PathBuf,
-    /// Directories of the calculations. The one of a failed calculation stays.
+    /// Directories of the calculations. A directory stays when its calculation
+    /// failed or its result could not be kept.
     pub scratch: PathBuf,
     /// Results by geometry.
     pub cache: PathBuf,
@@ -234,7 +235,8 @@ impl OrcaSurface {
         text + "*\n"
     }
 
-    fn calculate(&self, task: Task, x: &[f64]) -> Result<OrcaPoint, SiError> {
+    /// Runs ORCA in a new directory, which comes back with the result.
+    fn calculate(&self, task: Task, x: &[f64]) -> Result<(OrcaPoint, PathBuf), SiError> {
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         let run = format!("{}_{}_{serial}", self.name, std::process::id());
@@ -280,8 +282,7 @@ impl OrcaSurface {
                 result.display()
             )));
         }
-        fs::remove_dir_all(&directory).map_err(|error| failure(&directory, error))?;
-        Ok(point)
+        Ok((point, directory))
     }
 
     /// Result from the cache, or from ORCA when it is not there.
@@ -294,9 +295,10 @@ impl OrcaSurface {
         if let Some(point) = kept {
             return Ok(point);
         }
-        let point = self.calculate(task, x)?;
+        let (point, directory) = self.calculate(task, x)?;
         let bytes = serde_json::to_vec(&point).map_err(|error| failure(&file, error))?;
         write_atomic(&file, &bytes).map_err(|error| failure(&file, error))?;
+        fs::remove_dir_all(&directory).map_err(|error| failure(&directory, error))?;
         Ok(point)
     }
 
@@ -883,6 +885,11 @@ mod tests {
         let elsewhere: Vec<f64> = x.iter().map(|value| 1.1 * value).collect();
         assert!(evaluate(&[(&state, &elsewhere)], Task::Gradient).is_err());
         assert_eq!((runs(), state.calls().gradients), (2, 1));
+
+        // Nor is a good answer lost that the cache cannot take.
+        fs::remove_dir_all(root.join("cache")).unwrap();
+        assert!(evaluate(&[(&state, &x)], Task::Gradient).is_err());
+        assert_eq!(runs(), 3);
         fs::remove_dir_all(&root).unwrap();
     }
 }

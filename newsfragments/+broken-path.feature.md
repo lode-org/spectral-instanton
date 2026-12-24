@@ -1,0 +1,1 @@
+`lobatto_golden_rule_broken_orbit` finds the path of lower action beside a path that is refused for an unstable even fluctuation, for example one that has to leave a mirror plane of both surfaces. Its start is a displacement along that fluctuation. Whether the two paths are separate is for the caller to decide: the harmonic rate of the new path has no limit where they merge.

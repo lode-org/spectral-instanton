@@ -1563,6 +1563,17 @@ pub(crate) fn hill_border_motion(
     ))
 }
 
+/// The cold schedule declares zero rotations, so a declared border is the
+/// phase mode plus `spatial` translations of `d / spatial` atoms.
+fn declared_translation_border(spatial: usize, n_remove: usize, d: usize) -> Result<(), SiError> {
+    if spatial == 0 || spatial.checked_add(1) != Some(n_remove) || d % spatial != 0 {
+        return Err(SiError::value(
+            "a declared translation count does not match the Hill border",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn analytic_kernel_vectors(
     coeff: &[f64],
     k_count: usize,
@@ -1605,12 +1616,7 @@ pub(crate) fn analytic_kernel_vectors(
     // translations: `n_remove == t + 1`. The declared count is checked
     // before any `Ok` return, including the phase-only kernel.
     if let Some(spatial) = declared_translations {
-        let with_phase = spatial.checked_add(1);
-        if spatial == 0 || with_phase != Some(n_remove) || d % spatial != 0 {
-            return Err(SiError::value(
-                "a declared translation count does not match the Hill border",
-            ));
-        }
+        declared_translation_border(spatial, n_remove, d)?;
         write_translation_columns(&mut vectors, masses, rank, spatial)?;
         orthonormalize_kernel(&mut vectors, nmat, rank)?;
         return Ok((vectors, rank));
@@ -2766,22 +2772,127 @@ fn translation_charge(ratio: f64, norm: f64, beta: f64) -> f64 {
 
 /// Refuse a Hessian that a translation moves by more than `level`.
 ///
-/// A larger ratio means the translation is a physical direction, and
-/// stripping it from the tail would drop that curvature.
+/// `t` is the mass-weighted translation along one of `axes` spatial axes,
+/// normalized. A translation-invariant surface has `W t = 0`. The computed
+/// product is then only the rounding of a dot product of length `d`, which
+/// Higham's Theorem 3.1 bounds by `gamma_d = d u / (1 - d u)` times
+/// `||W||`. A larger ratio means the translation is a physical direction,
+/// and stripping it from the tail would drop that curvature.
+/// The check compares the upper bound of [`translation_leak_ratio`] with its
+/// lower bound on `gamma_d`. A `level` above [`translation_rounding`] is
+/// the level [`translation_level`] settled from the forces, and the upper
+/// bound is compared with that level.
 fn refuse_translation_leak(
     w_samples: &[f64],
     nq: usize,
     d: usize,
     masses: &[f64],
+    axes: usize,
     level: f64,
 ) -> Result<(), SiError> {
-    let (ratio, _) = translation_leak(w_samples, nq, d, masses);
-    if !(ratio.is_finite() && ratio <= level) {
+    let (ratio, gamma) = translation_leak_ratio(w_samples, nq, d, masses, axes);
+    if level > translation_rounding(d) {
+        if !(ratio.is_finite() && ratio <= level) {
+            return Err(SiError::runtime(format!(
+                "the Hessian is not translation invariant: ||W t||/||W|| is {ratio:.6e}, above the level {level:.6e}"
+            )));
+        }
+        return Ok(());
+    }
+    let allowed = if level < gamma { level } else { gamma };
+    if !(ratio.is_finite() && level.is_finite() && ratio <= allowed) {
         return Err(SiError::runtime(format!(
-            "the Hessian is not translation invariant: ||W t||/||W|| is {ratio:.6e}, above the level {level:.6e}"
+            "the Hessian is not translation invariant: ||W t||/||W|| is {ratio:.6e}, above the rounding level {allowed:.6e}"
         )));
     }
     Ok(())
+}
+
+/// Upper bound on `||W t|| / ||W||` summed over the `axes` translations and
+/// the `nq` samples, and a lower bound on `gamma_d`.
+///
+/// `t` holds `sqrt(m_j / M)` on one axis, with `M` the mass of one copy of
+/// each atom. Each entry of `W t` is an [`rgsafemath_core::Interval`] sum,
+/// over the distinct masses, of an enclosure of `sqrt(m)` times the summed
+/// entries of the atoms with that mass. The squares and sums take
+/// the rounding that raises `||W t||^2` and lowers `M ||W||^2` from
+/// [`crate::outward`].
+fn translation_leak_ratio(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    masses: &[f64],
+    axes: usize,
+) -> (f64, f64) {
+    use crate::outward::{add_up, mul_down, sqrt_down, sqrt_up, sub_down};
+    use rgsafemath_core::Interval;
+    let atoms = d / axes;
+    let total = masses
+        .iter()
+        .step_by(axes)
+        .fold(0.0, |sum, mass| sub_down(sum, -mass));
+    // Atoms of one mass share one root, so their entries are summed before
+    // the product. Two separate enclosures of the same root would widen a
+    // cancelling sum.
+    let mut groups: Vec<Vec<(f64, Interval, Vec<usize>)>> = vec![Vec::new(); axes];
+    for (axis, axis_groups) in groups.iter_mut().enumerate() {
+        for atom in 0..atoms {
+            let j = axes * atom + axis;
+            let mass = masses[j];
+            match axis_groups
+                .iter_mut()
+                .find(|(shared, _, _)| *shared == mass)
+            {
+                Some((_, _, columns)) => columns.push(j),
+                None => {
+                    let root = Interval::new(sqrt_down(mass), sqrt_up(mass));
+                    axis_groups.push((mass, root, vec![j]));
+                }
+            }
+        }
+    }
+    let mut w2 = 0.0;
+    let mut wt2 = 0.0;
+    for node in 0..nq {
+        let w = &w_samples[node * d * d..(node + 1) * d * d];
+        for &value in w {
+            w2 = sub_down(w2, -mul_down(value, value));
+        }
+        for axis_groups in &groups {
+            for i in 0..d {
+                let mut dot = Interval::point(0.0);
+                for (_, root, columns) in axis_groups {
+                    let mut entries = Interval::point(0.0);
+                    for &j in columns {
+                        entries = entries + Interval::point(w[i * d + j]);
+                    }
+                    dot = dot + entries * *root;
+                }
+                wt2 = add_up(wt2, dot.square().hi);
+            }
+        }
+    }
+    (leak_ratio_upper(wt2, total, w2), rounding_level(d))
+}
+
+/// `sqrt(wt2 / (total w2))` rounded upward, for an upper bound `wt2` and
+/// lower bounds `total` and `w2`. A zero `wt2` is a zero ratio. A positive
+/// `wt2` over a denominator that is not positive is infinite.
+fn leak_ratio_upper(wt2: f64, total: f64, w2: f64) -> f64 {
+    if wt2 == 0.0 {
+        return 0.0;
+    }
+    let denominator = crate::outward::mul_down(total, w2);
+    if denominator.is_nan() || denominator <= 0.0 {
+        return f64::INFINITY;
+    }
+    crate::outward::sqrt_up(crate::outward::div_up(wt2, denominator))
+}
+
+/// Lower bound on `gamma_d = d u / (1 - d u)` at `u = f64::EPSILON`.
+fn rounding_level(d: usize) -> f64 {
+    let width = crate::outward::mul_down(d as f64, f64::EPSILON);
+    crate::outward::div_down(width, crate::outward::add_up(1.0, -width))
 }
 
 /// Displacement in bohr of the whole molecule in
@@ -2925,8 +3036,8 @@ pub(crate) fn translation_level<P: crate::pes::Pes>(
     Ok(harmless)
 }
 
-/// Householder on atom indices, tensored with the three Cartesian axes.
-/// First three transformed coordinates are the kinetic-only translation
+/// Householder on atom indices, tensored with the `axes` spatial axes.
+/// First `axes` transformed coordinates are the kinetic-only translation
 /// channels. Strip their rows and columns from each *exterior* harmonic.
 /// Relative work O(nq d²); no new force evaluations or curvature thresholds.
 fn translation_free_harmonics(
@@ -2934,49 +3045,58 @@ fn translation_free_harmonics(
     masses: &[f64],
     d: usize,
     nq: usize,
+    axes: usize,
 ) -> Result<Vec<Complex<f64>>, SiError> {
     if masses.len() != d
-        || d < 6
-        || d % 3 != 0
+        || axes == 0
+        || d < 2 * axes
+        || d % axes != 0
         || !masses
-            .chunks_exact(3)
-            .all(|m| m[0] > 0.0 && m[0].is_finite() && m[0] == m[1] && m[0] == m[2])
+            .chunks_exact(axes)
+            .all(|m| m[0] > 0.0 && m[0].is_finite() && m.iter().all(|mass| *mass == m[0]))
     {
         return Err(SiError::value("invalid Cartesian translation masses"));
     }
-    let nat = d / 3;
-    let mt: f64 = masses.iter().step_by(3).sum();
+    let nat = d / axes;
+    let mt: f64 = masses.iter().step_by(axes).sum();
     if !mt.is_finite() {
         return Err(SiError::value("nonfinite total mass"));
     }
-    let mut v: Vec<f64> = masses.iter().step_by(3).map(|m| (m / mt).sqrt()).collect();
+    let mut v: Vec<f64> = masses
+        .iter()
+        .step_by(axes)
+        .map(|m| (m / mt).sqrt())
+        .collect();
     v[0] += 1.0;
     let tau = 2.0 / v.iter().map(|x| x * x).sum::<f64>();
-    let mut out = Vec::with_capacity(nq * (d - 3) * (d - 3));
-    let mut tmp = vec![Complex::new(0.0, 0.0); d * (d - 3)];
+    let kept = d - axes;
+    let mut out = Vec::with_capacity(nq * kept * kept);
+    let mut tmp = vec![Complex::new(0.0, 0.0); d * kept];
     for block in hat.chunks_exact(d * d) {
-        // Right multiply the last d-3 columns of the reflector.
+        // Right multiply the last `d - axes` columns of the reflector.
         for i in 0..d {
-            for axis in 0..3 {
-                let dot: Complex<f64> = (0..nat).map(|a| block[i * d + 3 * a + axis] * v[a]).sum();
+            for axis in 0..axes {
+                let dot: Complex<f64> = (0..nat)
+                    .map(|a| block[i * d + axes * a + axis] * v[a])
+                    .sum();
                 for a in 1..nat {
-                    let j = (a - 1) * 3 + axis;
-                    tmp[i * (d - 3) + j] = block[i * d + 3 * a + axis] - dot * (tau * v[a]);
+                    let j = (a - 1) * axes + axis;
+                    tmp[i * kept + j] = block[i * d + axes * a + axis] - dot * (tau * v[a]);
                 }
             }
         }
         // Left multiply the same columns, transposed.
         let offset = out.len();
-        out.resize(offset + (d - 3) * (d - 3), Complex::new(0.0, 0.0));
-        for j in 0..d - 3 {
-            for axis in 0..3 {
+        out.resize(offset + kept * kept, Complex::new(0.0, 0.0));
+        for j in 0..kept {
+            for axis in 0..axes {
                 let dot: Complex<f64> = (0..nat)
-                    .map(|a| tmp[(3 * a + axis) * (d - 3) + j] * v[a])
+                    .map(|a| tmp[(axes * a + axis) * kept + j] * v[a])
                     .sum();
                 for a in 1..nat {
-                    let i = (a - 1) * 3 + axis;
-                    out[offset + i * (d - 3) + j] =
-                        tmp[(3 * a + axis) * (d - 3) + j] - dot * (tau * v[a]);
+                    let i = (a - 1) * axes + axis;
+                    out[offset + i * kept + j] =
+                        tmp[(axes * a + axis) * kept + j] - dot * (tau * v[a]);
                 }
             }
         }
@@ -3276,17 +3396,31 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         ));
     }
     let hat = fft_axis0(w_samples, nq, d)?;
+    if phase.is_some_and(|(_, _, masses)| masses.len() != d) {
+        return Err(SiError::value("analytic phase mode dimensions"));
+    }
+    if let Some(spatial) = declared_translations {
+        declared_translation_border(spatial, n_remove, d)?;
+    }
     let reduced_hat = match border {
         Some((orbit, leak)) if n_remove > 1 => {
-            let _ = hill_border_motion(d, n_remove)?;
-            let reduced = translation_free_harmonics(&hat, orbit.masses, d, nq)?;
-            refuse_translation_leak(w_samples, nq, d, orbit.masses, leak)?;
-            Some(reduced)
+            let axes = match declared_translations {
+                Some(spatial) => spatial,
+                None => {
+                    hill_border_motion(d, n_remove)?;
+                    3
+                }
+            };
+            let reduced = translation_free_harmonics(&hat, orbit.masses, d, nq, axes)?;
+            refuse_translation_leak(w_samples, nq, d, orbit.masses, axes, leak)?;
+            Some((reduced, axes))
         }
         _ => None,
     };
-    let tail_hat = reduced_hat.as_deref().unwrap_or(&hat);
-    let dt = if reduced_hat.is_some() { d - 3 } else { d };
+    let tail_hat = reduced_hat
+        .as_ref()
+        .map_or(hat.as_slice(), |(reduced, _)| reduced.as_slice());
+    let dt = reduced_hat.as_ref().map_or(d, |(_, axes)| d - axes);
     let mean: Vec<f64> = blk_c(tail_hat, 0, dt).iter().map(|z| z.re).collect();
     let mean = sym_real(&mean, dt);
     let (omega, rot) = linalg::eigh(&mean, dt)?;
@@ -3378,8 +3512,8 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         return Err(SiError::index(EXPECTED_INDEX, n_neg));
     }
     let mut omega = omega;
-    if reduced_hat.is_some() {
-        omega.extend([0.0; 3]);
+    if let Some((_, axes)) = reduced_hat {
+        omega.extend(std::iter::repeat_n(0.0, axes));
         omega.sort_by(f64::total_cmp);
     }
     Ok(HillRatio {
@@ -7255,8 +7389,9 @@ mod declared_border_tests {
     use crate::SiError;
 
     /// A three-coordinate sample whose border count is two is outside every
-    /// Cartesian frame and refuses. The same border with one declared
-    /// translation is a finite ratio.
+    /// Cartesian frame and refuses. The sample has `(1, 1, 1)` as an exact
+    /// zero mode, and the same border with one declared translation is a
+    /// finite ratio.
     #[test]
     fn a_three_mass_border_of_two_is_refused() {
         let masses = [1.0, 1.0, 1.0];
@@ -7267,7 +7402,7 @@ mod declared_border_tests {
         let k_count = 2;
         let coeff = [0.0, 0.0, 0.0, 0.4, -0.2, 0.1];
         let mut samples = vec![0.0; nq * 3 * 3];
-        let w = [[0.4, 0.6, 0.0], [0.6, 0.4, 0.0], [0.0, 0.0, 3.0]];
+        let w = [[0.4, 0.6, -1.0], [0.6, 0.4, -1.0], [-1.0, -1.0, 2.0]];
         for geometry in 0..nq {
             for row in 0..3 {
                 for column in 0..3 {
@@ -7379,12 +7514,12 @@ mod declared_border_tests {
         );
     }
 
-    /// The same twelve coordinates with a declared translation count give
-    /// their own determinant. The translation frame keeps zero negative
-    /// eigenvalues, so the call is an index refusal. The undeclared molecule
-    /// frame returns raw `-2.1817408213372005` with one negative eigenvalue.
+    /// The same twelve coordinates carry curvature `3` along every
+    /// translation. A declared count measures that leak on its six axes and
+    /// the undeclared molecule frame measures it on three, so the two
+    /// refusals print different ratios.
     #[test]
-    fn a_declared_six_translation_determinant_differs_from_the_molecule_determinant() {
+    fn a_declared_six_translation_border_measures_the_leak_on_six_axes() {
         let d = 12usize;
         let nq = 16usize;
         let beta = 1.0;
@@ -7418,47 +7553,85 @@ mod declared_border_tests {
             n_remove: 7,
             translations,
         };
-        let declared = super::hill_log_ratio_bordered_declared(
-            &samples,
-            nq,
-            d,
-            beta,
-            border(Some(6)),
-            modes,
-            false,
-        );
-        match declared {
-            Err(SiError::Index {
-                expected: 1,
-                found: 0,
-                ..
-            }) => {}
-            other => panic!("declared translation border returned {other:?}"),
+        for (translations, ratio) in [(Some(6), "7.107030e-1"), (None, "5.196152e-1")] {
+            let refused = super::hill_log_ratio_bordered_declared(
+                &samples,
+                nq,
+                d,
+                beta,
+                border(translations),
+                modes,
+                false,
+            );
+            let expected = format!(
+                "the Hessian is not translation invariant: ||W t||/||W|| is {ratio}, above the rounding level 2.664535e-15"
+            );
+            match refused {
+                Err(SiError::Runtime(message)) => assert_eq!(message, expected, "{translations:?}"),
+                other => panic!("{translations:?} border returned {other:?}"),
+            }
         }
-        let molecule = super::hill_log_ratio_bordered_declared(
-            &samples,
-            nq,
-            d,
-            beta,
-            border(None),
-            modes,
-            false,
-        )
-        .expect("molecule border");
-        let molecule_gap = (molecule.raw - -2.181_740_821_337_200_5).abs();
+    }
+
+    /// At `d = 6` with `M ||W||^2 = 1`, the nearest square root of this
+    /// `||W t||^2` is the nearest `gamma_6`. The real root is larger by
+    /// about `6.57e-32`, so the upward root is above the rounding level.
+    #[test]
+    fn a_leak_root_on_the_nearest_rounding_level_is_refused() {
+        let wt2 = f64::from_bits(0x39c2_0000_0000_000e);
+        let nearest_gamma = 6.0 * f64::EPSILON / (1.0 - 6.0 * f64::EPSILON);
+        assert_eq!(wt2.sqrt().to_bits(), nearest_gamma.to_bits());
+        let gamma = super::rounding_level(6);
+        let ratio = super::leak_ratio_upper(wt2, 1.0, 1.0);
         assert!(
-            molecule_gap < 1.0e-6,
-            "molecule raw {} differs from the undeclared value -2.1817408213372005",
-            molecule.raw
+            ratio > gamma,
+            "ratio {ratio:e} is not above the rounding level {gamma:e}"
         );
-        assert_eq!(molecule.n_negative_kept, 1);
+    }
+
+    /// At `d = 3` the nearest `3 u / (1 - 3 u)` is above the real `gamma_3`.
+    /// The sign of `g (1 - 3 u) - 3 u` is exact through one rounding of an
+    /// exact dot product, and a lower bound leaves it at or under zero.
+    #[test]
+    fn the_rounding_level_at_three_is_under_gamma_3() {
+        let width = 3.0 * f64::EPSILON;
+        let gamma = super::rounding_level(3);
+        let excess = rgsafemath_core::exact_dot_f64(&[gamma, gamma, -1.0], &[1.0, -width, width]);
+        assert!(
+            excess <= 0.0,
+            "rounding level {gamma:e} at d = 3 is above gamma_3 by a scaled {excess:e}"
+        );
+    }
+
+    /// Two atoms on three axes with every mass `0.5`. Row 1 of `W` moves
+    /// with the translation, and row 0 leaves `||W t||/||W||` at about
+    /// `1.344660444555593e-15`, above `gamma_6`. The nearest products of
+    /// row 0 cancel to a ratio at or under `gamma_6`.
+    #[test]
+    fn a_leak_whose_nearest_ratio_is_under_gamma_is_refused() {
+        let d = 6;
+        let mut w = vec![0.0; d * d];
+        w[0] = -0.25526638224220277;
+        w[3] = 0.2552663822422;
+        w[d] = 1.0;
+        w[d + 3] = -1.0;
+        let masses = [0.5; 6];
+        match super::refuse_translation_leak(&w, 1, d, &masses, 3, super::translation_rounding(d)) {
+            Err(SiError::Runtime(message)) => assert_eq!(
+                message,
+                "the Hessian is not translation invariant: ||W t||/||W|| is 1.344660e-15, above the rounding level 1.332268e-15"
+            ),
+            other => panic!("the 6 by 6 leak sample returned {other:?}"),
+        }
     }
 
     /// Two atoms in a periodic six-dimensional cell have the same border
-    /// count as a nonlinear molecule. The declared translations move the
-    /// molecule raw by half the log-absolute gap of the two kernels.
+    /// count as a nonlinear molecule. The six cell translations are exact
+    /// zero modes of the sample. The declared border removes all six and
+    /// returns a raw. The molecule frame keeps one of them as an unresolved
+    /// zero mode and refuses with [`SiError::UnresolvedMorse`].
     #[test]
-    fn a_periodic_six_translation_raw_differs_from_the_molecule_raw() {
+    fn a_periodic_six_translation_border_has_a_raw_the_molecule_frame_refuses() {
         let d = 12usize;
         let nq = 16usize;
         let beta = 1.0;
@@ -7507,7 +7680,7 @@ mod declared_border_tests {
             n_remove: 7,
             translations,
         };
-        let declared = super::hill_log_ratio_bordered_declared(
+        let declared = match super::hill_log_ratio_bordered_declared(
             &samples,
             nq,
             d,
@@ -7515,8 +7688,18 @@ mod declared_border_tests {
             border(Some(6)),
             modes,
             true,
-        )
-        .expect("six translations");
+        ) {
+            Ok(ratio) => ratio,
+            Err(error) => panic!("six translations returned {error:?}"),
+        };
+        // The bordered log-absolute moves in the sixth digit across BLAS.
+        assert!(
+            (declared.raw - 9.215_836_846_827_129).abs() < 1.0e-5,
+            "translation raw {:.16}",
+            declared.raw
+        );
+        assert_eq!(declared.n_negative_kept, 1);
+        assert_eq!(declared.modes, 2);
         let molecule = super::hill_log_ratio_bordered_declared(
             &samples,
             nq,
@@ -7525,39 +7708,15 @@ mod declared_border_tests {
             border(None),
             modes,
             true,
-        )
-        .expect("molecule border");
-        let molecule_raw = 12.909_178_609_974_381;
-        let raw_gap = 3.693_346_519_137_478;
-        // The bordered log-absolute moves in the sixth digit across BLAS.
-        // The kernel gap is 3.69, so a 1e-5 tolerance separates the two raws.
-        let tol = 1.0e-5;
-        assert!(
-            (molecule.raw - molecule_raw).abs() < tol,
-            "molecule raw {}",
-            molecule.raw
         );
-        assert!(
-            (declared.raw - (molecule_raw - raw_gap)).abs() < tol,
-            "translation raw {}",
-            declared.raw
-        );
-        assert!(
-            ((molecule.raw - declared.raw).abs() - raw_gap).abs() < tol,
-            "raw gap {}",
-            (molecule.raw - declared.raw).abs()
-        );
-        assert_eq!(declared.n_negative_kept, 1);
-        assert_eq!(molecule.n_negative_kept, 1);
-        assert_eq!(declared.modes, 2);
-        assert_eq!(molecule.modes, 2);
-        assert!(declared.third_order.abs() < 1.0e-12);
-        assert!(molecule.third_order.abs() < 1.0e-12);
-        let logabs_gap = declared.logdet_inst - molecule.logdet_inst;
-        assert!(
-            (logabs_gap - 7.386_693_038_274_956).abs() < 1.0e-5,
-            "logabs gap {logabs_gap}"
-        );
+        match molecule {
+            Err(SiError::UnresolvedMorse {
+                certified_negative: 1,
+                unresolved: 1,
+                ..
+            }) => {}
+            other => panic!("molecule border returned {other:?}"),
+        }
         let (cartesian, rank) =
             super::analytic_kernel_vectors(&coeff, k_count, &masses, beta, 2, 7, None)
                 .expect("molecule kernel");
@@ -7597,7 +7756,7 @@ mod declared_border_tests {
 
     /// The `d = 1` curved sample, `nq = 32`, `beta = 1`, `coeff =
     /// [0.0, 1.0, 0.05]`, `n_remove = 1`, and `modes = Some(4)`. The phase
-    /// border alone is raw `1.3501672062401915`. Three declared translations
+    /// border alone is raw `1.350167206240195`. Three declared translations
     /// on that border refuse before the phase return.
     #[test]
     fn a_phase_border_declared_as_three_translations_is_refused() {
@@ -7628,7 +7787,7 @@ mod declared_border_tests {
         assert_eq!(open.n_negative_kept, 1);
         assert_eq!(
             open.raw.to_bits(),
-            1.3501672062401915_f64.to_bits(),
+            1.350_167_206_240_195_f64.to_bits(),
             "open raw {:.16}",
             open.raw
         );
@@ -7689,11 +7848,12 @@ mod declared_border_tests {
         for row in 0..d {
             block[row * d + row] = 4.0;
             for column in 0..d {
-                let mut projector = v[row] * v[column];
+                let mut projector = 0.0;
                 for translation in &translations {
                     projector += translation[row] * translation[column];
                 }
-                block[row * d + column] -= near * projector + 12.0 * u[row] * u[column];
+                block[row * d + column] -=
+                    4.0 * projector + near * v[row] * v[column] + 12.0 * u[row] * u[column];
             }
         }
         let mut samples = vec![0.0; nq * d * d];

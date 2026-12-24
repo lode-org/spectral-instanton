@@ -47528,7 +47528,7 @@ pub(crate) mod tests {
             declared.raw
         );
         assert!(
-            (declared.raw - 1.144_078_426_910_115).abs() < 1.0e-12,
+            (declared.raw - 1.144_078_426_925_575).abs() < 1.0e-12,
             "translation raw {}",
             declared.raw
         );

@@ -250,8 +250,14 @@ the energy and force surface. Fit, observation, prediction, true-call and
 Hessian statistics are emitted with each row. Without the feature, a
 `gpridge` configuration is refused at run time.
 
-The tests behind `--features gpridge` read the library path from the
-`GPR_CAPI` environment variable and fail if it is unset. Read the limitations page of the documentation
+The tests that call this library are ignored by default, and read its path
+from the `GPR_CAPI` environment variable. This runs those of the adapter:
+
+```sh
+GPR_CAPI=/path/to/libgpr_optim.so cargo test --release --features gpridge --lib gpridge -- --ignored
+```
+
+Read the limitations page of the documentation
 (`docs/orgmode/limitations.org` in the repository) before using Gaussian process
 curvature in a rate.
 

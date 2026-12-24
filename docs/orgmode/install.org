@@ -56,6 +56,26 @@ All features are off by default.
 | =con=         | The research programs that read =.con= geometries for CPMD and rgpot engines                                       | At run time, the engine shared library        |
 | =rgpot=       | The =RgpotPes= closure adapter                                                                                     | ---                                           |
 | =pyo3=        | The Python extension module                                                                                        | Python 3.9 or newer; build with maturin       |
+| =gjp-native=  | The quadrature rules of =quad= from the Fortran library =libgjp_cinterp= in place of the same rules in Rust        | That library, at build time and at run time   |
+
+* The native quadrature library
+=--features gjp-native= links =libgjp_cinterp=, the C interface of the Fortran library [[https://github.com/HaoZeke/GaussJacobiQuad][GaussJacobiQuad]]. In a checkout of its release with the version of the crate =gauss-jacobi-quad= in =Cargo.lock=:
+
+#+begin_src sh
+meson setup bbdir -Dfcoarray=single
+meson compile -C bbdir
+export GJP_CINTERP=$PWD/bbdir/libgjp_cinterp.so
+export LD_LIBRARY_PATH=$PWD/bbdir:$LD_LIBRARY_PATH
+#+end_src
+
+Then build this crate with the feature in the same shell. The build takes the first of these:
+
+1. the shared library that =GJP_CINTERP= names;
+2. =lib= below the directory =GJP_CINTERP_DIR= or =GJP_PREFIX=, or that directory when it has no =lib=;
+3. the answer of =pkg-config= for =gjp_cinterp=;
+4. the library on the search path of the linker.
+
+It links the runtime library of =gfortran= too. A program does not remember the directory of the library, so =LD_LIBRARY_PATH= is needed whenever it starts, unless the library is installed.
 
 * The H + CH4 surface
 The Corchado--Bravo--Espinosa-García surface for H + CH4 is Fortran. Its sources are vendored under =crates/spectral-instanton/cbe-surface/pot=. A default build does not compile them. There are two ways to get the library:

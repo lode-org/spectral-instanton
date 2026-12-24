@@ -104,7 +104,7 @@ The H + CH4 library holds Fortran global state. Only one =CbePes= may be live in
 - One test on H + CH4 asserts the numbers of cosines, Newton steps and gradient evaluations exactly, and the number of Hessian-vector products to one Krylov iteration per Newton step.
 - =src/failopen_probe.rs= compares a few closed-form values bit for bit with the results of the GNU C library. Another mathematical library may round them differently.
 - =tests/golden_rule.rs= needs =python3= with =mpmath=, =numpy= and =scipy=.
-- Tests behind =--features gpridge= need =GPR_CAPI=.
+- Tests behind =--features gpridge= that need the gpridge library are ignored. They read its path from =GPR_CAPI=.
 - Tests that need the H + CH4 surface are ignored unless the crate is built with =--features cbe-surface=.
 - Several reference values in the tests come from this project's own second implementation, not from an independent code. Independent checks are the closed-form symmetric Eckart factor, the exact Eckart thermal rate, an =mpmath= golden-rule value, and one i-PI value for H + CH4 at 300 K.
 

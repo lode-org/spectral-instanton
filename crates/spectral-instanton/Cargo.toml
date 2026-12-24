@@ -23,23 +23,22 @@ faer = { version = "0.24.4", default-features = false, features = ["std", "spars
 lapack = "0.19"
 libc = "0.2"
 libm = "=0.2.16"
-# rgmin 1.8 and rgsaddle 2.1 have 0.10 inside. No type of it crosses an interface.
 rgsafemath-core = { version = "0.11", features = ["ndarray"] }
 libloading = "0.8"
 rayon = "1.12.0"
-# rgsaddle pins both of these exactly; the C ABI of each may be linked once.
-linkcell = { version = "=0.4.2", default-features = false }
-minimage = { version = "=0.2.3", default-features = false, features = ["capi"] }
+# rgsaddle asks for the same two versions. The C ABI of each may be linked once.
+linkcell = { version = "0.8.7", default-features = false }
+minimage = { version = "0.3.5", default-features = false, features = ["capi"] }
 # CON spec v4. readcon-db 0.4 has the same requirement, so a program that links
 # both keeps one copy.
 readcon-core = { version = "0.27.3", default-features = false }
 # IEEE 1788.1 binary64 intervals with exact directed rounding; 0.2 needs rustc 1.89.
 maryada = "=0.2.1"
 ndarray = "0.17"
-rgmin = { version = "1.8.0", default-features = false }
-rgsaddle = { version = "2.1.0", default-features = false, features = ["faer"] }
-# Fixed-energy line instanton, which rgsaddle 2 no longer carries.
-rginstanton = { version = "0.7.0", default-features = false }
+rgmin = { version = "2", default-features = false }
+rgsaddle = { version = "3", default-features = false, features = ["faer"] }
+# Fixed-energy line instanton, which rgsaddle does not carry.
+rginstanton = { version = "0.8", default-features = false }
 rgpot-core = { version = "3.8.0", default-features = false, features = ["engine"] }
 rustfft = "6.2"
 twofloat = "0.8.4"

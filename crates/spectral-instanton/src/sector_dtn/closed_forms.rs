@@ -536,16 +536,16 @@ impl Problem {
     }
 
     /// Asks for less than each reported bar until the refinement refuses, so
-    /// every degree that can be accepted is. Returns the error and the bar of
-    /// each.
-    fn covered_at_every_degree(&self, name: &str) -> Result<Vec<(f64, f64)>, SiError> {
+    /// every degree that can be accepted is. Returns the error and the
+    /// determinant of each.
+    fn covered_at_every_degree(&self, name: &str) -> Result<Vec<(f64, DtnDet)>, SiError> {
         let mut accepted = Vec::new();
-        let mut tol = 1.0;
+        let mut tol = f64::MAX;
         loop {
             match self.covered(name, tol) {
                 Ok((error, det)) => {
-                    accepted.push((error, det.estimate));
                     tol = 0.99 * det.estimate;
+                    accepted.push((error, det));
                 }
                 Err(SiError::Dtn(
                     DtnRefusal::NotConverged { .. }
@@ -667,12 +667,32 @@ fn a_jump_or_a_cusp_inside_an_element_is_covered() -> Result<(), SiError> {
                 count += accepted.len();
                 worst = accepted
                     .iter()
-                    .fold(worst, |m, (error, bar)| m.max(error / bar));
+                    .fold(worst, |m, (error, det)| m.max(error / det.estimate));
             }
         }
     }
     // The bar is neither met by accident nor out of proportion everywhere.
     assert!(count > 100 && worst > 1e-3, "{count} {worst:e}");
+    Ok(())
+}
+
+/// The coupling across such an element is exponentially small and the
+/// polynomials give far more. At a constant curvature only the change with the
+/// degree shows it.
+#[test]
+fn elements_many_decay_lengths_long_are_covered_by_the_degree() -> Result<(), SiError> {
+    let beta = 12.0;
+    let mut alone = 0.0_f64;
+    for step in 16..=120 {
+        // Decay lengths in one element, whose length is one.
+        let omega = 0.5 * f64::from(step);
+        let directions = vec![harmonic(omega, beta), harmonic(0.4 * omega, beta)];
+        let problem = Problem::new(beta, 1.0, directions);
+        for (error, det) in problem.covered_at_every_degree(&format!("ω {omega}"))? {
+            alone = alone.max(error / (det.estimate - 0.5 * det.degree_remainder));
+        }
+    }
+    assert!(alone > 5.0, "{alone}");
     Ok(())
 }
 

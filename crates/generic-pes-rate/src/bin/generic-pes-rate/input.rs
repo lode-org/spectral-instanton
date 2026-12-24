@@ -54,7 +54,16 @@ pub enum Potential {
         minima: Vec<Vec<f64>>,
         #[serde(default)]
         frame: Frame,
+        /// The longest time in seconds that may pass without a line of an
+        /// answer.
+        #[serde(default = "one_day_s")]
+        timeout_s: f64,
     },
+}
+
+/// Leaves room for electronic structure that takes many hours a geometry.
+fn one_day_s() -> f64 {
+    86_400.0
 }
 
 /// The names of a [`RigidFrame`].

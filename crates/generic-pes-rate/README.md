@@ -157,6 +157,17 @@ Print numbers with all their digits: the error bar does not contain the error
 of the surface. A path has up to thousands of geometries, and a program that
 computes them in parallel gains from it.
 
+A program that writes no line for `timeout_s` seconds is given up, and the
+message names the geometry that was due. The key belongs to `[pes]`. Its
+default is one day, which leaves room for electronic structure that takes hours
+a geometry. A program that writes all lines at the end of a request needs a
+limit for the whole request.
+
+A program that is given up has five seconds to end after its input closes and
+five more after the signal `TERM`, then it is killed. Where `command` names a
+program that starts the surface, that program has to pass the signal on, as
+`uv run` does; a shell script starts the surface with `exec`.
+
 ## The library
 
 Implement `Pes` for the surface. `evaluate(x, n_geom, n_dof, deriv)`

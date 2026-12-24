@@ -148,11 +148,29 @@ fn the_readme_shows_the_examples_and_what_the_first_one_prints() {
     }
 }
 
-/// Request and answer of the longest path are larger than the 64 KiB that a
-/// pipe holds.
+/// Where the program of the second example begins to answer.
+const LOOP: &str = "for request in sys.stdin:\n";
+
+/// Gives the pipes of a program the size of one page, where that is possible.
+const NARROW: &str = r#"
+if sys.platform == "linux":
+    import fcntl
+
+    for pipe in (sys.stdin, sys.stdout):
+        fcntl.fcntl(pipe, 1031, 4096)  # F_SETPIPE_SZ
+"#;
+
+/// The longest path has 1025 geometries, a request of 26 kB and an answer of
+/// 86 kB. The program answers while it reads, so neither fits into its pipe
+/// before the other one is read.
 #[test]
 fn a_long_path_passes_through_the_pipes() {
-    let output = run(&examples(), &["command.toml", "--temperatures", "11.5"]);
+    let directory = empty_directory("long");
+    let program = SURFACE.replace(LOOP, &format!("{NARROW}\n{LOOP}"));
+    assert_ne!(program, SURFACE);
+    fs::write(directory.join("eckart_surface.py"), program).expect("surface");
+    fs::write(directory.join("long.toml"), COMMAND).expect("input");
+    let output = run(&directory, &["long.toml", "--temperatures", "11.5"]);
     assert_eq!(output.status.code(), Some(0), "{}", messages(&output));
     let report = json(&output);
     assert_closed_form(&rows(&report)[0]);
@@ -246,6 +264,7 @@ fn an_unusable_input_ends_with_status_two_and_a_reason() {
         let line = format!(r#"["sh", "-c", "{script}"]"#);
         COMMAND.replace(python, &line)
     };
+    let silent = shell("cat > /dev/null");
     fs::write(directory.join("eckart_surface.py"), SURFACE).expect("surface");
     let cases = [
         (
@@ -321,6 +340,26 @@ fn an_unusable_input_ends_with_status_two_and_a_reason() {
             shell("read n; read x; echo nan 0 0 1 0 0 1; cat > /dev/null"),
             "the potential energy is not finite",
         ),
+        (
+            format!("{silent}timeout_s = 1\n"),
+            "wrote no line in 1 s (pes.timeout_s) for geometry 1 of 1, which is `0e0 0e0`",
+        ),
+        (
+            format!("{COMMAND}timeout_s = 0.0\n"),
+            "pes.timeout_s must be a positive number",
+        ),
+        (
+            format!("{COMMAND}timeout_s = -1.0\n"),
+            "pes.timeout_s must be a positive number",
+        ),
+        (
+            format!("{COMMAND}timeout_s = nan\n"),
+            "pes.timeout_s must be a positive number",
+        ),
+        (
+            format!("{COMMAND}timeout_s = inf\n"),
+            "pes.timeout_s must be a positive number",
+        ),
     ];
     for (index, (text, reason)) in cases.iter().enumerate() {
         let name = format!("{index}.toml");
@@ -379,23 +418,11 @@ fn a_report_without_a_rate_ends_with_status_three() {
     assert!(lines[1][10].contains("free"));
 }
 
-#[test]
-fn a_program_that_stops_leaves_the_rates_that_were_done() {
-    let directory = empty_directory("stopped");
-    let request = "for request in sys.stdin:\n";
-    let stopping = SURFACE.replace(
-        request,
-        "for count, request in enumerate(sys.stdin):\n    if count == 26:\n        sys.exit(\"out of memory\")\n",
-    );
-    assert_ne!(stopping, SURFACE);
-    fs::write(directory.join("eckart_surface.py"), stopping).expect("surface");
-    fs::write(directory.join("stopped.toml"), COMMAND).expect("input");
-
-    let output = run(&directory, &["stopped.toml"]);
-    assert_eq!(output.status.code(), Some(0), "{}", messages(&output));
-    // The last words of the program on its standard error.
-    assert!(messages(&output).contains("out of memory"));
-    let report = json(&output);
+/// The second example with a program that fails at its 27th request, which is
+/// the first one at 100 K.
+fn assert_half_done(output: &Output, failure: &str) {
+    assert_eq!(output.status.code(), Some(0), "{}", messages(output));
+    let report = json(output);
     assert_eq!(report["evaluations"]["calls"], 26);
     let [above, warm, rest @ ..] = rows(&report) else {
         panic!("{report}");
@@ -404,11 +431,125 @@ fn a_program_that_stops_leaves_the_rates_that_were_done() {
     assert_closed_form(warm);
     assert_eq!(rest.len(), 2);
     for row in rest {
-        assert_eq!(row["refusal"]["kind"], "surface", "{row}");
-        let reason = row["refusal"]["reason"].as_str().expect("reason");
-        assert!(
-            reason.contains("eckart_surface.py` ended with exit status: 1 after 0 of"),
-            "{reason}"
-        );
+        assert_refused_by_the_surface(row, failure);
     }
+}
+
+fn assert_refused_by_the_surface(row: &Value, failure: &str) {
+    assert_eq!(row["refusal"]["kind"], "surface", "{row}");
+    let reason = row["refusal"]["reason"].as_str().expect("reason");
+    assert!(reason.contains(failure), "{reason}");
+}
+
+#[test]
+fn a_program_that_stops_leaves_the_rates_that_were_done() {
+    let directory = empty_directory("stopped");
+    let stopping = SURFACE.replace(
+        LOOP,
+        "for count, request in enumerate(sys.stdin):\n    if count == 26:\n        sys.exit(\"out of memory\")\n",
+    );
+    assert_ne!(stopping, SURFACE);
+    fs::write(directory.join("eckart_surface.py"), stopping).expect("surface");
+    fs::write(directory.join("stopped.toml"), COMMAND).expect("input");
+
+    let output = run(&directory, &["stopped.toml"]);
+    // The last words of the program on its standard error.
+    assert!(messages(&output).contains("out of memory"));
+    assert_half_done(
+        &output,
+        "eckart_surface.py` ended with exit status: 1 after 0 of",
+    );
+}
+
+/// The limit counts from line to line: the first path takes longer than that,
+/// and a program that stops in the middle of an answer is given up.
+#[test]
+fn a_silent_program_is_given_up_and_a_slow_one_is_not() {
+    let directory = empty_directory("silent");
+    let (surface, _) = SURFACE.split_once(LOOP).expect("loop");
+    let answers = r#"
+import time
+
+for count, request in enumerate(sys.stdin):
+    geometries, coordinates = map(int, request.split())
+    for index in range(geometries):
+        if count == 2:
+            time.sleep(12 / geometries)
+        if count == 26 and index == 1:
+            sys.stdin.read()
+            sys.exit()
+        x, y = map(float, sys.stdin.readline().split())
+        print(*surface(x, y), flush=True)
+"#;
+    let program = format!("{surface}{answers}");
+    fs::write(directory.join("eckart_surface.py"), program).expect("surface");
+    let input = format!("{COMMAND}timeout_s = 10.0\n");
+    fs::write(directory.join("silent.toml"), input).expect("input");
+
+    let output = run(&directory, &["silent.toml"]);
+    assert_half_done(
+        &output,
+        "wrote no line in 10 s (pes.timeout_s) for geometry 2 of",
+    );
+    assert_eq!(json(&output)["pes"]["timeout_s"], 10.0);
+}
+
+/// The program of `pes.command` can have started the surface itself, as
+/// `uv run` does. The signal that ends it has to reach the surface.
+#[cfg(unix)]
+#[test]
+fn a_surface_behind_another_program_is_ended_with_it() {
+    let directory = empty_directory("behind");
+    let starter = r#"
+import signal
+import subprocess
+import sys
+
+surface = subprocess.Popen([sys.executable, "surface.py"])
+signal.signal(signal.SIGTERM, lambda *_: surface.terminate())
+sys.exit(surface.wait())
+"#;
+    let surface = r#"
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit("told to end"))
+time.sleep(600)
+"#;
+    fs::write(directory.join("eckart_surface.py"), starter).expect("starter");
+    fs::write(directory.join("surface.py"), surface).expect("surface");
+    let input = format!("{COMMAND}timeout_s = 10.0\n");
+    fs::write(directory.join("behind.toml"), input).expect("input");
+
+    let output = run(&directory, &["behind.toml"]);
+    let messages = messages(&output);
+    assert_eq!(output.status.code(), Some(2), "{messages}");
+    assert!(messages.contains("told to end"), "{messages}");
+    assert!(
+        messages.contains("wrote no line in 10 s (pes.timeout_s) for geometry 1 of 1"),
+        "{messages}"
+    );
+}
+
+/// The request has 19 kB, more than the pipe and the buffer of the program hold.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_leaves_its_request_unread_is_given_up() {
+    let directory = empty_directory("unread");
+    let program = SURFACE.replace(
+        "    for _ in range(geometries):\n",
+        "    if geometries > 700:
+        print(\"0 0 0 1 0 0 1\\n\" * geometries, end=\"\", flush=True)
+        time.sleep(600)
+    for _ in range(geometries):\n",
+    );
+    assert_ne!(program, SURFACE);
+    let program = program.replace(LOOP, &format!("{NARROW}\nimport time\n\n{LOOP}"));
+    fs::write(directory.join("eckart_surface.py"), program).expect("surface");
+    fs::write(directory.join("unread.toml"), COMMAND).expect("input");
+
+    let output = run(&directory, &["unread.toml", "--temperatures", "11.5"]);
+    assert_eq!(output.status.code(), Some(3), "{}", messages(&output));
+    assert_refused_by_the_surface(&rows(&json(&output))[0], "did not read the whole request");
 }

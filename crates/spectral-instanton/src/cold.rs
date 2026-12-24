@@ -6438,6 +6438,8 @@ pub(crate) struct ColdOrbit {
     newton_steps: usize,
     newton: Vec<NewtonIterate>,
     /// `ln β` of every accepted continuation point, the terminal one last.
+    /// The continuation tests read the record.
+    #[allow(dead_code)]
     rung_lams: Vec<f64>,
 }
 
@@ -9022,6 +9024,7 @@ enum MarchEnd {
 /// The march is not strict. A rejected terminal jump shrinks the radius and
 /// is retaken in shorter rungs on the `cold_budget_half` bar that the fast
 /// path and `finish` share; it is not an error.
+#[cfg(test)]
 fn tangent_fallback_march<P: Pes>(
     machine: &mut Machine<'_, '_, '_, P>,
     seed_point: Point,
@@ -9101,6 +9104,7 @@ impl MarchPlan {
 
 /// Beta-tangent fallback. It stays non-strict, so the allowance is
 /// [`cold_budget_half`] rather than [`crate::hill::action_tolerance`].
+#[cfg(test)]
 fn tangent_fallback_plan(lam_target: f64) -> MarchPlan {
     MarchPlan::fixed(FixedBeta {
         lam_target,
@@ -11500,6 +11504,7 @@ fn orbit_motion(
 
 /// The rigid-rotation generator `e_axis × (x − x_com)` of every atom, with
 /// `m_atom` the atomic masses.
+#[cfg(test)]
 fn rigid_rotation(x: &[f64], m_atom: &[f64], axis: usize) -> Vec<f64> {
     let nat = m_atom.len();
     let total: f64 = m_atom.iter().sum();

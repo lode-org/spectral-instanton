@@ -840,6 +840,7 @@ fn refuse_certified_tail(
 /// The samples may be a plateau or an oscillation whose Richardson gaps
 /// shrink. Those observations are not a tail bound for a general `Pes`, so
 /// the request is refused.
+#[cfg(test)]
 pub(crate) fn certified_observed_tail(values: &[f64]) -> Result<f64, SiError> {
     if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
         return Err(SiError::gamma2(Gamma2Refusal::NumericalEnclosure {

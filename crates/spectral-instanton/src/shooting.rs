@@ -35,11 +35,9 @@ pub struct JacobiSample {
     pub curvature: Vec<f64>,
 }
 
-/// Full-period monodromy of the Jacobi field.
+/// Morse index of the full-period Jacobi field.
 #[derive(Clone, Debug)]
 pub struct JacobiMonodromy {
-    pub matrix: Vec<f64>,
-    pub width: usize,
     /// Morse index of the periodic orbit: negative eigenvalues of the second variation.
     pub unstable: usize,
 }
@@ -346,23 +344,8 @@ fn build_fluctuation_samples<P: Pes>(
 /// Cyclic monodromy used by the Morse-index lane.
 pub fn jacobi_monodromy(samples: &[JacobiSample], n: usize) -> Result<JacobiMonodromy, SiError> {
     validate_reflection(samples, n).map_err(ConjugateError::into_si)?;
-    let raw: Vec<(f64, Vec<f64>)> = samples
-        .iter()
-        .map(|step| (step.duration, step.curvature.clone()))
-        .collect();
-    let m = 2 * n;
-    let mut mono = identity(m);
-    for (h, curvature) in &raw {
-        let (values, vectors) = eigh(curvature, n)?;
-        let local = local_transfer(&values, &vectors, n, *h)?;
-        mono = multiply(&local, &mono, m);
-    }
     let unstable = periodic_morse_index(samples, n).map_err(ConjugateError::into_si)?;
-    Ok(JacobiMonodromy {
-        matrix: mono,
-        width: m,
-        unstable,
-    })
+    Ok(JacobiMonodromy { unstable })
 }
 
 /// Morse index of a reflection-symmetric periodic orbit.
@@ -1387,24 +1370,6 @@ fn cayley_arguments(
         arguments.push(value.im.atan2(value.re));
     }
     Ok(arguments)
-}
-
-fn scalar_transfer(lambda: f64, y: f64, yp: f64, h: f64) -> (f64, f64) {
-    if lambda > 0.0 {
-        let rate = lambda.sqrt();
-        let a = h * rate;
-        let c = a.cosh();
-        let s = a.sinh() / rate;
-        (c * y + s * yp, rate * s * y + c * yp)
-    } else if lambda < 0.0 {
-        let rate = (-lambda).sqrt();
-        let a = h * rate;
-        let c = a.cos();
-        let s = a.sin() / rate;
-        (c * y + s * yp, -rate * s * y + c * yp)
-    } else {
-        (y + h * yp, yp)
-    }
 }
 
 /// `ln|det'(M − I)|` from a cyclic multiple-shooting system.

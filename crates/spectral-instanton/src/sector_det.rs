@@ -5531,6 +5531,7 @@ fn advertised_gap_bar(tail: f64, gap: f64) -> f64 {
 }
 
 /// The Hill ratio of [`crate::hill::hill_log_ratio`] to `±tol`.
+#[allow(dead_code)]
 pub fn sector_ratio<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,

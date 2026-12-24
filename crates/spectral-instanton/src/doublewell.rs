@@ -892,6 +892,8 @@ fn coupled_gy_index(
 
 struct CoupledGyIndexResult {
     negative_modes: usize,
+    /// Rung widths and parities. The Morse-gate test reads them.
+    #[cfg(test)]
     parities: Vec<(usize, usize)>,
     hvps: u64,
 }
@@ -952,6 +954,7 @@ fn evaluate_coupled_gy_index(
     let negative_modes = resolve_gy_morse_index(unresolved, &parities)?;
     Ok(CoupledGyIndexResult {
         negative_modes,
+        #[cfg(test)]
         parities,
         hvps: gate_hvps,
     })
@@ -1077,6 +1080,7 @@ fn require_rate_bar(rate: CoupledLnKappa) -> Result<CoupledLnKappa, SiError> {
     Ok(rate)
 }
 
+#[cfg(test)]
 pub(crate) fn coupled_rate_candidate(beta: f64) -> Result<CoupledLnKappa, SiError> {
     coupled_candidate_with_surface(beta, &mut CoupledWell::new(1.0))
 }

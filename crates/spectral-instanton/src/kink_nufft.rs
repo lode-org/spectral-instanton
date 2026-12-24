@@ -11,7 +11,9 @@ use rustfft::num_complex::Complex;
 #[cfg(test)]
 use crate::dct::forward_inplace;
 use crate::error::SiError;
-use crate::pes::{DirectionalProduct, Pes, PesDeriv};
+use crate::pes::Pes;
+#[cfg(test)]
+use crate::pes::{DirectionalProduct, PesDeriv};
 use crate::spectral::PI;
 
 /// Certified primed Hill log-determinant.
@@ -916,11 +918,14 @@ mod tests {
     }
 }
 
+/// Surface that records every directional query. The CBE kink test reads them.
+#[cfg(test)]
 struct Record<P> {
     inner: P,
     queries: Vec<Vec<f64>>,
 }
 
+#[cfg(test)]
 impl<P: Pes> Pes for Record<P> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.inner.evaluate(xs, n_geom, n_dof, deriv)

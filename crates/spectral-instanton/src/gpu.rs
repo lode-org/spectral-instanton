@@ -127,20 +127,6 @@ type CublasDgemmFn = unsafe extern "C" fn(
     *mut f64,
     c_int,
 ) -> c_int;
-type CublasDsyrkFn = unsafe extern "C" fn(
-    *mut c_void,
-    c_int,
-    c_int,
-    c_int,
-    c_int,
-    *const f64,
-    *const f64,
-    c_int,
-    *const f64,
-    *mut f64,
-    c_int,
-) -> c_int;
-
 struct DeviceScratch {
     ptr: *mut c_void,
     bytes: usize,
@@ -224,7 +210,6 @@ struct GpuRuntime {
     cusolver_dpotrf: Option<CusolverDnDpotrfFn>,
     cublas_create: Option<CublasCreateFn>,
     cublas_dgemm: Option<CublasDgemmFn>,
-    cublas_dsyrk: Option<CublasDsyrkFn>,
     base_info: GpuDeviceInfo,
     state: Mutex<GpuMutableState>,
 }
@@ -374,7 +359,7 @@ fn load_gpu_runtime() -> Option<GpuRuntime> {
             .ok()
             .map(|s| *s);
 
-        let (cublas_create, cublas_dgemm, cublas_dsyrk) = if let Some(ref cbl) = cublas_lib {
+        let (cublas_create, cublas_dgemm) = if let Some(ref cbl) = cublas_lib {
             (
                 cbl.get::<CublasCreateFn>(b"cublasCreate_v2\0")
                     .ok()
@@ -382,12 +367,9 @@ fn load_gpu_runtime() -> Option<GpuRuntime> {
                 cbl.get::<CublasDgemmFn>(b"cublasDgemm_v2\0")
                     .ok()
                     .map(|s| *s),
-                cbl.get::<CublasDsyrkFn>(b"cublasDsyrk_v2\0")
-                    .ok()
-                    .map(|s| *s),
             )
         } else {
-            (None, None, None)
+            (None, None)
         };
 
         let mut cc_maj = 0;
@@ -449,7 +431,6 @@ fn load_gpu_runtime() -> Option<GpuRuntime> {
             cusolver_dpotrf,
             cublas_create,
             cublas_dgemm,
-            cublas_dsyrk,
             base_info,
             state: Mutex::new(GpuMutableState::new()),
         })

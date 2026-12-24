@@ -142,6 +142,21 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --locked --all-targets
 
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cargo-deny 0.22.3
+        run: |
+          curl -fsSL -o cargo-deny.tar.gz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf cargo-deny.tar.gz
+          sudo install -m 755 cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny /usr/local/bin/cargo-deny
+      - name: cargo deny check
+        run: |
+          cargo deny --manifest-path crates/spectral-instanton/Cargo.toml check
+          cargo deny --manifest-path crates/generic-pes-rate/Cargo.toml check
+
   docs:
     name: build the Org-mode Sphinx documentation
     runs-on: ubuntu-latest

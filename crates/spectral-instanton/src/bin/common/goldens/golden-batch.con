@@ -1,5 +1,5 @@
 batch 1 task 0
-{"con_spec_minor":0,"con_spec_patch":4,"con_spec_version":4,"units":{"energy":"eV","length":"angstrom","mass":"amu"}}
+{"con_spec_minor":0,"con_spec_patch":6,"con_spec_version":4,"units":{"energy":"eV","length":"angstrom","mass":"amu"}}
 18.123456789012344 20.0 1.23456789e-7
 90.0 90.0 90.0
 

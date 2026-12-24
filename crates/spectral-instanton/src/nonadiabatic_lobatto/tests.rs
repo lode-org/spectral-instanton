@@ -548,6 +548,151 @@ fn rigid_motions_of_a_path_do_no_work() {
     }
 }
 
+/// `surface` with a constant force on every coordinate.
+fn with_push(mut surface: impl Pes, push: [f64; 9]) -> impl Pes {
+    CallbackPes::new(move |xs: &[f64], n: usize, d: usize, deriv: u8| {
+        let mut values = surface.evaluate(xs, n, d, deriv);
+        for (energy, x) in values.energy.iter_mut().zip(xs.chunks_exact(d)) {
+            *energy += exact_dot_f64(x, &push);
+        }
+        for row in values
+            .gradient
+            .iter_mut()
+            .flat_map(|g| g.chunks_exact_mut(d))
+        {
+            row.iter_mut().zip(push).for_each(|(g, f)| *g += f);
+        }
+        values
+    })
+}
+
+fn pushed_triangle_pair([reactant, product]: [[f64; 9]; 2]) -> DiabaticPair<impl Pes, impl Pes> {
+    let pair = triangle_pair();
+    let (reactant, product) = (
+        with_push(pair.reactant, reactant),
+        with_push(pair.product, product),
+    );
+    DiabaticPair::new(reactant, product, 0.02, 1.0, pair.masses, 4.0).unwrap()
+}
+
+/// The surfaces were refused because they hold the molecule.
+fn assert_not_free<T: std::fmt::Debug>(what: &str, refused: Result<T, SiError>) {
+    let Err(SiError::Value(text)) = &refused else {
+        panic!("{what}: {refused:?}");
+    };
+    assert!(
+        text.contains("no net force and no torque"),
+        "{what}: {text}"
+    );
+}
+
+#[test]
+fn surfaces_that_push_a_free_molecule_are_refused() {
+    let (seed, options) = (triangle_seed(), free_molecule());
+    let none = [0.0; 9];
+    let one_atom = [0.0, 0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0];
+    // An acceleration of all atoms, and its opposite. The latter two add up to almost
+    // nothing along the path.
+    let field = |a: f64| [12.0 * a, 0.0, 0.0, a, 0.0, 0.0, 16.0 * a, 0.0, 0.0];
+    // No net force, and a torque about an axis in the plane of the atoms.
+    let torque = [0.0, 0.0, 0.3, 0.0, 0.0, -0.3, 0.0, 0.0, 0.0];
+    for (what, pushes) in [
+        ("one atom", [one_atom; 2]),
+        ("a field", [field(0.05); 2]),
+        ("opposite fields", [field(0.05), field(-0.05)]),
+        ("a torque", [torque; 2]),
+        ("a torque on the product", [none, torque]),
+    ] {
+        let pair = || pushed_triangle_pair(pushes);
+        assert_not_free(
+            what,
+            lobatto_golden_rule_orbit(&mut pair(), &seed, &options),
+        );
+        assert_not_free(
+            what,
+            rpi_golden_rule_rate(&mut pair(), &seed, [16; 2], &options),
+        );
+    }
+
+    // A small one is reported. All of the field is rigid, and the heaviest atom has the
+    // largest part.
+    for (acceleration, tolerance) in [(0.0, 1e-13), (1e-4, 1e-9)] {
+        let mut pair = pushed_triangle_pair([field(acceleration); 2]);
+        let orbit = lobatto_golden_rule_orbit(&mut pair, &seed, &options).unwrap();
+        let expected = 16.0 * acceleration / orbit.steepest();
+        assert_close(
+            "rigid part",
+            orbit.rigid_force().unwrap(),
+            expected,
+            tolerance,
+        );
+    }
+}
+
+#[test]
+fn a_trapped_path_is_no_path_of_a_free_molecule() {
+    let places = [0.0, 0.3, 1.1, -0.4, 0.2, 0.7, 1.3, -0.9];
+    let wells = places
+        .iter()
+        .fold(Wells::new(1.0, 0.5, 4.0), |wells, &place| {
+            wells.with_mode([1.5; 2], [place; 2])
+        });
+    let seed = wells.seed(&wells.exact(), 0.1);
+    let options = LobattoGoldenOptions::default();
+    let own = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options).unwrap();
+    assert_eq!(own.orbit.rigid_force(), None);
+    let free = LobattoGoldenOptions {
+        free_cartesian: true,
+        ..options
+    };
+    let mut pair = wells.pair();
+    let (orbit, surfaces) = (&own.orbit, Curvature::Surface);
+    let prefactor = lobatto_golden_rule_prefactor(&mut pair, orbit, &seed, &free, surfaces);
+    assert_not_free("the prefactor", prefactor);
+    let refinement = PathCurvatureOptions::default();
+    let sampled = lobatto_golden_rule_path_rate(
+        &mut pair,
+        orbit,
+        &seed,
+        &free,
+        &refinement,
+        &mut true_hessians,
+    );
+    assert_not_free("the path rate", sampled);
+}
+
+#[test]
+fn a_crossing_point_of_a_free_molecule_has_no_net_force() {
+    let seed = triangle_seed();
+    let minimum = triangle_pair().reactant.evaluate(&seed.reactant, 1, 9, 2);
+    let reactant = ReactantWell {
+        coordinates: &seed.reactant,
+        energy: 0.0,
+        hessian: minimum.hessian.as_deref().unwrap(),
+        spin_degeneracy: 1.0,
+    };
+    let (none, push) = ([0.0; 9], [0.0, 0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    for (pushes, reason) in [
+        // The hop is not the minimum of the seam, which is checked after the forces.
+        ([none; 2], "above the minimum of the seam"),
+        ([push; 2], "no net force and no torque"),
+        ([none, push], "no net force and no torque"),
+    ] {
+        let mut pair = pushed_triangle_pair(pushes);
+        let at_hop = [0, 1].map(|s| surface(&mut pair, s).evaluate(&seed.hop, 1, 9, 2));
+        let crossing = CrossingPoint {
+            coordinates: &seed.hop,
+            energy: 0.1,
+            gradients: at_hop.each_ref().map(|at| at.gradient.as_deref().unwrap()),
+            hessians: at_hop.each_ref().map(|at| at.hessian.as_deref().unwrap()),
+            coupling: 0.02,
+        };
+        let refused = na_tst_and_wc_rate(&crossing, &reactant, &pair.masses, 4.0, 1.0, true);
+        let text = refused.unwrap_err().to_string();
+        assert!(text.contains(reason), "{text}");
+    }
+}
+
 #[test]
 fn the_determinant_is_scaled_where_the_plain_product_underflows() {
     let rows = dtn_scaling_stability_probe(&[10.0, 100.0, 1000.0, 5000.0], 8).unwrap();

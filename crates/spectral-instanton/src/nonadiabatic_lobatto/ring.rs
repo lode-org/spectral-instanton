@@ -14,7 +14,7 @@ use super::mesh::{
     surface_hessians, total_time_curvature, SurfaceCalls,
 };
 use super::newton::{find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions};
-use super::partition::{log_unnormalized_rate, reactant_factor};
+use super::partition::{log_unnormalized_rate, reactant_factor, rigid_force};
 use super::{LobattoGoldenOptions, LobattoGoldenSeed};
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
@@ -327,6 +327,11 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
     let path = find_stationary_path(&mut action, &mut z, None, &newton)?;
     if !path.converged() {
         return Err(path.refusal());
+    }
+    if free_cartesian {
+        let chains = path.samples.each_ref();
+        let surfaces = chains.map(|chain| (&chain.points[..], &chain.gradient[..]));
+        rigid_force(surfaces, &action.pair.masses)?;
     }
     let hessian = action.hessian(&z, &path.samples)?;
     let log_fluctuation = action.log_fluctuation(&z, &hessian)?;

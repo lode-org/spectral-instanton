@@ -1,13 +1,15 @@
 //! Harmonic partition functions, the golden-rule rate expression, and the
 //! classical and weak-coupling limits at the crossing point.
 
-use ndarray::{concatenate, Array2, Axis};
+use ndarray::{concatenate, Array1, Array2, Axis};
 use rgsafemath_core::{
     blue_norm2, exact_dot_f64, exact_sum_f64, log_sinh_positive, ndarray_ext::gemm_dot2_nd,
 };
 
 use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};
-use super::mesh::{surface_gradients, surface_hessians, SurfaceCalls};
+use super::mesh::{
+    orthonormal_columns, path_rigid_generators, surface_gradients, surface_hessians, SurfaceCalls,
+};
 use super::{LobattoGoldenOptions, LobattoGoldenSeed};
 use crate::error::{Gamma2Refusal, SiError};
 use crate::golden::DiabaticPair;
@@ -30,6 +32,12 @@ const REACTANT_OFFSET: f64 = 0.01;
 /// 22 atoms and B3LYP, lie 9e-8 to 1.9e-6 hartree above the minimum. This is at
 /// most 0.002 of `k_B T` at 300 K and 0.012 at 50 K.
 const CROSSING_OFFSET: f64 = 0.05;
+/// Largest rigid part of the gradients of a free molecule over their largest component.
+///
+/// The integration grid of an electronic-structure method leaves a net torque. At four
+/// crossing points with 13 and 22 atoms and B3LYP the rigid part is 0.00007 to 0.0013 of
+/// the largest component.
+const RIGID_FORCE: f64 = 0.01;
 
 /// Rigid and internal directions of one geometry in mass-weighted coordinates.
 pub(super) struct RigidSplit {
@@ -223,6 +231,41 @@ fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// Largest component of the rigid part of the gradients of a free molecule over the
+/// largest component of the gradients, or the refusal of one above [`RIGID_FORCE`].
+///
+/// `surfaces` has the points and the gradients of both surfaces, one row per point. With
+/// the orthonormal rigid motions `U` of a point in mass-weighted coordinates, the rigid
+/// part of its gradient is `M^1/2 U U^T M^-1/2 g`. It is what the net force and the net
+/// torque leave.
+pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Result<f64, SiError> {
+    let d = masses.len();
+    let (mut rigid, mut largest) = (0.0_f64, 0.0_f64);
+    for (points, gradients) in surfaces {
+        for (x, gradient) in points.chunks_exact(d).zip(gradients.chunks_exact(d)) {
+            let mut motions = path_rigid_generators(x, masses, &[(0, true)], d)?;
+            for (mut row, mass) in motions.rows_mut().into_iter().zip(masses) {
+                row *= mass.sqrt();
+            }
+            let motions = orthonormal_columns(&motions)?;
+            let force = Array1::from(per_root_mass(gradient, masses));
+            let part = motions.dot(&motions.t().dot(&force));
+            for ((part, mass), value) in part.iter().zip(masses).zip(gradient) {
+                rigid = rigid.max((part * mass.sqrt()).abs());
+                largest = largest.max(value.abs());
+            }
+        }
+    }
+    let fraction = if rigid > 0.0 { rigid / largest } else { 0.0 };
+    if fraction <= RIGID_FORCE {
+        return Ok(fraction);
+    }
+    Err(SiError::value(format!(
+        "the surfaces of a free molecule have no net force and no torque, but the rigid part of these \
+         gradients is {fraction:.3e} of their largest component, and at most {RIGID_FORCE} is accepted"
+    )))
+}
+
 /// `beta / 2 g^T W^-1 g` in the span of `basis`, the energy of a geometry above the
 /// harmonic minimum over `k_B T`, and the norm of `g` in that span. `vibrations` is
 /// `W` between the columns of `basis`.
@@ -399,6 +442,9 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
 /// multiplier `lambda` that makes the crossing point stationary. A point whose
 /// gradient along the seam does not vanish is no such point. It is refused when
 /// the harmonic minimum of the seam lies more than `0.05 k_B T` lower.
+///
+/// With `free_cartesian` the surfaces must not change under translations and rotations.
+/// Gradients with a rigid part above 0.01 of their largest component are refused.
 pub fn na_tst_and_wc_rate(
     crossing: &CrossingPoint<'_>,
     reactant: &ReactantWell<'_>,
@@ -428,6 +474,10 @@ pub fn na_tst_and_wc_rate(
             "a crossing point needs a finite geometry, energy, gradients and Hessians of one size, \
              and a nonzero coupling",
         ));
+    }
+    if free_cartesian {
+        let at = |gradient| (crossing.coordinates, gradient);
+        rigid_force(crossing.gradients.map(at), masses)?;
     }
 
     let weighted = crossing

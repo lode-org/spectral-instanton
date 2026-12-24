@@ -375,7 +375,7 @@ fn low_temperature_keeps_the_accuracy_of_the_path() {
     }
 }
 
-type ModelSurface = Box<dyn Fn(&[f64]) -> PointValues>;
+type ModelSurface = Box<dyn Fn(&[f64]) -> PointValues + Send>;
 
 /// Harmonic well and a repulsive wall that is lower by `epsilon`.
 fn predissociation(epsilon: f64) -> [ModelSurface; 2] {

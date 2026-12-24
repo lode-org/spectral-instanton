@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::error::DtnRefusal;
+use crate::golden::golden_rule_rate_single_rung;
 use crate::golden::tests::HarnessRng;
 
 /// Rounding error of `ln k` in these tests.
@@ -256,6 +257,49 @@ fn the_error_covers_anharmonic_surfaces() {
         };
         lobatto_golden_rule_rate(&mut triangle_pair(), &triangle_seed(), &options)
     });
+}
+
+#[test]
+fn the_bar_of_a_single_rung_covers_a_chirped_basis_on_a_wall() {
+    // The nodes of a chirped basis stand at other times than those of the cosine one. The
+    // expansion of a harmonic surface is exact about any point and does not show the times.
+    let [well, wall] = predissociation(0.0).map(surface_from);
+    let mut pair = DiabaticPair::new(well, wall, 0.01, 1.0, vec![1.0], 3.0).unwrap();
+    let options = LobattoGoldenOptions {
+        elements_reactant: 4,
+        elements_product: 4,
+        degree: 12,
+        ..Default::default()
+    };
+    let seed = predissociation_seed(2.3, 1.2);
+    let fine = lobatto_golden_rule_rate(&mut pair, &seed, &options).unwrap();
+    let hop = fine.orbit.hop()[0];
+    let ends = [
+        fine.orbit.turning_reactant()[0],
+        fine.orbit.turning_product()[0],
+    ];
+    for sigma in [1.0, 0.5] {
+        for modes in [4, 8] {
+            let seed = GoldenSeed {
+                hop: vec![hop],
+                tau: fine.orbit.tau(),
+                coefficients: ends.map(|end| {
+                    let mut series = vec![0.0; modes];
+                    series[0] = end - hop;
+                    series
+                }),
+                reactant: vec![0.0],
+            };
+            let options = GoldenOptions::new(modes, SegmentBasis::Chirped { sigma }).unwrap();
+            let got = golden_rule_rate_single_rung(&mut pair, &seed, &options).unwrap();
+            let gap = (fine.log_rate - got.log_rate).exp_m1().abs() * got.rate;
+            assert!(
+                gap <= got.bar && got.bar < 1.1 * gap,
+                "sigma {sigma}, {modes} modes: off by {gap:.3e}, with the bar {:.3e}",
+                got.bar
+            );
+        }
+    }
 }
 
 #[test]

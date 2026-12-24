@@ -1435,9 +1435,9 @@ dependencies = [
 
 [[package]]
 name = "readcon-core"
-version = "0.26.0"
+version = "0.27.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83341d917c761c49cc50c5de0114d1d168bb764fab7978115f1c3ee1a9bddf66"
+checksum = "08d079d3c96cf8851ac48c97346d2e8f555b1087a30d9f4df47e0e49560e1775"
 dependencies = [
  "dlpk",
  "fast-float2",

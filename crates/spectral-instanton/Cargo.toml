@@ -30,9 +30,9 @@ rayon = "1.12.0"
 # rgsaddle pins both of these exactly; the C ABI of each may be linked once.
 linkcell = { version = "=0.4.2", default-features = false }
 minimage = { version = "=0.2.3", default-features = false, features = ["capi"] }
-# CON spec v4. readcon-db 0.3.2 requires this release exactly, so a program
-# that links both keeps one copy.
-readcon-core = { version = "0.26.0", default-features = false }
+# CON spec v4. readcon-db 0.4 has the same requirement, so a program that links
+# both keeps one copy.
+readcon-core = { version = "0.27.3", default-features = false }
 # IEEE 1788.1 binary64 intervals with exact directed rounding; 0.2 needs rustc 1.89.
 maryada = "=0.2.1"
 ndarray = "0.17"

@@ -723,16 +723,21 @@ impl Chain {
         Ok(())
     }
 
-    /// `ln |det(−Δ)|` after link `last`, from
-    /// `det(−Δ) = Π (det K_oi)² / Π det P_N det P_D`, and a first-order bound of
-    /// its roundoff.
+    /// The logarithms of the factors of
+    /// `|det(−Δ)| = Π (det K_oi)² / Π |det P_N det P_D|` after link `last`.
+    pub fn log_factors(&self, last: usize) -> Vec<f64> {
+        let Ends { dirichlet, neumann } = &self.pivot_logs;
+        (0..=last)
+            .flat_map(|link| {
+                let coupling = self.coupling_logs[link];
+                [coupling, coupling, -dirichlet[link], -neumann[link]]
+            })
+            .collect()
+    }
+
+    /// `ln |det(−Δ)|` after link `last`, and a first-order bound of its roundoff.
     pub fn log_abs_det_delta(&self, last: usize) -> (f64, f64) {
-        let mut terms = Vec::with_capacity(4 * (last + 1));
-        for link in 0..=last {
-            let coupling = self.coupling_logs[link];
-            let Ends { dirichlet, neumann } = &self.pivot_logs;
-            terms.extend([coupling, coupling, -dirichlet[link], -neumann[link]]);
-        }
+        let terms = self.log_factors(last);
         let rounding = linalg::EPS * terms.iter().map(|term| term.abs()).sum::<f64>();
         let error = exact_sum_f64(&self.log_errors[..=last]);
         (exact_sum_f64(&terms), error + rounding)

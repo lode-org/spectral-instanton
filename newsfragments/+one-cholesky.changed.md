@@ -1,0 +1,1 @@
+The chirped covariance, the Green transfer and the RPI+PC inverse factor a symmetric matrix with one lower Cholesky. A refusal names the pivot and its column. On shifted Hilbert matrices of order 3, 8 and 64 the largest relative change against the LAPACK factor is `1.2361479647352018e-15`, and against the LAPACK inverse `3.0302827000483882e-15`. The log-determinant matches.

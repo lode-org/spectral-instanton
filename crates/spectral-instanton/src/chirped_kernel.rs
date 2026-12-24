@@ -1650,50 +1650,12 @@ fn cholesky_lower(a: &[f64], n: usize, gpu: bool) -> Result<Vec<f64>, SiError> {
             return Ok(l);
         }
     }
-    if n >= 64 {
-        if let Ok(n_i32) = i32::try_from(n) {
-            // Row-major symmetric A equals col-major A; col-major upper factor U
-            // (U^T U = A) read row-major is lower-triangular L = U^T (L L^T = A).
-            let mut buf = a.to_vec();
-            let mut info: i32 = 0;
-            unsafe {
-                lapack::dpotrf(b'U', n_i32, &mut buf, n_i32, &mut info);
-            }
-            if info == 0 {
-                for r in 0..n {
-                    for c in (r + 1)..n {
-                        buf[r * n + c] = 0.0;
-                    }
-                }
-                if buf.iter().all(|v| v.is_finite()) {
-                    return Ok(buf);
-                }
-            }
-            return Err(SiError::runtime(
-                "cholesky_lower: covariance matrix is not positive definite",
-            ));
-        }
-    }
-    let mut l = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = a[i * n + j];
-            for k in 0..j {
-                sum -= l[i * n + k] * l[j * n + k];
-            }
-            if i == j {
-                if !(sum.is_finite() && sum > 0.0) {
-                    return Err(SiError::runtime(
-                        "cholesky_lower: covariance matrix is not positive definite",
-                    ));
-                }
-                l[i * n + i] = sum.sqrt();
-            } else {
-                l[i * n + j] = sum / l[j * n + j];
-            }
-        }
-    }
-    Ok(l)
+    crate::spd_chol::lower(a, n).map_err(|refusal| {
+        SiError::runtime(format!(
+            "cholesky_lower: covariance matrix is not positive definite (pivot {:.3e} in column {})",
+            refusal.pivot, refusal.column
+        ))
+    })
 }
 
 fn cholesky_forward_subst(l: &[f64], b: &[f64], n: usize) -> Vec<f64> {

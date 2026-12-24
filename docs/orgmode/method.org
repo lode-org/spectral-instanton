@@ -111,7 +111,7 @@ The degree of the elements is raised until the bar =DtnDet::estimate= is within 
 
 | part | what it bounds | refusal |
 |---+---+---|
-| =degree_remainder= | the change past the last degree, for an error that falls by a half or like $p^{-2}$ per step | =NotConverged= |
+| =degree_remainder= | the change past the last degree, for a relative error of the determinants that falls by a half or like $p^{-2}$ per step | =NotConverged= |
 | =sampling_remainder= | curvature between the nodes: a kink, a jump or noise | =CurvatureUnresolved= |
 | =gauge_drift= | the change when $\tau^*$ moves by up to two elements | =NotConverged= |
 | =zero_mode_remainder= | the curvature error that the velocity and the rotations show along the path | =ZeroModeResidual= |

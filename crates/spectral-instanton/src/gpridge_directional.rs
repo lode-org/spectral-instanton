@@ -165,7 +165,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::gpridge::HillPolicy;
+    use crate::gpridge::{GpTraining, HillPolicy};
     use crate::pes::{PesDeriv, Phase};
 
     struct Rest;

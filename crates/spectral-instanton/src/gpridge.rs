@@ -2811,6 +2811,8 @@ mod tests {
                 distances: None,
             },
             held: 0,
+            training_window: 0,
+            fixed_refits: false,
             rows_x: Vec::new(),
             rows_e,
             rows_g: Vec::new(),

@@ -33,6 +33,8 @@ pub struct RpiGoldenRate {
     pub tau_curvature: f64,
     pub hop: Vec<f64>,
     pub log_partition: f64,
+    /// As [`LobattoGoldenRate::reactant_offset`](super::LobattoGoldenRate::reactant_offset).
+    pub reactant_offset: Option<f64>,
     /// Beads on the reactant and the product surface.
     pub beads: [usize; 2],
     /// Largest component of the scaled gradient at the end.
@@ -180,8 +182,9 @@ impl<R: Pes, P: Pes> RingAction<'_, R, P> {
             }
         }
         if negative != expected {
+            let [reactant, product] = self.ring.beads;
             return Err(SiError::runtime(format!(
-                "the ring polymer has {negative} negative fluctuations and a stable one has {expected}"
+                "the ring polymer with {reactant} and {product} beads has {negative} negative fluctuations and a stable one has {expected}"
             )));
         }
         Ok(0.5 * exact_sum_f64(&terms))
@@ -331,15 +334,8 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
     let tau_curvature = total_time_curvature(&hessian, rigid.as_ref())?;
     let mut calls = action.calls;
 
-    let (log_partition, reactant_modes) = reactant_factor(
-        pair,
-        seed,
-        free_cartesian,
-        options.spin_degeneracy_reactant,
-        options.reactant_hessian_override.as_deref(),
-        &mut calls,
-    )?;
-    if rigid.map_or(0, |basis| basis.ncols()) != reactant_modes {
+    let reactant = reactant_factor(pair, seed, options, &mut calls)?;
+    if rigid.map_or(0, |basis| basis.ncols()) != reactant.modes {
         return Err(SiError::value(
             "the hop and the reactant minimum have different rigid motions",
         ));
@@ -347,7 +343,7 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
     let hop = z[..ring.dim].to_vec();
     let log_rate_times_zr =
         log_unnormalized_rate(pair, &hop, path.action, tau_curvature, log_fluctuation)?;
-    let log_rate = log_rate_times_zr - log_partition;
+    let log_rate = log_rate_times_zr - reactant.log_partition;
     Ok(RpiGoldenRate {
         rate: log_rate.exp(),
         log_rate,
@@ -357,7 +353,8 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
         tau: z[ring.n_coord()],
         tau_curvature,
         hop,
-        log_partition,
+        log_partition: reactant.log_partition,
+        reactant_offset: reactant.offset,
         beads,
         residual: path.residual,
         iterations: path.iterations,

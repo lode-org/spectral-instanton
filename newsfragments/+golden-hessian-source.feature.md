@@ -1,0 +1,1 @@
+`LobattoGoldenRate::hessian_source` names for each surface where the Hessians along the path came from: the surface itself, the fit of a surface that learns, or the points of `lobatto_golden_rule_path_rate` with their order. The struct is `#[non_exhaustive]`, because only the library makes one.

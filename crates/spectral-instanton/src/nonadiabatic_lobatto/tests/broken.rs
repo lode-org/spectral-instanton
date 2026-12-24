@@ -49,12 +49,12 @@ fn on_the_line(beta: f64) -> LobattoGoldenSeed {
 /// Straight panels through the hop and the turning points of a path.
 fn through(orbit: &LobattoGoldenOrbit, reactant: &[f64]) -> LobattoGoldenSeed {
     LobattoGoldenSeed {
-        hop: orbit.hop.clone(),
-        tau: orbit.tau,
+        hop: orbit.hop().to_vec(),
+        tau: orbit.tau(),
         reactant: reactant.to_vec(),
         reactant_energy_override: None,
-        turning_reactant: Some(orbit.turning_reactant.clone()),
-        turning_product: Some(orbit.turning_product.clone()),
+        turning_reactant: Some(orbit.turning_reactant().to_vec()),
+        turning_product: Some(orbit.turning_product().to_vec()),
     }
 }
 
@@ -116,18 +116,18 @@ fn a_path_leaves_the_mirror_line_where_it_is_unstable() {
             .unwrap();
     assert_eq!(left.calls.hessians, 2 * (order + 1));
     assert_close("action", left.action, 2.553345135, 1e-7);
-    assert_close("tau", left.tau, 2.82567451, 1e-6);
-    let side = left.hop[1].signum();
+    assert_close("tau", left.tau(), 2.82567451, 1e-6);
+    let side = left.hop()[1].signum();
     for (what, got, expected) in [
-        ("hop", &left.hop, [0.017489715, 0.216812185]),
+        ("hop", left.hop(), [0.017489715, 0.216812185]),
         (
             "turning point of the reactant",
-            &left.turning_reactant,
+            left.turning_reactant(),
             [-0.532300965, 0.366699129],
         ),
         (
             "turning point of the product",
-            &left.turning_product,
+            left.turning_product(),
             [0.614275319, 0.085118509],
         ),
     ] {
@@ -149,13 +149,13 @@ fn passes_on_a_fit_leave_the_mirror_line() {
     let options = LobattoSurrogateOptions::default();
     let kept = lobatto_golden_rule_surrogate_orbit(&mut pair, &on_the_line(beta), &options, None);
     let kept = kept.unwrap();
-    assert_close("y of the hop", kept.hop[1], 0.0, 1e-9);
+    assert_close("y of the hop", kept.hop()[1], 0.0, 1e-9);
     let before = pair.reactant.true_points + pair.product.true_points;
     let left = lobatto_golden_rule_broken_orbit(&mut pair, &kept, &options, 4, &mut true_hessians)
         .unwrap();
     assert_close("action", left.action, 2.886716099, 1e-6);
-    assert_close("tau", left.tau, 3.2340286, 1e-6);
-    assert_close("y of the hop", left.hop[1].abs(), 0.289046591, 1e-6);
+    assert_close("tau", left.tau(), 3.2340286, 1e-6);
+    assert_close("y of the hop", left.hop()[1].abs(), 0.289046591, 1e-6);
     let asked = pair.reactant.true_points + pair.product.true_points - before;
     assert_eq!(left.calls.gradients + left.calls.hessians, asked);
     assert!(matches!(pair.reactant.phase, Phase::Saddle));
@@ -235,21 +235,21 @@ fn a_free_molecule_leaves_its_plane() {
     };
     let kept = lobatto_golden_rule_orbit(&mut pair, &seed, &options.base).unwrap();
     assert_close("action of the flat path", kept.action, 1.096834695, 1e-5);
-    assert_close("height", pyramid_shape(&kept.hop)[0], 0.0, 1e-10);
+    assert_close("height", pyramid_shape(kept.hop())[0], 0.0, 1e-10);
     let left = lobatto_golden_rule_broken_orbit(&mut pair, &kept, &options, 8, &mut true_hessians)
         .unwrap();
     assert_close("action", left.action, 0.965764309, 1e-5);
-    assert_close("tau", left.tau, 2.34637262, 1e-5);
+    assert_close("tau", left.tau(), 2.34637262, 1e-5);
     for (what, got, expected) in [
-        ("hop", &left.hop, [0.618297806, 1.742912797]),
+        ("hop", left.hop(), [0.618297806, 1.742912797]),
         (
             "turning point of the reactant",
-            &left.turning_reactant,
+            left.turning_reactant(),
             [0.606752905, 1.621399526],
         ),
         (
             "turning point of the product",
-            &left.turning_product,
+            left.turning_product(),
             [0.628545865, 1.905562859],
         ),
     ] {

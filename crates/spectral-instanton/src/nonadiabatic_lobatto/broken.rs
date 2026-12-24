@@ -49,8 +49,8 @@ const KEPT: f64 = 0.25;
 /// [`LobattoGoldenOrbit::action_error`]. Its `calls` count this search alone. The surfaces
 /// are left in [`Phase::Saddle`].
 ///
-/// Refused when all even fluctuations of `orbit` are stable, when the passes do not
-/// converge, and when they return to `orbit`.
+/// Refused when `orbit` belongs to another pair, when all its even fluctuations are stable,
+/// when the passes do not converge, and when they return to `orbit`.
 pub fn lobatto_golden_rule_broken_orbit<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     orbit: &LobattoGoldenOrbit,
@@ -71,28 +71,24 @@ fn broken_orbit<R: Pes, P: Pes>(
     hessians: &mut PathHessians<'_, R, P>,
 ) -> Result<LobattoGoldenOrbit, SiError> {
     options.validate()?;
-    if pair.period != orbit.period {
-        return Err(SiError::value(
-            "the path belongs to a pair with another period",
-        ));
-    }
     if order == 0 {
         return Err(SiError::value(
             "the order of the path curvature is positive",
         ));
     }
+    set_phase(pair, Phase::Saddle);
+    let mut calls = SurfaceCalls::default();
+    orbit.require_pair(pair, &mut calls)?;
     let (mesh, z, samples) = (&orbit.mesh, &orbit.dofs, &orbit.samples);
     let (curvature, _) = sample_path_curvature(pair, mesh, z, samples, order, None, hessians)?;
+    calls.hessians += curvature.hessians();
     set_phase(pair, Phase::Orbit);
     let mut action = LobattoAction {
         pair: &mut *pair,
         mesh,
         free_cartesian: options.base.free_cartesian,
         curvature: Curvature::Path(&curvature),
-        calls: SurfaceCalls {
-            gradients: 0,
-            hessians: curvature.hessians(),
-        },
+        calls,
     };
     let fluctuation = lowest_fluctuation(&mut action, z, samples)?;
     if fluctuation.curvature >= 0.0 {

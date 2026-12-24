@@ -246,11 +246,12 @@ fn add(row: &mut Row, fields: Value) {
 
 /// Hop and turning points of a path, one after the other.
 fn landmarks(orbit: &LobattoGoldenOrbit) -> Vec<f64> {
-    [&orbit.hop, &orbit.turning_reactant, &orbit.turning_product]
-        .into_iter()
-        .flatten()
-        .copied()
-        .collect()
+    [
+        orbit.hop(),
+        orbit.turning_reactant(),
+        orbit.turning_product(),
+    ]
+    .concat()
 }
 
 /// A stationary path. Its nodes are listed from the hop to the turning point,
@@ -265,14 +266,14 @@ fn path_fields(orbit: &LobattoGoldenOrbit, period: f64, symmetry: &Symmetry) -> 
     json!({
         "equivalent_paths": images.count,
         "distance_from_image_bohr": images.distance,
-        "lobatto_action_hbar": orbit.action,
-        "hop_time_fraction": orbit.tau / period,
-        "residual": orbit.residual,
-        "residual_tolerance": orbit.tolerance,
-        "surrogate_passes": orbit.iterations,
-        "direct_iterations": orbit.direct_iterations,
-        "hop_bohr": orbit.hop,
-        "turning_points_bohr": [orbit.turning_reactant, orbit.turning_product],
+        "lobatto_action_hbar": orbit.action(),
+        "hop_time_fraction": orbit.tau() / period,
+        "residual": orbit.residual(),
+        "residual_tolerance": orbit.tolerance(),
+        "surrogate_passes": orbit.iterations(),
+        "direct_iterations": orbit.direct_iterations(),
+        "hop_bohr": orbit.hop(),
+        "turning_points_bohr": [orbit.turning_reactant(), orbit.turning_product()],
         "path_times_au": [reactant.0, product.0],
         "path_bohr": [reactant.1, product.1],
     })
@@ -321,7 +322,7 @@ impl Gap {
     fn between(upper: &LobattoGoldenOrbit, lower: &LobattoGoldenOrbit) -> Self {
         let [a, b] = [upper, lower].map(|orbit| orbit.action_error(ENERGY_ERROR));
         Self {
-            size: upper.action - lower.action,
+            size: upper.action() - lower.action(),
             error: a.hypot(b),
         }
     }
@@ -409,10 +410,10 @@ impl Problem<'_> {
     /// Seed of the path that keeps the symmetry, from one that has left it.
     fn symmetric_seed(&self, orbit: &LobattoGoldenOrbit) -> LobattoGoldenSeed {
         let mean = self.symmetry.mean(&landmarks(orbit));
-        let mut geometries = mean.chunks_exact(orbit.hop.len()).map(<[f64]>::to_vec);
+        let mut geometries = mean.chunks_exact(orbit.hop().len()).map(<[f64]>::to_vec);
         LobattoGoldenSeed {
             hop: geometries.next().unwrap_or_default(),
-            tau: orbit.tau,
+            tau: orbit.tau(),
             turning_reactant: geometries.next(),
             turning_product: geometries.next(),
             ..self.seed.clone()
@@ -436,7 +437,6 @@ impl Problem<'_> {
             row,
             json!({
                 "curvature_levels": level_fields(&path.levels, count as f64),
-                "curvature_converged": path.converged,
             }),
         );
         Ok((path, count))
@@ -696,6 +696,7 @@ impl Molecule {
             refinement: PathCurvatureOptions {
                 max_order: args.curvature_order,
                 tolerance: args.curvature_tolerance,
+                ..PathCurvatureOptions::default()
             },
             symmetry: &self.symmetry,
         };
@@ -716,11 +717,12 @@ impl Molecule {
         let (path, count) = solved?;
         let kappa = count as f64 * path.rate.rate / limits.na_tst_rate;
         add(row, json!({ "lobatto_kappa": kappa }));
-        let orbit = path.rate.orbit;
+        let orbit = &path.rate.orbit;
         Ok(Start {
-            hop: orbit.hop,
-            split: (orbit.tau / beta).clamp(0.02, 0.98),
-            turning_points: [orbit.turning_reactant, orbit.turning_product],
+            hop: orbit.hop().to_vec(),
+            split: (orbit.tau() / beta).clamp(0.02, 0.98),
+            turning_points: [orbit.turning_reactant(), orbit.turning_product()]
+                .map(<[f64]>::to_vec),
             curvature: Some(path.curvature),
             has_image: count > 1,
         })

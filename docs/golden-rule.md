@@ -56,8 +56,8 @@ S_n=\int_0^1\left(
 +\tau_n V_n(x)\,\frac{\mathrm{d}s}{\mathrm{d}\varphi}
 \right)\mathrm{d}\varphi.
 \]
-The integral is Gauss–Legendre on \([0,1]\), built from the Jacobi matrix of
-the Legendre polynomials. A negative \(\tau_n\) leaves the geometric path
+The integral is Gauss–Legendre on \([0,1]\), with the rule of
+`quad::gauss_legendre_rule`. A negative \(\tau_n\) leaves the geometric path
 unchanged, because the harmonic bounce depends on \(\tau_n\) through
 \(\cosh\), and it changes the sign of both the kinetic term and the potential
 term. That is the continuation \(S(\tau)=-S(-\tau)\) used in the inverted
@@ -75,6 +75,15 @@ A shorter order is `GoldenRefusal::QuadratureBelowNyquist`. The stored order is 
 the larger of the two. The chirp factor \(\mathrm{d}s/\mathrm{d}\varphi\) is
 not band-limited, so this is the Fourier predicate the Hill section already
 uses, not an exact integral for every surface.
+
+`SegmentBasis::Lobatto { elements, degree }` replaces the sines by elements with
+a hierarchical Lobatto basis. Each surface has one panel of `elements` elements
+of polynomial `degree`, and the hop is the common vertex of both panels. On
+analytic surfaces the error falls exponentially with the degree, and not with
+the cube of the number of modes. The path and its determinant then come from
+`nonadiabatic_lobatto`, see `docs/orgmode/nonadiabatic.org`. The quadrature
+order above and the sections on the stationary point, the fluctuation
+determinants and the mode tail describe the sine bases.
 
 ## Stationary point
 
@@ -253,6 +262,13 @@ The bound is not an Euler–Maclaurin estimate of an arbitrary function of
 \(n\). A power slower than the band is refused, not covered by a larger
 multiple of the same remainder. A failed finer solve is an error, not a
 dropped term.
+
+With `SegmentBasis::Lobatto` the pair is solved at `degree` and at `degree + 2`,
+and the higher degree is returned. The bar is the sum of the differences between
+the two solves in the action, the curvature, the fluctuation factor, the reactant
+partition function and the determinants of the panels, the residual of the Newton
+iteration, and the relative change of the rate. A bar as large as the rate is
+`Gamma2Refusal::InsufficientRefinement`.
 
 No diabatic many-atom surface is shipped with a seed and a referee.
 `certified_many_atom_diabatic` is `GoldenRefusal::ManyAtomUncertified`.

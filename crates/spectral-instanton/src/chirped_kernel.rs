@@ -1343,6 +1343,10 @@ impl<O: Pes> Pes for ChirpedGpPes<O> {
         true
     }
 
+    fn values_without_surface_calls(&self) -> bool {
+        true
+    }
+
     fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
     }

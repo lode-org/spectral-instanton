@@ -65,15 +65,21 @@
 //!
 //! - The degree. With exact integrals the condensed matrices converge
 //!   monotonically: exponentially for an analytic curvature, like `p⁻³` with a
-//!   jump inside an element. If the relative error of a pivot or a coupling
-//!   falls by a factor `r` from one degree to the next, a change `g` of its
-//!   logarithm leaves at most `−ln(1 − (eᵍ − 1) r/(1 − r))`, which is
-//!   `g r/(1 − r)` for a small one. From `g = ln 1/r` on nothing is bounded:
-//!   the coupling across an element many decay lengths long is exponentially
-//!   small, the polynomials give far more, and the logarithms of two degrees
-//!   lie closer to each other than to their limit. The bound is convex in `g`
-//!   and so holds for the sum of the logarithms as well. The bar takes
-//!   `r = 1/2` or the fall of `p⁻²`, whichever is slower.
+//!   jump inside an element. If the relative error of a factor of `D_B D_C`
+//!   falls by `r` from one degree to the next, a change `g` of its logarithm
+//!   leaves at most `−ln(1 − (eᵍ − 1) r/(1 − r))`, which is `g r/(1 − r)` for a
+//!   small one. From `g = ln 1/r` on nothing is bounded: the coupling across an
+//!   element many decay lengths long is exponentially small, the polynomials
+//!   give far more, and the logarithms of two degrees lie closer to each other
+//!   than to their limit. The bar adds these bounds over the pivots, the
+//!   couplings and the matching blocks. The change of `ln D_B D_C` bounds
+//!   nothing by itself, because the couplings divide: on an element of more than
+//!   `p²` decay lengths the pivots fall like `p⁻²` and the coupling like `p⁻³`,
+//!   and the product of both sectors can lose every power of `p`. The slowest
+//!   fall is `(p + 1)⁻²`, that of the Neumann pivot behind such an element; `r`
+//!   is its ratio or `1/2`, whichever is larger. `Σ_N − Σ_D` is a quotient of
+//!   that kind too, but on a kink that couples to no other direction its error
+//!   only cancels errors of pivots and couplings that are counted already.
 //! - The samples. The error of a quadrature across a kink changes sign with
 //!   the degree, so two degrees can agree by accident. The bar is `g` times the
 //!   curvature that the samples of each element leave unresolved.
@@ -247,9 +253,10 @@ pub struct DtnDet {
     /// Bar of the error in `raw`: half the sum of the five bounds below, which
     /// are for `ln D_B D_C`. Not an enclosure; see the module notes.
     pub estimate: f64,
-    /// `|ln D_B D_C|` change between the last two degrees.
+    /// Change of the logarithms of the factors of `D_B D_C` between the last two
+    /// degrees, added without their signs.
     pub degree_gap: f64,
-    /// Bound of the change past the last degree.
+    /// Bound of their change past the last degree, added in the same way.
     pub degree_remainder: f64,
     /// Change that the curvature between the samples can make.
     pub sampling_remainder: f64,
@@ -626,6 +633,9 @@ struct Interface<'c> {
 struct Matched {
     dirichlet_log: f64,
     neumann_log: f64,
+    /// `ln |det|` of `M_D⊥`, `M_N⊥` and `Σ_N − Σ_D`, what of both logarithms
+    /// depends on the degree.
+    log_factors: [f64; 3],
     /// Bound of the roundoff in the sum of both.
     roundoff: f64,
     /// Change of that sum per unit of curvature and of time.
@@ -746,6 +756,7 @@ fn match_sectors(
     Ok(Matched {
         dirichlet_log: exact_sum_f64(&[d.block.log_abs, n_d, -g_d]),
         neumann_log: exact_sum_f64(&[n.block.log_abs, gauged.log_abs, n_n, -g_n]),
+        log_factors: [d.block.log_abs, n.block.log_abs, gauged.log_abs],
         // Each sector's frame enters its determinant squared.
         roundoff: [
             d.log_error,
@@ -821,9 +832,10 @@ fn mesh(tau_star: f64, half: f64, omega_max: f64) -> Result<Mesh, SiError> {
 }
 
 struct Level {
-    /// `ln D_B + ln D_C` at the centred vertex.
-    log_sum: f64,
     raw: f64,
+    /// The logarithms of the factors of `D_B D_C` that depend on the degree, at
+    /// the centred vertex and in the same order at every degree.
+    log_factors: Vec<f64>,
     drift: f64,
     sampling: f64,
     zero_mode: f64,
@@ -955,11 +967,12 @@ where
         let bubble_negative = elements.iter().map(|e| e.bubble_negative).sum::<usize>();
         let unresolved = elements.iter().map(|e| e.unresolved).sum::<f64>();
 
+        // State `k` of a chain is the one after `k + 1` elements.
+        let sides = |vertex: usize| [(&left, vertex - 1), (&right, count - vertex - 1)];
         let mut rows = Vec::with_capacity(last - first + 1);
         for vertex in first..=last {
             let at = Interface {
-                // State `k` of a chain is the one after `k + 1` elements.
-                sides: [(&left, vertex - 1), (&right, count - vertex - 1)],
+                sides: sides(vertex),
                 tau: mesh.vertices[vertex],
                 modes: Ends {
                     dirichlet: &modes.dirichlet[vertex],
@@ -1015,6 +1028,10 @@ where
             drift = drift.max(moved);
         }
         let (log_sum, roundoff, inertia, matched) = rows.swap_remove(GAUGE_NEIGHBOURS);
+        let mut log_factors = matched.log_factors.to_vec();
+        for (chain, last) in sides(mesh.star) {
+            log_factors.extend(chain.log_factors(last));
+        }
         let terms = [
             -0.5 * problem.masses.len() as f64 * 4.0_f64.ln(),
             -0.5 * log_sum,
@@ -1022,8 +1039,8 @@ where
         ];
         let rounding = 2.0 * linalg::EPS * terms.iter().map(|term| term.abs()).sum::<f64>();
         Ok(Level {
-            log_sum,
             raw: exact_sum_f64(&terms),
+            log_factors,
             drift,
             sampling: matched.response * unresolved,
             zero_mode: 0.5 * problem.beta * matched.disturbance + matched.tilt,
@@ -1034,11 +1051,12 @@ where
     }
 }
 
-/// Bound of the error left at `degree` after the change `gap` from the degree
-/// before it, infinite where that change bounds nothing; see the module notes.
+/// Bound of the error left at `degree` in the logarithm of one factor that
+/// changed by `gap` since the degree before, infinite where that change bounds
+/// nothing; see the module notes.
 fn degree_remainder(gap: f64, degree: usize) -> f64 {
-    let now = (degree as f64).powi(2);
-    let before = ((degree - DEGREE_STEP) as f64).powi(2);
+    let now = ((degree + 1) as f64).powi(2);
+    let before = ((degree + 1 - DEGREE_STEP) as f64).powi(2);
     let part = (before / (now - before)).max(1.0) * gap.exp_m1();
     if part < 1.0 {
         -(-part).ln_1p()
@@ -1104,11 +1122,20 @@ where
                     second: current.inertia.index,
                 }));
             }
-            gap = (current.log_sum - previous.log_sum).abs();
+            let changes: Vec<f64> = current
+                .log_factors
+                .iter()
+                .zip(&previous.log_factors)
+                .map(|(now, before)| (now - before).abs())
+                .collect();
+            gap = changes.iter().sum();
             if !gap.is_finite() {
                 return Err(SiError::runtime("a DtN determinant was not finite"));
             }
-            let remainder = degree_remainder(gap, degree);
+            let remainder = changes
+                .iter()
+                .map(|change| degree_remainder(*change, degree))
+                .sum::<f64>();
             let estimate = 0.5
                 * (remainder
                     + current.sampling
@@ -1168,7 +1195,7 @@ mod closed_forms;
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::PI;
+    use std::f64::consts::{LN_2, PI};
 
     use super::*;
     use crate::dtn_chain::Link;
@@ -1176,7 +1203,7 @@ mod tests {
     #[test]
     fn the_degree_remainder_bounds_what_a_slow_enough_fall_leaves() {
         for degree in [12, 16, 20] {
-            let (now, before) = (degree as f64, (degree - DEGREE_STEP) as f64);
+            let (now, before) = ((degree + 1) as f64, (degree + 1 - DEGREE_STEP) as f64);
             let mut falls: Vec<f64> = [2.0, 3.0, 7.5].map(|s| (before / now).powf(s)).to_vec();
             falls.extend([0.5, 0.1, -0.5, -0.9, 0.0]);
             for fall in falls {
@@ -1200,6 +1227,60 @@ mod tests {
             assert!(degree_remainder(0.1, degree) < 0.9);
             assert_eq!(degree_remainder(1.0, degree), f64::INFINITY);
         }
+    }
+
+    #[test]
+    fn pivots_and_couplings_are_bounded_by_their_own_change_at_any_length() -> Result<(), SiError> {
+        // One element of unit length and constant curvature. Its diagonal entry
+        // `φ coth φ` is the first Neumann pivot, `φ tanh φ` its part of the next
+        // one, and `φ / sinh φ` its coupling. Returns the logarithms and a bound
+        // of their roundoff.
+        let factors = |degree: usize, phase: f64| -> Result<[(f64, f64); 3], SiError> {
+            let reference = LobattoRef::new(degree, EXTRA_NODES)?;
+            let samples = vec![Array2::from_elem((1, 1), phase * phase); reference.nodes.len()];
+            let element = condense(&reference, 1.0, 1, &samples)?;
+            let (own, coupling) = (element.matrix[[0, 0]], -element.matrix[[0, 1]]);
+            let behind = (own - coupling) * ((own + coupling) / own);
+            let relative = |value: f64, share: f64| (value.ln(), share * element.roundoff / value);
+            Ok([
+                relative(own, 1.0),
+                relative(behind, 4.0),
+                relative(coupling, 1.0),
+            ])
+        };
+        let mut largest = [0.0_f64; 3];
+        for step in 0..=100 {
+            let phase = 10.0_f64.powf(0.05 * f64::from(step));
+            let far = (-2.0 * phase).exp();
+            let coth = far.ln_1p() - (-far).ln_1p();
+            let exact = [coth, -coth, LN_2 - phase - (-far).ln_1p()].map(|log| log + phase.ln());
+            let mut before = factors(FIRST_DEGREE, phase)?;
+            for degree in [12, 16, 20] {
+                let now = factors(degree, phase)?;
+                for kind in 0..3 {
+                    let roundoff = now[kind].1 + before[kind].1;
+                    let (error, gap) = (now[kind].0 - exact[kind], before[kind].0 - now[kind].0);
+                    let name = format!("factor {kind} of {phase} decay lengths, degree {degree}");
+                    assert!(
+                        error >= -roundoff && gap >= -roundoff,
+                        "{name}: {error:e} {gap:e}"
+                    );
+                    let bound = degree_remainder(gap + roundoff, degree) + roundoff;
+                    assert!(error <= bound, "{name}: {error:e} {bound:e}");
+                    if bound.is_finite() {
+                        largest[kind] = largest[kind].max(error);
+                    }
+                }
+                before = now;
+            }
+        }
+        // The bound of a pivot is finite far beyond `p²` decay lengths, that of a
+        // coupling as long as two degrees nearly resolve it.
+        assert!(
+            largest[0] > 2.0 && largest[1] > 3.0 && largest[2] > 1e-6,
+            "{largest:?}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -1816,10 +1897,8 @@ mod tests {
         assert!((det.raw - harmonic).abs() <= det.estimate, "{det:?}");
         assert_eq!(det.degree, FIRST_DEGREE + DEGREE_STEP * (det.levels - 1));
         assert_eq!((det.inertia.index, det.elements), (0, 16));
-        assert_eq!(
-            det.degree_remainder,
-            degree_remainder(det.degree_gap, det.degree)
-        );
+        // At least what a fall by a half leaves of every change.
+        assert!(det.degree_remainder >= det.degree_gap * (1.0 - 1e-12));
         assert_eq!(det.zero_mode_remainder, 0.0);
         assert!(det.gauge_drift > 0.0 && det.roundoff > 0.0);
         // Constant samples leave the roundoff of their Legendre coefficients.

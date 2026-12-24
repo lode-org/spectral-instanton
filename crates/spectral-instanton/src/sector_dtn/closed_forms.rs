@@ -185,6 +185,38 @@ fn bent(levels: [f64; 2], slopes: [f64; 2], at: f64, beta: f64) -> Direction {
     }
 }
 
+/// A constant curvature on each of the equal elements that fill the half
+/// period. `phases` holds the decay lengths in every one, from the outer end on.
+fn stairs(phases: Vec<f64>, beta: f64) -> Direction {
+    let h = 0.5 * beta / phases.len() as f64;
+    // The value and `h` times the slope of the Dirichlet and of the Neumann
+    // solution, over the exponential of the decay lengths behind them. Every
+    // term is positive.
+    let mut solutions = [[0.0, 1.0], [1.0, 0.0]];
+    for phase in &phases {
+        let sinh = -0.5 * (-2.0 * phase).exp_m1();
+        let cosh = 1.0 - sinh;
+        solutions = solutions.map(|[value, slope]| {
+            [
+                cosh * value + sinh / phase * slope,
+                phase * sinh * value + cosh * slope,
+            ]
+        });
+    }
+    let [[dirichlet, _], [_, neumann]] = solutions;
+    let raw = -0.5 * (4.0 * dirichlet * neumann).ln() - phases.iter().sum::<f64>();
+    Direction {
+        w: Box::new(move |tau| {
+            let element = ((tau / h) as usize).min(phases.len() - 1);
+            (phases[element] / h).powi(2)
+        }),
+        zero: Zero::None,
+        mode: Box::new(|_| 0.0),
+        norm: 0.0,
+        raw,
+    }
+}
+
 /// The bounce of the barrier `½ω² sech² x` of unit mass, `sinh x = R cos Ωτ`.
 fn eckart(omega: f64, beta: f64) -> Direction {
     let turns = beta * omega / (2.0 * PI);
@@ -693,6 +725,32 @@ fn elements_many_decay_lengths_long_are_covered_by_the_degree() -> Result<(), Si
         }
     }
     assert!(alone > 5.0, "{alone}");
+    Ok(())
+}
+
+/// An element that no degree resolves changes its pivots and its coupling by
+/// powers of the degree that cancel in the determinants: exactly for one at an
+/// outer end and for two side by side.
+#[test]
+fn elements_beyond_every_degree_are_refused_though_their_changes_cancel() -> Result<(), SiError> {
+    let beta = 12.0;
+    let mut accepted = 0;
+    for long in [&[0][..], &[1], &[2], &[0, 1], &[1, 2], &[1, 3]] {
+        for step in 0..=36 {
+            // Decay lengths in the long elements, from 3 to 9.5e4.
+            let phase = 3.0 * 10.0_f64.powf(0.125 * f64::from(step));
+            let mut phases = vec![0.9; 6];
+            for element in long {
+                phases[*element] = phase;
+            }
+            let directions = vec![stairs(phases, beta), harmonic(0.5, beta)];
+            let problem = Problem::new(beta, 1.0, directions);
+            let found = problem.covered_at_every_degree(&format!("{long:?} of {phase}"))?;
+            assert!(phase < 30.0 || found.is_empty(), "{long:?} of {phase}");
+            accepted += found.len();
+        }
+    }
+    assert!(accepted > 40, "{accepted}");
     Ok(())
 }
 

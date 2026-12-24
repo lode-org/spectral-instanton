@@ -1665,8 +1665,14 @@ fn uniform_rate_on_orbit<P: Pes>(
         );
         for sector in &ratio.sectors {
             eprintln!(
-                "HILL sector rows={} eliminated={} widest={} flops={:.3e} dropped={:.2e}",
-                sector.rows, sector.eliminated, sector.widest, sector.flops, sector.dropped
+                "HILL sector rows={} eliminated={} widest={} flops={:.3e} dropped={:.2e} \
+                 rounding={:.2e}",
+                sector.rows,
+                sector.eliminated,
+                sector.widest,
+                sector.flops,
+                sector.dropped,
+                sector.rounding
             );
         }
     }
@@ -2511,17 +2517,16 @@ mod tests {
             let error = (band.log_abs_det - dense).abs();
             let flops: f64 = band.sectors.iter().map(|sector| sector.flops).sum();
             eprintln!(
-                "{temperature} K, {rows} rows: band {band_time:.3?} {flops:.2e} flops, dense {dense_time:.3?} {:.2e} flops, error {error:.2e}, bound {:.2e}, {:?}",
+                "{temperature} K, {rows} rows: band {band_time:.3?} {flops:.2e} flops, dense {dense_time:.3?} {:.2e} flops, error {error:.2e}, bounds {:.2e} and {:.2e}, {:?}",
                 ((rows + rank) as f64).powi(3) / 3.0,
                 band.dropped,
+                band.rounding,
                 band.sectors
             );
-            // The dropped couplings outweigh the rounding of either route by
-            // two orders of magnitude here.
             assert!(
-                error <= band.dropped,
+                error <= band.error(),
                 "error {error:.3e} exceeds the bound {:.3e}",
-                band.dropped
+                band.error()
             );
             assert!(band.dropped <= 0.1 * tolerance);
             assert_eq!((band.negative, negative), (1, 1));

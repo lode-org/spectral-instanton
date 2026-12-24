@@ -89,9 +89,13 @@ pub struct HillRatio {
     pub tail: f64,
     pub coupling: f64,
     /// Error budget of the log-determinant, charged by its magnitude: the
-    /// omitted terms of the tail and the bound on the couplings the bordered
-    /// core drops. The sign is that of the third-order diagram.
+    /// omitted terms of the tail, the bound on the couplings the bordered core
+    /// drops, and `rounding`. The sign is that of the third-order diagram.
     pub third_order: f64,
+    /// Bound on the rounding error of the log-determinant of the section. The
+    /// eigenvalue nearest zero sets it, so it grows as `exp(omega beta / 2)`
+    /// with the separation of a kink and its mirror image.
+    pub rounding: f64,
     /// How the bordered core was factored, one entry per parity sector. Empty
     /// for the unbordered matrix, which is diagonalized.
     pub sectors: Vec<HillSectorWork>,
@@ -2718,8 +2722,8 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
             coupling += third;
         }
     }
-    // Callers charge the magnitude, so the couplings the core drops add to it.
-    third = (third.abs() + section.core.dropped).copysign(third);
+    // Callers charge the magnitude, so the error of the section adds to it.
+    third = (third.abs() + section.core.error()).copysign(third);
     logdet_inst += coupling;
     let log_ratio = logdet_inst - free + tail;
     let raw = -0.5 * log_ratio - (d as f64 - n_remove as f64) * beta.ln();
@@ -2742,6 +2746,7 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         tail,
         coupling,
         third_order: third,
+        rounding: section.core.rounding,
         sectors: section.core.sectors,
     })
 }
@@ -3153,7 +3158,8 @@ pub struct HarmonicTailHillRatio {
     /// Perturbative (non-exact-harmonic) shift in `raw`: `-0.5 * (first + coupling)`.
     pub perturbative_tail_shift: f64,
     /// Estimated magnitude of the leading omitted tail term in `raw`, plus
-    /// the bound on the couplings the bordered core drops.
+    /// the bounds on the couplings the bordered core drops and on the rounding
+    /// of the section.
     pub tail_remainder_estimate: f64,
 }
 
@@ -3211,7 +3217,8 @@ struct HillSection {
 /// `phase` the kernel is bordered by its analytic vectors and the core is
 /// eliminated in a band, with an error of at most a tenth of `eta` from the
 /// couplings that drops. Without it the `n_remove` eigenvalues nearest zero
-/// are removed, which takes the whole spectrum.
+/// are removed, which takes the whole spectrum. Both bound the rounding and
+/// refuse an eigenvalue whose sign it decides.
 #[allow(clippy::too_many_arguments)]
 fn hill_section(
     hat: &[Complex<f64>],
@@ -3408,7 +3415,7 @@ pub(crate) fn hill_harmonic_tail_from_fourier(
     let raw = -0.5 * log_ratio - beta_term;
     let total_tail_shift = -0.5 * (harmonic_tail + first_order_tail + coupling_tail);
     let perturbative_tail_shift = -0.5 * (first_order_tail + coupling_tail);
-    let tail_remainder_estimate = 0.5 * (third.abs() + section.core.dropped);
+    let tail_remainder_estimate = 0.5 * (third.abs() + section.core.error());
     if !(raw.is_finite() && core_raw.is_finite() && tail_remainder_estimate.is_finite()) {
         return Err(prefactor_numerical(
             "harmonic-tail Hill ratio was not finite",
@@ -3527,7 +3534,7 @@ pub fn hill_log_ratio_local_harmonic(
     let nu_m = 2.0 * PI * (modes as f64 + 0.5) / beta;
     let sum_nu6 = 2.0 / (5.0 * nu_m.powi(5) * (2.0 * PI / beta));
     let tail_remainder_estimate =
-        0.5 * ((0.25 * deriv_power * sum_nu6).abs() + section.core.dropped);
+        0.5 * ((0.25 * deriv_power * sum_nu6).abs() + section.core.error());
 
     let log_ratio = logdet_inst - free + local_tail + residual_coupling;
     let beta_term = (d as f64 - n_remove as f64) * beta.ln();
@@ -4277,7 +4284,7 @@ mod accepted_tail_charge {
     /// One cosine at harmonic 12 sits on a positive curvature.
     /// `select_modes` accepts that cosine.
     /// The power tail sits under `1e-7` and the diagram is zero.
-    /// The published ratio charges that tail.
+    /// The published ratio charges that tail and the rounding of the section.
     #[test]
     fn an_accepted_power_tail_is_charged_on_the_hill_ratio() {
         let nq = 128usize;
@@ -4329,7 +4336,7 @@ mod accepted_tail_charge {
             (raw_gap - expected_gap).abs() <= 4.0 * f64::EPSILON * scale,
             "the log determinant must keep the diagram, raw gap {raw_gap} expected {expected_gap}"
         );
-        let charged = budget.copysign(sel.third_order);
+        let charged = (budget + ratio.rounding).copysign(sel.third_order);
         assert!(
             ratio.third_order.to_bits() == charged.to_bits(),
             "an accepted power tail must be charged, got Ok({})",
@@ -4395,7 +4402,8 @@ mod accepted_diagram_charge {
 
     /// Harmonic 1 and harmonic 2 on curvature 4.
     /// The diagram is negative and the Matsubara remainder is positive.
-    /// `|third_order|` is the absolute sum, and that sum covers the raw move.
+    /// `|third_order|` is the absolute sum with the rounding of the section,
+    /// and that sum covers the raw move.
     #[test]
     fn a_negative_diagram_charges_the_absolute_sum() {
         let nq = 128usize;
@@ -4423,6 +4431,7 @@ mod accepted_diagram_charge {
         let ratio = hill_log_ratio_with_index::<0>(&samples, nq, 1, beta, 0, None, true)
             .expect("hill ratio");
         let bar = ratio.third_order.abs();
+        let abs_sum = abs_sum + ratio.rounding;
         assert!(
             bar.to_bits() == abs_sum.to_bits() && bar >= raw_move,
             "stored |third_order| {bar:.16e} must equal absolute sum {abs_sum:.16e} and cover raw move {raw_move:.16e}"
@@ -4431,7 +4440,8 @@ mod accepted_diagram_charge {
 
     /// Alternating `1/k^2` harmonics on curvature 1.
     /// The accepted cutoff has a nonzero diagram and both remainders.
-    /// `|third_order|` equals the absolute sum of those four terms.
+    /// `|third_order|` equals the absolute sum of those four terms and the
+    /// rounding of the section.
     #[test]
     fn an_accepted_cutoff_charges_the_diagram_and_both_remainders() {
         let nq = 128usize;
@@ -4460,6 +4470,7 @@ mod accepted_diagram_charge {
         let ratio = hill_log_ratio_with_index::<0>(&samples, nq, 1, beta, 0, None, true)
             .expect("hill ratio");
         let bar = ratio.third_order.abs();
+        let abs_sum = abs_sum + ratio.rounding;
         assert!(
             bar.to_bits() == abs_sum.to_bits(),
             "stored |third_order| {bar:.16e} must equal absolute sum {abs_sum:.16e} with diagram {diagram:.16e} vertex {vertex:.16e} matsubara {matsubara:.16e}"
@@ -5098,7 +5109,8 @@ mod coalescing_and_translation_tail_tests {
     /// a curvature at zero puts an infinite price on every omitted harmonic
     /// that couples to it. The cutoff and the sums past it have to be those of
     /// the six other channels on their own, in any orthonormal basis, and the
-    /// charge of that cutoff has to cover the longest section of the grid.
+    /// charge of that cutoff has to cover the longest section of the grid. The
+    /// section itself keeps the translations, so its rounding is its own.
     #[test]
     fn the_cutoff_of_a_free_molecule_does_not_see_its_translations() {
         let (nq, d, inner) = (128, 9, 6);
@@ -5164,7 +5176,11 @@ mod coalescing_and_translation_tail_tests {
             for (name, got, want) in [
                 ("tail", free.tail, short.tail),
                 ("coupling", free.coupling, short.coupling),
-                ("charge", free.third_order.abs(), short.third_order.abs()),
+                (
+                    "charge of the cutoff",
+                    free.third_order.abs() - free.rounding,
+                    short.third_order.abs() - short.rounding,
+                ),
             ] {
                 assert!(
                     (got - want).abs() <= 1.0e-12,

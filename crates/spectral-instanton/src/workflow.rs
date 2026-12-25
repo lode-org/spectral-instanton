@@ -1497,9 +1497,6 @@ fn run_rows<P: Pes>(
         {
             *requests = asked;
         }
-        if record.refusal.is_none() {
-            record.evaluations.forces += std::mem::take(&mut saddle_calls);
-        }
         previous = current;
         if !failed && integrates_bend(config) && takes_integral(&record) {
             let mut before_bent = None;
@@ -1638,6 +1635,10 @@ fn run_rows<P: Pes>(
             apply_integral_delta(&mut record, &previous, before_turned.as_ref(), &current);
             previous = current;
             record.wall_seconds = started.elapsed().as_secs_f64();
+        }
+        // An integral above can replace a refused row, with counts of its own.
+        if record.refusal.is_none() {
+            record.evaluations.forces += std::mem::take(&mut saddle_calls);
         }
         report.results.push(record);
     }

@@ -167,6 +167,8 @@ The solver therefore looks for a distant surface when paths with an unknown rate
 - The rate is the same within 1 % at 1.25, 1.5 and 2 times the distance, because the exact rate does not depend on $x_\alpha$. Two neighbouring positions do not suffice: the rate has a flat maximum near the crossing, where it is 10 % too high for a bias of 22.4 at $x_0 = 4$.
 - The paths with an unknown rate are at most 1 % of $c(0)$, or their $c(0)$ changes by a factor of 10 or more over the same distance. A part of the rate from them would show.
 
+Every branch needs a value at these positions, because one without a value would be in none of the sums. At low temperature a path inside the product well lies hundreds of $\hbar$ below the start of the search and needs up to 154 Newton steps for $\beta$ up to 100. The limit is 500 steps, and the row is refused as =Unresolved= when a search does not end.
+
 A constant rate alone does not show that it is right. For $x_0 = 1.8$, $\beta = 5$ and $\Delta = 1$ it is 0.55 times the exact one at three positions. =position_error= is the largest change over the three distances. When no position passes, the surface near the crossing stays, and its rate is refused as before when it is not reliable.
 
 ** What the result contains
@@ -223,6 +225,7 @@ The answer is a =GeneralizedNaRefusal= with the reason.
 - =NoMaximum= names the pairs of flux operators whose action has no maximum in $\tau$ clear of the top of the barrier, when they are more than 1 % of the $c(0)$ of all paths that change the state. This happens where the coupling leaves hardly a barrier. The path of a pair then shrinks to the path at rest on the top, and the expansion also counts paths on the other side. A margin below $1.6\,\hbar$ is refused. For the model of the reference this begins at $\Delta = 6.1$ for $\beta = 6$, at 4.7 for $\beta = 5$ and at 1.5 for $\beta = 3$.
 - =Anharmonic= says that =expansion_change= is above 20 % and that most of it is from the potentials. It is also the answer when the averages over the potentials alone are too large, see above, and then has their change of $c(0)$. It names the reactant well, the product well or the barrier, whichever has the largest part. For the model of the reference at weak coupling this happens at $\beta = 16$ and not at 14. For the same wells with a bias of 8 the rate is 0.96 of the exact one at $\beta = 6$, and at 12, where it is refused, it would be 0.25.
 - =ImaginaryTime= says that =expansion_change= is above 20 % and that most of it is from the imaginary time. It has the time of the path and the time where $c(0)$ is smallest.
+- =Unresolved= names the branches without a value at the dividing surface, with the reason for each. When a search for a path stopped, =max_newton_iters= was too small.
 - =Mesh= says that 64 elements per panel do not resolve the rate, which happens at low temperature.
 - =NoRate=, =Cancelled= and =Invalid= are a surface without any path, contributions that cancel, and input outside its range.
 

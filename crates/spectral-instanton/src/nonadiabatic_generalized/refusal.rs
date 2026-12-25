@@ -36,6 +36,12 @@ pub enum GeneralizedNaRefusal {
         path: f64,
         minimum: f64,
     },
+    /// These branches have no value at the position `x_alpha` of the dividing surface, so
+    /// their part of the rate is unknown.
+    Unresolved {
+        x_alpha: f64,
+        refused: Vec<RefusedBranch>,
+    },
     /// The contributions of the branches cancel.
     Cancelled { x_alpha: f64 },
     /// The rate still changes by the fraction `change` when the elements of a panel are
@@ -49,9 +55,14 @@ impl fmt::Display for GeneralizedNaRefusal {
             Self::Invalid(error) => write!(f, "{error}"),
             Self::NoRate { x_alpha, refused } => {
                 write!(f, "no branch has a rate at x_alpha = {x_alpha:.6e}")?;
-                refused
-                    .iter()
-                    .try_for_each(|r| write!(f, "; {}: {}", r.branch, r.reason))
+                write_branches(f, refused)
+            }
+            Self::Unresolved { x_alpha, refused } => {
+                write!(
+                    f,
+                    "the rate would miss branches without a value at x_alpha = {x_alpha:.6e}"
+                )?;
+                write_branches(f, refused)
             }
             Self::NoMaximum {
                 branches,
@@ -95,6 +106,12 @@ impl fmt::Display for GeneralizedNaRefusal {
             ),
         }
     }
+}
+
+fn write_branches(f: &mut fmt::Formatter<'_>, refused: &[RefusedBranch]) -> fmt::Result {
+    refused
+        .iter()
+        .try_for_each(|r| write!(f, "; {}: {}", r.branch, r.reason))
 }
 
 impl std::error::Error for GeneralizedNaRefusal {

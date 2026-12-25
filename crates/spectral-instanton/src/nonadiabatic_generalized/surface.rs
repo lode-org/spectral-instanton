@@ -170,9 +170,16 @@ impl Surface {
         largest_exponent(unknown.clone()) + scaled_sum(unknown, |p| p.flux.abs()).ln()
     }
 
-    /// Whether the paths with an unknown part of the rate are too few to matter.
-    fn is_complete(&self) -> bool {
-        self.refused.is_empty() && self.hopping_share(Contribution::is_unknown) <= LARGEST_GAP
+    /// Whether branches without a value are missing from the rate.
+    pub(super) fn is_unresolved(&self) -> bool {
+        !self.refused.is_empty() && self.known().next().is_some()
+    }
+
+    /// Whether the number of Newton steps was too small for a branch. A finer mesh does not
+    /// help then.
+    pub(super) fn needs_steps(&self) -> bool {
+        let short = |r: &RefusedBranch| matches!(r.reason, Refusal::NotConverged { .. });
+        self.refused.iter().any(short)
     }
 
     /// Share of the paths that are `chosen` in the sum of `|c(0)|` of those with a rate.
@@ -507,8 +514,13 @@ impl<'a> Branches<'a> {
     /// paths with a rate does not either, the part that is missing cannot depend on it. The
     /// paths with an unknown rate have a `c(0)` that changes by orders of magnitude over the
     /// same distance, so they have no part in the rate. When they are few, nothing is missing.
+    ///
+    /// A branch without a value would be in none of these sums. Without a surface where each
+    /// one has a value, there and at the farther positions, the result is the first one that
+    /// is [unresolved](Surface::is_unresolved).
     fn distant(&self, grid: &[f64]) -> Option<Choice> {
-        grid.iter().filter(|&&x| x > 0.0).find_map(|&x| {
+        let mut unresolved = None;
+        let found = grid.iter().filter(|&&x| x > 0.0).find_map(|&x| {
             let surface = self.at(x);
             let shallow = surface.known_share(Contribution::is_unknown);
             let fits = shallow <= LARGEST_GAP
@@ -519,6 +531,7 @@ impl<'a> Branches<'a> {
             }
             let mut largest = 0.0_f64;
             let mut shift = 0.0;
+            let mut missing = surface.is_unresolved().then(|| surface.clone());
             for farther in FARTHER_SURFACES {
                 let other = self.at(farther * x);
                 largest = largest.max(surface.rate_change(&other));
@@ -526,12 +539,25 @@ impl<'a> Branches<'a> {
                     return None;
                 }
                 shift = (other.ln_unknown() - surface.ln_unknown()).abs();
+                if missing.is_none() && other.is_unresolved() {
+                    missing = Some(other);
+                }
             }
-            (surface.is_complete() || shift >= LEAST_SHIFT).then_some(Choice {
+            let position_error = Some(largest);
+            if let Some(surface) = missing {
+                unresolved.get_or_insert(Choice {
+                    surface,
+                    position_error,
+                });
+                return None;
+            }
+            let few = surface.hopping_share(Contribution::is_unknown) <= LARGEST_GAP;
+            (few || shift >= LEAST_SHIFT).then_some(Choice {
                 surface,
-                position_error: Some(largest),
+                position_error,
             })
-        })
+        });
+        found.or(unresolved)
     }
 
     /// Largest Landau--Zener exponent of the paths with two electronic flux operators, which

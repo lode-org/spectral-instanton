@@ -93,6 +93,28 @@ fn a_path_inside_one_well_has_no_part_in_the_rate() {
     assert!(found.position_error.is_some());
 }
 
+/// A path in the product well is 400 `hbar` below its start here. It needs 52 Newton steps on
+/// the second mesh, and the rate was accepted without its four branches.
+#[test]
+fn a_rate_has_a_value_for_every_branch() {
+    let model = BiasedHarmonic { bias: 22.4 };
+    let found = solve(&model, 24.0, 0.05).unwrap();
+    assert!(found.refused.is_empty() && found.position_error.is_some());
+    let expected = golden_rule(22.4, 24.0) * (0.05_f64 / 1e-4).powi(2);
+    assert_close(found.rate_zr / expected, 1.0, 0.05, "rate");
+
+    let opts = GeneralizedLobattoOptions {
+        max_newton_iters: 40,
+        ..GeneralizedLobattoOptions::default()
+    };
+    match lobatto_generalized_na_rate(&model, 24.0, 0.05, &opts) {
+        Err(GeneralizedNaRefusal::Unresolved { refused, .. }) => assert!(refused
+            .iter()
+            .any(|r| matches!(r.reason, Refusal::NotConverged { .. }))),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Close to the crossover the paths near the crossing have a maximum of the action, but one
 /// that is too close to the path at rest.
 #[test]

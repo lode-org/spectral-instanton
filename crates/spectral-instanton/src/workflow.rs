@@ -64,6 +64,9 @@ pub struct WorkflowConfig {
     pub system: SystemConfig,
     pub pes: PesConfig,
     pub temperatures: Vec<f64>,
+    /// Where the Hessians of the fluctuation determinant come from.
+    #[serde(default)]
+    pub determinant: crate::DeterminantRoute,
     #[serde(default)]
     pub strictness: Strictness,
     #[serde(default)]
@@ -315,6 +318,10 @@ pub struct StoppingBar {
     pub orbit: Option<f64>,
     pub roundoff: Option<f64>,
     pub symmetry: Option<f64>,
+    /// Part of `determinant` that comes from interpolated Hessians. Absent
+    /// with the direct determinant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolation: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -325,6 +332,10 @@ pub struct Evaluations {
     pub saddle_hvps: u64,
     pub orbit_hvps: u64,
     pub determinant_hvps: u64,
+    /// Points on the orbit where the Hessian was measured. Absent with the
+    /// direct determinant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolation_nodes: Option<usize>,
     pub gpridge: Option<GpridgeStats>,
 }
 
@@ -502,6 +513,7 @@ pub fn execute(
                             orbit: Some(rate.orbit_bar),
                             roundoff: Some(rate.roundoff_bar),
                             symmetry: Some(rate.symmetry_bar),
+                            interpolation: None,
                         },
                         evaluations: Evaluations {
                             forces: rate.forces,
@@ -653,7 +665,30 @@ fn effective_temperature(config: &WorkflowConfig, temperature: f64) -> f64 {
     }
 }
 
+/// The interpolation is judged by an estimate, so `certified` keeps the direct
+/// determinant. The Eckart barrier and the surrogate have routes of their own.
+fn validate_determinant(config: &WorkflowConfig) -> Result<(), SiError> {
+    if config.determinant == crate::DeterminantRoute::Direct {
+        return Ok(());
+    }
+    if config.strictness == Strictness::Certified {
+        return Err(SiError::value(
+            "determinant = \"interpolated\" needs strictness = \"production\"",
+        ));
+    }
+    if matches!(
+        config.pes,
+        PesConfig::Eckart { .. } | PesConfig::Gpridge { .. }
+    ) {
+        return Err(SiError::value(
+            "determinant = \"interpolated\" needs a proton, cbe or rgpot surface",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Result<(), SiError> {
+    validate_determinant(config)?;
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
     if config.bend_integral == Some(true)
         && !matches!(config.pes, PesConfig::Cbe { .. } | PesConfig::Rgpot { .. })
@@ -758,24 +793,32 @@ fn run_generic_monitored<P: Pes>(
             molecule: config.system.molecule,
             periodic: false,
         };
-        let result = cold_ln_kappa_with_options(
-            pes,
-            &system,
-            1.0 / (KB_DEFAULT * effective_temperature(config, temperature)),
-            ColdOptions {
-                minimum_cosines: 3,
-                grid_map: ColdGridMap::KineticMoments,
-                determinant: crate::cold::ColdDeterminant::UniformStormer,
-                certify: CertifyOptions {
-                    strict: config.strictness == Strictness::Certified,
-                    jacobi_flow: false,
-                },
-                fluctuation: ColdFluctuation::Shooting,
-                estimate: Default::default(),
-                principal_axes: false,
-                ..ColdOptions::default()
+        let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, temperature));
+        let options = ColdOptions {
+            minimum_cosines: 3,
+            grid_map: ColdGridMap::KineticMoments,
+            determinant: crate::cold::ColdDeterminant::UniformStormer,
+            certify: CertifyOptions {
+                strict: config.strictness == Strictness::Certified,
+                jacobi_flow: false,
             },
-        );
+            fluctuation: ColdFluctuation::Shooting,
+            estimate: Default::default(),
+            principal_axes: false,
+            ..ColdOptions::default()
+        };
+        let mut interpolation = None;
+        let result = match config.determinant {
+            crate::DeterminantRoute::Direct => {
+                cold_ln_kappa_with_options(pes, &system, beta, options)
+            }
+            crate::DeterminantRoute::Interpolated => {
+                crate::cold_ln_kappa_interpolated(pes, &system, beta, options).map(|found| {
+                    interpolation = Some((found.nodes, found.change));
+                    found.rate
+                })
+            }
+        };
         let current = monitor(pes);
         let surface_failure = current.failure.as_deref();
         let failed = surface_failure.is_some();
@@ -784,6 +827,10 @@ fn run_generic_monitored<P: Pes>(
             (Ok(rate), None) => record_from_cold(temperature, rate, started),
             (Err(error), None) => refused(temperature, error, started),
         };
+        if let Some((nodes, change)) = interpolation.filter(|_| record.refusal.is_none()) {
+            record.evaluations.interpolation_nodes = Some(nodes);
+            record.stopping_bar.interpolation = Some(change);
+        }
         apply_surface_delta(&mut record, &previous, &current);
         previous = current;
         if !failed && integrates_bend(config) && takes_bend(&record) {
@@ -918,6 +965,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             orbit: Some(rate.orbit_bar),
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
+            interpolation: None,
         },
         evaluations: Evaluations {
             forces: rate.forces,
@@ -2120,6 +2168,7 @@ mod tests {
                 orbit: Some(-1.5),
                 roundoff: Some(0.0),
                 symmetry: Some(1.25),
+                interpolation: None,
             },
             evaluations: Evaluations {
                 forces: 8,
@@ -2128,6 +2177,7 @@ mod tests {
                 saddle_hvps: 1,
                 orbit_hvps: 1,
                 determinant_hvps: 0,
+                interpolation_nodes: None,
                 gpridge: Some(gp_stats([3, 4, 5, 5, 6, 7, 8])),
             },
             components: RateComponents {

@@ -3944,7 +3944,7 @@ impl HillMatrix {
         need.min(self.reach)
     }
 
-    pub(crate) fn view(&self) -> ndarray::ArrayView2<f64> {
+    pub(crate) fn view(&self) -> ndarray::ArrayView2<'_, f64> {
         self.matrix.view()
     }
 

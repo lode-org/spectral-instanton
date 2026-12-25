@@ -32,7 +32,8 @@ use ndarray::{Array1, Array2, ArrayView1, Axis};
 use super::dense::from_row_major;
 use super::dtn::{split_nodes, sweep_path, SweepMesh};
 use super::mesh::{
-    assemble_gradient, assemble_hessian, path_time_curvature, OrbitSamples, PanelMesh, PanelSamples,
+    assemble_gradient, assemble_hessian, path_time_curvature, OrbitSamples, PanelMesh,
+    PanelSamples, TimeCurvature,
 };
 use super::newton::{find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions};
 use super::path_curvature::path_points;
@@ -62,7 +63,7 @@ pub(crate) struct StoredPath<'a> {
     pub hop: &'a [f64],
     pub tau: f64,
     pub action: f64,
-    pub tau_curvature: f64,
+    pub time: TimeCurvature,
     /// Quadrature nodes of an element.
     pub nodes: &'a [f64],
     /// Path and surfaces at these nodes. `dx` is the derivative by their coordinate.
@@ -243,7 +244,7 @@ struct Refined {
     mesh: PanelMesh,
     z: Vec<f64>,
     samples: OrbitSamples,
-    tau_curvature: f64,
+    time: TimeCurvature,
     /// Without the coupling at its hop.
     level: Level,
 }
@@ -355,24 +356,33 @@ impl<'a> Tube<'a> {
         sweep: &SweepMesh,
         hop: &[f64],
         tau: f64,
+        time: &TimeCurvature,
         finer: Option<&Refined>,
     ) -> Result<f64, SiError> {
         let (masses, free) = (self.path.masses, self.path.free);
         let durations = [0.5 * tau, 0.5 * (self.path.period - tau)];
-        let swept = sweep_path(sweep, hop, durations, masses, free, &mut |alpha, nodes| {
-            let moved = finer
-                .map(|finer| self.places(finer, alpha, nodes))
-                .transpose()?;
-            nodes
-                .iter()
-                .enumerate()
-                .map(|(row, &node)| {
-                    let d = masses.len();
-                    let x = moved.as_ref().map(|places| &places[row * d..(row + 1) * d]);
-                    self.hessian(alpha, node, x)
-                })
-                .collect()
-        });
+        let swept = sweep_path(
+            sweep,
+            hop,
+            durations,
+            masses,
+            free,
+            time,
+            &mut |alpha, nodes| {
+                let moved = finer
+                    .map(|finer| self.places(finer, alpha, nodes))
+                    .transpose()?;
+                nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &node)| {
+                        let d = masses.len();
+                        let x = moved.as_ref().map(|places| &places[row * d..(row + 1) * d]);
+                        self.hessian(alpha, node, x)
+                    })
+                    .collect()
+            },
+        );
         Ok(or_too_coarse(swept)?.log_prefactor_ratio)
     }
 
@@ -436,7 +446,7 @@ impl<'a> Tube<'a> {
         if !found.converged() {
             return Err(too_coarse(f64::INFINITY, f64::INFINITY));
         }
-        let tau_curvature = or_too_coarse(path_time_curvature(
+        let time = or_too_coarse(path_time_curvature(
             path.masses,
             path.period,
             &mesh,
@@ -444,16 +454,17 @@ impl<'a> Tube<'a> {
             &found.samples,
             &action.hessians,
             path.free,
+            path.time.hop_coupling.is_some(),
         ))?;
         let (hop, tau) = (&z[..mesh.layout.dim], z[mesh.layout.n_coord]);
-        let log_fluctuation = self.log_fluctuation(sweep, hop, tau, None)?;
+        let log_fluctuation = self.log_fluctuation(sweep, hop, tau, &time, None)?;
         Ok(Refined {
             level: Level {
                 action: found.action / path.hbar,
-                prefactor: log_fluctuation - 0.5 * (-tau_curvature).ln(),
+                prefactor: log_fluctuation - 0.5 * (-time.value).ln(),
             },
             samples: found.samples,
-            tau_curvature,
+            time,
             mesh,
             z,
         })
@@ -508,10 +519,10 @@ impl<'a> Tube<'a> {
         coupling: &mut dyn FnMut(&[f64]) -> Result<f64, SiError>,
     ) -> Result<f64, SiError> {
         let path = self.path;
-        let log_fluctuation = self.log_fluctuation(sweep, path.hop, path.tau, None)?;
+        let log_fluctuation = self.log_fluctuation(sweep, path.hop, path.tau, &path.time, None)?;
         let stored = Level {
             action: path.action / path.hbar,
-            prefactor: log_fluctuation - 0.5 * (-path.tau_curvature).ln(),
+            prefactor: log_fluctuation - 0.5 * (-path.time.value).ln(),
         };
         let middle = self.refine(parts, degree + 2, sweep)?;
         let finest = self.refine(parts, degree + 4, sweep)?;
@@ -530,8 +541,8 @@ impl<'a> Tube<'a> {
         ];
         let steps = [levels[0].distance(levels[1]), levels[1].distance(levels[2])];
         let error = levels[0].distance(levels[2]) + beside + remainder(steps);
-        let smaller = path.tau_curvature.abs().min(finest.tau_curvature.abs());
-        let curvature_change = (path.tau_curvature - finest.tau_curvature).abs() / smaller;
+        let (own, finer) = (path.time.value, finest.time.value);
+        let curvature_change = (own - finer).abs() / own.abs().min(finer.abs());
         if curvature_change <= LARGEST_CHANGE && error < 1.0 {
             Ok(error)
         } else {
@@ -551,7 +562,8 @@ impl<'a> Tube<'a> {
                 degree: sweep.degree + more,
                 ..*sweep
             };
-            self.log_fluctuation(&mesh, self.path.hop, self.path.tau, None)
+            let path = self.path;
+            self.log_fluctuation(&mesh, path.hop, path.tau, &path.time, None)
         };
         let (middle, finest) = (finer(2)?, finer(4)?);
         let steps = [log_fluctuation - middle, middle - finest].map(f64::abs);
@@ -571,7 +583,7 @@ impl<'a> Tube<'a> {
                 .map(|(&node, x)| self.hessian(alpha, node, Some(x)))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let tau_curvature = or_too_coarse(path_time_curvature(
+        let time = or_too_coarse(path_time_curvature(
             path.masses,
             path.period,
             mesh,
@@ -579,9 +591,11 @@ impl<'a> Tube<'a> {
             &finer.samples,
             &[hessians(0)?, hessians(1)?],
             path.free,
+            path.time.hop_coupling.is_some(),
         ))?;
-        let log_fluctuation = self.log_fluctuation(sweep, finer.hop(), finer.tau(), Some(finer))?;
-        Ok(log_fluctuation - 0.5 * (-tau_curvature).ln())
+        let (hop, tau) = (finer.hop(), finer.tau());
+        let log_fluctuation = self.log_fluctuation(sweep, hop, tau, &time, Some(finer))?;
+        Ok(log_fluctuation - 0.5 * (-time.value).ln())
     }
 }
 

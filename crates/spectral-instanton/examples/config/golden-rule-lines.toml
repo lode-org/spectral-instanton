@@ -1,0 +1,16 @@
+schema_version = 1
+energies_kcal_mol = [-2.0, -5.0, -10.0]
+
+[system]
+name = "light particle at the crossing of two lines"
+
+[model]
+kind = "crossing-lines"
+mass_amu = 1.0
+reactant_slope_kcal_mol_angstrom = 40.0
+product_slope_kcal_mol_angstrom = -60.0
+coupling_cm1 = 10.0
+attempt_frequency_cm1 = 3000.0
+
+[output]
+format = "json"

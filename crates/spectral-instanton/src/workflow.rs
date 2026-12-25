@@ -686,9 +686,16 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
     }
 }
 
-/// The determinant's bar without its continuum remainder, rounded upward.
+/// The determinant's bar without its continuum remainder. The two parts add up
+/// to `det_bar` in `f64`, and never to less.
 fn determinant_rest(det_bar: f64, continuum: Option<f64>) -> f64 {
-    crate::outward::add_up(det_bar, -continuum.unwrap_or(0.0))
+    let continuum = continuum.unwrap_or(0.0);
+    let rest = det_bar - continuum;
+    if continuum + rest < det_bar {
+        rest.next_up()
+    } else {
+        rest
+    }
 }
 
 fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateRecord {
@@ -2132,6 +2139,26 @@ mod tests {
             "CON masses must be finite after conversion to atomic units"
         );
         fs::remove_file(path).expect("remove temporary CON");
+    }
+
+    #[test]
+    fn the_parts_of_the_determinant_bar_add_up_to_it() {
+        let mut inexact = 0;
+        for k in 1..=2000_u32 {
+            let whole = 1.791_657_268_537_793e-8 * (1.0 + f64::from(k) * 1.234_567_8e-3);
+            for share in [1.0, 0.999_999_9, 0.7, 0.5, 0.3, 1e-3, 1e-9] {
+                let part = whole * share;
+                let sum = part + determinant_rest(whole, Some(part));
+                assert!(
+                    sum == whole || sum == whole.next_up(),
+                    "{part:e} of {whole:e}"
+                );
+                inexact += u32::from(sum != whole);
+            }
+            assert_eq!(determinant_rest(whole, None), whole);
+        }
+        // Only a sum half way between two numbers has no exact answer.
+        assert!(inexact < 2000 * 7 / 10, "{inexact}");
     }
 
     #[test]

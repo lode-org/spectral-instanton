@@ -31,7 +31,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 
 The analytic surfaces (=eckart=, =proton=) take no geometry: =geometry= and =masses_amu= must be absent and =molecule= must be =false=, or the configuration is refused.
 
-An =.xyz= file is an atom count, a comment line, then one =symbol x y z= line per atom. For a =.con= file only the box lengths of the cell are read; the cell angles are not (see [[file:limitations.org][limitations]]).
+An =.xyz= file is an atom count, a comment line, then one =symbol x y z= line per atom. For a =.con= file the cell comes from its box lengths and angles, or from =lattice_vectors= in its metadata when they are there. The run is refused when the angles make no cell, and when an rgpot engine cannot take a cell that is not rectangular (see [[file:limitations.org][limitations]]). The message names the angles.
 
 * =[pes]=
 =kind= selects the surface. The other keys depend on it.

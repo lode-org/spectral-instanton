@@ -1,0 +1,1 @@
+The command passes the full cell of a `.con` file to the rgpot engine. It read the box lengths only, so a cell that is not rectangular gave the rate of a rectangular one. Angles that make no cell are refused, and so is an engine that reads only the diagonal of the cell matrix. `si-gpridge-cpmd` and `si-cpmd-point` had the same fault.

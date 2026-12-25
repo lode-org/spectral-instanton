@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use readcon_core::helpers::symbol_to_atomic_number;
 use readcon_core::iterators::ConFrameIterator;
+use readcon_core::types::{lengths_and_angles, FrameHeader};
 use rgpot_core::engine::{EnginePotential, EngineRequest};
 use serde::{Deserialize, Serialize};
 
@@ -1016,7 +1017,13 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
     let frame = ConFrameIterator::new(&text)
         .next()
         .ok_or_else(|| SiError::value(format!("{}: no CON frame", path.display())))?
-        .map_err(|error| SiError::value(format!("{}: {error}", path.display())))?;
+        .map_err(|error| {
+            let mut message = format!("{}: {error}", path.display());
+            if let (true, Some(angles)) = (message.contains("cell angles"), text.lines().nth(3)) {
+                message += &format!(" (angles {})", angles.trim());
+            }
+            SiError::value(message)
+        })?;
     if frame.atom_data.is_empty() {
         return Err(SiError::value(
             "CON geometry must contain at least one atom",
@@ -1046,13 +1053,93 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
         )?;
         masses_au.extend_from_slice(&[mass, mass, mass]);
     }
-    let [a, b, c] = frame.header.boxl;
     Ok(Geometry {
         symbols,
         coordinates_bohr,
         masses_au,
-        cell_angstrom: [a, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, c],
+        cell_angstrom: con_cell(&frame.header)?,
     })
+}
+
+/// Lattice vectors of a CON header in the rows, in angstrom. The
+/// `lattice_vectors` of the metadata win over the lengths and angles. Right
+/// angles give exact zeros off the diagonal, which engines test for.
+fn con_cell(header: &FrameHeader) -> Result<[f64; 9], SiError> {
+    let rows = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+        [a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]]
+    };
+    if let Some([a, b, c]) = header.lattice_vectors() {
+        return Ok(rows(a, b, c));
+    }
+    let [a, b, c] = header.boxl;
+    let angles = header.angles;
+    // `0 0 0` stands for angles that were not given.
+    if angles == [0.0; 3] || angles.iter().all(|angle| (angle - 90.0).abs() < 1e-9) {
+        return Ok([a, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, c]);
+    }
+    let cell = angles
+        .iter()
+        .all(|angle| *angle > 0.0 && *angle < 180.0)
+        .then(|| minimage::Cell::from_con_box_exact(header.boxl, angles).ok())
+        .flatten()
+        .ok_or_else(|| {
+            SiError::value(format!(
+                "the CON lengths {a}, {b}, {c} and angles {}, {}, {} degrees do not make a cell",
+                angles[0], angles[1], angles[2]
+            ))
+        })?;
+    Ok(rows(cell.a(), cell.b(), cell.c()))
+}
+
+/// The angles of a cell that is not rectangular, for a message.
+fn skew_angles(cell: &[f64; 9]) -> Option<String> {
+    let skew = (0..9).any(|entry| entry % 4 != 0 && cell[entry] != 0.0);
+    skew.then(|| {
+        let row = |axis: usize| [cell[3 * axis], cell[3 * axis + 1], cell[3 * axis + 2]];
+        let (_, [alpha, beta, gamma]) = lengths_and_angles([row(0), row(1), row(2)]);
+        format!("alpha = {alpha:.4}, beta = {beta:.4}, gamma = {gamma:.4} degrees")
+    })
+}
+
+/// Whether an engine reads only the diagonal of a cell that is not
+/// rectangular. The engine ABI has no flag for this. The test moves a lattice
+/// vector by one part in a hundred, first along its diagonal entry and then
+/// along the others: an engine that answers to the first and not to the
+/// second does not see the angles. An atom that feels no image answers to
+/// neither, and either cell is right for it.
+fn reads_only_the_diagonal(
+    cell: &[f64; 9],
+    mut force: impl FnMut(&[f64; 9]) -> Result<(f64, Vec<f64>), SiError>,
+) -> Result<bool, SiError> {
+    let (energy, gradient) = force(cell)?;
+    let mut change = |moved: &[f64; 9]| {
+        // A moved cell that the engine refuses decides nothing.
+        force(moved).map_or(f64::NAN, |(e, g)| {
+            g.iter()
+                .zip(&gradient)
+                .fold((e - energy).abs(), |sum, (new, old)| {
+                    sum + (new - old).abs()
+                })
+        })
+    };
+    for axis in 0..3 {
+        let row = 3 * axis..3 * axis + 3;
+        let step = 0.01 * cell[row.clone()].iter().map(|v| v * v).sum::<f64>().sqrt();
+        let mut stretched = *cell;
+        stretched[4 * axis] += step;
+        let mut sheared = *cell;
+        for entry in row.filter(|entry| entry % 4 != 0 && cell[*entry] != 0.0) {
+            sheared[entry] += step;
+        }
+        if sheared == *cell {
+            continue;
+        }
+        let stretch = change(&stretched);
+        if stretch > 0.0 && change(&sheared) <= 1e-6 * stretch {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
@@ -1144,14 +1231,30 @@ impl EngineSurface {
                 "rgpot geometry contains an unknown element symbol",
             ));
         }
-        let engine = unsafe { EnginePotential::load(engine, &bytes) }
-            .map_err(|error| SiError::runtime(format!("rgpot engine: {error}")))?;
-        Ok(Self {
-            engine,
-            atomic_numbers,
-            cell: geometry.cell_angstrom,
-            calls: 0,
-        })
+        let load = || {
+            Ok(Self {
+                engine: unsafe { EnginePotential::load(engine, &bytes) }
+                    .map_err(|error| SiError::runtime(format!("rgpot engine: {error}")))?,
+                atomic_numbers: atomic_numbers.clone(),
+                cell: geometry.cell_angstrom,
+                calls: 0,
+            })
+        };
+        if let Some(angles) = skew_angles(&geometry.cell_angstrom) {
+            // An instance of its own, so that an engine that learns from its
+            // calls does not learn from the moved cells.
+            let mut probe: Self = load()?;
+            let diagonal = reads_only_the_diagonal(&geometry.cell_angstrom, |cell| {
+                probe.cell = *cell;
+                probe.one(&geometry.coordinates_bohr)
+            })?;
+            if diagonal {
+                return Err(SiError::value(format!(
+                    "the rgpot engine ignores the cell angles {angles}: it reads only the diagonal of the cell matrix, so the rate would be that of another cell"
+                )));
+            }
+        }
+        load()
     }
 
     fn one(&mut self, coordinates: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
@@ -1167,7 +1270,12 @@ impl EngineSurface {
                 atomic_numbers: &self.atomic_numbers,
                 box_matrix: &self.cell,
             })
-            .map_err(|error| SiError::runtime(format!("rgpot force: {error}")))?;
+            .map_err(|error| {
+                let cell = skew_angles(&self.cell)
+                    .map(|angles| format!(" (cell angles {angles})"))
+                    .unwrap_or_default();
+                SiError::runtime(format!("rgpot force: {error}{cell}"))
+            })?;
         let gradient = result
             .forces
             .into_iter()
@@ -2098,6 +2206,139 @@ mod tests {
             "CON masses must be finite after conversion to atomic units"
         );
         fs::remove_file(path).expect("remove temporary CON");
+    }
+
+    fn con_with_cell(
+        name: &str,
+        metadata: &str,
+        lengths: &str,
+        angles: &str,
+    ) -> Result<Geometry, SiError> {
+        let source = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/malonaldehyde_saddle.con"),
+        )
+        .expect("read CON fixture")
+        .replace(r#"{"con_spec_version":2}"#, metadata)
+        .replace("100.0 100.0 100.0", lengths)
+        .replace("90.0 90.0 90.0", angles);
+        let path = std::env::temp_dir().join(format!(
+            "spectral-instanton-cell-{name}-{}.con",
+            std::process::id()
+        ));
+        fs::write(&path, source).expect("write CON");
+        let geometry = read_con(&path);
+        fs::remove_file(path).expect("remove temporary CON");
+        geometry
+    }
+
+    #[test]
+    fn a_con_cell_keeps_its_angles() {
+        let version = r#"{"con_spec_version":2}"#;
+        let cell = con_with_cell("hexagonal", version, "4.0 5.0 6.0", "90.0 90.0 120.0")
+            .expect("hexagonal cell")
+            .cell_angstrom;
+        let expected = [
+            4.0,
+            0.0,
+            0.0,
+            -2.5,
+            2.5 * 3.0_f64.sqrt(),
+            0.0,
+            0.0,
+            0.0,
+            6.0,
+        ];
+        for (entry, want) in cell.iter().zip(expected) {
+            assert!((entry - want).abs() < 1e-14, "{cell:?}");
+        }
+        assert_eq!([cell[1], cell[2], cell[5], cell[6], cell[7]], [0.0; 5]);
+
+        let (lengths, angles) = {
+            let c = con_with_cell("triclinic", version, "4.0 5.0 6.0", "70.0 80.0 100.0")
+                .expect("triclinic cell")
+                .cell_angstrom;
+            lengths_and_angles([[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]])
+        };
+        for (got, want) in lengths
+            .iter()
+            .chain(&angles)
+            .zip([4.0, 5.0, 6.0, 70.0, 80.0, 100.0])
+        {
+            assert!((got - want).abs() < 1e-12, "{got} {want}");
+        }
+
+        for angles in ["90.0 90.0 90.0", "0.0 0.0 0.0"] {
+            let cell = con_with_cell("rectangular", version, "4.0 0.0 6.0", angles)
+                .expect("rectangular cell")
+                .cell_angstrom;
+            assert_eq!(cell, [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0]);
+        }
+
+        let vectors = r#"{"con_spec_version":2,"lattice_vectors":[[0,2,2],[2,0,2],[2,2,0]]}"#;
+        let cell = con_with_cell("vectors", vectors, "4.0 5.0 6.0", "90.0 90.0 90.0")
+            .expect("lattice vectors")
+            .cell_angstrom;
+        assert_eq!(cell, [0.0, 2.0, 2.0, 2.0, 0.0, 2.0, 2.0, 2.0, 0.0]);
+        assert!(skew_angles(&cell)
+            .expect("skew")
+            .contains("alpha = 60.0000"));
+    }
+
+    #[test]
+    fn angles_that_make_no_cell_are_refused_by_name() {
+        let version = r#"{"con_spec_version":2}"#;
+        for angles in [
+            "90.0 90.0 270.0",
+            "90.0 180.0 90.0",
+            "90.0 -60.0 90.0",
+            "10.0 20.0 90.0",
+        ] {
+            let error = con_with_cell("impossible", version, "4.0 5.0 6.0", angles)
+                .expect_err("impossible angles");
+            assert!(matches!(error, SiError::Value(_)), "{error}");
+            for angle in angles.split(' ') {
+                let angle = angle.trim_end_matches(".0");
+                assert!(error.to_string().contains(angle), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_engine_that_reads_only_the_diagonal_is_found() {
+        let cell = [4.0, 0.0, 0.0, -2.0, 3.5, 0.0, 0.0, 0.0, 6.0];
+        // The nearest images of an atom at a point off every symmetry axis.
+        let image_sum = |cell: &[f64; 9], range: f64| {
+            let mut energy = 0.0;
+            for a in -2..=2 {
+                for b in -2..=2 {
+                    for c in -2..=2 {
+                        let shift = |k: usize| {
+                            f64::from(a) * cell[k]
+                                + f64::from(b) * cell[3 + k]
+                                + f64::from(c) * cell[6 + k]
+                        };
+                        let distance = (shift(0) - 0.3).hypot(shift(1) - 0.7).hypot(shift(2) - 0.2);
+                        if distance < range {
+                            energy += (-distance).exp();
+                        }
+                    }
+                }
+            }
+            Ok((energy, vec![energy, 0.0, 0.0]))
+        };
+        let diagonal = |cell: &[f64; 9]| {
+            let mut only = [0.0; 9];
+            for entry in [0, 4, 8] {
+                only[entry] = cell[entry];
+            }
+            only
+        };
+        assert!(!reads_only_the_diagonal(&cell, |c| image_sum(c, 9.0)).expect("full cell"));
+        assert!(!reads_only_the_diagonal(&cell, |c| image_sum(c, 1.0)).expect("no image"));
+        assert!(
+            reads_only_the_diagonal(&cell, |c| image_sum(&diagonal(c), 9.0)).expect("diagonal")
+        );
+        assert!(reads_only_the_diagonal(&cell, |_| Err(SiError::runtime("no"))).is_err());
     }
 
     #[test]

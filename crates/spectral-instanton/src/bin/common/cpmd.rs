@@ -353,8 +353,14 @@ impl CpmdEngine {
     pub fn force(&mut self, frame: &Con) -> (f64, Vec<f64>) {
         let n = frame.symbols.len();
         let atomic_nrs: Vec<c_int> = frame.symbols.iter().map(|s| atomic_number(s)).collect();
-        let b = frame.box_a;
-        let box9 = [b[0], 0.0, 0.0, 0.0, b[1], 0.0, 0.0, 0.0, b[2]];
+        let cell =
+            Cell::from_con_box_exact(frame.box_a, frame.angles_deg).unwrap_or_else(|error| {
+                panic!(
+                    "CPMD cell of lengths {:?} and angles {:?}: {error}",
+                    frame.box_a, frame.angles_deg
+                )
+            });
+        let box9 = [cell.a(), cell.b(), cell.c()].concat();
         let mut forces = vec![0.0; 3 * n];
         let mut energy = 0.0;
         let rc = unsafe {

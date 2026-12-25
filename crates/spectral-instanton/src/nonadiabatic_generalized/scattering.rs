@@ -49,27 +49,38 @@ impl Default for ExactScatteringOptions {
 
 /// Model with lengths in `sqrt(hbar / (m omega))` and energies in `hbar omega`.
 pub(super) struct Channels<'a> {
-    model: &'a ZarotiadisDoubleHarmonic,
-    length: f64,
+    model: &'a dyn GeneralizedNaModel,
+    pub(super) length: f64,
     /// Unit of energy.
     pub(super) energy: f64,
     pub(super) coupling: f64,
+    /// Distance of the wells from the crossing.
+    well: f64,
 }
 
 impl<'a> Channels<'a> {
     pub(super) fn new(model: &'a ZarotiadisDoubleHarmonic, delta: f64) -> Self {
-        let energy = model.hbar * model.omega;
+        let mut own = Self::in_units_of(model, model.omega, delta);
+        own.well = model.x0 / own.length;
+        own
+    }
+
+    /// With the frequency `omega` for the units and the guess for the reactant well.
+    pub(super) fn in_units_of(model: &'a dyn GeneralizedNaModel, omega: f64, delta: f64) -> Self {
+        let energy = model.hbar() * omega;
+        let length = (model.hbar() / (model.mass() * omega)).sqrt();
         Self {
             model,
-            length: (model.hbar / (model.mass * model.omega)).sqrt(),
+            length,
             energy,
             coupling: delta / energy,
+            well: model.x_reactant_guess().abs() / length,
         }
     }
 
     /// Distance of the wells from the crossing.
     pub(super) fn well(&self) -> f64 {
-        self.model.x0 / self.length
+        self.well
     }
 
     pub(super) fn potentials(&self, x: f64) -> [f64; 2] {

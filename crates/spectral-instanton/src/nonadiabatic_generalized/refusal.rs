@@ -24,9 +24,18 @@ pub enum GeneralizedNaRefusal {
         share: f64,
         x_alpha: f64,
     },
-    /// Over the fluctuations of a path, the potentials differ from their quadratic expansion
-    /// by this `action` in units of `hbar`.
-    Anharmonic { action: f64, x_alpha: f64 },
+    /// The quantum fluctuations of the path reach places where the diabatic potentials are
+    /// not harmonic, and the rate would change by about the fraction `change`. The largest
+    /// part comes from the potential around `x`.
+    Anharmonic { change: f64, place: Place, x: f64 },
+    /// The action is stationary at the fraction `path` of the imaginary time, but with the
+    /// fluctuations `c(0)` has its minimum at `minimum`, and the rate is too large. It would
+    /// change by about the fraction `change`, which is negative.
+    ImaginaryTime {
+        change: f64,
+        path: f64,
+        minimum: f64,
+    },
     /// The contributions of the branches cancel.
     Cancelled { x_alpha: f64 },
     /// The rate still changes by the fraction `change` when the elements of a panel are
@@ -59,9 +68,22 @@ impl fmt::Display for GeneralizedNaRefusal {
                     100.0 * share
                 )
             }
-            Self::Anharmonic { action, x_alpha } => write!(
+            Self::Anharmonic { change, place, x } => write!(
                 f,
-                "the potentials are not harmonic over the fluctuations of the path, by an action of {action:.2} hbar at x_alpha = {x_alpha:.6e}"
+                "{place} is not harmonic over the quantum fluctuations of the path around x = {x:.6e}, \
+                 which changes the rate by about {:+.0} %",
+                100.0 * change
+            ),
+            Self::ImaginaryTime {
+                change,
+                path,
+                minimum,
+            } => write!(
+                f,
+                "the path is stationary at {path:.2} of the imaginary time, but with its quantum \
+                 fluctuations c(0) is smallest at {minimum:.2}, which changes the rate by about \
+                 {:+.0} %",
+                100.0 * change
             ),
             Self::Cancelled { x_alpha } => write!(
                 f,
@@ -96,6 +118,24 @@ impl From<GeneralizedNaRefusal> for SiError {
             GeneralizedNaRefusal::Invalid(error) => error,
             other => Self::runtime(other.to_string()),
         }
+    }
+}
+
+/// Part of the potentials along a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    ReactantWell,
+    ProductWell,
+    Barrier,
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ReactantWell => "the reactant well",
+            Self::ProductWell => "the product well",
+            Self::Barrier => "the barrier",
+        })
     }
 }
 

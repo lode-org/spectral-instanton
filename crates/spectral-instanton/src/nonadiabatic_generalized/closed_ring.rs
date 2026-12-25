@@ -224,6 +224,50 @@ impl Ring {
         out
     }
 
+    /// Mean displacement of the path when the vertices are displaced by `u`.
+    pub(super) fn follow_vertices(&self, reduction: &Reduction, u: &[f64; 4]) -> Vec<f64> {
+        self.displacement(reduction, u, 0.0, 0.0)
+    }
+
+    /// Covariance of all nodes in the quadratic model, row-major, with the covariance
+    /// `of_vertices` of the vertices.
+    pub(super) fn covariance(
+        &self,
+        reduction: &Reduction,
+        of_vertices: &[[f64; 4]; 4],
+    ) -> Result<Vec<f64>, Refusal> {
+        let (steps, n) = (self.steps(), self.path.len());
+        let unit = |v: usize| [0, 1, 2, 3].map(|w| if v == w { 1.0 } else { 0.0 });
+        let follow = [0, 1, 2, 3].map(|v| self.follow_vertices(reduction, &unit(v)));
+        let mut out = vec![0.0; n * n];
+        for (v, row) in of_vertices.iter().enumerate() {
+            for (w, value) in row.iter().enumerate().filter(|(_, value)| **value != 0.0) {
+                for (i, a) in follow[v].iter().enumerate() {
+                    for (total, b) in out[i * n..(i + 1) * n].iter_mut().zip(&follow[w]) {
+                        *total += value * a * b;
+                    }
+                }
+            }
+        }
+        for (half, ring) in self.halves.iter().enumerate() {
+            let inner: Vec<usize> = inner_nodes(steps).collect();
+            let count = inner.len();
+            let factor = linalg::factor_spd(&inner_block(ring), count)?;
+            let mut identity = vec![0.0; count * count];
+            for i in 0..count {
+                identity[i * (count + 1)] = 1.0;
+            }
+            let inverse = linalg::solve_spd_columns(&factor, &identity, count)?;
+            let place = |i: usize| (first_node(half, steps) + inner[i]) % n;
+            for i in 0..count {
+                for j in 0..count {
+                    out[place(i) * n + place(j)] += inverse[i * count + j];
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Displacement to the minimum of the quadratic model inside the bounds.
     /// `None` when the model is not convex.
     pub(super) fn newton_step(
@@ -438,6 +482,19 @@ fn inner_nodes(steps: usize) -> impl Iterator<Item = usize> {
     (1..steps).chain(steps + 1..2 * steps)
 }
 
+/// Hessian of the inner nodes of a half ring, row-major.
+fn inner_block(ring: &HalfRing) -> Vec<f64> {
+    let nodes = ring.gradient.len();
+    let steps = (nodes - 1) / 2;
+    let mut block = Vec::with_capacity((nodes - 3) * (nodes - 3));
+    for i in inner_nodes(steps) {
+        let row = &ring.hessian[i * nodes..(i + 1) * nodes];
+        block.extend_from_slice(&row[1..steps]);
+        block.extend_from_slice(&row[steps + 1..2 * steps]);
+    }
+    block
+}
+
 /// Step of a constrained Newton iteration.
 pub(super) struct NewtonStep {
     pub(super) displacement: Vec<f64>,
@@ -529,12 +586,7 @@ impl Reduction {
         let steps = (nodes - 1) / 2;
         let inner: Vec<usize> = inner_nodes(steps).collect();
         let n = inner.len();
-        let mut block = Vec::with_capacity(n * n);
-        for &i in &inner {
-            let row = &ring.hessian[i * nodes..(i + 1) * nodes];
-            block.extend_from_slice(&row[1..steps]);
-            block.extend_from_slice(&row[steps + 1..2 * steps]);
-        }
+        let mut block = inner_block(ring);
         if shift > 0.0 {
             for (i, &node) in inner.iter().enumerate() {
                 block[i * (n + 1)] += shift * weights[node];

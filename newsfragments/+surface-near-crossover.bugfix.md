@@ -1,0 +1,1 @@
+The generalized dividing surface goes behind the wells close to the crossover temperature when the coupling is weak enough for the golden rule there. Near the crossing the rate was up to 1.45 times the exact one, because the maximum in `tau` is flat. For SD at 275 K and a coupling of 100 cm-1 the ratio is now 0.99.

@@ -22,6 +22,10 @@ pub(super) struct Fluctuation {
     pub(super) flux: f64,
     /// `None` when the correlation function does not decay in real time.
     pub(super) rate: Option<f64>,
+    /// Product of the changes of the two flux operators with the imaginary time, with the
+    /// sign of `flux`, and the curvature `K - h.C.h`.
+    pub(super) response: f64,
+    pub(super) curvature: f64,
 }
 
 impl Problem<'_> {
@@ -101,6 +105,8 @@ impl Problem<'_> {
                 + 0.5 * (inner as f64 * (2.0 * PI).ln() - reduction.log_det)
                 + moments.ln_value,
             flux: sign * path_average,
+            response: sign * response[0] * response[1],
+            curvature,
             rate: (curvature < 0.0).then(|| {
                 let average = path_average + response[0] * response[1] / curvature;
                 sign * average * (2.0 * PI / -curvature).sqrt()

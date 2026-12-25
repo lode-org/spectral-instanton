@@ -63,6 +63,18 @@ impl Default for ExactFluxSideOptions {
 }
 
 impl ExactFluxSideOptions {
+    /// Options for [`exact_predissociation_rate`](super::exact_predissociation_rate).
+    ///
+    /// The dividing surface is at the minimum of the bound state and at its mirror image.
+    /// Closer to the crossing it cuts through the vibrations of the bound state, which hide a
+    /// small rate. Farther out it counts how the coupling mixes the states everywhere.
+    pub fn for_a_bound_state() -> Self {
+        Self {
+            surface: 1.0,
+            ..Self::default()
+        }
+    }
+
     fn check(&self) -> Result<(), SiError> {
         let positive = [self.wall, self.element, self.e_max, self.time];
         let not_negative = [self.surface, self.width];
@@ -101,17 +113,16 @@ pub(super) struct Grid {
 }
 
 impl Grid {
-    /// Elements of at most the length `step` between walls at `-wall` and `wall`. They end
-    /// at the wells, where the potentials have a kink, and at the dividing surface.
+    /// Elements of at most the length `step` between the walls, which are the first and the
+    /// last of the `corners`. They end at all corners and at the dividing surface.
     pub(super) fn new(
         channels: &Channels,
         x_alpha: f64,
-        wall: f64,
+        corners: &[f64],
         step: f64,
     ) -> Result<Self, SiError> {
         let element = Element::new(DEGREE)?;
-        let well = channels.well();
-        let mut corners = [-wall, -well, -x_alpha, x_alpha, well, wall];
+        let mut corners = [corners, &[-x_alpha, x_alpha]].concat();
         corners.sort_by(f64::total_cmp);
         let mut edges = vec![corners[0]];
         for ends in corners.windows(2) {
@@ -192,16 +203,29 @@ pub fn exact_two_channel_flux_side_rate(
     delta: f64,
     opts: &ExactFluxSideOptions,
 ) -> Result<ExactFluxSideRate, SiError> {
-    opts.check()?;
     let channels = Channels::new(model, delta);
     let beta = model.beta * channels.energy;
     let well = channels.well();
-    let grid = Grid::new(
-        &channels,
-        opts.surface * well,
-        well + opts.wall,
-        opts.element,
-    )?;
+    let wall = well + opts.wall;
+    // The potentials have a kink at the wells.
+    let corners = [-wall, -well, well, wall];
+    let (rate, _) = plateau(&channels, beta, opts.surface * well, &corners, opts)?;
+    Ok(ExactFluxSideRate {
+        rate_zr: rate.rate_zr * model.omega,
+        ..rate
+    })
+}
+
+/// Rate in the units of the channels, and the lowest energy of the grid.
+pub(super) fn plateau(
+    channels: &Channels,
+    beta: f64,
+    x_alpha: f64,
+    corners: &[f64],
+    opts: &ExactFluxSideOptions,
+) -> Result<(ExactFluxSideRate, f64), SiError> {
+    opts.check()?;
+    let grid = Grid::new(channels, x_alpha, corners, opts.element)?;
     let (energies, states) = linalg::eigh(&grid.hamiltonian, grid.size)?;
     let kept = energies.partition_point(|&energy| energy < opts.e_max);
     // Projection on the products between the states.
@@ -240,8 +264,9 @@ pub fn exact_two_channel_flux_side_rate(
         )));
     }
     let changes = PLATEAU.map(|part| (correlation(part * opts.time) / rate - 1.0).abs());
-    Ok(ExactFluxSideRate {
-        rate_zr: rate * model.omega,
+    let rate = ExactFluxSideRate {
+        rate_zr: rate,
         plateau_error: changes.into_iter().fold(0.0, f64::max),
-    })
+    };
+    Ok((rate, energies[0]))
 }

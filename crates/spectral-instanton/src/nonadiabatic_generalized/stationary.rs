@@ -62,6 +62,7 @@ const FIRST_SHIFT: f64 = 10.0;
 const LARGEST_SHIFT: f64 = 1e9;
 
 /// Discretised two-state problem in reduced units.
+#[derive(Clone)]
 pub(super) struct Problem<'a> {
     pub(super) system: Reduced<'a>,
     pub(super) mesh: Mesh,
@@ -98,20 +99,6 @@ impl Stationary {
 }
 
 impl Problem<'_> {
-    /// The same problem with the coupling scaled by `factor`.
-    pub(super) fn with_coupling(&self, factor: f64) -> Self {
-        let mut system = self.system;
-        system.coupling *= factor;
-        Self {
-            system,
-            mesh: self.mesh.clone(),
-            max_newton_iters: self.max_newton_iters,
-            tolerance: self.tolerance,
-            ring_evaluations: Cell::new(0),
-            coarse: Cell::new(false),
-        }
-    }
-
     /// Positions at which the potentials were evaluated.
     pub(super) fn evaluations(&self) -> usize {
         self.ring_evaluations.get() * self.mesh.ring_nodes()
@@ -189,42 +176,6 @@ impl Problem<'_> {
             2.0 * PI * self.system.coupling.powi(2) / (speed * (reactant[1] - product[1]).abs())
         };
         at(0).max(at(2))
-    }
-
-    /// Mean difference between the potentials and their quadratic expansions around the nodes,
-    /// one standard deviation away, as an action over the whole imaginary time.
-    ///
-    /// The width is that of a thermal oscillator in the well of each state, which a node has
-    /// deep in the well. This is an estimate for a refusal and no correction of the rate.
-    pub(super) fn anharmonic_action(
-        &self,
-        branch: &Branch,
-        sigma: f64,
-        path: &[f64],
-    ) -> Result<f64, Refusal> {
-        let system = &self.system;
-        let width = [0, 1].map(|state| {
-            // A potential can have a kink at its minimum. The side of the crossing counts.
-            let [_, _, curvature] = system.states(0.999 * system.wells[state])[state];
-            let frequency = curvature.sqrt();
-            (0.5 / (frequency * (0.5 * frequency).tanh())).sqrt()
-        });
-        let difference = |x: f64, state: usize| {
-            let [value, slope, curvature] = system.states(x)[state];
-            let at = |u: f64| {
-                let expansion = value + u * (slope + 0.5 * u * curvature);
-                (system.states(x + u)[state][0] - expansion).abs()
-            };
-            0.5 * (at(width[state]) + at(-width[state]))
-        };
-        let values: Vec<_> = path
-            .iter()
-            .map(|&x| [difference(x, 0), difference(x, 1)])
-            .collect();
-        self.ring_evaluations.set(self.ring_evaluations.get() + 4);
-        let action = Ring::electronic_mean(system, &self.mesh, branch, sigma, path, &values)?;
-        let total: f64 = action.iter().sum();
-        Ok(if total.is_nan() { f64::INFINITY } else { total })
     }
 
     /// Straight lines between the vertices.

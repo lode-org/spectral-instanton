@@ -94,6 +94,25 @@ fn a_weak_coupling_gives_a_rate_near_the_exact_one() {
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.2), "{row}");
 }
 
+/// The rate was 0.61 times the exact one at the second temperature, and nothing in the row said why.
+#[test]
+fn a_cold_well_that_is_not_harmonic_is_refused_by_name() {
+    let change = [("[6.0]", "[8.0, 16.0]"), (COUPLINGS, "[1e-4]")];
+    let report = report(&any_coupling(&well("cold", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(number(row, "expansion_change").abs() < 0.05);
+    let row = &report["results"][1];
+    assert_eq!(row["status"], "refused");
+    assert_eq!(row["refusal"]["kind"], "anharmonic");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    for part in ["well is not harmonic", "changes the rate by about +"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    assert!(row["expansion_change"].is_null());
+    assert!(number(row, "exact_rate_zr") > 0.0);
+}
+
 /// At strong coupling a tenth of the rate has energies below the asymptotes.
 #[test]
 fn the_exact_rate_has_the_energies_below_the_asymptotes_at_strong_coupling() {
@@ -234,4 +253,43 @@ fn a_bias_belongs_to_the_biased_model_only() {
         let errors = String::from_utf8_lossy(&output.stderr);
         assert!(errors.contains("bias"), "{errors}");
     }
+}
+
+/// These rates were 1.45 and 3 times the exact ones.
+#[test]
+fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
+    let bond = include_str!("../examples/config/any-coupling-predissociation.toml");
+    let run = |name: &str, betas: &str, mass: Option<&str>| {
+        let text: String = bond
+            .lines()
+            .map(|line| match line.split(" =").next() {
+                Some("betas") => format!("betas = {betas}\n"),
+                Some("couplings") => "couplings = [0.000455634]\n".to_string(),
+                Some("mass") if mass.is_some() => format!("mass = {}\n", mass.unwrap()),
+                _ => format!("{line}\n"),
+            })
+            .collect();
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("any-coupling-{name}.toml"));
+        std::fs::write(&path, text).expect("write the configuration");
+        report(&any_coupling(&path, &[]))
+    };
+
+    let deuteride = run("sd", "[1148.272817, 1578.875124]", None);
+    let row = &deuteride["results"][0];
+    assert_eq!(deuteride["model"], "predissociation");
+    assert_eq!(
+        (&row["status"], &row["exact_method"]),
+        (&"ok".into(), &"flux-side".into())
+    );
+    assert!(close(number(row, "ratio_to_exact"), 1.0, 0.05), "{row}");
+    assert!(row["warning"].is_null() && row["scattering_rate_zr"].is_null());
+    let row = &deuteride["results"][1];
+    assert!(close(number(row, "energy_ratio"), 1.4, 0.05), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("zero-point energy"), "{warning}");
+
+    let hydride = run("sh", "[2105.166832]", Some("1781.011519"));
+    let row = &hydride["results"][0];
+    assert_eq!(row["refusal"]["kind"], "imaginary-time");
+    assert!(number(row, "exact_rate_zr") > 0.0);
 }

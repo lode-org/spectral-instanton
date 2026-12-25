@@ -4,7 +4,10 @@ use super::branch::{Branch, Flux, Symmetry};
 use super::nested::Rules;
 use super::reference_element::Element;
 use super::stationary::{Problem, Stationary};
-use super::{NoRate, Refusal, RefusedBranch, LARGEST_GAP, LEAST_DEPTH};
+use super::{
+    NoRate, Refusal, RefusedBranch, LARGEST_COUPLING_CHANGE, LARGEST_GAP, LEAST_DEPTH,
+    NEAR_CROSSOVER,
+};
 use crate::error::SiError;
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 
@@ -40,30 +43,13 @@ const LEAST_SHIFT: f64 = std::f64::consts::LN_10;
 /// Largest Landau--Zener exponent of the hop at a distant surface.
 ///
 /// Such a surface leaves only the golden rule, which misses that a reaction path can hop
-/// back. This part does not depend on the position either, so a constant rate does not show
-/// it. It lowers the rate by about half of the exponent.
-pub const LARGEST_HOP_EXPONENT: f64 = 0.1;
+/// back. The rate can then depend neither on the position nor, relative to the square of the
+/// coupling, on the coupling, and still be many times the exact one. For double wells and
+/// bonds with an exponent below this limit it was 0.82 to 1.06 times the exact one.
+pub const LARGEST_HOP_EXPONENT: f64 = 0.2;
 
-/// Largest part by which the rate at a distant surface may exceed that of the golden rule,
-/// which is proportional to the square of the coupling.
-///
-/// A path that stays near the crossing for a long time, as in a reaction with hardly a
-/// barrier, has more than two hops at a coupling that is weak for a fast passage. The
-/// expansion counts too many of them.
-pub const LARGEST_EXCESS: f64 = 0.05;
-
-/// Coupling, relative to that of the rate, that stands for the limit of weak coupling. The
-/// excess is proportional to its square.
-const WEAKER_COUPLING: f64 = 0.1;
-
-/// Largest action, in units of `hbar`, by which the potentials differ from their quadratic
-/// expansion over the fluctuations of a path.
-///
-/// The paths rest in the wells at low temperature. A well that is flat behind its minimum
-/// then has a much larger rate than the harmonic one of the theory, wherever the surface is.
-/// The rates of such biased wells were at most 0.66 of the exact ones above this limit, and
-/// at least 0.81 of them below it.
-pub const LARGEST_ANHARMONIC_ACTION: f64 = 0.2;
+/// Factor from the coupling to one where the rate is of second order in it.
+const WEAKER: f64 = 1e-3;
 
 /// Positions of the dividing surface that the solver tries, in increasing order.
 pub(super) struct Grids {
@@ -78,8 +64,6 @@ pub(super) struct Choice {
     /// Largest relative change of the rate to the [`FARTHER_SURFACES`], for a surface with
     /// a relevant part of `c(0)` on paths whose rate is unknown.
     pub(super) position_error: Option<f64>,
-    /// Largest action by which the potentials differ from their quadratic expansion.
-    pub(super) anharmonic_action: f64,
 }
 
 /// Contribution of one stationary path of a branch in reduced units.
@@ -125,6 +109,15 @@ pub(super) struct Surface {
 }
 
 impl Surface {
+    /// Smallest [`Contribution::depth`] among the pairs of flux operators that matter.
+    pub(super) fn action_margin(&self) -> f64 {
+        let relevant = |p: &&Contribution| {
+            self.known_share(|other| other.branch.flux == p.branch.flux) > LARGEST_GAP
+        };
+        let depths = self.paths.iter().filter(relevant).map(|p| p.depth);
+        depths.fold(f64::INFINITY, f64::min)
+    }
+
     /// The paths that change the state.
     fn hopping(&self) -> impl Iterator<Item = &Contribution> + Clone {
         let stays = |p: &&Contribution| p.rate == Err(NoRate::OneState);
@@ -155,9 +148,9 @@ impl Surface {
         largest_exponent(unknown.clone()) + scaled_sum(unknown, |p| p.flux.abs()).ln()
     }
 
-    /// Whether every path that changes the state has a value and a rate.
+    /// Whether the paths with an unknown part of the rate are too few to matter.
     fn is_complete(&self) -> bool {
-        self.refused.is_empty() && self.hopping().all(|p| p.rate.is_ok())
+        self.refused.is_empty() && self.hopping_share(Contribution::is_unknown) <= LARGEST_GAP
     }
 
     /// Share of the paths that are `chosen` in the sum of `|c(0)|` of those with a rate.
@@ -212,12 +205,13 @@ impl Surface {
         }
     }
 
-    /// Number of branches without a value, and whether the paths without a rate are a
-    /// relevant part of `c(0)`.
+    /// Number of branches without a value, and whether the paths with an unknown part of the
+    /// rate are a relevant part of `c(0)`.
     fn gaps(&self) -> (usize, bool) {
+        let unclear = |p: &Contribution| p.rate != Err(NoRate::Held) && p.is_unknown();
         (
             self.refused.iter().map(|r| r.multiplicity).sum(),
-            self.hopping_share(|p| p.rate.is_err()) > LARGEST_GAP,
+            self.hopping_share(unclear) > LARGEST_GAP,
         )
     }
 
@@ -466,107 +460,83 @@ impl<'a> Branches<'a> {
     }
 
     /// The surface of the rate: that with the smallest cost, or a distant one when paths
-    /// with an unknown rate are a relevant part of `c(0)` there.
+    /// with an unknown rate are a relevant part of `c(0)` there, or when the maximum of the
+    /// action is so flat that the integral over time is too large.
     pub(super) fn choose(&self, grids: &Grids, refine: bool) -> Result<Choice, SiError> {
         let surface = self.best(&grids.near, refine)?;
         let unknown = surface.hopping_share(Contribution::is_unknown);
-        let distant = if unknown > LARGEST_GAP {
+        let distant = if unknown > LARGEST_GAP || surface.action_margin() < NEAR_CROSSOVER {
             self.distant(&grids.distant)
         } else {
             None
         };
-        Ok(distant.unwrap_or_else(|| Choice {
-            anharmonic_action: self.anharmonic_action(&surface),
+        Ok(distant.unwrap_or(Choice {
             surface,
             position_error: None,
         }))
     }
 
-    /// First surface of `grid` from which on the rate stays the same.
+    /// First surface of `grid` with the golden rule, from which on the rate stays the same.
     ///
     /// The exact rate does not depend on the position of the surface. When the sum over the
     /// paths with a rate does not either, the part that is missing cannot depend on it. The
     /// paths with an unknown rate have a `c(0)` that changes by orders of magnitude over the
-    /// same distance, so they have no part in the rate. Without such a path nothing is missing.
+    /// same distance, so they have no part in the rate. When they are few, nothing is missing.
     fn distant(&self, grid: &[f64]) -> Option<Choice> {
         grid.iter().filter(|&&x| x > 0.0).find_map(|&x| {
             let surface = self.at(x);
             let shallow = surface.known_share(Contribution::is_unknown);
             let fits = shallow <= LARGEST_GAP
                 && self.hop_exponent(&surface) <= LARGEST_HOP_EXPONENT
-                && self.excess(&surface) <= LARGEST_EXCESS;
-            let anharmonic_action = self.anharmonic_action(&surface);
-            if !fits || anharmonic_action > LARGEST_ANHARMONIC_ACTION {
+                && self.coupling_change(&surface) <= LARGEST_COUPLING_CHANGE;
+            if !fits {
                 return None;
             }
             let mut largest = 0.0_f64;
-            let mut shift = f64::NAN;
+            let mut shift = 0.0;
             for farther in FARTHER_SURFACES {
                 let other = self.at(farther * x);
                 largest = largest.max(surface.rate_change(&other));
                 if largest > LARGEST_GAP {
                     return None;
                 }
-                shift = if surface.is_complete() && other.is_complete() {
-                    f64::INFINITY
-                } else {
-                    (other.ln_unknown() - surface.ln_unknown()).abs()
-                };
+                shift = (other.ln_unknown() - surface.ln_unknown()).abs();
             }
-            (shift >= LEAST_SHIFT).then_some(Choice {
+            (surface.is_complete() || shift >= LEAST_SHIFT).then_some(Choice {
                 surface,
                 position_error: Some(largest),
-                anharmonic_action,
             })
         })
     }
 
-    /// Paths with two electronic flux operators and a rate, which carry the golden rule.
-    fn golden_rule_paths<'s>(
-        &self,
-        surface: &'s Surface,
-    ) -> impl Iterator<Item = (&'s Contribution, &'s Vec<f64>)> {
+    /// Largest Landau--Zener exponent of the paths with two electronic flux operators, which
+    /// carry the golden rule, and infinite when none has a rate.
+    fn hop_exponent(&self, surface: &Surface) -> f64 {
         surface
             .known()
             .filter(|p| p.branch.electronic() == 2)
-            .filter_map(|p| Some((p, p.path.as_ref()?)))
-    }
-
-    /// Largest Landau--Zener exponent of these paths, infinite when there is none.
-    fn hop_exponent(&self, surface: &Surface) -> f64 {
-        self.golden_rule_paths(surface)
-            .map(|(_, path)| self.problem.hop_exponent(path))
+            .filter_map(|p| Some(self.problem.hop_exponent(p.path.as_ref()?)))
             .reduce(f64::max)
             .unwrap_or(f64::INFINITY)
     }
 
-    /// Relative difference between the rate and that in proportion to the square of the
-    /// coupling, infinite when one of the two has no value.
-    fn excess(&self, surface: &Surface) -> f64 {
-        let problem = self.problem.with_coupling(WEAKER_COUPLING);
-        let weaker = Branches {
-            problem: &problem,
-            pairs: self.pairs.clone(),
-            symmetry: self.symmetry,
-            rules: self.rules,
-        }
-        .at(surface.x_alpha);
-        let evaluations = &self.problem.ring_evaluations;
-        evaluations.set(evaluations.get() + problem.ring_evaluations.get());
-        match (surface.ln_rate(), weaker.ln_rate()) {
-            (Some(rate), Some(limit)) => (rate - limit + 2.0 * WEAKER_COUPLING.ln()).exp_m1().abs(),
+    /// Relative change of the rate by the orders of the coupling above the second, infinite
+    /// when it is unknown.
+    ///
+    /// A path that stays near the crossing for a long time, as in a reaction with hardly a
+    /// barrier, has more than two hops at a coupling that is weak for a fast passage. The
+    /// expansion counts too many of them. Their number does not depend on the position.
+    fn coupling_change(&self, surface: &Surface) -> f64 {
+        let mut weaker = self.problem.clone();
+        weaker.system.coupling *= WEAKER;
+        let second_order = Branches::new(&weaker, self.symmetry, self.rules).at(surface.x_alpha);
+        self.problem
+            .ring_evaluations
+            .set(weaker.ring_evaluations.get());
+        match (surface.ln_rate(), second_order.ln_rate()) {
+            (Some(rate), Some(limit)) => (rate - limit + 2.0 * WEAKER.ln()).exp_m1().abs(),
             _ => f64::INFINITY,
         }
-    }
-
-    /// Largest [`Problem::anharmonic_action`] of the paths of the golden rule, infinite when
-    /// one of them has none and zero without such a path.
-    fn anharmonic_action(&self, surface: &Surface) -> f64 {
-        self.golden_rule_paths(surface)
-            .map(|(p, path)| self.problem.anharmonic_action(&p.branch, p.sigma, path))
-            .fold(0.0, |largest: f64, found| {
-                largest.max(found.unwrap_or(f64::INFINITY))
-            })
     }
 
     /// Surface with the smallest cost.

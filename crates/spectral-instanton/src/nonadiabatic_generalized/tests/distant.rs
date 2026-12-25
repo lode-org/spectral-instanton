@@ -153,19 +153,27 @@ fn cold_biased_wells_that_are_not_harmonic_have_no_rate() {
         let found = solve(&BiasedFlat { bias }, 6.0, 1e-4).unwrap();
         assert_close(found.rate_zr / exact, 1.0, 0.06, &format!("bias = {bias}"));
     }
-    for (bias, beta) in [(-8.0, 12.0), (8.0, 12.0), (16.0, 12.0), (22.4, 6.0)] {
+    // The paths of the last five are too close to an end of the imaginary time to search for
+    // the minimum of c(0) around them. Without a refusal their rates are 0.05 to 0.54 of the
+    // exact ones.
+    let cold = [
+        (-8.0, 12.0),
+        (8.0, 12.0),
+        (16.0, 12.0),
+        (22.4, 6.0),
+        (22.4, 12.0),
+        (26.0, 6.0),
+        (26.0, 12.0),
+        (30.0, 6.0),
+        (30.0, 12.0),
+    ];
+    for (bias, beta) in cold {
         let error = solve(&BiasedFlat { bias }, beta, 1e-4).unwrap_err();
         assert!(
             matches!(error, GeneralizedNaRefusal::Anharmonic { .. }),
             "bias = {bias}, beta = {beta}: {error}"
         );
     }
-    // No surface near the crossing has a rate here, and no distant one is used.
-    let error = solve(&BiasedFlat { bias: 26.0 }, 12.0, 1e-4).unwrap_err();
-    assert!(
-        matches!(error, GeneralizedNaRefusal::NoMaximum { .. }),
-        "{error}"
-    );
 }
 
 #[test]

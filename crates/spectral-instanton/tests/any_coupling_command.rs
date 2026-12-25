@@ -88,6 +88,8 @@ fn the_flux_side_rate_is_refused_below_its_rounding_limit() {
         0.1
     ));
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.1));
+    // No energy below the asymptotes matters, so there is one convention.
+    assert!(row["projected_rate_zr"].is_null() && row["projected_refusal"].is_null());
 }
 
 /// At strong coupling a tenth of the rate has energies below the asymptotes.
@@ -121,6 +123,28 @@ fn a_flux_side_value_that_does_not_settle_leaves_no_exact_rate() {
         assert!(fast[key].is_null(), "{key}");
     }
     assert!(number(fast, "scattering_rate_zr") > 0.0);
+    // The open product has a plateau, and separate code gave 2.12e-5 for it.
+    let error = number(fast, "projected_error");
+    assert!((0.25..0.35).contains(&error), "{error}");
+    assert!(close(number(fast, "projected_rate_zr"), 2.12e-5, error));
+    assert!(close(number(fast, "ratio_to_projected"), 0.73, error));
+    assert!(fast["projected_refusal"].is_null());
+    // At a coupling of 3 both are there, and separate code gave 7.664e-13 for the open one.
+    for (rate, error) in [
+        ("exact_rate_zr", "exact_error"),
+        ("projected_rate_zr", "projected_error"),
+    ] {
+        assert!(close(number(slow, rate), 7.664e-13, number(slow, error)));
+    }
+    assert!(number(slow, "projected_error") < 0.07);
+    assert!(close(number(slow, "product_end"), 3.93, 0.001));
+    let conventions = report["conventions"].as_str().unwrap();
+    for text in [
+        "constant beyond product_end",
+        "compare an instanton rate, such as rate_zr, with projected_rate_zr",
+    ] {
+        assert!(conventions.contains(text), "{conventions}");
+    }
     for key in ["exact_refusal", "flux_side_refusal"] {
         assert_eq!(fast[key]["kind"], "numerical-refusal");
         let reason = fast[key]["reason"].as_str().unwrap();
@@ -195,6 +219,7 @@ fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
             "[output]",
             "[solver]\nsurface_position = -1.0\n[output]",
         ),
+        ("time", "[output]", "[exact]\ntime = 0.0\n[output]"),
         ("schema", "schema_version = 1", "schema_version = 2"),
     ] {
         let output = any_coupling(&well(name, &[(old, new)]), &[]);

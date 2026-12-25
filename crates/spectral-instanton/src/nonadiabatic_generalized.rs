@@ -77,8 +77,8 @@ use crate::error::SiError;
 pub use bo_instanton::{bo_instanton_1d, bo_instanton_1d_rate_zr};
 pub use branch::{Branch, Flux};
 pub use flux_side::{
-    exact_two_channel_flux_side_rate, ExactFluxSideOptions, ExactFluxSideRate, LARGEST_DRIFT,
-    LARGEST_ROUNDING,
+    exact_two_channel_flux_side_rate, projected_two_channel_flux_side_rate, ExactFluxSideOptions,
+    ExactFluxSideRate, ProjectedFluxSideRate, LARGEST_DRIFT, LARGEST_ROUNDING,
 };
 pub use limits::{eyring_tst_rate_zr, golden_rule_analytic_rate_zr, marcus_rate_zr};
 pub use model::{GeneralizedNaModel, ZarotiadisDoubleHarmonic};

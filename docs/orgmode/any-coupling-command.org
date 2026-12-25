@@ -11,7 +11,7 @@ The theory goes from the golden rule at weak coupling to the Born--Oppenheimer l
 - *A temperature that is not too low.* The wells of the model are flat behind their minima, and the theory sees harmonic wells. At $\beta = 12$ the rate of the example is 27 % too low at weak coupling, as =golden_rule_rate_zr= is.
 - *A crossing near $x = 0$.* The model of the command is symmetric, so this is always so.
 
-*At weak coupling the rate can be far too large, and the row is not refused.* With wells at $x_0 = 2.345$, $\beta = 6$ and a coupling of $10^{-4}$ the command gives 100 times the exact rate. The part that is too large comes from paths that never change the electronic state, and it does not become smaller with the coupling. =mesh_error= does not show it. Only the comparison with the exact rate does, so read =ratio_to_exact= first. For a model without an exact rate, use the [[file:golden-rule-command.org][golden-rule command]] at weak coupling.
+*At weak coupling the rate can be far too large, and the row is not refused.* With wells at $x_0 = 2.345$, $\beta = 6$ and a coupling of $10^{-4}$ the command gives 100 times the exact rate. The part that is too large comes from paths that never change the electronic state, and it does not become smaller with the coupling. =mesh_error= does not show it. Only the comparison with the exact rate does, so read =ratio_to_exact= first, and =ratio_to_projected= where a row has it. For a model without an exact rate, use the [[file:golden-rule-command.org][golden-rule command]] at weak coupling.
 
 * Example
 The configuration =crates/spectral-instanton/examples/config/any-coupling-double-well.toml= is the model of Zarotiadis, Lawrence and Richardson, J. Chem. Phys. 163, 044114 (2025), doi:10.1063/5.0279454:
@@ -49,6 +49,7 @@ Unknown keys are an error. =schema_version= and =[output]= are those of the [[fi
 | =betas=                     | list          | Inverse temperatures $1 / k_B T$, positive.                                                |
 | =couplings=                 | list          | Diabatic couplings $\Delta$, positive. The report has one row for each pair with =betas=.  |
 | =solver.surface_position=   | number        | Fixed position $x_\alpha$ of the dividing surface. The solver finds the best one without it. |
+| =exact.time=                | number        | Time at which the flux-side and the projected rate are read, $10 / \omega$ without it. The time for a row grows with its cube. |
 
 ** =[model]= with =kind = "double-harmonic"=
 | Key                       | Type   | Meaning                                                      |
@@ -59,7 +60,7 @@ Unknown keys are an error. =schema_version= and =[output]= are those of the [[fi
 The potentials are $V_0 = \frac{1}{2} m \omega^2 (x + x_0)^2$ for $x > -x_0$ and zero behind the minimum, and $V_1(x) = V_0(-x)$. The coupling is the same everywhere. The exact rates need this form, so the command has no other model.
 
 * Report
-The report has =schema_version=, =command=, =validity=, =system=, =model=, =provenance= as for the [[file:output.org][other commands]], and =results=. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused. Each rate is $k Z_R$, the rate times the partition function of the reactant.
+The report has =schema_version=, =command=, =validity=, =conventions=, =system=, =model=, =provenance= as for the [[file:output.org][other commands]], and =results=. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused. Each rate is $k Z_R$, the rate times the partition function of the reactant.
 
 | Field                                                | Meaning                                                                                              |
 |------------------------------------------------------+------------------------------------------------------------------------------------------------------|
@@ -71,6 +72,10 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =prov
 | =mesh_error=                                         | Relative change of =rate_zr= when the elements of the path were halved. Its numerical error is about a seventh of this. |
 | =exact_error=                                        | Estimated relative error of =exact_rate_zr=.                                                         |
 | =exact_method=                                       | =scattering= or =flux-side=, see below.                                                              |
+| =projected_rate_zr=                                  | Exact rate of the model with an open product, where levels below the asymptotes can matter. See below. |
+| =ratio_to_projected=                                 | =rate_zr= over =projected_rate_zr=.                                                                  |
+| =projected_error=                                    | Estimated relative error of =projected_rate_zr=.                                                     |
+| =product_end=                                        | Position beyond which the potentials of the open product are constant.                               |
 | =scattering_rate_zr=, =flux_side_rate_zr=            | Both exact rates.                                                                                    |
 | =flux_side_plateau_error=                            | Largest relative change of the flux-side rate over its plateau, at most 0.25.                        |
 | =flux_side_rounding_error=                           | Certified bound of the relative rounding error of the flux-side rate, at most 0.01.                  |
@@ -81,16 +86,17 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =prov
 | =elements_per_panel=, =potential_evaluations=        | Mesh and cost.                                                                                       |
 | =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =mesh=, =no-path=, =cancelled= and =invalid-input=. |
 | =exact_refusal=                                      | Null, or the same for =exact_rate_zr=.                                                               |
+| =projected_refusal=                                  | Null, or the same for =projected_rate_zr=. Both are null where these levels cannot matter.            |
 | =scattering_refusal=, =flux_side_refusal=            | Null, or the same for the two exact rates.                                                           |
 | =wall_seconds=                                       | Wall time of the row.                                                                                |
 
-CSV has one line for each row with these columns in this order, after =system=, =command= and =model=. The refusals are the columns =refusal_kind=, =refusal_reason=, =exact_refusal_reason=, =scattering_refusal_reason= and =flux_side_refusal_reason=. =git_sha= is last, and there is no wall time.
+CSV has one line for each row with these columns in this order, after =system=, =command= and =model=. The refusals are the columns =refusal_kind=, =refusal_reason=, =exact_refusal_reason=, =projected_refusal_reason=, =scattering_refusal_reason= and =flux_side_refusal_reason=. =git_sha= is last, and there is no wall time.
 
 * The exact rate
 There are two exact rates, and each fails somewhere:
 
 - The *scattering* rate has only the energies above the asymptotes. The coupling lowers the adiabatic surface below them by $D$, and the rate misses at most about $e^{\beta D} - 1$ of itself. This is an estimate for a reaction probability that falls towards low energies. It is tiny at weak coupling.
-- The *flux-side* rate has all energies. It is a function of time, and the rate is its value on a plateau. The command reads it at the time $10 / \omega$ and compares it with the values between $8 / \omega$ and $22 / \omega$. The largest change is =flux_side_plateau_error=. When it is above 0.25 the value does not settle with time, and there is no flux-side rate.
+- The *flux-side* rate has all energies. It is a function of time, and the rate is its value on a plateau. The command reads it at the time $10 / \omega$ and compares it with the values between $8 / \omega$ and $22 / \omega$. With =exact.time= all these times change by the same factor. The largest change is =flux_side_plateau_error=. When it is above 0.25 the value does not settle with time, and there is no flux-side rate.
   Rounding limits it too. It is a sum with large cancellations, and a low rate is lost in rounding errors. Their size has a certified bound. When it is more than 1 % of the rate, there is no flux-side rate, and =flux_side_refusal= has the rate limit of the row. This limit is about $10^{-20}$ at $\beta = 6$. With $x_0 = 6$ and a coupling of $10^{-4}$ the exact rate is $2.4 \times 10^{-38}$, and only the scattering rate gives it.
 
 =exact_rate_zr= is the one with the smaller estimated error, and =exact_error= is at most 0.25. The flux-side rate cannot be larger than the missing energies allow. It can be a little smaller than the scattering rate, because slow particles have not crossed yet. Its error is =flux_side_plateau_error=, or the distance to the scattering rate when that is larger, plus =flux_side_rounding_error=. The scattering rate counts as exact only when $e^{\beta D} - 1$ is below 0.25. The solver has a well in thermal equilibrium, with the energies below the asymptotes, so the scattering rate is no substitute when they matter. Then =exact_rate_zr= and =ratio_to_exact= are null, and =exact_refusal= has the reason.
@@ -108,3 +114,38 @@ At strong coupling there are bound states in both wells. Pairs of them tunnel ba
 |        6 |        0.14 |        0.88 |         1.41 |         1.49 |
 
 The limit of 0.25 is in the gap between 0.24 and 0.35. When the value grows at a constant rate, the part that has grown until $10 / \omega$ is 10/12 of the change after it, so at the limit about a fifth of the rate can be from this tunnelling. At $\beta = 12$ and a coupling of 6 the value is $2.9 \times 10^{-5}$ at $10 / \omega$ and $7.1 \times 10^{-5}$ at $22 / \omega$, and neither is a rate.
+
+** The projected rate
+The coupling also pulls levels of the reactant below the asymptotes, and in the cold they are most of the rate. In the model as it is, they tunnel into the product well and back for ever. They have a rate only when the product leaves, and how it leaves is a convention. The projected rate uses this one: beyond the product minimum of the lower adiabatic surface,
+
+$$x_m = \sqrt{x_0^2 - \left(\frac{\Delta}{m \omega^2 x_0}\right)^2},$$
+
+both diabatic potentials are held at their values at $x_m$, which is =product_end=. What crosses the barrier leaves and never returns, and the value has a plateau. The reactant well is unchanged, and all its levels are part of the rate. At weak coupling $x_m$ goes to $x_0$, where the potential is flat already, and the rate goes to the ordinary exact rate. The report has the two conventions as =conventions=.
+
+A row has the projected rate where $e^{\beta D} - 1$ is above 0.25 or there is no exact rate. *Compare an instanton rate with the projected rate where a row has it, and with =exact_rate_zr= elsewhere.* An instanton rate is that of a reactant in thermal equilibrium that decays and does not come back, as with the open product. In the other rows hardly any level is below the asymptotes, and the two exact rates agree. In the cold the unchanged model keeps a slope, so =ratio_to_exact= falls with the coupling although the solver does not get worse. For the example at $\beta = 12$:
+
+| Coupling | =ratio_to_exact= | =exact_error= | =ratio_to_projected= | =projected_error= |
+|----------+------------------+---------------+----------------------+-------------------|
+|      1.5 |             0.75 |         0.048 |                 0.72 |             0.057 |
+|        2 |             0.73 |         0.058 |                 0.72 |             0.049 |
+|      2.5 |             0.71 |         0.083 |                 0.71 |             0.048 |
+|        3 |             0.69 |          0.13 |                 0.70 |             0.056 |
+|      3.5 |             0.67 |          0.21 |                 0.70 |             0.072 |
+|        4 |                  |               |                 0.71 |              0.10 |
+
+Particles that are too slow to have crossed at the time $t$ are missing from the value. Up to a coupling of 1.5 their part falls as $1 / t^2$. So the rate is the constant $a$ of a least-squares fit of $a + b / t^2$ to the values between $8 / \omega$ and $22 / \omega$. At strong coupling the values oscillate, and the fit is close to their mean.
+
+=projected_error= is the sum of the largest distance of these values from the rate, the bound of the rounding error, and the change of the rate when the potentials are held constant $0.5 \sqrt{\hbar / m \omega}$ further out. The last one is there because $x_m$ is a choice. The rate is refused when the first or the last one is above 0.25. These are the rates and errors for the example:
+
+| Coupling | $\beta = 8$                 | $\beta = 10$                | $\beta = 12$                |
+|----------+-----------------------------+-----------------------------+-----------------------------|
+|        2 | $6.41\times 10^{-14}$, 1 %  | $2.56\times 10^{-14}$, 3 %  | $1.57\times 10^{-14}$, 5 %  |
+|        3 | $1.78\times 10^{-12}$, 2 %  | $9.50\times 10^{-13}$, 4 %  | $7.84\times 10^{-13}$, 6 %  |
+|        4 | $9.56\times 10^{-11}$, 3 %  | $7.57\times 10^{-11}$, 7 %  | $9.34\times 10^{-11}$, 10 % |
+|        5 | $1.02\times 10^{-8}$, 7 %   | $1.33\times 10^{-8}$, 16 %  | $2.71\times 10^{-8}$, 25 %  |
+|        6 | $2.23\times 10^{-6}$, 9 %   | $5.39\times 10^{-6}$, 20 %  | $2.07\times 10^{-5}$, 31 %  |
+
+- Separate code gave the rate of the same open product without a time, from the scattering above the asymptotes and the widths of the levels below them. For $\beta$ from 6 to 12 and couplings from 1 to 4 the projected rate is within 3 % of it, and always within its error.
+- Reading the rate at twice the time changes it by less than its error. At $\beta = 12$ and a coupling of 6 this is 1 %, from $2.07 \times 10^{-5}$ to $2.09 \times 10^{-5}$.
+- There is no $x_m$ from a coupling of $m \omega^2 x_0^2$ on, which is 16 for the example.
+- A row with a projected rate takes about 15 s, and one without it about 2 s.

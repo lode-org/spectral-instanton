@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::SiError;
 use crate::nonadiabatic_generalized::{
     exact_two_channel_flux_side_rate, exact_two_channel_scattering_rate,
-    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, ExactFluxSideOptions,
-    ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaRefusal,
+    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate,
+    projected_two_channel_flux_side_rate, ExactFluxSideOptions, ExactFluxSideRate,
+    ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaRefusal,
     ZarotiadisDoubleHarmonic, LARGEST_DRIFT,
 };
 use crate::workflow::{
@@ -28,6 +29,17 @@ use crate::workflow::{
 const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabatic surface; \
     at weak coupling the rate can be far too large without a refusal, so compare it with \
     the exact rate";
+
+/// What the two exact rates of a report are, and which one is the reference of the solver.
+/// They differ in what the product does. An instanton rate has a reactant in thermal
+/// equilibrium that decays and does not come back, as the open product has.
+const CONVENTIONS: &str = "compare an instanton rate, such as rate_zr, with projected_rate_zr \
+    where a row has it, and with exact_rate_zr elsewhere, where the two agree. exact_rate_zr \
+    is the rate of the model as it is, where levels below the asymptotes tunnel back and \
+    forth for ever, so at strong coupling and low temperature it depends on the time at which \
+    it is read. projected_rate_zr is the rate of an open product, which never returns: both \
+    diabatic potentials are constant beyond product_end, the product minimum of the lower \
+    adiabatic surface, and the levels of the reactant below the asymptotes are part of the rate";
 
 /// Relative numerical error of the scattering rate. Its largest change with twice the
 /// sectors was 2e-4, for wells at 2.3 to 6 and `beta` from 1.5 to 12 in units with
@@ -60,6 +72,8 @@ pub struct AnyCouplingConfig {
     #[serde(default)]
     pub solver: SolverConfig,
     #[serde(default)]
+    pub exact: ExactConfig,
+    #[serde(default)]
     pub output: Option<OutputConfig>,
 }
 
@@ -91,6 +105,22 @@ pub struct SolverConfig {
     /// Fixed position of the dividing surface. The solver searches for the best one
     /// without it.
     pub surface_position: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactConfig {
+    /// Time at which the flux-side and the projected rate are read, `10 / omega` without it.
+    pub time: Option<f64>,
+}
+
+impl ExactConfig {
+    fn options(&self, omega: f64) -> ExactFluxSideOptions {
+        self.time
+            .map_or_else(ExactFluxSideOptions::default, |time| {
+                ExactFluxSideOptions::at_time(time * omega)
+            })
+    }
 }
 
 impl OneCoordinateModel {
@@ -169,6 +199,9 @@ impl AnyCouplingConfig {
                 "solver.surface_position must be finite and not negative",
             ));
         }
+        if !config.exact.time.is_none_or(positive) {
+            return Err(SiError::value("exact.time must be positive and finite"));
+        }
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         if let Some(path) = config
             .output
@@ -188,6 +221,7 @@ pub struct AnyCouplingReport {
     pub schema_version: u32,
     pub command: &'static str,
     pub validity: &'static str,
+    pub conventions: &'static str,
     pub system: String,
     pub model: &'static str,
     pub provenance: Provenance,
@@ -212,6 +246,15 @@ pub struct AnyCouplingRecord {
     pub exact_error: Option<f64>,
     /// Which of the two exact rates `exact_rate_zr` is.
     pub exact_method: Option<&'static str>,
+    /// Exact rate of the model with an open product, in rows where the levels below the
+    /// asymptotes can matter.
+    pub projected_rate_zr: Option<f64>,
+    /// `rate_zr` over `projected_rate_zr`.
+    pub ratio_to_projected: Option<f64>,
+    /// Estimated relative error of `projected_rate_zr`.
+    pub projected_error: Option<f64>,
+    /// Position beyond which the potentials of the open product are constant.
+    pub product_end: Option<f64>,
     pub scattering_rate_zr: Option<f64>,
     pub flux_side_rate_zr: Option<f64>,
     pub flux_side_plateau_error: Option<f64>,
@@ -231,6 +274,8 @@ pub struct AnyCouplingRecord {
     pub refusal: Option<Refusal>,
     /// Why there is no `exact_rate_zr`.
     pub exact_refusal: Option<Refusal>,
+    /// Why there is no `projected_rate_zr` in a row where these levels can matter.
+    pub projected_refusal: Option<Refusal>,
     pub scattering_refusal: Option<Refusal>,
     pub flux_side_refusal: Option<Refusal>,
     pub wall_seconds: f64,
@@ -298,7 +343,7 @@ fn exact(
     let scattering_rate = Exact {
         method: "scattering",
         rate_zr: scattering,
-        error: expm1_certified(depth) + SCATTERING_ERROR,
+        error: scattering_error(depth),
     };
     if let Ok(found) = flux_side {
         let ratio = found.rate_zr / scattering;
@@ -344,6 +389,11 @@ fn exact(
     )))
 }
 
+/// Error of the scattering rate as a rate with all energies.
+fn scattering_error(depth: f64) -> f64 {
+    expm1_certified(depth) + SCATTERING_ERROR
+}
+
 /// All the energies give at least the scattering rate. A smaller flux-side rate misses
 /// slow particles that have not yet crossed, and the plateau alone does not show how many.
 fn flux_side_error(found: &ExactFluxSideRate, scattering: f64) -> f64 {
@@ -355,26 +405,26 @@ fn row(
     model: &ZarotiadisDoubleHarmonic,
     delta: f64,
     options: &GeneralizedLobattoOptions,
+    flux_side_options: &ExactFluxSideOptions,
 ) -> AnyCouplingRecord {
     let started = Instant::now();
     let found = lobatto_generalized_na_rate(model, model.beta, delta, options);
     let scattering =
         exact_two_channel_scattering_rate(model, delta, &ExactScatteringOptions::default());
-    let flux_side =
-        exact_two_channel_flux_side_rate(model, delta, &ExactFluxSideOptions::default());
-    let chosen = scattering.as_ref().map(|&rate| {
-        exact(
-            depth_below_asymptotes(model, delta),
-            rate,
-            flux_side.as_ref(),
-        )
-    });
+    let flux_side = exact_two_channel_flux_side_rate(model, delta, flux_side_options);
+    let depth = depth_below_asymptotes(model, delta);
+    let chosen = scattering
+        .as_ref()
+        .map(|&rate| exact(depth, rate, flux_side.as_ref()));
     let exact_refusal = match &chosen {
         Ok(Ok(_)) => None,
         Ok(Err(error)) => Some(refusal(error)),
         Err(error) => Some(refusal(error)),
     };
     let exact = chosen.ok().and_then(Result::ok);
+    let projected = (exact.is_none() || scattering_error(depth) > LARGEST_DRIFT)
+        .then(|| projected_two_channel_flux_side_rate(model, delta, flux_side_options));
+    let projected_rate = projected.as_ref().and_then(|rate| rate.as_ref().ok());
     let solved = found.as_ref().ok();
     AnyCouplingRecord {
         beta: model.beta,
@@ -388,6 +438,12 @@ fn row(
         mesh_error: solved.and_then(|rate| rate.mesh_error),
         exact_error: exact.map(|exact| exact.error),
         exact_method: exact.map(|exact| exact.method),
+        projected_rate_zr: projected_rate.map(|rate| rate.rate_zr),
+        ratio_to_projected: solved
+            .zip(projected_rate)
+            .map(|(rate, projected)| rate.rate_zr / projected.rate_zr),
+        projected_error: projected_rate.map(|rate| rate.error()),
+        product_end: projected_rate.map(|rate| rate.freeze),
         scattering_rate_zr: scattering.as_ref().ok().copied(),
         flux_side_rate_zr: flux_side.as_ref().ok().map(|rate| rate.rate_zr),
         flux_side_plateau_error: flux_side.as_ref().ok().map(|rate| rate.plateau_error),
@@ -404,6 +460,10 @@ fn row(
         potential_evaluations: solved.map(|rate| rate.pot_evals),
         refusal: found.as_ref().err().map(solver_refusal),
         exact_refusal,
+        projected_refusal: projected
+            .as_ref()
+            .and_then(|rate| rate.as_ref().err())
+            .map(refusal),
         scattering_refusal: scattering.as_ref().err().map(refusal),
         flux_side_refusal: flux_side.as_ref().err().map(refusal),
         wall_seconds: started.elapsed().as_secs_f64(),
@@ -418,16 +478,18 @@ pub fn execute(config: &AnyCouplingConfig) -> AnyCouplingReport {
         .flat_map(|&beta| {
             let model = config.model.at(beta);
             let options = &options;
+            let flux_side_options = config.exact.options(model.omega);
             config
                 .couplings
                 .iter()
-                .map(move |&delta| row(&model, delta, options))
+                .map(move |&delta| row(&model, delta, options, &flux_side_options))
         })
         .collect();
     AnyCouplingReport {
         schema_version: 1,
         command: "any-coupling",
         validity: VALIDITY,
+        conventions: CONVENTIONS,
         system: config.system.name.clone(),
         model: config.model.kind(),
         provenance: provenance(),
@@ -435,7 +497,7 @@ pub fn execute(config: &AnyCouplingConfig) -> AnyCouplingReport {
     }
 }
 
-const CSV_COLUMNS: [&str; 30] = [
+const CSV_COLUMNS: [&str; 35] = [
     "system",
     "command",
     "model",
@@ -448,6 +510,10 @@ const CSV_COLUMNS: [&str; 30] = [
     "mesh_error",
     "exact_error",
     "exact_method",
+    "projected_rate_zr",
+    "ratio_to_projected",
+    "projected_error",
+    "product_end",
     "scattering_rate_zr",
     "flux_side_rate_zr",
     "flux_side_plateau_error",
@@ -463,6 +529,7 @@ const CSV_COLUMNS: [&str; 30] = [
     "refusal_kind",
     "refusal_reason",
     "exact_refusal_reason",
+    "projected_refusal_reason",
     "scattering_refusal_reason",
     "flux_side_refusal_reason",
     "git_sha",
@@ -489,6 +556,10 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             optional(row.mesh_error),
             optional(row.exact_error),
             row.exact_method.unwrap_or_default().to_string(),
+            optional(row.projected_rate_zr),
+            optional(row.ratio_to_projected),
+            optional(row.projected_error),
+            optional(row.product_end),
             optional(row.scattering_rate_zr),
             optional(row.flux_side_rate_zr),
             optional(row.flux_side_plateau_error),
@@ -507,6 +578,7 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
                 .unwrap_or_default(),
             reason(&row.refusal),
             reason(&row.exact_refusal),
+            reason(&row.projected_refusal),
             reason(&row.scattering_refusal),
             reason(&row.flux_side_refusal),
             report.provenance.git_sha.clone(),

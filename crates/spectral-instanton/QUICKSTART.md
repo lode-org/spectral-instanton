@@ -73,6 +73,7 @@ standard error. The first command prints this report on standard output
   },
   "results": [
     {
+      "bend": null,
       "components": {
         "action": -5.999999999999994,
         "log_determinant": 1.9072290413646442e-9,
@@ -89,6 +90,7 @@ standard error. The first command prints this report on standard output
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
+      "formula": "gaussian",
       "ln_kappa": 8.161391858098668,
       "orbit": {
         "cosines": 48,
@@ -111,6 +113,7 @@ standard error. The first command prints this report on standard output
       "wall_seconds": 0.008939645
     },
     {
+      "bend": null,
       "components": {
         "action": -15.999999999999995,
         "log_determinant": -0.34657358973375274,
@@ -127,6 +130,7 @@ standard error. The first command prints this report on standard output
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
+      "formula": "gaussian",
       "ln_kappa": 17.95865930404458,
       "orbit": {
         "cosines": 96,
@@ -215,6 +219,22 @@ run the tests that need it:
 ```sh
 cargo test --features cbe-surface
 ```
+
+## Optional: a surface of the potlibc catalogue
+
+**Needs:** the [potlibc](https://github.com/OmniPotentRPC/potlibc) library with
+its surfaces, built or installed separately. The installation page of the
+documentation (`docs/orgmode/install.org` in the repository) says how it is
+found.
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-potlibc.toml
+```
+
+`pes.surface` names the surface. This one, `ch52008`, is the surface of the
+H + CH4 example above, and gives the same `ln κ`. For another surface change the
+name, the geometry and the masses.
 
 ## Optional: malonaldehyde with an rgpot xtb engine
 

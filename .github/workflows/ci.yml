@@ -79,7 +79,7 @@ jobs:
         run: >-
           cargo test --release --locked --no-fail-fast --features cbe-surface
           --lib --test prefactor_tail_mesh --test parity --
-          orbit_response:: hill orbit:: galerkin:: cbe:: doublewell::
+          orbit_response:: hill orbit:: galerkin:: cbe:: bend:: doublewell::
           cbe_kappa_matches_python
       # No filter here: every test in these files runs.
       - name: Test the rates and the products with the surface

@@ -99,13 +99,25 @@ pub fn con_box(header: &FrameHeader) -> Result<([f64; 3], [f64; 3]), SiError> {
 const SHORT_AXIS: f64 = 30.0;
 
 /// The axes of a cell in Angstrom along which a cutoff can reach over more than
-/// one image. A cell without a volume has none.
+/// one image. An axis of length zero does not repeat, and is left out. A cell of
+/// three axes without a volume has none.
 pub(crate) fn short_axes(cell: &[f64; 9]) -> [bool; 3] {
     let row = |axis: usize| [cell[3 * axis], cell[3 * axis + 1], cell[3 * axis + 2]];
-    match Cell::from_vectors(row(0), row(1), row(2), [0.0; 3]) {
-        Ok(cell) => cell.widths().map(|width| width < SHORT_AXIS),
-        Err(_) => [false; 3],
+    let dot = |a: usize, b: usize| -> f64 { (0..3).map(|k| row(a)[k] * row(b)[k]).sum() };
+    let repeats: [bool; 3] = std::array::from_fn(|axis| dot(axis, axis) > 0.0);
+    if repeats == [true; 3] {
+        return match Cell::from_vectors(row(0), row(1), row(2), [0.0; 3]) {
+            Ok(cell) => cell.widths().map(|width| width < SHORT_AXIS),
+            Err(_) => [false; 3],
+        };
     }
+    std::array::from_fn(|axis| {
+        // At most one other axis repeats. The width is at right angles to it.
+        let along = (0..3)
+            .find(|&other| other != axis && repeats[other])
+            .map_or(0.0, |other| dot(axis, other).powi(2) / dot(other, other));
+        repeats[axis] && dot(axis, axis) - along < SHORT_AXIS.powi(2)
+    })
 }
 
 /// What a surface answers for a crystal in a cell doubled along its short axes.

@@ -1310,7 +1310,7 @@ impl EngineSurface {
             .collect();
         let force = ANGSTROM_TO_BOHR / EV_TO_HARTREE;
         Err(SiError::value(format!(
-            "the rgpot engine misses periodic images in this short cell: with the cell doubled along {}, the same crystal has {:.6} eV per cell in place of {:.6} eV, and a force differs by up to {:.1e} eV/Angstrom (the same cell moved by a lattice vector differs by {:.1e} eV and {:.1e} eV/Angstrom). An engine that takes only the nearest image needs a cell whose faces are at least twice its cutoff apart; the classical potentials of rgpot count every image from rgpot 3.10.0 on. If the engine is right and its energy is meant to depend on the cell, as in electronic structure with one k-point, set check_periodic_images = false beside engine",
+            "the rgpot engine misses periodic images in this short cell: with the cell doubled along {}, the same crystal has {:.6} eV per cell in place of {:.6} eV, and a force differs by up to {:.1e} eV/Angstrom (the same cell moved by a lattice vector differs by {:.1e} eV and {:.1e} eV/Angstrom). An engine that takes only the nearest image needs a cell whose faces are at least twice its cutoff apart; the classical potentials of rgpot count every image from rgpot 3.10.0 on, but not in a cell with a length of zero: give that axis a long length with vacuum in place of the zero. If the engine is right and its energy is meant to depend on the cell, as in electronic structure with one k-point, set check_periodic_images = false beside engine",
             axes.join(", "),
             difference.doubled / EV_TO_HARTREE,
             difference.single / EV_TO_HARTREE,
@@ -2463,6 +2463,12 @@ mod tests {
         let short = [6.0, 0.0, 0.0, 2.0, 7.0, 0.0, 0.0, 0.0, 40.0];
         assert_eq!(short_axes(&short), [true, true, false]);
         assert_eq!(short_axes(&[0.0; 9]), [false; 3]);
+        let slab = [6.0, 0.0, 0.0, 2.0, 40.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(short_axes(&slab), [true, false, false]);
+        let tilted = [31.0, 0.0, 0.0, 31.0, 5.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(short_axes(&tilted), [true, true, false]);
+        let wire = [0.0, 0.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(short_axes(&wire), [false, true, false]);
         let long = [12.0, 0.0, 0.0, 3.0, 13.0, 0.0, 0.0, 0.0, 40.0];
         let x = [0.4, 0.1, 0.3, 5.0, 3.0, 1.0, 2.0, 7.0, -1.0];
         let numbers = [1, 1, 8];
@@ -2478,6 +2484,9 @@ mod tests {
             found.expect("surface")
         };
         assert!(matches!(check(false, &short), DoubledCell::Same));
+        let mut open = short;
+        open[8] = 0.0;
+        assert!(matches!(check(true, &open), DoubledCell::Differs(_)));
         assert!(matches!(check(true, &long), DoubledCell::Same));
         let DoubledCell::Differs(found) = check(true, &short) else {
             panic!("the nearest image alone must be found");

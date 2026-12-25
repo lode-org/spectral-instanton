@@ -3,5 +3,5 @@
    charge = 1,
    spin = 0,
    model = 4,
-   tolerance = 1e-5
+   tolerance = 1e-6
  )))

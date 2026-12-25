@@ -9,6 +9,7 @@
 
 use crate::log_domain::softplus;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use rgsafemath_core::expm1_certified;
 use std::fmt;
 
 /// Errors of the chirped Hill operator and the Goswami factor.
@@ -865,6 +866,33 @@ pub fn verify_chirped_lobatto_aliasing(
     Ok(max_discrepancy)
 }
 
+/// Green's function of `-d²/dτ² + ω²` on `[0, half_period]` between `t1` and
+/// `t2`, with the boundary condition of `sector` at both ends.
+///
+/// The factors that vanish with `ω` come from [`expm1_certified`], so a soft
+/// mode keeps full relative accuracy. [`chirped_cosine_hill`] and
+/// [`crate::hpc::chirped_cosine_hill_hpc`] share this function, because their
+/// results have to agree bit for bit.
+pub(crate) fn free_green(
+    sector: HillSector,
+    omega: f64,
+    half_period: f64,
+    t1: f64,
+    t2: f64,
+) -> f64 {
+    let t_min = t1.min(t2);
+    let t_max = t1.max(t2);
+    let a = -2.0 * omega * t_min;
+    let b = -2.0 * omega * (half_period - t_max).max(0.0);
+    let decay = (-omega * (t_max - t_min)).exp();
+    let denom = -2.0 * omega * expm1_certified(-2.0 * omega * half_period);
+    let ends = match sector {
+        HillSector::EvenNeumann => (1.0 + a.exp()) * (1.0 + b.exp()),
+        HillSector::OddDirichlet => expm1_certified(a) * expm1_certified(b),
+    };
+    decay * ends / denom
+}
+
 /// Assemble and diagonalize the chirped cosine/sine Hill fluctuation operator,
 /// returning its physical-time whitened spectrum and Fredholm-regularized
 /// determinant ratio.
@@ -1222,22 +1250,17 @@ pub fn chirped_cosine_hill(
     let mut trace_continuum = 0.0;
     for alpha in 0..dof {
         let omega = ref_evals[alpha].sqrt();
-        let t_tot = omega * half_period;
-        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
         let mut integrand = vec![0.0; m_nodes];
         let mut trap = 0.0;
         for m in 0..m_nodes {
             let dw_aa = dw_proj[m][(alpha, alpha)];
-            let a = omega * tau_nodes[m];
-            let b = omega * (half_period - tau_nodes[m]).max(0.0);
-            let g0_diag = match config.sector {
-                HillSector::EvenNeumann => {
-                    (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
-                }
-                HillSector::OddDirichlet => {
-                    (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
-                }
-            };
+            let g0_diag = free_green(
+                config.sector,
+                omega,
+                half_period,
+                tau_nodes[m],
+                tau_nodes[m],
+            );
             let val = jac_nodes[m] * g0_diag * dw_aa;
             integrand[m] = val;
             trap += weights[m] * val;
@@ -1274,23 +1297,6 @@ pub fn chirped_cosine_hill(
     }
 
     // Continuum Hilbert–Schmidt trace Tr(T_exact²) with Kapur–Rokhlin diagonal cusp correction.
-    let eval_g0 = |omega: f64, t1: f64, t2: f64| -> f64 {
-        let t_min = t1.min(t2);
-        let t_max = t1.max(t2);
-        let a = omega * t_min;
-        let b = omega * (half_period - t_max).max(0.0);
-        let t_tot = omega * half_period;
-        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
-        let diff = omega * (t_max - t_min);
-        match config.sector {
-            HillSector::EvenNeumann => {
-                (-diff).exp() * (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
-            }
-            HillSector::OddDirichlet => {
-                (-diff).exp() * (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
-            }
-        }
-    };
     // Precompute the D continuum Green's matrices G_{0,α}(τ_m, τ_n) once (D M² evaluations instead of 2 D² M²).
     let mut g_cont: Vec<Array2<f64>> = Vec::with_capacity(dof);
     for alpha in 0..dof {
@@ -1298,7 +1304,13 @@ pub fn chirped_cosine_hill(
         let mut g_0a = Array2::zeros((m_nodes, m_nodes));
         for m in 0..m_nodes {
             for n in m..m_nodes {
-                let val = eval_g0(omega, tau_nodes[m], tau_nodes[n]);
+                let val = free_green(
+                    config.sector,
+                    omega,
+                    half_period,
+                    tau_nodes[m],
+                    tau_nodes[n],
+                );
                 g_0a[(m, n)] = val;
                 g_0a[(n, m)] = val;
             }
@@ -2271,6 +2283,63 @@ mod tests {
         let raw_det = -result.log_abs_det_ratio_raw.exp();
         let raw_rel_err = (raw_det - exact_det).abs() / exact_det.abs();
         assert!(rel_err * 1000.0 < raw_rel_err);
+    }
+
+    #[test]
+    fn free_green_keeps_full_accuracy_for_a_soft_mode() {
+        // Half period 8. Columns: ω, τ₁, τ₂, even sector, odd sector, from
+        // mpmath at 80 digits.
+        let table = [
+            (1e-9, 3.0, 5.0, 1.2499999999999998e17, 1.125),
+            (1e-9, 0.5, 0.5, 1.2499999999999998e17, 0.46875),
+            (1e-5, 3.0, 5.0, 1249999999.7916665, 1.1249999991375),
+            (1e-5, 0.5, 0.5, 1250000002.1979165, 0.46874999994140626),
+            (1.0, 3.0, 5.0, 0.06800352766335728, 0.06733260233204956),
+            (1.0, 0.5, 0.5, 0.6839400067717769, 0.3160602182985978),
+            (50.0, 0.5, 0.5, 0.01, 0.01),
+        ];
+        for (omega, t1, t2, even, odd) in table {
+            for (sector, exact) in [
+                (HillSector::EvenNeumann, even),
+                (HillSector::OddDirichlet, odd),
+            ] {
+                let got = free_green(sector, omega, 8.0, t1, t2);
+                assert!(
+                    (got / exact - 1.0).abs() <= 1e-15,
+                    "{sector:?} omega {omega}: {got} vs {exact}"
+                );
+                assert_eq!(
+                    got.to_bits(),
+                    free_green(sector, omega, 8.0, t2, t1).to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn continuum_traces_keep_their_accuracy_for_a_soft_reference_mode() {
+        // As ω → 0 the odd Green's function is τ(T − τ)/T on the diagonal, so a
+        // constant ΔW has the trace ΔW T²/6. The even one is 1/(ω² T).
+        let half_period = 8.0;
+        let omega = 1e-9_f64;
+        let n_modes = 16;
+        let hessians = vec![Array2::from_elem((1, 1), 4.0); 2 * n_modes + 1];
+        let w_ref = Array2::from_elem((1, 1), omega * omega);
+        let schedule = ChirpSchedule::Uniform { half_period };
+        for (sector, exact) in [
+            (HillSector::OddDirichlet, 4.0 * 64.0 / 6.0),
+            (HillSector::EvenNeumann, 4.0 / (omega * omega)),
+        ] {
+            let cfg = ChirpedHillConfig::new(schedule, sector, n_modes)
+                .with_expected_negative_modes(None);
+            let got = chirped_cosine_hill(&cfg, &hessians, w_ref.view())
+                .unwrap()
+                .trace_continuum;
+            assert!(
+                (got / exact - 1.0).abs() < 1e-13,
+                "{sector:?}: {got} vs {exact}"
+            );
+        }
     }
 
     #[test]

@@ -34,6 +34,11 @@ With =determinant = "interpolated"= the Hessians of the determinant are interpol
 - It was compared with the direct determinant on H + CH4 from 300 K to 60 K and on the =proton= model from 300 K to 50 K. The two values of =ln κ= differed by less than the bar, at most by =1e-5=. No other molecule and no bent orbit was compared.
 - =strictness = "certified"= refuses it.
 
+* A certified rate needs a smooth surface
+The cosine series of an orbit converges fast only on a surface whose higher derivatives are continuous. On a surface with a cubic spline, the third derivative jumps at the knots, and the residual falls only as a power of the number of cosines.
+
+With =strictness = "certified"= the search can then need more cosines than its limit of 4096. The temperature is refused with the kind =insufficient-resolution= and a reason that starts with =cosine_limit=. This happens for collinear H + H_{2} on the LSTH surface at 80 % of the crossover temperature. The refusal says nothing against the surface or the geometry. =strictness = "production"= has a wider tolerance for the orbit and needs far fewer cosines, but its determinant has a tolerance of its own, which such a surface can also miss.
+
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
 

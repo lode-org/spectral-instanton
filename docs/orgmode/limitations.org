@@ -34,6 +34,13 @@ With =determinant = "interpolated"= the Hessians of the determinant are interpol
 - It was compared with the direct determinant on H + CH4 from 300 K to 60 K and on the =proton= model from 300 K to 50 K. The two values of =ln κ= differed by less than the bar, at most by =1e-5=. No other molecule and no bent orbit was compared.
 - =strictness = "certified"= refuses it.
 
+* What the Dirichlet-to-Neumann bar does not see
+The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
+
+- An error of the orbit enters only through what it does to the zero modes. A wrong path on which the velocity and the rotations still satisfy their equations is not noticed; the orbit's own residual is the =orbit_bar= of the rate.
+- A kink beside a direction that decays more slowly by $\Delta\omega$ is resolved to about $\beta\,\Delta\omega=75$, and beside a rotation to about $\beta\omega=140$. Past that the roundoff admixture of the slower direction hides the sign, and the determinant is refused with =Roundoff= or =InertiaUnresolved=. A direction that decays as fast as the kink or faster sets no limit.
+- The element length follows the largest frequency at the saddle and at the two turning points. A curvature that is much larger in between costs accuracy, which the bar shows.
+
 * How cold the =proton= model can get
 At low temperature the orbit is a jump out of the well and a jump back. Moving the two against each other costs almost nothing, and the eigenvalue of that motion falls exponentially with =β=. The determinant and the count of negative directions both have to resolve it.
 
@@ -42,13 +49,6 @@ At low temperature the orbit is a jump out of the well and a jump back. Moving t
 - With =strictness = "certified"= the bar rises from =1.1e-7= at 34 K to =1.6e-7= at 20 K. The action is then larger than =8e3=, and its rounding takes most of the bar.
 - From about 45 K down the certified orbit is found with the help of a reflection that the model has. A surface that lacks it, even by =1e-14= of its energy, is still refused at 40 K and below.
 - This holds for the chirped route. A route that spaces the time steps evenly and takes the determinant from the Hill matrix in double precision does not use the sum of small terms. Rounding stops it earlier, at 44 K for this model.
-
-* What the Dirichlet-to-Neumann bar does not see
-The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
-
-- An error of the orbit enters only through what it does to the zero modes. A wrong path on which the velocity and the rotations still satisfy their equations is not noticed; the orbit's own residual is the =orbit_bar= of the rate.
-- A kink beside a direction that decays more slowly by $\Delta\omega$ is resolved to about $\beta\,\Delta\omega=75$, and beside a rotation to about $\beta\omega=140$. Past that the roundoff admixture of the slower direction hides the sign, and the determinant is refused with =Roundoff= or =InertiaUnresolved=. A direction that decays as fast as the kink or faster sets no limit.
-- The element length follows the largest frequency at the saddle and at the two turning points. A curvature that is much larger in between costs accuracy, which the bar shows.
 
 * Gaussian-process curvature is not true curvature
 With =kind = "gpridge"= and in the =si-gpridge-*= examples, a Gaussian process is fitted to true energies and gradients, and its posterior mean supplies second derivatives. The process is not trained on second derivatives.

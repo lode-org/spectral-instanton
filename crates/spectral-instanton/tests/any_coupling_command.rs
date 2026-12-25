@@ -69,13 +69,19 @@ fn the_shipped_model_gives_the_published_rates_beside_the_exact_ones() {
     }
 }
 
-/// The plateau of the flux-side rate is flat at a value 1e10 times too large here.
+/// The flux-side rate has only rounding errors here.
 #[test]
-fn the_exact_rate_is_not_the_rounding_error_of_the_flux_side_rate() {
+fn the_flux_side_rate_is_refused_below_its_rounding_limit() {
     let change = [("x0 = 4.0", "x0 = 6.0"), (COUPLINGS, "[1e-4]")];
     let report = report(&any_coupling(&well("floor", &change), &[]));
     let row = &report["results"][0];
+    assert!(row["flux_side_rate_zr"].is_null());
+    assert_eq!(row["flux_side_refusal"]["kind"], "numerical-refusal");
+    let reason = row["flux_side_refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("rounding limit"), "{reason}");
     assert_eq!(row["exact_method"], "scattering");
+    assert!(number(row, "exact_error") < 1e-3);
+    assert!(close(number(row, "exact_rate_zr"), 2.3658e-38, 1e-3));
     assert!(close(
         number(row, "exact_rate_zr"),
         number(row, "golden_rule_rate_zr"),
@@ -119,8 +125,36 @@ fn the_exact_rate_has_the_energies_below_the_asymptotes_at_strong_coupling() {
     let report = report(&any_coupling(&well("strong", &[(COUPLINGS, "[5.0]")]), &[]));
     let row = &report["results"][0];
     assert_eq!(row["exact_method"], "flux-side");
+    assert!(number(row, "flux_side_rounding_error") < 1e-6);
     let missing = number(row, "exact_rate_zr") / number(row, "scattering_rate_zr") - 1.0;
     assert!((0.08..0.13).contains(&missing), "{missing}");
+}
+
+/// The flux-side value still grows here, by a factor of three over its plateau.
+#[test]
+fn a_flux_side_value_that_does_not_settle_leaves_no_exact_rate() {
+    let change = [("[6.0]", "[12.0]"), (COUPLINGS, "[3.0, 6.0]")];
+    let report = report(&any_coupling(&well("unsettled", &change), &[]));
+    let [slow, fast] = [0, 1].map(|i| &report["results"][i]);
+    assert_eq!(slow["exact_method"], "flux-side");
+    assert!(slow["exact_refusal"].is_null());
+    let error = number(slow, "exact_error");
+    assert!((0.12..0.14).contains(&error), "{error}");
+    assert_eq!(fast["status"], "ok");
+    for key in [
+        "exact_rate_zr",
+        "ratio_to_exact",
+        "exact_error",
+        "exact_method",
+    ] {
+        assert!(fast[key].is_null(), "{key}");
+    }
+    assert!(number(fast, "scattering_rate_zr") > 0.0);
+    for key in ["exact_refusal", "flux_side_refusal"] {
+        assert_eq!(fast[key]["kind"], "numerical-refusal");
+        let reason = fast[key]["reason"].as_str().unwrap();
+        assert!(reason.contains("does not settle with time"), "{reason}");
+    }
 }
 
 #[test]

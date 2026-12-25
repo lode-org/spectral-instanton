@@ -993,41 +993,53 @@ impl AbsoluteRoot {
 
 fn inverse_root(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
     let (values, vectors) = linalg::eigh(a, n)?;
-    let mut out = vec![0.0; n * n];
-    for (j, value) in values.iter().enumerate() {
-        if value.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return Err(SiError::runtime(
-                "a preconditioner block is not positive definite",
-            ));
-        }
-        let scale = value.sqrt().recip();
-        for r in 0..n {
-            for c in 0..n {
-                out[r * n + c] += vectors[r * n + j] * scale * vectors[c * n + j];
-            }
-        }
+    if !values.iter().all(|value| *value > 0.0) {
+        return Err(SiError::runtime(
+            "a preconditioner block is not positive definite",
+        ));
     }
-    Ok(out)
+    let scales: Vec<f64> = values.iter().map(|value| value.sqrt().recip()).collect();
+    Ok(spectral_sum(&vectors, &scales, n))
 }
 
 /// `A⁻¹` of a symmetric positive definite `A`, by its eigenvalues.
 fn inverse_spd(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
     let (values, vectors) = linalg::eigh(a, n)?;
-    let mut out = vec![0.0; n * n];
-    for (j, value) in values.iter().enumerate() {
-        if value.is_nan() || *value <= 0.0 {
-            return Err(SiError::runtime(
-                "a preconditioner root is not positive definite",
-            ));
+    if !values.iter().all(|value| *value > 0.0) {
+        return Err(SiError::runtime(
+            "a preconditioner root is not positive definite",
+        ));
+    }
+    let scales: Vec<f64> = values.iter().map(|value| value.recip()).collect();
+    Ok(spectral_sum(&vectors, &scales, n))
+}
+
+/// `V diag(scales) Vᵀ`, with the eigenvectors in the columns of the row-major
+/// `V`.
+///
+/// Every entry adds its terms in the order of the eigenvalues. The rows of
+/// `Vᵀ` are read in memory order, because the plain triple loop over the
+/// columns of `V` misses the cache on every read once `n` is a few hundred.
+fn spectral_sum(vectors: &[f64], scales: &[f64], n: usize) -> Vec<f64> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut columns = vec![0.0; n * n];
+    for (r, row) in vectors.chunks_exact(n).enumerate() {
+        for (j, value) in row.iter().enumerate() {
+            columns[j * n + r] = *value;
         }
-        let scale = value.recip();
-        for r in 0..n {
-            for c in 0..n {
-                out[r * n + c] += vectors[r * n + j] * scale * vectors[c * n + j];
+    }
+    let mut out = vec![0.0; n * n];
+    for (r, row) in out.chunks_exact_mut(n).enumerate() {
+        for (column, scale) in columns.chunks_exact(n).zip(scales) {
+            let weight = column[r] * scale;
+            for (entry, value) in row.iter_mut().zip(column) {
+                *entry += weight * value;
             }
         }
     }
-    Ok(out)
+    out
 }
 
 impl SaddleBlocks {
@@ -7624,6 +7636,16 @@ fn refuse_cosine_past_limit(k_new: usize) -> Result<(), SiError> {
     crate::bound::admit_basis(k_new)
 }
 
+/// Refuse a doubled basis `k_new` whose orbit the march could not accept.
+///
+/// An orbit is accepted only after its residual was compared on twice its
+/// cosines. When that count passes the limit, the correction on `k_new` could
+/// end in nothing but [`SiError::CosineLimit`], and it is the most expensive
+/// one of the search.
+fn refuse_basis_without_comparison(k_new: usize) -> Result<(), SiError> {
+    refuse_cosine_past_limit(k_new.saturating_mul(2))
+}
+
 /// The fine-basis contraction, or nothing when it misses the tightened target.
 ///
 /// A miss falls back to [`march`] instead of returning the uncertified rate.
@@ -9930,6 +9952,7 @@ fn march_to<P: Pes>(
                 if residual_rung_holds(shift, target, slope_raise) {
                     break Some(c);
                 }
+                refuse_basis_without_comparison(k_new)?;
                 point.coeff = lift(&point.coeff, point.k_count, d, k_new);
                 tangent.q = lift(&tangent.q, point.k_count, d, k_new);
                 point.k_count = k_new;
@@ -22772,6 +22795,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_preconditioner_root_keeps_every_bit_of_the_sum_over_eigenvalues() -> Result<(), SiError> {
+        let n = 24usize;
+        let mut a = vec![0.0; n * n];
+        for r in 0..n {
+            for c in 0..n {
+                a[r * n + c] = 1.0 / (1.0 + (r + c) as f64);
+            }
+            a[r * n + r] += 1.0 + r as f64;
+        }
+        let (values, vectors) = linalg::eigh(&a, n)?;
+        let root = inverse_root(&a, n)?;
+        let inverse = inverse_spd(&a, n)?;
+        for r in 0..n {
+            for c in 0..n {
+                let (mut half, mut whole) = (0.0_f64, 0.0_f64);
+                for (j, value) in values.iter().enumerate() {
+                    let (left, right) = (vectors[r * n + j], vectors[c * n + j]);
+                    half += left * value.sqrt().recip() * right;
+                    whole += left * value.recip() * right;
+                }
+                assert_eq!(root[r * n + c].to_bits(), half.to_bits(), "{r} {c}");
+                assert_eq!(inverse[r * n + c].to_bits(), whole.to_bits(), "{r} {c}");
+            }
+        }
+        a[0] = -1.0e3;
+        assert!(inverse_root(&a, n).is_err());
+        assert!(inverse_spd(&a, n).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn the_cosine_gate_waits_until_the_second_doubling_has_been_checked() {
         assert_eq!(TANGENT_GATE_DOUBLINGS_BEFORE_ANOTHER_LIFT, 2);
         assert!(tangent_cosine_gate_accepts(true, 0, false));
@@ -29711,6 +29765,16 @@ pub(crate) mod tests {
             ),
             "the gate must return those fields, got {error:?}"
         );
+    }
+
+    #[test]
+    fn a_basis_that_cannot_be_compared_is_refused_before_its_correction() {
+        assert!(refuse_basis_without_comparison(1536).is_ok());
+        assert!(matches!(
+            refuse_basis_without_comparison(3072),
+            Err(SiError::CosineLimit { count: 6144 })
+        ));
+        assert!(refuse_basis_without_comparison(usize::MAX).is_err());
     }
 
     #[test]

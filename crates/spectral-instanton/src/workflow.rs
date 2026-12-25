@@ -2139,7 +2139,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         internal_rotation: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
-            reason: error.to_string(),
+            reason: refusal_reason(&error),
         }),
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
@@ -2153,6 +2153,17 @@ fn row_is_refused(status: &str, refusal_present: bool) -> bool {
     status == "refused" || refusal_present
 }
 
+/// The message of `error`, with the meaning of a code that does not say it.
+fn refusal_reason(error: &SiError) -> String {
+    match error {
+        SiError::CosineLimit { .. } => format!(
+            "{error}: the orbit does not reach the tolerance with the largest basis that can be checked; the limit is {} cosines",
+            crate::orbit::COSINE_LIMIT
+        ),
+        _ => error.to_string(),
+    }
+}
+
 pub(crate) fn refusal_kind(error: &SiError) -> &'static str {
     match error {
         SiError::Value(_) => "invalid-input",
@@ -2163,7 +2174,7 @@ pub(crate) fn refusal_kind(error: &SiError) -> &'static str {
         SiError::OptimizerNotConverged { .. } | SiError::Continuation(_) | SiError::Resumed(_) => {
             "non-convergence"
         }
-        SiError::Coarse(_) => "insufficient-resolution",
+        SiError::Coarse(_) | SiError::CosineLimit { .. } => "insufficient-resolution",
         SiError::RouteUnavailable { .. } => "route-unavailable",
         _ => "numerical-refusal",
     }
@@ -4126,6 +4137,13 @@ mod tests {
             reason: "bad geometry".to_string(),
         };
         assert_eq!(invalid.kind, "invalid-input");
+        let truncated = refused(200.0, SiError::cosine_limit(6144), Instant::now());
+        let truncated = truncated.refusal.expect("typed refusal");
+        assert_eq!(truncated.kind, "insufficient-resolution");
+        assert_eq!(
+            truncated.reason,
+            "cosine_limit:count=6144: the orbit does not reach the tolerance with the largest basis that can be checked; the limit is 4096 cosines"
+        );
 
         let before = SurfaceSnapshot {
             force_calls: Some(10),

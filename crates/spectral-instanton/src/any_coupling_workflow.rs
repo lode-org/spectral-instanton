@@ -317,13 +317,24 @@ fn exact(
         return Ok(scattering_rate);
     }
     let reason = match flux_side {
-        Ok(found) => format!(
-            "the flux-side rate {:.2e} has an error of {:.2} and has to be between the scattering \
-             rate {scattering:.2e} and {:.2e}",
-            found.rate_zr,
-            flux_side_error(found, scattering),
-            scattering * exp_certified(depth)
-        ),
+        Ok(found) => {
+            let error = flux_side_error(found, scattering);
+            if error < LARGEST_DRIFT {
+                format!(
+                    "the flux-side rate {:.2e} is above {:.2e}, the largest one that the \
+                     energies below the asymptotes allow",
+                    found.rate_zr,
+                    scattering * exp_certified(depth)
+                )
+            } else {
+                format!(
+                    "the flux-side rate {:.2e} has an error of {:.0} %, with the distance to \
+                     the scattering rate {scattering:.2e}",
+                    found.rate_zr,
+                    100.0 * error
+                )
+            }
+        }
         Err(error) => error.to_string(),
     };
     Err(SiError::runtime(format!(
@@ -593,9 +604,10 @@ mod tests {
                 "{error}"
             );
         }
-        for found in [flux_side(0.7, 0.01), flux_side(30.0, 0.01)] {
+        for (rate, reason) in [(0.7, "has an error of 43 %"), (30.0, "is above 2.01e1")] {
+            let found = flux_side(rate, 0.01);
             let error = exact(3.0, 1.0, Ok(&found)).unwrap_err().to_string();
-            assert!(error.contains("has to be between"), "{error}");
+            assert!(error.contains(reason), "{error}");
         }
     }
 

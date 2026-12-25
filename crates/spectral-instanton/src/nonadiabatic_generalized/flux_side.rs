@@ -29,6 +29,9 @@ const DEGREE: usize = 8;
 /// add a slow slope, which only the late times show.
 const PLATEAU: [f64; 7] = [0.8, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2];
 
+/// Distance to a wall over that of a well from the crossing and the time of the rate.
+const RETURN: f64 = 1.3;
+
 /// Largest part of the rate above `e_max`.
 const LARGEST_TAIL: f64 = 1e-6;
 
@@ -50,9 +53,10 @@ pub struct ExactFluxSideOptions {
     /// Position `x_alpha` of the dividing surface as a fraction of the distance between
     /// the crossing and a well.
     pub surface: f64,
-    /// Distance between a well and the wall behind it. Particles that come back from the
-    /// wall end the plateau. Those with the energy of a barrier between wells at `x0` are
-    /// back at about `2 (x0 + wall) / x0`, which has to be later than 2.2 times `time`.
+    /// Smallest distance between a well and the wall behind it. Particles that come back
+    /// from the wall end the plateau. Those with the energy of a barrier between wells at
+    /// `x0` are back at about `2 (x0 + wall) / x0`, so the distance is at least
+    /// `1.3 x0 time`, which leaves some time after the 2.2 times `time` of the plateau.
     pub wall: f64,
     /// Largest length of an element of degree 8.
     pub element: f64,
@@ -228,7 +232,7 @@ pub fn exact_two_channel_flux_side_rate(
     let grid = Grid::new(
         &channels,
         opts.surface * well,
-        well + opts.wall,
+        well + opts.wall.max(RETURN * well * opts.time),
         opts.element,
     )?;
     // State 1 is the mirror image of state 0.

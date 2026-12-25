@@ -220,3 +220,16 @@ fn options_that_miss_the_rate_are_an_error() {
         assert!(found.is_err(), "{opts:?}: {found:?}");
     }
 }
+
+/// With walls at 52 particles are back from them at 19.3 for wells at 6, which changed the
+/// last value of the plateau by 10 %.
+#[test]
+fn no_particle_comes_back_from_the_walls_before_the_plateau_ends() {
+    let model = ZarotiadisDoubleHarmonic {
+        x0: 6.0,
+        beta: 2.0,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let found = rate(&model, 6.0, &ExactFluxSideOptions::default());
+    assert!(found.plateau_error < 0.01, "{found:?}");
+}

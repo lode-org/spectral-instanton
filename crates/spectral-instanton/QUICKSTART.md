@@ -83,6 +83,7 @@ standard error. The first command prints this report on standard output
       },
       "evaluations": {
         "determinant_hvps": 619,
+        "exact_hvps": null,
         "forces": 1393,
         "gpridge": null,
         "hvps": 3869,
@@ -123,6 +124,7 @@ standard error. The first command prints this report on standard output
       },
       "evaluations": {
         "determinant_hvps": 1113,
+        "exact_hvps": null,
         "forces": 2431,
         "gpridge": null,
         "hvps": 8102,

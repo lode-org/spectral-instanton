@@ -106,9 +106,7 @@ pub enum PesConfig {
     Rgpot {
         engine: PathBuf,
         config: PathBuf,
-        #[serde(default)]
-        hvp: HvpMethod,
-        #[serde(default)]
+        hvp: Option<HvpMethod>,
         hvp_step_bohr: Option<f64>,
     },
     Gpridge {
@@ -129,26 +127,23 @@ pub enum OracleConfig {
     Rgpot {
         engine: PathBuf,
         config: PathBuf,
-        #[serde(default)]
-        hvp: HvpMethod,
-        #[serde(default)]
+        hvp: Option<HvpMethod>,
         hvp_step_bohr: Option<f64>,
     },
 }
 
 /// How a Hessian-vector product is made on an rgpot engine.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum HvpMethod {
     /// Central difference of four force calls, with an error of fourth order
     /// in the step.
-    #[default]
     FourCall,
     /// Central difference of two force calls, with an error of second order
     /// in the step.
     TwoCall,
-    /// The second derivatives of the engine itself. An engine without them is
-    /// refused.
+    /// The exact product of the engine itself. An engine that does not report
+    /// one is refused.
     Exact,
 }
 
@@ -161,6 +156,31 @@ pub struct HvpSource {
 }
 
 impl HvpSource {
+    /// The exact product where the engine reports one and the four-call
+    /// difference elsewhere, unless `method` names another. A step asks for a
+    /// difference.
+    fn choose(
+        method: Option<HvpMethod>,
+        step_bohr: Option<f64>,
+        engine_has_exact: bool,
+    ) -> Result<Self, SiError> {
+        let source = Self::new(
+            method.unwrap_or(if engine_has_exact && step_bohr.is_none() {
+                HvpMethod::Exact
+            } else {
+                HvpMethod::FourCall
+            }),
+            step_bohr,
+        )?;
+        if source.method == HvpMethod::Exact && !engine_has_exact {
+            return Err(SiError::value(
+                "hvp = \"exact\" needs an rgpot engine that reports an exact Hessian-vector \
+                 product, and this one does not; choose \"four-call\" or \"two-call\"",
+            ));
+        }
+        Ok(source)
+    }
+
     pub fn new(method: HvpMethod, step_bohr: Option<f64>) -> Result<Self, SiError> {
         let default = match method {
             HvpMethod::FourCall => FOUR_CALL_STEP_BOHR,
@@ -196,22 +216,6 @@ impl PesConfig {
             Self::Cbe { .. } => "cbe",
             Self::Rgpot { .. } => "rgpot",
             Self::Gpridge { .. } => "gpridge",
-        }
-    }
-
-    /// The products of an rgpot engine. `None` on every other surface.
-    fn hvp(&self) -> Result<Option<HvpSource>, SiError> {
-        match self {
-            Self::Rgpot {
-                hvp, hvp_step_bohr, ..
-            } => HvpSource::new(*hvp, *hvp_step_bohr).map(Some),
-            Self::Gpridge { oracle, .. } => match **oracle {
-                OracleConfig::Rgpot {
-                    hvp, hvp_step_bohr, ..
-                } => HvpSource::new(hvp, hvp_step_bohr).map(Some),
-                OracleConfig::Cbe { .. } => Ok(None),
-            },
-            Self::Eckart { .. } | Self::Proton | Self::Cbe { .. } => Ok(None),
         }
     }
 }
@@ -348,6 +352,8 @@ pub struct BendEvaluations {
     pub forces: u64,
     pub solver_force_requests: Option<u64>,
     pub hvps: u64,
+    /// Those of `hvps` that an rgpot engine served as exact products.
+    pub exact_hvps: Option<u64>,
 }
 
 impl BendSummary {
@@ -389,6 +395,7 @@ impl BendSummary {
                 forces: rate.forces,
                 solver_force_requests: None,
                 hvps: rate.hvps,
+                exact_hvps: None,
             },
             refusal: None,
         }
@@ -409,6 +416,8 @@ pub struct Evaluations {
     pub forces: u64,
     pub solver_force_requests: Option<u64>,
     pub hvps: u64,
+    /// Those of `hvps` that an rgpot engine served as exact products.
+    pub exact_hvps: Option<u64>,
     pub saddle_hvps: u64,
     pub orbit_hvps: u64,
     pub determinant_hvps: u64,
@@ -473,7 +482,12 @@ impl WorkflowConfig {
                 "temperatures must contain positive finite kelvin values",
             ));
         }
-        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        // The parent of a bare file name is empty, and a library path without a
+        // folder is looked up in the loader's search path.
+        let base = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         if let Some(geometry) = &mut config.system.geometry {
             resolve_path(base, geometry);
         }
@@ -551,7 +565,7 @@ pub fn execute(
         strictness: config.strictness,
         kb_convention: config.kb_convention,
         pes: config.pes.kind().to_string(),
-        hvp: config.pes.hvp()?,
+        hvp: None,
         geometry: config
             .system
             .geometry
@@ -668,12 +682,9 @@ pub fn execute(
             hvp_step_bohr,
         } => {
             let geometry = require_geometry(geometry.as_ref(), "rgpot")?;
-            let (mut pes, stats) = engine_gate(
-                engine,
-                engine_config,
-                HvpSource::new(*hvp, *hvp_step_bohr)?,
-                geometry,
-            )?;
+            let (mut pes, stats, source) =
+                engine_gate(engine, engine_config, *hvp, *hvp_step_bohr, geometry)?;
+            report.hvp = Some(source);
             let energy = pes.one(&geometry.coordinates_bohr)?.0;
             run_generic_monitored(
                 config,
@@ -694,7 +705,8 @@ pub fn execute(
             #[cfg(feature = "gpridge")]
             {
                 let geometry = require_geometry(geometry.as_ref(), "gpridge")?;
-                let (mut oracle, oracle_stats) = build_oracle(oracle, geometry)?;
+                let (mut oracle, oracle_stats, source) = build_oracle(oracle, geometry)?;
+                report.hvp = source;
                 let energy = oracle.saddle_energy(&geometry.coordinates_bohr)?;
                 let hessian = read_f64_inline(saddle_hessian)?;
                 let policy = if *hill_true {
@@ -820,6 +832,7 @@ fn run_generic<P: Pes>(
 #[derive(Clone, Debug, Default)]
 struct SurfaceSnapshot {
     force_calls: Option<u64>,
+    exact_hvps: Option<u64>,
     failure: Option<String>,
     gp: Option<GpridgeStats>,
 }
@@ -996,6 +1009,9 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
         record.evaluations.solver_force_requests = Some(record.evaluations.forces);
         record.evaluations.forces = after - before;
     }
+    if let (Some(before), Some(after)) = (before.exact_hvps, after.exact_hvps) {
+        record.evaluations.exact_hvps = Some(after - before);
+    }
     if let (Some(before), Some(after)) = (before.gp, after.gp) {
         record.evaluations.gpridge = Some(GpridgeStats {
             true_energy_calls: after.true_energy_calls - before.true_energy_calls,
@@ -1024,6 +1040,9 @@ fn apply_bend_delta(
     if let (Some(before), Some(end)) = (before.force_calls, end.force_calls) {
         bend.evaluations.solver_force_requests = Some(bend.evaluations.forces);
         bend.evaluations.forces = end - before;
+    }
+    if let (Some(before), Some(end)) = (before.exact_hvps, end.exact_hvps) {
+        bend.evaluations.exact_hvps = Some(end - before);
     }
     if let Some(before_bent) = before_bent {
         apply_surface_delta(record, before_bent, after);
@@ -1233,6 +1252,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
             "straight_orbit_morse_index",
             "soft_eigenvalue",
             "bend_refusal",
+            "exact_hvps",
         ])
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
     for row in &report.results {
@@ -1348,6 +1368,13 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 count(bend.straight_orbit_morse_index),
                 number(bend.soft_eigenvalue),
                 publish_cell(refused, bend.refusal.clone().unwrap_or_default()),
+                publish_cell(
+                    refused,
+                    row.evaluations
+                        .exact_hvps
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                ),
             ])
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
     }
@@ -1532,6 +1559,7 @@ struct EngineSurface {
     atomic_numbers: Vec<i32>,
     cell: [f64; 9],
     calls: u64,
+    exact_products: u64,
 }
 
 impl EngineSurface {
@@ -1555,6 +1583,7 @@ impl EngineSurface {
             atomic_numbers,
             cell: geometry.cell_angstrom,
             calls: 0,
+            exact_products: 0,
         })
     }
 
@@ -1581,8 +1610,8 @@ impl EngineSurface {
         self.engine.caps().is_ok_and(|caps| caps.analytic_hvp)
     }
 
-    /// `H v` from the engine's own second derivatives.
     fn exact_product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.exact_products += 1;
         let positions = angstrom(x);
         let product = self
             .engine
@@ -1667,22 +1696,17 @@ fn lock_engine(handle: &EngineHandle) -> Result<std::sync::MutexGuard<'_, Engine
 fn engine_gate(
     engine: &Path,
     config: &Path,
-    source: HvpSource,
+    hvp: Option<HvpMethod>,
+    hvp_step_bohr: Option<f64>,
     geometry: &Geometry,
-) -> Result<(EngineGate, EngineHandle), SiError> {
-    surface_gate(EngineSurface::open(engine, config, geometry)?, source)
+) -> Result<(EngineGate, EngineHandle, HvpSource), SiError> {
+    let surface = EngineSurface::open(engine, config, geometry)?;
+    let source = HvpSource::choose(hvp, hvp_step_bohr, surface.has_exact_products())?;
+    let (gate, handle) = surface_gate(surface, source);
+    Ok((gate, handle, source))
 }
 
-fn surface_gate(
-    surface: EngineSurface,
-    source: HvpSource,
-) -> Result<(EngineGate, EngineHandle), SiError> {
-    if source.method == HvpMethod::Exact && !surface.has_exact_products() {
-        return Err(SiError::value(
-            "hvp = \"exact\" needs an rgpot engine with second derivatives of its own, and this \
-             one has none; choose \"four-call\" or \"two-call\"",
-        ));
-    }
+fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, EngineHandle) {
     let handle = Arc::new(Mutex::new(surface));
     let evaluator = Arc::clone(&handle);
     let callback: EngineEval =
@@ -1690,12 +1714,16 @@ fn surface_gate(
     let mut gate = RgpotGate::new(callback);
     let curvature = Arc::clone(&handle);
     gate.set_product(move |x, v| lock_engine(&curvature)?.product(source, x, v));
-    Ok((gate, handle))
+    (gate, handle)
 }
 
 fn engine_stats(gate: &mut EngineGate, handle: &EngineHandle) -> SurfaceSnapshot {
+    let counts = lock_engine(handle)
+        .ok()
+        .map(|engine| (engine.calls, engine.exact_products));
     SurfaceSnapshot {
-        force_calls: lock_engine(handle).ok().map(|engine| engine.calls),
+        force_calls: counts.map(|(calls, _)| calls),
+        exact_hvps: counts.map(|(_, products)| products),
         failure: gate.take_failure().map(|error| error.to_string()),
         gp: None,
     }
@@ -1810,12 +1838,12 @@ impl Pes for WorkflowOracle {
 fn build_oracle(
     config: &OracleConfig,
     geometry: &Geometry,
-) -> Result<(WorkflowOracle, Option<EngineHandle>), SiError> {
+) -> Result<(WorkflowOracle, Option<EngineHandle>, Option<HvpSource>), SiError> {
     match config {
         OracleConfig::Cbe { library } => {
             let pes = CbePes::open(library)?;
             validate_pes_dimension(geometry, pes.dimension(), "CBE")?;
-            Ok((WorkflowOracle::Cbe(pes), None))
+            Ok((WorkflowOracle::Cbe(pes), None, None))
         }
         OracleConfig::Rgpot {
             engine,
@@ -1823,9 +1851,9 @@ fn build_oracle(
             hvp,
             hvp_step_bohr,
         } => {
-            let source = HvpSource::new(*hvp, *hvp_step_bohr)?;
-            let (pes, handle) = engine_gate(engine, config, source, geometry)?;
-            Ok((WorkflowOracle::Rgpot(pes), Some(handle)))
+            let (pes, handle, source) =
+                engine_gate(engine, config, *hvp, *hvp_step_bohr, geometry)?;
+            Ok((WorkflowOracle::Rgpot(pes), Some(handle), Some(source)))
         }
     }
 }
@@ -1837,10 +1865,13 @@ fn gpridge_stats(
 ) -> SurfaceSnapshot {
     let stats = gp.stats;
     let failure = gp.oracle().take_failure().map(|error| error.to_string());
+    let counts = handle
+        .as_ref()
+        .and_then(|engine| lock_engine(engine).ok())
+        .map(|engine| (engine.calls, engine.exact_products));
     SurfaceSnapshot {
-        force_calls: handle
-            .as_ref()
-            .and_then(|engine| lock_engine(engine).ok().map(|state| state.calls)),
+        force_calls: counts.map(|(calls, _)| calls),
+        exact_hvps: counts.map(|(_, products)| products),
         failure,
         gp: Some(GpridgeStats {
             true_energy_calls: stats.true_energy_calls,
@@ -2066,6 +2097,7 @@ mod tests {
     fn engine_calls_are_split_between_the_row_and_the_bend() {
         let counted = |force_calls| SurfaceSnapshot {
             force_calls: Some(force_calls),
+            exact_hvps: Some(3 * force_calls),
             failure: None,
             gp: None,
         };
@@ -2091,8 +2123,10 @@ mod tests {
         );
         let bend = row.bend.as_ref().expect("bend");
         assert_eq!(bend.evaluations.forces, 30_000);
+        assert_eq!(bend.evaluations.exact_hvps, Some(90_000));
         assert_eq!(bend.evaluations.solver_force_requests, Some(900));
         assert_eq!(row.evaluations.forces, 400);
+        assert_eq!(row.evaluations.exact_hvps, Some(1_200));
         assert_eq!(row.evaluations.solver_force_requests, Some(gaussian));
 
         let mut row = gaussian_row(8.0);
@@ -2175,6 +2209,7 @@ mod tests {
                 atomic_numbers: vec![1],
                 cell: [0.0; 9],
                 calls: 0,
+                exact_products: 0,
             }
         }
     }
@@ -2188,13 +2223,13 @@ mod tests {
         let exact = quartic::product(x.map(|value| value / ANGSTROM_TO_BOHR), v)
             .map(|value| value * to_atomic);
 
-        for (method, step, calls) in [
-            (HvpMethod::FourCall, None, 4),
-            (HvpMethod::TwoCall, Some(1.0e-2), 2),
-            (HvpMethod::Exact, None, 0),
+        for (method, step, calls, exact_products) in [
+            (HvpMethod::FourCall, None, 4, 0),
+            (HvpMethod::TwoCall, Some(1.0e-2), 2, 0),
+            (HvpMethod::Exact, None, 0, 1),
         ] {
             let source = HvpSource::new(method, step).expect("source");
-            let (mut gate, handle) = surface_gate(quartic::surface(true), source).expect("gate");
+            let (mut gate, handle) = surface_gate(quartic::surface(true), source);
             let product = gate.product(&x, &v).expect("product");
             // The quartic term leaves `4 h² v_z³` in a two-call product.
             let width = 1.0e-2 / ANGSTROM_TO_BOHR / norm;
@@ -2212,66 +2247,75 @@ mod tests {
                     exact[i]
                 );
             }
-            assert_eq!(lock_engine(&handle).expect("engine").calls, calls);
+            let counts = engine_stats(&mut gate, &handle);
+            assert_eq!(counts.force_calls, Some(calls));
+            assert_eq!(counts.exact_hvps, Some(exact_products));
         }
     }
 
     #[test]
-    fn exact_products_need_an_engine_that_has_them() {
-        let source = HvpSource::new(HvpMethod::Exact, None).expect("source");
-        let error = surface_gate(quartic::surface(false), source)
-            .err()
-            .expect("refusal")
-            .to_string();
-        assert!(error.contains("second derivatives"), "{error}");
-        for method in [HvpMethod::FourCall, HvpMethod::TwoCall] {
-            let source = HvpSource::new(method, None).expect("source");
-            assert!(surface_gate(quartic::surface(false), source).is_ok());
-        }
-    }
-
-    #[test]
-    fn the_product_keys_are_read_and_checked() {
-        let read = |keys: &str| {
-            toml::from_str::<PesConfig>(&format!(
+    fn the_product_keys_and_the_engine_choose_the_products() {
+        let read = |keys: &str, exact: bool| {
+            let pes = toml::from_str::<PesConfig>(&format!(
                 "kind = \"rgpot\"\nengine = \"e.so\"\nconfig = \"c.bin\"\n{keys}"
             ))
-            .map_err(|error| error.to_string())
-            .and_then(|pes| pes.hvp().map_err(|error| error.to_string()))
+            .map_err(|error| error.to_string())?;
+            let PesConfig::Rgpot {
+                hvp, hvp_step_bohr, ..
+            } = pes
+            else {
+                panic!("not rgpot");
+            };
+            let engine = quartic::surface(exact);
+            HvpSource::choose(hvp, hvp_step_bohr, engine.has_exact_products())
+                .map_err(|error| error.to_string())
         };
-        let source = |method, step_bohr| Ok(Some(HvpSource { method, step_bohr }));
-        assert_eq!(read(""), source(HvpMethod::FourCall, Some(5.0e-3)));
+        let source = |method, step_bohr| Ok(HvpSource { method, step_bohr });
+        let four_call = source(HvpMethod::FourCall, Some(5.0e-3));
+        assert_eq!(read("", true), source(HvpMethod::Exact, None));
+        assert_eq!(read("", false), four_call);
         assert_eq!(
-            read("hvp = \"two-call\""),
-            source(HvpMethod::TwoCall, Some(3.0e-4))
-        );
-        assert_eq!(
-            read("hvp = \"two-call\"\nhvp_step_bohr = 0.01"),
-            source(HvpMethod::TwoCall, Some(0.01))
-        );
-        assert_eq!(read("hvp = \"exact\""), source(HvpMethod::Exact, None));
-        for keys in [
-            "hvp = \"exact\"\nhvp_step_bohr = 0.01",
-            "hvp_step_bohr = 0.0",
-            "hvp_step_bohr = -0.01",
-            "hvp_step_bohr = inf",
-            "hvp_step_bohr = nan",
-            "hvp = \"three-call\"",
-        ] {
-            assert!(read(keys).is_err(), "{keys}");
-        }
-
-        let oracle: PesConfig = toml::from_str(
-            "kind = \"gpridge\"\ncapi = \"g.so\"\nsaddle_hessian = \"h.bin\"\n[oracle]\n\
-             kind = \"rgpot\"\nengine = \"e.so\"\nconfig = \"c.bin\"\nhvp = \"exact\"",
-        )
-        .expect("gpridge");
-        assert_eq!(
-            oracle.hvp().map_err(|error| error.to_string()),
+            read("hvp = \"exact\"", true),
             source(HvpMethod::Exact, None)
         );
-        let cbe: PesConfig = toml::from_str("kind = \"cbe\"\nlibrary = \"l.so\"").expect("cbe");
-        assert!(cbe.hvp().expect("cbe").is_none());
+        let refusal = read("hvp = \"exact\"", false).expect_err("refusal");
+        assert!(refusal.contains("exact Hessian-vector"), "{refusal}");
+        for exact in [true, false] {
+            assert_eq!(read("hvp = \"four-call\"", exact), four_call);
+            assert_eq!(
+                read("hvp_step_bohr = 0.01", exact),
+                source(HvpMethod::FourCall, Some(0.01))
+            );
+            assert_eq!(
+                read("hvp = \"two-call\"", exact),
+                source(HvpMethod::TwoCall, Some(3.0e-4))
+            );
+            assert_eq!(
+                read("hvp = \"two-call\"\nhvp_step_bohr = 0.01", exact),
+                source(HvpMethod::TwoCall, Some(0.01))
+            );
+            for keys in [
+                "hvp = \"exact\"\nhvp_step_bohr = 0.01",
+                "hvp_step_bohr = 0.0",
+                "hvp_step_bohr = -0.01",
+                "hvp_step_bohr = inf",
+                "hvp_step_bohr = nan",
+                "hvp = \"three-call\"",
+            ] {
+                assert!(read(keys, exact).is_err(), "{keys}");
+            }
+        }
+
+        let gpridge: PesConfig = toml::from_str(
+            "kind = \"gpridge\"\ncapi = \"g.so\"\nsaddle_hessian = \"h.bin\"\n[oracle]\n\
+             kind = \"rgpot\"\nengine = \"e.so\"\nconfig = \"c.bin\"\nhvp = \"two-call\"",
+        )
+        .expect("gpridge");
+        assert!(matches!(
+            gpridge,
+            PesConfig::Gpridge { oracle, .. }
+                if matches!(*oracle, OracleConfig::Rgpot { hvp: Some(HvpMethod::TwoCall), .. })
+        ));
     }
 
     #[test]
@@ -2322,11 +2366,13 @@ mod tests {
     fn a_refused_row_takes_no_surface_delta() {
         let before = SurfaceSnapshot {
             force_calls: Some(10),
+            exact_hvps: Some(3),
             failure: None,
             gp: Some(gp_stats([1, 2, 3, 4, 5, 6, 7])),
         };
         let after = SurfaceSnapshot {
             force_calls: Some(18),
+            exact_hvps: Some(7),
             failure: None,
             gp: Some(gp_stats([4, 6, 8, 9, 11, 13, 15])),
         };
@@ -2437,11 +2483,13 @@ mod tests {
 
         let before = SurfaceSnapshot {
             force_calls: Some(10),
+            exact_hvps: Some(3),
             failure: None,
             gp: Some(gp_stats([1, 2, 3, 4, 5, 6, 7])),
         };
         let after = SurfaceSnapshot {
             force_calls: Some(18),
+            exact_hvps: Some(7),
             failure: None,
             gp: Some(gp_stats([4, 6, 8, 9, 11, 13, 15])),
         };
@@ -2473,11 +2521,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -2522,6 +2570,7 @@ mod tests {
                 saddle_hvps: 1,
                 orbit_hvps: 1,
                 determinant_hvps: 0,
+                exact_hvps: Some(2),
                 gpridge: Some(gp_stats([3, 4, 5, 5, 6, 7, 8])),
             },
             components: RateComponents {
@@ -2570,6 +2619,7 @@ mod tests {
             "saddle_hvps",
             "orbit_hvps",
             "determinant_hvps",
+            "exact_hvps",
             "gpridge",
         ] {
             assert!(

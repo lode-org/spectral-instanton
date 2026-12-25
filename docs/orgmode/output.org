@@ -60,24 +60,24 @@ Progress messages go to standard error. The report goes to standard output or to
 ** =bend=
 Null when the bend is not integrated (=bend_integral= in [[file:config.org][the configuration]]) and on a refused row. Both rates are given on every row that has it.
 
-| Field                               | Meaning                                                                                                                                        |
-|-------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------|
-| =integrated.ln_kappa=               | The rate integrated over the bend. It is the returned =ln_kappa= of a =bend-integrated= row.                                                   |
-| =integrated.bar.total=              | The sum of the parts below.                                                                                                                    |
-| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to.                                                                             |
-| =integrated.bar.beads=              | Estimate: the change when the beads are doubled.                                                                                               |
-| =integrated.bar.radial=             | Estimate: the change between two orders of the radial quadrature.                                                                              |
-| =integrated.bar.angular=            | Estimate: the change between one and two directions of the bend.                                                                               |
-| =integrated.bar.cut=                | Estimate: the integral beyond the largest bend.                                                                                                |
-| =integrated.bar.coordinate=         | Estimate: the change under another choice of the bend coordinates. It shows part of what the Gaussian treatment of the other modes leaves out. |
-| =gaussian.orbit=                    | =straight=, or =one-bent-orbit= for one of the three equivalent bent orbits.                                                                   |
-| =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that one orbit. It is *not* multiplied by three. It is the returned =ln_kappa= of a =gaussian= row.                       |
-| =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                       |
-| =straight_orbit_morse_index=        | 1 where the straight orbit is stable against the bend and 3 where it is not.                                                                   |
-| =soft_eigenvalue=                   | The eigenvalue of the bend on the straight orbit, in atomic units of a squared frequency. It is zero at a split.                               |
-| =beads=                             | The two ring sizes of the integral.                                                                                                            |
-| =evaluations=                       | =forces=, =solver_force_requests= and =hvps= that the integral took, with the meanings below. The =evaluations= of the row leave them out.     |
-| =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                        |
+| Field                               | Meaning                                                                                                                                                  |
+|-------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =integrated.ln_kappa=               | The rate integrated over the bend. It is the returned =ln_kappa= of a =bend-integrated= row.                                                             |
+| =integrated.bar.total=              | The sum of the parts below.                                                                                                                              |
+| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to.                                                                                       |
+| =integrated.bar.beads=              | Estimate: the change when the beads are doubled.                                                                                                         |
+| =integrated.bar.radial=             | Estimate: the change between two orders of the radial quadrature.                                                                                        |
+| =integrated.bar.angular=            | Estimate: the change between one and two directions of the bend.                                                                                         |
+| =integrated.bar.cut=                | Estimate: the integral beyond the largest bend.                                                                                                          |
+| =integrated.bar.coordinate=         | Estimate: the change under another choice of the bend coordinates. It shows part of what the Gaussian treatment of the other modes leaves out.           |
+| =gaussian.orbit=                    | =straight=, or =one-bent-orbit= for one of the three equivalent bent orbits.                                                                             |
+| =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that one orbit. It is *not* multiplied by three. It is the returned =ln_kappa= of a =gaussian= row.                                 |
+| =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                 |
+| =straight_orbit_morse_index=        | 1 where the straight orbit is stable against the bend and 3 where it is not.                                                                             |
+| =soft_eigenvalue=                   | The eigenvalue of the bend on the straight orbit, in atomic units of a squared frequency. It is zero at a split.                                         |
+| =beads=                             | The two ring sizes of the integral.                                                                                                                      |
+| =evaluations=                       | =forces=, =solver_force_requests=, =hvps= and =exact_hvps= that the integral took, with the meanings below. The =evaluations= of the row leave them out. |
+| =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                  |
 
 On a =bend-integrated= row the =orbit= fields describe the bent orbit, =stopping_bar= has only its =total=, and =components= is null, because the integral is not a sum of those terms. No count contains the calls of the first attempt, which ended when the straight orbit turned out to have index 3.
 
@@ -97,10 +97,11 @@ These are stopping criteria and estimates. =total= is not an enclosure of every 
 ** =evaluations=
 | Field                                           | Meaning                                                                                                                                                            |
 |-------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =forces=                                        | Gradient evaluations of the surface. With an rgpot engine this contains those of differenced products and leaves out the engine's own second derivatives.          |
+| =forces=                                        | Gradient evaluations of the surface. With an rgpot engine this contains those of differenced products and leaves out the engine's exact products.                  |
 | =solver_force_requests=                         | Gradients the solver asked for, when a monitored engine reports its own count in =forces=. Otherwise null.                                                         |
 | =hvps=                                          | Hessian-vector products in total.                                                                                                                                  |
 | =saddle_hvps=, =orbit_hvps=, =determinant_hvps= | The same, split by stage. They sum to =hvps=.                                                                                                                      |
+| =exact_hvps=                                    | How many of =hvps= an rgpot engine served as exact products: 0 when they are differences of forces, null on every other surface.                                   |
 | =gpridge=                                       | Null, or the Gaussian-process counters: =true_energy_calls=, =true_gradient_calls=, =true_hessian_calls=, =gp_hessians=, =gp_predictions=, =fits=, =observations=. |
 
 On a refused row every field in this object is null.
@@ -151,7 +152,7 @@ bend_integrated_ln_kappa, bend_integrated_bar, bend_bar_gaussian,
 bend_bar_beads, bend_bar_radial, bend_bar_angular, bend_bar_cut,
 bend_bar_coordinate, gaussian_orbit, gaussian_ln_kappa, gaussian_bar,
 gaussian_morse_index, straight_orbit_morse_index, soft_eigenvalue,
-bend_refusal
+bend_refusal, exact_hvps
 #+end_src
 
 Null values are empty cells. Computed floating-point values are written in scientific notation with 18 significant digits.

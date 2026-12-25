@@ -393,3 +393,35 @@ fn malonaldehyde_xtb_example_runs_end_to_end() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid xtb JSON");
     assert_eq!(report["results"][0]["status"], "ok");
 }
+
+#[test]
+fn a_library_beside_a_config_without_a_folder_is_found() {
+    let directory = temporary_directory("spectral-instanton-bare-name");
+    std::fs::write(directory.join("surface.so"), "not a library").expect("write library");
+    std::fs::write(directory.join("h.xyz"), "1\nH\nH 0 0 0\n").expect("write geometry");
+    std::fs::write(
+        directory.join("h.toml"),
+        r#"
+            schema_version = 1
+            temperatures = [150.0]
+            [system]
+            name = "H"
+            geometry = "h.xyz"
+            masses_amu = [1.0]
+            [pes]
+            kind = "cbe"
+            library = "surface.so"
+        "#,
+    )
+    .expect("write config");
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .current_dir(&directory)
+        .args(["rate", "h.toml"])
+        .output()
+        .expect("run spectral-instanton");
+    std::fs::remove_dir_all(&directory).expect("remove temporary directory");
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(message.contains("./surface.so"), "{message}");
+    assert!(!message.contains("No such file"), "{message}");
+}

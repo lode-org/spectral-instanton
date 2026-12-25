@@ -332,3 +332,148 @@ fn malonaldehyde_xtb_example_runs_end_to_end() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid xtb JSON");
     assert_eq!(report["results"][0]["status"], "ok");
 }
+
+/// The engine of `examples/pair_lattice_engine.rs`. `cargo test` builds that
+/// example as a test program only, so the library is built here.
+fn pair_lattice_engine() -> PathBuf {
+    let profile = Path::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .parent()
+        .expect("profile directory");
+    let name = profile.file_name().expect("profile").to_string_lossy();
+    let build = Command::new(env!("CARGO"))
+        .args(["build", "--locked", "--example", "pair_lattice_engine"])
+        .args(["--profile", if name == "debug" { "dev" } else { &name }])
+        .arg("--target-dir")
+        .arg(profile.parent().expect("target directory"))
+        .current_dir(manifest())
+        .output()
+        .expect("run cargo");
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    profile.join("examples").join(format!(
+        "{}pair_lattice_engine{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ))
+}
+
+#[test]
+fn two_atoms_of_a_periodic_crystal_have_a_rate_without_their_translations() {
+    // scripts/pair_lattice_rate.py --strength 5 --width 0.8 --cell 3 3 3
+    //   --masses 1.008 47.867 --temperatures 95 70
+    const REFERENCE: [(f64, f64); 2] = [(95.0, 6.744_438_32), (70.0, 21.182_213_77)];
+    const FREE: &str = "5.0 0.8";
+    const HELD: &str = "5.0 0.8 2.0 0.4 0.3 0.2";
+
+    let engine = pair_lattice_engine();
+    let directory = temporary_directory("spectral-instanton-crystal");
+    let rate = |settings: &str, metadata: &str, pairs: &str| {
+        std::fs::write(
+            directory.join("saddle.con"),
+            format!(
+                "saddle of a pair lattice\n{metadata}\n3.0 3.0 3.0\n90.0 90.0 90.0\n0 0\n0 0 1\n\
+                 2\n1 1\n47.867 1.008\nTi\nCoordinates of Component 1\n0.4 0.3 0.2 0 0\n\
+                 H\nCoordinates of Component 2\n0.4 1.8 1.7 0 1\n"
+            ),
+        )
+        .expect("write geometry");
+        std::fs::write(directory.join("pairs.txt"), pairs).expect("write engine configuration");
+        let config = directory.join("rate.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                    temperatures = [95.0, 70.0]
+                    [system]
+                    name = "pair lattice"
+                    geometry = "saddle.con"
+                    {settings}
+                    [pes]
+                    kind = "rgpot"
+                    engine = "{}"
+                    config = "pairs.txt"
+                    check_periodic_images = {}
+                "#,
+                engine.display(),
+                // The spring to a fixed point is not repeated with the cell.
+                pairs == FREE
+            ),
+        )
+        .expect("write config");
+        run("rate", &config, "json")
+    };
+    let refusal = |settings: &str, metadata: &str, pairs: &str| {
+        let output = rate(settings, metadata, pairs);
+        assert_eq!(output.status.code(), Some(2));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let version = r#"{"con_spec_version":2}"#;
+
+    let output = rate("periodic = true", version, FREE);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse JSON report");
+    for (row, (temperature, reference)) in REFERENCE.iter().enumerate() {
+        let row = &report["results"][row];
+        assert_eq!(row["temperature_k"], *temperature);
+        let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
+        let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
+        assert!((ln_kappa - reference).abs() < bar, "{ln_kappa} {reference}");
+    }
+
+    let message = refusal("", version, FREE);
+    assert!(message.contains("system.periodic = true"), "{message}");
+    let message = refusal("periodic = true", version, HELD);
+    assert!(message.contains("system.periodic = false"), "{message}");
+    let message = refusal("periodic = true\nmolecule = true", version, FREE);
+    assert!(message.contains("exclude each other"), "{message}");
+    assert!(rate("", version, HELD).status.success());
+
+    let slab = r#"{"con_spec_version":2,"pbc":[true,true,false]}"#;
+    let message = refusal("", slab, HELD);
+    assert!(message.contains("leaves axis c open"), "{message}");
+    let wire = r#"{"con_spec_version":2,"pbc":[true,false,false]}"#;
+    let message = refusal("periodic = true", wire, FREE);
+    assert!(message.contains("turns freely"), "{message}");
+    let molecule = r#"{"con_spec_version":2,"pbc":[false,false,false]}"#;
+    let message = refusal("periodic = true", molecule, FREE);
+    assert!(message.contains("system.molecule"), "{message}");
+
+    let config = directory.join("rate.toml");
+    let geometry = directory.join("saddle.con");
+    rate("periodic = true", version, FREE);
+    let fixed = std::fs::read_to_string(&geometry)
+        .expect("read geometry")
+        .replace("0.4 0.3 0.2 0 0", "0.4 0.3 0.2 1 0");
+    std::fs::write(&geometry, fixed).expect("write geometry");
+    let output = run("rate", &config, "json");
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("has fixed atoms"), "{message}");
+
+    // The same atoms without a cell.
+    std::fs::write(
+        directory.join("saddle.xyz"),
+        "2\nno cell\nTi 0.4 0.3 0.2\nH 0.4 1.8 1.7\n",
+    )
+    .expect("write geometry");
+    let text = std::fs::read_to_string(&config)
+        .expect("read config")
+        .replace(
+            r#"geometry = "saddle.con""#,
+            "geometry = \"saddle.xyz\"\nmasses_amu = [47.867, 1.008]",
+        );
+    std::fs::write(&config, text).expect("write config");
+    let output = run("rate", &config, "json");
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("repeats along no axis"), "{message}");
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}

@@ -138,20 +138,27 @@ mod tests {
     use crate::pes::CallTally;
     use crate::CoupledWell;
 
-    /// The three rows of the coupled well, with the calls that the surface
-    /// received. A `monitored` run reports the engine's own count, as rgpot does.
-    fn rows(monitored: bool) -> (Vec<RateRecord>, [u64; 3]) {
-        let config: WorkflowConfig = toml::from_str(
+    const TEMPERATURES: [f64; 6] = [300.0, 150.0, 100.0, 60.0, 50.0, 45.0];
+
+    fn proton(route: &str) -> WorkflowConfig {
+        toml::from_str(&format!(
             r#"
-                temperatures = [300.0, 150.0, 100.0]
-                route = "uniform"
+                temperatures = {TEMPERATURES:?}
+                route = "{route}"
+                kb_convention = "pre_codata"
                 [system]
                 name = "proton"
                 [pes]
                 kind = "proton"
-            "#,
-        )
-        .expect("config");
+            "#
+        ))
+        .expect("config")
+    }
+
+    /// The rows of the coupled well, with the calls that the surface
+    /// received. A `monitored` run reports the engine's own count, as rgpot does.
+    fn rows(monitored: bool) -> (Vec<RateRecord>, [u64; 3]) {
+        let config = proton("uniform");
         let mut report = execute(&config, WorkflowCommand::Rate).expect("report");
         report.results.clear();
         let geometry = Geometry {
@@ -211,6 +218,106 @@ mod tests {
         assert!(!integrates("bend_integral = false"));
     }
 
+    #[test]
+    fn only_a_pair_of_extra_modes_of_a_molecule_points_to_the_bend() {
+        let applies = |pes: &str, molecule, x_ts: &[f64], found| {
+            let config: WorkflowConfig = toml::from_str(&format!(
+                r#"
+                    temperatures = [55.0]
+                    route = "uniform"
+                    [system]
+                    name = "three atoms"
+                    molecule = {molecule}
+                    [pes]
+                    {pes}
+                "#
+            ))
+            .expect("config");
+            let system = ColdSystem {
+                masses: &[1837.0; 9],
+                x_ts,
+                e_ts: 0.0,
+                molecule,
+                periodic: false,
+            };
+            bend_may_apply(&config, &system, &SiError::index(1, found))
+        };
+        let cbe = "kind = \"cbe\"\nlibrary = \"libcbe.so\"";
+        let bent = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0];
+        let straight = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 0.0];
+        assert!(applies(cbe, true, &bent, 3));
+        for found in [0, 2, 4, 5] {
+            assert!(!applies(cbe, true, &bent, found), "index {found}");
+        }
+        assert!(!applies(cbe, true, &straight, 3));
+        assert!(!applies(cbe, false, &bent, 3));
+        let turn = format!("{cbe}\n[internal_rotation]\naxis = [0, 1]\nrotor = [2]\nframe = [0]\n");
+        assert!(
+            !applies(&turn, true, &bent, 3),
+            "the two integrals exclude each other"
+        );
+        assert!(!applies("kind = \"proton\"", true, &bent, 3));
+    }
+
+    /// Below 57.52 K the straight orbit of H + CH4 is unstable against its
+    /// bend.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn a_refused_bent_orbit_names_the_bend_integral() {
+        let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [55.0]
+                route = "uniform"
+                kb_convention = "pre_codata"
+                [system]
+                name = "h-ch4"
+                molecule = true
+                [pes]
+                kind = "cbe"
+                library = "libcbe.so"
+            "#,
+        )
+        .expect("config");
+        let bytes =
+            fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cbe_saddle_x.f64"))
+                .expect("saddle");
+        let geometry = Geometry {
+            symbols: ["H", "C", "H", "H", "H", "H"].map(str::to_string).to_vec(),
+            coordinates_bohr: bytes
+                .chunks_exact(8)
+                .map(|value| f64::from_le_bytes(value.try_into().expect("f64")))
+                .collect(),
+            masses_au: crate::cbe::masses().to_vec(),
+            cell_angstrom: [0.0; 9],
+            periodic_axes: [false; 3],
+            fixed: vec![false; 18],
+        };
+        let mut pes = crate::cbe::CbePes::open_located().expect("libcbe");
+        let saddle = pes.evaluate(&geometry.coordinates_bohr, 1, 18, 0).energy[0];
+        let mut report = execute(&proton("uniform"), WorkflowCommand::Rate).expect("report");
+        report.results.clear();
+        run_generic_monitored(
+            &config,
+            WorkflowCommand::Rate,
+            &geometry,
+            saddle,
+            &mut pes,
+            &mut report,
+            |_| SurfaceSnapshot::default(),
+            |_, _, _, _, _| Ok(Some(0.0)),
+        );
+        let row = &report.results[0];
+        let refusal = row.refusal.as_ref().expect("a refused row");
+        assert_eq!(refusal.kind, "morse-index");
+        assert!(row.bend.is_none());
+        assert!(refusal.reason.contains("index 3"), "{}", refusal.reason);
+        assert!(refusal.reason.ends_with(BEND_SKIPPED), "{}", refusal.reason);
+    }
+
     fn sum(rows: &[RateRecord], count: fn(&Evaluations) -> u64) -> u64 {
         rows.iter().map(|row| count(&row.evaluations)).sum()
     }
@@ -218,7 +325,7 @@ mod tests {
     #[test]
     fn the_rows_report_every_call_that_the_surface_receives() {
         let (rows, [geometries, _, products]) = rows(false);
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), TEMPERATURES.len());
         for row in &rows {
             let calls = &row.evaluations;
             assert_eq!(
@@ -229,6 +336,26 @@ mod tests {
         }
         assert_eq!(sum(&rows, |calls| calls.forces), geometries);
         assert_eq!(sum(&rows, |calls| calls.hvps), products);
+    }
+
+    /// The search stopped after 200 steps at 60 K. At 50 K and 45 K an almost
+    /// free mode of the two kinks turned the residual of the orbit into an
+    /// error of 2e-2 and into a wrong index.
+    #[test]
+    fn a_cold_double_well_agrees_with_the_chirped_route() {
+        let rates = |route| {
+            execute(&proton(route), WorkflowCommand::Rate)
+                .expect("report")
+                .results
+        };
+        for (uniform, chirped) in rates("uniform").iter().zip(&rates("chirped")) {
+            let kelvin = uniform.temperature_k;
+            assert_eq!(uniform.status, "ok", "{kelvin} K: {:?}", uniform.refusal);
+            assert_eq!(chirped.status, "ok", "{kelvin} K: {:?}", chirped.refusal);
+            let gap = (uniform.ln_kappa.unwrap() - chirped.ln_kappa.unwrap()).abs();
+            let bars = uniform.stopping_bar.total.unwrap() + chirped.stopping_bar.total.unwrap();
+            assert!(gap <= bars, "{kelvin} K: {gap:e} against {bars:e}");
+        }
     }
 
     #[test]

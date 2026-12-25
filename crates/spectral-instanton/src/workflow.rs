@@ -1100,12 +1100,7 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     validate_interpolation(config)?;
     uniform::validate(config)?;
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
-    if config.bend_integral == Some(true)
-        && !matches!(
-            config.pes,
-            PesConfig::Cbe { .. } | PesConfig::Rgpot { .. } | PesConfig::Potlibc(_)
-        )
-    {
+    if config.bend_integral == Some(true) && !surface_takes_bend(&config.pes) {
         return Err(SiError::value(
             "bend_integral needs a molecule on a cbe, rgpot or potlibc surface",
         ));
@@ -1553,7 +1548,16 @@ fn run_rows<P: Pes>(
                 row.orbit.turning_points = turning(orbit.as_ref());
                 row
             }
-            (Err(error), None) => refused(temperature, error, started),
+            (Err(error), None) => {
+                let skips_bend = !integrates_bend(config)
+                    && free.is_none()
+                    && bend_may_apply(config, &system, &error);
+                let mut row = refused(temperature, error, started);
+                if let Some(refusal) = row.refusal.as_mut().filter(|_| skips_bend) {
+                    refusal.reason.push_str(BEND_SKIPPED);
+                }
+                row
+            }
         };
         if let Some((nodes, change)) = interpolation.filter(|_| record.refusal.is_none()) {
             record.evaluations.interpolation_nodes = Some(nodes);
@@ -1760,6 +1764,35 @@ fn integrates_bend(config: &WorkflowConfig) -> bool {
     config.bend_integral.unwrap_or(
         config.route == RateRoute::Chirped && matches!(config.pes, PesConfig::Cbe { .. }),
     )
+}
+
+fn surface_takes_bend(pes: &PesConfig) -> bool {
+    matches!(
+        pes,
+        PesConfig::Cbe { .. } | PesConfig::Rgpot { .. } | PesConfig::Potlibc(_)
+    )
+}
+
+/// Added to the refusal of an orbit that [`bend_may_apply`] accepts.
+const BEND_SKIPPED: &str = "; the bend is not integrated in this run: bend_integral = true does it where the two extra negative modes are one soft bend";
+
+/// Whether the bend integral may give a rate where `error` refused one. A
+/// soft bend adds one pair of negative modes to the orbit of index 1. The
+/// integral itself checks that the pair is degenerate.
+fn bend_may_apply(config: &WorkflowConfig, system: &ColdSystem<'_>, error: &SiError) -> bool {
+    matches!(
+        error,
+        SiError::Index {
+            expected: 1,
+            found: 3,
+            ..
+        }
+    ) && surface_takes_bend(&config.pes)
+        && config.internal_rotation.is_none()
+        && matches!(
+            crate::cold::system_motion(system),
+            Ok(crate::spectral::ExternalMotion::Molecule { linear: false })
+        )
 }
 
 /// A soft mode is integrated next to a rate, and in place of one when the

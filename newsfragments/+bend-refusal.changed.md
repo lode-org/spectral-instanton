@@ -1,0 +1,1 @@
+The refusal of an orbit with exactly two extra negative modes says when the bend was not integrated, and names `bend_integral = true`. It does so for a free nonlinear molecule on a cbe, rgpot or potlibc surface.

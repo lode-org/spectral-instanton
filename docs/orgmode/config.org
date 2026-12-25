@@ -57,17 +57,17 @@ The symmetry number of the turn is found, not given: it follows from the atoms o
 
 | Temperature | Products, ="chirped"= | Products, ="uniform"= | Force calls, ="chirped"= | Force calls, ="uniform"= |
 |-------------+-----------------------+-----------------------+--------------------------+--------------------------|
-| 300 K       | 5 997                 | 1 778                 | 827                      | 528                      |
-| 150 K       | 20 086                | 12 326                | 2 065                    | 3 205                    |
+| 300 K       | 5 997                 | 1 940                 | 827                      | 564                      |
+| 150 K       | 20 086                | 12 488                | 2 065                    | 3 241                    |
 | 100 K       | 45 065                | 14 252                | 3 947                    | 6 120                    |
-| 80 K        | 66 439                | 31 208                | 5 250                    | 21 647                   |
-| 60 K        | 168 828               | 24 026                | 16 585                   | 5 614                    |
+| 80 K        | 66 439                | 35 060                | 5 250                    | 13 414                   |
+| 60 K        | 168 828               | 24 026                | 16 585                   | 5 704                    |
 
 The route aims at an error of =5e-5= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =1e-4= is refused.
 
 It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"= and without a =determinant= setting other than ="direct"=. For a free molecule whose products are differences of forces, as they can be through =rgpot=, the run moves the whole molecule and compares the forces, which takes 63 more gradients. The error that the differences put on the translations joins the bar. See [[file:limitations.org][limitations]] for what was tested.
 
-The rate over the soft bend is not computed with this route unless =bend_integral = true=, because the integral takes far more calls than the route saves. Without it, H + CH4 on the =cbe= surface is refused below 57.52 K.
+The rate over the soft bend is not computed with this route unless =bend_integral = true=, because the integral takes far more calls than the route saves. Without it, H + CH4 on the =cbe= surface is refused below 57.52 K. The refusal names =bend_integral= when the orbit has exactly two extra negative modes and the surface and molecule fit the integral.
 
 ** =orbit=
 The search for the orbit solves Newton's equations, and each step needs the Hessian along the path.

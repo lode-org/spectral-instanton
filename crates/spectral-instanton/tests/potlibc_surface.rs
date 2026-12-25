@@ -291,6 +291,89 @@ fn a_surface_that_ends_its_process_or_gives_no_number_refuses_the_row() {
     }
 }
 
+/// Atoms (symbol, mass in u, place in Angstrom) in a cube of 30 Angstrom.
+fn in_a_cell(name: &str, surface: &str, atoms: &[(&str, f64, [f64; 3])], system: &str) -> Output {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("potlibc-{name}"));
+    std::fs::create_dir_all(&directory).expect("create the directory of the case");
+    let counts = vec!["1"; atoms.len()].join(" ");
+    let masses: Vec<_> = atoms.iter().map(|atom| atom.1.to_string()).collect();
+    let mut con = format!(
+        "cell\n{{\"con_spec_version\":2}}\n30.0 30.0 30.0\n90.0 90.0 90.0\n0 0\n0 0 0\n{}\n{counts}\n{}\n",
+        atoms.len(),
+        masses.join(" ")
+    );
+    for (index, (symbol, _, [x, y, z])) in atoms.iter().enumerate() {
+        con += &format!(
+            "{symbol}\nCoordinates of Component {}\n{x:.14} {y:.14} {z:.14} 0 {index}\n",
+            index + 1
+        );
+    }
+    std::fs::write(directory.join("saddle.con"), con).expect("write geometry");
+    let config = directory.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+                temperatures = [290.0]
+                [system]
+                name = "{name}"
+                geometry = "saddle.con"
+                {system}
+                [pes]
+                kind = "potlibc"
+                surface = "{surface}"
+                library = "{}"
+            "#,
+            libraries()[0].display()
+        ),
+    )
+    .expect("write config");
+    command(&config)
+}
+
+#[test]
+fn a_periodic_key_that_contradicts_the_surface_is_refused() {
+    let bohr = 0.529177210903;
+    let held = [("H", 1.0, [0.0; 3])];
+    let free = [
+        ("H", 1.0, [1.9 * bohr, 0.0, 0.0]),
+        ("C", 12.0, [0.0; 3]),
+        ("O", 16.0, [0.0, 0.0, 4.0 * bohr]),
+        ("H", 1.0, [-1.8 * bohr, 0.0, 4.0 * bohr]),
+    ];
+    for (name, surface, atoms, system, reason) in [
+        (
+            "held-as-periodic",
+            "barrier",
+            &held[..],
+            "periodic = true",
+            "something holds the system in place; set system.periodic = false",
+        ),
+        (
+            "free-as-held",
+            "turn",
+            &free[..],
+            "periodic = false",
+            "nothing holds the system in place; set system.periodic = true",
+        ),
+        (
+            "molecule-as-periodic",
+            "turn",
+            &free[..],
+            "periodic = true",
+            "the surface does not repeat the atoms",
+        ),
+    ] {
+        let output = in_a_cell(name, surface, atoms, system);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{name}: {message}");
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(message.contains(reason), "{name}: {message}");
+    }
+    let row = &rows(&in_a_cell("held", "barrier", &held, "periodic = false"))[0];
+    assert_eq!(row["status"], "ok", "{row}");
+}
+
 #[test]
 fn a_surface_that_returns_zero_is_refused() {
     let library = &libraries()[0];

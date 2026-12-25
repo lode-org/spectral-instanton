@@ -25,6 +25,10 @@
 //! evaluated is returned with the reason. Where the missing part of the rate is
 //! relevant, the result is a [`GeneralizedNaRefusal`] with the names of the branches.
 //!
+//! Two nuclear flux operators on one state have an amplitude that never changes the state.
+//! It has no part in the rate, but it does not become smaller with the coupling, so the
+//! branches with a maximum in `tau` count only the amplitude that is left without it.
+//!
 //! The expansion around the paths needs a barrier. As the coupling lowers it, or as the
 //! temperature comes close to the crossover, the paths with two nuclear flux operators
 //! shrink to the path at rest on its top, and the rate becomes too large.
@@ -99,15 +103,17 @@ pub const MOST_ELEMENTS: usize = 64;
 pub const LARGEST_MESH_ERROR: f64 = 5e-3;
 
 /// Largest [`GeneralizedNaRate::unknown_fraction`], the share in `c(0)` of the paths whose
-/// part of the rate is unknown. The rate misses about this share, and it has to be small
-/// against the error of the theory, which is a tenth of the rate.
+/// part of the rate is unknown, among those that change the state. The rate misses about
+/// this share, and it has to be small against the error of the theory, which is a tenth of
+/// the rate.
 pub const LARGEST_GAP: f64 = 0.01;
 
 /// Smallest [`GeneralizedNaRate::action_margin`], the action in units of `hbar` by which a
 /// path with two nuclear flux operators lies below the path at rest on the barrier. The
 /// expansion around a path that is closer also counts paths on the other side of the top.
 /// The number stands for the accuracy that is accepted: the rate of the reference model is
-/// 14 to 17 % too large at this depth.
+/// 14 to 17 % too large at this depth, and up to 37 % with other distances of the wells at
+/// a temperature close to the crossover.
 pub const LEAST_DEPTH: f64 = 1.6;
 
 /// Options for [`lobatto_generalized_na_rate`].
@@ -231,12 +237,13 @@ pub struct GeneralizedNaRate {
     pub frac_ee: f64,
     /// Share of the paths without a rate in the sum of `|c(0)|`.
     pub neglected_fraction: f64,
-    /// Part of [`Self::neglected_fraction`] whose contribution to the rate is unknown. The
-    /// other part is from paths that stay on one state, whose time integral vanishes.
+    /// Share of the paths whose contribution to the rate is unknown in the sum of `|c(0)|`
+    /// over the paths that change the state. The paths that stay on one state are not in
+    /// this sum, because their time integral vanishes.
     pub unknown_fraction: f64,
     /// Smallest action, in units of `hbar`, by which a path with two nuclear flux operators
-    /// and more than 1 % of `c(0)` lies below the path at rest on the barrier. It is
-    /// infinite without such a path.
+    /// and more than 1 % of the `c(0)` of the paths that change the state lies below the path
+    /// at rest on the barrier. It is infinite without such a path.
     ///
     /// The rate becomes too large when this margin is small. For the model of the reference
     /// with `beta = 6`, it is 2 % below the exact rate at a margin of 3.0, 4 % above it at
@@ -274,8 +281,8 @@ pub struct GeneralizedNaRate {
 /// sharp minimum at weak coupling by little.
 ///
 /// A position goes before all others when fewer of its branches are refused, and then when
-/// the pairs of flux operators without a maximum in `tau` are at most 1 % of `c(0)`: a sum
-/// over fewer branches is no upper bound of the rate.
+/// the pairs of flux operators without a maximum in `tau` are at most 1 % of the `c(0)` of
+/// the paths that change the state: a sum over fewer branches is no upper bound of the rate.
 ///
 /// The position is searched on a mesh of `elems_per_panel` elements. The rate is that of
 /// a mesh with halved elements at this position. Both are refined until the two rates
@@ -287,7 +294,7 @@ pub struct GeneralizedNaRate {
 ///
 /// - [`GeneralizedNaRefusal::Invalid`]: input outside its range, or a result that is not a
 ///   normal `f64`.
-/// - [`GeneralizedNaRefusal::NoMaximum`]: branches that are more than 1 % of `c(0)` have no
+/// - [`GeneralizedNaRefusal::NoMaximum`]: branches that are more than 1 % of this `c(0)` have no
 ///   maximum in `tau`, or one that is less than `1.6 hbar` below the path at rest on the
 ///   barrier. This happens where the coupling leaves hardly a barrier, at temperatures
 ///   close to the crossover, and on a grid `xa_grid` that ends before the best position.
@@ -389,7 +396,7 @@ fn report(
             refused: surface.refused,
         });
     }
-    let share = surface.share(Contribution::is_unknown);
+    let share = surface.hopping_share(Contribution::is_unknown);
     if share > LARGEST_GAP {
         let mut branches: Vec<Branch> = Vec::new();
         for path in surface.paths.iter().filter(|p| p.is_unknown()) {
@@ -435,8 +442,9 @@ fn report(
             residual: p.residual,
         })
         .collect();
-    let relevant =
-        |p: &&Contribution| surface.share(|other| other.branch.flux == p.branch.flux) > LARGEST_GAP;
+    let relevant = |p: &&Contribution| {
+        surface.hopping_share(|other| other.branch.flux == p.branch.flux) > LARGEST_GAP
+    };
     let depths = surface.paths.iter().filter(relevant).map(|p| p.depth);
     let residuals = surface.paths.iter().map(|p| p.residual);
     Ok(GeneralizedNaRate {
@@ -450,7 +458,7 @@ fn report(
         frac_ne_en,
         frac_ee,
         neglected_fraction: surface.share(|p| p.rate.is_err()),
-        unknown_fraction: surface.share(|p| p.rate.is_err() && p.is_unknown()),
+        unknown_fraction: surface.hopping_share(|p| p.rate.is_err() && p.is_unknown()),
         action_margin: depths.fold(f64::INFINITY, f64::min),
         residual: residuals.fold(0.0, f64::max),
         paths,

@@ -2,8 +2,7 @@
 //!
 //! Every row has the rate of [`crate::nonadiabatic_generalized`] next to the exact rate
 //! of the same model. The solver reports how well its equations are solved, and not how
-//! far its theory is from the exact rate. At weak coupling it can return a rate that is
-//! far too large, without a refusal, so the exact rate belongs in every report.
+//! far its theory is from the exact rate, so the exact rate belongs in every report.
 
 use std::fs;
 use std::path::Path;
@@ -26,8 +25,8 @@ use crate::workflow::{
 
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabatic surface; \
-    at weak coupling the rate can be far too large without a refusal, so compare it with \
-    the exact rate";
+    close to the crossover temperature the rate is up to 40 % too large, and at low \
+    temperature it is too small, so compare it with the exact rate";
 
 /// Relative numerical error of the scattering rate. Its largest change with twice the
 /// sectors was 2e-4, for wells at 2.3 to 6 and `beta` from 1.5 to 12 in units with

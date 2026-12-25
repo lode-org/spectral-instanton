@@ -39,9 +39,9 @@ enum Command {
     /// barrier, for diabatic states that cross near x = 0, at a temperature that is neither
     /// close to the crossover nor so low that the zero-point energy of the wells matters.
     ///
-    /// Known defect: at weak coupling the solver can return a rate that is far too large,
-    /// without a refusal. Its reported error does not show this, so compare the rate with
-    /// the exact one in the same row.
+    /// The rate is up to 40 % too large just below the temperature at which it is refused as
+    /// too close to the crossover, and too small at low temperature. The reported mesh error
+    /// does not show this, so compare the rate with the exact one in the same row.
     AnyCoupling(Arguments),
 }
 

@@ -84,6 +84,16 @@ fn the_exact_rate_is_not_the_rounding_error_of_the_flux_side_rate() {
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.1));
 }
 
+/// Paths that never change the state gave 100 times the exact rate here.
+#[test]
+fn a_weak_coupling_gives_a_rate_near_the_exact_one() {
+    let change = [("x0 = 4.0", "x0 = 2.345"), (COUPLINGS, "[1e-4]")];
+    let report = report(&any_coupling(&well("weak", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(close(number(row, "ratio_to_exact"), 1.0, 0.2), "{row}");
+}
+
 /// At strong coupling a tenth of the rate has energies below the asymptotes.
 #[test]
 fn the_exact_rate_has_the_energies_below_the_asymptotes_at_strong_coupling() {
@@ -171,19 +181,19 @@ fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
 }
 
 #[test]
-fn the_help_and_the_report_warn_of_weak_coupling() {
+fn the_help_and_the_report_say_where_the_rate_is_too_large() {
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .args(["any-coupling", "--help"])
         .output()
         .expect("run spectral-instanton");
     let help = String::from_utf8(output.stdout).unwrap();
     let report = report(&any_coupling(
-        &well("warning", &[(COUPLINGS, "[1.5]")]),
+        &well("validity", &[(COUPLINGS, "[1.5]")]),
         &[],
     ));
     for text in [help.as_str(), report["validity"].as_str().unwrap()] {
         assert!(
-            text.contains("weak coupling") && text.contains("far too large"),
+            text.contains("crossover") && text.contains("too large"),
             "{text}"
         );
     }

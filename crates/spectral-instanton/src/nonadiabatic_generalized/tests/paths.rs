@@ -327,6 +327,25 @@ fn distant_bounds_give_the_golden_rule() {
     assert_close(decay, -curvature[0], 1e-7, "curvature");
 }
 
+/// The part at a coupling of 1e-5 is a plain difference far above the rounding error. The
+/// next term of the amplitude is smaller by the part itself.
+#[test]
+fn excursions_to_the_other_state_grow_with_the_square_of_the_coupling() {
+    let model = ZarotiadisDoubleHarmonic::paper_default();
+    let part = |delta: f64| {
+        let problem = problem(&model, delta, (4, 6));
+        let point = summit(&problem, [N0, N0], 0.5).unwrap();
+        let branch = Branch::on_one_state([N0, N0]).unwrap();
+        problem.excursions(&branch, &point).unwrap()
+    };
+    let known = part(1e-5);
+    assert!((1e-5..1e-3).contains(&known), "{known:e}");
+    for delta in [1e-6_f64, 1e-10, 1e-20] {
+        let ratio = part(delta) / known / (delta / 1e-5).powi(2);
+        assert_close(ratio, 1.0, known, &format!("Delta = {delta:e}"));
+    }
+}
+
 #[test]
 fn crossing_of_the_diabatic_states() {
     let model = ZarotiadisDoubleHarmonic::paper_default();

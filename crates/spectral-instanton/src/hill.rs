@@ -644,6 +644,23 @@ fn scaled_hurwitz_zeta(s: u32, j: f64) -> f64 {
     partial + tail
 }
 
+/// [`scaled_hurwitz_zeta`] at `s = 4, 5, ...` for each start `J` met so far.
+///
+/// The Laurent coefficients carry the curvatures and the lag, so the pairs
+/// that start at one `J` share these values.
+#[derive(Default)]
+struct ZetaTable(std::collections::HashMap<i64, Vec<f64>>);
+
+impl ZetaTable {
+    fn first(&mut self, j: i64, count: usize) -> &[f64] {
+        let values = self.0.entry(j).or_default();
+        while values.len() < count {
+            values.push(scaled_hurwitz_zeta(values.len() as u32 + 4, j as f64));
+        }
+        &values[..count]
+    }
+}
+
 /// Subtraction-free exterior pair sum `Σ_{j ∉ [lo, hi]} g(j; ω_a) g(j - n; ω_b)`
 /// for `|n| ≤ 2 M + 1` via wing reflection (`j → n - j`) and the reciprocal
 /// Laurent / Hurwitz-zeta series.
@@ -658,6 +675,7 @@ fn exterior_pair_laurent(
     omega_b: f64,
     nu: f64,
     modes: usize,
+    zeta: &mut ZetaTable,
 ) -> Result<Option<f64>, ()> {
     const MAX_PEEL: i64 = 4096;
     const MAX_K: usize = 96;
@@ -680,7 +698,7 @@ fn exterior_pair_laurent(
     }
     if r_max == 0.0 {
         let jf = j_start as f64;
-        let val = 2.0 * scaled_hurwitz_zeta(4, jf) / (jf.powi(4) * nu * nu);
+        let val = 2.0 * zeta.first(j_start, 1)[0] / (jf.powi(4) * nu * nu);
         return if val.is_finite() {
             Ok(Some(val))
         } else {
@@ -740,7 +758,7 @@ fn exterior_pair_laurent(
     let (Some(m_uv), Some(m_vu)) = (major(u, a, v, b), major(v, b, u, a)) else {
         return Ok(None);
     };
-    let z4 = scaled_hurwitz_zeta(4, jf);
+    let z4 = zeta.first(j_eff, 1)[0];
     let target = 1.0e-17 * z4;
     let mut rem = (m_uv + m_vu) * z4 / (1.0 - q);
     let mut k_terms = 1usize;
@@ -781,11 +799,8 @@ fn exterior_pair_laurent(
         c_vu.push(s_vu);
     }
     let mut scaled_sum = (c_uv[0] + c_vu[0]) * z4;
-    for k in 1..k_terms {
-        let coeff = c_uv[k] + c_vu[k];
-        if coeff != 0.0 {
-            scaled_sum += coeff * scaled_hurwitz_zeta((k + 4) as u32, jf);
-        }
+    for (k, value) in zeta.first(j_eff, k_terms).iter().enumerate().skip(1) {
+        scaled_sum += (c_uv[k] + c_vu[k]) * value;
     }
     let tail_phys = scaled_sum / (jf.powi(4) * nu * nu);
     let total = peeled + tail_phys;
@@ -801,7 +816,16 @@ fn exterior_pair_laurent(
 ///
 /// `None` means a pole or a dropped denominator the closed sum does not
 /// reproduce. The caller then uses the integral tail.
-fn exterior_matrix_closed(n: i32, omega: &[f64], beta: f64, modes: usize) -> Option<Vec<f64>> {
+///
+/// `j -> n - j` keeps the window and exchanges the curvatures, so the matrix
+/// is symmetric and the pairs below the diagonal are copied.
+fn exterior_matrix_closed(
+    n: i32,
+    omega: &[f64],
+    beta: f64,
+    modes: usize,
+    zeta: &mut ZetaTable,
+) -> Option<Vec<f64>> {
     let d = omega.len();
     let nu = (2.0 * PI / beta).powi(2);
     if !(nu.is_finite() && nu > 0.0) {
@@ -834,12 +858,12 @@ fn exterior_matrix_closed(n: i32, omega: &[f64], beta: f64, modes: usize) -> Opt
     }
     let mut ext = vec![0.0; d * d];
     for a in 0..d {
-        for b in 0..d {
+        for b in a..d {
             let value = if lo > hi {
                 // Interior window is empty; the closed sum needs no subtraction.
                 matsubara_pair_sum(n, omega[a], omega[b], nu)?
             } else {
-                match exterior_pair_laurent(n, omega[a], omega[b], nu, modes) {
+                match exterior_pair_laurent(n, omega[a], omega[b], nu, modes, zeta) {
                     Ok(Some(v)) => v,
                     Err(()) => return None,
                     Ok(None) => {
@@ -863,6 +887,7 @@ fn exterior_matrix_closed(n: i32, omega: &[f64], beta: f64, modes: usize) -> Opt
                 return None;
             }
             ext[a * d + b] = value;
+            ext[b * d + a] = value;
         }
     }
     Some(ext)
@@ -879,8 +904,9 @@ fn exterior_matrix(
     beta: f64,
     modes: usize,
     j_cut: Option<usize>,
+    zeta: &mut ZetaTable,
 ) -> Result<Vec<f64>, SiError> {
-    if let Some(closed) = exterior_matrix_closed(n, omega, beta, modes) {
+    if let Some(closed) = exterior_matrix_closed(n, omega, beta, modes, zeta) {
         return Ok(closed);
     }
     exterior_matrix_integral(n, omega, beta, modes, j_cut)
@@ -1128,6 +1154,7 @@ fn g_abs_upper(j: i64, omega: f64, nu: f64, curvature_guard: f64) -> Option<f64>
 /// Each factor uses [`g_abs_upper`].
 /// The closed cotangent sum is singular at a removable lag.
 /// This sum is the bound on that lag.
+/// A window whose tail is too large grows by the terms it lacks.
 fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
     let n_abs = i64::from(n.unsigned_abs());
     let reach = |w: f64| -> Option<i64> {
@@ -1145,19 +1172,23 @@ fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
         .saturating_add(8)
         .clamp(8, 200_000);
     let curvature_guard = 8.0 * EPS * (w_a.abs() + w_b.abs());
+    let term = |j: i64| -> Option<f64> {
+        let ga = g_abs_upper(j, w_a, nu, curvature_guard)?;
+        let gb = g_abs_upper(j - i64::from(n), w_b, nu, curvature_guard)?;
+        Some(ga * gb)
+    };
+    let mut partial = term(0)?;
+    let mut summed = 0i64;
     loop {
-        let mut window = 0.0;
-        let mut terms = 0.0;
-        for j in -j_cap..=j_cap {
-            let ga = g_abs_upper(j, w_a, nu, curvature_guard)?;
-            let gb = g_abs_upper(j - i64::from(n), w_b, nu, curvature_guard)?;
-            window += ga * gb;
-            terms += 1.0;
+        for j in summed + 1..=j_cap {
+            partial += term(j)? + term(-j)?;
         }
-        if !window.is_finite() {
+        summed = j_cap;
+        if !partial.is_finite() {
             return None;
         }
-        let window = window * (1.0 + 8.0 * terms * f64::EPSILON);
+        let terms = (2 * j_cap + 1) as f64;
+        let window = partial * (1.0 + 8.0 * terms * f64::EPSILON);
         let gap = (j_cap - n_abs) as f64;
         let tail = absolute_pair_tail(gap, w_a, w_b, nu)?;
         if tail <= window * 1.0e-9 + 1.0e-18 || j_cap >= 200_000 {
@@ -1231,6 +1262,9 @@ fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
 }
 
 /// Absolute second order charge of one rotated Fourier bin.
+///
+/// `j -> -j` maps the pair sum at `-lag` to the one at `lag`, and `j -> lag - j`
+/// exchanges its curvatures. One sum prices both signs and both orders.
 fn harmonic_abs_charge(
     rotated: &[Complex<f64>],
     d: usize,
@@ -1241,21 +1275,21 @@ fn harmonic_abs_charge(
 ) -> f64 {
     let mut acc = 0.0;
     for a in 0..d {
-        for b in 0..d {
+        for b in a..d {
             if !bad[a] && !bad[b] {
                 continue;
             }
-            let power = rotated[a * d + b].norm_sqr();
+            let mut power = rotated[a * d + b].norm_sqr();
+            if b != a {
+                power += rotated[b * d + a].norm_sqr();
+            }
             if power == 0.0 {
                 continue;
             }
-            let Some(forward) = absolute_pair_sum(lag, omega[a], omega[b], nu) else {
+            let Some(sum) = absolute_pair_sum(lag, omega[a], omega[b], nu) else {
                 return f64::INFINITY;
             };
-            let Some(backward) = absolute_pair_sum(-lag, omega[a], omega[b], nu) else {
-                return f64::INFINITY;
-            };
-            acc += 0.25 * power * (forward + backward);
+            acc += 0.5 * power * sum;
             if !acc.is_finite() {
                 return f64::INFINITY;
             }
@@ -1359,13 +1393,12 @@ fn soft_curvature(omega: &[f64]) -> (f64, Vec<bool>) {
     (w_pos, bad)
 }
 
+/// Last harmonic of the vertex sum, from the `suffix` of [`fourier_tail_suffix`].
 fn fourier_vertex_nmax(
-    hat: &[Complex<f64>],
+    suffix: &[FourierTail],
     nq: usize,
     beta: f64,
     eta: f64,
-    omega: &[f64],
-    rot: &[f64],
 ) -> Result<usize, SiError> {
     let n_avail = nq / 2 - 1;
     if n_avail < 1 {
@@ -1374,7 +1407,6 @@ fn fourier_vertex_nmax(
         ));
     }
     let massless_coeff = (beta / (2.0 * PI)).powi(4) / 3.0;
-    let suffix = fourier_tail_suffix(hat, nq, omega, rot, beta);
     for (n, tail) in suffix.iter().enumerate().skip(1) {
         let covered = (tail.power * massless_coeff).max(tail.bubble);
         if covered <= eta {
@@ -1400,10 +1432,16 @@ fn coupling_logdet_tail(
     // would ignore a caller that asked for a different target.
     let nmax = match nmax {
         Some(n) => n,
-        None => fourier_vertex_nmax(hat, nq, beta, eta, omega, rot)?,
+        None => {
+            let suffix = fourier_tail_suffix(hat, nq, omega, rot, beta);
+            fourier_vertex_nmax(&suffix, nq, beta, eta)?
+        }
     };
     let mut acc = 0.0;
+    let mut zeta = ZetaTable::default();
     for n in 1..=nmax {
+        // `j -> -j` maps the exterior sum at `-n` to the one at `n`.
+        let mut exterior: Option<Vec<f64>> = None;
         for sign in [1i32, -1] {
             let nn = sign * n as i32;
             let un = rotate(blk_c(hat, mod_index(nn, nq), d), rot, d);
@@ -1418,10 +1456,14 @@ fn coupling_logdet_tail(
             if !any {
                 continue;
             }
-            let ext = exterior_matrix(nn, omega, beta, modes, j_cut)?;
+            let ext = match exterior.take() {
+                Some(ext) => ext,
+                None => exterior_matrix(n as i32, omega, beta, modes, j_cut, &mut zeta)?,
+            };
             for i in 0..d * d {
                 acc += mag2[i] * ext[i];
             }
+            exterior = Some(ext);
         }
     }
     Ok(-0.5 * acc)
@@ -1873,6 +1915,7 @@ fn explicit_cutoff_charge(
     modes: usize,
     diagram: f64,
     v_nmax: usize,
+    suffix: &[FourierTail],
 ) -> f64 {
     let (norms, _, _) = vertex_shell(hat, nq, omega.len());
     let n_avail = nq / 2 - 1;
@@ -1899,7 +1942,6 @@ fn explicit_cutoff_charge(
     let mut cache = RotatedHarmonics::new(omega.len());
     cache.ensure(hat, nq, rot, 2 * n_hi.max(1));
     let matsubara_remainder = diagram_matsubara_bound_cached(&cache, omega, beta, modes, n_hi);
-    let suffix = fourier_tail_suffix(hat, nq, omega, rot, beta);
     let tail = suffix.get(modes).copied().unwrap_or(FourierTail {
         power: f64::INFINITY,
         bubble: f64::INFINITY,
@@ -2227,6 +2269,7 @@ fn select_modes(
     rot: &[f64],
     beta: f64,
     tol: f64,
+    suffix: &[FourierTail],
 ) -> Result<Cutoff, SiError> {
     let d = omega.len();
     let n_avail = nq / 2 - 1;
@@ -2240,7 +2283,6 @@ fn select_modes(
         ));
     }
     let scale = (beta / (2.0 * PI)).powi(4);
-    let suffix = fourier_tail_suffix(hat, nq, omega, rot, beta);
     let (norms, v_nmax, relative) = vertex_shell(hat, nq, d);
     let mut cache = RotatedHarmonics::new(d);
     cache.ensure(hat, nq, rot, 2 * v_nmax);
@@ -2934,8 +2976,15 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     let mean: Vec<f64> = blk_c(tail_hat, 0, dt).iter().map(|z| z.re).collect();
     let mean = sym_real(&mean, dt);
     let (omega, rot) = linalg::eigh(&mean, dt)?;
+    let suffix = if modes.is_none() || coupling_tail {
+        fourier_tail_suffix(tail_hat, nq, &omega, &rot, beta)
+    } else {
+        Vec::new()
+    };
     let selection = if modes.is_none() {
-        Some(select_modes(tail_hat, nq, &omega, &rot, beta, eta)?)
+        Some(select_modes(
+            tail_hat, nq, &omega, &rot, beta, eta, &suffix,
+        )?)
     } else {
         None
     };
@@ -2964,7 +3013,7 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
             &rot,
             beta,
             modes,
-            None,
+            Some(fourier_vertex_nmax(&suffix, nq, beta, eta)?),
             Some(j_cut),
             eta,
         )?;
@@ -2987,9 +3036,10 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
             let (_, v_nmax, _) = vertex_shell(tail_hat, nq, dt);
             let diagram = third_order(tail_hat, nq, &omega, &rot, beta, modes, v_nmax);
             coupling += diagram;
-            third =
-                explicit_cutoff_charge(tail_hat, nq, &omega, &rot, beta, modes, diagram, v_nmax)
-                    .copysign(diagram);
+            third = explicit_cutoff_charge(
+                tail_hat, nq, &omega, &rot, beta, modes, diagram, v_nmax, &suffix,
+            )
+            .copysign(diagram);
         }
     }
     // Callers charge the magnitude, so the error of the section adds to it.
@@ -3068,7 +3118,11 @@ pub fn hill_low_rank_audit(
     let (mean_eigenvalues, rot) = linalg::eigh(&mean, d)?;
     let modes = match explicit_modes {
         Some(modes) => modes,
-        None => select_modes(&hat, nq, &mean_eigenvalues, &rot, beta, logdet_tolerance())?.modes,
+        None => {
+            let suffix = fourier_tail_suffix(&hat, nq, &mean_eigenvalues, &rot, beta);
+            let tol = logdet_tolerance();
+            select_modes(&hat, nq, &mean_eigenvalues, &rot, beta, tol, &suffix)?.modes
+        }
     };
     if modes < 2 || 4 * modes >= nq {
         return Err(SiError::coarse(
@@ -3174,7 +3228,8 @@ pub fn hill_matrix_audit(
             (m, t)
         }
         None => {
-            let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance())?;
+            let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+            let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance(), &suffix)?;
             (sel.modes, sel.third_order)
         }
     };
@@ -4186,7 +4241,8 @@ mod exterior_pair {
     }
 
     fn assert_closed(n: i32, omega: &[f64], beta: f64, modes: usize, j_max: i32) {
-        let closed = exterior_matrix_closed(n, omega, beta, modes).expect("closed pair sum");
+        let closed = exterior_matrix_closed(n, omega, beta, modes, &mut ZetaTable::default())
+            .expect("closed pair sum");
         let direct = direct_exterior(n, omega, beta, modes, j_max);
         let nu = (2.0 * PI / beta).powi(2);
         let scale = 1.0 / (nu * nu);
@@ -4230,8 +4286,11 @@ mod exterior_pair {
         let omega = [-nu * 9.0];
         let modes = 4usize;
         let n = 1i32;
-        assert!(exterior_matrix_closed(n, &omega, beta, modes).is_none());
-        let kept = exterior_matrix(n, &omega, beta, modes, Some(64)).expect("exterior");
+        assert!(
+            exterior_matrix_closed(n, &omega, beta, modes, &mut ZetaTable::default()).is_none()
+        );
+        let kept = exterior_matrix(n, &omega, beta, modes, Some(64), &mut ZetaTable::default())
+            .expect("exterior");
         let integral =
             exterior_matrix_integral(n, &omega, beta, modes, Some(64)).expect("integral");
         assert_eq!(kept, integral);
@@ -4247,7 +4306,8 @@ mod exterior_pair {
             g_scalar(3, omega, nu).is_none(),
             "a pole was replaced by a finite Green function"
         );
-        let err = exterior_matrix(1, &[omega], beta, 1, Some(64)).expect_err("pole");
+        let err = exterior_matrix(1, &[omega], beta, 1, Some(64), &mut ZetaTable::default())
+            .expect_err("pole");
         assert!(
             err.to_string().contains("pole"),
             "a pole was replaced by a finite Green function: {err}"
@@ -4297,8 +4357,18 @@ mod exterior_pair {
         let omega = [-nu * (pole as f64).powi(2)];
         let j_cut = pole.unsigned_abs() as usize + modes;
         assert!(pole.unsigned_abs() as usize > modes);
-        assert!(exterior_matrix_closed(n, &omega, beta, modes).is_none());
-        let err = exterior_matrix(n, &omega, beta, modes, Some(j_cut)).expect_err("pole");
+        assert!(
+            exterior_matrix_closed(n, &omega, beta, modes, &mut ZetaTable::default()).is_none()
+        );
+        let err = exterior_matrix(
+            n,
+            &omega,
+            beta,
+            modes,
+            Some(j_cut),
+            &mut ZetaTable::default(),
+        )
+        .expect_err("pole");
         assert!(err.to_string().contains("pole"), "{err}");
     }
 
@@ -4309,7 +4379,8 @@ mod exterior_pair {
         let modes = 4usize;
         let n = 2i32;
         let j_cut = 32usize;
-        let closed = exterior_matrix_closed(n, &omega, beta, modes).expect("closed");
+        let closed = exterior_matrix_closed(n, &omega, beta, modes, &mut ZetaTable::default())
+            .expect("closed");
         let integral =
             exterior_matrix_integral(n, &omega, beta, modes, Some(j_cut)).expect("integral");
         let mut worst = 0.0_f64;
@@ -4690,7 +4761,9 @@ mod accepted_tail_charge {
         let hat = fft_axis0(&samples, nq, 1).expect("fft");
         let omega = [hat[0].re];
         let rot = [1.0];
-        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance()).expect("cutoff");
+        let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance(), &suffix)
+            .expect("cutoff");
         let diagram = sel.third_order.abs();
         let tails = sel.bound + sel.vertex_remainder + sel.matsubara_remainder;
         let budget = diagram + tails;
@@ -4804,7 +4877,9 @@ mod accepted_diagram_charge {
         let hat = fft_axis0(&samples, nq, 1).expect("fft");
         let omega = [hat[0].re];
         let rot = [1.0];
-        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance()).expect("cutoff");
+        let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance(), &suffix)
+            .expect("cutoff");
         let extended = third_order(&hat, nq, &omega, &rot, beta, sel.modes, nq / 2 - 2);
         let raw_move = 0.5 * (extended - sel.third_order).abs();
         let abs_sum =
@@ -4850,7 +4925,9 @@ mod accepted_diagram_charge {
         let hat = fft_axis0(&samples, nq, 1).expect("fft");
         let omega = [hat[0].re];
         let rot = [1.0];
-        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance()).expect("cutoff");
+        let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance(), &suffix)
+            .expect("cutoff");
         let diagram = sel.third_order;
         let vertex = sel.vertex_remainder;
         let matsubara = sel.matsubara_remainder;
@@ -5141,6 +5218,59 @@ mod near_pole_shell {
         }
     }
 
+    /// The window grows in place. It has to give the sum that a window of the
+    /// final size gives in one pass, for either sign of the lag and either
+    /// order of the curvatures.
+    #[test]
+    fn a_grown_window_is_the_pair_sum_of_its_final_size() {
+        // The negative mean curvature of H + CH4 at 300 K, in units of `nu`.
+        let nu = (2.0 * PI / 1052.58_f64).powi(2);
+        let soft = -0.5069 * nu;
+        for partner in [soft, 0.0015 * nu, 0.63 * nu, 5.8814 * nu] {
+            for lag in [2i32, 17, 63] {
+                let got = absolute_pair_direct(lag, soft, partner, nu).expect("pair sum");
+                let term = |j: i64| {
+                    let (a, b) = (j as f64, (j - i64::from(lag)) as f64);
+                    1.0 / ((nu * a * a + soft) * (nu * b * b + partner)).abs()
+                };
+                let partial: f64 = (-20_000..=20_000).map(term).sum();
+                assert!(
+                    got >= partial * (1.0 - 1.0e-12) && got <= partial * (1.0 + 2.0e-9),
+                    "lag {lag} partner {partner:e}: {got:.16e} against {partial:.16e}"
+                );
+                for mirrored in [
+                    absolute_pair_direct(-lag, soft, partner, nu),
+                    absolute_pair_direct(lag, partner, soft, nu),
+                ] {
+                    let mirrored = mirrored.expect("mirrored pair sum");
+                    assert!(
+                        (mirrored - got).abs() <= 1.0e-12 * got,
+                        "lag {lag} partner {partner:e}: {mirrored:.16e} against {got:.16e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One pair sum prices both orders of an off diagonal harmonic. The two
+    /// orders carry different powers when the bin is not Hermitian.
+    #[test]
+    fn a_bin_charges_the_power_of_both_orders() {
+        let nu = (2.0 * PI).powi(2);
+        let omega = [-0.5069 * nu, 0.63 * nu];
+        let bin = [0.0, 3.0, 2.0, 0.0].map(|re| Complex::new(re, 0.0));
+        let got = harmonic_abs_charge(&bin, 2, &omega, &[true, false], 5, nu);
+        let sum = |lag, a: usize, b: usize| {
+            absolute_pair_sum(lag, omega[a], omega[b], nu).expect("pair sum")
+        };
+        let want =
+            0.25 * (9.0 * (sum(5, 0, 1) + sum(-5, 0, 1)) + 4.0 * (sum(5, 1, 0) + sum(-5, 1, 0)));
+        assert!(
+            (got - want).abs() <= 1.0e-12 * want,
+            "charge {got:.16e} against {want:.16e}"
+        );
+    }
+
     /// Lag 17 on `w = -1.1409262687706278e4` mixed with `-0.5`.
     /// The partial through `|j| <= 4000` is `4.2572643906374566e7`.
     #[test]
@@ -5298,8 +5428,8 @@ fn fourier_vertex_soft_positive_survives_large_stiff_bin() {
     for n in [17, nq - 17] {
         hat[n * d * d + 3].re = 2.0_f64.powi(-28);
     }
-    let n = fourier_vertex_nmax(&hat, nq, beta, LN_KAPPA_TARGET, &omega, &rot)
-        .expect("valid Fourier inputs");
+    let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+    let n = fourier_vertex_nmax(&suffix, nq, beta, LN_KAPPA_TARGET).expect("valid Fourier inputs");
     let omitted =
         coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 2, None, None, LN_KAPPA_TARGET)
             .expect("valid auto coupling");
@@ -5337,8 +5467,8 @@ fn fourier_vertex_does_not_price_lag_17_as_lag_2() {
     let power = 2.0_f64.powi(-62);
     assert!(omitted_bubble_bound(power, 2, beta, omega[1]) > LN_KAPPA_TARGET);
     assert!(omitted_bubble_bound(power, 17, beta, omega[1]) < LN_KAPPA_TARGET);
-    let n = fourier_vertex_nmax(&hat, nq, beta, LN_KAPPA_TARGET, &omega, &rot)
-        .expect("valid Fourier inputs");
+    let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+    let n = fourier_vertex_nmax(&suffix, nq, beta, LN_KAPPA_TARGET).expect("valid Fourier inputs");
     let short = coupling_logdet_tail(
         &hat,
         nq,
@@ -5402,7 +5532,8 @@ mod coalescing_and_translation_tail_tests {
         let beta = 2.0 * PI; // nu = 1
         let omega = [-0.0625_f64, -0.5624999999999999_f64];
         // At M = 131072, exact exterior is ~2.9597149e-16 (not ~8.66e-15 from full - interior).
-        let ext = exterior_matrix_closed(1, &omega, beta, 131_072).expect("exterior");
+        let ext = exterior_matrix_closed(1, &omega, beta, 131_072, &mut ZetaTable::default())
+            .expect("exterior");
         let got = ext[1]; // (a=0, b=1)
         let j = 131_073.0_f64;
         // Leading term 2 * zeta(4, J) ≈ 2 / (3 * J^3) = 2.9597e-16.
@@ -5413,7 +5544,8 @@ mod coalescing_and_translation_tail_tests {
             "M=131072 exterior {got:.16e} drifted from leading {leading:.16e}"
         );
         // Direct verification at M = 8 against long sum.
-        let ext8 = exterior_matrix_closed(1, &omega, beta, 8).expect("M=8 exterior");
+        let ext8 = exterior_matrix_closed(1, &omega, beta, 8, &mut ZetaTable::default())
+            .expect("M=8 exterior");
         let mut direct = 0.0;
         for jj in 9..=100_000 {
             let jf = jj as f64;
@@ -5426,6 +5558,31 @@ mod coalescing_and_translation_tail_tests {
             "M=8 exterior {got:.16e} vs direct {direct:.16e} rel {rel8:.3e}",
             got = ext8[1]
         );
+    }
+
+    /// A pair that needs fewer terms than an earlier one at the same start
+    /// takes a prefix of the table, not all of it.
+    #[test]
+    fn a_shared_zeta_table_gives_the_sums_of_a_fresh_one() {
+        let beta = 2.0 * PI;
+        let omega = [-0.5069, 0.0015, 0.63, 5.8814, 54.0];
+        let mut shared = ZetaTable::default();
+        for n in (1..=17).rev() {
+            let fresh = exterior_matrix_closed(n, &omega, beta, 8, &mut ZetaTable::default());
+            let fresh = fresh.expect("exterior");
+            let reused = exterior_matrix_closed(n, &omega, beta, 8, &mut shared).expect("exterior");
+            assert_eq!(reused, fresh, "lag {n}");
+            let mirrored =
+                exterior_matrix_closed(-n, &omega, beta, 8, &mut shared).expect("exterior");
+            for (left, right) in mirrored.iter().zip(&fresh) {
+                assert!(
+                    (left - right).abs() <= 1.0e-12 * right.abs(),
+                    "lag {n}: {left:.16e} against {right:.16e}"
+                );
+            }
+        }
+        assert_eq!(shared.first(9, 40).len(), 40);
+        assert_eq!(shared.first(9, 3).len(), 3);
     }
 
     #[test]

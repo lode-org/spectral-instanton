@@ -13998,28 +13998,17 @@ struct HillResolution {
     above: usize,
 }
 
-/// `true` when a numeric factorization says `(-limit, limit)` holds every
-/// negative eigenvalue and more than `n_remove` eigenvalues. The published
-/// counts are the certified window that follows.
-fn window_holds(
-    hill: &crate::hill::HillMatrix,
-    limit: f64,
-    n_remove: usize,
-) -> Result<bool, SiError> {
-    hill.numeric_holds(limit, n_remove)
-}
-
 /// Resolution term of the Hill spectrum of `samples` at `modes` with
 /// `n_remove` zero modes, and the count of negative eigenvalues past them.
 ///
-/// The half width `L` starts from the Gershgorin cover in
-/// [`crate::hill::HillMatrix::cover_limit`], which already holds every
-/// negative eigenvalue. At most five geometric steps then shrink it, each
-/// step one inertia pair, and a step is kept only when the count still holds
-/// every negative eigenvalue and more than `n_remove` eigenvalues. There is
-/// no sixteenfold chain. One window at the row-sum bound is tried only when
-/// the cover does not. FEAST then runs once on that window through
-/// [`crate::hill::HillMatrix::window`].
+/// The half width `L` comes from
+/// [`rgsaddle::eigensolve::pencil_window_limit`]. The search starts at
+/// `2^20` floors and grows sixteenfold until a numeric factor says the
+/// window holds every negative eigenvalue and more than `n_remove`
+/// eigenvalues, or until the row-sum bound. The Gershgorin cover is a
+/// ceiling, not the start. FEAST then runs once on that window through
+/// [`crate::hill::HillMatrix::window`]. Published counts stay on
+/// [`rgsaddle::eigensolve::pencil_inertia`].
 /// The `n_remove`
 /// values of least magnitude are the zero modes, and `η` bounds each of them
 /// with the matching radius, all rounded upward. Every other eigenvalue in
@@ -14052,33 +14041,13 @@ fn hill_spectrum_resolution(
     let hill = crate::hill::HillMatrix::new(samples, nq, d, beta, modes)?;
     let (floor, reach) = (hill.floor(), hill.reach());
     let start = mul_up(floor, HILL_WINDOW_START).min(reach);
-    let mut hi = hill
-        .cover_limit(n_remove.saturating_add(1))
-        .max(start)
-        .min(reach);
-    if !(hi.is_finite() && hi > 2.0 * floor) {
-        hi = start;
+    let cover = hill.cover_limit(n_remove.saturating_add(1));
+    let (mut limit, _) =
+        rgsaddle::eigensolve::pencil_window_limit(hill.view(), start, cover, reach, n_remove)
+            .map_err(|err| SiError::runtime(format!("Hill window: {err}")))?;
+    if !(limit.is_finite() && limit > 2.0 * floor) {
+        limit = start;
     }
-    let mut lo = start.min(hi);
-    if !window_holds(&hill, hi, n_remove)? && hi < reach {
-        hi = reach;
-        lo = start.min(hi);
-    }
-    for _ in 0..5 {
-        if !(hi > lo) {
-            break;
-        }
-        let mid = mul_up((lo * hi).sqrt(), 1.0);
-        if !(mid.is_finite() && mid > lo && mid < hi) {
-            break;
-        }
-        if window_holds(&hill, mid, n_remove)? {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    let mut limit = hi;
     let mut window = hill.window(Some(limit));
     let short = match &window {
         Ok(found) => (found.below != 0 || found.values.len() <= n_remove) && limit < reach,

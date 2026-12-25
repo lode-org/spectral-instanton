@@ -3944,19 +3944,8 @@ impl HillMatrix {
         need.min(self.reach)
     }
 
-    /// Certified inertia of the stored matrix less `shift` times the identity.
-    ///
-    /// [`rgsaddle::eigensolve::pencil_inertia`] encloses the shift and refuses
-    /// a pivot whose enclosure contains zero. The floor still separates the
-    /// two samples at a window edge: a count that changes across that floor
-    /// is an eigenvalue of the stored matrix within the floor of the edge.
-    /// Numeric `LBL^T` signs. The published window counts stay on
-    /// [`Self::inertia`]. This only shrinks the half width.
-    pub(crate) fn numeric_holds(&self, limit: f64, n_remove: usize) -> Result<bool, SiError> {
-        let low = numeric_inertia(&self.matrix, -limit)?;
-        let high = numeric_inertia(&self.matrix, limit)?;
-        let inside = (high.0 + high.1).saturating_sub(low.0);
-        Ok(low.0 == 0 && inside > n_remove)
+    pub(crate) fn view(&self) -> ndarray::ArrayView2<f64> {
+        self.matrix.view()
     }
 
     pub(crate) fn inertia(&self, shift: f64) -> Result<rgsaddle::eigensolve::Inertia, SiError> {
@@ -4086,81 +4075,6 @@ impl HillMatrix {
             dim,
         })
     }
-}
-
-fn numeric_inertia(
-    matrix: &ndarray::Array2<f64>,
-    shift: f64,
-) -> Result<(usize, usize, usize), SiError> {
-    let n = matrix.nrows();
-    if n == 0 {
-        return Ok((0, 0, 0));
-    }
-    let mut factored = faer::Mat::<f64>::zeros(n, n);
-    for i in 0..n {
-        for j in 0..n {
-            let value = if i == j {
-                matrix[(i, j)] - shift
-            } else {
-                matrix[(i, j)]
-            };
-            if !value.is_finite() {
-                return Err(SiError::NonFinite {
-                    quantity: std::borrow::Cow::Borrowed("a Hill inertia shift"),
-                });
-            }
-            factored[(i, j)] = value;
-        }
-    }
-    let previous = faer::get_global_parallelism();
-    faer::set_global_parallelism(faer::Par::Seq);
-    let factor = factored.lblt(faer::Side::Lower);
-    faer::set_global_parallelism(previous);
-    let diag = factor.B_diag().column_vector();
-    let sub = factor.B_subdiag().column_vector();
-    let mut negative = 0_usize;
-    let mut zero = 0_usize;
-    let mut positive = 0_usize;
-    let mut k = 0;
-    while k < n {
-        let off = sub[k];
-        if k + 1 < n && off != 0.0 {
-            let det = diag[k] * diag[k + 1] - off * off;
-            let trace = diag[k] + diag[k + 1];
-            if det > 0.0 {
-                if trace > 0.0 {
-                    positive += 2;
-                } else if trace < 0.0 {
-                    negative += 2;
-                } else {
-                    zero += 2;
-                }
-            } else if det < 0.0 {
-                positive += 1;
-                negative += 1;
-            } else {
-                zero += 1;
-                if trace > 0.0 {
-                    positive += 1;
-                } else if trace < 0.0 {
-                    negative += 1;
-                } else {
-                    zero += 1;
-                }
-            }
-            k += 2;
-        } else {
-            if diag[k] > 0.0 {
-                positive += 1;
-            } else if diag[k] < 0.0 {
-                negative += 1;
-            } else {
-                zero += 1;
-            }
-            k += 1;
-        }
-    }
-    Ok((negative, zero, positive))
 }
 
 fn disk_need(lo: f64, hi: f64) -> f64 {

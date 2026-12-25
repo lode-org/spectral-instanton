@@ -145,7 +145,7 @@ The sum is no Gaussian either when the widths are too different. With $w = -\ove
 \[
 \frac{3}{8} \, \frac{\sum_b \lvert c_b(0) \rvert \, (w_b - w)^2}{w^2 \, \lvert \sum_b c_b(0) \rvert} .
 \]
-Where it is above 20 %, the terms with the smallest $w_b$, which fall most slowly or grow in real time, are left out until the rest is below. They count as paths without a known rate, so that a distant surface is taken or the row is refused, as below. For biased wells at $x_0 = 2$ with a bias of 1.2 and $\beta = 100$ one pair of nuclear fluxes at the crossing grows in real time with 54 % of $c(0)$. One Gaussian for all terms gave 4.8 times the golden rule there, and the distant surface gives 0.999 times. A small spread does not prove a good rate: at $x_0 = 2.5$ with a bias of 2.4 it is 8 to 9 % between $\beta = 16$ and 36, and the rate is 1.4 to 1.5 times the golden rule.
+Where it is above 20 %, the terms with the smallest $w_b$, which fall most slowly or grow in real time, are left out until the rest is below. They count as paths without a known rate, so that a distant surface is taken or the row is refused, as below. For biased wells at $x_0 = 2$ with a bias of 1.2 and $\beta = 100$ one pair of nuclear fluxes at the crossing grows in real time with 54 % of $c(0)$. One Gaussian for all terms gave 4.8 times the golden rule there, and the distant surface gives 0.999 times. A small spread does not prove a good rate: at $x_0 = 2.5$ with a bias of 2.4 it is 8 to 9 % between $\beta = 16$ and 36, and the rate at the crossing is 1.4 to 1.5 times the golden rule. Only another surface shows this, see [[A distant surface at weak coupling][below]].
 
 The vertices of the projections and of an electronic flux move only inside their bounds, and the Gaussian integral over the fluctuations in $c(0)$ and in $S''$ ends there. All other nodes are integrated in closed form. A nested quadrature covers the bounded vertices, of which there are at most four.
 
@@ -168,12 +168,15 @@ where $X$ is half the distance between the two wells. The second term is a cost 
 The search starts from eleven positions between zero and $0.92\,X$ and refines the best one. =xa_grid= sets other positions, which have to reach further out at weak coupling and high temperature. A surface far from the crossing leaves only the electronic flux, and the rate there is that of the golden rule.
 
 ** A distant surface at weak coupling
-A surface near the crossing has no reliable rate in two cases:
+A surface near the crossing has no reliable rate in three cases:
 
 - For a strongly biased reaction, paths inside the product well are a large part of $c(0)$ at every position. They have no hop between the states: the path is mostly on state 1 in both halves of the ring. Their fluctuations can be $e^{750}$ times the reaction at low temperature, and what they add to the rate is unknown. The solver detects them from the state of each half, with =NoRate::OneWell=, and gives them no rate.
 - Close to the crossover, the action of a pair of nuclear fluxes on one state has a flat maximum in $\tau$, or none. The integral over the time between them is then too large. This is a limit of the expansion around one path, as for the instanton on one surface.
+- For a biased reaction at low temperature, the correlation function of a path near the crossing can fall much more slowly in real time than a Gaussian. The rate there is up to 1.8 times the golden rule, and only another surface shows it. At $x_0 = 2$ with a bias of 1.12, $\beta = 24$ and $\Delta = 0.02$ the rate at the crossing is 2.0 times the exact one of an open product, and the golden rule 1.09 times.
 
-The solver therefore looks for a distant surface when paths with an unknown rate are more than 1 % of $c(0)$, or when =action_margin= is less than 1.8. It tries six positions from 0.5 to 1.75 times half the distance between the minima, and takes the first one where all of these hold:
+The solver therefore looks for a distant surface when paths with an unknown rate are more than 1 % of $c(0)$, or when =action_margin= is less than 1.8. It also looks for one when =action_margin= is more than 5, and takes it there when the two rates differ by more than a factor of 1.1, in either direction. Between 1.8 and 5 the surface near the crossing stays: a disagreement does not show there which rate is better. In 341 rows with an exact rate and a margin below 5 where the two differ by more than this, the one near the crossing was closer to the exact rate in 189.
+
+It tries six positions from 0.5 to 1.75 times half the distance between the minima, and takes the first one where all of these hold:
 
 - The Landau--Zener exponent $2\pi\Delta^2 / (\hbar v \lvert F_0 - F_1 \rvert)$ of the hop is at most 0.2. A reaction path can hop back at a stronger coupling, and a distant surface misses this at every position. For $x_0 = 2.345$, $\beta = 1$ and $\Delta = 9$ the rate is constant, within 14 % of the $\Delta^2$ law, and 16 times the exact one.
 - $k / \Delta^2$ is within 10 % of its value at a coupling 1000 times weaker. A path that stays near the crossing for a long time has more than two hops, and the expansion counts too many of them. For a bias of 30 at $x_0 = 4$, $\beta = 12$ and $\Delta = 0.05$ the constant rate rises 11 % above this law and the exact one does not.
@@ -255,7 +258,7 @@ The table has the ratio to the exact rate with all energies for the model of the
 
 At $\beta = 3$ the rate is 9 % above the exact rate at $\Delta = 0.25$, and 14 % at 1 and 1.5.
 
-Close to the crossover temperature the error is larger. With wells at $x_0 = 1.8$ and $\Delta = 10^{-4}$ the ratio is 0.83 at $\beta = 5$, with the distant surface, 1.03 at 5.25 and 0.93 at 5.5. The rate jumps where the surface changes. The largest ratio that was found without a bias is 1.28, for a surface near the crossing with an =action_margin= between 1.8 and 3. The [[file:any-coupling-command.org][page of the command]] has a table for other distances of the wells.
+Close to the crossover temperature the error is larger. With wells at $x_0 = 1.8$ and $\Delta = 10^{-4}$ the ratio is 0.83 at $\beta = 5$, with the distant surface, 1.03 at 5.25 and 0.93 at 5.5. The rate jumps where the surface changes. The largest ratio that was found without a bias is 1.28, for a surface near the crossing with an =action_margin= between 1.8 and 3. No rule repairs this yet, because the distant surface is not better there on average. The [[file:any-coupling-command.org][page of the command]] has a table for other distances of the wells.
 
 At low temperature the rate is too small. The integral over the time between the flux operators is taken for a Gaussian, and the correlation function falls more slowly. At $\beta = 8$ and weak coupling the rate is 0.83 times the exact one for this reason. =energy_ratio= falls below 2 to 3 where this begins. The [[file:any-coupling-command.org][page of the command]] has the rates down to $\beta = 12$.
 

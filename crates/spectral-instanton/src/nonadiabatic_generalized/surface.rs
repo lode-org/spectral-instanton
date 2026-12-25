@@ -5,8 +5,8 @@ use super::nested::Rules;
 use super::reference_element::Element;
 use super::stationary::{Problem, Stationary};
 use super::{
-    NoRate, PI, Refusal, RefusedBranch, LARGEST_COUPLING_CHANGE, LARGEST_GAP, LEAST_DEPTH,
-    NEAR_CROSSOVER,
+    NoRate, PI, Refusal, RefusedBranch, FAR_FROM_CROSSOVER, LARGEST_COUPLING_CHANGE,
+    LARGEST_DISAGREEMENT, LARGEST_GAP, LEAST_DEPTH, NEAR_CROSSOVER,
 };
 use crate::error::SiError;
 use crate::quad::{barycentric_weights, lagrange_cardinals};
@@ -520,16 +520,25 @@ impl<'a> Branches<'a> {
     }
 
     /// The surface of the rate: that with the smallest cost, or a distant one when paths
-    /// with an unknown rate are a relevant part of `c(0)` there, or when the maximum of the
-    /// action is so flat that the integral over time is too large.
+    /// with an unknown rate are a relevant part of `c(0)` there, when the maximum of the
+    /// action is so flat that the integral over time is too large, or when the rate differs
+    /// from that of the distant one by more than [`LARGEST_DISAGREEMENT`] far from the
+    /// crossover.
     pub(super) fn choose(&self, grids: &Grids, refine: bool) -> Result<Choice, SiError> {
         let surface = self.best(&grids.near, refine)?;
         let unknown = surface.hopping_share(Contribution::is_unknown);
-        let distant = if unknown > LARGEST_GAP || surface.action_margin() < NEAR_CROSSOVER {
+        let margin = surface.action_margin();
+        let unreliable = unknown > LARGEST_GAP || margin < NEAR_CROSSOVER;
+        let distant = if unreliable || margin > FAR_FROM_CROSSOVER {
             self.distant(&grids.distant)
         } else {
             None
         };
+        let distant = distant.filter(|distant| {
+            let rates = surface.ln_rate().zip(distant.surface.ln_rate());
+            let limit = LARGEST_DISAGREEMENT.ln();
+            unreliable || rates.is_none_or(|(near, far)| (near - far).abs() > limit)
+        });
         Ok(distant.unwrap_or(Choice {
             surface,
             position_error: None,

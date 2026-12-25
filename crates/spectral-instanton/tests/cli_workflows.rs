@@ -80,6 +80,48 @@ fn explicit_stdout_overrides_configured_output_path() {
 }
 
 #[test]
+fn a_config_given_by_its_bare_name_finds_the_library_beside_it() {
+    let directory = temporary_directory("spectral-instanton-bare-name");
+    std::fs::copy(
+        manifest().join("examples/geometries/h-ch4-cbe.xyz"),
+        directory.join("h-ch4-cbe.xyz"),
+    )
+    .expect("copy geometry");
+    std::fs::write(directory.join("surface.so"), "not a library").expect("write library");
+    std::fs::write(
+        directory.join("h.toml"),
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            [system]
+            name = "H + CH4"
+            geometry = "h-ch4-cbe.xyz"
+            masses_amu = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794]
+            molecule = true
+            [pes]
+            kind = "cbe"
+            library = "surface.so"
+        "#,
+    )
+    .expect("write config");
+
+    let refusal = |config: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .current_dir(&directory)
+            .args(["rate", config, "--format", "json", "--output", "-"])
+            .output()
+            .expect("run spectral-instanton");
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let with_folder = refusal("./h.toml");
+    assert!(with_folder.contains("./surface.so"), "{with_folder}");
+    assert_eq!(refusal("h.toml"), with_folder);
+
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
 fn every_row_refused_exits_three_after_writing_the_report() {
     let directory = temporary_directory("spectral-instanton-refused");
     let config = directory.join("eckart-hot.toml");
@@ -301,6 +343,78 @@ fn proton_example_runs_through_generic_cold_rate() {
     );
     assert!(row["evaluations"]["forces"].as_u64().is_some());
     assert!(row["evaluations"]["hvps"].as_u64().is_some());
+}
+
+/// Runs `rate` on the CBE surface with the atoms of the example in the order `atoms`, from a
+/// `.con` file. The library does not exist, so an accepted order fails when it is opened.
+fn cbe_refusal(directory: &Path, atoms: &[usize]) -> String {
+    let example = std::fs::read_to_string(manifest().join("examples/geometries/h-ch4-cbe.xyz"))
+        .expect("example geometry");
+    let example: Vec<_> = example.lines().skip(2).collect();
+    let count = atoms.len();
+    let mut con = format!(
+        "saddle\nx\n40 40 40\n90 90 90\n\n\n{count}\n{}\n{}\n",
+        vec!["1"; count].join(" "),
+        atoms
+            .iter()
+            .map(|&atom| if atom == 1 { "12.0107" } else { "1.00794" })
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    for (index, &atom) in atoms.iter().enumerate() {
+        let (symbol, position) = example[atom].split_once(' ').expect("symbol and position");
+        con += &format!(
+            "{symbol}\nCoordinates of Component {}\n{position} 0 {index}\n",
+            index + 1
+        );
+    }
+    std::fs::write(directory.join("saddle.con"), con).expect("write geometry");
+    let config = directory.join("cbe.toml");
+    std::fs::write(
+        &config,
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            [system]
+            name = "H + CH4"
+            geometry = "saddle.con"
+            molecule = true
+            [pes]
+            kind = "cbe"
+            library = "no-such-library.so"
+        "#,
+    )
+    .expect("write config");
+    let output = run("rate", &config, "json");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr).expect("refusal as text")
+}
+
+#[test]
+fn cbe_atoms_in_another_order_are_refused_with_the_expected_and_the_given_order() {
+    let directory = temporary_directory("spectral-instanton-cbe-order");
+    for (atoms, given) in [
+        (&[1, 0, 2, 3, 4, 5][..], "the geometry has C H H H H H."),
+        (&[0, 2, 3, 4, 5, 1], "the geometry has H H H H H C."),
+        (&[0, 1, 2, 3, 4], "the geometry has H C H H H."),
+        (
+            &[5, 1, 2, 3, 4, 0],
+            "in the geometry atom 1 is the hydrogen farthest from the carbon.",
+        ),
+    ] {
+        let refusal = cbe_refusal(&directory, atoms);
+        assert!(
+            refusal.contains("for the atoms H C H H H H in this order"),
+            "{refusal}"
+        );
+        assert!(refusal.contains(given), "{refusal}");
+    }
+    for accepted in [[0, 1, 2, 3, 4, 5], [2, 1, 0, 3, 4, 5]] {
+        let refusal = cbe_refusal(&directory, &accepted);
+        assert!(refusal.contains("libcbe: "), "{refusal}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
 #[test]
@@ -563,38 +677,6 @@ fn malonaldehyde_xtb_example_runs_end_to_end() {
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid xtb JSON");
     assert_eq!(report["results"][0]["status"], "ok");
-}
-
-#[test]
-fn a_library_beside_a_config_without_a_folder_is_found() {
-    let directory = temporary_directory("spectral-instanton-bare-name");
-    std::fs::write(directory.join("surface.so"), "not a library").expect("write library");
-    std::fs::write(directory.join("h.xyz"), "1\nH\nH 0 0 0\n").expect("write geometry");
-    std::fs::write(
-        directory.join("h.toml"),
-        r#"
-            schema_version = 1
-            temperatures = [150.0]
-            [system]
-            name = "H"
-            geometry = "h.xyz"
-            masses_amu = [1.0]
-            [pes]
-            kind = "cbe"
-            library = "surface.so"
-        "#,
-    )
-    .expect("write config");
-    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
-        .current_dir(&directory)
-        .args(["rate", "h.toml"])
-        .output()
-        .expect("run spectral-instanton");
-    std::fs::remove_dir_all(&directory).expect("remove temporary directory");
-    let message = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(message.contains("./surface.so"), "{message}");
-    assert!(!message.contains("No such file"), "{message}");
 }
 
 /// The engine of `examples/pair_lattice_engine.rs`. `cargo test` builds that

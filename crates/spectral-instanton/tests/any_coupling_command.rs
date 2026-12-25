@@ -130,6 +130,33 @@ fn the_exact_rate_has_the_energies_below_the_asymptotes_at_strong_coupling() {
     assert!((0.08..0.13).contains(&missing), "{missing}");
 }
 
+/// The flux-side value still grows here, by a factor of three over its plateau.
+#[test]
+fn a_flux_side_value_that_does_not_settle_leaves_no_exact_rate() {
+    let change = [("[6.0]", "[12.0]"), (COUPLINGS, "[3.0, 6.0]")];
+    let report = report(&any_coupling(&well("unsettled", &change), &[]));
+    let [slow, fast] = [0, 1].map(|i| &report["results"][i]);
+    assert_eq!(slow["exact_method"], "flux-side");
+    assert!(slow["exact_refusal"].is_null());
+    let error = number(slow, "exact_error");
+    assert!((0.12..0.14).contains(&error), "{error}");
+    assert_eq!(fast["status"], "ok");
+    for key in [
+        "exact_rate_zr",
+        "ratio_to_exact",
+        "exact_error",
+        "exact_method",
+    ] {
+        assert!(fast[key].is_null(), "{key}");
+    }
+    assert!(number(fast, "scattering_rate_zr") > 0.0);
+    for key in ["exact_refusal", "flux_side_refusal"] {
+        assert_eq!(fast[key]["kind"], "numerical-refusal");
+        let reason = fast[key]["reason"].as_str().unwrap();
+        assert!(reason.contains("does not settle with time"), "{reason}");
+    }
+}
+
 #[test]
 fn a_fixed_distant_surface_gives_the_golden_rule() {
     let change = [

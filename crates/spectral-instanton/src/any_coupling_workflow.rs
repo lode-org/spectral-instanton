@@ -16,7 +16,7 @@ use crate::nonadiabatic_generalized::{
     exact_two_channel_flux_side_rate, exact_two_channel_scattering_rate,
     golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, ExactFluxSideOptions,
     ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaRefusal,
-    ZarotiadisDoubleHarmonic,
+    ZarotiadisDoubleHarmonic, LARGEST_DRIFT,
 };
 use crate::workflow::{
     optional, provenance, refusal_kind, resolve_path, write_text, OutputConfig, OutputFormat,
@@ -231,6 +231,8 @@ pub struct AnyCouplingRecord {
     pub elements_per_panel: Option<usize>,
     pub potential_evaluations: Option<usize>,
     pub refusal: Option<Refusal>,
+    /// Why there is no `exact_rate_zr`.
+    pub exact_refusal: Option<Refusal>,
     pub scattering_refusal: Option<Refusal>,
     pub flux_side_refusal: Option<Refusal>,
     pub wall_seconds: f64,
@@ -260,7 +262,7 @@ fn solver_refusal(refused: &GeneralizedNaRefusal) -> Refusal {
 }
 
 /// The more certain one of the two exact rates.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Exact {
     method: &'static str,
     rate_zr: f64,
@@ -288,28 +290,69 @@ fn depth_below_asymptotes(model: &ZarotiadisDoubleHarmonic, delta: f64) -> f64 {
 /// the rate, where `D` is the depth of the lower adiabatic surface. The flux-side rate
 /// has all energies, but there is none below its rounding limit. It counts when it lies
 /// between the scattering rate and the largest value that the missing energies allow.
-fn exact(depth: f64, scattering: f64, flux_side: Option<&ExactFluxSideRate>) -> Exact {
+///
+/// The solver has a well in thermal equilibrium, with the energies below the asymptotes.
+/// A scattering rate that may miss more than [`LARGEST_DRIFT`] of itself is therefore no
+/// exact rate of the row, and there may be none.
+fn exact(
+    depth: f64,
+    scattering: f64,
+    flux_side: Result<&ExactFluxSideRate, &SiError>,
+) -> Result<Exact, SiError> {
     let scattering_rate = Exact {
         method: "scattering",
         rate_zr: scattering,
         error: expm1_certified(depth) + SCATTERING_ERROR,
     };
-    flux_side
-        .filter(|found| {
-            let (ratio, error) = (found.rate_zr / scattering, flux_side_error(found));
-            error < scattering_rate.error.min(1.0)
-                && ratio >= 1.0 - error
-                && ratio <= exp_certified(depth) * (1.0 + error)
-        })
-        .map_or(scattering_rate, |found| Exact {
-            method: "flux-side",
-            rate_zr: found.rate_zr,
-            error: flux_side_error(found),
-        })
+    if let Ok(found) = flux_side {
+        let ratio = found.rate_zr / scattering;
+        let error = flux_side_error(found, scattering);
+        if error < scattering_rate.error.min(LARGEST_DRIFT)
+            && ratio <= exp_certified(depth) * (1.0 + error)
+        {
+            return Ok(Exact {
+                method: "flux-side",
+                rate_zr: found.rate_zr,
+                error,
+            });
+        }
+    }
+    if scattering_rate.error <= LARGEST_DRIFT {
+        return Ok(scattering_rate);
+    }
+    let reason = match flux_side {
+        Ok(found) => {
+            let error = flux_side_error(found, scattering);
+            if error < LARGEST_DRIFT {
+                format!(
+                    "the flux-side rate {:.2e} is above {:.2e}, the largest one that the \
+                     energies below the asymptotes allow",
+                    found.rate_zr,
+                    scattering * exp_certified(depth)
+                )
+            } else {
+                format!(
+                    "the flux-side rate {:.2e} has an error of {:.0} %, with the distance to \
+                     the scattering rate {scattering:.2e}",
+                    found.rate_zr,
+                    100.0 * error
+                )
+            }
+        }
+        Err(error) => error.to_string(),
+    };
+    Err(SiError::runtime(format!(
+        "{reason}; the scattering rate is no substitute, because the energies below the \
+         asymptotes, which it does not have, may add {:.1e} times its value",
+        scattering_rate.error
+    )))
 }
 
-fn flux_side_error(found: &ExactFluxSideRate) -> f64 {
-    found.plateau_error + found.rounding_error
+/// All the energies give at least the scattering rate. A smaller flux-side rate misses
+/// slow particles that have not yet crossed, and the plateau alone does not show how many.
+fn flux_side_error(found: &ExactFluxSideRate, scattering: f64) -> f64 {
+    let missing = scattering / found.rate_zr - 1.0;
+    found.plateau_error.max(missing) + found.rounding_error
 }
 
 fn row(
@@ -323,13 +366,19 @@ fn row(
         exact_two_channel_scattering_rate(model, delta, &ExactScatteringOptions::default());
     let flux_side =
         exact_two_channel_flux_side_rate(model, delta, &ExactFluxSideOptions::default());
-    let exact = scattering.as_ref().ok().map(|&rate| {
+    let chosen = scattering.as_ref().map(|&rate| {
         exact(
             depth_below_asymptotes(model, delta),
             rate,
-            flux_side.as_ref().ok(),
+            flux_side.as_ref(),
         )
     });
+    let exact_refusal = match &chosen {
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => Some(refusal(error)),
+        Err(error) => Some(refusal(error)),
+    };
+    let exact = chosen.ok().and_then(Result::ok);
     let solved = found.as_ref().ok();
     AnyCouplingRecord {
         beta: model.beta,
@@ -359,6 +408,7 @@ fn row(
         elements_per_panel: solved.map(|rate| rate.elems_per_panel),
         potential_evaluations: solved.map(|rate| rate.pot_evals),
         refusal: found.as_ref().err().map(solver_refusal),
+        exact_refusal,
         scattering_refusal: scattering.as_ref().err().map(refusal),
         flux_side_refusal: flux_side.as_ref().err().map(refusal),
         wall_seconds: started.elapsed().as_secs_f64(),
@@ -390,7 +440,7 @@ pub fn execute(config: &AnyCouplingConfig) -> AnyCouplingReport {
     }
 }
 
-const CSV_COLUMNS: [&str; 29] = [
+const CSV_COLUMNS: [&str; 30] = [
     "system",
     "command",
     "model",
@@ -418,6 +468,7 @@ const CSV_COLUMNS: [&str; 29] = [
     "potential_evaluations",
     "refusal_kind",
     "refusal_reason",
+    "exact_refusal_reason",
     "scattering_refusal_reason",
     "flux_side_refusal_reason",
     "git_sha",
@@ -462,6 +513,7 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
                 .map(|r| r.kind.clone())
                 .unwrap_or_default(),
             reason(&row.refusal),
+            reason(&row.exact_refusal),
             reason(&row.scattering_refusal),
             reason(&row.flux_side_refusal),
             report.provenance.git_sha.clone(),
@@ -520,26 +572,57 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_flux_side_rate_counts_only_where_the_missing_energies_allow_it() {
-        let flux_side = |rate_zr, plateau_error| ExactFluxSideRate {
+    fn flux_side(rate_zr: f64, plateau_error: f64) -> ExactFluxSideRate {
+        ExactFluxSideRate {
             rate_zr,
             plateau_error,
             rounding_error: 0.001,
-        };
-        let chosen = |depth, found| exact(depth, 1.0, Some(&found));
+        }
+    }
+
+    #[test]
+    fn the_flux_side_rate_counts_only_where_the_missing_energies_allow_it() {
+        let chosen = |depth, found| exact(depth, 1.0, Ok(&found)).unwrap();
         assert_eq!(chosen(1.0, flux_side(1.1, 0.01)).method, "flux-side");
         assert_eq!(chosen(1.0, flux_side(1.1, 0.01)).error, 0.011);
         for (depth, found) in [
             (1e-9, flux_side(1.0, 0.002)),
             (0.1, flux_side(1.5, 0.002)),
-            (1.0, flux_side(0.8, 0.1)),
-            (3.0, flux_side(2.0, 1.5)),
-            (1.0, flux_side(f64::NAN, 0.01)),
+            (0.2, flux_side(0.8, 0.1)),
+            (0.2, flux_side(1.5, 0.01)),
+            (0.2, flux_side(1.0, 1.5)),
+            (0.2, flux_side(f64::NAN, 0.01)),
         ] {
             let exact = chosen(depth, found);
             assert_eq!((exact.method, exact.rate_zr), ("scattering", 1.0));
         }
-        assert_eq!(exact(1.0, 1.0, None).method, "scattering");
+    }
+
+    /// The scattering rate is exact only when hardly any energy is below the asymptotes.
+    #[test]
+    fn a_missing_flux_side_rate_leaves_an_exact_rate_only_at_weak_coupling() {
+        let unsettled = SiError::runtime("it does not settle");
+        let chosen = exact(1e-3, 1.0, Err(&unsettled)).unwrap();
+        assert_eq!((chosen.method, chosen.rate_zr), ("scattering", 1.0));
+        for depth in [0.3, 3.0, 13.5] {
+            let error = exact(depth, 1.0, Err(&unsettled)).unwrap_err().to_string();
+            assert!(
+                error.contains("it does not settle; the scattering rate is no"),
+                "{error}"
+            );
+        }
+        for (rate, reason) in [(0.7, "has an error of 43 %"), (30.0, "is above 2.01e1")] {
+            let found = flux_side(rate, 0.01);
+            let error = exact(3.0, 1.0, Ok(&found)).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    /// Slow particles that have not crossed yet are part of the error.
+    #[test]
+    fn a_flux_side_rate_below_the_scattering_rate_has_the_gap_as_its_error() {
+        let chosen = exact(0.3, 1.0, Ok(&flux_side(0.96, 0.007))).unwrap();
+        assert_eq!(chosen.method, "flux-side");
+        assert!((chosen.error - (1.0 / 0.96 - 1.0 + 0.001)).abs() < 1e-12);
     }
 }

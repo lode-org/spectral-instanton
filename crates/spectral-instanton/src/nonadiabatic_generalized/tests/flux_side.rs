@@ -50,7 +50,8 @@ fn a_rate_below_the_rounding_limit_is_refused_and_has_a_scattering_rate() {
 
 /// The expected values are from another calculation: scattering at all energies above the
 /// minimum of the lower adiabatic surface, whose potentials stay constant behind the two
-/// minima. The states of the wells are not bound there, and the plateau is flat.
+/// minima. The states of the wells are not bound there, and the plateau is flat. Here they
+/// tunnel back, which adds up to 14 % to the value at the last time of the plateau.
 #[test]
 fn strong_coupling_adds_the_energies_below_the_asymptotes() {
     let model = ZarotiadisDoubleHarmonic::paper_default();
@@ -65,10 +66,10 @@ fn strong_coupling_adds_the_energies_below_the_asymptotes() {
         let above = exact_two_channel_scattering_rate(&model, delta, &scattering).unwrap();
         let what = format!("Delta = {delta}: {found:?}, above the asymptotes {above:e}");
         assert!(
-            (found.rate_zr / open_wells - 1.0).abs() < found.plateau_error,
+            (found.rate_zr / open_wells - 1.0).abs() < found.plateau_error.min(0.01),
             "{what}"
         );
-        assert!(found.plateau_error < 0.03, "{what}");
+        assert!(found.plateau_error < 0.16, "{what}");
         assert!(above / found.rate_zr < 1.0 - share, "{what}");
     }
 }
@@ -100,7 +101,7 @@ fn rate_is_converged_with_box_elements_and_energies() {
     for delta in [0.1, 3.0, 6.0] {
         let expected = rate(&model, delta, &base).rate_zr;
         for (name, opts) in [
-            ("box", ExactFluxSideOptions { wall: 36.0, ..base }),
+            ("box", ExactFluxSideOptions { wall: 72.0, ..base }),
             (
                 "elements",
                 ExactFluxSideOptions {
@@ -139,6 +140,34 @@ fn rate_does_not_depend_on_the_units() {
             let what = format!("Delta = {delta}, time unit {time:e}");
             assert_close(found / expected, 1.0, 1e-6, &what);
         }
+    }
+}
+
+/// At `beta = 12` separate code gave 0.77e-12 at the time 4 and 0.90e-12 at 22 for a
+/// coupling of 3. At 5 and 6 the value grows two to four times.
+#[test]
+fn a_value_that_does_not_settle_is_no_rate() {
+    let model = ZarotiadisDoubleHarmonic {
+        beta: 12.0,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let base = ExactFluxSideOptions::default();
+    let found = rate(&model, 3.0, &base);
+    for other in [0.77e-12, 0.90e-12] {
+        let change = (other / found.rate_zr - 1.0).abs();
+        assert!(change < 1.05 * found.plateau_error, "{other}: {found:?}");
+    }
+    for (delta, largest) in [(1.0, 0.05), (2.0, 0.06), (3.0, 0.14)] {
+        let error = rate(&model, delta, &base).plateau_error;
+        assert!(error < largest, "Delta = {delta}: {error}");
+    }
+    for delta in [5.0, 6.0] {
+        let error = exact_two_channel_flux_side_rate(&model, delta, &base).unwrap_err();
+        assert!(matches!(error, SiError::Runtime(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("does not settle with time"),
+            "{error}"
+        );
     }
 }
 
@@ -190,4 +219,17 @@ fn options_that_miss_the_rate_are_an_error() {
         let found = exact_two_channel_flux_side_rate(&model, 0.25, &opts);
         assert!(found.is_err(), "{opts:?}: {found:?}");
     }
+}
+
+/// With walls at 52 particles are back from them at 19.3 for wells at 6, which changed the
+/// last value of the plateau by 10 %.
+#[test]
+fn no_particle_comes_back_from_the_walls_before_the_plateau_ends() {
+    let model = ZarotiadisDoubleHarmonic {
+        x0: 6.0,
+        beta: 2.0,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let found = rate(&model, 6.0, &ExactFluxSideOptions::default());
+    assert!(found.plateau_error < 0.01, "{found:?}");
 }

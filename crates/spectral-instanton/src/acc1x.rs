@@ -471,7 +471,7 @@ fn assemble(
 fn linear_bound(bar_leading: f64, delta_gamma: f64, gamma1: f64) -> Result<f64, SiError> {
     let denom = sub_down(1.0, -gamma1);
     let ratio = div_up(delta_gamma, denom);
-    if !ratio.is_finite() || !(ratio < 1.0) {
+    if denom <= 0.0 || !ratio.is_finite() || !(ratio < 1.0) {
         return Err(SiError::acc1x(Acc1xRefusal::JetNotConverged {
             stage: std::borrow::Cow::Borrowed("linear_bound"),
             gap: delta_gamma,
@@ -2332,6 +2332,9 @@ mod tests {
         let wide = linear_bound(0.125, 0.5, 0.25).unwrap();
         assert!((wide - (0.125 - 0.6_f64.ln())).abs() <= 1e-15);
         assert!(linear_bound(0.0, 1.0, 0.0).is_err());
+        // `1 + Γ₁` is negative, so `ln(1 + Γ₁)` has no value to bound.
+        assert!(linear_bound(1.0, 0.0, -2.0).is_err());
+        assert!(linear_bound(1.0, 0.5, -2.0).is_err());
     }
 
     fn assert_near_crossover(reduced: f64, recorded: f64) {

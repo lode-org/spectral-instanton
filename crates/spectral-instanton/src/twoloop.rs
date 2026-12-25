@@ -902,7 +902,11 @@ impl TwoLoop {
     /// `|ln(1+Γ₁±δ) − ln(1+Γ₁)| ≤ −ln(1 − δ/(1+Γ₁))` for `δ < 1+Γ₁`, and
     /// NaN or infinite otherwise. Every step is rounded upward.
     pub fn numeric_bound_linear(&self) -> f64 {
-        let ratio = div_up(self.bar_numeric, sub_down(1.0, -self.gamma1));
+        let factor = sub_down(1.0, -self.gamma1);
+        if factor <= 0.0 {
+            return f64::NAN;
+        }
+        let ratio = div_up(self.bar_numeric, factor);
         add_up(self.bar_instanton, neg_ln_one_minus_up(ratio))
     }
     /// Numerical bound of the uniform completion: its quadrature bound, the
@@ -2429,7 +2433,10 @@ mod tests {
         assert!(t.numeric_bound_linear() > 0.125);
         // `1 + Γ₁` is negative, so `ln(1 + Γ₁)` has no value to bound.
         t.gamma1 = -2.0;
-        assert!(t.numeric_bound_linear().is_nan());
+        for bar in [1e-17, 0.0] {
+            t.bar_numeric = bar;
+            assert!(t.numeric_bound_linear().is_nan());
+        }
     }
 
     #[test]

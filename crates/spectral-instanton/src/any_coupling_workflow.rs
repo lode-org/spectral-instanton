@@ -440,7 +440,7 @@ pub fn execute(config: &AnyCouplingConfig) -> AnyCouplingReport {
     }
 }
 
-const CSV_COLUMNS: [&str; 30] = [
+const CSV_COLUMNS: [&str; 31] = [
     "system",
     "command",
     "model",

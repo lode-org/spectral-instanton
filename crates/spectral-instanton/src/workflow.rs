@@ -2706,6 +2706,26 @@ mod tests {
         };
         geometry.periodic_axes = [true, true, false];
         check_translation(&system, &geometry, layer).expect("a slab with an open axis");
+
+        let home = geometry.coordinates_bohr.clone();
+        let bounded = |x: &[f64]| {
+            if (x.iter().zip(&home)).any(|(x, home)| (x - home).abs() > 5.0) {
+                return Err(SiError::value("an atom is outside the cell"));
+            }
+            pair(true)(x)
+        };
+        let error = check_translation(&system, &geometry, bounded).expect_err("not checked");
+        assert!(error.to_string().contains("cannot be checked"), "{error}");
+        assert!(error.to_string().contains("outside the cell"), "{error}");
+
+        let one = |x: &[f64]| Ok(x.iter().map(|x| 1e-6 * x).collect());
+        let cell = &geometry.cell_angstrom;
+        assert!(!repeats_atoms(&home[..3], cell, [true; 3], one).expect("one atom"));
+        let wave = |x: &[f64]| {
+            let turn = std::f64::consts::TAU / length;
+            Ok(x.iter().map(|x| 1e-3 * (turn * x).sin()).collect())
+        };
+        assert!(repeats_atoms(&home[..3], cell, [true; 3], wave).expect("one atom"));
     }
 
     #[test]

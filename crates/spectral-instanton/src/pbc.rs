@@ -446,9 +446,8 @@ pub fn ring_neighbours(
 }
 
 /// Whether a surface repeats the atoms: its forces stay when every second atom
-/// moves by the lattice vectors of the periodic `axes`. A surface that takes no
-/// atom outside the cell is not known to ignore it. `x` is in bohr and `cell` in
-/// Angstrom.
+/// moves by the lattice vectors of the periodic `axes`. A surface that fails for
+/// the moved atoms gives an error. `x` is in bohr and `cell` in Angstrom.
 pub(crate) fn repeats_atoms(
     x: &[f64],
     cell: &[f64; 9],
@@ -471,15 +470,22 @@ pub(crate) fn repeats_atoms(
                 _ => *value,
             })
             .collect();
-        gradient(&moved).map_or(0.0, |moved| {
-            (moved.iter().zip(&start)).fold(0.0_f64, |most, (new, old)| most.max((new - old).abs()))
-        })
+        let moved = gradient(&moved).map_err(|error| {
+            SiError::value(format!(
+                "system.periodic = true cannot be checked: the surface fails when atoms move by a lattice vector ({error})"
+            ))
+        })?;
+        Ok::<_, SiError>(
+            (moved.iter().zip(&start))
+                .fold(0.0_f64, |most, (new, old)| most.max((new - old).abs())),
+        )
     };
     // In eV/A. Forces that change by more than the second number when all atoms
     // move by a lattice vector are not noisy: something outside is not repeated.
     let [floor, ceiling] = [1e-5, 1e-2].map(|force| force * EV_TO_HARTREE / ANGSTROM_TO_BOHR);
-    let noise = change(1);
-    Ok(change(2) <= (10.0 * noise).clamp(floor, ceiling))
+    // One atom is every atom: its change cannot tell noise from a missing image.
+    let noise = if x.len() > 3 { change(1)? } else { 0.0 };
+    Ok(change(2)? <= (10.0 * noise).clamp(floor, ceiling))
 }
 
 /// What a surface does when all atoms move together.

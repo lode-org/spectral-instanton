@@ -68,17 +68,33 @@ fn one_file_cannot_hold_the_report_and_the_orbit() {
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
-#[test]
-#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
-fn h_ch4_cbe_orbit_file_gives_the_printed_action() {
-    const HARTREE_EV: f64 = 27.211_386_245_988;
-    const KB: f64 = 3.166_811_563_455_6e-6;
-    const BOHR: f64 = 0.529_177_210_903;
-    let directory = temporary_directory("spectral-instanton-orbit-cbe");
+const HARTREE_EV: f64 = 27.211_386_245_988;
+const KB: f64 = 3.166_811_563_455_6e-6;
+const BOHR: f64 = 0.529_177_210_903;
+
+fn number(frame: &ConFrame, key: &str) -> f64 {
+    frame
+        .header
+        .metadata
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .expect("number")
+}
+
+/// The report of `orbit` and the frames of its orbit file, for H + CH4 at `temperature`.
+fn h_ch4_orbit(temperature: &str) -> (serde_json::Value, Vec<ConFrame>) {
+    let directory = temporary_directory(&format!("spectral-instanton-orbit-cbe-{temperature}"));
+    let config = directory.join("cbe.toml");
+    let shipped = manifest().join("examples/config");
+    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml"))
+        .expect("read config")
+        .replace("[300.0]", &format!("[{temperature}]"))
+        .replace("\"../", &format!("\"{}/../", shipped.display()));
+    std::fs::write(&config, text).expect("write config");
     let path = directory.join("orbit.con");
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("orbit")
-        .arg(manifest().join("examples/config/h-ch4-cbe.toml"))
+        .arg(&config)
         .arg("--orbit-file")
         .arg(&path)
         .output()
@@ -88,30 +104,18 @@ fn h_ch4_cbe_orbit_file_gives_the_printed_action() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
-    let printed = report["results"][0]["components"]["action"]
-        .as_f64()
-        .expect("action");
-
-    // Only what a reader of the file has: the action from its energies and positions.
+    let report = serde_json::from_slice(&output.stdout).expect("report");
     let text = std::fs::read_to_string(&path).expect("orbit file");
-    let frames: Vec<_> = ConFrameIterator::new(&text)
+    let frames = ConFrameIterator::new(&text)
         .map(|frame| frame.expect("CON frame"))
         .collect();
-    let number = |frame: &ConFrame, key: &str| {
-        frame
-            .header
-            .metadata
-            .get(key)
-            .and_then(|v| v.as_f64())
-            .expect("number")
-    };
-    let record = frames[0]
-        .header
-        .metadata
-        .get("spectral_orbit")
-        .expect("record")
-        .clone();
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+    (report, frames)
+}
+
+/// The action from the energies and positions of the file, which is all that a reader has.
+fn action_of(frames: &[ConFrame]) -> f64 {
+    let record = &frames[0].header.metadata["spectral_orbit"];
     let reference = record["reference_energy_eV"].as_f64().expect("reference");
     let cosines = record["cosines"].as_u64().expect("cosines") as usize;
     let beta = 1.0 / (KB * number(&frames[0], "temperature_K"));
@@ -144,9 +148,65 @@ fn h_ch4_cbe_orbit_file_gives_the_printed_action() {
             }
         }
     }
+    action
+}
+
+/// Largest distance of the moving hydrogen from the line between the carbon and the
+/// incoming hydrogen, in ångström.
+fn largest_bend(frames: &[ConFrame]) -> f64 {
+    let at = |frame: &ConFrame, id: u64| {
+        let atom = frame
+            .atom_data
+            .iter()
+            .position(|atom| atom.atom_id == id)
+            .expect("atom");
+        frame.positions.as_f64_row(atom)
+    };
+    frames
+        .iter()
+        .map(|frame| {
+            let (moving, donor, acceptor) = (at(frame, 0), at(frame, 1), at(frame, 5));
+            let axis: Vec<f64> = (0..3).map(|a| acceptor[a] - donor[a]).collect();
+            let bond: Vec<f64> = (0..3).map(|a| moving[a] - donor[a]).collect();
+            let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f64>();
+            let along = dot(&bond, &axis);
+            (dot(&bond, &bond) - along * along / dot(&axis, &axis))
+                .max(0.0)
+                .sqrt()
+        })
+        .fold(0.0, f64::max)
+}
+
+#[test]
+#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+fn h_ch4_cbe_orbit_file_gives_the_printed_action() {
+    let (report, frames) = h_ch4_orbit("300.0");
+    let printed = report["results"][0]["components"]["action"]
+        .as_f64()
+        .expect("action");
+    let action = action_of(&frames);
     assert!(
         (action - printed).abs() < 1.0e-6,
         "the file gives {action}, the report {printed}"
     );
-    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+    assert!(largest_bend(&frames) < 1.0e-6);
+}
+
+#[test]
+#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+fn h_ch4_below_the_split_writes_the_bent_orbit() {
+    let (report, frames) = h_ch4_orbit("50.0");
+    let row = &report["results"][0];
+    assert_eq!(row["formula"], "bend-integrated");
+    assert_eq!(row["bend"]["gaussian"]["orbit"], "one-bent-orbit");
+    let written = frames[0].header.metadata["spectral_orbit"]["action_over_hbar"]
+        .as_f64()
+        .expect("action");
+    let action = action_of(&frames);
+    assert!(
+        (action - written).abs() < 1.0e-6,
+        "the file gives {action}, the solver {written}"
+    );
+    let bend = largest_bend(&frames);
+    assert!((bend - 0.283).abs() < 0.01, "{bend}");
 }

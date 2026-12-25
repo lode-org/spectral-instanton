@@ -181,6 +181,8 @@ Null values are empty cells. Computed floating-point values are written in scien
 
 The cell, its orientation, the boundary conditions and the atom ids come from a =.con= geometry. With an =.xyz= geometry the ids count the atoms from 0 in the order of that file. A CON file groups atoms by element, so compare atoms by id. It also stores one mass per element symbol: give an isotope its own symbol, such as =D=, or the run is refused. The analytic surfaces have no atoms and no orbit file.
 
+On a =bend-integrated= row the file holds the bent orbit that the =orbit= fields and =bend.gaussian= describe, one of three equivalent ones. =components.action= is null on that row, so =action_over_hbar= in the file is the only place with its action.
+
 The surface is evaluated at 65 nodes or more for the file. =evaluations.forces= includes them.
 
 * Chirp map from a surface-provider calculation

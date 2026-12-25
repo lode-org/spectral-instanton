@@ -858,6 +858,26 @@ fn run_generic_monitored<P: Pes>(
                 effective_temperature(config, temperature),
                 &BendSettings::default(),
             );
+            // A straight orbit with more negative modes gives no rate. The row then counts
+            // the bent orbit, and so does the orbit file.
+            if record.refusal.is_some() {
+                rate = rate.and_then(|mut bend| {
+                    if bend.gaussian_orbit == GaussianOrbit::Bent {
+                        let counted = bend.gaussian.forces;
+                        report.orbit_file = sample_orbit(
+                            config,
+                            command,
+                            geometry,
+                            saddle_energy,
+                            temperature,
+                            pes,
+                            &mut bend.gaussian,
+                        )?;
+                        bend.forces += bend.gaussian.forces - counted;
+                    }
+                    Ok(bend)
+                });
+            }
             previous = monitor(pes);
             if let Some(reason) = previous.failure.as_deref() {
                 rate = Err(SiError::runtime(reason));

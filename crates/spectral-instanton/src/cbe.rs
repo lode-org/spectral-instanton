@@ -1583,15 +1583,17 @@ fn uniform_rate_on_orbit<P: Pes>(
     let mut n = if interpolate { nq / 4 } else { nq };
     let half: Vec<usize> = (0..=n / 2).collect();
     let (mut fine, mut measured_nodes) = node_hessians(&mut *pes, n, &half)?;
-    let leak = hill::translation_level(
-        pes,
-        &hill_orbit,
-        &on_grid(&fine, n, nq),
-        nq,
-        eta,
-        &mut counter,
-    )?;
-    let bordered = |w: &[f64], nq: usize| {
+    let mut forces_checked = false;
+    let mut bordered = |pes: &mut P, w: &[f64], nq: usize| {
+        let leak = hill::translation_level(
+            pes,
+            &hill_orbit,
+            w,
+            nq,
+            eta,
+            &mut counter,
+            &mut forces_checked,
+        )?;
         hill::hill_log_ratio_on_orbit(&hill_orbit, w, nq, None, true, eta, leak)
     };
     let mut coarser: Option<hill::HillRatio> = None;
@@ -1599,7 +1601,7 @@ fn uniform_rate_on_orbit<P: Pes>(
     let (ratio, samples) = loop {
         let samples = on_grid(&fine, n, nq);
         // Interpolated samples are compared with those of half as many nodes.
-        let pair = bordered(&samples, nq).and_then(|ratio| {
+        let pair = bordered(pes, &samples, nq).and_then(|ratio| {
             let before = if n == nq {
                 None
             } else if coarser.is_some() {
@@ -1607,7 +1609,7 @@ fn uniform_rate_on_orbit<P: Pes>(
             } else {
                 let every_other: Vec<f64> =
                     fine.chunks(block).step_by(2).flatten().copied().collect();
-                Some(bordered(&on_grid(&every_other, n / 2, nq), nq)?)
+                Some(bordered(pes, &on_grid(&every_other, n / 2, nq), nq)?)
             };
             Ok((ratio, before))
         });
@@ -1877,7 +1879,7 @@ fn score_at<P: Pes>(
         beta,
         n_remove: HILL_REMOVE,
     };
-    let leak = hill::translation_level(pes, &orbit, &w, nq, eta, counter)?;
+    let leak = hill::translation_level(pes, &orbit, &w, nq, eta, counter, &mut false)?;
     let h = hill::hill_log_ratio_on_orbit(&orbit, &w, nq, None, true, eta, leak)?;
     if h.n_negative_kept != 1 {
         return Err(SiError::index(1, h.n_negative_kept));
@@ -2908,8 +2910,16 @@ mod tests {
             32,
         )
         .expect("samples");
-        let refusal = hill::translation_level(&mut forces, &orbit, &w, 32, exact.bar, &mut counter)
-            .expect_err("a fixed plane holds the hydrogen");
+        let refusal = hill::translation_level(
+            &mut forces,
+            &orbit,
+            &w,
+            32,
+            exact.bar,
+            &mut counter,
+            &mut false,
+        )
+        .expect_err("a fixed plane holds the hydrogen");
         assert!(
             refusal.to_string().contains("not translation invariant"),
             "{refusal}"

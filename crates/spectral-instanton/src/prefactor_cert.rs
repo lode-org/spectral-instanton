@@ -1188,7 +1188,7 @@ pub fn evaluate_hill_rung<P: Pes>(
             let hvps = (nq / 2 + 1) as u64 * d as u64;
             let ratio = if orbit.n_remove > 0 {
                 let eta = logdet_tolerance();
-                let leak = translation_level(pes, orbit, &w, nq, eta, &mut counter)?;
+                let leak = translation_level(pes, orbit, &w, nq, eta, &mut counter, &mut false)?;
                 hill_log_ratio_on_orbit(orbit, &w, nq, Some(modes), true, eta, leak)?
             } else {
                 crate::hill::hill_log_ratio(&w, nq, d, beta, 0, Some(modes), true)?

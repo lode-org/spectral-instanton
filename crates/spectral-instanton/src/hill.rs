@@ -2640,53 +2640,35 @@ fn refuse_translation_leak(
     Ok(())
 }
 
-/// Displacement in bohr of the whole molecule when [`translation_level`]
-/// compares forces. It is short against the length over which an external
-/// field changes and long against the rounding of a coordinate.
+/// Displacement in bohr of the whole molecule in
+/// [`refuse_forces_of_a_translation`]. It is short against the length over
+/// which an external field changes and long against the rounding of a
+/// coordinate.
 const TRANSLATION_SHIFT: f64 = 0.0625;
 
-/// Half-period points of the orbit where [`translation_level`] compares forces.
+/// Half-period points of the orbit where the forces are compared.
 const TRANSLATION_POINTS: usize = 9;
 
-/// The `||W t|| / ||W||` that the samples `w_samples` of the surface `pes` may
-/// show, for [`hill_log_ratio_on_orbit`].
+/// Refuse a surface whose forces change when the whole molecule is displaced.
 ///
-/// A ratio within [`translation_rounding`] needs no more than that. Products
-/// formed from differences of the forces exceed it on every surface, because
-/// the error of a difference is far above the rounding of a sum. The samples
-/// alone cannot tell that error from a surface that feels the translation, so
-/// a larger ratio is settled by the forces: they are compared at both ends of
-/// a displacement of the whole molecule. The odd part of the change is the
-/// curvature along the translation. The even part is zero for a molecule on
-/// its own, so its measured size is the error of the forces.
-///
-/// When the forces do not change, all of `W t` is the error of the products.
-/// It is accepted while [`translation_charge`] stays within `eta`.
-pub(crate) fn translation_level<P: crate::pes::Pes>(
+/// The forces are compared at both ends of a displacement along each axis. The
+/// odd part of the change is the curvature along the translation. The even
+/// part is zero for a molecule on its own, so its measured size is the error
+/// of the forces. `norm` is the size of the mass-weighted Hessian.
+fn refuse_forces_of_a_translation<P: crate::pes::Pes>(
     pes: &mut P,
     orbit: &HillOrbit<'_>,
-    w_samples: &[f64],
-    nq: usize,
-    eta: f64,
+    norm: f64,
     counter: &mut crate::counter::CallCounter,
-) -> Result<f64, SiError> {
+) -> Result<(), SiError> {
     let HillOrbit {
         coeff,
         k_count,
         masses,
         beta,
-        n_remove,
+        ..
     } = *orbit;
     let d = masses.len();
-    let rounding = translation_rounding(d);
-    if n_remove <= 1 || d < 6 || d % 3 != 0 || nq == 0 || w_samples.len() != nq * d * d {
-        return Ok(rounding);
-    }
-    let (ratio, norm) = translation_leak(w_samples, nq, d, masses);
-    // The refusal of a ratio that is not finite belongs to the determinant.
-    if !ratio.is_finite() || ratio <= rounding {
-        return Ok(rounding);
-    }
     let tau: Vec<f64> = (0..TRANSLATION_POINTS)
         .map(|j| 0.5 * beta * j as f64 / (TRANSLATION_POINTS - 1) as f64)
         .collect();
@@ -2744,6 +2726,51 @@ pub(crate) fn translation_level<P: crate::pes::Pes>(
         return Err(SiError::runtime(format!(
             "the Hessian is not translation invariant: the forces change along a translation by {felt:.6e} of the curvature, above their own error {resolved:.6e}"
         )));
+    }
+    Ok(())
+}
+
+/// The `||W t|| / ||W||` that the samples `w_samples` of the surface `pes` may
+/// show, for [`hill_log_ratio_on_orbit`].
+///
+/// A ratio within [`translation_rounding`] needs no more than that. Products
+/// formed from differences of the forces exceed it on every surface, because
+/// the error of a difference is far above the rounding of a sum. The samples
+/// alone cannot tell that error from a surface that feels the translation, so
+/// a larger ratio is settled by [`refuse_forces_of_a_translation`]. That
+/// verdict belongs to the orbit, and `forces_checked` keeps it for the next
+/// grid. The level depends on the samples, so each grid needs its own.
+///
+/// When the forces do not change, all of `W t` is the error of the products.
+/// It is accepted while [`translation_charge`] stays within `eta`.
+pub(crate) fn translation_level<P: crate::pes::Pes>(
+    pes: &mut P,
+    orbit: &HillOrbit<'_>,
+    w_samples: &[f64],
+    nq: usize,
+    eta: f64,
+    counter: &mut crate::counter::CallCounter,
+    forces_checked: &mut bool,
+) -> Result<f64, SiError> {
+    let HillOrbit {
+        masses,
+        beta,
+        n_remove,
+        ..
+    } = *orbit;
+    let d = masses.len();
+    let rounding = translation_rounding(d);
+    if n_remove <= 1 || d < 6 || d % 3 != 0 || nq == 0 || w_samples.len() != nq * d * d {
+        return Ok(rounding);
+    }
+    let (ratio, norm) = translation_leak(w_samples, nq, d, masses);
+    // The refusal of a ratio that is not finite belongs to the determinant.
+    if !ratio.is_finite() || ratio <= rounding {
+        return Ok(rounding);
+    }
+    if !*forces_checked {
+        refuse_forces_of_a_translation(pes, orbit, norm, counter)?;
+        *forces_checked = true;
     }
     let harmless = eta / translation_charge(1.0, norm, beta);
     if !(harmless.is_finite() && ratio <= harmless) {
@@ -6231,7 +6258,7 @@ mod coalescing_and_translation_tail_tests {
             n_remove: 7,
         };
         let spent = counter.gradient;
-        let level = translation_level(&mut pes, &orbit, &w, nq, 1.0e-7, &mut counter);
+        let level = translation_level(&mut pes, &orbit, &w, nq, 1.0e-7, &mut counter, &mut false);
         let (ratio, _) = translation_leak(&w, nq, 9, &masses);
         (level, ratio, counter.gradient - spent)
     }
@@ -6261,6 +6288,48 @@ mod coalescing_and_translation_tail_tests {
             );
             assert_eq!(spent, 7 * TRANSLATION_POINTS as u64);
         }
+    }
+
+    #[test]
+    fn each_grid_gets_its_own_level_and_the_forces_are_compared_once() {
+        let nq = 32;
+        let (_, coeff, masses, k_count, beta) = triatomic_orbit_fixture(nq, 0.0);
+        let orbit = HillOrbit {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            beta,
+            n_remove: 7,
+        };
+        let mut pes = Springs {
+            field: 0.0,
+            step: None,
+        };
+        let mut counter = crate::counter::CallCounter::default();
+        let mut samples = |pes: &mut Springs| {
+            let unused = &mut crate::counter::CallCounter::default();
+            crate::spectral::fluctuation_samples(&coeff, k_count, beta, &masses, pes, unused, nq)
+                .expect("samples")
+                .0
+        };
+        let exact = samples(&mut pes);
+        pes.step = Some(1.0e-4);
+        let differenced = samples(&mut pes);
+        let stiffer: Vec<f64> = differenced.iter().map(|value| 2.0 * value).collect();
+        let mut checked = false;
+        let mut level = |w: &[f64]| {
+            let level =
+                translation_level(&mut pes, &orbit, w, nq, 1.0e-7, &mut counter, &mut checked)
+                    .expect("free molecule");
+            (level, counter.gradient)
+        };
+        assert_eq!(level(&exact), (translation_rounding(9), 0));
+        let probe = 7 * TRANSLATION_POINTS as u64;
+        let (first, spent) = level(&differenced);
+        assert_eq!(spent, probe);
+        let (second, spent) = level(&stiffer);
+        assert_eq!(spent, probe);
+        assert!((2.0 * second - first).abs() <= 1.0e-12 * first);
     }
 
     #[test]

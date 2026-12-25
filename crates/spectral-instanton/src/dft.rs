@@ -1847,7 +1847,7 @@ pub fn verified_hill_ratio<P: Pes>(
         n_remove,
     };
     let eta = logdet_tolerance();
-    let mut level: Option<f64> = None;
+    let mut forces_checked = false;
     let mut eval_one = |pes: &mut P,
                         counter: &mut CallCounter,
                         total_hvps: &mut u64,
@@ -1860,17 +1860,15 @@ pub fn verified_hill_ratio<P: Pes>(
         *total_hvps = total_hvps
             .checked_add(products)
             .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
-        let leak = match level {
-            Some(leak) => leak,
-            None => *level.insert(translation_level(
-                pes,
-                &hill_orbit,
-                &w,
-                grid_nq,
-                eta,
-                counter,
-            )?),
-        };
+        let leak = translation_level(
+            pes,
+            &hill_orbit,
+            &w,
+            grid_nq,
+            eta,
+            counter,
+            &mut forces_checked,
+        )?;
         let ratio = hill_log_ratio_on_orbit(&hill_orbit, &w, grid_nq, None, true, eta, leak)?;
         validate_hill_ratio_fields(&ratio)?;
         if ratio.n_negative_kept != 1 {

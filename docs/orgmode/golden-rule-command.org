@@ -56,7 +56,8 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | Field                             | Meaning                                                                                          |
 |-----------------------------------+--------------------------------------------------------------------------------------------------|
 | =temperature_k=                   | The temperature.                                                                                 |
-| =status=                          | =ok=, or =refused= when the solver gives no instanton rate.                                      |
+| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, or =refused= without an instanton rate. |
+| =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
 | =ratio_to_classical=              | Instanton rate over the classical rate.                                                          |
 | =exact_ratio_to_classical=        | Exact golden-rule rate over the classical rate.                                                  |
 | =rate_per_s=, =exact_rate_per_s=  | Both rates in s⁻¹.                                                                               |
@@ -76,10 +77,36 @@ CSV has one line for each temperature with these columns in this order, after =s
 =ln_rate_error= says how well the instanton equations are solved. It does not contain the error of the instanton itself, which is the distance to the exact rate: 0.9 % in the example.
 
 * The exact rate
-The rate is $\Delta^2$ times the integral of the flux correlation function over real time. It is taken along the line of the stationary imaginary time, where the integrand has no phase to first order. A bath with few modes comes back to its start after some time and has no rate in the strict sense. The integral therefore ends at the first decay, as for the continuous bath. When there is none within half a period of the slowest mode, =exact_refusal= says so.
+The rate is $\Delta^2$ times the integral of the flux correlation function over real time. It is taken along the line of the stationary imaginary time, where the integrand has no phase to first order. The integral ends at the first decay, where the integrand is below $10^{-12}$, as for the continuous bath. When this takes longer than half a period of the slowest mode, =exact_refusal= says so.
+
+* Baths without a rate
+A rate needs a correlation function that decays and stays away, so that its time integral has a limit. The modes of a finite bath are not damped, and the function comes back. In a large bath this takes very long. A single mode brings it back in full after every period, and the integral grows without end. The instanton does not see this. It only knows the first decay, and its number has no meaning then.
+
+=correlation_return= measures this for the model, the temperature and the driving force of the row. It is the integral of the modulus of the function over a period of the slowest mode around one of the first twelve returns, divided by the integral around the start. The largest one counts.
+
+| =correlation_return= | =status=      | Meaning                                                                                                  |
+|----------------------+---------------+----------------------------------------------------------------------------------------------------------|
+| below 0.01           | =ok=          | The rate changes by less than 1 % when the integral runs on over one return.                             |
+| 0.01 to 0.9          | =approximate= | The rates are those of the first decay. A longer integral can change them by about this part.            |
+| 0.9 and above        | =refused=     | The bath has no rate. =refusal= and =exact_refusal= have the kind =no-rate=, and both rates are missing. |
+
+Some values for the energies of the example:
+
+| Modes | 300 K                | 120 K                | 50 K  |
+|-------+----------------------+----------------------+-------|
+| 1     | 1.00                 | 1.00                 | 1.00  |
+| 2     | 0.99                 | 1.00                 | 1.00  |
+| 3     | 0.80                 | 0.93                 | 0.96  |
+| 4     | 0.31                 | 0.70                 | 0.85  |
+| 6     | $9 \times 10^{-4}$   | 0.11                 | 0.30  |
+| 12    | $1 \times 10^{-9}$   | $4 \times 10^{-4}$   | 0.013 |
+
+The driving force counts too. Without one the cold example only feels its slowest mode, and it has no rate at 25 K and below.
+
+The classical rate is that of a continuous bath with the same reorganization energy, so it stays in a refused row. An approximate rate of a small bath is also not yet that of the continuous one: at 300 K the exact rate of four modes is 11 % below the one of 96 modes.
 
 * Low temperatures and small barriers
-The path starts from the crossing point and the time of classical theory. A search along the time on the reactant then brings it close to the instanton, see [[file:nonadiabatic.org][The start]]. The example has a rate from 300 K down to 20 K, and at 300 K for a driving force below, at and above the reorganization energy:
+The path starts from the crossing point and the time of classical theory. A search along the time on the reactant then brings it close to the instanton, see [[file:nonadiabatic.org][The start]]. The example has a rate from 300 K down to 20 K, approximate at 50 K and below, and at 300 K for a driving force below, at and above the reorganization energy:
 
 | Temperature | Driving force, kcal/mol | Instanton over exact rate |
 |-------------+-------------------------+---------------------------|

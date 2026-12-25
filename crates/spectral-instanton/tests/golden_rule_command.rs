@@ -65,6 +65,7 @@ fn the_shipped_bath_gives_the_published_rates() {
         "0.3116"
     );
     assert!(number(row, "ln_rate_error") < 1e-7);
+    assert!(number(row, "correlation_return") < 1e-8);
     let rate = number(row, "rate_per_s") / number(row, "classical_rate_per_s");
     assert!((rate / number(row, "ratio_to_classical") - 1.0).abs() < 1e-12);
     assert!((number(row, "ln_rate").exp() / number(row, "rate_per_s") - 1.0).abs() < 1e-12);
@@ -91,7 +92,7 @@ fn the_ratio_does_not_depend_on_the_coupling() {
 }
 
 fn assert_near_the_exact_rate(row: &Value, largest: f64) {
-    assert_eq!(row["status"], "ok", "{row}");
+    assert_ne!(row["status"], "refused", "{row}");
     assert!(row["refusal"].is_null(), "{row}");
     let ratio = number(row, "ratio_to_classical") / number(row, "exact_ratio_to_classical");
     assert!((ratio - 1.0).abs() < largest, "{row}");
@@ -107,6 +108,53 @@ fn a_cold_bath_has_a_rate_close_to_the_exact_one() {
     for row in rows {
         assert_near_the_exact_rate(row, 0.01);
     }
+    // At 50 K a part of the correlation function comes back also in this bath.
+    let status = [0, 1, 2].map(|row| rows[row]["status"].as_str().unwrap());
+    assert_eq!(status, ["ok", "ok", "approximate"]);
+}
+
+/// The temperatures are `hbar w_c / 6 k_B`, `/ 12` and `/ 24` for the shipped cutoff.
+#[test]
+fn a_bath_that_comes_back_in_full_has_no_rate() {
+    for (name, temperatures) in [
+        ("one-mode-cold", "[119.9, 59.95, 29.97]"),
+        ("one-mode-warm", "[300.0]"),
+    ] {
+        let change = [("modes = 12", "modes = 1"), ("[300.0]", temperatures)];
+        let config = bath(name, &change);
+        let output = golden_rule(&config, &[]);
+        assert_eq!(output.status.code(), Some(3), "{name}");
+        for row in report(&output)["results"].as_array().unwrap() {
+            assert_eq!(row["status"], "refused", "{row}");
+            assert!(
+                (number(row, "correlation_return") - 1.0).abs() < 1e-9,
+                "{row}"
+            );
+            for key in ["refusal", "exact_refusal"] {
+                assert_eq!(row[key]["kind"], "no-rate", "{row}");
+                let reason = row[key]["reason"].as_str().unwrap();
+                assert!(reason.contains("this bath has no rate"), "{reason}");
+            }
+            for key in ["rate_per_s", "ratio_to_classical", "exact_rate_per_s"] {
+                assert!(row[key].is_null(), "{key}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bath_of_a_few_modes_says_that_its_rate_is_approximate() {
+    let config = bath("few-modes", &[("modes = 12", "modes = 4")]);
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let row = &report(&output)["results"][0];
+    assert_eq!(row["status"], "approximate");
+    assert!((number(row, "correlation_return") - 0.31).abs() < 0.01);
+    assert_near_the_exact_rate(row, 0.02);
+
+    let output = golden_rule(&config, &["--format", "csv"]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(",approximate,3.09"), "{text}");
 }
 
 /// Both times are long and not the same here.

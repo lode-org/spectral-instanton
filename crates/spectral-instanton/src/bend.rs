@@ -1056,6 +1056,19 @@ pub fn bend_integrated_rate<P: Pes>(
     temperature: f64,
     settings: &BendSettings,
 ) -> Result<BendRate, SiError> {
+    integrated_rate_watched(pes, system, temperature, settings, |_| {})
+}
+
+/// [`bend_integrated_rate`] that calls `before_bent` once the integral is done
+/// and only the Gaussian rate of a bent orbit remains. Every later call of the
+/// surface belongs to that rate.
+pub(crate) fn integrated_rate_watched<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    temperature: f64,
+    settings: &BendSettings,
+    before_bent: impl FnOnce(&mut P),
+) -> Result<BendRate, SiError> {
     if !matches!(
         system_motion(system)?,
         spectral::ExternalMotion::Molecule { linear: false }
@@ -1200,6 +1213,7 @@ pub fn bend_integrated_rate<P: Pes>(
     let (gaussian, gaussian_orbit) = match (straight.rate, seed) {
         (Ok(rate), None) => (rate, GaussianOrbit::Straight),
         (Err(_), Some((coeff, k))) => {
+            before_bent(pes);
             let rate = cold_ln_kappa_from_uniform(
                 pes,
                 system,

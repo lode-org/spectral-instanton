@@ -261,6 +261,7 @@ pub struct BendGaussian {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct BendEvaluations {
     pub forces: u64,
+    pub solver_force_requests: Option<u64>,
     pub hvps: u64,
 }
 
@@ -301,6 +302,7 @@ impl BendSummary {
             beads: Some(rate.beads),
             evaluations: BendEvaluations {
                 forces: rate.forces,
+                solver_force_requests: None,
                 hvps: rate.hvps,
             },
             refusal: None,
@@ -787,17 +789,25 @@ fn run_generic_monitored<P: Pes>(
         apply_surface_delta(&mut record, &previous, &current);
         previous = current;
         if !failed && integrates_bend(config) && takes_bend(&record) {
-            let mut rate = crate::bend_integrated_rate(
+            let mut before_bent = None;
+            let mut rate = crate::bend::integrated_rate_watched(
                 pes,
                 &system,
                 effective_temperature(config, temperature),
                 &BendSettings::default(),
+                |pes| before_bent = Some(monitor(pes)),
             );
-            previous = monitor(pes);
-            if let Some(reason) = previous.failure.as_deref() {
+            let current = monitor(pes);
+            let failure = before_bent
+                .as_ref()
+                .and_then(|snapshot| snapshot.failure.as_deref())
+                .or(current.failure.as_deref());
+            if let Some(reason) = failure {
                 rate = Err(SiError::runtime(reason));
             }
             apply_bend(&mut record, rate);
+            apply_bend_delta(&mut record, &previous, before_bent.as_ref(), &current);
+            previous = current;
             record.wall_seconds = started.elapsed().as_secs_f64();
         }
         report.results.push(record);
@@ -903,6 +913,27 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
             fits: after.fits - before.fits,
             observations: after.observations - before.observations,
         });
+    }
+}
+
+/// The calls of the engine during the bend integral. `before_bent` was taken
+/// before the Gaussian rate of a bent orbit, whose calls belong to the row.
+fn apply_bend_delta(
+    record: &mut RateRecord,
+    before: &SurfaceSnapshot,
+    before_bent: Option<&SurfaceSnapshot>,
+    after: &SurfaceSnapshot,
+) {
+    let Some(bend) = record.bend.as_mut().filter(|bend| bend.refusal.is_none()) else {
+        return;
+    };
+    let end = before_bent.unwrap_or(after);
+    if let (Some(before), Some(end)) = (before.force_calls, end.force_calls) {
+        bend.evaluations.solver_force_requests = Some(bend.evaluations.forces);
+        bend.evaluations.forces = end - before;
+    }
+    if let Some(before_bent) = before_bent {
+        apply_surface_delta(record, before_bent, after);
     }
 }
 
@@ -1878,6 +1909,47 @@ mod tests {
             assert_eq!(row.ln_kappa, Some(8.0));
             assert!(row.bend.expect("bend").refusal.is_some());
         }
+    }
+
+    #[test]
+    fn engine_calls_are_split_between_the_row_and_the_bend() {
+        let counted = |force_calls| SurfaceSnapshot {
+            force_calls: Some(force_calls),
+            failure: None,
+            gp: None,
+        };
+
+        let mut row = gaussian_row(8.0);
+        row.evaluations.forces = 77;
+        apply_bend(&mut row, Ok(bend_rate(GaussianOrbit::Straight)));
+        let asked = row.bend.as_ref().expect("bend").evaluations.forces;
+        apply_bend_delta(&mut row, &counted(100), None, &counted(30_100));
+        let bend = row.bend.as_ref().expect("bend");
+        assert_eq!(bend.evaluations.forces, 30_000);
+        assert_eq!(bend.evaluations.solver_force_requests, Some(asked));
+        assert_eq!(row.evaluations.forces, 77);
+
+        let mut row = index_refusal();
+        apply_bend(&mut row, Ok(bend_rate(GaussianOrbit::Bent)));
+        let gaussian = row.evaluations.forces;
+        apply_bend_delta(
+            &mut row,
+            &counted(100),
+            Some(&counted(30_100)),
+            &counted(30_500),
+        );
+        let bend = row.bend.as_ref().expect("bend");
+        assert_eq!(bend.evaluations.forces, 30_000);
+        assert_eq!(bend.evaluations.solver_force_requests, Some(900));
+        assert_eq!(row.evaluations.forces, 400);
+        assert_eq!(row.evaluations.solver_force_requests, Some(gaussian));
+
+        let mut row = gaussian_row(8.0);
+        apply_bend(&mut row, Err(SiError::runtime("no path")));
+        apply_bend_delta(&mut row, &counted(100), None, &counted(30_100));
+        let bend = row.bend.expect("bend");
+        assert_eq!(bend.evaluations.forces, 0);
+        assert!(bend.evaluations.solver_force_requests.is_none());
     }
 
     #[test]

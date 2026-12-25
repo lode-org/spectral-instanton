@@ -92,7 +92,24 @@ fn same_file(first: &Path, second: &Path) -> bool {
             )
         })
     };
-    first == second || resolve(first).is_some_and(|path| Some(path) == resolve(second))
+    first == second
+        || resolve(first).is_some_and(|path| Some(path) == resolve(second))
+        || hard_links(first, second)
+}
+
+#[cfg(unix)]
+fn hard_links(first: &Path, second: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: &Path| {
+        let data = std::fs::metadata(path).ok()?;
+        Some((data.dev(), data.ino()))
+    };
+    identity(first).is_some_and(|file| Some(file) == identity(second))
+}
+
+#[cfg(not(unix))]
+fn hard_links(_: &Path, _: &Path) -> bool {
+    false
 }
 
 /// Run one command and write its report. `Ok(false)` means every row was
@@ -119,13 +136,19 @@ fn run(
             .filter(|path| *path != Path::new("-")),
     };
     let orbit_file = config.orbit_file(command);
-    if output.is_some_and(|report| orbit_file.is_some_and(|orbit| same_file(report, orbit))) {
-        return Err(spectral_instanton::SiError::value(
-            "the report and the orbit file need different paths",
-        ));
-    }
+    let different_files = || match (output, orbit_file) {
+        (Some(report), Some(orbit)) if same_file(report, orbit) => {
+            Err(spectral_instanton::SiError::value(
+                "the report and the orbit file need different paths",
+            ))
+        }
+        _ => Ok(()),
+    };
+    different_files()?;
     let report = execute(&config, command)?;
     write_or_print(&report, format, output)?;
+    // A link to a file that did not exist before the report was written shows only now.
+    different_files()?;
     spectral_instanton::write_orbit_file(&config, command, &report)?;
     Ok(report.results.iter().any(|row| row.refusal.is_none()))
 }

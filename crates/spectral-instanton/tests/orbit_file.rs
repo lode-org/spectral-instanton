@@ -65,6 +65,50 @@ fn one_file_cannot_hold_the_report_and_the_orbit() {
         assert!(stderr.contains("different paths"), "{stderr}");
         assert!(!directory.join("orbit.con").exists());
     }
+
+    #[cfg(unix)]
+    {
+        let run = |orbit: &str| {
+            Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+                .current_dir(&directory)
+                .arg("orbit")
+                .arg(manifest().join("examples/config/h-ch4-cbe.toml"))
+                .args(["--output", "report.json", "--orbit-file", orbit])
+                .output()
+                .expect("run spectral-instanton")
+        };
+        std::fs::write(directory.join("report.json"), "earlier").expect("write");
+        std::fs::hard_link(directory.join("report.json"), directory.join("hard.con"))
+            .expect("hard link");
+        let output = run("hard.con");
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(
+            std::fs::read_to_string(directory.join("report.json")).expect("report"),
+            "earlier"
+        );
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+fn a_link_to_the_new_report_does_not_replace_it() {
+    let directory = temporary_directory("spectral-instanton-new-report");
+    std::os::unix::fs::symlink("report.json", directory.join("orbit.con")).expect("link");
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .current_dir(&directory)
+        .arg("orbit")
+        .arg(manifest().join("examples/config/h-ch4-cbe.toml"))
+        .args(["--output", "report.json", "--orbit-file", "orbit.con"])
+        .output()
+        .expect("run spectral-instanton");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("different paths"), "{stderr}");
+    let report = std::fs::read(directory.join("report.json")).expect("report");
+    let report: serde_json::Value = serde_json::from_slice(&report).expect("JSON");
+    assert_eq!(report["results"][0]["status"], "ok");
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 

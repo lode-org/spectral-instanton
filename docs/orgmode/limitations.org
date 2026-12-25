@@ -26,6 +26,14 @@ A fluctuation determinant evaluated once, on one mesh of imaginary-time nodes, h
 
 Treat such a value as uncertified. A change of a few tenths in =ln κ= between two meshes, or a change of sign of the determinant, means the mesh is not resolved.
 
+* The interpolated determinant is checked by an estimate
+With =determinant = "interpolated"= the Hessians of the determinant are interpolated between points of the orbit. =stopping_bar.interpolation= is the change of =ln κ= when the number of points was last doubled. This is an estimate and not a bound.
+
+- A change of the curvature that is narrower than the spacing of the points is not seen. A surface with a switching function or a seam on the path is an example. =determinant = "direct"= samples every time step.
+- The count of negative directions that gates the rate reads the interpolated Hessians too.
+- It was compared with the direct determinant on H + CH4 from 300 K to 60 K and on the =proton= model from 300 K to 50 K. The two values of =ln κ= differed by less than the bar, at most by =1e-5=. No other molecule and no bent orbit was compared.
+- =strictness = "certified"= refuses it.
+
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
 

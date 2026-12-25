@@ -35,6 +35,12 @@
 //! [`GeneralizedNaRate::action_margin`] is the action between them, and a small margin is
 //! refused.
 //!
+//! The expansion has the potentials to second order in the fluctuations.
+//! [`GeneralizedNaRate::anharmonic_change`] estimates what the rest does to the rate, for
+//! example in a well that is flat behind its minimum, and a large change is refused. At low
+//! temperature the rate is also too small because the integral over the time between the
+//! flux operators is taken for a Gaussian, which no field shows.
+//!
 //! The surface has one parameter, so the diabatic states of an asymmetric model
 //! have to cross near `x = 0`. The reference gives a second parameter for a crossing
 //! elsewhere, which is not implemented.
@@ -44,6 +50,7 @@
 //! scattering rate has the energies above the asymptotes, and the exact rate from the
 //! flux-side correlation function has all energies.
 
+mod anharmonic;
 mod bo_instanton;
 mod boundary;
 mod branch;
@@ -82,7 +89,7 @@ pub use branch::{Branch, Flux};
 pub use flux_side::{exact_two_channel_flux_side_rate, ExactFluxSideOptions, ExactFluxSideRate};
 pub use limits::{eyring_tst_rate_zr, golden_rule_analytic_rate_zr, marcus_rate_zr};
 pub use model::{GeneralizedNaModel, ZarotiadisDoubleHarmonic};
-pub use refusal::{GeneralizedNaRefusal, NoRate, Refusal};
+pub use refusal::{GeneralizedNaRefusal, NoRate, Place, Refusal};
 pub use scattering::{
     exact_two_channel_scattering_rate, two_channel_cumulative_reaction_prob, ExactScatteringOptions,
 };
@@ -115,6 +122,9 @@ pub const LARGEST_GAP: f64 = 0.01;
 /// 14 to 17 % too large at this depth, and up to 37 % with other distances of the wells at
 /// a temperature close to the crossover.
 pub const LEAST_DEPTH: f64 = 1.6;
+
+/// Largest magnitude of [`GeneralizedNaRate::anharmonic_change`].
+pub const LARGEST_ANHARMONIC_CHANGE: f64 = 0.2;
 
 /// Options for [`lobatto_generalized_na_rate`].
 #[derive(Debug, Clone)]
@@ -249,6 +259,10 @@ pub struct GeneralizedNaRate {
     /// with `beta = 6`, it is 2 % below the exact rate at a margin of 3.0, 4 % above it at
     /// 2.3 and 13 % above it at 1.7. A margin below [`LEAST_DEPTH`] is refused.
     pub action_margin: f64,
+    /// Estimated relative change of the rate by the parts of the diabatic potentials that
+    /// are not harmonic over the quantum fluctuations of the path. It is not in the rate.
+    /// More than [`LARGEST_ANHARMONIC_CHANGE`] is refused.
+    pub anharmonic_change: f64,
     /// Largest [`BranchPath::residual`].
     pub residual: f64,
     /// Contributions at `x_alpha_star`.
@@ -298,6 +312,8 @@ pub struct GeneralizedNaRate {
 ///   maximum in `tau`, or one that is less than `1.6 hbar` below the path at rest on the
 ///   barrier. This happens where the coupling leaves hardly a barrier, at temperatures
 ///   close to the crossover, and on a grid `xa_grid` that ends before the best position.
+/// - [`GeneralizedNaRefusal::Anharmonic`]: the potentials are not harmonic over the
+///   fluctuations of the path, which would change the rate by more than 20 %.
 /// - [`GeneralizedNaRefusal::NoRate`]: no branch with a rate.
 /// - [`GeneralizedNaRefusal::Mesh`]: 64 elements per panel do not resolve the rate.
 pub fn lobatto_generalized_na_rate(
@@ -331,7 +347,7 @@ pub fn lobatto_generalized_na_rate(
         let surface = Branches::new(&mesh, symmetry, &rules).best(&surfaces, opts.refine_xa)?;
         evaluations += mesh.evaluations();
         if opts.degree == 1 {
-            return report(&system, &mesh.mesh, surface, evaluations, None);
+            return report(&mesh, &rules, surface, evaluations, None);
         }
         let halved = problem(2 * elements);
         let finer = Branches::new(&halved, symmetry, &rules).at(surface.x_alpha);
@@ -342,7 +358,7 @@ pub fn lobatto_generalized_na_rate(
             finer.rate_change(&surface)
         };
         if change <= LARGEST_MESH_ERROR {
-            return report(&system, &halved.mesh, finer, evaluations, Some(change));
+            return report(&halved, &rules, finer, evaluations, Some(change));
         }
         if 4 * elements > MOST_ELEMENTS {
             return Err(GeneralizedNaRefusal::Mesh {
@@ -383,12 +399,13 @@ pub fn rpi_generalized_na_rate(
 
 /// Convert the best surface to the units of the model.
 fn report(
-    system: &Reduced,
-    mesh: &Mesh,
+    problem: &Problem,
+    rules: &Rules,
     surface: Surface,
     evaluations: usize,
     mesh_error: Option<f64>,
 ) -> Result<GeneralizedNaRate, GeneralizedNaRefusal> {
+    let (system, mesh) = (&problem.system, &problem.mesh);
     let x_alpha = surface.x_alpha * system.length;
     if !surface.paths.iter().any(|p| p.rate.is_ok()) {
         return Err(GeneralizedNaRefusal::NoRate {
@@ -416,6 +433,16 @@ fn report(
     if !(rate > 0.0 && flux > 0.0) {
         return Err(GeneralizedNaRefusal::Cancelled { x_alpha });
     }
+    let before = problem.evaluations();
+    let (anharmonic_change, place, x) = anharmonic_change(problem, rules, &surface, rate)?;
+    if !(anharmonic_change.abs() <= LARGEST_ANHARMONIC_CHANGE) {
+        return Err(GeneralizedNaRefusal::Anharmonic {
+            change: anharmonic_change,
+            place,
+            x,
+        });
+    }
+    let evaluations = evaluations + problem.evaluations() - before;
 
     let ln_time = system.time.ln();
     let ln_scale = surface.ln_scale();
@@ -460,6 +487,7 @@ fn report(
         neglected_fraction: surface.share(|p| p.rate.is_err()),
         unknown_fraction: surface.hopping_share(|p| p.rate.is_err() && p.is_unknown()),
         action_margin: depths.fold(f64::INFINITY, f64::min),
+        anharmonic_change,
         residual: residuals.fold(0.0, f64::max),
         paths,
         refused: surface.refused,
@@ -469,6 +497,45 @@ fn report(
         hess_evals: evaluations,
         quad_nodes_per_instanton: mesh.ring_nodes(),
     })
+}
+
+/// Estimated relative change of the `rate` of a surface by the anharmonic part of the
+/// potentials, and where its largest part comes from.
+fn anharmonic_change(
+    problem: &Problem,
+    rules: &Rules,
+    surface: &Surface,
+    rate: f64,
+) -> Result<(f64, Place, f64), SiError> {
+    let steps = problem.mesh.steps();
+    let mut total = 0.0;
+    let mut largest = (0.0, Place::Barrier, 0.0);
+    for own in surface.paths.iter().filter(|p| p.rate.is_ok()) {
+        let Some(path) = &own.path else { continue };
+        let found = problem
+            .anharmonicity(&own.branch, surface.x_alpha, own.sigma, path, rules)
+            .map_err(|reason| SiError::runtime(reason.to_string()))?;
+        let share = surface.sum(|p| match p.rate {
+            Ok(value) if p.branch.flux == own.branch.flux => value,
+            _ => 0.0,
+        });
+        let change = share / rate * found.ln_change.exp_m1();
+        total += change;
+        if change.abs() > largest.0 {
+            // The nodes nearest in time to the projection on a well.
+            let place = match (2 * found.node + steps) / (2 * steps) % 4 {
+                1 => Place::ReactantWell,
+                3 => Place::ProductWell,
+                _ => Place::Barrier,
+            };
+            largest = (
+                change.abs(),
+                place,
+                path[found.node] * problem.system.length,
+            );
+        }
+    }
+    Ok((total, largest.1, largest.2))
 }
 
 /// `exp(ln_value)`, or an error with the logarithm when it is no normal number.

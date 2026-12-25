@@ -1,3 +1,4 @@
+mod anharmonic;
 mod bo_instanton;
 mod boundary;
 mod correlation;

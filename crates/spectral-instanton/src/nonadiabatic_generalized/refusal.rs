@@ -24,6 +24,10 @@ pub enum GeneralizedNaRefusal {
         share: f64,
         x_alpha: f64,
     },
+    /// The quantum fluctuations of the path reach places where the diabatic potentials are
+    /// not harmonic, and the rate would change by about the fraction `change` there. The
+    /// largest part comes from the potential around `x`.
+    Anharmonic { change: f64, place: Place, x: f64 },
     /// The contributions of the branches cancel.
     Cancelled { x_alpha: f64 },
     /// The rate still changes by the fraction `change` when the elements of a panel are
@@ -56,6 +60,12 @@ impl fmt::Display for GeneralizedNaRefusal {
                     100.0 * share
                 )
             }
+            Self::Anharmonic { change, place, x } => write!(
+                f,
+                "{place} is not harmonic over the quantum fluctuations of the path around x = {x:.6e}, \
+                 which changes the rate by about {:+.0} %",
+                100.0 * change
+            ),
             Self::Cancelled { x_alpha } => write!(
                 f,
                 "the contributions of the branches cancel at x_alpha = {x_alpha:.6e}"
@@ -89,6 +99,24 @@ impl From<GeneralizedNaRefusal> for SiError {
             GeneralizedNaRefusal::Invalid(error) => error,
             other => Self::runtime(other.to_string()),
         }
+    }
+}
+
+/// Part of the potentials along a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    ReactantWell,
+    ProductWell,
+    Barrier,
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ReactantWell => "the reactant well",
+            Self::ProductWell => "the product well",
+            Self::Barrier => "the barrier",
+        })
     }
 }
 

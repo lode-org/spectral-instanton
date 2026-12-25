@@ -160,12 +160,32 @@ The search starts from eleven positions between zero and $0.92\,X$ and refines t
 | =neglected_fraction= | Share of $c(0)$ of the paths without a rate                                                                  |
 | =unknown_fraction=   | Share of $c(0)$ of the paths with an unknown part of the rate, among the paths that change the state         |
 | =action_margin=      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier |
+| =anharmonic_change=  | Estimated relative change of the rate by potentials that are not harmonic, see below                         |
 | =paths=, =refused=   | All contributions, and the branches without a value with the reason                                          |
+
+** Potentials that are not harmonic
+The expansion has the potentials only to second order in the fluctuations of the path, so it does not see a well that is flat behind its minimum, or a Morse well. =anharmonic_change= estimates what this does to the rate. It uses the covariance $G_{ij}$ of the nodes and the difference between the potential and its expansion at every node. With the averages $D^{(0)}_i$, $D^{(1)}_i$ and $D^{(3)}_i$ of this difference and of its first and third derivative,
+\[
+\delta \ln c(0) = -\sum_i D^{(0)}_i + \sum_{ij} \left( \tfrac{1}{2} D^{(1)}_i G_{ij} D^{(1)}_j + \tfrac{1}{12} D^{(3)}_i G_{ij}^3 D^{(3)}_j \right) .
+\]
+The averages are over the Gaussian fluctuations, and they include the imaginary time of the node over $\hbar$. They need no derivative of the potentials beyond the second one, so a kink does no harm. Harmonic potentials give zero. For wells with a frequency of 1 at weak coupling, the estimate compares with the exact correlation function like this:
+
+| Wells                                       | $\beta$ | Estimate | Exact |
+|---------------------------------------------+---------+----------+-------|
+| Flat behind the minima, $x_0 = 4$           |       8 |     0.01 |  0.02 |
+| Flat behind the minima, $x_0 = 4$           |      12 |     0.23 |  0.32 |
+| Flat behind the minima, $x_0 = 4$           |      24 |        6 |    27 |
+| Morse, depth 20, $x_0 = 2.5$                |      24 |     0.05 |  0.05 |
+| Morse, depth 8, $x_0 = 2$                   |      24 |     0.16 |  0.11 |
+| $\frac{1}{2} y^2 + 0.1\, y^4$, $x_0 = 2$    |      12 |    -0.33 | -0.33 |
+
+The estimate is good while it is small, and too rough to correct the rate when it is large. The rate therefore stays as it is, and it is refused when the estimate is above 20 %.
 
 ** When there is no rate
 The answer is a =GeneralizedNaRefusal= with the reason.
 
 - =NoMaximum= names the pairs of flux operators whose action has no maximum in $\tau$ clear of the top of the barrier, when they are more than 1 % of the $c(0)$ of all paths that change the state. This happens where the coupling leaves hardly a barrier. The path of a pair then shrinks to the path at rest on the top, and the expansion also counts paths on the other side. A margin below $1.6\,\hbar$ is refused. For the model of the reference this begins at $\Delta = 6.1$ for $\beta = 6$, at 4.7 for $\beta = 5$ and at 1.5 for $\beta = 3$.
+- =Anharmonic= says that =anharmonic_change= is above 20 %. It names the reactant well, the product well or the barrier, whichever has the largest part. For the model of the reference at weak coupling this happens at $\beta = 12$ and not at 10.
 - =Mesh= says that 64 elements per panel do not resolve the rate, which happens at low temperature.
 - =NoRate=, =Cancelled= and =Invalid= are a surface without any path, contributions that cancel, and input outside its range.
 
@@ -186,6 +206,8 @@ The table has the ratio to the exact rate with all energies for the model of the
 At $\beta = 3$ the rate is 9 % above the exact rate at $\Delta = 0.25$, and 14 % at 1 and 1.5.
 
 Close to the crossover temperature the rate is too large by more. With wells at $x_0 = 1.8$, $\beta = 5$ and $\Delta = 10^{-4}$ it is 1.36 times the exact rate, at a margin of 1.6, and at $\beta = 5.5$ it is 1.01 times the exact rate. The [[file:any-coupling-command.org][page of the command]] has a table for other distances of the wells.
+
+At low temperature the rate is too small. The integral over the time between the flux operators is taken for a Gaussian, and the correlation function falls more slowly. At $\beta = 8$ and weak coupling the rate is 0.83 times the exact one for this reason, and no field of the result shows it. The [[file:any-coupling-command.org][page of the command]] has the rates down to $\beta = 12$.
 
 The two exact rates differ at strong coupling. =exact_two_channel_scattering_rate= has only the energies above the asymptotes. The coupling lowers the adiabatic surface behind the wells, and there are bound states below the asymptotes. =exact_two_channel_flux_side_rate= has them too. It is the plateau of the flux-side correlation function (Miller, Schwartz and Tromp, J. Chem. Phys. 79, 4889 (1983), doi:10.1063/1.445581) between hard walls. The energies below the asymptotes are 2 % of the exact rate at $\Delta = 3$, 10 % at 5 and 17 % at 6, and hardly any at $\beta = 3$. The result has the largest change over the plateau as =plateau_error=. This is 0.2 % at weak coupling, 0.7 % at $\Delta = 3$ and 2.3 % at 6, where the bound states tunnel back and forth.
 

@@ -94,6 +94,25 @@ fn a_weak_coupling_gives_a_rate_near_the_exact_one() {
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.2), "{row}");
 }
 
+/// The rate was 0.73 times the exact one here, and nothing in the row said why.
+#[test]
+fn a_cold_well_that_is_not_harmonic_is_refused_by_name() {
+    let change = [("[6.0]", "[8.0, 12.0]"), (COUPLINGS, "[1e-4]")];
+    let report = report(&any_coupling(&well("cold", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!((0.0..0.05).contains(&number(row, "anharmonic_change")));
+    let row = &report["results"][1];
+    assert_eq!(row["status"], "refused");
+    assert_eq!(row["refusal"]["kind"], "anharmonic");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    for part in ["well is not harmonic", "changes the rate by about +"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    assert!(row["anharmonic_change"].is_null());
+    assert!(number(row, "exact_rate_zr") > 0.0);
+}
+
 /// At strong coupling a tenth of the rate has energies below the asymptotes.
 #[test]
 fn the_exact_rate_has_the_energies_below_the_asymptotes_at_strong_coupling() {

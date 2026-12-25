@@ -37,7 +37,8 @@ enum Command {
     ///
     /// Holds from weak to strong coupling while the lower adiabatic surface keeps a clear
     /// barrier, for diabatic states that cross near x = 0, at a temperature that is neither
-    /// close to the crossover nor so low that the zero-point energy of the wells matters.
+    /// close to the crossover nor low. A row is refused when the wells are not harmonic over
+    /// the quantum fluctuations and this changes the rate by more than about 20 %.
     ///
     /// The rate is up to 40 % too large just below the temperature at which it is refused as
     /// too close to the crossover, and too small at low temperature. The reported mesh error

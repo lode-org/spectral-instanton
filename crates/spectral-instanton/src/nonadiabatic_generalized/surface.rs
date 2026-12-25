@@ -43,6 +43,8 @@ pub(super) struct Contribution {
     pub(super) depth: f64,
     /// Distance from the stationary point in standard deviations of the fluctuations.
     pub(super) residual: f64,
+    /// The path, for the branch that it is stationary for.
+    pub(super) path: Option<Vec<f64>>,
 }
 
 impl Contribution {
@@ -327,6 +329,7 @@ impl<'a> Branches<'a> {
                 rate: rate.and_then(|()| value.rate.ok_or(NoRate::NoMaximum)),
                 depth,
                 residual: point.residual,
+                path: (branch == point.branch).then(|| point.ring.path.clone()),
             }),
             Err(reason) => surface.refuse(branch, multiplicity, reason),
         }

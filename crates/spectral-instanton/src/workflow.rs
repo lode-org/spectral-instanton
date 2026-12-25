@@ -479,7 +479,7 @@ fn resolve_oracle_paths(base: &Path, oracle: &mut OracleConfig) {
     }
 }
 
-fn resolve_path(base: &Path, path: &mut PathBuf) {
+pub(crate) fn resolve_path(base: &Path, path: &mut PathBuf) {
     if path.is_relative() {
         *path = base.join(&*path);
     }
@@ -499,14 +499,7 @@ pub fn execute(
     }
     let geometry = read_geometry(&config.system)?;
     validate_config(config, geometry.as_ref())?;
-    let provenance = Provenance {
-        git_sha: option_env!("SPECTRAL_INSTANTON_GIT_SHA")
-            .unwrap_or("unknown")
-            .to_string(),
-        crate_version: env!("CARGO_PKG_VERSION").to_string(),
-        blas: blas_provenance(),
-        thread_policy: crate::THREAD_POLICY.to_string(),
-    };
+    let provenance = provenance();
     let mut report = WorkflowReport {
         schema_version: 1,
         command,
@@ -1169,7 +1162,7 @@ fn row_is_refused(status: &str, refusal_present: bool) -> bool {
     status == "refused" || refusal_present
 }
 
-fn refusal_kind(error: &SiError) -> &'static str {
+pub(crate) fn refusal_kind(error: &SiError) -> &'static str {
     match error {
         SiError::Value(_) => "invalid-input",
         SiError::Index { .. } | SiError::MorseBorder { .. } | SiError::ZeroModes { .. } => {
@@ -1428,7 +1421,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
     String::from_utf8(bytes).map_err(|error| SiError::runtime(format!("CSV UTF-8: {error}")))
 }
 
-fn optional(value: Option<f64>) -> String {
+pub(crate) fn optional(value: Option<f64>) -> String {
     value
         .map(|number| format!("{number:.17e}"))
         .unwrap_or_default()
@@ -1439,12 +1432,15 @@ pub fn write_or_print(
     format: OutputFormat,
     path: Option<&Path>,
 ) -> Result<(), SiError> {
-    let rendered = render(report, format)?;
+    write_text(&render(report, format)?, path)
+}
+
+pub(crate) fn write_text(text: &str, path: Option<&Path>) -> Result<(), SiError> {
     match path {
-        Some(path) => fs::write(path, rendered)
+        Some(path) => fs::write(path, text)
             .map_err(|error| SiError::runtime(format!("write {}: {error}", path.display()))),
         None => {
-            print!("{rendered}");
+            print!("{text}");
             Ok(())
         }
     }
@@ -2083,6 +2079,17 @@ fn read_f64_inline(path: &Path) -> Result<Vec<f64>, SiError> {
         .chunks_exact(8)
         .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk")))
         .collect())
+}
+
+pub(crate) fn provenance() -> Provenance {
+    Provenance {
+        git_sha: option_env!("SPECTRAL_INSTANTON_GIT_SHA")
+            .unwrap_or("unknown")
+            .to_string(),
+        crate_version: env!("CARGO_PKG_VERSION").to_string(),
+        blas: blas_provenance(),
+        thread_policy: crate::THREAD_POLICY.to_string(),
+    }
 }
 
 fn blas_provenance() -> String {

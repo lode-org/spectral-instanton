@@ -1,0 +1,82 @@
+#+TITLE: Golden-rule command
+#+OPTIONS: toc:nil num:nil
+
+=spectral-instanton golden-rule <config.toml>= computes the rate of electron transfer between two states with the instanton of [[file:nonadiabatic.org][the two-panel solver]]. The same report has the exact golden-rule rate of the model and the classical rate of Marcus theory.
+
+* Weak coupling only
+All three rates are of second order in the electronic coupling $\Delta$. They hold when the coupling is so weak that a passage of the crossing point seldom changes the state. At a stronger coupling they are wrong, and the command gives them all the same: it does not check how strong the coupling is. The number of the exact rate is exact within the golden rule, so it does not show this either.
+
+The ratio to the classical rate does not depend on $\Delta$, because every rate is proportional to $\Delta^2$.
+
+* Example
+The configuration =crates/spectral-instanton/examples/config/golden-rule-bath.toml= is the bath of Richardson, J. Chem. Phys. 143, 134116 (2015), doi:10.1063/1.4932362, at 300 K:
+
+#+begin_src toml
+schema_version = 1
+temperatures = [300.0]
+
+[system]
+name = "electron transfer in a 12-mode Debye bath"
+
+[model]
+kind = "spin-boson"
+modes = 12
+reorganization_energy_kcal_mol = 40.0
+driving_force_kcal_mol = 10.0
+cutoff_cm1 = 500.0
+coupling_cm1 = 10.0
+
+[output]
+format = "json"
+#+end_src
+
+The instanton gives 36.3 times the classical rate and the exact golden rule 36.6 times, as in the paper. The paper leaves the coupling open; 10 cm⁻¹ is an arbitrary choice.
+
+* Configuration
+Unknown keys are an error. =temperatures=, =schema_version= and =[output]= are those of the [[file:config.org][other commands]]. =[system]= has the key =name= and no other. =β= uses the Boltzmann constant of CODATA 2018.
+
+** =[model]= with =kind = "spin-boson"=
+| Key                              | Type    | Meaning                                                                                           |
+|----------------------------------+---------+---------------------------------------------------------------------------------------------------|
+| =modes=                          | integer | Number $f$ of bath modes, at least one.                                                           |
+| =reorganization_energy_kcal_mol= | number  | Reorganization energy $\lambda$, positive.                                                        |
+| =driving_force_kcal_mol=         | number  | Driving force $\epsilon$. The product well is lower than the reactant well by it.                 |
+| =cutoff_cm1=                     | number  | Characteristic frequency $\omega_c$ of the bath as a wavenumber, positive.                        |
+| =coupling_cm1=                   | number  | Electronic coupling $\Delta$ as a wavenumber, not zero. It is the same at every geometry.         |
+
+The bath has the Debye spectral density
+\[
+J(\omega) = \frac{\lambda}{2} \frac{\omega \omega_c}{\omega^2 + \omega_c^2}
+\]
+with the modes $\omega_j = \omega_c \tan\frac{(j - 1/2) \pi}{2 f}$, $j = 1, \dots, f$. Each carries the same share of $\lambda$. The number of modes changes the result: with 12, 24 and 48 modes the exact ratio of the example is 36.63, 36.98 and 37.07.
+
+* Report
+The report has =schema_version=, =command=, =validity=, =system=, =model=, =modes=, =provenance= as for the [[file:output.org][other commands]], and =results= with one row for each temperature. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused.
+
+| Field                             | Meaning                                                                                          |
+|-----------------------------------+--------------------------------------------------------------------------------------------------|
+| =temperature_k=                   | The temperature.                                                                                 |
+| =status=                          | =ok=, or =refused= when the solver gives no instanton rate.                                      |
+| =ratio_to_classical=              | Instanton rate over the classical rate.                                                          |
+| =exact_ratio_to_classical=        | Exact golden-rule rate over the classical rate.                                                  |
+| =rate_per_s=, =exact_rate_per_s=  | Both rates in s⁻¹.                                                                               |
+| =classical_rate_per_s=            | Marcus theory, $\frac{\Delta^2}{\hbar} \sqrt{\pi \beta / \lambda}\, e^{-\beta (\lambda - \epsilon)^2 / 4 \lambda}$, in s⁻¹. |
+| =ln_rate=                         | Logarithm of =rate_per_s=.                                                                       |
+| =ln_rate_error=                   | Estimated numerical error of =ln_rate=.                                                          |
+| =action=                          | $S / \hbar$ of the path.                                                                         |
+| =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
+| =newton_steps=                    | Newton iterations for the path.                                                                  |
+| =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian.                                          |
+| =refusal=                         | Null, or the kind and the reason of a missing instanton rate.                                    |
+| =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
+| =wall_seconds=                    | Wall time of the row.                                                                            |
+
+CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=. =git_sha= is last, and there is no wall time.
+
+=ln_rate_error= says how well the instanton equations are solved. It does not contain the error of the instanton itself, which is the distance to the exact rate: 0.9 % in the example.
+
+* The exact rate
+The rate is $\Delta^2$ times the integral of the flux correlation function over real time. It is taken along the line of the stationary imaginary time, where the integrand has no phase to first order. A bath with few modes comes back to its start after some time and has no rate in the strict sense. The integral therefore ends at the first decay, as for the continuous bath. When there is none within half a period of the slowest mode, =exact_refusal= says so.
+
+* Refused temperatures
+The path starts from the crossing point and the time of classical theory. Far below room temperature this start is too far from the path. The example is refused at 120 K and below. The start also fails for a driving force equal to the reorganization energy, where the classical path has no time on the product, and for some larger ones. Such a row keeps the exact and the classical rate.

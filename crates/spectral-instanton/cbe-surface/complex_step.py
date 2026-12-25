@@ -139,8 +139,8 @@ def run(cmd, cwd):
 
 
 def main():
-    pot = Path(sys.argv[1])
-    work = Path(sys.argv[2])
+    # gfortran runs in `work`, so a relative path would start there.
+    pot, work, out = (Path(argument).resolve() for argument in sys.argv[1:4])
     work.mkdir(parents=True, exist_ok=True)
     here = Path(__file__).resolve().parent
     ch = (pot / "ch52008.f").read_text()
@@ -168,7 +168,6 @@ def main():
         ],
         work,
     )
-    out = Path(sys.argv[3])
     out.parent.mkdir(parents=True, exist_ok=True)
     run(
         [

@@ -275,6 +275,9 @@ pub mod units;
 mod potlibc;
 pub use potlibc::PotlibcConfig;
 pub mod workflow;
+pub mod any_coupling_workflow;
+pub mod golden_workflow;
+pub mod spin_boson;
 #[cfg(feature = "conf")]
 pub mod conf;
 

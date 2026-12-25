@@ -28,7 +28,7 @@ use crate::cold::{cold_path, ColdPath, ColdSystem};
 use crate::error::SiError;
 use crate::golden::gauss_legendre;
 use crate::log_domain::softplus;
-use crate::pes::Pes;
+use crate::pes::{CallTally, Pes};
 use crate::spectral::PI;
 use rgmin::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
 use rgsafemath_core::log_sum_exp_certified;
@@ -87,7 +87,9 @@ pub struct DunhamFamily {
     /// A known lower bound on `E - V‡` (a reactant asymptote or well
     /// bottom); it bounds the width of the omitted low-energy range.
     pub energy_floor: Option<f64>,
+    /// Gradient evaluations, those of the skipped orbits too.
     pub forces: u64,
+    /// Hessian-vector products, those of the skipped orbits too.
     pub hvps: u64,
 }
 
@@ -321,12 +323,15 @@ pub fn dunham_family<P: Pes>(
             mid + half * (PI * j as f64 / intervals as f64).cos()
         };
         let beta = lam.exp();
-        let rate = match cold_path(pes, system, beta) {
+        let mut calls = CallTally::new(pes);
+        let rate = match cold_path(&mut calls, system, beta) {
             Ok(rate) => {
                 window = false;
                 rate
             }
             Err(SiError::Index { .. }) if window => {
+                forces += calls.geometries;
+                hvps += calls.products;
                 skipped.push(beta);
                 continue;
             }
@@ -918,6 +923,103 @@ mod tests {
             "{factor:?}"
         );
         assert!(factor.log_g.is_some());
+    }
+
+    /// A Gaussian barrier along `x` with a mode across it that is unstable
+    /// at the saddle and stable on the wider orbits.
+    struct Pinched;
+
+    /// One of the orbits below `β_c` is still unstable across.
+    const PINCH: f64 = 3e-3;
+
+    impl Pes for Pinched {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            assert_eq!((xs.len(), n_dof), (2 * n_geom, 2));
+            let at = |r: &[f64]| (r[0], r[1], (-r[0] * r[0]).exp());
+            crate::pes::PesDeriv {
+                energy: xs
+                    .chunks_exact(2)
+                    .map(at)
+                    .map(|(x, y, e)| e + 0.5 * y * y * (x * x - PINCH))
+                    .collect(),
+                gradient: (deriv >= 1).then(|| {
+                    xs.chunks_exact(2)
+                        .map(at)
+                        .flat_map(|(x, y, e)| [x * y * y - 2.0 * x * e, y * (x * x - PINCH)])
+                        .collect()
+                }),
+                hessian: None,
+            }
+        }
+
+        fn directional(
+            &mut self,
+            r: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let (x, y) = (r[0], r[1]);
+            let e = (-x * x).exp();
+            let xx = (4.0 * x * x - 2.0) * e + y * y;
+            let xy = 2.0 * x * y;
+            let yy = x * x - PINCH;
+            Ok(crate::pes::DirectionalProduct {
+                value: vec![xx * v[0] + xy * v[1], xy * v[0] + yy * v[1]],
+                cubic: vec![
+                    (12.0 * x - 8.0 * x * x * x) * e * v[0] * v[0]
+                        + 4.0 * y * v[0] * v[1]
+                        + 2.0 * x * v[1] * v[1],
+                    2.0 * y * v[0] * v[0] + 4.0 * x * v[0] * v[1],
+                ],
+                quartic: vec![
+                    (16.0 * x * x * x * x - 48.0 * x * x + 12.0) * e * v[0] * v[0] * v[0]
+                        + 6.0 * v[0] * v[1] * v[1],
+                    6.0 * v[0] * v[0] * v[1],
+                ],
+                ops: 40,
+                scale: 12.0,
+            })
+        }
+    }
+
+    fn family_counts_every_call(
+        mut surface: impl Pes,
+        system: &ColdSystem<'_>,
+        beta_max: f64,
+        intervals: usize,
+        skipped: usize,
+    ) {
+        let beta_c = 2.0 * PI / 2.0_f64.sqrt();
+        let mut calls = CallTally::new(&mut surface);
+        let family =
+            dunham_family(&mut calls, system, beta_max * beta_c, intervals).expect("family");
+        assert_eq!(family.skipped.len(), skipped);
+        assert_eq!(family.forces, calls.geometries);
+        assert_eq!(family.hvps, calls.products);
+    }
+
+    #[test]
+    fn the_family_counts_every_call_with_and_without_skipped_orbits() {
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let two = ColdSystem {
+            masses: &[1.0, 1.0],
+            x_ts: &[0.0, 0.0],
+            ..system
+        };
+        family_counts_every_call(Gaussian, &system, 3.0, 12, 0);
+        family_counts_every_call(Gaussian, &system, 1.2, 24, 0);
+        family_counts_every_call(Pinched, &two, 1.2, 24, 1);
     }
 
     #[test]

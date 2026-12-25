@@ -174,6 +174,25 @@ $\kappa_G$ comes from the same solver as every other rate of the command. The tw
 
 The condition for bent stationary points, $9\gamma^2 \ge 16\kappa\lambda$, and the plane integral of the quartic form are those of the soft-doublet section of [[https://arxiv.org/abs/2612.20344][arXiv:2612.20344]].
 
+* A rate integrated over an internal rotation
+In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.
+
+With =[internal_rotation]= in the configuration the =rate= command integrates over the turn (=rotation_integrated_rate= in the library). With $\varphi$ the mean over the orbit of the dihedral angle between the two groups, and every other mode relaxed and Gaussian at fixed $\varphi$,
+
+\[
+\ln\kappa = \ln\kappa_G + \ln\!\int_0^{2\pi/\sigma}\! d\varphi\, e^{-\Delta S(\varphi)} P(\varphi) - \ln\!\int_G .
+\]
+
+$\kappa_G$ is the Gaussian rate of one orbit and $\int_G$ the Gaussian approximation of the integral about that orbit. $P(\varphi)$ is the determinant of the other modes at fixed angle, with the curvature of the angle itself, times the Jacobians of the angle, of the rigid motions and of the imaginary-time phase.
+
+*The period and the symmetry number.* $\sigma$ is the number of equivalent positions in a full turn that differ only by an exchange of identical atoms: 3 for a hydroxyl against a methyl group. The integral covers one period, $2\pi/\sigma$, which holds *one* orbit of the kind that $\kappa_G$ counts. So the integrated =κ= multiplies the same transition-state rate, with the same symmetry number, as the Gaussian one. Do not multiply it by $\sigma$ and do not change the symmetry number of the saddle. When no exchange is found, $\sigma = 1$ and the integral covers the full circle with every orbit on it.
+
+*Limits.* For a stiff turn the integral equals its Gaussian approximation and the Gaussian rate comes back. For a free turn the integral is the classical partition function of the rotor over one period. Both limits, and a hindered turn between them, are tested on a model molecule against the integral of a separable rotor, to 0.3 %.
+
+$\kappa_G$ comes from the cosine solver, and the ratio of the integrals from one ring polymer and one of twice the beads. The turned rings are found by continuation. The angles form a periodic trapezoidal rule that is doubled until =ln κ= settles, and the new angles of each doubling are the nodes of a Gauss--Chebyshev rule in $\cos\sigma\varphi$.
+
+*Which value the command returns.* When the orbit continued from the saddle has index 1, =ln_kappa= is its Gaussian rate and the integrated one is printed beside it. When that orbit is unstable against the turn (index 2) and the one turned by half a period is stable, =ln_kappa= is the integrated rate and =formula= is =rotation-integrated=.
+
 * Stopping
 The default target for the adaptive spectral calculation is =1e-7= in =ln κ=. The orbit receives half of it. The determinant has a separate convergence estimate. Neither estimate bounds model error or the semiclassical approximation. The =stopping_bar= fields of the output record what each part reached. The [[file:limitations.org][limitations]] page says what those numbers do and do not cover.
 

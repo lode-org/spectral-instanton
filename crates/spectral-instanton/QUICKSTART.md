@@ -91,6 +91,7 @@ standard error. The first command prints this report on standard output
         "solver_force_requests": null
       },
       "formula": "gaussian",
+      "internal_rotation": null,
       "ln_kappa": 8.161391858098668,
       "orbit": {
         "cosines": 48,
@@ -131,6 +132,7 @@ standard error. The first command prints this report on standard output
         "solver_force_requests": null
       },
       "formula": "gaussian",
+      "internal_rotation": null,
       "ln_kappa": 17.95865930404458,
       "orbit": {
         "cosines": 96,

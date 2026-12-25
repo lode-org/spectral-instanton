@@ -72,6 +72,14 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - Close to the split the =beads= part grows, because the two rings split at slightly different temperatures. It is about 0.01 at 0.03 K from the split, against 0.001 or less a few kelvin away. Closer than that the row can be refused: on the CBE surface at 57.52 K the Gaussian solver itself does not reach its tolerance.
 - The cubic term lets the bent orbits exist slightly above the split. On the CBE surface this window is about 1e-5 K wide. The integral contains these orbits.
 
+* The rate integrated over an internal rotation
+- One rotation is integrated, and you name its atoms. The program does not look for soft rotations: a small =action_range= tells you that the one you named is soft, and nothing warns you about one that you did not name.
+- Every other mode stays Gaussian at each angle. The =coordinate= part shows how far the result depends on the choice of the angle, which an exact integral does not. It is not a bound on this approximation.
+- Only the bar part =gaussian= is a stopping bar. The other parts are estimates.
+- *Nuclear spin is left out.* A turn by one period exchanges identical nuclei, and the paths that do so have the weight =exchange= in a free turn, times a factor for the nuclear spins. Averaged over the spin states in their high-temperature ratio, that factor is 1/4 for three protons. The integral leaves these paths out, as every rate with a classical symmetry number does. On OH + CH4 =exchange= is about 3e-4 at 300 K, 0.1 at 100 K and 0.6 at 40 K, so there the classical treatment of the rotation is off by up to about 15 % at 40 K. The bar does not contain this.
+- =κ= remains a ratio to the harmonic transition-state rate, with the harmonic partition function of the torsion at the saddle. The product of the two is the rate. The factor =κ= on its own is not a tunnelling correction to a transition-state rate that already treats the torsion as a hindered rotor.
+- A barrier of the turn that is both high and thin, through which the rotor itself tunnels, is refused: at some angle a second mode is unstable. Angles more than =20 ħ= above the lowest action are left out.
+
 * The surrogate orbit loop
 The surrogate loop (=surrogate_orbit=) returns its last orbit together with the true residual it reached. An orbit at the true-residual tolerance has its Morse index counted on the true surface and is refused unless that index is one. An orbit above the tolerance (the loop stalled or ran out of passes) is returned uncertified, so that the caller can finish the solve on the true surface: the H + CH4 scoring route and =si-gpridge-cpmd= do that with =solve_orbit=, which counts the index of the orbit it returns. If you call =surrogate_orbit= yourself, compare the returned residual with the tolerance and finish the solve the same way before scoring.
 

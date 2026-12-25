@@ -72,6 +72,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "solver_force_requests": null
       },
       "formula": "gaussian",
+      "internal_rotation": null,
       "ln_kappa": 8.161391858098668,
       "orbit": {
         "cosines": 48,
@@ -112,6 +113,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "solver_force_requests": null
       },
       "formula": "gaussian",
+      "internal_rotation": null,
       "ln_kappa": 17.95865930404458,
       "orbit": {
         "cosines": 96,

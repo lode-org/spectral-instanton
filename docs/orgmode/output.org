@@ -45,6 +45,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =components=    | object         | The terms that add up to =ln_kappa=.            |
 | =orbit=         | object         | Orbit diagnostics.                              |
 | =bend=          | object or null | The integrated and the Gaussian rate, compared. |
+| =internal_rotation= | object or null | The same for a hindered internal rotation.  |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
 
@@ -53,6 +54,7 @@ Progress messages go to standard error. The report goes to standard output or to
 |-------------------+--------------------------------------------------------------------------------------------------------------------------------------|
 | =gaussian=        | The Gaussian rate of one orbit of Morse index 1.                                                                                     |
 | =bend-integrated= | The rate integrated over the soft bend. The straight orbit has Morse index 3 at this temperature, so it has no Gaussian rate. |
+| =rotation-integrated= | The rate integrated over an internal rotation. The orbit from the saddle has Morse index 2 at this temperature, so it has no Gaussian rate. |
 
 *The returned value jumps where the formula changes.* On the Corchado 2009 (CBE) surface of H + CH4 this is at 57.52 K. The Gaussian rate diverges on both sides of that temperature and the integrated rate does not. Another surface of the reaction does not show the split down to 55 K, see [[file:method.org][the method page]]. Do not join the =ln_kappa= of rows with different formulas into one curve: take =bend.integrated.ln_kappa=, which is on both sides, or stay on one side.
 
@@ -79,6 +81,32 @@ Null when the bend is not integrated (=bend_integral= in [[file:config.org][the 
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                                        |
 
 On a =bend-integrated= row the =orbit= fields describe the bent orbit, =stopping_bar= has only its =total=, and =components= is null, because the integral is not a sum of those terms.
+
+** =internal_rotation=
+Null when the configuration has no =[internal_rotation]= and on a refused row.
+
+| Field                               | Meaning                                                                                                                                                              |
+|-------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =integrated.ln_kappa=               | The rate integrated over the rotation. It is the returned =ln_kappa= of a =rotation-integrated= row.                                                                 |
+| =integrated.bar.total=              | The sum of the parts below.                                                                                                                                          |
+| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to.                                                                                                   |
+| =integrated.bar.beads=              | Estimate: the change when the beads are doubled.                                                                                                                     |
+| =integrated.bar.angle=              | Estimate: the change when the angles are doubled.                                                                                                                    |
+| =integrated.bar.coordinate=         | Estimate: the change when the angle is averaged over the orbit with other weights. It shows part of what the Gaussian treatment of the other modes leaves out.       |
+| =integrated.bar.winding=            | Estimate: the share of the paths that turn once around the circle, for a free turn. The integral leaves them out.                                                    |
+| =gaussian.orbit=                    | =saddle=, or =half-period= for the orbit turned by half a period.                                                                                                    |
+| =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that orbit. It is the returned =ln_kappa= of a =gaussian= row.                                                                                  |
+| =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                             |
+| =integrated_over_gaussian=          | The integrated =κ= divided by the Gaussian =κ=.                                                                                                                      |
+| =saddle_orbit_morse_index=          | 1 where the orbit from the saddle is stable against the rotation and 2 where it is not.                                                                              |
+| =symmetry_number=, =period_degrees= | =σ= and =360/σ=. The integral covers one period, and =κ= is not to be multiplied by =σ=. See [[file:method.org][the method page]].                                   |
+| =action_range=                      | The largest less the smallest action over the period, in units of =ħ=. A value well below 1 means an almost free rotation.                                           |
+| =exchange=                          | The weight of the paths that exchange identical nuclei by one period of a free turn. They are left out, *also of the bar*. See [[file:limitations.org][limitations]]. |
+| =angles=, =beads=                   | The number of angles in one period and the two ring sizes.                                                                                                           |
+| =evaluations=                       | =forces= and =hvps= that the integral asked for. The =evaluations= of the row leave them out.                                                                         |
+| =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                              |
+
+On a =rotation-integrated= row the =orbit= fields describe the orbit turned by half a period, =stopping_bar= has only its =total=, and =components= is null.
 
 ** =stopping_bar=
 All in units of =ln κ=. Each is null on a refused row.
@@ -150,7 +178,15 @@ bend_integrated_ln_kappa, bend_integrated_bar, bend_bar_gaussian,
 bend_bar_beads, bend_bar_radial, bend_bar_angular, bend_bar_cut,
 bend_bar_coordinate, gaussian_orbit, gaussian_ln_kappa, gaussian_bar,
 gaussian_morse_index, straight_orbit_morse_index, soft_eigenvalue,
-bend_refusal
+bend_refusal,
+internal_rotation_ln_kappa, internal_rotation_bar,
+internal_rotation_bar_gaussian, internal_rotation_bar_beads,
+internal_rotation_bar_angle, internal_rotation_bar_coordinate,
+internal_rotation_bar_winding, internal_rotation_gaussian_orbit,
+internal_rotation_gaussian_ln_kappa, internal_rotation_gaussian_bar,
+internal_rotation_saddle_orbit_morse_index,
+internal_rotation_symmetry_number, internal_rotation_action_range,
+internal_rotation_exchange, internal_rotation_refusal
 #+end_src
 
 Null values are empty cells. Computed floating-point values are written in scientific notation with 18 significant digits.

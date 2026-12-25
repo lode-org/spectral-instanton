@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
-    cold_eckart_rate_with_options, cold_ln_kappa_with_options, BendRate, BendSettings, CbePes,
+    cold_eckart_rate_with_options, cold_ln_kappa_with_orbit, BendRate, BendSettings, CbePes,
     CertifyOptions, ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, GaussianOrbit,
-    Pes, RgpotGate, SiError, AMU, KB_DEFAULT,
+    Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError, AMU,
+    KB_DEFAULT,
 };
 
 const HVP_STEP_BOHR: f64 = 5.0e-3;
@@ -72,6 +73,9 @@ pub struct WorkflowConfig {
     /// Default: yes with `kind = "cbe"` and no on every other surface.
     #[serde(default)]
     pub bend_integral: Option<bool>,
+    /// Integrate the rate over a hindered internal rotation. Default: no.
+    #[serde(default)]
+    pub internal_rotation: Option<Rotation>,
     #[serde(default)]
     pub output: Option<OutputConfig>,
 }
@@ -189,6 +193,9 @@ pub struct RateRecord {
     /// The rate integrated over the bend and the Gaussian rate, side by side.
     /// `None` when the bend is not integrated on this surface.
     pub bend: Option<BendSummary>,
+    /// The rate integrated over an internal rotation and the Gaussian rate,
+    /// side by side. `None` when the configuration names no rotation.
+    pub internal_rotation: Option<RotationSummary>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
 }
@@ -201,6 +208,9 @@ pub enum RateFormula {
     Gaussian,
     /// The soft bend is integrated and every other fluctuation is Gaussian.
     BendIntegrated,
+    /// One internal rotation is integrated and every other fluctuation is
+    /// Gaussian.
+    RotationIntegrated,
 }
 
 impl RateFormula {
@@ -208,6 +218,7 @@ impl RateFormula {
         match self {
             Self::Gaussian => "gaussian",
             Self::BendIntegrated => "bend-integrated",
+            Self::RotationIntegrated => "rotation-integrated",
         }
     }
 }
@@ -224,7 +235,7 @@ pub struct BendSummary {
     pub soft_eigenvalue: Option<f64>,
     /// Beads of the two full rings that carry the integral.
     pub beads: Option<[usize; 2]>,
-    pub evaluations: BendEvaluations,
+    pub evaluations: IntegralEvaluations,
     /// Why there is no integrated rate next to a Gaussian one.
     pub refusal: Option<String>,
 }
@@ -257,9 +268,9 @@ pub struct BendGaussian {
     pub morse_index: Option<usize>,
 }
 
-/// Surface calls of the bend integral, which `evaluations` leaves out.
+/// Surface calls of an integral, which `evaluations` leaves out.
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct BendEvaluations {
+pub struct IntegralEvaluations {
     pub forces: u64,
     pub hvps: u64,
 }
@@ -299,7 +310,109 @@ impl BendSummary {
             straight_orbit_morse_index: Some(rate.straight_index),
             soft_eigenvalue: Some(rate.soft_eigenvalue),
             beads: Some(rate.beads),
-            evaluations: BendEvaluations {
+            evaluations: IntegralEvaluations {
+                forces: rate.forces,
+                hvps: rate.hvps,
+            },
+            refusal: None,
+        }
+    }
+}
+
+/// See [`crate::RotationRate`].
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RotationSummary {
+    pub integrated: RotationIntegrated,
+    pub gaussian: RotationGaussian,
+    /// Integrated `κ` over the Gaussian one.
+    pub integrated_over_gaussian: Option<f64>,
+    /// 1 where the orbit continued from the saddle is stable against the
+    /// rotation and 2 where it is not.
+    pub saddle_orbit_morse_index: Option<usize>,
+    /// `σ`. The integral covers one period, `2π/σ`, and `κ` multiplies the
+    /// transition-state rate with its usual symmetry number.
+    pub symmetry_number: Option<usize>,
+    pub period_degrees: Option<f64>,
+    /// Largest less smallest action over the period, in units of `ħ`.
+    pub action_range: Option<f64>,
+    /// Weight of the paths that exchange identical nuclei by one period. They
+    /// are left out, also of the bar.
+    pub exchange: Option<f64>,
+    /// Angles in one period.
+    pub angles: Option<usize>,
+    /// Beads of the two full rings that carry the integral.
+    pub beads: Option<[usize; 2]>,
+    pub evaluations: IntegralEvaluations,
+    /// Why there is no integrated rate next to a Gaussian one.
+    pub refusal: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RotationIntegrated {
+    pub ln_kappa: Option<f64>,
+    pub bar: RotationBarSummary,
+}
+
+/// `gaussian` is a stopping bar and every other part an estimate.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RotationBarSummary {
+    pub total: Option<f64>,
+    pub gaussian: Option<f64>,
+    pub beads: Option<f64>,
+    pub angle: Option<f64>,
+    pub coordinate: Option<f64>,
+    pub winding: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RotationGaussian {
+    /// `saddle`, or `half-period` for the orbit turned by half a period.
+    pub orbit: Option<&'static str>,
+    pub ln_kappa: Option<f64>,
+    pub bar: Option<f64>,
+    pub morse_index: Option<usize>,
+}
+
+impl RotationSummary {
+    fn refused(reason: impl Into<String>) -> Self {
+        Self {
+            refusal: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    fn new(rate: &RotationRate) -> Self {
+        let bar = &rate.bar;
+        Self {
+            integrated: RotationIntegrated {
+                ln_kappa: Some(rate.log_kappa),
+                bar: RotationBarSummary {
+                    total: Some(bar.total()),
+                    gaussian: Some(bar.gaussian),
+                    beads: Some(bar.beads),
+                    angle: Some(bar.angle),
+                    coordinate: Some(bar.coordinate),
+                    winding: Some(bar.winding),
+                },
+            },
+            gaussian: RotationGaussian {
+                orbit: Some(match rate.gaussian_orbit {
+                    RotationOrbit::Saddle => "saddle",
+                    RotationOrbit::HalfPeriod => "half-period",
+                }),
+                ln_kappa: Some(rate.gaussian),
+                bar: Some(rate.gaussian_bar),
+                morse_index: Some(1),
+            },
+            integrated_over_gaussian: Some((rate.log_kappa - rate.gaussian).exp()),
+            saddle_orbit_morse_index: Some(rate.saddle_orbit_index),
+            symmetry_number: Some(rate.symmetry),
+            period_degrees: Some(360.0 / rate.symmetry as f64),
+            action_range: Some(rate.action_range),
+            exchange: Some(rate.exchange),
+            angles: Some(rate.angles),
+            beads: Some(rate.beads),
+            evaluations: IntegralEvaluations {
                 forces: rate.forces,
                 hvps: rate.hvps,
             },
@@ -525,6 +638,7 @@ pub fn execute(
                             ..OrbitSummary::default()
                         },
                         bend: None,
+                        internal_rotation: None,
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                     },
@@ -662,6 +776,20 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
             "bend_integral needs a molecule on a cbe or rgpot surface",
         ));
     }
+    if config.internal_rotation.is_some() {
+        if !matches!(config.pes, PesConfig::Cbe { .. } | PesConfig::Rgpot { .. })
+            || !config.system.molecule
+        {
+            return Err(SiError::value(
+                "internal_rotation needs a molecule on a cbe or rgpot surface",
+            ));
+        }
+        if integrates_bend(config) {
+            return Err(SiError::value(
+                "internal_rotation and bend_integral cannot be combined: set bend_integral = false",
+            ));
+        }
+    }
     if analytic {
         if config.system.geometry.is_some()
             || config.system.masses_amu.is_some()
@@ -758,22 +886,20 @@ fn run_generic_monitored<P: Pes>(
             molecule: config.system.molecule,
             periodic: false,
         };
-        let result = cold_ln_kappa_with_options(
+        let effective = effective_temperature(config, temperature);
+        let mut orbit = None;
+        let result = cold_ln_kappa_with_orbit(
             pes,
             &system,
-            1.0 / (KB_DEFAULT * effective_temperature(config, temperature)),
-            ColdOptions {
-                minimum_cosines: 3,
-                grid_map: ColdGridMap::KineticMoments,
-                determinant: crate::cold::ColdDeterminant::UniformStormer,
-                certify: CertifyOptions {
-                    strict: config.strictness == Strictness::Certified,
-                    jacobi_flow: false,
-                },
-                fluctuation: ColdFluctuation::Shooting,
-                estimate: Default::default(),
-                principal_axes: false,
-                ..ColdOptions::default()
+            1.0 / (KB_DEFAULT * effective),
+            cold_options(config),
+            |coeff, k_count, map| {
+                orbit = Some(crate::rotation::OrbitCosines {
+                    coeff: coeff.to_vec(),
+                    k_count,
+                    map,
+                });
+                Ok(())
             },
         );
         let current = monitor(pes);
@@ -786,13 +912,9 @@ fn run_generic_monitored<P: Pes>(
         };
         apply_surface_delta(&mut record, &previous, &current);
         previous = current;
-        if !failed && integrates_bend(config) && takes_bend(&record) {
-            let mut rate = crate::bend_integrated_rate(
-                pes,
-                &system,
-                effective_temperature(config, temperature),
-                &BendSettings::default(),
-            );
+        if !failed && integrates_bend(config) && takes_integral(&record) {
+            let mut rate =
+                crate::bend_integrated_rate(pes, &system, effective, &BendSettings::default());
             previous = monitor(pes);
             if let Some(reason) = previous.failure.as_deref() {
                 rate = Err(SiError::runtime(reason));
@@ -800,7 +922,46 @@ fn run_generic_monitored<P: Pes>(
             apply_bend(&mut record, rate);
             record.wall_seconds = started.elapsed().as_secs_f64();
         }
+        if let (Some(rotation), Some(orbit), false, true) = (
+            &config.internal_rotation,
+            &orbit,
+            failed,
+            takes_integral(&record),
+        ) {
+            let mut rate = crate::rotation::integrate_over_rotation(
+                pes,
+                &system,
+                effective,
+                rotation,
+                &RotationSettings::default(),
+                orbit,
+                record.ln_kappa.zip(record.stopping_bar.total),
+                cold_options(config),
+            );
+            previous = monitor(pes);
+            if let Some(reason) = previous.failure.as_deref() {
+                rate = Err(SiError::runtime(reason));
+            }
+            apply_rotation(&mut record, rate);
+            record.wall_seconds = started.elapsed().as_secs_f64();
+        }
         report.results.push(record);
+    }
+}
+
+fn cold_options(config: &WorkflowConfig) -> ColdOptions<'static> {
+    ColdOptions {
+        minimum_cosines: 3,
+        grid_map: ColdGridMap::KineticMoments,
+        determinant: crate::cold::ColdDeterminant::UniformStormer,
+        certify: CertifyOptions {
+            strict: config.strictness == Strictness::Certified,
+            jacobi_flow: false,
+        },
+        fluctuation: ColdFluctuation::Shooting,
+        estimate: Default::default(),
+        principal_axes: false,
+        ..ColdOptions::default()
     }
 }
 
@@ -810,9 +971,9 @@ fn integrates_bend(config: &WorkflowConfig) -> bool {
         .unwrap_or(matches!(config.pes, PesConfig::Cbe { .. }))
 }
 
-/// The bend is integrated next to a rate, and in place of one when the orbit
-/// has more than one negative mode.
-fn takes_bend(record: &RateRecord) -> bool {
+/// A soft mode is integrated next to a rate, and in place of one when the
+/// orbit has more than one negative mode.
+fn takes_integral(record: &RateRecord) -> bool {
     record
         .refusal
         .as_ref()
@@ -884,6 +1045,40 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
     record.bend = Some(bend);
 }
 
+/// Put the rate integrated over the rotation beside the Gaussian one of the
+/// row. A row that was refused because the orbit from the saddle has index 2
+/// returns the integrated rate.
+fn apply_rotation(record: &mut RateRecord, rate: Result<RotationRate, SiError>) {
+    let rate = match (rate, record.refusal.as_mut()) {
+        (Ok(rate), _) => rate,
+        (Err(error), None) => {
+            record.internal_rotation = Some(RotationSummary::refused(error.to_string()));
+            return;
+        }
+        (Err(error), Some(refusal)) => {
+            refusal.reason = format!(
+                "{}; the rate integrated over the rotation was refused too: {error}",
+                refusal.reason
+            );
+            return;
+        }
+    };
+    if let Some(solved) = &rate.turned {
+        let turned = record_from_cold(record.temperature_k, (**solved).clone(), Instant::now());
+        *record = RateRecord {
+            formula: Some(RateFormula::RotationIntegrated),
+            ln_kappa: Some(rate.log_kappa),
+            stopping_bar: StoppingBar {
+                total: Some(rate.bar.total()),
+                ..StoppingBar::default()
+            },
+            components: RateComponents::default(),
+            ..turned
+        };
+    }
+    record.internal_rotation = Some(RotationSummary::new(&rate));
+}
+
 fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after: &SurfaceSnapshot) {
     // A refused row keeps its refusal and does not take this interval's call delta.
     if row_is_refused(record.status, record.refusal.is_some()) {
@@ -943,6 +1138,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             morse_index: Some(rate.index_one_count),
         },
         bend: None,
+        internal_rotation: None,
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
@@ -959,6 +1155,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         components: RateComponents::default(),
         orbit: OrbitSummary::default(),
         bend: None,
+        internal_rotation: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
             reason: error.to_string(),
@@ -1024,7 +1221,7 @@ fn blank_refused_measurements(value: &mut serde_json::Value) {
         if !row_is_refused(status, refusal_present) {
             continue;
         }
-        for key in ["ln_kappa", "formula", "bend"] {
+        for key in ["ln_kappa", "formula", "bend", "internal_rotation"] {
             if let Some(slot) = row.get_mut(key) {
                 *slot = serde_json::Value::Null;
             }
@@ -1109,6 +1306,21 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
             "straight_orbit_morse_index",
             "soft_eigenvalue",
             "bend_refusal",
+            "internal_rotation_ln_kappa",
+            "internal_rotation_bar",
+            "internal_rotation_bar_gaussian",
+            "internal_rotation_bar_beads",
+            "internal_rotation_bar_angle",
+            "internal_rotation_bar_coordinate",
+            "internal_rotation_bar_winding",
+            "internal_rotation_gaussian_orbit",
+            "internal_rotation_gaussian_ln_kappa",
+            "internal_rotation_gaussian_bar",
+            "internal_rotation_saddle_orbit_morse_index",
+            "internal_rotation_symmetry_number",
+            "internal_rotation_action_range",
+            "internal_rotation_exchange",
+            "internal_rotation_refusal",
         ])
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
     for row in &report.results {
@@ -1117,6 +1329,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
         let gp = row.evaluations.gpridge;
         let bend = row.bend.clone().unwrap_or_default();
         let (integrated, gaussian) = (&bend.integrated, &bend.gaussian);
+        let turn = row.internal_rotation.clone().unwrap_or_default();
         let count = |value: Option<usize>| {
             publish_cell(refused, value.map(|n| n.to_string()).unwrap_or_default())
         };
@@ -1224,6 +1437,24 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 count(bend.straight_orbit_morse_index),
                 number(bend.soft_eigenvalue),
                 publish_cell(refused, bend.refusal.clone().unwrap_or_default()),
+                number(turn.integrated.ln_kappa),
+                number(turn.integrated.bar.total),
+                number(turn.integrated.bar.gaussian),
+                number(turn.integrated.bar.beads),
+                number(turn.integrated.bar.angle),
+                number(turn.integrated.bar.coordinate),
+                number(turn.integrated.bar.winding),
+                publish_cell(
+                    refused,
+                    turn.gaussian.orbit.map(str::to_string).unwrap_or_default(),
+                ),
+                number(turn.gaussian.ln_kappa),
+                number(turn.gaussian.bar),
+                count(turn.saddle_orbit_morse_index),
+                count(turn.symmetry_number),
+                number(turn.action_range),
+                number(turn.exchange),
+                publish_cell(refused, turn.refusal.clone().unwrap_or_default()),
             ])
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
     }
@@ -1880,10 +2111,130 @@ mod tests {
         }
     }
 
+    fn rotation_rate(orbit: RotationOrbit) -> RotationRate {
+        let turned = (orbit == RotationOrbit::HalfPeriod).then(|| {
+            let masses = crate::coupled_masses();
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &[0.0, 0.0],
+                e_ts: 0.0,
+                molecule: false,
+                periodic: false,
+            };
+            let beta = 1.0 / (KB_DEFAULT * 150.0);
+            let mut well = crate::CoupledWell::new(1.0);
+            let options = ColdOptions::default();
+            Box::new(
+                crate::cold_ln_kappa_with_options(&mut well, &system, beta, options)
+                    .expect("proton rate"),
+            )
+        });
+        RotationRate {
+            log_kappa: 5.0,
+            bar: crate::RotationBar {
+                gaussian: 0.25,
+                beads: 0.5,
+                angle: 0.0,
+                coordinate: 1.0,
+                winding: 0.0,
+            },
+            gaussian: 8.0,
+            gaussian_bar: 0.25,
+            gaussian_orbit: orbit,
+            saddle_orbit_index: if turned.is_some() { 2 } else { 1 },
+            turned,
+            symmetry: 3,
+            action_range: 0.02,
+            exchange: 1e-3,
+            angles: 4,
+            beads: [32, 64],
+            forces: 1000,
+            hvps: 5000,
+        }
+    }
+
+    #[test]
+    fn a_rate_integrated_over_a_rotation_stands_beside_the_gaussian_one() {
+        let mut row = gaussian_row(8.0);
+        apply_rotation(&mut row, Ok(rotation_rate(RotationOrbit::Saddle)));
+        assert_eq!(row.ln_kappa, Some(8.0));
+        assert_eq!(row.formula, Some(RateFormula::Gaussian));
+        let turn = row.internal_rotation.as_ref().expect("rotation");
+        assert_eq!(turn.integrated.ln_kappa, Some(5.0));
+        assert_eq!(turn.integrated.bar.total, Some(1.75));
+        assert_eq!(turn.integrated_over_gaussian, Some((-3.0_f64).exp()));
+        assert_eq!(turn.period_degrees, Some(120.0));
+        let csv = render(&report_of(row), OutputFormat::Csv).expect("csv");
+        let mut reader = csv::Reader::from_reader(csv.as_bytes());
+        let headers = reader.headers().expect("header").clone();
+        let record = reader.records().next().expect("row").expect("record");
+        for (key, value) in [
+            ("internal_rotation_ln_kappa", "5.00000000000000000e0"),
+            ("internal_rotation_bar", "1.75000000000000000e0"),
+            ("internal_rotation_gaussian_orbit", "saddle"),
+            (
+                "internal_rotation_gaussian_ln_kappa",
+                "8.00000000000000000e0",
+            ),
+            ("internal_rotation_symmetry_number", "3"),
+            ("internal_rotation_refusal", ""),
+        ] {
+            let index = headers.iter().position(|name| name == key).expect(key);
+            assert_eq!(record.get(index), Some(value), "{key}");
+        }
+
+        let mut row = gaussian_row(8.0);
+        apply_rotation(&mut row, Err(SiError::runtime("no path")));
+        assert_eq!(row.ln_kappa, Some(8.0));
+        let turn = row.internal_rotation.expect("rotation");
+        assert!(turn.refusal.is_some() && turn.integrated.ln_kappa.is_none());
+    }
+
+    #[test]
+    fn an_orbit_unstable_against_the_rotation_returns_the_integrated_rate() {
+        let mut row = index_refusal();
+        apply_rotation(&mut row, Ok(rotation_rate(RotationOrbit::HalfPeriod)));
+        assert_eq!(row.status, "ok");
+        assert!(row.refusal.is_none());
+        assert_eq!(row.formula, Some(RateFormula::RotationIntegrated));
+        assert_eq!(row.ln_kappa, Some(5.0));
+        assert_eq!(row.stopping_bar.total, Some(1.75));
+        assert!(row.components.action.is_none() && row.evaluations.hvps > 0);
+        let turn = row.internal_rotation.as_ref().expect("rotation");
+        assert_eq!(turn.gaussian.orbit, Some("half-period"));
+        assert_eq!(turn.saddle_orbit_morse_index, Some(2));
+
+        let mut row = index_refusal();
+        apply_rotation(&mut row, Err(SiError::runtime("no path")));
+        assert_eq!(row.status, "refused");
+        let reason = &row.refusal.as_ref().expect("refusal").reason;
+        assert!(reason.contains("index 3") && reason.contains("no path"));
+    }
+
+    #[test]
+    fn a_rotation_is_refused_where_it_cannot_be_integrated() {
+        let turn = "[internal_rotation]\naxis = [0, 1]\nrotor = [2]\nframe = [3]\n";
+        for (text, reason) in [
+            (
+                "temperatures = [150.0]\n[system]\nname = \"p\"\n[pes]\nkind = \"proton\"\n",
+                "needs a molecule",
+            ),
+            (
+                "temperatures = [150.0]\n[system]\nname = \"c\"\nmolecule = true\n\
+                 [pes]\nkind = \"cbe\"\nlibrary = \"libcbe.so\"\n",
+                "cannot be combined",
+            ),
+        ] {
+            let config: WorkflowConfig = toml::from_str(&format!("{text}{turn}")).expect("config");
+            let error = validate_config(&config, None).expect_err("refused");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
     #[test]
     fn a_row_refused_for_its_index_returns_the_integrated_rate() {
         let mut row = index_refusal();
-        assert!(takes_bend(&row));
+        assert!(takes_integral(&row));
         apply_bend(&mut row, Ok(bend_rate(GaussianOrbit::Bent)));
         assert_eq!(row.status, "ok");
         assert_eq!(row.formula, Some(RateFormula::BendIntegrated));
@@ -1917,7 +2268,7 @@ mod tests {
         assert!(row.ln_kappa.is_none());
         let reason = &row.refusal.as_ref().expect("refusal").reason;
         assert!(reason.contains("index 3") && reason.contains("no path"));
-        assert!(!takes_bend(&refused(
+        assert!(!takes_integral(&refused(
             50.0,
             SiError::runtime("other"),
             Instant::now()
@@ -1976,6 +2327,7 @@ mod tests {
             components: RateComponents::default(),
             orbit: OrbitSummary::default(),
             bend: None,
+            internal_rotation: None,
             refusal: None,
             wall_seconds: 0.0,
         };
@@ -2079,11 +2431,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,,,,,,,,,,,,,,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -2152,6 +2504,7 @@ mod tests {
                 },
                 ..BendSummary::default()
             }),
+            internal_rotation: Some(RotationSummary::default()),
             refusal,
             wall_seconds: 0.0,
         }

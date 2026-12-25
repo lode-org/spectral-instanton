@@ -107,6 +107,10 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
   beside it under `bend`. The Corchado 2009 (CBE) surface of H + CH4 gives
   such rows below 57.52 K; another surface of this reaction does not show the
   split down to 55 K. The value jumps where the formula changes.
+- `[internal_rotation]` in the configuration integrates the rate over a
+  hindered rotation of one part of the molecule and prints it under
+  `internal_rotation` beside the Gaussian rate. For OH + CH4 it lowers `κ`
+  by a factor of 4.3 at 300 K and 3.4 at 60 K.
 
 ## Documentation
 

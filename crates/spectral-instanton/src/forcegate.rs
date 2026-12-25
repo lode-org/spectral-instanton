@@ -26,6 +26,33 @@ use rgpot_core::tensor::{
 };
 use rgpot_core::types::{rgpot_force_input_t, rgpot_force_out_t};
 
+/// Largest difference of a mixed second derivative and its transpose that counts as noise,
+/// by the largest entry. Differences of converged gradients stay below 0.001, and a gradient
+/// of another electronic state gives about 1.
+const LARGEST_ASYMMETRY: f64 = 0.05;
+
+/// Steps of [`RgpotGate::checked_hessian`] after the first one, by that one.
+const OTHER_STEPS: [f64; 3] = [0.9, 1.1, 0.8];
+
+/// Columns that are the likely origin of an asymmetry above [`LARGEST_ASYMMETRY`]: those
+/// with at least half of the largest total difference from their row.
+fn asymmetric_columns(hess: &[f64], d: usize) -> Vec<usize> {
+    let largest = hess.iter().fold(0.0_f64, |most, h| most.max(h.abs()));
+    let apart = |row: usize, column: usize| (hess[row * d + column] - hess[column * d + row]).abs();
+    let entries = (0..d).flat_map(|row| (0..row).map(move |column| (row, column)));
+    if !entries
+        .into_iter()
+        .any(|(row, column)| apart(row, column) > LARGEST_ASYMMETRY * largest)
+    {
+        return Vec::new();
+    }
+    let totals: Vec<f64> = (0..d)
+        .map(|column| (0..d).map(|row| apart(row, column)).sum())
+        .collect();
+    let most = totals.iter().fold(0.0_f64, |most, &total| most.max(total));
+    (0..d).filter(|&c| totals[c] >= 0.5 * most).collect()
+}
+
 struct Hook<F> {
     eval: F,
     n_dof: usize,
@@ -325,16 +352,66 @@ where
         let d = x.len();
         let mut hess = vec![0.0; d * d];
         for column in 0..d {
-            let mut plus = x.to_vec();
-            let mut minus = x.to_vec();
-            plus[column] += step;
-            minus[column] -= step;
-            let (_, gp) = self.one(&plus)?;
-            let (_, gm) = self.one(&minus)?;
-            for row in 0..d {
-                hess[row * d + column] = (gp[row] - gm[row]) / (2.0 * step);
+            self.difference_column(x, step, column, &mut hess)?;
+        }
+        self.symmetric_hessian(d, hess)
+    }
+
+    /// [`Self::central_hessian`] of an engine whose self-consistent field can settle on
+    /// another electronic state at some geometries. One gradient of another state shows as
+    /// a column that does not equal its row. Such columns are taken again with other steps,
+    /// and a matrix that stays asymmetric is refused.
+    pub fn checked_hessian(&mut self, x: &[f64], step: f64) -> Result<Vec<f64>, SiError> {
+        if self.hessian.is_some() || !(step.is_finite() && step > 0.0) {
+            return self.central_hessian(x, step);
+        }
+        let d = x.len();
+        let mut hess = vec![0.0; d * d];
+        for column in 0..d {
+            self.difference_column(x, step, column, &mut hess)?;
+        }
+        for factor in OTHER_STEPS {
+            let suspects = asymmetric_columns(&hess, d);
+            if suspects.is_empty() {
+                break;
+            }
+            for column in suspects {
+                self.difference_column(x, factor * step, column, &mut hess)?;
             }
         }
+        if asymmetric_columns(&hess, d).is_empty() {
+            return self.symmetric_hessian(d, hess);
+        }
+        Err(SiError::runtime(format!(
+            "the gradients of the engine near one geometry do not belong to one smooth surface: the second derivatives of two coordinates depend on their order by more than {:.0} % of the largest one, with {} different steps. Either the self-consistent field settles on another electronic state at some geometries, or the forces are not the derivatives of the energy. Another convergence tolerance or another start of the self-consistent field in the settings of the engine can help",
+            100.0 * LARGEST_ASYMMETRY,
+            1 + OTHER_STEPS.len(),
+        )))
+    }
+
+    /// Column `column` of the Hessian from the gradients at `x` plus and minus `step`.
+    fn difference_column(
+        &mut self,
+        x: &[f64],
+        step: f64,
+        column: usize,
+        hess: &mut [f64],
+    ) -> Result<(), SiError> {
+        let d = x.len();
+        let mut plus = x.to_vec();
+        let mut minus = x.to_vec();
+        plus[column] += step;
+        minus[column] -= step;
+        let (_, gp) = self.one(&plus)?;
+        let (_, gm) = self.one(&minus)?;
+        for row in 0..d {
+            hess[row * d + column] = (gp[row] - gm[row]) / (2.0 * step);
+        }
+        Ok(())
+    }
+
+    /// The mean of `hess` and its transpose, counted as one Hessian.
+    fn symmetric_hessian(&mut self, d: usize, mut hess: Vec<f64>) -> Result<Vec<f64>, SiError> {
         for row in 0..d {
             for column in (row + 1)..d {
                 let mean = 0.5 * (hess[row * d + column] + hess[column * d + row]);
@@ -617,6 +694,58 @@ mod tests {
         assert_eq!(hessian, vec![0.0]);
         assert!(calls.load(Ordering::Relaxed) >= 2);
         assert_eq!(gate.hessians(), 1);
+    }
+
+    /// Gradient of a quadratic form that is wrong where `wrong` says so.
+    fn jumping(
+        wrong: impl Fn(&[f64]) -> bool,
+    ) -> impl FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        move |x: &[f64]| {
+            let jump = if wrong(x) { 0.2 } else { 0.0 };
+            let gradient = vec![
+                2.0 * x[0] + 0.5 * x[1] + jump,
+                0.5 * x[0] + x[1] - 0.3 * x[2] - 0.7 * jump,
+                3.0 * x[2] - 0.3 * x[1] + 0.1 * jump,
+            ];
+            Ok((0.0, gradient))
+        }
+    }
+
+    const FORM: [f64; 9] = [2.0, 0.5, 0.0, 0.5, 1.0, -0.3, 0.0, -0.3, 3.0];
+
+    #[test]
+    fn a_checked_hessian_survives_one_gradient_of_another_state() {
+        let step = 5.0e-3;
+        for column in 0..3 {
+            let wrong = move |x: &[f64]| x[column] == step;
+            let raw = RgpotGate::new(jumping(wrong))
+                .central_hessian(&[0.0; 3], step)
+                .unwrap();
+            assert!(raw.iter().zip(FORM).any(|(a, b)| (a - b).abs() > 1.0));
+            let mut gate = RgpotGate::new(jumping(wrong));
+            let checked = gate.checked_hessian(&[0.0; 3], step).unwrap();
+            assert!(checked.iter().zip(FORM).all(|(a, b)| (a - b).abs() < 1e-10));
+            assert_eq!(gate.hessians(), 1);
+            assert!(gate.calls() <= 12);
+        }
+    }
+
+    #[test]
+    fn a_checked_hessian_without_a_jump_costs_nothing_more() {
+        let mut gate = RgpotGate::new(jumping(|_| false));
+        let checked = gate.checked_hessian(&[0.0; 3], 5.0e-3).unwrap();
+        let mut plain = RgpotGate::new(jumping(|_| false));
+        assert_eq!(checked, plain.central_hessian(&[0.0; 3], 5.0e-3).unwrap());
+        assert_eq!(gate.calls(), 6);
+        assert_eq!(plain.calls(), 6);
+    }
+
+    #[test]
+    fn a_checked_hessian_on_a_step_between_two_states_is_refused() {
+        let mut gate = RgpotGate::new(jumping(|x| x[0] > 1.0e-3));
+        let error = gate.checked_hessian(&[0.0; 3], 5.0e-3).unwrap_err();
+        assert!(error.to_string().contains("another electronic state"));
+        assert_eq!(gate.hessians(), 0);
     }
 
     #[test]

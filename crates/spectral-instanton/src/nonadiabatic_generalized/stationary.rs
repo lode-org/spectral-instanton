@@ -45,6 +45,10 @@ const LONGEST_MOVE: f64 = 0.1;
 /// Below this decrease of the action the rounding error decides a comparison.
 const RESOLVED_DECREASE: f64 = 1e-9;
 
+/// Smallest part of an electronic amplitude that is taken from a difference of actions. The
+/// rounding error of the difference is about `1e-14`.
+const RESOLVED_PART: f64 = 1e-6;
+
 /// Newton decrement at which a path at rest with an indefinite Hessian is taken
 /// for a ridge between two valleys. A path that starts on the ridge by symmetry
 /// would leave it only through rounding errors, to either side.
@@ -109,19 +113,31 @@ impl Problem<'_> {
         Ring::new(&self.system, &self.mesh, branch, sigma, path)
     }
 
-    /// Part of the electronic amplitude that visits the other diabatic state, for a path
-    /// with the same state at all vertices.
+    /// Part of the electronic amplitude of `branch` on the path of `point` that visits the
+    /// other diabatic state, for a branch with the same state at all vertices.
     ///
     /// Every term of the amplitude in powers of the coupling is positive, and the first
-    /// one stays on this state.
-    pub(super) fn excursions(&self, point: &Stationary) -> Result<f64, Refusal> {
-        let mut uncoupled = self.system;
-        uncoupled.coupling = 0.0;
-        let ring = &point.ring;
-        self.ring_evaluations.set(self.ring_evaluations.get() + 1);
-        let path = ring.path.clone();
-        let alone = Ring::new(&uncoupled, &self.mesh, &point.branch, ring.sigma, path)?;
-        Ok(-(ring.action - alone.action).exp_m1())
+    /// one stays on this state. The difference to it is lost in the rounding error at a
+    /// small coupling. A larger coupling gives the part there, which is proportional to
+    /// the square of the coupling with a relative error of the part itself.
+    pub(super) fn excursions(&self, branch: &Branch, point: &Stationary) -> Result<f64, Refusal> {
+        let action = |coupling: f64| {
+            let mut system = self.system;
+            system.coupling = coupling;
+            self.ring_evaluations.set(self.ring_evaluations.get() + 1);
+            let path = point.ring.path.clone();
+            Ring::new(&system, &self.mesh, branch, point.ring.sigma, path).map(|ring| ring.action)
+        };
+        let alone = action(0.0)?;
+        let mut larger = 1.0_f64;
+        while larger.is_finite() {
+            let part = -(action(larger * self.system.coupling)? - alone).exp_m1();
+            if part >= RESOLVED_PART {
+                return Ok(part / larger / larger);
+            }
+            larger *= 10.0;
+        }
+        Err(Refusal::NoAmplitude)
     }
 
     /// Straight lines between the vertices.

@@ -726,6 +726,16 @@ fn curve_point<P: Pes>(
     })
 }
 
+/// The fixed-energy corrector was not tried on interpolated Hessians.
+fn refuse_interpolated(options: &ColdOptions<'_>) -> Result<(), SiError> {
+    if options.curvature == super::ColdCurvature::Interpolated {
+        return Err(SiError::value(
+            "a fixed-energy orbit needs surface or carried curvature",
+        ));
+    }
+    Ok(())
+}
+
 /// The periodic orbit of energy `energy` (relative to `V‡`) on the cold
 /// branch, with its period solved for.
 ///
@@ -745,6 +755,7 @@ pub fn jacobi_orbit<P: Pes>(
     if options.fluctuation == ColdFluctuation::DtnPanels {
         return Err(SiError::dtn(DtnRefusal::JacobiCurve));
     }
+    refuse_interpolated(&options)?;
     let d = check_system(system)?;
     if !(energy.is_finite() && energy < 0.0) {
         return Err(SiError::value(
@@ -796,9 +807,10 @@ pub fn jacobi_orbit<P: Pes>(
                 system.masses,
                 system.molecule,
             ),
-            super::ColdCurvature::Surface => None,
+            super::ColdCurvature::Surface | super::ColdCurvature::Interpolated => None,
         },
         stale: false,
+        interpolation: None,
         shorten_overshoot: false,
         trace: None,
     };
@@ -824,6 +836,7 @@ pub fn jacobi_orbit<P: Pes>(
             slope_rung: options.slope_rung,
             strict: options.certify.strict,
             stop: MarchStop::Energy { energy, previous },
+            residual_cap: f64::INFINITY,
         };
         let handoff = match march_to(&mut machine, point, tangent, radius, quadratic, plan)? {
             MarchEnd::Handoff(handoff) => handoff,
@@ -897,6 +910,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
     if options.fluctuation == ColdFluctuation::DtnPanels {
         return Err(SiError::dtn(DtnRefusal::JacobiCurve));
     }
+    refuse_interpolated(&options)?;
     let d = check_system(system)?;
     if !(beta.is_finite() && beta > 0.0) {
         return Err(SiError::value("beta must be finite and positive"));
@@ -956,9 +970,10 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
                     system.masses,
                     system.molecule,
                 ),
-                super::ColdCurvature::Surface => None,
+                super::ColdCurvature::Surface | super::ColdCurvature::Interpolated => None,
             },
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -975,6 +990,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             slope_rung: options.slope_rung,
             strict: options.certify.strict,
             stop: MarchStop::BeforeTerminal,
+            residual_cap: f64::INFINITY,
         };
         let mut radius = RtrRadius::new(lam_target - lam_c);
         let mut quadratic: Option<f64> = None;
@@ -1241,6 +1257,7 @@ mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };

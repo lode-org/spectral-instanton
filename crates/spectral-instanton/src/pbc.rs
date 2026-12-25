@@ -124,13 +124,21 @@ const SHORT_AXIS: f64 = 30.0;
 /// one image. An axis of length zero does not repeat, and is left out. A cell of
 /// three axes without a volume has none.
 pub(crate) fn short_axes(cell: &[f64; 9]) -> [bool; 3] {
+    face_distances(cell).map(|width| width.is_some_and(|width| width < SHORT_AXIS))
+}
+
+/// Distance of the two faces that each axis of a cell joins, in the unit of the
+/// cell. In a skewed cell it is shorter than the axis, and no image is closer
+/// than the shortest one. `None` for an axis of length zero, and for all axes of
+/// a cell of three axes without a volume.
+pub(crate) fn face_distances(cell: &[f64; 9]) -> [Option<f64>; 3] {
     let row = |axis: usize| [cell[3 * axis], cell[3 * axis + 1], cell[3 * axis + 2]];
     let dot = |a: usize, b: usize| -> f64 { (0..3).map(|k| row(a)[k] * row(b)[k]).sum() };
     let repeats: [bool; 3] = std::array::from_fn(|axis| dot(axis, axis) > 0.0);
     if repeats == [true; 3] {
         return match Cell::from_vectors(row(0), row(1), row(2), [0.0; 3]) {
-            Ok(cell) => cell.widths().map(|width| width < SHORT_AXIS),
-            Err(_) => [false; 3],
+            Ok(cell) => cell.widths().map(Some),
+            Err(_) => [None; 3],
         };
     }
     std::array::from_fn(|axis| {
@@ -138,7 +146,7 @@ pub(crate) fn short_axes(cell: &[f64; 9]) -> [bool; 3] {
         let along = (0..3)
             .find(|&other| other != axis && repeats[other])
             .map_or(0.0, |other| dot(axis, other).powi(2) / dot(other, other));
-        repeats[axis] && dot(axis, axis) - along < SHORT_AXIS.powi(2)
+        repeats[axis].then(|| (dot(axis, axis) - along).max(0.0).sqrt())
     })
 }
 
@@ -496,6 +504,49 @@ pub fn ring_neighbours(
         atoms,
         pairs,
     })
+}
+
+/// Whether a surface repeats the atoms: its forces stay when every second atom
+/// moves by the lattice vectors of the periodic `axes`. A surface that fails for
+/// the moved atoms gives an error. `x` is in bohr and `cell` in Angstrom.
+pub(crate) fn repeats_atoms(
+    x: &[f64],
+    cell: &[f64; 9],
+    axes: [bool; 3],
+    mut gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<bool, SiError> {
+    let start = gradient(x)?;
+    let mut shift = [0.0; 3];
+    for row in (0..3).filter(|&row| axes[row]) {
+        for (k, shift) in shift.iter_mut().enumerate() {
+            *shift += cell[3 * row + k] * ANGSTROM_TO_BOHR;
+        }
+    }
+    let mut change = |step: usize| {
+        let moved: Vec<f64> = x
+            .iter()
+            .enumerate()
+            .map(|(dof, value)| match dof / 3 % step {
+                0 => value + shift[dof % 3],
+                _ => *value,
+            })
+            .collect();
+        let moved = gradient(&moved).map_err(|error| {
+            SiError::value(format!(
+                "system.periodic = true cannot be checked: the surface fails when atoms move by a lattice vector ({error})"
+            ))
+        })?;
+        Ok::<_, SiError>(
+            (moved.iter().zip(&start))
+                .fold(0.0_f64, |most, (new, old)| most.max((new - old).abs())),
+        )
+    };
+    // In eV/A. Forces that change by more than the second number when all atoms
+    // move by a lattice vector are not noisy: something outside is not repeated.
+    let [floor, ceiling] = [1e-5, 1e-2].map(|force| force * EV_TO_HARTREE / ANGSTROM_TO_BOHR);
+    // One atom is every atom: its change cannot tell noise from a missing image.
+    let noise = if x.len() > 3 { change(1)? } else { 0.0 };
+    Ok(change(2)? <= (10.0 * noise).clamp(floor, ceiling))
 }
 
 /// What a surface does when all atoms move together.

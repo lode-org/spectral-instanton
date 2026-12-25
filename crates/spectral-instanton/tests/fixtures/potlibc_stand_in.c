@@ -2,6 +2,7 @@
  * faults. It repeats the declarations of potlibc.h that spectral-instanton
  * calls. LATER_VERSION adds the calls that potlibc has only after version
  * 0.2.2. */
+#include <complex.h>
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
@@ -51,7 +52,7 @@ enum { SUCCESS = 0, SURFACE_UNAVAILABLE = 3, NONFINITE_RESULT = 9, ATOM_COUNT_RE
 typedef struct {
     const char *id;
     size_t atoms;
-    int numbers[3];
+    int numbers[4];
 } surface;
 
 /* Every surface with one atom is the barrier with a fault. */
@@ -59,7 +60,7 @@ static const surface surfaces[] = {
     {"barrier", 1, {1}},     {"stops", 1, {1}},      {"crashes", 1, {1}},
     {"not-finite", 1, {1}},  {"zero", 1, {1}},       {"no-energy", 1, {1}},
     {"water", 3, {8, 1, 1}}, {"methyl", 2, {0, 1}},  {"h3plusuno", 3, {1, 1, 1}},
-    {"any-size", 0, {0}},    {"no-charge", 1, {1}},
+    {"any-size", 0, {0}},    {"no-charge", 1, {1}},   {"turn", 4, {1, 6, 8, 1}},
     {"free-pair", 2, {1, 1}},
 };
 
@@ -118,7 +119,7 @@ int potlibc_create_sized(const char *id, size_t atoms, const surface **handle)
 
 int potlibc_get_metadata(const surface *s, potlibc_metadata *m)
 {
-    static const double origin[9] = {0.0};
+    static const double origin[12] = {0.0};
     *m = (potlibc_metadata){s->id,  s->atoms, s->numbers, origin, "", "bohr",
                             "hartree", "hartree/bohr", 7};
     return SUCCESS;
@@ -162,10 +163,70 @@ int potlibc_get_reference_geometry(const surface *s, potlibc_reference_geometry 
 }
 #endif
 
+static double complex apart(const double complex *x, int i, int j)
+{
+    double complex sum = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        sum += (x[3 * j + k] - x[3 * i + k]) * (x[3 * j + k] - x[3 * i + k]);
+    }
+    return csqrt(sum);
+}
+
+/* Two atoms with one hydrogen each and a barrier along their distance. The turn
+ * about it is hindered by 1e-3 hartree at the saddle and has its minimum on the
+ * other side where the distance has changed. */
+static double complex turn_energy(const double complex *x)
+{
+    static const int pair[4][2] = {{0, 1}, {2, 3}, {0, 2}, {1, 3}};
+    static const double rest[4] = {1.9, 1.8, 0.0, 0.0}, spring[4] = {0.3, 0.3, 0.05, 0.05};
+    double complex p[3], q[3], g[3], energy = 0.0, pq = 0.0, pp = 0.0, qq = 0.0;
+    double complex pg = 0.0, qg = 0.0, gg = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        /* The bonds stand upright on the axis of length 4. */
+        double length = i < 2 ? rest[i] : sqrt(16.0 + rest[i - 2] * rest[i - 2]);
+        double complex stretch = apart(x, pair[i][0], pair[i][1]) - length;
+        energy += 0.5 * spring[i] * stretch * stretch;
+    }
+    for (int k = 0; k < 3; ++k) {
+        p[k] = x[k] - x[3 + k];
+        q[k] = x[9 + k] - x[6 + k];
+        g[k] = x[6 + k] - x[3 + k];
+        pq += p[k] * q[k];
+        pp += p[k] * p[k];
+        qq += q[k] * q[k];
+        pg += p[k] * g[k];
+        qg += q[k] * g[k];
+        gg += g[k] * g[k];
+    }
+    double complex cosine = (pq - pg * qg / gg) /
+                            csqrt((pp - pg * pg / gg) * (qq - qg * qg / gg));
+    double complex s = (csqrt(gg) - 4.0) / 0.4, fall = 1.0 / (1.0 + s * s);
+    return energy + 0.02 * fall * fall + 0.5e-3 * (1.0 - 3.0 * s * s * fall) * (1.0 + cosine);
+}
+
+/* Forces by a complex step, which leaves no error of its own. */
+static double turn(const double *x, double *force)
+{
+    double complex z[12];
+    for (int i = 0; i < 12; ++i) {
+        z[i] = x[i];
+    }
+    for (int i = 0; i < 12; ++i) {
+        z[i] = x[i] + 1e-30 * I;
+        force[i] = -cimag(turn_energy(z)) / 1e-30;
+        z[i] = x[i];
+    }
+    return creal(turn_energy(z));
+}
+
 int potlibc_evaluate(const surface *s, size_t count, const double *x, double *energy, double *force)
 {
     double sech = 1.0 / cosh(x[0] / width());
     (void)count;
+    if (is(s, "turn")) {
+        *energy = turn(x, force);
+        return SUCCESS;
+    }
     if (is(s, "free-pair")) {
         spring(x, force);
         *energy = 0.0;
@@ -206,6 +267,23 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
     double curvature =
         height() / (width() * width()) * sech * sech * (4.0 - 6.0 * sech * sech);
     (void)count;
+    if (is(s, "turn")) {
+        double at[12], ahead[12], behind[12], largest = 1e-300;
+        for (int i = 0; i < 12; ++i) {
+            largest = fmax(largest, fabs(v[i]));
+        }
+        double step = 1e-4 / largest;
+        for (int side = 0; side < 2; ++side) {
+            for (int i = 0; i < 12; ++i) {
+                at[i] = x[i] + (side ? -step : step) * v[i];
+            }
+            turn(at, side ? behind : ahead);
+        }
+        for (int i = 0; i < 12; ++i) {
+            product[i] = (behind[i] - ahead[i]) / (2.0 * step);
+        }
+        return SUCCESS;
+    }
     if (is(s, "free-pair")) {
         double pull[6];
         spring(v, pull);

@@ -17,6 +17,12 @@ impl CallCounter {
             self.hessian += n;
         }
     }
+
+    /// Count `n` Hessian-vector products. A product returns no energy and no
+    /// gradient, so only `hessian` grows.
+    pub fn add_products(&mut self, n: usize) {
+        self.hessian += n as u64;
+    }
 }
 
 /// Physical evaluation rows by phase and requested derivative, for one rate calculation.

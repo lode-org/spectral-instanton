@@ -68,8 +68,8 @@ prints:
 
 | `temperature_k` | `status` | `ln_kappa` | `stopping_bar.total` | `orbit.cosines` |
 |---|---|---|---|---|
-| 150.0 | `ok` | 8.161391858098668 | 7.97e-8 | 48 |
-| 100.0 | `ok` | 17.95865930404458 | 5.62e-8 | 96 |
+| 150.0 | `ok` | 8.161391858098671 | 8.02e-8 | 48 |
+| 100.0 | `ok` | 17.958659304044595 | 5.80e-8 | 96 |
 
 The last digits of `ln_kappa` can move with the BLAS library and the
 processor; the change stays inside the stopping bar. The whole run takes
@@ -94,7 +94,10 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
 
 ### Reading the result
 
-- `status` is `ok` or `refused`. A refused row has no `ln_kappa`; its
+- `recommended` holds the rate to use, its estimated error and the reason.
+  Near, at and above the crossover temperature it is the uniform rate.
+  Far below it is `ln_kappa`, the plain rate of the single orbit.
+- `status` is `ok` or `refused`. A refused row has no rate; its
   `refusal` field says why. The program does not print a partial rate as a
   success.
 - The exit status is 0 when at least one temperature gave a rate, 3 when
@@ -107,6 +110,10 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
   beside it under `bend`. The Corchado 2009 (CBE) surface of H + CH4 gives
   such rows below 57.52 K. That is a property of the CBE surface and not of
   the reaction. The value jumps where the formula changes.
+- `[internal_rotation]` in the configuration integrates the rate over a
+  hindered rotation of one part of the molecule and prints it under
+  `internal_rotation` beside the Gaussian rate. For OH + CH4 it lowers `κ`
+  by a factor of 4.3 at 300 K and 3.4 at 60 K.
 
 ## Documentation
 

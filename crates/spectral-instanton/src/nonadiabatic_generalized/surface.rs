@@ -115,12 +115,32 @@ impl Surface {
         self.sum(part) / self.sum(|p| p.flux.abs())
     }
 
+    /// The same share without the paths that stay on one state.
+    ///
+    /// Those have no part in the rate. They would hide a gap at weak coupling, where they
+    /// are nearly all of `c(0)`.
+    pub(super) fn hopping_share(&self, chosen: impl Fn(&Contribution) -> bool) -> f64 {
+        let part = |wanted: &dyn Fn(&Contribution) -> bool| {
+            self.sum(|p| match p.rate {
+                Err(NoRate::OneState) => 0.0,
+                _ if wanted(p) => p.flux.abs(),
+                _ => 0.0,
+            })
+        };
+        let all = part(&|_| true);
+        if all > 0.0 {
+            part(&chosen) / all
+        } else {
+            0.0
+        }
+    }
+
     /// Number of branches without a value, and whether the pairs of flux operators
     /// without a maximum are a relevant part of `c(0)`.
     fn gaps(&self) -> (usize, bool) {
         (
             self.refused.iter().map(|r| r.multiplicity).sum(),
-            self.share(|p| p.rate == Err(NoRate::NoMaximum)) > LARGEST_GAP,
+            self.hopping_share(|p| p.rate == Err(NoRate::NoMaximum)) > LARGEST_GAP,
         )
     }
 
@@ -221,7 +241,7 @@ impl<'a> Branches<'a> {
             let found = self
                 .problem
                 .relax(&branch, &bounds, common, seed)
-                .and_then(|path| Ok((self.problem.excursions(&path)?, path)));
+                .and_then(|path| Ok((self.problem.excursions(&branch, &path)?, path)));
             match found {
                 Ok((excursions, path)) if path.held[other_well] => {
                     let reason = if excursions > 0.5 {
@@ -230,7 +250,7 @@ impl<'a> Branches<'a> {
                         NoRate::OneState
                     };
                     let value = (Err(reason), f64::INFINITY);
-                    self.add(&mut out, (branch, multiplicity), &path, value);
+                    self.add(&mut out, (branch, multiplicity), &path, value, 1.0);
                 }
                 // The path has left the surface on the way to that of the pair.
                 Ok(_) => {}
@@ -253,6 +273,10 @@ impl<'a> Branches<'a> {
     }
 
     /// Add the four branches of a pair of flux operators on their common path.
+    ///
+    /// The branch with one state at all vertices also has an amplitude without any change
+    /// of the state. It belongs to the path that stays on this state and has no part in the
+    /// rate, but it does not become smaller with the coupling. Only the rest counts here.
     fn add_pair(
         &self,
         surface: &mut Surface,
@@ -267,16 +291,26 @@ impl<'a> Branches<'a> {
             f64::INFINITY
         };
         for branch in Branch::with_flux(flux) {
-            self.add(surface, (branch, multiplicity), point, (rate, depth));
+            let part = if Branch::on_one_state(flux) == Some(branch) {
+                self.problem.excursions(&branch, point)
+            } else {
+                Ok(1.0)
+            };
+            match part {
+                Ok(part) => self.add(surface, (branch, multiplicity), point, (rate, depth), part),
+                Err(reason) => surface.refuse(branch, multiplicity, reason),
+            }
         }
     }
 
+    /// Add `part` of the value of a branch at `point`.
     fn add(
         &self,
         surface: &mut Surface,
         (branch, multiplicity): (Branch, usize),
         point: &Stationary,
         (rate, depth): (Result<(), NoRate>, f64),
+        part: f64,
     ) {
         match self
             .problem
@@ -287,7 +321,7 @@ impl<'a> Branches<'a> {
                 multiplicity,
                 sigma: point.ring.sigma,
                 action: value.action,
-                ln_weight: value.ln_weight,
+                ln_weight: value.ln_weight + part.ln(),
                 flux: value.flux,
                 rate: rate.and_then(|()| value.rate.ok_or(NoRate::NoMaximum)),
                 depth,
@@ -320,7 +354,7 @@ impl<'a> Branches<'a> {
         let mut out: Vec<Surface> = Vec::new();
         for x in positions {
             let next = self.at(x);
-            let held = |surface: &Surface| surface.share(|p| p.rate == Err(NoRate::Held));
+            let held = |surface: &Surface| surface.hopping_share(|p| p.rate == Err(NoRate::Held));
             if held(&next) == 0.0 && out.last().is_some_and(|last| held(last) > LARGEST_GAP) {
                 break;
             }

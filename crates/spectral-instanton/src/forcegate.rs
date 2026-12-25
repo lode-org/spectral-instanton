@@ -221,6 +221,16 @@ where
         self.hvp(x, v)
     }
 
+    /// The matrix from [`Self::set_hessian`].
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        let Some(hessian) = self.hessian.as_mut() else {
+            return Ok(None);
+        };
+        let whole = hessian(x)?;
+        self.hook.hessians += 1;
+        Ok(Some(whole))
+    }
+
     fn certified_bernstein_hessian_bound(
         &mut self,
         orbit: &crate::pes::BernsteinOrbit<'_>,

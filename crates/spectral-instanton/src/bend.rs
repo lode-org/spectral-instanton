@@ -52,17 +52,17 @@ use rgmin::continuation::{
 
 use crate::cbe;
 use crate::cbe_ring::{Factor, Sector};
-use crate::chirp::ChirpMap;
 use crate::cold::{
     cold_ln_kappa_from_uniform, cold_ln_kappa_with_orbit, system_motion, ColdOptions, ColdRate,
 };
 use crate::error::SiError;
 use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::gauss_jacobi_rule;
+use crate::step_error::Orbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 
 /// Rigid motions of a free nonlinear molecule.
-const RIGID: usize = 6;
+pub(crate) const RIGID: usize = 6;
 /// Vectors of the block inverse iteration for the softest modes.
 const SOFT_BLOCK: usize = 6;
 const SOFT_SWEEPS: usize = 12;
@@ -152,6 +152,8 @@ pub struct BendRate {
     /// Below the split this is one bent orbit, counted once.
     pub gaussian: ColdRate,
     pub gaussian_orbit: GaussianOrbit,
+    /// The bent orbit when `gaussian` belongs to one.
+    pub(crate) bent_orbit: Option<Orbit>,
     /// Morse index of the straight orbit: 1 above the split and 3 below.
     pub straight_index: usize,
     /// Eigenvalue `λ` of the pair on the straight orbit, in atomic units of a
@@ -235,9 +237,7 @@ impl<P: Pes> Pes for Counted<'_, P> {
 
 /// The orbit that keeps the symmetry of the saddle.
 struct Straight {
-    coeff: Vec<f64>,
-    k_count: usize,
-    map: ChirpMap,
+    orbit: Orbit,
     /// Its Gaussian rate, or its Morse index when that is not one.
     rate: Result<ColdRate, usize>,
     /// Largest vibrational frequency of the saddle.
@@ -263,7 +263,7 @@ impl Straight {
             beta,
             ColdOptions::default(),
             |coeff, k_count, map| {
-                orbit = Some((coeff.to_vec(), k_count, map));
+                orbit = Some(Orbit::new(coeff, k_count, map));
                 Ok(())
             },
         );
@@ -272,12 +272,9 @@ impl Straight {
             Err(SiError::Index { found, .. }) if orbit.is_some() => Err(found),
             Err(error) => return Err(error),
         };
-        let (coeff, k_count, map) =
-            orbit.ok_or_else(|| SiError::runtime("the cold solver returned no orbit"))?;
+        let orbit = orbit.ok_or_else(|| SiError::runtime("the cold solver returned no orbit"))?;
         Ok(Self {
-            coeff,
-            k_count,
-            map,
+            orbit,
             rate,
             stiffest,
             forces: pes.forces,
@@ -288,36 +285,23 @@ impl Straight {
     fn index(&self) -> usize {
         self.rate.as_ref().map_or_else(|index| *index, |_| 1)
     }
-
-    /// Cartesian coordinates at the angle `2 π τ / β`.
-    fn at(&self, theta: f64, d: usize) -> Result<Vec<f64>, SiError> {
-        let phi = self.map.forward(theta)?;
-        let mut x = vec![0.0; d];
-        for (k, row) in self.coeff.chunks_exact(d).take(self.k_count).enumerate() {
-            let basis = self.map.basis(k, phi, 0);
-            for (x, c) in x.iter_mut().zip(row) {
-                *x += basis * c;
-            }
-        }
-        Ok(x)
-    }
 }
 
 /// A ring that is even in imaginary time, stored as its `n` distinct beads at
 /// `τ = (j + ½) β_N`. Coordinates are mass weighted.
-struct Ring<'p, P: Pes> {
+pub(crate) struct Ring<'p, P: Pes> {
     pes: &'p mut P,
-    n: usize,
-    d: usize,
-    step: f64,
+    pub(crate) n: usize,
+    pub(crate) d: usize,
+    pub(crate) step: f64,
     spring: f64,
-    root: Vec<f64>,
+    pub(crate) root: Vec<f64>,
     e_ts: f64,
     /// Factored even sector of the last ring that [`Ring::weight`] saw. It
     /// starts the relaxation of the next one, which is close.
     kept: Option<(Sector, Factor)>,
-    forces: u64,
-    hvps: u64,
+    pub(crate) forces: u64,
+    pub(crate) hvps: u64,
 }
 
 /// The straight ring, the fixed gauge slice through it and the bend plane.
@@ -354,12 +338,12 @@ impl Weight {
     }
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// `aᵀ b` for row-major `a` with `p` columns and `b` with `q` columns.
-fn gram(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
+pub(crate) fn gram(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
     let mut out = vec![0.0; p * q];
     for (ra, rb) in a.chunks_exact(p).zip(b.chunks_exact(q)) {
         for (i, x) in ra.iter().enumerate() {
@@ -382,7 +366,7 @@ fn combine(a: &[f64], p: usize, c: &[f64], q: usize) -> Vec<f64> {
     out
 }
 
-fn beside(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
+pub(crate) fn beside(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
     let mut out = Vec::with_capacity(a.len() + b.len());
     for (ra, rb) in a.chunks_exact(p).zip(b.chunks_exact(q)) {
         out.extend_from_slice(ra);
@@ -391,7 +375,7 @@ fn beside(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
     out
 }
 
-fn orthonormal(a: &[f64], columns: usize) -> Result<Vec<f64>, SiError> {
+pub(crate) fn orthonormal(a: &[f64], columns: usize) -> Result<Vec<f64>, SiError> {
     let (q, rank) = linalg::orthonormal_span(a, a.len() / columns, columns)?;
     if rank != columns {
         return Err(SiError::runtime(
@@ -402,7 +386,7 @@ fn orthonormal(a: &[f64], columns: usize) -> Result<Vec<f64>, SiError> {
 }
 
 impl<'p, P: Pes> Ring<'p, P> {
-    fn new(pes: &'p mut P, system: &ColdSystem<'_>, beta: f64, n: usize) -> Self {
+    pub(crate) fn new(pes: &'p mut P, system: &ColdSystem<'_>, beta: f64, n: usize) -> Self {
         let step = beta / (2 * n) as f64;
         Self {
             pes,
@@ -418,14 +402,14 @@ impl<'p, P: Pes> Ring<'p, P> {
         }
     }
 
-    fn cartesian(&self, y: &[f64]) -> Vec<f64> {
+    pub(crate) fn cartesian(&self, y: &[f64]) -> Vec<f64> {
         y.chunks_exact(self.d)
             .flat_map(|bead| bead.iter().zip(&self.root).map(|(v, r)| v / r))
             .collect()
     }
 
     /// Largest Cartesian component of a mass-weighted displacement.
-    fn largest(&self, v: &[f64]) -> f64 {
+    pub(crate) fn largest(&self, v: &[f64]) -> f64 {
         self.cartesian(v)
             .iter()
             .fold(0.0_f64, |acc, x| acc.max(x.abs()))
@@ -437,7 +421,7 @@ impl<'p, P: Pes> Ring<'p, P> {
         (j.saturating_sub(1), (j + 1).min(self.n - 1))
     }
 
-    fn velocity(&self, y: &[f64]) -> Vec<f64> {
+    pub(crate) fn velocity(&self, y: &[f64]) -> Vec<f64> {
         let d = self.d;
         let mut out = Vec::with_capacity(y.len());
         for j in 0..self.n {
@@ -448,7 +432,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Action of the full ring, and the gradient of half of it over `β_N`.
-    fn gradient(&mut self, y: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+    pub(crate) fn gradient(&mut self, y: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         let (n, d) = (self.n, self.d);
         let out = self.pes.try_evaluate(&self.cartesian(y), n, d, 1)?;
         self.forces += n as u64;
@@ -475,7 +459,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Mass-weighted Hessian of every bead with `2/β_N²` on its diagonal.
-    fn blocks(&mut self, y: &[f64]) -> Result<Vec<Vec<f64>>, SiError> {
+    pub(crate) fn blocks(&mut self, y: &[f64]) -> Result<Vec<Vec<f64>>, SiError> {
         let (n, d) = (self.n, self.d);
         let x = self.cartesian(y);
         let mut directions = vec![0.0; d * n * d];
@@ -503,7 +487,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Even sector (`end = -1`) or odd sector (`end = 1`) with a border.
-    fn sector(&self, blocks: &[Vec<f64>], end: f64, border: &[f64], k: usize) -> Sector {
+    pub(crate) fn sector(&self, blocks: &[Vec<f64>], end: f64, border: &[f64], k: usize) -> Sector {
         let (n, d) = (self.n, self.d);
         let mut diag = blocks.to_vec();
         for j in [0, n - 1] {
@@ -522,7 +506,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Mass-weighted generators of the rigid motions, about the ring's centre.
-    fn generators(&self, y: &[f64]) -> Vec<f64> {
+    pub(crate) fn generators(&self, y: &[f64]) -> Vec<f64> {
         let (n, d) = (self.n, self.d);
         let x = self.cartesian(y);
         let mut centre = [0.0; 3];
@@ -550,7 +534,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Stationary ring near `y`.
-    fn relax(&mut self, mut y: Vec<f64>) -> Result<Vec<f64>, SiError> {
+    pub(crate) fn relax(&mut self, mut y: Vec<f64>) -> Result<Vec<f64>, SiError> {
         for _ in 0..40 {
             let (_, g) = self.gradient(&y)?;
             let rigid = orthonormal(&self.generators(&y), RIGID)?;
@@ -970,7 +954,7 @@ fn straight_ring<P: Pes>(
 ) -> Result<(Vec<f64>, f64, Vec<f64>), SiError> {
     let mut start = Vec::with_capacity(ring.n * ring.d);
     for j in 0..ring.n {
-        let x = orbit.at(PI * (j as f64 + 0.5) / ring.n as f64, ring.d)?;
+        let x = orbit.orbit.at(PI * (j as f64 + 0.5) / ring.n as f64)?;
         start.extend(x.iter().zip(&ring.root).map(|(x, r)| x * r));
     }
     let y = ring.relax(start)?;
@@ -980,7 +964,7 @@ fn straight_ring<P: Pes>(
 }
 
 /// Cosines of a ring, for a seed of the orbit solver.
-fn cosines_of<P: Pes>(ring: &Ring<'_, P>, y: &[f64]) -> (Vec<f64>, usize) {
+pub(crate) fn cosines_of<P: Pes>(ring: &Ring<'_, P>, y: &[f64]) -> (Vec<f64>, usize) {
     let (n, d) = (ring.n, ring.d);
     let modes = (n / 2).min(64);
     let x = ring.cartesian(y);
@@ -1055,6 +1039,19 @@ pub fn bend_integrated_rate<P: Pes>(
     system: &ColdSystem<'_>,
     temperature: f64,
     settings: &BendSettings,
+) -> Result<BendRate, SiError> {
+    integrated_rate_watched(pes, system, temperature, settings, |_| {})
+}
+
+/// [`bend_integrated_rate`] that calls `before_bent` once the integral is done
+/// and only the Gaussian rate of a bent orbit remains. Every later call of the
+/// surface belongs to that rate.
+pub(crate) fn integrated_rate_watched<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    temperature: f64,
+    settings: &BendSettings,
+    before_bent: impl FnOnce(&mut P),
 ) -> Result<BendRate, SiError> {
     if !matches!(
         system_motion(system)?,
@@ -1197,9 +1194,11 @@ pub fn bend_integrated_rate<P: Pes>(
     hvps += fine.hvps + straight.hvps;
 
     let straight_index = straight.index();
+    let mut bent_orbit = None;
     let (gaussian, gaussian_orbit) = match (straight.rate, seed) {
         (Ok(rate), None) => (rate, GaussianOrbit::Straight),
         (Err(_), Some((coeff, k))) => {
+            before_bent(pes);
             let rate = cold_ln_kappa_from_uniform(
                 pes,
                 system,
@@ -1207,7 +1206,10 @@ pub fn bend_integrated_rate<P: Pes>(
                 ColdOptions::default(),
                 &coeff,
                 k,
-                |_, _, _| Ok(()),
+                |coeff, k_count, map| {
+                    bent_orbit = Some(Orbit::new(coeff, k_count, map));
+                    Ok(())
+                },
             )?;
             forces += rate.forces;
             hvps += rate.hvps;
@@ -1235,6 +1237,7 @@ pub fn bend_integrated_rate<P: Pes>(
         bar,
         gaussian,
         gaussian_orbit,
+        bent_orbit,
         straight_index,
         soft_eigenvalue,
         beads: [2 * n, 4 * n],
@@ -1245,7 +1248,7 @@ pub fn bend_integrated_rate<P: Pes>(
 
 /// Values of an even ring of `n` beads on the ring of `2 n`, by linear
 /// interpolation. `width` values belong to a bead.
-fn refine(values: &[f64], n: usize, width: usize) -> Vec<f64> {
+pub(crate) fn refine(values: &[f64], n: usize, width: usize) -> Vec<f64> {
     let mut out = Vec::with_capacity(2 * values.len());
     for j in 0..n {
         for other in [j.saturating_sub(1), (j + 1).min(n - 1)] {

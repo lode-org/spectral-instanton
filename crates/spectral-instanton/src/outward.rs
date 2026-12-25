@@ -78,10 +78,11 @@ pub(crate) fn sqrt_down(value: f64) -> f64 {
 /// `-ln(1 - x)` at or above the exact value, for `x` in `[0, 1]`.
 ///
 /// The value is zero at `x = 0`, infinite at `x = 1` and NaN outside the
-/// interval. [`ln1p_certified`] keeps its error under
+/// interval. The tests of rgsafemath hold the error of [`ln1p_certified`] under
 /// [`rgsafemath_core::elem::ELEM_CERTIFIED_MAX_ULP`], which is less than the
-/// one step taken here. Unlike the other functions of this module, the step is
-/// always taken for `0 < x < 1`, because the sign of that error is unknown.
+/// one step taken here. That limit is measured and not proved. Unlike the other
+/// functions of this module, the step is always taken for `0 < x < 1`, because
+/// the sign of that error is unknown.
 #[must_use]
 pub(crate) fn neg_ln_one_minus_up(x: f64) -> f64 {
     if !(0.0..=1.0).contains(&x) {

@@ -91,6 +91,12 @@ The Corchado--Bravo--Espinosa-García surface for H + CH4 is Fortran. Its source
 
 At run time the library is looked for, in this order: the path in =SPECTRAL_INSTANTON_CBE_LIB=; the library the =cbe-surface= feature built; =build/libcbe.so= under the working directory or any directory above it; =libcbe.so= beside the executable.
 
+* The potlibc surfaces
+=kind = "potlibc"= in a configuration needs [[https://github.com/OmniPotentRPC/potlibc][potlibc]], which has its own installation instructions. No cargo feature is needed: the library is loaded when the program runs.
+
+- The library is the file that =pes.library= names. Without that key it is =libpotlibc.so.0= on the search path of the system's loader, for example in a directory in =LD_LIBRARY_PATH=.
+- potlibc looks for its surfaces, the files =libpotlibc-*.so=, in the directory where they were installed. The environment variable =POTLIBC_PLUGIN_DIR= names another one. It is needed for a potlibc that was built and not installed.
+
 * Python module
 #+begin_src sh
 cd crates/spectral-instanton

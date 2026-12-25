@@ -1,9 +1,11 @@
+mod anharmonic;
 mod bo_instanton;
 mod boundary;
 mod correlation;
 mod flux_side;
 mod limits;
 mod paths;
+mod predissociation;
 mod propagator;
 mod rates;
 mod scattering;

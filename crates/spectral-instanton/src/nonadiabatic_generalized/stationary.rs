@@ -62,6 +62,7 @@ const FIRST_SHIFT: f64 = 10.0;
 const LARGEST_SHIFT: f64 = 1e9;
 
 /// Discretised two-state problem in reduced units.
+#[derive(Clone)]
 pub(super) struct Problem<'a> {
     pub(super) system: Reduced<'a>,
     pub(super) mesh: Mesh,

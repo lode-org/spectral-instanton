@@ -97,6 +97,17 @@ impl GeneralizedNaModel for ZarotiadisDoubleHarmonic {
     }
 }
 
+/// Steps of a twentieth of the distance between the wells in the search for the minimum of
+/// one.
+const FARTHEST_WELL: usize = 40;
+
+/// Minimum of a potential in reduced units.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Well {
+    pub(super) value: f64,
+    pub(super) frequency: f64,
+}
+
 /// A model in units with `m = hbar = beta hbar = 1`.
 ///
 /// The length unit is `hbar sqrt(beta / m)`, the energy unit `1 / beta` and the
@@ -152,6 +163,42 @@ impl<'a> Reduced<'a> {
             time: beta * model.hbar(),
             coupling: beta * delta,
             wells,
+        })
+    }
+
+    /// Minimum of the reactant potential near the guess for its well, or `None` when there
+    /// is none. The frequency is that on the side of the barrier.
+    pub(super) fn reactant_well(&self) -> Option<Well> {
+        let slope = |x: f64| self.states(x)[0][1];
+        let step = 0.05 * self.span();
+        let (mut low, mut high) = (self.wells[0], self.wells[0]);
+        for _ in 0..FARTHEST_WELL {
+            if slope(high) <= 0.0 {
+                high += step;
+            } else if slope(low) > 0.0 {
+                low -= step;
+            } else {
+                break;
+            }
+        }
+        if !(slope(low) <= 0.0 && slope(high) > 0.0) {
+            return None;
+        }
+        loop {
+            let middle = 0.5 * (low + high);
+            if middle <= low || middle >= high {
+                break;
+            }
+            if slope(middle) > 0.0 {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        let [value, _, curvature] = self.states(high)[0];
+        (curvature > 0.0).then(|| Well {
+            value,
+            frequency: curvature.sqrt(),
         })
     }
 

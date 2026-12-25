@@ -1,0 +1,1 @@
+The generalized dividing surface looks for another position when the maximum in `tau` at the best one is too close to the top of the barrier. It refused the rate before, for example with wells at 5, `beta = 2` and a coupling of 0.25, where a position further out gives 1.01 times the exact rate.

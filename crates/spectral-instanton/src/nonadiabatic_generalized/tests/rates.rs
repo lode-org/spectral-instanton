@@ -186,7 +186,8 @@ fn rate_approaches_the_born_oppenheimer_instanton() {
     assert!((strong - 1.0).abs() < 0.25, "{strong}");
 }
 
-/// A distant surface leaves only the electronic flux, which is the golden rule.
+/// A distant surface leaves only the electronic flux, which is the golden rule. The wells
+/// do not end at their minima, which would change the rate at the low temperature.
 #[test]
 fn a_distant_surface_gives_the_golden_rule() {
     for (beta, error) in [(6.0, 1e-5), (48.0, 1e-4)] {
@@ -194,7 +195,8 @@ fn a_distant_surface_gives_the_golden_rule() {
             beta,
             ..ZarotiadisDoubleHarmonic::paper_default()
         };
-        let found = rate(&model, 1e-4, &at(10.0));
+        let wells = BiasedHarmonic { bias: 0.0 };
+        let found = lobatto_generalized_na_rate(&wells, beta, 1e-4, &at(10.0)).unwrap();
         let expected = golden_rule_analytic_rate_zr(&model, 1e-4);
         assert_close(
             found.rate_zr / expected,
@@ -417,11 +419,14 @@ fn the_rate_is_the_sum_over_its_paths() {
 
 /// At high temperature and weak coupling, the sum over the paths also has a minimum near
 /// the crossing, where the rate is 2e5 times the exact one. At the larger coupling, the
-/// smallest sum lies where a pair has no maximum, and that sum is no upper bound.
+/// smallest sum lies where a pair has no maximum, and that sum is no upper bound. In the
+/// last case the pairs near the crossing have a maximum that is too close to the top of the
+/// barrier.
 #[test]
 fn the_best_surface_is_found_at_high_temperature() {
-    for (beta, delta) in [(3.0, 1e-4), (2.0, 0.25)] {
+    for (x0, beta, delta) in [(4.0, 3.0, 1e-4), (4.0, 2.0, 0.25), (5.0, 2.0, 0.25)] {
         let model = ZarotiadisDoubleHarmonic {
+            x0,
             beta,
             ..ZarotiadisDoubleHarmonic::paper_default()
         };
@@ -430,7 +435,7 @@ fn the_best_surface_is_found_at_high_temperature() {
         let exact = exact_two_channel_scattering_rate(&model, delta, &scattering).unwrap();
         assert!(
             (found.rate_zr / exact - 1.0).abs() < 0.1,
-            "beta = {beta}: {:e}, exact {exact:e}",
+            "x0 = {x0}, beta = {beta}: {:e}, exact {exact:e}",
             found.rate_zr
         );
         assert!(found.neglected_fraction < LARGEST_GAP);
@@ -490,5 +495,69 @@ fn input_outside_its_range_is_an_error() {
     }
     for beads in [0, 4, 150] {
         assert!(rpi_generalized_na_rate(&model, 6.0, 0.5, beads, Some(0.3)).is_err());
+    }
+}
+
+/// The rate was up to 1.44 times the exact one here. At the last coupling the rate of a distant
+/// surface would be 0.55 times the exact one, although it does not depend on the position.
+#[test]
+fn the_rate_close_to_the_crossover_is_near_the_exact_one() {
+    for (x0, beta, delta, distant) in [
+        (1.8, 5.0, 1e-4, true),
+        (2.345, 4.0, 1e-4, true),
+        (2.345, 4.0, 0.35, true),
+        (3.5, 3.0, 0.5, true),
+        (2.0, 5.0, 0.5, false),
+        (4.0, 3.0, 1.5, false),
+    ] {
+        let model = ZarotiadisDoubleHarmonic {
+            x0,
+            beta,
+            ..ZarotiadisDoubleHarmonic::paper_default()
+        };
+        let opts = GeneralizedLobattoOptions::default();
+        let rate = lobatto_generalized_na_rate(&model, beta, delta, &opts).unwrap();
+        let scattering = ExactScatteringOptions::default();
+        let exact = exact_two_channel_scattering_rate(&model, delta, &scattering).unwrap();
+        let ratio = rate.rate_zr / exact;
+        let what = format!("x0 = {x0}, beta = {beta}, Delta = {delta}");
+        assert!((0.8..1.2).contains(&ratio), "{what}: {ratio}");
+        assert_eq!(rate.frac_ee > 0.999, distant, "{what}");
+    }
+}
+
+/// The path turns at `x0 (1 - 1 / cosh(beta / 4))` behind the crossing in a harmonic well.
+#[test]
+fn the_energy_of_the_path_is_that_of_the_harmonic_well() {
+    for beta in [6.0, 8.0, 10.0] {
+        let model = ZarotiadisDoubleHarmonic {
+            beta,
+            ..ZarotiadisDoubleHarmonic::paper_default()
+        };
+        let opts = GeneralizedLobattoOptions {
+            xa_grid: vec![10.0],
+            refine_xa: false,
+            ..Default::default()
+        };
+        let rate = lobatto_generalized_na_rate(&model, beta, 1e-4, &opts).unwrap();
+        let expected = 16.0 / (0.25 * beta).cosh().powi(2);
+        assert_close(rate.energy_ratio.unwrap(), expected, 1e-3, "energy ratio");
+    }
+}
+
+/// The main path is that of the pair of flux operators with the largest rate over all its
+/// branches. With `beta = 5` the largest single branch belongs to another pair, whose path has
+/// a ratio of 2.36. With `beta = 6` the pair also has a path that is held on the dividing
+/// surface and has no rate, with a ratio of 1.18.
+#[test]
+fn the_energy_is_that_of_the_largest_pair_of_flux_operators() {
+    for (beta, coupling, ratio) in [(5.0, 2.0, 2.152), (6.0, 3.0, 0.931)] {
+        let model = ZarotiadisDoubleHarmonic {
+            x0: 3.0,
+            beta,
+            ..ZarotiadisDoubleHarmonic::paper_default()
+        };
+        let found = rate(&model, coupling, &GeneralizedLobattoOptions::default());
+        assert_close(found.energy_ratio.unwrap(), ratio, 5e-3, "energy ratio");
     }
 }

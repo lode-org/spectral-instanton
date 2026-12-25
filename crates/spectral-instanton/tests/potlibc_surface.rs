@@ -216,6 +216,12 @@ fn a_surface_that_returns_zero_is_refused() {
 }
 
 #[test]
+fn a_surface_that_nothing_holds_must_be_a_molecule() {
+    let free = refusal(&libraries()[0], "free-pair", "H H", "");
+    assert!(free.contains("system.molecule = true"), "{free}");
+}
+
+#[test]
 fn atoms_order_and_charge_must_be_those_of_the_surface() {
     for library in libraries() {
         let order = refusal(library, "water", "H O H", "");
@@ -317,6 +323,33 @@ fn a_published_geometry_is_taken_only_where_it_is_stationary() {
         assert!(message.contains(reason), "{message}");
         assert!(message.contains("needs system.geometry"), "{message}");
     }
+}
+
+#[test]
+fn a_published_geometry_does_not_make_the_system_periodic() {
+    let config = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-periodic.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+                temperatures = [290.0]
+                [system]
+                name = "stand-in"
+                masses_amu = [1.0]
+                periodic = true
+                [pes]
+                kind = "potlibc"
+                surface = "barrier"
+                library = "{}"
+            "#,
+            libraries()[1].display()
+        ),
+    )
+    .expect("write config");
+    let output = command(&config);
+    let message = String::from_utf8(output.stderr).expect("UTF-8");
+    assert_eq!(output.status.code(), Some(2), "{message}");
+    assert!(message.contains("repeats along no axis"), "{message}");
 }
 
 #[test]

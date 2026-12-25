@@ -1,0 +1,170 @@
+From 06b26c7331676db560b1a3486e5a515b99d48297 Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 01:50:37 +0000
+Subject: [PATCH 08/13] refactor(ohtst): call the shared autocorrelation time
+
+integrated_correlation repeated the sum in rgsaddle::stats::autocorr_time.
+The shared function returns only the time, so the lag-cap flag stays local.
+
+On the series in the_shared_autocorrelation_matches_the_local_sum the two
+sums are equal, including a two-level series of 40 records whose time is
+6.815527358721208 and whose autocorrelation is still positive at the lag
+cap. The other series in that test are 0.5 and are not capped.
+
+    cargo test --offline --lib the_shared_autocorrelation_matches_the_local_sum -- --nocapture --test-threads=1
+---
+ src/ohtst/convergence.rs | 104 +++++++++++++++++++++++++++++++++++----
+ 1 file changed, 94 insertions(+), 10 deletions(-)
+
+diff --git a/src/ohtst/convergence.rs b/src/ohtst/convergence.rs
+index 8cc280b9..72a8d444 100644
+--- a/src/ohtst/convergence.rs
++++ b/src/ohtst/convergence.rs
+@@ -7,6 +7,8 @@
+ //! r = 2, c = 1/2 case of Vats and Flegal, Biometrika 109, 1 (2022),
+ //! doi:10.1093/biomet/asab049: `2 Σ_b − Σ_{b/2}`.
+ 
++use rgsaddle::stats::autocorr_time;
++
+ /// Upper `probability` quantile of the Fisher F law with the given degrees.
+ ///
+ /// `P(F <= x) = I_z(d1 / 2, d2 / 2)` with `z = d1 x / (d1 x + d2)`. The root
+@@ -49,12 +51,23 @@ pub(crate) fn f_quantile(probability: f64, d1: f64, d2: f64) -> f64 {
+ }
+ 
+ /// Sokal's integrated autocorrelation time, and whether the sum still saw a
+-/// positive autocorrelation when it hit its lag cap. A capped sum has not
+-/// resolved the correlation time.
++/// positive autocorrelation when it hit its lag cap.
++///
++/// The time is [`autocorr_time`]. That function does not say whether the sum
++/// stopped on a non-positive autocorrelation or on the lag cap, so the flag
++/// is computed here. A capped sum has not resolved the correlation time.
+ pub(crate) fn integrated_correlation(values: &[f64]) -> (f64, bool) {
++    (
++        autocorr_time(values),
++        autocorrelation_reaches_lag_cap(values),
++    )
++}
++
++/// Whether the autocorrelation is still positive at a quarter of the length.
++fn autocorrelation_reaches_lag_cap(values: &[f64]) -> bool {
+     let n = values.len();
+     if n < 4 {
+-        return (0.5, false);
++        return false;
+     }
+     let mean = values.iter().sum::<f64>() / n as f64;
+     let mut variance = 0.0;
+@@ -64,23 +77,20 @@ pub(crate) fn integrated_correlation(values: &[f64]) -> (f64, bool) {
+     }
+     variance /= n as f64;
+     if variance < 1.0e-30 {
+-        return (0.5, false);
++        return false;
+     }
+-    let mut tau = 0.5_f64;
+     let mut lag = 1usize;
+     while lag < n / 4 || (n / 4 == 1 && lag == 1) {
+         let mut covariance = 0.0;
+         for index in 0..(n - lag) {
+             covariance += (values[index] - mean) * (values[index + lag] - mean);
+         }
+-        covariance /= (n - lag) as f64;
+-        if covariance / variance <= 0.0 {
+-            return (tau.max(0.5), false);
++        if covariance / ((n - lag) as f64) / variance <= 0.0 {
++            return false;
+         }
+-        tau += covariance / variance;
+         lag += 1;
+     }
+-    (tau.max(0.5), true)
++    true
+ }
+ 
+ /// Standard error of the mean of `groups` contiguous, equally long groups,
+@@ -262,6 +272,80 @@ mod tests {
+         assert!(chain_mean_error(&jitter, 2, 2.824e-4).is_none());
+     }
+ 
++    /// The local sum and [`super::autocorr_time`] on the series these tests
++    /// already build. The sums agree. The shared function does not report
++    /// the lag cap, which is the flag beside it.
++    #[test]
++    fn the_shared_autocorrelation_matches_the_local_sum() {
++        fn local_sum(values: &[f64]) -> (f64, bool) {
++            let n = values.len();
++            if n < 4 {
++                return (0.5, false);
++            }
++            let mean = values.iter().sum::<f64>() / n as f64;
++            let mut variance = 0.0;
++            for value in values {
++                let delta = value - mean;
++                variance += delta * delta;
++            }
++            variance /= n as f64;
++            if variance < 1.0e-30 {
++                return (0.5, false);
++            }
++            let mut tau = 0.5_f64;
++            let mut lag = 1usize;
++            while lag < n / 4 || (n / 4 == 1 && lag == 1) {
++                let mut covariance = 0.0;
++                for index in 0..(n - lag) {
++                    covariance += (values[index] - mean) * (values[index + lag] - mean);
++                }
++                covariance /= (n - lag) as f64;
++                if covariance / variance <= 0.0 {
++                    return (tau.max(0.5), false);
++                }
++                tau += covariance / variance;
++                lag += 1;
++            }
++            (tau.max(0.5), true)
++        }
++        let mut series = Vec::new();
++        series.push(
++            (0..400)
++                .map(|index| ((index * 37) % 11) as f64 - 5.0)
++                .collect::<Vec<_>>(),
++        );
++        let mut split = vec![0.0; 20];
++        split.extend(std::iter::repeat_n(10.0, 20));
++        series.push(split);
++        series.push(vec![0.0; 40]);
++        let mut jitter = Vec::with_capacity(40);
++        for index in 0..40 {
++            jitter.push(if index % 2 == 0 { 0.0 } else { 1.0 });
++        }
++        series.push(jitter);
++        series.push(vec![1.0, -1.0, 1.0]);
++        series.push(vec![1.0, -1.0, 1.0, -1.0, 1.0, -1.0]);
++        let mut persistent = Vec::with_capacity(40);
++        let mut state = 0.0;
++        for step in 0..40 {
++            state = 0.95 * state + ((step * 3) % 5) as f64 - 2.0;
++            persistent.push(state);
++        }
++        series.push(persistent);
++        for values in &series {
++            let (local, capped) = local_sum(values);
++            let shared = super::autocorr_time(values);
++            let (reported, flag) = super::integrated_correlation(values);
++            println!(
++                "n {} local {local} shared {shared} reported {reported} capped {capped} flag {flag}",
++                values.len()
++            );
++            assert_eq!(local, shared);
++            assert_eq!(reported, shared);
++            assert_eq!(flag, capped);
++        }
++    }
++
+     #[test]
+     fn the_lugsail_factor_does_not_shrink_an_independent_series() {
+         let values: Vec<f64> = (0..400)
+-- 
+2.43.0
+

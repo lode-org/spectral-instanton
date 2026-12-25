@@ -1,0 +1,82 @@
+From 7da5be18c5d3a77455cc4210c56259ba1c3d92b9 Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 01:40:21 +0000
+Subject: [PATCH 06/13] fix(ohtst): bound an unwarmed start by half an error
+
+The burn-in gate refused a chain shorter than twelve correlation
+times, and treated four correlation times as slow, with no source
+for either number.
+
+A start k standard deviations from the mean leaves a bias
+k sigma tau / N. The error of the mean is sigma sqrt(2 tau / N).
+The ratio is k sqrt(tau / (2 N)), which is at most one half when
+N / tau is at least 2 k^2. The split-half screen uses k = 4, so the
+bound is 32 correlation times. A white series has tau 0.5 and the
+bound asks for 16 records. The censored-correlation flag is no
+longer a separate gate: a tau that is only a lower bound makes the
+comparison stricter.
+
+The transient test allows a refusal. With the bound,
+
+    cargo test --offline --test equilibration_repair transient -- --test-threads=2 --nocapture
+
+is 2 passed, 1 ignored.
+---
+ src/ohtst/sample.rs | 24 ++++++++++++------------
+ 1 file changed, 12 insertions(+), 12 deletions(-)
+
+diff --git a/src/ohtst/sample.rs b/src/ohtst/sample.rs
+index c1bd3812..d565d256 100644
+--- a/src/ohtst/sample.rs
++++ b/src/ohtst/sample.rs
+@@ -3271,12 +3271,12 @@ pub(crate) fn sample_plane_controlled<S: PointSurface>(
+     // start together share one transient, and a shift between wells is a
+     // different failure, caught by the chain means.
+     let joined_tau = series.correlation_time();
+-    let (joined_resolved, joined_unresolved) = series.resolution();
++    let (joined_resolved, _) = series.resolution();
+     let mut tau = if chain_count > 1 { 0.5 } else { joined_tau };
+-    let (mut resolved, mut unresolved) = if chain_count > 1 {
+-        (0.5, false)
++    let mut resolved = if chain_count > 1 {
++        0.5
+     } else {
+-        (joined_resolved, joined_unresolved)
++        joined_resolved
+     };
+     let mut span = record_count;
+     if chain_count > 1 {
+@@ -3289,9 +3289,8 @@ pub(crate) fn sample_plane_controlled<S: PointSurface>(
+                 continue;
+             };
+             tau = tau.max(chain.correlation_time());
+-            let (chain_tau, chain_unresolved) = chain.resolution();
++            let (chain_tau, _) = chain.resolution();
+             resolved = resolved.max(chain_tau);
+-            unresolved |= chain_unresolved;
+         }
+     }
+     // The blocks below keep the per-chain positive-pair estimate. The gate
+@@ -3302,12 +3301,13 @@ pub(crate) fn sample_plane_controlled<S: PointSurface>(
+     } else {
+         tau.max(resolved)
+     };
+-    // No warm-up: a chain shorter than twelve correlation times, or one
+-    // whose correlation has not died inside the chain, has not resolved
+-    // the time. The two halves then share one transient. A white series
+-    // stays under the 2.5-record floor, so a short exact sample is kept.
+-    let slow = joined_unresolved || unresolved || gate_tau >= 4.0;
+-    if config.burn_in == 0 && slow && gate_tau * 12.0 > span as f64 {
++    // No warm-up. A start `k` standard deviations from the mean leaves a
++    // bias `k σ τ / N` against an error `σ sqrt(2 τ / N)`, so the bias is
++    // at most half an error when `N / τ >= 2 k^2`. The split-half screen
++    // uses `k = 4`. A white series has `τ = 0.5` and the bound asks for
++    // 16 records.
++    let k = 4.0;
++    if config.burn_in == 0 && (span as f64) / gate_tau < 2.0 * k * k {
+         return Err(SaddleError::InsufficientEffectiveSamples {
+             equilibration_steps: equilibration.equilibration_steps,
+             n_eff: equilibration.n_eff,
+-- 
+2.43.0
+

@@ -1,0 +1,63 @@
+From 28301ceece99b86e968eac74e2f1d9136250beb6 Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 01:31:12 +0000
+Subject: [PATCH 01/13] test(ohtst): require a warm-up for every chain of a
+ metric
+
+A metric returned one chain, so the stiff harmonic never paid the
+warm-up four times. The surface calls of one chain are the defect
+the next change removes.
+---
+ src/ohtst/sample.rs | 36 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/src/ohtst/sample.rs b/src/ohtst/sample.rs
+index 606d98bb..4fb55980 100644
+--- a/src/ohtst/sample.rs
++++ b/src/ohtst/sample.rs
+@@ -4128,6 +4128,42 @@ mod tests {
+         }
+     }
+ 
++    /// A metric keeps the chain count of the same configuration. Each chain
++    /// pays the warm-up, so the surface calls exceed one chain of the full
++    /// record.
++    #[test]
++    fn a_metric_pays_a_warm_up_for_every_chain() {
++        let k = stiff_and_soft();
++        let surface = Bowl {
++            k: k.clone(),
++            excluded: None,
++        };
++        let plane = Hyperplane::new(array![0.3, 0.0, 0.0], array![1.0, 0.2, -0.1]).unwrap();
++        let metric = Arc::new(SamplingMetric::harmonic(k.view(), 20.0).unwrap());
++        let config = LangevinConfig::default()
++            .with_thermal(0.3)
++            .with_time_step(0.08)
++            .with_friction(2.0)
++            .with_burn_in(400)
++            .with_records(3_000)
++            .with_seed(1)
++            .with_metric(metric);
++        let sample = sample_plane(&surface, &plane, None, &config).unwrap();
++        let chains = 4;
++        let per_chain = config.burn_in + config.stride * (config.records / chains) + 1;
++        assert!(
++            sample.evaluations >= chains * per_chain,
++            "evaluations {} are one chain, not {chains} of {per_chain}",
++            sample.evaluations
++        );
++        assert!(
++            (sample.virial - 2.0 * config.thermal).abs() < 4.5 * sample.virial_error,
++            "virial {} ± {}",
++            sample.virial,
++            sample.virial_error
++        );
++    }
++
+     #[test]
+     fn walker_near_a_neighbouring_plane_never_crosses_it() {
+         let surface = Bowl {
+-- 
+2.43.0
+

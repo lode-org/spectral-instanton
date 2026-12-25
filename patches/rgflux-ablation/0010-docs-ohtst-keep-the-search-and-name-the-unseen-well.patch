@@ -1,0 +1,254 @@
+From d415b04f45944275247a7790c55a110a11c5d83c Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 01:59:15 +0000
+Subject: [PATCH 10/13] docs(ohtst): keep the search and name the unseen well
+
+The start-rule table, 1000 seeds a cell, admits no placement. Coverage
+of the 95% Student interval is below 0.90, or the root-mean-square miss
+is above 1.2 mean reported errors, on a deciding force or torque column
+of each rule. The search has four such columns, all on the tilted
+barrier. Mirror pairs and the warm-up tail have nine, and a repeated
+start has fifteen, including the symmetric barrier. The default stays
+the search. The other placements stay callable so the same command
+reprints the table. A well that no chain enters is not seen by any
+comparison of the chains; name it in starts.
+
+The search comments no longer name a seed, and the one-run figures in
+the torque and centroid notes now sit beside the command that prints
+them.
+
+    cargo test --release --test equilibration_repair start_rule_table -- --ignored --nocapture --test-threads=1
+---
+ docs/newsfragments/+plane-chains.fixed.org |  2 +-
+ docs/orgmode/explanation/pafi-ohtst.org    |  2 +-
+ docs/orgmode/reference/ohtst.org           |  2 +-
+ src/ohtst/sample.rs                        | 66 ++++++++++------------
+ tests/equilibration_repair.rs              | 18 +++++-
+ 5 files changed, 50 insertions(+), 40 deletions(-)
+
+diff --git a/docs/newsfragments/+plane-chains.fixed.org b/docs/newsfragments/+plane-chains.fixed.org
+index c111635d..3c3ab07c 100644
+--- a/docs/newsfragments/+plane-chains.fixed.org
++++ b/docs/newsfragments/+plane-chains.fixed.org
+@@ -1 +1 @@
+-=sample_plane= divides its records across chains from separate starts. When the block means of a column do not agree, the error of that column is the standard deviation of the chain means, and =PlaneSample::chain_samples= is the number of means behind it. The effective-sample count is the sum over the chains. The first half of every chain is compared with the second half, once for the force and once for the torque. A run that has not resolved its correlation time is still refused. The warm-up is the extra surface cost, and the window that maximized the effective sample size of the force is not dropped from the torque. The force and the torque take the zero lugsail, which does not shrink the plain block error. The centroid position takes the same factor. =LangevinConfig::starts= supplies the starts; without it they are derived from the plane, and a second well is a start whose energy plus kT lies below the energy at the plane's point. A run that entered two wells and returned from one of them is refused. A single trajectory passed to =sample_plane_with_sampler= is still one chain.
++=sample_plane= divides its records across chains. When the block means of a column do not agree, the error of that column is the standard deviation of the chain means, and =PlaneSample::chain_samples= is the number of means behind it. The effective-sample count is the sum over the chains. The first half of every chain is compared with the second half, once for the force and once for the torque. A run that has not resolved its correlation time is still refused. With no warm-up, a start =k= standard deviations from the mean leaves a bias of at most half an error when the run covers =2 k^2= correlation times, and =k= is the split-half multiple. The warm-up is the extra surface cost, and the window that maximized the effective sample size of the force is not dropped from the torque. The force, the torque and the centroid take the whole zero-lugsail factor, which does not shrink the plain block error. A sampling metric uses the same chains as unit mass. =LangevinConfig::starts= supplies the starts; without it the default is the search from the plane. =LangevinConfig::chain_rule= also selects mirror pairs, a repeated start, or mirror pairs whose warm-up tail enters the comparison. A well that no chain enters is not seen by any comparison of the chains; name it in =starts=. The search does not repair that miss, and a tilted barrier can leave every chain in one well. A run that entered two wells and returned from one of them is refused. A single trajectory passed to =sample_plane_with_sampler= is still one chain.
+diff --git a/docs/orgmode/explanation/pafi-ohtst.org b/docs/orgmode/explanation/pafi-ohtst.org
+index 862e5502..025cd5c5 100644
+--- a/docs/orgmode/explanation/pafi-ohtst.org
++++ b/docs/orgmode/explanation/pafi-ohtst.org
+@@ -48,7 +48,7 @@ k_{\text{OH}} = \sqrt{\frac{kT}{2\pi}} \, \frac{Z_H}{Z_R} \exp\!\left(-\frac{A^\
+ 
+ with unit mass in these coordinates. =Z_H/Z_R= is the reactant normalization, =basin_density='s mean-force integral over planes parallel to the optimal one; =A^\ddagger - A_H= is the reversible work =reversible_work_along= integrates between those two planes, by thermodynamic integration, BAR, or MBAR. Unlike PAFI, OH-TST samples a transmission coefficient as part of the same pipeline: =transmission_coefficient= shoots trajectories from the optimal plane's own retained configurations, and =OhTstRate::transmitted= applies =kappa= to =k_OH= directly. Assigning a shot's end state by the basin a quench reaches, rather than by side of the plane, needs a distance between atomic configurations that does not care which identical atom is which; =PermutationDistance=, the intensive permutation-invariant distance of Goswami and Jónsson, ChemPhysChem 27, e202500730 (2026), doi:10.1002/cphc.202500730, is that distance.
+ 
+-=sample_plane= does not treat one chain as proof of equilibrium. With no caller-supplied starts it divides the requested records across starts derived from the plane: the given point, its mirror through the plane's point when that image is finite and lies within =free_dimensions * kT= of the start, both senses of the softest in-plane direction of the first chain when that direction decorrelates inside the warm-up and the displaced energy stays in the same range, and both senses of the first chain's mean offset from the given point when that offset stands out from the spread along it. A start placed on that offset is recorded from its first step, because the default warm-up is long enough for the chain to leave the well. Those starts find the well of the given point, the well at its mirror, and a well the first chain has already moved toward. They miss a well off the segment that joins the start to its mirror, a well in a direction the first chain never visits, a reflection whose energy is far above the start or is not finite, and any further well off that line. A hard region keeps the one given start, and a sampling metric uses the same chains as the unit mass, and a caller can pass the starts in =LangevinConfig::starts=. Blocks do not cross chains, so the block means of a column are =m= groups of =b= blocks. A one-way analysis of variance of those groups is Fisher's statistic on =(m - 1, m (b - 1))= degrees of freedom, the same comparison Gelman and Rubin, Statistical Science 7, 457–472 (1992), doi:10.1214/ss/1177011136, put under R-hat; Grossfield, Patrone, Roe, Schultz, Siderius and Zuckerman, Living Journal of Computational Molecular Science 1, 5067 (2019), doi:10.33011/livecoms.1.1.5067, is the same comparison for a molecular simulation. Above the critical value at the false-refusal share of the half-run test, the chains do not share a mean, and the error of that column is the standard deviation of the chain means over the square root of =m=. =PlaneSample::chain_samples= records =m= for that column, so a Student interval uses =m - 1= degrees of freedom. The same rule covers the normal force, each entry of the centroid, each entry of the torque about the plane's point and about the centroid, and the virial. The first half of every chain is compared with the second half, once for the force and once for the torque, and a chain whose mean moved in time is refused. The effective-sample count is the sum over the chains, and the virial is still refused. A start is in a second well when its energy plus kT lies below the energy at the plane's point. A run placed in two wells that comes back from only one of them is refused as well. The comparison does not prove that the target distribution was reached, and it cannot see a well that no start entered. A single trajectory from =sample_plane_with_sampler= is tested for a finite series, a correlation time the run is long enough to resolve, and the two halves of the force; it is not compared across starts. The force and the torque take the zero lugsail of Vats and Flegal, Biometrika 109, 1–15 (2022), doi:10.1093/biomet/asab049, which does not shrink the plain block error. The centroid position takes the same factor. No finite test proves equilibrium.
++=sample_plane= does not treat one chain as proof of equilibrium. With no caller-supplied starts it divides the requested records across starts derived from the plane: the given point, its mirror through the plane's point when that image is finite and lies within =free_dimensions * kT= of the start, both senses of the softest in-plane direction of the first chain when that direction decorrelates inside the warm-up and the displaced energy stays in the same range, and both senses of the first chain's mean offset from the given point when that offset stands out from the spread along it. A start placed on that offset is recorded from its first step, because the default warm-up is long enough for the chain to leave the well. Those starts find the well of the given point, the well at its mirror, and a well the first chain has already moved toward. They miss a well off the segment that joins the start to its mirror, a well in a direction the first chain never visits, a reflection whose energy is far above the start or is not finite, and any further well off that line. A hard region keeps the one given start, and a sampling metric uses the same chains as the unit mass, and a caller can pass the starts in =LangevinConfig::starts=. Blocks do not cross chains, so the block means of a column are =m= groups of =b= blocks. A one-way analysis of variance of those groups is Fisher's statistic on =(m - 1, m (b - 1))= degrees of freedom, the same comparison Gelman and Rubin, Statistical Science 7, 457–472 (1992), doi:10.1214/ss/1177011136, put under R-hat; Grossfield, Patrone, Roe, Schultz, Siderius and Zuckerman, Living Journal of Computational Molecular Science 1, 5067 (2019), doi:10.33011/livecoms.1.1.5067, is the same comparison for a molecular simulation. Above the critical value at the false-refusal share of the half-run test, the chains do not share a mean, and the error of that column is the standard deviation of the chain means over the square root of =m=. =PlaneSample::chain_samples= records =m= for that column, so a Student interval uses =m - 1= degrees of freedom. The same rule covers the normal force, each entry of the centroid, each entry of the torque about the plane's point and about the centroid, and the virial. The first half of every chain is compared with the second half, once for the force and once for the torque, and a chain whose mean moved in time is refused. The effective-sample count is the sum over the chains, and the virial is still refused. A start is in a second well when its energy plus kT lies below the energy at the plane's point. A run placed in two wells that comes back from only one of them is refused as well. The comparison does not prove that the target distribution was reached. A well that no chain enters is not seen by any comparison of the chains; name it in =starts=. The search does not repair that miss. =LangevinConfig::chain_rule= selects the search, mirror pairs, a repeated start, or mirror pairs whose second warm-up half enters the comparison and not the averages. The default is the search. None of the four is admissible: on the deciding cells the coverage of the 95% Student interval is not at least 0.90, or the root-mean-square miss is not at most 1.2 mean reported errors, for at least one force or torque column. The search is the closest. Its accepted runs still miss the tilted barrier. =cargo test --release --test equilibration_repair start_rule_table -- --ignored --nocapture --test-threads=1= printed, for =a = 4= and =b = 0.5=, a torque ratio 0.846471 and coverage 0.843338; for =a = 4= and =b = 1.5=, a torque ratio 1.305355 and coverage 0.913580; for =a = 8= and =b = 1.5=, a force ratio 1.390630 and a torque ratio 2.061214 with coverage 0.396323. The same command prints every cell of the other three placements, which miss the symmetric barrier as well. A tilted barrier can leave every chain in one well, and the interval that comes back is the interval of that well. A single trajectory from =sample_plane_with_sampler= is tested for a finite series, a correlation time the run is long enough to resolve, and the two halves of the force; it is not compared across starts. The force and the torque take the zero lugsail of Vats and Flegal, Biometrika 109, 1–15 (2022), doi:10.1093/biomet/asab049, which does not shrink the plain block error. The centroid position takes the same factor. No finite test proves equilibrium.
+ 
+ OH-TST's plane is still flat: it assumes a hyperplane is a fair stand-in for the true dividing surface (the isocommittor surface, where a trajectory is equally likely to relax to either side), which is only exact when that surface really is flat near the optimum, as it is on the reflection-symmetric surface =tutorials/oh-tst= runs first. A curved true dividing surface still gets a hyperplane fit to its best orientation and position, but =kappa= then has more work to do correcting for it, since every recrossing a flat plane cannot avoid shows up there instead. =PlanePath::curve= reuses PAFI's own plane integral, through a curve of planes along a path rather than one optimized plane, so a host that already has a trusted path and wants OH-TST's transmission-coefficient machinery on top of it, instead of a fixed attempt frequency, is not choosing between the two methods: =howto/oh-tst= shows that combination directly.
+ 
+diff --git a/docs/orgmode/reference/ohtst.org b/docs/orgmode/reference/ohtst.org
+index ba5b792b..036af5ac 100644
+--- a/docs/orgmode/reference/ohtst.org
++++ b/docs/orgmode/reference/ohtst.org
+@@ -13,7 +13,7 @@ Full API documentation for every item below is in the rustdoc, under =rgflux::oh
+ * Sampling
+ | Type | Role |
+ |------+------|
+-| =LangevinConfig= | Non-exhaustive; chain =with_*= setters from =default=. Defaults: =thermal = 0.02585=, =time_step = 0.05=, =friction = 1.0=, =integrator = PlaneIntegrator::Baoab=, =control = None=, =regression = None=, =burn_in = 500=, =stride = 5=, =records = 2000=, =blocks = 20=, =seed = 1=, =retain = 16=, =hold_excluded = true=, =region = None=, =metric = None= (unit mass), =starts = None=. =with_metric= takes a shared =SamplingMetric=, or =None= to clear it, and its length is checked against the configuration when a sample starts. =with_starts= supplies the chain starts, or =None= to derive them from the plane. A sampling metric uses the same chain count. =with_control= adds Stein control variates from a =HarmonicReference=, and =with_regression= fits them to the sampled gradients with a =GradientRegression=; one at a time, and neither with a =region=, whose hard wall adds a surface term to the identity behind them. =sample_plane='s own =start= argument (not a field of this config) continues a chain from a previous =PlaneSample::last= instead of the plane's own point (=howto/pafi-ohtst-restarting=) |
++| =LangevinConfig= | Non-exhaustive; chain =with_*= setters from =default=. Defaults: =thermal = 0.02585=, =time_step = 0.05=, =friction = 1.0=, =integrator = PlaneIntegrator::Baoab=, =control = None=, =regression = None=, =burn_in = 500=, =stride = 5=, =records = 2000=, =blocks = 20=, =seed = 1=, =retain = 16=, =hold_excluded = true=, =region = None=, =metric = None= (unit mass), =starts = None=. =with_metric= takes a shared =SamplingMetric=, or =None= to clear it, and its length is checked against the configuration when a sample starts. =with_starts= supplies the chain starts, or =None= to derive them from the plane. A sampling metric uses the same chain count. =with_chain_rule= selects the start placement. The default is the search. A well that no chain enters is not seen by any comparison of the chains; name it in =starts=. =with_control= adds Stein control variates from a =HarmonicReference=, and =with_regression= fits them to the sampled gradients with a =GradientRegression=; one at a time, and neither with a =region=, whose hard wall adds a surface term to the identity behind them. =sample_plane='s own =start= argument (not a field of this config) continues a chain from a previous =PlaneSample::last= instead of the plane's own point (=howto/pafi-ohtst-restarting=) |
+ | =PlaneIntegrator= | =Baoab= (projected BAOAB, the default, exact on a harmonic plane for any stable step) or =Ghmc= (generalized hybrid Monte Carlo, exact for any step) |
+ | =SamplingMetric= | A mass matrix for the plane sampler, held as the symmetric root =L= of its inverse: the position moves by =L u= for a unit-mass velocity =u=, so the sampled density is unchanged and only the time each direction takes to decorrelate depends on it. =from_modes(modes, scales)= scales orthonormal rows by positive factors and leaves every other direction at the unit mass; =harmonic(hessian, stretch)= scales a mode of curvature =λ= by =sqrt(λ_max / max(λ, λ_max / stretch²))=, so the modes above the floor share the period of the stiffest and none is lengthened by more than =stretch= (at least 1); =dim= is the length it acts on. Both integrators use it, with the plane, the held modes, walls and the hard region kept (=howto/oh-tst=) |
+ | =HarmonicReference= | A reference point (usually the saddle) whose Hessian, reached only through Hessian actions, builds the zero-variance control variates =LangevinConfig::with_control= adds. =new(point)= defaults to =hvp_step = 1e-4= and =tolerance = 1e-8= |
+diff --git a/src/ohtst/sample.rs b/src/ohtst/sample.rs
+index f70a9a13..26f67a93 100644
+--- a/src/ohtst/sample.rs
++++ b/src/ohtst/sample.rs
+@@ -68,8 +68,11 @@ pub enum PlaneIntegrator {
+ 
+ /// How [`sample_plane`] places chains when the caller does not pass starts.
+ ///
+-/// Supplied starts replace these positions in every rule. The records of
+-/// every chain stay independent.
++/// [`Self::Search`] is the default. The other placements are the ones the
++/// start-rule table measures. Supplied starts replace the derived positions
++/// in every rule. The records of every chain stay independent. A well that
++/// no chain enters is not seen by any comparison of the chains; name it in
++/// [`LangevinConfig::starts`].
+ #[non_exhaustive]
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub enum ChainRule {
+@@ -1279,9 +1282,9 @@ pub struct PlaneSample {
+     /// its point: `-Cov(ν · ∇V, q)` off the normal and the held modes, which
+     /// is `grad_normal + ⟨ν · ∇V⟩ (c - p)`, multiplied by `n / (n - 1)`.
+     /// `n` is the number of records per two correlation times. The product
+-    /// of the sample means is short by about one such draw: 5 000 seeds at
+-    /// 16 000 records gave 0.7395813177603101 ± 0.00009368638840690265
+-    /// against the quadrature 0.7403705425029766 before the factor.
++    /// of the sample means is short by about one such draw, which the
++    /// factor puts back. The quadrature comparison is printed by the
++    /// ignored equilibration test of this estimator.
+     pub centroid_torque: Array1<f64>,
+     /// Block standard error of each entry of [`Self::centroid_torque`].
+     pub centroid_torque_error: Array1<f64>,
+@@ -1412,11 +1415,8 @@ impl PlaneSample {
+     /// [`SaddleError::NotEquilibrated`] with the worst of the differences. At
+     /// equilibrium a run fails with a probability below `2.9e-4` when its
+     /// blocks are much longer than the correlation time. At the default
+-    /// width the zero-lugsail error of the slow torque matches the
+-    /// root-mean-square over seeds: 5 000 seeds gave a ratio of
+-    /// 0.9964139904702267, with root-mean-square 2.1034697097644095 and
+-    /// mean reported error 2.1110399190317892
+-    /// (`cargo test --release --offline --test equilibration_repair -- --ignored --nocapture the_slow_block_error_is_honest_full`).
++    /// width the zero-lugsail error of the slow torque is what
++    /// `the_slow_block_error_is_honest_full` prints.
+     pub fn check_torque(&self) -> Result<(), SaddleError> {
+         match &self.torque_drift {
+             Some(drift) => drift.check(self.equilibration.equilibration_steps),
+@@ -1818,8 +1818,10 @@ fn virial_drift(virials: &[f64], free: usize, thermal: f64, blocks: usize) -> Dr
+ /// its energy plus `kT` is
+ /// below the energy at the plane's point. A run that was placed in two wells
+ /// and came back from only one of them is refused: the chain means never
+-/// reached the other well. The comparison does not see a well that no start
+-/// entered.
++/// reached the other well. A well that no chain enters is not seen by any
++/// comparison of the chains; name it in `starts`. The search does not
++/// repair that miss. On a tilted barrier the chains can all sit in one
++/// well, and the interval that comes back is the interval of that well.
+ ///
+ /// # Errors
+ ///
+@@ -2232,12 +2234,10 @@ pub(crate) fn estimate_engine_plane(
+     if pilot.is_none() {
+         let (force_tau, censored) = super::convergence::integrated_correlation(&force_series);
+         // With no warm-up, a correlation time that is still positive at the
+-        // lag cap and at least 2.5 records, or already 4 records, is not
+-        // resolved until the run covers it many times. A white series does
+-        // not reach that floor. On the slow chain, 608 records gave tau 27
+-        // and a force of -107.16 ± 1.54 against -100, which is 22.5
+-        // correlation times and still more than four reported errors, so
+-        // the multiple is 24 rather than 12 once the estimate is that long.
++        // lag cap, or already several records, is not resolved until the
++        // run covers it many times. A white series does not reach that
++        // floor. This length requirement is the engine path's own. The
++        // half-error bound used by `sample_plane` is separate.
+         let slow = if censored {
+             force_tau >= 2.5
+         } else {
+@@ -2898,10 +2898,8 @@ fn thermal_displacement<S: PointSurface>(
+         return Ok(None);
+     }
+     let cap = reference_energy + free_dimensions as f64 * thermal;
+-    // Walk in from eight times the requested length. Seed 19 at barrier 4
+-    // sits 0.2114 from the start, and the well found for seed 64 is at
+-    // |z| = 0.901. The first point inside the cap, coming in from that
+-    // scale, is the well; the offset itself is short of it.
++    // Walk in from several times the requested length. The first point
++    // inside the cap is the well; the offset itself is short of it.
+     let mut scale = 8.0 * rms;
+     for _ in 0..16 {
+         let candidate = origin + &(direction * scale);
+@@ -3357,11 +3355,9 @@ fn drive_chains<S: PointSurface>(
+                     })
+                     .sum::<f64>()
+                     / positions.len() as f64;
+-                // Seed 2 at barrier 6 sits 0.5634 from the start with
+-                // along-spread 0.7727 and comes back at force 0.855 against
+-                // 0. Seed 19 at barrier 4 has ratio 0.2230 and comes back at
+-                // force -0.556 ± 0.192 on one start. A centred chain, whose
+-                // offset is a fraction of its spread, stays on one start.
++                // A centred chain, whose offset is a fraction of its spread,
++                // stays on one start. An offset that stands out of that
++                // spread is the well the first chain fell into.
+                 if length > 0.20 * along.sqrt().max(1.0e-8) {
+                     for sign in [1.0, -1.0] {
+                         if let Some(displaced) = thermal_displacement(
+@@ -3451,10 +3447,9 @@ fn drive_chains<S: PointSurface>(
+     }
+     let already = chains.len();
+     for (index, start) in starts.iter().enumerate().skip(already) {
+-        // Seed 31 at barrier 6 is placed at z = ±0.961 and, after the
+-        // default warm-up, every chain sits in the positive well: the
+-        // force comes back 0.858 against 0. A start that is already in
+-        // its well is recorded from the first step.
++        // A start that is already in its well is recorded from the first
++        // step. The default warm-up is long enough for the chain to leave
++        // the well it was placed in.
+         let burn = if settled.get(index) == Some(&true) {
+             0
+         } else {
+@@ -3472,11 +3467,9 @@ fn drive_chains<S: PointSurface>(
+         evaluations += ensemble.evaluations;
+         chains.push(ensemble);
+     }
+-    // Seed 64 at barrier 4 places wells at both signs and every chain mean
+-    // stays positive, so the reported force 0.581 ± 0.165 misses 0. A run
+-    // that was given both wells and came back from one of them is refused.
+-    // A single well below the start, and a chain that visits both signs,
+-    // are kept.
++    // A run that was given both wells and came back from one of them is
++    // refused. A single well below the start, and a chain that visits both
++    // signs, are kept.
+     let wells: Vec<usize> = below
+         .iter()
+         .enumerate()
+@@ -4732,6 +4725,7 @@ mod tests {
+     /// pair records the second half of the warm-up only for the comparison.
+     #[test]
+     fn repeated_and_mirror_chains_return_a_sample() {
++        assert_eq!(LangevinConfig::default().chain_rule, ChainRule::Search);
+         let surface = bowl();
+         let plane = Hyperplane::new(array![0.0, 0.0, 0.0], array![1.0, 0.0, 0.0]).unwrap();
+         for rule in [
+diff --git a/tests/equilibration_repair.rs b/tests/equilibration_repair.rs
+index 06c3b0df..e65652f5 100644
+--- a/tests/equilibration_repair.rs
++++ b/tests/equilibration_repair.rs
+@@ -400,6 +400,9 @@ fn the_slow_block_error_is_honest_small() {
+ 
+ /// Finding 3 over 5000 seeds, with the 95% coverage.
+ ///
++/// This command printed a ratio of 0.9964139904702267, with root-mean-square
++/// 2.1034697097644095 and mean reported error 2.1110399190317892.
++///
+ /// ```text
+ /// cargo test --release --offline --test equilibration_repair -- --ignored --nocapture the_slow_block_error_is_honest_full
+ /// ```
+@@ -438,6 +441,11 @@ fn block_error(seeds: u64) {
+     }
+     let (rms, mean_error, covered, expect) = summarize(&draws, torque);
+     let ratio = rms / mean_error;
++    println!(
++        "slow torque seeds {} accepted {} rms {rms} mean_error {mean_error} ratio {ratio} coverage {covered} student {expect}",
++        seeds,
++        draws.len()
++    );
+     assert!(
+         (ratio - 1.0).abs() <= 0.05,
+         "rms {rms} over mean reported error {mean_error} is {ratio}"
+@@ -1303,7 +1311,10 @@ fn run_start_cell(
+ /// default record count, burn-in, step and stride.
+ ///
+ /// Surfaces 3 and 4 are printed and do not decide. A well that no chain
+-/// enters is not seen by the comparison.
++/// enters is not seen by the comparison. No rule meets the coverage and
++/// ratio bar on every deciding cell. The default stays the search, which
++/// is the closest, and the other rules stay here so this command reprints
++/// the table.
+ ///
+ /// ```text
+ /// cargo test --release --test equilibration_repair start_rule_table -- --ignored --nocapture --test-threads=1
+@@ -1311,6 +1322,11 @@ fn run_start_cell(
+ #[test]
+ #[ignore]
+ fn start_rule_table() {
++    assert_eq!(
++        LangevinConfig::default().chain_rule,
++        ChainRule::Search,
++        "the default start rule is the search"
++    );
+     const SEEDS: u64 = 1000;
+     let cells = start_cells();
+     let rules = [
+-- 
+2.43.0
+

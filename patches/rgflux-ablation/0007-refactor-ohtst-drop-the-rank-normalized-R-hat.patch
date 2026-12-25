@@ -1,0 +1,251 @@
+From 4e917be4403b49fc1d4bbab8aef9cd15e02256c6 Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 01:41:33 +0000
+Subject: [PATCH 07/13] refactor(ohtst): drop the rank-normalized R-hat
+
+The chain comparison that sample_plane reports is the analysis of
+variance in chain_mean_error. The rank-normalized split R-hat, its
+folded form and the limit around them were compiled only for tests,
+and no sampler calls them.
+
+The module note and the explanation page keep Gelman and Rubin as the
+source of that comparison and no longer cite the rank form.
+
+    cargo test --offline --lib ohtst::convergence -- --test-threads=2
+
+is 3 passed.
+---
+ docs/orgmode/explanation/pafi-ohtst.org |   2 +-
+ src/ohtst/convergence.rs                | 182 +-----------------------
+ 2 files changed, 3 insertions(+), 181 deletions(-)
+
+diff --git a/docs/orgmode/explanation/pafi-ohtst.org b/docs/orgmode/explanation/pafi-ohtst.org
+index 6abf3d23..862e5502 100644
+--- a/docs/orgmode/explanation/pafi-ohtst.org
++++ b/docs/orgmode/explanation/pafi-ohtst.org
+@@ -48,7 +48,7 @@ k_{\text{OH}} = \sqrt{\frac{kT}{2\pi}} \, \frac{Z_H}{Z_R} \exp\!\left(-\frac{A^\
+ 
+ with unit mass in these coordinates. =Z_H/Z_R= is the reactant normalization, =basin_density='s mean-force integral over planes parallel to the optimal one; =A^\ddagger - A_H= is the reversible work =reversible_work_along= integrates between those two planes, by thermodynamic integration, BAR, or MBAR. Unlike PAFI, OH-TST samples a transmission coefficient as part of the same pipeline: =transmission_coefficient= shoots trajectories from the optimal plane's own retained configurations, and =OhTstRate::transmitted= applies =kappa= to =k_OH= directly. Assigning a shot's end state by the basin a quench reaches, rather than by side of the plane, needs a distance between atomic configurations that does not care which identical atom is which; =PermutationDistance=, the intensive permutation-invariant distance of Goswami and Jónsson, ChemPhysChem 27, e202500730 (2026), doi:10.1002/cphc.202500730, is that distance.
+ 
+-=sample_plane= does not treat one chain as proof of equilibrium. With no caller-supplied starts it divides the requested records across starts derived from the plane: the given point, its mirror through the plane's point when that image is finite and lies within =free_dimensions * kT= of the start, both senses of the softest in-plane direction of the first chain when that direction decorrelates inside the warm-up and the displaced energy stays in the same range, and both senses of the first chain's mean offset from the given point when that offset stands out from the spread along it. A start placed on that offset is recorded from its first step, because the default warm-up is long enough for the chain to leave the well. Those starts find the well of the given point, the well at its mirror, and a well the first chain has already moved toward. They miss a well off the segment that joins the start to its mirror, a well in a direction the first chain never visits, a reflection whose energy is far above the start or is not finite, and any further well off that line. A hard region keeps the one given start, and a sampling metric uses the same chains as the unit mass, and a caller can pass the starts in =LangevinConfig::starts=. Blocks do not cross chains, so the block means of a column are =m= groups of =b= blocks. A one-way analysis of variance of those groups is Fisher's statistic on =(m - 1, m (b - 1))= degrees of freedom, the same comparison Gelman and Rubin, Statistical Science 7, 457–472 (1992), doi:10.1214/ss/1177011136, put under R-hat, and the one Vehtari, Gelman, Simpson, Carpenter and Bürkner, Bayesian Analysis 16, 667–718 (2021), doi:10.1214/20-BA1221, recommend for a chain; Grossfield, Patrone, Roe, Schultz, Siderius and Zuckerman, Living Journal of Computational Molecular Science 1, 5067 (2019), doi:10.33011/livecoms.1.1.5067, is the same comparison for a molecular simulation. Above the critical value at the false-refusal share of the half-run test, the chains do not share a mean, and the error of that column is the standard deviation of the chain means over the square root of =m=. =PlaneSample::chain_samples= records =m= for that column, so a Student interval uses =m - 1= degrees of freedom. The same rule covers the normal force, each entry of the centroid, each entry of the torque about the plane's point and about the centroid, and the virial. The first half of every chain is compared with the second half, once for the force and once for the torque, and a chain whose mean moved in time is refused. The effective-sample count is the sum over the chains, and the virial is still refused. A start is in a second well when its energy plus kT lies below the energy at the plane's point. A run placed in two wells that comes back from only one of them is refused as well. The comparison does not prove that the target distribution was reached, and it cannot see a well that no start entered. A single trajectory from =sample_plane_with_sampler= is tested for a finite series, a correlation time the run is long enough to resolve, and the two halves of the force; it is not compared across starts. The force and the torque take the zero lugsail of Vats and Flegal, Biometrika 109, 1–15 (2022), doi:10.1093/biomet/asab049, which does not shrink the plain block error. The centroid position takes the same factor. No finite test proves equilibrium.
++=sample_plane= does not treat one chain as proof of equilibrium. With no caller-supplied starts it divides the requested records across starts derived from the plane: the given point, its mirror through the plane's point when that image is finite and lies within =free_dimensions * kT= of the start, both senses of the softest in-plane direction of the first chain when that direction decorrelates inside the warm-up and the displaced energy stays in the same range, and both senses of the first chain's mean offset from the given point when that offset stands out from the spread along it. A start placed on that offset is recorded from its first step, because the default warm-up is long enough for the chain to leave the well. Those starts find the well of the given point, the well at its mirror, and a well the first chain has already moved toward. They miss a well off the segment that joins the start to its mirror, a well in a direction the first chain never visits, a reflection whose energy is far above the start or is not finite, and any further well off that line. A hard region keeps the one given start, and a sampling metric uses the same chains as the unit mass, and a caller can pass the starts in =LangevinConfig::starts=. Blocks do not cross chains, so the block means of a column are =m= groups of =b= blocks. A one-way analysis of variance of those groups is Fisher's statistic on =(m - 1, m (b - 1))= degrees of freedom, the same comparison Gelman and Rubin, Statistical Science 7, 457–472 (1992), doi:10.1214/ss/1177011136, put under R-hat; Grossfield, Patrone, Roe, Schultz, Siderius and Zuckerman, Living Journal of Computational Molecular Science 1, 5067 (2019), doi:10.33011/livecoms.1.1.5067, is the same comparison for a molecular simulation. Above the critical value at the false-refusal share of the half-run test, the chains do not share a mean, and the error of that column is the standard deviation of the chain means over the square root of =m=. =PlaneSample::chain_samples= records =m= for that column, so a Student interval uses =m - 1= degrees of freedom. The same rule covers the normal force, each entry of the centroid, each entry of the torque about the plane's point and about the centroid, and the virial. The first half of every chain is compared with the second half, once for the force and once for the torque, and a chain whose mean moved in time is refused. The effective-sample count is the sum over the chains, and the virial is still refused. A start is in a second well when its energy plus kT lies below the energy at the plane's point. A run placed in two wells that comes back from only one of them is refused as well. The comparison does not prove that the target distribution was reached, and it cannot see a well that no start entered. A single trajectory from =sample_plane_with_sampler= is tested for a finite series, a correlation time the run is long enough to resolve, and the two halves of the force; it is not compared across starts. The force and the torque take the zero lugsail of Vats and Flegal, Biometrika 109, 1–15 (2022), doi:10.1093/biomet/asab049, which does not shrink the plain block error. The centroid position takes the same factor. No finite test proves equilibrium.
+ 
+ OH-TST's plane is still flat: it assumes a hyperplane is a fair stand-in for the true dividing surface (the isocommittor surface, where a trajectory is equally likely to relax to either side), which is only exact when that surface really is flat near the optimum, as it is on the reflection-symmetric surface =tutorials/oh-tst= runs first. A curved true dividing surface still gets a hyperplane fit to its best orientation and position, but =kappa= then has more work to do correcting for it, since every recrossing a flat plane cannot avoid shows up there instead. =PlanePath::curve= reuses PAFI's own plane integral, through a curve of planes along a path rather than one optimized plane, so a host that already has a trusted path and wants OH-TST's transmission-coefficient machinery on top of it, instead of a fixed attempt frequency, is not choosing between the two methods: =howto/oh-tst= shows that combination directly.
+ 
+diff --git a/src/ohtst/convergence.rs b/src/ohtst/convergence.rs
+index 18a99a4e..8cc280b9 100644
+--- a/src/ohtst/convergence.rs
++++ b/src/ohtst/convergence.rs
+@@ -3,9 +3,7 @@
+ //! The block means of one column are a group per chain. Comparing those
+ //! groups is Fisher's analysis of variance, the same statistic Gelman and
+ //! Rubin, Statistical Science 7, 457 (1992), doi:10.1214/ss/1177011136, put
+-//! under R-hat. Rank-normalized split R-hat, and its folded form, follow
+-//! Vehtari, Gelman, Simpson, Carpenter and Bürkner, Bayesian Analysis 16,
+-//! 667 (2021), doi:10.1214/20-BA1221. The zero-lugsail batch variance is the
++//! under R-hat. The zero-lugsail batch variance is the
+ //! r = 2, c = 1/2 case of Vats and Flegal, Biometrika 109, 1 (2022),
+ //! doi:10.1093/biomet/asab049: `2 Σ_b − Σ_{b/2}`.
+ 
+@@ -85,148 +83,6 @@ pub(crate) fn integrated_correlation(values: &[f64]) -> (f64, bool) {
+     (tau.max(0.5), true)
+ }
+ 
+-#[cfg(test)]
+-fn rank_normalize(chains: &[Vec<f64>]) -> Vec<Vec<f64>> {
+-    let mut order = Vec::new();
+-    for (chain_index, chain) in chains.iter().enumerate() {
+-        for (draw, value) in chain.iter().enumerate() {
+-            order.push((*value, chain_index, draw));
+-        }
+-    }
+-    order.sort_by(|left, right| left.0.total_cmp(&right.0));
+-    let total = order.len();
+-    let mut normalized = chains
+-        .iter()
+-        .map(|chain| vec![0.0; chain.len()])
+-        .collect::<Vec<_>>();
+-    let mut start = 0;
+-    while start < total {
+-        let mut end = start;
+-        while end + 1 < total && order[end + 1].0 == order[start].0 {
+-            end += 1;
+-        }
+-        // Average of the 1-based ranks, so ties share one score.
+-        let rank = 0.5 * ((start + 1) + (end + 1)) as f64;
+-        let score =
+-            rgsafemath_core::normal_quantile_certified((rank - 0.375) / (total as f64 + 0.25));
+-        for item in &order[start..=end] {
+-            normalized[item.1][item.2] = score;
+-        }
+-        start = end + 1;
+-    }
+-    normalized
+-}
+-
+-#[cfg(test)]
+-fn classical_rhat(chains: &[Vec<f64>]) -> f64 {
+-    let count = chains.len();
+-    let length = chains[0].len();
+-    if count < 2 || length < 2 {
+-        return 1.0;
+-    }
+-    let means: Vec<f64> = chains
+-        .iter()
+-        .map(|chain| chain.iter().sum::<f64>() / length as f64)
+-        .collect();
+-    let grand = means.iter().sum::<f64>() / count as f64;
+-    let between = length as f64 / (count - 1) as f64
+-        * means.iter().map(|mean| (mean - grand).powi(2)).sum::<f64>();
+-    let within = chains
+-        .iter()
+-        .zip(&means)
+-        .map(|(chain, mean)| {
+-            chain
+-                .iter()
+-                .map(|value| (value - mean).powi(2))
+-                .sum::<f64>()
+-                / (length - 1) as f64
+-        })
+-        .sum::<f64>()
+-        / count as f64;
+-    if within <= 0.0 {
+-        return if between <= 0.0 { 1.0 } else { f64::INFINITY };
+-    }
+-    let variance = (length - 1) as f64 / length as f64 * within + between / length as f64;
+-    (variance / within).sqrt()
+-}
+-
+-/// Rank-normalized split R-hat. `None` when a chain is too short to split
+-/// into halves of two draws.
+-#[cfg(test)]
+-pub(crate) fn split_rhat(chains: &[Vec<f64>]) -> Option<f64> {
+-    if chains.len() < 2 {
+-        return None;
+-    }
+-    let length = chains.iter().map(Vec::len).min()?;
+-    let length = length - length % 2;
+-    if length < 4 {
+-        return None;
+-    }
+-    let halves: Vec<Vec<f64>> = chains
+-        .iter()
+-        .flat_map(|chain| {
+-            [
+-                chain[..length / 2].to_vec(),
+-                chain[length / 2..length].to_vec(),
+-            ]
+-        })
+-        .collect();
+-    Some(classical_rhat(&rank_normalize(&halves)))
+-}
+-
+-/// Split R-hat of the absolute deviation from the pooled median.
+-#[cfg(test)]
+-pub(crate) fn folded_split_rhat(chains: &[Vec<f64>]) -> Option<f64> {
+-    let mut pooled: Vec<f64> = chains.iter().flatten().copied().collect();
+-    if pooled.is_empty() {
+-        return None;
+-    }
+-    pooled.sort_by(|left, right| left.total_cmp(right));
+-    let median = pooled[pooled.len() / 2];
+-    let folded: Vec<Vec<f64>> = chains
+-        .iter()
+-        .map(|chain| chain.iter().map(|value| (value - median).abs()).collect())
+-        .collect();
+-    split_rhat(&folded)
+-}
+-
+-/// The R-hat a stationary comparison is allowed to reach.
+-///
+-/// `1.01` is the recommendation for a long chain. The Fisher critical value
+-/// of `B / W` at `alpha` is wider when the halves are short, and the limit
+-/// is the larger of the two so a short stationary run is not refused for
+-/// the width of the null.
+-#[cfg(test)]
+-pub(crate) fn rhat_limit(split_chains: usize, split_length: usize, alpha: f64) -> f64 {
+-    if split_chains < 2 || split_length < 2 {
+-        return f64::INFINITY;
+-    }
+-    let d1 = (split_chains - 1) as f64;
+-    let d2 = (split_chains * (split_length - 1)) as f64;
+-    let critical = f_quantile(1.0 - alpha, d1, d2);
+-    let length = split_length as f64;
+-    let from_null = (((length - 1.0) / length) + critical / length).sqrt();
+-    // 1.01 is the long-chain recommendation. On a short half it is below
+-    // the null and would refuse a stationary comparison.
+-    if split_length >= 50 {
+-        from_null.max(1.01)
+-    } else {
+-        from_null
+-    }
+-}
+-
+-/// Whether the chains disagree in location or in scale.
+-#[cfg(test)]
+-pub(crate) fn chains_disagree(chains: &[Vec<f64>], alpha: f64) -> Option<f64> {
+-    let rank = split_rhat(chains)?;
+-    let folded = folded_split_rhat(chains)?;
+-    let split_chains = chains.len() * 2;
+-    let split_length = chains.iter().map(Vec::len).min().unwrap_or(0) / 2;
+-    let limit = rhat_limit(split_chains, split_length, alpha);
+-    let worst = rank.max(folded);
+-    (worst > limit).then_some(worst)
+-}
+-
+ /// Standard error of the mean of `groups` contiguous, equally long groups,
+ /// when those groups do not share a mean.
+ ///
+@@ -333,19 +189,7 @@ pub(crate) fn scale_deviations(values: &mut [f64], factor: f64) {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{
+-        chain_mean_error, chains_disagree, f_quantile, folded_split_rhat, lugsail_factor,
+-        split_rhat,
+-    };
+-
+-    #[test]
+-    fn the_inverse_normal_matches_the_95_percent_point() {
+-        let value = rgsafemath_core::normal_quantile_certified(0.975);
+-        // 1.959963984540054 is the reference value already used for this
+-        // probability. The certified quantile has to stay inside the same
+-        // residual.
+-        assert!((value - 1.959_963_984_540_054).abs() < 5.0e-9, "{value}");
+-    }
++    use super::{chain_mean_error, f_quantile, lugsail_factor};
+ 
+     /// `I_z(1, b) = 1 - (1 - z)^b` and `I_z(a, 1) = z^a`, so `d1 = 2` and
+     /// `d2 = 2` each have a closed quantile. The tails run down to `1e-8`.
+@@ -401,28 +245,6 @@ mod tests {
+         }
+     }
+ 
+-    #[test]
+-    fn separated_chains_disagree_and_copies_do_not() {
+-        let mut shared = Vec::new();
+-        let mut split = Vec::new();
+-        for chain in 0..4 {
+-            let mut draws = Vec::new();
+-            let mut other = Vec::new();
+-            let mut state = 0.2 * chain as f64;
+-            for step in 0..80 {
+-                state = 0.2 * state + ((step * 17 + chain * 13) % 10) as f64 / 10.0 - 0.45;
+-                draws.push(state);
+-                other.push(state + if chain < 2 { -3.0 } else { 3.0 });
+-            }
+-            shared.push(draws);
+-            split.push(other);
+-        }
+-        assert!(split_rhat(&shared).unwrap() < 1.2);
+-        assert!(folded_split_rhat(&shared).is_some());
+-        assert!(chains_disagree(&split, 1.0e-3).is_some());
+-        assert!(chains_disagree(&shared, 1.0e-3).is_none());
+-    }
+-
+     /// Two wells of block means do not share a mean. The error is then the
+     /// standard error of the two well means, here exactly 5.
+     #[test]
+-- 
+2.43.0
+

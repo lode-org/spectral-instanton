@@ -1,0 +1,140 @@
+From 70b014f7d056f7707f084d3cd133b91052a234ca Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 02:31:25 +0000
+Subject: [PATCH 12/13] fix(ohtst): sum the windowed effective counts of the
+ chains
+
+The full-series autocorrelation of a short chain stops at the lag cap,
+so the sum fell below the block floor. basin_density then refused a
+run whose windowed counts, the ones equilibrate maximizes, clear that
+floor. The count is that sum. The force comparison stays one split of
+the chains in time.
+
+The half-error bound uses each chain's own correlation time. A jump
+from one chain to the next is not a time. The C API drop test warms
+one step, so its first sample is one the bound returns.
+---
+ src/capi/ohtst.rs   |  2 +-
+ src/ohtst/sample.rs | 68 ++++++++++++++++++++++++++++++++++-----------
+ 2 files changed, 53 insertions(+), 17 deletions(-)
+
+diff --git a/src/capi/ohtst.rs b/src/capi/ohtst.rs
+index ece3d8d3..2c821d54 100644
+--- a/src/capi/ohtst.rs
++++ b/src/capi/ohtst.rs
+@@ -1018,7 +1018,7 @@ mod tests {
+             thermal: 0.5,
+             sample_time_step: 0.1,
+             sample_friction: 1.0,
+-            sample_burn_in: 0,
++            sample_burn_in: 1,
+             sample_stride: 1,
+             sample_records: 4,
+             sample_blocks: 2,
+diff --git a/src/ohtst/sample.rs b/src/ohtst/sample.rs
+index ec451284..1af6fdd3 100644
+--- a/src/ohtst/sample.rs
++++ b/src/ohtst/sample.rs
+@@ -2751,11 +2751,51 @@ fn time_ordered<T: Clone>(records: &[T], chains: usize) -> Vec<T> {
+     ordered
+ }
+ 
++/// `(N - t0) / (2 τ)` at the discard `equilibrate` would pick.
++///
++/// The search is the same one: a tail of at least a quarter of the chain,
++/// then the discard that maximizes the count. The drift of that window is
++/// not used. The chains are compared once, in time.
++fn windowed_effective_count(values: &[f64], blocks: usize) -> (f64, f64) {
++    if values.len() < 4 {
++        return (0.0, 0.5);
++    }
++    let minimum_tail = (2 * blocks)
++        .max(8)
++        .max(values.len().div_ceil(4))
++        .min(values.len());
++    let last = values.len().saturating_sub(minimum_tail);
++    let step = (last / 128).max(1);
++    let score = |t0: usize| {
++        let tau = autocorr_time(&values[t0..]);
++        let count = (values.len() - t0) as f64 / (2.0 * tau).max(1.0);
++        (count, tau)
++    };
++    let mut chosen = 0usize;
++    let mut best = (0.0_f64, 0.5_f64);
++    for t0 in (0..=last).step_by(step) {
++        let (count, tau) = score(t0);
++        if count > best.0 {
++            chosen = t0;
++            best = (count, tau);
++        }
++    }
++    let start = chosen.saturating_sub(step);
++    let end = (chosen + step).min(last);
++    for t0 in start..=end {
++        let (count, tau) = score(t0);
++        if count > best.0 {
++            best = (count, tau);
++        }
++    }
++    best
++}
++
+ /// One force comparison in time, over every chain.
+ ///
+ /// The first half of each chain is set against the second half. The
+-/// threshold is the false-refusal share once. The reported time is the
+-/// slowest chain, and the effective count adds the chains.
++/// threshold is the false-refusal share once. The effective count is the
++/// sum of the windowed counts, which is the floor the block count asks for.
+ fn pooled_force_report(
+     force: &[f64],
+     chains: usize,
+@@ -2772,9 +2812,9 @@ fn pooled_force_report(
+     let mut n_eff = 0.0;
+     for index in 0..chains {
+         let chain = &force[index * per..(index + 1) * per];
+-        let chain_tau = autocorr_time(chain);
++        let (count, chain_tau) = windowed_effective_count(chain, config.blocks);
+         tau = tau.max(chain_tau);
+-        n_eff += chain.len() as f64 / (2.0 * chain_tau).max(1.0);
++        n_eff += count;
+     }
+     if n_eff < config.blocks as f64 {
+         return Err(SaddleError::InsufficientEffectiveSamples {
+@@ -3725,10 +3765,9 @@ pub(crate) fn sample_plane_controlled<S: PointSurface>(
+         .check(equilibration.equilibration_steps)?;
+     }
+     // A joined series mixes the chains, so its correlation time is not the
+-    // time of any one of them. The block width follows the slowest chain.
+-    // The gate below still sees the joined time: chains that leave one
+-    // start together share one transient, and a shift between wells is a
+-    // different failure, caught by the chain means.
++    // time of any one of them. The block width and the half-error bound
++    // follow the slowest chain. A shift between wells is a different
++    // failure, caught by the chain means.
+     let joined_tau = series.correlation_time();
+     let (joined_resolved, _) = series.resolution();
+     let mut tau = if chain_count > 1 { 0.5 } else { joined_tau };
+@@ -3752,14 +3791,11 @@ pub(crate) fn sample_plane_controlled<S: PointSurface>(
+             resolved = resolved.max(chain_tau);
+         }
+     }
+-    // The blocks below keep the per-chain positive-pair estimate. The gate
+-    // keeps the joined one, which is long when every chain is still moving
+-    // off the same start.
+-    let gate_tau = if chain_count > 1 {
+-        joined_tau.max(joined_resolved).max(tau.max(resolved))
+-    } else {
+-        tau.max(resolved)
+-    };
++    // The blocks below keep the per-chain positive-pair estimate. The
++    // half-error bound uses that same time. A jump from one chain to the
++    // next is not a correlation time, so the joined series is not the tau
++    // of the bound.
++    let gate_tau = tau.max(resolved);
+     // No warm-up. A start `k` standard deviations from the mean leaves a
+     // bias `k σ τ / N` against an error `σ sqrt(2 τ / N)`, so the bias is
+     // at most half an error when `N / τ >= 2 k^2`. The split-half screen
+-- 
+2.43.0
+

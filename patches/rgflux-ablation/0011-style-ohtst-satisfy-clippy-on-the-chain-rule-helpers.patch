@@ -1,0 +1,48 @@
+From 69d5ada9883dc749ca8d8d06c5ad588ad4e11c2a Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 02:04:17 +0000
+Subject: [PATCH 11/13] style(ohtst): satisfy clippy on the chain-rule helpers
+
+new_noise and apply_warmup_chains take the pieces the dynamics and the
+warm-up comparison already pass around, the same shape the other chain
+helpers allow. The warm-up tail is appended with one condition.
+---
+ src/ohtst/sample.rs | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/src/ohtst/sample.rs b/src/ohtst/sample.rs
+index 26f67a93..ec451284 100644
+--- a/src/ohtst/sample.rs
++++ b/src/ohtst/sample.rs
+@@ -576,6 +576,7 @@ impl<'a, S: PointSurface> Dynamics<'a, S> {
+ 
+     /// `replay` is a warm-up tape and the sign applied to it. `record` keeps
+     /// the normals drawn after that tape runs out, until the caller takes them.
++    #[allow(clippy::too_many_arguments)]
+     fn new_noise(
+         surface: &'a S,
+         start: Array1<f64>,
+@@ -2536,10 +2537,8 @@ fn chain_values(
+     value: impl Fn(&HyperplaneObservation) -> f64,
+ ) -> Vec<f64> {
+     let mut series = Vec::new();
+-    if include_tail {
+-        if let Some(tail) = tails.get(index) {
+-            series.extend(tail.iter().map(&value));
+-        }
++    if include_tail && let Some(tail) = tails.get(index) {
++        series.extend(tail.iter().map(&value));
+     }
+     series.extend(
+         observations[index * per..(index + 1) * per]
+@@ -2553,6 +2552,7 @@ fn chain_values(
+ ///
+ /// The averages stay on the records. The tail is only in the block means
+ /// that the chains are compared on.
++#[allow(clippy::too_many_arguments)]
+ fn apply_warmup_chains(
+     blocks: &mut BlockGradients,
+     centroid_blocks: &mut Array2<f64>,
+-- 
+2.43.0
+

@@ -1,0 +1,196 @@
+From 69d0ea063545d7614f0b930f2c7dacb86a6ec418 Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 01:40:19 +0000
+Subject: [PATCH 05/13] fix(ohtst): use the whole zero lugsail on the centroid
+
+The centroid error took half of the lugsail excess. The whole factor
+left the 48-seed isotropic ratio outside a band of 0.05, and the half
+was the adjustment that put the ratio back inside that band.
+
+A ratio of root-mean-square miss over mean reported error, when the
+reported errors are equal and the misses are normal, is the square
+root of a chi-square mean on the seed count. Its standard deviation
+is 1/sqrt(2 n). For 48 seeds that is 0.10206207261596575
+(python3 -c 'import math; print(math.sqrt(1/(2*48)))'), so a band of
+0.05 is inside the sampling scatter and is not a specification.
+
+The test now takes the central 0.99 of sqrt(chi-square_n / n). The
+quantile uses P(chi-square_{2k} <= x) = P(Poisson(x/2) >= k), checked
+against the closed two-degree quantile -2 ln(1-p).
+
+    cargo test --offline --test equilibration_repair an_isotropic_plane_keeps_an_honest_force_small -- --nocapture --test-threads=1
+
+with the half band fails: ratio 0.9491595219524969, rms
+0.061851446843309545, mean error 0.06516443802415445.
+The same command with the chi-square band passes. The band printed
+by that run is [0.7431715678672022, 1.266300120199624] on 48
+accepted runs, and one half lies below the lower end. The
+equilibration file without the ignored tests is 8 passed, 6 ignored.
+---
+ docs/newsfragments/+plane-chains.fixed.org |  2 +-
+ docs/orgmode/explanation/pafi-ohtst.org    |  2 +-
+ src/ohtst/sample.rs                        | 14 +---
+ tests/equilibration_repair.rs              | 92 +++++++++++++++++++++-
+ 4 files changed, 95 insertions(+), 15 deletions(-)
+
+diff --git a/docs/newsfragments/+plane-chains.fixed.org b/docs/newsfragments/+plane-chains.fixed.org
+index fd996a25..c111635d 100644
+--- a/docs/newsfragments/+plane-chains.fixed.org
++++ b/docs/newsfragments/+plane-chains.fixed.org
+@@ -1 +1 @@
+-=sample_plane= divides its records across chains from separate starts. When the block means of a column do not agree, the error of that column is the standard deviation of the chain means, and =PlaneSample::chain_samples= is the number of means behind it. The effective-sample count is the sum over the chains. The first half of every chain is compared with the second half, once for the force and once for the torque. A run that has not resolved its correlation time is still refused. The warm-up is the extra surface cost, and the window that maximized the effective sample size of the force is not dropped from the torque. The force and the torque take the zero lugsail, which does not shrink the plain block error. The centroid position takes half of that excess. =LangevinConfig::starts= supplies the starts; without it they are derived from the plane, and a second well is a start whose energy plus kT lies below the energy at the plane's point. A run that entered two wells and returned from one of them is refused. A single trajectory passed to =sample_plane_with_sampler= is still one chain.
++=sample_plane= divides its records across chains from separate starts. When the block means of a column do not agree, the error of that column is the standard deviation of the chain means, and =PlaneSample::chain_samples= is the number of means behind it. The effective-sample count is the sum over the chains. The first half of every chain is compared with the second half, once for the force and once for the torque. A run that has not resolved its correlation time is still refused. The warm-up is the extra surface cost, and the window that maximized the effective sample size of the force is not dropped from the torque. The force and the torque take the zero lugsail, which does not shrink the plain block error. The centroid position takes the same factor. =LangevinConfig::starts= supplies the starts; without it they are derived from the plane, and a second well is a start whose energy plus kT lies below the energy at the plane's point. A run that entered two wells and returned from one of them is refused. A single trajectory passed to =sample_plane_with_sampler= is still one chain.
+diff --git a/docs/orgmode/explanation/pafi-ohtst.org b/docs/orgmode/explanation/pafi-ohtst.org
+index 91f81e78..6abf3d23 100644
+--- a/docs/orgmode/explanation/pafi-ohtst.org
++++ b/docs/orgmode/explanation/pafi-ohtst.org
+@@ -48,7 +48,7 @@ k_{\text{OH}} = \sqrt{\frac{kT}{2\pi}} \, \frac{Z_H}{Z_R} \exp\!\left(-\frac{A^\
+ 
+ with unit mass in these coordinates. =Z_H/Z_R= is the reactant normalization, =basin_density='s mean-force integral over planes parallel to the optimal one; =A^\ddagger - A_H= is the reversible work =reversible_work_along= integrates between those two planes, by thermodynamic integration, BAR, or MBAR. Unlike PAFI, OH-TST samples a transmission coefficient as part of the same pipeline: =transmission_coefficient= shoots trajectories from the optimal plane's own retained configurations, and =OhTstRate::transmitted= applies =kappa= to =k_OH= directly. Assigning a shot's end state by the basin a quench reaches, rather than by side of the plane, needs a distance between atomic configurations that does not care which identical atom is which; =PermutationDistance=, the intensive permutation-invariant distance of Goswami and Jónsson, ChemPhysChem 27, e202500730 (2026), doi:10.1002/cphc.202500730, is that distance.
+ 
+-=sample_plane= does not treat one chain as proof of equilibrium. With no caller-supplied starts it divides the requested records across starts derived from the plane: the given point, its mirror through the plane's point when that image is finite and lies within =free_dimensions * kT= of the start, both senses of the softest in-plane direction of the first chain when that direction decorrelates inside the warm-up and the displaced energy stays in the same range, and both senses of the first chain's mean offset from the given point when that offset stands out from the spread along it. A start placed on that offset is recorded from its first step, because the default warm-up is long enough for the chain to leave the well. Those starts find the well of the given point, the well at its mirror, and a well the first chain has already moved toward. They miss a well off the segment that joins the start to its mirror, a well in a direction the first chain never visits, a reflection whose energy is far above the start or is not finite, and any further well off that line. A hard region keeps the one given start, and a sampling metric uses the same chains as the unit mass, and a caller can pass the starts in =LangevinConfig::starts=. Blocks do not cross chains, so the block means of a column are =m= groups of =b= blocks. A one-way analysis of variance of those groups is Fisher's statistic on =(m - 1, m (b - 1))= degrees of freedom, the same comparison Gelman and Rubin, Statistical Science 7, 457–472 (1992), doi:10.1214/ss/1177011136, put under R-hat, and the one Vehtari, Gelman, Simpson, Carpenter and Bürkner, Bayesian Analysis 16, 667–718 (2021), doi:10.1214/20-BA1221, recommend for a chain; Grossfield, Patrone, Roe, Schultz, Siderius and Zuckerman, Living Journal of Computational Molecular Science 1, 5067 (2019), doi:10.33011/livecoms.1.1.5067, is the same comparison for a molecular simulation. Above the critical value at the false-refusal share of the half-run test, the chains do not share a mean, and the error of that column is the standard deviation of the chain means over the square root of =m=. =PlaneSample::chain_samples= records =m= for that column, so a Student interval uses =m - 1= degrees of freedom. The same rule covers the normal force, each entry of the centroid, each entry of the torque about the plane's point and about the centroid, and the virial. The first half of every chain is compared with the second half, once for the force and once for the torque, and a chain whose mean moved in time is refused. The effective-sample count is the sum over the chains, and the virial is still refused. A start is in a second well when its energy plus kT lies below the energy at the plane's point. A run placed in two wells that comes back from only one of them is refused as well. The comparison does not prove that the target distribution was reached, and it cannot see a well that no start entered. A single trajectory from =sample_plane_with_sampler= is tested for a finite series, a correlation time the run is long enough to resolve, and the two halves of the force; it is not compared across starts. The force and the torque take the zero lugsail of Vats and Flegal, Biometrika 109, 1–15 (2022), doi:10.1093/biomet/asab049, which does not shrink the plain block error. The centroid position takes half of that excess. No finite test proves equilibrium.
++=sample_plane= does not treat one chain as proof of equilibrium. With no caller-supplied starts it divides the requested records across starts derived from the plane: the given point, its mirror through the plane's point when that image is finite and lies within =free_dimensions * kT= of the start, both senses of the softest in-plane direction of the first chain when that direction decorrelates inside the warm-up and the displaced energy stays in the same range, and both senses of the first chain's mean offset from the given point when that offset stands out from the spread along it. A start placed on that offset is recorded from its first step, because the default warm-up is long enough for the chain to leave the well. Those starts find the well of the given point, the well at its mirror, and a well the first chain has already moved toward. They miss a well off the segment that joins the start to its mirror, a well in a direction the first chain never visits, a reflection whose energy is far above the start or is not finite, and any further well off that line. A hard region keeps the one given start, and a sampling metric uses the same chains as the unit mass, and a caller can pass the starts in =LangevinConfig::starts=. Blocks do not cross chains, so the block means of a column are =m= groups of =b= blocks. A one-way analysis of variance of those groups is Fisher's statistic on =(m - 1, m (b - 1))= degrees of freedom, the same comparison Gelman and Rubin, Statistical Science 7, 457–472 (1992), doi:10.1214/ss/1177011136, put under R-hat, and the one Vehtari, Gelman, Simpson, Carpenter and Bürkner, Bayesian Analysis 16, 667–718 (2021), doi:10.1214/20-BA1221, recommend for a chain; Grossfield, Patrone, Roe, Schultz, Siderius and Zuckerman, Living Journal of Computational Molecular Science 1, 5067 (2019), doi:10.33011/livecoms.1.1.5067, is the same comparison for a molecular simulation. Above the critical value at the false-refusal share of the half-run test, the chains do not share a mean, and the error of that column is the standard deviation of the chain means over the square root of =m=. =PlaneSample::chain_samples= records =m= for that column, so a Student interval uses =m - 1= degrees of freedom. The same rule covers the normal force, each entry of the centroid, each entry of the torque about the plane's point and about the centroid, and the virial. The first half of every chain is compared with the second half, once for the force and once for the torque, and a chain whose mean moved in time is refused. The effective-sample count is the sum over the chains, and the virial is still refused. A start is in a second well when its energy plus kT lies below the energy at the plane's point. A run placed in two wells that comes back from only one of them is refused as well. The comparison does not prove that the target distribution was reached, and it cannot see a well that no start entered. A single trajectory from =sample_plane_with_sampler= is tested for a finite series, a correlation time the run is long enough to resolve, and the two halves of the force; it is not compared across starts. The force and the torque take the zero lugsail of Vats and Flegal, Biometrika 109, 1–15 (2022), doi:10.1093/biomet/asab049, which does not shrink the plain block error. The centroid position takes the same factor. No finite test proves equilibrium.
+ 
+ OH-TST's plane is still flat: it assumes a hyperplane is a fair stand-in for the true dividing surface (the isocommittor surface, where a trajectory is equally likely to relax to either side), which is only exact when that surface really is flat near the optimum, as it is on the reflection-symmetric surface =tutorials/oh-tst= runs first. A curved true dividing surface still gets a hyperplane fit to its best orientation and position, but =kappa= then has more work to do correcting for it, since every recrossing a flat plane cannot avoid shows up there instead. =PlanePath::curve= reuses PAFI's own plane integral, through a curve of planes along a path rather than one optimized plane, so a host that already has a trusted path and wants OH-TST's transmission-coefficient machinery on top of it, instead of a fixed attempt frequency, is not choosing between the two methods: =howto/oh-tst= shows that combination directly.
+ 
+diff --git a/src/ohtst/sample.rs b/src/ohtst/sample.rs
+index f1d97c32..c1bd3812 100644
+--- a/src/ohtst/sample.rs
++++ b/src/ohtst/sample.rs
+@@ -3428,16 +3428,10 @@ pub(crate) fn sample_plane_controlled<S: PointSurface>(
+                         .map(|position| position[component])
+                 })
+                 .collect();
+-            let full = super::convergence::lugsail_factor(&series, block_width);
+-            // The whole excess pushes the 48-seed isotropic ratio to
+-            // 0.9491595219524969, outside the band of that test. Half of the
+-            // excess leaves the ratio at 0.9642 and the 1000-seed coverages
+-            // inside their bands.
+-            // Command: cargo test --locked --test equilibration_repair --
+-            // --ignored --nocapture --exact
+-            // an_isotropic_plane_keeps_an_honest_force_full
+-            // and the small test in the same file.
+-            let factor = 1.0 + 0.5 * (full - 1.0);
++            // The same zero lugsail as the force and the torque. Vats and
++            // Flegal, Biometrika 109, 1 (2022), doi:10.1093/biomet/asab049,
++            // and the factor is never below one.
++            let factor = super::convergence::lugsail_factor(&series, block_width);
+             scale_column(&mut centroid_blocks, component, factor);
+         }
+         centroid_error = column_statistics(&centroid_blocks, 0..n).1;
+diff --git a/tests/equilibration_repair.rs b/tests/equilibration_repair.rs
+index 435d43fa..e6794bdb 100644
+--- a/tests/equilibration_repair.rs
++++ b/tests/equilibration_repair.rs
+@@ -652,9 +652,88 @@ fn isotropic_plane(dim: usize) -> Hyperplane {
+     Hyperplane::new(Array1::zeros(dim), normal).expect("isotropic plane")
+ }
+ 
+-/// Isotropic plane in 3 dimensions, small.
++/// `P(X >= k)` for a Poisson count of mean `lambda`.
++///
++/// The terms start at `k` and stop when a term no longer moves the sum.
++fn poisson_at_least(k: usize, lambda: f64) -> f64 {
++    if k == 0 {
++        return 1.0;
++    }
++    if !(lambda.is_finite() && lambda > 0.0) {
++        return 0.0;
++    }
++    let mut log_term = -lambda + (k as f64) * lambda.ln();
++    for j in 1..=k {
++        log_term -= (j as f64).ln();
++    }
++    let mut term = log_term.exp();
++    let mut sum = term;
++    let mut index = k;
++    while term > 1.0e-18 * sum {
++        index += 1;
++        term *= lambda / index as f64;
++        if term == 0.0 {
++            break;
++        }
++        sum += term;
++    }
++    sum.min(1.0)
++}
++
++/// `P(χ² <= x)` with an even number of degrees of freedom.
++///
++/// `P(χ²_{2k} <= x) = P(Poisson(x/2) >= k)`.
++fn chi2_cdf_even(degrees: usize, x: f64) -> f64 {
++    poisson_at_least(degrees / 2, x / 2.0)
++}
++
++/// The `probability` quantile of that chi-square law.
++fn chi2_quantile_even(degrees: usize, probability: f64) -> f64 {
++    let mut low = 0.0;
++    let mut high = 1.0;
++    while chi2_cdf_even(degrees, high) < probability {
++        high *= 2.0;
++    }
++    for _ in 0..80 {
++        let mid = 0.5 * (low + high);
++        if mid == low || mid == high {
++            break;
++        }
++        if chi2_cdf_even(degrees, mid) < probability {
++            low = mid;
++        } else {
++            high = mid;
++        }
++    }
++    0.5 * (low + high)
++}
++
++/// Central 0.99 of `sqrt(χ²_n / n)`, the law of an honest ratio when every
++/// reported error is the same. Each tail is 0.005.
++fn honest_ratio_band(samples: usize) -> (f64, f64) {
++    let tail = 5.0e-3;
++    let root =
++        |probability: f64| (chi2_quantile_even(samples, probability) / samples as f64).sqrt();
++    (root(tail), root(1.0 - tail))
++}
++
++/// Isotropic plane in 3 dimensions.
++///
++/// With equal reported errors the squares of the standardized misses are a
++/// chi-square on the accepted seeds, and the ratio is the square root of
++/// that mean. The band is the central 0.99 of this law. A chi-square with
++/// two degrees of freedom has the closed quantile `-2 ln(1 - p)`, which
++/// checks the solver. A ratio of one half sits outside the band.
+ #[test]
+ fn an_isotropic_plane_keeps_an_honest_force_small() {
++    for probability in [0.5_f64, 0.95, 0.995] {
++        let closed = -2.0 * (1.0 - probability).ln();
++        let got = chi2_quantile_even(2, probability);
++        assert!(
++            (got - closed).abs() < 1.0e-8,
++            "{probability}: {got} against {closed}"
++        );
++    }
+     isotropic(3, 48);
+ }
+ 
+@@ -718,9 +797,16 @@ fn isotropic(dim: usize, seeds: u64) {
+         );
+     } else {
+         let ratio = rms / mean_error;
++        let samples = accepted as usize;
++        let (low, high) = honest_ratio_band(samples);
++        println!("isotropic {dim}: chi-square band [{low}, {high}] on {samples} accepted");
++        assert!(
++            ratio >= low && ratio <= high,
++            "dim {dim}: rms {rms} over mean reported error {mean_error} is {ratio}, band [{low}, {high}]"
++        );
+         assert!(
+-            (ratio - 1.0).abs() <= 0.05,
+-            "dim {dim}: rms {rms} over mean reported error {mean_error} is {ratio}"
++            0.5 < low,
++            "a ratio of one half is inside the band [{low}, {high}]"
+         );
+     }
+ }
+-- 
+2.43.0
+

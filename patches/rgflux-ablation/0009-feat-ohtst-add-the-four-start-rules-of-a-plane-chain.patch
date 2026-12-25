@@ -1,0 +1,1260 @@
+From 7037df2e610005a21ef63fb626a915a4f138d423 Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 01:50:37 +0000
+Subject: [PATCH 09/13] feat(ohtst): add the four start rules of a plane chain
+
+The delivered search was adjusted on named seeds. The measurement needs
+the search, mirror pairs, a repeated start, and a mirror whose warm-up
+tail enters the chain comparison, each reachable from one config.
+
+A mirror replays the leader's normal deviates with the opposite sign
+through the warm-up, including the initial velocity, and draws fresh
+deviates for the records. The image is kept only when the region admits
+it and its energy is finite and at most one kT per free direction above
+the given start. Caller-supplied starts replace the derived positions.
+
+    cargo test --offline --lib repeated_and_mirror_chains_return_a_sample -- --nocapture --test-threads=1
+---
+ src/ohtst/mod.rs              |   4 +-
+ src/ohtst/sample.rs           | 529 +++++++++++++++++++++++++++++++++-
+ tests/equilibration_repair.rs | 524 ++++++++++++++++++++++++++++++++-
+ 3 files changed, 1042 insertions(+), 15 deletions(-)
+
+diff --git a/src/ohtst/mod.rs b/src/ohtst/mod.rs
+index 1a4b2a93..294dedff 100644
+--- a/src/ohtst/mod.rs
++++ b/src/ohtst/mod.rs
+@@ -136,8 +136,8 @@ pub use reactant::{ReactantDensity, reactant_density};
+ pub use rgsaddle::projector::Hyperplane;
+ pub use rgsaddle::{FixedCell, MassWeighted, mass_weighted_rigid_translations};
+ pub use sample::{
+-    AnalyticSurfaceSampler, LangevinConfig, PlaneIntegrator, PlaneSample, SamplingMetric,
+-    Uncontrolled, sample_plane, sample_plane_with_sampler,
++    AnalyticSurfaceSampler, ChainRule, LangevinConfig, PlaneIntegrator, PlaneSample,
++    SamplingMetric, Uncontrolled, sample_plane, sample_plane_with_sampler,
+ };
+ #[cfg(feature = "capi")]
+ pub(crate) use sample::{Controlled, sample_plane_controlled};
+diff --git a/src/ohtst/sample.rs b/src/ohtst/sample.rs
+index d565d256..f70a9a13 100644
+--- a/src/ohtst/sample.rs
++++ b/src/ohtst/sample.rs
+@@ -66,6 +66,26 @@ pub enum PlaneIntegrator {
+     Ghmc,
+ }
+ 
++/// How [`sample_plane`] places chains when the caller does not pass starts.
++///
++/// Supplied starts replace these positions in every rule. The records of
++/// every chain stay independent.
++#[non_exhaustive]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum ChainRule {
++    /// The given start, its mirror, and the soft directions of the first chain.
++    #[default]
++    Search,
++    /// Pairs. The second chain of a pair starts at the mirror image and
++    /// takes the negated normal deviates of the first during the warm-up.
++    Mirror,
++    /// Every chain starts at the given point.
++    Repeated,
++    /// [`Self::Mirror`], and the second half of the warm-up enters the
++    /// comparison of the chains.
++    MirrorWarmup,
++}
++
+ /// Langevin sampling at constant temperature.
+ #[non_exhaustive]
+ #[derive(Clone, Debug)]
+@@ -112,11 +132,12 @@ pub struct LangevinConfig {
+     /// starts.
+     pub metric: Option<Arc<SamplingMetric>>,
+     /// Starts of the chains that [`sample_plane`] compares, each projected
+-    /// onto the plane. `None` derives them: the given start, its mirror
+-    /// image through the plane's point, and both senses of the softest
+-    /// in-plane direction of the first chain. A supplied vector is used as
+-    /// it is, and an empty one keeps the single given start.
++    /// onto the plane. `None` derives them from [`Self::chain_rule`]. A
++    /// supplied vector is used as it is, and an empty one keeps the single
++    /// given start.
+     pub starts: Option<Vec<Array1<f64>>>,
++    /// Where a chain starts when [`Self::starts`] is `None`.
++    pub chain_rule: ChainRule,
+ }
+ 
+ /// A mass matrix for the plane sampler, held as the symmetric root `L` of its
+@@ -272,6 +293,7 @@ impl Default for LangevinConfig {
+             region: None,
+             metric: None,
+             starts: None,
++            chain_rule: ChainRule::Search,
+         }
+     }
+ }
+@@ -389,6 +411,13 @@ impl LangevinConfig {
+         self
+     }
+ 
++    /// Set [`Self::chain_rule`].
++    #[must_use]
++    pub fn with_chain_rule(mut self, chain_rule: ChainRule) -> Self {
++        self.chain_rule = chain_rule;
++        self
++    }
++
+     pub(crate) fn check(&self) -> Result<(), SaddleError> {
+         if !(self.thermal.is_finite() && self.thermal > 0.0) {
+             return Err(SaddleError::Invalid(
+@@ -517,6 +546,10 @@ pub(crate) struct Dynamics<'a, S> {
+     trial_v: Array1<f64>,
+     trial_force: Array1<f64>,
+     rng: Rng,
++    /// Warm-up normals still to replay. `sign` is applied, then `rng` is used.
++    replay: Option<(Vec<f64>, usize, f64)>,
++    /// Normals drawn from `rng`, kept through the warm-up.
++    tape: Option<Vec<f64>>,
+     pub(crate) evaluations: usize,
+     pub(crate) proposed: usize,
+     pub(crate) accepted: usize,
+@@ -532,6 +565,24 @@ impl<'a, S: PointSurface> Dynamics<'a, S> {
+         region: Option<&'a dyn Region>,
+         config: &LangevinConfig,
+         rng: Rng,
++    ) -> Result<Self, SaddleError> {
++        Self::new_noise(
++            surface, start, held, walls, region, config, rng, None, false,
++        )
++    }
++
++    /// `replay` is a warm-up tape and the sign applied to it. `record` keeps
++    /// the normals drawn after that tape runs out, until the caller takes them.
++    fn new_noise(
++        surface: &'a S,
++        start: Array1<f64>,
++        held: Vec<Array1<f64>>,
++        walls: &'a [Hyperplane],
++        region: Option<&'a dyn Region>,
++        config: &LangevinConfig,
++        rng: Rng,
++        replay: Option<(Vec<f64>, f64)>,
++        record: bool,
+     ) -> Result<Self, SaddleError> {
+         if walls.iter().any(|wall| wall.distance(start.view()) > 0.0) {
+             return Err(SaddleError::Invalid(
+@@ -595,6 +646,8 @@ impl<'a, S: PointSurface> Dynamics<'a, S> {
+             trial_v: Array1::zeros(n),
+             trial_force: Array1::zeros(n),
+             rng,
++            replay: replay.map(|(tape, sign)| (tape, 0, sign)),
++            tape: record.then(Vec::new),
+             evaluations: 0,
+             proposed: 0,
+             accepted: 0,
+@@ -626,8 +679,11 @@ impl<'a, S: PointSurface> Dynamics<'a, S> {
+         dynamics.energy = energy;
+         dynamics.set_force(gradient);
+         let sigma = config.thermal.sqrt();
+-        for value in slice_mut(&mut dynamics.v) {
+-            *value = sigma * dynamics.rng.normal();
++        let noise: Vec<f64> = (0..dynamics.v.len())
++            .map(|_| sigma * dynamics.normal())
++            .collect();
++        for (value, noise) in slice_mut(&mut dynamics.v).iter_mut().zip(noise) {
++            *value = noise;
+         }
+         let mut v = std::mem::take(&mut dynamics.v);
+         dynamics.tangent_velocity(slice_mut(&mut v));
+@@ -825,6 +881,28 @@ impl<'a, S: PointSurface> Dynamics<'a, S> {
+         }
+     }
+ 
++    /// One normal deviate. A replay tape is used first, with its sign, and
++    /// the draw is kept while a tape is open.
++    fn normal(&mut self) -> f64 {
++        if let Some((tape, index, sign)) = &mut self.replay
++            && *index < tape.len()
++        {
++            let value = tape[*index] * *sign;
++            *index += 1;
++            return value;
++        }
++        let value = self.rng.normal();
++        if let Some(tape) = &mut self.tape {
++            tape.push(value);
++        }
++        value
++    }
++
++    /// The normals recorded since the tape was opened.
++    fn take_tape(&mut self) -> Vec<f64> {
++        self.tape.take().unwrap_or_default()
++    }
++
+     /// Advance one step. Returns whether the proposal was accepted.
+     pub(crate) fn step(&mut self) -> Result<bool, SaddleError> {
+         match self.integrator {
+@@ -890,7 +968,7 @@ impl<'a, S: PointSurface> Dynamics<'a, S> {
+         axpy(slice_mut(&mut v), 0.5 * h, self.drive());
+         self.drift(slice_mut(&mut q), slice_mut(&mut v), 0.5 * h)?;
+         for value in slice_mut(&mut v) {
+-            *value = decay * *value + kick * self.rng.normal();
++            *value = decay * *value + kick * self.normal();
+         }
+         self.tangent_velocity(slice_mut(&mut v));
+         self.drift(slice_mut(&mut q), slice_mut(&mut v), 0.5 * h)?;
+@@ -917,7 +995,7 @@ impl<'a, S: PointSurface> Dynamics<'a, S> {
+         let (decay, kick, h) = (self.decay, self.kick, self.h);
+         let mut v = std::mem::take(&mut self.v);
+         for value in slice_mut(&mut v) {
+-            *value = decay * *value + kick * self.rng.normal();
++            *value = decay * *value + kick * self.normal();
+         }
+         self.tangent_velocity(slice_mut(&mut v));
+         self.proposed += 1;
+@@ -2411,6 +2489,175 @@ fn widen_column(matrix: &mut Array2<f64>, column: usize, groups: usize) -> usize
+     count
+ }
+ 
++fn block_means_of(values: &[f64], width: usize) -> Vec<f64> {
++    if width == 0 {
++        return Vec::new();
++    }
++    let blocks = values.len() / width;
++    (0..blocks)
++        .map(|block| {
++            let slice = &values[block * width..(block + 1) * width];
++            slice.iter().sum::<f64>() / width as f64
++        })
++        .collect()
++}
++
++fn grouped_means<F>(chains: usize, width: usize, mut series: F) -> Option<Vec<f64>>
++where
++    F: FnMut(usize) -> Vec<f64>,
++{
++    let mut groups = Vec::with_capacity(chains);
++    for index in 0..chains {
++        groups.push(block_means_of(&series(index), width));
++    }
++    let count = groups.first().map(Vec::len)?;
++    if count < 2 || groups.iter().any(|group| group.len() != count) {
++        return None;
++    }
++    Some(groups.into_iter().flatten().collect())
++}
++
++/// `target / raw_error` when the extended block means do not share a mean.
++///
++/// The production blocks are already scaled by the lugsail factor, so this
++/// ratio is applied to them and the lugsail stays.
++fn chain_scale(extended: &[f64], raw: &[f64], groups: usize) -> Option<f64> {
++    let target = super::convergence::chain_mean_error(extended, groups, FALSE_REFUSAL)?;
++    let (_, error) = mean_and_error(raw);
++    (error > 0.0 && target.is_finite()).then_some(target / error)
++}
++
++fn chain_values(
++    observations: &[HyperplaneObservation],
++    tails: &[Vec<HyperplaneObservation>],
++    index: usize,
++    per: usize,
++    include_tail: bool,
++    value: impl Fn(&HyperplaneObservation) -> f64,
++) -> Vec<f64> {
++    let mut series = Vec::new();
++    if include_tail {
++        if let Some(tail) = tails.get(index) {
++            series.extend(tail.iter().map(&value));
++        }
++    }
++    series.extend(
++        observations[index * per..(index + 1) * per]
++            .iter()
++            .map(value),
++    );
++    series
++}
++
++/// The chain comparison on the warm-up tail followed by the records.
++///
++/// The averages stay on the records. The tail is only in the block means
++/// that the chains are compared on.
++fn apply_warmup_chains(
++    blocks: &mut BlockGradients,
++    centroid_blocks: &mut Array2<f64>,
++    virials: &mut [f64],
++    samples: &mut Array1<usize>,
++    observations: &[HyperplaneObservation],
++    tails: &[Vec<HyperplaneObservation>],
++    point: &Array1<f64>,
++    held: &[Array1<f64>],
++    width: usize,
++) {
++    let chains = tails.len();
++    if chains < 2 || width == 0 || !observations.len().is_multiple_of(chains) {
++        return;
++    }
++    let per = observations.len() / chains;
++    let n = point.len();
++    let force_of = |observation: &HyperplaneObservation| observation.constraint_force;
++    let raw = grouped_means(chains, width, |index| {
++        chain_values(observations, tails, index, per, false, force_of)
++    });
++    let extended = grouped_means(chains, width, |index| {
++        chain_values(observations, tails, index, per, true, force_of)
++    });
++    if let (Some(raw), Some(extended)) = (raw, extended)
++        && let Some(factor) = chain_scale(&extended, &raw, chains)
++    {
++        super::convergence::scale_deviations(&mut blocks.forces, factor);
++        for column in 0..n {
++            scale_column(&mut blocks.rows, column, factor);
++            scale_column(&mut blocks.centroid_rows, column, factor);
++        }
++        samples[0] = chains;
++    }
++    for component in 0..n {
++        let position_of = |observation: &HyperplaneObservation| {
++            observation
++                .position
++                .as_ref()
++                .map(|position| position[component])
++                .unwrap_or(0.0)
++        };
++        let raw = grouped_means(chains, width, |index| {
++            chain_values(observations, tails, index, per, false, position_of)
++        });
++        let extended = grouped_means(chains, width, |index| {
++            chain_values(observations, tails, index, per, true, position_of)
++        });
++        if let (Some(raw), Some(extended)) = (raw, extended)
++            && let Some(factor) = chain_scale(&extended, &raw, chains)
++        {
++            scale_column(centroid_blocks, component, factor);
++            samples[2 + component] = chains;
++        }
++        let torque_of = |observation: &HyperplaneObservation| {
++            let Some(position) = &observation.position else {
++                return 0.0;
++            };
++            let mut torque = Array1::zeros(n);
++            for (slot, (coordinate, origin)) in torque.iter_mut().zip(position.iter().zip(point)) {
++                *slot = observation.constraint_force * (coordinate - origin);
++            }
++            remove_directions(&mut torque, held);
++            torque[component]
++        };
++        let raw = grouped_means(chains, width, |index| {
++            chain_values(observations, tails, index, per, false, torque_of)
++        });
++        let extended = grouped_means(chains, width, |index| {
++            chain_values(observations, tails, index, per, true, torque_of)
++        });
++        if let (Some(raw), Some(extended)) = (raw, extended)
++            && let Some(factor) = chain_scale(&extended, &raw, chains)
++        {
++            scale_column(&mut blocks.rows, n + component, factor);
++            scale_column(&mut blocks.centroid_rows, n + component, factor);
++            samples[2 + n + component] = chains;
++            samples[2 + 2 * n + component] = chains;
++        }
++    }
++    let virial_of = |observation: &HyperplaneObservation| {
++        let (Some(position), Some(force)) = (&observation.position, &observation.projected_force)
++        else {
++            return 0.0;
++        };
++        let mut virial = 0.0;
++        for ((component, coordinate), origin) in force.iter().zip(position).zip(point) {
++            virial += component * (coordinate - origin);
++        }
++        -virial
++    };
++    let raw = grouped_means(chains, width, |index| {
++        chain_values(observations, tails, index, per, false, virial_of)
++    });
++    let extended = grouped_means(chains, width, |index| {
++        chain_values(observations, tails, index, per, true, virial_of)
++    });
++    if let (Some(raw), Some(extended)) = (raw, extended)
++        && let Some(factor) = chain_scale(&extended, &raw, chains)
++    {
++        super::convergence::scale_deviations(virials, factor);
++        samples[1] = chains;
++    }
++}
++
+ /// The force, each torque entry and the point columns that repeat the force.
+ fn apply_chain_errors(blocks: &mut BlockGradients, groups: usize, samples: &mut Array1<usize>) {
+     let n = blocks.rows.ncols() / 2;
+@@ -2728,6 +2975,210 @@ fn divisor_width(per_chain: usize, nominal: usize, floor_w: usize) -> usize {
+     1
+ }
+ 
++fn observation_at<S>(dynamics: &Dynamics<'_, S>, plane: &Hyperplane) -> HyperplaneObservation {
++    let mut observation = HyperplaneObservation::default()
++        .with_constraint_force(-plane.normal().dot(&dynamics.gradient))
++        .with_projected_force(dynamics.force.clone());
++    observation.position = Some(dynamics.q.clone());
++    observation
++}
++
++/// One chain. `replay` supplies the warm-up normals, with a sign, and the
++/// record phase uses `rng`. `record` keeps the warm-up normals for the
++/// other chain of the pair. The second half of the warm-up is returned when
++/// `keep_warmup` is set; it is not part of the ensemble.
++#[allow(clippy::too_many_arguments)]
++fn launch_chain<S: PointSurface>(
++    surface: &S,
++    plane: &Hyperplane,
++    config: &LangevinConfig,
++    held: &[Array1<f64>],
++    start: Array1<f64>,
++    samples: usize,
++    burn_in: usize,
++    rng: Rng,
++    replay: Option<(Vec<f64>, f64)>,
++    record: bool,
++    keep_warmup: bool,
++) -> Result<(HyperplaneEnsemble, Vec<f64>, Vec<HyperplaneObservation>), SaddleError> {
++    let start = admissible_start(start, plane, held, config.region.as_deref())?;
++    let walls: [Hyperplane; 0] = [];
++    let mut dynamics = Dynamics::new_noise(
++        surface,
++        start,
++        held.to_vec(),
++        &walls,
++        config.region.as_deref(),
++        config,
++        rng,
++        replay,
++        record,
++    )?;
++    let mut tail = Vec::new();
++    let half = burn_in / 2;
++    for step in 0..burn_in {
++        dynamics.step()?;
++        let done = step + 1;
++        if keep_warmup && done > half && done.is_multiple_of(config.stride.max(1)) {
++            tail.push(observation_at(&dynamics, plane));
++        }
++    }
++    let tape = dynamics.take_tape();
++    if let Some((recorded, index, _)) = &dynamics.replay
++        && *index != recorded.len()
++    {
++        return Err(SaddleError::Invalid(
++            "the warm-up did not consume the recorded deviates".into(),
++        ));
++    }
++    let mut observations = Vec::with_capacity(samples);
++    for _ in 0..samples {
++        for _ in 0..config.stride {
++            dynamics.step()?;
++        }
++        observations.push(observation_at(&dynamics, plane));
++    }
++    Ok((
++        HyperplaneEnsemble::new(observations, dynamics.evaluations, dynamics.acceptance()),
++        tape,
++        tail,
++    ))
++}
++
++/// The mirror through the plane's point, when the region admits it and its
++/// energy is finite and at most the start plus one `kT` per free direction.
++fn mirror_start<S: PointSurface>(
++    surface: &S,
++    plane: &Hyperplane,
++    given: &Array1<f64>,
++    point: &Array1<f64>,
++    config: &LangevinConfig,
++    free_dimensions: usize,
++    evaluations: &mut usize,
++) -> Result<Array1<f64>, SaddleError> {
++    let image = plane.project((point * 2.0 - given).view());
++    if let Some(region) = &config.region
++        && !region.contains(image.view())?
++    {
++        return Ok(given.clone());
++    }
++    let (start_energy, _) = surface.eval(given.view())?;
++    *evaluations += 1;
++    let (energy, gradient) = surface.eval(image.view())?;
++    *evaluations += 1;
++    let finite = energy.is_finite() && gradient.iter().all(|component| component.is_finite());
++    let cap = start_energy + free_dimensions as f64 * config.thermal;
++    if finite && energy <= cap {
++        Ok(image)
++    } else {
++        Ok(given.clone())
++    }
++}
++
++fn placed_starts(
++    config: &LangevinConfig,
++    plane: &Hyperplane,
++    given: &Array1<f64>,
++    count: usize,
++) -> Result<Vec<Array1<f64>>, SaddleError> {
++    match &config.starts {
++        Some(starts) if starts.is_empty() => Ok(vec![given.clone()]),
++        Some(starts) => {
++            let mut placed = Vec::with_capacity(starts.len());
++            for start in starts {
++                if start.len() != plane.dim() {
++                    return Err(SaddleError::Shape(
++                        "sampler start differs in length from the plane".into(),
++                    ));
++                }
++                placed.push(plane.project(start.view()));
++            }
++            Ok(placed)
++        }
++        None => Ok(vec![given.clone(); count]),
++    }
++}
++
++/// Chains from one start, or from mirror pairs. A pair shares warm-up
++/// normals with opposite sign. The record phase of each chain is its own.
++#[allow(clippy::too_many_arguments)]
++fn drive_fixed<S: PointSurface>(
++    surface: &S,
++    plane: &Hyperplane,
++    given: &Array1<f64>,
++    config: &LangevinConfig,
++    held: &[Array1<f64>],
++    point: &Array1<f64>,
++    free_dimensions: usize,
++    mirror: bool,
++    keep_warmup: bool,
++) -> Result<(HyperplaneEnsemble, usize, Vec<Vec<HyperplaneObservation>>), SaddleError> {
++    let count = planned_chains(config);
++    let mut evaluations = 0usize;
++    let starts = if mirror && config.starts.is_none() {
++        let image = mirror_start(
++            surface,
++            plane,
++            given,
++            point,
++            config,
++            free_dimensions,
++            &mut evaluations,
++        )?;
++        let mut starts = Vec::with_capacity(count.max(1));
++        for _ in 0..count / 2 {
++            starts.push(given.clone());
++            starts.push(image.clone());
++        }
++        if count % 2 == 1 || starts.is_empty() {
++            starts.push(given.clone());
++        }
++        starts
++    } else {
++        placed_starts(config, plane, given, count)?
++    };
++    let chain_len = (config.records / starts.len().max(1)).max(4);
++    let mut chains = Vec::with_capacity(starts.len());
++    let mut tails = Vec::with_capacity(starts.len());
++    let mut leader_tape = Vec::new();
++    for (index, start) in starts.iter().enumerate() {
++        let paired = mirror && index % 2 == 1;
++        let replay = paired.then(|| (leader_tape.clone(), -1.0));
++        let (ensemble, tape, tail) = launch_chain(
++            surface,
++            plane,
++            config,
++            held,
++            start.clone(),
++            chain_len,
++            config.burn_in,
++            Rng::new(chain_seed(config.seed, index)),
++            replay,
++            mirror && !paired,
++            keep_warmup,
++        )?;
++        evaluations += ensemble.evaluations;
++        if mirror && !paired {
++            leader_tape = tape;
++        }
++        chains.push(ensemble);
++        tails.push(tail);
++    }
++    let chain_count = chains.len();
++    let mut observations = Vec::new();
++    let mut acceptance = 0.0;
++    for ensemble in &chains {
++        observations.extend(ensemble.observations.iter().cloned());
++        acceptance += ensemble.acceptance;
++    }
++    acceptance /= chain_count as f64;
++    Ok((
++        HyperplaneEnsemble::new(observations, evaluations, acceptance),
++        chain_count,
++        if keep_warmup { tails } else { Vec::new() },
++    ))
++}
++
+ /// Records divided across the derived or supplied starts.
+ ///
+ /// The first chain also names the soft direction. A start that is only the
+@@ -2742,7 +3193,20 @@ fn drive_chains<S: PointSurface>(
+     held: &[Array1<f64>],
+     point: &Array1<f64>,
+     free_dimensions: usize,
+-) -> Result<(HyperplaneEnsemble, usize), SaddleError> {
++) -> Result<(HyperplaneEnsemble, usize, Vec<Vec<HyperplaneObservation>>), SaddleError> {
++    if !matches!(config.chain_rule, ChainRule::Search) {
++        return drive_fixed(
++            surface,
++            plane,
++            given,
++            config,
++            held,
++            point,
++            free_dimensions,
++            !matches!(config.chain_rule, ChainRule::Repeated),
++            matches!(config.chain_rule, ChainRule::MirrorWarmup),
++        );
++    }
+     let supplied = config.starts.clone().unwrap_or_default();
+     let deriving = config.starts.is_none();
+     let count = planned_chains(config);
+@@ -2982,6 +3446,7 @@ fn drive_chains<S: PointSurface>(
+         return Ok((
+             HyperplaneEnsemble::new(ensemble.observations, evaluations, ensemble.acceptance),
+             1,
++            Vec::new(),
+         ));
+     }
+     let already = chains.len();
+@@ -3072,6 +3537,7 @@ fn drive_chains<S: PointSurface>(
+     Ok((
+         HyperplaneEnsemble::new(observations, evaluations, acceptance),
+         chain_count,
++        Vec::new(),
+     ))
+ }
+ 
+@@ -3118,7 +3584,7 @@ pub(crate) fn sample_plane_controlled<S: PointSurface>(
+         None => None,
+     };
+     let columns = 2 * n + 2 + if control.is_some() { 2 * n } else { 0 };
+-    let (ensemble, chain_count) = if planned_chains(config) == 1 {
++    let (ensemble, chain_count, warmup_tails) = if planned_chains(config) == 1 {
+         let mut budget = HyperplaneSampleBudget::default()
+             .with_thermal(config.thermal)
+             .with_seed(config.seed)
+@@ -3136,7 +3602,7 @@ pub(crate) fn sample_plane_controlled<S: PointSurface>(
+             held: Some(held.clone()),
+             rng: Some(rng),
+         };
+-        (backend.sample_hyperplane(plane, &budget)?, 1)
++        (backend.sample_hyperplane(plane, &budget)?, 1, Vec::new())
+     } else {
+         drive_chains(
+             surface,
+@@ -3449,7 +3915,21 @@ pub(crate) fn sample_plane_controlled<S: PointSurface>(
+         None => (raw, raw_averages, None),
+     };
+     let mut chain_samples = Array1::zeros(2 + 3 * n);
+-    if chain_count > 1 && blocks.forces.len().is_multiple_of(chain_count) {
++    if chain_count > 1 && warmup_tails.iter().any(|tail| !tail.is_empty()) {
++        apply_warmup_chains(
++            &mut blocks,
++            &mut centroid_blocks,
++            &mut virials,
++            &mut chain_samples,
++            observations,
++            &warmup_tails,
++            &point,
++            &held,
++            width * chunk,
++        );
++        averages = blocks.averages();
++        centroid_error = column_statistics(&centroid_blocks, 0..n).1;
++    } else if chain_count > 1 && blocks.forces.len().is_multiple_of(chain_count) {
+         apply_chain_errors(&mut blocks, chain_count, &mut chain_samples);
+         averages = blocks.averages();
+         for component in 0..n {
+@@ -4248,6 +4728,31 @@ mod tests {
+         assert!(report.sigma_multiple.is_finite() && report.sigma_multiple > 0.0);
+     }
+ 
++    /// Repeated starts and a mirror pair both return a sample. The mirror
++    /// pair records the second half of the warm-up only for the comparison.
++    #[test]
++    fn repeated_and_mirror_chains_return_a_sample() {
++        let surface = bowl();
++        let plane = Hyperplane::new(array![0.0, 0.0, 0.0], array![1.0, 0.0, 0.0]).unwrap();
++        for rule in [
++            ChainRule::Repeated,
++            ChainRule::Mirror,
++            ChainRule::MirrorWarmup,
++        ] {
++            let config = LangevinConfig::default()
++                .with_thermal(0.3)
++                .with_records(200)
++                .with_burn_in(40)
++                .with_blocks(4)
++                .with_chain_rule(rule);
++            let sample = sample_plane(&surface, &plane, None, &config).unwrap_or_else(|error| {
++                panic!("{rule:?}: {error}");
++            });
++            assert!(sample.normal_force.is_finite(), "{rule:?}");
++            assert!(sample.evaluations > config.burn_in, "{rule:?}");
++        }
++    }
++
+     #[test]
+     fn walker_near_a_neighbouring_plane_never_crosses_it() {
+         let surface = Bowl {
+diff --git a/tests/equilibration_repair.rs b/tests/equilibration_repair.rs
+index e6794bdb..06c3b0df 100644
+--- a/tests/equilibration_repair.rs
++++ b/tests/equilibration_repair.rs
+@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+ use ndarray::{Array1, ArrayView1, array};
+ use rgflux::ohtst::{
+-    AnalyticSurfaceSampler, Hyperplane, LangevinConfig, PlaneIntegrator, PlaneOptimizer,
++    AnalyticSurfaceSampler, ChainRule, Hyperplane, LangevinConfig, PlaneIntegrator, PlaneOptimizer,
+     PlaneOptimizerConfig, PlaneSample, sample_plane,
+ };
+ use rgsaddle::{PointSurface, SaddleError};
+@@ -530,6 +530,7 @@ fn student_95(freedom: usize) -> f64 {
+     -rgsafemath_core::student_t_quantile_certified(0.025, freedom.max(1) as f64)
+ }
+ 
++#[derive(Clone, Copy)]
+ struct ColumnDraw {
+     value: f64,
+     error: f64,
+@@ -820,3 +821,524 @@ fn a_default_isotropic_plane_counts_its_surface_calls() {
+     println!("isotropic default evaluations {}", sample.evaluations);
+     assert!(sample.evaluations > 0);
+ }
++
++/// `U(z) = A z^2 (z^2 - 2.25)^2`. The minima and the barrier belong to `U`.
++/// The coupled plane adds `z^2 / 4`, which the quadrature keeps.
++fn sextic_height(barrier: f64) -> f64 {
++    16.0 * barrier / 27.0
++}
++
++fn sextic_u(z: f64, coefficient: f64) -> f64 {
++    let w = z * z;
++    coefficient * w * (w - 2.25) * (w - 2.25)
++}
++
++fn sextic_slope(z: f64, coefficient: f64) -> f64 {
++    let w = z * z;
++    coefficient * (w - 2.25) * (3.0 * w - 2.25) * 2.0 * z
++}
++
++/// Stiffness of extra direction `j` on the twelve-dimensional barrier, `j` from 0.
++fn wide_stiffness(direction: usize) -> f64 {
++    1.0 + 99.0 * direction as f64 / 8.0
++}
++
++struct Tilted {
++    barrier: f64,
++    tilt: f64,
++}
++
++impl PointSurface for Tilted {
++    fn eval(&self, q: ArrayView1<f64>) -> Result<(f64, Array1<f64>), SaddleError> {
++        let (x, y, z) = (q[0], q[1], q[2]);
++        let shift = x - 0.5 * z;
++        let bowl = z * z - 1.0;
++        let energy = shift * shift + y * y + self.barrier * bowl * bowl + self.tilt * z;
++        let gradient = array![
++            2.0 * shift,
++            2.0 * y,
++            -shift + self.barrier * 4.0 * z * bowl + self.tilt,
++        ];
++        Ok((energy, gradient))
++    }
++}
++
++struct Shifted {
++    barrier: f64,
++}
++
++impl PointSurface for Shifted {
++    fn eval(&self, q: ArrayView1<f64>) -> Result<(f64, Array1<f64>), SaddleError> {
++        let (x, y, z) = (q[0], q[1], q[2]);
++        let u = z - 0.6;
++        let shift = x - 0.5 * u;
++        let bowl = u * u - 1.0;
++        let energy = shift * shift + y * y + self.barrier * bowl * bowl;
++        let gradient = array![2.0 * shift, 2.0 * y, -shift + self.barrier * 4.0 * u * bowl,];
++        Ok((energy, gradient))
++    }
++}
++
++struct Sextic {
++    coefficient: f64,
++}
++
++impl PointSurface for Sextic {
++    fn eval(&self, q: ArrayView1<f64>) -> Result<(f64, Array1<f64>), SaddleError> {
++        let (x, y, z) = (q[0], q[1], q[2]);
++        let shift = x - 0.5 * z;
++        let energy = shift * shift + y * y + sextic_u(z, self.coefficient);
++        let gradient = array![
++            2.0 * shift,
++            2.0 * y,
++            -shift + sextic_slope(z, self.coefficient),
++        ];
++        Ok((energy, gradient))
++    }
++}
++
++struct Wide {
++    barrier: f64,
++}
++
++impl PointSurface for Wide {
++    fn eval(&self, q: ArrayView1<f64>) -> Result<(f64, Array1<f64>), SaddleError> {
++        let (x, y, z) = (q[0], q[1], q[2]);
++        let shift = x - 0.5 * z;
++        let bowl = z * z - 1.0;
++        let mut energy = shift * shift + y * y + self.barrier * bowl * bowl;
++        let mut gradient = Array1::zeros(q.len());
++        gradient[0] = 2.0 * shift;
++        gradient[1] = 2.0 * y;
++        gradient[2] = -shift + self.barrier * 4.0 * z * bowl;
++        for direction in 0..9 {
++            let coordinate = q[3 + direction];
++            let stiffness = wide_stiffness(direction);
++            energy += 0.5 * stiffness * coordinate * coordinate;
++            gradient[3 + direction] = stiffness * coordinate;
++        }
++        Ok((energy, gradient))
++    }
++}
++
++struct Calls<S> {
++    inner: S,
++    calls: AtomicUsize,
++}
++
++impl<S: PointSurface> PointSurface for Calls<S> {
++    fn eval(&self, q: ArrayView1<f64>) -> Result<(f64, Array1<f64>), SaddleError> {
++        self.calls.fetch_add(1, Ordering::Relaxed);
++        self.inner.eval(q)
++    }
++}
++
++#[derive(Clone, Copy)]
++enum SurfaceKind {
++    Barrier(f64),
++    Tilt(f64, f64),
++    Shift(f64),
++    Sextic(f64),
++    Wide(f64),
++    Iso(usize),
++    Chain,
++}
++
++fn plane_of(kind: SurfaceKind) -> Hyperplane {
++    match kind {
++        SurfaceKind::Iso(dim) => isotropic_plane(dim),
++        SurfaceKind::Wide(_) => {
++            let mut normal = Array1::zeros(12);
++            normal[0] = 1.0;
++            Hyperplane::new(Array1::zeros(12), normal).expect("wide plane")
++        }
++        _ => plane_x(),
++    }
++}
++
++fn sample_kind(
++    kind: SurfaceKind,
++    plane: &Hyperplane,
++    config: &LangevinConfig,
++) -> (Result<PlaneSample, SaddleError>, usize) {
++    let finish = |calls: &AtomicUsize, sample: Result<PlaneSample, SaddleError>| {
++        (sample, calls.load(Ordering::Relaxed))
++    };
++    match kind {
++        SurfaceKind::Barrier(barrier) => {
++            let surface = Calls {
++                inner: DoubleWell::new(barrier),
++                calls: AtomicUsize::new(0),
++            };
++            finish(&surface.calls, sample_plane(&surface, plane, None, config))
++        }
++        SurfaceKind::Tilt(barrier, tilt) => {
++            let surface = Calls {
++                inner: Tilted { barrier, tilt },
++                calls: AtomicUsize::new(0),
++            };
++            finish(&surface.calls, sample_plane(&surface, plane, None, config))
++        }
++        SurfaceKind::Shift(barrier) => {
++            let surface = Calls {
++                inner: Shifted { barrier },
++                calls: AtomicUsize::new(0),
++            };
++            finish(&surface.calls, sample_plane(&surface, plane, None, config))
++        }
++        SurfaceKind::Sextic(barrier) => {
++            let surface = Calls {
++                inner: Sextic {
++                    coefficient: sextic_height(barrier),
++                },
++                calls: AtomicUsize::new(0),
++            };
++            finish(&surface.calls, sample_plane(&surface, plane, None, config))
++        }
++        SurfaceKind::Wide(barrier) => {
++            let surface = Calls {
++                inner: Wide { barrier },
++                calls: AtomicUsize::new(0),
++            };
++            finish(&surface.calls, sample_plane(&surface, plane, None, config))
++        }
++        SurfaceKind::Iso(_) => {
++            let surface = Calls {
++                inner: Isotropic,
++                calls: AtomicUsize::new(0),
++            };
++            finish(&surface.calls, sample_plane(&surface, plane, None, config))
++        }
++        SurfaceKind::Chain => {
++            let surface = Calls {
++                inner: Chain::new(),
++                calls: AtomicUsize::new(0),
++            };
++            finish(&surface.calls, sample_plane(&surface, plane, None, config))
++        }
++    }
++}
++
++fn moments_agree<W>(weight: W, observable: impl Fn(f64) -> f64 + Copy) -> f64
++where
++    W: Fn(f64) -> f64 + Copy,
++{
++    let coarse = quadrature(8.0, 40_000, weight, observable);
++    let fine = quadrature(8.0, 80_000, weight, observable);
++    assert!(
++        (coarse - fine).abs() < 1.0e-6,
++        "quadratures {coarse} and {fine}"
++    );
++    fine
++}
++
++struct StartCell {
++    name: &'static str,
++    kind: SurfaceKind,
++    /// Surfaces 1, 2, 5 and 6 decide. Surfaces 3 and 4 are reported only.
++    decides: bool,
++    force: f64,
++    torque: f64,
++    centroid: f64,
++    /// In-plane component used for the torque and the centroid.
++    component: usize,
++}
++
++fn barrier_weight(barrier: f64) -> impl Fn(f64) -> f64 + Copy {
++    move |z: f64| {
++        let bowl = z * z - 1.0;
++        (-((0.5 * z) * (0.5 * z) + barrier * bowl * bowl) / KT).exp()
++    }
++}
++
++fn tilt_weight(barrier: f64, tilt: f64) -> impl Fn(f64) -> f64 + Copy {
++    move |z: f64| {
++        let bowl = z * z - 1.0;
++        (-((0.5 * z) * (0.5 * z) + barrier * bowl * bowl + tilt * z) / KT).exp()
++    }
++}
++
++fn shift_weight(barrier: f64) -> impl Fn(f64) -> f64 + Copy {
++    move |z: f64| {
++        let u = z - 0.6;
++        let bowl = u * u - 1.0;
++        (-((0.5 * u) * (0.5 * u) + barrier * bowl * bowl) / KT).exp()
++    }
++}
++
++fn sextic_weight(barrier: f64) -> impl Fn(f64) -> f64 + Copy {
++    let coefficient = sextic_height(barrier);
++    move |z: f64| (-((0.5 * z) * (0.5 * z) + sextic_u(z, coefficient)) / KT).exp()
++}
++
++fn start_cells() -> Vec<StartCell> {
++    let mut cells = Vec::new();
++    for barrier in [2.0, 4.0, 6.0, 8.0, 12.0] {
++        let weight = barrier_weight(barrier);
++        let force = moments_agree(weight, |z| z);
++        let second = moments_agree(weight, |z| z * z);
++        assert!(force.abs() < 1.0e-8, "barrier {barrier} force {force}");
++        cells.push(StartCell {
++            name: match barrier as u32 {
++                2 => "barrier a=2",
++                4 => "barrier a=4",
++                6 => "barrier a=6",
++                8 => "barrier a=8",
++                _ => "barrier a=12",
++            },
++            kind: SurfaceKind::Barrier(barrier),
++            decides: true,
++            force: 0.0,
++            torque: second,
++            centroid: 0.0,
++            component: 2,
++        });
++    }
++    for (barrier, tilt, name) in [
++        (4.0, 0.5, "tilt a=4 b=0.5"),
++        (4.0, 1.5, "tilt a=4 b=1.5"),
++        (8.0, 0.5, "tilt a=8 b=0.5"),
++        (8.0, 1.5, "tilt a=8 b=1.5"),
++    ] {
++        let weight = tilt_weight(barrier, tilt);
++        let mean = moments_agree(weight, |z| z);
++        let second = moments_agree(weight, |z| z * z);
++        cells.push(StartCell {
++            name,
++            kind: SurfaceKind::Tilt(barrier, tilt),
++            decides: true,
++            force: mean,
++            torque: second - mean * mean,
++            centroid: mean,
++            component: 2,
++        });
++    }
++    for (barrier, name) in [(4.0, "shift a=4"), (8.0, "shift a=8")] {
++        let weight = shift_weight(barrier);
++        let mean = moments_agree(weight, |z| z);
++        let second = moments_agree(weight, |z| z * z);
++        let force = moments_agree(weight, |z| z - 0.6);
++        cells.push(StartCell {
++            name,
++            kind: SurfaceKind::Shift(barrier),
++            decides: false,
++            force,
++            torque: second - mean * mean,
++            centroid: mean,
++            component: 2,
++        });
++    }
++    for (barrier, name) in [(3.0, "sextic B=3"), (6.0, "sextic B=6")] {
++        let coefficient = sextic_height(barrier);
++        assert_eq!(sextic_slope(0.0, coefficient), 0.0);
++        assert_eq!(sextic_slope(1.5, coefficient), 0.0);
++        assert_eq!(sextic_slope(-1.5, coefficient), 0.0);
++        let height = coefficient * 0.75 * (0.75_f64 - 2.25).powi(2);
++        assert!(
++            (height - barrier).abs() < 1.0e-12,
++            "U barrier {height} against {barrier}"
++        );
++        let weight = sextic_weight(barrier);
++        let mean = moments_agree(weight, |z| z);
++        let second = moments_agree(weight, |z| z * z);
++        assert!(mean.abs() < 1.0e-8, "{name} mean {mean}");
++        cells.push(StartCell {
++            name,
++            kind: SurfaceKind::Sextic(barrier),
++            decides: false,
++            force: 0.0,
++            torque: second,
++            centroid: 0.0,
++            component: 2,
++        });
++    }
++    for (barrier, name) in [(4.0, "wide a=4"), (8.0, "wide a=8")] {
++        let weight = barrier_weight(barrier);
++        let mean = moments_agree(weight, |z| z);
++        let second = moments_agree(weight, |z| z * z);
++        assert!(mean.abs() < 1.0e-8, "{name} mean {mean}");
++        cells.push(StartCell {
++            name,
++            kind: SurfaceKind::Wide(barrier),
++            decides: true,
++            force: 0.0,
++            torque: second - mean * mean,
++            centroid: 0.0,
++            component: 2,
++        });
++    }
++    for dim in [3, 12, 60] {
++        cells.push(StartCell {
++            name: match dim {
++                3 => "isotropic 3",
++                12 => "isotropic 12",
++                _ => "isotropic 60",
++            },
++            kind: SurfaceKind::Iso(dim),
++            decides: true,
++            force: 0.0,
++            torque: 0.0,
++            centroid: 0.0,
++            component: 1,
++        });
++    }
++    cells.push(StartCell {
++        name: "slow chain",
++        kind: SurfaceKind::Chain,
++        decides: true,
++        force: chain_force(),
++        torque: chain_torque(),
++        centroid: 0.0,
++        component: 2,
++    });
++    cells
++}
++
++struct SeedRow {
++    calls: usize,
++    force: Option<ColumnDraw>,
++    torque: Option<ColumnDraw>,
++    centroid: Option<ColumnDraw>,
++}
++
++fn one_start_seed(cell: &StartCell, rule: ChainRule, seed: u64) -> SeedRow {
++    let plane = plane_of(cell.kind);
++    let config = LangevinConfig::default()
++        .with_thermal(KT)
++        .with_seed(seed)
++        .with_chain_rule(rule);
++    let (sample, calls) = sample_kind(cell.kind, &plane, &config);
++    match sample {
++        Ok(sample) => {
++            let n = sample.centroid.len();
++            let component = cell.component;
++            SeedRow {
++                calls,
++                force: Some(ColumnDraw {
++                    value: sample.normal_force,
++                    error: sample.normal_force_error,
++                    freedom: error_freedom(&sample, 0),
++                }),
++                torque: Some(ColumnDraw {
++                    value: sample.centroid_torque[component],
++                    error: sample.centroid_torque_error[component],
++                    freedom: error_freedom(&sample, 2 + 2 * n + component),
++                }),
++                centroid: Some(ColumnDraw {
++                    value: sample.centroid[component],
++                    error: sample.centroid_error[component],
++                    freedom: error_freedom(&sample, 2 + component),
++                }),
++            }
++        }
++        Err(error) if refused(&error) => SeedRow {
++            calls,
++            force: None,
++            torque: None,
++            centroid: None,
++        },
++        Err(error) => panic!("{} {rule:?} seed {seed}: {error}", cell.name),
++    }
++}
++
++fn column_ratio(draws: &[ColumnDraw], exact: f64) -> (f64, f64) {
++    if draws.is_empty() {
++        return (f64::NAN, f64::NAN);
++    }
++    let (rms, mean_error, covered) = column_summary(draws, exact);
++    if rms == 0.0 && mean_error == 0.0 {
++        (1.0, 1.0)
++    } else {
++        (rms / mean_error, covered)
++    }
++}
++
++fn run_start_cell(
++    cell: &StartCell,
++    rule: ChainRule,
++    seeds: u64,
++) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
++    let threads = 8usize;
++    let share = (seeds as usize).div_ceil(threads);
++    let mut rows = Vec::new();
++    std::thread::scope(|scope| {
++        let mut joins = Vec::new();
++        for worker in 0..threads {
++            let first = 1 + worker * share;
++            let last = (first + share - 1).min(seeds as usize);
++            if first > last {
++                continue;
++            }
++            joins.push(scope.spawn(move || {
++                (first as u64..=last as u64)
++                    .map(|seed| one_start_seed(cell, rule, seed))
++                    .collect::<Vec<_>>()
++            }));
++        }
++        for join in joins {
++            rows.extend(join.join().expect("start-rule worker"));
++        }
++    });
++    let refused = rows.iter().filter(|row| row.force.is_none()).count();
++    let calls = rows.iter().map(|row| row.calls).sum::<usize>() as f64 / seeds as f64;
++    let force: Vec<_> = rows.iter().filter_map(|row| row.force).collect();
++    let torque: Vec<_> = rows.iter().filter_map(|row| row.torque).collect();
++    let centroid: Vec<_> = rows.iter().filter_map(|row| row.centroid).collect();
++    let (force_ratio, force_cover) = column_ratio(&force, cell.force);
++    let (torque_ratio, torque_cover) = column_ratio(&torque, cell.torque);
++    let (centroid_ratio, centroid_cover) = column_ratio(&centroid, cell.centroid);
++    (
++        refused as f64 / seeds as f64,
++        force_ratio,
++        force_cover,
++        torque_ratio,
++        torque_cover,
++        centroid_ratio,
++        centroid_cover,
++        calls,
++    )
++}
++
++/// The start rules on every surface, 1000 seeds a cell, four chains and the
++/// default record count, burn-in, step and stride.
++///
++/// Surfaces 3 and 4 are printed and do not decide. A well that no chain
++/// enters is not seen by the comparison.
++///
++/// ```text
++/// cargo test --release --test equilibration_repair start_rule_table -- --ignored --nocapture --test-threads=1
++/// ```
++#[test]
++#[ignore]
++fn start_rule_table() {
++    const SEEDS: u64 = 1000;
++    let cells = start_cells();
++    let rules = [
++        (ChainRule::Search, "V0"),
++        (ChainRule::Mirror, "V1"),
++        (ChainRule::Repeated, "V2"),
++        (ChainRule::MirrorWarmup, "V3"),
++    ];
++    println!(
++        "cell variant role refused force_ratio force_cover torque_ratio torque_cover centroid_ratio centroid_cover calls"
++    );
++    for cell in &cells {
++        for (rule, name) in rules {
++            let (
++                refused,
++                force_ratio,
++                force_cover,
++                torque_ratio,
++                torque_cover,
++                centroid_ratio,
++                centroid_cover,
++                calls,
++            ) = run_start_cell(cell, rule, SEEDS);
++            let role = if cell.decides { "decide" } else { "report" };
++            println!(
++                "{:<18} {name} {role} {refused:.6} {force_ratio:.6} {force_cover:.6} {torque_ratio:.6} {torque_cover:.6} {centroid_ratio:.6} {centroid_cover:.6} {calls:.3}",
++                cell.name
++            );
++        }
++    }
++}
+-- 
+2.43.0
+

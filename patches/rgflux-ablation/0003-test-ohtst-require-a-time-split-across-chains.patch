@@ -1,0 +1,81 @@
+From ec0c919542e7b3c6f28fec41d03eea94b478f21b Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 01:35:58 +0000
+Subject: [PATCH 03/13] test(ohtst): require a time split across chains
+
+Two supplied starts that sit in opposite wells of one barrier are
+each stationary. The joined records put one well in each half, so
+the torque comparison refuses the run and the chain means never
+get to widen the force.
+
+opposite_wells_are_a_chain_split_not_a_drift asks for that run to
+be returned, with the force chain count at least two and with the
+equilibration report filled from the comparison that ran.
+
+    cargo test --offline --lib opposite_wells_are_a_chain_split_not_a_drift -- --nocapture --test-threads=1
+
+fails with NotEquilibrated: drift 1.6361370650225338, standard
+error 0.035252964652852894, sigma multiple 4.592014547784307,
+equilibration steps 500. The log is split-half-fail.log.
+---
+ src/ohtst/sample.rs | 44 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/src/ohtst/sample.rs b/src/ohtst/sample.rs
+index b9048956..c23855ac 100644
+--- a/src/ohtst/sample.rs
++++ b/src/ohtst/sample.rs
+@@ -4159,6 +4159,50 @@ mod tests {
+         );
+     }
+ 
++    /// Two chains that remain in opposite wells are stationary in time.
++    /// The halves compared are the first half of every chain against the
++    /// second half of every chain, so the wells are a difference of chain
++    /// means and not a drift. The report carries that one comparison.
++    #[test]
++    fn opposite_wells_are_a_chain_split_not_a_drift() {
++        /// `V = (x - z/2)^2 + y^2 + 8 (z^2 - 1)^2`.
++        struct Barrier;
++        impl PointSurface for Barrier {
++            fn eval(&self, q: ArrayView1<f64>) -> Result<(f64, Array1<f64>), SaddleError> {
++                let (x, y, z) = (q[0], q[1], q[2]);
++                let shift = x - 0.5 * z;
++                let bowl = z * z - 1.0;
++                let energy = shift * shift + y * y + 8.0 * bowl * bowl;
++                let gradient = array![2.0 * shift, 2.0 * y, -shift + 32.0 * z * bowl];
++                Ok((energy, gradient))
++            }
++        }
++        let plane = Hyperplane::new(array![0.0, 0.0, 0.0], array![1.0, 0.0, 0.0]).unwrap();
++        let config = LangevinConfig::default()
++            .with_thermal(1.0)
++            .with_seed(1)
++            .with_starts(Some(vec![array![0.0, 0.0, 1.0], array![0.0, 0.0, -1.0]]));
++        let sample = sample_plane(
++            &Barrier,
++            &plane,
++            Some(array![0.0, 0.0, 1.0].view()),
++            &config,
++        )
++        .expect("the time halves of two stationary wells agree");
++        assert!(
++            sample.chain_samples[0] >= 2,
++            "force chains {}",
++            sample.chain_samples[0]
++        );
++        let report = &sample.equilibration;
++        assert!(report.drift_passed);
++        assert!(report.n_eff.is_finite() && report.n_eff > 0.0);
++        assert!(report.tau.is_finite() && report.tau >= 0.5);
++        assert!(report.split_half_error.is_finite() && report.split_half_error > 0.0);
++        assert!(report.split_half_drift.is_finite());
++        assert!(report.sigma_multiple.is_finite() && report.sigma_multiple > 0.0);
++    }
++
+     #[test]
+     fn walker_near_a_neighbouring_plane_never_crosses_it() {
+         let surface = Bowl {
+-- 
+2.43.0
+

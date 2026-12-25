@@ -186,6 +186,8 @@ Each =ok= row has a =rate_constant= with =unit= (=cm3/s= or =1/s=), =harmonic_ts
 | =ln_value=       | Its natural logarithm.                                                                                                 |
 | =bar=            | Error bar of =ln_value=. For the instanton rate it is =stopping_bar.total= plus the numerical errors of the reactants. |
 
+Above the range of the floating-point numbers =value= and =upper= are =null= in JSON and =inf= in CSV. =ln_value= holds the rate constant in both cases, and the text table prints it as =exp(ln_value ± bar)=.
+
 The bar is numerical. It holds the distance of the reactants from their minima, twice the change of their energy when =separation_angstrom= is doubled, the rounding, and the error of the frequencies when the surface reports the error of its Hessian products. The errors of the surface, of the harmonic vibrations and of the instanton approximation are not in it.
 
 The =rate_constant= of the report has what the rows share:

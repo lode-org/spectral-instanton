@@ -132,7 +132,8 @@ pub struct RowRateConstants {
 }
 
 /// `lower` and `upper` are `value e^{∓bar}`, rounded outward. A value below
-/// the range of the binary64 numbers is zero and `ln_value` still holds it.
+/// the range of the binary64 numbers is zero, one above it is infinite, and
+/// `ln_value` still holds it.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct RateConstant {
     pub value: f64,

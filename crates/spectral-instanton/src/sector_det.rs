@@ -6770,6 +6770,26 @@ mod tests {
         assert_eq!(decide(&growing, 1e-12, tol), None);
     }
 
+    /// The gaps of two one-dimensional barriers, `1/(1 + x²)` at opacity 12 and
+    /// `exp(−x² − 2x⁴)` at opacity 6, at 1/5 and 1/4 of the crossover
+    /// temperature. The first rises once more after the spare levels began, the
+    /// second on its last one.
+    #[test]
+    fn a_rise_after_a_spare_level_is_certified() {
+        let tol = 5e-5;
+        let lorentz = [1.648e-1, 6.834e-3, 6.212e-3, 7.853e-4, 6.556e-6, 1.090e-5];
+        let (level, bar) = decide(&lorentz, 6.139e-13, tol).expect("a certificate");
+        assert_eq!(level, 7);
+        assert!(bar > lorentz[4] + lorentz[5] && bar <= tol, "{bar:e}");
+        let steep = [
+            2.590, 5.462e-1, 4.425e-2, 2.679e-3, 8.027e-4, 5.565e-6, 2.038e-5, 3.296e-6, 4.292e-8,
+            6.685e-8,
+        ];
+        let (level, bar) = decide(&steep, 4.552e-10, tol).expect("a certificate");
+        assert_eq!(level, 11);
+        assert!(bar > steep[8] + steep[9] && bar <= tol, "{bar:e}");
+    }
+
     /// The gaps of H + CH4 on the CBE surface at 57.52 K, next to the
     /// temperature where its bend turns unstable. The grid moves the
     /// eigenvalue of the bend through zero and the table diverges.

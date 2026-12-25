@@ -16,6 +16,7 @@
 - [Configuration reference](https://lode-org.github.io/spectral-instanton/config.html)
 - [Output reference](https://lode-org.github.io/spectral-instanton/output.html)
 - [Golden-rule command, weak coupling only](https://lode-org.github.io/spectral-instanton/golden-rule-command.html)
+- [Any-coupling command, one coordinate](https://lode-org.github.io/spectral-instanton/any-coupling-command.html)
 - [Python interface](https://lode-org.github.io/spectral-instanton/python.html)
 - [Environment variables](https://lode-org.github.io/spectral-instanton/environment.html)
 - [The method on one page](https://lode-org.github.io/spectral-instanton/method.html)

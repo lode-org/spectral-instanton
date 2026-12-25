@@ -272,6 +272,8 @@ mod uniform_crossover;
 mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
+mod potlibc;
+pub use potlibc::PotlibcConfig;
 pub mod workflow;
 #[cfg(feature = "conf")]
 pub mod conf;

@@ -64,6 +64,12 @@ For =lobatto_golden_rule_surrogate_rate= the size of this error follows in close
 \]
 about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\beta\hbar\omega$. An error of 10 % in one mode of 1400 cm$^{-1}$ changes $\ln k$ by $-0.16$ at 300 K, and the changes of several modes add up. Neither the action nor the convergence of the path shows it, because both use true energies and gradients. =lobatto_golden_rule_path_rate= takes the prefactor from true Hessians and estimates its error.
 
+* What is not checked about a potlibc surface
+- potlibc publishes elements and not which atom of an element is which. The surface =ch52008=, for example, is for the atoms H C H H H H, and the first of them is the one that comes in. A geometry with two hydrogen atoms exchanged passes the check, and then usually has no stationary point there.
+- The published order is taken as true. A surface for which potlibc publishes a wrong order accepts the wrong geometry.
+- potlibc publishes no charge. =kind = "potlibc"= takes the H_{3}^{+} surfaces to have the charge one and all others none.
+- A surface that is wrong but gives finite numbers that are not all zero is not noticed.
+
 * The golden-rule path rate
 - =lobatto_golden_rule_path_rate= estimates its error by the change of $\ln k$ between two orders of the interpolation. This is not a bound: a change of the curvature that is narrower than the distance of the sampled points is not seen, and neither is a fluctuation that it makes unstable. =PathCurvatureRate::levels= lists the orders and their rates.
 - =LobattoGoldenRate::error= is an estimate and not a bound. It interpolates the surfaces between the quadrature nodes of the path, so it does not see a change of the curvature that is narrower than the distance of these nodes. In a test the frequency of a mode across the path doubled within a fifth of the way from the hop to the turning point. With two elements of degree 8, $\ln k$ was off by $3 \times 10^{-5}$ beside an estimate of $8 \times 10^{-7}$. A second solve with other elements shows such a change.

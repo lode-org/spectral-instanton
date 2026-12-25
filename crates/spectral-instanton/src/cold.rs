@@ -8735,7 +8735,8 @@ fn cold_ln_kappa_tangent<P: Pes>(
         };
         let local = machine.local(&point)?;
         let pre = machine.precond(&local, point.k_count)?;
-        let mut target = tol / (point.coeff.len() as f64).sqrt();
+        let seed_target = tol / (point.coeff.len() as f64).sqrt();
+        let mut target = seed_target;
         let mut rhs = local.rq_lam.clone();
         for value in &mut rhs {
             *value = -*value;
@@ -8798,7 +8799,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
                     resume,
                     strict: options.certify.strict,
                 },
-                tol,
+                seed_target,
             )? {
                 Outcome::Accepted(corrected) => corrected,
                 Outcome::Rejected => break None,
@@ -9215,6 +9216,9 @@ fn march_to<P: Pes>(
             tol
         }
     };
+    // The residual to which `point` is converged. A seed is converged to the
+    // terminal target.
+    let mut branch_target = tol / (point.coeff.len() as f64).sqrt();
     let mut overshot = false;
     let mut rung_lams: Vec<f64> = Vec::new();
     let mut last_energy = stop;
@@ -9324,7 +9328,7 @@ fn march_to<P: Pes>(
                         resume,
                         strict,
                     },
-                    rung_target(quadratic),
+                    branch_target,
                 )? {
                     Outcome::Rejected => {
                         // The reference update floors the radius at the
@@ -9430,6 +9434,7 @@ fn march_to<P: Pes>(
         rungs += 1;
         rung_lams.push(corrected.point.lam);
         quadratic = corrected.quadratic;
+        branch_target = target;
         let mut next = corrected.point;
         let mut local = corrected.local;
         let mut previous = point.coeff.clone();

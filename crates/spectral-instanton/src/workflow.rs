@@ -1768,6 +1768,57 @@ mod tests {
         assert!(got["refusal"].is_null());
     }
 
+    #[test]
+    fn a_plain_rate_is_recommended_when_the_crossover_is_not_found() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                temperatures = [150.0]
+                [system]
+                name = "eckart"
+                [pes]
+                kind = "eckart"
+                opacity = 12.0
+                crossover_temperature = 300.0
+            "#,
+        )
+        .expect("config");
+        let mut barrier = crate::Eckart::from_opacity(12.0, 300.0).expect("barrier");
+        let masses = [barrier.mass];
+        // Far out on the flank the curvature is positive: no unstable mode.
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[3.0 * barrier.width],
+            e_ts: barrier.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let mut report = report_of(measurement_row("ok", None));
+        report.results.push(measurement_row("refused", None));
+        report.results[1].ln_kappa = None;
+        crossover::add_uniform(
+            &config,
+            &mut barrier,
+            &system,
+            || eckart_options(&config),
+            vec![],
+            &mut report,
+            &mut |_| SurfaceSnapshot::default(),
+        );
+        let refusal = report
+            .crossover
+            .as_ref()
+            .and_then(|crossover| crossover.refusal.clone())
+            .expect("no crossover");
+        let best = report.results[0].recommended.as_ref().expect("plain rate");
+        assert_eq!(best.formula, Formula::Plain);
+        assert_eq!(best.ln_kappa, 1.25);
+        assert!(best.bar.is_none());
+        assert!(best.reason.contains(&refusal), "{}", best.reason);
+        assert!(report.results[1].recommended.is_none());
+        assert_eq!(report.results[1].status, "refused");
+    }
+
     fn measurement_row(status: &'static str, refusal: Option<Refusal>) -> RateRecord {
         RateRecord {
             temperature_k: if status == "ok" && refusal.is_none() {

@@ -199,7 +199,11 @@ pub(super) fn add_uniform<P: Pes>(
     let beta_c = match beta_c {
         Ok(beta_c) => beta_c,
         Err(error) => {
-            summary.refusal = Some(error.to_string());
+            let reason = error.to_string();
+            for row in &mut report.results {
+                row.recommended = plain_alone(row, &reason);
+            }
+            summary.refusal = Some(reason);
             summary.wall_seconds = started.elapsed().as_secs_f64();
             report.crossover = Some(summary);
             return;
@@ -299,19 +303,24 @@ fn apply(
             }
         }
         Err(reason) => {
-            row.recommended = row.ln_kappa.map(|ln_kappa| Recommendation {
-                formula: Formula::Plain,
-                ln_kappa,
-                bar: None,
-                reason: format!(
-                    "the uniform rate was refused, and nothing here measures the error of the \
-                     plain one: {reason}"
-                ),
-            });
+            row.recommended = plain_alone(row, &reason);
             summary.refusal = Some(reason);
         }
     }
     row.uniform = Some(summary);
+}
+
+/// The plain rate of a row whose uniform rate was refused for `reason`.
+fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
+    row.ln_kappa.map(|ln_kappa| Recommendation {
+        formula: Formula::Plain,
+        ln_kappa,
+        bar: None,
+        reason: format!(
+            "the uniform rate was refused, and nothing here measures the error of the plain one: \
+             {reason}"
+        ),
+    })
 }
 
 fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendation {

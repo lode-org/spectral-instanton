@@ -44,7 +44,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =failed_orbits= | The orbits among them that were refused, each with =at= and =reason=. Three are enough.                                                |
 | =evaluations=   | Gradients (=forces=) and Hessian-vector products (=hvps=) for the saddle and these orbits. The rows do not count them.                 |
 | =wall_seconds=  | Time for all uniform rates of the report.                                                                                              |
-| =refusal=       | Why these orbits gave no uniform rate, or null.                                                                                        |
+| =refusal=       | Why there is no crossover temperature, or why these orbits gave no uniform rate. Otherwise null.                                       |
 
 * Result row
 | Field           | Type           | Meaning                                         |
@@ -86,6 +86,8 @@ The uniform rate is recommended at and above the crossover, where the plain one 
 | =temperature_ratio= | Temperature over the crossover temperature.                                                                                                |
 | =evaluations=       | Gradients and products of this row on top of =evaluations= and =crossover.evaluations=.                                                    |
 | =refusal=           | Why there is no uniform rate, or null.                                                                                                     |
+
+The object is null when the crossover temperature was not found. =crossover.refusal= then says why, and the plain rate is recommended.
 
 [[file:limitations.org][Limitations]] says what this bar covers and what it does not.
 

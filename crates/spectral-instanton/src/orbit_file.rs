@@ -26,7 +26,7 @@ use crate::units::{BOHR_TO_ANGSTROM, HARTREE_TO_EV};
 use crate::workflow::{
     OutputConfig, OutputFormat, PesConfig, WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
-use crate::{dct, ColdMap, ColdRate, Pes, SiError, AMU, KB_DEFAULT};
+use crate::{dct, CbeLnKappa, ColdMap, ColdRate, Pes, SiError, AMU, KB_DEFAULT};
 
 /// Half-period intervals of the coarsest file.
 const MIN_PANELS: usize = 64;
@@ -70,6 +70,20 @@ impl<'a> CosineOrbit<'a> {
             )?,
             action: rate.action,
             residual: rate.residual_norm,
+        })
+    }
+
+    pub fn from_uniform(rate: &'a CbeLnKappa) -> Result<Self, SiError> {
+        let last = rate
+            .newton
+            .last()
+            .ok_or_else(|| SiError::runtime("the uniform orbit has no Newton step"))?;
+        Ok(Self {
+            coeff: &rate.coeff,
+            k_count: rate.k_count,
+            map: ChirpMap::plain(0.5 * PI)?,
+            action: rate.action,
+            residual: last.residual_norm,
         })
     }
 }

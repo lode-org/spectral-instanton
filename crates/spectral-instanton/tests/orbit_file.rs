@@ -90,6 +90,47 @@ fn one_file_cannot_hold_the_report_and_the_orbit() {
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
+#[test]
+#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+fn every_route_writes_its_orbit() {
+    let directory = temporary_directory("spectral-instanton-orbit-routes");
+    let shipped = manifest().join("examples/config");
+    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml"))
+        .expect("read config")
+        .replace("\"certified\"", "\"production\"")
+        .replace("\"../", &format!("\"{}/../", shipped.display()));
+    for (name, setting) in [
+        ("interpolated", "determinant = \"interpolated\""),
+        ("uniform", "route = \"uniform\""),
+    ] {
+        let config = directory.join(format!("{name}.toml"));
+        let orbit = directory.join(format!("{name}.con"));
+        std::fs::write(&config, format!("{setting}\n{text}")).expect("write config");
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .arg("orbit")
+            .arg(&config)
+            .arg("--orbit-file")
+            .arg(&orbit)
+            .output()
+            .expect("run spectral-instanton");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: {stderr}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+        let text = std::fs::read_to_string(&orbit).expect("orbit file");
+        let first = ConFrameIterator::new(&text)
+            .next()
+            .expect("frame")
+            .expect("CON frame");
+        let record = &first.header.metadata["spectral_orbit"];
+        assert_eq!(
+            record["action_over_hbar"], report["results"][0]["components"]["action"],
+            "{name}"
+        );
+        assert!(record["residual"]["value"].as_f64().expect("residual") < 1e-6);
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]

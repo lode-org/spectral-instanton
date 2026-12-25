@@ -457,10 +457,11 @@ pub fn rpi_generalized_na_rate(
 /// See [`GeneralizedNaRate::energy_ratio`]. The path has no kinetic energy where it turns in
 /// the reactant well.
 fn energy_ratio(system: &Reduced, surface: &Surface) -> Option<f64> {
-    let scale = surface.ln_scale();
-    let part = |p: &Contribution| {
-        p.rate
-            .map_or(0.0, |rate| rate * (p.ln_weight - scale).exp())
+    let part = |own: &Contribution| {
+        surface.sum(|p| match p.rate {
+            Ok(rate) if p.branch.flux == own.branch.flux => rate,
+            _ => 0.0,
+        })
     };
     let largest = surface
         .paths

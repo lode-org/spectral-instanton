@@ -87,9 +87,9 @@ All in units of =ln κ=. Each is null on a refused row.
 |---------------+----------------------------------------------------------------------------------------------------------------------------------------|
 | =total=       | An estimate that combines the four parts below.                                                                                        |
 | =determinant= | The a-posteriori extrapolation step of the fluctuation determinant under refinement. It excludes the determinant's own rounding error. |
-| =orbit=       | The tolerance allocated to the orbit solve. It is an allocation, not a bound derived from how =ln κ= depends on the orbit.             |
-| =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve.                                                               |
-| =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path.                                      |
+| =orbit=       | The tolerance allocated to the orbit solve. It is an allocation, not a bound derived from how =ln κ= depends on the orbit. With =route = "uniform"= it also contains what the remaining residual of the orbit does to the rate. |
+| =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve. Null with =route = "uniform"=, where it is part of =determinant=. |
+| =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
 | =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]].
@@ -97,7 +97,7 @@ These are stopping criteria and estimates. =total= is not an enclosure of every 
 ** =evaluations=
 | Field                                           | Meaning                                                                                                                                                            |
 |-------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =forces=                                        | Gradient evaluations of the surface.                                                                                                                               |
+| =forces=                                        | Gradient evaluations of the surface. With =route = "uniform"= also the evaluations of the energy alone, and in the first accepted row the energy at the saddle: every energy or force call. |
 | =solver_force_requests=                         | Gradients the solver asked for, when a monitored engine reports its own count in =forces=. Otherwise null.                                                         |
 | =hvps=                                          | Hessian-vector products in total.                                                                                                                                  |
 | =saddle_hvps=, =orbit_hvps=, =determinant_hvps= | The same, split by stage. They sum to =hvps=.                                                                                                                      |
@@ -128,6 +128,8 @@ On a refused row each of these terms is null.
 | =newton_steps=   | Newton iterations in total.                                                                                                         |
 | =residual_norm=  | The final mass-weighted residual before rigid motions are projected out, where the route reports it.                                |
 | =morse_index=    | The number of negative directions of the projected second variation on the orbit, where the route counts it. A returned rate has 1. |
+
+With =route = "uniform"= the fields =rungs=, =rejected_steps= and =residual_norm= are null.
 
 On a refused row each of these fields is null.
 

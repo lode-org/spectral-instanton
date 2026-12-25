@@ -6237,7 +6237,7 @@ pub(crate) fn cold_path<P: Pes>(
         action: orbit.local.eval.action,
         b_int: orbit.local.eval.b_int,
         forces: orbit.forces,
-        hvps: orbit.hvps + index_hvps,
+        hvps: orbit.saddle.products + orbit.hvps + index_hvps,
     })
 }
 

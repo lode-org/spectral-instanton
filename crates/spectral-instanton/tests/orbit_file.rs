@@ -45,6 +45,30 @@ fn an_orbit_file_that_cannot_be_written_is_refused_before_the_run() {
 }
 
 #[test]
+fn one_file_cannot_hold_the_report_and_the_orbit() {
+    let directory = temporary_directory("spectral-instanton-one-file");
+    std::fs::create_dir(directory.join("below")).expect("create directory");
+    for (report, orbit) in [
+        ("orbit.con", "orbit.con"),
+        ("orbit.con", "./orbit.con"),
+        ("below/../orbit.con", "orbit.con"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .current_dir(&directory)
+            .arg("orbit")
+            .arg(manifest().join("examples/config/h-ch4-cbe.toml"))
+            .args(["--output", report, "--orbit-file", orbit])
+            .output()
+            .expect("run spectral-instanton");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{report} {orbit}: {stderr}");
+        assert!(stderr.contains("different paths"), "{stderr}");
+        assert!(!directory.join("orbit.con").exists());
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
 #[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
 fn h_ch4_cbe_orbit_file_gives_the_printed_action() {
     const HARTREE_EV: f64 = 27.211_386_245_988;

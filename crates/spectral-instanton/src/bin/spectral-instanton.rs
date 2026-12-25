@@ -77,6 +77,24 @@ impl From<Format> for OutputFormat {
 /// Exit status when the report was written but every row in it is a refusal.
 const EVERY_ROW_REFUSED: i32 = 3;
 
+/// Whether two paths name one file, which may not exist yet.
+fn same_file(first: &Path, second: &Path) -> bool {
+    let resolve = |path: &Path| {
+        std::fs::canonicalize(path).ok().or_else(|| {
+            let directory = match path.parent()? {
+                parent if parent.as_os_str().is_empty() => Path::new("."),
+                parent => parent,
+            };
+            Some(
+                std::fs::canonicalize(directory)
+                    .ok()?
+                    .join(path.file_name()?),
+            )
+        })
+    };
+    first == second || resolve(first).is_some_and(|path| Some(path) == resolve(second))
+}
+
 /// Run one command and write its report. `Ok(false)` means every row was
 /// refused, so no temperature produced a rate.
 fn run(
@@ -100,7 +118,8 @@ fn run(
             .and_then(|value| value.path.as_deref())
             .filter(|path| *path != Path::new("-")),
     };
-    if output.is_some() && output == config.orbit_file(command) {
+    let orbit_file = config.orbit_file(command);
+    if output.is_some_and(|report| orbit_file.is_some_and(|orbit| same_file(report, orbit))) {
         return Err(spectral_instanton::SiError::value(
             "the report and the orbit file need different paths",
         ));

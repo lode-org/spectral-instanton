@@ -99,7 +99,7 @@ Set =periodic = true= for a crystal or a slab whose atoms can all move together 
 
 A coordinate that a =.con= file marks as fixed keeps its value from the file. It is no coordinate of the orbit, and the vibrations and the determinant leave it out. The flag before the atom number is 1 for =x=, 2 for =y= and 4 for =z=, and the sum for several of them, such as 7 for an atom that is fixed altogether. In a file without =con_spec_version= any flag but 0 fixes all three. What the fixed coordinates leave free still needs a word:
 
-- A slab with fixed atoms runs with =periodic= at either value. =true= is the better one, because the run is then refused when the surface does not repeat the atoms.
+- A slab with fixed atoms runs with =periodic= at either value. =true= is the better one, because the run is then refused when the surface does not repeat the atoms, or fails for atoms outside the cell so that this cannot be checked.
 - Along an axis on which no coordinate is fixed, such as =x= and =y= when only =z= is fixed, all atoms can still move together. =periodic = true= or =molecule = true= removes these translations only. Without either, the run is refused when the forces do not change under them.
 - One fixed atom of a molecule, or fixed atoms on one line, leave the molecule free to turn about them. The rate for this is missing, and the run is refused with a message that says so. Fix three atoms that are not on one line. Two are enough when all other atoms lie on their line.
 

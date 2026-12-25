@@ -8,7 +8,7 @@ fn rows_above_the_crossover_hold_the_exact_rate_alone() {
     std::fs::create_dir_all(&dir).expect("directory");
     let (summary, samples) = (dir.join("summary.csv"), dir.join("samples.csv"));
     let output = Command::new(env!("CARGO_BIN_EXE_si-quantum-eckart"))
-        .args(["--samples", "6", "--temperatures", "750,300,200"])
+        .args(["--samples", "6", "--temperatures", "750,300,150"])
         .args(["--opacity", "12", "--crossover", "300", "--summary-csv"])
         .arg(&summary)
         .arg("--samples-csv")

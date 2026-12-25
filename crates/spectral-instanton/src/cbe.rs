@@ -4289,6 +4289,79 @@ mod tests {
         );
     }
 
+    /// Orbit calls in gradients, with two for a Hessian-vector product.
+    fn orbit_cost(rate: &crate::ColdRate) -> u64 {
+        rate.forces + 2 * rate.orbit_hvps
+    }
+
+    /// The rate on interpolated and on surface Hessians, which have to agree
+    /// within the bar with at most half the calls and no second search.
+    fn both_searches<P: Pes>(
+        surface: &mut P,
+        system: &crate::ColdSystem<'_>,
+        beta: f64,
+    ) -> [crate::ColdRate; 2] {
+        let [direct, found] = [
+            crate::ColdCurvature::Surface,
+            crate::ColdCurvature::Interpolated,
+        ]
+        .map(|curvature| {
+            let options = crate::ColdOptions {
+                curvature,
+                ..crate::ColdOptions::default()
+            };
+            crate::cold_ln_kappa_with_options(surface, system, beta, options).expect("cold rate")
+        });
+        let miss = (found.log_kappa - direct.log_kappa).abs();
+        assert!(miss <= direct.bar.min(found.bar), "{miss:.3e}");
+        assert!(
+            found.carried_fallback.is_none(),
+            "{:?}",
+            found.carried_fallback
+        );
+        let costs = (orbit_cost(&found), orbit_cost(&direct));
+        assert!(2 * costs.0 <= costs.1, "{costs:?}");
+        [direct, found]
+    }
+
+    #[test]
+    fn h_h2_orbit_search_on_interpolated_hessians_agrees_with_the_direct_one() {
+        let (x_ts, e_ts) = leps_saddle();
+        let masses = vec![H_MASS; 9];
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        for kelvin in [300.0, 200.0, 150.0, 120.0, 100.0] {
+            both_searches(&mut LepsH2, &system, 1.0 / (KB_DEFAULT * kelvin));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn cbe_orbit_search_on_interpolated_hessians_keeps_the_100_kelvin_certificate() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, energy) = physical_cbe();
+        let system = crate::ColdSystem {
+            masses: &masses(),
+            x_ts: &saddle,
+            e_ts: energy,
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * spectral::pre_codata_kelvin(100.0));
+        for rate in both_searches(&mut pes, &system, beta) {
+            let miss = (rate.log_kappa - 28.543_903_915_777).abs();
+            assert!(miss <= rate.bar, "{miss:.3e} against {:.3e}", rate.bar);
+        }
+    }
+
     /// Call profile of the uniform route on H + CH4 under each cost switch.
     /// Run with `--ignored --nocapture`; it asserts nothing.
     #[test]

@@ -2,7 +2,8 @@
 
 This note derives the opt-in rate in
 `crates/spectral-instanton/src/uniform_crossover.rs`. The driver is
-`si-uniform-crossover`. It does not replace `cold_ln_kappa`,
+`si-uniform-crossover`. The last section carries the formula to surfaces of any
+dimension, where the `rate` command uses it. The one-dimensional code does not replace `cold_ln_kappa`,
 `semiclassical_eckart_rate`, or the Dunham–Kemble factor in
 `goswami_factor.rs`. Those stay on their own domains. The one-dimensional
 parabolic integral `uniform_kappa` in `generic-pes-rate` is a different
@@ -213,3 +214,89 @@ barrier. Neither correction is extended above \(T_c\).
 The exact column is a separate mpmath quadrature of the thermal
 transmission, `scripts/exact_eckart_crossover.py`. The Rust driver does not
 compute it.
+
+## Any dimension, from computed orbits
+
+`crates/spectral-instanton/src/uniform_rate.rs` evaluates Eq. (51) for a
+surface that has no closed form. The `rate` command prints it. Here
+\(\kappa\) is the factor on the harmonic transition-state rate, the factor of
+`cold_ln_kappa`.
+
+With \(\rho=\beta/\beta_c\) and \(\delta=\rho-1\) write the action gap and the
+prefactor of the single orbit as
+
+\[
+\Delta S=\frac{A\,\delta^2}{\rho},\qquad
+\ln\kappa_1-\Delta S=\frac12\ln\frac{4\pi A}{\rho}+\delta h .
+\]
+
+\(A\) and \(h\) are smooth through \(\delta=0\). The symmetric Eckart barrier
+has a constant \(A\) and \(h=0\). The boundary term of the formula then becomes
+
+\[
+\operatorname{sgn}(\delta)\,
+\frac{\kappa_1 e^{-\Delta S}}{\sqrt{4\pi\Delta S}}=\frac{e^{\delta h}}{\delta},
+\]
+
+so its pole is \(1/\delta\) and it cancels the pole of the parabolic barrier,
+\(-1/\delta\), without a numerical limit. The remainder is
+\((e^{\delta h}-1)/\delta-1-\rho\,g(\delta)\) with the \(g\) of the section on
+the pole.
+
+**Orbits.** Every orbit gives \(A\) and \(h\), and through its energy
+\(\mathrm{d}\Delta S/\mathrm{d}\beta=V^\ddagger-E\) also the slope of \(\ln A\):
+
+\[
+\frac{\mathrm{d}\ln A}{\mathrm{d}\rho}
+=\frac{\beta_c(V^\ddagger-E)}{\Delta S}-\frac{1+\rho}{\rho\,\delta}.
+\]
+
+Four orbits at \(\delta=0.06,0.12,0.22,0.36\) fix polynomials for \(\ln A\) and
+\(h\). Closer to the crossover the bifurcating eigenvalue is too small for the
+index test of the solver. From \(\delta=0.06\) on, a temperature uses the orbit
+of its own plain rate, and the model enters only terms that fall like
+\(e^{-\Delta S}\) against it. Above the crossover there is no orbit. \(\ln A\)
+is continued with its slope at \(\delta=0\), and \(h\) with its value.
+
+**Repetitions.** The \(n\)-fold orbit has the action \(n\,\Delta S(\beta/n)\).
+Its prefactor takes the ratio \(R\) of the transverse partition functions of
+orbit and saddle to the power \(n\), and the single orbit already holds one
+\(R\). At \(\beta/n\), with \(\delta=\beta/(n\beta_c)-1\),
+
+\[
+\ln R=\delta h-\frac12\ln\!\left[\frac{\rho^3}{2A}
+\frac{\mathrm{d}^2\Delta S}{\mathrm{d}\rho^2}\right],
+\]
+
+because the prefactor of a one-dimensional barrier is
+\(\beta\sqrt{2\pi\,\mathrm{d}^2\Delta S/\mathrm{d}\beta^2}\) and the rest of
+\(\kappa_1\) is \(R\). On a one-dimensional barrier \(R=1\).
+
+**Error estimate.** The formula is the leading order in \(\hbar\) on both sides.
+Along the path the first correction to \(-\ln\kappa\) is close to
+
+\[
+W_2=\frac{\oint V_{ss}\,\mathrm{d}\tau-\beta_c V^{\ddagger}_{ss}}{24\,(E-V^\ddagger)},
+\]
+
+with the mass-weighted curvature \(V_{ss}\) along the path. It is exact for the
+symmetric Eckart barrier. For a Gaussian barrier the true error is up to 1.5
+times as large, so the bar carries \(2|W_2|\). Above the crossover it is scaled
+with \(\rho\). The bar adds the change when \(\ln A\) is continued without its
+slope, the largest change when one orbit is left out, and the numerical bar of
+the orbits. Where a model changes \(\ln\kappa\) by more than 0.3 the rate is
+refused. The anharmonicity of the modes across the path is not in the bar.
+
+**Checks.** \(\ln\kappa\) of the symmetric Eckart barrier with
+\(\gamma=12\) and a crossover at 300 K:
+
+| \(T\) (K) | exact | uniform | bar | plain |
+|---|---|---|---|---|
+| 330 | 1.487 | 1.332 | 0.37 | none |
+| 300 | 1.817 | 1.651 | 0.41 | none |
+| 270 | 2.280 | 2.102 | 0.41 | 2.589 |
+| 240 | 2.956 | 2.768 | 0.41 | 2.996 |
+
+H + CH4 has its crossover at 340.7 K. At 300 K the uniform rate is 1.651 with a
+bar of 0.38, the plain one is 2.273, and MCTDH on the same surface gives 1.486.
+At 250 K the three are 2.736 with a bar of 0.31, 2.933 and 2.623.

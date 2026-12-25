@@ -378,30 +378,35 @@ impl<P: Pes> FreeSurface<'_, P> {
             .collect()
     }
 
+    fn rows(&self, values: &[f64]) -> Vec<f64> {
+        values
+            .chunks_exact(self.free.origin.len())
+            .flat_map(|row| self.free.gradient(row))
+            .collect()
+    }
+
+    /// One Hessian in the kept coordinates.
+    fn hessian(&self, all: &[f64]) -> Vec<f64> {
+        let kept = self.free.kept.len();
+        let half = self.rows(all);
+        (0..kept)
+            .flat_map(|column| {
+                let column: Vec<f64> = half.iter().skip(column).step_by(kept).copied().collect();
+                self.free.gradient(&column)
+            })
+            .collect()
+    }
+
     fn reduce(&self, all: PesDeriv, n_geom: usize) -> PesDeriv {
         let full = self.free.origin.len();
         let kept = self.free.kept.len();
-        let rows = |values: &[f64]| -> Vec<f64> {
-            values
-                .chunks_exact(full)
-                .flat_map(|row| self.free.gradient(row))
-                .collect()
-        };
         PesDeriv {
             energy: all.energy,
-            gradient: all.gradient.map(|gradient| rows(&gradient)),
+            gradient: all.gradient.map(|gradient| self.rows(&gradient)),
             hessian: all.hessian.map(|hessian| {
                 let mut out = Vec::with_capacity(n_geom * kept * kept);
                 for block in hessian.chunks_exact(full * full) {
-                    let half = rows(block);
-                    let columns: Vec<f64> = (0..kept)
-                        .flat_map(|column| {
-                            let column: Vec<f64> =
-                                half.iter().skip(column).step_by(kept).copied().collect();
-                            self.free.gradient(&column)
-                        })
-                        .collect();
-                    out.extend(columns);
+                    out.extend(self.hessian(block));
                 }
                 out
             }),
@@ -436,6 +441,16 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
             .surface
             .product(&self.free.point(x), &self.free.direction(v))?;
         Ok(self.free.gradient(&product))
+    }
+
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        let Some(all) = self.surface.whole_hessian(&self.free.point(x))? else {
+            return Ok(None);
+        };
+        if all.len() != self.free.origin.len().pow(2) {
+            return Err(SiError::value("whole Hessian: length differs from d²"));
+        }
+        Ok(Some(self.hessian(&all)))
     }
 
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
@@ -544,6 +559,10 @@ mod tests {
                 .map(|row| row.iter().zip(v).map(|(a, b)| a * b).sum())
                 .collect())
         }
+
+        fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+            Ok(Some(Self::hessian(x)))
+        }
     }
 
     fn free(fixed: &[usize], centred: [bool; 3]) -> FreeCoordinates {
@@ -594,6 +613,8 @@ mod tests {
         };
         let answer = surface.evaluate(&y, 1, 6, 2);
         let (gradient, hessian) = (answer.gradient.unwrap(), answer.hessian.unwrap());
+        let whole = surface.whole_hessian(&y).expect("whole Hessian");
+        assert_eq!(whole.as_ref(), Some(&hessian));
         let product = surface.product(&y, &step).expect("product");
         for row in 0..6 {
             let from_hessian: f64 = (0..6).map(|k| hessian[6 * row + k] * step[k]).sum();

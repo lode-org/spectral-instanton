@@ -21,8 +21,9 @@ fn parse_format(value: &str) -> PyResult<OutputFormat> {
     match value {
         "json" => Ok(OutputFormat::Json),
         "csv" => Ok(OutputFormat::Csv),
+        "text" => Ok(OutputFormat::Text),
         other => Err(PyValueError::new_err(format!(
-            "unknown format {other:?}; expected json or csv"
+            "unknown format {other:?}; expected json, csv or text"
         ))),
     }
 }

@@ -101,34 +101,15 @@ pub(crate) fn ln_kappa_step_error(
 ) -> Result<f64, SiError> {
     let d = system.masses.len();
     let root: Vec<f64> = system.masses.iter().map(|m| m.sqrt()).collect();
-    let extrapolate = 1.0 / (1.0 - 0.5_f64.powi(order));
-    let mut measure = |x: &[f64]| -> Result<Measured, SiError> {
-        let mut hessian = vec![0.0; d * d];
-        let mut error = vec![0.0; d * d];
-        for a in 0..d {
-            let mut v = vec![0.0; d];
-            v[a] = 1.0;
-            let (run, half) = pair(x, &v)?;
-            for b in 0..d {
-                let scale = 0.5 / (root[a] * root[b]);
-                let miss = extrapolate * (run[b] - half[b]);
-                for at in [a * d + b, b * d + a] {
-                    hessian[at] += scale * run[b];
-                    error[at] += scale * miss;
-                }
-            }
-        }
-        Ok(Measured { hessian, error })
-    };
-
+    let extrapolate = extrapolation(order);
     let motion = system_motion(system)?;
-    let saddle = measure(system.x_ts)?;
+    let at_saddle = saddle_step_error(system, beta, order, &mut pair)?;
     let places: Vec<Vec<f64>> = (0..points)
         .map(|i| orbit.at_mapped(PI * (i as f64 + 0.5) / points as f64))
         .collect();
     let along: Vec<Measured> = places
         .iter()
-        .map(|x| measure(x))
+        .map(|x| measure(system.masses, x, order, &mut pair))
         .collect::<Result<_, _>>()?;
     let response = Response::new(system, beta, orbit, motion, &along)?;
 
@@ -149,19 +130,63 @@ pub(crate) fn ln_kappa_step_error(
             soft[group] += 0.5 * response.weight[i] / mode.value * miss;
         }
     }
-    let at_saddle = dot(
-        &saddle_response(system, beta, motion, &saddle.hessian)?,
-        &saddle.error,
-    );
     let size = |groups: &[f64]| groups.iter().map(|g| g.abs()).sum::<f64>();
-    let total = size(&axes) + size(&soft) + at_saddle.abs();
-    if total.is_finite() {
-        Ok(total)
+    finite(size(&axes) + size(&soft) + at_saddle)
+}
+
+/// The part of [`ln_kappa_step_error`] from the vibrations of the saddle, which
+/// is all of it when the determinant has exact Hessians. It asks for one
+/// product for each coordinate.
+pub(crate) fn saddle_step_error(
+    system: &ColdSystem<'_>,
+    beta: f64,
+    order: i32,
+    pair: impl FnMut(&[f64], &[f64]) -> Result<(Vec<f64>, Vec<f64>), SiError>,
+) -> Result<f64, SiError> {
+    let motion = system_motion(system)?;
+    let saddle = measure(system.masses, system.x_ts, order, pair)?;
+    let response = saddle_response(system, beta, motion, &saddle.hessian)?;
+    finite(dot(&response, &saddle.error).abs())
+}
+
+fn finite(error: f64) -> Result<f64, SiError> {
+    if error.is_finite() {
+        Ok(error)
     } else {
         Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("step error of the products"),
         })
     }
+}
+
+/// Takes the change between a step and half of it to the error of the step.
+fn extrapolation(order: i32) -> f64 {
+    1.0 / (1.0 - 0.5_f64.powi(order))
+}
+
+fn measure(
+    masses: &[f64],
+    x: &[f64],
+    order: i32,
+    mut pair: impl FnMut(&[f64], &[f64]) -> Result<(Vec<f64>, Vec<f64>), SiError>,
+) -> Result<Measured, SiError> {
+    let d = masses.len();
+    let mut hessian = vec![0.0; d * d];
+    let mut error = vec![0.0; d * d];
+    for a in 0..d {
+        let mut v = vec![0.0; d];
+        v[a] = 1.0;
+        let (run, half) = pair(x, &v)?;
+        for b in 0..d {
+            let scale = 0.5 / (masses[a].sqrt() * masses[b].sqrt());
+            let miss = extrapolation(order) * (run[b] - half[b]);
+            for at in [a * d + b, b * d + a] {
+                hessian[at] += scale * run[b];
+                error[at] += scale * miss;
+            }
+        }
+    }
+    Ok(Measured { hessian, error })
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -495,9 +520,9 @@ mod tests {
     const BETA: f64 = 9.0;
 
     /// A barrier with a vibration across it whose error is `miss`, for a step
-    /// error of fourth order. Returns the estimate and the vibration's
-    /// squared frequency.
-    fn estimate(miss: f64) -> (f64, f64) {
+    /// error of fourth order. Returns the estimate, the part of the saddle in
+    /// it and the vibration's squared frequency.
+    fn estimate(miss: f64) -> (f64, f64, f64) {
         let first = 2.0 * PI / BETA;
         let barrier = -1.1 * first * first;
         let vibration = 0.3 * first * first;
@@ -511,21 +536,31 @@ mod tests {
         let mut coeff = vec![0.0; 2 * 24];
         coeff[2] = 0.1;
         let orbit = Orbit::new(&coeff, 24, ChirpMap::plain(0.5 * PI).expect("map"));
-        let error = ln_kappa_step_error(&system, BETA, &orbit, 4, 16, |_, v| {
+        let pair = |_: &[f64], v: &[f64]| {
             let product = |miss: f64| vec![barrier * v[0], (vibration + miss) * v[1]];
             Ok((product(miss), product(miss / 16.0)))
-        });
-        (error.expect("estimate"), vibration)
+        };
+        let error = ln_kappa_step_error(&system, BETA, &orbit, 4, 16, pair);
+        let saddle = saddle_step_error(&system, BETA, 4, pair);
+        (
+            error.expect("estimate"),
+            saddle.expect("estimate"),
+            vibration,
+        )
     }
 
     #[test]
     fn the_step_error_of_a_vibration_has_its_closed_form() {
         let miss = 1e-6;
-        let (error, square) = estimate(miss);
+        let (error, saddle, square) = estimate(miss);
         let omega = square.sqrt();
         // The orbit and the saddle have the same vibration. Its slowest wave
         // is also one of the soft modes.
         let ring = BETA / (4.0 * omega * (0.5 * BETA * omega).tanh()) * miss;
+        assert!(
+            (saddle / ring - 1.0).abs() < 0.01,
+            "{saddle:.6e} {ring:.6e}"
+        );
         let expected = 2.0 * ring + 0.5 * miss / square;
         assert!(
             (error / expected - 1.0).abs() < 0.01,
@@ -536,6 +571,7 @@ mod tests {
 
     #[test]
     fn products_without_a_step_error_add_nothing() {
-        assert_eq!(estimate(0.0).0, 0.0);
+        let (error, saddle, _) = estimate(0.0);
+        assert_eq!((error, saddle), (0.0, 0.0));
     }
 }

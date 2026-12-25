@@ -94,7 +94,10 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
 
 ### Reading the result
 
-- `status` is `ok` or `refused`. A refused row has no `ln_kappa`; its
+- `recommended` holds the rate to use, its estimated error and the reason.
+  Near, at and above the crossover temperature it is the uniform rate.
+  Far below it is `ln_kappa`, the plain rate of the single orbit.
+- `status` is `ok` or `refused`. A refused row has no rate; its
   `refusal` field says why. The program does not print a partial rate as a
   success.
 - The exit status is 0 when at least one temperature gave a rate, 3 when

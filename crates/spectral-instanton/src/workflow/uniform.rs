@@ -40,6 +40,11 @@ pub(super) fn validate(config: &WorkflowConfig) -> Result<(), SiError> {
             "route = \"uniform\" interpolates its own Hessians and takes no determinant setting",
         ));
     }
+    if config.orbit.is_some() {
+        return Err(SiError::value(
+            "route = \"uniform\" has its own search for the orbit and takes no orbit setting",
+        ));
+    }
     if matches!(
         config.pes,
         PesConfig::Eckart { .. } | PesConfig::Gpridge { .. }
@@ -125,7 +130,7 @@ pub(super) fn record<P: Pes>(
 mod tests {
     use super::*;
     use crate::pes::CallTally;
-    use crate::CoupledWell;
+    use crate::{CoupledWell, PesDeriv};
 
     const TEMPERATURES: [f64; 6] = [300.0, 150.0, 100.0, 60.0, 50.0, 45.0];
 
@@ -390,5 +395,169 @@ mod tests {
             calls.solver_force_requests.expect("requests")
         });
         assert_eq!(requests, gradients);
+    }
+
+    /// A free nonlinear molecule whose light atom goes from one heavy atom to
+    /// the other. Its bend is doubly degenerate and softens away from the
+    /// saddle, and the straight orbit has index 3 at 120 K. Three light atoms
+    /// on one side make the bent orbits distinct.
+    struct SoftBend;
+
+    impl SoftBend {
+        /// Springs at rest at the saddle: two atoms and the stiffness.
+        const SPRINGS: [(usize, usize, f64); 13] = [
+            (0, 2, 0.2),
+            (0, 3, 0.3),
+            (0, 4, 0.3),
+            (0, 5, 0.3),
+            (3, 4, 0.1),
+            (4, 5, 0.1),
+            (5, 3, 0.1),
+            (3, 2, 0.1),
+            (4, 2, 0.1),
+            (5, 2, 0.1),
+            (1, 3, 0.0005),
+            (1, 4, 0.0005),
+            (1, 5, 0.0005),
+        ];
+
+        fn geometry() -> Geometry {
+            let half = 0.75_f64.sqrt() * 1.8;
+            let coordinates_bohr = vec![
+                0.0, 0.0, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 5.0, 1.8, 0.0, -0.7, -0.9, half, -0.7,
+                -0.9, -half, -0.7,
+            ];
+            let masses = [12.0, 1.0, 12.0, 1.0, 1.0, 1.0];
+            Geometry {
+                symbols: ["C", "H", "C", "H", "H", "H"].map(String::from).to_vec(),
+                coordinates_bohr,
+                masses_au: masses.iter().flat_map(|m| [m * 1822.89; 3]).collect(),
+                cell_angstrom: [0.0; 9],
+                periodic_axes: [false; 3],
+                fixed: vec![false; 18],
+            }
+        }
+
+        fn at(x: &[f64]) -> (f64, Vec<f64>) {
+            let mut gradient = vec![0.0; x.len()];
+            let distance = |x: &[f64], i: usize, j: usize| {
+                (0..3)
+                    .map(|a| (x[3 * i + a] - x[3 * j + a]).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+            };
+            let mut pull = |i: usize, j: usize, slope: f64| {
+                let r = distance(x, i, j);
+                for a in 0..3 {
+                    let part = slope * (x[3 * i + a] - x[3 * j + a]) / r;
+                    gradient[3 * i + a] += part;
+                    gradient[3 * j + a] -= part;
+                }
+            };
+            let (broken, formed, heavy) = (distance(x, 0, 1), distance(x, 1, 2), distance(x, 0, 2));
+            let tanh = (0.5 * (broken - formed)).tanh();
+            let rise = 0.5 * (1.0 - tanh * tanh);
+            let (stretch, bent) = (broken + formed - 5.0, broken + formed - heavy);
+            let soft = 0.02 - 0.046 * tanh * tanh;
+            let mut energy = 0.02 * (1.0 - tanh * tanh)
+                + 0.05 * stretch * stretch
+                + soft * bent
+                + 0.05 * bent * bent;
+            let along = -2.0 * tanh * rise * (0.02 + 0.046 * bent);
+            let across = 0.1 * stretch + soft + 0.1 * bent;
+            pull(0, 1, across + along);
+            pull(1, 2, across - along);
+            pull(0, 2, -soft - 0.1 * bent);
+            let start = Self::geometry().coordinates_bohr;
+            for (i, j, stiffness) in Self::SPRINGS {
+                let change = distance(x, i, j) - distance(&start, i, j);
+                energy += 0.5 * stiffness * change * change;
+                pull(i, j, stiffness * change);
+            }
+            (energy, gradient)
+        }
+    }
+
+    impl Pes for SoftBend {
+        fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let (energy, gradients): (Vec<_>, Vec<_>) =
+                xs.chunks_exact(n_dof).map(Self::at).unzip();
+            PesDeriv {
+                energy,
+                gradient: (deriv > 0).then(|| gradients.concat()),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let step = 5.0e-3 / v.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let mut out = vec![0.0; x.len()];
+            for (at, weight) in [(1.0, 8.0), (-1.0, -8.0), (2.0, -1.0), (-2.0, 1.0)] {
+                let moved: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + at * step * v).collect();
+                for (out, g) in out.iter_mut().zip(Self::at(&moved).1) {
+                    *out += weight * g / (12.0 * step);
+                }
+            }
+            Ok(out)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The rows of the soft bend, and the energies and forces that the surface
+    /// received.
+    fn soft_bend_rows(temperatures: &[f64], bend_integral: bool) -> (Vec<RateRecord>, u64) {
+        let mut config: WorkflowConfig = toml::from_str(&format!(
+            r#"
+                temperatures = {temperatures:?}
+                route = "uniform"
+                [system]
+                name = "soft bend"
+                [pes]
+                kind = "proton"
+            "#
+        ))
+        .expect("config");
+        let mut report = execute(&config, WorkflowCommand::Rate).expect("report");
+        report.results.clear();
+        config.system.molecule = true;
+        config.bend_integral = Some(bend_integral);
+        let geometry = SoftBend::geometry();
+        let mut surface = SoftBend;
+        let mut pes = CallTally::new(&mut surface);
+        let saddle = pes.evaluate(&geometry.coordinates_bohr, 1, 18, 0).energy[0];
+        run_generic(
+            &config,
+            WorkflowCommand::Rate,
+            &geometry,
+            saddle,
+            &mut pes,
+            &mut report,
+        );
+        (report.results, pes.geometries)
+    }
+
+    #[test]
+    fn a_bend_integrated_first_row_counts_the_energy_at_the_saddle() {
+        let (refused, attempt) = soft_bend_rows(&[120.0], false);
+        assert_eq!(
+            refused[0].refusal.as_ref().expect("refusal").kind,
+            "morse-index"
+        );
+        let (rows, received) = soft_bend_rows(&[120.0], true);
+        assert_eq!(rows[0].formula, Some(RateFormula::BendIntegrated));
+        let bend = rows[0].bend.as_ref().expect("bend");
+        // `attempt` has the energy at the saddle and the calls of the straight
+        // orbit, which no row counts.
+        assert_eq!(
+            rows[0].evaluations.forces + bend.evaluations.forces,
+            received - (attempt - 1)
+        );
+        let (both, _) = soft_bend_rows(&[120.0, 200.0], true);
+        assert_eq!(both[0].evaluations.forces, rows[0].evaluations.forces);
+        let (alone, _) = soft_bend_rows(&[200.0], false);
+        assert_eq!(both[1].evaluations.forces, alone[0].evaluations.forces - 1);
     }
 }

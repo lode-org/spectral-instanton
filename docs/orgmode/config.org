@@ -11,14 +11,17 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =schema_version= | integer                          | =1=            | Must be =1=.                                                                |
 | =temperatures=   | array of numbers                 | required       | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
 | =route=          | ="chirped"= or ="uniform"=       | ="chirped"=    | How the orbit is laid out in imaginary time. See below.                     |
+| =orbit=          | ="direct"= or ="interpolated"=   | see below      | Where the Hessians that steer the search of the orbit come from. See below. |
 | =determinant=    | ="direct"= or ="interpolated"=   | ="direct"=     | Where the Hessians of the fluctuation determinant come from. See below.     |
 | =strictness=     | ="production"= or ="certified"=  | ="production"= | ="certified"= tightens the orbit and determinant checks.                    |
+| =uniform=        | boolean                          | see below      | Give the rate that holds through the crossover temperature. See below.      |
 | =kb_convention=  | ="codata2018"= or ="pre_codata"= | ="codata2018"= | Which Boltzmann constant turns a temperature into =β=. See below.           |
 | =[system]=       | table                            | required       | What is being computed.                                                     |
 | =[pes]=          | table                            | required       | The potential energy surface.                                               |
 | =[output]=       | table                            | none           | Default output format and path.                                             |
 | =bend_integral=  | boolean                          | see below      | Integrate the rate over a soft, doubly degenerate bend of the orbit.        |
 | =[internal_rotation]= | table                       | none           | Integrate the rate over a hindered internal rotation. See below.            |
+| =[rate_constant]= | table                            | none           | The reactants of an absolute rate constant. See below.                      |
 
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
@@ -45,13 +48,20 @@ frame = [2, 3, 4]
 
 The symmetry number of the turn is found, not given: it follows from the atoms of each group that a turn exchanges, and each exchange is tested on the surface. See [[file:method.org][the method page]].
 
+** =uniform=
+With =true= the =rate= and =scan= commands print a second rate beside the plain one of the single orbit. It holds just below, at and above the crossover temperature, and the report says which of the two to use. A temperature at least 6 % in =β= below the crossover costs 32 more gradients and 32 more products. The =eckart= surface solves the orbit a second time instead. Every other temperature is read from four orbits below the crossover, which are solved once per run. On H + CH4 they took 3922 gradients and 30688 products. Set =uniform = false= to leave this out when a surface is expensive. The plain rate does not change.
+
+The default is =true= with =route = "chirped"= and =false= with =route = "uniform"=. The two names are not related: =route= places the time steps of one orbit, and this key adds a second formula. The formula reads orbits of the chirped route, so with =route = "uniform"= every row solves its orbit a second time.
+
+A row whose =ln_kappa= is integrated over a soft bend or an internal rotation has no such rate, because the formula is Gaussian in every mode.
+
 ** =kb_convention=
 ="codata2018"= uses =k_B = 3.1668115634556e-6= Hartree per kelvin. ="pre_codata"= uses =3.1668152e-6=, the constant behind the published proton and H + CH4 reference values. With ="pre_codata"= the orbit is solved at the =β= the older constant gives, and the row still reports the nominal temperature you wrote.
 
 ** =route=
 ="chirped"= places the time steps near the fast part of the orbit.
 
-="uniform"= spaces them evenly and takes the determinant from the Hill matrix of the orbit, with Hessians interpolated between nested grids. It asks the surface for fewer Hessian-vector products. It can ask for more forces. Compare the two when one kind of call dominates the cost of your surface. The table shows H + CH4 on the =cbe= surface, with one run for each temperature.
+="uniform"= spaces them evenly and takes the determinant from the Hill matrix of the orbit, with Hessians interpolated between nested grids. It asks the surface for fewer Hessian-vector products. It can ask for more forces. Compare the two when one kind of call dominates the cost of your surface. The table shows H + CH4 on the =cbe= surface, with one run for each temperature. The columns ="chirped"= were counted with =orbit = "direct"=. The default search of that route, below, needs fewer calls.
 
 | Temperature | Products, ="chirped"= | Products, ="uniform"= | Force calls, ="chirped"= | Force calls, ="uniform"= |
 |-------------+-----------------------+-----------------------+--------------------------+--------------------------|
@@ -67,13 +77,36 @@ It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =st
 
 The rate over the soft bend is not computed with this route unless =bend_integral = true=, because the integral takes far more calls than the route saves. Without it, H + CH4 on the =cbe= surface is refused below 57.52 K. The refusal names =bend_integral= when the orbit has exactly two extra negative modes and the surface and molecule fit the integral.
 
+** =orbit=
+The search for the orbit solves Newton's equations, and each step needs the Hessian along the path.
+
+="direct"= asks the surface for a Hessian-vector product at every node of the path in every iteration of the linear solver.
+
+="interpolated"= measures the Hessian at 9 nodes of the path, interpolates it between them and updates it with the gradients of the next steps. When a step does not lower the residual enough, the Hessian is measured again. When it fails from the same path once more, the number of nodes is doubled, up to all of them. After that the search takes the ="direct"= step.
+
+It is the default for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"= and =route = "chirped"=. Any other combination uses ="direct"= and refuses ="interpolated"=. =route = "uniform"= has a search of its own and refuses both values.
+
+- *The orbit is held to the same residual.* The interpolated Hessian decides only how fast the search converges. The residual of the orbit is made of true gradients, and its limit is that of ="direct"=.
+- *A refused search is repeated with ="direct"=.* The row then has =evaluations.orbit_fallback= with the reason, and the calls of both searches are counted. A refusal is therefore always the one of ="direct"=, but it takes longer.
+- *The integrals keep ="direct"=.* The integral over the soft bend and the integral over an internal rotation solve orbits of their own, and those searches ask the surface for every product.
+- *The gain grows when the temperature falls.* The table counts the search on H + CH4 in gradients, with two gradients for a Hessian-vector product.
+
+| Temperature | Gradients, ="direct"= | Gradients, ="interpolated"= |
+|-------------+-----------------------+-----------------------------|
+| 300 K       | 4 349                 | 1 398                       |
+| 150 K       | 19 473                | 4 497                       |
+| 100 K       | 57 957                | 9 222                       |
+| 70 K        | 154 755               | 12 853                      |
+
+With =determinant = "interpolated"= as well, the whole rate at 100 K takes 11 586 gradients instead of 94 077.
+
 ** =determinant=
 ="direct"= asks the surface for a Hessian-vector product at every time step of the determinant.
 
-="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until =ln κ= changes by at most =1e-5=. The orbit search is the same as with ="direct"=, and so are its surface calls.
+="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until =ln κ= changes by at most =1e-5=. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
 
 - *The accuracy check is an estimate, not a bound.* The change of =ln κ= at the last doubling is added to the bar and reported as =stopping_bar.interpolation=. A feature of the curvature that is narrower than the spacing of the points can escape it.
-- *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls.
+- *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls, with =orbit = "direct"=.
 - *It can be slower when the surface is cheap.* The determinant is formed again for each set of points, and the search for the orbit is repeated from its stored answers. In the runs of the table this took 0.1 s more at 300 K, 1 s more at 150 K and 7 s more at 100 K, on a surface that answers in about ten microseconds. A surface whose force call takes a millisecond gains at each of these temperatures.
 
 | Temperature | Force calls, ="direct"= | Force calls, ="interpolated"= | Points |
@@ -81,6 +114,8 @@ The rate over the soft bend is not computed with this route unless =bend_integra
 | 300 K       | 24 676                  | 9 004                         | 17     |
 | 150 K       | 82 149                  | 39 045                        | 33     |
 | 100 K       | 185 273                 | 117 761                       | 65     |
+
+*Whole Hessians.* Where the =rgpot= engine reports an exact Hessian-vector product, this route builds whole Hessians from exact products along all coordinates, whatever =hvp= says about the other products. It takes one at each point of the determinant, and one at each node of the orbit in every Newton step that asks the surface. With =orbit = "interpolated"= those are the steps for which measuring the Hessian at a few nodes would cost more, and the measured ones are made of the products that =hvp= selects. An engine that keeps the Hessian of its last geometry, such as that of NWChem, calculates it once for each matrix. Any other engine answers one product per coordinate. They are counted in =evaluations.hessians=, and not in =hvps=, =exact_hvps= or =forces=. The saddle keeps the products that =hvp= selects. An engine without exact products forms them from differences of forces, as in the table.
 
 It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"=. Any other combination is refused. See [[file:limitations.org][limitations]] for what was tested.
 
@@ -153,7 +188,7 @@ Almost all the work of a rate is Hessian-vector products. Without =hvp= and =hvp
 | ="two-call"=  |                     2 |                3e-4 | Falls with the square of the step.                                                       |
 | ="exact"=     |                     0 |                none | That of the engine's own product. An engine that reports none is refused at once.        |
 
-*The stopping bar contains an estimate of what the step does to* =ln_kappa=. It is =stopping_bar.products=, and it is zero with exact products. A few more products are made at up to 64 points of the orbit, with the step and with half of it, and their differences are weighted by how strongly =ln κ= depends on them. This adds at most 3 % to the force calls, or three points where 3 % does not pay for them. On H + CH4, on a surface that is smooth to rounding, =ln_kappa= is off from its value with exact products by:
+*The stopping bar contains an estimate of what the step does to* =ln_kappa=. It is =stopping_bar.products=, and it is zero with exact products. A few more products are made at up to 64 points of the orbit, with the step and with half of it, and their differences are weighted by how strongly =ln κ= depends on them. This adds at most 3 % to the force calls, or three points where 3 % does not pay for them. Where the determinant had whole Hessians, only the products at the saddle can err, and only they are measured. On H + CH4, on a surface that is smooth to rounding, =ln_kappa= is off from its value with exact products by:
 
 | Products        | Quantity |  300 K |  150 K |  100 K |
 |-----------------+----------+--------+--------+--------|
@@ -204,16 +239,47 @@ Gaussian-process curvature over a true energy and force surface. Needs the crate
 
 Needs =system.geometry=.
 
+* =[rate_constant]=
+With this table =rate= and =scan= report absolute rate constants beside =ln κ=: the harmonic transition-state one and the instanton one. Two reactants give cm³/s and one gives s⁻¹. [[file:method.org][The method page]] has the formula.
+
+| Key                            | Type            | Default  | Meaning                                                                |
+|--------------------------------+-----------------+----------+------------------------------------------------------------------------|
+| =saddle_symmetry_number=       | number          | =1=      | Rotational symmetry number of the saddle.                              |
+| =saddle_electronic_degeneracy= | number          | =1=      | Electronic degeneracy of the saddle.                                   |
+| =separation_angstrom=          | number          | =20=     | Closest approach of two reactants when the energy of both is computed. |
+| =[[rate_constant.reactants]]=  | array of tables | required | One or two reactants.                                                  |
+
+Each reactant has:
+
+| Key                     | Type              | Default  | Meaning                                                                                                                                                                       |
+|-------------------------+-------------------+----------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =name=                  | string            | required | A label copied into the report.                                                                                                                                               |
+| =atoms=                 | array of integers | required | Its atoms in the saddle geometry, counted from zero. Every atom of the saddle belongs to one reactant.                                                                        |
+| =geometry=              | path              | none     | A starting geometry with these atoms in this order, =.con= or =.xyz=. Without it the atoms start where the saddle has them. The reactant of a unimolecular reaction needs it. |
+| =symmetry_number=       | number            | =1=      | Rotational symmetry number. An atom has 1.                                                                                                                                    |
+| =electronic_degeneracy= | number            | =1=      | Electronic degeneracy.                                                                                                                                                        |
+
+The surface, the masses and the atoms are those of the saddle. Each reactant is relaxed to its minimum on that surface, and its frequencies come from there. A reactant that does not relax to a minimum gives no rate constant, and the report says why. =ln κ= stays.
+
+The symmetry numbers enter as $\sigma_A\sigma_B/\sigma^{\ddagger}$ and the degeneracies as $g^{\ddagger}/(g_A g_B)$. Give each kind for the saddle and every molecule, or for none of them. The report lists the values that were assumed. Two cases need care:
+
+- A saddle with a mirror image that is not the same saddle has two forms. Give half its symmetry number.
+- A rotation that swaps the reactants with the products, as in a symmetric exchange, does not count for the saddle. For H + H_2 the saddle has 1, not 2.
+
+The table needs =system.molecule = true= with no fixed atoms and a surface of kind =cbe=, =rgpot= or =potlibc=. An rgpot engine or a potlibc surface sees all atoms of the saddle at once with the reactants =separation_angstrom= apart, so the opposite faces of the box must be three times that distance and the size of the molecules apart. A box that is too small gives no rate constant. The =cbe= surface has no box and ignores the one of the geometry.
+
 * =[output]=
 | Key          | Type                | Default  | Meaning                                                                                                                                                |
 |--------------+---------------------+----------+--------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =format=     | ="json"= or ="csv"= | ="json"= | Report format.                                                                                                                                         |
+| =format=     | ="json"=, ="csv"= or ="text"= | ="json"= | Report format. ="text"= is a short table for reading.                                                                                                     |
 | =path=       | path                | none     | Where to write the report. ="-"= or absent means standard output.                                                                                      |
 | =orbit_file= | path                | none     | Where =orbit= writes the path of the atoms, as a =.con= trajectory. =rate= and =scan= ignore it. See [[file:output.org][the output reference]]. |
 
 =--format=, =--output= and, for =orbit=, =--orbit-file= on the command line override this table. A path on the command line is resolved from the working directory.
 
 * Examples
+H + CH4 with its rate constants is in =examples/config/h-ch4-cbe-rate-constant.toml=.
+
 The symmetric Eckart barrier, as shipped in =crates/spectral-instanton/examples/config/eckart.toml=:
 
 #+begin_src toml

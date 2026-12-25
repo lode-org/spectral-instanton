@@ -38,6 +38,7 @@ mod climb;
 mod forcegate;
 mod index;
 mod interpolated;
+mod orbit_hessians;
 mod jet;
 mod kink_nufft;
 mod morse_index;
@@ -75,6 +76,7 @@ pub use pulse::{
 };
 pub use cold::cold_ln_kappa_from_orbit;
 pub use interpolated::{cold_ln_kappa_interpolated, DeterminantRoute, InterpolatedRate};
+pub use orbit_hessians::OrbitRoute;
 mod counter;
 mod dct;
 mod fft;
@@ -274,6 +276,7 @@ mod twoloop;
 #[cfg(feature = "thimble")]
 mod thimble;
 mod uniform_crossover;
+mod uniform_rate;
 mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
@@ -425,6 +428,7 @@ pub use quantum_rate::{
     AsymmetricEckart, ColdEckartRate, Eckart, ErrorFunctionTruncation, ExactQuantumRate,
     ShootingRate,
 };
+pub use uniform_rate::{CrossoverBar, CrossoverFamily, CrossoverRate, OwnOrbit};
 pub use uniform_crossover::{opening_from_jet, CrossoverRow, EckartFamily, UniformRefusal};
 pub use resurgence::{
     median_borel_pade, BorelBracket, BorelEnclosure, Bracket, Convergent, Enclosure, Hypothesis,

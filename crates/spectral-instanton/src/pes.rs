@@ -520,6 +520,8 @@ pub(crate) struct CallTally<'a, P> {
     surface: &'a mut P,
     /// Geometries at which an energy was asked for, alone or with derivatives.
     pub geometries: u64,
+    /// Geometries at which a gradient was asked for.
+    pub gradients: u64,
     /// Hessian-vector products.
     pub products: u64,
 }
@@ -529,14 +531,22 @@ impl<'a, P> CallTally<'a, P> {
         Self {
             surface,
             geometries: 0,
+            gradients: 0,
             products: 0,
+        }
+    }
+
+    fn count(&mut self, n_geom: usize, deriv: u8) {
+        self.geometries += n_geom as u64;
+        if deriv >= 1 {
+            self.gradients += n_geom as u64;
         }
     }
 }
 
 impl<P: Pes> Pes for CallTally<'_, P> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
-        self.geometries += n_geom as u64;
+        self.count(n_geom, deriv);
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
     }
 
@@ -547,7 +557,7 @@ impl<P: Pes> Pes for CallTally<'_, P> {
         n_dof: usize,
         deriv: u8,
     ) -> Result<PesDeriv, SiError> {
-        self.geometries += n_geom as u64;
+        self.count(n_geom, deriv);
         self.surface.try_evaluate(xs, n_geom, n_dof, deriv)
     }
 

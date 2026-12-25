@@ -63,7 +63,7 @@ pub(super) fn record<P: Pes>(
     nominal: f64,
     kelvin: f64,
     started: Instant,
-) -> Result<RateRecord, SiError> {
+) -> Result<(RateRecord, u64), SiError> {
     let hill = crate::HillOptions::default()
         .with_interpolation(true)
         .with_ln_kappa_target(Some(TARGET))?;
@@ -86,7 +86,7 @@ pub(super) fn record<P: Pes>(
     }
     let orbit_bar = hill.action_tolerance() + rate.orbit_response.charge();
     let saddle_hvps = rate.saddle_hvps + rate.rayleigh_hvps;
-    Ok(RateRecord {
+    let row = RateRecord {
         temperature_k: nominal,
         status: "ok",
         ln_kappa: Some(rate.log_kappa),
@@ -120,7 +120,8 @@ pub(super) fn record<P: Pes>(
         },
         wall_seconds: started.elapsed().as_secs_f64(),
         ..RateRecord::default()
-    })
+    };
+    Ok((row, rate.orbit_forces))
 }
 
 #[cfg(test)]
@@ -129,8 +130,9 @@ mod tests {
     use crate::pes::CallTally;
     use crate::CoupledWell;
 
-    #[test]
-    fn the_rows_report_every_call_that_the_surface_receives() {
+    /// The three rows of the coupled well, with the calls that the surface
+    /// received. A `monitored` run reports the engine's own count, as rgpot does.
+    fn rows(monitored: bool) -> (Vec<RateRecord>, [u64; 3]) {
         let config: WorkflowConfig = toml::from_str(
             r#"
                 temperatures = [300.0, 150.0, 100.0]
@@ -153,28 +155,54 @@ mod tests {
         let mut well = CoupledWell::new(1.0);
         let mut pes = CallTally::new(&mut well);
         let saddle = pes.evaluate(&geometry.coordinates_bohr, 1, 2, 0).energy[0];
-        run_generic(
+        let monitor = |pes: &mut CallTally<'_, CoupledWell>| SurfaceSnapshot {
+            force_calls: monitored.then_some(pes.geometries),
+            ..SurfaceSnapshot::default()
+        };
+        run_generic_monitored(
             &config,
             WorkflowCommand::Rate,
             &geometry,
             saddle,
             &mut pes,
             &mut report,
+            monitor,
         );
-        let rows = &report.results;
-        assert_eq!(rows.len(), 3);
-        for row in rows {
+        let calls = [pes.geometries, pes.gradients, pes.products];
+        for row in &report.results {
             assert_eq!(row.status, "ok", "{:?}", row.refusal);
+        }
+        (report.results, calls)
+    }
+
+    fn sum(rows: &[RateRecord], count: fn(&Evaluations) -> u64) -> u64 {
+        rows.iter().map(|row| count(&row.evaluations)).sum()
+    }
+
+    #[test]
+    fn the_rows_report_every_call_that_the_surface_receives() {
+        let (rows, [geometries, _, products]) = rows(false);
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
             let calls = &row.evaluations;
             assert_eq!(
                 calls.hvps,
                 calls.saddle_hvps + calls.orbit_hvps + calls.determinant_hvps
             );
+            assert!(calls.solver_force_requests.is_none());
         }
-        let sum = |count: fn(&Evaluations) -> u64| -> u64 {
-            rows.iter().map(|row| count(&row.evaluations)).sum()
-        };
-        assert_eq!(sum(|calls| calls.forces), pes.geometries);
-        assert_eq!(sum(|calls| calls.hvps), pes.products);
+        assert_eq!(sum(&rows, |calls| calls.forces), geometries);
+        assert_eq!(sum(&rows, |calls| calls.hvps), products);
+    }
+
+    #[test]
+    fn a_monitored_surface_separates_the_gradients_that_the_solver_asked_for() {
+        let (rows, [geometries, gradients, _]) = rows(true);
+        assert!(gradients < geometries);
+        assert_eq!(sum(&rows, |calls| calls.forces), geometries);
+        let requests = sum(&rows, |calls| {
+            calls.solver_force_requests.expect("requests")
+        });
+        assert_eq!(requests, gradients);
     }
 }

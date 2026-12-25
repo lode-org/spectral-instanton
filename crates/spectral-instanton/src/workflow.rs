@@ -686,10 +686,16 @@ fn run_generic_monitored<P: Pes>(
             ..ColdOptions::default()
         };
         let mut interpolation = None;
+        // The uniform route also asks for energies alone, and counts them in
+        // `forces`.
+        let mut gradients = None;
         let result = match (config.route, config.determinant) {
             (RateRoute::Uniform, _) => {
                 let kelvin = effective_temperature(config, temperature);
-                uniform::record(pes, &system, temperature, kelvin, started)
+                uniform::record(pes, &system, temperature, kelvin, started).map(|(row, asked)| {
+                    gradients = Some(asked);
+                    row
+                })
             }
             (RateRoute::Chirped, crate::DeterminantRoute::Direct) => {
                 cold_ln_kappa_with_options(pes, &system, beta, options)
@@ -714,6 +720,11 @@ fn run_generic_monitored<P: Pes>(
             record.stopping_bar.interpolation = Some(change);
         }
         apply_surface_delta(&mut record, &previous, &current);
+        if let (Some(requests), Some(asked)) =
+            (&mut record.evaluations.solver_force_requests, gradients)
+        {
+            *requests = asked;
+        }
         if record.refusal.is_none() {
             record.evaluations.forces += std::mem::take(&mut saddle_calls);
         }

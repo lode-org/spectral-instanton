@@ -57,9 +57,9 @@ pub(super) fn validate(config: &WorkflowConfig) -> Result<(), SiError> {
 }
 
 /// The row of one temperature. `kelvin` is the temperature whose `β` is
-/// solved, `nominal` the one that the row reports. `found_orbit` gets the
-/// solved orbit. `keep_orbit` gets the orbit of an accepted rate and returns
-/// the gradients that it took.
+/// solved, `nominal` the one that the row reports. `found_orbit` gets each
+/// solved orbit, and that of the rate last. `keep_orbit` gets the orbit of an
+/// accepted rate and returns the gradients that it took.
 pub(super) fn record<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -73,16 +73,10 @@ pub(super) fn record<P: Pes>(
         .with_interpolation(true)
         .with_ln_kappa_target(Some(TARGET))?;
     let plain = ChirpMap::plain(0.5 * std::f64::consts::PI)?;
-    let rate = crate::uniform_ln_kappa_refined_with(
-        pes,
-        system,
-        kelvin,
-        0,
-        None,
-        &crate::OrbitOptions::default(),
-        &hill,
-        |coeff, k_count| found_orbit(coeff, k_count, plain),
-    )?;
+    let rate =
+        crate::cbe::uniform_ln_kappa_watched(pes, system, kelvin, &hill, |coeff, k_count| {
+            found_orbit(coeff, k_count, plain)
+        })?;
     let largest = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
     if rate.bar.is_nan() || rate.bar > largest {
         return Err(SiError::runtime(format!(
@@ -122,7 +116,7 @@ pub(super) fn record<P: Pes>(
         orbit: OrbitSummary {
             cosines: Some(rate.k_count),
             newton_steps: Some(rate.newton.len()),
-            // `uniform_ln_kappa_refined_with` refuses every other index.
+            // `uniform_ln_kappa_watched` refuses every other index.
             morse_index: Some(1),
             ..OrbitSummary::default()
         },
@@ -192,6 +186,40 @@ mod tests {
             assert_eq!(row.formula, Some(RateFormula::Gaussian));
         }
         (report.results, calls)
+    }
+
+    /// At 50 K the determinant asks for a smaller residual, so the orbit is
+    /// solved twice.
+    #[test]
+    fn the_orbit_beside_the_rate_is_the_one_that_was_solved_last() {
+        let mut well = CoupledWell::new(1.0);
+        let system = ColdSystem {
+            masses: &crate::coupled_masses(),
+            x_ts: &[0.0, 0.0],
+            e_ts: well.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0],
+            molecule: false,
+            periodic: false,
+        };
+        let (mut found, mut kept) = (Vec::new(), Vec::new());
+        record(
+            &mut well,
+            &system,
+            50.0,
+            crate::spectral::pre_codata_kelvin(50.0),
+            Instant::now(),
+            |coeff, _, _| {
+                found.push(coeff.to_vec());
+                Ok(())
+            },
+            |_, orbit| {
+                kept = orbit.coeff.to_vec();
+                Ok(0)
+            },
+        )
+        .expect("a rate");
+        assert_eq!(found.len(), 2);
+        assert_ne!(found[0], found[1]);
+        assert_eq!(found[1], kept);
     }
 
     #[test]

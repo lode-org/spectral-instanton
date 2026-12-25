@@ -1361,6 +1361,42 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
         seed,
         options,
         hill,
+        once(observe),
+        false,
+    )
+}
+
+/// `observe` for the first orbit only.
+fn once(
+    observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
+) -> impl FnMut(&[f64], usize) -> Result<(), SiError> {
+    let mut observe = Some(observe);
+    move |coeff, k_count| {
+        observe
+            .take()
+            .map_or(Ok(()), |observe| observe(coeff, k_count))
+    }
+}
+
+/// [`uniform_ln_kappa_refined_with`] from the saddle, for a caller that uses
+/// the orbit beside the rate. `observe` is called again when the orbit is
+/// solved again. Its last call has the orbit of the returned rate, or the one
+/// that was refused.
+pub(crate) fn uniform_ln_kappa_watched<P: Pes>(
+    pes: &mut P,
+    system: &crate::ColdSystem<'_>,
+    temperature: f64,
+    hill: &hill::HillOptions,
+    observe: impl FnMut(&[f64], usize) -> Result<(), SiError>,
+) -> Result<CbeLnKappa, SiError> {
+    rate_on_uniform_orbit(
+        pes,
+        system,
+        temperature,
+        0,
+        None,
+        &orbit::OrbitOptions::default(),
+        hill,
         observe,
         false,
     )
@@ -1375,7 +1411,7 @@ fn rate_on_uniform_orbit<P: Pes>(
     seed: Option<(&[f64], usize)>,
     options: &orbit::OrbitOptions,
     hill: &hill::HillOptions,
-    observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
+    mut observe: impl FnMut(&[f64], usize) -> Result<(), SiError>,
     drop_hessians: bool,
 ) -> Result<CbeLnKappa, SiError> {
     hill.check()?;
@@ -1529,6 +1565,7 @@ fn rate_on_uniform_orbit<P: Pes>(
         if drop_hessians {
             tighter.hessians = None;
         }
+        observe(&tighter.coeff, tighter.k_count)?;
         require_index_one(&tighter)?;
         uniform_rate_on_orbit(&setting, &tighter, counter, &mut calls, hill)
     });
@@ -1541,6 +1578,7 @@ fn rate_on_uniform_orbit<P: Pes>(
         // smaller residual that shows another index speaks against that rate.
         (Ok(mut rate), Err(error)) if !matches!(error, SiError::Index { .. }) => {
             eprintln!("the tighter orbit gave no rate, the first one stands: {error}");
+            observe(&rate.coeff, rate.k_count)?;
             rate.forces += calls.geometries - geometries;
             rate.hvps += calls.products - products;
             rate.orbit_forces = counter.gradient;
@@ -2553,17 +2591,16 @@ mod tests {
             .with_ln_kappa_target(Some(5e-5))
             .expect("target");
         let run = |pes: &mut CallTally<'_, Fading>| {
-            uniform_ln_kappa_refined_with(
-                pes,
-                &system,
-                spectral::pre_codata_kelvin(50.0),
-                0,
-                None,
-                &crate::OrbitOptions::default(),
-                &hill,
-                |_, _| Ok(()),
-            )
-            .expect("rate")
+            let mut seen = Vec::new();
+            let temperature = spectral::pre_codata_kelvin(50.0);
+            let rate = uniform_ln_kappa_watched(pes, &system, temperature, &hill, |coeff, _| {
+                seen.push(coeff.to_vec());
+                Ok(())
+            })
+            .expect("rate");
+            assert_eq!(seen.last(), Some(&rate.coeff));
+            assert!(seen.len() >= 2);
+            rate
         };
         let surface = |fails_in| Fading {
             well: crate::doublewell::CoupledWell::new(1.0),

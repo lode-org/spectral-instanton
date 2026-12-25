@@ -1892,6 +1892,15 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
                 )));
                 return;
             }
+            // The bend solves the straight orbit again. Its integral over its
+            // own Gaussian rate multiplies the rate that the row returns.
+            let parts = crate::BendBar {
+                gaussian: bar,
+                ..rate.bar
+            };
+            bend.integrated.ln_kappa = Some(returned + (rate.log_kappa - rate.gaussian.log_kappa));
+            bend.integrated.bar.gaussian = Some(bar);
+            bend.integrated.bar.total = Some(parts.total());
             bend.gaussian.ln_kappa = Some(returned);
             bend.gaussian.bar = Some(bar);
         }
@@ -3399,6 +3408,29 @@ mod tests {
         let bend = row.bend.as_ref().expect("bend");
         assert_eq!(bend.integrated.ln_kappa, Some(5.0));
         assert_eq!(bend.gaussian.orbit, Some("straight"));
+
+        // The bend found 8.0 for the straight orbit, and the row another value
+        // within the bars.
+        let mut row = gaussian_row(8.0 + 5e-7);
+        row.stopping_bar.total = Some(1e-5);
+        apply_bend(&mut row, Ok(bend_rate(GaussianOrbit::Straight)));
+        let bend = row.bend.as_ref().expect("bend");
+        assert_eq!(bend.gaussian.ln_kappa, row.ln_kappa);
+        let moved = bend.integrated.ln_kappa.expect("rate") - 5.0;
+        assert!((moved - 5e-7).abs() < 1e-12, "{moved:e}");
+        let bar = &bend.integrated.bar;
+        assert_eq!(bar.gaussian, Some(1e-5));
+        let rest = bend_rate(GaussianOrbit::Straight).bar;
+        assert_eq!(
+            bar.total,
+            Some(
+                crate::BendBar {
+                    gaussian: 1e-5,
+                    ..rest
+                }
+                .total()
+            )
+        );
 
         let mut row = gaussian_row(80.0);
         apply_bend(&mut row, Ok(bend_rate(GaussianOrbit::Straight)));

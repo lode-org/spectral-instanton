@@ -214,11 +214,13 @@ The estimate is unknown in three cases:
 
 The solver then takes only the averages over the potentials at the path itself. When they change the rate by more than 20 %, it is refused as =Anharmonic=, and otherwise the rate is given without the estimate. The wells of the reference that are flat behind their minima need this at a bias of 22.4 to 30. At $\beta = 6$ and 12 their rates would be 0.05 to 0.54 of the exact ones. The rule is cautious: at a bias of 30 and $\beta = 3$ it refuses a rate of 0.81 of the exact one. Harmonic wells have no such part and keep their rates.
 
+The width can also cancel the change of the potentials by chance. For $x_0 = 1.6$ and $\beta = 36$ the averages raise $c(0)$ 85 times, the narrower width takes all of it back, and the estimate was -19 % where the rate was 0.015 times the exact one. A row is therefore refused as =Anharmonic= too when the averages more than double $c(0)$. Rates that hold stay below 1.83 times.
+
 ** When there is no rate
 The answer is a =GeneralizedNaRefusal= with the reason.
 
 - =NoMaximum= names the pairs of flux operators whose action has no maximum in $\tau$ clear of the top of the barrier, when they are more than 1 % of the $c(0)$ of all paths that change the state. This happens where the coupling leaves hardly a barrier. The path of a pair then shrinks to the path at rest on the top, and the expansion also counts paths on the other side. A margin below $1.6\,\hbar$ is refused. For the model of the reference this begins at $\Delta = 6.1$ for $\beta = 6$, at 4.7 for $\beta = 5$ and at 1.5 for $\beta = 3$.
-- =Anharmonic= says that =expansion_change= is above 20 % and that most of it is from the potentials. It names the reactant well, the product well or the barrier, whichever has the largest part. For the model of the reference at weak coupling this happens at $\beta = 16$ and not at 14. For the same wells with a bias of 8 the rate is 0.96 of the exact one at $\beta = 6$, and at 12, where it is refused, it would be 0.25.
+- =Anharmonic= says that =expansion_change= is above 20 % and that most of it is from the potentials. It is also the answer when the averages over the potentials alone are too large, see above, and then has their change of $c(0)$. It names the reactant well, the product well or the barrier, whichever has the largest part. For the model of the reference at weak coupling this happens at $\beta = 16$ and not at 14. For the same wells with a bias of 8 the rate is 0.96 of the exact one at $\beta = 6$, and at 12, where it is refused, it would be 0.25.
 - =ImaginaryTime= says that =expansion_change= is above 20 % and that most of it is from the imaginary time. It has the time of the path and the time where $c(0)$ is smallest.
 - =Mesh= says that 64 elements per panel do not resolve the rate, which happens at low temperature.
 - =NoRate=, =Cancelled= and =Invalid= are a surface without any path, contributions that cancel, and input outside its range.

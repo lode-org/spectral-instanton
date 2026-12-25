@@ -23,6 +23,8 @@ Close to the crossover the maximum of the action in the imaginary time is flat f
 |     3 |         3.25 |        0.98 |                    1.09 |                   1.02 |
 |   3.5 |         2.75 |        1.00 |                    1.14 |                   1.04 |
 
+The table misses narrow peaks just below the change. The largest ratio is 1.40 for $x_0 = 1.6$ at $\beta = 5.83$, and at a coupling of 100 cm^{-1} it is 1.67 for the SH bond below at 320 K and 1.47 for SD at 268 K. The SH peak is about 3 K wide.
+
 =mesh_error= shows neither this nor the error at low temperature, so read =ratio_to_exact= too.
 
 ** Weak coupling and the distant surface

@@ -155,6 +155,13 @@ pub const LARGEST_COUPLING_CHANGE: f64 = 0.1;
 /// Largest magnitude of [`GeneralizedNaRate::expansion_change`].
 pub const LARGEST_EXPANSION_CHANGE: f64 = 0.2;
 
+/// Largest relative change of `c(0)` by the anharmonic part of the potentials at the paths.
+///
+/// At very low temperature the change of the width can cancel this part by chance: for wells
+/// at 1.6 and `beta = 36` the estimate was -19 % and the rate 0.015 of the exact one.
+/// Rates that hold had at most 0.83.
+const LARGEST_ANHARMONIC_CHANGE: f64 = 1.0;
+
 /// Largest share in the rate of the paths without an estimate of this change.
 const LARGEST_UNKNOWN_CHANGE: f64 = 0.1;
 
@@ -315,6 +322,9 @@ pub struct GeneralizedNaRate {
     /// the rate is from paths without such a minimum nearby. This happens close to the
     /// crossover, at very low temperature and for a strongly biased reaction. The anharmonic
     /// part of `c(0)` at the path is then refused when it is larger than the same limit.
+    ///
+    /// A path whose anharmonic part more than doubles `c(0)` is always refused, because the
+    /// width can cancel it here and not in the exact rate.
     pub expansion_change: Option<f64>,
     /// Energy of the path with the largest part of the rate above the minimum of the reactant
     /// potential, in units of the zero-point energy of a harmonic well with the curvature
@@ -623,6 +633,22 @@ fn report(
     })
 }
 
+/// Anharmonic change of `c(0)` at the paths, and the path and the node with its largest part.
+#[derive(Default)]
+struct AtPath<'a> {
+    sum: f64,
+    largest: Option<(f64, &'a Contribution, usize)>,
+}
+
+impl<'a> AtPath<'a> {
+    fn add(&mut self, change: f64, own: &'a Contribution, node: usize) {
+        self.sum += change;
+        if self.largest.map_or(true, |(most, ..)| change.abs() > most) {
+            self.largest = Some((change.abs(), own, node));
+        }
+    }
+}
+
 /// Estimated relative change of the `rate` of a surface by what the expansion around its
 /// paths leaves out.
 fn expansion_change(
@@ -634,8 +660,8 @@ fn expansion_change(
     let mut total = 0.0;
     let mut largest: Option<(f64, &Contribution, Change)> = None;
     let mut unknown = 0.0;
-    let mut at_path = 0.0;
-    let mut at_node: Option<(f64, &Contribution, usize)> = None;
+    let mut at_path = AtPath::default();
+    let mut unknown_at_path = AtPath::default();
     for own in surface.paths.iter().filter(|p| p.path.is_some()) {
         let same_pair = |p: &Contribution| p.rate.is_ok() && p.branch.flux == own.branch.flux;
         let part = |p: &Contribution| p.rate.map_or(0.0, |r| if same_pair(p) { r } else { 0.0 });
@@ -648,14 +674,11 @@ fn expansion_change(
             let path = own.path.as_deref().unwrap_or_default();
             let found = problem.anharmonicity(&own.branch, surface.x_alpha, own.sigma, path, rules);
             if let Ok(found) = found {
-                let change = share * found.ln_change.exp_m1();
-                at_path += change;
-                if at_node.map_or(true, |(most, ..)| change.abs() > most) {
-                    at_node = Some((change.abs(), own, found.node));
-                }
+                unknown_at_path.add(share * found.ln_change.exp_m1(), own, found.node);
             }
             continue;
         };
+        at_path.add(share * found.anharmonic.exp_m1(), own, found.node);
         let change = share * found.ln_rate.exp_m1();
         total += change;
         if largest.map_or(true, |(most, ..)| change.abs() > most) {
@@ -678,8 +701,13 @@ fn expansion_change(
         }
     };
     // Without a minimum of c(0) nearby, its value at the path still shows such wells.
-    if let Some((_, own, node)) = at_node.filter(|_| at_path.abs() > LARGEST_EXPANSION_CHANGE) {
-        return Err(anharmonic(at_path, own, node));
+    for (parts, largest) in [
+        (unknown_at_path, LARGEST_EXPANSION_CHANGE),
+        (at_path, LARGEST_ANHARMONIC_CHANGE),
+    ] {
+        if let Some((_, own, node)) = parts.largest.filter(|_| parts.sum.abs() > largest) {
+            return Err(anharmonic(parts.sum, own, node));
+        }
     }
     if total.abs() <= LARGEST_EXPANSION_CHANGE {
         return Ok((unknown <= LARGEST_UNKNOWN_CHANGE).then_some(total));

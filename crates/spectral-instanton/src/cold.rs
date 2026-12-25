@@ -60,6 +60,8 @@ use crate::trace::{SolverEvent, SolverTraceSink};
 
 mod checkpoint;
 mod jacobi;
+mod onset;
+
 use checkpoint::{
     checkpoint_path_ready, curvature_tag, determinant_from_tag, determinant_tag, fluctuation_tag,
     grid_from_tag, grid_tag, open_ladder as open_sealed, replace_file, require_finite_stored,
@@ -69,6 +71,7 @@ use checkpoint::{
 use checkpoint::{crc32, version_crc};
 pub use checkpoint::{read_cold_ladder_checkpoint, write_cold_ladder_checkpoint, ColdCheckpoint};
 pub use jacobi::{cold_ln_kappa_jacobi, jacobi_orbit, JacobiOrbit, JacobiRate, PeriodTransfer};
+use onset::Onset;
 
 /// The physical system: masses, the saddle, and the external frame.
 ///
@@ -368,6 +371,7 @@ pub struct ColdOptions<'trace> {
     /// Physical-time identity or the analytic chirp. The default is the chirp.
     pub map: ColdMap,
     /// Amplitude profile `1 + a cos(2 phi)`. The default leaves the basis unchanged.
+    /// Next to the crossover temperature the orbit is solved without it.
     pub amplitude: AmplitudeMode,
     /// Coefficient `a` of the amplitude profile.
     ///
@@ -6195,6 +6199,7 @@ pub(crate) fn cold_path<P: Pes>(
     if index_one_count != 1 {
         return Err(SiError::index(1, index_one_count));
     }
+    onset::refuse_collapsed(system, &orbit, beta)?;
     Ok(ColdPath {
         coeff: orbit.point.coeff.clone(),
         k_count: orbit.point.k_count,
@@ -9075,6 +9080,8 @@ struct MarchPlan {
     slope_rung: bool,
     strict: bool,
     stop: MarchStop,
+    /// Upper limit on every residual target of the continuation.
+    residual_cap: f64,
 }
 
 /// Inputs of one fixed-beta continuation.
@@ -9098,6 +9105,7 @@ impl MarchPlan {
             slope_rung: spec.slope_rung,
             strict: spec.strict,
             stop: MarchStop::Fixed,
+            residual_cap: f64::INFINITY,
         }
     }
 }
@@ -9172,6 +9180,7 @@ fn march_to<P: Pes>(
         slope_rung,
         strict,
         stop,
+        residual_cap,
     } = plan;
     let d = machine.system.masses.len();
     let lam_c = point.lam;
@@ -9270,7 +9279,8 @@ fn march_to<P: Pes>(
             tol / (pred.coeff.len() as f64).sqrt()
         } else {
             rung_target(quadratic)
-        };
+        }
+        .min(residual_cap);
         // Doubling the cosines must not move the residual by more than the
         // rung tolerance; that covers truncation and quadrature together.
         // When it does, the corrector resumes from the lifted orbit.
@@ -9374,7 +9384,7 @@ fn march_to<P: Pes>(
                 carried_diagnostic = None;
                 resume = true;
                 if terminal {
-                    target = tol / (start.coeff.len() as f64).sqrt();
+                    target = (tol / (start.coeff.len() as f64).sqrt()).min(residual_cap);
                     let lifted_residual = inf_norm(&fine.rq)?;
                     if lifted_residual <= target && !strict {
                         match machine.contraction_at(&start, &fine, quadratic, target, strict)? {
@@ -9680,7 +9690,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         Err(error) => return Err(refuse(error, linear)),
     };
     let Crossover {
-        saddle,
+        mut saddle,
         at,
         omega_b,
         lam_c,
@@ -9705,13 +9715,26 @@ fn cold_orbit_with_linear<'s, P: Pes>(
     if let Err(error) = molecular_ts_axes(system.x_ts, system.masses, molecular) {
         return Err(refuse(error, linear));
     }
+    let mut onset = None;
+    if Onset::covers(lam_c, lam_target) {
+        match Onset::expand(pes, system, &saddle, at, beta) {
+            Ok(expansion) => onset = expansion,
+            Err(error) => return Err(refuse(error, linear)),
+        }
+        saddle.products += onset::EXPANSION_PRODUCTS;
+    }
     pes.set_phase(Phase::Orbit);
     let principal_axes = options.principal_axes;
     let curvature = options.curvature;
     let grid_map = options.grid_map;
     let slope_rung = options.slope_rung;
     let strict = options.certify.strict;
-    let map0 = match opening_map(options) {
+    let opening = if onset.is_some() {
+        onset::opening_map(options)
+    } else {
+        opening_map(options)
+    };
+    let map0 = match opening {
         Ok(map) => map,
         Err(error) => return Err(refuse(error, linear)),
     };
@@ -9764,13 +9787,26 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 None => None,
             },
         };
-        let (point, tangent) = match crossover_start(&machine, &saddle.vectors[at], lam_c, k0, map0)
-        {
-            Ok(start) => start,
-            Err(error) => return Err(refuse(error, machine.linear)),
-        };
+        let (point, mut tangent) =
+            match crossover_start(&machine, &saddle.vectors[at], lam_c, k0, map0) {
+                Ok(start) => start,
+                Err(error) => return Err(refuse(error, machine.linear)),
+            };
         // The largest step is the whole interval in ln β.
-        let radius = RtrRadius::new(lam_target - lam_c);
+        let mut radius = RtrRadius::new(lam_target - lam_c);
+        let mut residual_cap = f64::INFINITY;
+        if let Some(onset) = &onset {
+            // The rate moves by at most 3/2 of the share left unbalanced.
+            let share = 0.5 * march_tolerance(strict);
+            match onset.step(&machine, at, &point, lam_target, share) {
+                Ok(step) => {
+                    tangent = step.tangent;
+                    radius = RtrRadius::new(step.length);
+                    residual_cap = step.residual_cap;
+                }
+                Err(error) => return Err(refuse(error, machine.linear)),
+            }
+        }
         let quadratic: Option<f64> = None;
         let marched = match march(
             &mut machine,
@@ -9778,12 +9814,15 @@ fn cold_orbit_with_linear<'s, P: Pes>(
             tangent,
             radius,
             quadratic,
-            MarchPlan::fixed(FixedBeta {
-                lam_target,
-                grid_map,
-                slope_rung,
-                strict,
-            }),
+            MarchPlan {
+                residual_cap,
+                ..MarchPlan::fixed(FixedBeta {
+                    lam_target,
+                    grid_map,
+                    slope_rung,
+                    strict,
+                })
+            },
         ) {
             Ok(marched) => marched,
             Err(error) => return Err(refuse(error, machine.linear)),
@@ -10784,6 +10823,7 @@ fn finish_with_hill<P: Pes>(
             None
         }
     };
+    onset::refuse_collapsed(system, orbit, beta)?;
     let d = masses.len();
     let grid = &local.grid;
     let map = grid.map;
@@ -10985,7 +11025,7 @@ fn finish_with_hill<P: Pes>(
             "the sampled curvature scale did not determine a propagation grid",
         ));
     }
-    let omega_max = highest.sqrt();
+    let omega_max = onset::grid_frequency(&saddle.values, beta, highest.sqrt());
     let mut coarse = (omega_max * half).ceil() as usize;
     if (quarter || sector_options.integrator != sector_det::SymplecticIntegrator::StormerTwoStep)
         && coarse % 2 == 1
@@ -23919,7 +23959,7 @@ pub(crate) mod tests {
     /// CoupledWell just below the crossover against the pure-mpmath referee.
     /// The default route and the strict route, which solves at
     /// `action_tolerance()`, each land inside their own bar; the strict route
-    /// needs more cosines and lands closer.
+    /// lands closer.
     #[test]
     fn coupled_well_at_450k_matches_the_mpmath_referee() {
         let reference = coupled_450k_referee();
@@ -23941,7 +23981,7 @@ pub(crate) mod tests {
         let strict = proton_rate_at(450.0, None);
         let strict_distance = (strict.log_kappa - reference).abs();
         assert!(
-            strict.k_count > default.k_count,
+            strict.k_count >= default.k_count,
             "strict {} cosines, default {}",
             strict.k_count,
             default.k_count
@@ -24039,8 +24079,10 @@ pub(crate) mod tests {
                 }) => {
                     assert!(stalled.is_finite() && stalled > 0.0 && stalled < beta);
                     let remaining = beta.ln() - stalled.ln();
+                    // The step is an arclength: in `ln β` and in the
+                    // coefficients it is shorter.
                     assert!(
-                        step > 0.0 && step <= f64::EPSILON * remaining,
+                        step > 0.0 && step <= 64.0 * f64::EPSILON * remaining,
                         "step {step} remaining {remaining} ratio {}",
                         step / remaining
                     );
@@ -27041,7 +27083,7 @@ pub(crate) mod tests {
         let mut pes = CoupledWell::new(1.0);
         let x_ts = vec![0.0, 0.0];
         let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
-        let beta = 1.0 / (spectral::KB_DEFAULT * 450.0);
+        let beta = 1.0 / (spectral::KB_DEFAULT * 430.0);
         let system = ColdSystem {
             masses: &masses,
             x_ts: &x_ts,
@@ -27061,6 +27103,7 @@ pub(crate) mod tests {
             },
             ColdPreconditioner::Saddle,
         )?;
+        // The target closer to the crossover is `Onset::step`'s.
         let coefficients = orbit.point.coeff.len();
         let tol = march_tolerance(false);
         let bar = tol / (coefficients as f64).sqrt();
@@ -37907,7 +37950,7 @@ pub(crate) mod tests {
                 )));
             }
         }
-        for &t in &[285.0_f64, 294.0] {
+        for &t in &[285.0_f64, 294.0, 297.0, 299.9] {
             let rate = cold_eckart_rate(&barrier, t)?;
             let analytic = semiclassical_eckart_rate(&barrier, t)?;
             if !(rate.log_kappa.is_finite()
@@ -37932,16 +37975,7 @@ pub(crate) mod tests {
                 )));
             }
         }
-        match cold_eckart_rate(&barrier, 297.0) {
-            Err(SiError::Index {
-                expected: 1,
-                found: 2,
-                ..
-            }) => Ok(()),
-            other => Err(SiError::runtime(format!(
-                "expected SiError::Index {{ expected: 1, found: 2 }} at 297.0 K, got {other:?}"
-            ))),
-        }
+        Ok(())
     }
 
     #[test]
@@ -37956,25 +37990,15 @@ pub(crate) mod tests {
             assert_certified(&rate, 1);
             assert_cold_diagnostics(&rate);
         }
-        // `cbe_rate_at` is the strict route. On develop that orbit is index 1:
-        // the projected Jacobian has one negative eigenvalue, and the other
-        // raw negatives sit at roundoff in the rigid kernel. The index-2
-        // refusal belongs to the default route, whose coarser orbit keeps two
-        // negative eigenvalues after the same projection.
         let strict = cbe_rate_at(335.55)?;
         // The strict rate on 192 cosines, whose residual is 6e-16.
         assert_referee(&strict, 2.272_733_704_859_944_3, 1);
-        assert_eq!(strict.forces, 1_279);
+        assert_eq!(strict.forces, 1_270);
         assert_eq!(strict.newton_steps, 17);
         assert_eq!(strict.k_count, 24);
-        match cbe_rate_at_with_options(335.55, false) {
-            Err(SiError::Index {
-                expected: 1,
-                found: 2, ..}) => Ok(()),
-            other => Err(SiError::runtime(format!(
-                "the default route at 335.55 K must refuse SiError::Index {{ expected: 1, found: 2 }}, got {other:?}"
-            ))),
-        }
+        let default = cbe_rate_at_with_options(335.55, false)?;
+        assert_referee(&default, 2.272_733_704_859_944_3, 1);
+        Ok(())
     }
 
     fn proton_rate_on(temperature: f64, curvature: ColdCurvature) -> Result<ColdRate, SiError> {

@@ -265,8 +265,8 @@ fn orbit_moments<P: Pes>(
 /// Build the orbit family on `intervals + 1` Lobatto nodes in `ln β`.
 ///
 /// The second variation of an orbit just below `β_c` has the bifurcating
-/// eigenvalue next to zero, and the cold solver refuses those orbits with an
-/// index error. Such refusals are skipped only in the contiguous run of
+/// eigenvalue next to zero, and the cold solver can refuse those orbits with
+/// an index error. Such refusals are skipped only in the contiguous run of
 /// nodes adjacent to `β_c` and are listed in [`DunhamFamily::skipped`]; any
 /// other refusal is returned.
 pub fn dunham_family<P: Pes>(

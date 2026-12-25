@@ -824,6 +824,7 @@ pub fn jacobi_orbit<P: Pes>(
             slope_rung: options.slope_rung,
             strict: options.certify.strict,
             stop: MarchStop::Energy { energy, previous },
+            residual_cap: f64::INFINITY,
         };
         let handoff = match march_to(&mut machine, point, tangent, radius, quadratic, plan)? {
             MarchEnd::Handoff(handoff) => handoff,
@@ -975,6 +976,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             slope_rung: options.slope_rung,
             strict: options.certify.strict,
             stop: MarchStop::BeforeTerminal,
+            residual_cap: f64::INFINITY,
         };
         let mut radius = RtrRadius::new(lam_target - lam_c);
         let mut quadratic: Option<f64> = None;

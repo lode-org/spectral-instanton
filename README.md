@@ -102,9 +102,11 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
   the configuration could not be read or run.
 - `formula` says what `ln_kappa` is. On a `gaussian` row it equals
   `log_determinant + phase + rotation + stable_modes − action`, each listed
-  under `components`. On a `bend-integrated` row (H + CH4 below 57.52 K) it is
-  the rate integrated over the soft bend, with the Gaussian value of one bent
-  orbit beside it under `bend`. The value jumps where the formula changes.
+  under `components`. On a `bend-integrated` row it is the rate
+  integrated over the soft bend, with the Gaussian value of one bent orbit
+  beside it under `bend`. The Corchado 2009 (CBE) surface of H + CH4 gives
+  such rows below 57.52 K; another surface of this reaction does not show the
+  split down to 55 K. The value jumps where the formula changes.
 
 ## Documentation
 

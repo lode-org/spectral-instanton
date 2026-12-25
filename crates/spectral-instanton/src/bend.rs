@@ -1,13 +1,17 @@
 //! Instanton rate integrated over a soft, doubly degenerate bend.
 //!
 //! The orbit of a reaction with a threefold axis is straight at high
-//! temperature. Its softest fluctuation is a degenerate pair, the bend. On
-//! cooling the eigenvalue `λ` of that pair falls through zero at the split
-//! temperature. There the straight orbit goes from Morse index 1 to 3, and
-//! three equivalent bent orbits of index 1 take over. The Gaussian factor
-//! `1/|λ|` of the pair diverges at the split, and near it the action changes
-//! by less than `ħ` between the straight and the bent orbits, so neither
-//! orbit has a Gaussian neighbourhood.
+//! temperature. Its softest fluctuation can be a degenerate pair, the bend.
+//! On some surfaces the eigenvalue `λ` of that pair falls through zero on
+//! cooling, at the split temperature. There the straight orbit goes from
+//! Morse index 1 to 3, and three equivalent bent orbits of index 1 take over.
+//! The Gaussian factor `1/|λ|` of the pair diverges at the split, and near it
+//! the action changes by less than `ħ` between the straight and the bent
+//! orbits, so neither orbit has a Gaussian neighbourhood.
+//!
+//! The Corchado 2009 (CBE) surface of H + CH4 splits at 57.52 K. That is a
+//! property of the surface: on a neural-network fit to UCCSD(T)-F12a/AVTZ
+//! energies the straight orbit stays stable down to at least 55 K.
 //!
 //! The pair is integrated instead. With `z` the amplitude of the pair and
 //! every other mode relaxed at fixed `z`,

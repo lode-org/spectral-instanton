@@ -154,7 +154,13 @@ The module also carries the checks that go with a surrogate for those coefficien
 The =si-cbe-doublet= binary (feature =cbe-surface=) finds the pair on the H + CH4 ring, measures $\gamma$ and $\kappa$ by gradient differences, and integrates the eliminated action with its determinant and gauge factors over a disk by Newton continuation on the surface. Its result multiplies the Gaussian factor of that finite ring only; see [[file:limitations.org][limitations]].
 
 * A rate integrated over the bend
-The =rate= command integrates over the pair on H + CH4 (=bend_integrated_rate= in the library). On cooling, $\lambda$ falls through zero at the split temperature, 57.52 K on this surface. The straight orbit then has Morse index 3, and three equivalent bent orbits of index 1 lie around it. Down to 40 K the bent orbits lie less than $0.1\,\hbar$ below the straight one, so none of them has a neighbourhood of its own: the Gaussian factor of any one orbit is too large by one or two orders of magnitude, and multiplying it by three makes it worse. With $z$ the amplitude of the pair and every other mode relaxed and Gaussian at fixed $z$,
+The =rate= command integrates over the pair by default on the Corchado 2009 (CBE) surface of H + CH4 (=bend_integrated_rate= in the library). On that surface $\lambda$ falls through zero on cooling, at 57.52 K. This is the split temperature. Below it the straight orbit has Morse index 3, and three equivalent bent orbits of index 1 lie around it.
+
+*The split and the bent orbits belong to the CBE surface.* They are not established as a property of H + CH4. On another surface, a neural-network fit to UCCSD(T)-F12a/AVTZ energies, $\lambda$ stays positive and the straight orbit stable at every temperature solved from 150 to 55 K. Lower temperatures are not known there, and neither is which surface describes the bend better.
+
+On the CBE surface, down to 40 K, the bent orbits lie less than $0.1\,\hbar$ below the straight one, so none of them has a neighbourhood of its own: the Gaussian factor of any one orbit is too large by one or two orders of magnitude, and multiplying it by three makes it worse.
+
+With $z$ the amplitude of the pair and every other mode relaxed and Gaussian at fixed $z$,
 
 \[
 \ln\kappa = \ln\kappa_G + \ln\!\int\! d^2z\, e^{-\Delta S(z)} P(z) - \ln\!\int_G .
@@ -164,7 +170,7 @@ $\kappa_G$ is the Gaussian rate of the orbit of index 1: the straight one above 
 
 $\kappa_G$ comes from the cosine solver. The two integrals are taken on one ring polymer, on which most of the bead error cancels between them, and once more with twice the beads. The radius uses a Gauss--Jacobi rule with the weight $r$ and the angle a Gauss--Chebyshev rule in $\cos 3\varphi$. The relaxed rings are followed outwards by continuation. A ring that is lost, or whose other modes do not have exactly one negative direction, refuses the integral.
 
-*Which value the command returns.* Above the split =ln_kappa= is the Gaussian rate, as before, and the integrated rate is printed beside it. Below the split =ln_kappa= is the integrated rate, and the Gaussian rate of one bent orbit is printed beside it. The field =formula= names the choice. The returned value jumps at the split: at 60 K the Gaussian =ln κ= is 71.11 and the integrated one 67.63.
+*Which value the command returns.* Above the split =ln_kappa= is the Gaussian rate, as before, and the integrated rate is printed beside it. Below the split =ln_kappa= is the integrated rate, and the Gaussian rate of one bent orbit is printed beside it. The field =formula= names the choice. The returned value jumps at the split. On the CBE surface at 60 K the Gaussian =ln κ= is 71.11 and the integrated one 67.63.
 
 The condition for bent stationary points, $9\gamma^2 \ge 16\kappa\lambda$, and the plane integral of the quartic form are those of the soft-doublet section of [[https://arxiv.org/abs/2612.20344][arXiv:2612.20344]].
 

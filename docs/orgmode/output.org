@@ -54,7 +54,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =gaussian=        | The Gaussian rate of one orbit of Morse index 1.                                                                                     |
 | =bend-integrated= | The rate integrated over the soft bend. The straight orbit has Morse index 3 at this temperature, so it has no Gaussian rate. |
 
-*The returned value jumps where the formula changes.* On H + CH4 this is at 57.52 K. The Gaussian rate diverges on both sides of that temperature and the integrated rate does not. Do not join the =ln_kappa= of rows with different formulas into one curve: take =bend.integrated.ln_kappa=, which is on both sides, or stay on one side.
+*The returned value jumps where the formula changes.* On the Corchado 2009 (CBE) surface of H + CH4 this is at 57.52 K. The Gaussian rate diverges on both sides of that temperature and the integrated rate does not. Another surface of the reaction does not show the split down to 55 K, see [[file:method.org][the method page]]. Do not join the =ln_kappa= of rows with different formulas into one curve: take =bend.integrated.ln_kappa=, which is on both sides, or stay on one side.
 
 ** =bend=
 Null when the bend is not integrated (=bend_integral= in [[file:config.org][the configuration]]) and on a refused row. Both rates are given on every row that has it.
@@ -73,7 +73,7 @@ Null when the bend is not integrated (=bend_integral= in [[file:config.org][the 
 | =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that one orbit. It is *not* multiplied by three. It is the returned =ln_kappa= of a =gaussian= row.                                                       |
 | =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                                       |
 | =straight_orbit_morse_index=        | 1 where the straight orbit is stable against the bend and 3 where it is not.                                                                                                   |
-| =soft_eigenvalue=                   | The eigenvalue of the bend on the straight orbit, in atomic units of a squared frequency. It is zero at the split.                                                             |
+| =soft_eigenvalue=                   | The eigenvalue of the bend on the straight orbit, in atomic units of a squared frequency. It is zero at a split.                                                              |
 | =beads=                             | The two ring sizes of the integral.                                                                                                                                            |
 | =evaluations=                       | =forces= and =hvps= that the integral took. The =evaluations= of the row leave them out.                                                                                        |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                                        |

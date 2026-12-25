@@ -69,7 +69,7 @@ pub struct WorkflowConfig {
     #[serde(default)]
     pub kb_convention: KbConvention,
     /// Integrate the rate over a soft, doubly degenerate bend of the orbit.
-    /// Default: yes on the H + CH4 surface and no on every other one.
+    /// Default: yes with `kind = "cbe"` and no on every other surface.
     #[serde(default)]
     pub bend_integral: Option<bool>,
     #[serde(default)]
@@ -217,7 +217,8 @@ impl RateFormula {
 pub struct BendSummary {
     pub integrated: BendIntegrated,
     pub gaussian: BendGaussian,
-    /// 1 above the split temperature and 3 below it.
+    /// 1 where the straight orbit is stable against the bend and 3 where it
+    /// is not.
     pub straight_orbit_morse_index: Option<usize>,
     /// Eigenvalue of the bend on the straight orbit in atomic units.
     pub soft_eigenvalue: Option<f64>,

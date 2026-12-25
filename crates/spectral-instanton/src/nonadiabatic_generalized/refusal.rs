@@ -183,7 +183,9 @@ impl From<SpdRefusal> for Refusal {
 /// Why a path has no rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoRate {
-    /// The action has no maximum in the imaginary time.
+    /// The action has no maximum in the imaginary time, or with the fluctuations the
+    /// correlation function of the path grows in real time or falls much more slowly than
+    /// that of the others.
     NoMaximum,
     /// The path stays on one diabatic state, and the projection on the other well holds
     /// it on the dividing surface. Its time integral vanishes.

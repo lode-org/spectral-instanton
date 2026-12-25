@@ -147,6 +147,8 @@ mod tests {
             coordinates_bohr: vec![0.0, 0.0],
             masses_au: crate::coupled_masses(),
             cell_angstrom: [0.0; 9],
+            periodic_axes: [false; 3],
+            has_fixed_atoms: false,
         };
         let mut well = CoupledWell::new(1.0);
         let mut pes = CallTally::new(&mut well);

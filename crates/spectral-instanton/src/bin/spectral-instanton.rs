@@ -23,7 +23,7 @@ enum Command {
     /// Compute ln kappa for the configured temperatures.
     Rate(Arguments),
     /// Solve and summarize the first configured temperature's orbit.
-    Orbit(Arguments),
+    Orbit(OrbitArguments),
     /// Evaluate every configured temperature as a scan.
     Scan(Arguments),
     /// Golden-rule rate of a two-state model, at weak coupling only.
@@ -39,9 +39,9 @@ enum Command {
     /// barrier, for diabatic states that cross near x = 0, at a temperature that is neither
     /// close to the crossover nor so low that the zero-point energy of the wells matters.
     ///
-    /// Known defect: at weak coupling the solver can return a rate that is far too large,
-    /// without a refusal. Its reported error does not show this, so compare the rate with
-    /// the exact one in the same row.
+    /// The rate is up to 40 % too large just below the temperature at which it is refused as
+    /// too close to the crossover, and too small at low temperature. The reported mesh error
+    /// does not show this, so compare the rate with the exact one in the same row.
     AnyCoupling(Arguments),
 }
 
@@ -55,6 +55,27 @@ struct Arguments {
     /// Override the output path; use '-' for stdout.
     #[arg(long)]
     output: Option<PathBuf>,
+    #[arg(skip)]
+    orbit_file: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct OrbitArguments {
+    #[command(flatten)]
+    common: Arguments,
+    /// Write the orbit to this CON trajectory, with its energies and forces.
+    /// Overrides orbit_file in the configuration.
+    #[arg(long, value_name = "PATH")]
+    orbit_file: Option<PathBuf>,
+}
+
+impl From<OrbitArguments> for Arguments {
+    fn from(arguments: OrbitArguments) -> Self {
+        Self {
+            orbit_file: arguments.orbit_file,
+            ..arguments.common
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -74,6 +95,41 @@ impl From<Format> for OutputFormat {
 
 /// Exit status when the report was written but every row in it is a refusal.
 const EVERY_ROW_REFUSED: i32 = 3;
+
+/// Whether two paths name one file, which may not exist yet.
+fn same_file(first: &Path, second: &Path) -> bool {
+    let resolve = |path: &Path| {
+        std::fs::canonicalize(path).ok().or_else(|| {
+            let directory = match path.parent()? {
+                parent if parent.as_os_str().is_empty() => Path::new("."),
+                parent => parent,
+            };
+            Some(
+                std::fs::canonicalize(directory)
+                    .ok()?
+                    .join(path.file_name()?),
+            )
+        })
+    };
+    first == second
+        || resolve(first).is_some_and(|path| Some(path) == resolve(second))
+        || hard_links(first, second)
+}
+
+#[cfg(unix)]
+fn hard_links(first: &Path, second: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: &Path| {
+        let data = std::fs::metadata(path).ok()?;
+        Some((data.dev(), data.ino()))
+    };
+    identity(first).is_some_and(|file| Some(file) == identity(second))
+}
+
+#[cfg(not(unix))]
+fn hard_links(_: &Path, _: &Path) -> bool {
+    false
+}
 
 /// Format and path of the report. The command line comes before the configuration.
 fn destination<'a>(
@@ -97,13 +153,32 @@ fn destination<'a>(
 /// refused, so no temperature produced a rate.
 fn run(
     command: WorkflowCommand,
-    arguments: Arguments,
+    mut arguments: Arguments,
 ) -> Result<bool, spectral_instanton::SiError> {
-    let config = WorkflowConfig::from_path(&arguments.config)?;
+    let mut config = WorkflowConfig::from_path(&arguments.config)?;
+    if let Some(path) = arguments.orbit_file.take() {
+        config.set_orbit_file(path);
+    }
     let (format, output) = destination(&arguments, config.output.as_ref());
+    let orbit_file = config.orbit_file(command);
+    let different_files = || match (output, orbit_file) {
+        (Some(report), Some(orbit)) if same_file(report, orbit) => {
+            Err(spectral_instanton::SiError::value(
+                "the report and the orbit file need different paths",
+            ))
+        }
+        _ => Ok(()),
+    };
+    different_files()?;
     let report = execute(&config, command)?;
     write_or_print(&report, format, output)?;
-    Ok(report.results.iter().any(|row| row.refusal.is_none()))
+    let accepted = report.results.iter().any(|row| row.refusal.is_none());
+    if accepted {
+        // A link to a file that did not exist before the report was written shows only now.
+        different_files()?;
+        spectral_instanton::write_orbit_file(&config, command, &report)?;
+    }
+    Ok(accepted)
 }
 
 fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiError> {
@@ -126,7 +201,7 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Rate(arguments) => run(WorkflowCommand::Rate, arguments),
-        Command::Orbit(arguments) => run(WorkflowCommand::Orbit, arguments),
+        Command::Orbit(arguments) => run(WorkflowCommand::Orbit, arguments.into()),
         Command::Scan(arguments) => run(WorkflowCommand::Scan, arguments),
         Command::GoldenRule(arguments) => run_golden_rule(arguments),
         Command::AnyCoupling(arguments) => run_any_coupling(arguments),

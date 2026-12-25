@@ -83,6 +83,7 @@ standard error. The first command prints this report on standard output
       },
       "evaluations": {
         "determinant_hvps": 619,
+        "exact_hvps": null,
         "forces": 1393,
         "gpridge": null,
         "hvps": 3869,
@@ -91,6 +92,7 @@ standard error. The first command prints this report on standard output
         "solver_force_requests": null
       },
       "formula": "gaussian",
+      "internal_rotation": null,
       "ln_kappa": 8.161391858098671,
       "orbit": {
         "cosines": 48,
@@ -106,6 +108,7 @@ standard error. The first command prints this report on standard output
         "continuum_estimate": 3.018319364613294e-8,
         "determinant": 6.617444900424222e-24,
         "orbit": 5e-8,
+        "products": 0.0,
         "roundoff": 6.268279838284546e-12,
         "symmetry": 0.0,
         "total": 8.018946192597123e-8
@@ -124,6 +127,7 @@ standard error. The first command prints this report on standard output
       },
       "evaluations": {
         "determinant_hvps": 1113,
+        "exact_hvps": null,
         "forces": 2431,
         "gpridge": null,
         "hvps": 7909,
@@ -132,6 +136,7 @@ standard error. The first command prints this report on standard output
         "solver_force_requests": null
       },
       "formula": "gaussian",
+      "internal_rotation": null,
       "ln_kappa": 17.958659304044595,
       "orbit": {
         "cosines": 96,
@@ -147,6 +152,7 @@ standard error. The first command prints this report on standard output
         "continuum_estimate": 8.000006348769544e-9,
         "determinant": 1.6543612251060553e-24,
         "orbit": 5e-8,
+        "products": 0.0,
         "roundoff": 2.855338721085438e-11,
         "symmetry": 0.0,
         "total": 5.80285597359804e-8
@@ -208,6 +214,14 @@ The example configuration points at that file (`pes.library =
 ```sh
 cargo run --release --bin spectral-instanton -- \
   rate examples/config/h-ch4-cbe.toml
+```
+
+`orbit` can also write the path of the atoms, with energies and forces,
+to a file that chemparseplot and rgpycrumbs read:
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  orbit examples/config/h-ch4-cbe.toml --orbit-file orbit.con
 ```
 
 The research programs (`src/bin/si-*`), the examples and the tests find

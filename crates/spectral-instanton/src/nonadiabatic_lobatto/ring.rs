@@ -323,6 +323,7 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
         tolerance: options.newton_tolerance,
         max_iterations: options.max_iterations,
         min_split: options.min_split,
+        whole_steps: false,
         trace: None,
     };
     let path = find_stationary_path(&mut action, &mut z, None, &newton)?;

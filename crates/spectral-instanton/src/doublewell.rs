@@ -2295,15 +2295,15 @@ mod tests {
         assert_eq!(got.nq, 128);
         // The determinant step uses the residual of the lifted 16-cosine orbit.
         assert_eq!(got.instanton.index, 1);
-        assert_eq!(got.calls.gradient, 516);
-        assert_eq!(got.calls.hessian, 1_747);
-        assert_eq!(full.forces, 675);
-        assert_eq!(full.orbit_hvps, 1_747);
+        assert_eq!(got.calls.gradient, 552);
+        assert_eq!(got.calls.hessian, 1_909);
+        assert_eq!(full.forces, 711);
+        assert_eq!(full.orbit_hvps, 1_909);
         // The orbit residual is charged from one Hessian at each of 9 nodes of
         // the half period, every eighth of the 128-node Hill grid.
         assert_eq!(full.orbit_response.products, 9 * 18);
-        assert_eq!(full.hvps, 2_336 + 9 * 18);
-        assert_eq!(full.forces + 2 * full.hvps, 5_347 + 2 * 9 * 18);
+        assert_eq!(full.hvps, 2_498 + 9 * 18);
+        assert_eq!(full.forces + 2 * full.hvps, 5_707 + 2 * 9 * 18);
         assert_eq!(active, 270);
     }
 

@@ -7,11 +7,21 @@
 The theory goes from the golden rule at weak coupling to the Born--Oppenheimer limit at strong coupling. For the shipped example the rate is within 14 % of the exact one from a coupling of $10^{-4}$ to 6. It needs four things:
 
 - *A barrier.* The coupling lowers the barrier of the lower adiabatic surface. When hardly any is left, the row is refused. For the example this happens above a coupling of 6.1.
-- *A temperature below the crossover.* At $\beta = 3$ the rate of the example is up to 28 % too high, and above a coupling of 1.5 it is refused.
-- *A temperature that is not too low.* The wells of the model are flat behind their minima, and the theory sees harmonic wells. At $\beta = 12$ the rate of the example is 27 % too low at weak coupling, as =golden_rule_rate_zr= is.
+- *A temperature clearly below the crossover.* At a higher temperature the row is refused. Just below this limit =action_margin= is less than 2.3 and the rate is too large, see the table. At $\beta = 3$ the rate of the example is up to 14 % too large, and above a coupling of 1.5 it is refused.
+- *A temperature that is not too low.* The wells of the model are flat behind their minima, and the theory sees harmonic wells. At weak coupling the rate of the example is 27 % too low at $\beta = 12$ and 75 % too low at $\beta = 24$, as =golden_rule_rate_zr= is. The row is not refused.
 - *A crossing near $x = 0$.* The model of the command is symmetric, so this is always so.
 
-*At weak coupling the rate can be far too large, and the row is not refused.* With wells at $x_0 = 2.345$, $\beta = 6$ and a coupling of $10^{-4}$ the command gives 100 times the exact rate. The part that is too large comes from paths that never change the electronic state, and it does not become smaller with the coupling. =mesh_error= does not show it. Only the comparison with the exact rate does, so read =ratio_to_exact= first. For a model without an exact rate, use the [[file:golden-rule-command.org][golden-rule command]] at weak coupling.
+Close to the crossover the ratio to the exact rate rises to 1.36. These are the ratios at a coupling of $10^{-4}$, from the first temperature that is not refused in steps of 0.25 in $\beta$:
+
+| $x_0$ | First $\beta$ | Ratio there | Ratio at $\beta + 0.25$ | Ratio at $\beta + 0.5$ |
+|-------+---------------+-------------+------------------------+-----------------------|
+|   1.6 |          5.75 |        1.36 |                   1.25 |                  1.01 |
+|   1.8 |          5    |        1.36 |                   1.10 |                  1.01 |
+| 2.345 |          4    |        1.31 |                   1.06 |                  0.97 |
+|     3 |          3.25 |        1.26 |                   1.09 |                  1.02 |
+|   3.5 |          3    |        1.14 |                   1.04 |                  1.01 |
+
+=mesh_error= shows neither this nor the error at low temperature, so read =ratio_to_exact= too.
 
 * Example
 The configuration =crates/spectral-instanton/examples/config/any-coupling-double-well.toml= is the model of Zarotiadis, Lawrence and Richardson, J. Chem. Phys. 163, 044114 (2025), doi:10.1063/5.0279454:
@@ -73,6 +83,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =prov
 | =exact_method=                                       | =scattering= or =flux-side=, see below.                                                              |
 | =scattering_rate_zr=, =flux_side_rate_zr=            | Both exact rates.                                                                                    |
 | =flux_side_plateau_error=                            | Largest relative change of the flux-side rate over its plateau.                                      |
+| =flux_side_rounding_error=                           | Certified bound of the relative rounding error of the flux-side rate, at most 0.01.                  |
 | =golden_rule_rate_zr=                                | Weak-coupling limit for harmonic wells that do not end at their minimum.                             |
 | =surface_position=                                   | $x_\alpha$.                                                                                          |
 | =nuclear_share=, =mixed_share=, =electronic_share=   | Parts of the rate from paths with two, one and no nuclear flux operators.                            |
@@ -88,6 +99,6 @@ CSV has one line for each row with these columns in this order, after =system=, 
 There are two exact rates, and each fails somewhere:
 
 - The *scattering* rate has only the energies above the asymptotes. The coupling lowers the adiabatic surface below them by $D$, and the rate misses at most about $e^{\beta D} - 1$ of itself. This is an estimate for a reaction probability that falls towards low energies. It is tiny at weak coupling.
-- The *flux-side* rate has all energies. It is a sum with large cancellations, and at low rates only its rounding error is left. Its plateau can be flat there: with $x_0 = 6$, $\beta = 6$ and a coupling of $10^{-4}$ it is $10^{10}$ times too large.
+- The *flux-side* rate has all energies. It is a sum with large cancellations, and a low rate is lost in rounding errors. Their size has a certified bound. When it is more than 1 % of the rate, there is no flux-side rate, and =flux_side_refusal= has the rate limit of the row. This limit is about $10^{-20}$ at $\beta = 6$. With $x_0 = 6$ and a coupling of $10^{-4}$ the exact rate is $2.4 \times 10^{-38}$, and only the scattering rate gives it.
 
-=exact_rate_zr= is the one with the smaller estimated error. The flux-side rate is used only when it lies between the scattering rate and the largest value that the missing energies allow. When =exact_error= is large, as at low temperature and strong coupling, neither rate is certain, and =ratio_to_exact= is no test of the solver.
+=exact_rate_zr= is the one with the smaller estimated error. The flux-side rate is used only when it lies between the scattering rate and the largest value that the missing energies allow. Its error is =flux_side_plateau_error= plus =flux_side_rounding_error=. When =exact_error= is large, as at low temperature and strong coupling, neither rate is certain, and =ratio_to_exact= is no test of the solver.

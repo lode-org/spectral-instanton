@@ -91,6 +91,10 @@ const RESOLVED: f64 = 0.1;
 /// the grid of the determinant.
 const COARSENING: usize = 8;
 
+/// The refusal of an orbit whose residual may hide a sign change.
+pub(crate) const SIGN_OPEN: &str =
+    "the residual of the orbit leaves the sign of a fluctuation eigenvalue open";
+
 /// Change of `ln kappa` when its orbit takes the first-order step to the
 /// solution of the orbit equation.
 ///
@@ -389,9 +393,7 @@ pub(crate) fn orbit_response<P: Pes>(
     let bent = (steepest * longest / softest).min(1.0);
     let doubt = margin + uneven + (APPROXIMATE + bent) * determinant.abs();
     let Some(margin) = beyond_first_order(determinant, doubt) else {
-        return Err(SiError::runtime(
-            "the residual of the orbit leaves the sign of a fluctuation eigenvalue open",
-        ));
+        return Err(SiError::runtime(SIGN_OPEN));
     };
     response.determinant = determinant;
     response.margin = margin;

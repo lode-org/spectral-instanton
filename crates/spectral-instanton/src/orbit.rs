@@ -594,6 +594,95 @@ fn determinant_step<P: Pes>(
     Ok(converged)
 }
 
+/// Lower the projected residual of a returned orbit to `share` of its value,
+/// or to the floor that the gradients of the surface allow.
+///
+/// The orbit solve stops at a residual that settles the action. A mode that is
+/// almost free, as between two kinks far apart, turns the same residual into a
+/// large change of the determinant. The Hessians of `inst` give the first
+/// factor.
+pub(crate) fn tighten_orbit<P: Pes>(
+    inst: Instanton,
+    frame: &OrbitFrame<'_>,
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    share: f64,
+    options: &OrbitOptions,
+) -> Result<Instanton, SiError> {
+    let OrbitFrame { masses, motion } = *frame;
+    let (k, d) = (inst.k_count, masses.len());
+    let m = dealias_m(k);
+    let raw = galerkin::galerkin_cc(&inst.coeff, k, beta, masses, pes, counter, false, m)?.residual;
+    let (q, rank) = galerkin::rigid_generators(
+        &inst.coeff,
+        k,
+        beta,
+        masses,
+        m,
+        motion,
+        options.rigid_generators,
+    )?;
+    let (_, start) = galerkin::projected_residual(&raw, k, d, &q, rank, masses)?;
+    let target = share * start;
+    if target == 0.0 {
+        return Ok(inst);
+    }
+    let solved = galerkin::newton_cc(
+        &inst.coeff,
+        k,
+        beta,
+        masses,
+        motion,
+        pes,
+        counter,
+        target,
+        m,
+        ChordControls {
+            floor: Some(2.0 * start),
+            residual: Some(raw),
+            carry: inst.hessians.is_some(),
+            carried: inst.hessians,
+            ..options.chord()
+        },
+    )?;
+    eprintln!(
+        "tighter orbit at {k} cosines: residual {start:.3e} to {:.3e} after {} steps [calls g={} h={}]",
+        solved.residual,
+        solved.iterates.len(),
+        counter.gradient,
+        counter.hessian
+    );
+    let Linearization {
+        index,
+        tangent,
+        correction,
+        action_change,
+        hessians,
+    } = linearize_orbit(
+        &solved.coeff,
+        k,
+        beta,
+        masses,
+        motion,
+        pes,
+        counter,
+        options.rigid_generators,
+    )?;
+    let mut newton = inst.newton;
+    newton.extend(solved.iterates);
+    Ok(Instanton {
+        coeff: solved.coeff,
+        tangent,
+        correction,
+        action_change: Some(action_change),
+        index,
+        newton,
+        hessians: Some(hessians),
+        ..inst
+    })
+}
+
 struct AcceptedCosines {
     coeff: Vec<f64>,
     k_count: usize,
@@ -1105,6 +1194,14 @@ impl<P: Pes> NaturalBranch for BetaBranch<'_, P> {
             },
         );
         match corrected {
+            Ok(orbit) if orbit.index != 1 && at_rest(&orbit.coeff, &from.coeff, self.masses) => {
+                let cause = SiError::runtime("the search ended on a path at rest");
+                eprintln!("continuation step failed ({cause}); halving");
+                Ok(Advance::Shorten {
+                    cause,
+                    contraction: None,
+                })
+            }
             Ok(orbit) if orbit.index != 1 && self.require_index => Err(index_refusal(orbit.index)),
             Ok(mut orbit) => {
                 if orbit.index != 1 {
@@ -1133,6 +1230,26 @@ impl<P: Pes> NaturalBranch for BetaBranch<'_, P> {
         }
     }
 }
+
+/// Whether `coeff` moves less than `REST` times as far as `from`.
+///
+/// A step that is too long can end at a stationary point of the surface. A
+/// path that stays there solves the orbit equation at every period.
+fn at_rest(coeff: &[f64], from: &[f64], masses: &[f64]) -> bool {
+    let extent = |coeff: &[f64]| {
+        coeff
+            .chunks_exact(masses.len())
+            .skip(1)
+            .flat_map(|mode| mode.iter().zip(masses))
+            .map(|(c, mass)| mass * c * c)
+            .sum::<f64>()
+            .sqrt()
+    };
+    extent(coeff) < REST * extent(from)
+}
+
+/// Extent of a path at rest, as a share of the orbit that a step started from.
+const REST: f64 = 1e-2;
 
 /// The orbit at the last of `periods`, continued from `start`, the orbit at
 /// the period `at`.
@@ -1628,7 +1745,7 @@ fn find_instanton_any_index<P: Pes>(
 /// window. Each converged orbit seeds the next period. A converged step that
 /// leaves index one is refused immediately: changing the continuation step
 /// cannot make that orbit an index-one saddle. Numerical convergence failures
-/// still halve the step.
+/// and a step that ends on a path at rest halve the step.
 /// The linear solve factors the Galerkin Jacobian from one cartesian sweep
 /// and reuses that factor for the step.
 pub fn find_instanton<P: Pes>(
@@ -3150,6 +3267,75 @@ mod crossover_tests {
         assert!(instanton.newton.iter().any(|step| step.accepted));
         assert!(instanton.coeff.iter().all(|value| value.is_finite()));
         assert!(instanton.coeff.iter().any(|value| *value != 0.0));
+    }
+
+    /// The bottom of a well solves the orbit equation at every period. A
+    /// prediction that lands there has left the branch.
+    #[test]
+    fn a_step_that_ends_at_rest_is_shortened() {
+        use super::{
+            at_rest, continue_in_beta, BetaBranch, ConvergenceCriteria, CosineSolve, OrbitOptions,
+            OrbitTarget,
+        };
+
+        let mut pes = crate::doublewell::DoubleWell::new(1.0);
+        let masses = [1.0];
+        let motion = crate::spectral::ExternalMotion::None;
+        let product = pes.directional(&[0.0], &[1.0]).expect("product");
+        let rayleigh = product.value[0];
+        let from = 1.5 * crossover_beta(&[1.0], &masses, rayleigh).expect("crossover");
+        let to = 2.0 * from;
+        let tol = action_tolerance();
+        let mut counter = crate::counter::CallCounter::default();
+        let mut solve = |beta| {
+            find_instanton(
+                &[0.0],
+                1.0,
+                rayleigh,
+                &[1.0],
+                &masses,
+                motion,
+                beta,
+                &mut pes,
+                &mut counter,
+                tol,
+            )
+            .expect("orbit")
+        };
+        let (orbit, direct) = (solve(from), solve(to));
+        let well = |mode: usize| if mode == 0 { 5.1 } else { 0.0 };
+        let start = CosineSolve {
+            tangent: (0..orbit.k_count)
+                .map(|mode| (well(mode) - orbit.coeff[mode]) / (to - from))
+                .collect(),
+            coeff: orbit.coeff,
+            k_count: orbit.k_count,
+            index: orbit.index,
+            correction: orbit.correction,
+            action_change: 0.0,
+            newton: Vec::new(),
+            hessians: orbit.hessians.expect("hessians"),
+        };
+        let branch = BetaBranch {
+            masses: &masses,
+            motion,
+            pes: &mut pes,
+            counter: &mut counter,
+            criteria: ConvergenceCriteria {
+                e_ts: 1.0,
+                tol,
+                target: OrbitTarget::Action,
+                options: OrbitOptions::default(),
+            },
+            require_index: true,
+            crossover: None,
+            newton: Vec::new(),
+        };
+        let reached = continue_in_beta(branch, start, from, &[to], 1.0).expect("orbit at `to`");
+        assert_eq!(reached.index, 1);
+        assert!(!at_rest(&reached.coeff, &direct.coeff, &masses));
+        let spread = |coeff: &[f64]| coeff[1].abs();
+        assert!((spread(&reached.coeff) - spread(&direct.coeff)).abs() < 1e-3);
     }
 
     #[test]

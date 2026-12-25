@@ -842,12 +842,17 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     assert_eq!(row["recommended"]["formula"], "bend-integrated");
     assert_eq!(row["recommended"]["ln_kappa"], row["ln_kappa"]);
 
+    let text = text.replace("[50.0]", "[50.0, 60.0]");
     std::fs::write(&config, format!("bend_integral = false\n{text}")).expect("write config");
     let output = run("rate", &config, "json");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
     let row = &report["results"][0];
     assert_eq!(row["refusal"]["kind"], "morse-index");
     assert!(row["bend"].is_null() && row["ln_kappa"].is_null());
+    let near = &report["results"][1];
+    assert_eq!(near["recommended"]["formula"], "plain");
+    let warning = near["warning"].as_str().expect("warning");
+    assert!(warning.contains("bend_integral = false"), "{warning}");
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 

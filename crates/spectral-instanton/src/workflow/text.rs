@@ -37,7 +37,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     if estimates {
         table[0].push("error of the formula".to_string());
     }
-    let mut refusals = Vec::new();
+    let mut notes = Vec::new();
     for row in &report.results {
         let mut cells = vec![row.temperature_k.to_string()];
         match crossover::best(row) {
@@ -48,8 +48,11 @@ pub(super) fn render(report: &WorkflowReport) -> String {
             None => {
                 cells.push("refused".to_string());
                 let reason = row.refusal.as_ref().map_or("", |item| &item.reason);
-                refusals.push(format!("{} K refused: {reason}", row.temperature_k));
+                notes.push(format!("{} K refused: {reason}", row.temperature_k));
             }
+        }
+        if let Some(warning) = &row.warning {
+            notes.push(format!("{} K warning: {warning}", row.temperature_k));
         }
         if constants.is_some() {
             let k = row.rate_constant.as_ref();
@@ -79,8 +82,8 @@ pub(super) fn render(report: &WorkflowReport) -> String {
             .collect();
         line(&mut out, padded.join("   ").trim_end());
     }
-    for refusal in &refusals {
-        line(&mut out, refusal);
+    for note in &notes {
+        line(&mut out, note);
     }
 
     let Some(constants) = constants else {

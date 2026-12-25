@@ -81,6 +81,12 @@ jobs:
           --lib --test prefactor_tail_mesh --test parity --
           orbit_response:: hill orbit:: galerkin:: cbe:: doublewell::
           cbe_kappa_matches_python
+      # No filter here: every test in these files runs.
+      - name: Test the rates and the products with the surface
+        run: >-
+          cargo test --release --locked --no-fail-fast --features cbe-surface
+          --test siam_pc --test fairgrieve_jepson_cbe --test dense_hessian
+          --test resurgence_cells --test factorized
 
   # No other job compiles the programs and the modules behind `gpridge`. Their
   # tests that call the gpridge library stay ignored, because it is a separate
@@ -93,10 +99,10 @@ jobs:
         working-directory: crates/spectral-instanton
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install LAPACK, BLAS and CMake
+      - name: Install LAPACK, BLAS, CMake, Python and gfortran
         run: |
           sudo apt-get update
-          sudo apt-get install -y liblapack-dev libopenblas-dev cmake
+          sudo apt-get install -y liblapack-dev libopenblas-dev cmake python3 gfortran
       - name: Install Rust 1.89.0
         run: |
           rustup toolchain install 1.89.0 --profile minimal
@@ -110,9 +116,11 @@ jobs:
         run: >-
           cargo test --release --locked --no-fail-fast --features con,gpridge
           --lib -- gpridge gp_local::
+      # si-gpridge-cpmd needs gpridge, so its tests on the H + CH4 surface run here.
       - name: Test the programs and the examples with gpridge
         run: >-
-          cargo test --release --locked --no-fail-fast --features con,gpridge
+          cargo test --release --locked --no-fail-fast
+          --features con,gpridge,cbe-surface
           --bins --examples --test nq_max_cli --test ta_h
 
   lint:

@@ -307,9 +307,10 @@ fn run_at(
         &mut report,
         |_| {
             calls += 1;
-            // One call before the rows and one after each.
+            // One call before the rows, and two for each: after its rate and
+            // after the estimate of the step error.
             SurfaceSnapshot {
-                failure: (fail && calls > 3).then(|| "the engine stopped".to_string()),
+                failure: (fail && calls > 5).then(|| "the engine stopped".to_string()),
                 ..SurfaceSnapshot::default()
             }
         },
@@ -353,7 +354,7 @@ fn every_returned_row_has_the_constant_of_its_own_ln_kappa() {
     two_formulas.results[1].formula = Some(super::super::RateFormula::BendIntegrated);
     let text = super::super::render(&two_formulas, OutputFormat::Text).unwrap();
     let endings: Vec<&str> = (text.lines().skip(3).take(3))
-        .filter_map(|line| line.split("   ").last())
+        .filter_map(|line| line.split_whitespace().last())
         .collect();
     assert_eq!(
         endings,

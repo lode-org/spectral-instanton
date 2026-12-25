@@ -18,6 +18,14 @@ use crate::{
     KB_DEFAULT,
 };
 
+mod rate_constant;
+mod text;
+
+pub use rate_constant::{
+    RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
+    RowRateConstants, SpeciesSummary,
+};
+
 const HVP_STEP_BOHR: f64 = 5.0e-3;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -46,6 +54,7 @@ pub enum KbConvention {
 pub enum OutputFormat {
     Json,
     Csv,
+    Text,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -70,6 +79,9 @@ pub struct WorkflowConfig {
     pub kb_convention: KbConvention,
     #[serde(default)]
     pub output: Option<OutputConfig>,
+    /// Reactants of an absolute rate constant.
+    #[serde(default)]
+    pub rate_constant: Option<RateConstantConfig>,
 }
 
 fn schema_version() -> u32 {
@@ -161,6 +173,8 @@ pub struct WorkflowReport {
     pub geometry: Option<String>,
     pub provenance: Provenance,
     pub results: Vec<RateRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_constant: Option<RateConstantReport>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -182,6 +196,8 @@ pub struct RateRecord {
     pub orbit: OrbitSummary,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_constant: Option<RowRateConstants>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -284,6 +300,9 @@ impl WorkflowConfig {
             resolve_path(base, capi);
             resolve_path(base, saddle_hessian);
         }
+        if let Some(settings) = &mut config.rate_constant {
+            settings.resolve_paths(base);
+        }
         if let Some(output) = &mut config.output {
             if let Some(path) = &mut output.path {
                 if path != Path::new("-") {
@@ -347,6 +366,7 @@ pub fn execute(
             .map(|path| path.display().to_string()),
         provenance,
         results: Vec::new(),
+        rate_constant: None,
     };
     match &config.pes {
         PesConfig::Eckart {
@@ -401,6 +421,7 @@ pub fn execute(
                         },
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
+                        rate_constant: None,
                     },
                     Err(error) => refused(temperature, error, started),
                 };
@@ -528,6 +549,9 @@ fn effective_temperature(config: &WorkflowConfig, temperature: f64) -> f64 {
 }
 
 fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Result<(), SiError> {
+    if let Some(settings) = &config.rate_constant {
+        settings.validate(config, geometry)?;
+    }
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
     if analytic {
         if config.system.geometry.is_some()
@@ -570,7 +594,7 @@ fn validate_pes_dimension(
     Ok(())
 }
 
-fn run_generic<P: Pes>(
+fn run_generic<P: Pes + Send>(
     config: &WorkflowConfig,
     command: WorkflowCommand,
     geometry: &Geometry,
@@ -596,7 +620,7 @@ struct SurfaceSnapshot {
     gp: Option<GpridgeStats>,
 }
 
-fn run_generic_monitored<P: Pes>(
+fn run_generic_monitored<P: Pes + Send>(
     config: &WorkflowConfig,
     command: WorkflowCommand,
     geometry: &Geometry,
@@ -654,6 +678,15 @@ fn run_generic_monitored<P: Pes>(
         report.results.push(record);
         previous = current;
     }
+    rate_constant::attach(
+        config,
+        command,
+        geometry,
+        saddle_energy,
+        pes,
+        report,
+        |pes| monitor(pes).failure,
+    );
 }
 
 fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after: &SurfaceSnapshot) {
@@ -715,6 +748,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         },
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
+        rate_constant: None,
     }
 }
 
@@ -732,6 +766,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
             reason: error.to_string(),
         }),
         wall_seconds: started.elapsed().as_secs_f64(),
+        rate_constant: None,
     }
 }
 
@@ -771,7 +806,10 @@ pub fn render(report: &WorkflowReport, format: OutputFormat) -> Result<String, S
                 })
                 .map_err(|error| SiError::runtime(format!("serialize JSON: {error}")))
         }
-        OutputFormat::Csv => render_csv(report),
+        OutputFormat::Csv => {
+            render_csv(report).and_then(|table| rate_constant::add_columns(report, table))
+        }
+        OutputFormat::Text => Ok(text::render(report)),
     }
 }
 
@@ -1562,6 +1600,7 @@ mod tests {
             orbit: OrbitSummary::default(),
             refusal: None,
             wall_seconds: 0.0,
+            rate_constant: None,
         };
         apply_surface_delta(&mut ok, &before, &after);
         assert_eq!(ok.evaluations.forces, 8);
@@ -1730,6 +1769,7 @@ mod tests {
             },
             refusal,
             wall_seconds: 0.0,
+            rate_constant: None,
         }
     }
 
@@ -1866,6 +1906,7 @@ mod tests {
                 thread_policy: "serial".to_string(),
             },
             results: vec![row],
+            rate_constant: None,
         }
     }
 

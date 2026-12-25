@@ -1,0 +1,1022 @@
+//! Absolute rate constants beside `ln κ`.
+//!
+//! `k_TST = (σ g‡/g_r) (2πβ)⁻¹ q‡/q_r e^{−β ΔV}` with harmonic vibrations and
+//! rigid classical rotors, and `k = κ k_TST` with the `ln_kappa` that the row
+//! returns, whichever formula is behind it. Two reactants give cm³/s and one
+//! gives 1/s.
+//!
+//! The reactants live on the surface of the saddle, with the same atoms. Two
+//! reactants are evaluated in one geometry, far apart, so a surface with a
+//! fixed number of atoms works and no energy of a separate calculation enters.
+
+use std::f64::consts::PI;
+use std::path::{Path, PathBuf};
+
+use maryada::{EnclosureOps, Interval, IntervalOps};
+use rgsafemath_core::{exact_sum_f64, gamma};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    effective_temperature, read_con, read_xyz, resolve_path, row_is_refused, Geometry,
+    WorkflowCommand, WorkflowConfig, WorkflowReport,
+};
+use crate::cartesian::canonical_minimum;
+use crate::cbe::{saddle_log_2sinh, saddle_modes};
+use crate::outward::{add_up, sub_down};
+use crate::spectral::{self, ExternalMotion};
+use crate::units::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM};
+use crate::{DirectionalProduct, Pes, PesDeriv, Phase, SiError, AMU, KB_DEFAULT};
+
+/// CODATA 2018.
+const ATOMIC_UNIT_OF_TIME_S: f64 = 2.418_884_326_585_7e-17;
+/// CODATA 2018.
+const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_20;
+const HARTREE_TO_KCAL_MOL: f64 = 627.509_474;
+
+/// Default of `separation_angstrom`.
+const SEPARATION: f64 = 20.0;
+/// Gradient norm at which L-BFGS hands over to Newton's method.
+const LBFGS_GRADIENT: f64 = 1.0e-5;
+/// Harmonic distance in hartree of a relaxed reactant from its minimum. The
+/// atoms are then some 1e-10 bohr from it, which no frequency shows.
+const MINIMUM_OFFSET: f64 = 1.0e-20;
+/// The same distance above which a reactant is refused. Noisy forces end the
+/// descent between the two.
+const LARGEST_OFFSET: f64 = 1.0e-10;
+const NEWTON_STEPS: usize = 12;
+/// A reactant with a smaller ratio of the principal moments is linear, and
+/// its atoms are put on the axis. The optimizer leaves them this close to it.
+const LINEAR_MOMENT_RATIO: f64 = 1.0e-6;
+
+const LEFT_OUT: [&str; 3] = [
+    "anharmonicity: the vibrations of the reactants and the saddle are harmonic",
+    "rotation-vibration coupling: every species rotates as a rigid classical body",
+    "the errors of the surface and of the instanton approximation: the error bars are numerical",
+];
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateConstantConfig {
+    /// Rotational symmetry number of the saddle.
+    pub saddle_symmetry_number: Option<f64>,
+    /// Electronic degeneracy of the saddle.
+    pub saddle_electronic_degeneracy: Option<f64>,
+    /// Closest approach of two reactants, 20 Å by default.
+    pub separation_angstrom: Option<f64>,
+    pub reactants: Vec<ReactantConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReactantConfig {
+    pub name: String,
+    /// Atoms of the saddle geometry, counted from zero.
+    pub atoms: Vec<usize>,
+    /// Geometry of these atoms, in this order. Without it the atoms start
+    /// where the saddle has them.
+    pub geometry: Option<PathBuf>,
+    pub symmetry_number: Option<f64>,
+    pub electronic_degeneracy: Option<f64>,
+}
+
+/// What the rate constants of every row have in common.
+#[derive(Clone, Debug, Serialize)]
+pub struct RateConstantReport {
+    pub unit: &'static str,
+    /// Its fields are absent when `refusal` says why there is no rate constant.
+    #[serde(flatten)]
+    pub reaction: Option<ReactionSummary>,
+    pub refusal: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ReactionSummary {
+    /// Saddle energy minus the energy of the reactants, without zero-point
+    /// energy.
+    pub barrier_hartree: f64,
+    pub barrier_kcal_mol: f64,
+    pub symmetry_factor: f64,
+    pub electronic_factor: f64,
+    pub saddle: SpeciesSummary,
+    pub reactants: Vec<SpeciesSummary>,
+    /// Inputs that the configuration did not give, with the value taken.
+    pub assumed: Vec<String>,
+    pub left_out: Vec<String>,
+    /// Surface calls for the saddle and the reactants, which the
+    /// `evaluations` of the rows leave out.
+    pub forces: u64,
+    pub hvps: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SpeciesSummary {
+    pub name: String,
+    pub atoms: Vec<usize>,
+    pub geometry: String,
+    pub symmetry_number: f64,
+    pub electronic_degeneracy: f64,
+    pub frequencies_cm1: Vec<f64>,
+    pub imaginary_frequency_cm1: Option<f64>,
+}
+
+const UNREPORTED_PRODUCTS: &str =
+    "the error of the vibrations: this surface reports no error of its Hessian products";
+
+/// The rate constants of one row.
+#[derive(Clone, Debug, Serialize)]
+pub struct RowRateConstants {
+    pub unit: &'static str,
+    pub harmonic_tst: RateConstant,
+    pub instanton: RateConstant,
+}
+
+/// `lower` and `upper` are `value e^{∓bar}`, rounded outward. A value below
+/// the range of the binary64 numbers is zero and `ln_value` still holds it.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct RateConstant {
+    pub value: f64,
+    pub lower: f64,
+    pub upper: f64,
+    pub ln_value: f64,
+    pub bar: f64,
+}
+
+impl RateConstant {
+    fn new(ln_value: f64, bar: f64) -> Result<Self, SiError> {
+        if !ln_value.is_finite() || !bar.is_finite() || bar < 0.0 {
+            return Err(SiError::runtime("a rate constant was not finite"));
+        }
+        let range = Interval::new(sub_down(ln_value, bar), add_up(ln_value, bar)).exp();
+        Ok(Self {
+            value: ln_value.exp(),
+            lower: range.inf(),
+            upper: range.sup(),
+            ln_value,
+            bar,
+        })
+    }
+}
+
+impl RateConstantConfig {
+    pub(super) fn resolve_paths(&mut self, base: &Path) {
+        for reactant in &mut self.reactants {
+            if let Some(path) = &mut reactant.geometry {
+                resolve_path(base, path);
+            }
+        }
+    }
+
+    fn unit(&self) -> &'static str {
+        if self.reactants.len() == 2 {
+            "cm3/s"
+        } else {
+            "1/s"
+        }
+    }
+
+    pub(super) fn validate(
+        &self,
+        config: &WorkflowConfig,
+        geometry: Option<&Geometry>,
+    ) -> Result<(), SiError> {
+        let geometry =
+            match (config.pes.kind(), geometry) {
+                ("eckart" | "proton", _) | (_, None) => {
+                    return Err(SiError::value(
+                        "rate_constant needs a molecule with a system.geometry: the analytic models have no \
+                     reactants",
+                    ))
+                }
+                ("gpridge", _) => return Err(SiError::value(
+                    "rate_constant is not available with gpridge: its curvature is fitted near \
+                     the orbit and not at the reactants",
+                )),
+                (_, Some(geometry)) => geometry,
+            };
+        if !config.system.molecule {
+            return Err(SiError::value(
+                "rate_constant needs a free molecule: set system.molecule = true",
+            ));
+        }
+        if !matches!(self.reactants.len(), 1 | 2) {
+            return Err(SiError::value(format!(
+                "rate_constant needs one or two reactants, not {}",
+                self.reactants.len()
+            )));
+        }
+        let atoms = geometry.symbols.len();
+        let mut listed: Vec<usize> = self
+            .reactants
+            .iter()
+            .flat_map(|reactant| reactant.atoms.iter().copied())
+            .collect();
+        listed.sort_unstable();
+        if self
+            .reactants
+            .iter()
+            .any(|reactant| reactant.atoms.is_empty())
+            || !listed.iter().copied().eq(0..atoms)
+        {
+            return Err(SiError::value(format!(
+                "the reactants must share out the atoms 0 to {} of the saddle, each of them once",
+                atoms - 1
+            )));
+        }
+        if self.reactants.len() == 1 && self.reactants[0].geometry.is_none() {
+            return Err(SiError::value(
+                "the reactant of a unimolecular reaction needs a geometry: the saddle does not say \
+                 on which side of it the reactant is",
+            ));
+        }
+        if let Some(separation) = self.separation_angstrom {
+            if !(separation.is_finite() && separation > 0.0) {
+                return Err(SiError::value(
+                    "rate_constant.separation_angstrom must be a positive number of angstrom",
+                ));
+            }
+        }
+        self.factors().map(|_| ())
+    }
+
+    /// Symmetry numbers and electronic degeneracies, saddle first, and what
+    /// was assumed about them.
+    fn factors(&self) -> Result<Factors, SiError> {
+        let mut assumed = Vec::new();
+        let symmetry: Vec<_> = std::iter::once(("the saddle", self.saddle_symmetry_number, false))
+            .chain(self.reactants.iter().map(|reactant| {
+                (
+                    reactant.name.as_str(),
+                    reactant.symmetry_number,
+                    reactant.atoms.len() == 1,
+                )
+            }))
+            .collect();
+        if let Some((name, ..)) = symmetry
+            .iter()
+            .find(|(_, value, atom)| *atom && value.is_some_and(|value| value != 1.0))
+        {
+            return Err(SiError::value(format!(
+                "{name} is an atom, so its symmetry_number is 1"
+            )));
+        }
+        let molecules: Vec<_> = symmetry
+            .iter()
+            .filter(|(_, _, atom)| !atom)
+            .map(|(name, value, _)| (*name, *value))
+            .collect();
+        if all_or_none("symmetry_number", &molecules)? {
+            assumed.push(
+                "symmetry_number = 1 for every molecule and the saddle, which leaves out the \
+                 number of equivalent paths"
+                    .to_string(),
+            );
+        }
+        let electronic: Vec<_> = std::iter::once(("the saddle", self.saddle_electronic_degeneracy))
+            .chain(
+                self.reactants
+                    .iter()
+                    .map(|reactant| (reactant.name.as_str(), reactant.electronic_degeneracy)),
+            )
+            .collect();
+        if all_or_none("electronic_degeneracy", &electronic)? {
+            assumed.push("electronic_degeneracy = 1 for every reactant and the saddle".to_string());
+        }
+        Ok(Factors {
+            symmetry: symmetry
+                .iter()
+                .map(|(_, value, _)| value.unwrap_or(1.0))
+                .collect(),
+            electronic: electronic
+                .iter()
+                .map(|(_, value)| value.unwrap_or(1.0))
+                .collect(),
+            assumed,
+        })
+    }
+}
+
+struct Factors {
+    symmetry: Vec<f64>,
+    electronic: Vec<f64>,
+    assumed: Vec<String>,
+}
+
+/// `true` when none is given. Only the ratio of these numbers enters the
+/// rate, so a default for some of them beside given ones would be a silent
+/// error.
+fn all_or_none(key: &str, values: &[(&str, Option<f64>)]) -> Result<bool, SiError> {
+    if let Some((name, _)) = values
+        .iter()
+        .find(|(_, value)| value.is_some_and(|value| !value.is_finite() || value <= 0.0))
+    {
+        return Err(SiError::value(format!(
+            "the {key} of {name} must be positive"
+        )));
+    }
+    let missing: Vec<&str> = values
+        .iter()
+        .filter(|(_, value)| value.is_none())
+        .map(|(name, _)| *name)
+        .collect();
+    if missing.is_empty() || missing.len() == values.len() {
+        return Ok(!missing.is_empty());
+    }
+    Err(SiError::value(format!(
+        "give the {key} of every reactant and of the saddle, or of none: it is missing for {}",
+        missing.join(" and ")
+    )))
+}
+
+/// Put the rate constants of `[rate_constant]` into the report.
+///
+/// `failure` names a failed surface call, which some surfaces answer with
+/// zeros.
+pub(super) fn attach<P: Pes + Send>(
+    config: &WorkflowConfig,
+    command: WorkflowCommand,
+    geometry: &Geometry,
+    saddle_energy: f64,
+    pes: &mut P,
+    report: &mut WorkflowReport,
+    failure: impl FnOnce(&mut P) -> Option<String>,
+) {
+    let Some(settings) = config.rate_constant.as_ref() else {
+        return;
+    };
+    let returned = |row: &super::RateRecord| {
+        row.ln_kappa
+            .filter(|_| !row_is_refused(row.status, row.refusal.is_some()))
+    };
+    if command == WorkflowCommand::Orbit || !report.results.iter().any(|r| returned(r).is_some()) {
+        return;
+    }
+    let unit = settings.unit();
+    let mut solved = Reaction::solve(settings, geometry, saddle_energy, pes);
+    if let Some(reason) = failure(pes) {
+        solved = Err(SiError::runtime(reason));
+    }
+    let constants = solved.and_then(|reaction| {
+        let rows = report
+            .results
+            .iter()
+            .map(|row| {
+                let Some(ln_kappa) = returned(row) else {
+                    return Ok(None);
+                };
+                let bar = row.stopping_bar.total.ok_or_else(|| {
+                    SiError::runtime("a row returned ln kappa without an error bar")
+                })?;
+                let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+                reaction.rate_constants(unit, beta, ln_kappa, bar).map(Some)
+            })
+            .collect::<Result<Vec<_>, SiError>>()?;
+        Ok((reaction.summary, rows))
+    });
+    let (reaction, refusal) = match constants {
+        Ok((summary, rows)) => {
+            for (row, constants) in report.results.iter_mut().zip(rows) {
+                row.rate_constant = constants;
+            }
+            (Some(summary), None)
+        }
+        Err(error) => (None, Some(error.to_string())),
+    };
+    report.rate_constant = Some(RateConstantReport {
+        unit,
+        reaction,
+        refusal,
+    });
+}
+
+/// One geometry with its harmonic vibrations.
+struct Body {
+    /// Bohr.
+    x: Vec<f64>,
+    masses: Vec<f64>,
+    /// Mass-weighted curvatures of the vibrations. Empty for an atom.
+    curvatures: Vec<f64>,
+    linear: bool,
+    /// `½ gᵀ|H|⁻¹g`, the harmonic distance in energy from the stationary point.
+    offset: f64,
+    /// Bound of the error of each curvature, where the surface reports the
+    /// error of its Hessian products.
+    curvature_error: Option<f64>,
+}
+
+impl Body {
+    fn atoms(&self) -> usize {
+        self.x.len() / 3
+    }
+
+    fn mass(&self) -> f64 {
+        self.masses.iter().step_by(3).sum()
+    }
+
+    /// Change of `Σ ln 2 sinh(βω/2)` within `curvature_error`.
+    fn vibration_bar(&self, beta: f64) -> Result<f64, SiError> {
+        let error = self.curvature_error.unwrap_or(0.0);
+        let mut bar = 0.0;
+        for curvature in self.curvatures.iter().filter(|value| **value > 0.0) {
+            let frequency = (curvature - error).sqrt();
+            if frequency.is_nan() || frequency <= 0.0 {
+                return Err(SiError::runtime(
+                    "a vibration is as soft as the error of its curvature",
+                ));
+            }
+            // The slope falls with the curvature, so its value at the lower
+            // end bounds it.
+            bar += error * beta / (4.0 * frequency * (0.5 * beta * frequency).tanh());
+        }
+        Ok(bar)
+    }
+
+    /// `ln` of the rotational partition function without the symmetry number.
+    fn log_rotation(&self, beta: f64) -> Result<f64, SiError> {
+        if self.atoms() == 1 {
+            return Ok(0.0);
+        }
+        let moments = spectral::principal_inertia(&self.x, &self.masses)?.moments;
+        let log_axis = |moment: f64| (2.0 * moment / beta).ln();
+        let value = if self.linear {
+            log_axis(moments.iter().copied().fold(0.0, f64::max))
+        } else {
+            0.5 * (PI.ln() + moments.iter().map(|moment| log_axis(*moment)).sum::<f64>())
+        };
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err(SiError::runtime("a moment of inertia is not positive"))
+        }
+    }
+
+    fn summary(&self, name: &str, atoms: &[usize], geometry: String) -> SpeciesSummary {
+        let mut frequencies: Vec<f64> = self
+            .curvatures
+            .iter()
+            .filter(|curvature| **curvature > 0.0)
+            .map(|curvature| curvature.sqrt() * HARTREE_TO_WAVENUMBER)
+            .collect();
+        frequencies.sort_by(f64::total_cmp);
+        SpeciesSummary {
+            name: name.to_string(),
+            atoms: atoms.to_vec(),
+            geometry,
+            symmetry_number: 1.0,
+            electronic_degeneracy: 1.0,
+            frequencies_cm1: frequencies,
+            imaginary_frequency_cm1: self
+                .curvatures
+                .iter()
+                .find(|curvature| **curvature < 0.0)
+                .map(|curvature| (-curvature).sqrt() * HARTREE_TO_WAVENUMBER),
+        }
+    }
+}
+
+struct Reaction {
+    summary: ReactionSummary,
+    saddle: Body,
+    reactants: Vec<Body>,
+    /// Change of the energy of two reactants when their distance is doubled.
+    interaction: f64,
+    /// Magnitude of the energies whose difference is the barrier.
+    energy_scale: f64,
+}
+
+impl Reaction {
+    fn solve<P: Pes + Send>(
+        settings: &RateConstantConfig,
+        geometry: &Geometry,
+        saddle_energy: f64,
+        pes: &mut P,
+    ) -> Result<Self, SiError> {
+        pes.set_phase(Phase::Saddle);
+        let factors = settings.factors()?;
+        let x_ts = &geometry.coordinates_bohr;
+        let everything: Vec<usize> = (0..geometry.symbols.len()).collect();
+        let mut seeds = Vec::with_capacity(settings.reactants.len());
+        for reactant in &settings.reactants {
+            seeds.push(seed(reactant, geometry)?);
+        }
+        let mut full = vec![0.0; x_ts.len()];
+        let shift = place(settings, geometry, &seeds, &mut full)?;
+
+        let mut calls = Calls::default();
+        let mut whole = Part::new(pes, x_ts, &everything, &mut calls);
+        let (saddle, _) = harmonic(&mut whole, x_ts, &geometry.masses_au)?;
+        let unstable = saddle.curvatures.iter().filter(|c| **c < 0.0).count();
+        if unstable != 1 {
+            return Err(SiError::index(1, unstable));
+        }
+
+        let mut reactants = Vec::with_capacity(seeds.len());
+        for (reactant, seed) in settings.reactants.iter().zip(&seeds) {
+            let start = take(&full, &reactant.atoms);
+            let mut part = Part::new(pes, &full, &reactant.atoms, &mut calls);
+            let body = relax(&mut part, &start, &seed.masses)
+                .map_err(|error| SiError::runtime(format!("{}: {error}", reactant.name)))?;
+            put(&mut full, &reactant.atoms, &body.x);
+            reactants.push(body);
+        }
+        let mut whole = Part::new(pes, &full, &everything, &mut calls);
+        let energy = whole.point(&full)?.0;
+        let interaction = if let Some(shift) = shift {
+            let atoms = &settings.reactants[1].atoms;
+            let mut apart = full.clone();
+            let moved: Vec<f64> = reactants[1]
+                .x
+                .iter()
+                .enumerate()
+                .map(|(i, value)| value + shift[i % 3])
+                .collect();
+            put(&mut apart, atoms, &moved);
+            (whole.point(&apart)?.0 - energy).abs()
+        } else {
+            0.0
+        };
+
+        let mut left_out = LEFT_OUT.map(str::to_string).to_vec();
+        if std::iter::once(&saddle)
+            .chain(&reactants)
+            .any(|body| body.curvature_error.is_none())
+        {
+            left_out.push(UNREPORTED_PRODUCTS.to_string());
+        }
+        let barrier = saddle_energy - energy;
+        let mut summary = ReactionSummary {
+            barrier_hartree: barrier,
+            barrier_kcal_mol: barrier * HARTREE_TO_KCAL_MOL,
+            symmetry_factor: factors.symmetry[1..].iter().product::<f64>() / factors.symmetry[0],
+            electronic_factor: factors.electronic[0]
+                / factors.electronic[1..].iter().product::<f64>(),
+            saddle: saddle.summary("saddle", &everything, "system.geometry".to_string()),
+            reactants: settings
+                .reactants
+                .iter()
+                .zip(&reactants)
+                .map(|(reactant, body)| {
+                    let from = geometry_name(reactant.geometry.as_deref());
+                    body.summary(&reactant.name, &reactant.atoms, from)
+                })
+                .collect(),
+            assumed: factors.assumed,
+            left_out,
+            forces: calls.forces,
+            hvps: calls.hvps,
+        };
+        for (i, species) in std::iter::once(&mut summary.saddle)
+            .chain(&mut summary.reactants)
+            .enumerate()
+        {
+            species.symmetry_number = factors.symmetry[i];
+            species.electronic_degeneracy = factors.electronic[i];
+        }
+        Ok(Self {
+            summary,
+            saddle,
+            reactants,
+            interaction,
+            energy_scale: saddle_energy.abs() + energy.abs(),
+        })
+    }
+
+    fn rate_constants(
+        &self,
+        unit: &'static str,
+        beta: f64,
+        ln_kappa: f64,
+        kappa_bar: f64,
+    ) -> Result<RowRateConstants, SiError> {
+        let mut terms = vec![
+            self.summary.symmetry_factor.ln(),
+            self.summary.electronic_factor.ln(),
+            -(2.0 * PI * beta).ln(),
+            -beta * self.summary.barrier_hartree,
+            -saddle_log_2sinh(&self.saddle.curvatures, beta)?,
+            self.saddle.log_rotation(beta)?,
+            -ATOMIC_UNIT_OF_TIME_S.ln(),
+        ];
+        for body in &self.reactants {
+            for curvature in &body.curvatures {
+                terms.push(spectral::log_two_sinh(0.5 * beta * curvature.sqrt())?);
+            }
+            terms.push(-body.log_rotation(beta)?);
+        }
+        if let [first, second] = self.reactants.as_slice() {
+            let reduced = first.mass() * second.mass() / (first.mass() + second.mass());
+            terms.push(1.5 * (2.0 * PI * beta / reduced).ln());
+            terms.push(3.0 * (BOHR_TO_ANGSTROM * 1.0e-8).ln());
+        }
+        let ln_tst = exact_sum_f64(&terms);
+        let magnitude: f64 = terms.iter().map(|term| term.abs()).sum();
+        // The terms take far fewer than 64 rounded operations each.
+        let rounding = gamma(64) * magnitude + gamma(4) * beta * self.energy_scale;
+        // Twice the change on doubling the distance covers what remains
+        // beyond it for any interaction that falls off as 1/R or faster.
+        let mut vibrations = 0.0;
+        for body in &self.reactants {
+            vibrations += body.vibration_bar(beta)?;
+        }
+        let reactants = exact_sum_f64(&[
+            rounding,
+            vibrations,
+            2.0 * beta * self.interaction,
+            beta * self.reactants.iter().map(|body| body.offset).sum::<f64>(),
+        ]);
+        // The energy, the vibrations and the rotation of the saddle cancel
+        // between κ and the harmonic rate, so their errors are in the latter only.
+        let saddle = beta * self.saddle.offset + self.saddle.vibration_bar(beta)?;
+        let tst_bar = add_up(reactants, saddle);
+        Ok(RowRateConstants {
+            unit,
+            harmonic_tst: RateConstant::new(ln_tst, tst_bar)?,
+            instanton: RateConstant::new(ln_tst + ln_kappa, add_up(reactants, kappa_bar))?,
+        })
+    }
+}
+
+fn geometry_name(path: Option<&Path>) -> String {
+    path.map_or_else(
+        || "cut from the saddle and relaxed".to_string(),
+        |path| format!("{} and relaxed", path.display()),
+    )
+}
+
+#[derive(Default)]
+struct Calls {
+    forces: u64,
+    hvps: u64,
+}
+
+/// Some atoms of a geometry, with the others held where they are.
+struct Part<'a, P> {
+    pes: &'a mut P,
+    full: Vec<f64>,
+    atoms: &'a [usize],
+    calls: &'a mut Calls,
+}
+
+impl<'a, P: Pes> Part<'a, P> {
+    fn new(pes: &'a mut P, full: &[f64], atoms: &'a [usize], calls: &'a mut Calls) -> Self {
+        Self {
+            pes,
+            full: full.to_vec(),
+            atoms,
+            calls,
+        }
+    }
+
+    fn embed(&self, x: &[f64]) -> Vec<f64> {
+        let mut full = self.full.clone();
+        put(&mut full, self.atoms, x);
+        full
+    }
+
+    fn direction(&self, v: &[f64]) -> Vec<f64> {
+        let mut full = vec![0.0; self.full.len()];
+        put(&mut full, self.atoms, v);
+        full
+    }
+
+    fn point(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        let point = self.evaluate(x, 1, x.len(), 1);
+        match (point.energy.first(), point.gradient) {
+            (Some(energy), Some(gradient))
+                if energy.is_finite()
+                    && gradient.len() == x.len()
+                    && gradient.iter().all(|value| value.is_finite()) =>
+            {
+                Ok((*energy, gradient))
+            }
+            _ => Err(SiError::runtime(
+                "the surface returned no finite energy and gradient",
+            )),
+        }
+    }
+}
+
+impl<P: Pes> Pes for Part<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        let full: Vec<f64> = xs.chunks(n_dof).flat_map(|x| self.embed(x)).collect();
+        self.calls.forces += n_geom as u64;
+        let width = self.full.len();
+        let point = self.pes.evaluate(&full, n_geom, width, deriv.min(1));
+        PesDeriv {
+            energy: point.energy,
+            gradient: point.gradient.map(|gradient| {
+                gradient
+                    .chunks(width)
+                    .flat_map(|row| take(row, self.atoms))
+                    .collect()
+            }),
+            hessian: None,
+        }
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.calls.hvps += 1;
+        let product = self.pes.product(&self.embed(x), &self.direction(v))?;
+        Ok(take(&product, self.atoms))
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        self.calls.hvps += 1;
+        let jet = self.pes.directional(&self.embed(x), &self.direction(v))?;
+        Ok(DirectionalProduct {
+            value: take(&jet.value, self.atoms),
+            cubic: take(&jet.cubic, self.atoms),
+            quartic: take(&jet.quartic, self.atoms),
+            ..jet
+        })
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        self.pes.has_directional_second_derivative()
+    }
+}
+
+fn take(full: &[f64], atoms: &[usize]) -> Vec<f64> {
+    atoms
+        .iter()
+        .flat_map(|atom| full[3 * atom..3 * atom + 3].iter().copied())
+        .collect()
+}
+
+fn put(full: &mut [f64], atoms: &[usize], x: &[f64]) {
+    for (atom, block) in atoms.iter().zip(x.chunks(3)) {
+        full[3 * atom..3 * atom + 3].copy_from_slice(block);
+    }
+}
+
+/// A reactant before it is relaxed, about its centre of mass.
+struct Seed {
+    x: Vec<f64>,
+    masses: Vec<f64>,
+    radius: f64,
+}
+
+fn centre(x: &[f64], masses: &[f64]) -> [f64; 3] {
+    let total: f64 = masses.iter().step_by(3).sum();
+    let mut centre = [0.0; 3];
+    for (i, (value, mass)) in x.iter().zip(masses).enumerate() {
+        centre[i % 3] += value * mass / total;
+    }
+    centre
+}
+
+fn seed(reactant: &ReactantConfig, saddle: &Geometry) -> Result<Seed, SiError> {
+    let masses = take(&saddle.masses_au, &reactant.atoms);
+    let mut x = match &reactant.geometry {
+        None => take(&saddle.coordinates_bohr, &reactant.atoms),
+        Some(path) => {
+            let given = if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("con"))
+            {
+                read_con(path)?
+            } else {
+                let amu: Vec<f64> = masses.iter().step_by(3).map(|mass| mass / AMU).collect();
+                read_xyz(path, Some(&amu))?
+            };
+            let symbols = reactant.atoms.iter().map(|atom| &saddle.symbols[*atom]);
+            let same_masses = given.masses_au.len() == masses.len()
+                && (given.masses_au.iter().zip(&masses))
+                    .all(|(given, mass)| (given - mass).abs() <= 1.0e-6 * mass);
+            if !given.symbols.iter().eq(symbols) || !same_masses {
+                return Err(SiError::value(format!(
+                    "{}: the atoms of {} must have the elements and the masses that the saddle \
+                     lists for them, in the same order",
+                    path.display(),
+                    reactant.name
+                )));
+            }
+            given.coordinates_bohr
+        }
+    };
+    let origin = centre(&x, &masses);
+    let mut radius = 0.0_f64;
+    for block in x.chunks_mut(3) {
+        for (value, shift) in block.iter_mut().zip(origin) {
+            *value -= shift;
+        }
+        radius = radius.max(block.iter().map(|value| value * value).sum::<f64>().sqrt());
+    }
+    Ok(Seed { x, masses, radius })
+}
+
+/// Write the seeds into `full`. Two of them are set apart along the line
+/// between their centres at the saddle, and the shift that doubles the
+/// distance is returned.
+fn place(
+    settings: &RateConstantConfig,
+    saddle: &Geometry,
+    seeds: &[Seed],
+    full: &mut [f64],
+) -> Result<Option<[f64; 3]>, SiError> {
+    put(full, &settings.reactants[0].atoms, &seeds[0].x);
+    if seeds.len() == 1 {
+        return Ok(None);
+    }
+    let gap = settings.separation_angstrom.unwrap_or(SEPARATION) * ANGSTROM_TO_BOHR;
+    let distance = gap + seeds[0].radius + seeds[1].radius;
+    let farthest = 2.0 * distance + seeds[0].radius + seeds[1].radius;
+    for edge in saddle.cell_angstrom.chunks(3) {
+        let length = edge.iter().map(|value| value * value).sum::<f64>().sqrt() * ANGSTROM_TO_BOHR;
+        if length > 0.0 && length < farthest + gap {
+            return Err(SiError::value(format!(
+                "the box of the saddle geometry is too small to set the reactants apart: it needs \
+                 edges of {:.1} angstrom, or a smaller rate_constant.separation_angstrom",
+                (farthest + gap) * BOHR_TO_ANGSTROM
+            )));
+        }
+    }
+    let [from, to] = [0, 1].map(|i| {
+        let atoms = &settings.reactants[i].atoms;
+        centre(&take(&saddle.coordinates_bohr, atoms), &seeds[i].masses)
+    });
+    let mut shift = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let length = shift.iter().map(|value| value * value).sum::<f64>().sqrt();
+    if length > 1.0e-3 {
+        shift = shift.map(|value| value * distance / length);
+    } else {
+        shift = [distance, 0.0, 0.0];
+    }
+    let moved: Vec<f64> = seeds[1]
+        .x
+        .iter()
+        .enumerate()
+        .map(|(i, value)| value + shift[i % 3])
+        .collect();
+    put(full, &settings.reactants[1].atoms, &moved);
+    Ok(Some(shift))
+}
+
+/// Harmonic vibrations at `x`, and the Newton step to the stationary point.
+fn harmonic<P: Pes>(
+    part: &mut Part<'_, P>,
+    x: &[f64],
+    masses: &[f64],
+) -> Result<(Body, Vec<f64>), SiError> {
+    let linear = spectral::molecule_is_linear(x, masses)?;
+    let modes = saddle_modes(part, x, masses, ExternalMotion::Molecule { linear })?;
+    let gradient = part.point(x)?.1;
+    let mut step = vec![0.0; x.len()];
+    let mut offset = 0.0;
+    for (curvature, mode) in modes.values.iter().zip(&modes.vectors) {
+        let slope: f64 = (mode.iter().zip(&gradient).zip(masses))
+            .map(|((component, slope), mass)| component * slope / mass.sqrt())
+            .sum();
+        if slope != 0.0 {
+            offset += 0.5 * slope * slope / curvature.abs();
+        }
+        for ((moved, component), mass) in step.iter_mut().zip(mode).zip(masses) {
+            *moved -= component * slope / (curvature * mass.sqrt());
+        }
+    }
+    Ok((
+        Body {
+            x: x.to_vec(),
+            masses: masses.to_vec(),
+            curvatures: modes.values,
+            linear,
+            offset,
+            curvature_error: modes.enclosure,
+        },
+        step,
+    ))
+}
+
+/// The minimum of one reactant: L-BFGS from the seed, then Newton's method.
+fn relax<P: Pes + Send>(
+    part: &mut Part<'_, P>,
+    seed: &[f64],
+    masses: &[f64],
+) -> Result<Body, SiError> {
+    if seed.len() == 3 {
+        return Ok(Body {
+            x: seed.to_vec(),
+            masses: masses.to_vec(),
+            curvatures: Vec::new(),
+            linear: false,
+            offset: 0.0,
+            curvature_error: Some(0.0),
+        });
+    }
+    let mut x = canonical_minimum(part, seed, LBFGS_GRADIENT)?
+        .coords
+        .to_vec();
+    let mut best: Option<Body> = None;
+    for _ in 0..NEWTON_STEPS {
+        straighten(&mut x, masses)?;
+        let (body, step) = harmonic(part, &x, masses)?;
+        let scale = body.curvatures.iter().fold(0.0_f64, |a, c| a.max(c.abs()));
+        let floor = gamma(body.curvatures.len()) * scale;
+        if let Some(lowest) = body.curvatures.iter().find(|c| c.is_nan() || **c <= floor) {
+            return Err(SiError::runtime(format!(
+                "the relaxed geometry is not a minimum: it has a mode of {:.1}i cm^-1",
+                lowest.abs().sqrt() * HARTREE_TO_WAVENUMBER
+            )));
+        }
+        if !body.offset.is_finite() {
+            break;
+        }
+        // Rounding or the noise of the forces ends the descent.
+        if best.as_ref().is_some_and(|best| body.offset >= best.offset) {
+            break;
+        }
+        let done = body.offset <= MINIMUM_OFFSET;
+        best = Some(body);
+        if done {
+            break;
+        }
+        for (value, moved) in x.iter_mut().zip(&step) {
+            *value += moved;
+        }
+    }
+    best.filter(|body| body.offset <= LARGEST_OFFSET)
+        .ok_or_else(|| SiError::runtime("the geometry did not converge to a minimum"))
+}
+
+/// Put the atoms of an almost linear molecule on its axis, so that its bend
+/// is not taken for a rotation about that axis.
+fn straighten(x: &mut [f64], masses: &[f64]) -> Result<(), SiError> {
+    let inertia = spectral::principal_inertia(x, masses)?;
+    let smallest = (0..3)
+        .min_by(|a, b| inertia.moments[*a].total_cmp(&inertia.moments[*b]))
+        .unwrap_or(0);
+    let largest = inertia.moments.iter().copied().fold(0.0, f64::max);
+    if x.len() < 9 || inertia.moments[smallest] > LINEAR_MOMENT_RATIO * largest {
+        return Ok(());
+    }
+    let axis = inertia.axes[smallest];
+    let origin = centre(x, masses);
+    for block in x.chunks_mut(3) {
+        let along: f64 = (0..3).map(|i| (block[i] - origin[i]) * axis[i]).sum();
+        for i in 0..3 {
+            block[i] = origin[i] + along * axis[i];
+        }
+    }
+    Ok(())
+}
+
+/// Append the rate constants to the CSV form of the report.
+pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<String, SiError> {
+    let Some(constants) = report.rate_constant.as_ref() else {
+        return Ok(text);
+    };
+    let failed = |error: csv::Error| SiError::runtime(format!("rate-constant columns: {error}"));
+    let mut reader = csv::Reader::from_reader(text.as_bytes());
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    let mut header = reader.headers().map_err(failed)?.clone();
+    header.extend([
+        "rate_constant_unit",
+        "k_tst",
+        "k_tst_lower",
+        "k_tst_upper",
+        "ln_k_tst",
+        "ln_k_tst_bar",
+        "k_instanton",
+        "k_instanton_lower",
+        "k_instanton_upper",
+        "ln_k_instanton",
+        "ln_k_instanton_bar",
+        "barrier_hartree",
+        "symmetry_factor",
+        "electronic_factor",
+        "rate_constant_assumed",
+        "rate_constant_left_out",
+        "rate_constant_refusal",
+    ]);
+    writer.write_record(&header).map_err(failed)?;
+    for (record, row) in reader.records().zip(&report.results) {
+        let mut record = record.map_err(failed)?;
+        let number = |value: Option<f64>| super::optional(value);
+        record.push_field(constants.unit);
+        for of in [
+            |row: &RowRateConstants| row.harmonic_tst,
+            |row: &RowRateConstants| row.instanton,
+        ] {
+            let k = row.rate_constant.as_ref().map(of);
+            record.push_field(&number(k.map(|k| k.value)));
+            record.push_field(&number(k.map(|k| k.lower)));
+            record.push_field(&number(k.map(|k| k.upper)));
+            record.push_field(&number(k.map(|k| k.ln_value)));
+            record.push_field(&number(k.map(|k| k.bar)));
+        }
+        let reaction = constants.reaction.as_ref();
+        record.push_field(&number(reaction.map(|r| r.barrier_hartree)));
+        record.push_field(&number(reaction.map(|r| r.symmetry_factor)));
+        record.push_field(&number(reaction.map(|r| r.electronic_factor)));
+        record.push_field(&reaction.map_or(String::new(), |r| r.assumed.join("; ")));
+        record.push_field(&reaction.map_or(String::new(), |r| r.left_out.join("; ")));
+        record.push_field(constants.refusal.as_deref().unwrap_or_default());
+        writer.write_record(&record).map_err(failed)?;
+    }
+    let bytes = writer
+        .into_inner()
+        .map_err(|error| SiError::runtime(format!("rate-constant columns: {error}")))?;
+    String::from_utf8(bytes).map_err(|error| SiError::runtime(format!("CSV UTF-8: {error}")))
+}
+
+#[cfg(test)]
+mod tests;

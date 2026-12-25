@@ -1,7 +1,7 @@
 #+TITLE: Output reference
 #+OPTIONS: toc:nil num:nil
 
-A run writes one report. JSON is the full form; CSV flattens the same fields to one line per temperature. The schema is the =WorkflowReport= type in =crates/spectral-instanton/src/workflow.rs=.
+A run writes one report. JSON is the full form; CSV flattens the same fields to one line per temperature. The text form is a short table for reading, with fewer digits and without the diagnostics. The schema is the =WorkflowReport= type in =crates/spectral-instanton/src/workflow.rs=.
 
 * Exit status of the command
 | Status | Meaning                                                                     |
@@ -13,17 +13,18 @@ A run writes one report. JSON is the full form; CSV flattens the same fields to 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
 
 * Report
-| Field            | Type           | Meaning                                          |
-|------------------+----------------+--------------------------------------------------|
-| =schema_version= | integer        | =1=.                                             |
-| =command=        | string         | =rate=, =orbit= or =scan=.                       |
-| =system=         | string         | =system.name= from the configuration.            |
-| =strictness=     | string         | =production= or =certified=.                     |
-| =kb_convention=  | string         | =codata2018= or =pre_codata=.                    |
-| =pes=            | string         | The surface kind.                                |
-| =geometry=       | string or null | The resolved geometry path.                      |
-| =provenance=     | object         | See below.                                       |
-| =results=        | array          | One row per temperature, in the order evaluated. |
+| Field            | Type           | Meaning                                                                                                         |
+|------------------+----------------+-----------------------------------------------------------------------------------------------------------------|
+| =schema_version= | integer        | =1=.                                                                                                            |
+| =command=        | string         | =rate=, =orbit= or =scan=.                                                                                      |
+| =system=         | string         | =system.name= from the configuration.                                                                           |
+| =strictness=     | string         | =production= or =certified=.                                                                                    |
+| =kb_convention=  | string         | =codata2018= or =pre_codata=.                                                                                   |
+| =pes=            | string         | The surface kind.                                                                                               |
+| =geometry=       | string or null | The resolved geometry path.                                                                                     |
+| =provenance=     | object         | See below.                                                                                                      |
+| =results=        | array          | One row per temperature, in the order evaluated.                                                                |
+| =rate_constant=  | object         | See below. Only with =[rate_constant]= in the configuration, for a =rate= or =scan= with at least one =ok= row. |
 
 ** =provenance=
 | Field           | Meaning                                                                                          |
@@ -45,6 +46,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =orbit=         | object         | Orbit diagnostics.                              |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
+| =rate_constant= | object         | The rate constants of this row. See below.      |
 
 ** =stopping_bar=
 All in units of =ln κ=. Each is null on a refused row.
@@ -101,6 +103,33 @@ On a refused row each of these fields is null.
 | =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =numerical-refusal=. |
 | =reason= | The message of the underlying error.                                                                                                                         |
 
+* Rate constants
+Each =ok= row has a =rate_constant= with =unit= (=cm3/s= or =1/s=), =harmonic_tst= and =instanton=. The instanton rate constant is the harmonic one times =exp(ln_kappa)= of the same row. Both have these fields:
+
+| Field            | Meaning                                                                                                                |
+|------------------+------------------------------------------------------------------------------------------------------------------------|
+| =value=          | The rate constant. Zero when it is below the range of the floating-point numbers.                                      |
+| =lower=, =upper= | =value= times =exp(∓bar)=, rounded outward.                                                                            |
+| =ln_value=       | Its natural logarithm.                                                                                                 |
+| =bar=            | Error bar of =ln_value=. For the instanton rate it is =stopping_bar.total= plus the numerical errors of the reactants. |
+
+The bar is numerical. It holds the distance of the reactants from their minima, twice the change of their energy when =separation_angstrom= is doubled, the rounding, and the error of the frequencies when the surface reports the error of its Hessian products. The errors of the surface, of the harmonic vibrations and of the instanton approximation are not in it.
+
+The =rate_constant= of the report has what the rows share:
+
+| Field                                  | Meaning                                                                                              |
+|----------------------------------------+------------------------------------------------------------------------------------------------------|
+| =unit=                                 | =cm3/s= or =1/s=.                                                                                    |
+| =barrier_hartree=, =barrier_kcal_mol=  | The saddle energy minus the energy of the reactants, without zero-point energy.                      |
+| =symmetry_factor=, =electronic_factor= | The two factors of the rate from the symmetry numbers and the degeneracies.                          |
+| =saddle=, =reactants=                  | Name, atoms, origin of the geometry, symmetry number, degeneracy and frequencies in cm⁻¹.            |
+| =assumed=                              | The symmetry numbers and degeneracies that the configuration does not give.                          |
+| =left_out=                             | What the rate constants do not contain.                                                              |
+| =forces=, =hvps=                       | Surface calls for the saddle and the reactants. The =evaluations= of the rows do not count them.     |
+| =refusal=                              | Null, or the reason why there are no rate constants. The other fields except =unit= are then absent. |
+
+A refusal here does not change =ln_kappa=, the row's =status= or the exit status.
+
 * CSV columns
 In order:
 
@@ -112,6 +141,16 @@ action, log_determinant, phase, rotation, stable_modes, cosines,
 gp_true_energy_calls, gp_true_gradient_calls, gp_true_hessian_calls,
 gp_hessians, gp_predictions, gp_fits, gp_observations,
 refusal_kind, refusal_reason, git_sha, blas
+#+end_src
+
+With =[rate_constant]= these follow:
+
+#+begin_src text
+rate_constant_unit,
+k_tst, k_tst_lower, k_tst_upper, ln_k_tst, ln_k_tst_bar,
+k_instanton, k_instanton_lower, k_instanton_upper, ln_k_instanton, ln_k_instanton_bar,
+barrier_hartree, symmetry_factor, electronic_factor,
+rate_constant_assumed, rate_constant_left_out, rate_constant_refusal
 #+end_src
 
 Null values are empty cells. Computed floating-point values are written in scientific notation with 18 significant digits.

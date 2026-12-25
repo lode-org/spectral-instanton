@@ -16,6 +16,11 @@ It does not include:
 - the model error of a Gaussian-process surrogate;
 - the error of the semiclassical approximation itself.
 
+* What an absolute rate constant leaves out
+The rate constants of =[rate_constant]= take the vibrations of the reactants and of the saddle as harmonic, and every species as a rigid classical rotor. They have no anharmonicity and no rotation-vibration coupling. A classical rotor is a poor model of H_2 at low temperature. The symmetry numbers and electronic degeneracies are inputs, and no check finds a wrong one.
+
+The saddle geometry is taken as given: how far it is from the stationary point of the surface changes both rate constants, and only the second-order part of this is in the bar of the harmonic one.
+
 * A determinant on a single mesh carries no certificate
 The refined determinant routes accept a value only after it has been recomputed on finer meshes and the change between successive refinements has fallen under the bar. That needs at least three meshes.
 

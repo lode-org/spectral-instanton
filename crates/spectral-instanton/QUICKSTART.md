@@ -204,6 +204,25 @@ cargo run --release --bin spectral-instanton -- \
   rate examples/config/h-ch4-cbe.toml
 ```
 
+The same reaction with its two reactants gives absolute rate constants in
+cm³/s:
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-cbe-rate-constant.toml
+```
+
+```text
+T (K)   ln kappa            harmonic TST k (cm³/s)   instanton k (cm³/s)
+300     2.273406 ± 5.2e-5   1.8985e-20 ± 1.5e-28     1.8439e-19 ± 9.7e-24
+250     2.933131 ± 5.1e-5   2.2486e-22 ± 2.0e-30     4.2244e-21 ± 2.1e-25
+200     5.244089 ± 5.1e-5   2.9840e-25 ± 3.3e-33     5.6531e-23 ± 2.9e-27
+```
+
+The report also lists the barrier, the frequencies, the symmetry numbers and
+degeneracies it used, and what the rate constants leave out. The table
+`[rate_constant]` of the configuration names the atoms of each reactant.
+
 The research programs (`src/bin/si-*`), the examples and the tests find
 the library at run time. They
 look, in order, at the path in the `SPECTRAL_INSTANTON_CBE_LIB` environment
@@ -271,7 +290,7 @@ reads `CPMD_ENGINE`, `CPMD_PARAMS`, `CPMD_SADDLE`, `CPMD_HESSIAN`,
 
 JSON keeps nested stopping-bar components, force and Hessian-vector-product
 counts, rate terms, orbit diagnostics, refusals and provenance. CSV
-flattens the same fields. Use `--format json|csv` and `--output FILE`
+flattens the same fields. Use `--format json|csv|text` and `--output FILE`
 (`-` for standard output); command-line values override `[output]` in the
 TOML file. Provenance includes the source commit and the BLAS
 implementation found in the executable's dynamic links.

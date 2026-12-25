@@ -6,15 +6,16 @@ One TOML file describes one system. The command line names the file and the comm
 Unknown keys are an error at every level. Relative paths are resolved from the directory of the configuration file, not from the working directory.
 
 * Top level
-| Key              | Type                             | Default        | Meaning                                                                     |
-|------------------+----------------------------------+----------------+-----------------------------------------------------------------------------|
-| =schema_version= | integer                          | =1=            | Must be =1=.                                                                |
-| =temperatures=   | array of numbers                 | required       | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
-| =strictness=     | ="production"= or ="certified"=  | ="production"= | ="certified"= tightens the orbit and determinant checks.                    |
-| =kb_convention=  | ="codata2018"= or ="pre_codata"= | ="codata2018"= | Which Boltzmann constant turns a temperature into =β=. See below.           |
-| =[system]=       | table                            | required       | What is being computed.                                                     |
-| =[pes]=          | table                            | required       | The potential energy surface.                                               |
-| =[output]=       | table                            | none           | Default output format and path.                                             |
+| Key               | Type                             | Default        | Meaning                                                                     |
+|-------------------+----------------------------------+----------------+-----------------------------------------------------------------------------|
+| =schema_version=  | integer                          | =1=            | Must be =1=.                                                                |
+| =temperatures=    | array of numbers                 | required       | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
+| =strictness=      | ="production"= or ="certified"=  | ="production"= | ="certified"= tightens the orbit and determinant checks.                    |
+| =kb_convention=   | ="codata2018"= or ="pre_codata"= | ="codata2018"= | Which Boltzmann constant turns a temperature into =β=. See below.           |
+| =[system]=        | table                            | required       | What is being computed.                                                     |
+| =[pes]=           | table                            | required       | The potential energy surface.                                               |
+| =[rate_constant]= | table                            | none           | The reactants of an absolute rate constant. See below.                      |
+| =[output]=        | table                            | none           | Default output format and path.                                             |
 
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
@@ -78,15 +79,46 @@ Gaussian-process curvature over a true energy and force surface. Needs the crate
 
 Needs =system.geometry=.
 
+* =[rate_constant]=
+With this table =rate= and =scan= report absolute rate constants beside =ln κ=: the harmonic transition-state one and the instanton one. Two reactants give cm³/s and one gives s⁻¹. [[file:method.org][The method page]] has the formula.
+
+| Key                            | Type            | Default  | Meaning                                                                |
+|--------------------------------+-----------------+----------+------------------------------------------------------------------------|
+| =saddle_symmetry_number=       | number          | =1=      | Rotational symmetry number of the saddle.                              |
+| =saddle_electronic_degeneracy= | number          | =1=      | Electronic degeneracy of the saddle.                                   |
+| =separation_angstrom=          | number          | =20=     | Closest approach of two reactants when the energy of both is computed. |
+| =[[rate_constant.reactants]]=  | array of tables | required | One or two reactants.                                                  |
+
+Each reactant has:
+
+| Key                     | Type              | Default  | Meaning                                                                                                                                                                       |
+|-------------------------+-------------------+----------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =name=                  | string            | required | A label copied into the report.                                                                                                                                               |
+| =atoms=                 | array of integers | required | Its atoms in the saddle geometry, counted from zero. Every atom of the saddle belongs to one reactant.                                                                        |
+| =geometry=              | path              | none     | A starting geometry with these atoms in this order, =.con= or =.xyz=. Without it the atoms start where the saddle has them. The reactant of a unimolecular reaction needs it. |
+| =symmetry_number=       | number            | =1=      | Rotational symmetry number. An atom has 1.                                                                                                                                    |
+| =electronic_degeneracy= | number            | =1=      | Electronic degeneracy.                                                                                                                                                        |
+
+The surface, the masses and the atoms are those of the saddle. Each reactant is relaxed to its minimum on that surface, and its frequencies come from there. A reactant that does not relax to a minimum gives no rate constant, and the report says why. =ln κ= stays.
+
+The symmetry numbers enter as $\sigma_A\sigma_B/\sigma^{\ddagger}$ and the degeneracies as $g^{\ddagger}/(g_A g_B)$. Give each kind for the saddle and every molecule, or for none of them. The report lists the values that were assumed. Two cases need care:
+
+- A saddle with a mirror image that is not the same saddle has two forms. Give half its symmetry number.
+- A rotation that swaps the reactants with the products, as in a symmetric exchange, does not count for the saddle. For H + H_2 the saddle has 1, not 2.
+
+The table needs =system.molecule = true= and a surface of kind =cbe= or =rgpot=. An rgpot engine sees all atoms of the saddle at once with the reactants =separation_angstrom= apart, so the box of the geometry needs edges of three times that distance and the size of the molecules. A box that is too small gives no rate constant.
+
 * =[output]=
-| Key      | Type                | Default  | Meaning                                                           |
-|----------+---------------------+----------+-------------------------------------------------------------------|
-| =format= | ="json"= or ="csv"= | ="json"= | Report format.                                                    |
-| =path=   | path                | none     | Where to write the report. ="-"= or absent means standard output. |
+| Key      | Type                          | Default  | Meaning                                                           |
+|----------+-------------------------------+----------+-------------------------------------------------------------------|
+| =format= | ="json"=, ="csv"= or ="text"= | ="json"= | Report format. ="text"= is a short table for reading.             |
+| =path=   | path                          | none     | Where to write the report. ="-"= or absent means standard output. |
 
 =--format= and =--output= on the command line override this table.
 
 * Examples
+H + CH4 with its rate constants is in =examples/config/h-ch4-cbe-rate-constant.toml=.
+
 The symmetric Eckart barrier, as shipped in =crates/spectral-instanton/examples/config/eckart.toml=:
 
 #+begin_src toml

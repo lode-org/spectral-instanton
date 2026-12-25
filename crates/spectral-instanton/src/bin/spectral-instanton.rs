@@ -18,7 +18,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Compute ln kappa for the configured temperatures.
+    /// Compute ln kappa, and rate constants when reactants are given, for the
+    /// configured temperatures.
     Rate(Arguments),
     /// Solve and summarize the first configured temperature's orbit.
     Orbit(Arguments),
@@ -42,6 +43,7 @@ struct Arguments {
 enum Format {
     Json,
     Csv,
+    Text,
 }
 
 impl From<Format> for OutputFormat {
@@ -49,6 +51,7 @@ impl From<Format> for OutputFormat {
         match value {
             Format::Json => Self::Json,
             Format::Csv => Self::Csv,
+            Format::Text => Self::Text,
         }
     }
 }

@@ -61,6 +61,7 @@ standard error. The first command prints this report on standard output
 
 ```json
 {
+  "charge": null,
   "command": "rate",
   "geometry": null,
   "kb_convention": "codata2018",

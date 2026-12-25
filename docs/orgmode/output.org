@@ -21,9 +21,18 @@ Progress messages go to standard error. The report goes to standard output or to
 | =strictness=     | string         | =production= or =certified=.                     |
 | =kb_convention=  | string         | =codata2018= or =pre_codata=.                    |
 | =pes=            | string         | The surface kind.                                |
-| =geometry=       | string or null | The resolved geometry path.                      |
+| =geometry=       | string or null | The resolved geometry path, or the atoms and the origin of a geometry that potlibc publishes. |
+| =charge=         | object or null | The charge of a potlibc surface, see below.      |
 | =provenance=     | object         | See below.                                       |
 | =results=        | array          | One row per temperature, in the order evaluated. |
+
+** =charge=
+Null with every other kind of surface.
+
+| Field   | Type            | Meaning                                                                                          |
+|---------+-----------------+--------------------------------------------------------------------------------------------------|
+| =value= | integer or null | The charge that potlibc publishes. Where it publishes none, =pes.charge=, or null without that key. |
+| =note=  | string or null  | Why potlibc does not confirm =value=. Null when it does.                                         |
 
 ** =provenance=
 | Field           | Meaning                                                                                          |
@@ -152,7 +161,7 @@ bend_integrated_ln_kappa, bend_integrated_bar, bend_bar_gaussian,
 bend_bar_beads, bend_bar_radial, bend_bar_angular, bend_bar_cut,
 bend_bar_coordinate, gaussian_orbit, gaussian_ln_kappa, gaussian_bar,
 gaussian_morse_index, straight_orbit_morse_index, soft_eigenvalue,
-bend_refusal
+bend_refusal, charge, charge_note
 #+end_src
 
 Null values are empty cells. Computed floating-point values are written in scientific notation with 18 significant digits.

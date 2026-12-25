@@ -168,6 +168,8 @@ pub struct WorkflowReport {
     pub kb_convention: KbConvention,
     pub pes: String,
     pub geometry: Option<String>,
+    /// `None` when the surface is not one of potlibc.
+    pub charge: Option<crate::SurfaceCharge>,
     pub provenance: Provenance,
     pub results: Vec<RateRecord>,
 }
@@ -480,6 +482,7 @@ pub fn execute(
             .geometry
             .as_ref()
             .map(|path| path.display().to_string()),
+        charge: None,
         provenance,
         results: Vec::new(),
     };
@@ -603,10 +606,33 @@ pub fn execute(
             );
         }
         PesConfig::Potlibc(potlibc) => {
+            let opened = crate::potlibc::open_surface(
+                potlibc,
+                geometry.as_ref().map(|geometry| crate::potlibc::Atoms {
+                    symbols: &geometry.symbols,
+                    coordinates_bohr: &geometry.coordinates_bohr,
+                }),
+            )?;
+            let geometry = match opened.reference {
+                Some(reference) => {
+                    report.geometry = Some(reference.origin);
+                    Some(Geometry {
+                        masses_au: masses_au(
+                            config.system.masses_amu.as_deref(),
+                            reference.symbols.len(),
+                            "potlibc",
+                        )?,
+                        symbols: reference.symbols,
+                        coordinates_bohr: reference.coordinates_bohr,
+                        cell_angstrom: [0.0; 9],
+                    })
+                }
+                None => geometry,
+            };
             let geometry = require_geometry(geometry.as_ref(), "potlibc")?;
-            let x = &geometry.coordinates_bohr;
-            let (mut pes, surface) = crate::potlibc::potlibc_gate(potlibc, &geometry.symbols, x)?;
-            let energy = pes.one(x)?.0;
+            report.charge = Some(opened.charge);
+            let (mut pes, surface) = (opened.gate, opened.handle);
+            let energy = pes.one(&geometry.coordinates_bohr)?.0;
             run_generic_monitored(
                 config,
                 command,
@@ -734,6 +760,9 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
                 "analytic toy systems must omit system.geometry and system.masses_amu and set system.molecule = false",
             ));
         }
+        return Ok(());
+    }
+    if geometry.is_none() && matches!(config.pes, PesConfig::Potlibc(_)) {
         return Ok(());
     }
     let geometry = require_geometry(geometry, config.pes.kind())?;
@@ -1185,8 +1214,11 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
             "straight_orbit_morse_index",
             "soft_eigenvalue",
             "bend_refusal",
+            "charge",
+            "charge_note",
         ])
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
+    let charge = report.charge.as_ref();
     for row in &report.results {
         let refusal = row.refusal.as_ref();
         let refused = row_is_refused(row.status, refusal.is_some());
@@ -1300,6 +1332,13 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 count(bend.straight_orbit_morse_index),
                 number(bend.soft_eigenvalue),
                 publish_cell(refused, bend.refusal.clone().unwrap_or_default()),
+                charge
+                    .and_then(|charge| charge.value)
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                charge
+                    .and_then(|charge| charge.note.clone())
+                    .unwrap_or_default(),
             ])
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
     }
@@ -1359,6 +1398,31 @@ fn read_geometry(config: &SystemConfig) -> Result<Option<Geometry>, SiError> {
         ))),
     }?;
     Ok(Some(geometry))
+}
+
+/// `system.masses_amu` for each coordinate of `count` atoms.
+fn masses_au(masses: Option<&[f64]>, count: usize, source: &str) -> Result<Vec<f64>, SiError> {
+    let masses = masses
+        .ok_or_else(|| SiError::value(format!("{source} geometry requires system.masses_amu")))?;
+    if masses.len() != count {
+        return Err(SiError::value(format!(
+            "system.masses_amu must contain one value per {source} atom"
+        )));
+    }
+    if masses.iter().any(|mass| !mass.is_finite() || *mass <= 0.0) {
+        return Err(SiError::value(
+            "system.masses_amu values must be positive and finite",
+        ));
+    }
+    let mut masses_au = Vec::with_capacity(3 * count);
+    for mass in masses {
+        let mass = finite_after_conversion(
+            mass * AMU,
+            "system.masses_amu values must be finite after conversion to atomic units",
+        )?;
+        masses_au.extend_from_slice(&[mass, mass, mass]);
+    }
+    Ok(masses_au)
 }
 
 fn finite_after_conversion(value: f64, message: &'static str) -> Result<f64, SiError> {
@@ -1430,20 +1494,9 @@ fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
         ));
     }
     let _comment = lines.next();
-    let masses = masses.ok_or_else(|| SiError::value("XYZ geometry requires system.masses_amu"))?;
-    if masses.len() != count {
-        return Err(SiError::value(
-            "system.masses_amu must contain one value per XYZ atom",
-        ));
-    }
-    if masses.iter().any(|mass| !mass.is_finite() || *mass <= 0.0) {
-        return Err(SiError::value(
-            "system.masses_amu values must be positive and finite",
-        ));
-    }
+    let masses_au = masses_au(masses, count, "XYZ")?;
     let mut symbols = Vec::with_capacity(count);
     let mut coordinates_bohr = Vec::with_capacity(3 * count);
-    let mut masses_au = Vec::with_capacity(3 * count);
     for (atom, line) in lines.take(count).enumerate() {
         let fields: Vec<_> = line.split_whitespace().collect();
         if fields.len() < 4 {
@@ -1465,11 +1518,6 @@ fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
                 "XYZ coordinates must be finite after conversion to bohr",
             )?);
         }
-        let mass = finite_after_conversion(
-            masses[atom] * AMU,
-            "system.masses_amu values must be finite after conversion to atomic units",
-        )?;
-        masses_au.extend_from_slice(&[mass, mass, mass]);
     }
     if symbols.len() != count {
         return Err(SiError::value("XYZ has fewer atoms than its header"));
@@ -2169,11 +2217,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,charge,charge_note"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -2375,6 +2423,7 @@ mod tests {
             kb_convention: KbConvention::Codata2018,
             pes: "toy".to_string(),
             geometry: None,
+            charge: None,
             provenance: Provenance {
                 git_sha: "0".to_string(),
                 crate_version: "0".to_string(),

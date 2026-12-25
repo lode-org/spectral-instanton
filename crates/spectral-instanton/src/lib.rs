@@ -273,7 +273,7 @@ mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
 mod potlibc;
-pub use potlibc::PotlibcConfig;
+pub use potlibc::{PotlibcConfig, SurfaceCharge};
 pub mod workflow;
 pub mod any_coupling_workflow;
 pub mod golden_workflow;

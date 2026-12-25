@@ -26,7 +26,7 @@ use twofloat::TwoFloat;
 use crate::chirp::ChirpMap;
 use crate::error::{PrefactorRefusal, SiError};
 use crate::hill::{
-    action_tolerance, hill_harmonic_tail_from_fourier, hill_log_ratio_bordered,
+    action_tolerance, hill_harmonic_tail_from_fourier, hill_log_ratio_on_orbit, translation_level,
     hill_log_ratio_harmonic_tail, hill_log_ratio_local_harmonic, logdet_tolerance, HillOrbit,
 };
 use crate::linalg;
@@ -1187,18 +1187,9 @@ pub fn evaluate_hill_rung<P: Pes>(
             )?;
             let hvps = (nq / 2 + 1) as u64 * d as u64;
             let ratio = if orbit.n_remove > 0 {
-                hill_log_ratio_bordered(
-                    &w,
-                    nq,
-                    d,
-                    beta,
-                    orbit.coeff,
-                    orbit.k_count,
-                    orbit.masses,
-                    orbit.n_remove,
-                    Some(modes),
-                    true,
-                )?
+                let eta = logdet_tolerance();
+                let leak = translation_level(pes, orbit, &w, nq, eta, &mut counter, &mut false)?;
+                hill_log_ratio_on_orbit(orbit, &w, nq, Some(modes), true, eta, leak)?
             } else {
                 crate::hill::hill_log_ratio(&w, nq, d, beta, 0, Some(modes), true)?
             };

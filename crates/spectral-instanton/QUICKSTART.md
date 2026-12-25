@@ -67,7 +67,7 @@ standard error. The first command prints this report on standard output
   "pes": "eckart",
   "provenance": {
     "blas": "OpenBLAS",
-    "crate_version": "0.12.0",
+    "crate_version": "0.16.0",
     "git_sha": "<commit>",
     "thread_policy": "serial"
   },
@@ -75,9 +75,9 @@ standard error. The first command prints this report on standard output
     {
       "bend": null,
       "components": {
-        "action": -5.999999999999994,
-        "log_determinant": 1.9072290413646442e-9,
-        "phase": 2.161391858098673,
+        "action": -5.999999999999997,
+        "log_determinant": 2.264029852483418e-9,
+        "phase": 2.1613918580986726,
         "rotation": null,
         "stable_modes": null
       },
@@ -86,13 +86,15 @@ standard error. The first command prints this report on standard output
         "exact_hvps": null,
         "forces": 1393,
         "gpridge": null,
+        "hessians": null,
         "hvps": 3869,
         "orbit_hvps": 3249,
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
       "formula": "gaussian",
-      "ln_kappa": 8.161391858098668,
+      "internal_rotation": null,
+      "ln_kappa": 8.161391858098671,
       "orbit": {
         "cosines": 48,
         "morse_index": null,
@@ -104,21 +106,23 @@ standard error. The first command prints this report on standard output
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
-        "determinant": 2.9712413296903184e-8,
+        "continuum_estimate": 3.018319364613294e-8,
+        "determinant": 6.617444900424222e-24,
         "orbit": 5e-8,
-        "roundoff": 6.268279838263749e-12,
+        "products": 0.0,
+        "roundoff": 6.268279838284546e-12,
         "symmetry": 0.0,
-        "total": 7.971868157674145e-8
+        "total": 8.018946192597123e-8
       },
       "temperature_k": 150.0,
-      "wall_seconds": 0.008939645
+      "wall_seconds": 0.014531945
     },
     {
       "bend": null,
       "components": {
-        "action": -15.999999999999995,
-        "log_determinant": -0.34657358973375274,
-        "phase": 2.305232894324563,
+        "action": -16.000000000000004,
+        "log_determinant": -0.34657359081362316,
+        "phase": 2.3052328943245635,
         "rotation": null,
         "stable_modes": null
       },
@@ -127,13 +131,15 @@ standard error. The first command prints this report on standard output
         "exact_hvps": null,
         "forces": 2431,
         "gpridge": null,
-        "hvps": 8102,
-        "orbit_hvps": 6988,
+        "hessians": null,
+        "hvps": 7909,
+        "orbit_hvps": 6795,
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
       "formula": "gaussian",
-      "ln_kappa": 17.95865930404458,
+      "internal_rotation": null,
+      "ln_kappa": 17.958659304044595,
       "orbit": {
         "cosines": 96,
         "morse_index": null,
@@ -145,14 +151,16 @@ standard error. The first command prints this report on standard output
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
-        "determinant": 6.1534463860899776e-9,
+        "continuum_estimate": 8.000006348769544e-9,
+        "determinant": 1.6543612251060553e-24,
         "orbit": 5e-8,
-        "roundoff": 2.855338721084662e-11,
+        "products": 0.0,
+        "roundoff": 2.855338721085438e-11,
         "symmetry": 0.0,
-        "total": 5.618199977330082e-8
+        "total": 5.80285597359804e-8
       },
       "temperature_k": 100.0,
-      "wall_seconds": 0.053681265
+      "wall_seconds": 0.067373959
     }
   ],
   "schema_version": 1,
@@ -162,7 +170,7 @@ standard error. The first command prints this report on standard output
 ```
 
 This is the output of a release build on Linux x86-64 with OpenBLAS
-0.3.34. The keys are printed in alphabetical order. `wall_seconds` differs
+0.3.26. The keys are printed in alphabetical order. `wall_seconds` differs
 from run to run. The trailing digits of `ln_kappa` and of the bars can
 differ with another BLAS library or processor; the difference stays inside
 `stopping_bar.total`.
@@ -210,6 +218,14 @@ cargo run --release --bin spectral-instanton -- \
   rate examples/config/h-ch4-cbe.toml
 ```
 
+`orbit` can also write the path of the atoms, with energies and forces,
+to a file that chemparseplot and rgpycrumbs read:
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  orbit examples/config/h-ch4-cbe.toml --orbit-file orbit.con
+```
+
 The research programs (`src/bin/si-*`), the examples and the tests find
 the library at run time. They
 look, in order, at the path in the `SPECTRAL_INSTANTON_CBE_LIB` environment
@@ -221,6 +237,22 @@ run the tests that need it:
 ```sh
 cargo test --features cbe-surface
 ```
+
+## Optional: a surface of the potlibc catalogue
+
+**Needs:** the [potlibc](https://github.com/OmniPotentRPC/potlibc) library with
+its surfaces, built or installed separately. The installation page of the
+documentation (`docs/orgmode/install.org` in the repository) says how it is
+found.
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-potlibc.toml
+```
+
+`pes.surface` names the surface. This one, `ch52008`, is the surface of the
+H + CH4 example above, and gives the same `ln κ`. For another surface change the
+name, the geometry and the masses.
 
 ## Optional: malonaldehyde with an rgpot xtb engine
 

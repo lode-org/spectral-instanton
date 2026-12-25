@@ -88,7 +88,19 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
+    options: ColdOptions<'_>,
+) -> Result<InterpolatedRate, SiError> {
+    interpolated_with_orbit(pes, system, beta, options, |_, _, _| Ok(()))
+}
+
+/// [`cold_ln_kappa_interpolated`] that hands out the orbit before each
+/// determinant, so also when its Morse index is refused.
+pub(crate) fn interpolated_with_orbit<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
     mut options: ColdOptions<'_>,
+    mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
     if options.certify.strict
         || options.certify.jacobi_flow
@@ -110,7 +122,10 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
             system,
             beta,
             options.reborrow(level == 0),
-            |coeff, k_count, map| session.borrow_mut().measure(coeff, k_count, map, nodes),
+            |coeff, k_count, map| {
+                observe(coeff, k_count, map)?;
+                session.borrow_mut().measure(coeff, k_count, map, nodes)
+            },
         );
         match attempt {
             Ok(rate) => {

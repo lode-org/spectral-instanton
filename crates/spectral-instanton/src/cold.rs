@@ -9341,6 +9341,27 @@ fn march_to<P: Pes>(
                     }
                     Outcome::Accepted(c) => c,
                 };
+                // Below a barrier that is steeper than a parabola β first
+                // falls along the branch and rises again after a turn. A step
+                // that starts before the turn and ends beyond the target has
+                // jumped across it. A coarse basis has solutions there, at a
+                // very large β, that no orbit is behind, and doubling the
+                // cosines cannot resolve them. The step is retaken at half
+                // its length, down to one that ends before the target. The
+                // first step leaves the crossover with a tangent of zero in
+                // λ and is not judged here: its basis has not been compared
+                // yet, and the β of three cosines can miss the target by
+                // more than any step moves it.
+                if !terminal
+                    && !by_energy
+                    && tangent.lam < 0.0
+                    && point.lam < lam_target
+                    && c.point.lam > lam_target
+                {
+                    radius.radius = (0.5 * step).max(f64::MIN_POSITIVE);
+                    stalled = rejection_stalled(step, radius.radius);
+                    break None;
+                }
                 // An arclength step is corrected on a hyperplane, so on a
                 // curved branch the corrected β can lie beyond the target
                 // although the predicted one does not. The target then lies
@@ -23338,23 +23359,43 @@ pub(crate) mod tests {
         }
     }
 
-    /// `V(x) = V₀ exp(−u² − 0.45 u⁴)`, `u = x/a`, in units with `V₀ = m = 1`.
-    /// The top is a parabola up to `0.05 u⁴`, so β stays near the crossover
-    /// while the orbit grows and then rises within one arclength step.
-    struct NearParabola {
+    /// `V(x) = V₀ exp(−u² − q u⁴)`, `u = x/a`, in units with `V₀ = m = 1`.
+    ///
+    /// The quartic term of `V` is `(1/2 − q) u⁴`. At `q = 0.45` the top is
+    /// almost a parabola, so β stays near the crossover while the orbit grows
+    /// and then rises within one arclength step. At `q = 2` β falls first.
+    struct SteepGaussian {
         width: f64,
+        quartic: f64,
     }
 
-    impl NearParabola {
+    impl SteepGaussian {
+        /// `ln κ` at `β = ratio β_c`, with `β_c V₀ = opacity`.
+        fn log_kappa(quartic: f64, opacity: f64, ratio: f64) -> Result<ColdRate, SiError> {
+            // β_c = opacity in units of 1/V₀, and ω_b² = 2/a² for unit mass.
+            let width = opacity * 2.0_f64.sqrt() / (2.0 * PI);
+            let system = ColdSystem {
+                masses: &[1.0],
+                x_ts: &[0.0],
+                e_ts: 1.0,
+                molecule: false,
+                periodic: false,
+            };
+            cold_ln_kappa(&mut Self { width, quartic }, &system, ratio * opacity)
+        }
+    }
+
+    impl SteepGaussian {
         /// `V` and its first four derivatives.
         fn jet(&self, x: f64) -> [f64; 5] {
             let u = x / self.width;
-            let value = (-u * u - 0.45 * u.powi(4)).exp();
+            let q = self.quartic;
+            let value = (-u * u - q * u.powi(4)).exp();
             // Derivatives of the exponent.
-            let one = -2.0 * u - 1.8 * u.powi(3);
-            let two = -2.0 - 5.4 * u * u;
-            let three = -10.8 * u;
-            let four = -10.8;
+            let one = -2.0 * u - 4.0 * q * u.powi(3);
+            let two = -2.0 - 12.0 * q * u * u;
+            let three = -24.0 * q * u;
+            let four = -24.0 * q;
             [
                 value,
                 value * one / self.width,
@@ -23371,7 +23412,7 @@ pub(crate) mod tests {
         }
     }
 
-    impl Pes for NearParabola {
+    impl Pes for SteepGaussian {
         fn evaluate(
             &mut self,
             xs: &[f64],
@@ -23416,23 +23457,37 @@ pub(crate) mod tests {
             (6.0, 2.5, 8.598_658_668),
             (12.0, 1.2, 3.554_662_322),
         ] {
-            // β_c = opacity in units of 1/V₀, and ω_b² = 2/a² for unit mass.
-            let width = opacity * 2.0_f64.sqrt() / (2.0 * PI);
-            let mut pes = NearParabola { width };
-            let system = ColdSystem {
-                masses: &[1.0],
-                x_ts: &[0.0],
-                e_ts: 1.0,
-                molecule: false,
-                periodic: false,
-            };
-            let rate = cold_ln_kappa(&mut pes, &system, ratio * opacity)?;
+            let rate = SteepGaussian::log_kappa(0.45, opacity, ratio)?;
             let error = (rate.log_kappa - exact).abs();
             assert!(
                 error < 1e-4,
                 "opacity {opacity} ratio {ratio}: {} against {exact}",
                 rate.log_kappa
             );
+        }
+        Ok(())
+    }
+
+    /// β falls by more than a tenth along the branch before it rises. A step across the
+    /// turn ended on a false solution at up to `1e8` times the target β, and
+    /// the search doubled the cosines from 12 to 3072 without an orbit. The
+    /// references are quadratures of the periodic orbit.
+    #[test]
+    fn a_step_across_the_turn_of_the_branch_does_not_grow_the_basis() -> Result<(), SiError> {
+        for (opacity, ratio, exact) in [
+            (3.0, 300.0 / 200.0, 2.284_605_429),
+            (3.0, 300.0 / 80.0, 7.777_925_042),
+            (3.0, 300.0 / 122.0, 4.417_578_973),
+            (6.0, 300.0 / 144.0, 7.178_194_295),
+        ] {
+            let rate = SteepGaussian::log_kappa(2.0, opacity, ratio)?;
+            let error = (rate.log_kappa - exact).abs();
+            assert!(
+                error < 1e-4,
+                "opacity {opacity} ratio {ratio}: {} against {exact}",
+                rate.log_kappa
+            );
+            assert!(rate.k_count <= 192, "{} cosines", rate.k_count);
         }
         Ok(())
     }

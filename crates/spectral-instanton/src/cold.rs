@@ -3810,11 +3810,31 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// resumed fixed-β iteration whose carried diagnostic misses the target in
     /// force returns [`SiError::Resumed`] and does not take another Newton
     /// step.
+    ///
+    /// A strict fixed-β step that raises the merit is an error here, because
+    /// the caller has no shorter step to take. See [`Machine::correct_jump`].
     fn correct(&mut self, start: Point, params: CorrectParams<'_, '_>) -> Result<Outcome, SiError> {
+        self.correct_jump(start, params, f64::INFINITY)
+    }
+
+    /// [`Machine::correct`] for a caller that can retake a jump in shorter
+    /// steps from an orbit it already has.
+    ///
+    /// `settled` is the residual to which that orbit is converged. A strict
+    /// fixed-β step that raises the merit from a residual above `settled` was
+    /// taken where the jump, not the arithmetic, limits Newton: it is
+    /// [`Outcome::Rejected`] with the radius reduced. At or below `settled` a
+    /// shorter jump starts no closer to the orbit, and the refusal stands.
+    fn correct_jump(
+        &mut self,
+        start: Point,
+        params: CorrectParams<'_, '_>,
+        settled: f64,
+    ) -> Result<Outcome, SiError> {
         let carry = self.carry;
         let fixed = matches!(&params.constraint, Constraint::Fixed);
         self.carry = carry && !fixed;
-        let outcome = self.correct_carrying(start, params);
+        let outcome = self.correct_carrying(start, params, settled);
         self.carry = carry;
         outcome
     }
@@ -3826,6 +3846,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         &mut self,
         start: Point,
         params: CorrectParams<'_, '_>,
+        jump_settled: f64,
     ) -> Result<Outcome, SiError> {
         let CorrectParams {
             constraint,
@@ -4064,7 +4085,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 } else if carried {
                     false
                 } else {
-                    if strict {
+                    if strict && g <= jump_settled {
                         if let Some(sink) = self.trace.as_deref_mut() {
                             sink.record(&trust_region_event(
                                 iteration,
@@ -8765,7 +8786,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         // not the one that accepts the orbit.
         let mut extra_checked = false;
         let corrected = loop {
-            let corrected = match machine.correct(
+            let corrected = match machine.correct_jump(
                 start,
                 CorrectParams {
                     constraint: Constraint::Fixed,
@@ -8777,6 +8798,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
                     resume,
                     strict: options.certify.strict,
                 },
+                tol,
             )? {
                 Outcome::Accepted(corrected) => corrected,
                 Outcome::Rejected => break None,
@@ -9290,7 +9312,7 @@ fn march_to<P: Pes>(
                     }
                 };
                 let radius_before = radius.radius;
-                let c = match machine.correct(
+                let c = match machine.correct_jump(
                     start,
                     CorrectParams {
                         constraint,
@@ -9302,6 +9324,7 @@ fn march_to<P: Pes>(
                         resume,
                         strict,
                     },
+                    rung_target(quadratic),
                 )? {
                     Outcome::Rejected => {
                         // The reference update floors the radius at the
@@ -22160,6 +22183,7 @@ pub(crate) mod tests {
         start: Point,
         trace: Option<&mut dyn SolverTraceSink>,
         strict: bool,
+        settled: f64,
     ) -> Result<(Outcome, f64, f64, Vec<NewtonIterate>), SiError> {
         let mut machine = Machine {
             system,
@@ -22186,7 +22210,7 @@ pub(crate) mod tests {
         };
         let mut radius = RtrRadius::new(1.0);
         let before = radius.radius;
-        let outcome = machine.correct(
+        let outcome = machine.correct_jump(
             start,
             CorrectParams {
                 constraint: Constraint::Fixed,
@@ -22198,6 +22222,7 @@ pub(crate) mod tests {
                 resume: false,
                 strict,
             },
+            settled,
         )?;
         Ok((outcome, before, radius.radius, machine.newton))
     }
@@ -22268,6 +22293,7 @@ pub(crate) mod tests {
             start.clone(),
             None,
             false,
+            f64::INFINITY,
         )?;
         assert!(matches!(kept, Outcome::Accepted(_)));
         assert!(kept_steps.iter().all(|step| step.accepted));
@@ -22282,6 +22308,7 @@ pub(crate) mod tests {
             start.clone(),
             Some(&mut sink),
             false,
+            f64::INFINITY,
         )?;
         assert!(matches!(outcome, Outcome::Rejected));
         assert!(after < before, "radius {before} -> {after}");
@@ -22337,6 +22364,21 @@ pub(crate) mod tests {
         }
         assert!(rejected.is_some());
         let stationary_start = start.clone();
+        // `settled` decides whether a shorter jump can help. A strict step that
+        // fails above it is rejected like the default one. At or below it the
+        // refusal stands.
+        let (_, g, _) = residual.expect("the first residual");
+        let (retried, before, after, _) = fixed_attempt(
+            &mut ReflectedWell(CoupledWell::new(1.0)),
+            &system,
+            &orbit.saddle,
+            start.clone(),
+            None,
+            true,
+            0.5 * g,
+        )?;
+        assert!(matches!(retried, Outcome::Rejected));
+        assert!(after < before, "radius {before} -> {after}");
         let mut strict_events = Vec::new();
         let mut strict_sink = |event: &SolverEvent| strict_events.push(*event);
         let mut strict_reflected = ReflectedWell(CoupledWell::new(1.0));
@@ -22347,6 +22389,7 @@ pub(crate) mod tests {
             start,
             Some(&mut strict_sink),
             true,
+            g,
         ) {
             Err(SiError::Runtime(ref message)) => assert!(
                 message.starts_with("fixed-beta Newton did not decrease the merit"),
@@ -29133,10 +29176,8 @@ pub(crate) mod tests {
     }
 
     /// The rejected tangent step is continued with the caller's strict flag.
-    /// The default jump falls back. The strict jump refuses with
-    /// [`SiError::Runtime`] when fixed-beta Newton did not decrease the merit.
-    /// A strict rate is kept only when that jump also fell back and the record
-    /// differs from the default rate. Any other strict-path error is returned.
+    /// The default and the strict jump both fall back, and the strict record
+    /// differs from the default one.
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
@@ -29175,37 +29216,29 @@ pub(crate) mod tests {
         }
         let mut strict_options = ColdOptions::default();
         strict_options.certify.strict = true;
-        match cold_ln_kappa_tangent(&mut pes, &system, beta_to, &seed, beta_from, strict_options) {
-            Err(SiError::Runtime(message))
-                if message.starts_with("fixed-beta Newton did not decrease the merit") =>
-            {
-                Ok(())
-            }
-            Err(other) => Err(other),
-            Ok(tight) => {
-                if !tight.tangent_rejected {
-                    return Err(SiError::runtime(format!(
-                        "the strict tangent step did not fall back: log_kappa {} forces {} hvps {}",
-                        tight.log_kappa, tight.forces, tight.hvps
-                    )));
-                }
-                let same_record = tight.forces == loose.forces
-                    && tight.hvps == loose.hvps
-                    && tight.newton_steps == loose.newton_steps
-                    && tight.rungs == loose.rungs
-                    && tight.rejected == loose.rejected
-                    && tight.k_count == loose.k_count
-                    && tight.residual_norm.to_bits() == loose.residual_norm.to_bits()
-                    && tight.log_kappa.to_bits() == loose.log_kappa.to_bits();
-                if same_record {
-                    return Err(SiError::runtime(format!(
-                        "strict and default tangent fallbacks were indistinguishable: log_kappa {} forces {} hvps {} newton_steps {}",
-                        tight.log_kappa, tight.forces, tight.hvps, tight.newton_steps
-                    )));
-                }
-                Ok(())
-            }
+        let tight =
+            cold_ln_kappa_tangent(&mut pes, &system, beta_to, &seed, beta_from, strict_options)?;
+        if !tight.tangent_rejected {
+            return Err(SiError::runtime(format!(
+                "the strict tangent step did not fall back: log_kappa {} forces {} hvps {}",
+                tight.log_kappa, tight.forces, tight.hvps
+            )));
         }
+        let same_record = tight.forces == loose.forces
+            && tight.hvps == loose.hvps
+            && tight.newton_steps == loose.newton_steps
+            && tight.rungs == loose.rungs
+            && tight.rejected == loose.rejected
+            && tight.k_count == loose.k_count
+            && tight.residual_norm.to_bits() == loose.residual_norm.to_bits()
+            && tight.log_kappa.to_bits() == loose.log_kappa.to_bits();
+        if same_record {
+            return Err(SiError::runtime(format!(
+                "strict and default tangent fallbacks were indistinguishable: log_kappa {} forces {} hvps {} newton_steps {}",
+                tight.log_kappa, tight.forces, tight.hvps, tight.newton_steps
+            )));
+        }
+        Ok(())
     }
 
     /// Jumps whose full tangent step leaves the trust region. Beta-recycled

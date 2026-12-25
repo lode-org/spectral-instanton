@@ -126,7 +126,8 @@ pub struct BendBar {
     pub radial: f64,
     /// Change between one direction and [`BendSettings::angular`] directions.
     pub angular: f64,
-    /// Integral beyond the last radius.
+    /// Integral beyond the last radius, over the whole integral, in the
+    /// direction where the integrand falls most slowly.
     pub cut: f64,
     /// Change under another choice of the two bend coordinates. The exact
     /// integral does not depend on that choice. This one does, because it
@@ -907,9 +908,8 @@ impl<P: Pes> Ray<'_, '_, P> {
         Ok(sums.map(f64::ln))
     }
 
-    /// Radius where the integrand has fallen by `fall`, and the integral
-    /// beyond it over the largest value of the integrand times that radius.
-    fn end(&mut self, fall: f64) -> Result<(f64, f64), SiError> {
+    /// [`end_of`] the integrand on this ray.
+    fn end(&mut self, fall: f64) -> Result<End, SiError> {
         let across: Vec<f64> = self
             .frame
             .plane
@@ -917,28 +917,74 @@ impl<P: Pes> Ray<'_, '_, P> {
             .map(|c| dot(c, &self.direction))
             .collect();
         let unit = 0.1 / self.ring.largest(&across);
-        let mut held = Held::start(self.frame);
-        let (mut r, mut step) = (0.0, unit);
-        let mut top = f64::NEG_INFINITY;
-        let mut last = (0.0, f64::NEG_INFINITY);
-        for _ in 0..200 {
-            r += step;
-            held = self.follow(held, r)?;
+        end_of(Held::start(self.frame), unit, fall, |from, r| {
+            let held = self.follow(from.clone(), r)?;
             let here = r.ln() + self.log_weight(&held)?;
-            top = top.max(here);
-            if here < top - fall {
-                // Back to where the line through the last two crosses the fall.
-                let decay = (last.1 - here) / (r - last.0);
-                let end = r - (top - fall - here) / decay;
-                return Ok((end, (-fall).exp() / (decay * end)));
-            }
-            last = (r, here);
+            Ok((held, here))
+        })
+    }
+}
+
+/// Where the integral ends on one ray, or on the slowest of several.
+#[derive(Clone, Copy, Debug)]
+struct End {
+    radius: f64,
+    /// Logarithm of the integral beyond the radius.
+    beyond: f64,
+}
+
+impl End {
+    /// The larger of the two radii, with a tail that covers both rays. The
+    /// tail of the shorter ray is even smaller at the larger radius.
+    fn slower(self, other: Self) -> Self {
+        Self {
+            radius: self.radius.max(other.radius),
+            beyond: self.beyond.max(other.beyond),
+        }
+    }
+}
+
+/// Where an integrand has fallen by `fall` from its largest value, to within
+/// one, in natural logarithms.
+///
+/// `value` gives the logarithm of the integrand at a radius, starting from the
+/// state at a smaller one. The first steps are `unit` long.
+fn end_of<S>(
+    start: S,
+    unit: f64,
+    fall: f64,
+    mut value: impl FnMut(&S, f64) -> Result<(S, f64), SiError>,
+) -> Result<End, SiError> {
+    let mut step = unit;
+    let mut top = f64::NEG_INFINITY;
+    // The last radius inside, and the first one found outside.
+    let mut inside = (0.0, f64::NEG_INFINITY, start);
+    let mut outside = None;
+    for _ in 0..200 {
+        let next = outside.map_or(inside.0 + step, |outside: f64| 0.5 * (inside.0 + outside));
+        let (state, here) = value(&inside.2, next)?;
+        top = top.max(here);
+        let beyond = top - fall - here;
+        if beyond > 0.0 {
+            outside = Some(next);
+        }
+        if outside.is_some() && inside.0 > 0.0 && beyond.abs() < 1.0 {
+            // The integrand falls ever faster, so this slope is too small and
+            // the tail too large.
+            let decay = (inside.1 - here) / (next - inside.0);
+            return Ok(End {
+                radius: next,
+                beyond: here - decay.ln(),
+            });
+        }
+        if beyond <= 0.0 {
+            inside = (next, here, state);
             step = (1.3 * step).min(2.0 * unit);
         }
-        Err(SiError::runtime(
-            "the bend integral has no end: the action does not confine the bend",
-        ))
     }
+    Err(SiError::runtime(
+        "the bend integral has no end: the action does not confine the bend",
+    ))
 }
 
 /// Bend directions with respect to the threefold axis: `3φ = angle + offset`.
@@ -1076,7 +1122,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     let mut ring = Ring::new(pes, system, beta, n);
     let (y, coarse_eigenvalue, plane) = straight_ring(&mut ring, &straight)?;
     let frame = ring.frame(y, plane)?;
-    let (radius, beyond) = Ray {
+    let mut end = Ray {
         ring: &mut ring,
         frame: &frame,
         direction: [1.0, 0.0],
@@ -1094,13 +1140,25 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         };
         let mut held = Held::start(&frame);
         for i in 1..=4 {
-            held = ray.follow(held, 0.15 * radius * f64::from(i))?;
+            held = ray.follow(held, 0.15 * end.radius * f64::from(i))?;
         }
         let (action, _) = ring.gradient(held.ring())?;
         harmonic[0] += (action - frame.centre.action) * angle.cos();
         harmonic[1] += (action - frame.centre.action) * angle.sin();
     }
     let offset = harmonic[1].atan2(harmonic[0]);
+    // The integrand falls fastest and slowest where `cos 3φ` is 1 and -1.
+    for angle in [0.0, PI] {
+        end = end.slower(
+            Ray {
+                ring: &mut ring,
+                frame: &frame,
+                direction: direction(angle, offset),
+            }
+            .end(settings.fall)?,
+        );
+    }
+    let radius = end.radius;
 
     let angles = gauss_jacobi_rule(settings.angular, -0.5, -0.5)?;
     let mut sum = 0.0;
@@ -1224,7 +1282,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         beads: doubling.abs(),
         radial: (high - low).abs(),
         angular: (coarse - high).abs(),
-        cut: beyond,
+        cut: (end.beyond - coarse).exp(),
         coordinate: coordinate.abs(),
     };
     if !(log_kappa.is_finite() && bar.total().is_finite()) {
@@ -1272,6 +1330,47 @@ mod tests {
         assert_eq!(fine.len(), 16);
         for (j, value) in fine.iter().enumerate().take(15).skip(1) {
             assert!((value - (j as f64 + 0.5) / 2.0).abs() < 1e-14, "{j}");
+        }
+    }
+
+    /// Logarithm of `∫_from^∞ exp(f)`, for an `f` that is negligible 2 further.
+    fn log_integral(f: impl Fn(f64) -> f64, from: f64) -> f64 {
+        let h = 1e-4;
+        let sum: f64 = (0..20_000)
+            .map(|i| f(from + h * (f64::from(i) + 0.5)).exp())
+            .sum();
+        (h * sum).ln()
+    }
+
+    /// `r exp(-r⁸)`, flat and then steep like the integrand at low temperature.
+    #[test]
+    fn the_integral_ends_where_a_steep_integrand_has_fallen() {
+        let log = |r: f64| r.ln() - r.powi(8);
+        let top = log(0.125_f64.powf(0.125));
+        for unit in [0.01, 0.3, 0.45, 0.8] {
+            let end = end_of((), unit, 10.0, |(), r| Ok(((), log(r)))).expect("the integrand ends");
+            let fall = top - log(end.radius);
+            assert!((8.9..=11.1).contains(&fall), "{unit}: {fall}");
+            let excess = end.beyond - log_integral(log, end.radius);
+            assert!((0.0..10.0_f64.ln()).contains(&excess), "{unit}: {excess}");
+        }
+        assert!(end_of((), 0.3, 10.0, |(), r| Ok(((), r.ln()))).is_err());
+    }
+
+    /// Neither ray may be cut off early, in either order.
+    #[test]
+    fn the_slower_ray_sets_the_end() {
+        let ray = |wall: f64| move |r: f64| r.ln() - wall * r.powi(8);
+        let ends = [3.0, 0.3].map(|wall| {
+            let log = ray(wall);
+            end_of((), 0.2, 10.0, |(), r| Ok(((), log(r)))).expect("the integrand ends")
+        });
+        assert!(ends[0].radius < 0.8 * ends[1].radius);
+        for end in [ends[0].slower(ends[1]), ends[1].slower(ends[0])] {
+            assert_eq!(end.radius, ends[1].radius);
+            for wall in [3.0, 0.3] {
+                assert!(end.beyond >= log_integral(ray(wall), end.radius), "{wall}");
+            }
         }
     }
 

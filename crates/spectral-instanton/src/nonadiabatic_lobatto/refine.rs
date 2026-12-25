@@ -429,6 +429,7 @@ impl<'a> Tube<'a> {
             tolerance: 1e-13,
             max_iterations: 40,
             min_split: 0.0,
+            whole_steps: false,
             trace: None,
         };
         let found = or_too_coarse(find_stationary_path(&mut action, &mut z, None, &newton))?;

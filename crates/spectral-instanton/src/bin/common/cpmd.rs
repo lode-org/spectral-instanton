@@ -18,6 +18,7 @@ use readcon_core::iterators::ConFrameIterator;
 use readcon_core::storage_dtype::ElementKind;
 use readcon_core::types::{ConFrame, ConFrameBuilder};
 use readcon_core::writer::{write_frames_to_vec, WriteError};
+use spectral_instanton::{con_box, SiError};
 
 pub const BOHR_PER_ANGSTROM: f64 = spectral_instanton::units::ANGSTROM_TO_BOHR;
 pub const HARTREE_PER_EV: f64 = spectral_instanton::units::EV_TO_HARTREE;
@@ -51,6 +52,7 @@ pub enum ConError {
     },
     MissingNitrogen,
     Cell(minimage::Error),
+    CellVectors(SiError),
 }
 
 impl fmt::Display for ConError {
@@ -75,6 +77,7 @@ impl fmt::Display for ConError {
             Self::MissingAtom { symbol } => write!(f, "reaction coordinate requires {symbol}"),
             Self::MissingNitrogen => write!(f, "reaction coordinate requires nitrogen"),
             Self::Cell(source) => write!(f, "invalid CON cell: {source}"),
+            Self::CellVectors(source) => write!(f, "{source}"),
         }
     }
 }
@@ -149,9 +152,10 @@ fn frame_to_con(frame: ConFrame) -> Result<Con, ConError> {
     let masses_amu = (0..frame.atom_data.len())
         .map(|atom| frame.masses.get_f64(atom))
         .collect();
+    let (box_a, angles_deg) = con_box(&frame.header).map_err(ConError::CellVectors)?;
     Ok(Con {
-        box_a: frame.header.boxl,
-        angles_deg: frame.header.angles,
+        box_a,
+        angles_deg,
         symbols,
         positions_a,
         fixed,
@@ -269,7 +273,7 @@ pub fn reaction_coordinate(f: &Con) -> Result<f64, ConError> {
             f.positions_a[3 * a + 1],
             f.positions_a[3 * a + 2],
         ];
-        cell.dist2(p, q).sqrt()
+        cell.dist2_euclidean(p, q).sqrt()
     };
     let mut best = f64::INFINITY;
     for (i, s) in f.symbols.iter().enumerate() {

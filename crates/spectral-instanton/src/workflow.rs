@@ -8,10 +8,11 @@ use std::time::Instant;
 
 use readcon_core::helpers::symbol_to_atomic_number;
 use readcon_core::iterators::ConFrameIterator;
-use readcon_core::types::{lengths_and_angles, FrameHeader};
+use readcon_core::types::lengths_and_angles;
 use rgpot_core::engine::{EnginePotential, EngineRequest};
 use serde::{Deserialize, Serialize};
 
+use crate::pbc::con_cell;
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, cold_ln_kappa_with_options, CbePes, CertifyOptions,
@@ -1059,36 +1060,6 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
         masses_au,
         cell_angstrom: con_cell(&frame.header)?,
     })
-}
-
-/// Lattice vectors of a CON header in the rows, in angstrom. The
-/// `lattice_vectors` of the metadata win over the lengths and angles. Right
-/// angles give exact zeros off the diagonal, which engines test for.
-fn con_cell(header: &FrameHeader) -> Result<[f64; 9], SiError> {
-    let rows = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
-        [a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]]
-    };
-    if let Some([a, b, c]) = header.lattice_vectors() {
-        return Ok(rows(a, b, c));
-    }
-    let [a, b, c] = header.boxl;
-    let angles = header.angles;
-    // `0 0 0` stands for angles that were not given.
-    if angles == [0.0; 3] || angles.iter().all(|angle| (angle - 90.0).abs() < 1e-9) {
-        return Ok([a, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, c]);
-    }
-    let cell = angles
-        .iter()
-        .all(|angle| *angle > 0.0 && *angle < 180.0)
-        .then(|| minimage::Cell::from_con_box_exact(header.boxl, angles).ok())
-        .flatten()
-        .ok_or_else(|| {
-            SiError::value(format!(
-                "the CON lengths {a}, {b}, {c} and angles {}, {}, {} degrees do not make a cell",
-                angles[0], angles[1], angles[2]
-            ))
-        })?;
-    Ok(rows(cell.a(), cell.b(), cell.c()))
 }
 
 /// The angles of a cell that is not rectangular, for a message.

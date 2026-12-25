@@ -1,0 +1,31 @@
+From 145332bfa5961040597b30a0d82f21b31e7e8eee Mon Sep 17 00:00:00 2001
+From: rgmin <dev@rgmin.invalid>
+Date: Fri, 25 Dec 2026 02:41:21 +0000
+Subject: [PATCH 2/5] feat: relax many candidates with one surface call per
+ round
+
+Each candidate runs the Solver a run alone would use, on its own
+thread. The caller waits until every candidate in flight has asked
+or finished, then calls the surface once. The record matches a run
+alone, and an objective that is not Send still runs on the caller.
+---
+ src/batch.rs | 3 ---
+ 1 file changed, 3 deletions(-)
+
+diff --git a/src/batch.rs b/src/batch.rs
+index 09a43d53..07aea313 100644
+--- a/src/batch.rs
++++ b/src/batch.rs
+@@ -446,9 +446,6 @@ impl Batch {
+                 workers: 0,
+             });
+         }
+-        return Err(BatchError::Thread {
+-            what: "the batch coordinator is not linked".to_owned(),
+-        });
+         let width = self
+             .in_flight
+             .unwrap_or(candidates.len())
+-- 
+2.43.0
+

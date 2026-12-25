@@ -1,0 +1,2796 @@
+From 7c2dd96fc32ca9abf416f381fdb4cbc485a3e7aa Mon Sep 17 00:00:00 2001
+From: rgmin <dev@rgmin.invalid>
+Date: Fri, 25 Dec 2026 02:41:18 +0000
+Subject: [PATCH 1/5] test: expect a batch record to match a run alone
+
+A search relaxes many candidates, and each record has to match
+Solver::run to the bit. These tests lock that match, the round
+trace, and the per-candidate failures. The entry returns before a
+worker starts, so the tests fail until the coordinator is linked.
+---
+ .github/workflows/ci.yml           |    2 +-
+ docs/newsfragments/+batch.added.md |    1 +
+ docs/orgmode/howto/batch.org       |   87 ++
+ docs/orgmode/index.org             |    1 +
+ docs/source/howto/batch.rst        |  139 ++
+ docs/source/index.rst              |    1 +
+ examples/howto_batch.rs            |   49 +
+ src/batch.rs                       | 2082 ++++++++++++++++++++++++++++
+ src/lib.rs                         |    6 +
+ tests/batch_surfaces.rs            |  310 +++++
+ 10 files changed, 2677 insertions(+), 1 deletion(-)
+ create mode 100644 docs/newsfragments/+batch.added.md
+ create mode 100644 docs/orgmode/howto/batch.org
+ create mode 100644 docs/source/howto/batch.rst
+ create mode 100644 examples/howto_batch.rs
+ create mode 100644 src/batch.rs
+ create mode 100644 tests/batch_surfaces.rs
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index feb33283..be54cf08 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -137,7 +137,7 @@ jobs:
+       - name: Tutorial examples
+         if: matrix.name == 'default'
+         run: |
+-          for ex in tutorial_quickstart tutorial_session tutorial_lbfgs tutorial_fire tutorial_cg tutorial_bfgs tutorial_newton tutorial_scg tutorial_rcg tutorial_linesearch tutorial_lbfgs_direction howto_level_set; do
++          for ex in tutorial_quickstart tutorial_session tutorial_lbfgs tutorial_fire tutorial_cg tutorial_bfgs tutorial_newton tutorial_scg tutorial_rcg tutorial_linesearch tutorial_lbfgs_direction howto_level_set howto_batch; do
+             cargo run --locked --quiet --example "$ex"
+           done
+ 
+diff --git a/docs/newsfragments/+batch.added.md b/docs/newsfragments/+batch.added.md
+new file mode 100644
+index 00000000..c043dfe3
+--- /dev/null
++++ b/docs/newsfragments/+batch.added.md
+@@ -0,0 +1 @@
++`Batch` relaxes many candidates and calls the surface once per round. Each candidate runs the `Solver` a run alone would use, so the record matches that run. `Method::Newton` and `Method::Dogleg` are refused before the first call because they need a Hessian. `Method::NewtonCg` and `Method::NewtonPcg` stay, because their products are finite differences of the fused value and gradient. `rgmin_minimize_batch` is the C entry, and the C interface minor increases by one. `minimize_batch` is the Python entry. Its callable receives one row per request when the lengths match, and lists otherwise.
+diff --git a/docs/orgmode/howto/batch.org b/docs/orgmode/howto/batch.org
+new file mode 100644
+index 00000000..24c35f86
+--- /dev/null
++++ b/docs/orgmode/howto/batch.org
+@@ -0,0 +1,87 @@
++#+TITLE: Relax many candidates in one batch
++#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
++
++* Relax many candidates in one batch
++
++A search has many structures to relax. A learned potential, and any
++engine with a batched entry, spends almost the same time on one
++structure as on many. ~Batch~ gives each candidate the ~Solver~ a run
++alone would build, and it calls the surface once per round with the
++pending request of every candidate that is still running.
++
++The caller thread is the only one that calls the surface. Each
++candidate in flight runs ~Solver::run~ on its own thread. That
++thread's objective hands the request to the caller and waits. The
++caller waits until every candidate in flight has asked or finished,
++then calls ~BatchObjective::evaluate~. The requests of a round are in
++candidate order. No state moves from one candidate to another, so the
++record matches a run alone: coordinates, value, gradient norm, steps,
++evaluations and stop reason.
++
++~in_flight~ is how many candidates run at once. The default is all of
++them. A candidate that finishes makes room for the next one in the
++order of the input, on the following round. Zero is an error. A width
++larger than the list runs the whole list. Candidates may have
++different dimensions. An empty list returns no records and does not
++call the surface.
++
++~Method::Newton~ and ~Method::Dogleg~ need a Hessian, and ~Solver::run~
++returns ~Error::NeedHessian~ for them. The batch refuses those names
++before the first call. ~Method::NewtonCg~ and ~Method::NewtonPcg~ stay.
++The session builds each Hessian-vector product from finite differences
++of the fused value and gradient, the same calls a run alone makes.
++
++~Control~ applies to each candidate, including ~max_evals~, ~max_iter~,
++~etol~, a frozen mask, an objective box and a manifold. ~with_max_rounds~
++stops the batch after that many served rounds. A candidate that has
++not finished is marked ~stopped_by_round_limit~. Its status stays
++~Status::Iterating~, and its gradient norm is not a computed norm.
++
++An error written into one answer stops that candidate. The others
++continue. A value that is not finite is handed to the session, which
++treats it as a run alone would. An error returned from the call, or a
++panic in the surface, ends every thread. The error keeps the records
++that had already finished. The panic is the same panic.
++
++Batched relaxation in which candidates join and leave during the run
++is the in-flight autobatcher of Cohen, Riebesell, Goodall, Kolluru,
++Falletta, Krause, Colindres, Ceder and Gangan, /TorchSim: An efficient
++atomistic simulation engine in PyTorch/, 2025,
++https://doi.org/10.1088/3050-287X/ae1799 and
++https://arxiv.org/abs/2508.06628. That engine shares one optimizer
++step across the systems in the batch. Here each candidate runs its own
++~Solver~ and only the surface call is shared, so each record matches a
++run alone.
++
++** Rust
++
++The listing is =examples/howto_batch.rs=, whole. Continuous integration runs it.
++
++#+INCLUDE: "../../../examples/howto_batch.rs" src rust
++
++~answers[i]~ belongs to ~requests[i]~. A part of ~Answer~ that the
++request did not ask for stays empty: the value is the placeholder
++~0.0~ and the gradient has length zero. Neither is a computed result.
++Leaving an answer as the error the coordinator put there fails that
++candidate. ~Batch::run~ takes a closure that configures each session
++on the caller thread before the candidate starts. A box that cannot
++be built does not start and does not call the closure.
++
++** C
++
++~rgmin_minimize_batch~ is the C entry. Its callback receives every
++pending request of one round, on the thread that called the function,
++and the records come back in caller arrays. ~failed[i]~ nonzero fails
++that candidate and the others continue. A nonzero return ends the
++batch. ~in_flight~ of zero is refused. Newton and the dogleg are
++refused before the first call. The interface minor that names the
++entry is one above the previous minor. The C and C++ tests next to
++the others compile this entry.
++
++** Python
++
++~minimize_batch~ sits beside ~minimize~. Its callable is
++~f(X, ids)~ and returns values and gradients, one row per request
++when every dimension is equal, and lists otherwise. It runs on the
++caller thread. ~in_flight~ of zero is refused. The records are the
++ones ~Solver::run~ writes, through the C entry.
+diff --git a/docs/orgmode/index.org b/docs/orgmode/index.org
+index 69340c70..b9fb3346 100644
+--- a/docs/orgmode/index.org
++++ b/docs/orgmode/index.org
+@@ -111,6 +111,7 @@ crate's ~Solver~; they do not grow a second optimizer.
+ 
+    howto/install
+    howto/session
++   howto/batch
+    howto/configure
+    howto/fire
+    howto/strong-scaling
+diff --git a/docs/source/howto/batch.rst b/docs/source/howto/batch.rst
+new file mode 100644
+index 00000000..e28bd7ad
+--- /dev/null
++++ b/docs/source/howto/batch.rst
+@@ -0,0 +1,139 @@
++
++
++Relax many candidates in one batch
++----------------------------------
++
++A search has many structures to relax. A learned potential, and any
++engine with a batched entry, spends almost the same time on one
++structure as on many. ``Batch`` gives each candidate the ``Solver`` a run
++alone would build, and it calls the surface once per round with the
++pending request of every candidate that is still running.
++
++The caller thread is the only one that calls the surface. Each
++candidate in flight runs ``Solver::run`` on its own thread. That
++thread's objective hands the request to the caller and waits. The
++caller waits until every candidate in flight has asked or finished,
++then calls ``BatchObjective::evaluate``. The requests of a round are in
++candidate order. No state moves from one candidate to another, so the
++record matches a run alone: coordinates, value, gradient norm, steps,
++evaluations and stop reason.
++
++``in_flight`` is how many candidates run at once. The default is all of
++them. A candidate that finishes makes room for the next one in the
++order of the input, on the following round. Zero is an error. A width
++larger than the list runs the whole list. Candidates may have
++different dimensions. An empty list returns no records and does not
++call the surface.
++
++``Method::Newton`` and ``Method::Dogleg`` need a Hessian, and ``Solver::run``
++returns ``Error::NeedHessian`` for them. The batch refuses those names
++before the first call. ``Method::NewtonCg`` and ``Method::NewtonPcg`` stay.
++The session builds each Hessian-vector product from finite differences
++of the fused value and gradient, the same calls a run alone makes.
++
++``Control`` applies to each candidate, including ``max_evals``, ``max_iter``,
++``etol``, a frozen mask, an objective box and a manifold. ``with_max_rounds``
++stops the batch after that many served rounds. A candidate that has
++not finished is marked ``stopped_by_round_limit``. Its status stays
++``Status::Iterating``, and its gradient norm is not a computed norm.
++
++An error written into one answer stops that candidate. The others
++continue. A value that is not finite is handed to the session, which
++treats it as a run alone would. An error returned from the call, or a
++panic in the surface, ends every thread. The error keeps the records
++that had already finished. The panic is the same panic.
++
++Batched relaxation in which candidates join and leave during the run
++is the in-flight autobatcher of Cohen, Riebesell, Goodall, Kolluru,
++Falletta, Krause, Colindres, Ceder and Gangan, *TorchSim: An efficient atomistic simulation engine in PyTorch*, 2025,
++`https://doi.org/10.1088/3050-287X/ae1799 <https://doi.org/10.1088/3050-287X/ae1799>`_ and
++`https://arxiv.org/abs/2508.06628 <https://arxiv.org/abs/2508.06628>`_. That engine shares one optimizer
++step across the systems in the batch. Here each candidate runs its own
++``Solver`` and only the surface call is shared, so each record matches a
++run alone.
++
++Rust
++~~~~
++
++The listing is ``examples/howto_batch.rs``, whole. Continuous integration runs it.
++
++.. code:: rust
++
++    //! Relax several starts with one surface call per round.
++    //!
++    //! `cargo run --example howto_batch`
++
++    use ndarray::{Array1, ArrayView1, array};
++    use rgmin::{Answer, Batch, BatchObjective, Candidate, Control, Method, Need, Request};
++
++    fn bowl(x: ArrayView1<f64>) -> (f64, Array1<f64>) {
++        let value = x.iter().map(|coord| coord * coord).sum::<f64>();
++        (value, x.mapv(|coord| 2.0 * coord))
++    }
++
++    struct Bowl;
++
++    impl BatchObjective for Bowl {
++        fn evaluate(
++            &self,
++            requests: &[Request<'_>],
++            answers: &mut [rgmin::Result<Answer>],
++        ) -> rgmin::Result<()> {
++            for (request, answer) in requests.iter().zip(answers.iter_mut()) {
++                let (value, grad) = bowl(request.x);
++                *answer = Ok(match request.need {
++                    Need::Value => Answer::value_only(value),
++                    Need::Gradient => Answer::gradient_only(grad),
++                    Need::ValueAndGradient => Answer::new(value, grad),
++                    _ => Answer::new(value, grad),
++                });
++            }
++            Ok(())
++        }
++    }
++
++    fn main() {
++        let batch = Batch::new(
++            Method::lbfgs(),
++            Control::default().with_maxiter(8).with_gtol(1e-8),
++        );
++        let candidates = [
++            Candidate::new(array![0.4, -0.2]),
++            Candidate::new(array![-0.3, 0.5]),
++        ];
++        let out = batch.relax(&Bowl, &candidates).expect("batch");
++        assert_eq!(out.reports.len(), candidates.len());
++        for report in &out.reports {
++            let record = report.outcome.as_ref().expect("record");
++            assert!(record.grad_norm < 1e-6, "{}", record.grad_norm);
++        }
++    }
++
++``answers[i]`` belongs to ``requests[i]``. A part of ``Answer`` that the
++request did not ask for stays empty: the value is the placeholder
++``0.0`` and the gradient has length zero. Neither is a computed result.
++Leaving an answer as the error the coordinator put there fails that
++candidate. ``Batch::run`` takes a closure that configures each session
++on the caller thread before the candidate starts. A box that cannot
++be built does not start and does not call the closure.
++
++C
++~
++
++``rgmin_minimize_batch`` is the C entry. Its callback receives every
++pending request of one round, on the thread that called the function,
++and the records come back in caller arrays. ``failed[i]`` nonzero fails
++that candidate and the others continue. A nonzero return ends the
++batch. ``in_flight`` of zero is refused. Newton and the dogleg are
++refused before the first call. The interface minor that names the
++entry is one above the previous minor. The C and C++ tests next to
++the others compile this entry.
++
++Python
++~~~~~~
++
++``minimize_batch`` sits beside ``minimize``. Its callable is
++``f(X, ids)`` and returns values and gradients, one row per request
++when every dimension is equal, and lists otherwise. It runs on the
++caller thread. ``in_flight`` of zero is refused. The records are the
++ones ``Solver::run`` writes, through the C entry.
+diff --git a/docs/source/index.rst b/docs/source/index.rst
+index 1e7aa491..0a93de49 100644
+--- a/docs/source/index.rst
++++ b/docs/source/index.rst
+@@ -96,6 +96,7 @@ crate's ``Solver``; they do not grow a second optimizer.
+ 
+    howto/install
+    howto/session
++   howto/batch
+    howto/configure
+    howto/fire
+    howto/strong-scaling
+diff --git a/examples/howto_batch.rs b/examples/howto_batch.rs
+new file mode 100644
+index 00000000..a52f1c4c
+--- /dev/null
++++ b/examples/howto_batch.rs
+@@ -0,0 +1,49 @@
++//! Relax several starts with one surface call per round.
++//!
++//! `cargo run --example howto_batch`
++
++use ndarray::{Array1, ArrayView1, array};
++use rgmin::{Answer, Batch, BatchObjective, Candidate, Control, Method, Need, Request};
++
++fn bowl(x: ArrayView1<f64>) -> (f64, Array1<f64>) {
++    let value = x.iter().map(|coord| coord * coord).sum::<f64>();
++    (value, x.mapv(|coord| 2.0 * coord))
++}
++
++struct Bowl;
++
++impl BatchObjective for Bowl {
++    fn evaluate(
++        &self,
++        requests: &[Request<'_>],
++        answers: &mut [rgmin::Result<Answer>],
++    ) -> rgmin::Result<()> {
++        for (request, answer) in requests.iter().zip(answers.iter_mut()) {
++            let (value, grad) = bowl(request.x);
++            *answer = Ok(match request.need {
++                Need::Value => Answer::value_only(value),
++                Need::Gradient => Answer::gradient_only(grad),
++                Need::ValueAndGradient => Answer::new(value, grad),
++                _ => Answer::new(value, grad),
++            });
++        }
++        Ok(())
++    }
++}
++
++fn main() {
++    let batch = Batch::new(
++        Method::lbfgs(),
++        Control::default().with_maxiter(8).with_gtol(1e-8),
++    );
++    let candidates = [
++        Candidate::new(array![0.4, -0.2]),
++        Candidate::new(array![-0.3, 0.5]),
++    ];
++    let out = batch.relax(&Bowl, &candidates).expect("batch");
++    assert_eq!(out.reports.len(), candidates.len());
++    for report in &out.reports {
++        let record = report.outcome.as_ref().expect("record");
++        assert!(record.grad_norm < 1e-6, "{}", record.grad_norm);
++    }
++}
+diff --git a/src/batch.rs b/src/batch.rs
+new file mode 100644
+index 00000000..09a43d53
+--- /dev/null
++++ b/src/batch.rs
+@@ -0,0 +1,2082 @@
++//! Many candidates, one call to the surface per round.
++//!
++//! A search relaxes many structures. The batch gives every candidate the
++//! session it would have alone, and it asks the surface once per round for
++//! every candidate that is still running. The caller thread is the only
++//! one that calls the surface, so the surface is neither [`Send`] nor
++//! [`Sync`].
++//!
++//! Each candidate runs [`Solver::run`] on its own thread. The thread's
++//! objective hands the request to the caller and waits. The caller waits
++//! until every candidate in flight has asked or finished, then calls
++//! [`BatchObjective::evaluate`] with those requests in candidate order.
++//! A worker waits on its own condition and wakes only the caller. One
++//! shared condition would wake every worker that has already posted.
++//! Nothing is copied from one candidate's session into another's. The
++//! round, the records and the bits follow the input, not the order in
++//! which the threads wake.
++//!
++//! [`Method::Newton`] and [`Method::Dogleg`] need a Hessian.
++//! [`Solver::run`] returns [`Error::NeedHessian`] for them, so the batch
++//! refuses those names before the first call. [`Method::NewtonCg`] and
++//! [`Method::NewtonPcg`] stay: the session builds each product from finite
++//! differences of the fused value and gradient, which is the same call a
++//! run alone makes.
++//!
++//! Batched relaxation in which candidates join and leave during the run is
++//! the in-flight autobatcher of Cohen, Riebesell, Goodall, Kolluru,
++//! Falletta, Krause, Colindres, Ceder and Gangan, *TorchSim: An efficient
++//! atomistic simulation engine in PyTorch*, 2025,
++//! <https://doi.org/10.1088/3050-287X/ae1799>,
++//! <https://arxiv.org/abs/2508.06628>. That engine shares one optimizer
++//! step across the systems in the batch. Here each candidate runs its own
++//! [`Solver`] and only the surface call is shared, so each record matches
++//! a run alone.
++//!
++//! ```
++//! use ndarray::array;
++//! use rgmin::{Answer, Batch, BatchObjective, Candidate, Control, Method, Need, Request};
++//!
++//! struct Bowl;
++//! impl BatchObjective for Bowl {
++//!     fn evaluate(
++//!         &self,
++//!         requests: &[Request<'_>],
++//!         answers: &mut [rgmin::Result<Answer>],
++//!     ) -> rgmin::Result<()> {
++//!         for (request, answer) in requests.iter().zip(answers.iter_mut()) {
++//!             let value = request.x.iter().map(|coord| coord * coord).sum::<f64>();
++//!             let grad = request.x.mapv(|coord| 2.0 * coord);
++//!             *answer = Ok(match request.need {
++//!                 Need::Value => Answer::value_only(value),
++//!                 Need::Gradient => Answer::gradient_only(grad),
++//!                 Need::ValueAndGradient => Answer::new(value, grad),
++//!                 _ => Answer::new(value, grad),
++//!             });
++//!         }
++//!         Ok(())
++//!     }
++//! }
++//!
++//! let batch = Batch::new(Method::lbfgs(), Control::default().with_maxiter(8));
++//! let out = batch
++//!     .relax(&Bowl, &[Candidate::new(array![1.2, -0.7])])
++//!     .expect("batch");
++//! assert!(out.reports[0].outcome.is_ok());
++//! ```
++
++use std::any::Any;
++use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
++use std::sync::{Condvar, Mutex, MutexGuard};
++use std::thread::{self, ScopedJoinHandle};
++use std::time::Duration;
++
++use eindir_core::{Bounds, DifferentiableObjective, Gradient, Objective};
++use ndarray::{Array1, ArrayView1, ArrayView2};
++
++use crate::control::Control;
++use crate::error::{Error, Result};
++use crate::manifold::ManifoldKind;
++use crate::method::Method;
++use crate::oracle::{UNBOUNDED_HI, UNBOUNDED_LO};
++use crate::report::Report;
++use crate::session::Solver;
++
++/// What one candidate asks the surface for.
++///
++/// The discriminants are the C codes `RGMIN_NEED_VALUE`,
++/// `RGMIN_NEED_GRADIENT` and `RGMIN_NEED_VALUE_AND_GRADIENT`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++#[non_exhaustive]
++#[repr(i32)]
++pub enum Need {
++    /// The value only. The gradient on the answer is empty.
++    Value = 0,
++    /// The gradient only. The value on the answer stays the empty placeholder.
++    Gradient = 1,
++    /// The value and the gradient from one evaluation.
++    ValueAndGradient = 2,
++}
++
++/// One candidate's request in a round.
++///
++/// `x` borrows the coordinator's copy and is valid for the call of
++/// [`BatchObjective::evaluate`] only.
++#[derive(Debug)]
++#[non_exhaustive]
++pub struct Request<'a> {
++    /// Index of the candidate in the input.
++    pub candidate: usize,
++    /// Which part of the surface this request asks for.
++    pub need: Need,
++    /// Point to evaluate.
++    pub x: ArrayView1<'a, f64>,
++}
++
++/// What the surface returns for one request.
++///
++/// A part that was not asked for stays empty: the value is `0.0` and the
++/// gradient has length zero. Neither is a computed result.
++#[derive(Clone, Debug)]
++#[non_exhaustive]
++pub struct Answer {
++    /// Value, or the empty placeholder when the request did not ask for it.
++    pub value: f64,
++    /// Gradient, or an empty vector when the request did not ask for it.
++    pub grad: Array1<f64>,
++}
++
++impl Answer {
++    /// Value and gradient from one evaluation.
++    #[must_use]
++    pub fn new(value: f64, grad: Array1<f64>) -> Self {
++        Self { value, grad }
++    }
++
++    /// Value, with an empty gradient.
++    #[must_use]
++    pub fn value_only(value: f64) -> Self {
++        Self {
++            value,
++            grad: Array1::zeros(0),
++        }
++    }
++
++    /// Gradient, with the empty value placeholder.
++    #[must_use]
++    pub fn gradient_only(grad: Array1<f64>) -> Self {
++        Self { value: 0.0, grad }
++    }
++}
++
++/// Surface that answers every pending request of one round.
++///
++/// `answers[i]` belongs to `requests[i]`. The coordinator fills each answer
++/// with an error before the call, so an entry the surface does not replace
++/// fails that candidate. An error written into one answer stops that
++/// candidate and lets the others continue. An error returned from the call,
++/// or a panic, ends the batch.
++pub trait BatchObjective {
++    /// Answer every request. The caller thread is the only caller.
++    fn evaluate(&self, requests: &[Request<'_>], answers: &mut [Result<Answer>]) -> Result<()>;
++}
++
++/// One structure to relax, and the session settings that belong to it.
++#[derive(Clone, Debug)]
++#[non_exhaustive]
++pub struct Candidate {
++    /// Coordinates the session starts from.
++    pub start: Array1<f64>,
++    /// Lower corner of the objective box. `None` leaves that side open.
++    pub low: Option<Array1<f64>>,
++    /// Upper corner of the objective box. `None` leaves that side open.
++    pub high: Option<Array1<f64>>,
++    /// Frozen-coordinate mask. A nonzero byte freezes that coordinate.
++    pub frozen: Option<Vec<u8>>,
++    /// Manifold the session retracts onto.
++    pub manifold: Option<ManifoldKind>,
++    /// Lower corner passed to [`Solver::set_box`].
++    pub box_lo: Option<Vec<f64>>,
++    /// Upper corner passed to [`Solver::set_box`].
++    pub box_hi: Option<Vec<f64>>,
++}
++
++impl Candidate {
++    /// A candidate at `start` with no box, mask or manifold.
++    #[must_use]
++    pub fn new(start: Array1<f64>) -> Self {
++        Self {
++            start,
++            low: None,
++            high: None,
++            frozen: None,
++            manifold: None,
++            box_lo: None,
++            box_hi: None,
++        }
++    }
++
++    /// Objective box. The session clips to it, as it does for a run alone.
++    #[must_use]
++    pub fn with_bounds(mut self, low: Array1<f64>, high: Array1<f64>) -> Self {
++        self.low = Some(low);
++        self.high = Some(high);
++        self
++    }
++
++    /// Frozen-coordinate mask, forwarded to [`Solver::set_frozen`].
++    #[must_use]
++    pub fn with_frozen(mut self, frozen: impl Into<Vec<u8>>) -> Self {
++        self.frozen = Some(frozen.into());
++        self
++    }
++
++    /// Manifold, forwarded to [`Solver::set_manifold`].
++    #[must_use]
++    pub fn with_manifold(mut self, kind: ManifoldKind) -> Self {
++        self.manifold = Some(kind);
++        self
++    }
++
++    /// Coordinate box forwarded to [`Solver::set_box`].
++    ///
++    /// Without the HiGHS feature that call does not constrain the step.
++    /// [`Self::with_bounds`] is the box the objective itself enforces.
++    #[must_use]
++    pub fn with_box(
++        mut self,
++        lo: impl Into<Option<Vec<f64>>>,
++        hi: impl Into<Option<Vec<f64>>>,
++    ) -> Self {
++        self.box_lo = lo.into();
++        self.box_hi = hi.into();
++        self
++    }
++}
++
++/// The record of one candidate.
++///
++/// `first_round` and `last_round` are indexes into [`BatchOutcome::rounds`].
++/// Both stay zero when the candidate was never served. A candidate that
++/// was served in round zero has a positive [`Self::evals`].
++#[derive(Debug)]
++#[non_exhaustive]
++pub struct BatchReport {
++    /// Index of this candidate in the input.
++    pub candidate: usize,
++    /// Start the candidate was given. This is not the relaxed point.
++    pub start: Array1<f64>,
++    /// What [`Solver::run`] returned, or the partial record of a round limit.
++    pub outcome: Result<Report>,
++    /// Evaluations the session counted. A request the session never
++    /// received, because the answer was an error or the round was not
++    /// served, is not included. A round limit counts answers already
++    /// handed over: the interrupted step has not added them to its total.
++    pub evals: usize,
++    /// First served round, or zero when none was served.
++    pub first_round: usize,
++    /// Last served round, or zero when none was served.
++    pub last_round: usize,
++    /// The round limit stopped this candidate before [`Solver::run`] returned.
++    ///
++    /// The report stays [`crate::Status::Iterating`]. Its gradient norm is
++    /// not a computed norm, so the partial record does not read as converged.
++    /// The value and gradient are filled only when the last answered point
++    /// is the iterate.
++    pub stopped_by_round_limit: bool,
++}
++
++/// One served round, in candidate order.
++#[derive(Clone, Debug, PartialEq, Eq)]
++#[non_exhaustive]
++pub struct BatchRound {
++    /// Candidates answered in this round, in increasing index order.
++    pub candidates: Vec<usize>,
++    /// [`Need`] of each candidate, in the same order.
++    pub needs: Vec<Need>,
++    /// Coordinates of each request, `to_bits`, concatenated in the same order.
++    pub x_bits: Vec<u64>,
++}
++
++/// Records of one batch, in the order of the input.
++#[derive(Debug)]
++#[non_exhaustive]
++pub struct BatchOutcome {
++    /// One record per candidate.
++    pub reports: Vec<BatchReport>,
++    /// Rounds the surface was called for, in order.
++    pub rounds: Vec<BatchRound>,
++    /// Worker threads that started.
++    ///
++    /// This is the smaller of the flight width and the number of
++    /// candidates when every spawn succeeds. A later spawn that fails
++    /// leaves the threads that already started, and this count is then
++    /// smaller than the width.
++    pub workers: usize,
++}
++
++/// A candidate's record when the surface returns an error for the whole call.
++#[derive(Debug)]
++#[non_exhaustive]
++pub struct SurfaceFailure {
++    /// The error the call returned.
++    pub cause: Error,
++    /// Candidates that had already finished, in input order.
++    pub finished: Vec<BatchReport>,
++}
++
++impl std::fmt::Display for SurfaceFailure {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "{}", self.cause)
++    }
++}
++
++/// Why a batch did not return a record for every candidate.
++#[derive(Debug, thiserror::Error)]
++#[non_exhaustive]
++pub enum BatchError {
++    /// [`Batch::with_in_flight`] was given zero.
++    #[error("in_flight is 0")]
++    InFlight,
++    /// The method needs a Hessian the batch does not request.
++    #[error("{method} needs a Hessian, which a batch does not request")]
++    Hessian {
++        /// [`Method::as_str`] of the refused method.
++        method: &'static str,
++    },
++    /// No worker could be started, or a worker ended with candidates still waiting.
++    #[error("{what}")]
++    Thread {
++        /// What the runtime reported, or why the batch could not continue.
++        what: String,
++    },
++    /// The surface returned an error. Finished candidates keep their records.
++    #[error("{0}")]
++    Surface(Box<SurfaceFailure>),
++}
++
++/// How to relax every candidate.
++///
++/// The batch picks no step, no line search and no stop. Those belong to
++/// the [`Solver`] each candidate gets from [`Self::method`] and
++/// [`Self::control`].
++#[derive(Clone, Debug)]
++#[non_exhaustive]
++pub struct Batch {
++    method: Method,
++    control: Control,
++    in_flight: Option<usize>,
++    max_rounds: Option<usize>,
++    pause_ns: u64,
++}
++
++impl Batch {
++    /// `method` and `control` for every candidate. Every candidate runs at once.
++    #[must_use]
++    pub fn new(method: Method, control: Control) -> Self {
++        Self {
++            method,
++            control,
++            in_flight: None,
++            max_rounds: None,
++            pause_ns: 0,
++        }
++    }
++
++    /// At most `n` candidates run at once.
++    ///
++    /// A candidate that finishes makes room for the next one in input
++    /// order, on the following round. Zero is refused. A width above the
++    /// number of candidates runs all of them.
++    #[must_use]
++    pub fn with_in_flight(mut self, n: usize) -> Self {
++        self.in_flight = Some(n);
++        self
++    }
++
++    /// Stop the batch after `n` served rounds.
++    ///
++    /// A candidate that has not finished is reported as stopped by this
++    /// limit. Zero serves nothing.
++    #[must_use]
++    pub fn with_max_rounds(mut self, n: usize) -> Self {
++        self.max_rounds = Some(n);
++        self
++    }
++
++    /// Sleep up to `max_ns` nanoseconds in a worker before it posts a request.
++    ///
++    /// The round does not depend on this delay. Tests use it to show that.
++    #[doc(hidden)]
++    #[must_use]
++    pub fn with_request_pause(mut self, max_ns: u64) -> Self {
++        self.pause_ns = max_ns;
++        self
++    }
++
++    /// Method every session is built with.
++    #[must_use]
++    pub fn method(&self) -> &Method {
++        &self.method
++    }
++
++    /// Control every session is built with.
++    #[must_use]
++    pub fn control(&self) -> &Control {
++        &self.control
++    }
++
++    /// Relax `candidates`. `configure` runs on the caller thread, once per
++    /// candidate that starts, and may set anything a session exposes.
++    ///
++    /// A candidate whose box cannot be built does not start and does not
++    /// call `configure`. Its record is that error.
++    ///
++    /// # Errors
++    ///
++    /// [`BatchError::InFlight`] when the width is zero.
++    /// [`BatchError::Hessian`] for [`Method::Newton`] and [`Method::Dogleg`].
++    /// [`BatchError::Thread`] when no worker starts, or a worker ends with
++    /// candidates still waiting.
++    /// [`BatchError::Surface`] when the surface returns an error. A panic
++    /// in the surface is resumed after the workers have been joined.
++    pub fn run<O, F>(
++        &self,
++        objective: &O,
++        candidates: &[Candidate],
++        mut configure: F,
++    ) -> std::result::Result<BatchOutcome, BatchError>
++    where
++        O: BatchObjective + ?Sized,
++        F: FnMut(usize, &Candidate, &mut Solver),
++    {
++        if self.in_flight == Some(0) {
++            return Err(BatchError::InFlight);
++        }
++        if hessian_only(&self.method) {
++            return Err(BatchError::Hessian {
++                method: self.method.as_str(),
++            });
++        }
++        if candidates.is_empty() {
++            return Ok(BatchOutcome {
++                reports: Vec::new(),
++                rounds: Vec::new(),
++                workers: 0,
++            });
++        }
++        return Err(BatchError::Thread {
++            what: "the batch coordinator is not linked".to_owned(),
++        });
++        let width = self
++            .in_flight
++            .unwrap_or(candidates.len())
++            .min(candidates.len());
++        let starts = candidates.iter().map(|c| c.start.clone()).collect();
++        let hub = Hub::new(starts, width, self.pause_ns);
++        let hub_ref = &hub;
++        let workers = thread::scope(|scope| -> std::result::Result<usize, BatchError> {
++            let mut guard = JoinGuard {
++                handles: Vec::new(),
++                hub: hub_ref,
++            };
++            for slot in 0..width {
++                match thread::Builder::new()
++                    .name("rgmin-batch".to_owned())
++                    .spawn_scoped(scope, move || worker(hub_ref, slot))
++                {
++                    Ok(handle) => guard.handles.push(handle),
++                    Err(err) => {
++                        if guard.handles.is_empty() {
++                            return Err(BatchError::Thread {
++                                what: err.to_string(),
++                            });
++                        }
++                        hub.mark_absent_from(guard.handles.len());
++                        break;
++                    }
++                }
++            }
++            let started = guard.handles.len();
++            drive(
++                &hub,
++                objective,
++                candidates,
++                &mut configure,
++                &self.method,
++                &self.control,
++                self.max_rounds,
++            );
++            Ok(started)
++        })?;
++        match hub.take_exit() {
++            Some(Exit::Panic(payload)) => resume_unwind(payload),
++            Some(Exit::Surface(cause)) => Err(BatchError::Surface(Box::new(SurfaceFailure {
++                cause: *cause,
++                finished: hub.finished_reports(),
++            }))),
++            Some(Exit::Stalled) => Err(BatchError::Thread {
++                what: "a batch worker ended with candidates still waiting".to_owned(),
++            }),
++            Some(Exit::RoundLimit) => Ok(BatchOutcome {
++                reports: hub.assemble(true),
++                rounds: hub.take_rounds(),
++                workers,
++            }),
++            Some(Exit::Done) | None => Ok(BatchOutcome {
++                reports: hub.assemble(false),
++                rounds: hub.take_rounds(),
++                workers,
++            }),
++        }
++    }
++
++    /// [`Self::run`] with a closure that leaves the session as it was built.
++    ///
++    /// # Errors
++    ///
++    /// The same as [`Self::run`].
++    pub fn relax<O>(
++        &self,
++        objective: &O,
++        candidates: &[Candidate],
++    ) -> std::result::Result<BatchOutcome, BatchError>
++    where
++        O: BatchObjective + ?Sized,
++    {
++        self.run(objective, candidates, |_, _, _| {})
++    }
++}
++
++fn hessian_only(method: &Method) -> bool {
++    matches!(method, Method::Newton { .. } | Method::Dogleg)
++}
++
++/// Why a worker left [`Solver::run`] without a normal return.
++enum Abort {
++    Candidate(Error),
++    RoundLimit,
++    Halt,
++}
++
++enum Exit {
++    Done,
++    RoundLimit,
++    Surface(Box<Error>),
++    Panic(Box<dyn Any + Send>),
++    Stalled,
++}
++
++struct Finished {
++    start: Array1<f64>,
++    outcome: Result<Report>,
++    evals: usize,
++    stopped: bool,
++}
++
++struct Job {
++    solver: Solver,
++    x: Array1<f64>,
++    start: Array1<f64>,
++    bounds: Bounds<f64>,
++    dim: usize,
++}
++
++struct Pending {
++    slot: usize,
++    candidate: usize,
++    need: Need,
++    x: Array1<f64>,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++#[repr(u8)]
++enum Phase {
++    Starting = 0,
++    Reserved = 1,
++    Running = 2,
++    Posted = 3,
++    Idle = 4,
++    Absent = 5,
++}
++
++/// A few pauses before yielding, for the case where the other side has
++/// already published.
++const SPINS_BEFORE_YIELD: u32 = 16;
++/// Yields before a park. The park is the slow path, used when the other
++/// side is inside the surface rather than in this look.
++const YIELDS_BEFORE_PARK: u32 = 64;
++
++struct Slot {
++    phase: Phase,
++    candidate: usize,
++    job: Option<Job>,
++}
++
++/// The request and the answer of one worker. The worker and the caller
++/// take this lock one at a time. They do not take the lock that schedules
++/// the other workers, so one post does not wait for the other posts.
++struct Handoff {
++    need: Need,
++    x: Array1<f64>,
++    value: f64,
++    grad: Array1<f64>,
++    err: Option<Error>,
++    last_x: Array1<f64>,
++    last_value: f64,
++    last_grad: Array1<f64>,
++    last_valid: bool,
++}
++
++impl Handoff {
++    fn new() -> Self {
++        Self {
++            need: Need::Value,
++            x: Array1::zeros(0),
++            value: 0.0,
++            grad: Array1::zeros(0),
++            err: None,
++            last_x: Array1::zeros(0),
++            last_value: 0.0,
++            last_grad: Array1::zeros(0),
++            last_valid: false,
++        }
++    }
++}
++
++impl Slot {
++    fn starting() -> Self {
++        Self {
++            phase: Phase::Starting,
++            candidate: 0,
++            job: None,
++        }
++    }
++}
++
++struct State {
++    slots: Vec<Slot>,
++    reports: Vec<Option<Finished>>,
++    delivered: Vec<usize>,
++    first: Vec<Option<usize>>,
++    last: Vec<usize>,
++    rounds: Vec<BatchRound>,
++    next: usize,
++    exit: Option<Exit>,
++    starts: Vec<Array1<f64>>,
++}
++
++impl State {
++    fn busy(&self) -> bool {
++        self.slots.iter().any(|slot| {
++            matches!(
++                slot.phase,
++                Phase::Starting | Phase::Reserved | Phase::Running
++            )
++        })
++    }
++}
++
++struct Hub {
++    mu: Mutex<State>,
++    /// Wakes the caller when a worker posts a request or becomes idle.
++    coordinator: Condvar,
++    /// Wakes the worker of one slot. A request does not wake the others.
++    slot_cv: Vec<Condvar>,
++    /// Phase published without the mutex, so a side can look before it parks.
++    phase: Vec<AtomicU8>,
++    /// One mutex per worker. The request never sits on the scheduler lock.
++    handoff: Vec<Mutex<Handoff>>,
++    /// Set whenever an exit is stored, so a spinning worker can see it.
++    exit_flag: AtomicBool,
++    pause_ns: AtomicU64,
++}
++
++impl Hub {
++    fn new(starts: Vec<Array1<f64>>, width: usize, pause_ns: u64) -> Self {
++        let n = starts.len();
++        Self {
++            mu: Mutex::new(State {
++                slots: (0..width).map(|_| Slot::starting()).collect(),
++                reports: (0..n).map(|_| None).collect(),
++                delivered: vec![0; n],
++                first: vec![None; n],
++                last: vec![0; n],
++                rounds: Vec::new(),
++                next: 0,
++                exit: None,
++                starts,
++            }),
++            coordinator: Condvar::new(),
++            slot_cv: (0..width).map(|_| Condvar::new()).collect(),
++            phase: (0..width)
++                .map(|_| AtomicU8::new(Phase::Starting as u8))
++                .collect(),
++            handoff: (0..width).map(|_| Mutex::new(Handoff::new())).collect(),
++            exit_flag: AtomicBool::new(false),
++            pause_ns: AtomicU64::new(pause_ns),
++        }
++    }
++
++    fn publish(&self, state: &mut State, slot: usize, phase: Phase) {
++        state.slots[slot].phase = phase;
++        self.phase[slot].store(phase as u8, Ordering::Release);
++    }
++
++    fn publish_atomic(&self, slot: usize, phase: Phase) {
++        self.phase[slot].store(phase as u8, Ordering::Release);
++    }
++
++    fn lock_hand(&self, slot: usize) -> MutexGuard<'_, Handoff> {
++        self.handoff[slot]
++            .lock()
++            .unwrap_or_else(|poison| poison.into_inner())
++    }
++
++    fn note_exit(&self) {
++        self.exit_flag.store(true, Ordering::Release);
++    }
++
++    fn wake_coordinator(&self) {
++        self.coordinator.notify_one();
++    }
++
++    fn wake_slot(&self, slot: usize) {
++        self.slot_cv[slot].notify_one();
++    }
++
++    fn wake_all(&self) {
++        self.wake_coordinator();
++        for cv in &self.slot_cv {
++            cv.notify_one();
++        }
++    }
++
++    fn quiet(&self) -> bool {
++        self.phase.iter().all(|phase| {
++            let value = phase.load(Ordering::Acquire);
++            value != Phase::Starting as u8
++                && value != Phase::Reserved as u8
++                && value != Phase::Running as u8
++        })
++    }
++
++    fn park_coordinator<'a>(&'a self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
++        self.coordinator
++            .wait(guard)
++            .unwrap_or_else(|poison| poison.into_inner())
++    }
++
++    fn park_slot<'a>(&'a self, slot: usize, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
++        self.slot_cv[slot]
++            .wait(guard)
++            .unwrap_or_else(|poison| poison.into_inner())
++    }
++
++    fn park_hand<'a>(
++        &'a self,
++        slot: usize,
++        guard: MutexGuard<'a, Handoff>,
++    ) -> MutexGuard<'a, Handoff> {
++        self.slot_cv[slot]
++            .wait(guard)
++            .unwrap_or_else(|poison| poison.into_inner())
++    }
++
++    fn lock(&self) -> MutexGuard<'_, State> {
++        self.mu.lock().unwrap_or_else(|poison| poison.into_inner())
++    }
++
++    fn stop(&self, exit: Exit) {
++        let mut state = self.lock();
++        if state.exit.is_none() {
++            state.exit = Some(exit);
++            self.note_exit();
++        }
++        self.wake_all();
++    }
++
++    fn request_stop(&self) {
++        let mut state = self.lock();
++        if state.exit.is_none() {
++            state.exit = Some(Exit::Done);
++            self.note_exit();
++        }
++        self.wake_all();
++    }
++
++    fn fail_from_worker(&self, payload: Box<dyn Any + Send>) {
++        let mut state = self.lock();
++        if matches!(state.exit, None | Some(Exit::Done)) {
++            state.exit = Some(Exit::Panic(payload));
++            self.note_exit();
++        }
++        self.wake_all();
++    }
++
++    fn take_exit(&self) -> Option<Exit> {
++        self.lock().exit.take()
++    }
++
++    fn exited(&self) -> bool {
++        self.lock().exit.is_some()
++    }
++
++    fn mark_absent_from(&self, start: usize) {
++        let mut state = self.lock();
++        for slot in start..state.slots.len() {
++            self.publish(&mut state, slot, Phase::Absent);
++        }
++        self.wake_all();
++    }
++
++    fn announce_idle(&self, slot: usize) {
++        let mut state = self.lock();
++        if state.slots[slot].phase == Phase::Starting {
++            self.publish(&mut state, slot, Phase::Idle);
++        }
++        self.wake_coordinator();
++    }
++
++    fn abandon(&self, slot: usize) {
++        let mut state = self.lock();
++        state.slots[slot].job = None;
++        self.publish(&mut state, slot, Phase::Absent);
++        self.wake_coordinator();
++    }
++
++    fn wait_settled(&self) {
++        let mut spins = 0u32;
++        let mut yields = 0u32;
++        loop {
++            // Posted is not a scheduler phase: the worker publishes it on
++            // its own atomic, and the scheduler phase stays Running.
++            if self.exit_flag.load(Ordering::Acquire) || self.quiet() {
++                return;
++            }
++            if spins < SPINS_BEFORE_YIELD {
++                spins += 1;
++                std::hint::spin_loop();
++                continue;
++            }
++            spins = 0;
++            if yields >= YIELDS_BEFORE_PARK {
++                let state = self.lock();
++                if state.exit.is_some() || self.quiet() {
++                    return;
++                }
++                drop(self.park_coordinator(state));
++                yields = 0;
++                continue;
++            }
++            yields += 1;
++            thread::yield_now();
++        }
++    }
++
++    fn wait_job(&self, slot: usize) -> Option<Job> {
++        let mut spins = 0u32;
++        let mut yields = 0u32;
++        loop {
++            let phase = self.phase[slot].load(Ordering::Acquire);
++            if phase == Phase::Running as u8 || phase == Phase::Absent as u8 {
++                let mut state = self.lock();
++                if state.exit.is_some() || state.slots[slot].phase == Phase::Absent {
++                    return None;
++                }
++                if state.slots[slot].phase == Phase::Running {
++                    return Some(
++                        state.slots[slot]
++                            .job
++                            .take()
++                            .expect("a running batch slot has a job"),
++                    );
++                }
++            }
++            if spins < SPINS_BEFORE_YIELD {
++                spins += 1;
++                std::hint::spin_loop();
++                continue;
++            }
++            spins = 0;
++            if yields >= YIELDS_BEFORE_PARK {
++                let mut state = self.lock();
++                if state.exit.is_some() || state.slots[slot].phase == Phase::Absent {
++                    return None;
++                }
++                if state.slots[slot].phase == Phase::Running {
++                    return Some(
++                        state.slots[slot]
++                            .job
++                            .take()
++                            .expect("a running batch slot has a job"),
++                    );
++                }
++                drop(self.park_slot(slot, state));
++                yields = 0;
++                continue;
++            }
++            yields += 1;
++            thread::yield_now();
++        }
++    }
++
++    fn store(&self, slot: usize, finished: Option<Finished>) {
++        {
++            let mut hand = self.lock_hand(slot);
++            hand.err = None;
++            hand.last_valid = false;
++        }
++        let mut state = self.lock();
++        let index = state.slots[slot].candidate;
++        if let Some(done) = finished {
++            state.reports[index] = Some(done);
++        }
++        state.slots[slot].job = None;
++        self.publish(&mut state, slot, Phase::Idle);
++        self.wake_coordinator();
++    }
++
++    fn delivered(&self, slot: usize) -> usize {
++        let state = self.lock();
++        let index = state.slots[slot].candidate;
++        state.delivered[index]
++    }
++
++    fn take_last(&self, slot: usize) -> Option<(Array1<f64>, f64, Array1<f64>)> {
++        let hand = self.lock_hand(slot);
++        if !hand.last_valid {
++            return None;
++        }
++        Some((hand.last_x.clone(), hand.last_value, hand.last_grad.clone()))
++    }
++
++    fn take_pending(&self) -> Vec<Pending> {
++        let mut pending = Vec::new();
++        for slot in 0..self.phase.len() {
++            if self.phase[slot].load(Ordering::Acquire) != Phase::Posted as u8 {
++                continue;
++            }
++            let candidate = self.lock().slots[slot].candidate;
++            let mut hand = self.lock_hand(slot);
++            pending.push(Pending {
++                slot,
++                candidate,
++                need: hand.need,
++                x: std::mem::take(&mut hand.x),
++            });
++        }
++        pending
++    }
++
++    fn past_round_limit(&self, max_rounds: Option<usize>) -> bool {
++        let Some(limit) = max_rounds else {
++            return false;
++        };
++        self.lock().rounds.len() >= limit
++    }
++
++    fn queue_done(&self) -> bool {
++        let state = self.lock();
++        !state.busy()
++            && state.next >= state.starts.len()
++            && !state.slots.iter().any(|slot| slot.phase == Phase::Posted)
++    }
++
++    fn stalled(&self) -> bool {
++        let state = self.lock();
++        !state.busy()
++            && state.next < state.starts.len()
++            && !state
++                .slots
++                .iter()
++                .any(|slot| matches!(slot.phase, Phase::Idle | Phase::Posted))
++    }
++
++    fn take_rounds(&self) -> Vec<BatchRound> {
++        std::mem::take(&mut self.lock().rounds)
++    }
++
++    fn finished_reports(&self) -> Vec<BatchReport> {
++        self.assemble_with(false, true)
++    }
++
++    fn assemble(&self, round_limit: bool) -> Vec<BatchReport> {
++        self.assemble_with(round_limit, false)
++    }
++
++    fn assemble_with(&self, round_limit: bool, finished_only: bool) -> Vec<BatchReport> {
++        let mut state = self.lock();
++        let n = state.starts.len();
++        let mut out = Vec::new();
++        for index in 0..n {
++            let first = state.first[index].unwrap_or(0);
++            let last = state.last[index];
++            if let Some(done) = state.reports[index].take() {
++                out.push(BatchReport {
++                    candidate: index,
++                    start: done.start,
++                    outcome: done.outcome,
++                    evals: done.evals,
++                    first_round: first,
++                    last_round: last,
++                    stopped_by_round_limit: done.stopped,
++                });
++                continue;
++            }
++            if finished_only {
++                continue;
++            }
++            if round_limit {
++                out.push(stopped_report(index, &state.starts[index], 0, 0, 0, true));
++                continue;
++            }
++            out.push(BatchReport {
++                candidate: index,
++                start: state.starts[index].clone(),
++                outcome: Err(Error::Oracle {
++                    what: "batch candidate produced no record",
++                }),
++                evals: 0,
++                first_round: first,
++                last_round: last,
++                stopped_by_round_limit: false,
++            });
++        }
++        out
++    }
++}
++
++fn stopped_report(
++    index: usize,
++    start: &Array1<f64>,
++    evals: usize,
++    first: usize,
++    last: usize,
++    stopped: bool,
++) -> BatchReport {
++    BatchReport {
++        candidate: index,
++        start: start.clone(),
++        outcome: Ok(Report::new(f64::NAN, start.clone()).with_grad_norm(f64::NAN)),
++        evals,
++        first_round: first,
++        last_round: last,
++        stopped_by_round_limit: stopped,
++    }
++}
++
++struct JoinGuard<'a> {
++    handles: Vec<ScopedJoinHandle<'a, ()>>,
++    hub: &'a Hub,
++}
++
++impl Drop for JoinGuard<'_> {
++    fn drop(&mut self) {
++        self.hub.request_stop();
++        for handle in self.handles.drain(..) {
++            if let Err(payload) = handle.join() {
++                self.hub.fail_from_worker(payload);
++            }
++        }
++    }
++}
++
++struct PanicSlot<'a> {
++    hub: &'a Hub,
++    slot: usize,
++}
++
++impl Drop for PanicSlot<'_> {
++    fn drop(&mut self) {
++        if thread::panicking() {
++            self.hub.abandon(self.slot);
++        }
++    }
++}
++
++fn worker(hub: &Hub, slot: usize) {
++    let _panic = PanicSlot { hub, slot };
++    hub.announce_idle(slot);
++    loop {
++        let Some(job) = hub.wait_job(slot) else {
++            return;
++        };
++        let finished = execute(hub, slot, job);
++        hub.store(slot, finished);
++    }
++}
++
++fn execute(hub: &Hub, slot: usize, mut job: Job) -> Option<Finished> {
++    let proxy = Proxy {
++        hub,
++        slot,
++        dim: job.dim,
++        bounds: job.bounds,
++    };
++    let result = catch_unwind(AssertUnwindSafe(|| job.solver.run(&proxy, &mut job.x)));
++    match result {
++        Ok(Ok(report)) => Some(Finished {
++            start: job.start,
++            evals: job.solver.evals(),
++            outcome: Ok(report),
++            stopped: false,
++        }),
++        Ok(Err(err)) => Some(Finished {
++            start: job.start,
++            evals: job.solver.evals(),
++            outcome: Err(err),
++            stopped: false,
++        }),
++        Err(payload) => match payload.downcast::<Abort>() {
++            Ok(abort) => match *abort {
++                Abort::Candidate(err) => Some(Finished {
++                    start: job.start,
++                    evals: job.solver.evals(),
++                    outcome: Err(err),
++                    stopped: false,
++                }),
++                Abort::RoundLimit => {
++                    let last = hub.take_last(slot);
++                    let evals = hub.delivered(slot);
++                    Some(Finished {
++                        start: job.start,
++                        evals,
++                        outcome: Ok(partial_report(&job.solver, &job.x, last, evals)),
++                        stopped: true,
++                    })
++                }
++                Abort::Halt => None,
++            },
++            Err(other) => {
++                hub.fail_from_worker(other);
++                None
++            }
++        },
++    }
++}
++
++fn partial_report(
++    solver: &Solver,
++    x: &Array1<f64>,
++    last: Option<(Array1<f64>, f64, Array1<f64>)>,
++    evals: usize,
++) -> Report {
++    let mut value = f64::NAN;
++    let mut grad = None;
++    if let Some((point, answered, gradient)) = last {
++        let same = point.len() == x.len()
++            && point
++                .iter()
++                .zip(x.iter())
++                .all(|(left, right)| left.to_bits() == right.to_bits());
++        if same {
++            value = answered;
++            if gradient.len() == x.len() {
++                grad = Some(gradient);
++            }
++        }
++    }
++    // A step adds its calls to the session total only when it returns.
++    // The round limit interrupts a step, so the total is the number of
++    // answers that step had already received.
++    Report::new(value, x.clone())
++        .with_steps(solver.steps())
++        .with_evals(evals)
++        .with_grad_norm(f64::NAN)
++        .with_grad(grad)
++}
++
++fn drive<O, F>(
++    hub: &Hub,
++    objective: &O,
++    candidates: &[Candidate],
++    configure: &mut F,
++    method: &Method,
++    control: &Control,
++    max_rounds: Option<usize>,
++) where
++    O: BatchObjective + ?Sized,
++    F: FnMut(usize, &Candidate, &mut Solver),
++{
++    loop {
++        hub.wait_settled();
++        if hub.exited() {
++            return;
++        }
++        let pending = hub.take_pending();
++        if pending.is_empty() {
++            pump(hub, candidates, configure, method, control);
++            if hub.exited() || hub.queue_done() {
++                if !hub.exited() {
++                    hub.stop(Exit::Done);
++                }
++                return;
++            }
++            if hub.stalled() {
++                hub.stop(Exit::Stalled);
++                return;
++            }
++            continue;
++        }
++        if hub.past_round_limit(max_rounds) {
++            hub.stop(Exit::RoundLimit);
++            return;
++        }
++        if !serve(hub, objective, pending) {
++            return;
++        }
++        pump(hub, candidates, configure, method, control);
++    }
++}
++
++fn serve<O>(hub: &Hub, objective: &O, mut pending: Vec<Pending>) -> bool
++where
++    O: BatchObjective + ?Sized,
++{
++    pending.sort_by_key(|item| item.candidate);
++    let mut requests = Vec::with_capacity(pending.len());
++    for item in &pending {
++        requests.push(Request {
++            candidate: item.candidate,
++            need: item.need,
++            x: item.x.view(),
++        });
++    }
++    let mut x_bits = Vec::new();
++    for item in &pending {
++        x_bits.extend(item.x.iter().copied().map(f64::to_bits));
++    }
++    let round = BatchRound {
++        candidates: pending.iter().map(|item| item.candidate).collect(),
++        needs: pending.iter().map(|item| item.need).collect(),
++        x_bits,
++    };
++    let mut answers = Vec::with_capacity(pending.len());
++    for _ in 0..pending.len() {
++        answers.push(Err(Error::Oracle {
++            what: "batch answer was left unset",
++        }));
++    }
++    let called = catch_unwind(AssertUnwindSafe(|| {
++        objective.evaluate(&requests, &mut answers)
++    }));
++    let mut state = hub.lock();
++    if state.exit.is_some() {
++        return false;
++    }
++    match called {
++        Ok(Ok(())) => {}
++        Ok(Err(err)) => {
++            state.exit = Some(Exit::Surface(Box::new(err)));
++            hub.note_exit();
++            hub.wake_all();
++            return false;
++        }
++        Err(payload) => {
++            state.exit = Some(Exit::Panic(payload));
++            hub.note_exit();
++            hub.wake_all();
++            return false;
++        }
++    }
++    let index = state.rounds.len();
++    for item in &pending {
++        if state.first[item.candidate].is_none() {
++            state.first[item.candidate] = Some(index);
++        }
++        state.last[item.candidate] = index;
++    }
++    for (item, answer) in pending.iter().zip(answers.iter()) {
++        if answer.is_ok() {
++            state.delivered[item.candidate] += 1;
++        }
++    }
++    state.rounds.push(round);
++    drop(state);
++    for (item, answer) in pending.iter().zip(answers) {
++        let mut hand = hub.lock_hand(item.slot);
++        match answer {
++            Ok(ans) => {
++                hand.value = ans.value;
++                hand.grad = ans.grad;
++                hand.err = None;
++            }
++            Err(err) => hand.err = Some(err),
++        }
++        // The phase changes while this lock is held, so a worker cannot
++        // miss the wake between its check and its park.
++        hub.publish_atomic(item.slot, Phase::Running);
++        hub.wake_slot(item.slot);
++        drop(hand);
++    }
++    true
++}
++
++fn pump<F>(
++    hub: &Hub,
++    candidates: &[Candidate],
++    configure: &mut F,
++    method: &Method,
++    control: &Control,
++) where
++    F: FnMut(usize, &Candidate, &mut Solver),
++{
++    loop {
++        let (slot, index) = {
++            let mut state = hub.lock();
++            if state.exit.is_some() {
++                return;
++            }
++            let Some(slot) = state
++                .slots
++                .iter()
++                .position(|item| item.phase == Phase::Idle)
++            else {
++                return;
++            };
++            if state.next >= candidates.len() {
++                return;
++            }
++            let index = state.next;
++            state.next += 1;
++            state.slots[slot].candidate = index;
++            hub.publish(&mut state, slot, Phase::Reserved);
++            (slot, index)
++        };
++        match prepare(method, control, index, &candidates[index], configure) {
++            Ok(job) => {
++                {
++                    let mut hand = hub.lock_hand(slot);
++                    hand.last_valid = false;
++                    hand.err = None;
++                }
++                let mut state = hub.lock();
++                if state.exit.is_some() {
++                    state.slots[slot].job = None;
++                    hub.publish(&mut state, slot, Phase::Idle);
++                    hub.wake_coordinator();
++                    return;
++                }
++                state.slots[slot].job = Some(job);
++                hub.publish(&mut state, slot, Phase::Running);
++                hub.wake_slot(slot);
++            }
++            Err(err) => {
++                let mut state = hub.lock();
++                state.reports[index] = Some(Finished {
++                    start: candidates[index].start.clone(),
++                    outcome: Err(err),
++                    evals: 0,
++                    stopped: false,
++                });
++                hub.publish(&mut state, slot, Phase::Idle);
++                hub.wake_coordinator();
++            }
++        }
++    }
++}
++
++fn prepare<F>(
++    method: &Method,
++    control: &Control,
++    index: usize,
++    candidate: &Candidate,
++    configure: &mut F,
++) -> Result<Job>
++where
++    F: FnMut(usize, &Candidate, &mut Solver),
++{
++    let bounds = objective_bounds(candidate)?;
++    let dim = candidate.start.len();
++    let mut solver = Solver::new(method.clone(), control.clone(), dim);
++    if let Some(frozen) = &candidate.frozen {
++        solver.set_frozen(frozen);
++    }
++    if let Some(kind) = &candidate.manifold {
++        solver.set_manifold(kind.clone());
++    }
++    if candidate.box_lo.is_some() || candidate.box_hi.is_some() {
++        let _applied = solver.set_box(candidate.box_lo.clone(), candidate.box_hi.clone());
++    }
++    configure(index, candidate, &mut solver);
++    Ok(Job {
++        solver,
++        x: candidate.start.clone(),
++        start: candidate.start.clone(),
++        bounds,
++        dim,
++    })
++}
++
++fn objective_bounds(candidate: &Candidate) -> Result<Bounds<f64>> {
++    let dim = candidate.start.len();
++    let low = match &candidate.low {
++        Some(low) => low.clone(),
++        None => Array1::from_elem(dim, UNBOUNDED_LO),
++    };
++    let high = match &candidate.high {
++        Some(high) => high.clone(),
++        None => Array1::from_elem(dim, UNBOUNDED_HI),
++    };
++    if low.len() != dim {
++        return Err(Error::Dim {
++            got: low.len(),
++            dim,
++        });
++    }
++    if high.len() != dim {
++        return Err(Error::Dim {
++            got: high.len(),
++            dim,
++        });
++    }
++    if low.iter().zip(high.iter()).any(|(lo, hi)| lo > hi) {
++        return Err(Error::Oracle {
++            what: "lower bound is not below the upper bound",
++        });
++    }
++    Ok(Bounds::new(low, high, 0.0))
++}
++
++struct Proxy<'a> {
++    hub: &'a Hub,
++    slot: usize,
++    dim: usize,
++    bounds: Bounds<f64>,
++}
++
++impl Proxy<'_> {
++    fn abort_if_exit(&self) -> ! {
++        let state = self.hub.lock();
++        let abort = abort_of(state.exit.as_ref().expect("a batch exit is set"));
++        drop(state);
++        panic_abort(abort);
++    }
++
++    fn ask(&self, need: Need, x: ArrayView1<f64>) -> Answer {
++        pause(self.hub);
++        if self.hub.exit_flag.load(Ordering::Acquire) {
++            self.abort_if_exit();
++        }
++        let asked = x.to_owned();
++        {
++            let mut hand = self.hub.lock_hand(self.slot);
++            hand.need = need;
++            // Later rounds of this worker have the same length, so the
++            // posted buffer stays and the copy does not allocate.
++            if hand.x.len() != asked.len() {
++                hand.x = asked.clone();
++            } else {
++                hand.x.assign(&asked);
++            }
++        }
++        {
++            // The publish and the wake share the scheduler lock with the
++            // caller's park, so the wake cannot land before the caller waits.
++            let _state = self.hub.lock();
++            self.hub.publish_atomic(self.slot, Phase::Posted);
++            self.hub.wake_coordinator();
++        }
++        let mut spins = 0u32;
++        let mut yields = 0u32;
++        loop {
++            let phase = self.hub.phase[self.slot].load(Ordering::Acquire);
++            if phase != Phase::Posted as u8 || self.hub.exit_flag.load(Ordering::Acquire) {
++                break;
++            }
++            if spins < SPINS_BEFORE_YIELD {
++                spins += 1;
++                std::hint::spin_loop();
++                continue;
++            }
++            spins = 0;
++            if yields >= YIELDS_BEFORE_PARK {
++                let parked = self.hub.lock_hand(self.slot);
++                let phase_now = self.hub.phase[self.slot].load(Ordering::Acquire);
++                if phase_now == Phase::Posted as u8 && !self.hub.exit_flag.load(Ordering::Acquire) {
++                    drop(self.hub.park_hand(self.slot, parked));
++                } else {
++                    drop(parked);
++                }
++                yields = 0;
++                continue;
++            }
++            yields += 1;
++            thread::yield_now();
++        }
++        let phase = self.hub.phase[self.slot].load(Ordering::Acquire);
++        if self.hub.exit_flag.load(Ordering::Acquire) && phase != Phase::Running as u8 {
++            self.abort_if_exit();
++        }
++        let mut hand = self.hub.lock_hand(self.slot);
++        let err = hand.err.take();
++        let value = hand.value;
++        let grad = std::mem::take(&mut hand.grad);
++        let bad_grad =
++            matches!(need, Need::Gradient | Need::ValueAndGradient) && grad.len() != self.dim;
++        if err.is_none() && !bad_grad {
++            hand.last_value = value;
++            if hand.last_x.len() != asked.len() {
++                hand.last_x = asked;
++            } else {
++                hand.last_x.assign(&asked);
++            }
++            if hand.last_grad.len() != grad.len() {
++                hand.last_grad = grad.clone();
++            } else if !grad.is_empty() {
++                hand.last_grad.assign(&grad);
++            }
++            hand.last_valid = true;
++        }
++        drop(hand);
++        if let Some(err) = err {
++            panic_abort(Abort::Candidate(err));
++        }
++        if bad_grad {
++            panic_abort(Abort::Candidate(Error::Dim {
++                got: grad.len(),
++                dim: self.dim,
++            }));
++        }
++        Answer { value, grad }
++    }
++}
++
++fn panic_abort(abort: Abort) -> ! {
++    std::panic::panic_any(abort);
++}
++
++fn abort_of(exit: &Exit) -> Abort {
++    match exit {
++        Exit::RoundLimit => Abort::RoundLimit,
++        _ => Abort::Halt,
++    }
++}
++
++fn pause(hub: &Hub) {
++    let cap = hub.pause_ns.load(Ordering::Relaxed);
++    if cap == 0 {
++        return;
++    }
++    let ns = rand::random_range(0..cap);
++    if ns == 0 {
++        return;
++    }
++    thread::sleep(Duration::from_nanos(ns));
++}
++
++impl Objective<f64> for Proxy<'_> {
++    fn dim(&self) -> usize {
++        self.dim
++    }
++
++    fn bounds(&self) -> &Bounds<f64> {
++        &self.bounds
++    }
++
++    fn eval(&self, x: ArrayView1<f64>) -> f64 {
++        self.ask(Need::Value, x).value
++    }
++
++    fn eval_batch(&self, x: ArrayView2<f64>) -> Array1<f64> {
++        // One slot carries one request. A parallel fan-out would post the
++        // same candidate twice in one round.
++        x.outer_iter().map(|row| self.eval(row)).collect()
++    }
++}
++
++impl Gradient<f64> for Proxy<'_> {
++    fn dim(&self) -> usize {
++        self.dim
++    }
++
++    fn grad(&self, x: ArrayView1<f64>) -> Array1<f64> {
++        self.ask(Need::Gradient, x).grad
++    }
++}
++
++impl DifferentiableObjective<f64> for Proxy<'_> {
++    fn value_and_gradient(&self, x: ArrayView1<f64>) -> (f64, Array1<f64>) {
++        let answer = self.ask(Need::ValueAndGradient, x);
++        (answer.value, answer.grad)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::panic::{AssertUnwindSafe, catch_unwind};
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    use eindir_core::{DifferentiableObjective, Gradient, Objective};
++    use ndarray::{Array1, ArrayView1, array};
++
++    use super::{Answer, Batch, BatchError, BatchObjective, BatchReport, Candidate, Need, Request};
++    use crate::control::Control;
++    use crate::error::Error;
++    use crate::method::Method;
++    use crate::oracle::Oracle;
++    use crate::report::{Report, Status};
++    use crate::session::Solver;
++
++    fn bowl(x: ArrayView1<f64>) -> (f64, Array1<f64>) {
++        let value = x.iter().map(|coord| coord * coord).sum::<f64>();
++        (value, x.mapv(|coord| 2.0 * coord))
++    }
++
++    struct Surf<F>(F);
++
++    impl<F> BatchObjective for Surf<F>
++    where
++        F: Fn(ArrayView1<f64>) -> (f64, Array1<f64>),
++    {
++        fn evaluate(
++            &self,
++            requests: &[Request<'_>],
++            answers: &mut [crate::Result<Answer>],
++        ) -> crate::Result<()> {
++            for (request, answer) in requests.iter().zip(answers.iter_mut()) {
++                let (value, grad) = (self.0)(request.x);
++                *answer = Ok(filled(request.need, value, grad));
++            }
++            Ok(())
++        }
++    }
++
++    fn filled(need: Need, value: f64, grad: Array1<f64>) -> Answer {
++        match need {
++            Need::Value => Answer::value_only(value),
++            Need::Gradient => Answer::gradient_only(grad),
++            Need::ValueAndGradient => Answer::new(value, grad),
++        }
++    }
++
++    fn solo(method: &Method, control: &Control, start: &Array1<f64>) -> crate::Result<Report> {
++        let objective = Oracle::unbounded(start.len(), bowl);
++        let mut solver = Solver::new(method.clone(), control.clone(), start.len());
++        let mut x = start.clone();
++        solver.run(&objective, &mut x)
++    }
++
++    fn candidates(starts: &[Array1<f64>]) -> Vec<Candidate> {
++        starts.iter().cloned().map(Candidate::new).collect()
++    }
++
++    fn bits(left: f64, right: f64) {
++        assert_eq!(left.to_bits(), right.to_bits(), "{left} vs {right}");
++    }
++
++    fn same_report(left: &Report, right: &Report) {
++        bits(left.value, right.value);
++        bits(left.grad_norm, right.grad_norm);
++        assert_eq!(left.steps, right.steps);
++        assert_eq!(left.evals, right.evals);
++        assert_eq!(left.status, right.status);
++        assert_eq!(left.stop_reason(), right.stop_reason());
++        assert_eq!(left.converged, right.converged);
++        assert_eq!(left.stop_norm, right.stop_norm);
++        assert_eq!(left.coords.len(), right.coords.len());
++        for (a, b) in left.coords.iter().zip(right.coords.iter()) {
++            bits(*a, *b);
++        }
++        match (&left.grad, &right.grad) {
++            (None, None) => {}
++            (Some(a), Some(b)) => {
++                assert_eq!(a.len(), b.len());
++                for (x, y) in a.iter().zip(b.iter()) {
++                    bits(*x, *y);
++                }
++            }
++            _ => panic!("gradient presence"),
++        }
++    }
++
++    fn same_outcome(batch: &BatchReport, solo_out: &crate::Result<Report>) {
++        match (&batch.outcome, solo_out) {
++            (Ok(left), Ok(right)) => {
++                same_report(left, right);
++                assert_eq!(batch.evals, right.evals);
++            }
++            (Err(left), Err(right)) => assert_eq!(format!("{left:?}"), format!("{right:?}")),
++            _ => panic!("outcome kind differs"),
++        }
++    }
++
++    #[test]
++    fn need_codes_match_the_c_interface() {
++        assert_eq!(Need::Value as i32, 0);
++        assert_eq!(Need::Gradient as i32, 1);
++        assert_eq!(Need::ValueAndGradient as i32, 2);
++    }
++
++    #[test]
++    fn one_batch_matches_runs_alone() {
++        let method = Method::lbfgs();
++        let control = Control::default().with_maxiter(6).with_gtol(1e-8);
++        let starts = [array![0.3, -0.4], array![1.5, 0.2], array![-0.8, 0.9]];
++        let alone: Vec<_> = starts.iter().map(|s| solo(&method, &control, s)).collect();
++        for width in [None, Some(1usize), Some(2), Some(10)] {
++            let mut batch = Batch::new(method.clone(), control.clone());
++            if let Some(n) = width {
++                batch = batch.with_in_flight(n);
++            }
++            let candidates: Vec<_> = starts.iter().cloned().map(Candidate::new).collect();
++            let out = batch.relax(&Surf(bowl), &candidates).expect("batch");
++            assert_eq!(out.reports.len(), starts.len());
++            let expected_workers = width.unwrap_or(starts.len()).min(starts.len());
++            assert_eq!(out.workers, expected_workers);
++            for (report, (start, alone_out)) in out.reports.iter().zip(starts.iter().zip(&alone)) {
++                assert_eq!(report.start, *start);
++                same_outcome(report, alone_out);
++                assert!(!report.stopped_by_round_limit);
++            }
++            let evals: Vec<_> = out.reports.iter().map(|report| report.evals).collect();
++            let sum: usize = evals.iter().sum();
++            assert!(out.rounds.len() <= sum);
++            if expected_workers == starts.len() {
++                assert_eq!(out.rounds.len(), evals.iter().copied().max().unwrap_or(0));
++            }
++            if expected_workers == 1 {
++                assert_eq!(out.rounds.len(), sum);
++            }
++        }
++    }
++
++    #[test]
++    fn empty_in_flight_and_hessian_do_not_call() {
++        let calls = AtomicUsize::new(0);
++        struct Count<'a>(&'a AtomicUsize);
++        impl BatchObjective for Count<'_> {
++            fn evaluate(
++                &self,
++                _requests: &[Request<'_>],
++                _answers: &mut [crate::Result<Answer>],
++            ) -> crate::Result<()> {
++                self.0.fetch_add(1, Ordering::SeqCst);
++                Ok(())
++            }
++        }
++        let err = Batch::new(Method::lbfgs(), Control::default())
++            .with_in_flight(0)
++            .relax(&Count(&calls), &[Candidate::new(array![1.0])]);
++        assert!(matches!(err, Err(BatchError::InFlight)));
++        let err = Batch::new(Method::Dogleg, Control::default())
++            .relax(&Count(&calls), &[Candidate::new(array![1.0])]);
++        assert!(matches!(err, Err(BatchError::Hessian { method: "dogleg" })));
++        let err = Batch::new(Method::from_name("newton").unwrap(), Control::default())
++            .relax(&Count(&calls), &[]);
++        assert!(matches!(err, Err(BatchError::Hessian { method: "newton" })));
++        let err = Batch::new(Method::from_name("rfo").unwrap(), Control::default())
++            .relax(&Count(&calls), &[Candidate::new(array![1.0])]);
++        assert!(matches!(err, Err(BatchError::Hessian { method: "rfo" })));
++        let out = Batch::new(Method::lbfgs(), Control::default())
++            .relax(&Count(&calls), &[])
++            .expect("empty");
++        assert!(out.reports.is_empty());
++        assert_eq!(calls.load(Ordering::SeqCst), 0);
++    }
++
++    #[test]
++    fn dimensions_may_differ() {
++        let control = Control::default().with_maxiter(4);
++        let starts = [array![0.2], array![0.3, -0.4, 0.5]];
++        let method = Method::Steepest;
++        let alone: Vec<_> = starts.iter().map(|s| solo(&method, &control, s)).collect();
++        let candidates: Vec<_> = starts.iter().cloned().map(Candidate::new).collect();
++        let out = Batch::new(method, control)
++            .relax(&Surf(bowl), &candidates)
++            .expect("batch");
++        for (report, alone_out) in out.reports.iter().zip(&alone) {
++            same_outcome(report, alone_out);
++        }
++    }
++
++    #[test]
++    fn one_candidate_error_leaves_the_others() {
++        let control = Control::default().with_maxiter(5);
++        let starts = [array![0.2, -0.3], array![0.4, 0.5], array![-0.6, 0.1]];
++        struct Selective;
++        impl BatchObjective for Selective {
++            fn evaluate(
++                &self,
++                requests: &[Request<'_>],
++                answers: &mut [crate::Result<Answer>],
++            ) -> crate::Result<()> {
++                for (request, answer) in requests.iter().zip(answers.iter_mut()) {
++                    if request.candidate == 1 {
++                        *answer = Err(Error::Oracle {
++                            what: "one candidate",
++                        });
++                        continue;
++                    }
++                    let (value, grad) = bowl(request.x);
++                    *answer = Ok(filled(request.need, value, grad));
++                }
++                Ok(())
++            }
++        }
++        let out = Batch::new(Method::lbfgs(), control.clone())
++            .relax(&Selective, &candidates(&starts))
++            .expect("batch");
++        same_outcome(
++            &out.reports[0],
++            &solo(&Method::lbfgs(), &control, &starts[0]),
++        );
++        match &out.reports[1].outcome {
++            Err(Error::Oracle { what }) => assert_eq!(*what, "one candidate"),
++            other => panic!("unexpected {other:?}"),
++        }
++        same_outcome(
++            &out.reports[2],
++            &solo(&Method::lbfgs(), &control, &starts[2]),
++        );
++    }
++
++    #[test]
++    fn a_failed_call_keeps_finished_records() {
++        let control = Control::default().with_maxiter(8).with_gtol(1e-6);
++        let starts = [array![0.0, 0.0], array![0.8, -0.5]];
++        let calls = AtomicUsize::new(0);
++        struct FailSecond<'a>(&'a AtomicUsize);
++        impl BatchObjective for FailSecond<'_> {
++            fn evaluate(
++                &self,
++                requests: &[Request<'_>],
++                answers: &mut [crate::Result<Answer>],
++            ) -> crate::Result<()> {
++                let n = self.0.fetch_add(1, Ordering::SeqCst);
++                if n >= 1 {
++                    return Err(Error::Oracle {
++                        what: "batch call failed",
++                    });
++                }
++                for (request, answer) in requests.iter().zip(answers.iter_mut()) {
++                    let (value, grad) = bowl(request.x);
++                    *answer = Ok(filled(request.need, value, grad));
++                }
++                Ok(())
++            }
++        }
++        let err = Batch::new(Method::lbfgs(), control.clone())
++            .relax(&FailSecond(&calls), &candidates(&starts))
++            .expect_err("call");
++        let BatchError::Surface(failure) = err else {
++            panic!("expected a surface error");
++        };
++        assert!(matches!(
++            failure.cause,
++            Error::Oracle {
++                what: "batch call failed"
++            }
++        ));
++        assert_eq!(failure.finished.len(), 1);
++        assert_eq!(failure.finished[0].candidate, 0);
++        same_outcome(
++            &failure.finished[0],
++            &solo(&Method::lbfgs(), &control, &starts[0]),
++        );
++        assert!(calls.load(Ordering::SeqCst) >= 2);
++    }
++
++    #[test]
++    fn a_surface_panic_is_the_same_panic() {
++        struct Boom;
++        impl BatchObjective for Boom {
++            fn evaluate(
++                &self,
++                _requests: &[Request<'_>],
++                _answers: &mut [crate::Result<Answer>],
++            ) -> crate::Result<()> {
++                std::panic::panic_any("batch-surface");
++            }
++        }
++        let batch = Batch::new(Method::lbfgs(), Control::default().with_maxiter(3));
++        let caught = catch_unwind(AssertUnwindSafe(|| {
++            let _ = batch.relax(&Boom, &[Candidate::new(array![0.2, 0.2])]);
++        }));
++        let payload = caught.expect_err("panic");
++        assert_eq!(payload.downcast_ref::<&str>(), Some(&"batch-surface"));
++    }
++
++    #[test]
++    fn nan_matches_a_run_alone() {
++        let control = Control::default().with_maxiter(4);
++        fn fg(x: ArrayView1<f64>) -> (f64, Array1<f64>) {
++            (f64::NAN, Array1::from_elem(x.len(), f64::NAN))
++        }
++        let start = array![0.4, -0.2];
++        let objective = Oracle::unbounded(start.len(), fg);
++        let mut solver = Solver::new(Method::lbfgs(), control.clone(), start.len());
++        let mut x = start.clone();
++        let alone = solver.run(&objective, &mut x);
++        let out = Batch::new(Method::lbfgs(), control)
++            .relax(&Surf(fg), &[Candidate::new(start)])
++            .expect("batch");
++        same_outcome(&out.reports[0], &alone);
++    }
++
++    #[test]
++    fn frozen_and_bounds_match_a_run_alone() {
++        let control = Control::default().with_maxiter(5);
++        let start = array![0.7, -0.4];
++        let frozen = vec![1u8, 0];
++        let mut solver = Solver::new(Method::lbfgs(), control.clone(), start.len());
++        solver.set_frozen(&frozen);
++        let objective = Oracle::unbounded(start.len(), bowl);
++        let mut x = start.clone();
++        let alone = solver.run(&objective, &mut x);
++        let out = Batch::new(Method::lbfgs(), control.clone())
++            .relax(
++                &Surf(bowl),
++                &[Candidate::new(start.clone()).with_frozen(frozen)],
++            )
++            .expect("frozen");
++        same_outcome(&out.reports[0], &alone);
++
++        let low = array![-0.2, -0.2];
++        let high = array![0.2, 0.2];
++        struct Boxed {
++            bounds: eindir_core::Bounds<f64>,
++        }
++        impl Objective<f64> for Boxed {
++            fn dim(&self) -> usize {
++                self.bounds.dims
++            }
++            fn bounds(&self) -> &eindir_core::Bounds<f64> {
++                &self.bounds
++            }
++            fn eval(&self, x: ArrayView1<f64>) -> f64 {
++                bowl(x).0
++            }
++        }
++        impl Gradient<f64> for Boxed {
++            fn dim(&self) -> usize {
++                self.bounds.dims
++            }
++            fn grad(&self, x: ArrayView1<f64>) -> Array1<f64> {
++                bowl(x).1
++            }
++        }
++        impl DifferentiableObjective<f64> for Boxed {
++            fn value_and_gradient(&self, x: ArrayView1<f64>) -> (f64, Array1<f64>) {
++                bowl(x)
++            }
++        }
++        let boxed = Boxed {
++            bounds: eindir_core::Bounds::new(low.clone(), high.clone(), 0.0),
++        };
++        let mut solver = Solver::new(Method::lbfgs(), control.clone(), start.len());
++        let mut x = start.clone();
++        let alone = solver.run(&boxed, &mut x);
++        let out = Batch::new(Method::lbfgs(), control)
++            .relax(&Surf(bowl), &[Candidate::new(start).with_bounds(low, high)])
++            .expect("bounds");
++        same_outcome(&out.reports[0], &alone);
++    }
++
++    #[test]
++    fn round_limit_and_eval_budget() {
++        let control = Control::default().with_maxiter(20).with_gtol(1e-10);
++        let starts = [array![0.0, 0.0], array![0.9, -0.8]];
++        let out = Batch::new(Method::lbfgs(), control.clone())
++            .with_max_rounds(0)
++            .relax(&Surf(bowl), &candidates(&starts))
++            .expect("zero rounds");
++        assert!(out.rounds.is_empty());
++        assert!(
++            out.reports
++                .iter()
++                .all(|r| r.stopped_by_round_limit && r.evals == 0)
++        );
++
++        let out = Batch::new(Method::lbfgs(), control.clone())
++            .with_max_rounds(1)
++            .relax(&Surf(bowl), &candidates(&starts))
++            .expect("one round");
++        assert_eq!(out.rounds.len(), 1);
++        assert!(!out.reports[0].stopped_by_round_limit);
++        same_outcome(
++            &out.reports[0],
++            &solo(&Method::lbfgs(), &control, &starts[0]),
++        );
++        assert!(out.reports[1].stopped_by_round_limit);
++        assert_eq!(out.reports[1].evals, 1);
++        assert_eq!(
++            out.reports[1].outcome.as_ref().unwrap().status,
++            Status::Iterating
++        );
++
++        let limited = control.clone().with_max_evals(Some(2));
++        let out = Batch::new(Method::lbfgs(), limited.clone())
++            .relax(&Surf(bowl), &candidates(&starts))
++            .expect("evals");
++        same_outcome(
++            &out.reports[0],
++            &solo(&Method::lbfgs(), &limited, &starts[0]),
++        );
++        same_outcome(
++            &out.reports[1],
++            &solo(&Method::lbfgs(), &limited, &starts[1]),
++        );
++        assert!(out.reports[0].evals < out.reports[1].evals || out.reports[1].evals <= 2);
++    }
++
++    #[test]
++    fn rounds_do_not_depend_on_wake_order() {
++        let control = Control::default().with_maxiter(4);
++        let starts = [array![0.2, 0.1], array![-0.3, 0.4], array![0.5, -0.6]];
++        let batch =
++            Batch::new(Method::fire(crate::FireKind::V2), control).with_request_pause(50_000);
++        let mut first = None;
++        for _ in 0..10 {
++            let out = batch
++                .relax(&Surf(bowl), &candidates(&starts))
++                .expect("batch");
++            match &first {
++                None => first = Some(out.rounds),
++                Some(rounds) => assert_eq!(rounds, &out.rounds),
++            }
++        }
++    }
++
++    #[test]
++    fn starts_that_meet_keep_separate_records() {
++        let control = Control::default().with_maxiter(30).with_gtol(1e-8);
++        let starts = [array![0.5, 0.25], array![-0.4, 0.2]];
++        let out = Batch::new(Method::lbfgs(), control)
++            .relax(&Surf(bowl), &candidates(&starts))
++            .expect("batch");
++        assert_eq!(out.reports.len(), 2);
++        assert_eq!(out.reports[0].start, starts[0]);
++        assert_eq!(out.reports[1].start, starts[1]);
++        assert!(out.reports[0].outcome.is_ok());
++        assert!(out.reports[1].outcome.is_ok());
++    }
++
++    #[test]
++    fn etol_and_a_manifold_match_a_run_alone() {
++        let control = Control::default().with_maxiter(6).with_etol(1e-3);
++        let start = array![0.6, -0.4];
++        let out = Batch::new(Method::lbfgs(), control.clone())
++            .relax(&Surf(bowl), &candidates(std::slice::from_ref(&start)))
++            .expect("etol");
++        same_outcome(&out.reports[0], &solo(&Method::lbfgs(), &control, &start));
++
++        let start = array![0.2, 0.3, 0.4];
++        let mut solver = Solver::new(Method::lbfgs(), control.clone(), start.len());
++        solver.set_manifold(crate::manifold::ManifoldKind::Sphere);
++        let objective = Oracle::unbounded(start.len(), bowl);
++        let mut x = start.clone();
++        let alone = solver.run(&objective, &mut x);
++        let out = Batch::new(Method::lbfgs(), control)
++            .relax(
++                &Surf(bowl),
++                &[Candidate::new(start).with_manifold(crate::manifold::ManifoldKind::Sphere)],
++            )
++            .expect("sphere");
++        same_outcome(&out.reports[0], &alone);
++    }
++
++    #[test]
++    fn a_bad_box_stays_with_its_candidate() {
++        let starts = [
++            Candidate::new(array![0.2]).with_bounds(array![1.0], array![0.0]),
++            Candidate::new(array![0.3, -0.2]),
++        ];
++        let control = Control::default().with_maxiter(3);
++        let out = Batch::new(Method::lbfgs(), control.clone())
++            .relax(&Surf(bowl), &starts)
++            .expect("batch");
++        assert!(matches!(
++            out.reports[0].outcome,
++            Err(Error::Oracle {
++                what: "lower bound is not below the upper bound"
++            })
++        ));
++        same_outcome(
++            &out.reports[1],
++            &solo(&Method::lbfgs(), &control, &starts[1].start),
++        );
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 7cb4796f..e2f467af 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -48,6 +48,8 @@ mod accept;
+ mod adam;
+ /// Log-determinant and inertia of a banded symmetric matrix.
+ pub mod banded;
++/// Many candidates, one surface call per round.
++pub mod batch;
+ mod bb;
+ #[cfg(feature = "highs")]
+ mod box_objective;
+@@ -205,6 +207,10 @@ pub use aaa::{AaaParams, Barycentric, Pole, aaa, chebyshev_pade_poles};
+ pub use accept::Accept;
+ pub use adam::minimize_adam;
+ pub use banded::{BandedError, BandedLogDet, BandedOptions, BandedSymmetric, LeadingElimination};
++pub use batch::{
++    Answer, Batch, BatchError, BatchObjective, BatchOutcome, BatchReport, BatchRound, Candidate,
++    Need, Request, SurfaceFailure,
++};
+ pub use bb::bb1_length;
+ pub use cell_filter::{CellCoordinates, CellFilter, CellFilterError, CellSample};
+ pub use certificate::{
+diff --git a/tests/batch_surfaces.rs b/tests/batch_surfaces.rs
+new file mode 100644
+index 00000000..be9561d9
+--- /dev/null
++++ b/tests/batch_surfaces.rs
+@@ -0,0 +1,310 @@
++//! Batch records against a run alone, on surfaces with several minima.
++//!
++//! The coupled double well is
++//! `sum_i (x_i^2 - 1)^2 + λ sum_i (x_i - x_{i+1})^2` with `λ = 1/2`.
++//! The Mueller-Brown surface is the four-term form in
++//! `tests/stationary_record.rs`, from Frewen, Hummer and Kevrekidis,
++//! arXiv:0809.4022, which cites Mueller and Brown,
++//! <https://doi.org/10.1007/BF00547608>.
++//! The Lennard-Jones clusters use `ε = σ = 1` and `4 sum_{i<j} (r^{-12} - r^{-6})`.
++
++use ndarray::{Array1, ArrayView1, array};
++use rgmin::{
++    Answer, Batch, BatchObjective, Candidate, Control, FireKind, Method, Need, Report, Request,
++    Solver,
++};
++
++const MB_A: [f64; 4] = [-200.0, -100.0, -170.0, 15.0];
++const MB_AA: [f64; 4] = [-1.0, -1.0, -6.5, 0.7];
++const MB_B: [f64; 4] = [0.0, 0.0, 11.0, 0.6];
++const MB_C: [f64; 4] = [-10.0, -10.0, -6.5, 0.7];
++const MB_X0: [f64; 4] = [1.0, 0.0, -0.5, -1.0];
++const MB_Y0: [f64; 4] = [0.0, 0.5, 1.5, 1.0];
++
++#[derive(Clone, Copy, Debug)]
++enum Surface {
++    Well { dim: usize },
++    Mueller,
++    LennardJones { atoms: usize },
++}
++
++fn field(surface: Surface, x: ArrayView1<f64>) -> (f64, Array1<f64>) {
++    match surface {
++        Surface::Well { .. } => well(x),
++        Surface::Mueller => mueller(x),
++        Surface::LennardJones { .. } => lennard_jones(x),
++    }
++}
++
++fn well(x: ArrayView1<f64>) -> (f64, Array1<f64>) {
++    let n = x.len();
++    let mut value = 0.0;
++    let mut grad = Array1::zeros(n);
++    for i in 0..n {
++        let xi = x[i];
++        value += (xi * xi - 1.0).powi(2);
++        grad[i] += 4.0 * xi * (xi * xi - 1.0);
++    }
++    let lambda = 0.5;
++    for i in 0..n.saturating_sub(1) {
++        let gap = x[i] - x[i + 1];
++        value += lambda * gap * gap;
++        grad[i] += 2.0 * lambda * gap;
++        grad[i + 1] -= 2.0 * lambda * gap;
++    }
++    (value, grad)
++}
++
++fn mueller(x: ArrayView1<f64>) -> (f64, Array1<f64>) {
++    let mut value = 0.0;
++    let mut gradient = [0.0, 0.0];
++    for index in 0..4 {
++        let dx = x[0] - MB_X0[index];
++        let dy = x[1] - MB_Y0[index];
++        let qx = 2.0 * MB_AA[index] * dx + MB_B[index] * dy;
++        let qy = MB_B[index] * dx + 2.0 * MB_C[index] * dy;
++        let term = MB_A[index]
++            * (MB_AA[index] * dx * dx + MB_B[index] * dx * dy + MB_C[index] * dy * dy).exp();
++        value += term;
++        gradient[0] += term * qx;
++        gradient[1] += term * qy;
++    }
++    (value, array![gradient[0], gradient[1]])
++}
++
++fn lennard_jones(x: ArrayView1<f64>) -> (f64, Array1<f64>) {
++    let atoms = x.len() / 3;
++    let mut value = 0.0;
++    let mut grad = Array1::zeros(x.len());
++    for i in 0..atoms {
++        for j in (i + 1)..atoms {
++            let dx = x[3 * i] - x[3 * j];
++            let dy = x[3 * i + 1] - x[3 * j + 1];
++            let dz = x[3 * i + 2] - x[3 * j + 2];
++            let dist2 = dx * dx + dy * dy + dz * dz;
++            let dist4 = dist2 * dist2;
++            let dist6 = dist4 * dist2;
++            let dist12 = dist6 * dist6;
++            let inv6 = 1.0 / dist6;
++            let inv12 = 1.0 / dist12;
++            value += 4.0 * (inv12 - inv6);
++            let dv_dd2 = 4.0 * (-6.0 * inv12 / dist2 + 3.0 * inv6 / dist2);
++            let scale = 2.0 * dv_dd2;
++            grad[3 * i] += scale * dx;
++            grad[3 * i + 1] += scale * dy;
++            grad[3 * i + 2] += scale * dz;
++            grad[3 * j] -= scale * dx;
++            grad[3 * j + 1] -= scale * dy;
++            grad[3 * j + 2] -= scale * dz;
++        }
++    }
++    (value, grad)
++}
++
++fn xorshift(state: &mut u64) -> u64 {
++    let mut next = *state;
++    next ^= next << 13;
++    next ^= next >> 7;
++    next ^= next << 17;
++    *state = next;
++    next
++}
++
++fn unit(state: &mut u64) -> f64 {
++    let bits = xorshift(state);
++    (bits as f64) / (u64::MAX as f64)
++}
++
++fn starts(surface: Surface) -> Vec<Array1<f64>> {
++    let (dim, mut state) = match surface {
++        Surface::Well { dim } => (
++            dim,
++            0x9e37_79b9_7f4a_7c15 ^ (dim as u64).wrapping_mul(0x1000),
++        ),
++        Surface::Mueller => (2, 0x1234_5678_9abc_def0),
++        Surface::LennardJones { atoms } => (3 * atoms, 0x0f1e_2d3c_4b5a_6978 ^ (atoms as u64) << 8),
++    };
++    let mut out = Vec::with_capacity(50);
++    let spacing = 2.0_f64.powf(1.0 / 6.0);
++    for index in 0..50 {
++        let mut point = Array1::zeros(dim);
++        match surface {
++            Surface::Well { .. } => {
++                for coord in point.iter_mut() {
++                    *coord = -1.2 + 2.4 * unit(&mut state);
++                }
++            }
++            Surface::Mueller => {
++                point[0] = -1.5 + 2.5 * unit(&mut state);
++                point[1] = -0.5 + 2.5 * unit(&mut state);
++            }
++            Surface::LennardJones { atoms } => {
++                for atom in 0..atoms {
++                    let ix = (atom % 2) as f64;
++                    let iy = ((atom / 2) % 2) as f64;
++                    let iz = (atom / 4) as f64;
++                    point[3 * atom] = spacing * ix + 0.15 * unit(&mut state);
++                    point[3 * atom + 1] = spacing * iy + 0.15 * unit(&mut state);
++                    point[3 * atom + 2] = spacing * iz + 0.15 * (index as f64 + unit(&mut state));
++                }
++            }
++        }
++        out.push(point);
++    }
++    out
++}
++
++fn methods() -> Vec<Method> {
++    vec![
++        Method::polak_ribiere(),
++        Method::Bfgs,
++        Method::lbfgs(),
++        Method::Sr1,
++        Method::Sr2,
++        Method::adam(),
++        Method::Steepest,
++        Method::GromacsSteep,
++        Method::GpMin,
++        Method::GromacsCg,
++        Method::GromacsLbfgs,
++        Method::fire(FireKind::V1),
++        Method::fire(FireKind::V2),
++        Method::Bb,
++        Method::QuickMin,
++        Method::Ode12r,
++        Method::diis(),
++        Method::pso(),
++        Method::rcg(),
++        Method::NewtonCg,
++        Method::NewtonPcg,
++    ]
++}
++
++fn control() -> Control {
++    Control::default().with_maxiter(4).with_gtol(1e-6)
++}
++
++struct Surf(Surface);
++
++fn fill(need: Need, value: f64, grad: Array1<f64>) -> Answer {
++    match need {
++        Need::Value => Answer::value_only(value),
++        Need::Gradient => Answer::gradient_only(grad),
++        Need::ValueAndGradient => Answer::new(value, grad),
++        _ => Answer::new(value, grad),
++    }
++}
++
++impl BatchObjective for Surf {
++    fn evaluate(
++        &self,
++        requests: &[Request<'_>],
++        answers: &mut [rgmin::Result<Answer>],
++    ) -> rgmin::Result<()> {
++        for (request, answer) in requests.iter().zip(answers.iter_mut()) {
++            let (value, grad) = field(self.0, request.x);
++            *answer = Ok(fill(request.need, value, grad));
++        }
++        Ok(())
++    }
++}
++
++fn alone(method: &Method, start: &Array1<f64>, surface: Surface) -> rgmin::Result<Report> {
++    let objective = rgmin::Oracle::unbounded(start.len(), move |x| field(surface, x));
++    let mut solver = Solver::new(method.clone(), control(), start.len());
++    let mut x = start.clone();
++    solver.run(&objective, &mut x)
++}
++
++fn bits(left: f64, right: f64) {
++    assert_eq!(left.to_bits(), right.to_bits(), "{left} vs {right}");
++}
++
++fn same(left: &Report, right: &Report) {
++    bits(left.value, right.value);
++    bits(left.grad_norm, right.grad_norm);
++    assert_eq!(left.steps, right.steps);
++    assert_eq!(left.evals, right.evals);
++    assert_eq!(left.status, right.status);
++    assert_eq!(left.stop_reason(), right.stop_reason());
++    assert_eq!(left.converged, right.converged);
++    assert_eq!(left.stop_norm, right.stop_norm);
++    assert_eq!(left.coords.len(), right.coords.len());
++    for (a, b) in left.coords.iter().zip(right.coords.iter()) {
++        bits(*a, *b);
++    }
++    match (&left.grad, &right.grad) {
++        (None, None) => {}
++        (Some(a), Some(b)) => {
++            assert_eq!(a.len(), b.len());
++            for (x, y) in a.iter().zip(b.iter()) {
++                bits(*x, *y);
++            }
++        }
++        _ => panic!("gradient presence differs"),
++    }
++}
++
++fn surfaces() -> Vec<Surface> {
++    let mut out: Vec<_> = (2..=10).map(|dim| Surface::Well { dim }).collect();
++    out.push(Surface::Mueller);
++    out.push(Surface::LennardJones { atoms: 7 });
++    out.push(Surface::LennardJones { atoms: 13 });
++    out
++}
++
++#[test]
++fn every_applicable_method_matches_a_run_alone() {
++    let knobs = control();
++    for surface in surfaces() {
++        let points = starts(surface);
++        let candidates: Vec<_> = points.iter().cloned().map(Candidate::new).collect();
++        for method in methods() {
++            let solo: Vec<_> = points
++                .iter()
++                .map(|point| alone(&method, point, surface))
++                .collect();
++            for width in [1usize, 3, 7, points.len()] {
++                let out = Batch::new(method.clone(), knobs.clone())
++                    .with_in_flight(width)
++                    .relax(&Surf(surface), &candidates)
++                    .unwrap_or_else(|err| {
++                        panic!("batch {method:?} width {width} on {surface:?}: {err}")
++                    });
++                assert_eq!(out.reports.len(), points.len());
++                assert_eq!(out.workers, width.min(points.len()));
++                let mut sum = 0usize;
++                let mut largest = 0usize;
++                for (index, (report, (point, solo_out))) in out
++                    .reports
++                    .iter()
++                    .zip(points.iter().zip(solo.iter()))
++                    .enumerate()
++                {
++                    assert_eq!(report.candidate, index);
++                    assert_eq!(&report.start, point);
++                    match (&report.outcome, solo_out) {
++                        (Ok(left), Ok(right)) => {
++                            same(left, right);
++                            assert_eq!(report.evals, right.evals);
++                        }
++                        (Err(left), Err(right)) => {
++                            assert_eq!(format!("{left:?}"), format!("{right:?}"));
++                        }
++                        (left, right) => panic!("outcome {left:?} vs {right:?} for {method:?}"),
++                    }
++                    sum += report.evals;
++                    largest = largest.max(report.evals);
++                    assert!(!report.stopped_by_round_limit);
++                }
++                assert!(out.rounds.len() <= sum);
++                if width >= points.len() {
++                    assert_eq!(out.rounds.len(), largest);
++                }
++                if width == 1 {
++                    assert_eq!(out.rounds.len(), sum);
++                }
++            }
++        }
++    }
++}
+-- 
+2.43.0
+

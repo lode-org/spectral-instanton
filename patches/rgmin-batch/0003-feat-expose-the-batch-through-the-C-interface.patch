@@ -1,0 +1,1283 @@
+From cde3791aca18f5ba836f0df7fcec99161aeeabcf Mon Sep 17 00:00:00 2001
+From: rgmin <dev@rgmin.invalid>
+Date: Fri, 25 Dec 2026 02:42:13 +0000
+Subject: [PATCH 3/5] feat: expose the batch through the C interface
+
+A caller in C has to hand the surface every pending request of one
+round and take one record per candidate. The interface minor
+increases by one. Every name that already existed stays.
+---
+ include/rgmin.h          |  94 +++++-
+ include/xts.h            |   1 +
+ scripts/abi_baseline.txt |   1 +
+ src/ffi.rs               | 665 ++++++++++++++++++++++++++++++++++++++-
+ tests/c_abi.rs           |   2 +-
+ tests/c_batch.c          | 261 +++++++++++++++
+ tests/c_headers.rs       |  21 +-
+ tests/cxx_batch.cpp      |  67 ++++
+ tests/cxx_headers.rs     |  10 +
+ 9 files changed, 1106 insertions(+), 16 deletions(-)
+ create mode 100644 tests/c_batch.c
+ create mode 100644 tests/cxx_batch.cpp
+
+diff --git a/include/rgmin.h b/include/rgmin.h
+index 2dc587f4..15ca8f91 100644
+--- a/include/rgmin.h
++++ b/include/rgmin.h
+@@ -95,7 +95,7 @@ typedef struct rgmin_abi_stamp_t {
+ } rgmin_abi_stamp_t;
+ 
+ #define RGMIN_ABI_VERSION_MAJOR 1
+-#define RGMIN_ABI_VERSION_MINOR 79
++#define RGMIN_ABI_VERSION_MINOR 80
+ /* 37 linesearch, 38 lbfgs_direction, 39 rgmin_lowest_eigenpairs.
+  * 40 is the 0.6.0 union with the 0.5.2 C surface.
+  * 41 rgmin_manifold_handle_t, 42 rgmin_lowest_eigenpairs_ex,
+@@ -168,7 +168,12 @@ typedef struct rgmin_abi_stamp_t {
+  *    is not one mass per atom returns RGMIN_INVALID_PARAMETER and leaves
+  *    the stored table unchanged. An empty table or a null pointer still
+  *    clears to unit mass. A null session returns RGMIN_INVALID_PARAMETER.
+- *    No struct changes, so the layout revision stays 7. */
++ *    No struct changes, so the layout revision stays 7.
++ * 80 rgmin_minimize_batch. The caller thread makes one callback per
++ *    round. A nonzero failed entry stays with that candidate. A
++ *    nonzero return ends the batch. Newton and the dogleg are refused
++ *    before the first call. No existing struct changes, so the layout
++ *    revision stays 7. */
+ #define RGMIN_ABI_LAYOUT_REVISION 7
+ /* Layout revision 7. rgmin_control_t is maxiter, gtol, istep, memory,
+  * maxmove, noise_eps, noise_c, require_convergence, noise_eps_f.
+@@ -2155,6 +2160,91 @@ rgmin_status_t rgmin_sr1_hessian_update(int64_t n, double *hessian, const double
+                                         const double *gradient_change);
+ /** @} */
+ 
++/** What one request asks for. The values match the Rust `Need` discriminants. */
++typedef enum rgmin_need_t {
++    /** The value only. \c grad[i] is null. */
++    RGMIN_NEED_VALUE = 0,
++    /** The gradient only. \c value[i] is ignored. */
++    RGMIN_NEED_GRADIENT = 1,
++    /** The value and the gradient from one evaluation. */
++    RGMIN_NEED_VALUE_AND_GRADIENT = 2
++} rgmin_need_t;
++
++/** One candidate of \ref rgmin_minimize_batch.
++ *  \c status is the candidate's own outcome. \c RGMIN_SUCCESS there
++ *  means \c value, \c steps, \c grad_norm, \c stop and \c converged
++ *  are the record a run alone would write. Any other status means
++ *  those fields are not a result: \c out_x holds the start.
++ *  \c stopped_by_round_limit is set when the round limit ended the
++ *  candidate. Its session had not stopped, so \c stop is
++ *  \c RGMIN_STOP_BUDGET, the placeholder a step still in progress uses. */
++typedef struct rgmin_batch_result_t {
++    double value;
++    size_t steps;
++    double grad_norm;
++    rgmin_stop_t stop;
++    int32_t converged;
++    size_t evals;
++    size_t first_round;
++    size_t last_round;
++    int32_t stopped_by_round_limit;
++    rgmin_status_t status;
++} rgmin_batch_result_t;
++
++/** One round of \ref rgmin_minimize_batch.
++ *  \a n is the number of requests. \a candidate, \a need, \a dim, \a x,
++ *  \a value, \a grad and \a failed have \a n entries, and entry \a i is
++ *  one request. \a x[i] points at \a dim[i] readable doubles.
++ *  \a value[i] is writable. \a grad[i] is null when \a need[i] is
++ *  \c RGMIN_NEED_VALUE or \a dim[i] is zero, and otherwise points at
++ *  \a dim[i] writable doubles. A nonzero \a failed[i] fails that
++ *  candidate and lets the others continue. A nonzero return fails the
++ *  call and ends the batch. The pointers are valid for this call only.
++ *  The callback runs on the thread that called \ref rgmin_minimize_batch
++ *  and must not call it again. */
++typedef int (*rgmin_batch_fn)(void *ctx, size_t n, const size_t *candidate, const int32_t *need,
++                              const size_t *dim, const double *const *x, double *value,
++                              double *const *grad, int32_t *failed);
++
++/** Relax \a n candidates. One call of \a eval per round, on this thread.
++ *
++ *  \a dims[i] is the length of \a starts[i] and of \a out_x[i].
++ *  A null \a low, \a high or \a frozen leaves that setting off.
++ *  A null row leaves it off for that candidate. A row that is present
++ *  has \a dims[i] entries. A frozen byte other than zero holds that
++ *  coordinate. One-sided bounds leave the other side open.
++ *  The objective box is the one a run alone clips to. This entry does
++ *  not set a manifold.
++ *
++ *  \a in_flight is how many run at once. Zero is refused. A value above
++ *  \a n runs all of them. A null \a max_rounds means no round limit.
++ *  Otherwise it points at the limit. Zero serves no round.
++ *
++ *  \a out[i] receives the record. A candidate that fails on its own has
++ *  its status set there, and the function still returns
++ *  \c RGMIN_SUCCESS. A failure of the call returns
++ *  \c RGMIN_INTERNAL_ERROR after writing every candidate that had
++ *  already finished. A candidate that had not finished then has
++ *  \c RGMIN_INTERNAL_ERROR in \a out[i] and its start in \a out_x[i].
++ *  Newton and the dogleg return \c RGMIN_INVALID_PARAMETER before the
++ *  first call: they need a Hessian this entry does not ask for.
++ *  Newton-CG and Newton-PCG are accepted. Their product is finite
++ *  differences of the value and the gradient.
++ *  \c etol and the evaluation budget stay unset, because
++ *  \ref rgmin_control_t has no fields for them.
++ *  A panic inside the library joins the workers and returns
++ *  \c RGMIN_INTERNAL_ERROR. A C callback does not unwind.
++ *
++ *  ABI minor 80. No existing struct changes, so the layout revision
++ *  stays 7.
++ */
++rgmin_status_t rgmin_minimize_batch(rgmin_batch_fn eval, void *ctx, size_t n, const size_t *dims,
++                                    const double *const *starts, const double *const *low,
++                                    const double *const *high, const uint8_t *const *frozen,
++                                    const rgmin_control_t *ctrl, rgmin_method_t method,
++                                    size_t in_flight, const size_t *max_rounds,
++                                    double *const *out_x, rgmin_batch_result_t *out);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/include/xts.h b/include/xts.h
+index 2982f578..bff4eedc 100644
+--- a/include/xts.h
++++ b/include/xts.h
+@@ -126,6 +126,7 @@ typedef rgmin_constraints_t xts_constraints_t;
+ #define xts_tensor_borrow_cpu_f64 rgmin_tensor_borrow_cpu_f64
+ #define xts_tensor_free rgmin_tensor_free
+ #define xts_minimize rgmin_minimize
++#define xts_minimize_batch rgmin_minimize_batch
+ #define xts_minimize_hess rgmin_minimize_hess
+ #define xts_minimize_hvp rgmin_minimize_hvp
+ #define xts_minimize_eindir rgmin_minimize_eindir
+diff --git a/scripts/abi_baseline.txt b/scripts/abi_baseline.txt
+index 0f97c529..0d5bdbe0 100644
+--- a/scripts/abi_baseline.txt
++++ b/scripts/abi_baseline.txt
+@@ -65,6 +65,7 @@ rgmin_manifold_stiefel
+ rgmin_manifold_transport
+ rgmin_method_from_name
+ rgmin_minimize
++rgmin_minimize_batch
+ rgmin_minimize_eindir
+ rgmin_minimize_eindir_opts
+ rgmin_minimize_eindir_opts_sized
+diff --git a/src/ffi.rs b/src/ffi.rs
+index d517d61d..d54263ab 100644
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -23,20 +23,22 @@ use eindir_core::{Bounds, DifferentiableObjective, Gradient, Objective};
+ use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+ 
+ use crate::holonomic::{ConstraintError, ConstraintSolver, DistanceConstraints};
++use crate::oracle::{UNBOUNDED_HI, UNBOUNDED_LO};
+ use crate::precon::{ExpParams, ExpState, Neighbours};
+ use crate::qn::{Sr1HessianOutcome, sr1_hessian_update};
+ use crate::qn_irc::{BfgsHessianOutcome, bfgs_hessian_outcome};
+ use crate::{
+-    Accept, ApplyBlockPreconditioner, ApplyHessian, Conjugacy, Control, DirectionalCurvature,
+-    EigenParams, EigensolverKind, Error, GromacsCgConfig, GromacsLbfgsConfig, GromacsSteepConfig,
+-    HessianObjective, HessianOracle, HessianVector, HvpOracle, LbfgsH0, LbfgsPairs, LineSearch,
+-    ManifoldKind, Method, NewtonKind, Oracle, Preconditioner, QnStep, Restart, RiemannianManifold,
+-    Rlbfgs, ScgOptions, ScgParams, ScgStepTolerance, SearchStep, Solver, SpdMetric,
+-    StiefelRetraction, StopNorm, SuppliedSearch, lbfgs_bb2_inverse_scale,
+-    lbfgs_exclude_nonpositive_block, lowest_eigenpairs, lowest_eigenpairs_precond,
+-    lowest_eigenpairs_projected, lowest_mode, lowest_mode_precond_with, minimize_method,
+-    minimize_method_hess, minimize_method_hvp, minimize_newton_cg, minimize_newton_cg_precond,
+-    minimize_rlbfgs, minimize_scg_exact_with_options, minimize_scg_with_options,
++    Accept, Answer, ApplyBlockPreconditioner, ApplyHessian, Batch, BatchError, BatchObjective,
++    BatchReport, Candidate, Conjugacy, Control, DirectionalCurvature, EigenParams, EigensolverKind,
++    Error, GromacsCgConfig, GromacsLbfgsConfig, GromacsSteepConfig, HessianObjective,
++    HessianOracle, HessianVector, HvpOracle, LbfgsH0, LbfgsPairs, LineSearch, ManifoldKind, Method,
++    Need, NewtonKind, Oracle, Preconditioner, QnStep, Request, Restart, RiemannianManifold, Rlbfgs,
++    ScgOptions, ScgParams, ScgStepTolerance, SearchStep, Solver, SpdMetric, StiefelRetraction,
++    StopNorm, SuppliedSearch, lbfgs_bb2_inverse_scale, lbfgs_exclude_nonpositive_block,
++    lowest_eigenpairs, lowest_eigenpairs_precond, lowest_eigenpairs_projected, lowest_mode,
++    lowest_mode_precond_with, minimize_method, minimize_method_hess, minimize_method_hvp,
++    minimize_newton_cg, minimize_newton_cg_precond, minimize_rlbfgs,
++    minimize_scg_exact_with_options, minimize_scg_with_options,
+ };
+ 
+ /// Status codes. 0 is success, matching metatensor / eindir.
+@@ -118,7 +120,7 @@ pub struct rgmin_abi_stamp_t {
+ }
+ 
+ pub const RGMIN_ABI_VERSION_MAJOR: u16 = 1;
+-pub const RGMIN_ABI_VERSION_MINOR: u16 = 79;
++pub const RGMIN_ABI_VERSION_MINOR: u16 = 80;
+ pub const RGMIN_ABI_LAYOUT_REVISION: u16 = 7;
+ 
+ /// Method tag. Keep this a closed C enum; Rust [`Method`] is the source.
+@@ -373,6 +375,56 @@ pub struct rgmin_report_t {
+     pub converged: i32,
+ }
+ 
++/// One candidate of [`rgmin_minimize_batch`].
++///
++/// `status` is that candidate's own outcome. [`rgmin_status_t::RGMIN_SUCCESS`]
++/// means the numeric fields are the record a run alone would write. Any
++/// other status means those fields are not a result.
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++pub struct rgmin_batch_result_t {
++    /// Value at the accepted point, when `status` is success.
++    pub value: f64,
++    /// Outer iterations.
++    pub steps: usize,
++    /// Gradient norm at the accepted point, when `status` is success.
++    pub grad_norm: f64,
++    /// Which stop produced this report.
++    ///
++    /// A round-limit record has not stopped, so this is
++    /// [`rgmin_stop_t::RGMIN_STOP_BUDGET`], the placeholder a step still
++    /// in progress uses. [`Self::stopped_by_round_limit`] names that case.
++    pub stop: rgmin_stop_t,
++    /// Nonzero when `grad_norm` is below `gtol`.
++    pub converged: i32,
++    /// Evaluations the session counted.
++    pub evals: usize,
++    /// First served round, or zero when none was served.
++    pub first_round: usize,
++    /// Last served round, or zero when none was served.
++    pub last_round: usize,
++    /// Nonzero when the round limit stopped this candidate.
++    pub stopped_by_round_limit: i32,
++    /// This candidate's own status. The function can still return success.
++    pub status: rgmin_status_t,
++}
++
++/// One round of [`rgmin_minimize_batch`].
++///
++/// A nonzero `failed` entry fails that candidate. A nonzero return fails
++/// the call. The pointers are valid for the call only.
++pub type rgmin_batch_fn = unsafe extern "C" fn(
++    ctx: *mut c_void,
++    n: usize,
++    candidate: *const usize,
++    need: *const i32,
++    dim: *const usize,
++    x: *const *const f64,
++    value: *mut f64,
++    grad: *const *mut f64,
++    failed: *mut i32,
++) -> i32;
++
+ /// `f(x)` callback. `x` is a rank-1 f64 DLPack tensor.
+ pub type rgmin_eval_fn = unsafe extern "C" fn(
+     user: *mut c_void,
+@@ -6246,6 +6298,597 @@ pub unsafe extern "C" fn rgmin_manifold_gradient_step(
+     )
+ }
+ 
++/// The C callback, used only on the caller thread.
++struct CBatch {
++    eval: rgmin_batch_fn,
++    ctx: *mut c_void,
++}
++
++impl BatchObjective for CBatch {
++    fn evaluate(
++        &self,
++        requests: &[Request<'_>],
++        answers: &mut [crate::Result<Answer>],
++    ) -> crate::Result<()> {
++        let n = requests.len();
++        if n == 0 {
++            return Ok(());
++        }
++        let mut candidates = Vec::with_capacity(n);
++        let mut needs = Vec::with_capacity(n);
++        let mut dims = Vec::with_capacity(n);
++        let mut xs = Vec::with_capacity(n);
++        let mut values = vec![0.0; n];
++        let mut grads = Vec::with_capacity(n);
++        for request in requests {
++            candidates.push(request.candidate);
++            needs.push(request.need as i32);
++            dims.push(request.x.len());
++            xs.push(request.x.as_ptr());
++            // A value-only request has no gradient buffer. An empty
++            // point has nothing to write, so the pointer stays null.
++            if matches!(request.need, Need::Value) || request.x.is_empty() {
++                grads.push(Vec::new());
++            } else {
++                grads.push(vec![0.0; request.x.len()]);
++            }
++        }
++        let grad_ptrs: Vec<*mut f64> = grads
++            .iter_mut()
++            .map(|grad| {
++                if grad.is_empty() {
++                    std::ptr::null_mut()
++                } else {
++                    grad.as_mut_ptr()
++                }
++            })
++            .collect();
++        let mut failed = vec![0_i32; n];
++        let rc = unsafe {
++            (self.eval)(
++                self.ctx,
++                n,
++                candidates.as_ptr(),
++                needs.as_ptr(),
++                dims.as_ptr(),
++                xs.as_ptr(),
++                values.as_mut_ptr(),
++                grad_ptrs.as_ptr(),
++                failed.as_mut_ptr(),
++            )
++        };
++        if rc != 0 {
++            return Err(Error::Oracle {
++                what: "the batch callback failed the call",
++            });
++        }
++        for (i, request) in requests.iter().enumerate() {
++            if failed[i] != 0 {
++                answers[i] = Err(Error::Oracle {
++                    what: "the batch callback failed this candidate",
++                });
++                continue;
++            }
++            let grad = Array1::from_vec(std::mem::take(&mut grads[i]));
++            answers[i] = Ok(match request.need {
++                Need::Value => Answer::value_only(values[i]),
++                Need::Gradient => Answer::gradient_only(grad),
++                Need::ValueAndGradient => Answer::new(values[i], grad),
++            });
++        }
++        Ok(())
++    }
++}
++
++fn batch_candidate_status(err: &Error) -> rgmin_status_t {
++    match err {
++        Error::Oracle { .. }
++        | Error::StepCrossesBox
++        | Error::FireStalled { .. }
++        | Error::AcceptStalled { .. } => rgmin_status_t::RGMIN_INTERNAL_ERROR,
++        Error::EigenUnavailable { .. } => rgmin_status_t::RGMIN_UNAVAILABLE,
++        Error::Constraint(_) => rgmin_status_t::RGMIN_CONSTRAINT_ERROR,
++        Error::StopUnmet { .. } => rgmin_status_t::RGMIN_UNMET_STOP,
++        Error::NotConverged(_) => rgmin_status_t::RGMIN_NOT_CONVERGED,
++        _ => rgmin_status_t::RGMIN_INVALID_PARAMETER,
++    }
++}
++
++fn blank_batch_result(status: rgmin_status_t) -> rgmin_batch_result_t {
++    rgmin_batch_result_t {
++        value: f64::NAN,
++        steps: 0,
++        grad_norm: f64::NAN,
++        stop: rgmin_stop_t::RGMIN_STOP_BUDGET,
++        converged: 0,
++        evals: 0,
++        first_round: 0,
++        last_round: 0,
++        stopped_by_round_limit: 0,
++        status,
++    }
++}
++
++/// One bound row. A null table or a null row means that side is open.
++///
++/// # Safety
++/// A non-null `table` has an entry at `index`, and a non-null row of a
++/// positive `dim` has `dim` readable doubles.
++unsafe fn bound_row(table: *const *const f64, index: usize, dim: usize) -> Option<Array1<f64>> {
++    if table.is_null() {
++        return None;
++    }
++    let ptr = unsafe { *table.add(index) };
++    if ptr.is_null() {
++        return None;
++    }
++    if dim == 0 {
++        return Some(Array1::zeros(0));
++    }
++    Some(Array1::from_vec(
++        unsafe { slice::from_raw_parts(ptr, dim) }.to_vec(),
++    ))
++}
++
++/// # Safety
++/// A non-null `table` has an entry at `index`, and a non-null row has
++/// `dim` readable bytes.
++unsafe fn frozen_row(table: *const *const u8, index: usize, dim: usize) -> Option<Vec<u8>> {
++    if table.is_null() || dim == 0 {
++        return None;
++    }
++    let ptr = unsafe { *table.add(index) };
++    if ptr.is_null() {
++        return None;
++    }
++    Some(unsafe { slice::from_raw_parts(ptr, dim) }.to_vec())
++}
++
++/// # Safety
++/// `dims`, `starts` and `out_x` have `n` entries. A non-null `low`,
++/// `high` or `frozen` has `n` rows, and a non-null row has `dims[i]`
++/// readable entries. A non-null start of positive length has that many
++/// readable doubles.
++unsafe fn read_batch_candidates(
++    n: usize,
++    dims: *const usize,
++    starts: *const *const f64,
++    low: *const *const f64,
++    high: *const *const f64,
++    frozen: *const *const u8,
++    out_x: *const *mut f64,
++) -> std::result::Result<(Vec<Array1<f64>>, Vec<Candidate>), rgmin_status_t> {
++    let dims = unsafe { slice::from_raw_parts(dims, n) };
++    let starts = unsafe { slice::from_raw_parts(starts, n) };
++    let out_x = unsafe { slice::from_raw_parts(out_x, n) };
++    let mut owned = Vec::with_capacity(n);
++    let mut candidates = Vec::with_capacity(n);
++    for i in 0..n {
++        if starts[i].is_null() || out_x[i].is_null() {
++            set_last_error("rgmin_minimize_batch: null candidate");
++            return Err(rgmin_status_t::RGMIN_INVALID_PARAMETER);
++        }
++        let dim = dims[i];
++        let src = if dim == 0 {
++            Vec::new()
++        } else {
++            unsafe { slice::from_raw_parts(starts[i], dim).to_vec() }
++        };
++        let start = Array1::from_vec(src);
++        let mut candidate = Candidate::new(start.clone());
++        let lo = unsafe { bound_row(low, i, dim) };
++        let hi = unsafe { bound_row(high, i, dim) };
++        if lo.is_some() || hi.is_some() {
++            candidate = candidate.with_bounds(
++                lo.unwrap_or_else(|| Array1::from_elem(dim, UNBOUNDED_LO)),
++                hi.unwrap_or_else(|| Array1::from_elem(dim, UNBOUNDED_HI)),
++            );
++        }
++        if let Some(mask) = unsafe { frozen_row(frozen, i, dim) } {
++            candidate = candidate.with_frozen(mask);
++        }
++        owned.push(start);
++        candidates.push(candidate);
++    }
++    Ok((owned, candidates))
++}
++
++fn write_batch_slot(
++    dest: &mut [f64],
++    out: &mut rgmin_batch_result_t,
++    start: &[f64],
++    report: Option<&BatchReport>,
++) {
++    let Some(report) = report else {
++        dest.copy_from_slice(start);
++        *out = blank_batch_result(rgmin_status_t::RGMIN_INTERNAL_ERROR);
++        return;
++    };
++    let mut result = blank_batch_result(rgmin_status_t::RGMIN_SUCCESS);
++    result.evals = report.evals;
++    result.first_round = report.first_round;
++    result.last_round = report.last_round;
++    result.stopped_by_round_limit = i32::from(report.stopped_by_round_limit);
++    match &report.outcome {
++        Ok(rep) => match rep.coords.as_slice() {
++            Some(coords) if coords.len() == dest.len() => {
++                dest.copy_from_slice(coords);
++                result.value = rep.value;
++                result.steps = rep.steps;
++                result.grad_norm = rep.grad_norm;
++                result.stop = step_stop(rep.stop_reason());
++                result.converged = i32::from(rep.converged);
++            }
++            _ => {
++                dest.copy_from_slice(start);
++                result.status = rgmin_status_t::RGMIN_INTERNAL_ERROR;
++            }
++        },
++        Err(err) => {
++            dest.copy_from_slice(start);
++            result.status = batch_candidate_status(err);
++        }
++    }
++    *out = result;
++}
++
++/// # Safety
++/// `out_x` and `out` have `n` entries. Each `out_x[i]` has `starts[i].len()`
++/// writable doubles. `starts` has `n` rows.
++unsafe fn write_batch_reports(
++    n: usize,
++    starts: &[Array1<f64>],
++    out_x: *const *mut f64,
++    out: *mut rgmin_batch_result_t,
++    reports: &[BatchReport],
++) {
++    if n == 0 {
++        return;
++    }
++    let mut placed = vec![None; n];
++    for report in reports {
++        if report.candidate < n {
++            placed[report.candidate] = Some(report);
++        }
++    }
++    let xs = unsafe { slice::from_raw_parts(out_x, n) };
++    let outs = unsafe { slice::from_raw_parts_mut(out, n) };
++    for i in 0..n {
++        let dest = unsafe { slice::from_raw_parts_mut(xs[i], starts[i].len()) };
++        let start = starts[i]
++            .as_slice()
++            .expect("a candidate start is contiguous");
++        write_batch_slot(dest, &mut outs[i], start, placed[i]);
++    }
++}
++
++fn minimize_batch_inner(
++    eval: Option<rgmin_batch_fn>,
++    ctx: *mut c_void,
++    n: usize,
++    dims: *const usize,
++    starts: *const *const f64,
++    low: *const *const f64,
++    high: *const *const f64,
++    frozen: *const *const u8,
++    ctrl: *const rgmin_control_t,
++    method: rgmin_method_t,
++    in_flight: usize,
++    max_rounds: *const usize,
++    out_x: *const *mut f64,
++    out: *mut rgmin_batch_result_t,
++) -> rgmin_status_t {
++    let Some(eval) = eval else {
++        set_last_error("rgmin_minimize_batch: null callback");
++        return rgmin_status_t::RGMIN_INVALID_PARAMETER;
++    };
++    if n > 0
++        && (dims.is_null()
++            || starts.is_null()
++            || ctrl.is_null()
++            || out_x.is_null()
++            || out.is_null())
++    {
++        set_last_error("rgmin_minimize_batch: null pointer");
++        return rgmin_status_t::RGMIN_INVALID_PARAMETER;
++    }
++    let memory = if ctrl.is_null() {
++        0
++    } else {
++        unsafe { (*ctrl).memory }
++    };
++    let method = method_from_c(method, memory);
++    let control = if ctrl.is_null() {
++        Control::default()
++    } else {
++        control_from_c(unsafe { &*ctrl })
++    };
++    let limit = if max_rounds.is_null() {
++        None
++    } else {
++        Some(unsafe { *max_rounds })
++    };
++    let (owned, candidates) = if n == 0 {
++        (Vec::new(), Vec::new())
++    } else {
++        match unsafe { read_batch_candidates(n, dims, starts, low, high, frozen, out_x) } {
++            Ok(built) => built,
++            Err(status) => return status,
++        }
++    };
++    let mut batch = Batch::new(method, control).with_in_flight(in_flight);
++    if let Some(limit) = limit {
++        batch = batch.with_max_rounds(limit);
++    }
++    let objective = CBatch { eval, ctx };
++    match batch.relax(&objective, &candidates) {
++        Ok(outcome) => {
++            unsafe { write_batch_reports(n, &owned, out_x, out, &outcome.reports) };
++            rgmin_status_t::RGMIN_SUCCESS
++        }
++        Err(BatchError::Surface(failure)) => {
++            unsafe { write_batch_reports(n, &owned, out_x, out, &failure.finished) };
++            set_last_error(&failure.cause.to_string());
++            rgmin_status_t::RGMIN_INTERNAL_ERROR
++        }
++        Err(err @ BatchError::InFlight) | Err(err @ BatchError::Hessian { .. }) => {
++            set_last_error(&err.to_string());
++            rgmin_status_t::RGMIN_INVALID_PARAMETER
++        }
++        Err(err) => {
++            set_last_error(&err.to_string());
++            rgmin_status_t::RGMIN_INTERNAL_ERROR
++        }
++    }
++}
++
++/// Relax `n` candidates. One call of `eval` per round, on this thread.
++///
++/// A null `low`, `high` or `frozen` leaves that setting off. A null
++/// `max_rounds` means no round limit. `in_flight` of zero is refused.
++/// Newton and the dogleg are refused before the first call. A candidate
++/// that fails on its own is recorded in `out` and the function still
++/// returns success. A failure of the call returns
++/// [`rgmin_status_t::RGMIN_INTERNAL_ERROR`] after writing the candidates
++/// that had finished.
++///
++/// # Safety
++/// `eval` is null or a callback that does not call this function. For
++/// `n > 0`, `dims`, `starts`, `ctrl`, `out_x` and `out` are non-null and
++/// have `n` entries. `starts[i]` and `out_x[i]` are non-null, `starts[i]`
++/// has `dims[i]` readable doubles and `out_x[i]` has that many writable
++/// doubles. A non-null `low`, `high` or `frozen` has `n` rows, and a
++/// non-null row has `dims[i]` readable entries. A non-null `max_rounds`
++/// points at one readable `size_t`. `ctx` is whatever the callback uses.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rgmin_minimize_batch(
++    eval: Option<rgmin_batch_fn>,
++    ctx: *mut c_void,
++    n: usize,
++    dims: *const usize,
++    starts: *const *const f64,
++    low: *const *const f64,
++    high: *const *const f64,
++    frozen: *const *const u8,
++    ctrl: *const rgmin_control_t,
++    method: rgmin_method_t,
++    in_flight: usize,
++    max_rounds: *const usize,
++    out_x: *const *mut f64,
++    out: *mut rgmin_batch_result_t,
++) -> rgmin_status_t {
++    ffi_status("rgmin_minimize_batch", || {
++        minimize_batch_inner(
++            eval, ctx, n, dims, starts, low, high, frozen, ctrl, method, in_flight, max_rounds,
++            out_x, out,
++        )
++    })
++}
++
++#[cfg(test)]
++mod batch_c_entry {
++    use std::sync::atomic::{AtomicBool, Ordering};
++
++    use super::*;
++
++    static CALLED: AtomicBool = AtomicBool::new(false);
++
++    unsafe extern "C" fn note(
++        _ctx: *mut c_void,
++        _n: usize,
++        _candidate: *const usize,
++        _need: *const i32,
++        _dim: *const usize,
++        _x: *const *const f64,
++        _value: *mut f64,
++        _grad: *const *mut f64,
++        _failed: *mut i32,
++    ) -> i32 {
++        CALLED.store(true, Ordering::Relaxed);
++        0
++    }
++
++    fn call(method: rgmin_method_t, in_flight: usize) -> rgmin_status_t {
++        unsafe {
++            rgmin_minimize_batch(
++                Some(note),
++                std::ptr::null_mut(),
++                0,
++                std::ptr::null(),
++                std::ptr::null(),
++                std::ptr::null(),
++                std::ptr::null(),
++                std::ptr::null(),
++                std::ptr::null(),
++                method,
++                in_flight,
++                std::ptr::null(),
++                std::ptr::null(),
++                std::ptr::null_mut(),
++            )
++        }
++    }
++
++    #[test]
++    fn the_entry_refuses_a_null_callback_a_zero_width_and_a_hessian_method() {
++        CALLED.store(false, Ordering::Relaxed);
++        let null_fn = unsafe {
++            rgmin_minimize_batch(
++                None,
++                std::ptr::null_mut(),
++                0,
++                std::ptr::null(),
++                std::ptr::null(),
++                std::ptr::null(),
++                std::ptr::null(),
++                std::ptr::null(),
++                std::ptr::null(),
++                rgmin_method_t::RGMIN_LBFGS,
++                1,
++                std::ptr::null(),
++                std::ptr::null(),
++                std::ptr::null_mut(),
++            )
++        };
++        assert_eq!(null_fn, rgmin_status_t::RGMIN_INVALID_PARAMETER);
++        assert!(!CALLED.load(Ordering::Relaxed));
++        assert_eq!(
++            call(rgmin_method_t::RGMIN_LBFGS, 0),
++            rgmin_status_t::RGMIN_INVALID_PARAMETER
++        );
++        assert!(!CALLED.load(Ordering::Relaxed));
++        assert_eq!(
++            call(rgmin_method_t::RGMIN_NEWTON, 1),
++            rgmin_status_t::RGMIN_INVALID_PARAMETER
++        );
++        assert_eq!(
++            call(rgmin_method_t::RGMIN_DOGLEG, 1),
++            rgmin_status_t::RGMIN_INVALID_PARAMETER
++        );
++        assert!(!CALLED.load(Ordering::Relaxed));
++        assert_eq!(
++            call(rgmin_method_t::RGMIN_LBFGS, 1),
++            rgmin_status_t::RGMIN_SUCCESS
++        );
++        assert!(!CALLED.load(Ordering::Relaxed));
++    }
++
++    fn surface(id: usize, x: &[f64]) -> (f64, Vec<f64>) {
++        if id == 0 {
++            let value = x.iter().map(|coord| coord * coord).sum();
++            let grad = x.iter().map(|coord| 2.0 * coord).collect();
++            (value, grad)
++        } else {
++            let gap = x[0] - 1.0;
++            (gap * gap, vec![2.0 * gap])
++        }
++    }
++
++    unsafe extern "C" fn c_surface(
++        _ctx: *mut c_void,
++        n: usize,
++        candidate: *const usize,
++        need: *const i32,
++        dim: *const usize,
++        x: *const *const f64,
++        value: *mut f64,
++        grad: *const *mut f64,
++        failed: *mut i32,
++    ) -> i32 {
++        let candidate = unsafe { std::slice::from_raw_parts(candidate, n) };
++        let need = unsafe { std::slice::from_raw_parts(need, n) };
++        let dim = unsafe { std::slice::from_raw_parts(dim, n) };
++        let x = unsafe { std::slice::from_raw_parts(x, n) };
++        let value = unsafe { std::slice::from_raw_parts_mut(value, n) };
++        let grad = unsafe { std::slice::from_raw_parts(grad, n) };
++        let failed = unsafe { std::slice::from_raw_parts_mut(failed, n) };
++        for i in 0..n {
++            failed[i] = 0;
++            let point = unsafe { std::slice::from_raw_parts(x[i], dim[i]) };
++            let (v, g) = surface(candidate[i], point);
++            if need[i] != crate::Need::Gradient as i32 {
++                value[i] = v;
++            }
++            if need[i] != crate::Need::Value as i32 && !grad[i].is_null() {
++                let dest = unsafe { std::slice::from_raw_parts_mut(grad[i], dim[i]) };
++                dest.copy_from_slice(&g);
++            }
++        }
++        0
++    }
++
++    #[test]
++    fn the_c_entry_matches_a_run_alone() {
++        let ctrl = rgmin_control_t {
++            maxiter: 40,
++            gtol: 1e-12,
++            istep: 1.0,
++            ..rgmin_control_t::default()
++        };
++        let start0 = [1.5_f64, -0.4];
++        let start1 = [4.0_f64];
++        let dims = [start0.len(), start1.len()];
++        let control = control_from_c(&ctrl);
++        let method = method_from_c(rgmin_method_t::RGMIN_LBFGS, ctrl.memory);
++        for width in [1_usize, 2, 8] {
++            let mut out0 = [0.0; 2];
++            let mut out1 = [0.0; 1];
++            let mut results = [
++                blank_batch_result(rgmin_status_t::RGMIN_SUCCESS),
++                blank_batch_result(rgmin_status_t::RGMIN_SUCCESS),
++            ];
++            let starts = [start0.as_ptr(), start1.as_ptr()];
++            let outs = [out0.as_mut_ptr(), out1.as_mut_ptr()];
++            let status = unsafe {
++                rgmin_minimize_batch(
++                    Some(c_surface),
++                    std::ptr::null_mut(),
++                    2,
++                    dims.as_ptr(),
++                    starts.as_ptr(),
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    &ctrl,
++                    rgmin_method_t::RGMIN_LBFGS,
++                    width,
++                    std::ptr::null(),
++                    outs.as_ptr(),
++                    results.as_mut_ptr(),
++                )
++            };
++            assert_eq!(status, rgmin_status_t::RGMIN_SUCCESS, "width {width}");
++            let check = |id: usize, start: &[f64], got: &[f64], result: &rgmin_batch_result_t| {
++                let obj = crate::Oracle::unbounded(
++                    start.len(),
++                    move |point: ndarray::ArrayView1<'_, f64>| {
++                        let (value, grad) =
++                            surface(id, point.as_slice().expect("a run point is contiguous"));
++                        (value, ndarray::Array1::from_vec(grad))
++                    },
++                );
++                let mut solver = crate::Solver::new(method.clone(), control.clone(), start.len());
++                let mut x = ndarray::Array1::from(start.to_vec());
++                let report = solver.run(&obj, &mut x).expect("a run alone");
++                assert_eq!(result.status, rgmin_status_t::RGMIN_SUCCESS);
++                assert_eq!(result.value.to_bits(), report.value.to_bits());
++                assert_eq!(result.grad_norm.to_bits(), report.grad_norm.to_bits());
++                assert_eq!(result.steps, report.steps);
++                assert_eq!(result.evals, report.evals);
++                assert_eq!(result.evals, solver.evals());
++                assert_eq!(result.stop, step_stop(report.stop_reason()));
++                assert_eq!(result.converged != 0, report.converged);
++                assert_eq!(result.stopped_by_round_limit, 0);
++                for (left, right) in got.iter().zip(report.coords.iter()) {
++                    assert_eq!(left.to_bits(), right.to_bits());
++                }
++            };
++            check(0, &start0, &out0, &results[0]);
++            check(1, &start1, &out1, &results[1]);
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod device_tests {
+     use super::*;
+diff --git a/tests/c_abi.rs b/tests/c_abi.rs
+index 97b20cbb..4879e6ad 100644
+--- a/tests/c_abi.rs
++++ b/tests/c_abi.rs
+@@ -1312,7 +1312,7 @@ fn lowest_eigenpair_elpa_is_unavailable() {
+ fn abi_stamp_identifies_this_optimizer_layout() {
+     let stamp = rgmin_abi_stamp();
+     assert_eq!(stamp.abi_major, 1);
+-    assert_eq!(stamp.abi_minor, 79);
++    assert_eq!(stamp.abi_minor, 80);
+     assert_eq!(stamp.layout_revision, 7);
+     assert_eq!(rgmin_stop_t::RGMIN_STOP_LINE_SEARCH_ROUNDING as i32, 9);
+     assert_eq!(unsafe { rgmin_abi_compatible(&stamp) }, 1);
+diff --git a/tests/c_batch.c b/tests/c_batch.c
+new file mode 100644
+index 00000000..5f70c7eb
+--- /dev/null
++++ b/tests/c_batch.c
+@@ -0,0 +1,261 @@
++/* The C batch entry. Widths 1, 2 and 8 write the same bits. A failure
++ * of one candidate leaves the other one, and a failure of the call
++ * ends the batch. A frozen coordinate and a box stay with their
++ * candidate. The bit match with a run alone lives in the Rust test
++ * that calls this entry and Solver::run on the same surface. */
++
++#include "rgmin.h"
++
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++enum { MODE_OK = 0, MODE_FAIL_CANDIDATE = 1, MODE_FAIL_CALL = 2 };
++
++typedef struct {
++    int mode;
++    int calls;
++} Ctx;
++
++static void fg(size_t id, const double *x, size_t dim, double *value, double *grad) {
++    size_t j;
++    if (id == 0) {
++        double v = 0.0;
++        for (j = 0; j < dim; j++) {
++            v += x[j] * x[j];
++            if (grad != NULL) {
++                grad[j] = 2.0 * x[j];
++            }
++        }
++        if (value != NULL) {
++            *value = v;
++        }
++        return;
++    }
++    {
++        double gap = x[0] - 1.0;
++        if (value != NULL) {
++            *value = gap * gap;
++        }
++        if (grad != NULL) {
++            grad[0] = 2.0 * gap;
++        }
++    }
++}
++
++static int batch_eval(void *ctx, size_t n, const size_t *candidate, const int32_t *need,
++                      const size_t *dim, const double *const *x, double *value, double *const *grad,
++                      int32_t *failed) {
++    Ctx *c = ctx;
++    size_t i;
++    c->calls += 1;
++    if (c->mode == MODE_FAIL_CALL && c->calls >= 2) {
++        return 1;
++    }
++    for (i = 0; i < n; i++) {
++        double stack[8];
++        int want_value = need[i] != RGMIN_NEED_GRADIENT;
++        int want_grad = need[i] != RGMIN_NEED_VALUE;
++        failed[i] = 0;
++        if (dim[i] > 8) {
++            return 1;
++        }
++        if (c->mode == MODE_FAIL_CANDIDATE && candidate[i] == 0) {
++            failed[i] = 1;
++            continue;
++        }
++        fg(candidate[i], x[i], dim[i], want_value ? &value[i] : NULL, want_grad ? stack : NULL);
++        if (want_grad && grad[i] != NULL) {
++            size_t j;
++            for (j = 0; j < dim[i]; j++) {
++                grad[i][j] = stack[j];
++            }
++        }
++    }
++    return 0;
++}
++
++static int same_bits(double left, double right) {
++    return memcmp(&left, &right, sizeof(double)) == 0;
++}
++
++static int same_batch(const rgmin_batch_result_t *left, const double *lx, const rgmin_batch_result_t *right,
++                      const double *rx, size_t dim) {
++    size_t j;
++    /* Round indexes follow how many run at once. The session record does not. */
++    if (left->status != right->status || left->steps != right->steps || left->evals != right->evals ||
++        left->stop != right->stop || left->converged != right->converged ||
++        left->stopped_by_round_limit != right->stopped_by_round_limit ||
++        !same_bits(left->value, right->value) || !same_bits(left->grad_norm, right->grad_norm)) {
++        fprintf(stderr,
++                "record (%d, %zu, %zu, %g, %g, stop %d) vs (%d, %zu, %zu, %g, %g, stop %d)\n",
++                (int)left->status, left->steps, left->evals, left->value, left->grad_norm,
++                (int)left->stop, (int)right->status, right->steps, right->evals, right->value,
++                right->grad_norm, (int)right->stop);
++        return 0;
++    }
++    for (j = 0; j < dim; j++) {
++        if (!same_bits(lx[j], rx[j])) {
++            fprintf(stderr, "coord %zu %g vs %g\n", j, lx[j], rx[j]);
++            return 0;
++        }
++    }
++    return 1;
++}
++
++static int run_batch(Ctx *ctx, size_t in_flight, const size_t *max_rounds, const double *const *low,
++                     const double *const *high, const uint8_t *const *frozen, const rgmin_control_t *ctrl,
++                     const size_t *dims, const double *const *starts, double *const *out_x,
++                     rgmin_batch_result_t *out) {
++    return rgmin_minimize_batch(batch_eval, ctx, 2, dims, starts, low, high, frozen, ctrl, RGMIN_LBFGS,
++                                in_flight, max_rounds, out_x, out) == RGMIN_SUCCESS;
++}
++
++int main(void) {
++    const double start0[2] = {1.5, -0.4};
++    const double start1[1] = {4.0};
++    const size_t dims[2] = {2, 1};
++    const double *starts[2] = {start0, start1};
++    double out0[2], out1[1];
++    double *outs[2] = {out0, out1};
++    double saved0[2], saved1[1];
++    rgmin_batch_result_t result[2];
++    rgmin_batch_result_t saved[2];
++    rgmin_control_t ctrl = rgmin_control_default();
++    rgmin_status_t st;
++    Ctx ctx;
++    size_t width;
++    size_t zero = 0;
++    int calls_before;
++    int have_saved = 0;
++
++    ctrl.maxiter = 40;
++    ctrl.gtol = 1e-12;
++    ctrl.istep = 1.0;
++
++    for (width = 1; width <= 8; width += width == 1 ? 1 : 6) {
++        ctx.mode = MODE_OK;
++        ctx.calls = 0;
++        if (!run_batch(&ctx, width, NULL, NULL, NULL, NULL, &ctrl, dims, starts, outs, result)) {
++            fprintf(stderr, "batch width %zu: %s\n", width, rgmin_last_error());
++            return 1;
++        }
++        if (result[0].status != RGMIN_SUCCESS || result[1].status != RGMIN_SUCCESS || ctx.calls == 0) {
++            fprintf(stderr, "width %zu status %d %d calls %d\n", width, (int)result[0].status,
++                    (int)result[1].status, ctx.calls);
++            return 1;
++        }
++        if (!have_saved) {
++            memcpy(saved, result, sizeof saved);
++            memcpy(saved0, out0, sizeof saved0);
++            memcpy(saved1, out1, sizeof saved1);
++            have_saved = 1;
++        } else if (!same_batch(&saved[0], saved0, &result[0], out0, 2) ||
++                   !same_batch(&saved[1], saved1, &result[1], out1, 1)) {
++            fprintf(stderr, "width %zu differed\n", width);
++            return 1;
++        }
++    }
++    printf("batch bits ok\n");
++
++    ctx.mode = MODE_OK;
++    ctx.calls = 0;
++    st = rgmin_minimize_batch(batch_eval, &ctx, 0, NULL, NULL, NULL, NULL, NULL, &ctrl, RGMIN_LBFGS, 1,
++                              NULL, NULL, NULL);
++    if (st != RGMIN_SUCCESS || ctx.calls != 0) {
++        fprintf(stderr, "empty status %d calls %d\n", (int)st, ctx.calls);
++        return 1;
++    }
++    calls_before = ctx.calls;
++    st = rgmin_minimize_batch(batch_eval, &ctx, 2, dims, starts, NULL, NULL, NULL, &ctrl, RGMIN_LBFGS, 0,
++                              NULL, outs, result);
++    if (st != RGMIN_INVALID_PARAMETER || ctx.calls != calls_before) {
++        fprintf(stderr, "in_flight 0 status %d calls %d\n", (int)st, ctx.calls);
++        return 1;
++    }
++    st = rgmin_minimize_batch(batch_eval, &ctx, 2, dims, starts, NULL, NULL, NULL, &ctrl, RGMIN_NEWTON, 2,
++                              NULL, outs, result);
++    if (st != RGMIN_INVALID_PARAMETER || ctx.calls != calls_before) {
++        fprintf(stderr, "newton status %d calls %d\n", (int)st, ctx.calls);
++        return 1;
++    }
++    st = rgmin_minimize_batch(NULL, &ctx, 2, dims, starts, NULL, NULL, NULL, &ctrl, RGMIN_LBFGS, 2, NULL,
++                              outs, result);
++    if (st != RGMIN_INVALID_PARAMETER) {
++        fprintf(stderr, "null callback status %d\n", (int)st);
++        return 1;
++    }
++    printf("batch refuse ok\n");
++
++    ctx.mode = MODE_FAIL_CANDIDATE;
++    ctx.calls = 0;
++    if (!run_batch(&ctx, 2, NULL, NULL, NULL, NULL, &ctrl, dims, starts, outs, result)) {
++        fprintf(stderr, "candidate fail: %s\n", rgmin_last_error());
++        return 1;
++    }
++    if (result[0].status == RGMIN_SUCCESS || result[1].status != RGMIN_SUCCESS ||
++        !same_batch(&saved[1], saved1, &result[1], out1, 1)) {
++        fprintf(stderr, "candidate fail status %d %d\n", (int)result[0].status, (int)result[1].status);
++        return 1;
++    }
++    printf("batch candidate ok\n");
++
++    ctx.mode = MODE_FAIL_CALL;
++    ctx.calls = 0;
++    st = rgmin_minimize_batch(batch_eval, &ctx, 2, dims, starts, NULL, NULL, NULL, &ctrl, RGMIN_LBFGS, 2,
++                              NULL, outs, result);
++    if (st != RGMIN_INTERNAL_ERROR || ctx.calls < 2) {
++        fprintf(stderr, "call fail status %d calls %d\n", (int)st, ctx.calls);
++        return 1;
++    }
++    printf("batch call ok\n");
++
++    {
++        uint8_t mask0[2] = {1, 0};
++        const uint8_t *masks[2] = {mask0, NULL};
++        ctx.mode = MODE_OK;
++        ctx.calls = 0;
++        if (!run_batch(&ctx, 2, NULL, NULL, NULL, masks, &ctrl, dims, starts, outs, result)) {
++            fprintf(stderr, "frozen: %s\n", rgmin_last_error());
++            return 1;
++        }
++        if (result[0].status != RGMIN_SUCCESS || !same_bits(out0[0], start0[0]) ||
++            !same_batch(&saved[1], saved1, &result[1], out1, 1)) {
++            fprintf(stderr, "frozen coord %g status %d\n", out0[0], (int)result[0].status);
++            return 1;
++        }
++        printf("batch frozen ok\n");
++    }
++
++    {
++        double lo0[2] = {0.5, -2.0};
++        double hi0[2] = {2.0, 2.0};
++        const double *low[2] = {lo0, NULL};
++        const double *high[2] = {hi0, NULL};
++        ctx.mode = MODE_OK;
++        ctx.calls = 0;
++        if (!run_batch(&ctx, 2, NULL, low, high, NULL, &ctrl, dims, starts, outs, result)) {
++            fprintf(stderr, "box: %s\n", rgmin_last_error());
++            return 1;
++        }
++        if (result[0].status != RGMIN_SUCCESS || out0[0] < 0.5 || out0[0] > 2.0 ||
++            !same_batch(&saved[1], saved1, &result[1], out1, 1)) {
++            fprintf(stderr, "box coord %g status %d\n", out0[0], (int)result[0].status);
++            return 1;
++        }
++        printf("batch box ok\n");
++    }
++
++    ctx.mode = MODE_OK;
++    ctx.calls = 0;
++    if (!run_batch(&ctx, 2, &zero, NULL, NULL, NULL, &ctrl, dims, starts, outs, result) || ctx.calls != 0 ||
++        result[0].stopped_by_round_limit == 0 || result[1].stopped_by_round_limit == 0 ||
++        result[0].evals != 0 || result[1].evals != 0) {
++        fprintf(stderr, "rounds calls %d flags %d %d evals %zu %zu\n", ctx.calls,
++                result[0].stopped_by_round_limit, result[1].stopped_by_round_limit, result[0].evals,
++                result[1].evals);
++        return 1;
++    }
++    printf("batch rounds ok\n");
++    return 0;
++}
+diff --git a/tests/c_headers.rs b/tests/c_headers.rs
+index 08cb65c5..4a9dc31a 100644
+--- a/tests/c_headers.rs
++++ b/tests/c_headers.rs
+@@ -18,7 +18,7 @@ use rgmin::{
+     ScgStepTolerance,
+ };
+ 
+-/// The public header's ABI minor is 79.
++/// The public header's ABI minor is 80.
+ #[test]
+ fn public_c_header_compiles_and_checks_the_abi() {
+     consumer::compile_and_run("tests/ffi_smoke.c", "rgmin_public_c_header", &[]);
+@@ -76,7 +76,7 @@ fn c_header_links_the_sr1_hessian_probe() {
+ 
+ #[test]
+ fn c_header_reads_riemannian_cg_through_the_xts_aliases() {
+-    assert_eq!(RGMIN_ABI_VERSION_MINOR, 79);
++    assert_eq!(RGMIN_ABI_VERSION_MINOR, 80);
+     consumer::compile_and_run("tests/c_xts_rcg.c", "rgmin_c_xts_rcg", &[]);
+ }
+ 
+@@ -273,3 +273,20 @@ fn c_initializers_hold_the_rust_defaults() {
+     }));
+     consumer::compile_and_run("tests/c_defaults.c", "rgmin_c_defaults", &args);
+ }
++
++#[test]
++fn c_batch_matches_a_run_alone() {
++    let ran = consumer::compile_and_run("tests/c_batch.c", "rgmin_c_batch", &[]);
++    let stdout = String::from_utf8_lossy(&ran.stdout);
++    for marker in [
++        "batch bits ok",
++        "batch refuse ok",
++        "batch candidate ok",
++        "batch call ok",
++        "batch frozen ok",
++        "batch box ok",
++        "batch rounds ok",
++    ] {
++        assert!(stdout.contains(marker), "{marker} missing from {stdout}");
++    }
++}
+diff --git a/tests/cxx_batch.cpp b/tests/cxx_batch.cpp
+new file mode 100644
+index 00000000..76dcbc46
+--- /dev/null
++++ b/tests/cxx_batch.cpp
+@@ -0,0 +1,67 @@
++// The C batch entry from C++, including the C++ wrapper header so the
++// new declaration still compiles there.
++
++#include "rgmin/optimize.hpp"
++
++#include <cstdio>
++#include <cstring>
++
++namespace {
++
++int bowl(void * /*ctx*/, std::size_t n, const std::size_t * /*candidate*/, const int32_t *need,
++         const std::size_t *dim, const double *const *x, double *value, double *const *grad,
++         int32_t *failed) {
++    for (std::size_t i = 0; i < n; ++i) {
++        double v = 0.0;
++        failed[i] = 0;
++        for (std::size_t j = 0; j < dim[i]; ++j) {
++            v += x[i][j] * x[i][j];
++        }
++        if (need[i] != RGMIN_NEED_GRADIENT) {
++            value[i] = v;
++        }
++        if (need[i] != RGMIN_NEED_VALUE && grad[i] != nullptr) {
++            for (std::size_t j = 0; j < dim[i]; ++j) {
++                grad[i][j] = 2.0 * x[i][j];
++            }
++        }
++    }
++    return 0;
++}
++
++}  // namespace
++
++int main() {
++    double a[2] = {1.25, -0.5};
++    double b[1] = {-2.0};
++    double ao[2] = {0.0, 0.0};
++    double bo[1] = {0.0};
++    const double *starts[2] = {a, b};
++    double *out_x[2] = {ao, bo};
++    const std::size_t dims[2] = {2, 1};
++    rgmin_batch_result_t result[2];
++    rgmin_control_t ctrl = rgmin_control_default();
++    ctrl.maxiter = 30;
++    ctrl.gtol = 1e-12;
++    ctrl.istep = 1.0;
++    rgmin_status_t refused = rgmin_minimize_batch(bowl, nullptr, 2, dims, starts, nullptr, nullptr,
++                                                  nullptr, &ctrl, RGMIN_LBFGS, 0, nullptr, out_x, result);
++    if (refused != RGMIN_INVALID_PARAMETER) {
++        std::fprintf(stderr, "in_flight 0 status %d\n", static_cast<int>(refused));
++        return 1;
++    }
++    rgmin_status_t st = rgmin_minimize_batch(bowl, nullptr, 2, dims, starts, nullptr, nullptr, nullptr,
++                                             &ctrl, RGMIN_LBFGS, 2, nullptr, out_x, result);
++    if (st != RGMIN_SUCCESS || result[0].status != RGMIN_SUCCESS || result[1].status != RGMIN_SUCCESS) {
++        std::fprintf(stderr, "batch status %d / %d %d: %s\n", static_cast<int>(st),
++                     static_cast<int>(result[0].status), static_cast<int>(result[1].status),
++                     rgmin_last_error());
++        return 1;
++    }
++    if (!(ao[0] * ao[0] + ao[1] * ao[1] < a[0] * a[0] + a[1] * a[1]) || !(bo[0] * bo[0] < b[0] * b[0])) {
++        std::fprintf(stderr, "did not move: %g %g and %g\n", ao[0], ao[1], bo[0]);
++        return 1;
++    }
++    std::printf("cxx batch ok\n");
++    return 0;
++}
+diff --git a/tests/cxx_headers.rs b/tests/cxx_headers.rs
+index 617e87cd..b307064c 100644
+--- a/tests/cxx_headers.rs
++++ b/tests/cxx_headers.rs
+@@ -44,3 +44,13 @@ fn cxx_headers_compile_link_and_set_box() {
+         "cxx smoke did not run strict convergence: {stdout}"
+     );
+ }
++
++#[test]
++fn cxx_batch_relaxes_two_candidates() {
++    let ran = consumer::compile_and_run("tests/cxx_batch.cpp", "rgmin_cxx_batch", &[]);
++    let stdout = String::from_utf8_lossy(&ran.stdout);
++    assert!(
++        stdout.contains("cxx batch ok"),
++        "cxx batch did not relax: {stdout}"
++    );
++}
+-- 
+2.43.0
+

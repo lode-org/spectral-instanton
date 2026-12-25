@@ -1,0 +1,593 @@
+From eb4e3d44b0154bacfd296489bd8d9429bb429028 Mon Sep 17 00:00:00 2001
+From: rgmin <dev@rgmin.invalid>
+Date: Fri, 25 Dec 2026 02:42:13 +0000
+Subject: [PATCH 4/5] feat: expose the batch through the Python binding
+
+A learned potential evaluates many structures in one call.
+minimize_batch takes that callable, on the caller thread, and
+returns one record per start. Equal lengths arrive as one row per
+request, and mixed lengths arrive as lists.
+---
+ python/rgmin/__init__.py   |  29 ++++
+ python/rgmin/__init__.pyi  |  24 +++
+ python/rgmin/_core.pyi     |  17 +++
+ python/src/ext.cpp         | 293 +++++++++++++++++++++++++++++++++++++
+ tests/python/test_batch.py | 138 +++++++++++++++++
+ 5 files changed, 501 insertions(+)
+ create mode 100644 tests/python/test_batch.py
+
+diff --git a/python/rgmin/__init__.py b/python/rgmin/__init__.py
+index 9cea98ca..a4d6019d 100644
+--- a/python/rgmin/__init__.py
++++ b/python/rgmin/__init__.py
+@@ -82,6 +82,8 @@ _EXPORTS = [
+     "backward_error_floor",
+     "lowest_eigenpairs",
+     "minimize",
++    "minimize_batch",
++    "BatchReport",
+     "gromacs_mdp_options",
+ ]
+ 
+@@ -157,6 +159,33 @@ def minimize(
+     return report, x
+ 
+ 
++def minimize_batch(
++    f: Callable[[Any, Any], tuple[Any, Any]],
++    starts: Any,
++    method: str | Any = "lbfgs",
++    *,
++    in_flight: int | None = None,
++    max_rounds: int | None = None,
++    **options: Any,
++) -> list[tuple[Any, np.ndarray]]:
++    """Relax every start and return ``(record, x)`` for each.
++
++    ``f(X, ids)`` returns ``(values, gradients)``. When every request
++    has the same length, ``X`` has one row per request. Otherwise
++    ``X`` and ``ids`` are lists. The callable runs on the caller thread.
++    """
++    native = getattr(_core, "minimize_batch", None)
++    if native is None:
++        raise AttributeError("this rgmin build has no minimize_batch")
++    # The binding takes these as keywords. An omitted keyword is the default,
++    # and None is not passed through.
++    if in_flight is not None:
++        options["in_flight"] = in_flight
++    if max_rounds is not None:
++        options["max_rounds"] = max_rounds
++    return native(f, starts, method, **options)
++
++
+ _SolverConfigBase: Any = getattr(_core, "SolverConfig", object)
+ 
+ 
+diff --git a/python/rgmin/__init__.pyi b/python/rgmin/__init__.pyi
+index 21b5301c..0449069b 100644
+--- a/python/rgmin/__init__.pyi
++++ b/python/rgmin/__init__.pyi
+@@ -42,6 +42,30 @@ def minimize(
+     **options: Any,
+ ) -> tuple[Report, NDArray[numpy.float64]]: ...
+ 
++class BatchReport:
++    """Record of one candidate from ``minimize_batch``."""
++
++    value: float
++    steps: int
++    grad_norm: float
++    stop: Any
++    converged: bool
++    evals: int
++    first_round: int
++    last_round: int
++    stopped_by_round_limit: bool
++    status: int
++
++def minimize_batch(
++    f: Callable[[Any, Any], tuple[Any, Any]],
++    starts: Any,
++    method: str | Method = "lbfgs",
++    *,
++    in_flight: int | None = None,
++    max_rounds: int | None = None,
++    **options: Any,
++) -> list[tuple[BatchReport, NDArray[numpy.float64]]]: ...
++
+ def gromacs_mdp_options(mdp: Any = None, /, **overrides: object) -> dict[str, Any]: ...
+ 
+ def lowest_eigenpairs(
+diff --git a/python/rgmin/_core.pyi b/python/rgmin/_core.pyi
+index 237dfee9..6a362d84 100644
+--- a/python/rgmin/_core.pyi
++++ b/python/rgmin/_core.pyi
+@@ -261,6 +261,23 @@ class Solver:
+         One Newton, RFO, or dogleg step. ``hessian(x)`` returns an ``(n, n)`` matrix.
+         """
+ 
++class BatchReport:
++    """Record of one candidate from ``minimize_batch``."""
++
++    value: float
++    steps: int
++    grad_norm: float
++    stop: Stop
++    converged: bool
++    evals: int
++    first_round: int
++    last_round: int
++    stopped_by_round_limit: bool
++    status: int
++
++def minimize_batch(f: Callable[[object, object], tuple[object, object]], starts: object, method: object = "lbfgs", in_flight: int | None = None, max_rounds: int | None = None, **kwargs) -> list[tuple[BatchReport, NDArray[numpy.float64]]]:
++    """Relax every start. ``f(X, ids)`` returns ``(values, gradients)``."""
++
+ def minimize(f_and_grad: Callable[[NDArray[numpy.float64]], tuple[float, NDArray[numpy.float64]]], x0: NDArray[numpy.float64], method: object, **kwargs) -> tuple[Report, NDArray[numpy.float64]]:
+     """
+     Minimize ``f_and_grad`` in place and return ``(report, x)``. ``require_convergence=True`` raises ``NotConverged``, a ``RuntimeError`` that carries the terminal ``Report`` as ``.report``, when the gradient norm is still above ``gtol``. ``error_on_unmet=True`` raises ``StopUnmetError``, a ``RuntimeError`` that carries the ``Report`` as ``.report``, when the stop is ``BUDGET``, ``LINE_SEARCH``, ``LINE_SEARCH_ROUNDING``, ``MACHINE_PRECISION``, ``POLISH_UNMET``, or ``EVAL_BUDGET``. ``backward_polish`` is stored on the session and is not used by this step loop, which does not form a Hessian.
+diff --git a/python/src/ext.cpp b/python/src/ext.cpp
+index 419859cb..f15d15b3 100644
+--- a/python/src/ext.cpp
++++ b/python/src/ext.cpp
+@@ -17,6 +17,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <exception>
+ #include <sstream>
+ #include <string>
+ #include <utility>
+@@ -565,6 +566,147 @@ rgmin::Report step_hess_python(rgmin::Solver& solver, nb::callable function, nb:
+ 
+ }  // namespace
+ 
++// One round of minimize_batch. The callable runs on the caller thread.
++// A C++ exception must not cross into the Rust batch, so every failure
++// is stored and the callback returns nonzero.
++struct PyBatchSurface {
++    nb::callable function;
++    std::exception_ptr error;
++};
++
++struct PyBatchReport {
++    double value = 0.0;
++    std::size_t steps = 0;
++    double grad_norm = 0.0;
++    rgmin_stop_t stop = RGMIN_STOP_BUDGET;
++    bool converged = false;
++    std::size_t evals = 0;
++    std::size_t first_round = 0;
++    std::size_t last_round = 0;
++    bool stopped_by_round_limit = false;
++    int status = 0;
++};
++
++nb::object row_copy(double const* data, std::size_t n) {
++    return owned_copy(data, n);
++}
++
++extern "C" int rgmin_py_batch(void* ctx, std::size_t n, std::size_t const* candidate,
++                              std::int32_t const* need, std::size_t const* dim, double const* const* x,
++                              double* value, double* const* grad, std::int32_t* failed) {
++    auto* self = static_cast<PyBatchSurface*>(ctx);
++    if (self == nullptr || self->error) {
++        return 1;
++    }
++    try {
++        nb::gil_scoped_acquire gil;
++        if (n == 0) {
++            return 0;
++        }
++        bool same = true;
++        for (std::size_t i = 1; i < n; ++i) {
++            if (dim[i] != dim[0]) {
++                same = false;
++                break;
++            }
++        }
++        nb::object points;
++        nb::object ids;
++        if (same) {
++            std::size_t const d = dim[0];
++            auto* coordinates = new double[n * d == 0 ? 1 : n * d];
++            for (std::size_t i = 0; i < n; ++i) {
++                if (d != 0) {
++                    std::memcpy(coordinates + i * d, x[i], d * sizeof(double));
++                }
++            }
++            nb::capsule owner(coordinates,
++                              [](void* pointer) noexcept { delete[] static_cast<double*>(pointer); });
++            points = nb::cast(nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::c_contig>(
++                coordinates, {n, d}, owner));
++            auto* id_data = new std::int64_t[n];
++            for (std::size_t i = 0; i < n; ++i) {
++                id_data[i] = static_cast<std::int64_t>(candidate[i]);
++            }
++            nb::capsule id_owner(id_data, [](void* pointer) noexcept {
++                delete[] static_cast<std::int64_t*>(pointer);
++            });
++            ids = nb::cast(nb::ndarray<nb::numpy, std::int64_t, nb::ndim<1>>(id_data, {n}, id_owner));
++        } else {
++            nb::list rows;
++            nb::list id_list;
++            for (std::size_t i = 0; i < n; ++i) {
++                rows.append(row_copy(x[i], dim[i]));
++                id_list.append(candidate[i]);
++            }
++            points = rows;
++            ids = id_list;
++        }
++        nb::object returned = self->function(points, ids);
++        if (!nb::isinstance<nb::tuple>(returned) || nb::len(returned) != 2) {
++            throw nb::value_error("f must return (values, gradients)");
++        }
++        nb::object values = returned[0];
++        nb::object gradients = returned[1];
++        if (same) {
++            std::size_t const d = dim[0];
++            ConstVector value_row = nb::cast<ConstVector>(values);
++            check_vector(value_row, n, "values");
++            ConstVector gradient_block = nb::cast<ConstVector>(gradients);
++            if (gradient_block.ndim() != 2 || static_cast<std::size_t>(gradient_block.shape(0)) != n ||
++                static_cast<std::size_t>(gradient_block.shape(1)) != d) {
++                std::ostringstream message;
++                message << "gradients: expected shape (" << n << ", " << d << "), got "
++                        << shape_text(gradient_block);
++                throw nb::value_error(message.str().c_str());
++            }
++            for (std::size_t i = 0; i < n; ++i) {
++                failed[i] = 0;
++                if (need[i] != RGMIN_NEED_GRADIENT) {
++                    value[i] = value_row.data()[i];
++                }
++                if (need[i] != RGMIN_NEED_VALUE && grad[i] != nullptr && d != 0) {
++                    std::memcpy(grad[i], gradient_block.data() + i * d, d * sizeof(double));
++                }
++            }
++        } else {
++            if (nb::len(values) != n || nb::len(gradients) != n) {
++                throw nb::value_error("values and gradients must have one entry per request");
++            }
++            for (std::size_t i = 0; i < n; ++i) {
++                failed[i] = 0;
++                if (need[i] != RGMIN_NEED_GRADIENT) {
++                    value[i] = nb::cast<double>(values[i]);
++                }
++                if (need[i] != RGMIN_NEED_VALUE && grad[i] != nullptr) {
++                    ConstVector row = nb::cast<ConstVector>(gradients[i]);
++                    check_vector(row, dim[i], "gradient");
++                    if (dim[i] != 0) {
++                        std::memcpy(grad[i], row.data(), dim[i] * sizeof(double));
++                    }
++                }
++            }
++        }
++        return 0;
++    } catch (...) {
++        self->error = std::current_exception();
++        return 1;
++    }
++}
++
++std::size_t count_from(nb::handle value, char const* name) {
++    long long integer = 0;
++    try {
++        integer = nb::cast<long long>(value);
++    } catch (nb::cast_error const&) {
++        throw nb::value_error((std::string(name) + " is out of range").c_str());
++    }
++    if (integer < 0) {
++        throw nb::value_error((std::string(name) + " is negative").c_str());
++    }
++    return static_cast<std::size_t>(integer);
++}
++
+ NB_MODULE(_core, m) {
+     m.attr("__version__") = rgmin_version();
+     m.doc() = "Free-threaded bindings for the rgmin geometry optimizer.";
+@@ -851,6 +993,157 @@ NB_MODULE(_core, m) {
+         "is stored on the session and is not used by this step loop, which "
+         "does not form a Hessian.");
+ 
++    nb::class_<PyBatchReport>(m, "BatchReport",
++                              "Record of one candidate from ``minimize_batch``. "
++                              "``converged`` is the gradient-norm test. "
++                              "``stopped_by_round_limit`` is set when the round "
++                              "limit ended the candidate, and ``stop`` is then "
++                              "``BUDGET`` because the session had not stopped. "
++                              "``status`` is zero when the record is a finished "
++                              "or limited run. Any other status means the numeric "
++                              "fields are not a result and the coordinates are "
++                              "the start.")
++        .def_ro("value", &PyBatchReport::value, "Value at the accepted point.")
++        .def_ro("steps", &PyBatchReport::steps, "Outer iterations.")
++        .def_ro("grad_norm", &PyBatchReport::grad_norm, "Norm of the gradient.")
++        .def_prop_ro("stop", [](PyBatchReport const& report) { return report.stop; },
++                     "The ``Stop`` reason.")
++        .def_ro("converged", &PyBatchReport::converged,
++                "True when the gradient norm is below ``gtol``.")
++        .def_ro("evals", &PyBatchReport::evals, "Evaluations the session counted.")
++        .def_ro("first_round", &PyBatchReport::first_round,
++                "First served round, or zero when none was served.")
++        .def_ro("last_round", &PyBatchReport::last_round,
++                "Last served round, or zero when none was served.")
++        .def_ro("stopped_by_round_limit", &PyBatchReport::stopped_by_round_limit,
++                "True when the round limit stopped this candidate.")
++        .def_ro("status", &PyBatchReport::status,
++                "Zero when this candidate's record is usable.");
++
++    m.def(
++        "minimize_batch",
++        [](nb::callable function, nb::handle starts_obj, nb::handle method, nb::kwargs kwargs) {
++            // None is not an object to this binding, so the two limits travel
++            // as keywords and an omitted keyword means the default.
++            auto pop = [](nb::kwargs& kwargs, char const* key) {
++                PyObject* item = PyDict_GetItemString(kwargs.ptr(), key);
++                if (item == nullptr) {
++                    return nb::borrow<nb::object>(Py_None);
++                }
++                nb::object value = nb::borrow<nb::object>(item);
++                if (PyDict_DelItemString(kwargs.ptr(), key) != 0) {
++                    throw nb::python_error();
++                }
++                return value;
++            };
++            nb::object in_flight = pop(kwargs, "in_flight");
++            nb::object max_rounds = pop(kwargs, "max_rounds");
++            nb::list starts;
++            try {
++                if (nb::isinstance<nb::list>(starts_obj)) {
++                    starts = nb::cast<nb::list>(starts_obj);
++                } else {
++                    starts = nb::cast<nb::list>(nb::tuple(starts_obj));
++                }
++            } catch (nb::cast_error const&) {
++                throw nb::type_error("starts must be a sequence of rank-1 float64 arrays");
++            } catch (nb::python_error const&) {
++                throw nb::type_error("starts must be a sequence of rank-1 float64 arrays");
++            }
++            std::size_t const n = nb::len(starts);
++            std::vector<std::vector<double>> stored(n);
++            std::vector<std::size_t> dims(n);
++            std::vector<double const*> start_ptrs(n);
++            std::vector<std::vector<double>> written(n);
++            std::vector<double*> out_ptrs(n);
++            for (std::size_t i = 0; i < n; ++i) {
++                Vector row;
++                try {
++                    row = nb::cast<Vector>(starts[i], false);
++                } catch (nb::cast_error const&) {
++                    throw nb::type_error("each start must be a contiguous float64 array");
++                }
++                if (row.ndim() != 1) {
++                    throw nb::value_error("each start must be a rank-1 array");
++                }
++                dims[i] = static_cast<std::size_t>(row.shape(0));
++                stored[i].resize(dims[i] == 0 ? 1 : dims[i]);
++                if (dims[i] != 0) {
++                    std::memcpy(stored[i].data(), row.data(), dims[i] * sizeof(double));
++                }
++                start_ptrs[i] = stored[i].data();
++                written[i].resize(dims[i] == 0 ? 1 : dims[i]);
++                out_ptrs[i] = written[i].data();
++            }
++            rgmin::SolverConfig config = config_from(method_name(method), parse_options(kwargs));
++            rgmin_control_t ctrl = rgmin_control_default();
++            rgmin::Control const& control = config.control();
++            ctrl.maxiter = control.maxiter;
++            ctrl.gtol = control.gtol;
++            ctrl.istep = control.istep;
++            ctrl.memory = control.memory;
++            ctrl.maxmove = control.maxmove;
++            ctrl.noise_eps = control.noise_eps;
++            ctrl.noise_c = control.noise_c;
++            ctrl.require_convergence = control.require_convergence ? 1 : 0;
++            std::size_t width = n == 0 ? 1 : n;
++            if (!in_flight.is_none()) {
++                width = count_from(in_flight, "in_flight");
++            }
++            std::size_t limit_value = 0;
++            std::size_t const* limit = nullptr;
++            if (!max_rounds.is_none()) {
++                limit_value = count_from(max_rounds, "max_rounds");
++                limit = &limit_value;
++            }
++            std::vector<rgmin_batch_result_t> results(n);
++            PyBatchSurface surface{std::move(function), nullptr};
++            rgmin_status_t status = rgmin_minimize_batch(
++                rgmin_py_batch, &surface, n, dims.empty() ? nullptr : dims.data(),
++                start_ptrs.empty() ? nullptr : start_ptrs.data(), nullptr, nullptr, nullptr, &ctrl,
++                static_cast<rgmin_method_t>(static_cast<int>(config.method())), width, limit,
++                out_ptrs.empty() ? nullptr : out_ptrs.data(),
++                results.empty() ? nullptr : results.data());
++            if (surface.error) {
++                std::rethrow_exception(surface.error);
++            }
++            if (status == RGMIN_INVALID_PARAMETER) {
++                char const* raw = rgmin_last_error();
++                throw nb::value_error(raw == nullptr || raw[0] == '\0' ? "invalid batch" : raw);
++            }
++            if (status != RGMIN_SUCCESS) {
++                char const* raw = rgmin_last_error();
++                throw std::runtime_error(raw == nullptr || raw[0] == '\0' ? "batch failed" : raw);
++            }
++            nb::list records;
++            for (std::size_t i = 0; i < n; ++i) {
++                PyBatchReport report;
++                report.value = results[i].value;
++                report.steps = results[i].steps;
++                report.grad_norm = results[i].grad_norm;
++                report.stop = results[i].stop;
++                report.converged = results[i].converged != 0;
++                report.evals = results[i].evals;
++                report.first_round = results[i].first_round;
++                report.last_round = results[i].last_round;
++                report.stopped_by_round_limit = results[i].stopped_by_round_limit != 0;
++                report.status = static_cast<int>(results[i].status);
++                std::size_t const count = dims[i];
++                records.append(nb::make_tuple(report, row_copy(written[i].data(), count)));
++            }
++            return records;
++        },
++        "Relax every start. ``f(X, ids)`` returns ``(values, gradients)``. "
++        "When every request has the same length, ``X`` has one row per request "
++        "and ``ids`` is an int64 array. Otherwise ``X`` and ``ids`` are lists. "
++        "The callable runs on the caller thread. ``in_flight`` is how many run "
++        "at once; omitted, all of them do. Zero is refused. ``max_rounds`` ends "
++        "the batch at that many served rounds. A candidate that fails on its "
++        "own stays in its record. An exception from ``f`` ends the batch and "
++        "is raised again. Newton and the dogleg are refused. Session options "
++        "that are not fields of the control, such as a line search or an "
++        "initial Hessian scale, are not installed.");
++
+     m.def(
+         "backward_error_floor",
+         [](double value, nb::handle x_obj) {
+diff --git a/tests/python/test_batch.py b/tests/python/test_batch.py
+new file mode 100644
+index 00000000..7d5152d6
+--- /dev/null
++++ b/tests/python/test_batch.py
+@@ -0,0 +1,138 @@
++"""Many candidates, one call to the surface per round."""
++
++import struct
++
++import numpy as np
++import pytest
++
++import rgmin
++
++
++def bits(value):
++    return struct.pack("<d", float(value))
++
++
++def bowl(points, ids):
++    if isinstance(points, list):
++        values = []
++        gradients = []
++        for row, index in zip(points, ids, strict=True):
++            row = np.asarray(row, dtype=np.float64)
++            if int(index) == 0:
++                values.append(float(np.dot(row, row)))
++                gradients.append(2.0 * row)
++            else:
++                gap = row[0] - 1.0
++                values.append(float(gap * gap))
++                gradients.append(np.array([2.0 * gap]))
++        return values, gradients
++    points = np.asarray(points, dtype=np.float64)
++    values = np.empty(points.shape[0], dtype=np.float64)
++    gradients = np.empty_like(points)
++    for i, index in enumerate(ids):
++        row = points[i]
++        if int(index) == 0:
++            values[i] = float(np.dot(row, row))
++            gradients[i] = 2.0 * row
++        else:
++            gap = row[0] - 1.0
++            values[i] = gap * gap
++            grad = np.zeros_like(row)
++            grad[0] = 2.0 * gap
++            gradients[i] = grad
++    return values, gradients
++
++
++def test_equal_dimensions_arrive_as_one_row_each():
++    starts = [np.array([1.5, -0.4]), np.array([0.2, 0.3])]
++    shapes = []
++
++    def f(points, ids):
++        shapes.append(np.shape(points))
++        return bowl(points, ids)
++
++    out = rgmin.minimize_batch(f, starts, maxiter=12, gtol=1e-12, istep=1.0, in_flight=2)
++    assert shapes
++    assert all(len(shape) == 2 and shape[1] == 2 for shape in shapes)
++    assert all(record.status == 0 for record, _ in out)
++
++
++def test_widths_match_and_the_call_count_follows_the_evals():
++    starts = [np.array([1.5, -0.4]), np.array([4.0])]
++    calls = []
++
++    def counted(points, ids):
++        # A mixed round is a list and a round of one length is an array.
++        # Both report the request count as their length.
++        calls.append(len(points))
++        return bowl(points, ids)
++
++    alone = rgmin.minimize_batch(counted, starts, maxiter=40, gtol=1e-12, istep=1.0, in_flight=1)
++    one_calls = list(calls)
++    calls.clear()
++    together = rgmin.minimize_batch(
++        counted, starts, maxiter=40, gtol=1e-12, istep=1.0, in_flight=2
++    )
++    assert len(one_calls) == sum(record.evals for record, _ in alone)
++    assert len(calls) == max(record.evals for record, _ in together)
++    assert len(calls) <= sum(record.evals for record, _ in together)
++    assert sum(calls) == sum(record.evals for record, _ in together)
++    for (left, left_x), (right, right_x) in zip(alone, together, strict=True):
++        assert left.status == 0 and right.status == 0
++        assert bits(left.value) == bits(right.value)
++        assert bits(left.grad_norm) == bits(right.grad_norm)
++        assert left.steps == right.steps
++        assert left.evals == right.evals
++        assert left.stop == right.stop
++        assert left.converged == right.converged
++        assert bytes(np.asarray(left_x, dtype=np.float64).tobytes()) == bytes(
++            np.asarray(right_x, dtype=np.float64).tobytes()
++        )
++
++
++def test_unequal_dimensions_stay_separate():
++    starts = [np.array([1.2, -0.7]), np.array([3.0])]
++    mixed = []
++
++    def f(points, ids):
++        # A round whose requests differ in length is a list. A round
++        # whose requests share a length is one row per request.
++        if isinstance(points, list):
++            dims = [len(np.asarray(row)) for row in points]
++            assert len(set(dims)) > 1
++            mixed.append(True)
++        else:
++            array = np.asarray(points)
++            assert array.ndim == 2
++            mixed.append(False)
++        return bowl(points, ids)
++
++    out = rgmin.minimize_batch(f, starts, maxiter=20, gtol=1e-12, istep=1.0)
++    assert any(mixed)
++    assert out[0][1].shape == (2,)
++    assert out[1][1].shape == (1,)
++    assert out[0][0].status == 0 and out[1][0].status == 0
++
++
++def test_a_zero_width_is_refused_and_an_exception_ends_the_batch():
++    starts = [np.array([0.2, -0.2])]
++    with pytest.raises(ValueError):
++        rgmin.minimize_batch(bowl, starts, in_flight=0, maxiter=4)
++    def broken(_points, _ids):
++        raise RuntimeError("surface broke")
++
++    with pytest.raises(RuntimeError, match="surface broke"):
++        rgmin.minimize_batch(broken, starts, maxiter=4)
++
++
++def test_a_round_limit_of_zero_makes_no_call():
++    starts = [np.array([1.0]), np.array([-2.0, 0.5])]
++    calls = []
++
++    def f(points, ids):
++        calls.append(1)
++        return bowl(points, ids)
++
++    out = rgmin.minimize_batch(f, starts, max_rounds=0, maxiter=10)
++    assert calls == []
++    assert all(record.stopped_by_round_limit and record.evals == 0 for record, _ in out)
+-- 
+2.43.0
+

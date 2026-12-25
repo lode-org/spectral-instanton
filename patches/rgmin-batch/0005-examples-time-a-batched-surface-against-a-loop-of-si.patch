@@ -1,0 +1,235 @@
+From 8cbac168e89def7d8e0ab8fd9e9eb268667b3392 Mon Sep 17 00:00:00 2001
+From: rgmin <dev@rgmin.invalid>
+Date: Fri, 25 Dec 2026 02:42:13 +0000
+Subject: [PATCH 5/5] examples: time a batched surface against a loop of single
+ runs
+
+The table is the cost of sharing one surface call, and of the
+coordination when the surface itself takes no time. The wait is a
+clock, so the rows are a measurement rather than a model.
+---
+ examples/batch_cost.rs | 212 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 212 insertions(+)
+ create mode 100644 examples/batch_cost.rs
+
+diff --git a/examples/batch_cost.rs b/examples/batch_cost.rs
+new file mode 100644
+index 00000000..eeb8fa78
+--- /dev/null
++++ b/examples/batch_cost.rs
+@@ -0,0 +1,212 @@
++//! Wall time of one batch against a loop of runs alone.
++//!
++//! The timed surface waits until the requested call cost has elapsed.
++//! The free surface does not wait, so its time is the coordination.
++//! This example is not part of the continuous-integration example list:
++//! the timed surface spends milliseconds on purpose.
++
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::thread;
++use std::time::{Duration, Instant};
++
++use ndarray::{Array1, ArrayView1};
++use rgmin::{
++    Answer, Batch, BatchObjective, Candidate, Control, FireKind, Method, Need, Request, Solver,
++};
++
++const ATOMS: usize = 13;
++const CLUSTERS: usize = 64;
++
++fn hold(requests: usize) {
++    let cost = Duration::from_micros(5_000) + Duration::from_nanos(50_000) * (requests as u32);
++    let start = Instant::now();
++    while let Some(rest) = cost.checked_sub(start.elapsed()) {
++        if rest.is_zero() {
++            break;
++        }
++        thread::sleep(rest);
++    }
++}
++
++fn lennard_jones(x: ArrayView1<f64>) -> (f64, Array1<f64>) {
++    let atoms = x.len() / 3;
++    let mut value = 0.0;
++    let mut grad = Array1::zeros(x.len());
++    for i in 0..atoms {
++        for j in (i + 1)..atoms {
++            let dx = x[3 * i] - x[3 * j];
++            let dy = x[3 * i + 1] - x[3 * j + 1];
++            let dz = x[3 * i + 2] - x[3 * j + 2];
++            let dist2 = dx * dx + dy * dy + dz * dz;
++            let dist4 = dist2 * dist2;
++            let dist6 = dist4 * dist2;
++            let dist12 = dist6 * dist6;
++            let inv6 = 1.0 / dist6;
++            let inv12 = 1.0 / dist12;
++            value += 4.0 * (inv12 - inv6);
++            let scale = 8.0 * (-6.0 * inv12 / dist2 + 3.0 * inv6 / dist2);
++            grad[3 * i] += scale * dx;
++            grad[3 * i + 1] += scale * dy;
++            grad[3 * i + 2] += scale * dz;
++            grad[3 * j] -= scale * dx;
++            grad[3 * j + 1] -= scale * dy;
++            grad[3 * j + 2] -= scale * dz;
++        }
++    }
++    (value, grad)
++}
++
++fn xorshift(state: &mut u64) -> u64 {
++    let mut next = *state;
++    next ^= next << 13;
++    next ^= next >> 7;
++    next ^= next << 17;
++    *state = next;
++    next
++}
++
++fn clusters() -> Vec<Array1<f64>> {
++    let mut state = 0x0f1e_2d3c_4b5a_6978_u64;
++    let spacing = 2.0_f64.powf(1.0 / 6.0);
++    let mut out = Vec::with_capacity(CLUSTERS);
++    for index in 0..CLUSTERS {
++        let mut point = Array1::zeros(3 * ATOMS);
++        for atom in 0..ATOMS {
++            let ix = (atom % 2) as f64;
++            let iy = ((atom / 2) % 2) as f64;
++            let iz = (atom / 4) as f64;
++            let shift = (xorshift(&mut state) as f64) / (u64::MAX as f64);
++            point[3 * atom] = spacing * ix + 0.15 * shift;
++            point[3 * atom + 1] = spacing * iy + 0.15 * shift;
++            point[3 * atom + 2] = spacing * iz + 0.15 * (index as f64 + shift);
++        }
++        out.push(point);
++    }
++    out
++}
++
++struct Surface {
++    free: bool,
++    calls: AtomicUsize,
++}
++
++impl BatchObjective for Surface {
++    fn evaluate(
++        &self,
++        requests: &[Request<'_>],
++        answers: &mut [rgmin::Result<Answer>],
++    ) -> rgmin::Result<()> {
++        self.calls.fetch_add(1, Ordering::Relaxed);
++        if !self.free {
++            hold(requests.len());
++        }
++        for (request, answer) in requests.iter().zip(answers.iter_mut()) {
++            let (value, grad) = lennard_jones(request.x);
++            *answer = Ok(match request.need {
++                Need::Value => Answer::value_only(value),
++                Need::Gradient => Answer::gradient_only(grad),
++                Need::ValueAndGradient => Answer::new(value, grad),
++                _ => Answer::new(value, grad),
++            });
++        }
++        Ok(())
++    }
++}
++
++fn control() -> Control {
++    Control::default()
++        .with_maxiter(3)
++        .with_gtol(1e-8)
++        .with_istep(0.1)
++}
++
++fn methods() -> [(&'static str, Method); 2] {
++    [
++        ("L-BFGS", Method::lbfgs()),
++        ("FIRE 2", Method::fire(FireKind::V2)),
++    ]
++}
++
++fn time_loop(method: &Method, starts: &[Array1<f64>], free: bool) -> (Duration, usize, usize) {
++    let calls = AtomicUsize::new(0);
++    let mut evals = 0_usize;
++    let started = Instant::now();
++    for start in starts {
++        let mut solver = Solver::new(method.clone(), control(), start.len());
++        let mut x = start.clone();
++        let obj = rgmin::Oracle::unbounded(start.len(), |point: ArrayView1<f64>| {
++            calls.fetch_add(1, Ordering::Relaxed);
++            if !free {
++                hold(1);
++            }
++            lennard_jones(point)
++        });
++        let report = solver.run(&obj, &mut x).expect("a run alone");
++        evals += report.evals;
++    }
++    (started.elapsed(), calls.load(Ordering::Relaxed), evals)
++}
++
++fn time_batch(
++    method: &Method,
++    starts: &[Array1<f64>],
++    in_flight: usize,
++    free: bool,
++) -> (Duration, usize, usize) {
++    let candidates: Vec<Candidate> = starts.iter().cloned().map(Candidate::new).collect();
++    let surface = Surface {
++        free,
++        calls: AtomicUsize::new(0),
++    };
++    let started = Instant::now();
++    let outcome = Batch::new(method.clone(), control())
++        .with_in_flight(in_flight)
++        .relax(&surface, &candidates)
++        .expect("batch");
++    let elapsed = started.elapsed();
++    let evals = outcome.reports.iter().map(|report| report.evals).sum();
++    (elapsed, surface.calls.load(Ordering::Relaxed), evals)
++}
++
++fn nanos_per_eval(elapsed: Duration, evals: usize) -> u128 {
++    elapsed.as_nanos()
++        / u128::from(u64::try_from(evals.max(1)).expect("an evaluation count fits in u64"))
++}
++
++fn main() {
++    let starts = clusters();
++    println!("clusters {CLUSTERS} atoms {ATOMS}");
++    println!("mode method in_flight calls evals seconds ns_per_eval");
++    for (name, method) in methods() {
++        let (elapsed, calls, evals) = time_loop(&method, &starts, true);
++        println!(
++            "free-loop {name} 1 {calls} {evals} {:.6} {}",
++            elapsed.as_secs_f64(),
++            nanos_per_eval(elapsed, evals)
++        );
++        for width in [1_usize, 64] {
++            let (elapsed, calls, evals) = time_batch(&method, &starts, width, true);
++            println!(
++                "free {name} {width} {calls} {evals} {:.6} {}",
++                elapsed.as_secs_f64(),
++                nanos_per_eval(elapsed, evals)
++            );
++        }
++    }
++    for (name, method) in methods() {
++        let (elapsed, calls, evals) = time_loop(&method, &starts, false);
++        println!(
++            "loop {name} 1 {calls} {evals} {:.6} {}",
++            elapsed.as_secs_f64(),
++            nanos_per_eval(elapsed, evals)
++        );
++        for width in [1_usize, 8, 32, 64] {
++            let (elapsed, calls, evals) = time_batch(&method, &starts, width, false);
++            println!(
++                "batch {name} {width} {calls} {evals} {:.6} {}",
++                elapsed.as_secs_f64(),
++                nanos_per_eval(elapsed, evals)
++            );
++        }
++    }
++}
+-- 
+2.43.0
+

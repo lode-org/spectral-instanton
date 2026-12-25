@@ -5,8 +5,9 @@ use std::time::Instant;
 use serde::Serialize;
 
 use super::{
-    effective_temperature, integrates_bend, optional, row_is_refused, RateFormula, RateRecord,
-    RateRoute, Refusal, SurfaceSnapshot, WorkflowCommand, WorkflowConfig, WorkflowReport,
+    effective_temperature, integrates_bend, optional, row_is_refused, surface_takes_bend,
+    RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, WorkflowCommand, WorkflowConfig,
+    WorkflowReport, REFUSED_TOO,
 };
 use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
@@ -423,13 +424,19 @@ pub(super) fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Op
     best(row)?;
     let (mode, wanted, refusal) = if config.internal_rotation.is_some() {
         let turn = row.internal_rotation.as_ref();
-        let refusal = turn.and_then(|turn| turn.refusal.as_ref());
+        let refusal = turn.and_then(|turn| turn.refusal.as_deref());
         ("internal rotation", true, refusal)
     } else {
         let bend = row.bend.as_ref();
-        let refusal = bend.and_then(|bend| bend.refusal.as_ref());
+        let refusal = bend.and_then(|bend| bend.refusal.as_deref());
         ("bend of the orbit", integrates_bend(config), refusal)
     };
+    // The refusal of an integral in place of the plain rate stands behind that
+    // of the plain rate.
+    let refusal = refusal.or_else(|| {
+        let (_, reason) = row.plain_refusal.as_ref()?.reason.split_once(REFUSED_TOO)?;
+        Some(reason)
+    });
     if let Some(reason) = refusal.filter(|reason| reason.contains(NEAR_SPLIT)) {
         let colder = if config.internal_rotation.is_some() && config.route == RateRoute::Uniform {
             ". Below that temperature use route = \"chirped\", which integrates over the rotation there"
@@ -445,7 +452,10 @@ pub(super) fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Op
     let missing = match refusal {
         Some(reason) => format!("was refused: {reason}"),
         None if wanted => "needs the plain orbit, which was refused".to_string(),
-        None => "is switched off (bend_integral = false)".to_string(),
+        None if surface_takes_bend(&config.pes) => {
+            "is not computed (bend_integral = true gives it)".to_string()
+        }
+        None => "is not available on this surface".to_string(),
     };
     Some(format!(
         "a soft {mode} would not show: the rate integrated over it {missing}. Where it is soft \
@@ -602,8 +612,10 @@ mod tests {
             row
         };
         let warning = |settings: &str, row: &RateRecord| soft_mode_warning(&config(settings), row);
-        let off = "bend_integral = false";
-        assert!(warning(off, &with(None, None)).expect("off").contains(off));
+        for off in ["bend_integral = false", "route = \"uniform\""] {
+            let text = warning(off, &with(None, None)).expect("off");
+            assert!(text.contains("bend_integral = true gives it"), "{text}");
+        }
         let refused = with(Some(BendSummary::refused("no path".to_string())), None);
         let text = warning("", &refused).expect("refused");
         assert!(text.contains("was refused: no path"), "{text}");
@@ -623,6 +635,16 @@ mod tests {
         assert!(text.contains("needs the plain orbit"), "{text}");
         lost.uniform = Some(ratio(1.1));
         assert!(warning("", &lost).is_none());
+
+        // The integral of a row that the uniform rate rescued was refused too.
+        lost.uniform = Some(ratio(0.9));
+        lost.plain_refusal = Some(Refusal {
+            kind: "morse-index".to_string(),
+            reason: format!("index 3; the rate{REFUSED_TOO}{NEAR_SPLIT} the split"),
+        });
+        let text = warning("", &lost).expect("a refused integral");
+        assert!(text.contains("diverges"), "{text}");
+        assert!(!text.contains("index 3"), "{text}");
 
         let turn = |route: &str| {
             format!(

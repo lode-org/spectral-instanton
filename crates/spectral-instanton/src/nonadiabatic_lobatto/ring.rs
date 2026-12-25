@@ -342,7 +342,7 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
     let mut calls = action.calls;
 
     let reactant = reactant_factor(pair, seed, options, &mut calls)?;
-    if rigid.map_or(0, |basis| basis.ncols()) != reactant.modes {
+    if !reactant.has_rigid_modes(rigid.map_or(0, |basis| basis.ncols())) {
         return Err(SiError::value(
             "the hop and the reactant minimum have different rigid motions",
         ));

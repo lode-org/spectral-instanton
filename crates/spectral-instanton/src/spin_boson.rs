@@ -224,6 +224,20 @@ impl SpinBoson {
         terms.map(|(omega, factor)| omega * factor).sum()
     }
 
+    pub fn zero_point_energy(&self) -> f64 {
+        0.5 * exact_sum_f64(&self.omega)
+    }
+
+    /// Logarithm of the partition function of the reactant, with energies from its lowest
+    /// level.
+    pub fn log_reactant_partition(&self, beta: f64) -> f64 {
+        let modes = self.omega.iter();
+        let terms: Vec<f64> = modes
+            .map(|omega| -ln_certified(-expm1_certified(-beta * omega)))
+            .collect();
+        exact_sum_f64(&terms)
+    }
+
     /// Fraction of `beta` that the classical crossing point gives to the product.
     fn classical_split(&self) -> f64 {
         0.5 - 0.5 * self.driving_force / self.reorganization_energy()

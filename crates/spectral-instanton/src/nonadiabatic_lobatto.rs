@@ -60,7 +60,7 @@ use crate::pes::{Pes, Phase};
 use dtn::{two_panel_determinant, SweepMesh};
 use mesh::{
     path_time_curvature, split_allowed, surface, surface_gradients, LobattoAction, OrbitSamples,
-    PanelMesh,
+    PanelMesh, TimeCurvature,
 };
 use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
 use partition::{log_unnormalized_rate, reactant_factor, rigid_force, ReactantFactor};
@@ -117,6 +117,14 @@ pub struct LobattoGoldenOptions {
     /// Degree of the elements of the determinant. `None` takes the degree of
     /// the path, and at least 8.
     pub dtn_degree: Option<usize>,
+    /// Take the second derivative by `tau` with the hop held, and its coupling to the hop
+    /// into the determinant.
+    ///
+    /// The rate is the same number. This form also has a value where both surfaces are flat
+    /// or straight along a direction, as for two lines that cross. A path of such surfaces
+    /// is not fixed by `tau` alone, so the hop cannot be relaxed. It needs a negative second
+    /// derivative at the held hop, which the inverted regime does not have.
+    pub hop_held: bool,
 }
 
 impl Default for LobattoGoldenOptions {
@@ -135,6 +143,7 @@ impl Default for LobattoGoldenOptions {
             min_split: 1e-8,
             dtn_max_phase: 2.5,
             dtn_degree: None,
+            hop_held: false,
         }
     }
 }
@@ -517,7 +526,8 @@ pub struct LobattoGoldenRate {
     pub rate_times_zr: f64,
     /// `ln(k Z_R)`, which is finite with total electronic energies too.
     pub log_rate_times_zr: f64,
-    /// `S''`, the second derivative of the action by `tau` along relaxed paths.
+    /// `S''`, the second derivative of the action by `tau` along relaxed paths, or at the
+    /// held hop with [`LobattoGoldenOptions::hop_held`].
     pub tau_curvature: f64,
     /// `ln Z_R` with the same factors left out.
     pub log_partition: f64,
@@ -860,7 +870,7 @@ fn path_rate<R: Pes, P: Pes>(
 /// What the Hessians along a path contribute to its rate.
 struct PathFactor {
     dtn: DtnTwoPanelResult,
-    tau_curvature: f64,
+    time: TimeCurvature,
     hessian_source: [HessianSource; 2],
     /// Hessians at the quadrature nodes of the path.
     hessians: [Vec<Vec<f64>>; 2],
@@ -888,14 +898,22 @@ impl PathFactor {
             mesh.layout.degree,
             options,
         )?;
+        let (masses, period, held) = (pair.masses.clone(), pair.period, options.hop_held);
+        let curvature_by_time =
+            || path_time_curvature(&masses, period, mesh, z, samples, &hessians, free, held);
+        // Without a held hop an unstable fluctuation is the first thing to be refused.
+        let held = held.then(curvature_by_time).transpose()?;
+        let time = held.clone().unwrap_or_else(|| 0.0.into());
         let dtn = two_panel_determinant(
-            pair, mesh, z, samples, &sweep, free, curvature, &hessians, calls,
+            pair, mesh, z, samples, &sweep, free, &time, curvature, &hessians, calls,
         )?;
-        let tau_curvature =
-            path_time_curvature(&pair.masses, pair.period, mesh, z, samples, &hessians, free)?;
+        let time = match held {
+            Some(time) => time,
+            None => curvature_by_time()?,
+        };
         Ok(Self {
             dtn,
-            tau_curvature,
+            time,
             hessian_source,
             hessians,
             sweep,
@@ -911,7 +929,7 @@ impl PathFactor {
         reactant: ReactantFactor,
         calls: SurfaceCalls,
     ) -> Result<LobattoGoldenRate, SiError> {
-        if self.dtn.rigid_modes != reactant.modes {
+        if !reactant.has_rigid_modes(self.dtn.rigid_modes) {
             return Err(SiError::value(
                 "the hop and the reactant minimum have different rigid motions",
             ));
@@ -920,7 +938,7 @@ impl PathFactor {
             pair,
             orbit.hop(),
             orbit.action,
-            self.tau_curvature,
+            self.time.value,
             self.dtn.log_prefactor_ratio,
         )?;
         let log_rate = log_rate_times_zr - reactant.log_partition;
@@ -938,7 +956,7 @@ impl PathFactor {
             log_rate,
             rate_times_zr: log_rate_times_zr.exp(),
             log_rate_times_zr,
-            tau_curvature: self.tau_curvature,
+            tau_curvature: self.time.value,
             log_partition: reactant.log_partition,
             error,
             dtn: self.dtn.clone(),
@@ -964,7 +982,7 @@ impl PathFactor {
             hop: orbit.hop(),
             tau: orbit.tau(),
             action: orbit.action,
-            tau_curvature: self.tau_curvature,
+            time: self.time.clone(),
             nodes: &orbit.mesh.element.nodes,
             samples: &orbit.samples,
             hessians: &self.hessians,

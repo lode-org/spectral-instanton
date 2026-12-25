@@ -347,6 +347,10 @@ pub enum ReactantCheck {
     /// Nothing is checked, because the energy and the Hessian belong to another surface
     /// than the one of the pair. The caller has to give both.
     OtherSurface,
+    /// The pair has no bound reactant, or its partition function is not wanted. `ln Z_R` is
+    /// zero, so that [`LobattoGoldenRate::rate`](super::LobattoGoldenRate::rate) is
+    /// `k Z_R`. The reactant of the seed is not used.
+    NoReactant,
 }
 
 /// What the reactant of a seed contributes to the rate.
@@ -356,10 +360,17 @@ pub(super) struct ReactantFactor {
     pub log_partition: f64,
     /// Bound of its rounding error.
     pub rounding: f64,
-    /// Number of rigid motions.
-    pub modes: usize,
+    /// Number of rigid motions, where there is a reactant.
+    pub modes: Option<usize>,
     /// Energy of the geometry above the minimum over `k_B T`, where it is checked.
     pub offset: Option<f64>,
+}
+
+impl ReactantFactor {
+    /// Whether a hop with `modes` rigid motions can belong to this reactant.
+    pub fn has_rigid_modes(&self, modes: usize) -> bool {
+        self.modes.is_none_or(|own| own == modes)
+    }
 }
 
 /// Partition function at the reactant geometry of a seed, which has to be the minimum,
@@ -370,6 +381,14 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
     options: &LobattoGoldenOptions,
     calls: &mut SurfaceCalls,
 ) -> Result<ReactantFactor, SiError> {
+    if options.reactant_check == ReactantCheck::NoReactant {
+        return Ok(ReactantFactor {
+            log_partition: 0.0,
+            rounding: 0.0,
+            modes: None,
+            offset: Some(0.0),
+        });
+    }
     let d = pair.masses.len();
     let x = &seed.reactant;
     let free = options.free_cartesian;
@@ -419,7 +438,7 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
     Ok(ReactantFactor {
         log_partition: partition.log,
         rounding: partition.rounding,
-        modes,
+        modes: Some(modes),
         offset,
     })
 }

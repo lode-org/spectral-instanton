@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 use serde_json::Value;
 
 const BATH: &str = include_str!("../examples/config/golden-rule-bath.toml");
+const LINES: &str = include_str!("../examples/config/golden-rule-lines.toml");
 
 fn golden_rule(config: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
@@ -18,7 +19,16 @@ fn golden_rule(config: &Path, arguments: &[&str]) -> Output {
 
 /// The shipped bath with some of its lines replaced, in a file of its own.
 fn bath(name: &str, changes: &[(&str, &str)]) -> PathBuf {
-    let mut text = BATH.to_string();
+    changed(BATH, name, changes)
+}
+
+/// The same for the shipped crossing of two lines.
+fn lines(name: &str, changes: &[(&str, &str)]) -> PathBuf {
+    changed(LINES, name, changes)
+}
+
+fn changed(shipped: &str, name: &str, changes: &[(&str, &str)]) -> PathBuf {
+    let mut text = shipped.to_string();
     for (old, new) in changes {
         assert!(
             text.contains(old),
@@ -262,12 +272,139 @@ fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
         ("no-temperature", "[300.0]", "[]"),
         ("negative-temperature", "[300.0]", "[-300.0]"),
         ("schema", "schema_version = 1", "schema_version = 2"),
+        (
+            "both-scales",
+            "temperatures = [300.0]",
+            "temperatures = [300.0]\nenergies_kcal_mol = [5.0]",
+        ),
+        ("no-scale", "temperatures = [300.0]", ""),
+        (
+            "no-energy",
+            "temperatures = [300.0]",
+            "energies_kcal_mol = []",
+        ),
+        (
+            "endless-energy",
+            "temperatures = [300.0]",
+            "energies_kcal_mol = [inf]",
+        ),
     ] {
         let output = golden_rule(&bath(name, &[(old, new)]), &[]);
         assert_eq!(output.status.code(), Some(2), "{name}");
         assert!(output.stdout.is_empty(), "{name}");
         assert!(!output.stderr.is_empty(), "{name}");
     }
+}
+
+const DEPTHS: &str = "[-2.0, -5.0, -10.0]";
+
+#[test]
+fn two_lines_have_the_rate_of_the_airy_function_below_the_crossing() {
+    let deep = [(DEPTHS, "[-1.0, -2.0, -5.0, -10.0, -40.0, -200.0]")];
+    let output = golden_rule(&lines("deep", &deep), &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    assert_eq!(report["energy_reference"], "crossing of the two lines");
+    let rows = report["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    for row in rows {
+        assert_eq!(row["status"], "ok", "{row}");
+        for (key, exact) in [
+            ("rate_per_s", "exact_rate_per_s"),
+            ("cumulative_probability", "exact_cumulative_probability"),
+        ] {
+            let ratio = number(row, key) / number(row, exact);
+            assert!((ratio - 1.0).abs() < 0.02, "{row}");
+        }
+        assert!(number(row, "ln_error") < 5e-3, "{row}");
+        assert!((number(row, "product_time_fraction") - 0.4).abs() < 1e-6);
+        // k = N w / 2 pi with the vibration at 3000 cm^-1.
+        let attempts = number(row, "rate_per_s") / number(row, "cumulative_probability");
+        assert!((attempts / (3000.0 * 2.997_924_58e10) - 1.0).abs() < 1e-6);
+    }
+}
+
+/// Close to the crossing the next order of steepest descent is large.
+#[test]
+fn two_lines_say_where_the_method_ends() {
+    let output = golden_rule(&lines("top", &[(DEPTHS, "[0.0, 3.0]")]), &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let rows = &report(&output)["results"];
+    assert_eq!(rows[0]["status"], "approximate");
+    assert!(number(&rows[0], "next_order") > 0.05);
+    let ratio = number(&rows[0], "rate_per_s") / number(&rows[0], "exact_rate_per_s");
+    assert!((ratio - 1.0).abs() < 0.05, "{ratio}");
+    assert_eq!(rows[1]["status"], "refused");
+    assert_eq!(rows[1]["refusal"]["kind"], "above-crossing");
+    assert!(rows[1]["rate_per_s"].is_null());
+    assert!(number(&rows[1], "exact_rate_per_s") > 0.0);
+
+    let output = golden_rule(&lines("above", &[(DEPTHS, "[3.0]")]), &[]);
+    assert_eq!(output.status.code(), Some(3));
+}
+
+#[test]
+fn two_lines_without_a_vibration_have_a_probability_and_no_rate() {
+    let change = [("attempt_frequency_cm1 = 3000.0\n", "")];
+    let row = &report(&golden_rule(&lines("no-vibration", &change), &[]))["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(number(row, "cumulative_probability") > 0.0);
+    assert!(row["rate_per_s"].is_null() && row["exact_rate_per_s"].is_null());
+}
+
+#[test]
+fn two_lines_that_cannot_be_used_exit_two() {
+    for (name, old, new) in [
+        ("same-sign", "= -60.0", "= 60.0"),
+        ("no-mass", "mass_amu = 1.0", "mass_amu = 0.0"),
+        (
+            "no-line-coupling",
+            "coupling_cm1 = 10.0",
+            "coupling_cm1 = 0.0",
+        ),
+        ("no-vibration-energy", "= 3000.0", "= 0.0"),
+        (
+            "thermal",
+            "energies_kcal_mol = [-2.0, -5.0, -10.0]",
+            "temperatures = [300.0]",
+        ),
+    ] {
+        let output = golden_rule(&lines(name, &[(old, new)]), &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(!output.stderr.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn a_bath_has_a_rate_at_a_fixed_energy() {
+    let change = [("temperatures = [300.0]", "energies_kcal_mol = [5.0, 0.0]")];
+    let config = bath("energy", &change);
+    let report = report(&golden_rule(&config, &[]));
+    assert_eq!(
+        report["energy_reference"],
+        "lowest vibrational level of the reactant"
+    );
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok");
+    let states = number(row, "reactant_states_per_kcal_mol");
+    // h in kcal/mol s.
+    let from_probability =
+        number(row, "cumulative_probability") / (states * 6.626_070_15e-34 * 1.439_326_2e20);
+    assert!((number(row, "rate_per_s") / from_probability - 1.0).abs() < 1e-6);
+    assert_eq!(row["exact_refusal"]["kind"], "no-exact-result");
+    assert_eq!(report["results"][1]["refusal"]["kind"], "no-rate");
+
+    let output = golden_rule(&config, &["--format", "csv"]);
+    let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+    let header = reader.headers().unwrap().clone();
+    let place = |name: &str| header.iter().position(|item| item == name).unwrap();
+    let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
+    assert_eq!(rows.len(), 2);
+    let rate: f64 = rows[0][place("rate_per_s")].parse().unwrap();
+    assert!((rate / number(row, "rate_per_s") - 1.0).abs() < 1e-9);
+    assert_eq!(&rows[1][place("refusal_kind")], "no-rate");
+    assert_eq!(&header[header.len() - 1], "git_sha");
 }
 
 #[test]

@@ -1248,7 +1248,8 @@ fn rotor_model_from_inertia(
         }
         axes.push([vectors[mode], vectors[3 + mode], vectors[6 + mode]]);
         log_inertia += values[mode].ln();
-        log_bar += -(1.0 - eigen_bar / values[mode]).ln();
+        let part = crate::outward::div_up(eigen_bar, values[mode]);
+        log_bar = crate::outward::add_up(log_bar, crate::outward::neg_ln_one_minus_up(part));
     }
     log_bar += rounding_gamma(2 * (3 - first) + 1)? * (log_inertia.abs() + log_bar);
     if !log_inertia.is_finite() || !log_bar.is_finite() {
@@ -23739,7 +23740,7 @@ pub(crate) mod tests {
                 let log_inertia: f64 = moments[first..].iter().map(|m| m.ln()).sum();
                 let log_bar: f64 = moments[first..]
                     .iter()
-                    .map(|m| -(1.0 - eigen_bar / m).ln())
+                    .map(|m| -(-eigen_bar / m).ln_1p())
                     .sum();
                 let log_bar =
                     log_bar + rounding_gamma(2 * (3 - first) + 1)? * (log_inertia + log_bar);
@@ -23800,6 +23801,26 @@ pub(crate) mod tests {
                 + rounding_gamma(4)?
                     * (value.abs() + reference.abs() + averaged.log_inertia + bent.log_inertia)
         ));
+        Ok(())
+    }
+
+    /// Unit moments have no logarithm, so the roundoff of their sum adds
+    /// nothing that could hide a term rounded below its value.
+    #[test]
+    fn rotor_bars_are_not_below_the_logarithms_they_bound() -> Result<(), SiError> {
+        let unit = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let part = 1.017e-6;
+        // The smallest binary64 at or above `-3 ln(1 - part)`, from mpmath.
+        let exact = 3.051001551434552e-6;
+        let solver = rounding_gamma(90)? * (2.0 * frobenius(&unit));
+        let model = rotor_model_from_inertia(&unit, part - solver, RotorKind::Nonlinear)?;
+        assert_eq!(model.log_inertia, 0.0);
+        assert!(
+            model.log_bar >= exact,
+            "{:e} is below {exact:e}",
+            model.log_bar
+        );
+        assert!(model.log_bar <= exact * (1.0 + 1e-14));
         Ok(())
     }
 

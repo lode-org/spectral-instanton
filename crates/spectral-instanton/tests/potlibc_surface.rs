@@ -191,6 +191,89 @@ fn every_option_of_the_rate_takes_a_named_surface() {
     }
 }
 
+/// The rows of the molecule with a turn, in the order of `temperatures`.
+fn turn(name: &str, temperatures: &str, options: &str) -> Vec<serde_json::Value> {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("potlibc-{name}"));
+    std::fs::create_dir_all(&directory).expect("create the directory of the case");
+    let bohr = 0.529177210903;
+    let atoms = [
+        ("H", 1.9, 0.0),
+        ("C", 0.0, 0.0),
+        ("O", 0.0, 4.0),
+        ("H", -1.8, 4.0),
+    ]
+    .map(|(symbol, x, z)| format!("{symbol} {:.14} 0.0 {:.14}\n", x * bohr, z * bohr));
+    std::fs::write(
+        directory.join("saddle.xyz"),
+        format!("4\n\n{}", atoms.concat()),
+    )
+    .expect("write geometry");
+    let config = directory.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+                temperatures = [{temperatures}]
+                strictness = "production"
+                {options}
+                [system]
+                name = "a turn"
+                geometry = "saddle.xyz"
+                masses_amu = [1.0, 12.0, 16.0, 1.0]
+                molecule = true
+                [internal_rotation]
+                axis = [1, 2]
+                rotor = [3]
+                frame = [0]
+                [pes]
+                kind = "potlibc"
+                surface = "turn"
+                library = "{}"
+            "#,
+            libraries()[0].display()
+        ),
+    )
+    .expect("write config");
+    rows(&command(&config))
+}
+
+/// The integral starts from the orbit of each route, on the chirped one also
+/// where that orbit is unstable against the turn and has no rate.
+#[test]
+fn every_route_integrates_over_a_rotation() {
+    let number = |value: &serde_json::Value| value.as_f64().expect("number");
+    let temperatures = "140.0, 90.0";
+    let expected = turn("chirped", temperatures, "");
+    assert_eq!(expected[0]["formula"], "gaussian");
+    assert_eq!(expected[1]["formula"], "rotation-integrated");
+    for (name, options) in [
+        ("interpolated", "determinant = \"interpolated\""),
+        ("uniform", "route = \"uniform\""),
+    ] {
+        let found = turn(name, temperatures, options);
+        let integrated = if name == "uniform" { 1 } else { 2 };
+        for (row, expected) in found.iter().zip(&expected).take(integrated) {
+            let (turn, expected) = (&row["internal_rotation"], &expected["internal_rotation"]);
+            let (rate, expected) = (&turn["integrated"], &expected["integrated"]);
+            let bar = number(&rate["bar"]["total"]) + number(&expected["bar"]["total"]);
+            let difference = number(&rate["ln_kappa"]) - number(&expected["ln_kappa"]);
+            assert!(
+                difference.abs() <= bar,
+                "{name}: {difference:e} beside {bar:e}"
+            );
+        }
+        assert_eq!(found[0]["formula"], "gaussian", "{name}");
+        assert_eq!(found[0]["internal_rotation"]["saddle_orbit_morse_index"], 1);
+        if integrated == 2 {
+            assert_eq!(found[1]["formula"], "rotation-integrated", "{name}");
+            assert_eq!(found[1]["internal_rotation"]["saddle_orbit_morse_index"], 2);
+        } else {
+            let reason = found[1]["refusal"]["reason"].as_str().expect("reason");
+            assert!(reason.contains("use route = \"chirped\""), "{reason}");
+        }
+    }
+}
+
 #[test]
 fn a_surface_that_ends_its_process_or_gives_no_number_refuses_the_row() {
     for (surface, reason) in [
@@ -208,6 +291,89 @@ fn a_surface_that_ends_its_process_or_gives_no_number_refuses_the_row() {
     }
 }
 
+/// Atoms (symbol, mass in u, place in Angstrom) in a cube of 30 Angstrom.
+fn in_a_cell(name: &str, surface: &str, atoms: &[(&str, f64, [f64; 3])], system: &str) -> Output {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("potlibc-{name}"));
+    std::fs::create_dir_all(&directory).expect("create the directory of the case");
+    let counts = vec!["1"; atoms.len()].join(" ");
+    let masses: Vec<_> = atoms.iter().map(|atom| atom.1.to_string()).collect();
+    let mut con = format!(
+        "cell\n{{\"con_spec_version\":2}}\n30.0 30.0 30.0\n90.0 90.0 90.0\n0 0\n0 0 0\n{}\n{counts}\n{}\n",
+        atoms.len(),
+        masses.join(" ")
+    );
+    for (index, (symbol, _, [x, y, z])) in atoms.iter().enumerate() {
+        con += &format!(
+            "{symbol}\nCoordinates of Component {}\n{x:.14} {y:.14} {z:.14} 0 {index}\n",
+            index + 1
+        );
+    }
+    std::fs::write(directory.join("saddle.con"), con).expect("write geometry");
+    let config = directory.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+                temperatures = [290.0]
+                [system]
+                name = "{name}"
+                geometry = "saddle.con"
+                {system}
+                [pes]
+                kind = "potlibc"
+                surface = "{surface}"
+                library = "{}"
+            "#,
+            libraries()[0].display()
+        ),
+    )
+    .expect("write config");
+    command(&config)
+}
+
+#[test]
+fn a_periodic_key_that_contradicts_the_surface_is_refused() {
+    let bohr = 0.529177210903;
+    let held = [("H", 1.0, [0.0; 3])];
+    let free = [
+        ("H", 1.0, [1.9 * bohr, 0.0, 0.0]),
+        ("C", 12.0, [0.0; 3]),
+        ("O", 16.0, [0.0, 0.0, 4.0 * bohr]),
+        ("H", 1.0, [-1.8 * bohr, 0.0, 4.0 * bohr]),
+    ];
+    for (name, surface, atoms, system, reason) in [
+        (
+            "held-as-periodic",
+            "barrier",
+            &held[..],
+            "periodic = true",
+            "something holds the system in place; set system.periodic = false",
+        ),
+        (
+            "free-as-held",
+            "turn",
+            &free[..],
+            "periodic = false",
+            "nothing holds the system in place; set system.periodic = true",
+        ),
+        (
+            "molecule-as-periodic",
+            "turn",
+            &free[..],
+            "periodic = true",
+            "the surface does not repeat the atoms",
+        ),
+    ] {
+        let output = in_a_cell(name, surface, atoms, system);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{name}: {message}");
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(message.contains(reason), "{name}: {message}");
+    }
+    let row = &rows(&in_a_cell("held", "barrier", &held, "periodic = false"))[0];
+    assert_eq!(row["status"], "ok", "{row}");
+}
+
 #[test]
 fn a_surface_that_returns_zero_is_refused() {
     let library = &libraries()[0];
@@ -218,6 +384,12 @@ fn a_surface_that_returns_zero_is_refused() {
         constant.contains("gives the energy 0 hartree"),
         "{constant}"
     );
+}
+
+#[test]
+fn a_surface_that_nothing_holds_must_be_a_molecule() {
+    let free = refusal(&libraries()[0], "free-pair", "H H", "");
+    assert!(free.contains("system.molecule = true"), "{free}");
 }
 
 #[test]

@@ -62,6 +62,18 @@ standard error. The first command prints this report on standard output
 ```json
 {
   "command": "rate",
+  "crossover": {
+    "evaluations": {
+      "forces": 0,
+      "hessians": null,
+      "hvps": 1
+    },
+    "failed_orbits": [],
+    "orbits_at": [],
+    "refusal": null,
+    "temperature_k": 300.0,
+    "wall_seconds": 0.164866957
+  },
   "geometry": null,
   "kb_convention": "codata2018",
   "pes": "eckart",
@@ -83,14 +95,17 @@ standard error. The first command prints this report on standard output
       },
       "evaluations": {
         "determinant_hvps": 619,
+        "exact_hvps": null,
         "forces": 1393,
         "gpridge": null,
+        "hessians": null,
         "hvps": 3869,
         "orbit_hvps": 3249,
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
       "formula": "gaussian",
+      "internal_rotation": null,
       "ln_kappa": 8.161391858098671,
       "orbit": {
         "cosines": 48,
@@ -100,17 +115,42 @@ standard error. The first command prints this report on standard output
         "residual_norm": null,
         "rungs": 5
       },
+      "plain_refusal": null,
+      "recommended": {
+        "bar": 0.4134683012818469,
+        "formula": "plain",
+        "ln_kappa": 8.161391858098671,
+        "reason": "far below the crossover temperature the two are the same rate: they differ by 2.2e-3, less than a tenth of the bar"
+      },
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
         "continuum_estimate": 3.018319364613294e-8,
         "determinant": 6.617444900424222e-24,
         "orbit": 5e-8,
+        "products": 0.0,
         "roundoff": 6.268279838284546e-12,
         "symmetry": 0.0,
         "total": 8.018946192597123e-8
       },
       "temperature_k": 150.0,
+      "uniform": {
+        "bar": {
+          "continuation": 0.0,
+          "next_order": 0.41123351679940234,
+          "numerical": 8.018946192597123e-8,
+          "orbits": 0.0,
+          "total": 0.41123359698886425
+        },
+        "evaluations": {
+          "forces": 1425,
+          "hessians": null,
+          "hvps": 3901
+        },
+        "ln_kappa": 8.159157153805689,
+        "refusal": null,
+        "temperature_ratio": 0.5
+      },
       "wall_seconds": 0.014531945
     },
     {
@@ -124,14 +164,17 @@ standard error. The first command prints this report on standard output
       },
       "evaluations": {
         "determinant_hvps": 1113,
+        "exact_hvps": null,
         "forces": 2431,
         "gpridge": null,
+        "hessians": null,
         "hvps": 7909,
         "orbit_hvps": 6795,
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
       "formula": "gaussian",
+      "internal_rotation": null,
       "ln_kappa": 17.958659304044595,
       "orbit": {
         "cosines": 96,
@@ -141,17 +184,42 @@ standard error. The first command prints this report on standard output
         "residual_norm": null,
         "rungs": 5
       },
+      "plain_refusal": null,
+      "recommended": {
+        "bar": 0.4112468547017719,
+        "formula": "plain",
+        "ln_kappa": 17.958659304044595,
+        "reason": "far below the crossover temperature the two are the same rate: they differ by 1.2e-5, less than a tenth of the bar"
+      },
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
         "continuum_estimate": 8.000006348769544e-9,
         "determinant": 1.6543612251060553e-24,
         "orbit": 5e-8,
+        "products": 0.0,
         "roundoff": 2.855338721085438e-11,
         "symmetry": 0.0,
         "total": 5.80285597359804e-8
       },
       "temperature_k": 100.0,
+      "uniform": {
+        "bar": {
+          "continuation": 0.0,
+          "next_order": 0.4112346638035841,
+          "numerical": 5.80285597359804e-8,
+          "orbits": 0.0,
+          "total": 0.4112347218321438
+        },
+        "evaluations": {
+          "forces": 2463,
+          "hessians": null,
+          "hvps": 7941
+        },
+        "ln_kappa": 17.958647171174967,
+        "refusal": null,
+        "temperature_ratio": 0.3333333333333333
+      },
       "wall_seconds": 0.067373959
     }
   ],
@@ -210,6 +278,33 @@ cargo run --release --bin spectral-instanton -- \
   rate examples/config/h-ch4-cbe.toml
 ```
 
+The same reaction with its two reactants gives absolute rate constants in
+cm³/s:
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-cbe-rate-constant.toml
+```
+
+```text
+T (K)   ln kappa            harmonic TST k (cm³/s)   instanton k (cm³/s)
+300     2.273406 ± 5.2e-5   1.8985e-20 ± 1.5e-28     1.8439e-19 ± 9.7e-24
+250     2.933131 ± 5.1e-5   2.2486e-22 ± 2.0e-30     4.2244e-21 ± 2.1e-25
+200     5.244089 ± 5.1e-5   2.9840e-25 ± 3.3e-33     5.6531e-23 ± 2.9e-27
+```
+
+The report also lists the barrier, the frequencies, the symmetry numbers and
+degeneracies it used, and what the rate constants leave out. The table
+`[rate_constant]` of the configuration names the atoms of each reactant.
+
+`orbit` can also write the path of the atoms, with energies and forces,
+to a file that chemparseplot and rgpycrumbs read:
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  orbit examples/config/h-ch4-cbe.toml --orbit-file orbit.con
+```
+
 The research programs (`src/bin/si-*`), the examples and the tests find
 the library at run time. They
 look, in order, at the path in the `SPECTRAL_INSTANTON_CBE_LIB` environment
@@ -244,10 +339,15 @@ name, the geometry and the masses.
 [rgpot](https://github.com/OmniPotentRPC/rgpot) project, built separately.
 This repository does not build it. Set `pes.engine` in
 `examples/config/malonaldehyde-xtb.toml` to the path of that library. The
-engine configuration (`testdata/malonaldehyde_xtb.capnp`) and the saddle
-geometry (`testdata/malonaldehyde_saddle.con`) are in the repository.
+text of the engine configuration (`testdata/malonaldehyde_xtb.capnp`) and
+the saddle geometry (`testdata/malonaldehyde_saddle.con`) are in the
+repository. The engine reads an encoded message and refuses the text.
+`capnp` encodes it with the schema of the same rgpot:
 
 ```sh
+mkdir -p ../../build
+capnp encode /path/to/rgpot/CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
+  < testdata/malonaldehyde_xtb.capnp > ../../build/malonaldehyde_xtb.bin
 cargo run --release --bin spectral-instanton -- \
   scan examples/config/malonaldehyde-xtb.toml
 ```
@@ -293,7 +393,7 @@ reads `CPMD_ENGINE`, `CPMD_PARAMS`, `CPMD_SADDLE`, `CPMD_HESSIAN`,
 
 JSON keeps nested stopping-bar components, force and Hessian-vector-product
 counts, rate terms, orbit diagnostics, refusals and provenance. CSV
-flattens the same fields. Use `--format json|csv` and `--output FILE`
+flattens the same fields. Use `--format json|csv|text` and `--output FILE`
 (`-` for standard output); command-line values override `[output]` in the
 TOML file. Provenance includes the source commit and the BLAS
 implementation found in the executable's dynamic links.

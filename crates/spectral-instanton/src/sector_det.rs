@@ -4287,6 +4287,21 @@ fn schur_estimate(
     propagated: f64,
     extra: f64,
 ) -> Result<FjSchur, SiError> {
+    let numerator_error = if invalid_share(propagated) || invalid_share(extra) {
+        f64::INFINITY
+    } else {
+        outward_add(propagated, extra)
+    };
+    schur_estimate_of(numerator, denominator, numerator_error, propagated)
+}
+
+/// [`schur_estimate`] with `|θ_N| <= delta_n` and `|θ_D| <= propagated`.
+fn schur_estimate_of(
+    numerator: TwoFloat,
+    denominator: TwoFloat,
+    delta_n: f64,
+    propagated: f64,
+) -> Result<FjSchur, SiError> {
     let value = precise(quotient(numerator, denominator));
     if !value.is_finite() {
         return Err(SiError::runtime(
@@ -4306,13 +4321,12 @@ fn schur_estimate(
             abs_error: f64::INFINITY,
         });
     }
-    if invalid_share(propagated) || invalid_share(extra) {
+    if invalid_share(propagated) || invalid_share(delta_n) {
         return Ok(FjSchur {
             value,
             abs_error: f64::INFINITY,
         });
     }
-    let delta_n = outward_add(propagated, extra);
     let gap = outward_sub_down(denominator_lower, propagated);
     if !(gap.is_finite() && gap > 0.0) || !delta_n.is_finite() {
         return Ok(FjSchur {
@@ -5095,7 +5109,54 @@ pub(crate) fn fj_grid_kink_schur(
     let propagated = widened_nonnegative_sum(propagated, inverse_error);
     let propagated = widened_nonnegative_sum(propagated, matching_gap);
     let (sigma_fj, border_error) = bordered_schur(&m_n, kept, n_perp)?;
-    schur_estimate(sigma_fj, g_match, propagated, border_error)
+    if r_rot > 0 {
+        return schur_estimate(sigma_fj, g_match, propagated, border_error);
+    }
+    // Without rotations the order-one block enters `M_00` alone, and every
+    // other entry of `M` is a sum of terms with one factor `E`. A frame error
+    // reaches `σ` through that factor.
+    let growth = widened_nonnegative_sum(
+        inverse_growth_size(&r_inv_f_d, &r_log_f_d, &r_inv_f_n, &r_log_f_n)?,
+        inverse_growth_size(&r_inv_b_d, &r_log_b_d, &r_inv_b_n, &r_log_b_n)?,
+    );
+    let carried = outward_mul(outward_mul(E_FACTORS, propagated), growth);
+    let extra = widened_nonnegative_sum(border_error, inverse_error);
+    let numerator_error = widened_nonnegative_sum(carried, extra)
+        .min(widened_nonnegative_sum(propagated, border_error));
+    schur_estimate_of(sigma_fj, g_match, numerator_error, propagated)
+}
+
+/// Factors beside `E` in a term of the last row of `M`: the overlap `C`, the
+/// Gram block `G` or `Ω`, and the kink's coordinates on both legs, each formed
+/// from two frames.
+const E_FACTORS: f64 = 8.0;
+
+/// Upper bound on the sum of the magnitudes that form the entries of
+/// [`inverse_growth_block`], with each row of a frame at its largest entry.
+fn inverse_growth_size(
+    r_d: &[Vec<TwoFloat>],
+    log_d: &[f64],
+    r_n: &[Vec<TwoFloat>],
+    log_n: &[f64],
+) -> Result<f64, SiError> {
+    // The exponential is within one ulp, which is two roundings.
+    const SCALE_ROUNDINGS: usize = 2;
+    let widen = 1.0 + 2.0 * rounding_gamma(SCALE_ROUNDINGS)?;
+    let size = |frame: &[Vec<TwoFloat>], log: &[f64]| -> Result<f64, SiError> {
+        let mut total = 0.0;
+        for (row, scale) in frame.iter().zip(log) {
+            let mut largest = 0.0_f64;
+            for value in row {
+                largest = largest.max(twofloat_abs_upper(*value)?);
+            }
+            // An underflow must not make the bound zero.
+            let scale = scale.exp().max(f64::MIN_POSITIVE);
+            total = widened_nonnegative_sum(total, outward_mul(largest, scale));
+        }
+        Ok(outward_mul(total, widen))
+    };
+    let pair = outward_mul(size(r_d, log_d)?, size(r_n, log_n)?);
+    Ok(outward_mul(r_d.len() as f64, pair))
 }
 
 /// Running diagonal gaps of one Neville table.

@@ -9,7 +9,8 @@ images of the cell, the model of ``examples/pair_lattice_engine.rs``. Nothing
 here is shared with the crate:
 
 - the centre of mass is free, so only the separation of the atoms is left, one
-  particle of the reduced mass in three dimensions;
+  particle of the reduced mass in three dimensions. Along an axis on which the
+  first atom is held (``--held``) it is one of the mass of the second;
 - the image sum is taken in reciprocal space, where it is a product of one
   cosine series per axis (Poisson summation);
 - the orbit hops along ``a`` on a symmetry line, so its period and action are
@@ -18,11 +19,16 @@ here is shared with the crate:
 - the rate is Miller's formula, ``sqrt(|dE/dbeta| / 2 pi) exp(-S)`` times
   ``1 / (2 sinh(u / 2))`` for each exponent ``u``.
 
+``--pair`` holds two atoms of the first mass at that distance and puts one of
+the second mass between them, with no cell: the hop is along the pair.
+
 ``--check`` puts an Eckart barrier through the same formula and compares it
 with the closed form.
 
     uv run --script scripts/pair_lattice_rate.py --strength 5 --width 0.8 \\
         --cell 3 3 3 --masses 1.008 47.867 --temperatures 95 70 50
+    uv run --script scripts/pair_lattice_rate.py --strength -1 --width 0.5 \\
+        --pair 1.6 --masses 47.867 1.008 --temperatures 150
 """
 
 from __future__ import annotations
@@ -139,7 +145,8 @@ def lattice(arguments, temperature: float) -> float:
     width = arguments.width / BOHR_ANGSTROM
     lengths = [value / BOHR_ANGSTROM for value in arguments.cell]
     first, second = (value * AMU for value in arguments.masses)
-    mass = first * second / (first + second)
+    free = first * second / (first + second)
+    mass, *side = (second if axis in arguments.held else free for axis in "xyz")
     along, *others = (Images(width, length) for length in lengths)
     # Repulsion puts the wells in the middle of the cell and the barrier on its
     # face, attraction the other way round.
@@ -154,11 +161,40 @@ def lattice(arguments, temperature: float) -> float:
     return ln_kappa(
         lambda x: line * along(origin + x),
         lambda x: line * along.first(origin + x),
-        [lambda x, k=k: k * along(origin + x) for k in springs],
+        # The equation of each motion is written for the mass of the hop.
+        [
+            lambda x, k=k * mass / own: k * along(origin + x)
+            for k, own in zip(springs, side)
+        ],
         0.5 * lengths[0],
         mass,
         1 / (KB * temperature),
     )
+
+
+def pair(arguments, temperature: float) -> float:
+    strength = arguments.strength / HARTREE_EV
+    width = arguments.width / BOHR_ANGSTROM
+    half = 0.5 * arguments.pair / BOHR_ANGSTROM
+    mass = arguments.masses[1] * AMU
+
+    def near(x):
+        return [math.exp(-0.5 * ((x + side) / width) ** 2) for side in (-half, half)]
+
+    def potential(x):
+        return strength * sum(near(x))
+
+    def slope(x):
+        left, right = near(x)
+        return -strength * ((x - half) * left + (x + half) * right) / width**2
+
+    def across(x):
+        return -potential(x) / width**2
+
+    # The well is close to the atom, on the inner side.
+    reach = brentq(slope, 0.5 * half, half, xtol=1e-15, rtol=1e-15)
+    beta = 1 / (KB * temperature)
+    return ln_kappa(potential, slope, [across, across], reach, mass, beta)
 
 
 def check() -> None:
@@ -192,14 +228,17 @@ def main() -> None:
     parser.add_argument("--strength", type=float, help="eV")
     parser.add_argument("--width", type=float, help="angstrom")
     parser.add_argument("--cell", type=float, nargs=3, help="angstrom")
+    parser.add_argument("--pair", type=float, help="angstrom")
+    parser.add_argument("--held", default="", help="axes of the first atom, as in xyz")
     parser.add_argument("--masses", type=float, nargs=2, help="atomic mass units")
     parser.add_argument("--temperatures", type=float, nargs="+", help="kelvin")
     arguments = parser.parse_args()
     if arguments.check:
         check()
         return
+    rate = pair if arguments.pair else lattice
     for temperature in arguments.temperatures:
-        print(f"{temperature} K: ln kappa = {lattice(arguments, temperature):.8f}")
+        print(f"{temperature} K: ln kappa = {rate(arguments, temperature):.8f}")
 
 
 if __name__ == "__main__":

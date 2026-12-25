@@ -14,6 +14,7 @@ use crate::pes::{CallbackPes, DirectionalProduct, PesDeriv};
 
 mod broken;
 mod error_bars;
+mod starts;
 
 /// Energy, gradient and row-major Hessian at one point.
 type PointValues = (f64, Vec<f64>, Vec<f64>);
@@ -519,6 +520,24 @@ fn a_free_molecule_matches_ring_polymers() {
     // The ring polymer is second order in the time step.
     let limit = (4.0 * ring(32) - ring(16)) / 3.0;
     assert_close("ln k", panels.log_rate, limit, 5e-5);
+}
+
+/// The determinant with the hop in it is the same number in either order.
+#[test]
+fn a_held_hop_gives_the_rate_of_a_relaxed_one() {
+    let relaxed = free_molecule();
+    let held = LobattoGoldenOptions {
+        hop_held: true,
+        ..relaxed.clone()
+    };
+    let rate = |options: &LobattoGoldenOptions| {
+        lobatto_golden_rule_rate(&mut triangle_pair(), &triangle_seed(), options).unwrap()
+    };
+    let (relaxed, held) = (rate(&relaxed), rate(&held));
+    assert_close("ln k", held.log_rate, relaxed.log_rate, 1e-9);
+    assert!((held.tau_curvature / relaxed.tau_curvature - 1.0).abs() > 0.01);
+    let bars = [&held, &relaxed].map(|rate| rate.error.total().unwrap());
+    assert!(bars[0] < 2.0 * bars[1] + 1e-9, "{bars:?}");
 }
 
 #[test]
@@ -1115,6 +1134,7 @@ fn the_radius_grows_with_a_hessian_that_is_not_exact() {
         tolerance: 1e-2,
         max_iterations: 200,
         min_split: 1e-4,
+        whole_steps: false,
         trace: None,
     };
     let path = find_stationary_path(&mut action, &mut z, None, &options).unwrap();

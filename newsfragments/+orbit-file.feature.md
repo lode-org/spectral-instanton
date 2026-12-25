@@ -1,0 +1,1 @@
+`spectral-instanton orbit` writes the orbit to a file with `--orbit-file PATH` or `[output].orbit_file`: a CON trajectory of the half period with energies, forces, masses, units and temperature, which `chemparseplot` and `rgpycrumbs instanton audit-orbit` read. The configuration type `OutputConfig` and the type `WorkflowReport` have a new field `orbit_file`.

@@ -3,7 +3,8 @@
 
 use ndarray::{concatenate, Array1, Array2, Axis};
 use rgsafemath_core::{
-    blue_norm2, exact_dot_f64, exact_sum_f64, gamma, log_sinh_positive, ndarray_ext::gemm_dot2_nd,
+    blue_norm2, exact_dot_f64, exact_sum_f64, gamma, ln_certified, log_sinh_positive,
+    ndarray_ext::gemm_dot2_nd,
 };
 
 use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};
@@ -40,7 +41,7 @@ const CROSSING_OFFSET: f64 = 0.05;
 const RIGID_FORCE: f64 = 0.01;
 
 /// Rigid and internal directions of one geometry in mass-weighted coordinates.
-pub(super) struct RigidSplit {
+pub(crate) struct RigidSplit {
     /// Number `r` of rigid motions.
     pub modes: usize,
     /// `ln det G` of the Gram matrix of the mass-weighted rigid motions.
@@ -73,6 +74,12 @@ impl RigidSplit {
         })
     }
 
+    /// `-(r/2) ln(beta hbar) + 1/2 ln det G`, what the rigid motions give to a partition
+    /// function.
+    pub fn log_factor(&self, period: f64) -> f64 {
+        log_rigid_factor(self.modes, self.log_det, period)
+    }
+
     /// The block of `a` between internal directions.
     pub fn reduce(&self, a: &Array2<f64>) -> Array2<f64> {
         if self.modes == 0 {
@@ -81,6 +88,11 @@ impl RigidSplit {
             congruence(a, &self.internal)
         }
     }
+}
+
+/// [`RigidSplit::log_factor`] from its parts.
+pub(crate) fn log_rigid_factor(modes: usize, log_det: f64, period: f64) -> f64 {
+    0.5 * log_det - 0.5 * modes as f64 * ln_certified(period)
 }
 
 /// `Q^T A Q` of a symmetric `A`.
@@ -146,11 +158,11 @@ pub struct NaTstWcRate {
     pub reactant_frequencies: Vec<f64>,
 }
 
-struct HarmonicPartition {
-    log: f64,
+pub(crate) struct HarmonicPartition {
+    pub log: f64,
     /// Bound of the rounding error of `log` from the curvatures, to first order.
-    rounding: f64,
-    frequencies: Vec<f64>,
+    pub rounding: f64,
+    pub frequencies: Vec<f64>,
 }
 
 /// `-(r/2) ln(beta hbar) + 1/2 ln det G - sum_j ln(2 sinh(beta hbar omega_j / 2))`.
@@ -202,7 +214,7 @@ fn positive(value: f64) -> bool {
 
 /// `ln Z_R = ln g_R - beta V_R` plus [`harmonic_partition`], and the number of
 /// rigid motions of the reactant.
-fn reactant_partition(
+pub(crate) fn reactant_partition(
     well: &ReactantWell<'_>,
     masses: &[f64],
     period: f64,
@@ -236,7 +248,7 @@ fn reactant_partition(
 }
 
 /// `M^-1/2 g`, the gradient by mass-weighted coordinates.
-fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
+pub(crate) fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
     gradient
         .iter()
         .zip(masses)
@@ -299,19 +311,15 @@ fn height_above_minimum(
     ))
 }
 
-/// Energy of a reactant geometry above the harmonic minimum over `k_B T`, or the
-/// refusal of one that is not the minimum.
-///
-/// The minimum of the harmonic surface lies `1/2 g^T W^-1 g` below the
-/// geometry, which changes `ln Z_R` by that energy times `beta`.
-fn minimum_offset(
+/// Energy of a reactant geometry above the harmonic minimum, and the norm of the internal
+/// part of its mass-weighted gradient.
+pub(crate) fn height_of_minimum(
     x: &[f64],
     gradient: &[f64],
     hessian: &[f64],
     masses: &[f64],
-    beta: f64,
     free: bool,
-) -> Result<f64, SiError> {
+) -> Result<(f64, f64), SiError> {
     if !all_finite(gradient, masses.len()) {
         return Err(SiError::value(
             "the gradient at the reactant minimum needs a finite number for every coordinate",
@@ -320,8 +328,24 @@ fn minimum_offset(
     let split = RigidSplit::new(x, masses, free)?;
     let weighted = per_root_mass(gradient, masses);
     let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
-    let (height, size) = height_above_minimum(&weighted, &split.internal, &vibrations, beta)?;
-    let offset = height.abs();
+    height_above_minimum(&weighted, &split.internal, &vibrations, 1.0)
+}
+
+/// Energy of a reactant geometry above the harmonic minimum over `k_B T`, or the
+/// refusal of one that is not the minimum.
+///
+/// The minimum of the harmonic surface lies `1/2 g^T W^-1 g` below the
+/// geometry, which changes `ln Z_R` by that energy times `beta`.
+pub(crate) fn minimum_offset(
+    x: &[f64],
+    gradient: &[f64],
+    hessian: &[f64],
+    masses: &[f64],
+    beta: f64,
+    free: bool,
+) -> Result<f64, SiError> {
+    let (height, size) = height_of_minimum(x, gradient, hessian, masses, free)?;
+    let offset = beta * height.abs();
     if offset <= REACTANT_OFFSET {
         return Ok(offset);
     }
@@ -347,6 +371,10 @@ pub enum ReactantCheck {
     /// Nothing is checked, because the energy and the Hessian belong to another surface
     /// than the one of the pair. The caller has to give both.
     OtherSurface,
+    /// The pair has no bound reactant, or its partition function is not wanted. `ln Z_R` is
+    /// zero, so that [`LobattoGoldenRate::rate`](super::LobattoGoldenRate::rate) is
+    /// `k Z_R`. The reactant of the seed is not used.
+    NoReactant,
 }
 
 /// What the reactant of a seed contributes to the rate.
@@ -356,10 +384,17 @@ pub(super) struct ReactantFactor {
     pub log_partition: f64,
     /// Bound of its rounding error.
     pub rounding: f64,
-    /// Number of rigid motions.
-    pub modes: usize,
+    /// Number of rigid motions, where there is a reactant.
+    pub modes: Option<usize>,
     /// Energy of the geometry above the minimum over `k_B T`, where it is checked.
     pub offset: Option<f64>,
+}
+
+impl ReactantFactor {
+    /// Whether a hop with `modes` rigid motions can belong to this reactant.
+    pub fn has_rigid_modes(&self, modes: usize) -> bool {
+        self.modes.is_none_or(|own| own == modes)
+    }
 }
 
 /// Partition function at the reactant geometry of a seed, which has to be the minimum,
@@ -370,6 +405,14 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
     options: &LobattoGoldenOptions,
     calls: &mut SurfaceCalls,
 ) -> Result<ReactantFactor, SiError> {
+    if options.reactant_check == ReactantCheck::NoReactant {
+        return Ok(ReactantFactor {
+            log_partition: 0.0,
+            rounding: 0.0,
+            modes: None,
+            offset: Some(0.0),
+        });
+    }
     let d = pair.masses.len();
     let x = &seed.reactant;
     let free = options.free_cartesian;
@@ -419,7 +462,7 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
     Ok(ReactantFactor {
         log_partition: partition.log,
         rounding: partition.rounding,
-        modes,
+        modes: Some(modes),
         offset,
     })
 }

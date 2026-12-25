@@ -31,6 +31,17 @@ const DECAYED: f64 = 1e-12;
 /// Relative change of the time integral between two panel widths that is accepted.
 const CONVERGED: f64 = 1e-10;
 const MAX_HALVINGS: usize = 8;
+/// Periods of the slowest mode over which [`SpinBoson::correlation_return`] looks for the
+/// correlation function. A bath of two or three modes comes back to its start within them.
+const PERIODS: usize = 12;
+/// Sum over the modes above which the modulus of the integrand counts as zero.
+const DECAYED_EXPONENT: f64 = 40.0;
+/// [`SpinBoson::correlation_return`] of a bath without a rate. The time integral grows by
+/// nearly the same amount again and again and has no limit.
+pub const NO_RATE_RETURN: f64 = 0.9;
+/// [`SpinBoson::correlation_return`] above which the rate is approximate, because it
+/// depends on where the time integral ends. This is the error of a good instanton.
+pub const APPROXIMATE_RETURN: f64 = 0.01;
 
 fn positive(value: f64) -> bool {
     value.is_finite() && value > 0.0
@@ -117,6 +128,29 @@ impl Correlation<'_> {
         (modulus * phase.cos(), modulus)
     }
 
+    /// Integral of the modulus from `start` over `length`, in `panels` equal panels.
+    fn weight(&self, rule: &QuadratureRule, start: f64, length: f64, panels: usize) -> f64 {
+        let width = length / panels as f64;
+        let modulus = |t: f64| {
+            let mut decay = 0.0;
+            for (omega, sum) in self.omega.iter().zip(&self.sum) {
+                decay += 2.0 * sum * (0.5 * omega * t).sin().powi(2);
+                if decay > DECAYED_EXPONENT {
+                    return 0.0;
+                }
+            }
+            exp_certified(-decay)
+        };
+        let parts: Vec<f64> = (0..panels)
+            .flat_map(|panel| {
+                let nodes = rule.nodes.iter().zip(&rule.weights);
+                nodes.map(move |(node, weight)| (panel as f64 + 0.5 * (1.0 + node), weight))
+            })
+            .map(|(place, weight)| 0.5 * width * weight * modulus(start + width * place))
+            .collect();
+        exact_sum_f64(&parts)
+    }
+
     /// Curvature `f''(s)`.
     fn curvature(&self) -> f64 {
         let terms = self.omega.iter().zip(&self.sum);
@@ -143,6 +177,16 @@ impl Correlation<'_> {
         }
         None
     }
+}
+
+/// Logarithm of the partition function of harmonic vibrations, with energies from the lowest
+/// level.
+pub(crate) fn log_vibrational_partition(omega: &[f64], beta: f64) -> f64 {
+    let terms: Vec<f64> = omega
+        .iter()
+        .map(|omega| -ln_certified(-expm1_certified(-beta * omega)))
+        .collect();
+    exact_sum_f64(&terms)
 }
 
 impl SpinBoson {
@@ -185,9 +229,29 @@ impl SpinBoson {
         self.omega.len()
     }
 
+    /// Angular frequencies of the modes.
+    pub(crate) fn frequencies(&self) -> &[f64] {
+        &self.omega
+    }
+
     pub fn reorganization_energy(&self) -> f64 {
         let terms = self.omega.iter().zip(&self.huang_rhys);
         terms.map(|(omega, factor)| omega * factor).sum()
+    }
+
+    /// Lowest level of the product above that of the reactant. Both have the same vibrations.
+    pub(crate) fn product_level(&self) -> f64 {
+        -self.driving_force
+    }
+
+    pub fn zero_point_energy(&self) -> f64 {
+        0.5 * exact_sum_f64(&self.omega)
+    }
+
+    /// Logarithm of the partition function of the reactant, with energies from its lowest
+    /// level.
+    pub fn log_reactant_partition(&self, beta: f64) -> f64 {
+        log_vibrational_partition(&self.omega, beta)
     }
 
     /// Fraction of `beta` that the classical crossing point gives to the product.
@@ -304,19 +368,64 @@ impl SpinBoson {
         }
     }
 
+    fn slowest(&self) -> f64 {
+        self.omega.iter().fold(f64::INFINITY, |a, b| a.min(*b))
+    }
+
+    /// How much of the flux correlation function comes back.
+    ///
+    /// The rate is the time integral of this function, so it needs a function that decays
+    /// and stays away. A finite bath is not damped and always comes back. This is the
+    /// integral of the modulus over one period of the slowest mode around a multiple of
+    /// this period, over the one around zero, for the multiple up to twelve where it is
+    /// largest. It is one for a single mode, which comes back in full after every period.
+    pub fn correlation_return(&self, beta: f64) -> Result<f64, SiError> {
+        if !positive(beta) {
+            return Err(SiError::value("beta has to be positive"));
+        }
+        let correlation = self.correlation(beta, self.stationary_time(beta)?);
+        let rule = gauss_legendre_rule(PANEL_NODES)?;
+        let half = PI / self.slowest();
+        let panels = (0.5 * half * correlation.curvature().sqrt())
+            .ceil()
+            .max(1.0) as usize;
+        let weights: Vec<f64> = (0..=2 * PERIODS)
+            .map(|part| correlation.weight(&rule, part as f64 * half, half, panels))
+            .collect();
+        let largest = weights[1..]
+            .chunks_exact(2)
+            .map(|around| 0.5 * (around[0] + around[1]))
+            .fold(0.0, f64::max);
+        Ok(largest / weights[0])
+    }
+
+    /// [`Self::correlation_return`] of a bath that has a rate, and an error for one that
+    /// has none.
+    pub fn require_rate(&self, beta: f64) -> Result<f64, SiError> {
+        let returned = self.correlation_return(beta)?;
+        if returned < NO_RATE_RETURN {
+            return Ok(returned);
+        }
+        Err(SiError::runtime(format!(
+            "this bath has no rate: its correlation function does not decay for good, {:.0} % of it comes back within {PERIODS} periods of the slowest mode",
+            100.0 * returned.min(1.0)
+        )))
+    }
+
     /// Exact golden-rule rate of the bath, `delta^2` times the integral of
     /// `exp(f(s - i t))` over all real times `t`.
     ///
     /// A finite bath returns to its start after a long time. The integral ends at the
-    /// first decay, as for the continuous bath that the modes stand for. A bath whose
-    /// integrand does not decay within half a period of its slowest mode has no rate
-    /// and is refused.
+    /// first decay, as for the continuous bath that the modes stand for. A bath without a
+    /// rate is refused, see [`Self::require_rate`], and so is one whose integrand does not
+    /// fall below `1e-12` within half a period of its slowest mode.
     pub fn exact_rate(&self, beta: f64, coupling: f64) -> Result<ExactGoldenRate, SiError> {
         if !positive(beta) || !positive(coupling.abs()) {
             return Err(SiError::value(
                 "beta has to be positive, and the coupling finite and not zero",
             ));
         }
+        self.require_rate(beta)?;
         let s = self.stationary_time(beta)?;
         let mut terms = vec![s * self.driving_force];
         for (omega, factor) in self.omega.iter().zip(&self.huang_rhys) {
@@ -329,12 +438,11 @@ impl SpinBoson {
 
         let correlation = self.correlation(beta, s);
         let mut width = 2.0 / correlation.curvature().sqrt();
-        let slowest = self.omega.iter().fold(f64::INFINITY, |a, b| a.min(*b));
-        let last = PI / slowest;
+        let last = PI / self.slowest();
         let rule = gauss_legendre_rule(PANEL_NODES)?;
         let no_decay = || {
             SiError::runtime(
-                "the bath does not decay within half a period of its slowest mode, so it has no exact rate",
+                "the correlation function of the bath stays above 1e-12 for half a period of the slowest mode, so the time integral of the exact rate has no end",
             )
         };
         let mut integral = correlation
@@ -434,10 +542,46 @@ mod tests {
         }
     }
 
+    /// The 12-mode bath of the paper at the temperature with `beta w_c` = `cold`, with
+    /// another number of modes and another energy.
+    fn at(modes: usize, energy: f64, cold: f64, bias: f64) -> SpinBoson {
+        let lambda = energy * 27.98 * cold;
+        SpinBoson::debye(modes, lambda, cold, bias * lambda).unwrap()
+    }
+
     #[test]
-    fn a_bath_that_does_not_decay_has_no_exact_rate() {
-        let model = SpinBoson::debye(1, 0.1, 1.0, 0.0).unwrap();
-        assert!(model.exact_rate(1.0, 0.3).is_err());
+    fn a_single_mode_comes_back_in_full_and_has_no_rate() {
+        // At the higher energies the mode decays to nothing before it comes back.
+        for energy in [0.01, 1.0, 10.0] {
+            for cold in [0.5, 6.0, 12.0, 24.0] {
+                for bias in [-1.5, 0.0, 0.25, 1.0, 1.5] {
+                    let model = at(1, energy, cold, bias);
+                    let returned = model.correlation_return(1.0).unwrap();
+                    assert!((returned - 1.0).abs() < 1e-9, "{returned}");
+                    let error = model.exact_rate(1.0, 0.3).unwrap_err().to_string();
+                    assert!(error.contains("this bath has no rate"), "{error}");
+                }
+            }
+        }
+    }
+
+    /// Values of a trapezoidal sum with 12 points within the width of the first decay.
+    #[test]
+    fn the_return_is_a_property_of_the_whole_model() {
+        for (modes, energy, cold, bias, expected) in [
+            (4, 1.0, 2.398, 0.25, 0.31),
+            (6, 1.0, 5.995, 0.25, 0.11),
+            (12, 1.0, 14.388, 0.25, 0.013),
+            (12, 0.25, 5.995, 0.25, 0.17),
+            (3, 1.0, 2.398, 1.5, 0.63),
+        ] {
+            let returned = at(modes, energy, cold, bias).require_rate(1.0).unwrap();
+            assert!((returned / expected - 1.0).abs() < 0.04, "{returned}");
+        }
+        // The bath of the paper at 300 K, and a bath of as many modes that is too weak to
+        // decay.
+        assert!(at(12, 1.0, 2.398, 0.25).require_rate(1.0).unwrap() < 1e-8);
+        assert!(at(12, 0.025, 14.388, 0.25).require_rate(1.0).is_err());
     }
 
     #[test]

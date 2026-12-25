@@ -11,7 +11,9 @@ molecule = true
 kind = "rgpot"
 # Point this at the generic engine shared library built by rgpot's xtb engine.
 engine = "../../../../build/librgpot_xtb_engine.so"
-config = "../../testdata/malonaldehyde_xtb.capnp"
+# The engine reads an encoded message, not text. See the quickstart for the command that
+# encodes testdata/malonaldehyde_xtb.capnp.
+config = "../../../../build/malonaldehyde_xtb.bin"
 
 [output]
 format = "json"

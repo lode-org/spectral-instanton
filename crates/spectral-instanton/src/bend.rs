@@ -52,17 +52,17 @@ use rgmin::continuation::{
 
 use crate::cbe;
 use crate::cbe_ring::{Factor, Sector};
-use crate::chirp::ChirpMap;
 use crate::cold::{
     cold_ln_kappa_from_uniform, cold_ln_kappa_with_orbit, system_motion, ColdOptions, ColdRate,
 };
 use crate::error::SiError;
 use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::gauss_jacobi_rule;
+use crate::step_error::Orbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 
 /// Rigid motions of a free nonlinear molecule.
-const RIGID: usize = 6;
+pub(crate) const RIGID: usize = 6;
 /// Vectors of the block inverse iteration for the softest modes.
 const SOFT_BLOCK: usize = 6;
 const SOFT_SWEEPS: usize = 12;
@@ -126,7 +126,8 @@ pub struct BendBar {
     pub radial: f64,
     /// Change between one direction and [`BendSettings::angular`] directions.
     pub angular: f64,
-    /// Integral beyond the last radius.
+    /// Integral beyond the last radius, over the whole integral, in the
+    /// direction where the integrand falls most slowly.
     pub cut: f64,
     /// Change under another choice of the two bend coordinates. The exact
     /// integral does not depend on that choice. This one does, because it
@@ -152,6 +153,8 @@ pub struct BendRate {
     /// Below the split this is one bent orbit, counted once.
     pub gaussian: ColdRate,
     pub gaussian_orbit: GaussianOrbit,
+    /// The bent orbit when `gaussian` belongs to one.
+    pub(crate) bent_orbit: Option<Orbit>,
     /// Morse index of the straight orbit: 1 above the split and 3 below.
     pub straight_index: usize,
     /// Eigenvalue `λ` of the pair on the straight orbit, in atomic units of a
@@ -235,9 +238,7 @@ impl<P: Pes> Pes for Counted<'_, P> {
 
 /// The orbit that keeps the symmetry of the saddle.
 struct Straight {
-    coeff: Vec<f64>,
-    k_count: usize,
-    map: ChirpMap,
+    orbit: Orbit,
     /// Its Gaussian rate, or its Morse index when that is not one.
     rate: Result<ColdRate, usize>,
     /// Largest vibrational frequency of the saddle.
@@ -263,7 +264,7 @@ impl Straight {
             beta,
             ColdOptions::default(),
             |coeff, k_count, map| {
-                orbit = Some((coeff.to_vec(), k_count, map));
+                orbit = Some(Orbit::new(coeff, k_count, map));
                 Ok(())
             },
         );
@@ -272,12 +273,9 @@ impl Straight {
             Err(SiError::Index { found, .. }) if orbit.is_some() => Err(found),
             Err(error) => return Err(error),
         };
-        let (coeff, k_count, map) =
-            orbit.ok_or_else(|| SiError::runtime("the cold solver returned no orbit"))?;
+        let orbit = orbit.ok_or_else(|| SiError::runtime("the cold solver returned no orbit"))?;
         Ok(Self {
-            coeff,
-            k_count,
-            map,
+            orbit,
             rate,
             stiffest,
             forces: pes.forces,
@@ -288,36 +286,23 @@ impl Straight {
     fn index(&self) -> usize {
         self.rate.as_ref().map_or_else(|index| *index, |_| 1)
     }
-
-    /// Cartesian coordinates at the angle `2 π τ / β`.
-    fn at(&self, theta: f64, d: usize) -> Result<Vec<f64>, SiError> {
-        let phi = self.map.forward(theta)?;
-        let mut x = vec![0.0; d];
-        for (k, row) in self.coeff.chunks_exact(d).take(self.k_count).enumerate() {
-            let basis = self.map.basis(k, phi, 0);
-            for (x, c) in x.iter_mut().zip(row) {
-                *x += basis * c;
-            }
-        }
-        Ok(x)
-    }
 }
 
 /// A ring that is even in imaginary time, stored as its `n` distinct beads at
 /// `τ = (j + ½) β_N`. Coordinates are mass weighted.
-struct Ring<'p, P: Pes> {
+pub(crate) struct Ring<'p, P: Pes> {
     pes: &'p mut P,
-    n: usize,
-    d: usize,
-    step: f64,
+    pub(crate) n: usize,
+    pub(crate) d: usize,
+    pub(crate) step: f64,
     spring: f64,
-    root: Vec<f64>,
+    pub(crate) root: Vec<f64>,
     e_ts: f64,
     /// Factored even sector of the last ring that [`Ring::weight`] saw. It
     /// starts the relaxation of the next one, which is close.
     kept: Option<(Sector, Factor)>,
-    forces: u64,
-    hvps: u64,
+    pub(crate) forces: u64,
+    pub(crate) hvps: u64,
 }
 
 /// The straight ring, the fixed gauge slice through it and the bend plane.
@@ -354,12 +339,12 @@ impl Weight {
     }
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// `aᵀ b` for row-major `a` with `p` columns and `b` with `q` columns.
-fn gram(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
+pub(crate) fn gram(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
     let mut out = vec![0.0; p * q];
     for (ra, rb) in a.chunks_exact(p).zip(b.chunks_exact(q)) {
         for (i, x) in ra.iter().enumerate() {
@@ -382,7 +367,7 @@ fn combine(a: &[f64], p: usize, c: &[f64], q: usize) -> Vec<f64> {
     out
 }
 
-fn beside(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
+pub(crate) fn beside(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
     let mut out = Vec::with_capacity(a.len() + b.len());
     for (ra, rb) in a.chunks_exact(p).zip(b.chunks_exact(q)) {
         out.extend_from_slice(ra);
@@ -391,7 +376,7 @@ fn beside(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
     out
 }
 
-fn orthonormal(a: &[f64], columns: usize) -> Result<Vec<f64>, SiError> {
+pub(crate) fn orthonormal(a: &[f64], columns: usize) -> Result<Vec<f64>, SiError> {
     let (q, rank) = linalg::orthonormal_span(a, a.len() / columns, columns)?;
     if rank != columns {
         return Err(SiError::runtime(
@@ -402,7 +387,7 @@ fn orthonormal(a: &[f64], columns: usize) -> Result<Vec<f64>, SiError> {
 }
 
 impl<'p, P: Pes> Ring<'p, P> {
-    fn new(pes: &'p mut P, system: &ColdSystem<'_>, beta: f64, n: usize) -> Self {
+    pub(crate) fn new(pes: &'p mut P, system: &ColdSystem<'_>, beta: f64, n: usize) -> Self {
         let step = beta / (2 * n) as f64;
         Self {
             pes,
@@ -418,14 +403,14 @@ impl<'p, P: Pes> Ring<'p, P> {
         }
     }
 
-    fn cartesian(&self, y: &[f64]) -> Vec<f64> {
+    pub(crate) fn cartesian(&self, y: &[f64]) -> Vec<f64> {
         y.chunks_exact(self.d)
             .flat_map(|bead| bead.iter().zip(&self.root).map(|(v, r)| v / r))
             .collect()
     }
 
     /// Largest Cartesian component of a mass-weighted displacement.
-    fn largest(&self, v: &[f64]) -> f64 {
+    pub(crate) fn largest(&self, v: &[f64]) -> f64 {
         self.cartesian(v)
             .iter()
             .fold(0.0_f64, |acc, x| acc.max(x.abs()))
@@ -437,7 +422,7 @@ impl<'p, P: Pes> Ring<'p, P> {
         (j.saturating_sub(1), (j + 1).min(self.n - 1))
     }
 
-    fn velocity(&self, y: &[f64]) -> Vec<f64> {
+    pub(crate) fn velocity(&self, y: &[f64]) -> Vec<f64> {
         let d = self.d;
         let mut out = Vec::with_capacity(y.len());
         for j in 0..self.n {
@@ -448,7 +433,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Action of the full ring, and the gradient of half of it over `β_N`.
-    fn gradient(&mut self, y: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+    pub(crate) fn gradient(&mut self, y: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         let (n, d) = (self.n, self.d);
         let out = self.pes.try_evaluate(&self.cartesian(y), n, d, 1)?;
         self.forces += n as u64;
@@ -475,7 +460,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Mass-weighted Hessian of every bead with `2/β_N²` on its diagonal.
-    fn blocks(&mut self, y: &[f64]) -> Result<Vec<Vec<f64>>, SiError> {
+    pub(crate) fn blocks(&mut self, y: &[f64]) -> Result<Vec<Vec<f64>>, SiError> {
         let (n, d) = (self.n, self.d);
         let x = self.cartesian(y);
         let mut directions = vec![0.0; d * n * d];
@@ -503,7 +488,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Even sector (`end = -1`) or odd sector (`end = 1`) with a border.
-    fn sector(&self, blocks: &[Vec<f64>], end: f64, border: &[f64], k: usize) -> Sector {
+    pub(crate) fn sector(&self, blocks: &[Vec<f64>], end: f64, border: &[f64], k: usize) -> Sector {
         let (n, d) = (self.n, self.d);
         let mut diag = blocks.to_vec();
         for j in [0, n - 1] {
@@ -522,7 +507,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Mass-weighted generators of the rigid motions, about the ring's centre.
-    fn generators(&self, y: &[f64]) -> Vec<f64> {
+    pub(crate) fn generators(&self, y: &[f64]) -> Vec<f64> {
         let (n, d) = (self.n, self.d);
         let x = self.cartesian(y);
         let mut centre = [0.0; 3];
@@ -550,7 +535,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Stationary ring near `y`.
-    fn relax(&mut self, mut y: Vec<f64>) -> Result<Vec<f64>, SiError> {
+    pub(crate) fn relax(&mut self, mut y: Vec<f64>) -> Result<Vec<f64>, SiError> {
         for _ in 0..40 {
             let (_, g) = self.gradient(&y)?;
             let rigid = orthonormal(&self.generators(&y), RIGID)?;
@@ -923,9 +908,8 @@ impl<P: Pes> Ray<'_, '_, P> {
         Ok(sums.map(f64::ln))
     }
 
-    /// Radius where the integrand has fallen by `fall`, and the integral
-    /// beyond it over the largest value of the integrand times that radius.
-    fn end(&mut self, fall: f64) -> Result<(f64, f64), SiError> {
+    /// [`end_of`] the integrand on this ray.
+    fn end(&mut self, fall: f64) -> Result<End, SiError> {
         let across: Vec<f64> = self
             .frame
             .plane
@@ -933,28 +917,79 @@ impl<P: Pes> Ray<'_, '_, P> {
             .map(|c| dot(c, &self.direction))
             .collect();
         let unit = 0.1 / self.ring.largest(&across);
-        let mut held = Held::start(self.frame);
-        let (mut r, mut step) = (0.0, unit);
-        let mut top = f64::NEG_INFINITY;
-        let mut last = (0.0, f64::NEG_INFINITY);
-        for _ in 0..200 {
-            r += step;
-            held = self.follow(held, r)?;
+        end_of(Held::start(self.frame), unit, fall, |from, r| {
+            let held = self.follow(from.clone(), r)?;
             let here = r.ln() + self.log_weight(&held)?;
-            top = top.max(here);
-            if here < top - fall {
-                // Back to where the line through the last two crosses the fall.
-                let decay = (last.1 - here) / (r - last.0);
-                let end = r - (top - fall - here) / decay;
-                return Ok((end, (-fall).exp() / (decay * end)));
+            Ok((held, here))
+        })
+    }
+}
+
+/// Where the integral ends on one ray, or on the slowest of several.
+#[derive(Clone, Copy, Debug)]
+struct End {
+    radius: f64,
+    /// Logarithm of the integral beyond the radius.
+    beyond: f64,
+}
+
+impl End {
+    /// The larger of the two radii, with a tail that covers both rays. The
+    /// tail of the shorter ray is even smaller at the larger radius.
+    fn slower(self, other: Self) -> Self {
+        Self {
+            radius: self.radius.max(other.radius),
+            beyond: self.beyond.max(other.beyond),
+        }
+    }
+}
+
+/// Where an integrand has fallen by `fall` from its largest value, to within
+/// one, in natural logarithms.
+///
+/// `value` gives the logarithm of the integrand at a radius, starting from the
+/// state at a smaller one. The first steps are `unit` long.
+fn end_of<S>(
+    start: S,
+    unit: f64,
+    fall: f64,
+    mut value: impl FnMut(&S, f64) -> Result<(S, f64), SiError>,
+) -> Result<End, SiError> {
+    let mut step = unit;
+    let mut top = f64::NEG_INFINITY;
+    // The last radius inside, and the first one found outside.
+    let mut inside = (0.0, f64::NEG_INFINITY, start);
+    let mut outside = None;
+    for _ in 0..200 {
+        let next = outside.map_or(inside.0 + step, |outside: f64| 0.5 * (inside.0 + outside));
+        let (state, here) = value(&inside.2, next)?;
+        top = top.max(here);
+        let beyond = top - fall - here;
+        if beyond > 0.0 {
+            outside = Some(next);
+        }
+        if outside.is_some() && inside.0 > 0.0 && beyond.abs() < 1.0 {
+            // The integrand falls ever faster, so this slope is too small and
+            // the tail too large.
+            let decay = (inside.1 - here) / (next - inside.0);
+            if !(decay > 0.0) {
+                return Err(SiError::runtime(
+                    "the bend integral has no end: the integrand rises again where it should have fallen",
+                ));
             }
-            last = (r, here);
+            return Ok(End {
+                radius: next,
+                beyond: here - decay.ln(),
+            });
+        }
+        if beyond <= 0.0 {
+            inside = (next, here, state);
             step = (1.3 * step).min(2.0 * unit);
         }
-        Err(SiError::runtime(
-            "the bend integral has no end: the action does not confine the bend",
-        ))
     }
+    Err(SiError::runtime(
+        "the bend integral has no end: the action does not confine the bend",
+    ))
 }
 
 /// Bend directions with respect to the threefold axis: `3φ = angle + offset`.
@@ -970,7 +1005,7 @@ fn straight_ring<P: Pes>(
 ) -> Result<(Vec<f64>, f64, Vec<f64>), SiError> {
     let mut start = Vec::with_capacity(ring.n * ring.d);
     for j in 0..ring.n {
-        let x = orbit.at(PI * (j as f64 + 0.5) / ring.n as f64, ring.d)?;
+        let x = orbit.orbit.at(PI * (j as f64 + 0.5) / ring.n as f64)?;
         start.extend(x.iter().zip(&ring.root).map(|(x, r)| x * r));
     }
     let y = ring.relax(start)?;
@@ -980,7 +1015,7 @@ fn straight_ring<P: Pes>(
 }
 
 /// Cosines of a ring, for a seed of the orbit solver.
-fn cosines_of<P: Pes>(ring: &Ring<'_, P>, y: &[f64]) -> (Vec<f64>, usize) {
+pub(crate) fn cosines_of<P: Pes>(ring: &Ring<'_, P>, y: &[f64]) -> (Vec<f64>, usize) {
     let (n, d) = (ring.n, ring.d);
     let modes = (n / 2).min(64);
     let x = ring.cartesian(y);
@@ -1056,6 +1091,19 @@ pub fn bend_integrated_rate<P: Pes>(
     temperature: f64,
     settings: &BendSettings,
 ) -> Result<BendRate, SiError> {
+    integrated_rate_watched(pes, system, temperature, settings, |_| {})
+}
+
+/// [`bend_integrated_rate`] that calls `before_bent` once the integral is done
+/// and only the Gaussian rate of a bent orbit remains. Every later call of the
+/// surface belongs to that rate.
+pub(crate) fn integrated_rate_watched<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    temperature: f64,
+    settings: &BendSettings,
+    before_bent: impl FnOnce(&mut P),
+) -> Result<BendRate, SiError> {
     if !matches!(
         system_motion(system)?,
         spectral::ExternalMotion::Molecule { linear: false }
@@ -1079,7 +1127,7 @@ pub fn bend_integrated_rate<P: Pes>(
     let mut ring = Ring::new(pes, system, beta, n);
     let (y, coarse_eigenvalue, plane) = straight_ring(&mut ring, &straight)?;
     let frame = ring.frame(y, plane)?;
-    let (radius, beyond) = Ray {
+    let mut end = Ray {
         ring: &mut ring,
         frame: &frame,
         direction: [1.0, 0.0],
@@ -1097,13 +1145,25 @@ pub fn bend_integrated_rate<P: Pes>(
         };
         let mut held = Held::start(&frame);
         for i in 1..=4 {
-            held = ray.follow(held, 0.15 * radius * f64::from(i))?;
+            held = ray.follow(held, 0.15 * end.radius * f64::from(i))?;
         }
         let (action, _) = ring.gradient(held.ring())?;
         harmonic[0] += (action - frame.centre.action) * angle.cos();
         harmonic[1] += (action - frame.centre.action) * angle.sin();
     }
     let offset = harmonic[1].atan2(harmonic[0]);
+    // The integrand falls fastest and slowest where `cos 3φ` is 1 and -1.
+    for angle in [0.0, PI] {
+        end = end.slower(
+            Ray {
+                ring: &mut ring,
+                frame: &frame,
+                direction: direction(angle, offset),
+            }
+            .end(settings.fall)?,
+        );
+    }
+    let radius = end.radius;
 
     let angles = gauss_jacobi_rule(settings.angular, -0.5, -0.5)?;
     let mut sum = 0.0;
@@ -1197,9 +1257,11 @@ pub fn bend_integrated_rate<P: Pes>(
     hvps += fine.hvps + straight.hvps;
 
     let straight_index = straight.index();
+    let mut bent_orbit = None;
     let (gaussian, gaussian_orbit) = match (straight.rate, seed) {
         (Ok(rate), None) => (rate, GaussianOrbit::Straight),
         (Err(_), Some((coeff, k))) => {
+            before_bent(pes);
             let rate = cold_ln_kappa_from_uniform(
                 pes,
                 system,
@@ -1207,7 +1269,10 @@ pub fn bend_integrated_rate<P: Pes>(
                 ColdOptions::default(),
                 &coeff,
                 k,
-                |_, _, _| Ok(()),
+                |coeff, k_count, map| {
+                    bent_orbit = Some(Orbit::new(coeff, k_count, map));
+                    Ok(())
+                },
             )?;
             forces += rate.forces;
             hvps += rate.hvps;
@@ -1222,7 +1287,7 @@ pub fn bend_integrated_rate<P: Pes>(
         beads: doubling.abs(),
         radial: (high - low).abs(),
         angular: (coarse - high).abs(),
-        cut: beyond,
+        cut: (end.beyond - coarse).exp(),
         coordinate: coordinate.abs(),
     };
     if !(log_kappa.is_finite() && bar.total().is_finite()) {
@@ -1235,6 +1300,7 @@ pub fn bend_integrated_rate<P: Pes>(
         bar,
         gaussian,
         gaussian_orbit,
+        bent_orbit,
         straight_index,
         soft_eigenvalue,
         beads: [2 * n, 4 * n],
@@ -1245,7 +1311,7 @@ pub fn bend_integrated_rate<P: Pes>(
 
 /// Values of an even ring of `n` beads on the ring of `2 n`, by linear
 /// interpolation. `width` values belong to a bead.
-fn refine(values: &[f64], n: usize, width: usize) -> Vec<f64> {
+pub(crate) fn refine(values: &[f64], n: usize, width: usize) -> Vec<f64> {
     let mut out = Vec::with_capacity(2 * values.len());
     for j in 0..n {
         for other in [j.saturating_sub(1), (j + 1).min(n - 1)] {
@@ -1269,6 +1335,60 @@ mod tests {
         assert_eq!(fine.len(), 16);
         for (j, value) in fine.iter().enumerate().take(15).skip(1) {
             assert!((value - (j as f64 + 0.5) / 2.0).abs() < 1e-14, "{j}");
+        }
+    }
+
+    /// Logarithm of `∫_from^∞ exp(f)`, for an `f` that is negligible 2 further.
+    fn log_integral(f: impl Fn(f64) -> f64, from: f64) -> f64 {
+        let h = 1e-4;
+        let sum: f64 = (0..20_000)
+            .map(|i| f(from + h * (f64::from(i) + 0.5)).exp())
+            .sum();
+        (h * sum).ln()
+    }
+
+    /// `r exp(-r⁸)`, flat and then steep like the integrand at low temperature.
+    #[test]
+    fn the_integral_ends_where_a_steep_integrand_has_fallen() {
+        let log = |r: f64| r.ln() - r.powi(8);
+        let top = log(0.125_f64.powf(0.125));
+        for unit in [0.01, 0.3, 0.45, 0.8] {
+            let end = end_of((), unit, 10.0, |(), r| Ok(((), log(r)))).expect("the integrand ends");
+            let fall = top - log(end.radius);
+            assert!((8.9..=11.1).contains(&fall), "{unit}: {fall}");
+            let excess = end.beyond - log_integral(log, end.radius);
+            assert!((0.0..10.0_f64.ln()).contains(&excess), "{unit}: {excess}");
+        }
+        assert!(end_of((), 0.3, 10.0, |(), r| Ok(((), r.ln()))).is_err());
+    }
+
+    /// Without a fall there is no tail estimate, and the other ray must not hide that.
+    #[test]
+    fn an_integrand_that_rises_again_at_its_end_is_refused() {
+        let log = |r: f64| match r {
+            r if r < 2.0 => 0.0,
+            r if r < 3.0 => -9.8,
+            r if r < 3.5 => -9.2,
+            _ => -50.0,
+        };
+        let error = end_of((), 1.0, 10.0, |(), r| Ok(((), log(r)))).expect_err("no tail");
+        assert!(error.to_string().contains("rises again"), "{error}");
+    }
+
+    /// Neither ray may be cut off early, in either order.
+    #[test]
+    fn the_slower_ray_sets_the_end() {
+        let ray = |wall: f64| move |r: f64| r.ln() - wall * r.powi(8);
+        let ends = [3.0, 0.3].map(|wall| {
+            let log = ray(wall);
+            end_of((), 0.2, 10.0, |(), r| Ok(((), log(r)))).expect("the integrand ends")
+        });
+        assert!(ends[0].radius < 0.8 * ends[1].radius);
+        for end in [ends[0].slower(ends[1]), ends[1].slower(ends[0])] {
+            assert_eq!(end.radius, ends[1].radius);
+            for wall in [3.0, 0.3] {
+                assert!(end.beyond >= log_integral(ray(wall), end.radius), "{wall}");
+            }
         }
     }
 

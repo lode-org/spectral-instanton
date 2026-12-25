@@ -122,7 +122,7 @@ fn returned(row: &RateRecord) -> Option<f64> {
 }
 
 fn constant(k: &RateConstant) -> String {
-    if k.value < f64::MIN_POSITIVE {
+    if k.value < f64::MIN_POSITIVE || !k.upper.is_finite() {
         return format!("exp({:.4} ± {:.1e})", k.ln_value, k.bar);
     }
     format!("{:.4e} ± {:.1e}", k.value, k.value * k.bar.exp_m1())

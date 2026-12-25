@@ -496,20 +496,80 @@ fn a_saddle_with_fixed_atoms_is_refused() {
 }
 
 #[test]
+fn a_rate_constant_out_of_range_keeps_its_logarithm() {
+    let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
+    let mut report = run(&config, WorkflowCommand::Rate, false);
+    let bar = 1.0e-3;
+    // The last one is in range, and its upper bound is not.
+    for ln_value in [-800.0, 800.0, 709.7825] {
+        let k = RateConstant::new(ln_value, bar).unwrap();
+        let constants = report.results[0].rate_constant.as_mut().unwrap();
+        constants.instanton = k;
+        let text = super::super::render(&report, OutputFormat::Text).unwrap();
+        assert!(
+            text.contains(&format!("exp({ln_value:.4} ± 1.0e-3)")),
+            "{text}"
+        );
+
+        let json = super::super::render(&report, OutputFormat::Json).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let written = &json["results"][0]["rate_constant"]["instanton"];
+        assert_eq!(written["ln_value"], ln_value);
+        assert_eq!(
+            written["value"].as_f64(),
+            Some(k.value).filter(|k| k.is_finite())
+        );
+        assert_eq!(
+            written["upper"].as_f64(),
+            Some(k.upper).filter(|k| k.is_finite())
+        );
+
+        let table = super::super::render(&report, OutputFormat::Csv).unwrap();
+        let mut reader = csv::Reader::from_reader(table.as_bytes());
+        let column = (reader.headers().unwrap().iter())
+            .position(|name| name == "k_instanton")
+            .unwrap();
+        let record = reader.records().next().unwrap().unwrap();
+        assert_eq!(record[column].parse::<f64>().unwrap(), k.value);
+    }
+}
+
+#[test]
 fn reactants_that_do_not_fit_in_the_box_are_refused() {
     let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
-    let mut geometry = leps_geometry();
-    geometry.cell_angstrom = [25.0, 0.0, 0.0, 0.0, 25.0, 0.0, 0.0, 0.0, 25.0];
-    let mut pes = Distances { leps: true };
     let settings = config.rate_constant.as_ref().unwrap();
-    let error = Reaction::solve(settings, &geometry, 0.0, &mut pes)
-        .err()
-        .expect("a refusal")
-        .to_string();
-    assert!(
-        error.contains("too small to set the reactants apart"),
-        "{error}"
-    );
+    let mut geometry = leps_geometry();
+    let mut pes = Distances { leps: true };
+    let energy = pes.gradient(&geometry.coordinates_bohr).0;
+    let mut refusal = |cell: [f64; 9]| {
+        geometry.cell_angstrom = cell;
+        Reaction::solve(settings, &geometry, energy, &mut pes)
+            .err()
+            .map(|error| error.to_string())
+    };
+    let skewed = |angle: f64| {
+        let (sine, cosine) = angle.to_radians().sin_cos();
+        [
+            70.0,
+            0.0,
+            0.0,
+            70.0 * cosine,
+            70.0 * sine,
+            0.0,
+            0.0,
+            0.0,
+            70.0,
+        ]
+    };
+    assert_eq!(refusal(skewed(90.0)), None);
+    // The edges are as long, and the nearest image is 36 angstrom away.
+    for cell in [skewed(30.0), skewed(90.0).map(|edge| edge * 0.35)] {
+        let error = refusal(cell).expect("a refusal");
+        assert!(
+            error.contains("too small to set the reactants apart"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

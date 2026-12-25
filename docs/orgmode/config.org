@@ -240,7 +240,7 @@ Gaussian-process curvature over a true energy and force surface. Needs the crate
 Needs =system.geometry=.
 
 * =[rate_constant]=
-With this table =rate= and =scan= report absolute rate constants beside =ln κ=: the harmonic transition-state one and the instanton one. Two reactants give cm³/s and one gives s⁻¹. [[file:method.org][The method page]] has the formula.
+With this table =rate= and =scan= report absolute rate constants beside =ln κ=: the recommended one, the plain instanton one and the harmonic transition-state one. Two reactants give cm³/s and one gives s⁻¹. [[file:method.org][The method page]] has the formula.
 
 | Key                            | Type            | Default  | Meaning                                                                |
 |--------------------------------+-----------------+----------+------------------------------------------------------------------------|

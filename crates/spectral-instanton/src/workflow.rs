@@ -4281,22 +4281,25 @@ mod tests {
         let mut report = execute(&config, WorkflowCommand::Rate).unwrap();
         let hot = &report.results[0];
         let uniform = hot.uniform.as_ref().unwrap();
-        let (value, bar) = crossover::best(hot).expect("a rate above the crossover");
-        assert_eq!(Some(value), uniform.ln_kappa);
-        let left = uniform.bar.total.unwrap() - uniform.bar.next_order.unwrap();
-        assert!((bar.unwrap() - left).abs() < 1e-12);
+        let best = crossover::best(hot).expect("a rate above the crossover");
+        assert_eq!(Some(best.ln_kappa), uniform.ln_kappa);
+        assert_eq!(best.bar, uniform.bar.total);
+        assert_eq!(best.numerical, uniform.bar.numerical);
         let cold = &report.results[1];
-        assert_eq!(
-            crossover::best(cold),
-            cold.ln_kappa.map(|value| (value, cold.stopping_bar.total))
-        );
+        let best = crossover::best(cold).expect("a plain rate");
+        assert_eq!(Some(best.ln_kappa), cold.ln_kappa);
+        assert_eq!(best.numerical, cold.stopping_bar.total);
+        assert_eq!(best.bar, cold.recommended.as_ref().unwrap().bar);
+        assert!(best.bar > best.numerical);
         let text = render(&report, OutputFormat::Text).unwrap();
         assert!(!text.contains("refused"), "{text}");
         assert!(
             text.contains("uniform") && text.contains("gaussian"),
             "{text}"
         );
-        assert!(text.contains("error of the formula"), "{text}");
+        let bar = hot.recommended.as_ref().unwrap().bar.unwrap();
+        assert!(text.contains(&format!(" ± {bar:.2}")), "{text}");
+        assert!(text.contains("numerical error"), "{text}");
 
         // The uniform formula is Gaussian in every mode, so an integrated rate
         // is recommended under its own name.
@@ -4324,10 +4327,7 @@ mod tests {
         let row = &report.results[1];
         assert!(row.uniform.as_ref().unwrap().refusal.is_some());
         let best = row.recommended.as_ref().unwrap();
-        assert_eq!(
-            (best.formula, best.bar),
-            (Formula::BendIntegrated, row.stopping_bar.total)
-        );
+        assert_eq!((best.formula, best.bar), (Formula::BendIntegrated, None));
         assert_eq!(Some(best.ln_kappa), row.ln_kappa);
     }
 

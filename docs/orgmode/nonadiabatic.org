@@ -196,6 +196,8 @@ A constant rate alone does not show that it is right. For $x_0 = 1.8$, $\beta = 
 | =position_error=     | Largest relative change of the rate when a distant surface moves further out, absent for one near the crossing |
 | =expansion_change=   | Estimated relative change of the rate by what the expansion leaves out, see below; none when unknown         |
 | =energy_ratio=       | Energy of the main path above the reactant minimum, over the zero-point energy there                         |
+| =product_energy_ratio= | The same energy above the lowest product potential, in the same unit                                       |
+| =next_order=         | Next order of the integral over time, relative to the rate, see below; none when unknown                     |
 | =paths=, =refused=   | All contributions, and the branches without a value with the reason                                          |
 
 ** What the expansion leaves out
@@ -217,6 +219,7 @@ The averages are over the Gaussian fluctuations, and they include the imaginary 
 | Flat behind the minima, $x_0 = 4$           | $\beta = 24$ |       11 |     2 |
 | Morse, depth 20, $x_0 = 2.5$                | $\beta = 12$ |     0.03 |  0.02 |
 | Morse, depth 8, $x_0 = 2$                   | $\beta = 8$  |     0.12 |  0.09 |
+| $\frac{1}{2} y^2 + 0.1\, y^4$, $x_0 = 2$    | $\beta = 8$  |    -0.04 | -0.12 |
 | $\frac{1}{2} y^2 + 0.1\, y^4$, $x_0 = 2$    | $\beta = 12$ |    -0.12 | -0.14 |
 | SH                                          | 150 K        |    -0.64 | -0.63 |
 | SH                                          | 200 K        |     0.06 |  0.01 |
@@ -233,12 +236,20 @@ The solver then takes only the averages over the potentials at the path itself. 
 
 The width can also cancel the change of the potentials by chance. For $x_0 = 1.6$ and $\beta = 36$ the averages raise $c(0)$ 85 times, the narrower width takes all of it back, and the estimate was -19 % where the rate was 0.015 times the exact one. A row is therefore refused as =Anharmonic= too when the averages more than double $c(0)$. Rates that hold stay below 1.83 times.
 
+** The next order of the integral over time
+The integral over the real time $t$ between the flux operators is taken for one Gaussian with the mean second derivative $w$ of the paths. With $w_b$, $k_{3,b}$ and $k_{4,b}$, the second, third and fourth derivative of minus the action of path $b$ by $\tau$, the next order of $\hbar$ from the action changes the rate by
+\[
+\frac{1}{\sum_b c_b(0)} \sum_b c_b(0) \left[ \frac{3 (w_b - w)^2}{8 w^2} + \frac{k_{4,b}}{8 w^2} - \frac{5 k_{3,b}^2}{24 w^3} \right] .
+\]
+=next_order= is this sum. $w_b$ is known for a relaxed path at any time, and the other two come from its differences over $0.01\,\beta\hbar$, or less near an end of the time. When the differences over twice this step give another value, the path jumps between close times and the term is unknown. It is also unknown when a projection holds the path on the dividing surface. The dependence of the fluctuations on $\tau$ is of the same order in $\hbar$. It is not in this number, but in =expansion_change=. For two harmonic wells and a distant surface the term is $\sinh(\beta\hbar\omega/2)\,\hbar / (16\, m \omega x_0^2)$, so it grows without limit at low temperature. With a bias of $e$ quanta it stays small: it is $-1/(12 e)$ in the cold, the same as in Stirling's formula for the factorial in the exact rate. The rate does not get the term as a correction. It is refused when the term is larger than the rate, unless the term is negative and =action_margin= is below 2.5. One pair of flux operators then has a flat maximum of the action. The term is about -1 there, and the rates are 1.0 to 1.3 times the exact ones. For Morse, quartic and harmonic wells that do not end, no exact rate exists there to compare with: in all such cases that were tried, the integral of the exact correlation function changed by a third or more between $t = 2.5$ and 4.
+
 ** When there is no rate
 The answer is a =GeneralizedNaRefusal= with the reason.
 
 - =NoMaximum= names the pairs of flux operators whose action has no maximum in $\tau$ clear of the top of the barrier, when they are more than 1 % of the $c(0)$ of all paths that change the state. This happens where the coupling leaves hardly a barrier. The path of a pair then shrinks to the path at rest on the top, and the expansion also counts paths on the other side. A margin below $1.6\,\hbar$ is refused. For the model of the reference this begins at $\Delta = 6.1$ for $\beta = 6$, at 4.7 for $\beta = 5$ and at 1.5 for $\beta = 3$.
 - =Anharmonic= says that =expansion_change= is above 20 % and that most of it is from the potentials. It is also the answer when the averages over the potentials alone are too large, see above, and then has their change of $c(0)$. It names the reactant well, the product well or the barrier, whichever has the largest part. For the model of the reference at weak coupling this happens at $\beta = 16$ and not at 14. For the same wells with a bias of 8 the rate is 0.96 of the exact one at $\beta = 6$, and at 12, where it is refused, it would be 0.25.
 - =ImaginaryTime= says that =expansion_change= is above 20 % and that most of it is from the imaginary time. It has the time of the path and the time where $c(0)$ is smallest.
+- =TimeIntegral= says that =next_order= is above 1 in size. For the model of the reference at weak coupling this happens at $\beta = 14$, where the rate was 0.68 times the exact one.
 - =Mesh= says that 64 elements per panel do not resolve the rate, which happens at low temperature.
 - =NoRate=, =Cancelled= and =Invalid= are a surface without any path, contributions that cancel, and input outside its range.
 

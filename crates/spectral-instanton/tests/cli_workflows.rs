@@ -450,14 +450,29 @@ fn the_uniform_route_is_refused_where_it_does_not_apply() {
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
+/// The shipped H + CH4 configuration, readable from any folder. It names
+/// `build/libcbe.so`, which is there only after a build by hand, so the library
+/// comes from the search that puts the one of `cbe-surface` first.
+fn h_ch4_cbe_example() -> String {
+    const SHIPPED_LIBRARY: &str = "\"../../../../build/libcbe.so\"";
+    let shipped = manifest().join("examples/config");
+    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml")).expect("read config");
+    assert!(text.contains(SHIPPED_LIBRARY), "{text}");
+    let library = spectral_instanton::locate_cbe_library().expect("libcbe");
+    text.replace(SHIPPED_LIBRARY, &format!("\"{}\"", library.display()))
+        .replace("\"../", &format!("\"{}/../", shipped.display()))
+}
+
 #[test]
-#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+#[cfg_attr(
+    not(feature = "cbe-surface"),
+    ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+)]
 fn h_ch4_cbe_example_runs_end_to_end() {
-    let output = run(
-        "rate",
-        &manifest().join("examples/config/h-ch4-cbe.toml"),
-        "json",
-    );
+    let directory = temporary_directory("spectral-instanton-cbe");
+    let config = directory.join("cbe.toml");
+    std::fs::write(&config, h_ch4_cbe_example()).expect("write config");
+    let output = run("rate", &config, "json");
     assert!(
         output.status.success(),
         "{}",
@@ -481,6 +496,7 @@ fn h_ch4_cbe_example_runs_end_to_end() {
         .expect("integrated rate");
     // Multiplied by the stiffening of the bend, which is weak at 300 K.
     assert!(integrated < ln_kappa && integrated > ln_kappa - 0.1);
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
 /// `ln ∫ − ln ∫_G` of the plane integral at 50 K from a second program, which
@@ -492,15 +508,14 @@ const CBE_50K_SHIFT: f64 = -2.4416;
 const CBE_50K_STRAIGHT: f64 = 91.196_011_789_9;
 
 #[test]
-#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+#[cfg_attr(
+    not(feature = "cbe-surface"),
+    ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+)]
 fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     let directory = temporary_directory("spectral-instanton-bend");
     let config = directory.join("cbe.toml");
-    let shipped = manifest().join("examples/config");
-    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml"))
-        .expect("read config")
-        .replace("[300.0]", "[50.0]")
-        .replace("\"../", &format!("\"{}/../", shipped.display()));
+    let text = h_ch4_cbe_example().replace("[300.0]", "[50.0]");
     std::fs::write(&config, &text).expect("write config");
     let output = run("rate", &config, "json");
     assert!(

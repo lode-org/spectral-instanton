@@ -1,30 +1,10 @@
 //! Turning-point observable `x = d(NH) - d(OH)`.
 //!
-//! The caller supplies the atom indices and the orthorhombic cell. This module
+//! The caller supplies the atom indices and the cell, of any
+//! shape, or `None` without periodic images. This module
 //! does not invent indices for a 254-atom geometry.
 
-#[derive(Clone, Debug)]
-pub struct OrthoCell {
-    pub lengths: [f64; 3],
-}
-
-impl OrthoCell {
-    pub fn min_image(&self, delta: [f64; 3]) -> [f64; 3] {
-        let mut out = delta;
-        for k in 0..3 {
-            let l = self.lengths[k];
-            if l > 0.0 {
-                out[k] -= l * (out[k] / l).round();
-            }
-        }
-        out
-    }
-
-    pub fn distance(&self, a: [f64; 3], b: [f64; 3]) -> f64 {
-        let d = self.min_image([b[0] - a[0], b[1] - a[1], b[2] - a[2]]);
-        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
-    }
-}
+use minimage::Cell;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BondPair {
@@ -32,11 +12,19 @@ pub struct BondPair {
     pub hydrogen: usize,
 }
 
-/// `d(second) - d(first)` on one geometry, minimum image.
-pub fn bond_difference(cell: &OrthoCell, coords: &[f64], first: BondPair, second: BondPair) -> f64 {
+/// `d(second) - d(first)` on one geometry, nearest image.
+pub fn bond_difference(
+    cell: Option<&Cell>,
+    coords: &[f64],
+    first: BondPair,
+    second: BondPair,
+) -> f64 {
     let p = |atom: usize| [coords[3 * atom], coords[3 * atom + 1], coords[3 * atom + 2]];
-    cell.distance(p(second.donor), p(second.hydrogen))
-        - cell.distance(p(first.donor), p(first.hydrogen))
+    let distance = |a: [f64; 3], b: [f64; 3]| match cell {
+        Some(cell) => cell.dist2_euclidean(a, b).sqrt(),
+        None => (b[0] - a[0]).hypot(b[1] - a[1]).hypot(b[2] - a[2]),
+    };
+    distance(p(second.donor), p(second.hydrogen)) - distance(p(first.donor), p(first.hydrogen))
 }
 
 /// Value of `d(NH) - d(OH)` on the bead nearest a turning point.
@@ -45,7 +33,7 @@ pub fn bond_difference(cell: &OrthoCell, coords: &[f64], first: BondPair, second
 /// a classical turning point of a single barrier crossing. The caller passes
 /// `oh` and `nh`.
 pub fn turning_observable(
-    cell: &OrthoCell,
+    cell: Option<&Cell>,
     beads: &[f64],
     n_atom: usize,
     oh: BondPair,

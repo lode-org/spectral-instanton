@@ -29,6 +29,7 @@ use crate::dtn_chain::{condense, resolve, row_sum, shifted, sweep, Element, Ends
 use crate::error::{DtnRefusal, DtnStage, GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
+use crate::outward::neg_ln_one_minus_up;
 use crate::pes::Pes;
 
 const LN_2: f64 = std::f64::consts::LN_2;
@@ -147,7 +148,7 @@ impl Matching {
         if change < 1.0 {
             Ok(Self {
                 log_det: block.log_abs,
-                rounding: -(-change).ln_1p(),
+                rounding: neg_ln_one_minus_up(change),
                 negative: block.negative,
             })
         } else {

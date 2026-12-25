@@ -1,0 +1,197 @@
+//! The `any-coupling` command from its configuration to its report.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+const WELL: &str = include_str!("../examples/config/any-coupling-double-well.toml");
+const COUPLINGS: &str = "[0.25, 1.5, 3.0]";
+
+fn any_coupling(config: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg("any-coupling")
+        .arg(config)
+        .args(arguments)
+        .output()
+        .expect("run spectral-instanton")
+}
+
+/// The shipped model with some of its lines replaced, in a file of its own.
+fn well(name: &str, changes: &[(&str, &str)]) -> PathBuf {
+    let mut text = WELL.to_string();
+    for (old, new) in changes {
+        assert!(
+            text.contains(old),
+            "{old} is not in the shipped configuration"
+        );
+        text = text.replace(old, new);
+    }
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("any-coupling-{name}.toml"));
+    std::fs::write(&path, text).expect("write the configuration");
+    path
+}
+
+fn report(output: &Output) -> Value {
+    let errors = String::from_utf8_lossy(&output.stderr);
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {errors}"))
+}
+
+fn number(row: &Value, key: &str) -> f64 {
+    row[key]
+        .as_f64()
+        .unwrap_or_else(|| panic!("{key} is {}", row[key]))
+}
+
+fn close(found: f64, expected: f64, tolerance: f64) -> bool {
+    (found / expected - 1.0).abs() < tolerance
+}
+
+/// The published rates are those of Table I of Zarotiadis, Lawrence and Richardson,
+/// J. Chem. Phys. 163, 044114 (2025), doi:10.1063/5.0279454.
+#[test]
+fn the_shipped_model_gives_the_published_rates_beside_the_exact_ones() {
+    let output = any_coupling(&well("published", &[]), &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    let rows = report["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, published) in rows.iter().zip([1.16e-15, 1.16e-13, 1.01e-11]) {
+        assert_eq!(row["status"], "ok");
+        let (rate, exact) = (number(row, "rate_zr"), number(row, "exact_rate_zr"));
+        assert!(close(rate, published, 0.05), "{rate:e}");
+        assert!(close(rate, exact, 0.1), "{rate:e}, exact {exact:e}");
+        assert!(close(number(row, "ratio_to_exact"), rate / exact, 1e-12));
+        assert!(number(row, "mesh_error") < 5e-3 && number(row, "exact_error") < 0.01);
+        let shares =
+            ["nuclear_share", "mixed_share", "electronic_share"].map(|key| number(row, key));
+        assert!(close(shares.iter().sum(), 1.0, 1e-9), "{shares:?}");
+    }
+}
+
+/// The flux-side rate has only rounding errors here.
+#[test]
+fn the_flux_side_rate_is_refused_below_its_rounding_limit() {
+    let change = [("x0 = 4.0", "x0 = 6.0"), (COUPLINGS, "[1e-4]")];
+    let report = report(&any_coupling(&well("floor", &change), &[]));
+    let row = &report["results"][0];
+    assert!(row["flux_side_rate_zr"].is_null());
+    assert_eq!(row["flux_side_refusal"]["kind"], "numerical-refusal");
+    let reason = row["flux_side_refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("rounding limit"), "{reason}");
+    assert_eq!(row["exact_method"], "scattering");
+    assert!(number(row, "exact_error") < 1e-3);
+    assert!(close(number(row, "exact_rate_zr"), 2.3658e-38, 1e-3));
+    assert!(close(
+        number(row, "exact_rate_zr"),
+        number(row, "golden_rule_rate_zr"),
+        0.1
+    ));
+    assert!(close(number(row, "ratio_to_exact"), 1.0, 0.1));
+}
+
+/// At strong coupling a tenth of the rate has energies below the asymptotes.
+#[test]
+fn the_exact_rate_has_the_energies_below_the_asymptotes_at_strong_coupling() {
+    let report = report(&any_coupling(&well("strong", &[(COUPLINGS, "[5.0]")]), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["exact_method"], "flux-side");
+    assert!(number(row, "flux_side_rounding_error") < 1e-6);
+    let missing = number(row, "exact_rate_zr") / number(row, "scattering_rate_zr") - 1.0;
+    assert!((0.08..0.13).contains(&missing), "{missing}");
+}
+
+#[test]
+fn a_fixed_distant_surface_gives_the_golden_rule() {
+    let change = [
+        (COUPLINGS, "[1e-4]"),
+        ("[output]", "[solver]\nsurface_position = 10.0\n\n[output]"),
+    ];
+    let report = report(&any_coupling(&well("distant", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(number(row, "surface_position"), 10.0);
+    assert!(number(row, "electronic_share") > 0.999);
+    assert!(row["action_margin"].is_null());
+    assert!(close(
+        number(row, "rate_zr"),
+        number(row, "golden_rule_rate_zr"),
+        1e-4
+    ));
+}
+
+#[test]
+fn a_refused_row_has_no_rate_and_keeps_the_exact_one() {
+    let config = well("mixed", &[(COUPLINGS, "[3.0, 6.5]")]);
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    assert_eq!(report["results"][0]["status"], "ok");
+    let row = &report["results"][1];
+    assert_eq!(row["status"], "refused");
+    assert_eq!(row["refusal"]["kind"], "no-maximum");
+    for key in ["rate_zr", "ratio_to_exact", "mesh_error", "nuclear_share"] {
+        assert!(row[key].is_null(), "{key}");
+    }
+    assert!(number(row, "exact_rate_zr") > 0.0);
+
+    let output = any_coupling(&config, &["--format", "csv"]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut reader = csv::Reader::from_reader(text.as_bytes());
+    let header = reader.headers().unwrap().clone();
+    let place = |name: &str| header.iter().position(|item| item == name).unwrap();
+    let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
+    assert_eq!(rows.len(), 2);
+    let ratio: f64 = rows[0][place("ratio_to_exact")].parse().unwrap();
+    assert!(close(ratio, 1.0, 0.1), "{ratio}");
+    assert_eq!(&rows[1][place("rate_zr")], "");
+    assert_eq!(&rows[1][place("refusal_kind")], "no-maximum");
+}
+
+#[test]
+fn the_exit_status_is_three_when_every_row_is_refused() {
+    let output = any_coupling(&well("refused", &[(COUPLINGS, "[6.5]")]), &[]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(report(&output)["results"][0]["status"], "refused");
+}
+
+#[test]
+fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
+    for (name, old, new) in [
+        ("unknown-key", "x0 = 4.0", "x0 = 4.0\nbias = 1.0"),
+        ("unknown-model", "double-harmonic", "molecule"),
+        ("no-width", "x0 = 4.0", "x0 = 0.0"),
+        ("no-coupling", COUPLINGS, "[]"),
+        ("zero-coupling", COUPLINGS, "[0.0]"),
+        ("negative-beta", "[6.0]", "[-6.0]"),
+        (
+            "surface",
+            "[output]",
+            "[solver]\nsurface_position = -1.0\n[output]",
+        ),
+        ("schema", "schema_version = 1", "schema_version = 2"),
+    ] {
+        let output = any_coupling(&well(name, &[(old, new)]), &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(!output.stderr.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn the_help_and_the_report_warn_of_weak_coupling() {
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .args(["any-coupling", "--help"])
+        .output()
+        .expect("run spectral-instanton");
+    let help = String::from_utf8(output.stdout).unwrap();
+    let report = report(&any_coupling(
+        &well("warning", &[(COUPLINGS, "[1.5]")]),
+        &[],
+    ));
+    for text in [help.as_str(), report["validity"].as_str().unwrap()] {
+        assert!(
+            text.contains("weak coupling") && text.contains("far too large"),
+            "{text}"
+        );
+    }
+}

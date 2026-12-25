@@ -1,0 +1,94 @@
+#+TITLE: Any-coupling command
+#+OPTIONS: toc:nil num:nil
+
+=spectral-instanton any-coupling <config.toml>= computes the rate between two coupled states of a model with one coordinate, with the instanton of the [[file:nonadiabatic.org][generalized dividing surface]]. Every row of the report has the exact rate of the same model beside it.
+
+* Where the rate holds
+The theory goes from the golden rule at weak coupling to the Born--Oppenheimer limit at strong coupling. For the shipped example the rate is within 14 % of the exact one from a coupling of $10^{-4}$ to 6. It needs four things:
+
+- *A barrier.* The coupling lowers the barrier of the lower adiabatic surface. When hardly any is left, the row is refused. For the example this happens above a coupling of 6.1.
+- *A temperature below the crossover.* At $\beta = 3$ the rate of the example is up to 28 % too high, and above a coupling of 1.5 it is refused.
+- *A temperature that is not too low.* The wells of the model are flat behind their minima, and the theory sees harmonic wells. At $\beta = 12$ the rate of the example is 27 % too low at weak coupling, as =golden_rule_rate_zr= is.
+- *A crossing near $x = 0$.* The model of the command is symmetric, so this is always so.
+
+*At weak coupling the rate can be far too large, and the row is not refused.* With wells at $x_0 = 2.345$, $\beta = 6$ and a coupling of $10^{-4}$ the command gives 100 times the exact rate. The part that is too large comes from paths that never change the electronic state, and it does not become smaller with the coupling. =mesh_error= does not show it. Only the comparison with the exact rate does, so read =ratio_to_exact= first. For a model without an exact rate, use the [[file:golden-rule-command.org][golden-rule command]] at weak coupling.
+
+* Example
+The configuration =crates/spectral-instanton/examples/config/any-coupling-double-well.toml= is the model of Zarotiadis, Lawrence and Richardson, J. Chem. Phys. 163, 044114 (2025), doi:10.1063/5.0279454:
+
+#+begin_src toml
+schema_version = 1
+betas = [6.0]
+couplings = [0.25, 1.5, 3.0]
+
+[system]
+name = "double harmonic well at medium and strong coupling"
+
+[model]
+kind = "double-harmonic"
+x0 = 4.0
+omega = 1.0
+mass = 1.0
+hbar = 1.0
+
+[output]
+format = "json"
+#+end_src
+
+| Coupling | =rate_zr=             | =exact_rate_zr=       | =ratio_to_exact= |
+|----------+-----------------------+-----------------------+------------------|
+|     0.25 | $1.173\times 10^{-15}$ | $1.261\times 10^{-15}$ |             0.93 |
+|      1.5 | $1.184\times 10^{-13}$ | $1.278\times 10^{-13}$ |             0.93 |
+|        3 | $1.048\times 10^{-11}$ | $1.135\times 10^{-11}$ |             0.92 |
+
+* Configuration
+Unknown keys are an error. =schema_version= and =[output]= are those of the [[file:config.org][other commands]]. =[system]= has the key =name= and no other. There are no fixed units: all numbers belong to one consistent set, and the rates come out in its inverse time unit.
+
+| Key                         | Type          | Meaning                                                                                    |
+|-----------------------------+---------------+--------------------------------------------------------------------------------------------|
+| =betas=                     | list          | Inverse temperatures $1 / k_B T$, positive.                                                |
+| =couplings=                 | list          | Diabatic couplings $\Delta$, positive. The report has one row for each pair with =betas=.  |
+| =solver.surface_position=   | number        | Fixed position $x_\alpha$ of the dividing surface. The solver finds the best one without it. |
+
+** =[model]= with =kind = "double-harmonic"=
+| Key                       | Type   | Meaning                                                      |
+|---------------------------+--------+--------------------------------------------------------------|
+| =x0=                      | number | The wells are at $-x_0$ and $x_0$.                           |
+| =omega=, =mass=, =hbar=   | number | Frequency of the wells, mass and $\hbar$, each 1 by default. |
+
+The potentials are $V_0 = \frac{1}{2} m \omega^2 (x + x_0)^2$ for $x > -x_0$ and zero behind the minimum, and $V_1(x) = V_0(-x)$. The coupling is the same everywhere. The exact rates need this form, so the command has no other model.
+
+* Report
+The report has =schema_version=, =command=, =validity=, =system=, =model=, =provenance= as for the [[file:output.org][other commands]], and =results=. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused. Each rate is $k Z_R$, the rate times the partition function of the reactant.
+
+| Field                                                | Meaning                                                                                              |
+|------------------------------------------------------+------------------------------------------------------------------------------------------------------|
+| =beta=, =coupling=                                   | The row.                                                                                             |
+| =status=                                             | =ok=, or =refused= when the solver gives no rate.                                                    |
+| =rate_zr=                                            | Rate of the solver.                                                                                  |
+| =exact_rate_zr=                                      | Exact rate.                                                                                          |
+| =ratio_to_exact=                                     | The first over the second.                                                                           |
+| =mesh_error=                                         | Relative change of =rate_zr= when the elements of the path were halved. Its numerical error is about a seventh of this. |
+| =exact_error=                                        | Estimated relative error of =exact_rate_zr=.                                                         |
+| =exact_method=                                       | =scattering= or =flux-side=, see below.                                                              |
+| =scattering_rate_zr=, =flux_side_rate_zr=            | Both exact rates.                                                                                    |
+| =flux_side_plateau_error=                            | Largest relative change of the flux-side rate over its plateau.                                      |
+| =flux_side_rounding_error=                           | Certified bound of the relative rounding error of the flux-side rate, at most 0.01.                  |
+| =golden_rule_rate_zr=                                | Weak-coupling limit for harmonic wells that do not end at their minimum.                             |
+| =surface_position=                                   | $x_\alpha$.                                                                                          |
+| =nuclear_share=, =mixed_share=, =electronic_share=   | Parts of the rate from paths with two, one and no nuclear flux operators.                            |
+| =action_margin=                                      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier. Null when no such path matters. |
+| =elements_per_panel=, =potential_evaluations=        | Mesh and cost.                                                                                       |
+| =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =mesh=, =no-path=, =cancelled= and =invalid-input=. |
+| =scattering_refusal=, =flux_side_refusal=            | Null, or the same for the exact rates.                                                               |
+| =wall_seconds=                                       | Wall time of the row.                                                                                |
+
+CSV has one line for each row with these columns in this order, after =system=, =command= and =model=. The refusals are the columns =refusal_kind=, =refusal_reason=, =scattering_refusal_reason= and =flux_side_refusal_reason=. =git_sha= is last, and there is no wall time.
+
+* The exact rate
+There are two exact rates, and each fails somewhere:
+
+- The *scattering* rate has only the energies above the asymptotes. The coupling lowers the adiabatic surface below them by $D$, and the rate misses at most about $e^{\beta D} - 1$ of itself. This is an estimate for a reaction probability that falls towards low energies. It is tiny at weak coupling.
+- The *flux-side* rate has all energies. It is a sum with large cancellations, and a low rate is lost in rounding errors. Their size has a certified bound. When it is more than 1 % of the rate, there is no flux-side rate, and =flux_side_refusal= has the rate limit of the row. This limit is about $10^{-20}$ at $\beta = 6$. With $x_0 = 6$ and a coupling of $10^{-4}$ the exact rate is $2.4 \times 10^{-38}$, and only the scattering rate gives it.
+
+=exact_rate_zr= is the one with the smaller estimated error. The flux-side rate is used only when it lies between the scattering rate and the largest value that the missing energies allow. Its error is =flux_side_plateau_error= plus =flux_side_rounding_error=. When =exact_error= is large, as at low temperature and strong coupling, neither rate is certain, and =ratio_to_exact= is no test of the solver.

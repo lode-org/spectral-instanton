@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use spectral_instanton::any_coupling_workflow::{self, AnyCouplingConfig};
 use spectral_instanton::golden_workflow::{self, GoldenConfig};
 use spectral_instanton::workflow::{
     execute, write_or_print, OutputConfig, OutputFormat, WorkflowCommand, WorkflowConfig,
@@ -32,6 +33,16 @@ enum Command {
     /// All of them are of second order in the diabatic coupling. They do not hold at strong coupling, and the command does not check how
     /// strong the coupling is.
     GoldenRule(Arguments),
+    /// Rate of a one-coordinate two-state model at any coupling, beside the exact rate.
+    ///
+    /// Holds from weak to strong coupling while the lower adiabatic surface keeps a clear
+    /// barrier, for diabatic states that cross near x = 0, at a temperature that is neither
+    /// close to the crossover nor so low that the zero-point energy of the wells matters.
+    ///
+    /// Known defect: at weak coupling the solver can return a rate that is far too large,
+    /// without a refusal. Its reported error does not show this, so compare the rate with
+    /// the exact one in the same row.
+    AnyCoupling(Arguments),
 }
 
 #[derive(clap::Args)]
@@ -103,6 +114,14 @@ fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiE
     Ok(!report.every_row_refused())
 }
 
+fn run_any_coupling(arguments: Arguments) -> Result<bool, spectral_instanton::SiError> {
+    let config = AnyCouplingConfig::from_path(&arguments.config)?;
+    let (format, output) = destination(&arguments, config.output.as_ref());
+    let report = any_coupling_workflow::execute(&config);
+    any_coupling_workflow::write_or_print(&report, format, output)?;
+    Ok(report.results.iter().any(|row| row.refusal.is_none()))
+}
+
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
@@ -110,6 +129,7 @@ fn main() {
         Command::Orbit(arguments) => run(WorkflowCommand::Orbit, arguments),
         Command::Scan(arguments) => run(WorkflowCommand::Scan, arguments),
         Command::GoldenRule(arguments) => run_golden_rule(arguments),
+        Command::AnyCoupling(arguments) => run_any_coupling(arguments),
     };
     match result {
         Ok(true) => {}

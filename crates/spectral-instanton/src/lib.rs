@@ -25,6 +25,7 @@
 
 mod acc1x;
 mod action;
+mod bend;
 mod bound;
 mod outward;
 mod cartesian;
@@ -35,6 +36,7 @@ mod certified_math;
 mod climb;
 mod forcegate;
 mod index;
+mod interpolated;
 mod jet;
 mod kink_nufft;
 mod morse_index;
@@ -71,6 +73,7 @@ pub use pulse::{
     NonlinearChirpMap, PulseBasis, PulseGrid, SpectralTailJet, TruncationBar, TruncationInput,
 };
 pub use cold::cold_ln_kappa_from_orbit;
+pub use interpolated::{cold_ln_kappa_interpolated, DeterminantRoute, InterpolatedRate};
 mod counter;
 mod dct;
 mod fft;
@@ -270,6 +273,7 @@ mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
 pub mod workflow;
+pub mod any_coupling_workflow;
 pub mod golden_workflow;
 pub mod spin_boson;
 pub mod crossed_lines;
@@ -292,6 +296,7 @@ pub use acc1x::{
 };
 pub use action::{action_solver_step, choose_action_stepper, ActionStepper};
 pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
+pub use bend::{bend_integrated_rate, BendBar, BendRate, BendSettings, GaussianOrbit};
 pub use cbe::{
     cbe_hill_grid, cbe_ln_kappa, hill_grid, uniform_ln_kappa, uniform_ln_kappa_with_orbit,
     uniform_ln_kappa_refined, uniform_ln_kappa_refined_with, masses as cbe_masses, spectral_kappa,
@@ -393,7 +398,10 @@ pub use orbit::{
     INTERMEDIATE_RUNG_FACTOR,
 };
 pub use orbit_response::OrbitResponse;
-pub use pbc::{displacement, prepare_cell, ring_neighbours, shifted_pairs, ShiftedPair, VerletSkin};
+pub use pbc::{
+    box_cell, con_box, con_cell, displacement, prepare_cell, ring_neighbours, shifted_pairs,
+    ShiftedPair, VerletSkin,
+};
 pub use pes::{
     dense_hessian, cartesian_rigid_symmetry, CallbackPes, CurvatureBudget, DirectionalProduct,
     BernsteinOrbit, EnclosedProduct, FreeCartesian, Pes, PesDeriv, Phase, RigidSymmetry,

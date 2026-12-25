@@ -42,7 +42,7 @@ The default is =true= with =kind = "cbe"= and =route = "chirped"=, and =false= w
 
 The route aims at an error of =5e-5= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =1e-4= is refused.
 
-It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"= and without a =determinant= setting other than ="direct"=. An =rgpot= surface with =molecule = true= is refused: the products are differences of forces there, and the determinant accepts only Hessians that are invariant under translations to rounding. See [[file:limitations.org][limitations]] for what was tested.
+It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"= and without a =determinant= setting other than ="direct"=. For a free molecule whose products are differences of forces, as they can be through =rgpot=, the run moves the whole molecule and compares the forces, which takes 63 more gradients. The error that the differences put on the translations joins the bar. See [[file:limitations.org][limitations]] for what was tested.
 
 The rate over the soft bend is not computed with this route unless =bend_integral = true=, because the integral takes far more calls than the route saves. Without it, H + CH4 on the =cbe= surface is refused below 57.52 K.
 

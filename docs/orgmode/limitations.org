@@ -38,8 +38,7 @@ With =determinant = "interpolated"= the Hessians of the determinant are interpol
 With =route = "uniform"= the bar holds the change of =ln κ= between nested grids, the interpolation of the Hessians and the effect of the orbit's residual. This is an estimate and not a bound.
 
 - It was compared with the chirped route on H + CH4 from 300 K to 60 K, on the =proton= model from 300 K to 45 K, and on a one-atom rgpot surface at 200 K, 150 K and 100 K. The values of =ln κ= differed by less than either bar, at most by =4e-5=. No other molecule and no bent orbit was compared.
-- Each route refuses some temperatures that the other accepts. The uniform one refuses the =proton= model from 44 K down: the rounding of its determinant in double precision alone exceeds the largest bar that it accepts, =1e-4=. The chirped one refuses the =proton= model at 200 K, 49 K, 48 K and 44 K.
-- A free molecule through =rgpot= is refused, see [[file:config.org][the configuration]].
+- The uniform route refuses the =proton= model from 44 K down: the rounding of its determinant in double precision alone exceeds the largest bar that it accepts, =1e-4=. The chirped one has a rate there at 44 K.
 - =strictness = "certified"= refuses it.
 
 * What the Dirichlet-to-Neumann bar does not see

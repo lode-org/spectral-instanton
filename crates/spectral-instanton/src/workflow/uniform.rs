@@ -47,11 +47,6 @@ pub(super) fn validate(config: &WorkflowConfig) -> Result<(), SiError> {
             "route = \"uniform\" needs a proton, cbe, rgpot or potlibc surface",
         ));
     }
-    if config.system.molecule && matches!(config.pes, PesConfig::Rgpot { .. }) {
-        return Err(SiError::value(
-            "route = \"uniform\" cannot take a free molecule through rgpot: its products are differences of forces, and the determinant refuses Hessians that a translation moves by more than rounding",
-        ));
-    }
     Ok(())
 }
 

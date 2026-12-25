@@ -316,27 +316,31 @@ fn apply(
 
 /// Both the plain and the uniform rate diverge where the bend of the straight
 /// orbit softens to zero. The rate integrated over the bend replaces a plain
-/// one that lies further from it than its bar.
+/// one that lies further from it than its bar, or than [`NEIGHBOUR_TOLERANCE`]
+/// where the plain one has no bar.
 fn over_the_bend(row: &RateRecord, best: Recommendation) -> Recommendation {
     let integrated = row.bend.as_ref().map(|bend| &bend.integrated);
-    let (Formula::Plain, Some(bar), Some((ln_kappa, own))) = (
+    let (Formula::Plain, Some((ln_kappa, own))) = (
         best.formula,
-        best.bar,
         integrated.and_then(|rate| rate.ln_kappa.zip(rate.bar.total)),
     ) else {
         return best;
     };
     let gap = (ln_kappa - best.ln_kappa).abs();
-    if gap <= bar {
+    if gap <= best.bar.unwrap_or(NEIGHBOUR_TOLERANCE) {
         return best;
     }
     Recommendation {
         formula: Formula::BendIntegrated,
         ln_kappa,
-        bar: Some(bar + own),
+        bar: best.bar.map(|bar| bar + own),
         reason: format!(
             "the bend of the orbit is soft here: the plain rate lies {gap:.2} from the one \
-             integrated over the bend, more than the bar"
+             integrated over the bend{}",
+            match best.bar {
+                Some(_) => ", more than the bar".to_string(),
+                None => format!(". Nothing measures the rest of the error: {}", best.reason),
+            }
         ),
     }
 }
@@ -353,7 +357,7 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
                 .to_string(),
         });
     }
-    row.ln_kappa.map(|ln_kappa| Recommendation {
+    let plain = row.ln_kappa.map(|ln_kappa| Recommendation {
         formula: Formula::Plain,
         ln_kappa,
         bar: None,
@@ -361,7 +365,8 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
             "the uniform rate was refused, and nothing here measures the error of the plain one: \
              {reason}"
         ),
-    })
+    });
+    plain.map(|plain| over_the_bend(row, plain))
 }
 
 fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendation {
@@ -454,6 +459,11 @@ mod tests {
             (Formula::BendIntegrated, 78.0)
         );
         assert!((soft.bar.expect("bar") - 0.11).abs() < 1.0e-15);
+        let alone = |integrated| plain_alone(&row(80.0, integrated), "why").expect("rate");
+        assert_eq!(alone(79.95).formula, Formula::Plain);
+        let soft = alone(78.0);
+        assert_eq!((soft.formula, soft.bar), (Formula::BendIntegrated, None));
+        assert!(soft.reason.contains("why"), "{}", soft.reason);
         // The integral corrects the bend, not the crossover.
         let hot = over_the_bend(&row(2.0, 1.0), best(Formula::Uniform, 1.5));
         assert_eq!((hot.formula, hot.ln_kappa), (Formula::Uniform, 1.5));

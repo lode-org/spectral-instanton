@@ -114,6 +114,34 @@ jobs:
           cargo test --release --locked --no-fail-fast --features con,gpridge
           --bins --examples --test nq_max_cli --test ta_h
 
+  # No other job compiles the MPFR certificate of the determinant. `rug` builds
+  # GMP and MPFR from source, which needs m4.
+  certify:
+    name: feature certify_mpfr
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/spectral-instanton
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install LAPACK, BLAS, CMake and m4
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y liblapack-dev libopenblas-dev cmake m4
+      - name: Install Rust 1.89.0
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal --component clippy
+          rustup override set 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/spectral-instanton
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets --features certify_mpfr
+      - name: Test the certificate
+        run: >-
+          cargo test --release --locked --no-fail-fast --features certify_mpfr
+          --lib -- lobatto_cert:: mpfr_ hvp_cheb:: coupled_well
+
   lint:
     name: fmt and clippy (${{ matrix.crate }})
     runs-on: ubuntu-latest

@@ -143,7 +143,7 @@ use crate::dtn_chain::{
 };
 use crate::error::{DtnRefusal, DtnStage, SiError};
 use crate::linalg;
-use crate::outward::{add_up, div_up, mul_up, neg_ln_one_minus_up};
+use crate::outward::{add_up, div_up, mul_up, neg_ln_one_minus_up, sub_down};
 use crate::pes::Pes;
 
 /// Lowest Lobatto degree of the refinement ladder: an asymptotic start
@@ -496,8 +496,19 @@ impl Gauged {
     /// Bound of the change of `ln |det|` when the scaled matrix moves by
     /// `distance` in norm; infinite where that hides a sign.
     fn log_change(&self, distance: f64) -> f64 {
+        self.further_log_change(0.0, distance)
+    }
+
+    /// Bound of what the last `distance` of a move adds to that change, after
+    /// the matrix has moved by `before`. It is `−ln(1 − distance/(|λ| − before))`
+    /// for each eigenvalue, without the difference of two bounds.
+    fn further_log_change(&self, before: f64, distance: f64) -> f64 {
         let change = |eigenvalue: &f64| {
-            let part = div_up(distance, eigenvalue.abs());
+            let room = sub_down(eigenvalue.abs(), before);
+            if room <= 0.0 {
+                return f64::INFINITY;
+            }
+            let part = div_up(distance, room);
             if part < 1.0 {
                 neg_ln_one_minus_up(part)
             } else {
@@ -773,7 +784,7 @@ fn match_sectors(
         .sum(),
         response,
         disturbance,
-        tilt: gauged.log_change(gauged.margin + moved) - gauged.log_change(gauged.margin),
+        tilt: gauged.further_log_change(gauged.margin, moved),
         dirichlet_complement_negative: d.block.negative,
         neumann_complement_negative: n.block.negative,
         gauged_schur_negative: gauged.negative,
@@ -1222,6 +1233,20 @@ mod tests {
             assert!(bound >= exact, "{distance}: {bound:e} is below {exact:e}");
             assert!(bound <= exact * (1.0 + 1e-15), "{distance}: {bound:e}");
         }
+        // A further move by 1e-9 from 0.2, and one where 0.2 hides the sign.
+        let mut gauged = Gauged {
+            eigenvalues: vec![-1.0],
+            ..Gauged::default()
+        };
+        let bound = gauged.further_log_change(0.2, 1e-9);
+        let exact = 1.2500000007812502e-09;
+        assert!(
+            bound >= exact && bound <= exact * (1.0 + 1e-15),
+            "{bound:e}"
+        );
+        assert_eq!(gauged.further_log_change(0.2, 0.0), 0.0);
+        gauged.eigenvalues = vec![0.2];
+        assert_eq!(gauged.further_log_change(0.2, 1e-9), f64::INFINITY);
         assert_eq!(degree_remainder(0.0, 12), 0.0);
         for (gap, exact) in [
             (0.001, 0.001001001001084585),

@@ -299,22 +299,24 @@ impl ChebMinimaxInverse {
         }
         let d = 0.5 * (b + a);
         let c = 0.5 * (b - a);
-        let s = d / c;
-        // `s = 1 + 2a/(b − a)`, and the inverse target is `1 + 2/(κ − 1)`. The
+        // `d/c = 1 + 2a/(b − a)`, and the inverse target is `1 + 2/(κ − 1)`. The
         // half angle keeps a small excess over one.
-        let acosh_s = 2.0 * (a / (b - a)).sqrt().asinh();
+        let excess = a / c;
+        let acosh_s = 2.0 * (0.5 * excess).sqrt().asinh();
         let degree = (2.0 * (1.0 / (kappa - 1.0)).sqrt().asinh() / acosh_s)
             .ceil()
             .max(1.0) as usize;
         let residual_bound = 1.0 / ((degree as f64) * acosh_s).cosh();
         let mut ab = Vec::with_capacity(degree.saturating_sub(1));
-        let mut t0 = 1.0;
-        let mut t1 = s;
+        // `T_k(d/c) − 1` and its steps, all positive. The recurrence of `T_k`
+        // itself has lost the interval once `d/c` rounds to one.
+        let mut step = excess;
+        let (mut u0, mut u1) = (0.0, excess);
         for _ in 1..degree {
-            let t2 = 2.0 * s * t1 - t0;
-            ab.push((2.0 * t1 / (c * t2), t0 / t2));
-            t0 = t1;
-            t1 = t2;
+            step += 2.0 * excess * (1.0 + u1);
+            let u2 = u1 + step;
+            ab.push((2.0 * (1.0 + u1) / (c * (1.0 + u2)), (1.0 + u0) / (1.0 + u2)));
+            (u0, u1) = (u1, u2);
         }
         Ok(Self {
             a,
@@ -1210,6 +1212,19 @@ mod tests {
             (cheb.residual_bound - 0.999999999872).abs() < 1e-15,
             "{}",
             cheb.residual_bound
+        );
+    }
+
+    #[test]
+    fn cheb_minimax_coefficients_keep_an_endpoint_below_the_rounding_of_one() {
+        // `1 - cosh((n - 2) θ) / cosh(n θ)` with `cosh θ = (1 + a) / (1 - a)`.
+        let cheb = ChebMinimaxInverse::new(1.0e-17, 1.0, 1.0e11).unwrap();
+        assert_eq!(cheb.degree, 1001);
+        let (_, beta) = cheb.ab[cheb.degree - 2];
+        assert!(
+            (1.0 - beta - 7.999999999893014e-14).abs() < 3e-16,
+            "{:e}",
+            1.0 - beta
         );
     }
 

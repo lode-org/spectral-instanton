@@ -95,6 +95,6 @@ The path starts from the crossing point and the time of classical theory. A sear
 
 The distance to the exact rate is the error of the instanton itself. It is largest just above the reorganization energy, where the barrier is small and the correlation function is no Gaussian.
 
-At low temperature the path stays at the minimum for most of the time and leaves it within a small part. The command first uses two elements on each surface. When =ln_rate_error= is above 0.005 or the path is refused, it repeats the calculation with four and with eight elements on the surface with more time, and reports the first result below 0.005 or else the one with the smallest error. =newton_steps=, =gradients= and =hessians= are those of the reported path.
+At low temperature the path stays at the minimum for most of the time and leaves it within a small part. The command first uses two elements on each surface. When =ln_rate_error= is above 0.005 or the path is refused, it repeats the calculation with four and with eight elements on the surface with more time, or on both when the smaller part is above a quarter, and reports the first result below 0.005 or else the one with the smallest error. =newton_steps=, =gradients= and =hessians= are those of the reported path.
 
 A row is still refused when eight elements are too coarse. This happens for a driving force far above the reorganization energy at low temperature, such as 100 kcal/mol at 30 K. The row keeps the exact and the classical rate, and =refusal= has the reason.

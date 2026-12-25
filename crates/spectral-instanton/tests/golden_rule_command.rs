@@ -109,6 +109,18 @@ fn a_cold_bath_has_a_rate_close_to_the_exact_one() {
     }
 }
 
+/// Both times are long and not the same here.
+#[test]
+fn a_small_driving_force_gives_both_surfaces_a_fine_path() {
+    let changes = [
+        ("[300.0]", "[30.0]"),
+        ("energy_kcal_mol = 40.0", "energy_kcal_mol = 160.0"),
+        ("force_kcal_mol = 10.0", "force_kcal_mol = 1.6"),
+    ];
+    let report = report(&golden_rule(&bath("two-long", &changes), &[]));
+    assert_near_the_exact_rate(&report["results"][0], 0.01);
+}
+
 /// At 50 kcal/mol the instanton itself is 9 % above the exact rate.
 #[test]
 fn every_driving_force_has_a_rate_close_to_the_exact_one() {

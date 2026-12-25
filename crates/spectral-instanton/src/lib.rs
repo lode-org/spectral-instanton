@@ -25,6 +25,7 @@
 
 mod acc1x;
 mod action;
+mod bend;
 mod bound;
 mod outward;
 mod cartesian;
@@ -287,6 +288,7 @@ pub use acc1x::{
 };
 pub use action::{action_solver_step, choose_action_stepper, ActionStepper};
 pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
+pub use bend::{bend_integrated_rate, BendBar, BendRate, BendSettings, GaussianOrbit};
 pub use cbe::{
     cbe_hill_grid, cbe_ln_kappa, hill_grid, uniform_ln_kappa, uniform_ln_kappa_with_orbit,
     uniform_ln_kappa_refined, uniform_ln_kappa_refined_with, masses as cbe_masses, spectral_kappa,

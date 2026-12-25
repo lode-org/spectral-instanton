@@ -1,5 +1,14 @@
 # CBE 50 K determinant audit
 
+> **The value on this page is not a rate.** At 50 K the straight orbit scored
+> here has Morse index 3, not 1. It becomes unstable against a bend at
+> 57.52 K. The page checks the size of a determinant, `ln |...|`, and that
+> check stands. The bend has to be integrated for a rate: the `rate` command
+> gives `ln kappa = 88.755 ± 0.020` at 50 K, and the Gaussian value of one bent
+> orbit of index 1 is `93.290056`. See
+> [the method page](../orgmode/method.org), section "A rate integrated over
+> the bend".
+
 Stack base: `f55bd738f88d101f1524486632fe8473d9397f98`
 (tree `76889b8381db57f5f0fba69b05a4fcbf1975d288`). The fixed-grid
 measurements were made on `c3c62cd608ab0026fd832172c5d216dcdabbd978`;
@@ -10,7 +19,8 @@ These values use the pre-CODATA Boltzmann constant
 
 ## Result
 
-The certified pre-CODATA CBE value at 50 K is
+The certified pre-CODATA value of the straight orbit at 50 K, with the
+absolute value of its determinant, is
 
 ```text
 ln kappa = 91.1960117899 +/- 5.2e-8

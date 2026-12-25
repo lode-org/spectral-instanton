@@ -100,8 +100,11 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
 - The exit status is 0 when at least one temperature gave a rate, 3 when
   every temperature was refused (the report is still written), and 2 when
   the configuration could not be read or run.
-- `ln_kappa` equals `log_determinant + phase + rotation + stable_modes −
-  action`, each listed under `components`.
+- `formula` says what `ln_kappa` is. On a `gaussian` row it equals
+  `log_determinant + phase + rotation + stable_modes − action`, each listed
+  under `components`. On a `bend-integrated` row (H + CH4 below 57.52 K) it is
+  the rate integrated over the soft bend, with the Gaussian value of one bent
+  orbit beside it under `bend`. The value jumps where the formula changes.
 
 ## Documentation
 

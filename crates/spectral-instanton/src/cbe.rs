@@ -1237,7 +1237,10 @@ pub(crate) fn uniform_ln_kappa_dropping_hessians<P: Pes>(
         &hill::HillOptions::default(),
         |_, _| Ok(()),
         true,
-    )
+        IndexRule::One,
+    )?
+    .rate
+    .ok_or_else(|| SiError::runtime("the orbit has no rate"))
 }
 
 /// How often a uniform rate doubles its Hill grid when no cutoff fits below
@@ -1308,6 +1311,53 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
         hill,
         observe,
         false,
+        IndexRule::One,
+    )?
+    .rate
+    .ok_or_else(|| SiError::runtime("the orbit has no rate"))
+}
+
+/// Morse index that a uniform rate accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexRule {
+    /// Only index one, the index of a rate.
+    One,
+    /// Whatever index the orbit has. The rate is left out when it is not one.
+    Measured,
+}
+
+/// The orbit of a uniform rate, and the rate when its index is one.
+pub(crate) struct UniformOrbit {
+    pub(crate) coeff: Vec<f64>,
+    pub(crate) k_count: usize,
+    pub(crate) index: usize,
+    /// Largest vibrational frequency of the saddle.
+    pub(crate) stiffest: f64,
+    pub(crate) rate: Option<CbeLnKappa>,
+    /// Calls of the whole computation, also when `rate` is absent.
+    pub(crate) forces: u64,
+    pub(crate) hvps: u64,
+}
+
+/// Orbit continued from the saddle, whatever its index, with its Gaussian
+/// rate when the index is one. The orbit keeps the symmetry of the saddle, so
+/// below a split its index is not one.
+pub(crate) fn straight_orbit<P: Pes>(
+    pes: &mut P,
+    system: &crate::ColdSystem<'_>,
+    temperature: f64,
+) -> Result<UniformOrbit, SiError> {
+    rate_on_uniform_orbit(
+        pes,
+        system,
+        temperature,
+        0,
+        None,
+        &orbit::OrbitOptions::default(),
+        &hill::HillOptions::default(),
+        |_, _| Ok(()),
+        false,
+        IndexRule::Measured,
     )
 }
 
@@ -1322,7 +1372,8 @@ fn rate_on_uniform_orbit<P: Pes>(
     hill: &hill::HillOptions,
     observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
     drop_hessians: bool,
-) -> Result<CbeLnKappa, SiError> {
+    rule: IndexRule,
+) -> Result<UniformOrbit, SiError> {
     hill.check()?;
     if minimum_cosines > orbit::COSINE_LIMIT {
         return Err(SiError::value("requested orbit exceeds the cosine limit"));
@@ -1411,7 +1462,11 @@ fn rate_on_uniform_orbit<P: Pes>(
     let inst = if let Some((coeff, k)) = seed {
         correct(coeff, k, pes, &mut counter)?
     } else {
-        let initial = orbit::solve_orbit_with(
+        let solve = match rule {
+            IndexRule::One => orbit::solve_orbit_with,
+            IndexRule::Measured => orbit::solve_orbit_any_index,
+        };
+        let initial = solve(
             &orbit::OrbitSeed::Saddle {
                 x_ts,
                 rayleigh,
@@ -1438,10 +1493,25 @@ fn rate_on_uniform_orbit<P: Pes>(
     observe(&inst.coeff, inst.k_count)?;
     let found =
         usize::try_from(inst.index).map_err(|_| SiError::runtime("the orbit index is negative"))?;
-    if found != 1 {
+    if rule == IndexRule::One && found != 1 {
         return Err(SiError::index(1, found));
     }
-    uniform_rate_on_orbit(
+    let stiffest = spectrum
+        .iter()
+        .fold(0.0_f64, |acc, value| acc.max(*value))
+        .sqrt();
+    if found != 1 {
+        return Ok(UniformOrbit {
+            coeff: inst.coeff,
+            k_count: inst.k_count,
+            index: found,
+            stiffest,
+            rate: None,
+            forces: counter.gradient,
+            hvps: saddle_products + rayleigh_calls.hessian + counter.hessian,
+        });
+    }
+    let rate = uniform_rate_on_orbit(
         &UniformSetting {
             masses,
             x_ts,
@@ -1457,7 +1527,16 @@ fn rate_on_uniform_orbit<P: Pes>(
         counter,
         pes,
         hill,
-    )
+    )?;
+    Ok(UniformOrbit {
+        coeff: rate.coeff.clone(),
+        k_count: rate.k_count,
+        index: found,
+        stiffest,
+        forces: rate.forces,
+        hvps: rate.hvps,
+        rate: Some(rate),
+    })
 }
 
 /// A uniform rate after its saddle stage.

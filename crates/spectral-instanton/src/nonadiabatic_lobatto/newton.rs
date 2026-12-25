@@ -52,11 +52,15 @@ pub(super) trait DiscreteAction {
     fn rigid_basis(&self, z: &[f64]) -> Result<Option<Array2<f64>>, SiError>;
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct NewtonOptions {
     pub tolerance: f64,
     pub max_iterations: usize,
     /// Smallest duration of a panel as a fraction of the period.
     pub min_split: f64,
+    /// Try the whole Newton step first, whatever its length. The steps of a free molecule
+    /// stay limited.
+    pub whole_steps: bool,
     /// Label of the progress lines on standard error.
     pub trace: Option<&'static str>,
 }
@@ -367,7 +371,13 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
     let n = z.len();
     let mut gauge = action.rigid_basis(z)?;
     let free = gauge.is_some();
-    let (mut radius, largest_radius) = if free { (1.5, 8.0) } else { (4.0, 64.0) };
+    let (mut radius, largest_radius) = if free {
+        (1.5, 8.0)
+    } else if options.whole_steps {
+        (f64::MAX, f64::MAX)
+    } else {
+        (4.0, 64.0)
+    };
     let mut good_steps = 0;
     let mut samples = match start {
         Some(samples) => samples,

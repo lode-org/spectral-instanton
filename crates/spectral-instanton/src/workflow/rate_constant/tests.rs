@@ -127,6 +127,8 @@ fn leps_geometry() -> Geometry {
         coordinates_bohr: vec![0.0, 0.0, 0.0, 0.0, 0.0, r, 0.0, 0.0, 2.0 * r],
         masses_au: vec![1.007_825_03 * AMU; 9],
         cell_angstrom: [0.0; 9],
+        periodic_axes: [false; 3],
+        fixed: vec![false; 9],
     }
 }
 
@@ -204,6 +206,8 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
         coordinates_bohr: vec![a, 0.0, 0.0, -a, 0.0, 0.0, 0.0, b, 0.0, 0.0, -b, 0.0],
         masses_au: vec![4.0 * AMU; 12],
         cell_angstrom: [0.0; 9],
+        periodic_axes: [false; 3],
+        fixed: vec![false; 12],
     };
     let directory =
         std::env::temp_dir().join(format!("spectral-instanton-well-{}", std::process::id()));
@@ -266,6 +270,7 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
         strictness: config.strictness,
         kb_convention: config.kb_convention,
         pes: "test".to_string(),
+        hvp: None,
         geometry: None,
         provenance: super::super::Provenance {
             git_sha: String::new(),
@@ -275,6 +280,7 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
         },
         results: Vec::new(),
         rate_constant: None,
+        orbit_file: None,
     }
 }
 
@@ -307,6 +313,7 @@ fn run_at(
                 ..SurfaceSnapshot::default()
             }
         },
+        |_, _, _, _, _| Ok(Some(0.0)),
     );
     report
 }
@@ -341,7 +348,18 @@ fn every_returned_row_has_the_constant_of_its_own_ln_kappa() {
     ] {
         assert!(text.contains(part), "{part} is not in\n{text}");
     }
-    assert!(!text.contains("Assumed"));
+    assert!(!text.contains("Assumed") && !text.contains("formula"));
+    let mut two_formulas = report.clone();
+    two_formulas.results[1].formula = Some(super::super::RateFormula::BendIntegrated);
+    let text = super::super::render(&two_formulas, OutputFormat::Text).unwrap();
+    let endings: Vec<&str> = (text.lines().skip(3).take(3))
+        .filter_map(|line| line.split("   ").last())
+        .collect();
+    assert_eq!(
+        endings,
+        ["formula", "gaussian", "bend-integrated"],
+        "{text}"
+    );
 
     let table = super::super::render(&report, OutputFormat::Csv).unwrap();
     let mut reader = csv::Reader::from_reader(table.as_bytes());
@@ -464,6 +482,16 @@ fn a_reaction_that_is_not_defined_is_refused() {
         let found = refusal(extra, &reactants);
         assert!(found.contains(reason), "{found}");
     }
+}
+
+#[test]
+fn a_saddle_with_fixed_atoms_is_refused() {
+    let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
+    let mut geometry = leps_geometry();
+    geometry.fixed[..3].fill(true);
+    let settings = config.rate_constant.as_ref().unwrap();
+    let error = settings.validate(&config, Some(&geometry)).unwrap_err();
+    assert!(error.to_string().contains("free molecule"), "{error}");
 }
 
 #[test]

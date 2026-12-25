@@ -3,7 +3,8 @@ use std::path::Path;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
-use crate::workflow::{execute_path, render, OutputFormat, WorkflowCommand};
+use crate::workflow::{execute, render, OutputFormat, WorkflowCommand, WorkflowConfig};
+use crate::write_orbit_file;
 
 fn parse_command(value: &str) -> PyResult<WorkflowCommand> {
     match value {
@@ -32,9 +33,13 @@ fn parse_format(value: &str) -> PyResult<OutputFormat> {
 fn run(config: &str, command: &str, format: &str) -> PyResult<String> {
     let command = parse_command(command)?;
     let format = parse_format(format)?;
-    let report = execute_path(Path::new(config), command)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    render(&report, format).map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    WorkflowConfig::from_path(Path::new(config))
+        .and_then(|config| {
+            let report = execute(&config, command)?;
+            write_orbit_file(&config, command, &report)?;
+            render(&report, format)
+        })
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
 }
 
 #[pymodule]

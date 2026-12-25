@@ -27,6 +27,8 @@ spectral_instanton.run(config, command="rate", format="json") -> str
 
 Returns the report as a string, byte for byte what the command prints for the same arguments. See the [[file:output.org][output reference]].
 
+=command="orbit"= also writes the orbit file that =[output].orbit_file= names.
+
 Raises:
 
 - =ValueError= for an unknown =command= or =format=;

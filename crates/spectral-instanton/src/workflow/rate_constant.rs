@@ -198,6 +198,11 @@ impl RateConstantConfig {
                 "rate_constant needs a free molecule: set system.molecule = true",
             ));
         }
+        if geometry.has_fixed() {
+            return Err(SiError::value(
+                "rate_constant needs a free molecule, and the geometry fixes some of its atoms",
+            ));
+        }
         if !matches!(self.reactants.len(), 1 | 2) {
             return Err(SiError::value(format!(
                 "rate_constant needs one or two reactants, not {}",

@@ -21,6 +21,8 @@ The module =nonadiabatic_lobatto= solves the rate in two steps that can be used 
 | Prefactor        | =lobatto_golden_rule_prefactor=, =lobatto_golden_rule_path_rate=            | =LobattoGoldenRate=          |
 | Both in one call | =lobatto_golden_rule_rate=, =lobatto_golden_rule_surrogate_rate=            | =LobattoGoldenRate=          |
 
+The command [[file:golden-rule-command.org][=spectral-instanton golden-rule=]] runs both steps for a spin-boson model and compares the rate with the exact one.
+
 =golden::SegmentBasis::Lobatto { elements, degree }= sends =golden::golden_rule_rate= through the same solver. =SegmentBasis::Cosine= keeps the half-range sine series.
 
 ** The path
@@ -28,6 +30,12 @@ Each half is a panel from the hop to its turning point, divided into elements wi
 
 A stationary path is a saddle of the action and a maximum in $\tau$. The solver therefore reduces the norm of the gradient and not the action. The step is the Levenberg--Marquardt step (Levenberg, Q. Appl. Math. 2, 164 (1944), doi:10.1090/qam/10666; Marquardt, J. Soc. Ind. Appl. Math. 11, 431 (1963), doi:10.1137/0111030). Its damping makes it as long as the trust radius when the Newton step is longer (Moré and Sorensen, SIAM J. Sci. Stat. Comput. 4, 553 (1983), doi:10.1137/0904038). The gradient is the one of $S / \hbar$ by the coordinates and by $\tau / (\beta\hbar)$, without the rigid motions of a free molecule, so the tolerance does not depend on the units of mass, energy and time. A tolerance below the rounding error of the gradient is raised to that error, and =LobattoGoldenOrbit::tolerance= holds the value that was used. It never exceeds 0.1, which for $\tau$ is a difference of the two energies at the hop of $0.1\, k_B T$. A path that does not reach the tolerance is an error and never a rate. The path keeps the energies and gradients along it, and the masses, the period and $\hbar$ of its pair. A rate for a path that was found separately needs the same pair: each surface is evaluated at the two ends of its panel, and the path is refused when an energy differs by more than $0.01\, k_B T$ or a component of the gradient by more than 0.01 of the largest one along the path.
 
+*** The start
+The iteration needs a path that is already close. At low temperature a small change of $\tau$ moves the soft coordinates by more than the trust radius, and the iteration creeps. A search along $\tau$ therefore comes first. At a fixed $\tau$ the path is relaxed, and the slope $S'(\tau)$ is the difference of the two energies at the hop. The instanton is a maximum in $\tau$, so the slope falls through zero there. The search moves $\tau$ by a Newton step with the $S''$ below, or to the middle of the bracket of the zero when that step leaves the bracket or the steps shrink too slowly. A step below a thousandth of the time on either surface hands the path over to the iteration of all variables. A seed can have any $\tau$, also zero or $\beta\hbar$. When the search does not find a maximum, the iteration starts from the seed itself.
+
+At $\tau = \beta\hbar$ the path has no time on the product and rests at the reactant minimum. The slope there is the energy between the surfaces at this geometry, so its sign tells the normal from the inverted regime, where the time on the product is negative. When this energy is zero there is no barrier, and the instanton is this path. The coordinates of a panel without a length are singular, but the rate is not. =min_split= is the smallest time on either surface, $10^{-8}\, \beta\hbar$ by default. When the zero of the slope is closer to $\beta\hbar$ than that, the path at =min_split= is taken. =LobattoGoldenOrbit::tolerance= is then the gradient that such a path can have, and the action differs from its maximum by less than $2 \lvert S'' \rvert$ times the square of =min_split= $\beta\hbar$. The same holds at $\tau = 0$ for the product.
+
+*** The converged path
 Convergence shows that the path is stationary on its elements, and no more. Whether the elements are fine enough, whether the path is stable at fixed $\tau$ and whether the action has a maximum in $\tau$ is checked with the prefactor, so a path from =lobatto_golden_rule_orbit= can still be refused there. When there are several stationary paths, the start decides which one is found. Only =lobatto_golden_rule_broken_orbit= looks for another one, beside a path that is unstable at fixed $\tau$.
 
 The second derivative of the action in time along relaxed paths follows from the Hessian by a Schur complement,
@@ -118,6 +126,8 @@ The module =nonadiabatic_generalized= gives the rate between two coupled diabati
 | =exact_two_channel_flux_side_rate=                                     | The same with the energies below the asymptotes              |
 | =golden_rule_analytic_rate_zr=, =marcus_rate_zr=, =eyring_tst_rate_zr= | The limits of this model                                     |
 
+The command [[file:any-coupling-command.org][=spectral-instanton any-coupling=]] runs the first function for the model of the reference and prints the exact rate beside it.
+
 ** The rate
 The flux through the dividing surface has two parts. The nuclear part is the flux of state 0 at $x = x_\alpha$ and of state 1 at $x = -x_\alpha$. The electronic part is the transition between the states inside $[-x_\alpha, x_\alpha]$. Two flux operators divide the ring of the imaginary time $\beta\hbar$ into $\tau$ on the reactant side and $\beta\hbar - \tau$ on the product side. A projection in the middle of each part keeps the path on its side of the surface. The action of the ring is
 \[
@@ -131,6 +141,8 @@ k Z_R = \sum_{\text{pairs}} \left( \frac{2\pi\hbar}{-S''} \right)^{1/2} c(0) .
 The vertices of the projections and of an electronic flux move only inside their bounds, and the Gaussian integral over the fluctuations in $c(0)$ and in $S''$ ends there. All other nodes are integrated in closed form. A nested quadrature covers the bounded vertices, of which there are at most four.
 
 Two nuclear flux operators on one state also have a path that never leaves this state. The projection on the other well holds it on the dividing surface. Its time integral vanishes, so it counts in $c(0)$ and has no rate. At weak coupling this path is the largest part of $c(0)$ when the surface is close to the crossing of the states, which moves the best surface away from the crossing.
+
+The branches with these two flux operators and a maximum in $\tau$ have the same amplitude that never changes the state as a part of theirs. It does not become smaller with the coupling, while the rate falls with $\Delta^2$. It is counted once, on the path that stays on this state, and the other branches have only the rest. At weak coupling the rest is lost in the rounding error of the amplitude. It is then taken from a larger coupling, as it is proportional to $\Delta^2$.
 
 ** The mesh
 The electronic part of an element is the time-ordered exponential of the potential matrix that is interpolated between its nodes. A commutator-free Magnus product of fourth order gives it (Blanes and Moan, Appl. Numer. Math. 56, 1519 (2006), doi:10.1016/j.apnum.2005.11.004). Elements of degree 1 are the primitive ring polymer.
@@ -152,14 +164,14 @@ The search starts from eleven positions between zero and $0.92\,X$ and refines t
 | =residual=           | Largest distance of a path from its stationary point, in standard deviations of its fluctuations             |
 | =mesh_error=         | Relative change of the rate when the elements were halved                                                    |
 | =neglected_fraction= | Share of $c(0)$ of the paths without a rate                                                                  |
-| =unknown_fraction=   | The part of this share whose contribution to the rate is unknown                                             |
+| =unknown_fraction=   | Share of $c(0)$ of the paths with an unknown part of the rate, among the paths that change the state         |
 | =action_margin=      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier |
 | =paths=, =refused=   | All contributions, and the branches without a value with the reason                                          |
 
 ** When there is no rate
 The answer is a =GeneralizedNaRefusal= with the reason.
 
-- =NoMaximum= names the pairs of flux operators whose action has no maximum in $\tau$ clear of the top of the barrier, when they are more than 1 % of $c(0)$. This happens where the coupling leaves hardly a barrier. The path of a pair then shrinks to the path at rest on the top, and the expansion also counts paths on the other side. A margin below $1.6\,\hbar$ is refused. For the model of the reference this begins at $\Delta = 6.1$ for $\beta = 6$, at 4.7 for $\beta = 5$ and at 1.5 for $\beta = 3$.
+- =NoMaximum= names the pairs of flux operators whose action has no maximum in $\tau$ clear of the top of the barrier, when they are more than 1 % of the $c(0)$ of all paths that change the state. This happens where the coupling leaves hardly a barrier. The path of a pair then shrinks to the path at rest on the top, and the expansion also counts paths on the other side. A margin below $1.6\,\hbar$ is refused. For the model of the reference this begins at $\Delta = 6.1$ for $\beta = 6$, at 4.7 for $\beta = 5$ and at 1.5 for $\beta = 3$.
 - =Mesh= says that 64 elements per panel do not resolve the rate, which happens at low temperature.
 - =NoRate=, =Cancelled= and =Invalid= are a surface without any path, contributions that cancel, and input outside its range.
 
@@ -177,9 +189,11 @@ The table has the ratio to the exact rate with all energies for the model of the
 | 5.5       |          0 |         1.04 |             2.3 |
 | 6         |       0.04 |         1.13 |             1.7 |
 
-At $\beta = 3$ the rate is 13 to 14 % above the exact rate for couplings between 0.25 and 1.5.
+At $\beta = 3$ the rate is 9 % above the exact rate at $\Delta = 0.25$, and 14 % at 1 and 1.5.
 
-The two exact rates differ at strong coupling. =exact_two_channel_scattering_rate= has only the energies above the asymptotes. The coupling lowers the adiabatic surface behind the wells, and there are bound states below the asymptotes. =exact_two_channel_flux_side_rate= has them too. It is the plateau of the flux-side correlation function (Miller, Schwartz and Tromp, J. Chem. Phys. 79, 4889 (1983), doi:10.1063/1.445581) between hard walls. The energies below the asymptotes are 2 % of the exact rate at $\Delta = 3$, 10 % at 5 and 17 % at 6, and hardly any at $\beta = 3$. The result has the largest change over the plateau as =plateau_error=. This is 0.2 % at weak coupling, 0.7 % at $\Delta = 3$ and 2.3 % at 6, where the bound states tunnel back and forth.
+Close to the crossover temperature the rate is too large by more. With wells at $x_0 = 1.8$, $\beta = 5$ and $\Delta = 10^{-4}$ it is 1.36 times the exact rate, at a margin of 1.6, and at $\beta = 5.5$ it is 1.01 times the exact rate. The [[file:any-coupling-command.org][page of the command]] has a table for other distances of the wells.
+
+The two exact rates differ at strong coupling. =exact_two_channel_scattering_rate= has only the energies above the asymptotes. The coupling lowers the adiabatic surface behind the wells, and there are bound states below the asymptotes. =exact_two_channel_flux_side_rate= has them too. It is the plateau of the flux-side correlation function (Miller, Schwartz and Tromp, J. Chem. Phys. 79, 4889 (1983), doi:10.1063/1.445581) between hard walls. The energies below the asymptotes are 2 % of the exact rate at $\Delta = 3$, 10 % at 5 and 17 % at 6, and hardly any at $\beta = 3$. The result has the largest change over the plateau as =plateau_error=. This is 0.2 % at weak coupling, 0.7 % at $\Delta = 3$ and 2.3 % at 6, where the bound states tunnel back and forth. The correlation function is quadratic in the small flux through the barrier, so its rounding error does not fall with the rate. The result has a certified bound of it as =rounding_error=, and a rate with a bound above 1 % is refused. At $x_0 = 4$ and $\beta = 6$ this happens below a coupling of about $10^{-3}$, where the rate is $10^{-20}$. The scattering rate has no such limit and is the exact reference there.
 
 The surface has one parameter, so the diabatic states have to cross near $x = 0$. The reference describes a second parameter for a crossing elsewhere, which the module does not have.
 

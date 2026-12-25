@@ -4,7 +4,7 @@
 use std::fmt::Write;
 
 use super::rate_constant::{RateConstant, SpeciesSummary};
-use super::{row_is_refused, RateRecord, WorkflowReport};
+use super::{row_is_refused, RateFormula, RateRecord, WorkflowReport};
 
 pub(super) fn render(report: &WorkflowReport) -> String {
     let mut out = String::new();
@@ -26,6 +26,13 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         table[0].push(format!("harmonic TST k ({unit})"));
         table[0].push(format!("instanton k ({unit})"));
     }
+    // The rates of two formulas do not belong on one curve.
+    let formulas = (report.results.iter())
+        .filter_map(|row| row.formula)
+        .any(|formula| formula != RateFormula::Gaussian);
+    if formulas {
+        table[0].push("formula".to_string());
+    }
     let mut refusals = Vec::new();
     for row in &report.results {
         let mut cells = vec![row.temperature_k.to_string()];
@@ -44,6 +51,10 @@ pub(super) fn render(report: &WorkflowReport) -> String {
             let k = row.rate_constant.as_ref();
             cells.push(k.map_or("-".to_string(), |k| constant(&k.harmonic_tst)));
             cells.push(k.map_or("-".to_string(), |k| constant(&k.instanton)));
+        }
+        if formulas {
+            let formula = returned(row).and(row.formula);
+            cells.push(formula.map_or("-", RateFormula::name).to_string());
         }
         table.push(cells);
     }

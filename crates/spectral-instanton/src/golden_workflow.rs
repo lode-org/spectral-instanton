@@ -1,0 +1,369 @@
+//! The `golden-rule` command: rates of a two-state model at weak coupling.
+//!
+//! The rate is of second order in the diabatic coupling, so it holds for weak
+//! coupling only. Nothing here says how weak the coupling of a system has to be, and
+//! a rate at a strong coupling is wrong without a refusal. Every row has the instanton
+//! rate of [`crate::nonadiabatic_lobatto`] next to the exact golden-rule rate of the
+//! same model, both over the classical rate of Marcus theory.
+
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+use rgsafemath_core::{exp_certified, ln_certified};
+use serde::{Deserialize, Serialize};
+
+use crate::dft::AU_TIME_S;
+use crate::error::SiError;
+use crate::nonadiabatic_lobatto::{lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenRate};
+use crate::spin_boson::{SpinBoson, APPROXIMATE_RETURN};
+use crate::units::KB_HARTREE;
+use crate::workflow::{
+    optional, provenance, refusal_kind, resolve_path, write_text, OutputConfig, OutputFormat,
+    Provenance, Refusal,
+};
+
+/// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.
+const KCAL_MOL: f64 = 1.0 / 627.509_474_063_1;
+/// Hartree per inverse centimetre, CODATA 2018.
+const INVERSE_CM: f64 = 4.556_335_252_912e-6;
+
+/// Statement of the range of the method that every report carries.
+const VALIDITY: &str = "weak coupling only: the rate is of second order in the coupling";
+
+fn schema_version() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoldenConfig {
+    #[serde(default = "schema_version")]
+    pub schema_version: u32,
+    pub system: GoldenSystem,
+    pub model: ModelConfig,
+    pub temperatures: Vec<f64>,
+    #[serde(default)]
+    pub output: Option<OutputConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoldenSystem {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ModelConfig {
+    /// Two harmonic states in a bath with the Debye spectral density.
+    SpinBoson {
+        modes: usize,
+        reorganization_energy_kcal_mol: f64,
+        driving_force_kcal_mol: f64,
+        cutoff_cm1: f64,
+        coupling_cm1: f64,
+    },
+}
+
+impl ModelConfig {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::SpinBoson { .. } => "spin-boson",
+        }
+    }
+
+    /// The model and its coupling in atomic units.
+    fn build(&self) -> Result<(SpinBoson, f64), SiError> {
+        let Self::SpinBoson {
+            modes,
+            reorganization_energy_kcal_mol,
+            driving_force_kcal_mol,
+            cutoff_cm1,
+            coupling_cm1,
+        } = *self;
+        let coupling = coupling_cm1 * INVERSE_CM;
+        if !coupling.is_finite() || coupling == 0.0 {
+            return Err(SiError::value(
+                "model.coupling_cm1 has to be finite and not zero",
+            ));
+        }
+        let model = SpinBoson::debye(
+            modes,
+            reorganization_energy_kcal_mol * KCAL_MOL,
+            cutoff_cm1 * INVERSE_CM,
+            driving_force_kcal_mol * KCAL_MOL,
+        )?;
+        Ok((model, coupling))
+    }
+}
+
+impl GoldenConfig {
+    pub fn from_path(path: &Path) -> Result<Self, SiError> {
+        let text = fs::read_to_string(path)
+            .map_err(|error| SiError::runtime(format!("read {}: {error}", path.display())))?;
+        let mut config: Self = toml::from_str(&text)
+            .map_err(|error| SiError::value(format!("TOML {}: {error}", path.display())))?;
+        if config.schema_version != 1 {
+            return Err(SiError::value(format!(
+                "unsupported config schema {}; expected 1",
+                config.schema_version
+            )));
+        }
+        let positive = |value: &f64| value.is_finite() && *value > 0.0;
+        if config.temperatures.is_empty() || !config.temperatures.iter().all(positive) {
+            return Err(SiError::value(
+                "temperatures must contain positive finite kelvin values",
+            ));
+        }
+        config.model.build()?;
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        if let Some(path) = config
+            .output
+            .as_mut()
+            .and_then(|output| output.path.as_mut())
+        {
+            if path != Path::new("-") {
+                resolve_path(base, path);
+            }
+        }
+        Ok(config)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GoldenReport {
+    pub schema_version: u32,
+    pub command: &'static str,
+    pub validity: &'static str,
+    pub system: String,
+    pub model: &'static str,
+    pub modes: usize,
+    pub provenance: Provenance,
+    pub results: Vec<GoldenRecord>,
+}
+
+/// One temperature. The numbers of the instanton are absent from a refused row; those
+/// of the exact and of the classical rate stay.
+#[derive(Clone, Debug, Serialize)]
+pub struct GoldenRecord {
+    pub temperature_k: f64,
+    /// `ok`, `approximate` for a rate that depends on where the time integral ends, or
+    /// `refused`.
+    pub status: &'static str,
+    /// [`SpinBoson::correlation_return`].
+    pub correlation_return: Option<f64>,
+    pub ratio_to_classical: Option<f64>,
+    pub exact_ratio_to_classical: Option<f64>,
+    pub rate_per_s: Option<f64>,
+    pub exact_rate_per_s: Option<f64>,
+    pub classical_rate_per_s: f64,
+    /// `ln k` with `k` in inverse seconds.
+    pub ln_rate: Option<f64>,
+    /// Estimated error of `ln_rate` as a solution of the instanton equations. The
+    /// distance of the instanton from the exact rate is not part of it.
+    pub ln_rate_error: Option<f64>,
+    /// `S / hbar`.
+    pub action: Option<f64>,
+    /// Share of `beta hbar` that the path spends on the product.
+    pub product_time_fraction: Option<f64>,
+    pub newton_steps: Option<usize>,
+    pub gradients: Option<usize>,
+    pub hessians: Option<usize>,
+    pub refusal: Option<Refusal>,
+    pub exact_refusal: Option<Refusal>,
+    pub wall_seconds: f64,
+}
+
+/// Error of `ln k` that needs no finer path. The instanton itself is not better than one
+/// per cent.
+const FINE_ENOUGH: f64 = 5e-3;
+/// Elements of a long panel, from the first path to the finest.
+const ELEMENTS: [usize; 3] = [2, 4, 8];
+/// Part of the thermal time from which a panel is long. Both are for a small driving force.
+const LONG_PANEL: f64 = 0.25;
+
+/// Rate of the coarsest path with an error below [`FINE_ENOUGH`], or else the one with the
+/// smallest error. The stiff modes decay within a small part of a long panel at low
+/// temperature, and a coarse path does not resolve this.
+fn instanton(model: &SpinBoson, beta: f64, coupling: f64) -> Result<LobattoGoldenRate, SiError> {
+    let seed = model.crossing_seed(beta);
+    let coarse = LobattoGoldenOptions::default();
+    let error = |rate: &LobattoGoldenRate| rate.error.total().unwrap_or(f64::INFINITY);
+    let mut best: Option<Result<LobattoGoldenRate, SiError>> = None;
+    let mut tau = seed.tau;
+    for elements in ELEMENTS {
+        let long = |time: f64| time >= LONG_PANEL * beta;
+        let on = |time: f64, few: usize| if long(time) { elements } else { few };
+        let options = LobattoGoldenOptions {
+            elements_reactant: on(tau, coarse.elements_reactant),
+            elements_product: on(beta - tau, coarse.elements_product),
+            ..coarse.clone()
+        };
+        let found = lobatto_golden_rule_rate(&mut model.pair(beta, coupling)?, &seed, &options);
+        if found.as_ref().is_ok_and(|rate| error(rate) <= FINE_ENOUGH) {
+            return found;
+        }
+        if let Ok(rate) = &found {
+            tau = rate.orbit.tau();
+        }
+        let better = match (&best, &found) {
+            (Some(Ok(best)), Ok(found)) => error(found) < error(best),
+            (Some(Ok(_)), Err(_)) => false,
+            _ => true,
+        };
+        if better {
+            best = Some(found);
+        }
+    }
+    best.unwrap_or_else(|| Err(SiError::value("the instanton path has no elements")))
+}
+
+fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
+    let started = Instant::now();
+    let beta = 1.0 / (KB_HARTREE * temperature);
+    let classical = model.log_marcus_rate(beta, coupling);
+    let per_second = ln_certified(AU_TIME_S);
+    let returned = model.correlation_return(beta).ok();
+    let has_rate = model.require_rate(beta);
+    let damped = has_rate.is_ok();
+    let instanton = has_rate.and_then(|_| instanton(model, beta, coupling));
+    let exact = model.exact_rate(beta, coupling);
+    let refusal = |error: &SiError| Refusal {
+        kind: if damped {
+            refusal_kind(error)
+        } else {
+            "no-rate"
+        }
+        .to_string(),
+        reason: error.to_string(),
+    };
+    let log_rate = instanton.as_ref().ok().map(|rate| rate.log_rate);
+    let exact_log_rate = exact.as_ref().ok().map(|rate| rate.log_rate);
+    let ratio = |value: f64| exp_certified(value - classical);
+    let rate = |value: f64| exp_certified(value - per_second);
+    let solved = instanton.as_ref().ok();
+    GoldenRecord {
+        temperature_k: temperature,
+        status: match solved {
+            None => "refused",
+            Some(_) if returned.is_some_and(|share| share < APPROXIMATE_RETURN) => "ok",
+            Some(_) => "approximate",
+        },
+        correlation_return: returned,
+        ratio_to_classical: log_rate.map(ratio),
+        exact_ratio_to_classical: exact_log_rate.map(ratio),
+        rate_per_s: log_rate.map(rate),
+        exact_rate_per_s: exact_log_rate.map(rate),
+        classical_rate_per_s: rate(classical),
+        ln_rate: log_rate.map(|value| value - per_second),
+        ln_rate_error: solved.and_then(|rate| rate.error.total()),
+        action: solved.map(|rate| rate.orbit.action()),
+        product_time_fraction: solved.map(|rate| 1.0 - rate.orbit.tau() / beta),
+        newton_steps: solved.map(|rate| rate.orbit.iterations()),
+        gradients: solved.map(|rate| rate.calls.gradients),
+        hessians: solved.map(|rate| rate.calls.hessians),
+        refusal: instanton.as_ref().err().map(refusal),
+        exact_refusal: exact.as_ref().err().map(refusal),
+        wall_seconds: started.elapsed().as_secs_f64(),
+    }
+}
+
+pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
+    let (model, coupling) = config.model.build()?;
+    let results = config.temperatures.iter();
+    Ok(GoldenReport {
+        schema_version: 1,
+        command: "golden-rule",
+        validity: VALIDITY,
+        system: config.system.name.clone(),
+        model: config.model.kind(),
+        modes: model.modes(),
+        provenance: provenance(),
+        results: results
+            .map(|temperature| row(&model, *temperature, coupling))
+            .collect(),
+    })
+}
+
+const CSV_COLUMNS: [&str; 23] = [
+    "system",
+    "command",
+    "model",
+    "modes",
+    "temperature_k",
+    "status",
+    "correlation_return",
+    "ratio_to_classical",
+    "exact_ratio_to_classical",
+    "rate_per_s",
+    "exact_rate_per_s",
+    "classical_rate_per_s",
+    "ln_rate",
+    "ln_rate_error",
+    "action",
+    "product_time_fraction",
+    "newton_steps",
+    "gradients",
+    "hessians",
+    "refusal_kind",
+    "refusal_reason",
+    "exact_refusal_reason",
+    "git_sha",
+];
+
+fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
+    let failed = |error: csv::Error| SiError::runtime(format!("serialize CSV: {error}"));
+    let count = |value: Option<usize>| value.map(|n| n.to_string()).unwrap_or_default();
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    writer.write_record(CSV_COLUMNS).map_err(failed)?;
+    for row in &report.results {
+        let refusal = row.refusal.as_ref();
+        let exact = row.exact_refusal.as_ref();
+        let cells: [String; CSV_COLUMNS.len()] = [
+            report.system.clone(),
+            report.command.to_string(),
+            report.model.to_string(),
+            report.modes.to_string(),
+            row.temperature_k.to_string(),
+            row.status.to_string(),
+            optional(row.correlation_return),
+            optional(row.ratio_to_classical),
+            optional(row.exact_ratio_to_classical),
+            optional(row.rate_per_s),
+            optional(row.exact_rate_per_s),
+            optional(Some(row.classical_rate_per_s)),
+            optional(row.ln_rate),
+            optional(row.ln_rate_error),
+            optional(row.action),
+            optional(row.product_time_fraction),
+            count(row.newton_steps),
+            count(row.gradients),
+            count(row.hessians),
+            refusal.map(|item| item.kind.clone()).unwrap_or_default(),
+            refusal.map(|item| item.reason.clone()).unwrap_or_default(),
+            exact.map(|item| item.reason.clone()).unwrap_or_default(),
+            report.provenance.git_sha.clone(),
+        ];
+        writer.write_record(&cells).map_err(failed)?;
+    }
+    let bytes = writer
+        .into_inner()
+        .map_err(|error| SiError::runtime(format!("finish CSV: {error}")))?;
+    String::from_utf8(bytes).map_err(|error| SiError::runtime(format!("CSV UTF-8: {error}")))
+}
+
+/// Write the report to `path`, or to standard output without one.
+pub fn write_or_print(
+    report: &GoldenReport,
+    format: OutputFormat,
+    path: Option<&Path>,
+) -> Result<(), SiError> {
+    let text = match format.without_text()? {
+        OutputFormat::Json => serde_json::to_string_pretty(report)
+            .map(|text| text + "\n")
+            .map_err(|error| SiError::runtime(format!("serialize JSON: {error}")))?,
+        OutputFormat::Csv | OutputFormat::Text => render_csv(report)?,
+    };
+    write_text(&text, path)
+}

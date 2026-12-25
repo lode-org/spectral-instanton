@@ -96,19 +96,34 @@ fn one_file_cannot_hold_the_report_and_the_orbit() {
 fn a_link_to_the_new_report_does_not_replace_it() {
     let directory = temporary_directory("spectral-instanton-new-report");
     std::os::unix::fs::symlink("report.json", directory.join("orbit.con")).expect("link");
-    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
-        .current_dir(&directory)
-        .arg("orbit")
-        .arg(manifest().join("examples/config/h-ch4-cbe.toml"))
-        .args(["--output", "report.json", "--orbit-file", "orbit.con"])
-        .output()
-        .expect("run spectral-instanton");
+    let shipped = manifest().join("examples/config");
+    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml"))
+        .expect("read config")
+        .replace("\"../", &format!("\"{}/../", shipped.display()));
+    let run = |temperature: &str| {
+        let _ = std::fs::remove_file(directory.join("report.json"));
+        std::fs::write(
+            directory.join("cbe.toml"),
+            text.replace("[300.0]", &format!("[{temperature}]")),
+        )
+        .expect("write config");
+        Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .current_dir(&directory)
+            .args(["orbit", "cbe.toml"])
+            .args(["--output", "report.json", "--orbit-file", "orbit.con"])
+            .output()
+            .expect("run spectral-instanton")
+    };
+    let output = run("300.0");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("different paths"), "{stderr}");
     let report = std::fs::read(directory.join("report.json")).expect("report");
     let report: serde_json::Value = serde_json::from_slice(&report).expect("JSON");
     assert_eq!(report["results"][0]["status"], "ok");
+
+    // Above the crossover there is no orbit to write, so only the refusal counts.
+    assert_eq!(run("2000.0").status.code(), Some(3));
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 

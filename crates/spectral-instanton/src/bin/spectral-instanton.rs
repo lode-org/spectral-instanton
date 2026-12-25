@@ -147,10 +147,13 @@ fn run(
     different_files()?;
     let report = execute(&config, command)?;
     write_or_print(&report, format, output)?;
-    // A link to a file that did not exist before the report was written shows only now.
-    different_files()?;
-    spectral_instanton::write_orbit_file(&config, command, &report)?;
-    Ok(report.results.iter().any(|row| row.refusal.is_none()))
+    let accepted = report.results.iter().any(|row| row.refusal.is_none());
+    if accepted {
+        // A link to a file that did not exist before the report was written shows only now.
+        different_files()?;
+        spectral_instanton::write_orbit_file(&config, command, &report)?;
+    }
+    Ok(accepted)
 }
 
 fn main() {

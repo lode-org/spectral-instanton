@@ -11,12 +11,16 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =schema_version= | integer                          | =1=            | Must be =1=.                                                                |
 | =temperatures=   | array of numbers                 | required       | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
 | =strictness=     | ="production"= or ="certified"=  | ="production"= | ="certified"= tightens the orbit and determinant checks.                    |
+| =uniform=        | boolean                          | =true=         | Give the rate that holds through the crossover temperature. See below.      |
 | =kb_convention=  | ="codata2018"= or ="pre_codata"= | ="codata2018"= | Which Boltzmann constant turns a temperature into =β=. See below.           |
 | =[system]=       | table                            | required       | What is being computed.                                                     |
 | =[pes]=          | table                            | required       | The potential energy surface.                                               |
 | =[output]=       | table                            | none           | Default output format and path.                                             |
 
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
+
+** =uniform=
+With =true= the =rate= and =scan= commands print a second rate beside the plain one of the single orbit. It holds just below, at and above the crossover temperature, and the report says which of the two to use. A temperature at least 6 % in =β= below the crossover costs 32 more gradients and 32 more products. The =eckart= surface solves the orbit a second time instead. Every other temperature is read from four orbits below the crossover, which are solved once per run. On H + CH4 they took 3922 gradients and 30688 products. Set =uniform = false= to leave this out when a surface is expensive. The plain rate does not change.
 
 ** =kb_convention=
 ="codata2018"= uses =k_B = 3.1668115634556e-6= Hartree per kelvin. ="pre_codata"= uses =3.1668152e-6=, the constant behind the published proton and H + CH4 reference values. With ="pre_codata"= the orbit is solved at the =β= the older constant gives, and the row still reports the nominal temperature you wrote.

@@ -43,7 +43,8 @@ report = json.loads(
 )
 for row in report["results"]:
     if row["status"] == "ok":
-        print(row["temperature_k"], row["ln_kappa"], row["stopping_bar"]["total"])
+        best = row["recommended"]
+        print(row["temperature_k"], best["ln_kappa"], best["bar"], best["formula"])
     else:
         print(row["temperature_k"], "refused:", row["refusal"]["reason"])
 #+end_src

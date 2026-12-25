@@ -62,6 +62,17 @@ standard error. The first command prints this report on standard output
 ```json
 {
   "command": "rate",
+  "crossover": {
+    "evaluations": {
+      "forces": 0,
+      "hvps": 1
+    },
+    "failed_orbits": [],
+    "orbits_at": [],
+    "refusal": null,
+    "temperature_k": 300.0,
+    "wall_seconds": 0.164866957
+  },
   "geometry": null,
   "kb_convention": "codata2018",
   "pes": "eckart",
@@ -98,6 +109,13 @@ standard error. The first command prints this report on standard output
         "residual_norm": null,
         "rungs": 5
       },
+      "plain_refusal": null,
+      "recommended": {
+        "bar": 0.4134683012818469,
+        "formula": "plain",
+        "ln_kappa": 8.161391858098671,
+        "reason": "far below the crossover temperature the two are the same rate: they differ by 2.2e-3, less than a tenth of the bar"
+      },
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
@@ -108,6 +126,22 @@ standard error. The first command prints this report on standard output
         "total": 7.971868157674145e-8
       },
       "temperature_k": 150.0,
+      "uniform": {
+        "bar": {
+          "continuation": 0.0,
+          "next_order": 0.41123351679940234,
+          "numerical": 8.018946192597123e-8,
+          "orbits": 0.0,
+          "total": 0.41123359698886425
+        },
+        "evaluations": {
+          "forces": 1425,
+          "hvps": 3901
+        },
+        "ln_kappa": 8.159157153805689,
+        "refusal": null,
+        "temperature_ratio": 0.5
+      },
       "wall_seconds": 0.008939645
     },
     {
@@ -136,6 +170,13 @@ standard error. The first command prints this report on standard output
         "residual_norm": null,
         "rungs": 5
       },
+      "plain_refusal": null,
+      "recommended": {
+        "bar": 0.4112468547017719,
+        "formula": "plain",
+        "ln_kappa": 17.958659304044595,
+        "reason": "far below the crossover temperature the two are the same rate: they differ by 1.2e-5, less than a tenth of the bar"
+      },
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
@@ -146,6 +187,22 @@ standard error. The first command prints this report on standard output
         "total": 5.618199977330082e-8
       },
       "temperature_k": 100.0,
+      "uniform": {
+        "bar": {
+          "continuation": 0.0,
+          "next_order": 0.4112346638035841,
+          "numerical": 5.80285597359804e-8,
+          "orbits": 0.0,
+          "total": 0.4112347218321438
+        },
+        "evaluations": {
+          "forces": 2463,
+          "hvps": 7941
+        },
+        "ln_kappa": 17.958647171174967,
+        "refusal": null,
+        "temperature_ratio": 0.3333333333333333
+      },
       "wall_seconds": 0.053681265
     }
   ],

@@ -266,6 +266,7 @@ mod twoloop;
 #[cfg(feature = "thimble")]
 mod thimble;
 mod uniform_crossover;
+mod uniform_rate;
 mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
@@ -405,6 +406,7 @@ pub use quantum_rate::{
     AsymmetricEckart, ColdEckartRate, Eckart, ErrorFunctionTruncation, ExactQuantumRate,
     ShootingRate,
 };
+pub use uniform_rate::{CrossoverBar, CrossoverFamily, CrossoverRate, OwnOrbit};
 pub use uniform_crossover::{opening_from_jet, CrossoverRow, EckartFamily, UniformRefusal};
 pub use resurgence::{
     median_borel_pade, BorelBracket, BorelEnclosure, Bracket, Convergent, Enclosure, Hypothesis,

@@ -24,7 +24,7 @@
 
 use crate::cbe::saddle_modes;
 use crate::chirp::ChirpMap;
-use crate::cold::{cold_path, ColdPath, ColdSystem};
+use crate::cold::{cold_path, ColdSystem};
 use crate::error::SiError;
 use crate::golden::gauss_legendre;
 use crate::log_domain::softplus;
@@ -141,9 +141,9 @@ pub struct DunhamFactor {
     pub w0_consistency: f64,
 }
 
-struct Moments {
+pub(crate) struct Moments {
     f: f64,
-    h: f64,
+    pub h: f64,
     spread: f64,
 }
 
@@ -156,23 +156,21 @@ fn finite(value: f64, what: &str) -> Result<f64, SiError> {
 }
 
 /// `∮ V_s² dτ` and `∮ V_ss dτ` on Gauss–Legendre nodes in the chirp phase.
-fn orbit_moments<P: Pes>(
+pub(crate) fn orbit_moments<P: Pes>(
     pes: &mut P,
     masses: &[f64],
-    rate: &ColdPath,
+    (coeff, k_count, map): (&[f64], usize, ChirpMap),
     beta: f64,
     e_ts: f64,
     nodes: usize,
     hvps: &mut u64,
 ) -> Result<Moments, SiError> {
     let d = masses.len();
-    let k_count = rate.k_count;
-    if d == 0 || k_count == 0 || rate.coeff.len() != k_count * d {
+    if d == 0 || k_count == 0 || coeff.len() != k_count * d {
         return Err(SiError::value(
             "cold orbit coefficients do not match the masses",
         ));
     }
-    let map = ChirpMap::new(rate.theta_star, rate.sigma)?;
     let quad = gauss_legendre(nodes)?;
     let omega = 2.0 * PI / beta;
     let root: Vec<f64> = masses.iter().map(|m| m.sqrt()).collect();
@@ -190,7 +188,7 @@ fn orbit_moments<P: Pes>(
             let kf = k as f64;
             let (s, c) = (kf * phi).sin_cos();
             for a in 0..d {
-                let ck = rate.coeff[k * d + a];
+                let ck = coeff[k * d + a];
                 xs[i * d + a] += ck * c;
                 qd[i * d + a] -= kf * ck * s;
                 qdd[i * d + a] -= kf * kf * ck * c;
@@ -334,11 +332,12 @@ pub fn dunham_family<P: Pes>(
         };
         forces += rate.forces;
         hvps += rate.hvps;
+        let map = ChirpMap::new(rate.theta_star, rate.sigma)?;
         let nodes = 2 * rate.k_count + 16;
         let fine = orbit_moments(
             pes,
             system.masses,
-            &rate,
+            (&rate.coeff, rate.k_count, map),
             beta,
             system.e_ts,
             nodes,
@@ -347,7 +346,7 @@ pub fn dunham_family<P: Pes>(
         let coarse = orbit_moments(
             pes,
             system.masses,
-            &rate,
+            (&rate.coeff, rate.k_count, map),
             beta,
             system.e_ts,
             nodes / 2,

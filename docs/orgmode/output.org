@@ -23,6 +23,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =pes=            | string         | The surface kind.                                |
 | =geometry=       | string or null | The resolved geometry path.                      |
 | =provenance=     | object         | See below.                                       |
+| =crossover=      | object or null | The crossover temperature. See below.            |
 | =results=        | array          | One row per temperature, in the order evaluated. |
 
 ** =provenance=
@@ -33,21 +34,63 @@ Progress messages go to standard error. The report goes to standard output or to
 | =blas=          | The BLAS implementation found among the executable's dynamic links.                              |
 | =thread_policy= | =serial=. The calculation runs on one thread.                                                    |
 
+** =crossover=
+Null for the =orbit= command and with =uniform = false=.
+
+| Field           | Meaning                                                                                                                                |
+|-----------------+----------------------------------------------------------------------------------------------------------------------------------------|
+| =temperature_k= | The crossover temperature of the saddle.                                                                                               |
+| =orbits_at=     | =β/β_c= of the orbits below the crossover that give the uniform rate at, above and just below it. Empty when no row needed them.        |
+| =failed_orbits= | The orbits among them that were refused, each with =at= and =reason=. Three are enough.                                                |
+| =evaluations=   | Gradients (=forces=) and Hessian-vector products (=hvps=) for the saddle and these orbits. The rows do not count them.                 |
+| =wall_seconds=  | Time for all uniform rates of the report.                                                                                              |
+| =refusal=       | Why these orbits gave no uniform rate, or null.                                                                                        |
+
 * Result row
 | Field           | Type           | Meaning                                         |
 |-----------------+----------------+-------------------------------------------------|
 | =temperature_k= | number         | The nominal temperature from the configuration. |
-| =status=        | string         | =ok= or =refused=.                              |
-| =ln_kappa=      | number or null | =ln κ=. Null on a refused row.                  |
+| =status=        | string         | =ok= when the row has a rate, else =refused=.   |
+| =recommended=   | object or null | The value to use, and why.                      |
+| =ln_kappa=      | number or null | The plain =ln κ= of the single orbit.           |
 | =stopping_bar=  | object         | The bars the calculation stopped at.            |
 | =evaluations=   | object         | Counts of surface calls.                        |
 | =components=    | object         | The terms that add up to =ln_kappa=.            |
 | =orbit=         | object         | Orbit diagnostics.                              |
+| =uniform=       | object or null | The rate that holds through the crossover.      |
+| =plain_refusal= | object or null | Why a row with a uniform rate has no plain one. |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
 
+=stopping_bar=, =evaluations=, =components= and =orbit= belong to the plain rate. Where the plain rate was refused they are null, also when the row is =ok= because it has a uniform rate. Read =recommended.ln_kappa= to get one rate at every temperature.
+
+** =recommended=
+| Field      | Meaning                                                                                                                                                                                |
+|------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =formula=  | =uniform= or =plain=.                                                                                                                                                                  |
+| =ln_kappa= | The value of that formula.                                                                                                                                                             |
+| =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. Null when the uniform rate was refused, because nothing in the report measures the plain one then.         |
+| =reason=   | One sentence on why this formula.                                                                                                                                                      |
+
+The uniform rate is recommended at and above the crossover, where the plain one was refused or disagrees with the orbits next to it, and wherever the two differ by more than a tenth of the bar. Colder than that they are the same rate, and the plain one is recommended. Its =bar= is then the bar of the uniform rate plus the difference.
+
+** =uniform=
+| Field               | Meaning                                                                                                                                    |
+|---------------------+--------------------------------------------------------------------------------------------------------------------------------------------|
+| =ln_kappa=          | The uniform =ln κ=, or null.                                                                                                               |
+| =bar.total=         | The sum of the four parts below.                                                                                                           |
+| =bar.next_order=    | Twice the first correction in =ħ= along the path, which the formula leaves out.                                                            |
+| =bar.continuation=  | Change when the orbits are continued to or past the crossover by another model.                                                            |
+| =bar.orbits=        | Largest change when one of the orbits is left out. Zero where the row used its own orbit.                                                  |
+| =bar.numerical=     | Numerical bar of the orbit or orbits.                                                                                                      |
+| =temperature_ratio= | Temperature over the crossover temperature.                                                                                                |
+| =evaluations=       | Gradients and products of this row on top of =evaluations= and =crossover.evaluations=.                                                    |
+| =refusal=           | Why there is no uniform rate, or null.                                                                                                     |
+
+[[file:limitations.org][Limitations]] says what this bar covers and what it does not.
+
 ** =stopping_bar=
-All in units of =ln κ=. Each is null on a refused row.
+All in units of =ln κ=. Each is null where the plain rate was refused.
 
 | Field         | Meaning                                                                                                                                |
 |---------------+----------------------------------------------------------------------------------------------------------------------------------------|
@@ -68,7 +111,7 @@ These are stopping criteria and estimates. =total= is not an enclosure of every 
 | =saddle_hvps=, =orbit_hvps=, =determinant_hvps= | The same, split by stage. They sum to =hvps=.                                                                                                                      |
 | =gpridge=                                       | Null, or the Gaussian-process counters: =true_energy_calls=, =true_gradient_calls=, =true_hessian_calls=, =gp_hessians=, =gp_predictions=, =fits=, =observations=. |
 
-On a refused row every field in this object is null.
+Where the plain rate was refused every field in this object is null.
 
 ** =components=
 =ln_kappa= is =log_determinant + phase + rotation + stable_modes − action=, with a null term counted as zero. [[file:method.org][The method page]] defines each term.
@@ -81,7 +124,7 @@ On a refused row every field in this object is null.
 | =rotation=        | The rotational factor of a molecule. Null for the Eckart barrier.                                              |
 | =stable_modes=    | =Σ ln 2 sinh(βω/2)= over the stable vibrations of the saddle. Null for the Eckart barrier.                     |
 
-On a refused row each of these terms is null.
+Where the plain rate was refused each of these terms is null.
 
 ** =orbit=
 | Field            | Meaning                                                                                                                             |
@@ -93,9 +136,9 @@ On a refused row each of these terms is null.
 | =residual_norm=  | The final mass-weighted residual before rigid motions are projected out, where the route reports it.                                |
 | =morse_index=    | The number of negative directions of the projected second variation on the orbit, where the route counts it. A returned rate has 1. |
 
-On a refused row each of these fields is null.
+Where the plain rate was refused each of these fields is null.
 
-** =refusal=
+** =refusal= and =plain_refusal=
 | Field    | Meaning                                                                                                                                                      |
 |----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =numerical-refusal=. |
@@ -111,7 +154,11 @@ forces, solver_force_requests, hvps, saddle_hvps, orbit_hvps, determinant_hvps,
 action, log_determinant, phase, rotation, stable_modes, cosines,
 gp_true_energy_calls, gp_true_gradient_calls, gp_true_hessian_calls,
 gp_hessians, gp_predictions, gp_fits, gp_observations,
-refusal_kind, refusal_reason, git_sha, blas
+refusal_kind, refusal_reason, git_sha, blas,
+recommended, recommended_ln_kappa, recommended_bar, recommended_reason,
+uniform_ln_kappa, uniform_bar, uniform_bar_next_order,
+uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
+uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason
 #+end_src
 
 Null values are empty cells. Computed floating-point values are written in scientific notation with 18 significant digits.

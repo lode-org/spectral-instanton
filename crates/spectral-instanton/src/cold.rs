@@ -5762,9 +5762,9 @@ pub fn cold_ln_kappa_with_orbit<P: Pes>(
 
 /// Forwards every call to `inner` and counts gradients and Hessian-vector
 /// products, so an abandoned attempt still reports its cost.
-struct CountedPes<'p, P: Pes> {
-    inner: &'p mut P,
-    counter: CallCounter,
+pub(crate) struct CountedPes<'p, P: Pes> {
+    pub inner: &'p mut P,
+    pub counter: CallCounter,
 }
 
 impl<P: Pes> Pes for CountedPes<'_, P> {

@@ -18,6 +18,13 @@ use crate::{
     KB_DEFAULT,
 };
 
+mod crossover;
+
+pub use crossover::{
+    CrossoverSummary, FailedOrbit, Formula, Recommendation, UniformBar, UniformCalls,
+    UniformSummary,
+};
+
 const HVP_STEP_BOHR: f64 = 5.0e-3;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -68,12 +75,19 @@ pub struct WorkflowConfig {
     pub strictness: Strictness,
     #[serde(default)]
     pub kb_convention: KbConvention,
+    /// Give the rate that holds through the crossover beside the plain one.
+    #[serde(default = "uniform_by_default")]
+    pub uniform: bool,
     #[serde(default)]
     pub output: Option<OutputConfig>,
 }
 
 fn schema_version() -> u32 {
     1
+}
+
+fn uniform_by_default() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -160,6 +174,9 @@ pub struct WorkflowReport {
     pub pes: String,
     pub geometry: Option<String>,
     pub provenance: Provenance,
+    /// The crossover and the orbits behind `uniform`. `None` when the command
+    /// or the configuration does not ask for the uniform rate.
+    pub crossover: Option<CrossoverSummary>,
     pub results: Vec<RateRecord>,
 }
 
@@ -174,12 +191,20 @@ pub struct Provenance {
 #[derive(Clone, Debug, Serialize)]
 pub struct RateRecord {
     pub temperature_k: f64,
+    /// `ok` when the row has a rate, plain or uniform.
     pub status: &'static str,
+    /// The value to use, and why.
+    pub recommended: Option<Recommendation>,
+    /// The plain rate of the single orbit at this temperature.
     pub ln_kappa: Option<f64>,
     pub stopping_bar: StoppingBar,
     pub evaluations: Evaluations,
     pub components: RateComponents,
     pub orbit: OrbitSummary,
+    /// The rate that holds through the crossover.
+    pub uniform: Option<UniformSummary>,
+    /// Why there is no plain rate in a row that has the uniform one.
+    pub plain_refusal: Option<Refusal>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
 }
@@ -346,6 +371,7 @@ pub fn execute(
             .as_ref()
             .map(|path| path.display().to_string()),
         provenance,
+        crossover: None,
         results: Vec::new(),
     };
     match &config.pes {
@@ -359,17 +385,12 @@ pub fn execute(
                 let row = match cold_eckart_rate_with_options(
                     &barrier,
                     effective_temperature(config, temperature),
-                    ColdOptions {
-                        certify: CertifyOptions {
-                            strict: config.strictness == Strictness::Certified,
-                            jacobi_flow: false,
-                        },
-                        ..ColdOptions::default()
-                    },
+                    eckart_options(config),
                 ) {
                     Ok(rate) => RateRecord {
                         temperature_k: temperature,
                         status: "ok",
+                        recommended: None,
                         ln_kappa: Some(rate.log_kappa),
                         stopping_bar: StoppingBar {
                             total: Some(rate.bar),
@@ -399,6 +420,8 @@ pub fn execute(
                             newton_steps: Some(rate.newton_steps),
                             ..OrbitSummary::default()
                         },
+                        uniform: None,
+                        plain_refusal: None,
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                     },
@@ -406,6 +429,22 @@ pub fn execute(
                 };
                 report.results.push(row);
             }
+            let system = ColdSystem {
+                masses: &[barrier.mass],
+                x_ts: &[0.0],
+                e_ts: barrier.barrier,
+                molecule: false,
+                periodic: false,
+            };
+            crossover::add_uniform(
+                config,
+                &mut barrier.clone(),
+                &system,
+                || eckart_options(config),
+                vec![],
+                &mut report,
+                &mut |_| SurfaceSnapshot::default(),
+            );
         }
         PesConfig::Proton => {
             let mut pes = crate::CoupledWell::new(1.0);
@@ -520,6 +559,33 @@ fn command_temperatures(config: &WorkflowConfig, command: WorkflowCommand) -> &[
     }
 }
 
+fn certify_options(config: &WorkflowConfig) -> CertifyOptions {
+    CertifyOptions {
+        strict: config.strictness == Strictness::Certified,
+        jacobi_flow: false,
+    }
+}
+
+fn eckart_options(config: &WorkflowConfig) -> ColdOptions<'static> {
+    ColdOptions {
+        certify: certify_options(config),
+        ..ColdOptions::default()
+    }
+}
+
+fn generic_options(config: &WorkflowConfig) -> ColdOptions<'static> {
+    ColdOptions {
+        minimum_cosines: 3,
+        grid_map: ColdGridMap::KineticMoments,
+        determinant: crate::cold::ColdDeterminant::UniformStormer,
+        certify: certify_options(config),
+        fluctuation: ColdFluctuation::Shooting,
+        estimate: Default::default(),
+        principal_axes: false,
+        ..ColdOptions::default()
+    }
+}
+
 fn effective_temperature(config: &WorkflowConfig, temperature: f64) -> f64 {
     match config.kb_convention {
         KbConvention::Codata2018 => temperature,
@@ -616,35 +682,25 @@ fn run_generic_monitored<P: Pes>(
         }
         return;
     }
+    let system = ColdSystem {
+        masses: &geometry.masses_au,
+        x_ts: &geometry.coordinates_bohr,
+        e_ts: saddle_energy,
+        molecule: config.system.molecule,
+        periodic: false,
+    };
+    let mut orbits = Vec::new();
     for &temperature in command_temperatures(config, command) {
         let started = Instant::now();
-        let system = ColdSystem {
-            masses: &geometry.masses_au,
-            x_ts: &geometry.coordinates_bohr,
-            e_ts: saddle_energy,
-            molecule: config.system.molecule,
-            periodic: false,
-        };
         let result = cold_ln_kappa_with_options(
             pes,
             &system,
             1.0 / (KB_DEFAULT * effective_temperature(config, temperature)),
-            ColdOptions {
-                minimum_cosines: 3,
-                grid_map: ColdGridMap::KineticMoments,
-                determinant: crate::cold::ColdDeterminant::UniformStormer,
-                certify: CertifyOptions {
-                    strict: config.strictness == Strictness::Certified,
-                    jacobi_flow: false,
-                },
-                fluctuation: ColdFluctuation::Shooting,
-                estimate: Default::default(),
-                principal_axes: false,
-                ..ColdOptions::default()
-            },
+            generic_options(config),
         );
         let current = monitor(pes);
         let surface_failure = current.failure.as_deref();
+        orbits.push(result.as_ref().ok().cloned());
         let mut record = match (result, surface_failure) {
             (_, Some(reason)) => refused(temperature, SiError::runtime(reason), started),
             (Ok(rate), None) => record_from_cold(temperature, rate, started),
@@ -654,6 +710,15 @@ fn run_generic_monitored<P: Pes>(
         report.results.push(record);
         previous = current;
     }
+    crossover::add_uniform(
+        config,
+        pes,
+        &system,
+        || generic_options(config),
+        orbits,
+        report,
+        &mut monitor,
+    );
 }
 
 fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after: &SurfaceSnapshot) {
@@ -682,6 +747,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
     RateRecord {
         temperature_k: temperature,
         status: "ok",
+        recommended: None,
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
             total: Some(rate.bar),
@@ -713,6 +779,8 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             residual_norm: Some(rate.residual_norm),
             morse_index: Some(rate.index_one_count),
         },
+        uniform: None,
+        plain_refusal: None,
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
@@ -722,11 +790,14 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
     RateRecord {
         temperature_k: temperature,
         status: "refused",
+        recommended: None,
         ln_kappa: None,
         stopping_bar: StoppingBar::default(),
         evaluations: Evaluations::default(),
         components: RateComponents::default(),
         orbit: OrbitSummary::default(),
+        uniform: None,
+        plain_refusal: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
             reason: error.to_string(),
@@ -775,7 +846,8 @@ pub fn render(report: &WorkflowReport, format: OutputFormat) -> Result<String, S
     }
 }
 
-/// A refused row carries its refusal and no rate, bar, count, or log term.
+/// A row whose plain rate was refused carries the refusal and no plain rate,
+/// bar, count, or log term.
 fn blank_refused_measurements(value: &mut serde_json::Value) {
     let Some(rows) = value
         .get_mut("results")
@@ -788,7 +860,9 @@ fn blank_refused_measurements(value: &mut serde_json::Value) {
             .get("status")
             .and_then(|item| item.as_str())
             .unwrap_or("");
-        let refusal_present = matches!(row.get("refusal"), Some(item) if !item.is_null());
+        let refusal_present = ["refusal", "plain_refusal"]
+            .iter()
+            .any(|key| matches!(row.get(*key), Some(item) if !item.is_null()));
         if !row_is_refused(status, refusal_present) {
             continue;
         }
@@ -823,7 +897,7 @@ fn publish_cell(refused: bool, text: String) -> String {
 fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer
-        .write_record([
+        .write_record(crossover::header([
             "system",
             "command",
             "strictness",
@@ -859,14 +933,15 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
             "refusal_reason",
             "git_sha",
             "blas",
-        ])
+        ]))
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
     for row in &report.results {
         let refusal = row.refusal.as_ref();
-        let refused = row_is_refused(row.status, refusal.is_some());
+        let refused = row_is_refused(row.status, refusal.is_some() || row.plain_refusal.is_some());
         let gp = row.evaluations.gpridge;
+        let with_uniform = |plain| crossover::cells(row, plain);
         writer
-            .write_record([
+            .write_record(with_uniform([
                 report.system.clone(),
                 format!("{:?}", report.command).to_lowercase(),
                 format!("{:?}", report.strictness).to_lowercase(),
@@ -944,7 +1019,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 refusal.map(|item| item.reason.clone()).unwrap_or_default(),
                 report.provenance.git_sha.clone(),
                 report.provenance.blas.clone(),
-            ])
+            ]))
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
     }
     let bytes = writer
@@ -1453,6 +1528,7 @@ mod tests {
             r#"
                 schema_version = 1
                 temperatures = [1000.0]
+                uniform = false
                 [system]
                 name = "eckart"
                 [pes]
@@ -1561,6 +1637,9 @@ mod tests {
             components: RateComponents::default(),
             orbit: OrbitSummary::default(),
             refusal: None,
+            recommended: None,
+            uniform: None,
+            plain_refusal: None,
             wall_seconds: 0.0,
         };
         apply_surface_delta(&mut ok, &before, &after);
@@ -1596,6 +1675,7 @@ mod tests {
             r#"
                 schema_version = 1
                 temperatures = [1000.0]
+                uniform = false
                 [system]
                 name = "eckart"
                 [pes]
@@ -1663,11 +1743,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,,,,,,,,,,,,,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -1729,6 +1809,9 @@ mod tests {
                 morse_index: Some(1),
             },
             refusal,
+            recommended: None,
+            uniform: None,
+            plain_refusal: None,
             wall_seconds: 0.0,
         }
     }
@@ -1865,6 +1948,7 @@ mod tests {
                 blas: "test".to_string(),
                 thread_policy: "serial".to_string(),
             },
+            crossover: None,
             results: vec![row],
         }
     }

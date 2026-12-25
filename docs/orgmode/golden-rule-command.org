@@ -78,5 +78,23 @@ CSV has one line for each temperature with these columns in this order, after =s
 * The exact rate
 The rate is $\Delta^2$ times the integral of the flux correlation function over real time. It is taken along the line of the stationary imaginary time, where the integrand has no phase to first order. A bath with few modes comes back to its start after some time and has no rate in the strict sense. The integral therefore ends at the first decay, as for the continuous bath. When there is none within half a period of the slowest mode, =exact_refusal= says so.
 
-* Refused temperatures
-The path starts from the crossing point and the time of classical theory. Far below room temperature this start is too far from the path. The example is refused at 120 K and below. The start also fails for a driving force equal to the reorganization energy, where the classical path has no time on the product, and for some larger ones. Such a row keeps the exact and the classical rate.
+* Low temperatures and small barriers
+The path starts from the crossing point and the time of classical theory. A search along the time on the reactant then brings it close to the instanton, see [[file:nonadiabatic.org][The start]]. The example has a rate from 300 K down to 20 K, and at 300 K for a driving force below, at and above the reorganization energy:
+
+| Temperature | Driving force, kcal/mol | Instanton over exact rate |
+|-------------+-------------------------+---------------------------|
+| 300 K | 10 | 0.991 |
+| 120 K | 10 | 0.994 |
+| 100 K | 10 | 0.995 |
+| 50 K | 10 | 1.000 |
+| 20 K | 10 | 1.002 |
+| 300 K | 40 | 0.957 |
+| 300 K | 50 | 1.095 |
+| 300 K | 60 | 1.033 |
+| 300 K | 100 | 1.040 |
+
+The distance to the exact rate is the error of the instanton itself. It is largest just above the reorganization energy, where the barrier is small and the correlation function is no Gaussian.
+
+At low temperature the path stays at the minimum for most of the time and leaves it within a small part. The command first uses two elements on each surface. When =ln_rate_error= is above 0.005 or the path is refused, it repeats the calculation with four and with eight elements on the surface with more time, or on both when the smaller part is above a quarter, and reports the first result below 0.005 or else the one with the smallest error. =newton_steps=, =gradients= and =hessians= are those of the reported path.
+
+A row is still refused when eight elements are too coarse. This happens for a driving force far above the reorganization energy at low temperature, such as 100 kcal/mol at 30 K. The row keeps the exact and the classical rate, and =refusal= has the reason.

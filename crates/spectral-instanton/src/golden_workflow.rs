@@ -178,12 +178,48 @@ fn refusal(error: &SiError) -> Refusal {
     }
 }
 
+/// Error of `ln k` that needs no finer path. The instanton itself is not better than one
+/// per cent.
+const FINE_ENOUGH: f64 = 5e-3;
+/// Elements of a long panel, from the first path to the finest.
+const ELEMENTS: [usize; 3] = [2, 4, 8];
+/// Part of the thermal time from which a panel is long. Both are for a small driving force.
+const LONG_PANEL: f64 = 0.25;
+
+/// Rate of the coarsest path with an error below [`FINE_ENOUGH`], or else the one with the
+/// smallest error. The stiff modes decay within a small part of a long panel at low
+/// temperature, and a coarse path does not resolve this.
 fn instanton(model: &SpinBoson, beta: f64, coupling: f64) -> Result<LobattoGoldenRate, SiError> {
-    lobatto_golden_rule_rate(
-        &mut model.pair(beta, coupling)?,
-        &model.crossing_seed(beta),
-        &LobattoGoldenOptions::default(),
-    )
+    let seed = model.crossing_seed(beta);
+    let coarse = LobattoGoldenOptions::default();
+    let error = |rate: &LobattoGoldenRate| rate.error.total().unwrap_or(f64::INFINITY);
+    let mut best: Option<Result<LobattoGoldenRate, SiError>> = None;
+    let mut tau = seed.tau;
+    for elements in ELEMENTS {
+        let long = |time: f64| time >= LONG_PANEL * beta;
+        let on = |time: f64, few: usize| if long(time) { elements } else { few };
+        let options = LobattoGoldenOptions {
+            elements_reactant: on(tau, coarse.elements_reactant),
+            elements_product: on(beta - tau, coarse.elements_product),
+            ..coarse.clone()
+        };
+        let found = lobatto_golden_rule_rate(&mut model.pair(beta, coupling)?, &seed, &options);
+        if found.as_ref().is_ok_and(|rate| error(rate) <= FINE_ENOUGH) {
+            return found;
+        }
+        if let Ok(rate) = &found {
+            tau = rate.orbit.tau();
+        }
+        let better = match (&best, &found) {
+            (Some(Ok(best)), Ok(found)) => error(found) < error(best),
+            (Some(Ok(_)), Err(_)) => false,
+            _ => true,
+        };
+        if better {
+            best = Some(found);
+        }
+    }
+    best.unwrap_or_else(|| Err(SiError::value("the instanton path has no elements")))
 }
 
 fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {

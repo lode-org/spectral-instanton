@@ -1221,7 +1221,7 @@ impl EngineSurface {
             })?;
             if diagonal {
                 return Err(SiError::value(format!(
-                    "the rgpot engine ignores the cell angles {angles}: it reads only the diagonal of the cell matrix, so the rate would be that of another cell"
+                    "the rgpot engine ignores the cell angles {angles}: it reads only the diagonal of the cell matrix, so the rate would be that of another cell. The TIP4P, SPC/E, TIP4P-Pt and EAM potentials of rgpot read the full cell from rgpot 3.10.0 on"
                 )));
             }
         }

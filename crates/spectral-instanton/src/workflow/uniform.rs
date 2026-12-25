@@ -130,20 +130,27 @@ mod tests {
     use crate::pes::CallTally;
     use crate::CoupledWell;
 
-    /// The three rows of the coupled well, with the calls that the surface
-    /// received. A `monitored` run reports the engine's own count, as rgpot does.
-    fn rows(monitored: bool) -> (Vec<RateRecord>, [u64; 3]) {
-        let config: WorkflowConfig = toml::from_str(
+    const TEMPERATURES: [f64; 6] = [300.0, 150.0, 100.0, 60.0, 50.0, 45.0];
+
+    fn proton(route: &str) -> WorkflowConfig {
+        toml::from_str(&format!(
             r#"
-                temperatures = [300.0, 150.0, 100.0]
-                route = "uniform"
+                temperatures = {TEMPERATURES:?}
+                route = "{route}"
+                kb_convention = "pre_codata"
                 [system]
                 name = "proton"
                 [pes]
                 kind = "proton"
-            "#,
-        )
-        .expect("config");
+            "#
+        ))
+        .expect("config")
+    }
+
+    /// The rows of the coupled well, with the calls that the surface
+    /// received. A `monitored` run reports the engine's own count, as rgpot does.
+    fn rows(monitored: bool) -> (Vec<RateRecord>, [u64; 3]) {
+        let config = proton("uniform");
         let mut report = execute(&config, WorkflowCommand::Rate).expect("report");
         report.results.clear();
         let geometry = Geometry {
@@ -182,7 +189,7 @@ mod tests {
     #[test]
     fn the_rows_report_every_call_that_the_surface_receives() {
         let (rows, [geometries, _, products]) = rows(false);
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), TEMPERATURES.len());
         for row in &rows {
             let calls = &row.evaluations;
             assert_eq!(
@@ -193,6 +200,26 @@ mod tests {
         }
         assert_eq!(sum(&rows, |calls| calls.forces), geometries);
         assert_eq!(sum(&rows, |calls| calls.hvps), products);
+    }
+
+    /// The search stopped after 200 steps at 60 K. At 50 K and 45 K an almost
+    /// free mode of the two kinks turned the residual of the orbit into an
+    /// error of 2e-2 and into a wrong index.
+    #[test]
+    fn a_cold_double_well_agrees_with_the_chirped_route() {
+        let rates = |route| {
+            execute(&proton(route), WorkflowCommand::Rate)
+                .expect("report")
+                .results
+        };
+        for (uniform, chirped) in rates("uniform").iter().zip(&rates("chirped")) {
+            let kelvin = uniform.temperature_k;
+            assert_eq!(uniform.status, "ok", "{kelvin} K: {:?}", uniform.refusal);
+            assert_eq!(chirped.status, "ok", "{kelvin} K: {:?}", chirped.refusal);
+            let gap = (uniform.ln_kappa.unwrap() - chirped.ln_kappa.unwrap()).abs();
+            let bars = uniform.stopping_bar.total.unwrap() + chirped.stopping_bar.total.unwrap();
+            assert!(gap <= bars, "{kelvin} K: {gap:e} against {bars:e}");
+        }
     }
 
     #[test]

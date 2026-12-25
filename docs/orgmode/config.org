@@ -30,11 +30,11 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 
 | Temperature | Products, ="chirped"= | Products, ="uniform"= | Force calls, ="chirped"= | Force calls, ="uniform"= |
 |-------------+-----------------------+-----------------------+--------------------------+--------------------------|
-| 300 K       | 5 997                 | 1 778                 | 827                      | 528                      |
-| 150 K       | 20 086                | 12 326                | 2 065                    | 3 205                    |
+| 300 K       | 5 997                 | 1 940                 | 827                      | 564                      |
+| 150 K       | 20 086                | 12 488                | 2 065                    | 3 241                    |
 | 100 K       | 45 065                | 14 252                | 3 947                    | 6 120                    |
-| 80 K        | 66 439                | 31 208                | 5 250                    | 21 647                   |
-| 60 K        | 168 828               | 24 026                | 16 585                   | 5 614                    |
+| 80 K        | 66 439                | 35 060                | 5 250                    | 13 414                   |
+| 60 K        | 168 828               | 24 026                | 16 585                   | 5 704                    |
 
 The route aims at an error of =5e-5= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =1e-4= is refused.
 

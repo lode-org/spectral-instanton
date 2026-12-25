@@ -18,6 +18,15 @@ pub const HALVING: f64 = 0.5;
 /// Iterations `newton_cc` takes before it gives up.
 pub const ORBIT_STEPS: usize = 200;
 
+/// Contraction of a step above which a measured Jacobian is replaced.
+///
+/// A step costs one gradient at each node and a Jacobian costs `n_dof`
+/// products there, each worth about two gradients. A Jacobian that would not
+/// halve the residual in that many steps is worth less than its successor.
+fn stale_contraction(n_dof: usize) -> f64 {
+    HALVING.powf(1.0 / (2.0 * n_dof as f64))
+}
+
 pub fn dealias_m(k_count: usize) -> usize {
     2 * k_count
 }
@@ -2426,7 +2435,8 @@ pub fn newton_cc<P: Pes>(
     let mut options = ChordOptions::default()
         .with_tolerance(tol)
         .with_max_steps(ORBIT_STEPS)
-        .with_slow_contraction(HALVING);
+        .with_slow_contraction(HALVING)
+        .with_refresh_above(Some(stale_contraction(masses.len())));
     options.floor = floor;
     options.secant = secant.then_some(SecantKind::Bofill);
     let solved = chord_newton(&mut problem, coeff_in.to_vec(), initial, &options).map_err(

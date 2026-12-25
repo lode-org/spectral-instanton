@@ -18,8 +18,8 @@ use crate::error::SiError;
 use crate::hill;
 use crate::newton::NewtonIterate;
 use crate::orbit::{self, Instanton};
-use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse};
-use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse, SIGN_OPEN};
+use crate::pes::{CallTally, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::spectral::{self, KB_DEFAULT};
 
 #[cfg(test)]
@@ -1068,7 +1068,8 @@ pub struct CbeLnKappa {
     /// gradient. `orbit_forces` counts the gradients.
     pub forces: u64,
     /// Every directional product: those of the saddle, the orbit and the
-    /// Hill grid below, and those of `orbit_response`.
+    /// Hill grid below, and those of `orbit_response`. When the orbit was
+    /// solved again for its determinant, also those of the first determinant.
     pub hvps: u64,
     pub products: u64,
     pub nodes: usize,
@@ -1212,6 +1213,8 @@ pub fn uniform_ln_kappa<P: Pes>(
 }
 
 /// Observe the unchirped path before evaluating its Hill determinant.
+/// Where the determinant asks for a smaller residual, [`CbeLnKappa::coeff`]
+/// holds the orbit that was solved again and not the one observed here.
 pub fn uniform_ln_kappa_with_orbit<P: Pes>(
     pes: &mut P,
     system: &crate::ColdSystem<'_>,
@@ -1438,28 +1441,62 @@ fn rate_on_uniform_orbit<P: Pes>(
         inst.hessians = None;
     }
     observe(&inst.coeff, inst.k_count)?;
+    let setting = UniformSetting {
+        masses,
+        x_ts,
+        e_ts,
+        motion,
+        n_remove,
+        beta,
+        log_2sinh,
+        spectrum_products: saddle_products,
+        rayleigh_products: rayleigh_calls.hessian,
+    };
+    require_index_one(&inst)?;
+    let mut calls = CallTally::new(&mut *pes);
+    let first = uniform_rate_on_orbit(&setting, &inst, counter, &mut calls, hill);
+    let share = match &first {
+        Ok(rate) if rate.orbit_response.charge() <= tol => return first,
+        Ok(rate) => ORBIT_CHARGE_FRACTION * tol / rate.orbit_response.charge(),
+        Err(error) if orbit_hides_index(error) => f64::EPSILON,
+        Err(_) => return first,
+    };
+    // The determinant answers the residual of the orbit in proportion, so the
+    // same grid is solved once more to a smaller residual.
+    let (geometries, products) = (calls.geometries, calls.products);
+    counter.energy += geometries;
+    pes.set_phase(Phase::Orbit);
+    let mut tighter = orbit::tighten_orbit(inst, &frame, beta, pes, &mut counter, share, &options)?;
+    if drop_hessians {
+        tighter.hessians = None;
+    }
+    require_index_one(&tighter)?;
+    let mut rate = uniform_rate_on_orbit(&setting, &tighter, counter, pes, hill)?;
+    rate.hvps += products;
+    Ok(rate)
+}
+
+/// Share of the action tolerance that the charge of a tightened orbit aims at.
+const ORBIT_CHARGE_FRACTION: f64 = 1e-2;
+
+/// Whether the determinant failed on an eigenvalue that is smaller than what
+/// the residual of the orbit does to it. An index above one is not of this
+/// kind: a bent orbit lies elsewhere.
+fn orbit_hides_index(error: &SiError) -> bool {
+    match error {
+        SiError::Index { found, .. } => *found == 0,
+        SiError::Runtime(reason) => reason == SIGN_OPEN,
+        _ => false,
+    }
+}
+
+fn require_index_one(inst: &Instanton) -> Result<(), SiError> {
     let found =
         usize::try_from(inst.index).map_err(|_| SiError::runtime("the orbit index is negative"))?;
     if found != 1 {
         return Err(SiError::index(1, found));
     }
-    uniform_rate_on_orbit(
-        &UniformSetting {
-            masses,
-            x_ts,
-            e_ts,
-            motion,
-            n_remove,
-            beta,
-            log_2sinh,
-            spectrum_products: saddle_products,
-            rayleigh_products: rayleigh_calls.hessian,
-        },
-        inst,
-        counter,
-        pes,
-        hill,
-    )
+    Ok(())
 }
 
 /// A uniform rate after its saddle stage.
@@ -1482,7 +1519,7 @@ struct UniformSetting<'a> {
 /// The rate on a solved orbit. `counter` holds what the solve has spent.
 fn uniform_rate_on_orbit<P: Pes>(
     setting: &UniformSetting<'_>,
-    inst: Instanton,
+    inst: &Instanton,
     mut counter: CallCounter,
     pes: &mut P,
     hill: &hill::HillOptions,
@@ -1719,7 +1756,7 @@ fn uniform_rate_on_orbit<P: Pes>(
         .and_then(|total| total.checked_add(orbit_response.products))
         .ok_or_else(|| SiError::runtime("CBE HVP count overflowed"))?;
     Ok(CbeLnKappa {
-        coeff: inst.coeff,
+        coeff: inst.coeff.clone(),
         k_count: inst.k_count,
         log_kappa,
         bar: bar + orbit_response.charge(),
@@ -2297,7 +2334,7 @@ mod tests {
             };
             uniform_rate_on_orbit(
                 &setting,
-                inst,
+                &inst,
                 CallCounter::default(),
                 pes,
                 &hill::HillOptions::default(),
@@ -2952,12 +2989,12 @@ mod tests {
         assert_eq!(reused.k_count, 16);
         assert_eq!(reused.nodes, 128);
         assert_eq!(measured.nodes, reused.nodes);
-        assert_eq!(measured.forces, 675);
+        assert_eq!(measured.forces, 711);
         assert_eq!(measured.forces, reused.forces);
         assert_eq!(measured.orbit_hvps, reused.orbit_hvps);
         // Nine nodes bound what the orbit's residual does to the determinant.
         assert_eq!(measured.orbit_response.products, 9 * 18);
-        assert_eq!(measured.hvps, 2_930 + 9 * 18);
+        assert_eq!(measured.hvps, 3_092 + 9 * 18);
         assert_eq!(measured.products, 65 * 18);
         assert_eq!(reused.products, 32 * 18);
         assert_eq!(measured.hvps - reused.hvps, 33 * 18);
@@ -3052,8 +3089,8 @@ mod tests {
             at_150.log_kappa, at_150.bar
         );
         assert!(
-            // 4,075 when this was written, plus one residual sweep.
-            rate_forces_150 <= 4_108,
+            // 4,111 when this was written, plus one residual sweep.
+            rate_forces_150 <= 4_144,
             "150 K rate used {rate_forces_150} forces"
         );
         let history = at_150.newton_history();

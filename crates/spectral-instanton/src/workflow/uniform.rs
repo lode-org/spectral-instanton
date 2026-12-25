@@ -44,7 +44,7 @@ pub(super) fn validate(config: &WorkflowConfig) -> Result<(), SiError> {
         PesConfig::Eckart { .. } | PesConfig::Gpridge { .. }
     ) {
         return Err(SiError::value(
-            "route = \"uniform\" needs a proton, cbe or rgpot surface",
+            "route = \"uniform\" needs a proton, cbe, rgpot or potlibc surface",
         ));
     }
     if config.system.molecule && matches!(config.pes, PesConfig::Rgpot { .. }) {
@@ -89,6 +89,7 @@ pub(super) fn record<P: Pes>(
     let row = RateRecord {
         temperature_k: nominal,
         status: "ok",
+        formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
             total: Some(rate.bar),
@@ -158,6 +159,8 @@ mod tests {
             coordinates_bohr: vec![0.0, 0.0],
             masses_au: crate::coupled_masses(),
             cell_angstrom: [0.0; 9],
+            periodic_axes: [false; 3],
+            has_fixed_atoms: false,
         };
         let mut well = CoupledWell::new(1.0);
         let mut pes = CallTally::new(&mut well);
@@ -178,8 +181,33 @@ mod tests {
         let calls = [pes.geometries, pes.gradients, pes.products];
         for row in &report.results {
             assert_eq!(row.status, "ok", "{:?}", row.refusal);
+            assert_eq!(row.formula, Some(RateFormula::Gaussian));
         }
         (report.results, calls)
+    }
+
+    #[test]
+    fn the_bend_is_integrated_on_this_route_only_when_the_file_asks() {
+        let integrates = |settings: &str| {
+            let config: WorkflowConfig = toml::from_str(&format!(
+                r#"
+                    temperatures = [300.0]
+                    {settings}
+                    [system]
+                    name = "h-ch4"
+                    molecule = true
+                    [pes]
+                    kind = "cbe"
+                    library = "libcbe.so"
+                "#
+            ))
+            .expect("config");
+            integrates_bend(&config)
+        };
+        assert!(integrates(""));
+        assert!(!integrates("route = \"uniform\""));
+        assert!(integrates("route = \"uniform\"\nbend_integral = true"));
+        assert!(!integrates("bend_integral = false"));
     }
 
     fn sum(rows: &[RateRecord], count: fn(&Evaluations) -> u64) -> u64 {

@@ -25,6 +25,7 @@
 
 mod acc1x;
 mod action;
+mod bend;
 mod bound;
 mod outward;
 mod cartesian;
@@ -271,6 +272,8 @@ mod uniform_crossover;
 mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
+mod potlibc;
+pub use potlibc::PotlibcConfig;
 pub mod workflow;
 #[cfg(feature = "conf")]
 pub mod conf;
@@ -289,6 +292,7 @@ pub use acc1x::{
 };
 pub use action::{action_solver_step, choose_action_stepper, ActionStepper};
 pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
+pub use bend::{bend_integrated_rate, BendBar, BendRate, BendSettings, GaussianOrbit};
 pub use cbe::{
     cbe_hill_grid, cbe_ln_kappa, hill_grid, uniform_ln_kappa, uniform_ln_kappa_with_orbit,
     uniform_ln_kappa_refined, uniform_ln_kappa_refined_with, masses as cbe_masses, spectral_kappa,
@@ -390,7 +394,10 @@ pub use orbit::{
     INTERMEDIATE_RUNG_FACTOR,
 };
 pub use orbit_response::OrbitResponse;
-pub use pbc::{displacement, prepare_cell, ring_neighbours, shifted_pairs, ShiftedPair, VerletSkin};
+pub use pbc::{
+    box_cell, con_box, con_cell, displacement, prepare_cell, ring_neighbours, shifted_pairs,
+    ShiftedPair, VerletSkin,
+};
 pub use pes::{
     dense_hessian, cartesian_rigid_symmetry, CallbackPes, CurvatureBudget, DirectionalProduct,
     BernsteinOrbit, EnclosedProduct, FreeCartesian, Pes, PesDeriv, Phase, RigidSymmetry,

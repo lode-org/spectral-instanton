@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::nonadiabatic_lobatto::{lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenRate};
-use crate::spin_boson::SpinBoson;
+use crate::spin_boson::{SpinBoson, APPROXIMATE_RETURN};
 use crate::units::KB_HARTREE;
 use crate::workflow::{
     optional, provenance, refusal_kind, resolve_path, write_text, OutputConfig, OutputFormat,
@@ -148,7 +148,11 @@ pub struct GoldenReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct GoldenRecord {
     pub temperature_k: f64,
+    /// `ok`, `approximate` for a rate that depends on where the time integral ends, or
+    /// `refused`.
     pub status: &'static str,
+    /// [`SpinBoson::correlation_return`].
+    pub correlation_return: Option<f64>,
     pub ratio_to_classical: Option<f64>,
     pub exact_ratio_to_classical: Option<f64>,
     pub rate_per_s: Option<f64>,
@@ -171,19 +175,48 @@ pub struct GoldenRecord {
     pub wall_seconds: f64,
 }
 
-fn refusal(error: &SiError) -> Refusal {
-    Refusal {
-        kind: refusal_kind(error).to_string(),
-        reason: error.to_string(),
-    }
-}
+/// Error of `ln k` that needs no finer path. The instanton itself is not better than one
+/// per cent.
+const FINE_ENOUGH: f64 = 5e-3;
+/// Elements of a long panel, from the first path to the finest.
+const ELEMENTS: [usize; 3] = [2, 4, 8];
+/// Part of the thermal time from which a panel is long. Both are for a small driving force.
+const LONG_PANEL: f64 = 0.25;
 
+/// Rate of the coarsest path with an error below [`FINE_ENOUGH`], or else the one with the
+/// smallest error. The stiff modes decay within a small part of a long panel at low
+/// temperature, and a coarse path does not resolve this.
 fn instanton(model: &SpinBoson, beta: f64, coupling: f64) -> Result<LobattoGoldenRate, SiError> {
-    lobatto_golden_rule_rate(
-        &mut model.pair(beta, coupling)?,
-        &model.crossing_seed(beta),
-        &LobattoGoldenOptions::default(),
-    )
+    let seed = model.crossing_seed(beta);
+    let coarse = LobattoGoldenOptions::default();
+    let error = |rate: &LobattoGoldenRate| rate.error.total().unwrap_or(f64::INFINITY);
+    let mut best: Option<Result<LobattoGoldenRate, SiError>> = None;
+    let mut tau = seed.tau;
+    for elements in ELEMENTS {
+        let long = |time: f64| time >= LONG_PANEL * beta;
+        let on = |time: f64, few: usize| if long(time) { elements } else { few };
+        let options = LobattoGoldenOptions {
+            elements_reactant: on(tau, coarse.elements_reactant),
+            elements_product: on(beta - tau, coarse.elements_product),
+            ..coarse.clone()
+        };
+        let found = lobatto_golden_rule_rate(&mut model.pair(beta, coupling)?, &seed, &options);
+        if found.as_ref().is_ok_and(|rate| error(rate) <= FINE_ENOUGH) {
+            return found;
+        }
+        if let Ok(rate) = &found {
+            tau = rate.orbit.tau();
+        }
+        let better = match (&best, &found) {
+            (Some(Ok(best)), Ok(found)) => error(found) < error(best),
+            (Some(Ok(_)), Err(_)) => false,
+            _ => true,
+        };
+        if better {
+            best = Some(found);
+        }
+    }
+    best.unwrap_or_else(|| Err(SiError::value("the instanton path has no elements")))
 }
 
 fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
@@ -191,8 +224,20 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
     let beta = 1.0 / (KB_HARTREE * temperature);
     let classical = model.log_marcus_rate(beta, coupling);
     let per_second = ln_certified(AU_TIME_S);
-    let instanton = instanton(model, beta, coupling);
+    let returned = model.correlation_return(beta).ok();
+    let has_rate = model.require_rate(beta);
+    let damped = has_rate.is_ok();
+    let instanton = has_rate.and_then(|_| instanton(model, beta, coupling));
     let exact = model.exact_rate(beta, coupling);
+    let refusal = |error: &SiError| Refusal {
+        kind: if damped {
+            refusal_kind(error)
+        } else {
+            "no-rate"
+        }
+        .to_string(),
+        reason: error.to_string(),
+    };
     let log_rate = instanton.as_ref().ok().map(|rate| rate.log_rate);
     let exact_log_rate = exact.as_ref().ok().map(|rate| rate.log_rate);
     let ratio = |value: f64| exp_certified(value - classical);
@@ -200,7 +245,12 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
     let solved = instanton.as_ref().ok();
     GoldenRecord {
         temperature_k: temperature,
-        status: if solved.is_some() { "ok" } else { "refused" },
+        status: match solved {
+            None => "refused",
+            Some(_) if returned.is_some_and(|share| share < APPROXIMATE_RETURN) => "ok",
+            Some(_) => "approximate",
+        },
+        correlation_return: returned,
         ratio_to_classical: log_rate.map(ratio),
         exact_ratio_to_classical: exact_log_rate.map(ratio),
         rate_per_s: log_rate.map(rate),
@@ -236,13 +286,14 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     })
 }
 
-const CSV_COLUMNS: [&str; 22] = [
+const CSV_COLUMNS: [&str; 23] = [
     "system",
     "command",
     "model",
     "modes",
     "temperature_k",
     "status",
+    "correlation_return",
     "ratio_to_classical",
     "exact_ratio_to_classical",
     "rate_per_s",
@@ -276,6 +327,7 @@ fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
             report.modes.to_string(),
             row.temperature_k.to_string(),
             row.status.to_string(),
+            optional(row.correlation_return),
             optional(row.ratio_to_classical),
             optional(row.exact_ratio_to_classical),
             optional(row.rate_per_s),

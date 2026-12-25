@@ -650,6 +650,7 @@ pub fn execute(
             let x = &geometry.coordinates_bohr;
             let (mut pes, surface) = crate::potlibc::potlibc_gate(potlibc, &geometry.symbols, x)?;
             let energy = pes.one(x)?.0;
+            check_translation(&config.system, geometry, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
                 command,

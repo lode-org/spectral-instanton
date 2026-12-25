@@ -1750,6 +1750,15 @@ mod tests {
         }
     }
 
+    /// Both parts of the determinant's bar. The continuum remainder is more
+    /// than its rounding on these systems.
+    fn determinant_bar(bar: &StoppingBar) -> f64 {
+        let continuum = bar.continuum_estimate.expect("continuum estimate");
+        let rounding = bar.determinant.expect("determinant bar");
+        assert!(continuum > rounding && rounding >= 0.0, "{bar:?}");
+        continuum + rounding
+    }
+
     fn assert_measurements_withheld(report: &WorkflowReport, kind: &str, reason: &str) {
         let json = render(report, OutputFormat::Json).expect("json");
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
@@ -2123,15 +2132,6 @@ mod tests {
             "CON masses must be finite after conversion to atomic units"
         );
         fs::remove_file(path).expect("remove temporary CON");
-    }
-
-    /// Both parts of the determinant's bar. The continuum remainder is more
-    /// than its rounding on these systems.
-    fn determinant_bar(bar: &StoppingBar) -> f64 {
-        let continuum = bar.continuum_estimate.expect("continuum estimate");
-        let rounding = bar.determinant.expect("determinant bar");
-        assert!(continuum > rounding && rounding >= 0.0, "{bar:?}");
-        continuum + rounding
     }
 
     #[test]

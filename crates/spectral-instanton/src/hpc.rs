@@ -37,7 +37,7 @@ use ndarray::{Array1, Array2, ArrayView2};
 use rayon::prelude::*;
 
 use crate::chirped_hill::{
-    chirped_euler_lagrange_residual, node_symbol, symmetric_eigh, ChirpSchedule,
+    chirped_euler_lagrange_residual, free_green, node_symbol, symmetric_eigh, ChirpSchedule,
     ChirpedActionResidual, ChirpedHillConfig, ChirpedHillResult, HillSector, SaddleError,
 };
 use crate::chirped_kernel::{ChirpedActionQuadrature, ChirpedPhaseSpaceKernel};
@@ -1423,23 +1423,6 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     });
 
     let half_period = config.schedule.half_period();
-    let eval_g0 = |omega: f64, t1: f64, t2: f64| -> f64 {
-        let t_min = t1.min(t2);
-        let t_max = t1.max(t2);
-        let a = omega * t_min;
-        let b = omega * (half_period - t_max).max(0.0);
-        let t_tot = omega * half_period;
-        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
-        let diff = omega * (t_max - t_min);
-        match config.sector {
-            HillSector::EvenNeumann => {
-                (-diff).exp() * (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
-            }
-            HillSector::OddDirichlet => {
-                (-diff).exp() * (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
-            }
-        }
-    };
 
     // Precompute the D discrete and continuum Green's matrices in parallel across modes α ∈ 0..D.
     let (g_disc, g_cont): (Vec<Array2<f64>>, Vec<Array2<f64>>) = pool.install(|| {
@@ -1458,7 +1441,13 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
                         }
                         g_na[(m, n)] = s;
                         g_na[(n, m)] = s;
-                        let val = eval_g0(omega, tau_nodes[m], tau_nodes[n]);
+                        let val = free_green(
+                            config.sector,
+                            omega,
+                            half_period,
+                            tau_nodes[m],
+                            tau_nodes[n],
+                        );
                         g_0a[(m, n)] = val;
                         g_0a[(n, m)] = val;
                     }
@@ -1481,22 +1470,17 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     let mut trace_continuum = 0.0;
     for alpha in 0..dof {
         let omega = ref_evals[alpha].sqrt();
-        let t_tot = omega * half_period;
-        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
         let mut integrand = vec![0.0; m_nodes];
         let mut trap = 0.0;
         for m in 0..m_nodes {
             let dw_aa = dw_proj[m][(alpha, alpha)];
-            let a = omega * tau_nodes[m];
-            let b = omega * (half_period - tau_nodes[m]).max(0.0);
-            let g0_diag = match config.sector {
-                HillSector::EvenNeumann => {
-                    (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
-                }
-                HillSector::OddDirichlet => {
-                    (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
-                }
-            };
+            let g0_diag = free_green(
+                config.sector,
+                omega,
+                half_period,
+                tau_nodes[m],
+                tau_nodes[m],
+            );
             let val = jac_nodes[m] * g0_diag * dw_aa;
             integrand[m] = val;
             trap += weights[m] * val;
@@ -2288,6 +2272,45 @@ mod tests {
             );
             assert_eq!(res.hill.negative_modes, baseline.negative_modes);
         }
+    }
+
+    #[test]
+    fn a_soft_reference_mode_matches_the_serial_trace_bit_for_bit() {
+        let _blas = blas_thread_count_guard();
+        let n_modes = 16;
+        // A path at rest on the barrier top q = 0, where the Hessian is -2.
+        let c_modes = vec![0.0; n_modes];
+        let hessians = vec![Array2::from_elem((1, 1), -2.0); 2 * n_modes + 1];
+        let omega = 1e-9_f64;
+        let ref_h = Array2::from_elem((1, 1), omega * omega);
+        let cfg = ChirpedHillConfig::new(
+            ChirpSchedule::Uniform { half_period: 8.0 },
+            HillSector::OddDirichlet,
+            n_modes,
+        )
+        .with_expected_negative_modes(None);
+        let serial = chirped_cosine_hill(&cfg, &hessians, ref_h.view()).unwrap();
+        let mut pes = PoeschlTeller1D { omega_ref: 2.0 };
+        let hpc = chirped_cosine_hill_hpc(
+            &cfg,
+            &c_modes,
+            &[1.0],
+            ref_h.view(),
+            &mut pes,
+            &MpiComm::serial(),
+            &HpcThreadPool::new(2).unwrap(),
+        )
+        .unwrap()
+        .hill;
+        // The trace of a constant ΔW over τ(T − τ)/T is ΔW T²/6.
+        let exact = -2.0 * 64.0 / 6.0;
+        assert!((hpc.trace_continuum / exact - 1.0).abs() < 1e-13);
+        assert_eq!(
+            hpc.trace_continuum.to_bits(),
+            serial.trace_continuum.to_bits()
+        );
+        // The two sum the rows of the squared trace in a different order.
+        assert!((hpc.trace_sq_continuum / serial.trace_sq_continuum - 1.0).abs() < 1e-14);
     }
 
     #[test]

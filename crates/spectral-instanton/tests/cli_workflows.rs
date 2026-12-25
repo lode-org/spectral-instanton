@@ -456,7 +456,10 @@ fn two_atoms_of_a_periodic_crystal_have_a_rate_without_their_translations() {
     let output = run("rate", &config, "json");
     assert_eq!(output.status.code(), Some(2));
     let message = String::from_utf8_lossy(&output.stderr);
-    assert!(message.contains("has fixed atoms"), "{message}");
+    assert!(
+        message.contains("fixed coordinates in a periodic cell are not supported yet"),
+        "{message}"
+    );
 
     // The same atoms without a cell.
     std::fs::write(

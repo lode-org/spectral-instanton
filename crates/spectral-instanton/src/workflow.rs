@@ -592,7 +592,7 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
         }
         if geometry.has_fixed_atoms {
             return Err(SiError::value(
-                "system.periodic = true, but the CON file has fixed atoms, which hold the system in place",
+                "rates with fixed coordinates in a periodic cell are not supported yet: system.periodic = true, but the CON file marks coordinates as fixed",
             ));
         }
         match geometry.periodic_axes.iter().filter(|axis| **axis).count() {
@@ -615,7 +615,8 @@ fn check_translation(
     geometry: &Geometry,
     gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
 ) -> Result<(), SiError> {
-    // Fixed atoms hold the rest, so there is no common translation to test.
+    // The rate does not leave fixed coordinates out yet, and a common shift
+    // would move them.
     if system.molecule || geometry.has_fixed_atoms {
         return Ok(());
     }

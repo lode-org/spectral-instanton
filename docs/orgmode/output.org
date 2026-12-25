@@ -160,7 +160,7 @@ bend_refusal
 Null values are empty cells. Computed floating-point values are written in scientific notation with 18 significant digits.
 
 * Orbit file
-=spectral-instanton orbit= with =--orbit-file PATH= or =[output].orbit_file= also writes the orbit itself. The file is a CON trajectory of the half period: one frame per node, evenly spaced in imaginary time from =τ = 0= to =β/2=. The other half is the same path backwards. The file is written after the report. A refused temperature writes no file and leaves an existing one as it is.
+=spectral-instanton orbit= with =--orbit-file PATH= or =[output].orbit_file= also writes the orbit itself. The file is a CON trajectory of the half period: one frame per node, evenly spaced in imaginary time from =τ = 0= to =β/2=. The other half is the same path backwards. The file is written after the report. A refused temperature writes no file and leaves an existing one as it is. The gradients taken for the file are counted in =forces= and, with a monitored engine, also in =solver_force_requests=.
 
 =chemparseplot.parse.spectral_instanton.read_orbit= and =rgpycrumbs instanton audit-orbit= read it, and any CON reader shows the path.
 

@@ -1867,6 +1867,9 @@ impl EngineSurface {
             crate::pbc::DoubledCell::Refused(error) => {
                 return skipped(&format!("it does not take the doubled cell ({error})"))
             }
+            crate::pbc::DoubledCell::NotPeriodic => {
+                return skipped("the energy or the forces change when some atoms move by a lattice vector, so it does not take the system as periodic")
+            }
             crate::pbc::DoubledCell::Differs(difference) => difference,
         };
         let axes: Vec<_> = (0..3)
@@ -3255,6 +3258,17 @@ mod tests {
             Ok((round(energy), gradient.into_iter().map(round).collect()))
         });
         assert!(matches!(single_precision, Ok(DoubledCell::Same)));
+
+        // A surface that ignores the cell is not asked for images.
+        let isolated = doubled_cell(&x, &numbers, &short, |x, numbers, _| {
+            Ok(image_pairs(
+                true,
+                x,
+                numbers,
+                &[1e3, 0.0, 0.0, 0.0, 1e3, 0.0, 0.0, 0.0, 1e3],
+            ))
+        });
+        assert!(matches!(isolated, Ok(DoubledCell::NotPeriodic)));
 
         let of_three_atoms = doubled_cell(&x, &numbers, &short, |x, numbers, cell| {
             if numbers.len() != 3 {

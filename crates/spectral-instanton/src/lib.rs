@@ -400,8 +400,8 @@ pub use orbit::{
 };
 pub use orbit_response::OrbitResponse;
 pub use pbc::{
-    con_box, con_cell, displacement, prepare_cell, ring_neighbours, shifted_pairs, ShiftedPair,
-    VerletSkin,
+    box_cell, con_box, con_cell, displacement, prepare_cell, ring_neighbours, shifted_pairs,
+    ShiftedPair, VerletSkin,
 };
 pub use pes::{
     dense_hessian, cartesian_rigid_symmetry, CallbackPes, CurvatureBudget, DirectionalProduct,

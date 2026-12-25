@@ -1,9 +1,10 @@
-//! Sealed cold-ladder checkpoint, SICD version 11.
+//! Sealed cold-ladder checkpoint, SICD version 13.
 //!
-//! This file is the prefix checkpoint for version 2 and version 11.
+//! This file is the prefix checkpoint for versions 2, 11 and 13.
 //! Version 2 resumes on Chirp with a zero amplitude, in the ladder header
 //! and in each rate body. Version 11 stores the time map, the amplitude mode,
-//! and its coefficient in both places. Versions 3 through 10 and version 12 are
+//! and its coefficient in both places. Version 13 adds
+//! [`ColdRate::continuum_estimate`] to each row. Versions 3 through 10, 12 and 14 are
 //! the ladder codec in `cold`.
 //!
 //! The file is little-endian. Twelve header bytes are the magic `SICD`, the
@@ -31,7 +32,9 @@ use crate::error::{CheckpointRefusal, NumericRefusal, SiError};
 use crate::newton::{KrylovSolver, LinearResidual, NewtonIterate, StepMetric};
 
 const SICD_MAGIC: &[u8; 4] = b"SICD";
-const SICD_VERSION: u32 = 11;
+const SICD_VERSION: u32 = 13;
+/// Files with the time map and the amplitude, without the continuum estimate.
+const SICD_VERSION_REPRESENTATION: u32 = 11;
 /// Develop files. They carry Chirp, no amplitude byte, and a zero coefficient.
 const SICD_VERSION_HISTORICAL: u32 = 2;
 /// Bytes of one Newton record when every optional field is absent.
@@ -104,7 +107,7 @@ pub fn write_cold_ladder_checkpoint(
 /// Read a sealed ladder and refuse a file that does not match the caller.
 ///
 /// The result is the stored prefix. Stations that were not written are not
-/// solved here. A truncated file, a wrong magic, a version besides 2 or 11, or
+/// solved here. A truncated file, a wrong magic, a version besides 2, 11 or 13, or
 /// a checksum off the version word and the payload is
 /// [`SiError::Runtime`]. A different digest is [`CheckpointRefusal::Model`].
 /// A different system or option value is [`CheckpointRefusal::System`].
@@ -174,6 +177,7 @@ fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
     require_finite_stored(rate.log_kappa)?;
     require_finite_stored(rate.bar)?;
     require_finite_stored(rate.det_bar)?;
+    require_stored_opt(rate.continuum_estimate)?;
     require_finite_stored(rate.orbit_bar)?;
     require_finite_stored(rate.roundoff_bar)?;
     require_finite_stored(rate.symmetry_bar)?;
@@ -425,21 +429,24 @@ fn refuse_version(version: u32, accepted: &str) -> SiError {
 
 fn open_sealed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
     let (version, payload) = framed(bytes)?;
-    if version != SICD_VERSION && version != SICD_VERSION_HISTORICAL {
-        return Err(refuse_version(
-            version,
-            &format!("{SICD_VERSION_HISTORICAL} or {SICD_VERSION}"),
-        ));
+    if !matches!(
+        version,
+        SICD_VERSION_HISTORICAL | SICD_VERSION_REPRESENTATION | SICD_VERSION
+    ) {
+        return Err(refuse_version(version, "2, 11, or 13"));
     }
     Ok((version, payload))
 }
 
-/// Ladder files use versions 3 through 10 and version 12. Versions 2 and 11
+/// Ladder files use versions 3 through 10, 12 and 14. Versions 2, 11 and 13
 /// are this module's prefix layout, so a ladder reader refuses them.
 pub(super) fn open_ladder(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
     let (version, payload) = framed(bytes)?;
-    if !matches!(version, 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12) {
-        return Err(refuse_version(version, "3, 4, 5, 6, 7, 8, 9, 10, or 12"));
+    if !matches!(version, 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 14) {
+        return Err(refuse_version(
+            version,
+            "3, 4, 5, 6, 7, 8, 9, 10, 12, or 14",
+        ));
     }
     Ok((version, payload))
 }
@@ -989,7 +996,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
     let sector_dirichlet_cond = inp.opt_f64()?;
     let sector_neumann_cond = inp.opt_f64()?;
     let sector_kink_schur_abs = inp.opt_f64()?;
-    let (map, amplitude_mode, amplitude) = if version >= SICD_VERSION {
+    let (map, amplitude_mode, amplitude) = if version >= SICD_VERSION_REPRESENTATION {
         read_representation(inp)?
     } else {
         historical_representation()
@@ -999,6 +1006,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         log_kappa,
         bar,
         det_bar,
+        continuum_estimate: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -1064,6 +1072,7 @@ fn encode_unchecked(
     for rate in rates {
         out.u8(0);
         write_rate_body(&mut out, rate, true)?;
+        out.opt_f64(rate.continuum_estimate);
     }
     Ok(out.bytes)
 }
@@ -1103,7 +1112,7 @@ fn decode(
     let fairgrieve_jepson = inp.flag()?;
     let principal_axes = inp.flag()?;
     let curvature = curvature_from_tag(inp.u8()?)?;
-    let (map, amplitude, amplitude_coefficient) = if version >= SICD_VERSION {
+    let (map, amplitude, amplitude_coefficient) = if version >= SICD_VERSION_REPRESENTATION {
         read_representation(&mut inp)?
     } else {
         historical_representation()
@@ -1159,7 +1168,14 @@ fn decode(
     let mut rows = Vec::new();
     for _ in 0..n_row {
         match inp.u8()? {
-            0 => rows.push(read_rate(&mut inp, version)?),
+            0 => {
+                let mut rate = read_rate(&mut inp, version)?;
+                if version >= SICD_VERSION {
+                    rate.continuum_estimate = inp.opt_f64()?;
+                    require_stored_opt(rate.continuum_estimate)?;
+                }
+                rows.push(rate);
+            }
             _ => return Err(SiError::runtime("cold checkpoint row tag is unknown")),
         }
     }
@@ -1211,6 +1227,8 @@ mod tests {
         bits(left.log_kappa, right.log_kappa)
             && bits(left.bar, right.bar)
             && bits(left.det_bar, right.det_bar)
+            && left.continuum_estimate.map(f64::to_bits)
+                == right.continuum_estimate.map(f64::to_bits)
             && bits(left.orbit_bar, right.orbit_bar)
             && bits(left.roundoff_bar, right.roundoff_bar)
             && bits(left.symmetry_bar, right.symmetry_bar)
@@ -1310,6 +1328,7 @@ mod tests {
             log_kappa: -0.0,
             bar: 5e-5,
             det_bar: 1e-6,
+            continuum_estimate: Some(7e-7),
             orbit_bar: 2e-6,
             roundoff_bar: 3e-7,
             symmetry_bar: 0.0,
@@ -1533,9 +1552,29 @@ mod tests {
                 options: options.reborrow(false),
             },
         ) {
-            Err(SiError::Runtime(text)) if text == "cold checkpoint version 9 is not 2 or 11" => {}
+            Err(SiError::Runtime(text))
+                if text == "cold checkpoint version 9 is not 2, 11, or 13" => {}
             other => return Err(SiError::runtime(format!("version returned {other:?}"))),
         }
+        let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// A version 11 file is a version 13 file without the last field of each
+    /// row. Its rate says that the estimate is not known.
+    #[test]
+    fn a_version_11_file_reads_without_the_continuum_estimate() -> Result<(), SiError> {
+        let mut rate = sample_rate(vec![sample_iterate(true)]);
+        rate.continuum_estimate = None;
+        let path = path("v11");
+        write_sample(&path, std::slice::from_ref(&rate))?;
+        let bytes = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
+        let (version, payload) = open_sealed(&bytes)?;
+        assert_eq!((version, payload.last()), (13, Some(&0)));
+        let older = seal_version(11, &payload[..payload.len() - 1]);
+        fs::write(&path, older).map_err(|err| SiError::runtime(format!("write: {err}")))?;
+        let stored = read_sample(&path)?;
+        assert!(stored.len() == 1 && same_rate(&stored[0], &rate));
         let _ = fs::remove_file(&path);
         Ok(())
     }
@@ -2031,7 +2070,8 @@ mod tests {
             periodic: false,
         };
         let mut options = ColdOptions::default();
-        let rate = sample_rate(Vec::new());
+        let mut rate = sample_rate(Vec::new());
+        rate.continuum_estimate = None;
         let payload = encode_unchecked(
             b"model",
             &system,
@@ -2040,10 +2080,11 @@ mod tests {
             &[1.0],
             &[rate],
         )?;
-        assert_eq!(&payload[payload.len() - 8..], &0u64.to_le_bytes());
+        // The tag of the absent continuum estimate follows the trace.
+        let trace = payload.len() - 9..payload.len() - 1;
+        assert_eq!(&payload[trace.clone()], &0u64.to_le_bytes());
         let mut overflow = payload.clone();
-        let n = overflow.len();
-        overflow[n - 8..].copy_from_slice(&u64::MAX.to_le_bytes());
+        overflow[trace.clone()].copy_from_slice(&u64::MAX.to_le_bytes());
         let path = path("trace");
         fs::write(&path, seal(&overflow))
             .map_err(|err| SiError::runtime(format!("write: {err}")))?;
@@ -2061,8 +2102,7 @@ mod tests {
             other => return Err(SiError::runtime(format!("overflow returned {other:?}"))),
         }
         let mut exceeds = payload;
-        let n = exceeds.len();
-        exceeds[n - 8..].copy_from_slice(&1u64.to_le_bytes());
+        exceeds[trace].copy_from_slice(&1u64.to_le_bytes());
         fs::write(&path, seal(&exceeds))
             .map_err(|err| SiError::runtime(format!("write: {err}")))?;
         match read_cold_ladder_checkpoint(

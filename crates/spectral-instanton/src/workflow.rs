@@ -8,15 +8,21 @@ use std::time::Instant;
 
 use readcon_core::helpers::symbol_to_atomic_number;
 use readcon_core::iterators::ConFrameIterator;
-use rgpot_core::engine::{EnginePotential, EngineRequest};
+use readcon_core::types::lengths_and_angles;
+use rgpot_core::engine::{EngineCaps, EnginePotential, EngineRequest};
 use serde::{Deserialize, Serialize};
 
+use crate::pbc::{con_cell, con_periodic_axes, has_length, translation, Translation};
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
-    cold_eckart_rate_with_options, cold_ln_kappa_with_options, CbePes, CertifyOptions,
-    ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, Pes, RgpotGate, SiError, AMU,
-    KB_DEFAULT,
+    cold_eckart_rate_with_options, cold_ln_kappa_with_options, BendRate, BendSettings, CbePes,
+    CertifyOptions, ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, GaussianOrbit,
+    Pes, RgpotGate, SiError, AMU, KB_DEFAULT,
 };
+
+mod uniform;
+
+pub use uniform::RateRoute;
 
 const HVP_STEP_BOHR: f64 = 5.0e-3;
 
@@ -64,10 +70,20 @@ pub struct WorkflowConfig {
     pub system: SystemConfig,
     pub pes: PesConfig,
     pub temperatures: Vec<f64>,
+    /// How the orbit is laid out in imaginary time.
+    #[serde(default)]
+    pub route: RateRoute,
+    /// Where the Hessians of the fluctuation determinant come from.
+    #[serde(default)]
+    pub determinant: crate::DeterminantRoute,
     #[serde(default)]
     pub strictness: Strictness,
     #[serde(default)]
     pub kb_convention: KbConvention,
+    /// Integrate the rate over a soft, doubly degenerate bend of the orbit.
+    /// Default: yes with `kind = "cbe"` on the chirped route and no otherwise.
+    #[serde(default)]
+    pub bend_integral: Option<bool>,
     #[serde(default)]
     pub output: Option<OutputConfig>,
 }
@@ -83,6 +99,10 @@ pub struct SystemConfig {
     pub geometry: Option<PathBuf>,
     #[serde(default)]
     pub molecule: bool,
+    /// Nothing holds the atoms of a periodic system in place: the three
+    /// translations are left out of the rate, and no rotation.
+    #[serde(default)]
+    pub periodic: bool,
     /// Required for XYZ files. CON masses are read from the frame.
     pub masses_amu: Option<Vec<f64>>,
 }
@@ -101,7 +121,11 @@ pub enum PesConfig {
     Rgpot {
         engine: PathBuf,
         config: PathBuf,
+        /// Refuse an engine that misses periodic images in a short cell.
+        #[serde(default = "default_check_periodic_images")]
+        check_periodic_images: bool,
     },
+    Potlibc(crate::potlibc::PotlibcConfig),
     Gpridge {
         capi: PathBuf,
         oracle: Box<OracleConfig>,
@@ -114,8 +138,19 @@ pub enum PesConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum OracleConfig {
-    Cbe { library: PathBuf },
-    Rgpot { engine: PathBuf, config: PathBuf },
+    Cbe {
+        library: PathBuf,
+    },
+    Rgpot {
+        engine: PathBuf,
+        config: PathBuf,
+        #[serde(default = "default_check_periodic_images")]
+        check_periodic_images: bool,
+    },
+}
+
+fn default_check_periodic_images() -> bool {
+    true
 }
 
 impl PesConfig {
@@ -125,6 +160,7 @@ impl PesConfig {
             Self::Proton => "proton",
             Self::Cbe { .. } => "cbe",
             Self::Rgpot { .. } => "rgpot",
+            Self::Potlibc(_) => "potlibc",
             Self::Gpridge { .. } => "gpridge",
         }
     }
@@ -148,6 +184,11 @@ struct Geometry {
     coordinates_bohr: Vec<f64>,
     masses_au: Vec<f64>,
     cell_angstrom: [f64; 9],
+    /// Axes along which the cell repeats: those with a length that the `pbc`
+    /// metadata does not leave open. An XYZ file has none.
+    periodic_axes: [bool; 3],
+    /// A CON file marks at least one coordinate as fixed.
+    has_fixed_atoms: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -171,26 +212,154 @@ pub struct Provenance {
     pub thread_policy: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct RateRecord {
     pub temperature_k: f64,
     pub status: &'static str,
+    /// Formula behind `ln_kappa`. `None` on a refused row.
+    pub formula: Option<RateFormula>,
     pub ln_kappa: Option<f64>,
     pub stopping_bar: StoppingBar,
     pub evaluations: Evaluations,
     pub components: RateComponents,
     pub orbit: OrbitSummary,
+    /// The rate integrated over the bend and the Gaussian rate, side by side.
+    /// `None` when the bend is not integrated on this surface.
+    pub bend: Option<BendSummary>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
+}
+
+/// Formula of a returned `ln_kappa`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RateFormula {
+    /// Every fluctuation of one orbit of Morse index 1 is Gaussian.
+    Gaussian,
+    /// The soft bend is integrated and every other fluctuation is Gaussian.
+    BendIntegrated,
+}
+
+impl RateFormula {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Gaussian => "gaussian",
+            Self::BendIntegrated => "bend-integrated",
+        }
+    }
+}
+
+/// See [`crate::BendRate`].
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BendSummary {
+    pub integrated: BendIntegrated,
+    pub gaussian: BendGaussian,
+    /// 1 where the straight orbit is stable against the bend and 3 where it
+    /// is not.
+    pub straight_orbit_morse_index: Option<usize>,
+    /// Eigenvalue of the bend on the straight orbit in atomic units.
+    pub soft_eigenvalue: Option<f64>,
+    /// Beads of the two full rings that carry the integral.
+    pub beads: Option<[usize; 2]>,
+    pub evaluations: BendEvaluations,
+    /// Why there is no integrated rate next to a Gaussian one.
+    pub refusal: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BendIntegrated {
+    pub ln_kappa: Option<f64>,
+    pub bar: BendBarSummary,
+}
+
+/// `gaussian` is a stopping bar and every other part an estimate.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BendBarSummary {
+    pub total: Option<f64>,
+    pub gaussian: Option<f64>,
+    pub beads: Option<f64>,
+    pub radial: Option<f64>,
+    pub angular: Option<f64>,
+    pub cut: Option<f64>,
+    pub coordinate: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BendGaussian {
+    /// `straight`, or `one-bent-orbit` for one of the three equivalent bent
+    /// orbits. The value is not multiplied by three.
+    pub orbit: Option<&'static str>,
+    pub ln_kappa: Option<f64>,
+    pub bar: Option<f64>,
+    pub morse_index: Option<usize>,
+}
+
+/// Surface calls of the bend integral, which `evaluations` leaves out.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BendEvaluations {
+    pub forces: u64,
+    pub hvps: u64,
+}
+
+impl BendSummary {
+    fn refused(reason: impl Into<String>) -> Self {
+        Self {
+            refusal: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    fn new(rate: &BendRate) -> Self {
+        let bar = &rate.bar;
+        Self {
+            integrated: BendIntegrated {
+                ln_kappa: Some(rate.log_kappa),
+                bar: BendBarSummary {
+                    total: Some(bar.total()),
+                    gaussian: Some(bar.gaussian),
+                    beads: Some(bar.beads),
+                    radial: Some(bar.radial),
+                    angular: Some(bar.angular),
+                    cut: Some(bar.cut),
+                    coordinate: Some(bar.coordinate),
+                },
+            },
+            gaussian: BendGaussian {
+                orbit: Some(match rate.gaussian_orbit {
+                    GaussianOrbit::Straight => "straight",
+                    GaussianOrbit::Bent => "one-bent-orbit",
+                }),
+                ln_kappa: Some(rate.gaussian.log_kappa),
+                bar: Some(rate.gaussian.bar),
+                morse_index: Some(1),
+            },
+            straight_orbit_morse_index: Some(rate.straight_index),
+            soft_eigenvalue: Some(rate.soft_eigenvalue),
+            beads: Some(rate.beads),
+            evaluations: BendEvaluations {
+                forces: rate.forces,
+                hvps: rate.hvps,
+            },
+            refusal: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StoppingBar {
     pub total: Option<f64>,
+    /// What the finite time steps of the determinant leave of its continuum
+    /// limit. An estimate, not a bound.
+    pub continuum_estimate: Option<f64>,
+    /// The rest of the determinant's bar, so that the parts add up to `total`.
     pub determinant: Option<f64>,
     pub orbit: Option<f64>,
     pub roundoff: Option<f64>,
     pub symmetry: Option<f64>,
+    /// Part of `determinant` that comes from interpolated Hessians. Absent
+    /// with the direct determinant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolation: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -201,6 +370,10 @@ pub struct Evaluations {
     pub saddle_hvps: u64,
     pub orbit_hvps: u64,
     pub determinant_hvps: u64,
+    /// Points on the orbit where the Hessian was measured. Absent with the
+    /// direct determinant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolation_nodes: Option<usize>,
     pub gpridge: Option<GpridgeStats>,
 }
 
@@ -269,9 +442,14 @@ impl WorkflowConfig {
         match &mut config.pes {
             PesConfig::Eckart { .. } | PesConfig::Proton => {}
             PesConfig::Cbe { library } => resolve_path(base, library),
-            PesConfig::Rgpot { engine, config } => {
+            PesConfig::Rgpot { engine, config, .. } => {
                 resolve_path(base, engine);
                 resolve_path(base, config);
+            }
+            PesConfig::Potlibc(potlibc) => {
+                if let Some(library) = &mut potlibc.library {
+                    resolve_path(base, library);
+                }
             }
             PesConfig::Gpridge { oracle, .. } => resolve_oracle_paths(base, oracle),
         }
@@ -298,14 +476,14 @@ impl WorkflowConfig {
 fn resolve_oracle_paths(base: &Path, oracle: &mut OracleConfig) {
     match oracle {
         OracleConfig::Cbe { library } => resolve_path(base, library),
-        OracleConfig::Rgpot { engine, config } => {
+        OracleConfig::Rgpot { engine, config, .. } => {
             resolve_path(base, engine);
             resolve_path(base, config);
         }
     }
 }
 
-fn resolve_path(base: &Path, path: &mut PathBuf) {
+pub(crate) fn resolve_path(base: &Path, path: &mut PathBuf) {
     if path.is_relative() {
         *path = base.join(&*path);
     }
@@ -325,14 +503,7 @@ pub fn execute(
     }
     let geometry = read_geometry(&config.system)?;
     validate_config(config, geometry.as_ref())?;
-    let provenance = Provenance {
-        git_sha: option_env!("SPECTRAL_INSTANTON_GIT_SHA")
-            .unwrap_or("unknown")
-            .to_string(),
-        crate_version: env!("CARGO_PKG_VERSION").to_string(),
-        blas: blas_provenance(),
-        thread_policy: crate::THREAD_POLICY.to_string(),
-    };
+    let provenance = provenance();
     let mut report = WorkflowReport {
         schema_version: 1,
         command,
@@ -370,13 +541,19 @@ pub fn execute(
                     Ok(rate) => RateRecord {
                         temperature_k: temperature,
                         status: "ok",
+                        formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
                         stopping_bar: StoppingBar {
                             total: Some(rate.bar),
-                            determinant: Some(rate.det_bar),
+                            continuum_estimate: rate.continuum_estimate,
+                            determinant: Some(determinant_rest(
+                                rate.det_bar,
+                                rate.continuum_estimate,
+                            )),
                             orbit: Some(rate.orbit_bar),
                             roundoff: Some(rate.roundoff_bar),
                             symmetry: Some(rate.symmetry_bar),
+                            interpolation: None,
                         },
                         evaluations: Evaluations {
                             forces: rate.forces,
@@ -399,6 +576,7 @@ pub fn execute(
                             newton_steps: Some(rate.newton_steps),
                             ..OrbitSummary::default()
                         },
+                        bend: None,
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                     },
@@ -416,6 +594,8 @@ pub fn execute(
                 coordinates_bohr,
                 masses_au,
                 cell_angstrom: [0.0; 9],
+                periodic_axes: [false; 3],
+                has_fixed_atoms: false,
             };
             let point = pes.evaluate(
                 &proton.coordinates_bohr,
@@ -445,15 +625,24 @@ pub fn execute(
                 .first()
                 .copied()
                 .ok_or_else(|| SiError::runtime("CBE returned no saddle energy"))?;
+            check_translation(&config.system, geometry, |x| {
+                let point = pes.evaluate(x, 1, x.len(), 1);
+                point
+                    .gradient
+                    .ok_or_else(|| SiError::runtime("CBE returned no gradient"))
+            })?;
             run_generic(config, command, geometry, energy, &mut pes, &mut report);
         }
         PesConfig::Rgpot {
             engine,
             config: engine_config,
+            check_periodic_images,
         } => {
             let geometry = require_geometry(geometry.as_ref(), "rgpot")?;
-            let (mut pes, stats) = engine_gate(engine, engine_config, geometry)?;
+            let (mut pes, stats) =
+                engine_gate(engine, engine_config, *check_periodic_images, geometry)?;
             let energy = pes.one(&geometry.coordinates_bohr)?.0;
+            check_translation(&config.system, geometry, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
                 command,
@@ -462,6 +651,31 @@ pub fn execute(
                 &mut pes,
                 &mut report,
                 move |gate| engine_stats(gate, &stats),
+            );
+        }
+        PesConfig::Potlibc(potlibc) => {
+            let geometry = require_geometry(geometry.as_ref(), "potlibc")?;
+            let x = &geometry.coordinates_bohr;
+            let (mut pes, surface) = crate::potlibc::potlibc_gate(potlibc, &geometry.symbols, x)?;
+            let energy = pes.one(x)?.0;
+            run_generic_monitored(
+                config,
+                command,
+                geometry,
+                energy,
+                &mut pes,
+                &mut report,
+                move |gate| {
+                    let latched = gate.take_failure();
+                    SurfaceSnapshot {
+                        force_calls: Some(gate.calls()),
+                        failure: surface
+                            .take_failure()
+                            .or(latched)
+                            .map(|error| error.to_string()),
+                        gp: None,
+                    }
+                },
             );
         }
         PesConfig::Gpridge {
@@ -475,6 +689,7 @@ pub fn execute(
                 let geometry = require_geometry(geometry.as_ref(), "gpridge")?;
                 let (mut oracle, oracle_stats) = build_oracle(oracle, geometry)?;
                 let energy = oracle.saddle_energy(&geometry.coordinates_bohr)?;
+                check_translation(&config.system, geometry, |x| oracle.gradient(x))?;
                 let hessian = read_f64_inline(saddle_hessian)?;
                 let policy = if *hill_true {
                     crate::HillPolicy::True
@@ -527,15 +742,50 @@ fn effective_temperature(config: &WorkflowConfig, temperature: f64) -> f64 {
     }
 }
 
+/// The interpolation is judged by an estimate, so `certified` keeps the direct
+/// determinant. The Eckart barrier and the surrogate have routes of their own.
+fn validate_determinant(config: &WorkflowConfig) -> Result<(), SiError> {
+    if config.determinant == crate::DeterminantRoute::Direct {
+        return Ok(());
+    }
+    if config.strictness == Strictness::Certified {
+        return Err(SiError::value(
+            "determinant = \"interpolated\" needs strictness = \"production\"",
+        ));
+    }
+    if matches!(
+        config.pes,
+        PesConfig::Eckart { .. } | PesConfig::Gpridge { .. }
+    ) {
+        return Err(SiError::value(
+            "determinant = \"interpolated\" needs a proton, cbe, rgpot or potlibc surface",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Result<(), SiError> {
+    validate_determinant(config)?;
+    uniform::validate(config)?;
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
+    if config.bend_integral == Some(true)
+        && !matches!(
+            config.pes,
+            PesConfig::Cbe { .. } | PesConfig::Rgpot { .. } | PesConfig::Potlibc(_)
+        )
+    {
+        return Err(SiError::value(
+            "bend_integral needs a molecule on a cbe, rgpot or potlibc surface",
+        ));
+    }
     if analytic {
         if config.system.geometry.is_some()
             || config.system.masses_amu.is_some()
             || config.system.molecule
+            || config.system.periodic
         {
             return Err(SiError::value(
-                "analytic toy systems must omit system.geometry and system.masses_amu and set system.molecule = false",
+                "analytic toy systems must omit system.geometry and system.masses_amu and set system.molecule = false and system.periodic = false",
             ));
         }
         return Ok(());
@@ -546,7 +796,51 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     {
         return Err(SiError::value("geometry coordinates and masses disagree"));
     }
+    if config.system.periodic {
+        if config.system.molecule {
+            return Err(SiError::value(
+                "system.molecule and system.periodic exclude each other: a periodic system does not turn freely",
+            ));
+        }
+        if geometry.has_fixed_atoms {
+            return Err(SiError::value(
+                "rates with fixed coordinates in a periodic cell are not supported yet: system.periodic = true, but the CON file marks coordinates as fixed",
+            ));
+        }
+        match geometry.periodic_axes.iter().filter(|axis| **axis).count() {
+            0 => return Err(SiError::value(
+                "system.periodic = true, but the geometry repeats along no axis: an XYZ file has no cell, and the pbc metadata of a CON file can leave every axis open; use system.molecule for a free molecule",
+            )),
+            1 => return Err(SiError::value(
+                "system.periodic = true removes no rotation, and a system that is periodic along one axis turns freely about it",
+            )),
+            _ => {}
+        }
+    }
     Ok(())
+}
+
+/// Hold `system.periodic` against the surface: free translations must be left
+/// out of the rate, and the vibrations of a held system must stay in it.
+fn check_translation(
+    system: &SystemConfig,
+    geometry: &Geometry,
+    gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<(), SiError> {
+    // The rate does not leave fixed coordinates out yet, and a common shift
+    // would move them.
+    if system.molecule || geometry.has_fixed_atoms {
+        return Ok(());
+    }
+    match (translation(&geometry.coordinates_bohr, gradient)?, system.periodic) {
+        (Translation::Free, false) => Err(SiError::value(
+            "the forces do not change when all atoms move together, so nothing holds the system in place; set system.periodic = true for a periodic system or system.molecule = true for a free molecule",
+        )),
+        (Translation::Held, true) => Err(SiError::value(
+            "system.periodic = true, but the forces change when all atoms move together, so something holds the system in place; set system.periodic = false",
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn require_geometry<'a>(
@@ -616,6 +910,9 @@ fn run_generic_monitored<P: Pes>(
         }
         return;
     }
+    // `execute` asked for the energy at the saddle before this loop. The first
+    // accepted row of the uniform route counts it.
+    let mut saddle_calls = u64::from(config.route == RateRoute::Uniform);
     for &temperature in command_temperatures(config, command) {
         let started = Instant::now();
         let system = ColdSystem {
@@ -623,37 +920,163 @@ fn run_generic_monitored<P: Pes>(
             x_ts: &geometry.coordinates_bohr,
             e_ts: saddle_energy,
             molecule: config.system.molecule,
-            periodic: false,
+            periodic: config.system.periodic,
         };
-        let result = cold_ln_kappa_with_options(
-            pes,
-            &system,
-            1.0 / (KB_DEFAULT * effective_temperature(config, temperature)),
-            ColdOptions {
-                minimum_cosines: 3,
-                grid_map: ColdGridMap::KineticMoments,
-                determinant: crate::cold::ColdDeterminant::UniformStormer,
-                certify: CertifyOptions {
-                    strict: config.strictness == Strictness::Certified,
-                    jacobi_flow: false,
-                },
-                fluctuation: ColdFluctuation::Shooting,
-                estimate: Default::default(),
-                principal_axes: false,
-                ..ColdOptions::default()
+        let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, temperature));
+        let options = ColdOptions {
+            minimum_cosines: 3,
+            grid_map: ColdGridMap::KineticMoments,
+            determinant: crate::cold::ColdDeterminant::UniformStormer,
+            certify: CertifyOptions {
+                strict: config.strictness == Strictness::Certified,
+                jacobi_flow: false,
             },
-        );
+            fluctuation: ColdFluctuation::Shooting,
+            estimate: Default::default(),
+            principal_axes: false,
+            ..ColdOptions::default()
+        };
+        let mut interpolation = None;
+        // The uniform route also asks for energies alone, and counts them in
+        // `forces`.
+        let mut gradients = None;
+        let result = match (config.route, config.determinant) {
+            (RateRoute::Uniform, _) => {
+                let kelvin = effective_temperature(config, temperature);
+                uniform::record(pes, &system, temperature, kelvin, started).map(|(row, asked)| {
+                    gradients = Some(asked);
+                    row
+                })
+            }
+            (RateRoute::Chirped, crate::DeterminantRoute::Direct) => {
+                cold_ln_kappa_with_options(pes, &system, beta, options)
+                    .map(|rate| record_from_cold(temperature, rate, started))
+            }
+            (RateRoute::Chirped, crate::DeterminantRoute::Interpolated) => {
+                crate::cold_ln_kappa_interpolated(pes, &system, beta, options).map(|found| {
+                    interpolation = Some((found.nodes, found.change));
+                    record_from_cold(temperature, found.rate, started)
+                })
+            }
+        };
         let current = monitor(pes);
         let surface_failure = current.failure.as_deref();
+        let failed = surface_failure.is_some();
         let mut record = match (result, surface_failure) {
             (_, Some(reason)) => refused(temperature, SiError::runtime(reason), started),
-            (Ok(rate), None) => record_from_cold(temperature, rate, started),
+            (Ok(row), None) => row,
             (Err(error), None) => refused(temperature, error, started),
         };
+        if let Some((nodes, change)) = interpolation.filter(|_| record.refusal.is_none()) {
+            record.evaluations.interpolation_nodes = Some(nodes);
+            record.stopping_bar.interpolation = Some(change);
+        }
         apply_surface_delta(&mut record, &previous, &current);
-        report.results.push(record);
+        if let (Some(requests), Some(asked)) =
+            (&mut record.evaluations.solver_force_requests, gradients)
+        {
+            *requests = asked;
+        }
+        if record.refusal.is_none() {
+            record.evaluations.forces += std::mem::take(&mut saddle_calls);
+        }
         previous = current;
+        if !failed && integrates_bend(config) && takes_bend(&record) {
+            let mut rate = crate::bend_integrated_rate(
+                pes,
+                &system,
+                effective_temperature(config, temperature),
+                &BendSettings::default(),
+            );
+            previous = monitor(pes);
+            if let Some(reason) = previous.failure.as_deref() {
+                rate = Err(SiError::runtime(reason));
+            }
+            apply_bend(&mut record, rate);
+            record.wall_seconds = started.elapsed().as_secs_f64();
+        }
+        report.results.push(record);
     }
+}
+
+fn integrates_bend(config: &WorkflowConfig) -> bool {
+    config.bend_integral.unwrap_or(
+        config.route == RateRoute::Chirped && matches!(config.pes, PesConfig::Cbe { .. }),
+    )
+}
+
+/// The bend is integrated next to a rate, and in place of one when the orbit
+/// has more than one negative mode.
+fn takes_bend(record: &RateRecord) -> bool {
+    record
+        .refusal
+        .as_ref()
+        .is_none_or(|refusal| refusal.kind == "morse-index")
+}
+
+/// Put the integrated rate beside the Gaussian one of the row. A row that was
+/// refused because the straight orbit has index 3 returns the integrated rate.
+fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
+    let rate = match (rate, record.refusal.as_mut()) {
+        (Ok(rate), _) => rate,
+        (Err(error), None) => {
+            record.bend = Some(BendSummary::refused(error.to_string()));
+            return;
+        }
+        (Err(error), Some(refusal)) => {
+            refusal.reason = format!(
+                "{}; the rate integrated over the bend was refused too: {error}",
+                refusal.reason
+            );
+            return;
+        }
+    };
+    let mut bend = BendSummary::new(&rate);
+    match (record.ln_kappa, rate.gaussian_orbit) {
+        (Some(returned), GaussianOrbit::Straight) => {
+            let bar = record.stopping_bar.total.unwrap_or(0.0);
+            let miss = (returned - rate.gaussian.log_kappa).abs();
+            if !(miss <= bar + rate.gaussian.bar) {
+                record.bend = Some(BendSummary::refused(format!(
+                    "the two Gaussian rates of the straight orbit differ by {miss:.2e}"
+                )));
+                return;
+            }
+            bend.gaussian.ln_kappa = Some(returned);
+            bend.gaussian.bar = Some(bar);
+        }
+        (None, GaussianOrbit::Bent) => {
+            let gaussian = &rate.gaussian;
+            record.status = "ok";
+            record.refusal = None;
+            record.formula = Some(RateFormula::BendIntegrated);
+            record.ln_kappa = Some(rate.log_kappa);
+            record.stopping_bar.total = Some(rate.bar.total());
+            record.evaluations = Evaluations {
+                forces: gaussian.forces,
+                hvps: gaussian.hvps,
+                saddle_hvps: gaussian.saddle_hvps,
+                orbit_hvps: gaussian.orbit_hvps,
+                determinant_hvps: gaussian.det_hvps,
+                ..Evaluations::default()
+            };
+            bend.evaluations.forces -= gaussian.forces;
+            bend.evaluations.hvps -= gaussian.hvps;
+            record.orbit = OrbitSummary {
+                cosines: Some(gaussian.k_count),
+                morse_index: Some(1),
+                ..OrbitSummary::default()
+            };
+        }
+        (Some(_), GaussianOrbit::Bent) => {
+            bend = BendSummary::refused(
+                "the temperature is too close to the split: two counts of the negative modes of \
+                 the straight orbit disagree",
+            );
+        }
+        (None, GaussianOrbit::Straight) => return,
+    }
+    record.bend = Some(bend);
 }
 
 fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after: &SurfaceSnapshot) {
@@ -678,17 +1101,33 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
     }
 }
 
+/// The determinant's bar without its continuum remainder. The two parts add up
+/// to `det_bar` in `f64`, or to the next number above it when no `f64` rest
+/// gives it exactly, and never to less.
+fn determinant_rest(det_bar: f64, continuum: Option<f64>) -> f64 {
+    let continuum = continuum.unwrap_or(0.0);
+    let rest = det_bar - continuum;
+    if continuum + rest < det_bar {
+        rest.next_up()
+    } else {
+        rest
+    }
+}
+
 fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateRecord {
     RateRecord {
         temperature_k: temperature,
         status: "ok",
+        formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
             total: Some(rate.bar),
-            determinant: Some(rate.det_bar),
+            continuum_estimate: rate.continuum_estimate,
+            determinant: Some(determinant_rest(rate.det_bar, rate.continuum_estimate)),
             orbit: Some(rate.orbit_bar),
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
+            interpolation: None,
         },
         evaluations: Evaluations {
             forces: rate.forces,
@@ -713,6 +1152,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             residual_norm: Some(rate.residual_norm),
             morse_index: Some(rate.index_one_count),
         },
+        bend: None,
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
@@ -722,11 +1162,13 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
     RateRecord {
         temperature_k: temperature,
         status: "refused",
+        formula: None,
         ln_kappa: None,
         stopping_bar: StoppingBar::default(),
         evaluations: Evaluations::default(),
         components: RateComponents::default(),
         orbit: OrbitSummary::default(),
+        bend: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
             reason: error.to_string(),
@@ -742,7 +1184,7 @@ fn row_is_refused(status: &str, refusal_present: bool) -> bool {
     status == "refused" || refusal_present
 }
 
-fn refusal_kind(error: &SiError) -> &'static str {
+pub(crate) fn refusal_kind(error: &SiError) -> &'static str {
     match error {
         SiError::Value(_) => "invalid-input",
         SiError::Index { .. } | SiError::MorseBorder { .. } | SiError::ZeroModes { .. } => {
@@ -792,8 +1234,10 @@ fn blank_refused_measurements(value: &mut serde_json::Value) {
         if !row_is_refused(status, refusal_present) {
             continue;
         }
-        if let Some(slot) = row.get_mut("ln_kappa") {
-            *slot = serde_json::Value::Null;
+        for key in ["ln_kappa", "formula", "bend"] {
+            if let Some(slot) = row.get_mut(key) {
+                *slot = serde_json::Value::Null;
+            }
         }
         for key in ["stopping_bar", "evaluations", "components", "orbit"] {
             if let Some(object) = row.get_mut(key) {
@@ -832,6 +1276,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
             "status",
             "ln_kappa",
             "bar_total",
+            "bar_continuum_estimate",
             "bar_determinant",
             "bar_orbit",
             "bar_roundoff",
@@ -859,12 +1304,34 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
             "refusal_reason",
             "git_sha",
             "blas",
+            "formula",
+            "bend_integrated_ln_kappa",
+            "bend_integrated_bar",
+            "bend_bar_gaussian",
+            "bend_bar_beads",
+            "bend_bar_radial",
+            "bend_bar_angular",
+            "bend_bar_cut",
+            "bend_bar_coordinate",
+            "gaussian_orbit",
+            "gaussian_ln_kappa",
+            "gaussian_bar",
+            "gaussian_morse_index",
+            "straight_orbit_morse_index",
+            "soft_eigenvalue",
+            "bend_refusal",
         ])
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
     for row in &report.results {
         let refusal = row.refusal.as_ref();
         let refused = row_is_refused(row.status, refusal.is_some());
         let gp = row.evaluations.gpridge;
+        let bend = row.bend.clone().unwrap_or_default();
+        let (integrated, gaussian) = (&bend.integrated, &bend.gaussian);
+        let count = |value: Option<usize>| {
+            publish_cell(refused, value.map(|n| n.to_string()).unwrap_or_default())
+        };
+        let number = |value: Option<f64>| publish_cell(refused, optional(value));
         writer
             .write_record([
                 report.system.clone(),
@@ -878,6 +1345,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 row.status.to_string(),
                 publish_cell(refused, optional(row.ln_kappa)),
                 publish_cell(refused, optional(row.stopping_bar.total)),
+                publish_cell(refused, optional(row.stopping_bar.continuum_estimate)),
                 publish_cell(refused, optional(row.stopping_bar.determinant)),
                 publish_cell(refused, optional(row.stopping_bar.orbit)),
                 publish_cell(refused, optional(row.stopping_bar.roundoff)),
@@ -944,6 +1412,30 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 refusal.map(|item| item.reason.clone()).unwrap_or_default(),
                 report.provenance.git_sha.clone(),
                 report.provenance.blas.clone(),
+                publish_cell(
+                    refused,
+                    row.formula
+                        .map(|f| f.name().to_string())
+                        .unwrap_or_default(),
+                ),
+                number(integrated.ln_kappa),
+                number(integrated.bar.total),
+                number(integrated.bar.gaussian),
+                number(integrated.bar.beads),
+                number(integrated.bar.radial),
+                number(integrated.bar.angular),
+                number(integrated.bar.cut),
+                number(integrated.bar.coordinate),
+                publish_cell(
+                    refused,
+                    gaussian.orbit.map(str::to_string).unwrap_or_default(),
+                ),
+                number(gaussian.ln_kappa),
+                number(gaussian.bar),
+                count(gaussian.morse_index),
+                count(bend.straight_orbit_morse_index),
+                number(bend.soft_eigenvalue),
+                publish_cell(refused, bend.refusal.clone().unwrap_or_default()),
             ])
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
     }
@@ -953,7 +1445,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
     String::from_utf8(bytes).map_err(|error| SiError::runtime(format!("CSV UTF-8: {error}")))
 }
 
-fn optional(value: Option<f64>) -> String {
+pub(crate) fn optional(value: Option<f64>) -> String {
     value
         .map(|number| format!("{number:.17e}"))
         .unwrap_or_default()
@@ -964,12 +1456,15 @@ pub fn write_or_print(
     format: OutputFormat,
     path: Option<&Path>,
 ) -> Result<(), SiError> {
-    let rendered = render(report, format)?;
+    write_text(&render(report, format)?, path)
+}
+
+pub(crate) fn write_text(text: &str, path: Option<&Path>) -> Result<(), SiError> {
     match path {
-        Some(path) => fs::write(path, rendered)
+        Some(path) => fs::write(path, text)
             .map_err(|error| SiError::runtime(format!("write {}: {error}", path.display()))),
         None => {
-            print!("{rendered}");
+            print!("{text}");
             Ok(())
         }
     }
@@ -1016,7 +1511,13 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
     let frame = ConFrameIterator::new(&text)
         .next()
         .ok_or_else(|| SiError::value(format!("{}: no CON frame", path.display())))?
-        .map_err(|error| SiError::value(format!("{}: {error}", path.display())))?;
+        .map_err(|error| {
+            let mut message = format!("{}: {error}", path.display());
+            if let (true, Some(angles)) = (message.contains("cell angles"), text.lines().nth(3)) {
+                message += &format!(" (angles {})", angles.trim());
+            }
+            SiError::value(message)
+        })?;
     if frame.atom_data.is_empty() {
         return Err(SiError::value(
             "CON geometry must contain at least one atom",
@@ -1046,13 +1547,89 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
         )?;
         masses_au.extend_from_slice(&[mass, mass, mass]);
     }
-    let [a, b, c] = frame.header.boxl;
+    let cell_angstrom = con_cell(&frame.header)?;
     Ok(Geometry {
         symbols,
         coordinates_bohr,
         masses_au,
-        cell_angstrom: [a, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, c],
+        cell_angstrom,
+        periodic_axes: con_periodic_axes(&frame.header, &cell_angstrom)?,
+        has_fixed_atoms: frame
+            .atom_data
+            .iter()
+            .any(|atom| atom.fixed() != [false; 3]),
     })
+}
+
+/// Refuse an axis that is open and has a length. The rgpot engine interface has
+/// the lattice vectors only, so the engine would repeat the atoms along it. An
+/// engine that is told the open axes needs no refusal.
+fn refuse_open_axes(geometry: &Geometry) -> Result<(), SiError> {
+    let open: Vec<_> = (0..3)
+        .filter(|&axis| !geometry.periodic_axes[axis] && has_length(&geometry.cell_angstrom, axis))
+        .map(|axis| ["a", "b", "c"][axis])
+        .collect();
+    if open.is_empty() {
+        return Ok(());
+    }
+    let (axes, them) = match open.len() {
+        1 => (format!("axis {}", open[0]), "it"),
+        _ => (format!("axes {}", open.join(", ")), "them"),
+    };
+    Err(SiError::value(format!(
+        "the pbc metadata of the CON file leaves {axes} open, but an rgpot engine cannot be told so and would repeat the atoms along {them}; if there is enough empty space along {them} for the images not to matter, mark {them} as periodic in pbc"
+    )))
+}
+
+/// The angles of a cell that is not rectangular, for a message.
+fn skew_angles(cell: &[f64; 9]) -> Option<String> {
+    let skew = (0..9).any(|entry| entry % 4 != 0 && cell[entry] != 0.0);
+    skew.then(|| {
+        let row = |axis: usize| [cell[3 * axis], cell[3 * axis + 1], cell[3 * axis + 2]];
+        let (_, [alpha, beta, gamma]) = lengths_and_angles([row(0), row(1), row(2)]);
+        format!("alpha = {alpha:.4}, beta = {beta:.4}, gamma = {gamma:.4} degrees")
+    })
+}
+
+/// Whether an engine reads only the diagonal of a cell that is not
+/// rectangular. The engine ABI has no flag for this. The test moves a lattice
+/// vector by one part in a hundred, first along its diagonal entry and then
+/// along the others: an engine that answers to the first and not to the
+/// second does not see the angles. An atom that feels no image answers to
+/// neither, and either cell is right for it.
+fn reads_only_the_diagonal(
+    cell: &[f64; 9],
+    mut force: impl FnMut(&[f64; 9]) -> Result<(f64, Vec<f64>), SiError>,
+) -> Result<bool, SiError> {
+    let (energy, gradient) = force(cell)?;
+    let mut change = |moved: &[f64; 9]| {
+        // A moved cell that the engine refuses decides nothing.
+        force(moved).map_or(f64::NAN, |(e, g)| {
+            g.iter()
+                .zip(&gradient)
+                .fold((e - energy).abs(), |sum, (new, old)| {
+                    sum + (new - old).abs()
+                })
+        })
+    };
+    for axis in 0..3 {
+        let row = 3 * axis..3 * axis + 3;
+        let step = 0.01 * cell[row.clone()].iter().map(|v| v * v).sum::<f64>().sqrt();
+        let mut stretched = *cell;
+        stretched[4 * axis] += step;
+        let mut sheared = *cell;
+        for entry in row.filter(|entry| entry % 4 != 0 && cell[*entry] != 0.0) {
+            sheared[entry] += step;
+        }
+        if sheared == *cell {
+            continue;
+        }
+        let stretch = change(&stretched);
+        if stretch > 0.0 && change(&sheared) <= 1e-6 * stretch {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
@@ -1120,8 +1697,15 @@ fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
         coordinates_bohr,
         masses_au,
         cell_angstrom: [0.0; 9],
+        periodic_axes: [false; 3],
+        has_fixed_atoms: false,
     })
 }
+
+/// `RgpotEngineCaps::reentrancy` of an engine with one calculation per process.
+const PROCESS_SERIAL: i32 = 2;
+/// An engine slower than this is not asked for a larger cell.
+const SLOW_ENGINE_SECONDS: f64 = 10.0;
 
 struct EngineSurface {
     engine: EnginePotential,
@@ -1131,7 +1715,12 @@ struct EngineSurface {
 }
 
 impl EngineSurface {
-    fn open(engine: &Path, config: &Path, geometry: &Geometry) -> Result<Self, SiError> {
+    fn open(
+        engine: &Path,
+        config: &Path,
+        check_images: bool,
+        geometry: &Geometry,
+    ) -> Result<Self, SiError> {
         let bytes = fs::read(config)
             .map_err(|error| SiError::runtime(format!("read {}: {error}", config.display())))?;
         let atomic_numbers: Vec<i32> = geometry
@@ -1144,14 +1733,97 @@ impl EngineSurface {
                 "rgpot geometry contains an unknown element symbol",
             ));
         }
-        let engine = unsafe { EnginePotential::load(engine, &bytes) }
-            .map_err(|error| SiError::runtime(format!("rgpot engine: {error}")))?;
-        Ok(Self {
-            engine,
-            atomic_numbers,
-            cell: geometry.cell_angstrom,
-            calls: 0,
-        })
+        refuse_open_axes(geometry)?;
+        let load = || {
+            Ok(Self {
+                engine: unsafe { EnginePotential::load(engine, &bytes) }
+                    .map_err(|error| SiError::runtime(format!("rgpot engine: {error}")))?,
+                atomic_numbers: atomic_numbers.clone(),
+                cell: geometry.cell_angstrom,
+                calls: 0,
+            })
+        };
+        if let Some(angles) = skew_angles(&geometry.cell_angstrom) {
+            // An instance of its own, so that an engine that learns from its
+            // calls does not learn from the moved cells.
+            let mut probe: Self = load()?;
+            let diagonal = reads_only_the_diagonal(&geometry.cell_angstrom, |cell| {
+                probe.cell = *cell;
+                probe.one(&geometry.coordinates_bohr)
+            })?;
+            if diagonal {
+                return Err(SiError::value(format!(
+                    "the rgpot engine ignores the cell angles {angles}: it reads only the diagonal of the cell matrix, so the rate would be that of another cell. The TIP4P, SPC/E, TIP4P-Pt and EAM potentials of rgpot read the full cell from rgpot 3.10.0 on"
+                )));
+            }
+        }
+        if check_images && crate::pbc::short_axes(&geometry.cell_angstrom) != [false; 3] {
+            load()?.require_every_image(geometry)?;
+        }
+        load()
+    }
+
+    /// Refuse an engine that counts too few periodic images in a short cell.
+    /// `self` is an instance of its own, as in [`Self::open`].
+    fn require_every_image(mut self, geometry: &Geometry) -> Result<(), SiError> {
+        // An engine that gives no capabilities is taken as periodic.
+        let caps = self.engine.caps().unwrap_or(EngineCaps {
+            periodic: true,
+            ..EngineCaps::default()
+        });
+        if !caps.periodic {
+            return Ok(());
+        }
+        let skipped = |why: &str| {
+            eprintln!("spectral-instanton: the cell is short, and whether the rgpot engine counts every periodic image was not checked: {why}");
+            Ok(())
+        };
+        if caps.reentrancy == PROCESS_SERIAL {
+            return skipped(
+                "it runs one calculation at a time, as programs for electronic structure do",
+            );
+        }
+        let started = Instant::now();
+        self.one(&geometry.coordinates_bohr)?;
+        let seconds = started.elapsed().as_secs_f64();
+        if seconds > SLOW_ENGINE_SECONDS {
+            return skipped(&format!("one call takes {seconds:.0} s, and the check needs a cell with up to eight times the atoms"));
+        }
+        let numbers = self.atomic_numbers.clone();
+        let check = crate::pbc::doubled_cell(
+            &geometry.coordinates_bohr,
+            &numbers,
+            &geometry.cell_angstrom,
+            |x, numbers, cell| {
+                self.atomic_numbers = numbers.to_vec();
+                self.cell = *cell;
+                self.one(x)
+            },
+        )?;
+        let difference = match check {
+            crate::pbc::DoubledCell::Same => return Ok(()),
+            crate::pbc::DoubledCell::Refused(error) => {
+                return skipped(&format!("it does not take the doubled cell ({error})"))
+            }
+            crate::pbc::DoubledCell::NotPeriodic => {
+                return skipped("the energy or the forces change when some atoms move by a lattice vector, so it does not take the system as periodic")
+            }
+            crate::pbc::DoubledCell::Differs(difference) => difference,
+        };
+        let axes: Vec<_> = (0..3)
+            .filter(|&axis| difference.axes[axis])
+            .map(|axis| ["a", "b", "c"][axis])
+            .collect();
+        let force = ANGSTROM_TO_BOHR / EV_TO_HARTREE;
+        Err(SiError::value(format!(
+            "the rgpot engine misses periodic images in this short cell: with the cell doubled along {}, the same crystal has {:.6} eV per cell in place of {:.6} eV, and a force differs by up to {:.1e} eV/Angstrom (the same cell moved by a lattice vector differs by {:.1e} eV and {:.1e} eV/Angstrom). An engine that takes only the nearest image needs a cell whose faces are at least twice its cutoff apart; the classical potentials of rgpot count every image from rgpot 3.10.0 on, but not in a cell with a length of zero: give that axis a long length with vacuum in place of the zero. If the engine is right and its energy is meant to depend on the cell, as in electronic structure with one k-point, set check_periodic_images = false beside engine",
+            axes.join(", "),
+            difference.doubled / EV_TO_HARTREE,
+            difference.single / EV_TO_HARTREE,
+            difference.gradient * force,
+            difference.energy_noise / EV_TO_HARTREE,
+            difference.gradient_noise * force,
+        )))
     }
 
     fn one(&mut self, coordinates: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
@@ -1167,7 +1839,12 @@ impl EngineSurface {
                 atomic_numbers: &self.atomic_numbers,
                 box_matrix: &self.cell,
             })
-            .map_err(|error| SiError::runtime(format!("rgpot force: {error}")))?;
+            .map_err(|error| {
+                let cell = skew_angles(&self.cell)
+                    .map(|angles| format!(" (cell angles {angles})"))
+                    .unwrap_or_default();
+                SiError::runtime(format!("rgpot force: {error}{cell}"))
+            })?;
         let gradient = result
             .forces
             .into_iter()
@@ -1225,9 +1902,15 @@ fn finite_difference_product(
 fn engine_gate(
     engine: &Path,
     config: &Path,
+    check_images: bool,
     geometry: &Geometry,
 ) -> Result<(EngineGate, EngineHandle), SiError> {
-    let handle = Arc::new(Mutex::new(EngineSurface::open(engine, config, geometry)?));
+    let handle = Arc::new(Mutex::new(EngineSurface::open(
+        engine,
+        config,
+        check_images,
+        geometry,
+    )?));
     let evaluator = Arc::clone(&handle);
     let callback: EngineEval =
         Box::new(move |coordinates| lock_engine(&evaluator)?.one(coordinates));
@@ -1262,6 +1945,16 @@ impl WorkflowOracle {
                 .copied()
                 .ok_or_else(|| SiError::runtime("CBE returned no saddle energy")),
             Self::Rgpot(pes) => pes.one(coordinates).map(|point| point.0),
+        }
+    }
+
+    fn gradient(&mut self, coordinates: &[f64]) -> Result<Vec<f64>, SiError> {
+        match self {
+            Self::Cbe(pes) => pes
+                .evaluate(coordinates, 1, coordinates.len(), 1)
+                .gradient
+                .ok_or_else(|| SiError::runtime("CBE returned no gradient")),
+            Self::Rgpot(pes) => pes.one(coordinates).map(|point| point.1),
         }
     }
 
@@ -1361,8 +2054,12 @@ fn build_oracle(
             validate_pes_dimension(geometry, pes.dimension(), "CBE")?;
             Ok((WorkflowOracle::Cbe(pes), None))
         }
-        OracleConfig::Rgpot { engine, config } => {
-            let (pes, handle) = engine_gate(engine, config, geometry)?;
+        OracleConfig::Rgpot {
+            engine,
+            config,
+            check_periodic_images,
+        } => {
+            let (pes, handle) = engine_gate(engine, config, *check_periodic_images, geometry)?;
             Ok((WorkflowOracle::Rgpot(pes), Some(handle)))
         }
     }
@@ -1406,6 +2103,17 @@ fn read_f64_inline(path: &Path) -> Result<Vec<f64>, SiError> {
         .chunks_exact(8)
         .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk")))
         .collect())
+}
+
+pub(crate) fn provenance() -> Provenance {
+    Provenance {
+        git_sha: option_env!("SPECTRAL_INSTANTON_GIT_SHA")
+            .unwrap_or("unknown")
+            .to_string(),
+        crate_version: env!("CARGO_PKG_VERSION").to_string(),
+        blas: blas_provenance(),
+        thread_policy: crate::THREAD_POLICY.to_string(),
+    }
 }
 
 fn blas_provenance() -> String {
@@ -1510,6 +2218,140 @@ mod tests {
         assert_eq!(kept_parsed["results"][0]["evaluations"]["forces"], 4);
     }
 
+    fn any_cold_rate() -> crate::ColdRate {
+        let mut pes = crate::CoupledWell::new(1.0);
+        let masses = crate::coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: pes.evaluate(&x_ts, 1, 2, 0).energy[0],
+            molecule: false,
+            periodic: false,
+        };
+        crate::cold_ln_kappa(&mut pes, &system, 1.0 / (KB_DEFAULT * 150.0)).expect("cold rate")
+    }
+
+    fn bend_rate(orbit: GaussianOrbit) -> BendRate {
+        BendRate {
+            log_kappa: 5.0,
+            bar: crate::BendBar {
+                gaussian: 1e-6,
+                beads: 1e-3,
+                radial: 0.0,
+                angular: 0.0,
+                cut: 0.0,
+                coordinate: 1e-2,
+            },
+            gaussian: crate::ColdRate {
+                log_kappa: 8.0,
+                bar: 1e-6,
+                k_count: 128,
+                forces: 100,
+                hvps: 60,
+                saddle_hvps: 11,
+                orbit_hvps: 30,
+                det_hvps: 19,
+                ..any_cold_rate()
+            },
+            gaussian_orbit: orbit,
+            straight_index: match orbit {
+                GaussianOrbit::Straight => 1,
+                GaussianOrbit::Bent => 3,
+            },
+            soft_eigenvalue: 1e-8,
+            beads: [256, 512],
+            forces: 1000,
+            hvps: 5000,
+        }
+    }
+
+    fn gaussian_row(ln_kappa: f64) -> RateRecord {
+        let mut row = measurement_row("ok", None);
+        row.formula = Some(RateFormula::Gaussian);
+        row.ln_kappa = Some(ln_kappa);
+        row
+    }
+
+    fn index_refusal() -> RateRecord {
+        let mut row = refused(50.0, SiError::runtime("index 3"), Instant::now());
+        row.refusal.as_mut().expect("refusal").kind = "morse-index".to_string();
+        row
+    }
+
+    #[test]
+    fn a_gaussian_row_keeps_its_rate_beside_the_integrated_one() {
+        let mut row = gaussian_row(8.0);
+        apply_bend(&mut row, Ok(bend_rate(GaussianOrbit::Straight)));
+        assert_eq!(row.ln_kappa, Some(8.0));
+        assert_eq!(row.formula, Some(RateFormula::Gaussian));
+        let bend = row.bend.as_ref().expect("bend");
+        assert_eq!(bend.integrated.ln_kappa, Some(5.0));
+        assert_eq!(bend.gaussian.orbit, Some("straight"));
+
+        let mut row = gaussian_row(80.0);
+        apply_bend(&mut row, Ok(bend_rate(GaussianOrbit::Straight)));
+        assert_eq!(row.ln_kappa, Some(80.0));
+        assert!(row
+            .bend
+            .as_ref()
+            .is_some_and(|bend| bend.refusal.is_some() && bend.integrated.ln_kappa.is_none()));
+
+        for rate in [
+            Ok(bend_rate(GaussianOrbit::Bent)),
+            Err(SiError::runtime("no path")),
+        ] {
+            let mut row = gaussian_row(8.0);
+            apply_bend(&mut row, rate);
+            assert_eq!(row.ln_kappa, Some(8.0));
+            assert!(row.bend.expect("bend").refusal.is_some());
+        }
+    }
+
+    #[test]
+    fn a_row_refused_for_its_index_returns_the_integrated_rate() {
+        let mut row = index_refusal();
+        assert!(takes_bend(&row));
+        apply_bend(&mut row, Ok(bend_rate(GaussianOrbit::Bent)));
+        assert_eq!(row.status, "ok");
+        assert_eq!(row.formula, Some(RateFormula::BendIntegrated));
+        assert_eq!(row.ln_kappa, Some(5.0));
+        assert_eq!(row.stopping_bar.total, Some(1e-6 + 1e-3 + 1e-2));
+        assert_eq!(row.evaluations.hvps, 60);
+        assert_eq!(row.evaluations.determinant_hvps, 19);
+        let bend = row.bend.as_ref().expect("bend");
+        assert_eq!(bend.evaluations.forces, 900);
+        assert_eq!(bend.evaluations.hvps, 4940);
+
+        let csv = render(&report_of(row), OutputFormat::Csv).expect("csv");
+        let mut reader = csv::Reader::from_reader(csv.as_bytes());
+        let headers = reader.headers().expect("header").clone();
+        let record = reader.records().next().expect("row").expect("record");
+        for (key, value) in [
+            ("formula", "bend-integrated"),
+            ("ln_kappa", "5.00000000000000000e0"),
+            ("bend_integrated_ln_kappa", "5.00000000000000000e0"),
+            ("gaussian_orbit", "one-bent-orbit"),
+            ("gaussian_ln_kappa", "8.00000000000000000e0"),
+            ("straight_orbit_morse_index", "3"),
+        ] {
+            let index = headers.iter().position(|name| name == key).expect(key);
+            assert_eq!(record.get(index), Some(value), "{key}");
+        }
+
+        let mut row = index_refusal();
+        apply_bend(&mut row, Err(SiError::runtime("no path")));
+        assert_eq!(row.status, "refused");
+        assert!(row.ln_kappa.is_none());
+        let reason = &row.refusal.as_ref().expect("refusal").reason;
+        assert!(reason.contains("index 3") && reason.contains("no path"));
+        assert!(!takes_bend(&refused(
+            50.0,
+            SiError::runtime("other"),
+            Instant::now()
+        )));
+    }
+
     #[test]
     fn a_refused_row_takes_no_surface_delta() {
         let before = SurfaceSnapshot {
@@ -1551,6 +2393,7 @@ mod tests {
         let mut ok = RateRecord {
             temperature_k: 150.0,
             status: "ok",
+            formula: Some(RateFormula::Gaussian),
             ln_kappa: Some(1.0),
             stopping_bar: StoppingBar::default(),
             evaluations: Evaluations {
@@ -1560,6 +2403,7 @@ mod tests {
             },
             components: RateComponents::default(),
             orbit: OrbitSummary::default(),
+            bend: None,
             refusal: None,
             wall_seconds: 0.0,
         };
@@ -1663,11 +2507,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -1696,13 +2540,16 @@ mod tests {
                 1000.0
             },
             status,
+            formula: Some(RateFormula::Gaussian),
             ln_kappa: Some(1.25),
             stopping_bar: StoppingBar {
                 total: Some(0.5),
+                continuum_estimate: Some(0.75),
                 determinant: Some(0.25),
                 orbit: Some(-1.5),
                 roundoff: Some(0.0),
                 symmetry: Some(1.25),
+                interpolation: None,
             },
             evaluations: Evaluations {
                 forces: 8,
@@ -1711,6 +2558,7 @@ mod tests {
                 saddle_hvps: 1,
                 orbit_hvps: 1,
                 determinant_hvps: 0,
+                interpolation_nodes: None,
                 gpridge: Some(gp_stats([3, 4, 5, 5, 6, 7, 8])),
             },
             components: RateComponents {
@@ -1728,9 +2576,25 @@ mod tests {
                 residual_norm: Some(0.25),
                 morse_index: Some(1),
             },
+            bend: Some(BendSummary {
+                integrated: BendIntegrated {
+                    ln_kappa: Some(1.25),
+                    ..BendIntegrated::default()
+                },
+                ..BendSummary::default()
+            }),
             refusal,
             wall_seconds: 0.0,
         }
+    }
+
+    /// Both parts of the determinant's bar. The continuum remainder is more
+    /// than its rounding on these systems.
+    fn determinant_bar(bar: &StoppingBar) -> f64 {
+        let continuum = bar.continuum_estimate.expect("continuum estimate");
+        let rounding = bar.determinant.expect("determinant bar");
+        assert!(continuum > rounding && rounding >= 0.0, "{bar:?}");
+        continuum + rounding
     }
 
     fn assert_measurements_withheld(report: &WorkflowReport, kind: &str, reason: &str) {
@@ -1738,7 +2602,14 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
         let row = &parsed["results"][0];
         assert!(row["ln_kappa"].is_null(), "ln_kappa {}", row["ln_kappa"]);
-        for key in ["total", "determinant", "orbit", "roundoff", "symmetry"] {
+        for key in [
+            "total",
+            "continuum_estimate",
+            "determinant",
+            "orbit",
+            "roundoff",
+            "symmetry",
+        ] {
             assert!(
                 row["stopping_bar"][key].is_null(),
                 "bar {key} {}",
@@ -1798,6 +2669,7 @@ mod tests {
         for key in [
             "ln_kappa",
             "bar_total",
+            "bar_continuum_estimate",
             "bar_determinant",
             "bar_orbit",
             "bar_roundoff",
@@ -1989,6 +2861,7 @@ mod tests {
             name: "CON".to_string(),
             geometry: Some(con),
             molecule: true,
+            periodic: false,
             masses_amu: Some(vec![1.0]),
         };
         let error = read_geometry(&system).expect_err("CON masses must not be ignored");
@@ -2100,6 +2973,326 @@ mod tests {
         fs::remove_file(path).expect("remove temporary CON");
     }
 
+    fn con_with_cell(
+        name: &str,
+        metadata: &str,
+        lengths: &str,
+        angles: &str,
+    ) -> Result<Geometry, SiError> {
+        let source = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/malonaldehyde_saddle.con"),
+        )
+        .expect("read CON fixture")
+        .replace(r#"{"con_spec_version":2}"#, metadata)
+        .replace("100.0 100.0 100.0", lengths)
+        .replace("90.0 90.0 90.0", angles);
+        let path = std::env::temp_dir().join(format!(
+            "spectral-instanton-cell-{name}-{}.con",
+            std::process::id()
+        ));
+        fs::write(&path, source).expect("write CON");
+        let geometry = read_con(&path);
+        fs::remove_file(path).expect("remove temporary CON");
+        geometry
+    }
+
+    #[test]
+    fn a_con_cell_keeps_its_angles() {
+        let version = r#"{"con_spec_version":2}"#;
+        let cell = con_with_cell("hexagonal", version, "4.0 5.0 6.0", "90.0 90.0 120.0")
+            .expect("hexagonal cell")
+            .cell_angstrom;
+        let expected = [
+            4.0,
+            0.0,
+            0.0,
+            -2.5,
+            2.5 * 3.0_f64.sqrt(),
+            0.0,
+            0.0,
+            0.0,
+            6.0,
+        ];
+        for (entry, want) in cell.iter().zip(expected) {
+            assert!((entry - want).abs() < 1e-14, "{cell:?}");
+        }
+        assert_eq!([cell[1], cell[2], cell[5], cell[6], cell[7]], [0.0; 5]);
+
+        let (lengths, angles) = {
+            let c = con_with_cell("triclinic", version, "4.0 5.0 6.0", "70.0 80.0 100.0")
+                .expect("triclinic cell")
+                .cell_angstrom;
+            lengths_and_angles([[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]])
+        };
+        for (got, want) in lengths
+            .iter()
+            .chain(&angles)
+            .zip([4.0, 5.0, 6.0, 70.0, 80.0, 100.0])
+        {
+            assert!((got - want).abs() < 1e-12, "{got} {want}");
+        }
+
+        for angles in ["90.0 90.0 90.0", "0.0 0.0 0.0"] {
+            let cell = con_with_cell("rectangular", version, "4.0 0.0 6.0", angles)
+                .expect("rectangular cell")
+                .cell_angstrom;
+            assert_eq!(cell, [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0]);
+        }
+
+        let vectors = r#"{"con_spec_version":2,"lattice_vectors":[[0,2,2],[2,0,2],[2,2,0]]}"#;
+        let cell = con_with_cell("vectors", vectors, "4.0 5.0 6.0", "90.0 90.0 90.0")
+            .expect("lattice vectors")
+            .cell_angstrom;
+        assert_eq!(cell, [0.0, 2.0, 2.0, 2.0, 0.0, 2.0, 2.0, 2.0, 0.0]);
+        assert!(skew_angles(&cell)
+            .expect("skew")
+            .contains("alpha = 60.0000"));
+    }
+
+    #[test]
+    fn an_open_axis_of_a_con_file_is_kept_and_refused_by_name() {
+        let read = |name: &str, pbc: &str, lengths: &str| {
+            let metadata = format!(r#"{{"con_spec_version":2{pbc}}}"#);
+            con_with_cell(name, &metadata, lengths, "90.0 90.0 90.0")
+        };
+        let slab = read("slab", r#","pbc":[true,true,false]"#, "4.0 5.0 6.0").expect("slab");
+        assert_eq!(slab.periodic_axes, [true, true, false]);
+        let message = refuse_open_axes(&slab).expect_err("slab").to_string();
+        assert!(message.contains("leaves axis c open"), "{message}");
+
+        let wire = read("wire", r#","pbc":[false,true,false]"#, "4.0 5.0 6.0").expect("wire");
+        let message = refuse_open_axes(&wire).expect_err("wire").to_string();
+        assert!(message.contains("leaves axes a, c open"), "{message}");
+
+        // Nothing repeats along a vector of no length.
+        let flat = read("flat", r#","pbc":[true,true,false]"#, "4.0 5.0 0.0").expect("flat");
+        refuse_open_axes(&flat).expect("no length");
+        let flat = read("unmarked", "", "4.0 5.0 0.0").expect("flat");
+        assert_eq!(flat.periodic_axes, [true, true, false]);
+        for pbc in ["", r#","pbc":[true,true,true]"#] {
+            let crystal = read("crystal", pbc, "4.0 5.0 6.0").expect("crystal");
+            assert_eq!(crystal.periodic_axes, [true; 3]);
+            refuse_open_axes(&crystal).expect("crystal");
+        }
+        for pbc in [
+            r#","pbc":[1,1,0]"#,
+            r#","pbc":"TTF""#,
+            r#","pbc":[true,false]"#,
+        ] {
+            assert!(read("malformed", pbc, "4.0 5.0 6.0").is_err(), "{pbc}");
+        }
+    }
+
+    #[test]
+    fn angles_that_make_no_cell_are_refused_by_name() {
+        let version = r#"{"con_spec_version":2}"#;
+        for angles in [
+            "90.0 90.0 270.0",
+            "90.0 180.0 90.0",
+            "90.0 -60.0 90.0",
+            "10.0 20.0 90.0",
+        ] {
+            let error = con_with_cell("impossible", version, "4.0 5.0 6.0", angles)
+                .expect_err("impossible angles");
+            assert!(matches!(error, SiError::Value(_)), "{error}");
+            for angle in angles.split(' ') {
+                let angle = angle.trim_end_matches(".0");
+                assert!(error.to_string().contains(angle), "{error}");
+            }
+        }
+        for angles in [[90.0; 3], [0.0; 3], [90.0, 90.0, 60.0]] {
+            for length in [-5.0, f64::NAN] {
+                let error = crate::pbc::box_cell([4.0, length, 6.0], angles);
+                assert!(error.is_err(), "{length} with {angles:?}");
+            }
+        }
+        assert!(crate::pbc::box_cell([4.0, 0.0, 6.0], [90.0; 3]).is_ok());
+    }
+
+    #[test]
+    fn an_engine_that_reads_only_the_diagonal_is_found() {
+        let cell = [4.0, 0.0, 0.0, -2.0, 3.5, 0.0, 0.0, 0.0, 6.0];
+        // The nearest images of an atom at a point off every symmetry axis.
+        let image_sum = |cell: &[f64; 9], range: f64| {
+            let mut energy = 0.0;
+            for a in -2..=2 {
+                for b in -2..=2 {
+                    for c in -2..=2 {
+                        let shift = |k: usize| {
+                            f64::from(a) * cell[k]
+                                + f64::from(b) * cell[3 + k]
+                                + f64::from(c) * cell[6 + k]
+                        };
+                        let distance = (shift(0) - 0.3).hypot(shift(1) - 0.7).hypot(shift(2) - 0.2);
+                        if distance < range {
+                            energy += (-distance).exp();
+                        }
+                    }
+                }
+            }
+            Ok((energy, vec![energy, 0.0, 0.0]))
+        };
+        let diagonal = |cell: &[f64; 9]| {
+            let mut only = [0.0; 9];
+            for entry in [0, 4, 8] {
+                only[entry] = cell[entry];
+            }
+            only
+        };
+        assert!(!reads_only_the_diagonal(&cell, |c| image_sum(c, 9.0)).expect("full cell"));
+        assert!(!reads_only_the_diagonal(&cell, |c| image_sum(c, 1.0)).expect("no image"));
+        assert!(
+            reads_only_the_diagonal(&cell, |c| image_sum(&diagonal(c), 9.0)).expect("diagonal")
+        );
+        assert!(reads_only_the_diagonal(&cell, |_| Err(SiError::runtime("no"))).is_err());
+    }
+
+    /// Pairs that attract with a range of 5 Angstrom: every image, or the
+    /// nearest one of each partner. Numbers other than 1 feel nothing.
+    fn image_pairs(nearest: bool, x: &[f64], numbers: &[i32], cell: &[f64; 9]) -> (f64, Vec<f64>) {
+        let range = 5.0 * ANGSTROM_TO_BOHR;
+        let mut energy = 0.0;
+        let mut gradient = vec![0.0; x.len()];
+        let atoms = numbers.len();
+        for (i, j) in (0..atoms).flat_map(|i| (0..atoms).map(move |j| (i, j))) {
+            let mut images: Vec<[f64; 3]> = Vec::new();
+            for n in 0..7_i32.pow(3) {
+                let n = [n % 7 - 3, n / 7 % 7 - 3, n / 49 - 3].map(f64::from);
+                let d: [f64; 3] = std::array::from_fn(|k| {
+                    let shift: f64 = (0..3).map(|axis| n[axis] * cell[3 * axis + k]).sum();
+                    x[3 * j + k] - x[3 * i + k] + shift * ANGSTROM_TO_BOHR
+                });
+                images.push(d);
+            }
+            let length = |d: &[f64; 3]| d[0].hypot(d[1]).hypot(d[2]);
+            images.retain(|d| length(d) > 1e-6 && numbers[i] == 1 && numbers[j] == 1);
+            if nearest {
+                images.sort_by(|a, b| length(a).total_cmp(&length(b)));
+                images.truncate(usize::from(i != j));
+            }
+            for d in images {
+                let gap = 1.0 - length(&d) / range;
+                if gap > 0.0 {
+                    energy -= 0.5 * gap.powi(3);
+                    for k in 0..3 {
+                        gradient[3 * i + k] -= 3.0 * gap * gap / range * d[k] / length(&d);
+                    }
+                }
+            }
+        }
+        (energy, gradient)
+    }
+
+    #[test]
+    fn a_surface_that_takes_only_the_nearest_image_is_found_in_a_short_cell() {
+        use crate::pbc::{doubled_cell, short_axes, DoubledCell};
+        let short = [6.0, 0.0, 0.0, 2.0, 7.0, 0.0, 0.0, 0.0, 40.0];
+        assert_eq!(short_axes(&short), [true, true, false]);
+        assert_eq!(short_axes(&[0.0; 9]), [false; 3]);
+        let slab = [6.0, 0.0, 0.0, 2.0, 40.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(short_axes(&slab), [true, false, false]);
+        let tilted = [31.0, 0.0, 0.0, 31.0, 5.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(short_axes(&tilted), [true, true, false]);
+        let wire = [0.0, 0.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(short_axes(&wire), [false, true, false]);
+        let long = [12.0, 0.0, 0.0, 3.0, 13.0, 0.0, 0.0, 0.0, 40.0];
+        let x = [0.4, 0.1, 0.3, 5.0, 3.0, 1.0, 2.0, 7.0, -1.0];
+        let numbers = [1, 1, 8];
+        let check = |nearest: bool, cell: &[f64; 9]| {
+            let mut largest = 0;
+            let found = doubled_cell(&x, &numbers, cell, |x, numbers, cell| {
+                // The copies of one element stay together.
+                assert!(numbers.is_sorted());
+                largest = largest.max(numbers.len());
+                Ok(image_pairs(nearest, x, numbers, cell))
+            });
+            assert_eq!(largest, 12);
+            found.expect("surface")
+        };
+        assert!(matches!(check(false, &short), DoubledCell::Same));
+        let mut open = short;
+        open[8] = 0.0;
+        assert!(matches!(check(true, &open), DoubledCell::Differs(_)));
+        assert!(matches!(check(true, &long), DoubledCell::Same));
+        let DoubledCell::Differs(found) = check(true, &short) else {
+            panic!("the nearest image alone must be found");
+        };
+        assert_eq!(found.axes, [true, true, false]);
+        assert!((found.doubled - found.single).abs() > 1e-4);
+        assert!(found.energy_noise < 1e-12 && found.gradient_noise < 1e-12);
+
+        // Single precision answers with its own noise.
+        let single_precision = doubled_cell(&x, &numbers, &short, |x, numbers, cell| {
+            let x: Vec<f64> = x.iter().map(|v| f64::from(*v as f32)).collect();
+            let (energy, gradient) = image_pairs(false, &x, numbers, cell);
+            let round = |v: f64| f64::from((v + 0.25) as f32) - 0.25;
+            Ok((round(energy), gradient.into_iter().map(round).collect()))
+        });
+        assert!(matches!(single_precision, Ok(DoubledCell::Same)));
+
+        // A surface that ignores the cell is not asked for images, also when the
+        // cell has a single atom.
+        let wide = [1e3, 0.0, 0.0, 0.0, 1e3, 0.0, 0.0, 0.0, 1e3];
+        let own_images = [4.0, 0.0, 0.0, 1.0, 4.5, 0.0, 0.0, 0.0, 40.0];
+        for atoms in [1, 3] {
+            let (x, numbers) = (&x[..3 * atoms], &numbers[..atoms]);
+            let isolated = doubled_cell(x, numbers, &own_images, |x, numbers, _| {
+                Ok(image_pairs(true, x, numbers, &wide))
+            });
+            assert!(matches!(isolated, Ok(DoubledCell::NotPeriodic)), "{atoms}");
+            let nearest = doubled_cell(x, numbers, &own_images, |x, numbers, cell| {
+                Ok(image_pairs(true, x, numbers, cell))
+            });
+            assert!(matches!(nearest, Ok(DoubledCell::Differs(_))), "{atoms}");
+        }
+
+        let of_three_atoms = doubled_cell(&x, &numbers, &short, |x, numbers, cell| {
+            if numbers.len() != 3 {
+                return Err(SiError::value("three atoms"));
+            }
+            Ok(image_pairs(false, x, numbers, cell))
+        });
+        assert!(matches!(of_three_atoms, Ok(DoubledCell::Refused(_))));
+    }
+
+    #[test]
+    fn the_image_check_is_on_unless_the_file_turns_it_off() {
+        let read = |extra: &str| {
+            let text = format!(
+                "schema_version = 1\ntemperatures = [100.0]\n[system]\nname = \"x\"\ngeometry = \"x.con\"\n[pes]\nkind = \"rgpot\"\nengine = \"./e.so\"\nconfig = \"c.bin\"\n{extra}"
+            );
+            match toml::from_str::<WorkflowConfig>(&text).expect("config").pes {
+                PesConfig::Rgpot {
+                    check_periodic_images,
+                    ..
+                } => check_periodic_images,
+                _ => panic!("rgpot"),
+            }
+        };
+        assert!(read(""));
+        assert!(!read("check_periodic_images = false"));
+    }
+
+    #[test]
+    fn the_parts_of_the_determinant_bar_add_up_to_it() {
+        let mut inexact = 0;
+        for k in 1..=2000_u32 {
+            let whole = 1.791_657_268_537_793e-8 * (1.0 + f64::from(k) * 1.234_567_8e-3);
+            for share in [1.0, 0.999_999_9, 0.7, 0.5, 0.3, 1e-3, 1e-9] {
+                let part = whole * share;
+                let sum = part + determinant_rest(whole, Some(part));
+                assert!(
+                    sum == whole || sum == whole.next_up(),
+                    "{part:e} of {whole:e}"
+                );
+                inexact += u32::from(sum != whole);
+            }
+            assert_eq!(determinant_rest(whole, None), whole);
+        }
+        // Only a sum half way between two numbers has no exact answer.
+        assert!(inexact < 2000 * 7 / 10, "{inexact}");
+    }
+
     #[test]
     fn production_reports_the_library_bar_split() {
         let config: WorkflowConfig = toml::from_str(
@@ -2118,7 +3311,7 @@ mod tests {
         let row = &report.results[0];
         assert_eq!(row.status, "ok");
         let total = row.stopping_bar.total.expect("total bar");
-        let determinant = row.stopping_bar.determinant.expect("determinant bar");
+        let determinant = determinant_bar(&row.stopping_bar);
         let orbit = row.stopping_bar.orbit.expect("orbit bar");
         let roundoff = row.stopping_bar.roundoff.expect("roundoff bar");
         let symmetry = row.stopping_bar.symmetry.expect("symmetry bar");
@@ -2148,7 +3341,7 @@ mod tests {
         .expect("quarter-symmetric cold rate");
         let record = record_from_cold(150.0, symmetric, Instant::now());
         let total = record.stopping_bar.total.expect("total bar");
-        let determinant = record.stopping_bar.determinant.expect("determinant bar");
+        let determinant = determinant_bar(&record.stopping_bar);
         let orbit = record.stopping_bar.orbit.expect("orbit bar");
         let roundoff = record.stopping_bar.roundoff.expect("roundoff bar");
         let symmetry = record.stopping_bar.symmetry.expect("symmetry bar");
@@ -2185,7 +3378,7 @@ mod tests {
         for row in [&production.results[0], &certified.results[0]] {
             assert_eq!(row.status, "ok");
             let total = row.stopping_bar.total.expect("total bar");
-            let determinant = row.stopping_bar.determinant.expect("determinant bar");
+            let determinant = determinant_bar(&row.stopping_bar);
             let orbit = row.stopping_bar.orbit.expect("orbit bar");
             let roundoff = row.stopping_bar.roundoff.expect("roundoff bar");
             let symmetry = row.stopping_bar.symmetry.expect("symmetry bar");

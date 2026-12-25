@@ -300,6 +300,14 @@ pub struct SectorDet {
     /// ([`sector_ratio_logdomain`]) the stored bar is half the last accepted
     /// gap, and that path adds neither a floor nor a column term.
     pub bar: f64,
+    /// Part of [`SectorDet::bar`] charged for the continuum remainder: what
+    /// the finitely many time steps leave of the determinant at `h = 0`.
+    ///
+    /// It is an estimate and not a bound. It takes the later gaps of the
+    /// Neville table to contract at least as fast as the slowest of the
+    /// contractions already seen. The rest of the bar is the rounding floor
+    /// above this part and the column term.
+    pub continuum_estimate: f64,
     pub products: u64,
     pub levels: usize,
     pub coarse_steps: usize,
@@ -4000,6 +4008,7 @@ where
             return Ok(SectorDet {
                 raw,
                 bar: 0.5 * gap,
+                continuum_estimate: 0.5 * gap,
                 products: prop.products,
                 levels: level,
                 coarse_steps: coarse,
@@ -5145,8 +5154,9 @@ enum DiagonalStep {
 /// What a gap says once the rounding error of the extrapolants is known.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FloorStep {
-    /// The newest extrapolant is certified, to this bar.
-    Certify { bar: f64 },
+    /// The newest extrapolant is certified, to this bar. `truncation` is the
+    /// bar before it is raised to the rounding floor.
+    Certify { bar: f64, truncation: f64 },
     /// The gaps are rounding, on fewer levels than a certificate needs.
     Refine,
     /// Nothing certifies the gap, and rounding does not explain it.
@@ -5343,8 +5353,10 @@ impl DiagonalGaps {
         let left = |q: f64| (gap + noise) * q / (1.0 - q);
         if let DiagonalStep::Certify { bar, .. } = step {
             let tail = certified_contraction_ratio(&self.previous, gap).map_or(f64::INFINITY, left);
+            let truncation = bar.max(tail);
             return FloorStep::Certify {
-                bar: bar.max(tail).max(roundoff),
+                bar: truncation.max(roundoff),
+                truncation,
             };
         }
         if !(gap <= noise && self.last <= noise) {
@@ -5375,8 +5387,10 @@ impl DiagonalGaps {
             self.previous.pop();
             return FloorStep::Above;
         }
+        let truncation = left(q);
         FloorStep::Certify {
-            bar: left(q).max(roundoff),
+            bar: truncation.max(roundoff),
+            truncation,
         }
     }
 
@@ -5403,7 +5417,8 @@ impl DiagonalGaps {
     }
 
     /// The bar of the extrapolant whose `gap` rose from a chance dip, if there
-    /// is one and it fits `tol`.
+    /// is one and it fits `tol`, and the bar before it is raised to the
+    /// rounding floor.
     ///
     /// The contractions next to a dip say nothing about the truncation left.
     /// The dip and the rise, widened by the rounding error as in
@@ -5414,13 +5429,13 @@ impl DiagonalGaps {
     /// rise out of the window of a certificate. It gets all its levels for
     /// that, however many went to earlier gaps, if the rise is inside `tol`. A
     /// rise outside is a grid too coarse for the series.
-    fn bar_of_rise(&mut self, gap: f64, roundoff: f64, tol: f64) -> Option<f64> {
+    fn bar_of_rise(&mut self, gap: f64, roundoff: f64, tol: f64) -> Option<(f64, f64)> {
         let dip = self.dip_below(gap)?;
         let level = (self.previous.len() + 2) as f64;
         let q = ((level - 1.0) / level).powi(2);
-        let bar = (dip + gap + 2.0 * roundoff) * q / (1.0 - q);
-        if bar <= tol {
-            return Some(bar.max(roundoff));
+        let truncation = (dip + gap + 2.0 * roundoff) * q / (1.0 - q);
+        if truncation <= tol {
+            return Some((truncation.max(roundoff), truncation));
         }
         if 0.5 * gap <= tol {
             self.spare_levels = CERTIFYING_RATIOS;
@@ -5813,7 +5828,7 @@ where
                     | DiagonalStep::Stall => {
                         match roundoff.map(|roundoff| gaps.beside_rounding(step, gap, roundoff)) {
                             Some(FloorStep::Refine) => continue,
-                            Some(FloorStep::Certify { bar }) => Some(bar),
+                            Some(FloorStep::Certify { bar, truncation }) => Some((bar, truncation)),
                             Some(FloorStep::Above) | None => {
                                 roundoff.and_then(|roundoff| gaps.bar_of_rise(gap, roundoff, tol))
                             }
@@ -5823,11 +5838,12 @@ where
                 // Double precision need not reach `tol`. The bar then says so,
                 // as long as a rate may carry it.
                 let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
-                if let Some(bar) = bar.filter(|bar| *bar <= limit) {
+                if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
                     return Ok(SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
                         bar: summed_sector_bar(bar, prop.ln_bar)?,
+                        continuum_estimate: truncation,
                         products: prop.products,
                         levels: level,
                         coarse_steps: coarse,
@@ -6673,7 +6689,10 @@ mod tests {
             }
             match watch.beside_rounding(step, gap, roundoff) {
                 FloorStep::Refine => {}
-                FloorStep::Certify { bar } => return Some(bar),
+                FloorStep::Certify { bar, truncation } => {
+                    assert_eq!(bar, truncation.max(roundoff));
+                    return Some(bar);
+                }
                 FloorStep::Above => return None,
             }
         }
@@ -6693,7 +6712,7 @@ mod tests {
             }
             match watch.beside_rounding(step, gap, 5e-8) {
                 FloorStep::Refine => None,
-                FloorStep::Certify { bar } => Some(bar),
+                FloorStep::Certify { bar, .. } => Some(bar),
                 FloorStep::Above => {
                     assert!(watch.refine_past(gap), "refused at {gap:e}");
                     None
@@ -6747,9 +6766,9 @@ mod tests {
             }
             match watch.beside_rounding(step, gap, roundoff) {
                 FloorStep::Refine => {}
-                FloorStep::Certify { bar } => return Some((i + 2, bar)),
+                FloorStep::Certify { bar, .. } => return Some((i + 2, bar)),
                 FloorStep::Above => {
-                    if let Some(bar) = watch.bar_of_rise(gap, roundoff, tol) {
+                    if let Some((bar, _)) = watch.bar_of_rise(gap, roundoff, tol) {
                         return Some((i + 2, bar));
                     }
                     if !watch.refine_past(gap) {
@@ -6862,9 +6881,9 @@ mod tests {
                     DiagonalStep::Continue => {}
                     step => match watch.beside_rounding(step, gap, roundoff) {
                         FloorStep::Refine => {}
-                        FloorStep::Certify { bar } => break Some(bar),
+                        FloorStep::Certify { bar, .. } => break Some(bar),
                         FloorStep::Above => {
-                            if let Some(bar) = watch.bar_of_rise(gap, roundoff, tol) {
+                            if let Some((bar, _)) = watch.bar_of_rise(gap, roundoff, tol) {
                                 rose = true;
                                 break Some(bar);
                             }
@@ -7308,6 +7327,44 @@ mod tests {
             got.raw,
             got.bar
         );
+    }
+
+    /// The error of a coarse determinant against the closed form is its
+    /// continuum remainder, so the estimate alone has to cover it.
+    #[test]
+    fn the_continuum_estimate_covers_the_error_of_the_time_steps() {
+        let masses = [1.0];
+        let basis = [1.0];
+        for omega in [0.7, 3.0] {
+            for beta in [4.0, 40.0] {
+                let problem = SectorProblem {
+                    beta,
+                    masses: &masses,
+                    basis: &basis,
+                    dim: 1,
+                    free: 0,
+                    orbit_at: |_tau: f64| Ok(vec![0.0]),
+                    tau_star: 0.3 * beta,
+                    omega_max: omega,
+                    dirichlet: SectorModes::none(),
+                    neumann: SectorModes::none(),
+                    removed: 0,
+                    precise: true,
+                };
+                let exact = -crate::spectral::log_two_sinh(0.5 * beta * omega).unwrap();
+                for tol in [1e-4, 1e-6, 1e-8] {
+                    let w = vec![omega * omega];
+                    let got = sector_ratio(&problem, &mut Harmonic { w }, tol).unwrap();
+                    let error = (got.raw - exact).abs();
+                    let rest = got.bar - got.continuum_estimate;
+                    assert!(
+                        rest >= 0.0 && error <= got.continuum_estimate,
+                        "beta {beta} omega {omega} tol {tol:e}: error {error:e} {got:?}"
+                    );
+                    assert!(tol < 1e-4 || error > rest, "{error:e} {rest:e}");
+                }
+            }
+        }
     }
 
     #[test]

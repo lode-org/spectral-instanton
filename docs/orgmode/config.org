@@ -10,16 +10,58 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 |------------------+----------------------------------+----------------+-----------------------------------------------------------------------------|
 | =schema_version= | integer                          | =1=            | Must be =1=.                                                                |
 | =temperatures=   | array of numbers                 | required       | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
+| =route=          | ="chirped"= or ="uniform"=       | ="chirped"=    | How the orbit is laid out in imaginary time. See below.                     |
+| =determinant=    | ="direct"= or ="interpolated"=   | ="direct"=     | Where the Hessians of the fluctuation determinant come from. See below.     |
 | =strictness=     | ="production"= or ="certified"=  | ="production"= | ="certified"= tightens the orbit and determinant checks.                    |
 | =kb_convention=  | ="codata2018"= or ="pre_codata"= | ="codata2018"= | Which Boltzmann constant turns a temperature into =β=. See below.           |
 | =[system]=       | table                            | required       | What is being computed.                                                     |
 | =[pes]=          | table                            | required       | The potential energy surface.                                               |
 | =[output]=       | table                            | none           | Default output format and path.                                             |
+| =bend_integral=  | boolean                          | see below      | Integrate the rate over a soft, doubly degenerate bend of the orbit.        |
 
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
+** =bend_integral=
+The default is =true= with =kind = "cbe"= and =route = "chirped"=, and =false= with every other surface or route. It can be set to =true= with =cbe=, =rgpot= and =potlibc=, for a free molecule whose straight orbit has a threefold axis. The integral takes some hundred thousand gradients and up to about two million Hessian-vector products per temperature, so set it to =false= when only the Gaussian rate is wanted. Where the straight orbit is unstable against the bend, as on the =cbe= surface below 57.52 K, a run with =false= refuses the row. [[file:method.org][The method page]] has the formula and [[file:output.org][the output page]] the fields.
+
 ** =kb_convention=
 ="codata2018"= uses =k_B = 3.1668115634556e-6= Hartree per kelvin. ="pre_codata"= uses =3.1668152e-6=, the constant behind the published proton and H + CH4 reference values. With ="pre_codata"= the orbit is solved at the =β= the older constant gives, and the row still reports the nominal temperature you wrote.
+
+** =route=
+="chirped"= places the time steps near the fast part of the orbit.
+
+="uniform"= spaces them evenly and takes the determinant from the Hill matrix of the orbit, with Hessians interpolated between nested grids. It asks the surface for fewer Hessian-vector products. It can ask for more forces. Compare the two when one kind of call dominates the cost of your surface. The table shows H + CH4 on the =cbe= surface, with one run for each temperature.
+
+| Temperature | Products, ="chirped"= | Products, ="uniform"= | Force calls, ="chirped"= | Force calls, ="uniform"= |
+|-------------+-----------------------+-----------------------+--------------------------+--------------------------|
+| 300 K       | 5 997                 | 1 778                 | 827                      | 528                      |
+| 150 K       | 20 086                | 12 326                | 2 065                    | 3 205                    |
+| 100 K       | 45 065                | 14 252                | 3 947                    | 6 120                    |
+| 80 K        | 66 439                | 31 208                | 5 250                    | 21 647                   |
+| 60 K        | 168 828               | 24 026                | 16 585                   | 5 614                    |
+
+The route aims at an error of =5e-5= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =1e-4= is refused.
+
+It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"= and without a =determinant= setting other than ="direct"=. An =rgpot= surface with =molecule = true= is refused: the products are differences of forces there, and the determinant accepts only Hessians that are invariant under translations to rounding. See [[file:limitations.org][limitations]] for what was tested.
+
+The rate over the soft bend is not computed with this route unless =bend_integral = true=, because the integral takes far more calls than the route saves. Without it, H + CH4 on the =cbe= surface is refused below 57.52 K.
+
+** =determinant=
+="direct"= asks the surface for a Hessian-vector product at every time step of the determinant.
+
+="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until =ln κ= changes by at most =1e-5=. The orbit search is the same as with ="direct"=, and so are its surface calls.
+
+- *The accuracy check is an estimate, not a bound.* The change of =ln κ= at the last doubling is added to the bar and reported as =stopping_bar.interpolation=. A feature of the curvature that is narrower than the spacing of the points can escape it.
+- *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls.
+- *It can be slower when the surface is cheap.* The determinant is formed again for each set of points, and the search for the orbit is repeated from its stored answers. In the runs of the table this took 0.1 s more at 300 K, 1 s more at 150 K and 7 s more at 100 K, on a surface that answers in about ten microseconds. A surface whose force call takes a millisecond gains at each of these temperatures.
+
+| Temperature | Force calls, ="direct"= | Force calls, ="interpolated"= | Points |
+|-------------+-------------------------+-------------------------------+--------|
+| 300 K       | 24 676                  | 9 004                         | 17     |
+| 150 K       | 82 149                  | 39 045                        | 33     |
+| 100 K       | 185 273                 | 117 761                       | 65     |
+
+It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"=. Any other combination is refused. See [[file:limitations.org][limitations]] for what was tested.
 
 * =[system]=
 | Key          | Type             | Default  | Meaning                                                                                                |
@@ -28,10 +70,15 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =geometry=   | path             | none     | The saddle-point geometry, =.con= or =.xyz=. Coordinates are in ångström.                              |
 | =masses_amu= | array of numbers | none     | One mass per atom in daltons. Required with =.xyz=; refused with =.con=, which carries its own masses. |
 | =molecule=   | boolean          | =false=  | =true= removes the three translations and three rotations of a free molecule.                          |
+| =periodic=   | boolean          | =false=  | =true= removes the three translations of a periodic system in which no atom is held, and no rotation.  |
 
-The analytic surfaces (=eckart=, =proton=) take no geometry: =geometry= and =masses_amu= must be absent and =molecule= must be =false=, or the configuration is refused.
+The analytic surfaces (=eckart=, =proton=) take no geometry: =geometry= and =masses_amu= must be absent and =molecule= and =periodic= must be =false=, or the configuration is refused.
 
-An =.xyz= file is an atom count, a comment line, then one =symbol x y z= line per atom. For a =.con= file only the box lengths of the cell are read; the cell angles are not (see [[file:limitations.org][limitations]]).
+Set =periodic = true= for a crystal or a slab whose atoms can all move together without a change of the energy. The three translations then cost nothing and must not count as vibrations. Leave it =false= when anything holds the system in place, such as a substrate: its lowest vibrations are real. The file cannot decide this, because a =.con= file without =pbc= metadata counts as periodic along every axis. The command therefore moves all atoms together by about 0.2 bohr at the saddle point, which takes three gradients, and refuses the run when the key contradicts the forces. The message says which value to set. =molecule = true= skips this test and excludes =periodic = true=. A =.con= file that marks coordinates as fixed also skips it, and =periodic = true= is refused for such a file: rates with fixed coordinates in a periodic cell are not supported yet (see [[file:limitations.org][limitations]]). A system that is periodic along one axis also turns freely about it; that rotation is not removed, so =periodic = true= is refused there. It is also refused for a geometry that repeats along no axis, such as an =.xyz= file, which has no cell.
+
+An =.xyz= file is an atom count, a comment line, then one =symbol x y z= line per atom. For a =.con= file the cell comes from its box lengths and angles, or from =lattice_vectors= in its metadata when they are there. The run is refused when the angles make no cell, and when an rgpot engine cannot take a cell that is not rectangular (see [[file:limitations.org][limitations]]). The message names the angles.
+
+The =pbc= metadata of a =.con= file says along which axes the cell repeats. The rgpot engine interface has no place for it, so an rgpot engine would repeat the atoms along an open axis too. A file with an open axis of non-zero length is refused with a message that names the axis. When the empty space along that axis is long enough for the images not to matter, mark it as periodic.
 
 * =[pes]=
 =kind= selects the surface. The other keys depend on it.
@@ -59,12 +106,26 @@ Needs =system.geometry= with six atoms.
 ** =kind = "rgpot"=
 Any potential served by an rgpot engine shared library.
 
-| Key      | Type | Meaning                             |
-|----------+------+-------------------------------------|
-| =engine= | path | The engine shared library.          |
-| =config= | path | The engine's configuration message. |
+| Key                     | Type    | Default  | Meaning                                                                                                                          |
+|-------------------------+---------+----------+----------------------------------------------------------------------------------------------------------------------------------|
+| =engine=                | path    | required | The engine shared library.                                                                                                       |
+| =config=                | path    | required | The engine's configuration message.                                                                                              |
+| =check_periodic_images= | boolean | =true=   | Refuse an engine that misses periodic images in a short cell. Read [[file:limitations.org][limitations]] before you turn it off. |
 
 Needs =system.geometry=.
+
+** =kind = "potlibc"=
+A surface of the [[https://github.com/OmniPotentRPC/potlibc][potlibc]] catalogue, by name. Works on Linux, where potlibc runs.
+
+| Key       | Type    | Default  | Meaning                                                                                                          |
+|-----------+---------+----------+------------------------------------------------------------------------------------------------------------------|
+| =surface= | string  | required | The name in the catalogue, for example ="ch52008"=. A name that does not exist is refused with the closest ones. |
+| =library= | path    | none     | =libpotlibc.so=. Without it the system's loader looks for potlibc. See [[file:install.org][installation]].       |
+| =charge=  | integer | =0=      | The total charge of the system. It must be =1= for the H_{3}^{+} surfaces and =0= for all others.                |
+
+Needs =system.geometry= with the atoms of the surface in the order that potlibc publishes. Other atoms, another order or another charge are refused, and the message has the order to use. A surface with a pseudo-atom, or with an atom whose element potlibc does not know, is refused too. The Hessian-vector products are the exact ones of potlibc.
+
+The surface runs in a process of its own. When it stops that process, returns a number that is not finite, or returns zero for the force and for the curvature, the temperature gets a refusal and no rate. See [[file:limitations.org][limitations]] for what these checks do not see.
 
 ** =kind = "gpridge"=
 Gaussian-process curvature over a true energy and force surface. Needs the crate built with =--features gpridge=; otherwise the run is refused with =route-unavailable=.
@@ -74,7 +135,7 @@ Gaussian-process curvature over a true energy and force surface. Needs the crate
 | =capi=           | path    | required | The gpridge C API shared library.                                                                               |
 | =saddle_hessian= | path    | required | The saddle-point Hessian as raw little-endian 64-bit floats.                                                    |
 | =hill_true=      | boolean | =false=  | Ask for true-surface curvature in the fluctuation determinant. Read [[file:limitations.org][limitations]] first. |
-| =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with =engine= and =config=.                |
+| =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with the keys above.                      |
 
 Needs =system.geometry=.
 

@@ -637,6 +637,13 @@ pub struct ColdRate {
     /// A-posteriori Romberg extrapolation step estimate in `ln det`, excluding
     /// determinant-leg floating-point roundoff.
     pub det_bar: f64,
+    /// Part of `det_bar` charged for the continuum remainder of the time
+    /// steps, [`crate::sector_det::SectorDet::continuum_estimate`]. It is an
+    /// estimate and not a bound, and `bar` already contains it.
+    ///
+    /// `None` on the Dirichlet-to-Neumann route, which itemises its estimate
+    /// in `dtn`, and on a rate read from a checkpoint older than the field.
+    pub continuum_estimate: Option<f64>,
     /// Allocated orbit tolerance, not a bound derived from `d(ln κ)/dz`.
     pub orbit_bar: f64,
     /// Nominal floating-point and eigenvalue roundoff terms for the orbit solve.
@@ -1248,7 +1255,8 @@ fn rotor_model_from_inertia(
         }
         axes.push([vectors[mode], vectors[3 + mode], vectors[6 + mode]]);
         log_inertia += values[mode].ln();
-        log_bar += -(1.0 - eigen_bar / values[mode]).ln();
+        let part = crate::outward::div_up(eigen_bar, values[mode]);
+        log_bar = crate::outward::add_up(log_bar, crate::outward::neg_ln_one_minus_up(part));
     }
     log_bar += rounding_gamma(2 * (3 - first) + 1)? * (log_inertia.abs() + log_bar);
     if !log_inertia.is_finite() || !log_bar.is_finite() {
@@ -3820,11 +3828,31 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// resumed fixed-β iteration whose carried diagnostic misses the target in
     /// force returns [`SiError::Resumed`] and does not take another Newton
     /// step.
+    ///
+    /// A strict fixed-β step that raises the merit is an error here, because
+    /// the caller has no shorter step to take. See [`Machine::correct_jump`].
     fn correct(&mut self, start: Point, params: CorrectParams<'_, '_>) -> Result<Outcome, SiError> {
+        self.correct_jump(start, params, f64::INFINITY)
+    }
+
+    /// [`Machine::correct`] for a caller that can retake a jump in shorter
+    /// steps from an orbit it already has.
+    ///
+    /// `settled` is the residual to which that orbit is converged. A strict
+    /// fixed-β step that raises the merit from a residual above `settled` was
+    /// taken where the jump, not the arithmetic, limits Newton: it is
+    /// [`Outcome::Rejected`] with the radius reduced. At or below `settled` a
+    /// shorter jump starts no closer to the orbit, and the refusal stands.
+    fn correct_jump(
+        &mut self,
+        start: Point,
+        params: CorrectParams<'_, '_>,
+        settled: f64,
+    ) -> Result<Outcome, SiError> {
         let carry = self.carry;
         let fixed = matches!(&params.constraint, Constraint::Fixed);
         self.carry = carry && !fixed;
-        let outcome = self.correct_carrying(start, params);
+        let outcome = self.correct_carrying(start, params, settled);
         self.carry = carry;
         outcome
     }
@@ -3836,6 +3864,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         &mut self,
         start: Point,
         params: CorrectParams<'_, '_>,
+        jump_settled: f64,
     ) -> Result<Outcome, SiError> {
         let CorrectParams {
             constraint,
@@ -4073,7 +4102,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 } else if carried {
                     false
                 } else {
-                    if strict {
+                    if strict && g <= jump_settled {
                         if let Some(sink) = self.trace.as_deref_mut() {
                             sink.record(&trust_region_event(
                                 iteration,
@@ -6212,7 +6241,7 @@ pub(crate) fn cold_path<P: Pes>(
         action: orbit.local.eval.action,
         b_int: orbit.local.eval.b_int,
         forces: orbit.forces,
-        hvps: orbit.hvps + index_hvps,
+        hvps: orbit.saddle.products + orbit.hvps + index_hvps,
     })
 }
 
@@ -8723,7 +8752,8 @@ fn cold_ln_kappa_tangent<P: Pes>(
         };
         let local = machine.local(&point)?;
         let pre = machine.precond(&local, point.k_count)?;
-        let mut target = tol / (point.coeff.len() as f64).sqrt();
+        let seed_target = tol / (point.coeff.len() as f64).sqrt();
+        let mut target = seed_target;
         let mut rhs = local.rq_lam.clone();
         for value in &mut rhs {
             *value = -*value;
@@ -8774,7 +8804,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         // not the one that accepts the orbit.
         let mut extra_checked = false;
         let corrected = loop {
-            let corrected = match machine.correct(
+            let corrected = match machine.correct_jump(
                 start,
                 CorrectParams {
                     constraint: Constraint::Fixed,
@@ -8786,6 +8816,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
                     resume,
                     strict: options.certify.strict,
                 },
+                seed_target,
             )? {
                 Outcome::Accepted(corrected) => corrected,
                 Outcome::Rejected => break None,
@@ -9202,6 +9233,9 @@ fn march_to<P: Pes>(
             tol
         }
     };
+    // The residual to which `point` is converged. A seed is converged to the
+    // terminal target.
+    let mut branch_target = tol / (point.coeff.len() as f64).sqrt();
     let mut overshot = false;
     let mut rung_lams: Vec<f64> = Vec::new();
     let mut last_energy = stop;
@@ -9299,7 +9333,7 @@ fn march_to<P: Pes>(
                     }
                 };
                 let radius_before = radius.radius;
-                let c = match machine.correct(
+                let c = match machine.correct_jump(
                     start,
                     CorrectParams {
                         constraint,
@@ -9311,6 +9345,7 @@ fn march_to<P: Pes>(
                         resume,
                         strict,
                     },
+                    branch_target,
                 )? {
                     Outcome::Rejected => {
                         // The reference update floors the radius at the
@@ -9416,6 +9451,7 @@ fn march_to<P: Pes>(
         rungs += 1;
         rung_lams.push(corrected.point.lam);
         quadratic = corrected.quadratic;
+        branch_target = target;
         let mut next = corrected.point;
         let mut local = corrected.local;
         let mut previous = point.coeff.clone();
@@ -11152,6 +11188,7 @@ fn finish_with_hill<P: Pes>(
     let (
         det_raw,
         det_bar,
+        continuum_estimate,
         det_products,
         det_levels,
         det_panels,
@@ -11185,6 +11222,7 @@ fn finish_with_hill<P: Pes>(
             (
                 det.raw,
                 det.bar,
+                Some(det.continuum_estimate),
                 det.products,
                 det.levels,
                 det.coarse_steps,
@@ -11246,6 +11284,7 @@ fn finish_with_hill<P: Pes>(
             (
                 det.raw,
                 det.estimate,
+                None,
                 det.products,
                 det.levels,
                 det.elements,
@@ -11378,6 +11417,7 @@ fn finish_with_hill<P: Pes>(
         log_kappa,
         bar,
         det_bar: split.det_bar,
+        continuum_estimate,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
@@ -11457,7 +11497,7 @@ fn finish_with_hill<P: Pes>(
                         levels: det_levels,
                         coarse: det_panels,
                         quarter,
-                        continuum_estimate: det_bar,
+                        continuum_estimate: continuum_estimate.unwrap_or(det_bar),
                         curvature,
                     },
                 )?)
@@ -12106,10 +12146,21 @@ fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
     }
 }
 
+/// Ladder files whose rates carry [`ColdRate::continuum_estimate`].
+const LADDER_VERSION_CONTINUUM: u32 = 14;
+
 /// Version 10 adds the time map and the amplitude, and version 12 the bounds and
 /// residuals of a Dirichlet-to-Neumann record. A ladder that needs neither keeps
-/// version 9. Version 11 is the prefix checkpoint of the `checkpoint` module.
+/// version 9. Version 14 stores what version 12 stores and, after each rate,
+/// its continuum estimate. Versions 11 and 13 are the prefix checkpoint of the
+/// `checkpoint` module.
 fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
+    if rows
+        .iter()
+        .any(|row| matches!(row, Ok(rate) if rate.continuum_estimate.is_some()))
+    {
+        return LADDER_VERSION_CONTINUUM;
+    }
     let panels = rows
         .iter()
         .any(|row| matches!(row, Ok(rate) if rate.dtn.is_some()));
@@ -12630,6 +12681,7 @@ fn read_rate(
         log_kappa,
         bar,
         det_bar,
+        continuum_estimate: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -16379,6 +16431,9 @@ fn encode_ladder(
             Ok(rate) => {
                 out.u8(0);
                 write_rate(&mut out, rate, true, true, true, record)?;
+                if version >= LADDER_VERSION_CONTINUUM {
+                    out.opt_f64(rate.continuum_estimate);
+                }
             }
             Err(err) => {
                 out.u8(1);
@@ -16513,14 +16568,23 @@ fn decode_ladder(
     let mut rows = Vec::with_capacity(n_row);
     for _ in 0..n_row {
         match inp.u8()? {
-            0 => rows.push(Ok(read_rate(
-                &mut inp,
-                version >= 7,
-                version >= 8,
-                version >= 9,
-                version >= 10,
-                version >= 12,
-            )?)),
+            0 => {
+                let mut rate = read_rate(
+                    &mut inp,
+                    version >= 7,
+                    version >= 8,
+                    version >= 9,
+                    version >= 10,
+                    version >= 12,
+                )?;
+                if version >= LADDER_VERSION_CONTINUUM {
+                    rate.continuum_estimate = inp.opt_f64()?;
+                    if let Some(value) = rate.continuum_estimate {
+                        require_finite_stored(value)?;
+                    }
+                }
+                rows.push(Ok(rate));
+            }
             1 => {
                 let err = if version == 3 {
                     read_error_v3(&mut inp)?
@@ -16633,8 +16697,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "certify_mpfr")]
-    #[test]
-    fn coupled_well_returns_a_fixed_orbit_determinant_certificate() {
+    fn certified_coupled_well(temperature: f64) -> Result<ColdHill, SiError> {
         let mut pes = CoupledWell::new(1.0);
         let masses = coupled_masses();
         let x_ts = [0.0, 0.0];
@@ -16646,125 +16709,92 @@ pub(crate) mod tests {
             molecule: false,
             periodic: false,
         };
-        let beta = 1.0 / (spectral::KB_DEFAULT * 450.0);
-        let hill = cold_ln_kappa_hill(
+        let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
+        cold_ln_kappa_hill(
             &mut pes,
             &system,
             beta,
             ColdOptions::default(),
             HillHessian::lobatto(1.2, 1.0e-6).expect("ellipse"),
         )
-        .expect("finite determinant");
+    }
+
+    /// The interval must be far narrower than the bars of the rate, and the
+    /// propagated determinant must agree with it to its own rounding. Returns
+    /// the certified value.
+    #[cfg(feature = "certify_mpfr")]
+    fn routes_agree(temperature: f64, hill: &ColdHill) -> f64 {
         let certificate = hill
             .determinant_certificate
             .as_ref()
             .expect("typed determinant certificate");
-        let precision = 420;
-        let reference = rug::Float::with_val(
-            precision,
-            rug::Float::parse("-3.15856741838738785104842122555060906354")
-                .expect("independent reference"),
-        );
-        let midpoint = rug::Float::with_val(precision, &certificate.midpoint);
-        let radius = rug::Float::with_val(precision, &certificate.radius);
-        let lower = rug::Float::with_val(precision, &midpoint - &radius);
-        let upper = rug::Float::with_val(precision, &midpoint + &radius);
+        let radius = certificate.radius.to_f64_round(rug::float::Round::Up);
+        let gap = (certificate.value - hill.rate.log_det).abs();
         eprintln!(
-            "retained finite determinant {:.16e} radius {:.6e} degree {} precision {} bits",
+            "{temperature} K: certified {:.16e} radius {radius:.3e} gap {gap:.3e} degree {} precision {} bits",
             certificate.value,
-            certificate.radius.to_f64_round(rug::float::Round::Up),
             certificate.assumptions.chebyshev_degree,
             certificate.assumptions.mpfr_precision_bits,
         );
-        let radius_f64 = certificate.radius.to_f64_round(rug::float::Round::Up);
-        let historical = hill.rate.log_det;
-        eprintln!(
-            "historical log_det {historical:.16e} projection gap {:.6e}",
-            (certificate.value - historical).abs()
-        );
-        assert!(certificate.radius.is_finite() && certificate.radius > 0);
+        assert!(radius < 1.0e-15, "{temperature} K: radius {radius:.3e}");
         assert!(
-            lower <= reference && reference <= upper,
-            "reference {reference} is outside [{lower}, {upper}]"
+            gap < 1.0e-10,
+            "{temperature} K: the routes differ by {gap:.3e}"
         );
-        let historical_mp = rug::Float::with_val(precision, historical);
-        assert!(
-            lower <= historical_mp && historical_mp <= upper,
-            "historical log_det {historical_mp} is outside [{lower}, {upper}]"
-        );
-        // This tree's retained grids enclose the reference in a ball wider
-        // than the 1e-6 reprint. The measured radius is recorded here.
-        assert!(
-            radius_f64 <= 1.0e-4,
-            "determinant radius {radius_f64:.6e} exceeded 1e-4"
-        );
-        assert!(certificate.assumptions.given_orbit_binary_inputs);
-        assert!(certificate.assumptions.excludes_orbit_error);
-        assert!(certificate.assumptions.excludes_continuum_truncation);
-        assert!(certificate.assumptions.treats_f64_beta_as_exact);
-        assert!(certificate.assumptions.treats_f64_masses_as_exact);
-        assert!(certificate.assumptions.treats_f64_basis_as_exact);
-        assert!(certificate.assumptions.treats_f64_zero_modes_as_exact);
-        assert!(certificate.assumptions.treats_f64_matching_data_as_exact);
-        assert!(
-            certificate
-                .assumptions
-                .treats_f64_surface_parameters_as_exact
-        );
-        assert!(
-            certificate
-                .assumptions
-                .excludes_error_beyond_first_order_zero_mode_formula
-        );
-        assert!(certificate.assumptions.panel_levels_selected_by_estimate);
+        certificate.value
     }
 
     #[cfg(feature = "certify_mpfr")]
     #[test]
-    fn coupled_well_low_temperature_lobatto_refusals_are_typed() {
-        let refusal = |temperature: f64| {
-            let mut pes = CoupledWell::new(1.0);
-            let masses = coupled_masses();
-            let x_ts = [0.0, 0.0];
-            let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
-            let system = ColdSystem {
-                masses: &masses,
-                x_ts: &x_ts,
-                e_ts,
-                molecule: false,
-                periodic: false,
-            };
-            let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
-            cold_ln_kappa_hill(
-                &mut pes,
-                &system,
-                beta,
-                ColdOptions::default(),
-                HillHessian::lobatto(1.2, 1.0e-6).expect("ellipse"),
-            )
-            .expect_err("the low-temperature interval proof must refuse")
-        };
-        match refusal(50.0) {
+    fn coupled_well_returns_a_fixed_orbit_determinant_certificate() {
+        // scripts/coupled_well_determinant_mpmath.py integrates the orbit and
+        // its variational equations. The certificate leaves out the error of
+        // the orbit and the steps to the continuum, so their bars are allowed.
+        for (temperature, reference) in [
+            (450.0, -3.158_590_209_377_392_6),
+            (300.0, -9.030_080_481_955_644),
+        ] {
+            let hill = certified_coupled_well(temperature).expect("finite determinant");
+            let value = routes_agree(temperature, &hill);
+            let allowed = hill.rate.orbit_bar + hill.rate.det_bar;
+            assert!(
+                (value - reference).abs() < allowed,
+                "{temperature} K: {value} against {reference}, allowed {allowed:.3e}"
+            );
+            let assumptions = &hill
+                .determinant_certificate
+                .as_ref()
+                .expect("certificate")
+                .assumptions;
+            assert!(assumptions.given_orbit_binary_inputs);
+            assert!(assumptions.excludes_orbit_error);
+            assert!(assumptions.excludes_continuum_truncation);
+            assert!(assumptions.treats_f64_beta_as_exact);
+            assert!(assumptions.treats_f64_masses_as_exact);
+            assert!(assumptions.treats_f64_basis_as_exact);
+            assert!(assumptions.treats_f64_zero_modes_as_exact);
+            assert!(assumptions.treats_f64_matching_data_as_exact);
+            assert!(assumptions.treats_f64_surface_parameters_as_exact);
+            assert!(assumptions.excludes_error_beyond_first_order_zero_mode_formula);
+            assert!(assumptions.panel_levels_selected_by_estimate);
+        }
+    }
+
+    /// 250 time steps on the finest level. The intervals widen on every one of
+    /// them, and a precision that leaves this out refuses the orbit.
+    #[cfg(feature = "certify_mpfr")]
+    #[test]
+    fn coupled_well_certifies_the_determinant_of_a_cold_orbit() {
+        let hill = certified_coupled_well(100.0).expect("finite determinant");
+        routes_agree(100.0, &hill);
+    }
+
+    #[cfg(feature = "certify_mpfr")]
+    #[test]
+    fn coupled_well_refuses_an_overflowing_chebyshev_remainder() {
+        match certified_coupled_well(50.0).expect_err("the remainder overflows") {
             SiError::Uncertified(Uncertified::Overflow(CertifiedQuantity::ChebyshevRemainder)) => {}
             other => panic!("expected the 50 K Chebyshev remainder overflow, got {other}"),
-        }
-        match refusal(100.0) {
-            SiError::Uncertified(
-                reason @ Uncertified::Sector {
-                    fault:
-                        MpfrSectorError::Indeterminate(
-                            "the verified midpoint QR has no positive Gram determinant",
-                        ),
-                    degree: 2340,
-                    precision: 408,
-                    ..
-                },
-            ) => {
-                let text = reason.to_string();
-                assert!(text.contains("sampled mass-weighted HVP radius"), "{text}");
-                assert!(text.contains("required eta"), "{text}");
-            }
-            other => panic!("expected the 100 K Gram refusal at degree 2340, got {other}"),
         }
     }
 
@@ -18445,6 +18475,7 @@ pub(crate) mod tests {
             log_kappa: 1.25,
             bar: 1e-6,
             det_bar: 1e-8,
+            continuum_estimate: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
@@ -18901,6 +18932,19 @@ pub(crate) mod tests {
         };
         match rows.as_slice() {
             [Ok(rate)] => assert_eq!(rate.dtn.as_ref(), Some(&expected)),
+            other => panic!("{other:?}"),
+        }
+        // A continuum estimate needs version 14, which keeps the panel record.
+        let mut separated = blank_rate();
+        separated.continuum_estimate = Some(7.0e-9);
+        separated.dtn = Some(panel_record());
+        let bytes = sealed(separated)?;
+        assert_eq!(open_sealed(&bytes)?.0, 14);
+        match decode(&bytes)?.as_slice() {
+            [Ok(rate)] => {
+                assert_eq!(rate.continuum_estimate, Some(7.0e-9));
+                assert_eq!(rate.dtn, Some(panel_record()));
+            }
             other => panic!("{other:?}"),
         }
         // A zero in the stored spectrum has no logarithm.
@@ -21928,6 +21972,7 @@ pub(crate) mod tests {
             log_kappa: 0.0,
             bar: 0.0,
             det_bar: 0.0,
+            continuum_estimate: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -22169,6 +22214,7 @@ pub(crate) mod tests {
         start: Point,
         trace: Option<&mut dyn SolverTraceSink>,
         strict: bool,
+        settled: f64,
     ) -> Result<(Outcome, f64, f64, Vec<NewtonIterate>), SiError> {
         let mut machine = Machine {
             system,
@@ -22195,7 +22241,7 @@ pub(crate) mod tests {
         };
         let mut radius = RtrRadius::new(1.0);
         let before = radius.radius;
-        let outcome = machine.correct(
+        let outcome = machine.correct_jump(
             start,
             CorrectParams {
                 constraint: Constraint::Fixed,
@@ -22207,6 +22253,7 @@ pub(crate) mod tests {
                 resume: false,
                 strict,
             },
+            settled,
         )?;
         Ok((outcome, before, radius.radius, machine.newton))
     }
@@ -22277,6 +22324,7 @@ pub(crate) mod tests {
             start.clone(),
             None,
             false,
+            f64::INFINITY,
         )?;
         assert!(matches!(kept, Outcome::Accepted(_)));
         assert!(kept_steps.iter().all(|step| step.accepted));
@@ -22291,6 +22339,7 @@ pub(crate) mod tests {
             start.clone(),
             Some(&mut sink),
             false,
+            f64::INFINITY,
         )?;
         assert!(matches!(outcome, Outcome::Rejected));
         assert!(after < before, "radius {before} -> {after}");
@@ -22346,6 +22395,21 @@ pub(crate) mod tests {
         }
         assert!(rejected.is_some());
         let stationary_start = start.clone();
+        // `settled` decides whether a shorter jump can help. A strict step that
+        // fails above it is rejected like the default one. At or below it the
+        // refusal stands.
+        let (_, g, _) = residual.expect("the first residual");
+        let (retried, before, after, _) = fixed_attempt(
+            &mut ReflectedWell(CoupledWell::new(1.0)),
+            &system,
+            &orbit.saddle,
+            start.clone(),
+            None,
+            true,
+            0.5 * g,
+        )?;
+        assert!(matches!(retried, Outcome::Rejected));
+        assert!(after < before, "radius {before} -> {after}");
         let mut strict_events = Vec::new();
         let mut strict_sink = |event: &SolverEvent| strict_events.push(*event);
         let mut strict_reflected = ReflectedWell(CoupledWell::new(1.0));
@@ -22356,6 +22420,7 @@ pub(crate) mod tests {
             start,
             Some(&mut strict_sink),
             true,
+            g,
         ) {
             Err(SiError::Runtime(ref message)) => assert!(
                 message.starts_with("fixed-beta Newton did not decrease the merit"),
@@ -23698,7 +23763,7 @@ pub(crate) mod tests {
                 let log_inertia: f64 = moments[first..].iter().map(|m| m.ln()).sum();
                 let log_bar: f64 = moments[first..]
                     .iter()
-                    .map(|m| -(1.0 - eigen_bar / m).ln())
+                    .map(|m| -(-eigen_bar / m).ln_1p())
                     .sum();
                 let log_bar =
                     log_bar + rounding_gamma(2 * (3 - first) + 1)? * (log_inertia + log_bar);
@@ -23759,6 +23824,26 @@ pub(crate) mod tests {
                 + rounding_gamma(4)?
                     * (value.abs() + reference.abs() + averaged.log_inertia + bent.log_inertia)
         ));
+        Ok(())
+    }
+
+    /// Unit moments have no logarithm, so the roundoff of their sum adds
+    /// nothing that could hide a term rounded below its value.
+    #[test]
+    fn rotor_bars_are_not_below_the_logarithms_they_bound() -> Result<(), SiError> {
+        let unit = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let part = 1.017e-6;
+        // The smallest binary64 at or above `-3 ln(1 - part)`, from mpmath.
+        let exact = 3.051001551434552e-6;
+        let solver = rounding_gamma(90)? * (2.0 * frobenius(&unit));
+        let model = rotor_model_from_inertia(&unit, part - solver, RotorKind::Nonlinear)?;
+        assert_eq!(model.log_inertia, 0.0);
+        assert!(
+            model.log_bar >= exact,
+            "{:e} is below {exact:e}",
+            model.log_bar
+        );
+        assert!(model.log_bar <= exact * (1.0 + 1e-14));
         Ok(())
     }
 
@@ -24488,6 +24573,7 @@ pub(crate) mod tests {
                 log_kappa,
                 bar,
                 det_bar,
+                continuum_estimate,
                 orbit_bar,
                 roundoff_bar,
                 symmetry_bar,
@@ -24560,6 +24646,8 @@ pub(crate) mod tests {
             ] {
                 assert_finite(value, field);
             }
+            let continuum = continuum_estimate.expect("a sector route separates its remainder");
+            assert!(continuum > 0.0 && continuum <= *det_bar);
             if let Some((gap, radius)) = index_margin {
                 assert_finite(*gap, "index_margin.gap");
                 assert_finite(*radius, "index_margin.radius");
@@ -27952,6 +28040,7 @@ pub(crate) mod tests {
             log_kappa: 0.0,
             bar: 0.0,
             det_bar: 0.0,
+            continuum_estimate: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -29140,10 +29229,8 @@ pub(crate) mod tests {
     }
 
     /// The rejected tangent step is continued with the caller's strict flag.
-    /// The default jump falls back. The strict jump refuses with
-    /// [`SiError::Runtime`] when fixed-beta Newton did not decrease the merit.
-    /// A strict rate is kept only when that jump also fell back and the record
-    /// differs from the default rate. Any other strict-path error is returned.
+    /// The default and the strict jump both fall back, and the strict record
+    /// differs from the default one.
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
@@ -29182,37 +29269,29 @@ pub(crate) mod tests {
         }
         let mut strict_options = ColdOptions::default();
         strict_options.certify.strict = true;
-        match cold_ln_kappa_tangent(&mut pes, &system, beta_to, &seed, beta_from, strict_options) {
-            Err(SiError::Runtime(message))
-                if message.starts_with("fixed-beta Newton did not decrease the merit") =>
-            {
-                Ok(())
-            }
-            Err(other) => Err(other),
-            Ok(tight) => {
-                if !tight.tangent_rejected {
-                    return Err(SiError::runtime(format!(
-                        "the strict tangent step did not fall back: log_kappa {} forces {} hvps {}",
-                        tight.log_kappa, tight.forces, tight.hvps
-                    )));
-                }
-                let same_record = tight.forces == loose.forces
-                    && tight.hvps == loose.hvps
-                    && tight.newton_steps == loose.newton_steps
-                    && tight.rungs == loose.rungs
-                    && tight.rejected == loose.rejected
-                    && tight.k_count == loose.k_count
-                    && tight.residual_norm.to_bits() == loose.residual_norm.to_bits()
-                    && tight.log_kappa.to_bits() == loose.log_kappa.to_bits();
-                if same_record {
-                    return Err(SiError::runtime(format!(
-                        "strict and default tangent fallbacks were indistinguishable: log_kappa {} forces {} hvps {} newton_steps {}",
-                        tight.log_kappa, tight.forces, tight.hvps, tight.newton_steps
-                    )));
-                }
-                Ok(())
-            }
+        let tight =
+            cold_ln_kappa_tangent(&mut pes, &system, beta_to, &seed, beta_from, strict_options)?;
+        if !tight.tangent_rejected {
+            return Err(SiError::runtime(format!(
+                "the strict tangent step did not fall back: log_kappa {} forces {} hvps {}",
+                tight.log_kappa, tight.forces, tight.hvps
+            )));
         }
+        let same_record = tight.forces == loose.forces
+            && tight.hvps == loose.hvps
+            && tight.newton_steps == loose.newton_steps
+            && tight.rungs == loose.rungs
+            && tight.rejected == loose.rejected
+            && tight.k_count == loose.k_count
+            && tight.residual_norm.to_bits() == loose.residual_norm.to_bits()
+            && tight.log_kappa.to_bits() == loose.log_kappa.to_bits();
+        if same_record {
+            return Err(SiError::runtime(format!(
+                "strict and default tangent fallbacks were indistinguishable: log_kappa {} forces {} hvps {} newton_steps {}",
+                tight.log_kappa, tight.forces, tight.hvps, tight.newton_steps
+            )));
+        }
+        Ok(())
     }
 
     /// Jumps whose full tangent step leaves the trust region. Beta-recycled

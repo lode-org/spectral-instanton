@@ -74,13 +74,14 @@ pub struct RingSaddle {
 
 /// Block tridiagonal symmetric matrix with scalar off-diagonal blocks `e_j I`
 /// and an optional dense border of `k` columns.
-struct Sector {
-    m: usize,
-    d: usize,
-    diag: Vec<Vec<f64>>,
-    off: Vec<f64>,
-    border: Vec<f64>,
-    k: usize,
+pub(crate) struct Sector {
+    pub(crate) m: usize,
+    pub(crate) d: usize,
+    pub(crate) diag: Vec<Vec<f64>>,
+    pub(crate) off: Vec<f64>,
+    /// Row-major `m d × k`.
+    pub(crate) border: Vec<f64>,
+    pub(crate) k: usize,
 }
 
 /// `V diag(1/λ) Vᵀ`, `Σ ln|λ|` and the count of negative `λ`.
@@ -119,12 +120,13 @@ fn apply(a: &[f64], x: &[f64], rows: usize, cols: usize) -> Vec<f64> {
     y
 }
 
-struct Factor {
+pub(crate) struct Factor {
     sinv: Vec<Vec<f64>>,
     what: Vec<Vec<f64>>,
     last: Vec<f64>,
-    logabs: f64,
-    negative: usize,
+    pub(crate) logabs: f64,
+    /// Negative eigenvalues of the bordered matrix, one of them per border.
+    pub(crate) negative: usize,
 }
 
 impl Sector {
@@ -134,7 +136,7 @@ impl Sector {
     }
 
     /// Bead-by-bead elimination with the last bead factored with the border.
-    fn factor(&self) -> Result<Factor, SiError> {
+    pub(crate) fn factor(&self) -> Result<Factor, SiError> {
         let (m, d, k) = (self.m, self.d, self.k);
         let mut sinv = Vec::with_capacity(m);
         let mut what = Vec::with_capacity(m);
@@ -207,7 +209,7 @@ impl Sector {
     }
 
     /// Solve the bordered system for `(z, λ)` with right side `(r, c)`.
-    fn solve(&self, f: &Factor, r: &[f64], c: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    pub(crate) fn solve(&self, f: &Factor, r: &[f64], c: &[f64]) -> (Vec<f64>, Vec<f64>) {
         let (m, d, k) = (self.m, self.d, self.k);
         let mut rh: Vec<Vec<f64>> = (0..m).map(|j| r[j * d..(j + 1) * d].to_vec()).collect();
         let mut ch = c.to_vec();
@@ -247,7 +249,7 @@ impl Sector {
         (z, lambda)
     }
 
-    fn product(&self, x: &[f64]) -> Vec<f64> {
+    pub(crate) fn product(&self, x: &[f64]) -> Vec<f64> {
         let (m, d) = (self.m, self.d);
         let mut y = vec![0.0; m * d];
         for j in 0..m {

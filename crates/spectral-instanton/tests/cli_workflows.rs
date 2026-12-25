@@ -374,6 +374,88 @@ fn the_interpolated_determinant_is_refused_where_it_has_no_route() {
 }
 
 #[test]
+fn the_uniform_route_is_opt_in_and_agrees_with_the_chirped_one() {
+    let directory = temporary_directory("spectral-instanton-uniform");
+    let config = directory.join("proton.toml");
+    let rows = |route: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0, 100.0]\nkb_convention = \"pre_codata\"\n{route}\n\
+                 [system]\nname = \"proton\"\n[pes]\nkind = \"proton\"\n"
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        report["results"].as_array().expect("rows").clone()
+    };
+    let default = rows("");
+    let chirped = rows(r#"route = "chirped""#);
+    let uniform = rows(r#"route = "uniform""#);
+    for ((default, chirped), uniform) in default.iter().zip(&chirped).zip(&uniform) {
+        for key in ["ln_kappa", "stopping_bar", "evaluations", "orbit"] {
+            assert_eq!(default[key], chirped[key]);
+        }
+        let number = |value: &serde_json::Value| value.as_f64().expect("number");
+        let bar = &uniform["stopping_bar"];
+        let miss = (number(&uniform["ln_kappa"]) - number(&chirped["ln_kappa"])).abs();
+        let allowed = number(&bar["total"]) + number(&chirped["stopping_bar"]["total"]);
+        assert!(miss <= allowed, "{miss:.3e}: {bar}");
+        assert!(number(&bar["total"]) <= 1e-4);
+        assert!(number(&bar["determinant"]) > 0.0 && number(&bar["orbit"]) > 0.0);
+        let terms = &uniform["components"];
+        let sum = number(&terms["log_determinant"])
+            + number(&terms["phase"])
+            + number(&terms["stable_modes"])
+            + terms["rotation"].as_f64().unwrap_or(0.0)
+            - number(&terms["action"]);
+        assert!((sum - number(&uniform["ln_kappa"])).abs() < 1e-9, "{terms}");
+        assert!(uniform["evaluations"]["hvps"].as_u64() < chirped["evaluations"]["hvps"].as_u64());
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_uniform_route_is_refused_where_it_does_not_apply() {
+    let directory = temporary_directory("spectral-instanton-uniform-refused");
+    let config = directory.join("refused.toml");
+    std::fs::write(directory.join("atom.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("write geometry");
+    let proton = "[system]\nname = \"refused\"\n[pes]\nkind = \"proton\"";
+    let eckart = "[system]\nname = \"refused\"\n[pes]\nkind = \"eckart\"\n\
+                  opacity = 12.0\ncrossover_temperature = 300.0";
+    let molecule = "[system]\nname = \"refused\"\ngeometry = \"atom.xyz\"\n\
+                    masses_amu = [1.0]\nmolecule = true\n[pes]\nkind = \"rgpot\"\n\
+                    engine = \"absent.so\"\nconfig = \"absent.bin\"";
+    for (settings, tables, reason) in [
+        ("strictness = \"certified\"", proton, "strictness"),
+        (
+            "determinant = \"interpolated\"",
+            proton,
+            "determinant setting",
+        ),
+        ("", eckart, "proton, cbe or rgpot"),
+        ("", molecule, "free molecule through rgpot"),
+    ] {
+        std::fs::write(
+            &config,
+            format!("temperatures = [150.0]\nroute = \"uniform\"\n{settings}\n{tables}\n"),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
 #[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
 fn h_ch4_cbe_example_runs_end_to_end() {
     let output = run(

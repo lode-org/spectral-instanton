@@ -10,6 +10,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 |------------------+----------------------------------+----------------+-----------------------------------------------------------------------------|
 | =schema_version= | integer                          | =1=            | Must be =1=.                                                                |
 | =temperatures=   | array of numbers                 | required       | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
+| =route=          | ="chirped"= or ="uniform"=       | ="chirped"=    | How the orbit is laid out in imaginary time. See below.                     |
 | =determinant=    | ="direct"= or ="interpolated"=   | ="direct"=     | Where the Hessians of the fluctuation determinant come from. See below.     |
 | =strictness=     | ="production"= or ="certified"=  | ="production"= | ="certified"= tightens the orbit and determinant checks.                    |
 | =kb_convention=  | ="codata2018"= or ="pre_codata"= | ="codata2018"= | Which Boltzmann constant turns a temperature into =β=. See below.           |
@@ -21,6 +22,23 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 
 ** =kb_convention=
 ="codata2018"= uses =k_B = 3.1668115634556e-6= Hartree per kelvin. ="pre_codata"= uses =3.1668152e-6=, the constant behind the published proton and H + CH4 reference values. With ="pre_codata"= the orbit is solved at the =β= the older constant gives, and the row still reports the nominal temperature you wrote.
+
+** =route=
+="chirped"= places the time steps near the fast part of the orbit.
+
+="uniform"= spaces them evenly and takes the determinant from the Hill matrix of the orbit, with Hessians interpolated between nested grids. It asks the surface for fewer Hessian-vector products. It can ask for more forces. Compare the two when one kind of call dominates the cost of your surface. The table shows H + CH4 on the =cbe= surface.
+
+| Temperature | Products, ="chirped"= | Products, ="uniform"= | Force calls, ="chirped"= | Force calls, ="uniform"= |
+|-------------+-----------------------+-----------------------+--------------------------+--------------------------|
+| 300 K       | 5 997                 | 1 778                 | 827                      | 528                      |
+| 150 K       | 20 086                | 12 326                | 2 065                    | 3 204                    |
+| 100 K       | 45 065                | 14 252                | 3 947                    | 6 119                    |
+| 80 K        | 66 439                | 31 208                | 5 250                    | 21 646                   |
+| 60 K        | 168 828               | 24 026                | 16 585                   | 5 613                    |
+
+The route aims at an error of =5e-5= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =1e-4= is refused.
+
+It is available for the =proton=, =cbe= and =rgpot= surfaces with =strictness = "production"= and without a =determinant= setting other than ="direct"=. An =rgpot= surface with =molecule = true= is refused: the products are differences of forces there, and the determinant accepts only Hessians that are invariant under translations to rounding. See [[file:limitations.org][limitations]] for what was tested.
 
 ** =determinant=
 ="direct"= asks the surface for a Hessian-vector product at every time step of the determinant.

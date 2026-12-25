@@ -18,6 +18,10 @@ use crate::{
     KB_DEFAULT,
 };
 
+mod uniform;
+
+pub use uniform::RateRoute;
+
 const HVP_STEP_BOHR: f64 = 5.0e-3;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -64,6 +68,9 @@ pub struct WorkflowConfig {
     pub system: SystemConfig,
     pub pes: PesConfig,
     pub temperatures: Vec<f64>,
+    /// How the orbit is laid out in imaginary time.
+    #[serde(default)]
+    pub route: RateRoute,
     /// Where the Hessians of the fluctuation determinant come from.
     #[serde(default)]
     pub determinant: crate::DeterminantRoute,
@@ -174,7 +181,7 @@ pub struct Provenance {
     pub thread_policy: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct RateRecord {
     pub temperature_k: f64,
     pub status: &'static str,
@@ -563,6 +570,7 @@ fn validate_determinant(config: &WorkflowConfig) -> Result<(), SiError> {
 
 fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Result<(), SiError> {
     validate_determinant(config)?;
+    uniform::validate(config)?;
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
     if analytic {
         if config.system.geometry.is_some()
@@ -651,6 +659,9 @@ fn run_generic_monitored<P: Pes>(
         }
         return;
     }
+    // `execute` asked for the energy at the saddle before this loop. The first
+    // accepted row of the uniform route counts it.
+    let mut saddle_calls = u64::from(config.route == RateRoute::Uniform);
     for &temperature in command_temperatures(config, command) {
         let started = Instant::now();
         let system = ColdSystem {
@@ -675,14 +686,19 @@ fn run_generic_monitored<P: Pes>(
             ..ColdOptions::default()
         };
         let mut interpolation = None;
-        let result = match config.determinant {
-            crate::DeterminantRoute::Direct => {
-                cold_ln_kappa_with_options(pes, &system, beta, options)
+        let result = match (config.route, config.determinant) {
+            (RateRoute::Uniform, _) => {
+                let kelvin = effective_temperature(config, temperature);
+                uniform::record(pes, &system, temperature, kelvin, started)
             }
-            crate::DeterminantRoute::Interpolated => {
+            (RateRoute::Chirped, crate::DeterminantRoute::Direct) => {
+                cold_ln_kappa_with_options(pes, &system, beta, options)
+                    .map(|rate| record_from_cold(temperature, rate, started))
+            }
+            (RateRoute::Chirped, crate::DeterminantRoute::Interpolated) => {
                 crate::cold_ln_kappa_interpolated(pes, &system, beta, options).map(|found| {
                     interpolation = Some((found.nodes, found.change));
-                    found.rate
+                    record_from_cold(temperature, found.rate, started)
                 })
             }
         };
@@ -690,7 +706,7 @@ fn run_generic_monitored<P: Pes>(
         let surface_failure = current.failure.as_deref();
         let mut record = match (result, surface_failure) {
             (_, Some(reason)) => refused(temperature, SiError::runtime(reason), started),
-            (Ok(rate), None) => record_from_cold(temperature, rate, started),
+            (Ok(row), None) => row,
             (Err(error), None) => refused(temperature, error, started),
         };
         if let Some((nodes, change)) = interpolation.filter(|_| record.refusal.is_none()) {
@@ -698,6 +714,9 @@ fn run_generic_monitored<P: Pes>(
             record.stopping_bar.interpolation = Some(change);
         }
         apply_surface_delta(&mut record, &previous, &current);
+        if record.refusal.is_none() {
+            record.evaluations.forces += std::mem::take(&mut saddle_calls);
+        }
         report.results.push(record);
         previous = current;
     }

@@ -1,0 +1,537 @@
+//! The `any-coupling` command: rates of a one-coordinate model at any coupling.
+//!
+//! Every row has the rate of [`crate::nonadiabatic_generalized`] next to the exact rate
+//! of the same model. The solver reports how well its equations are solved, and not how
+//! far its theory is from the exact rate, so the exact rate belongs in every report.
+
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+use rgsafemath_core::{exp_certified, expm1_certified};
+use serde::{Deserialize, Serialize};
+
+use crate::error::SiError;
+use crate::nonadiabatic_generalized::{
+    exact_two_channel_flux_side_rate, exact_two_channel_scattering_rate,
+    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, ExactFluxSideOptions,
+    ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaRefusal,
+    ZarotiadisDoubleHarmonic,
+};
+use crate::workflow::{
+    optional, provenance, refusal_kind, resolve_path, write_text, OutputConfig, OutputFormat,
+    Provenance, Refusal,
+};
+
+/// Statement of the range of the method that every report carries.
+const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabatic surface; \
+    close to the crossover temperature the rate is up to 40 % too large, and at low \
+    temperature it is too small, so compare it with the exact rate";
+
+/// Relative numerical error of the scattering rate. Its largest change with twice the
+/// sectors was 2e-4, for wells at 2.3 to 6 and `beta` from 1.5 to 12 in units with
+/// `hbar = m = omega = 1`.
+const SCATTERING_ERROR: f64 = 2e-4;
+
+fn schema_version() -> u32 {
+    1
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn positive(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnyCouplingConfig {
+    #[serde(default = "schema_version")]
+    pub schema_version: u32,
+    pub system: AnyCouplingSystem,
+    pub model: OneCoordinateModel,
+    /// Inverse temperatures `1 / (k_B T)` in the inverse energy unit of the model.
+    pub betas: Vec<f64>,
+    /// Diabatic couplings in the energy unit of the model.
+    pub couplings: Vec<f64>,
+    #[serde(default)]
+    pub solver: SolverConfig,
+    #[serde(default)]
+    pub output: Option<OutputConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnyCouplingSystem {
+    pub name: String,
+}
+
+/// All numbers are in one consistent set of units, which the report keeps.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum OneCoordinateModel {
+    /// Two harmonic wells at `-x0` and `x0`, flat behind their minima.
+    DoubleHarmonic {
+        x0: f64,
+        #[serde(default = "one")]
+        omega: f64,
+        #[serde(default = "one")]
+        mass: f64,
+        #[serde(default = "one")]
+        hbar: f64,
+    },
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolverConfig {
+    /// Fixed position of the dividing surface. The solver searches for the best one
+    /// without it.
+    pub surface_position: Option<f64>,
+}
+
+impl OneCoordinateModel {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::DoubleHarmonic { .. } => "double-harmonic",
+        }
+    }
+
+    fn at(&self, beta: f64) -> ZarotiadisDoubleHarmonic {
+        let Self::DoubleHarmonic {
+            x0,
+            omega,
+            mass,
+            hbar,
+        } = *self;
+        ZarotiadisDoubleHarmonic {
+            hbar,
+            mass,
+            omega,
+            x0,
+            beta,
+        }
+    }
+
+    fn check(&self) -> Result<(), SiError> {
+        let Self::DoubleHarmonic {
+            x0,
+            omega,
+            mass,
+            hbar,
+        } = *self;
+        if [x0, omega, mass, hbar].into_iter().all(positive) {
+            Ok(())
+        } else {
+            Err(SiError::value(
+                "model.x0, model.omega, model.mass and model.hbar must be positive and finite",
+            ))
+        }
+    }
+}
+
+impl SolverConfig {
+    fn options(&self) -> GeneralizedLobattoOptions {
+        GeneralizedLobattoOptions {
+            xa_grid: self.surface_position.into_iter().collect(),
+            refine_xa: self.surface_position.is_none(),
+            ..GeneralizedLobattoOptions::default()
+        }
+    }
+}
+
+impl AnyCouplingConfig {
+    pub fn from_path(path: &Path) -> Result<Self, SiError> {
+        let text = fs::read_to_string(path)
+            .map_err(|error| SiError::runtime(format!("read {}: {error}", path.display())))?;
+        let mut config: Self = toml::from_str(&text)
+            .map_err(|error| SiError::value(format!("TOML {}: {error}", path.display())))?;
+        if config.schema_version != 1 {
+            return Err(SiError::value(format!(
+                "unsupported config schema {}; expected 1",
+                config.schema_version
+            )));
+        }
+        for (name, values) in [("betas", &config.betas), ("couplings", &config.couplings)] {
+            if values.is_empty() || !values.iter().copied().all(positive) {
+                return Err(SiError::value(format!(
+                    "{name} must contain positive finite values"
+                )));
+            }
+        }
+        config.model.check()?;
+        let position = config.solver.surface_position;
+        if position.is_some_and(|x| !(x.is_finite() && x >= 0.0)) {
+            return Err(SiError::value(
+                "solver.surface_position must be finite and not negative",
+            ));
+        }
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        if let Some(path) = config
+            .output
+            .as_mut()
+            .and_then(|output| output.path.as_mut())
+        {
+            if path != Path::new("-") {
+                resolve_path(base, path);
+            }
+        }
+        Ok(config)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AnyCouplingReport {
+    pub schema_version: u32,
+    pub command: &'static str,
+    pub validity: &'static str,
+    pub system: String,
+    pub model: &'static str,
+    pub provenance: Provenance,
+    pub results: Vec<AnyCouplingRecord>,
+}
+
+/// One inverse temperature and one coupling. Every rate is `k Z_R`, the rate times the
+/// reactant partition function, in the inverse time unit of the model. The numbers of the
+/// solver are absent from a refused row; those of the exact rates stay.
+#[derive(Clone, Debug, Serialize)]
+pub struct AnyCouplingRecord {
+    pub beta: f64,
+    pub coupling: f64,
+    pub status: &'static str,
+    pub rate_zr: Option<f64>,
+    pub exact_rate_zr: Option<f64>,
+    pub ratio_to_exact: Option<f64>,
+    /// Relative change of the rate at the last refinement of the mesh. The distance of the
+    /// theory from the exact rate is not part of it.
+    pub mesh_error: Option<f64>,
+    /// Estimated relative error of `exact_rate_zr`.
+    pub exact_error: Option<f64>,
+    /// Which of the two exact rates `exact_rate_zr` is.
+    pub exact_method: Option<&'static str>,
+    pub scattering_rate_zr: Option<f64>,
+    pub flux_side_rate_zr: Option<f64>,
+    pub flux_side_plateau_error: Option<f64>,
+    /// Certified bound of the relative rounding error of `flux_side_rate_zr`.
+    pub flux_side_rounding_error: Option<f64>,
+    /// Golden rule for harmonic wells without an end.
+    pub golden_rule_rate_zr: f64,
+    pub surface_position: Option<f64>,
+    /// Share of the rate from paths with two nuclear flux operators.
+    pub nuclear_share: Option<f64>,
+    pub mixed_share: Option<f64>,
+    pub electronic_share: Option<f64>,
+    /// Absent also when no path with two nuclear flux operators matters.
+    pub action_margin: Option<f64>,
+    pub elements_per_panel: Option<usize>,
+    pub potential_evaluations: Option<usize>,
+    pub refusal: Option<Refusal>,
+    pub scattering_refusal: Option<Refusal>,
+    pub flux_side_refusal: Option<Refusal>,
+    pub wall_seconds: f64,
+}
+
+fn refusal(error: &SiError) -> Refusal {
+    Refusal {
+        kind: refusal_kind(error).to_string(),
+        reason: error.to_string(),
+    }
+}
+
+fn solver_refusal(refused: &GeneralizedNaRefusal) -> Refusal {
+    let kind = match refused {
+        GeneralizedNaRefusal::Invalid(error) => return refusal(error),
+        GeneralizedNaRefusal::NoRate { .. } => "no-path",
+        GeneralizedNaRefusal::NoMaximum { .. } => "no-maximum",
+        GeneralizedNaRefusal::Cancelled { .. } => "cancelled",
+        GeneralizedNaRefusal::Mesh { .. } => "mesh",
+    };
+    Refusal {
+        kind: kind.to_string(),
+        reason: refused.to_string(),
+    }
+}
+
+/// The more certain one of the two exact rates.
+#[derive(Clone, Copy, Debug)]
+struct Exact {
+    method: &'static str,
+    rate_zr: f64,
+    error: f64,
+}
+
+/// `beta` times the depth of the lower adiabatic surface below the asymptotes.
+///
+/// With `k = m omega^2`, its minimum lies between the wells and the crossing, at
+/// `x^2 = x0^2 - (Delta / (k x0))^2`. From `Delta = k x0^2` on, it is at the crossing.
+fn depth_below_asymptotes(model: &ZarotiadisDoubleHarmonic, delta: f64) -> f64 {
+    let turn = model.mass * model.omega * model.omega * model.x0 * model.x0;
+    let depth = if delta < turn {
+        0.5 * delta * (delta / turn)
+    } else {
+        delta - 0.5 * turn
+    };
+    model.beta * depth
+}
+
+/// Choose between the two exact rates by their errors.
+///
+/// The scattering rate has no energies below the asymptotes. The reaction probability
+/// falls towards low energies, so the missing part is at most about `exp(beta D) - 1` of
+/// the rate, where `D` is the depth of the lower adiabatic surface. The flux-side rate
+/// has all energies, but there is none below its rounding limit. It counts when it lies
+/// between the scattering rate and the largest value that the missing energies allow.
+fn exact(depth: f64, scattering: f64, flux_side: Option<&ExactFluxSideRate>) -> Exact {
+    let scattering_rate = Exact {
+        method: "scattering",
+        rate_zr: scattering,
+        error: expm1_certified(depth) + SCATTERING_ERROR,
+    };
+    flux_side
+        .filter(|found| {
+            let (ratio, error) = (found.rate_zr / scattering, flux_side_error(found));
+            error < scattering_rate.error.min(1.0)
+                && ratio >= 1.0 - error
+                && ratio <= exp_certified(depth) * (1.0 + error)
+        })
+        .map_or(scattering_rate, |found| Exact {
+            method: "flux-side",
+            rate_zr: found.rate_zr,
+            error: flux_side_error(found),
+        })
+}
+
+fn flux_side_error(found: &ExactFluxSideRate) -> f64 {
+    found.plateau_error + found.rounding_error
+}
+
+fn row(
+    model: &ZarotiadisDoubleHarmonic,
+    delta: f64,
+    options: &GeneralizedLobattoOptions,
+) -> AnyCouplingRecord {
+    let started = Instant::now();
+    let found = lobatto_generalized_na_rate(model, model.beta, delta, options);
+    let scattering =
+        exact_two_channel_scattering_rate(model, delta, &ExactScatteringOptions::default());
+    let flux_side =
+        exact_two_channel_flux_side_rate(model, delta, &ExactFluxSideOptions::default());
+    let exact = scattering.as_ref().ok().map(|&rate| {
+        exact(
+            depth_below_asymptotes(model, delta),
+            rate,
+            flux_side.as_ref().ok(),
+        )
+    });
+    let solved = found.as_ref().ok();
+    AnyCouplingRecord {
+        beta: model.beta,
+        coupling: delta,
+        status: if solved.is_some() { "ok" } else { "refused" },
+        rate_zr: solved.map(|rate| rate.rate_zr),
+        exact_rate_zr: exact.map(|exact| exact.rate_zr),
+        ratio_to_exact: solved
+            .zip(exact)
+            .map(|(rate, exact)| rate.rate_zr / exact.rate_zr),
+        mesh_error: solved.and_then(|rate| rate.mesh_error),
+        exact_error: exact.map(|exact| exact.error),
+        exact_method: exact.map(|exact| exact.method),
+        scattering_rate_zr: scattering.as_ref().ok().copied(),
+        flux_side_rate_zr: flux_side.as_ref().ok().map(|rate| rate.rate_zr),
+        flux_side_plateau_error: flux_side.as_ref().ok().map(|rate| rate.plateau_error),
+        flux_side_rounding_error: flux_side.as_ref().ok().map(|rate| rate.rounding_error),
+        golden_rule_rate_zr: golden_rule_analytic_rate_zr(model, delta),
+        surface_position: solved.map(|rate| rate.x_alpha_star),
+        nuclear_share: solved.map(|rate| rate.frac_nn),
+        mixed_share: solved.map(|rate| rate.frac_ne_en),
+        electronic_share: solved.map(|rate| rate.frac_ee),
+        action_margin: solved
+            .map(|rate| rate.action_margin)
+            .filter(|margin| margin.is_finite()),
+        elements_per_panel: solved.map(|rate| rate.elems_per_panel),
+        potential_evaluations: solved.map(|rate| rate.pot_evals),
+        refusal: found.as_ref().err().map(solver_refusal),
+        scattering_refusal: scattering.as_ref().err().map(refusal),
+        flux_side_refusal: flux_side.as_ref().err().map(refusal),
+        wall_seconds: started.elapsed().as_secs_f64(),
+    }
+}
+
+pub fn execute(config: &AnyCouplingConfig) -> AnyCouplingReport {
+    let options = config.solver.options();
+    let results = config
+        .betas
+        .iter()
+        .flat_map(|&beta| {
+            let model = config.model.at(beta);
+            let options = &options;
+            config
+                .couplings
+                .iter()
+                .map(move |&delta| row(&model, delta, options))
+        })
+        .collect();
+    AnyCouplingReport {
+        schema_version: 1,
+        command: "any-coupling",
+        validity: VALIDITY,
+        system: config.system.name.clone(),
+        model: config.model.kind(),
+        provenance: provenance(),
+        results,
+    }
+}
+
+const CSV_COLUMNS: [&str; 29] = [
+    "system",
+    "command",
+    "model",
+    "beta",
+    "coupling",
+    "status",
+    "rate_zr",
+    "exact_rate_zr",
+    "ratio_to_exact",
+    "mesh_error",
+    "exact_error",
+    "exact_method",
+    "scattering_rate_zr",
+    "flux_side_rate_zr",
+    "flux_side_plateau_error",
+    "flux_side_rounding_error",
+    "golden_rule_rate_zr",
+    "surface_position",
+    "nuclear_share",
+    "mixed_share",
+    "electronic_share",
+    "action_margin",
+    "elements_per_panel",
+    "potential_evaluations",
+    "refusal_kind",
+    "refusal_reason",
+    "scattering_refusal_reason",
+    "flux_side_refusal_reason",
+    "git_sha",
+];
+
+fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
+    let failed = |error: csv::Error| SiError::runtime(format!("serialize CSV: {error}"));
+    let count = |value: Option<usize>| value.map(|n| n.to_string()).unwrap_or_default();
+    let reason =
+        |item: &Option<Refusal>| item.as_ref().map(|r| r.reason.clone()).unwrap_or_default();
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    writer.write_record(CSV_COLUMNS).map_err(failed)?;
+    for row in &report.results {
+        let cells: [String; CSV_COLUMNS.len()] = [
+            report.system.clone(),
+            report.command.to_string(),
+            report.model.to_string(),
+            row.beta.to_string(),
+            row.coupling.to_string(),
+            row.status.to_string(),
+            optional(row.rate_zr),
+            optional(row.exact_rate_zr),
+            optional(row.ratio_to_exact),
+            optional(row.mesh_error),
+            optional(row.exact_error),
+            row.exact_method.unwrap_or_default().to_string(),
+            optional(row.scattering_rate_zr),
+            optional(row.flux_side_rate_zr),
+            optional(row.flux_side_plateau_error),
+            optional(row.flux_side_rounding_error),
+            optional(Some(row.golden_rule_rate_zr)),
+            optional(row.surface_position),
+            optional(row.nuclear_share),
+            optional(row.mixed_share),
+            optional(row.electronic_share),
+            optional(row.action_margin),
+            count(row.elements_per_panel),
+            count(row.potential_evaluations),
+            row.refusal
+                .as_ref()
+                .map(|r| r.kind.clone())
+                .unwrap_or_default(),
+            reason(&row.refusal),
+            reason(&row.scattering_refusal),
+            reason(&row.flux_side_refusal),
+            report.provenance.git_sha.clone(),
+        ];
+        writer.write_record(&cells).map_err(failed)?;
+    }
+    let bytes = writer
+        .into_inner()
+        .map_err(|error| SiError::runtime(format!("finish CSV: {error}")))?;
+    String::from_utf8(bytes).map_err(|error| SiError::runtime(format!("CSV UTF-8: {error}")))
+}
+
+/// Write the report to `path`, or to standard output without one.
+pub fn write_or_print(
+    report: &AnyCouplingReport,
+    format: OutputFormat,
+    path: Option<&Path>,
+) -> Result<(), SiError> {
+    let text = match format {
+        OutputFormat::Json => serde_json::to_string_pretty(report)
+            .map(|text| text + "\n")
+            .map_err(|error| SiError::runtime(format!("serialize JSON: {error}")))?,
+        OutputFormat::Csv => render_csv(report)?,
+    };
+    write_text(&text, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nonadiabatic_generalized::GeneralizedNaModel;
+
+    #[test]
+    fn the_depth_is_the_minimum_of_the_lower_adiabatic_surface() {
+        let model = ZarotiadisDoubleHarmonic {
+            hbar: 0.7,
+            mass: 1.3,
+            omega: 0.9,
+            x0: 2.5,
+            beta: 3.0,
+        };
+        for delta in [0.1, 1.0, 5.0, 9.0] {
+            let lowest = (0..=100_000)
+                .map(|i| {
+                    let x = model.x0 * (i as f64 / 1e5 - 1.0);
+                    let (a, b) = (model.v0_jet(x).0, model.v1_jet(x).0);
+                    0.5 * (a + b) - (0.5 * (a - b)).hypot(delta)
+                })
+                .fold(f64::INFINITY, f64::min);
+            let depth = depth_below_asymptotes(&model, delta);
+            assert!(
+                (depth + model.beta * lowest).abs() < 1e-6 * depth,
+                "Delta = {delta}: {depth} against {}",
+                -model.beta * lowest
+            );
+        }
+    }
+
+    #[test]
+    fn the_flux_side_rate_counts_only_where_the_missing_energies_allow_it() {
+        let flux_side = |rate_zr, plateau_error| ExactFluxSideRate {
+            rate_zr,
+            plateau_error,
+            rounding_error: 0.001,
+        };
+        let chosen = |depth, found| exact(depth, 1.0, Some(&found));
+        assert_eq!(chosen(1.0, flux_side(1.1, 0.01)).method, "flux-side");
+        assert_eq!(chosen(1.0, flux_side(1.1, 0.01)).error, 0.011);
+        for (depth, found) in [
+            (1e-9, flux_side(1.0, 0.002)),
+            (0.1, flux_side(1.5, 0.002)),
+            (1.0, flux_side(0.8, 0.1)),
+            (3.0, flux_side(2.0, 1.5)),
+            (1.0, flux_side(f64::NAN, 0.01)),
+        ] {
+            let exact = chosen(depth, found);
+            assert_eq!((exact.method, exact.rate_zr), ("scattering", 1.0));
+        }
+        assert_eq!(exact(1.0, 1.0, None).method, "scattering");
+    }
+}

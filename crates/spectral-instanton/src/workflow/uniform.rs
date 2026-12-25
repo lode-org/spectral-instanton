@@ -51,13 +51,15 @@ pub(super) fn validate(config: &WorkflowConfig) -> Result<(), SiError> {
 }
 
 /// The row of one temperature. `kelvin` is the temperature whose `β` is
-/// solved, `nominal` the one that the row reports.
+/// solved, `nominal` the one that the row reports. `keep_orbit` gets the orbit
+/// of an accepted rate and returns the gradients that it took.
 pub(super) fn record<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     nominal: f64,
     kelvin: f64,
     started: Instant,
+    keep_orbit: impl FnOnce(&mut P, &CosineOrbit<'_>) -> Result<u64, SiError>,
 ) -> Result<(RateRecord, u64), SiError> {
     let hill = crate::HillOptions::default()
         .with_interpolation(true)
@@ -79,6 +81,7 @@ pub(super) fn record<P: Pes>(
             rate.bar
         )));
     }
+    let kept = keep_orbit(pes, &CosineOrbit::from_uniform(&rate)?)?;
     let orbit_bar = hill.action_tolerance() + rate.orbit_response.charge();
     let saddle_hvps = rate.saddle_hvps + rate.rayleigh_hvps;
     let row = RateRecord {
@@ -93,7 +96,7 @@ pub(super) fn record<P: Pes>(
             ..StoppingBar::default()
         },
         evaluations: Evaluations {
-            forces: rate.forces,
+            forces: rate.forces + kept,
             hvps: rate.hvps,
             saddle_hvps,
             orbit_hvps: rate.orbit_hvps,
@@ -117,7 +120,7 @@ pub(super) fn record<P: Pes>(
         wall_seconds: started.elapsed().as_secs_f64(),
         ..RateRecord::default()
     };
-    Ok((row, rate.orbit_forces))
+    Ok((row, rate.orbit_forces + kept))
 }
 
 #[cfg(test)]

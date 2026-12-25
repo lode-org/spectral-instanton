@@ -5409,12 +5409,23 @@ impl DiagonalGaps {
     /// The dip and the rise, widened by the rounding error as in
     /// [`DiagonalGaps::beside_rounding`], are both charged at `((k − 1)/k)²`,
     /// the contraction of the second-order rule without any extrapolation.
-    fn bar_of_rise(&self, gap: f64, roundoff: f64, tol: f64) -> Option<f64> {
+    ///
+    /// Where that does not fit, [`DiagonalGaps::refine_past`] has to move the
+    /// rise out of the window of a certificate. It gets all its levels for
+    /// that, however many went to earlier gaps, if the rise is inside `tol`. A
+    /// rise outside is a grid too coarse for the series.
+    fn bar_of_rise(&mut self, gap: f64, roundoff: f64, tol: f64) -> Option<f64> {
         let dip = self.dip_below(gap)?;
         let level = (self.previous.len() + 2) as f64;
         let q = ((level - 1.0) / level).powi(2);
         let bar = (dip + gap + 2.0 * roundoff) * q / (1.0 - q);
-        (bar <= tol).then_some(bar.max(roundoff))
+        if bar <= tol {
+            return Some(bar.max(roundoff));
+        }
+        if 0.5 * gap <= tol {
+            self.spare_levels = CERTIFYING_RATIOS;
+        }
+        None
     }
 }
 
@@ -6788,6 +6799,25 @@ mod tests {
         let (level, bar) = decide(&steep, 4.552e-10, tol).expect("a certificate");
         assert_eq!(level, 11);
         assert!(bar > steep[8] + steep[9] && bar <= tol, "{bar:e}");
+    }
+
+    /// The gaps of `1/(1 + x²)` at opacity 3 and 40 K for a crossover at 300 K.
+    /// The third level takes a spare one, and the rise at the seventh is a
+    /// little too large for a bar of its own.
+    #[test]
+    fn a_chance_dip_after_a_spare_level_has_all_of_them_again() {
+        let gaps = [
+            3.306e-2, 4.464e-2, 1.071e-2, 1.017e-3, 5.573e-6, 1.455e-5, 1.776e-6, 2.395e-8, 1e-9,
+        ];
+        let (level, bar) = decide(&gaps, 3.218e-12, 5e-5).expect("a certificate");
+        assert_eq!(level, 10);
+        assert!((gaps[8]..=5e-5).contains(&bar), "{bar:e}");
+        // A rise outside the tolerance is a grid too coarse for the series.
+        let coarse = [
+            7.331, 8.262e-2, 2.123e-1, 3.840e-2, 8.429e-3, 7.117e-5, 3.914e-4, 5.961e-5, 5.842e-6,
+            2.896e-6,
+        ];
+        assert_eq!(decide(&coarse, 1.515e-10, 5e-5), None);
     }
 
     /// The gaps of H + CH4 on the CBE surface at 57.52 K, next to the

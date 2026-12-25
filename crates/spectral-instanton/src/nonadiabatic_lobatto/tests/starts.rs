@@ -77,6 +77,41 @@ fn a_cold_bath_is_solved_from_the_classical_crossing() {
     }
 }
 
+/// `beta` is that of 300 K for a cutoff of 20 per cm. The path that has no time on the
+/// product cannot be resolved beside the softest mode.
+#[test]
+fn a_soft_bath_far_in_the_inverted_regime_is_solved_from_any_time() {
+    let (beta, lambda) = (0.09592, 699.5);
+    for bias in [2.0, 3.0] {
+        let wells = bath(12, lambda, bias, beta);
+        let exact = wells.exact();
+        let mut seed = classical_seed(&wells, lambda);
+        for time in [seed.tau / beta, 0.0, 0.5, 1.0, 1.4] {
+            seed.tau = time * beta;
+            let rate = solve(&wells, &seed, 2);
+            let what = format!("bias {bias} from {time}");
+            let error = rate.error.total().unwrap();
+            assert!(error < 1e-6, "{what}: {error:e}");
+            assert_close(&what, rate.log_rate, exact.log_rate, error + 1e-9);
+            assert_close(&what, rate.orbit.tau() / beta, exact.tau / beta, 1e-8);
+        }
+    }
+}
+
+/// `beta` is that of 40 K for a cutoff of 500 per cm. The first step of the search is so
+/// long that the stiffest mode has no path at its end.
+#[test]
+fn a_cold_bath_far_in_the_inverted_regime_is_solved() {
+    let (beta, lambda) = (17.985, 27.98);
+    let wells = bath(12, lambda, 3.0, beta);
+    let exact = wells.exact();
+    let rate = solve(&wells, &classical_seed(&wells, lambda), 8);
+    let error = rate.error.total().unwrap();
+    assert!(error < 0.03, "{error:e}");
+    assert_close("ln k", rate.log_rate, exact.log_rate, error);
+    assert_close("time", rate.orbit.tau() / beta, exact.tau / beta, 1e-4);
+}
+
 #[test]
 fn a_transition_without_a_barrier_has_a_rate() {
     for beta in [0.5, 2.398, 7.194] {

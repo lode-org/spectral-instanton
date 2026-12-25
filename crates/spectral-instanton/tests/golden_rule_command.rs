@@ -202,6 +202,23 @@ fn every_driving_force_has_a_rate_close_to_the_exact_one() {
     }
 }
 
+#[test]
+fn a_soft_bath_far_in_the_inverted_regime_has_a_rate_close_to_the_exact_one() {
+    for force in ["80.0", "120.0"] {
+        let changes = [
+            ("cutoff_cm1 = 500.0", "cutoff_cm1 = 20.0"),
+            (
+                "driving_force_kcal_mol = 10.0",
+                &*format!("driving_force_kcal_mol = {force}"),
+            ),
+        ];
+        let report = report(&golden_rule(&bath(&format!("soft{force}"), &changes), &[]));
+        let row = &report["results"][0];
+        assert_near_the_exact_rate(row, 1e-3);
+        assert!(number(row, "product_time_fraction") < -0.4, "{row}");
+    }
+}
+
 /// Far in the inverted regime at 10 K the finest path is still too coarse.
 const REFUSED: [(&str, &str); 2] = [
     ("modes = 12", "modes = 6"),

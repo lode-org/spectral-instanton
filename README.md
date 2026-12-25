@@ -110,8 +110,7 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
 - [Documentation manual](docs/orgmode/index.org): installation, configuration
   and output reference, Python interface, the method on one page, Goswami
   factor, GPRidge curvature surrogate, limitations, and environment variables.
-  Build it with `uv run --script docs/build.py --output target/site` from the
-  repository root.
+  `pixi run -e docs docbld` builds the manual into `docs/build/`.
 - [Changelog](CHANGELOG.md).
 - [`crates/generic-pes-rate`](crates/generic-pes-rate/README.md): the
   companion crate for a potential of your own.

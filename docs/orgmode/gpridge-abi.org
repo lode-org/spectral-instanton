@@ -16,7 +16,7 @@ When enabled via =--features gpridge=, =spectral-instanton= loads =libgpridge.so
 * Synthetic Anharmonic Dimer Benchmark
 =crates/spectral-instanton/examples/gpridge_batch_hessian.rs= trains =GpCurvaturePes= on a 2-atom anharmonic dimer \(V(r) = \tfrac12 k_2 (r-r_0)^2 + \tfrac16 k_3 (r-r_0)^3 + \tfrac{1}{24} k_4 (r-r_0)^4\) with tight observation noise (\(\sigma^2 = 10^{-10}\), jitter \(10^{-12}\)) and Cholesky posterior (=use_hssvd_backend = 2=), then evaluates =hessian_batch= and =hessian_trace_variance= across 25 held-out bond lengths \(r \in [1.14, 1.66]\).
 
-| Training points \(N\) | \(\max |H_{\text{batch}} - H_{\text{single}}|\) | Mean radial error \(|H_{xx}^{\text{GP}} - H_{xx}^{\text{exact}}|\) | Mean \(\mathrm{Var}[H_{xx}^{\text{GP}}]\) |
+| Training points \(N\) | \(\max \lvert H_{\text{batch}} - H_{\text{single}} \rvert\) | Mean radial error \(\lvert H_{xx}^{\text{GP}} - H_{xx}^{\text{exact}} \rvert\) | Mean \(\mathrm{Var}[H_{xx}^{\text{GP}}]\) |
 |-----------------------+-------------------------------------------------+--------------------------------------------------------------------+-------------------------------------------|
 | 4                     | =0.000e0=                                       | =2.08e-2=                                                          | =3.11e-3=                                 |
 | 6                     | =0.000e0=                                       | =1.61e-3=                                                          | =2.51e-6=                                 |
@@ -27,6 +27,7 @@ When enabled via =--features gpridge=, =spectral-instanton= loads =libgpridge.so
 | 32                    | =0.000e0=                                       | =9.42e-5=                                                          | =1.60e-8=                                 |
 
 #+caption: ABI 1.26 batch Hessian error and exact Hessian trace variance across training sizes and bond lengths.
+#+attr_rst: :alt The Hessian error and the posterior deviation of the trace fall from a few hundredths with four training points to about one ten-thousandth with 32. Along the bond the curvature deviation reaches one tenth with four points and stays below one thousandth with 16.
 [[file:_static/figures/gpridge-batch-hessian.png]]
 
 * Running the Example and Live Tests

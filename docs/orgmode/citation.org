@@ -4,7 +4,7 @@
 If you use this software, please cite the article given as the preferred citation in =CITATION.cff= at the repository root. That file is in the Citation File Format, version 1.2.0, and reads:
 
 #+begin_export rst
-.. literalinclude:: _citation.cff
+.. literalinclude:: ../../CITATION.cff
    :language: yaml
 
 #+end_export

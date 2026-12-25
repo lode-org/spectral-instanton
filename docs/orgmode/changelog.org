@@ -1,7 +1,0 @@
-#+TITLE: Changelog
-#+OPTIONS: toc:nil num:nil
-
-#+begin_export rst
-.. literalinclude:: _changelog.txt
-   :language: text
-#+end_export

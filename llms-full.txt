@@ -1,7 +1,0 @@
-# spectral-instanton — Full Reference Summary
-
-spectral-instanton computes ring-polymer instanton periodic orbits, fluctuation determinants, and semiclassical tunneling rates using spectral collocation and `rgmin`/`gpridge` interfaces.
-
-## Crates
-- `crates/spectral-instanton`: spectral instanton orbit, action, and rate solvers
-- `crates/generic-pes-rate`: generic potential-energy-surface rate driver

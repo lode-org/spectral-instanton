@@ -102,5 +102,5 @@ See [[file:python.org][the Python interface]].
 
 * Building the manual
 #+begin_src sh
-uv run --script docs/build.py --output target/site
+pixi run -e docs docbld
 #+end_src

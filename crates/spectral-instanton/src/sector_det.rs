@@ -5365,6 +5365,8 @@ impl DiagonalGaps {
         };
         let q = contractions.into_iter().fold(slowest, f64::max);
         if !(q < 1.0) {
+            // `refine_past` stores the gap if the table goes on.
+            self.previous.pop();
             return FloorStep::Above;
         }
         FloorStep::Certify {
@@ -6620,6 +6622,30 @@ mod tests {
             }
         }
         panic!("the table was never decided")
+    }
+
+    /// The rise to `3e-7` keeps rounding from deciding the table at `4e-8`. A
+    /// table that stored that gap twice would read a ratio of one at the next.
+    #[test]
+    fn a_gap_inside_the_rounding_is_stored_once_when_the_table_goes_on() {
+        let gaps = [1e-4, 1e-5, 2e-7, 3e-7, 8e-8, 4e-8, 1.5e-8];
+        let mut watch = DiagonalGaps::new();
+        let bar = gaps.into_iter().enumerate().find_map(|(i, gap)| {
+            let step = watch.observe(gap, 5e-8, i + 2);
+            if matches!(step, DiagonalStep::Continue) {
+                return None;
+            }
+            match watch.beside_rounding(step, gap, 5e-8) {
+                FloorStep::Refine => None,
+                FloorStep::Certify { bar } => Some(bar),
+                FloorStep::Above => {
+                    assert!(watch.refine_past(gap), "refused at {gap:e}");
+                    None
+                }
+            }
+        });
+        let bar = bar.expect("a bar");
+        assert!((bar - 1.15e-7).abs() < 1e-12, "{bar:e}");
     }
 
     #[test]

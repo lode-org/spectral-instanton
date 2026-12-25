@@ -351,7 +351,12 @@ pub(super) fn attach<P: Pes + Send>(
         return;
     }
     let unit = settings.unit();
-    let mut solved = Reaction::solve(settings, geometry, saddle_energy, pes);
+    let mut geometry = geometry.clone();
+    if config.pes.kind() == "cbe" {
+        // This surface never sees the box of a `.con` file.
+        geometry.cell_angstrom = [0.0; 9];
+    }
+    let mut solved = Reaction::solve(settings, &geometry, saddle_energy, pes);
     if let Some(reason) = failure(pes) {
         solved = Err(SiError::runtime(reason));
     }

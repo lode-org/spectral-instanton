@@ -279,7 +279,15 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
 }
 
 fn run(config: &WorkflowConfig, command: WorkflowCommand, fail: bool) -> WorkflowReport {
-    let geometry = leps_geometry();
+    run_at(config, command, fail, leps_geometry())
+}
+
+fn run_at(
+    config: &WorkflowConfig,
+    command: WorkflowCommand,
+    fail: bool,
+    geometry: Geometry,
+) -> WorkflowReport {
     let mut pes = Distances { leps: true };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let mut report = empty_report(config);
@@ -473,6 +481,24 @@ fn reactants_that_do_not_fit_in_the_box_are_refused() {
         error.contains("too small to set the reactants apart"),
         "{error}"
     );
+}
+
+#[test]
+fn a_box_that_the_surface_does_not_see_is_no_obstacle() {
+    let mut config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
+    let mut geometry = leps_geometry();
+    geometry.cell_angstrom = [25.0, 0.0, 0.0, 0.0, 25.0, 0.0, 0.0, 0.0, 25.0];
+    let refusal = |config: &WorkflowConfig| {
+        let report = run_at(config, WorkflowCommand::Rate, false, geometry.clone());
+        report.rate_constant.expect("a rate-constant block").refusal
+    };
+    assert!(refusal(&config)
+        .expect("an engine sees the box")
+        .contains("too small"));
+    config.pes = super::super::PesConfig::Cbe {
+        library: PathBuf::from("libcbe.so"),
+    };
+    assert_eq!(refusal(&config), None);
 }
 
 #[test]

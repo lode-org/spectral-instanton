@@ -1515,15 +1515,40 @@ fn rate_on_uniform_orbit<P: Pes>(
     // same grid is solved once more to a smaller residual.
     let (geometries, products) = (calls.geometries, calls.products);
     counter.energy += geometries;
-    pes.set_phase(Phase::Orbit);
-    let mut tighter = orbit::tighten_orbit(inst, &frame, beta, pes, &mut counter, share, &options)?;
-    if drop_hessians {
-        tighter.hessians = None;
+    calls.set_phase(Phase::Orbit);
+    let second = orbit::tighten_orbit(
+        inst,
+        &frame,
+        beta,
+        &mut calls,
+        &mut counter,
+        share,
+        &options,
+    )
+    .and_then(|mut tighter| {
+        if drop_hessians {
+            tighter.hessians = None;
+        }
+        require_index_one(&tighter)?;
+        uniform_rate_on_orbit(&setting, &tighter, counter, &mut calls, hill)
+    });
+    match (first, second) {
+        (_, Ok(mut rate)) => {
+            rate.hvps += products;
+            Ok(rate)
+        }
+        // The bar of the first rate already holds the charge for its orbit. A
+        // smaller residual that shows another index speaks against that rate.
+        (Ok(mut rate), Err(error)) if !matches!(error, SiError::Index { .. }) => {
+            eprintln!("the tighter orbit gave no rate, the first one stands: {error}");
+            rate.forces += calls.geometries - geometries;
+            rate.hvps += calls.products - products;
+            rate.orbit_forces = counter.gradient;
+            rate.orbit_hvps = counter.hessian;
+            Ok(rate)
+        }
+        (_, Err(error)) => Err(error),
     }
-    require_index_one(&tighter)?;
-    let mut rate = uniform_rate_on_orbit(&setting, &tighter, counter, pes, hill)?;
-    rate.hvps += products;
-    Ok(rate)
 }
 
 /// Share of the action tolerance that the charge of a tightened orbit aims at.
@@ -2469,6 +2494,102 @@ mod tests {
             );
             assert!(distance.abs() <= rate.bar, "{context}");
             assert!(response.charge() <= 1.2 * distance.abs(), "{context}");
+        }
+    }
+
+    /// The 50 K proton orbit is solved again because its charge is large. When
+    /// the surface fails from then on, the first rate stands with its bar, and
+    /// the calls of the failed attempt are counted.
+    #[test]
+    fn a_failed_second_orbit_keeps_the_first_rate() {
+        struct Fading {
+            well: crate::doublewell::CoupledWell,
+            entered: u32,
+            phase: Phase,
+            fails_in: Phase,
+        }
+        impl Fading {
+            fn fails(&self) -> Result<(), SiError> {
+                if self.entered >= 2 && self.phase == self.fails_in {
+                    return Err(SiError::runtime("the surface stopped"));
+                }
+                Ok(())
+            }
+        }
+        impl Pes for Fading {
+            fn set_phase(&mut self, phase: Phase) {
+                self.entered += u32::from(phase == Phase::Orbit);
+                self.phase = phase;
+                self.well.set_phase(phase);
+            }
+            fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+                self.well.evaluate(xs, n_geom, n_dof, deriv)
+            }
+            fn try_evaluate(
+                &mut self,
+                xs: &[f64],
+                n_geom: usize,
+                n_dof: usize,
+                deriv: u8,
+            ) -> Result<PesDeriv, SiError> {
+                self.fails()?;
+                self.well.try_evaluate(xs, n_geom, n_dof, deriv)
+            }
+            fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+                self.fails()?;
+                self.well.directional(x, v)
+            }
+        }
+        let masses = crate::doublewell::coupled_masses();
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let hill = hill::HillOptions::default()
+            .with_interpolation(true)
+            .with_ln_kappa_target(Some(5e-5))
+            .expect("target");
+        let run = |pes: &mut CallTally<'_, Fading>| {
+            uniform_ln_kappa_refined_with(
+                pes,
+                &system,
+                spectral::pre_codata_kelvin(50.0),
+                0,
+                None,
+                &crate::OrbitOptions::default(),
+                &hill,
+                |_, _| Ok(()),
+            )
+            .expect("rate")
+        };
+        let surface = |fails_in| Fading {
+            well: crate::doublewell::CoupledWell::new(1.0),
+            entered: 0,
+            phase: Phase::Saddle,
+            fails_in,
+        };
+        // `Phase::Saddle` is over by then, so this surface never fails.
+        let mut sound = surface(Phase::Saddle);
+        let tightened = run(&mut CallTally::new(&mut sound));
+        assert_eq!(sound.entered, 2);
+        assert!(tightened.bar < 1e-4, "{:e}", tightened.bar);
+        for fails_in in [Phase::Orbit, Phase::Hill] {
+            let mut fading = surface(fails_in);
+            let mut pes = CallTally::new(&mut fading);
+            let rate = run(&mut pes);
+            let received = [pes.geometries, pes.products];
+            let distance = (rate.log_kappa - tightened.log_kappa).abs();
+            assert!(rate.orbit_response.charge() > hill.action_tolerance());
+            assert!(
+                distance > tightened.bar && distance <= rate.bar,
+                "{distance:e} against {:e}",
+                rate.bar
+            );
+            assert_eq!([rate.forces, rate.hvps], received);
+            assert_eq!(fading.entered, 2);
         }
     }
 

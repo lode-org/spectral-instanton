@@ -105,8 +105,8 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
   under `components`. On a `bend-integrated` row it is the rate
   integrated over the soft bend, with the Gaussian value of one bent orbit
   beside it under `bend`. The Corchado 2009 (CBE) surface of H + CH4 gives
-  such rows below 57.52 K; another surface of this reaction does not show the
-  split down to 55 K. The value jumps where the formula changes.
+  such rows below 57.52 K. That is a property of the CBE surface and not of
+  the reaction. The value jumps where the formula changes.
 
 ## Documentation
 

@@ -10,8 +10,8 @@
 //! orbits, so neither orbit has a Gaussian neighbourhood.
 //!
 //! The Corchado 2009 (CBE) surface of H + CH4 splits at 57.52 K. That is a
-//! property of the surface: on a neural-network fit to UCCSD(T)-F12a/AVTZ
-//! energies the straight orbit stays stable down to at least 55 K.
+//! property of the surface and not of the reaction: CCSD(T) energies keep the
+//! straight orbit stable at 55 K.
 //!
 //! The pair is integrated instead. With `z` the amplitude of the pair and
 //! every other mode relaxed at fixed `z`,

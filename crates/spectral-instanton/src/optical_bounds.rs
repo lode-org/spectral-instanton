@@ -192,7 +192,14 @@ pub fn combes_thomas_fd4_slope(
         // Numerically stable positive root: 2 rhs / (b + sqrt(b^2 + 4 a rhs))
         (2.0 * rhs) / (b + (b * b + 4.0 * a * rhs).sqrt())
     };
-    Ok((1.0 + u).acosh())
+    // cosh α = 1 + u, without the sum that drops a small u.
+    Ok(2.0 * (0.5 * u).sqrt().asinh())
+}
+
+/// `cosh x - 1`, without the cancellation of the two terms for small `x`.
+fn cosh_minus_one(x: f64) -> f64 {
+    let half = (0.5 * x).sinh();
+    2.0 * half * half
 }
 
 /// Certified Combes–Thomas gap margins along a 1D chain of FD4 blocks
@@ -227,16 +234,16 @@ pub fn combes_thomas_fd4_gamma(
         }
         let mut penalty = 0.0;
         if i >= 1 {
-            penalty += abs_t1 * ((phi[i] - phi[i - 1]).cosh() - 1.0);
+            penalty += abs_t1 * cosh_minus_one(phi[i] - phi[i - 1]);
         }
         if i + 1 < n {
-            penalty += abs_t1 * ((phi[i] - phi[i + 1]).cosh() - 1.0);
+            penalty += abs_t1 * cosh_minus_one(phi[i] - phi[i + 1]);
         }
         if i >= 2 {
-            penalty += abs_t2 * ((phi[i] - phi[i - 2]).cosh() - 1.0);
+            penalty += abs_t2 * cosh_minus_one(phi[i] - phi[i - 2]);
         }
         if i + 2 < n {
-            penalty += abs_t2 * ((phi[i] - phi[i + 2]).cosh() - 1.0);
+            penalty += abs_t2 * cosh_minus_one(phi[i] - phi[i + 2]);
         }
         let g = gaps[i] - penalty;
         if g <= 0.0 {
@@ -293,9 +300,12 @@ impl ChebMinimaxInverse {
         let d = 0.5 * (b + a);
         let c = 0.5 * (b - a);
         let s = d / c;
-        let eta = (kappa - 1.0) / (kappa + 1.0);
-        let acosh_s = s.acosh();
-        let degree = ((1.0 / eta).acosh() / acosh_s).ceil().max(1.0) as usize;
+        // `s = 1 + 2a/(b − a)`, and the inverse target is `1 + 2/(κ − 1)`. The
+        // half angle keeps a small excess over one.
+        let acosh_s = 2.0 * (a / (b - a)).sqrt().asinh();
+        let degree = (2.0 * (1.0 / (kappa - 1.0)).sqrt().asinh() / acosh_s)
+            .ceil()
+            .max(1.0) as usize;
         let residual_bound = 1.0 / ((degree as f64) * acosh_s).cosh();
         let mut ab = Vec::with_capacity(degree.saturating_sub(1));
         let mut t0 = 1.0;
@@ -1174,6 +1184,33 @@ mod tests {
         for &g in &gammas {
             assert!(g >= eta * gap - 1e-13, "g={g}");
         }
+    }
+
+    #[test]
+    fn combes_thomas_margins_keep_a_small_slope() {
+        // `1 - 1e6 (cosh 1e-8 - 1)`, which `cosh` minus one gives as 1.
+        let gamma = combes_thomas_fd4_gamma(&[1.0; 2], 1.0e6, 0.0, &[0.0, 1.0e-8]).unwrap();
+        for g in gamma {
+            assert!((g - 0.999_999_999_95).abs() < 1e-15, "g={g}");
+        }
+        // `acosh(1 + 5e-13)`.
+        let alpha = combes_thomas_fd4_slope(1.0e-12, 1.0, 0.0, 0.0).unwrap();
+        assert!(
+            (alpha / 9.999_999_999_999_582e-7 - 1.0).abs() < 1e-15,
+            "{alpha:e}"
+        );
+    }
+
+    #[test]
+    fn cheb_minimax_inverse_resolves_a_wide_interval() {
+        // `1 / cosh(8 acosh((1 + a) / (1 - a)))`.
+        let cheb = ChebMinimaxInverse::new(1.0e-12, 1.0, 2.0e10).unwrap();
+        assert_eq!(cheb.degree, 8);
+        assert!(
+            (cheb.residual_bound - 0.999999999872).abs() < 1e-15,
+            "{}",
+            cheb.residual_bound
+        );
     }
 
     #[test]

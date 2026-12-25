@@ -2740,13 +2740,13 @@ pub(crate) fn translation_level<P: crate::pes::Pes>(
     // and `||W||` carries that to the forces.
     let place = rgsafemath_core::unit_roundoff() * norm * (3.0 * place2).sqrt();
     let resolved = (even2.sqrt() + place) / scale;
-    if !(felt <= resolved) {
+    if !(felt.is_finite() && felt <= resolved) {
         return Err(SiError::runtime(format!(
             "the Hessian is not translation invariant: the forces change along a translation by {felt:.6e} of the curvature, above their own error {resolved:.6e}"
         )));
     }
     let harmless = eta / translation_charge(1.0, norm, beta);
-    if !(ratio <= harmless) {
+    if !(harmless.is_finite() && ratio <= harmless) {
         return Err(SiError::runtime(format!(
             "the Hessian products are not accurate enough: ||W t||/||W|| is {ratio:.6e} where the forces do not change, and the tolerance allows {harmless:.6e}"
         )));

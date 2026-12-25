@@ -3,6 +3,7 @@
 //! before a timed run if the process is not linked to the reference library.
 
 use crate::error::{SiError, SpdRefusal};
+use crate::outward::{div_up, neg_ln_one_minus_up};
 
 pub const EPS: f64 = f64::EPSILON;
 
@@ -1447,7 +1448,8 @@ pub fn primed_determinant(
         let term = magnitude.ln();
         logabs += term;
         // One unit for the logarithm and half a unit for the sum.
-        rounding += 0.5 * EPS * (2.0 * term.abs() + logabs.abs()) - (-margin / magnitude).ln_1p();
+        rounding += 0.5 * EPS * (2.0 * term.abs() + logabs.abs())
+            + neg_ln_one_minus_up(div_up(margin, magnitude));
         if value < 0.0 {
             n_neg += 1;
         }
@@ -1575,6 +1577,19 @@ pub fn cancelled_shift_logdet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_determinant_bar_is_not_below_the_logarithm_it_bounds() {
+        // A unit eigenvalue has no logarithm, so only the bound itself is left.
+        let shift = 1.017e-6;
+        let bar = primed_determinant(&[1.0], 1, 0, shift - EPS)
+            .unwrap()
+            .rounding;
+        // The smallest binary64 at or above `-ln(1 - shift)`, from mpmath.
+        let exact = 1.017_000_517_144_850_7e-6;
+        assert!(bar >= exact, "{bar:e} is below {exact:e}");
+        assert!(bar <= exact * (1.0 + 2e-15), "{bar:e}");
+    }
 
     #[test]
     fn positive_definite_factor_solves_and_refuses_the_indefinite() {

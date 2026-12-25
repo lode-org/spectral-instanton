@@ -9,6 +9,7 @@
 
 use crate::log_domain::softplus;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use rgsafemath_core::{exact_sum_f64, expm1_certified, log1mexp, log_sinh_positive};
 use std::fmt;
 
 /// Errors of the chirped Hill operator and the Goswami factor.
@@ -865,6 +866,33 @@ pub fn verify_chirped_lobatto_aliasing(
     Ok(max_discrepancy)
 }
 
+/// Green's function of `-d²/dτ² + ω²` on `[0, half_period]` between `t1` and
+/// `t2`, with the boundary condition of `sector` at both ends.
+///
+/// The factors that vanish with `ω` come from [`expm1_certified`], so a soft
+/// mode keeps full relative accuracy. [`chirped_cosine_hill`] and
+/// [`crate::hpc::chirped_cosine_hill_hpc`] share this function, because their
+/// results have to agree bit for bit.
+pub(crate) fn free_green(
+    sector: HillSector,
+    omega: f64,
+    half_period: f64,
+    t1: f64,
+    t2: f64,
+) -> f64 {
+    let t_min = t1.min(t2);
+    let t_max = t1.max(t2);
+    let a = -2.0 * omega * t_min;
+    let b = -2.0 * omega * (half_period - t_max).max(0.0);
+    let decay = (-omega * (t_max - t_min)).exp();
+    let denom = -2.0 * omega * expm1_certified(-2.0 * omega * half_period);
+    let ends = match sector {
+        HillSector::EvenNeumann => (1.0 + a.exp()) * (1.0 + b.exp()),
+        HillSector::OddDirichlet => expm1_certified(a) * expm1_certified(b),
+    };
+    decay * ends / denom
+}
+
 /// Assemble and diagonalize the chirped cosine/sine Hill fluctuation operator,
 /// returning its physical-time whitened spectrum and Fredholm-regularized
 /// determinant ratio.
@@ -1222,22 +1250,17 @@ pub fn chirped_cosine_hill(
     let mut trace_continuum = 0.0;
     for alpha in 0..dof {
         let omega = ref_evals[alpha].sqrt();
-        let t_tot = omega * half_period;
-        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
         let mut integrand = vec![0.0; m_nodes];
         let mut trap = 0.0;
         for m in 0..m_nodes {
             let dw_aa = dw_proj[m][(alpha, alpha)];
-            let a = omega * tau_nodes[m];
-            let b = omega * (half_period - tau_nodes[m]).max(0.0);
-            let g0_diag = match config.sector {
-                HillSector::EvenNeumann => {
-                    (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
-                }
-                HillSector::OddDirichlet => {
-                    (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
-                }
-            };
+            let g0_diag = free_green(
+                config.sector,
+                omega,
+                half_period,
+                tau_nodes[m],
+                tau_nodes[m],
+            );
             let val = jac_nodes[m] * g0_diag * dw_aa;
             integrand[m] = val;
             trap += weights[m] * val;
@@ -1274,23 +1297,6 @@ pub fn chirped_cosine_hill(
     }
 
     // Continuum Hilbert–Schmidt trace Tr(T_exact²) with Kapur–Rokhlin diagonal cusp correction.
-    let eval_g0 = |omega: f64, t1: f64, t2: f64| -> f64 {
-        let t_min = t1.min(t2);
-        let t_max = t1.max(t2);
-        let a = omega * t_min;
-        let b = omega * (half_period - t_max).max(0.0);
-        let t_tot = omega * half_period;
-        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
-        let diff = omega * (t_max - t_min);
-        match config.sector {
-            HillSector::EvenNeumann => {
-                (-diff).exp() * (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
-            }
-            HillSector::OddDirichlet => {
-                (-diff).exp() * (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
-            }
-        }
-    };
     // Precompute the D continuum Green's matrices G_{0,α}(τ_m, τ_n) once (D M² evaluations instead of 2 D² M²).
     let mut g_cont: Vec<Array2<f64>> = Vec::with_capacity(dof);
     for alpha in 0..dof {
@@ -1298,7 +1304,13 @@ pub fn chirped_cosine_hill(
         let mut g_0a = Array2::zeros((m_nodes, m_nodes));
         for m in 0..m_nodes {
             for n in m..m_nodes {
-                let val = eval_g0(omega, tau_nodes[m], tau_nodes[n]);
+                let val = free_green(
+                    config.sector,
+                    omega,
+                    half_period,
+                    tau_nodes[m],
+                    tau_nodes[n],
+                );
                 g_0a[(m, n)] = val;
                 g_0a[(n, m)] = val;
             }
@@ -1758,7 +1770,8 @@ pub struct TurningQuadrature {
 /// `s(ϑ) = ½(s_L + s_R) − ½(s_R − s_L) cos ϑ`, `ds = ½(s_R − s_L) sin ϑ dϑ`,
 /// which analytically cancels the `1/√(V − E) ∝ 1/sin ϑ` turning-point singularity
 /// and yields geometric (`O(e^{−2ρ M})`) midpoint-rule convergence for all moments
-/// at zero extra potential evaluations.
+/// at zero extra potential evaluations. The sums are those of
+/// [`rginstanton::desingularized_turning_quadrature`].
 pub fn desingularized_turning_quadrature(
     s_left: f64,
     s_right: f64,
@@ -1766,53 +1779,19 @@ pub fn desingularized_turning_quadrature(
     samples: usize,
     potential: impl Fn(f64) -> f64,
 ) -> Result<TurningQuadrature, SaddleError> {
-    if !(s_left.is_finite() && s_right.is_finite() && s_right > s_left && energy.is_finite()) {
-        return Err(SaddleError::Invalid(
-            "desingularized_turning_quadrature requires finite s_right > s_left and energy".into(),
-        ));
-    }
-    if samples < 4 {
-        return Err(SaddleError::Invalid(
-            "desingularized_turning_quadrature requires at least 4 quadrature nodes".into(),
-        ));
-    }
-    let mid = 0.5 * (s_left + s_right);
-    let half_span = 0.5 * (s_right - s_left);
-    let dtheta = std::f64::consts::PI / samples as f64;
-    let mut w_sum = 0.0;
-    let mut tau_sum = 0.0;
-    let mut i3_sum = 0.0;
-    let mut i5_sum = 0.0;
-    for j in 0..samples {
-        let theta = (j as f64 + 0.5) * dtheta;
-        let s = mid - half_span * theta.cos();
-        let ds_dtheta = half_span * theta.sin();
-        let v = potential(s);
-        if !v.is_finite() {
-            return Err(SaddleError::NonFinite("turning quadrature potential"));
-        }
-        let gap = v - energy;
-        if gap <= 0.0 {
-            return Err(SaddleError::Invalid(
-                "potential fell at or below E inside the open turning bracket".into(),
-            ));
-        }
-        let sigma2 = 2.0 * gap;
-        let sigma = sigma2.sqrt();
-        let ds = ds_dtheta * dtheta;
-        let w_j = sigma * ds;
-        let i3_j = w_j * sigma2;
-        w_sum += w_j;
-        tau_sum += ds / sigma;
-        i3_sum += i3_j;
-        i5_sum += i3_j * sigma2;
-    }
+    let quad =
+        rginstanton::desingularized_turning_quadrature(s_left, s_right, energy, samples, potential)
+            .map_err(|error| match error {
+                rginstanton::SaddleError::NonFinite(name) => SaddleError::NonFinite(name),
+                rginstanton::SaddleError::Invalid(reason) => SaddleError::Invalid(reason),
+                other => SaddleError::Invalid(other.to_string()),
+            })?;
     Ok(TurningQuadrature {
-        one_way_action: w_sum,
-        bounce_action: 2.0 * w_sum,
-        half_period: tau_sum,
-        moment_i3: i3_sum,
-        moment_i5: i5_sum,
+        one_way_action: quad.one_way_action,
+        bounce_action: quad.bounce_action,
+        half_period: quad.half_period,
+        moment_i3: quad.moment_i3,
+        moment_i5: quad.moment_i5,
     })
 }
 
@@ -2073,11 +2052,8 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
     let alpha_e = 2.0 * delta_e_reactant * half_period_corrected / input.hbar;
     let b0 = 0.5 * bounce_action_corrected / input.hbar + alpha_e;
     let d1 = 1.0 - 2.0 * eta_shape;
-    let zeta = if 1.0 + r > 1e-12 {
-        (1.0 - r) / (1.0 + r)
-    } else {
-        1.0
-    };
+    // (1 − r)/(1 + r) without the cancellation of 1 − r at the top.
+    let zeta = delta_e_top / delta_v_barrier / ((1.0 + r) * (1.0 + r));
 
     let (eta2_shape, eckart_null_residual, anharmonic_weight) = if let Some(i3) = input.moment_i3 {
         if !(i3.is_finite() && i3 > 0.0 && one_way_action_corr > 0.0) {
@@ -2113,7 +2089,9 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
             (Some(eta2), eckart_null, 0.0)
         }
     } else {
-        let w_1mom = if 1.0 - r > 1e-9 {
+        // The weight multiplies a relative error of the action or the half
+        // period by 1 / ζ. At this cut the rounding of exact inputs reaches 1e-3.
+        let w_1mom = if zeta > 1e-12 {
             (d1 / zeta).clamp(0.0, 1.0)
         } else {
             0.0
@@ -2121,17 +2099,28 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
         (None, 0.0, w_1mom)
     };
 
-    let delta_sigma_dunham = if alpha_e > 1e-12 && anharmonic_weight > 0.0 {
-        let d_eff = (4.0 * b0 * b0 - std::f64::consts::PI * std::f64::consts::PI)
-            .max(0.0)
-            .sqrt();
-        let one_minus_exp = 1.0 - (-2.0 * alpha_e).exp();
-        if one_minus_exp > 0.0 {
-            let cosh_tail = 2.0 * (-d_eff).exp().ln_1p();
-            anharmonic_weight * (d_eff - 2.0 * b0 + cosh_tail - 2.0 * one_minus_exp.ln())
+    // The Eckart shift ln[cosh²(½√(4 b_0² − π²)) / sinh²(α_E)] − S_0/ℏ.
+    let delta_sigma_dunham = if alpha_e > 0.0 && anharmonic_weight > 0.0 {
+        let pi = std::f64::consts::PI;
+        let disc = 4.0 * b0 * b0 - pi * pi;
+        let shift = if disc >= 0.0 {
+            let d_eff = disc.sqrt();
+            exact_sum_f64(&[
+                -(pi * pi) / (d_eff + 2.0 * b0),
+                2.0 * (-d_eff).exp().ln_1p(),
+                -2.0 * log1mexp(2.0 * alpha_e),
+            ])
         } else {
-            0.0
-        }
+            // cosh becomes the cosine of ½√(π² − 4 b_0²). The sine of the
+            // complement keeps its digits as b_0 → 0, where the cosine cancels.
+            let cosine = (2.0 * b0 * b0 / (pi + (-disc).sqrt())).sin();
+            exact_sum_f64(&[
+                2.0 * cosine.ln(),
+                -2.0 * log_sinh_positive(alpha_e),
+                -bounce_action_corrected / input.hbar,
+            ])
+        };
+        anharmonic_weight * shift
     } else {
         0.0
     };
@@ -2271,6 +2260,57 @@ mod tests {
         let raw_det = -result.log_abs_det_ratio_raw.exp();
         let raw_rel_err = (raw_det - exact_det).abs() / exact_det.abs();
         assert!(rel_err * 1000.0 < raw_rel_err);
+    }
+
+    #[test]
+    fn free_green_keeps_full_accuracy_for_a_soft_mode() {
+        // Half period 8. Columns: ω, τ₁, τ₂, even sector, odd sector, from
+        // mpmath at 80 digits.
+        let table = [
+            (1e-9, 3.0, 5.0, 1.2499999999999998e17, 1.125),
+            (1e-9, 0.5, 0.5, 1.2499999999999998e17, 0.46875),
+            (1e-5, 3.0, 5.0, 1249999999.7916665, 1.1249999991375),
+            (1e-5, 0.5, 0.5, 1250000002.1979165, 0.46874999994140626),
+            (1.0, 3.0, 5.0, 0.06800352766335728, 0.06733260233204956),
+            (1.0, 0.5, 0.5, 0.6839400067717769, 0.3160602182985978),
+            (50.0, 0.5, 0.5, 0.01, 0.01),
+        ];
+        for (omega, t1, t2, even, odd) in table {
+            for (sector, exact) in [
+                (HillSector::EvenNeumann, even),
+                (HillSector::OddDirichlet, odd),
+            ] {
+                let got = free_green(sector, omega, 8.0, t1, t2);
+                assert!(
+                    (got / exact - 1.0).abs() <= 1e-15,
+                    "{sector:?} omega {omega}: {got} vs {exact}"
+                );
+                assert_eq!(
+                    got.to_bits(),
+                    free_green(sector, omega, 8.0, t2, t1).to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_odd_continuum_trace_keeps_its_accuracy_for_a_soft_reference_mode() {
+        // As ω → 0 the odd Green's function is τ(T − τ)/T on the diagonal, so a
+        // constant ΔW has the trace ΔW T²/6. The even sector is left to the
+        // test above: its lowest reference eigenvalue is ω² itself, far below
+        // the rounding error of the eigensolver, so the solver may refuse it.
+        let half_period = 8.0;
+        let omega = 1e-9_f64;
+        let n_modes = 16;
+        let hessians = vec![Array2::from_elem((1, 1), 4.0); 2 * n_modes + 1];
+        let w_ref = Array2::from_elem((1, 1), omega * omega);
+        let schedule = ChirpSchedule::Uniform { half_period };
+        let cfg = ChirpedHillConfig::new(schedule, HillSector::OddDirichlet, n_modes);
+        let got = chirped_cosine_hill(&cfg, &hessians, w_ref.view())
+            .unwrap()
+            .trace_continuum;
+        let exact = 4.0 * half_period * half_period / 6.0;
+        assert!((got / exact - 1.0).abs() < 1e-13, "{got} vs {exact}");
     }
 
     #[test]
@@ -2420,6 +2460,71 @@ mod tests {
             "Gaussian anharmonic_weight = {}",
             gf_g.anharmonic_weight
         );
+    }
+
+    #[test]
+    fn goswami_factor_keeps_the_dunham_shift_at_the_ends_of_its_range() {
+        // Barriers of height 1 with the reactant at 0. The exact shifts come
+        // from the closed form in 80 digits, at these doubles.
+        let top = 1.0 - 2.0_f64.powi(-34);
+        let cases = [
+            // cos² s just above the reactant energy.
+            (
+                1e-8,
+                2.8284269678160765,
+                14.985904588987497,
+                1.0,
+                22.49266937602344,
+            ),
+            (
+                1e-10,
+                2.828427122851254,
+                18.242251622509265,
+                1.0,
+                30.872712022204844,
+            ),
+            (
+                1e-14,
+                2.8284271247459354,
+                24.75494575614921,
+                1.0,
+                48.13767253408838,
+            ),
+            // Eckart barriers with b_0 < π/2.
+            (
+                0.5,
+                1.301290284568573,
+                std::f64::consts::PI,
+                10.0,
+                -3.4720402608802087,
+            ),
+            (
+                0.5,
+                1.301290284568573,
+                std::f64::consts::PI,
+                1e8,
+                -35.455067152810646,
+            ),
+            // An Eckart barrier at 2⁻³⁴ below its top.
+            (
+                top,
+                1.293049117731576e-10,
+                2.221441469143836,
+                1.0,
+                -0.5731251797128429,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (energy, action, half_period, hbar, exact) in cases {
+            let input = GoswamiInput::new(energy, 1.0, 0.0, action, half_period, hbar);
+            let got = goswami_factor(&input).unwrap().delta_sigma_dunham;
+            // The weight at the top is good to 4 ε / 2⁻³⁴.
+            let allowed = if energy > 0.9 { 2e-5 } else { 3e-14 };
+            if (got - exact).abs() > allowed {
+                wrong.push(format!("E = {energy}, hbar = {hbar}: {got} vs {exact}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

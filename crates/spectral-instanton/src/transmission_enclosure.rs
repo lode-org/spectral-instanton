@@ -224,7 +224,8 @@ pub fn boonserm_visser_bound(t0: f64, l_int: f64) -> Result<(f64, f64), SiError>
     if !(t0.is_finite() && t0 > 0.0 && t0 <= 1.0 && l_int.is_finite() && l_int >= 0.0) {
         return Err(SiError::value("invalid boonserm_visser_bound inputs"));
     }
-    let chi0 = (1.0 / t0.sqrt()).acosh();
+    // sinh²χ_0 = (1 − T_0) / T_0 keeps the digits of a transmission near one.
+    let chi0 = ((1.0 - t0) / t0).sqrt().asinh();
     let t_lo = 1.0 / (chi0 + l_int).cosh().powi(2);
     let t_hi = 1.0 / (chi0 - l_int).max(0.0).cosh().powi(2);
     Ok((t_lo, t_hi))
@@ -288,6 +289,13 @@ mod tests {
         let ratio = enc512.rel_width / enc2048.rel_width;
         assert!(ratio > 14.0 && ratio < 18.0, "expected ~16x, got {ratio}");
         assert!(enc2048.rel_width < 3e-5, "rel_width={}", enc2048.rel_width);
+    }
+
+    #[test]
+    fn boonserm_visser_bound_keeps_a_small_reflection() {
+        // `sech²(acosh(1 / √T_0) + 0.01)` at `T_0 = 1 - 2^-53`.
+        let (lo, _) = boonserm_visser_bound(1.0 - 0.5 * f64::EPSILON, 0.01).unwrap();
+        assert!((lo - 0.999_900_006_455_582_6).abs() < 1e-15, "{lo}");
     }
 
     #[test]

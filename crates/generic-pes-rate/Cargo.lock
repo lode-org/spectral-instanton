@@ -392,11 +392,11 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "gauss-jacobi-quad"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56038dae1c72a7ab29e503c2c661e0b91c8cb82402477fc6fa3eee32f57a22d2"
+checksum = "cec71a7163922cfde6af8d9c1a8a628725d92a711f6b19b39eb949687a89b6cb"
 dependencies = [
- "rgsafemath-core 0.11.0",
+ "rgsafemath-core",
  "rustfft",
  "thiserror 1.0.69",
 ]
@@ -531,9 +531,10 @@ dependencies = [
  "clap",
  "csv",
  "gauss-jacobi-quad",
+ "minimage",
  "ndarray",
  "rgsaddle",
- "rgsafemath-core 0.12.0",
+ "rgsafemath-core",
  "rustfft",
  "rustix",
  "serde",
@@ -641,9 +642,9 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "linkcell"
-version = "0.8.8"
+version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4bba0da44cc2cc7cc46cd56bd1de89434d286d876739f9af37a133d6db1eda8"
+checksum = "446606999340e2c0bcc472221247a1aea76046a4d4be010089b635c6229217de"
 dependencies = [
  "cc",
  "minimage",
@@ -1038,9 +1039,9 @@ checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
 name = "rgmin"
-version = "2.2.0"
+version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bf956f3d0da1f95580613dfe42dceef8e89256403a57e374e544603049d8631"
+checksum = "4478dde204efac59cb5b7e123a95b8d18498f85bdc16d16dc729403aada46a48"
 dependencies = [
  "dlpk",
  "eindir-core",
@@ -1049,15 +1050,15 @@ dependencies = [
  "multiversion",
  "ndarray",
  "rand",
- "rgsafemath-core 0.11.0",
+ "rgsafemath-core",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rgsaddle"
-version = "3.1.0"
+version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ebcc10ed5b1cee0e755e5d352419727d28bf85822f361cc66728f260d868f34"
+checksum = "6b532591198f3f78762c90c6e10ac37d1e5387c95805508aa14350a469512533"
 dependencies = [
  "dlpk",
  "eindir-core",
@@ -1068,18 +1069,9 @@ dependencies = [
  "ndarray",
  "rayon",
  "rgmin",
- "rgsafemath-core 0.11.0",
+ "rgsafemath-core",
  "thiserror 2.0.21",
  "zerocopy",
-]
-
-[[package]]
-name = "rgsafemath-core"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "383f0e8e6700afd28e14858de57c75d8baad032df6379e163468e8bb26e898ba"
-dependencies = [
- "ndarray",
 ]
 
 [[package]]
@@ -1087,6 +1079,9 @@ name = "rgsafemath-core"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6cc4efdfba0fa86351d364f5c4a5f55ec799bef11985ba9276b6e434c4eda981"
+dependencies = [
+ "ndarray",
+]
 
 [[package]]
 name = "rustfft"

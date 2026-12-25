@@ -21,6 +21,7 @@ use super::reference_element::Element;
 use super::scattering::Channels;
 use super::{ZarotiadisDoubleHarmonic, PI};
 use crate::error::SiError;
+use crate::linalg;
 
 /// Polynomial degree of the elements.
 const DEGREE: usize = 8;
@@ -110,6 +111,18 @@ impl ExactFluxSideOptions {
         }
     }
 
+    /// Options for [`exact_predissociation_rate`](super::exact_predissociation_rate).
+    ///
+    /// The dividing surface is at the minimum of the bound state and at its mirror image.
+    /// Closer to the crossing it cuts through the vibrations of the bound state, which hide a
+    /// small rate. Farther out it counts how the coupling mixes the states everywhere.
+    pub fn for_a_bound_state() -> Self {
+        Self {
+            surface: 1.0,
+            ..Self::default()
+        }
+    }
+
     fn check(&self) -> Result<(), SiError> {
         let positive = [self.wall, self.element, self.e_max, self.time];
         let not_negative = [self.surface, self.width];
@@ -134,7 +147,8 @@ pub struct ExactFluxSideRate {
     /// [`ExactFluxSideOptions::time`], at most [`LARGEST_DRIFT`].
     pub plateau_error: f64,
     /// Bound of the relative error of the rate from rounding, at most
-    /// [`LARGEST_ROUNDING`].
+    /// [`LARGEST_ROUNDING`]. It is certified for the double well and an estimate for
+    /// [`exact_predissociation_rate`](super::exact_predissociation_rate).
     pub rounding_error: f64,
 }
 
@@ -151,35 +165,27 @@ pub(super) struct Grid {
 }
 
 impl Grid {
-    /// Elements of at most the length `step` between walls at `-wall` and `wall`. They end
-    /// at the wells, where the potentials have a kink, and at the dividing surface.
+    /// Elements of at most the length `step` between the walls, which are the smallest and the
+    /// largest of the `corners`. They end at all corners and at the dividing surface.
     pub(super) fn new(
         channels: &Channels,
         x_alpha: f64,
-        wall: f64,
+        corners: &[f64],
         step: f64,
     ) -> Result<Self, SiError> {
-        Self::frozen(channels, x_alpha, wall, step, f64::INFINITY)
+        Self::frozen(channels, x_alpha, corners, step, f64::INFINITY)
     }
 
     /// The same with both diabatic potentials held at their values at `end` beyond it.
     fn frozen(
         channels: &Channels,
         x_alpha: f64,
-        wall: f64,
+        corners: &[f64],
         step: f64,
         end: f64,
     ) -> Result<Self, SiError> {
         let element = Element::new(DEGREE)?;
-        let well = channels.well();
-        let mut corners = vec![-wall, -well, -x_alpha, x_alpha, wall];
-        if end < wall {
-            corners.push(end);
-        }
-        // Behind `end` there is no kink at the well.
-        if end > well + SMALLEST_ELEMENT {
-            corners.push(well);
-        }
+        let mut corners = [corners, &[-x_alpha, x_alpha]].concat();
         corners.sort_by(f64::total_cmp);
         let mut edges = vec![corners[0]];
         for ends in corners.windows(2) {
@@ -287,10 +293,12 @@ pub fn exact_two_channel_flux_side_rate(
     let channels = Channels::new(model, delta);
     let beta = model.beta * channels.energy;
     let well = channels.well();
+    let wall = opts.position_of_walls(well);
+    // The potentials have a kink at the wells.
     let grid = Grid::new(
         &channels,
         opts.surface * well,
-        opts.position_of_walls(well),
+        &[-wall, -well, well, wall],
         opts.element,
     )?;
     // State 1 is the mirror image of state 0.
@@ -309,22 +317,67 @@ pub fn exact_two_channel_flux_side_rate(
         &grid.product[..inner],
         opts.e_max,
     )?;
-    plateau(model, beta, opts, &states)
+    settled(
+        |time| states.correlation(beta, opts.times(time)),
+        beta,
+        model.omega,
+        opts,
+    )
 }
 
-/// The rate from the plateau of the flux-side correlation function of `states`.
-fn plateau(
-    model: &ZarotiadisDoubleHarmonic,
+/// The correlation function of any two channels from all states of the grid at once, and the
+/// lowest energy. It has no certified bound of the rounding errors.
+pub(super) fn plain_correlation(
+    channels: &Channels,
     beta: f64,
+    x_alpha: f64,
+    corners: &[f64],
     opts: &ExactFluxSideOptions,
-    states: &FluxStates,
+) -> Result<(impl Fn(f64) -> f64, f64), SiError> {
+    opts.check()?;
+    let grid = Grid::new(channels, x_alpha, corners, opts.element)?;
+    let (energies, states) = linalg::eigh(&grid.hamiltonian, grid.size)?;
+    let kept = energies.partition_point(|&energy| energy < opts.e_max);
+    // Projection on the products between the states.
+    let mut projection = vec![0.0; kept * kept];
+    for (row, share) in states.chunks(grid.size).zip(&grid.product) {
+        if *share > 0.0 {
+            for (left, line) in row.iter().zip(projection.chunks_mut(kept.max(1))) {
+                for (total, value) in line.iter_mut().zip(row) {
+                    *total += share * left * value;
+                }
+            }
+        }
+    }
+    let (lowest, width) = (energies[0], opts.width);
+    let correlation = move |time: f64| -> f64 {
+        let mut sum = 0.0;
+        for m in 0..kept {
+            for n in 0..m {
+                let gap = energies[m] - energies[n];
+                let exponent =
+                    0.5 * beta * (energies[m] + energies[n]) + 0.5 * (gap * width).powi(2);
+                let element = projection[m * kept + n];
+                sum += 2.0 * (-exponent).exp() * gap * (gap * time).sin() * element * element;
+            }
+        }
+        sum
+    };
+    Ok((correlation, lowest))
+}
+
+/// The rate on the plateau of `correlation`, whose times are in units of `1 / omega`.
+pub(super) fn settled(
+    correlation: impl Fn(f64) -> Rounded,
+    beta: f64,
+    omega: f64,
+    opts: &ExactFluxSideOptions,
 ) -> Result<ExactFluxSideRate, SiError> {
-    let correlation = |time: f64| states.correlation(beta, opts.times(time));
     let Rounded { rate, error } = correlation(opts.time);
     if !rate.is_normal() {
         return Err(SiError::runtime(format!(
             "the flux-side rate {:.1e} is outside the range of floating-point numbers",
-            rate * model.omega
+            rate * omega
         )));
     }
     // At most two channels are open on each side, so the energies above the cutoff add at
@@ -341,15 +394,15 @@ fn plateau(
         return Err(SiError::runtime(format!(
             "the flux-side rate {:.1e} is below its rounding limit {:.1e}, because rounding \
              may have changed it by {:.1e}",
-            rate * model.omega,
-            error / LARGEST_ROUNDING * model.omega,
-            error * model.omega
+            rate * omega,
+            error / LARGEST_ROUNDING * omega,
+            error * omega
         )));
     }
     if rate < 0.0 {
         return Err(SiError::runtime(format!(
             "the flux-side correlation function is negative, {:.1e}, so it has no plateau",
-            rate * model.omega
+            rate * omega
         )));
     }
     let values = PLATEAU.map(|part| correlation(part * opts.time).rate);
@@ -357,20 +410,20 @@ fn plateau(
     let highest = values.into_iter().fold(rate, f64::max);
     let plateau_error = (highest - rate).max(rate - lowest) / rate;
     if !(plateau_error <= LARGEST_DRIFT) {
-        let time = |part: f64| part * opts.time / model.omega;
+        let time = |part: f64| part * opts.time / omega;
         return Err(SiError::runtime(format!(
             "the flux-side value does not settle with time: it is {:.2e} at the time {:.3}, \
              and between {:.3} and {:.3} it goes from {:.2e} to {:.2e}",
-            rate * model.omega,
+            rate * omega,
             time(1.0),
             time(PLATEAU[0]),
             time(PLATEAU[PLATEAU.len() - 1]),
-            lowest * model.omega,
-            highest * model.omega
+            lowest * omega,
+            highest * omega
         )));
     }
     Ok(ExactFluxSideRate {
-        rate_zr: rate * model.omega,
+        rate_zr: rate * omega,
         plateau_error,
         rounding_error: error / rate,
     })
@@ -470,12 +523,25 @@ pub fn projected_two_channel_flux_side_rate(
     }
     let open = |end: f64| {
         let wall = opts.position_of_walls(well);
-        let grid = Grid::frozen(&channels, surface, wall, opts.element, end)?;
+        let mut corners = vec![-wall, -well, wall];
+        if end < wall {
+            corners.push(end);
+        }
+        // Behind `end` there is no kink at the well.
+        if end > well + SMALLEST_ELEMENT {
+            corners.push(well);
+        }
+        let grid = Grid::frozen(&channels, surface, &corners, opts.element, end)?;
         let (matrix, product) = grid.interleaved();
         FluxStates::without_symmetry(&matrix, 2 * DEGREE, &product, opts.e_max)
     };
     let states = open(end)?;
-    plateau(model, beta, opts, &states)?;
+    settled(
+        |time| states.correlation(beta, opts.times(time)),
+        beta,
+        model.omega,
+        opts,
+    )?;
     let further = open(end + FREEZE_STEP)?;
     let [here, there] = [&states, &further].map(|states| {
         plateau_times().map(|part| states.correlation(beta, opts.times(part * opts.time)))

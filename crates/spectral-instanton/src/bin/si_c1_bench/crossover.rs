@@ -43,7 +43,7 @@ fn discretizations() -> [(&'static str, GeneralizedLobattoOptions); 2] {
     [("lobatto", panels), ("rpi", beads)]
 }
 
-fn columns(found: &GeneralizedNaRate) -> [(&'static str, Value); 15] {
+fn columns(found: &GeneralizedNaRate) -> [(&'static str, Value); 16] {
     [
         ("k_zr", json!(found.rate_zr)),
         ("c0_zr", json!(found.c0_total)),
@@ -54,6 +54,7 @@ fn columns(found: &GeneralizedNaRate) -> [(&'static str, Value); 15] {
         ("neglected_fraction", json!(found.neglected_fraction)),
         ("unknown_fraction", json!(found.unknown_fraction)),
         ("action_margin", json!(found.action_margin)),
+        ("expansion_change", json!(found.expansion_change)),
         ("residual", json!(found.residual)),
         ("mesh_error", json!(found.mesh_error)),
         ("elems_per_panel", json!(found.elems_per_panel)),

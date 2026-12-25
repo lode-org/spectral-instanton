@@ -270,6 +270,8 @@ mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
 pub mod workflow;
+pub mod golden_workflow;
+pub mod spin_boson;
 #[cfg(feature = "conf")]
 pub mod conf;
 

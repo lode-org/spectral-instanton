@@ -70,7 +70,7 @@ Null when the bend is not integrated (=bend_integral= in [[file:config.org][the 
 | =integrated.bar.beads=              | Estimate: the change when the beads are doubled.                                                                                                         |
 | =integrated.bar.radial=             | Estimate: the change between two orders of the radial quadrature.                                                                                        |
 | =integrated.bar.angular=            | Estimate: the change between one and two directions of the bend.                                                                                         |
-| =integrated.bar.cut=                | Estimate: the integral beyond the largest bend.                                                                                                          |
+| =integrated.bar.cut=                | Estimate: the integral beyond the largest bend, in the direction that falls most slowly.                                                                 |
 | =integrated.bar.coordinate=         | Estimate: the change under another choice of the bend coordinates. It shows part of what the Gaussian treatment of the other modes leaves out.           |
 | =gaussian.orbit=                    | =straight=, or =one-bent-orbit= for one of the three equivalent bent orbits.                                                                             |
 | =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that one orbit. It is *not* multiplied by three. It is the returned =ln_kappa= of a =gaussian= row.                                 |

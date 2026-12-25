@@ -121,13 +121,14 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =prov
 | =beta=, =coupling=                                   | The row.                                                                                             |
 | =status=                                             | =ok=, or =refused= when the solver gives no rate.                                                    |
 | =rate_zr=                                            | Rate of the solver.                                                                                  |
-| =exact_rate_zr=                                      | Exact rate.                                                                                          |
-| =ratio_to_exact=                                     | The first over the second.                                                                           |
+| =exact_rate_zr=                                      | Exact rate, or null when neither of the two is certain. The next three are null then too.            |
+| =ratio_to_exact=                                     | =rate_zr= over =exact_rate_zr=.                                                                      |
 | =mesh_error=                                         | Relative change of =rate_zr= when the elements of the path were halved. Its numerical error is about a seventh of this. |
 | =exact_error=                                        | Estimated relative error of =exact_rate_zr=.                                                         |
 | =exact_method=                                       | =scattering= or =flux-side=, see below.                                                              |
 | =scattering_rate_zr=, =flux_side_rate_zr=            | Both exact rates.                                                                                    |
-| =flux_side_plateau_error=                            | Largest relative change of the flux-side rate over its plateau.                                      |
+| =flux_side_plateau_error=                            | Largest relative change of the flux-side rate over its plateau, at most 0.25.                        |
+| =flux_side_rounding_error=                           | Bound of the relative rounding error of the flux-side rate, at most 0.01. It is certified for the double well and an estimate for the bond. |
 | =golden_rule_rate_zr=                                | Weak-coupling limit for harmonic wells that do not end at their minimum. Null for the bond.          |
 | =surface_position=                                   | $x_\alpha$.                                                                                          |
 | =nuclear_share=, =mixed_share=, =electronic_share=   | Parts of the rate from paths with two, one and no nuclear flux operators.                            |
@@ -137,17 +138,33 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =prov
 | =warning=                                            | Null, or why the rate may be wrong although it is not refused.                                       |
 | =elements_per_panel=, =potential_evaluations=        | Mesh and cost.                                                                                       |
 | =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =anharmonic=, =imaginary-time=, =mesh=, =no-path=, =cancelled= and =invalid-input=. |
-| =scattering_refusal=, =flux_side_refusal=            | Null, or the same for the exact rates.                                                               |
+| =exact_refusal=                                      | Null, or the same for =exact_rate_zr=.                                                               |
+| =scattering_refusal=, =flux_side_refusal=            | Null, or the same for the two exact rates.                                                           |
 | =wall_seconds=                                       | Wall time of the row.                                                                                |
 
-CSV has one line for each row with these columns in this order, after =system=, =command= and =model=. The refusals are the columns =refusal_kind=, =refusal_reason=, =scattering_refusal_reason= and =flux_side_refusal_reason=. =git_sha= is last, and there is no wall time.
+CSV has one line for each row with these columns in this order, after =system=, =command= and =model=. The refusals are the columns =refusal_kind=, =refusal_reason=, =exact_refusal_reason=, =scattering_refusal_reason= and =flux_side_refusal_reason=. =git_sha= is last, and there is no wall time.
 
 * The exact rate
 The double well has two exact rates, and each fails somewhere:
 
 - The *scattering* rate has only the energies above the asymptotes. The coupling lowers the adiabatic surface below them by $D$, and the rate misses at most about $e^{\beta D} - 1$ of itself. This is an estimate for a reaction probability that falls towards low energies. It is tiny at weak coupling.
-- The *flux-side* rate has all energies. It is a sum with large cancellations, and at low rates only its rounding error is left. Its plateau can be flat there: with $x_0 = 6$, $\beta = 6$ and a coupling of $10^{-4}$ it is $10^{10}$ times too large.
+- The *flux-side* rate has all energies. It is a function of time, and the rate is its value on a plateau. The command reads it at the time $10 / \omega$ and compares it with the values between $8 / \omega$ and $22 / \omega$. The largest change is =flux_side_plateau_error=. When it is above 0.25 the value does not settle with time, and there is no flux-side rate.
+  Rounding limits it too. It is a sum with large cancellations, and a low rate is lost in rounding errors. Their size has a certified bound. When it is more than 1 % of the rate, there is no flux-side rate, and =flux_side_refusal= has the rate limit of the row. This limit is about $10^{-20}$ at $\beta = 6$. With $x_0 = 6$ and a coupling of $10^{-4}$ the exact rate is $2.4 \times 10^{-38}$, and only the scattering rate gives it.
 
-=exact_rate_zr= is the one with the smaller estimated error. The flux-side rate is used only when it lies between the scattering rate and the largest value that the missing energies allow. When =exact_error= is large, as at low temperature and strong coupling, neither rate is certain, and =ratio_to_exact= is no test of the solver.
+=exact_rate_zr= is the one with the smaller estimated error, and =exact_error= is at most 0.25. The flux-side rate cannot be larger than the missing energies allow. It can be a little smaller than the scattering rate, because slow particles have not crossed yet. Its error is =flux_side_plateau_error=, or the distance to the scattering rate when that is larger, plus =flux_side_rounding_error=. The scattering rate counts as exact only when $e^{\beta D} - 1$ is below 0.25. The solver has a well in thermal equilibrium, with the energies below the asymptotes, so the scattering rate is no substitute when they matter. Then =exact_rate_zr= and =ratio_to_exact= are null, and =exact_refusal= has the reason.
 
-The bond has only the flux-side rate, because nothing comes in from the bound side. Its =exact_error= is the change over the plateau. It agrees within 3 % with the thermal average of the widths of the levels up to a coupling of 200 cm^{-1}. At a stronger coupling the levels are broad, and the two differ more.
+The bond has only the flux-side rate, because nothing comes in from the bound side. Its =exact_error= is the change over the plateau plus =flux_side_rounding_error=, and =exact_refusal= repeats =flux_side_refusal=. It agrees within 3 % with the thermal average of the widths of the levels up to a coupling of 200 cm^{-1}. At a stronger coupling the levels are broad, and the two differ more.
+
+** Where the flux-side value does not settle
+At strong coupling there are bound states in both wells. Pairs of them tunnel back and forth without loss, and their part of the value grows with time and has no plateau. At low temperature it is most of the value. These are the largest changes for the example, relative to the value at $10 / \omega$:
+
+| Coupling | $\beta = 6$ | $\beta = 8$ | $\beta = 10$ | $\beta = 12$ |
+|----------+-------------+-------------+--------------+--------------|
+|        1 |       0.001 |       0.007 |        0.022 |        0.044 |
+|        2 |       0.001 |       0.010 |        0.030 |        0.058 |
+|        3 |       0.003 |       0.029 |        0.075 |        0.130 |
+|        4 |       0.012 |        0.10 |         0.24 |         0.35 |
+|        5 |        0.05 |        0.36 |         0.70 |         0.88 |
+|        6 |        0.14 |        0.88 |         1.41 |         1.49 |
+
+The limit of 0.25 is in the gap between 0.24 and 0.35. When the value grows at a constant rate, the part that has grown until $10 / \omega$ is 10/12 of the change after it, so at the limit about a fifth of the rate can be from this tunnelling. At $\beta = 12$ and a coupling of 6 the value is $2.9 \times 10^{-5}$ at $10 / \omega$ and $7.1 \times 10^{-5}$ at $22 / \omega$, and neither is a rate.

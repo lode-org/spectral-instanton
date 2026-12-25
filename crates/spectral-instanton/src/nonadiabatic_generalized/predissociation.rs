@@ -1,6 +1,7 @@
 //! A bound state that decays through its crossing with a repulsive state.
 
-use super::flux_side::{plateau, ExactFluxSideOptions, ExactFluxSideRate};
+use super::flux_side::{plain_correlation, settled, ExactFluxSideOptions, ExactFluxSideRate};
+use super::flux_states::Rounded;
 use super::model::{GeneralizedNaModel, Reduced};
 use super::scattering::Channels;
 use crate::error::SiError;
@@ -210,18 +211,18 @@ pub fn exact_predissociation_rate(
     let beta = beta * channels.energy;
     let corners = [wall, -minimum + opts.wall];
     let x_alpha = opts.surface * -minimum;
-    let (rate, lowest) = plateau(&channels, beta, x_alpha, &corners, opts)?;
+    let (correlation, lowest) = plain_correlation(&channels, beta, x_alpha, &corners, opts)?;
     let states = (opts.wall * opts.e_max).max(1.0);
     let floor = states * opts.e_max * ROUNDING * ROUNDING * (-beta * lowest).exp();
-    if !(floor < 1e-3 * rate.rate_zr) {
-        return Err(SiError::value(format!(
-            "the rounding errors of the fragments add up to {floor:e} of a flux-side \
-             correlation function of {:e}",
-            rate.rate_zr
-        )));
-    }
-    Ok(ExactFluxSideRate {
-        rate_zr: rate.rate_zr * omega,
-        ..rate
-    })
+    // The floor is only an estimate.
+    let error = 10.0 * floor;
+    settled(
+        |time| Rounded {
+            rate: correlation(time),
+            error,
+        },
+        beta,
+        omega,
+        opts,
+    )
 }

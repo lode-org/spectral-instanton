@@ -59,6 +59,7 @@ mod closed_ring;
 mod expansion;
 mod exponential;
 mod flux_side;
+mod flux_states;
 mod half_ring;
 mod limits;
 mod mat2;
@@ -90,7 +91,10 @@ use crate::error::SiError;
 
 pub use bo_instanton::{bo_instanton_1d, bo_instanton_1d_rate_zr};
 pub use branch::{Branch, Flux};
-pub use flux_side::{exact_two_channel_flux_side_rate, ExactFluxSideOptions, ExactFluxSideRate};
+pub use flux_side::{
+    exact_two_channel_flux_side_rate, ExactFluxSideOptions, ExactFluxSideRate, LARGEST_DRIFT,
+    LARGEST_ROUNDING,
+};
 pub use limits::{eyring_tst_rate_zr, golden_rule_analytic_rate_zr, marcus_rate_zr};
 pub use model::{GeneralizedNaModel, ZarotiadisDoubleHarmonic};
 pub use predissociation::{exact_predissociation_rate, BoundCurve, Predissociation, RepulsiveCurve};

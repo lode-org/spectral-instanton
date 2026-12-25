@@ -351,7 +351,8 @@ fn distant_bounds_give_the_golden_rule() {
     let value = problem
         .fluctuation(&top.branch, x_alpha, &top, &rules)
         .unwrap();
-    let rate = value.rate.unwrap() * value.ln_weight.exp() / problem.system.time;
+    let width = (2.0 * PI / -value.curvature).sqrt();
+    let rate = value.flux * width * value.ln_weight.exp() / problem.system.time;
     let expected = golden_rule_analytic_rate_zr(&model, delta);
     assert_close(rate / expected, 1.0, 1e-5, "golden rule");
     // The curvature of the correlation function is that of the stationary action.
@@ -360,8 +361,7 @@ fn distant_bounds_give_the_golden_rule() {
         let next = problem.relax(&top.branch, &bounds, 0.5 + t, path);
         vec![next.unwrap().reduction.time]
     });
-    let decay = 2.0 * PI * (value.flux / value.rate.unwrap()).powi(2);
-    assert_close(decay, -curvature[0], 1e-7, "curvature");
+    assert_close(value.curvature, curvature[0], 1e-7, "curvature");
 }
 
 /// The part at a coupling of 1e-5 is a plain difference far above the rounding error. The
@@ -394,8 +394,8 @@ fn crossing_of_the_diabatic_states() {
     // 8 x + 22.4 = 0.
     let biased = BiasedHarmonic { bias: 22.4 };
     let system = Reduced::new(&biased, 6.0, 1.0).unwrap();
-    let crossing = system.crossing(-30.0, 30.0) * system.length;
-    assert_close(crossing, -2.8, 1e-14, "biased");
+    assert!(system.crossing(-30.0, 30.0).abs() < 1e-14);
+    assert_close(system.centre(), -2.8, 1e-14, "biased");
 }
 
 #[test]

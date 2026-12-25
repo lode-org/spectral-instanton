@@ -63,14 +63,16 @@ const STEP: usize = 2;
 /// Steps from the evaluation of the reference to that of the solver. The first one adds
 /// the other eight nuclear terms. In the second one the momentum has the half steps of
 /// the electronic matrices, and in the third one the product of two momenta has the mixed
-/// derivative of the action. The last two are in `S''`, where the electronic flux
-/// operators and then also the projections stay inside their bounds.
-const STEPS: [&str; 5] = [
+/// derivative of the action. The next two are in `S''`, where the electronic flux
+/// operators and then also the projections stay inside their bounds. The last one takes one
+/// Gaussian in time for the sum over the terms, with the mean of `S''` over their `c(0)`.
+const STEPS: [&str; 6] = [
     "sixteen_terms",
     "half_step",
     "mixed_derivative",
     "electronic_flux_bounds",
     "projection_bounds",
+    "one_time_integral",
 ];
 
 type Matrix = [[f64; 2]; 2];
@@ -522,9 +524,9 @@ impl Ring<'_> {
         Some([low, middle, high])
     }
 
-    /// Rate of a term in the evaluation of the reference and after each of the last four
-    /// [`STEPS`]. `None` without a path inside the bounds or without a maximum over `n`.
-    fn rates(&self, term: &Term) -> Option<[f64; 5]> {
+    /// Rate of a term in the evaluation of the reference and after each of the second to
+    /// fifth of the [`STEPS`], and its last `S''`. `None` without a path inside the bounds or without a maximum over `n`.
+    fn rates(&self, term: &Term) -> Option<([f64; 5], f64)> {
         // The path that dominates starts on the straight lines between the wells.
         let well = self.model.x0;
         let lines = |n: usize| -> Vec<f64> {
@@ -616,13 +618,15 @@ impl Ring<'_> {
         let rate =
             |curvature: f64, operators: f64| weight * operators * (2.0 * PI / -curvature).sqrt();
         let operators = full[0] * full[1] + mixed;
-        Some([
+        let last = curvature(&all);
+        let rates = [
             rate(relaxed, momentum[0] * momentum[1]),
             rate(relaxed, full[0] * full[1]),
             rate(relaxed, operators),
             rate(curvature(&flux_only), operators),
-            rate(curvature(&all), operators),
-        ])
+            rate(last, operators),
+        ];
+        Some((rates, last))
     }
 }
 
@@ -647,10 +651,12 @@ pub fn row(model: &ZarotiadisDoubleHarmonic, entry: &Published) -> Result<Value,
         .into_iter()
         .filter(|term| entry.x_alpha > 0.0 || !term.flux.contains(&Flux::Electronic))
         .collect();
-    let rates: Vec<Option<[f64; 5]>> = terms.par_iter().map(|term| ring.rates(term)).collect();
-    let (mut eight, mut sums, mut left_out) = (0.0, [0.0; 5], 0);
+    let rates: Vec<Option<([f64; 5], f64)>> =
+        terms.par_iter().map(|term| ring.rates(term)).collect();
+    let (mut eight, mut sums, mut left_out) = (0.0, [0.0; 6], 0);
+    let (mut correlation, mut decay) = (0.0, 0.0);
     for (term, rates) in terms.iter().zip(rates) {
-        let Some(rates) = rates else {
+        let Some((rates, curvature)) = rates else {
             if term.dominates() {
                 return Err(format!("a term has no path at a coupling of {}", entry.delta).into());
             }
@@ -663,7 +669,11 @@ pub fn row(model: &ZarotiadisDoubleHarmonic, entry: &Published) -> Result<Value,
         for (total, rate) in sums.iter_mut().zip(rates) {
             *total += rate;
         }
+        let value = rates[4] / (2.0 * PI / -curvature).sqrt();
+        correlation += value;
+        decay -= value * curvature;
     }
+    sums[5] = correlation * (2.0 * PI * correlation / decay).sqrt();
     let mut factors = json!({});
     let mut last = eight;
     for (name, rate) in STEPS.iter().zip(sums) {

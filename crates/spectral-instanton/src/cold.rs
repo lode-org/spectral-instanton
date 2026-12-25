@@ -993,41 +993,53 @@ impl AbsoluteRoot {
 
 fn inverse_root(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
     let (values, vectors) = linalg::eigh(a, n)?;
-    let mut out = vec![0.0; n * n];
-    for (j, value) in values.iter().enumerate() {
-        if value.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return Err(SiError::runtime(
-                "a preconditioner block is not positive definite",
-            ));
-        }
-        let scale = value.sqrt().recip();
-        for r in 0..n {
-            for c in 0..n {
-                out[r * n + c] += vectors[r * n + j] * scale * vectors[c * n + j];
-            }
-        }
+    if !values.iter().all(|value| *value > 0.0) {
+        return Err(SiError::runtime(
+            "a preconditioner block is not positive definite",
+        ));
     }
-    Ok(out)
+    let scales: Vec<f64> = values.iter().map(|value| value.sqrt().recip()).collect();
+    Ok(spectral_sum(&vectors, &scales, n))
 }
 
 /// `A⁻¹` of a symmetric positive definite `A`, by its eigenvalues.
 fn inverse_spd(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
     let (values, vectors) = linalg::eigh(a, n)?;
-    let mut out = vec![0.0; n * n];
-    for (j, value) in values.iter().enumerate() {
-        if value.is_nan() || *value <= 0.0 {
-            return Err(SiError::runtime(
-                "a preconditioner root is not positive definite",
-            ));
+    if !values.iter().all(|value| *value > 0.0) {
+        return Err(SiError::runtime(
+            "a preconditioner root is not positive definite",
+        ));
+    }
+    let scales: Vec<f64> = values.iter().map(|value| value.recip()).collect();
+    Ok(spectral_sum(&vectors, &scales, n))
+}
+
+/// `V diag(scales) Vᵀ`, with the eigenvectors in the columns of the row-major
+/// `V`.
+///
+/// Every entry adds its terms in the order of the eigenvalues. The rows of
+/// `Vᵀ` are read in memory order, because the plain triple loop over the
+/// columns of `V` misses the cache on every read once `n` is a few hundred.
+fn spectral_sum(vectors: &[f64], scales: &[f64], n: usize) -> Vec<f64> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut columns = vec![0.0; n * n];
+    for (r, row) in vectors.chunks_exact(n).enumerate() {
+        for (j, value) in row.iter().enumerate() {
+            columns[j * n + r] = *value;
         }
-        let scale = value.recip();
-        for r in 0..n {
-            for c in 0..n {
-                out[r * n + c] += vectors[r * n + j] * scale * vectors[c * n + j];
+    }
+    let mut out = vec![0.0; n * n];
+    for (r, row) in out.chunks_exact_mut(n).enumerate() {
+        for (column, scale) in columns.chunks_exact(n).zip(scales) {
+            let weight = column[r] * scale;
+            for (entry, value) in row.iter_mut().zip(column) {
+                *entry += weight * value;
             }
         }
     }
-    Ok(out)
+    out
 }
 
 impl SaddleBlocks {
@@ -7624,6 +7636,16 @@ fn refuse_cosine_past_limit(k_new: usize) -> Result<(), SiError> {
     crate::bound::admit_basis(k_new)
 }
 
+/// Refuse a doubled basis `k_new` whose orbit the march could not accept.
+///
+/// An orbit is accepted only after its residual was compared on twice its
+/// cosines. When that count passes the limit, the correction on `k_new` could
+/// end in nothing but [`SiError::CosineLimit`], and it is the most expensive
+/// one of the search.
+fn refuse_basis_without_comparison(k_new: usize) -> Result<(), SiError> {
+    refuse_cosine_past_limit(k_new.saturating_mul(2))
+}
+
 /// The fine-basis contraction, or nothing when it misses the tightened target.
 ///
 /// A miss falls back to [`march`] instead of returning the uncertified rate.
@@ -9663,6 +9685,25 @@ fn residual_rung_holds(shift: f64, target: f64, slope_raise: bool) -> bool {
     shift <= target && !slope_raise
 }
 
+/// The path displacement at which the branch reaches `dlam`, for an arclength
+/// step `h` along `tangent` that ended beyond it.
+///
+/// `chord` and `chord_lam > dlam` lead from the branch point to the end of the
+/// step. The branch in between is the parabola through both points that leaves
+/// the first along `tangent`. The result lies less than `h` along `tangent`.
+fn overshot_jump(tangent: &Tangent, h: f64, chord: &[f64], chord_lam: f64, dlam: f64) -> Vec<f64> {
+    // λ(u) = slope u + bend u² at the fraction u of the step.
+    let slope = h * tangent.lam;
+    let bend = chord_lam - slope;
+    let u = 2.0 * dlam / (slope + (slope * slope + 4.0 * bend * dlam).sqrt());
+    tangent
+        .q
+        .iter()
+        .zip(chord)
+        .map(|(t, c)| u * (h * t + u * (c - h * t)))
+        .collect()
+}
+
 fn march_to<P: Pes>(
     machine: &mut Machine<'_, '_, '_, P>,
     mut point: Point,
@@ -9824,12 +9865,49 @@ fn march_to<P: Pes>(
                     }
                     Outcome::Accepted(c) => c,
                 };
+                // Below a barrier that is steeper than a parabola β first
+                // falls along the branch and rises again after a turn. A step
+                // that starts before the turn and ends beyond the target has
+                // jumped across it. A coarse basis has solutions there, at a
+                // very large β, that no orbit is behind, and doubling the
+                // cosines cannot resolve them. The step is retaken at half
+                // its length, down to one that ends before the target. The
+                // first step leaves the crossover with a tangent of zero in
+                // λ and is not judged here: its basis has not been compared
+                // yet, and the β of three cosines can miss the target by
+                // more than any step moves it.
+                if !terminal
+                    && !by_energy
+                    && tangent.lam < 0.0
+                    && point.lam < lam_target
+                    && c.point.lam > lam_target
+                {
+                    radius.radius = (0.5 * step).max(f64::MIN_POSITIVE);
+                    stalled = rejection_stalled(step, radius.radius);
+                    break None;
+                }
                 // An arclength step is corrected on a hyperplane, so on a
                 // curved branch the corrected β can lie beyond the target
                 // although the predicted one does not. The target then lies
                 // between the last branch point and this one, and the step is
-                // retaken as the terminal jump from the last branch point.
+                // retaken as the terminal jump from the last branch point,
+                // aimed by both. Along the old tangent the jump would be
+                // longer than the step that has just gone too far, and the
+                // corrector can fall from it to the constant path at the
+                // saddle, which solves the same equations at every β.
                 if !terminal && !by_energy && tangent.lam > 0.0 && c.point.lam > lam_target {
+                    let k = point.k_count;
+                    let mut chord = machine.weighted(&c.point.coeff, k);
+                    for (far, near) in chord.iter_mut().zip(machine.weighted(&point.coeff, k)) {
+                        *far -= near;
+                    }
+                    let dlam = lam_target - point.lam;
+                    let dq = overshot_jump(&tangent, step, &chord, c.point.lam - point.lam, dlam);
+                    let norm = machine.correction_norm(&dq, dlam, k);
+                    tangent = Tangent {
+                        q: dq.iter().map(|v| v / norm).collect(),
+                        lam: dlam / norm,
+                    };
                     overshot = true;
                     break None;
                 }
@@ -9874,6 +9952,7 @@ fn march_to<P: Pes>(
                 if residual_rung_holds(shift, target, slope_raise) {
                     break Some(c);
                 }
+                refuse_basis_without_comparison(k_new)?;
                 point.coeff = lift(&point.coeff, point.k_count, d, k_new);
                 tangent.q = lift(&tangent.q, point.k_count, d, k_new);
                 point.k_count = k_new;
@@ -22716,6 +22795,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_preconditioner_root_keeps_every_bit_of_the_sum_over_eigenvalues() -> Result<(), SiError> {
+        let n = 24usize;
+        let mut a = vec![0.0; n * n];
+        for r in 0..n {
+            for c in 0..n {
+                a[r * n + c] = 1.0 / (1.0 + (r + c) as f64);
+            }
+            a[r * n + r] += 1.0 + r as f64;
+        }
+        let (values, vectors) = linalg::eigh(&a, n)?;
+        let root = inverse_root(&a, n)?;
+        let inverse = inverse_spd(&a, n)?;
+        for r in 0..n {
+            for c in 0..n {
+                let (mut half, mut whole) = (0.0_f64, 0.0_f64);
+                for (j, value) in values.iter().enumerate() {
+                    let (left, right) = (vectors[r * n + j], vectors[c * n + j]);
+                    half += left * value.sqrt().recip() * right;
+                    whole += left * value.recip() * right;
+                }
+                assert_eq!(root[r * n + c].to_bits(), half.to_bits(), "{r} {c}");
+                assert_eq!(inverse[r * n + c].to_bits(), whole.to_bits(), "{r} {c}");
+            }
+        }
+        a[0] = -1.0e3;
+        assert!(inverse_root(&a, n).is_err());
+        assert!(inverse_spd(&a, n).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn the_cosine_gate_waits_until_the_second_doubling_has_been_checked() {
         assert_eq!(TANGENT_GATE_DOUBLINGS_BEFORE_ANOTHER_LIFT, 2);
         assert!(tangent_cosine_gate_accepts(true, 0, false));
@@ -23995,6 +24105,162 @@ pub(crate) mod tests {
         );
         assert!(orbit.rejected >= 1);
         assert!(orbit.forces < 4424, "forces {}", orbit.forces);
+        Ok(())
+    }
+
+    /// On a branch that is a parabola the jump is exact, from a point on the
+    /// way and from the crossover side where `λ` hardly changes at first.
+    #[test]
+    fn an_overshot_jump_lands_on_a_parabolic_branch() {
+        // q(s) = s, λ(s) = s² from s = a, in the tangent frame at a.
+        for a in [1e-3_f64, 0.3, 2.0] {
+            let norm = (1.0 + 4.0 * a * a).sqrt();
+            let tangent = Tangent {
+                q: vec![1.0 / norm],
+                lam: 2.0 * a / norm,
+            };
+            let chord = 0.7;
+            let chord_lam = 2.0 * a * chord + chord * chord;
+            // The step whose end has this q along the tangent's q.
+            let h = chord * norm;
+            for part in [0.05, 0.5, 0.95] {
+                let s = part * chord;
+                let jump = overshot_jump(&tangent, h, &[chord], chord_lam, 2.0 * a * s + s * s);
+                assert!((jump[0] - s).abs() < 1e-14, "a {a} s {s} jump {}", jump[0]);
+            }
+        }
+    }
+
+    /// `V(x) = V₀ exp(−u² − q u⁴)`, `u = x/a`, in units with `V₀ = m = 1`.
+    ///
+    /// The quartic term of `V` is `(1/2 − q) u⁴`. At `q = 0.45` the top is
+    /// almost a parabola, so β stays near the crossover while the orbit grows
+    /// and then rises within one arclength step. At `q = 2` β falls first.
+    struct SteepGaussian {
+        width: f64,
+        quartic: f64,
+    }
+
+    impl SteepGaussian {
+        /// `ln κ` at `β = ratio β_c`, with `β_c V₀ = opacity`.
+        fn log_kappa(quartic: f64, opacity: f64, ratio: f64) -> Result<ColdRate, SiError> {
+            // β_c = opacity in units of 1/V₀, and ω_b² = 2/a² for unit mass.
+            let width = opacity * 2.0_f64.sqrt() / (2.0 * PI);
+            let system = ColdSystem {
+                masses: &[1.0],
+                x_ts: &[0.0],
+                e_ts: 1.0,
+                molecule: false,
+                periodic: false,
+            };
+            cold_ln_kappa(&mut Self { width, quartic }, &system, ratio * opacity)
+        }
+    }
+
+    impl SteepGaussian {
+        /// `V` and its first four derivatives.
+        fn jet(&self, x: f64) -> [f64; 5] {
+            let u = x / self.width;
+            let q = self.quartic;
+            let value = (-u * u - q * u.powi(4)).exp();
+            // Derivatives of the exponent.
+            let one = -2.0 * u - 4.0 * q * u.powi(3);
+            let two = -2.0 - 12.0 * q * u * u;
+            let three = -24.0 * q * u;
+            let four = -24.0 * q;
+            [
+                value,
+                value * one / self.width,
+                value * (one * one + two) / self.width.powi(2),
+                value * (one.powi(3) + 3.0 * one * two + three) / self.width.powi(3),
+                value
+                    * (one.powi(4)
+                        + 6.0 * one * one * two
+                        + 3.0 * two * two
+                        + 4.0 * one * three
+                        + four)
+                    / self.width.powi(4),
+            ]
+        }
+    }
+
+    impl Pes for SteepGaussian {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            _n_geom: usize,
+            _n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            let jets: Vec<_> = xs.iter().map(|x| self.jet(*x)).collect();
+            crate::pes::PesDeriv {
+                energy: jets.iter().map(|jet| jet[0]).collect(),
+                gradient: (deriv >= 1).then(|| jets.iter().map(|jet| jet[1]).collect()),
+                hessian: None,
+            }
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let jet = self.jet(x[0]);
+            let v = v[0];
+            Ok(crate::pes::DirectionalProduct {
+                value: vec![jet[2] * v],
+                cubic: vec![jet[3] * v * v],
+                quartic: vec![jet[4] * v * v * v],
+                ops: 40,
+                scale: jet[2..].iter().fold(0.0, |most, term| term.abs().max(most)),
+            })
+        }
+    }
+
+    /// The jump that replaces an overshooting step was longer than that step
+    /// and ended on the constant path, whose index is 2 or 3: four rates of
+    /// this barrier were refused. The references are quadratures of the
+    /// periodic orbit.
+    #[test]
+    fn an_overshot_step_does_not_fall_back_to_the_saddle() -> Result<(), SiError> {
+        for (opacity, ratio, exact) in [
+            (6.0, 1.3, 2.920_534_584),
+            (6.0, 1.4, 3.265_479_128),
+            (6.0, 2.5, 8.598_658_668),
+            (12.0, 1.2, 3.554_662_322),
+        ] {
+            let rate = SteepGaussian::log_kappa(0.45, opacity, ratio)?;
+            let error = (rate.log_kappa - exact).abs();
+            assert!(
+                error < 1e-4,
+                "opacity {opacity} ratio {ratio}: {} against {exact}",
+                rate.log_kappa
+            );
+        }
+        Ok(())
+    }
+
+    /// β falls by more than a tenth along the branch before it rises. A step across the
+    /// turn ended on a false solution at up to `1e8` times the target β, and
+    /// the search doubled the cosines from 12 to 3072 without an orbit. The
+    /// references are quadratures of the periodic orbit.
+    #[test]
+    fn a_step_across_the_turn_of_the_branch_does_not_grow_the_basis() -> Result<(), SiError> {
+        for (opacity, ratio, exact) in [
+            (3.0, 300.0 / 200.0, 2.284_605_429),
+            (3.0, 300.0 / 80.0, 7.777_925_042),
+            (3.0, 300.0 / 122.0, 4.417_578_973),
+            (6.0, 300.0 / 144.0, 7.178_194_295),
+        ] {
+            let rate = SteepGaussian::log_kappa(2.0, opacity, ratio)?;
+            let error = (rate.log_kappa - exact).abs();
+            assert!(
+                error < 1e-4,
+                "opacity {opacity} ratio {ratio}: {} against {exact}",
+                rate.log_kappa
+            );
+            assert!(rate.k_count <= 192, "{} cosines", rate.k_count);
+        }
         Ok(())
     }
 
@@ -27670,6 +27936,13 @@ pub(crate) mod tests {
 
     pub(crate) fn assert_certified(rate: &ColdRate, index: usize) {
         let tol = crate::hill::action_tolerance() / (rate.coeff.len() as f64).sqrt();
+        assert_certified_to(rate, index, tol);
+    }
+
+    /// [`assert_certified`] with a limit of its own on the contraction
+    /// diagnostic. The limits on the bar and the residual stay.
+    pub(crate) fn assert_certified_to(rate: &ColdRate, index: usize, contraction: f64) {
+        let tol = crate::hill::action_tolerance() / (rate.coeff.len() as f64).sqrt();
         assert!(
             rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             "bar {} exceeds certification bar {}",
@@ -27682,8 +27955,8 @@ pub(crate) mod tests {
             rate.residual_norm
         );
         assert!(
-            rate.contraction_diagnostic <= tol,
-            "contraction diagnostic {} tol {tol}",
+            rate.contraction_diagnostic <= contraction,
+            "contraction diagnostic {} tol {contraction}",
             rate.contraction_diagnostic
         );
         assert_eq!(rate.index_one_count, index);
@@ -29499,6 +29772,16 @@ pub(crate) mod tests {
             ),
             "the gate must return those fields, got {error:?}"
         );
+    }
+
+    #[test]
+    fn a_basis_that_cannot_be_compared_is_refused_before_its_correction() {
+        assert!(refuse_basis_without_comparison(1536).is_ok());
+        assert!(matches!(
+            refuse_basis_without_comparison(3072),
+            Err(SiError::CosineLimit { count: 6144 })
+        ));
+        assert!(refuse_basis_without_comparison(usize::MAX).is_err());
     }
 
     #[test]

@@ -1,27 +1,66 @@
 #+TITLE: Any-coupling command
 #+OPTIONS: toc:nil num:nil
 
-=spectral-instanton any-coupling <config.toml>= computes the rate between two coupled states of a model with one coordinate, with the instanton of the [[file:nonadiabatic.org][generalized dividing surface]]. Every row of the report has the exact rate of the same model beside it.
+=spectral-instanton any-coupling <config.toml>= computes the rate between two coupled states of a model with one coordinate, with the instanton of the [[file:nonadiabatic.org][generalized dividing surface]]. For the double well without a bias and for the bond the report has the exact rate beside it, and for the biased wells the golden rule.
 
 * Where the rate holds
-The theory goes from the golden rule at weak coupling to the Born--Oppenheimer limit at strong coupling. For the shipped example the rate is within 14 % of the exact one from a coupling of $10^{-4}$ to 6. It needs four things:
+There are three models: a double well, a double well with a bias, and a bond that breaks where a bound state crosses a repulsive one. The biased wells have no exact rate.
+
+The theory goes from the golden rule at weak coupling to the Born--Oppenheimer limit at strong coupling. For the shipped example the rate is within 14 % of the exact one from a coupling of $10^{-4}$ to 6. It needs three things:
 
 - *A barrier.* The coupling lowers the barrier of the lower adiabatic surface. When hardly any is left, the row is refused. For the example this happens above a coupling of 6.1.
-- *A temperature clearly below the crossover.* At a higher temperature the row is refused. Just below this limit =action_margin= is less than 2.3 and the rate is too large, see the table. At $\beta = 3$ the rate of the example is up to 14 % too large, and above a coupling of 1.5 it is refused.
-- *A temperature that is not too low.* The wells of the model are flat behind their minima, and the theory sees harmonic wells. At weak coupling the rate of the example is 27 % too low at $\beta = 12$ and 75 % too low at $\beta = 24$, as =golden_rule_rate_zr= is. The row is not refused.
-- *A crossing near $x = 0$.* The model of the command is symmetric, so this is always so.
+- *A temperature clearly below the crossover, or a weak coupling.* At a higher temperature the row is refused, unless the coupling is so weak that the golden rule holds. Just below this limit =action_margin= is less than 3 and the rate is too large, by up to 28 %. At $\beta = 3$ the rate of the example is up to 14 % too large, and above a coupling of 1.5 it is refused.
+- *A temperature that is not too low.* The rate becomes too small, see the section on low temperature. The row has a =warning= when the energy of the path is less than 1.8 times the zero-point energy of the reactant. When the wells are not harmonic any more, or the path is at the wrong imaginary time, the row is refused.
 
-Close to the crossover the ratio to the exact rate rises to 1.36. These are the ratios at a coupling of $10^{-4}$, from the first temperature that is not refused in steps of 0.25 in $\beta$:
+Close to the crossover the maximum of the action in the imaginary time is flat for the paths with two nuclear fluxes, and the integral over time is too large. When =action_margin= would be less than 1.8, the solver takes a distant dividing surface if one holds, see the next section. It has no such paths. At a stronger coupling the surface near the crossing stays. The rate is not continuous in the temperature where the surface changes: the rate of the near surface is then still too large, and at small $x_0$ that of the distant one is too small. Between temperatures $0.25$ apart in $\beta$ the ratio to the exact rate rises by 8 to 27 % there. These are the ratios at a coupling of $10^{-4}$, with the distant surface in the first column of ratios and the near one after it:
 
-| $x_0$ | First $\beta$ | Ratio there | Ratio at $\beta + 0.25$ | Ratio at $\beta + 0.5$ |
-|-------+---------------+-------------+------------------------+-----------------------|
-|   1.6 |          5.75 |        1.36 |                   1.25 |                  1.01 |
-|   1.8 |          5    |        1.36 |                   1.10 |                  1.01 |
-| 2.345 |          4    |        1.31 |                   1.06 |                  0.97 |
-|     3 |          3.25 |        1.26 |                   1.09 |                  1.02 |
-|   3.5 |          3    |        1.14 |                   1.04 |                  1.01 |
+| $x_0$ | Last $\beta$ | Ratio there | Ratio at $\beta + 0.25$ | Ratio at $\beta + 0.5$ |
+|-------+--------------+-------------+-------------------------+------------------------|
+|   1.6 |         5.75 |        0.79 |                    1.01 |                   0.92 |
+|   1.8 |            5 |        0.83 |                    1.03 |                   0.93 |
+|     2 |          4.5 |        0.87 |                    1.04 |                   0.94 |
+| 2.345 |            4 |        0.93 |                    1.03 |                   0.92 |
+|     3 |         3.25 |        0.98 |                    1.06 |                   1.01 |
+|   3.5 |         2.75 |        1.00 |                    1.12 |                   1.02 |
+
+The step is larger between temperatures that are closer. For $x_0 = 1.6$ the ratio is 0.79 at $\beta = 5.75$ and 1.17 at 5.77. At a coupling of 100 cm^{-1} it is 0.86 at 324 K and 1.13 at 323 K for the SH bond below, and 1.00 at 271 K and 1.27 at 270 K for SD.
 
 =mesh_error= shows neither this nor the error at low temperature, so read =ratio_to_exact= too.
+
+** Weak coupling and the distant surface
+At weak coupling a surface far from the crossing gives the golden rule, and the rate there does not depend on the position. The solver looks for such a surface when the paths near the crossing have no reliable rate, which happens for a strongly biased reaction and close to the crossover. The row then has =position_error=. The surface is used only while the coupling is weak enough for the golden rule. The [[file:nonadiabatic.org][page of the solver]] has the conditions. In 825 rows of double wells and of the SH and SD bonds where they hold, the rate was 0.79 to 1.15 times the exact one.
+
+For the double well without a bias at a coupling of $10^{-4}$ these are the ratios to the exact rate:
+
+| $x_0$ | $\beta = 1$ | $\beta = 1.5$ | $\beta = 2$ | $\beta = 3$ | $\beta = 4$ | $\beta = 5$ | $\beta = 6$ | $\beta = 8$ |
+|-------+-------------+---------------+-------------+-------------+-------------+-------------+-------------+-------------|
+|   1.6 |     refused |       refused |        0.95 |        0.90 |        0.85 |        0.81 |        1.01 |        0.79 |
+|   1.8 |     refused |          0.99 |        0.97 |        0.93 |        0.87 |        0.83 |        0.85 |        0.78 |
+|     2 |        1.00 |          0.99 |        0.98 |        0.95 |        0.90 |        0.94 |        0.82 |        0.78 |
+| 2.345 |        0.99 |          1.00 |        0.99 |        0.98 |        0.93 |        0.89 |        0.84 |        0.79 |
+|     3 |        1.00 |          0.99 |        1.00 |        0.99 |        0.98 |        0.94 |        0.88 |        0.80 |
+|   3.5 |        1.00 |          1.00 |        1.00 |        1.12 |        0.99 |        0.97 |        0.92 |        0.81 |
+|     4 |        1.09 |          1.04 |        1.02 |        1.00 |        0.99 |        0.98 |        0.95 |        0.83 |
+
+** Low temperature
+These are the ratios to the exact rate for the example. The last column is =expansion_change= at a coupling of $10^{-4}$.
+
+| $\beta$ | Coupling $10^{-4}$ | Coupling 3 | Coupling 5 | Coupling 6 | Change |
+|---------+--------------------+------------+------------+------------+--------|
+|       6 | 0.95               |       0.92 |       0.98 |       1.13 | -0.004 |
+|       8 | 0.83               |       0.80 |       0.77 |       0.76 | -0.015 |
+|      10 | 0.77               |       0.71 |            |            | -0.033 |
+|      12 | 0.74               |       0.69 |            |            |  0.020 |
+|      16 | refused            |            |            |            |   0.27 |
+
+The empty cells have no exact rate to compare with. The flux-side rate still grows with time there, because bound states tunnel back and forth, and the scattering rate leaves out most of the energies.
+
+At weak coupling there are two causes, and only the second is refused:
+
+- *The integral over time.* The rate is the integral of a correlation function over real time, and the theory takes this function for a Gaussian. At low temperature it falls more slowly. With exact correlation functions in the same formula, the rate at $\beta = 12$ is still 0.72 times the exact one for the wells of the model, and 0.74 times for harmonic wells that do not end. The error begins where =energy_ratio= falls below 2 to 3: this is 2.9 at $\beta = 6$, 1.1 at 8 and 0.2 at 12. It is a warning and no estimate, because some rates below 1.8 are nearly right.
+- *The wells.* The wells of the model are flat behind their minima, and the theory sees harmonic wells. This matters from about $\beta = 16$. At $\beta = 24$ the rate would be 0.25 times the exact one, and with the correlation function of the flat wells it would be 0.72 times. =expansion_change= estimates by how much the rate would change. A row where this is more than 20 % is refused as =anharmonic=, and the reason names the well.
+
+The same estimate finds paths at the wrong imaginary time, which are refused as =imaginary-time=. This happens where the action is flat in the imaginary time, and the wells of the example have none. The [[file:nonadiabatic.org][page of the theory]] has a case where the rate was 3 times too large.
 
 * Example
 The configuration =crates/spectral-instanton/examples/config/any-coupling-double-well.toml= is the model of Zarotiadis, Lawrence and Richardson, J. Chem. Phys. 163, 044114 (2025), doi:10.1063/5.0279454:
@@ -58,7 +97,7 @@ Unknown keys are an error. =schema_version= and =[output]= are those of the [[fi
 |-----------------------------+---------------+--------------------------------------------------------------------------------------------|
 | =betas=                     | list          | Inverse temperatures $1 / k_B T$, positive.                                                |
 | =couplings=                 | list          | Diabatic couplings $\Delta$, positive. The report has one row for each pair with =betas=.  |
-| =solver.surface_position=   | number        | Fixed position $x_\alpha$ of the dividing surface. The solver finds the best one without it. |
+| =solver.surface_position=   | number        | Fixed position $x_\alpha$ of the dividing surface. It counts from the crossing. The solver finds the best one without it. |
 
 ** =[model]= with =kind = "double-harmonic"=
 | Key                       | Type   | Meaning                                                      |
@@ -66,7 +105,49 @@ Unknown keys are an error. =schema_version= and =[output]= are those of the [[fi
 | =x0=                      | number | The wells are at $-x_0$ and $x_0$.                           |
 | =omega=, =mass=, =hbar=   | number | Frequency of the wells, mass and $\hbar$, each 1 by default. |
 
-The potentials are $V_0 = \frac{1}{2} m \omega^2 (x + x_0)^2$ for $x > -x_0$ and zero behind the minimum, and $V_1(x) = V_0(-x)$. The coupling is the same everywhere. The exact rates need this form, so the command has no other model.
+The potentials are $V_0 = \frac{1}{2} m \omega^2 (x + x_0)^2$ for $x > -x_0$ and zero behind the minimum, and $V_1(x) = V_0(-x)$. The coupling is the same everywhere. The scattering rate needs this form.
+
+** =[model]= with =kind = "biased-harmonic"=
+| Key                       | Type   | Meaning                                                                                                      |
+|---------------------------+--------+--------------------------------------------------------------------------------------------------------------|
+| =x0=                      | number | The wells are at $-x_0$ and $x_0$.                                                                           |
+| =bias=                    | number | Energy by which the product lies below the reactant. It is negative for an endothermic reaction.              |
+| =omega=, =mass=, =hbar=   | number | Frequency of the wells, mass and $\hbar$, each 1 by default.                                                 |
+
+The potentials are $V_0 = \frac{1}{2} m \omega^2 (x + x_0)^2$ and $V_1 = \frac{1}{2} m \omega^2 (x - x_0)^2 - \varepsilon$ with the bias $\varepsilon$, and the wells do not end. The bias has to be smaller than the reorganization energy $\lambda = 2 m \omega^2 x_0^2$ in magnitude. A row past it, in the inverted regime, is refused, and the [[file:golden-rule-command.org][golden-rule command]] is the one for it.
+
+There is no exact rate at any coupling, so =exact_rate_zr= and =ratio_to_exact= are null, and =golden_rule_rate_zr= is the golden rule of the biased wells. At $x_0 = 4$ and a coupling of $10^{-4}$ the rate is within 0.4 % of it for a bias of 22.4 and $\beta$ from 2 to 60:
+
+| $\beta$ | =rate_zr=              | =golden_rule_rate_zr=  |
+|---------+------------------------+------------------------|
+|       6 | $5.327\times 10^{-11}$ | $5.308\times 10^{-11}$ |
+|      12 | $2.632\times 10^{-12}$ | $2.623\times 10^{-12}$ |
+|      40 | $2.188\times 10^{-18}$ | $2.181\times 10^{-18}$ |
+
+The golden rule is itself an approximation. For a bias that is a multiple of $\hbar\omega$ the exact golden rule of these wells is a Bessel function, and the closed form is within 1.1 % of it for a bias of 8 to 32 and $\beta$ of 1 to 80. Without a bias it is 5 % below it at $\beta = 6$, and it does not hold below that temperature, where only the lowest level of each well takes part.
+
+** =[model]= with =kind = "predissociation"=
+| Key                               | Type   | Meaning                                                                       |
+|-----------------------------------+--------+-------------------------------------------------------------------------------|
+| =mass=, =hbar=                    | number | Reduced mass, and $\hbar$, 1 by default.                                      |
+| =bound.depth=, =bound.position=   | number | $D$ and the distance $r_e$ of the minimum.                                    |
+| =bound.steepness=, =bound.quadratic= | number | $a$ and $b$, the second 0 by default.                                      |
+| =repulsive.asymptote=             | number | Energy $E$ of the fragments above the minimum of the bound state.             |
+| =repulsive.height=, =repulsive.position= | number | $A$ and $r_0$.                                                         |
+| =repulsive.steepness=, =repulsive.quadratic= | number | $c$ and $d$, the second 0 by default.                              |
+
+The potentials are $V_0 = D - D (1 + a y + b y^2) e^{-a y}$ with $y = r - r_e$, and $V_1 = E + A e^{-c y + d y^2}$ with $y = r - r_0$. They have to cross outside $r_e$ while $V_1$ falls. The coordinate $x$ of the report is $r$ minus the distance at the crossing, and the coupling is the same everywhere. The configuration =crates/spectral-instanton/examples/config/any-coupling-predissociation.toml= has the curves of Wheeler, Orr-Ewing and Ashfold, J. Chem. Phys. 107, 7591 (1997), doi:10.1063/1.475108, for the A state of SD, in atomic units. These are the ratios to the exact rate for a coupling of 100 cm^{-1}:
+
+| Temperature (K) |      SH |      SD |
+|-----------------+---------+---------|
+|             150 | refused |    0.72 |
+|             200 |    0.88 |    0.94 |
+|             250 |    0.74 |    1.20 |
+|             275 |    0.81 |    0.99 |
+|             300 |    0.97 |    0.98 |
+|             325 |    0.86 |    0.98 |
+
+SH at 150 K has its path at the wrong imaginary time. The rate would be 3 times too large. SH at 325 K and SD from 275 K on have the distant surface. With a coupling of 400 cm^{-1} it does not hold for SD, and these three rows are refused.
 
 * Report
 The report has =schema_version=, =command=, =validity=, =system=, =model=, =provenance= as for the [[file:output.org][other commands]], and =results=. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused. Each rate is $k Z_R$, the rate times the partition function of the reactant.
@@ -76,29 +157,51 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =prov
 | =beta=, =coupling=                                   | The row.                                                                                             |
 | =status=                                             | =ok=, or =refused= when the solver gives no rate.                                                    |
 | =rate_zr=                                            | Rate of the solver.                                                                                  |
-| =exact_rate_zr=                                      | Exact rate.                                                                                          |
-| =ratio_to_exact=                                     | The first over the second.                                                                           |
+| =exact_rate_zr=                                      | Exact rate, or null when neither of the two is certain and for the biased model. The next three are null then too. |
+| =ratio_to_exact=                                     | =rate_zr= over =exact_rate_zr=.                                                                      |
 | =mesh_error=                                         | Relative change of =rate_zr= when the elements of the path were halved. Its numerical error is about a seventh of this. |
 | =exact_error=                                        | Estimated relative error of =exact_rate_zr=.                                                         |
 | =exact_method=                                       | =scattering= or =flux-side=, see below.                                                              |
 | =scattering_rate_zr=, =flux_side_rate_zr=            | Both exact rates.                                                                                    |
-| =flux_side_plateau_error=                            | Largest relative change of the flux-side rate over its plateau.                                      |
-| =flux_side_rounding_error=                           | Certified bound of the relative rounding error of the flux-side rate, at most 0.01.                  |
-| =golden_rule_rate_zr=                                | Weak-coupling limit for harmonic wells that do not end at their minimum.                             |
-| =surface_position=                                   | $x_\alpha$.                                                                                          |
+| =flux_side_plateau_error=                            | Largest relative change of the flux-side rate over its plateau, at most 0.25.                        |
+| =flux_side_rounding_error=                           | Bound of the relative rounding error of the flux-side rate, at most 0.01. It is certified for the double well and an estimate for the bond. |
+| =golden_rule_rate_zr=                                | Weak-coupling limit for harmonic wells that do not end at their minimum, with the bias of the model. Null for the bond. |
+| =surface_position=                                   | $x_\alpha$, the distance from the crossing of the potentials.                                        |
+| =position_error=                                     | Largest relative change of the rate when a distant surface moves further out. Null for a surface near the crossing. |
 | =nuclear_share=, =mixed_share=, =electronic_share=   | Parts of the rate from paths with two, one and no nuclear flux operators.                            |
 | =action_margin=                                      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier. Null when no such path matters. |
+| =expansion_change=                                   | Estimated relative change of the rate by the quantum fluctuations that the expansion around the paths leaves out. It is not in =rate_zr=. Null when it is unknown. |
+| =energy_ratio=                                       | Energy of the main path above the minimum of the reactant, over the zero-point energy of a harmonic well with the curvature there. |
+| =warning=                                            | Null, or why the rate may be wrong although it is not refused.                                       |
 | =elements_per_panel=, =potential_evaluations=        | Mesh and cost.                                                                                       |
-| =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =mesh=, =no-path=, =cancelled= and =invalid-input=. |
-| =scattering_refusal=, =flux_side_refusal=            | Null, or the same for the exact rates.                                                               |
+| =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =anharmonic=, =imaginary-time=, =mesh=, =no-path=, =cancelled= and =invalid-input=. |
+| =exact_refusal=                                      | Null, or the same for =exact_rate_zr=.                                                               |
+| =scattering_refusal=, =flux_side_refusal=            | Null, or the same for the two exact rates.                                                           |
 | =wall_seconds=                                       | Wall time of the row.                                                                                |
 
-CSV has one line for each row with these columns in this order, after =system=, =command= and =model=. The refusals are the columns =refusal_kind=, =refusal_reason=, =scattering_refusal_reason= and =flux_side_refusal_reason=. =git_sha= is last, and there is no wall time.
+CSV has one line for each row with these columns in this order, after =system=, =command= and =model=. The refusals are the columns =refusal_kind=, =refusal_reason=, =exact_refusal_reason=, =scattering_refusal_reason= and =flux_side_refusal_reason=. =git_sha= is last, and there is no wall time.
 
 * The exact rate
-There are two exact rates, and each fails somewhere:
+The double well has two exact rates, and each fails somewhere:
 
 - The *scattering* rate has only the energies above the asymptotes. The coupling lowers the adiabatic surface below them by $D$, and the rate misses at most about $e^{\beta D} - 1$ of itself. This is an estimate for a reaction probability that falls towards low energies. It is tiny at weak coupling.
-- The *flux-side* rate has all energies. It is a sum with large cancellations, and a low rate is lost in rounding errors. Their size has a certified bound. When it is more than 1 % of the rate, there is no flux-side rate, and =flux_side_refusal= has the rate limit of the row. This limit is about $10^{-20}$ at $\beta = 6$. With $x_0 = 6$ and a coupling of $10^{-4}$ the exact rate is $2.4 \times 10^{-38}$, and only the scattering rate gives it.
+- The *flux-side* rate has all energies. It is a function of time, and the rate is its value on a plateau. The command reads it at the time $10 / \omega$ and compares it with the values between $8 / \omega$ and $22 / \omega$. The largest change is =flux_side_plateau_error=. When it is above 0.25 the value does not settle with time, and there is no flux-side rate.
+  Rounding limits it too. It is a sum with large cancellations, and a low rate is lost in rounding errors. Their size has a certified bound. When it is more than 1 % of the rate, there is no flux-side rate, and =flux_side_refusal= has the rate limit of the row. This limit is about $10^{-20}$ at $\beta = 6$. With $x_0 = 6$ and a coupling of $10^{-4}$ the exact rate is $2.4 \times 10^{-38}$, and only the scattering rate gives it.
 
-=exact_rate_zr= is the one with the smaller estimated error. The flux-side rate is used only when it lies between the scattering rate and the largest value that the missing energies allow. Its error is =flux_side_plateau_error= plus =flux_side_rounding_error=. When =exact_error= is large, as at low temperature and strong coupling, neither rate is certain, and =ratio_to_exact= is no test of the solver.
+=exact_rate_zr= is the one with the smaller estimated error, and =exact_error= is at most 0.25. The flux-side rate cannot be larger than the missing energies allow. It can be a little smaller than the scattering rate, because slow particles have not crossed yet. Its error is =flux_side_plateau_error=, or the distance to the scattering rate when that is larger, plus =flux_side_rounding_error=. The scattering rate counts as exact only when $e^{\beta D} - 1$ is below 0.25. The solver has a well in thermal equilibrium, with the energies below the asymptotes, so the scattering rate is no substitute when they matter. Then =exact_rate_zr= and =ratio_to_exact= are null, and =exact_refusal= has the reason.
+
+The bond has only the flux-side rate, because nothing comes in from the bound side. Its =exact_error= is the change over the plateau plus =flux_side_rounding_error=, and =exact_refusal= repeats =flux_side_refusal=. It agrees within 3 % with the thermal average of the widths of the levels up to a coupling of 200 cm^{-1}. At a stronger coupling the levels are broad, and the two differ more.
+
+** Where the flux-side value does not settle
+At strong coupling there are bound states in both wells. Pairs of them tunnel back and forth without loss, and their part of the value grows with time and has no plateau. At low temperature it is most of the value. These are the largest changes for the example, relative to the value at $10 / \omega$:
+
+| Coupling | $\beta = 6$ | $\beta = 8$ | $\beta = 10$ | $\beta = 12$ |
+|----------+-------------+-------------+--------------+--------------|
+|        1 |       0.001 |       0.007 |        0.022 |        0.044 |
+|        2 |       0.001 |       0.010 |        0.030 |        0.058 |
+|        3 |       0.003 |       0.029 |        0.075 |        0.130 |
+|        4 |       0.012 |        0.10 |         0.24 |         0.35 |
+|        5 |        0.05 |        0.36 |         0.70 |         0.88 |
+|        6 |        0.14 |        0.88 |         1.41 |         1.49 |
+
+The limit of 0.25 is in the gap between 0.24 and 0.35. When the value grows at a constant rate, the part that has grown until $10 / \omega$ is 10/12 of the change after it, so at the limit about a fifth of the rate can be from this tunnelling. At $\beta = 12$ and a coupling of 6 the value is $2.9 \times 10^{-5}$ at $10 / \omega$ and $7.1 \times 10^{-5}$ at $22 / \omega$, and neither is a rate.

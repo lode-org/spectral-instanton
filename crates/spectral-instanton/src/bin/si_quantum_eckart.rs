@@ -1,4 +1,7 @@
 //! Serial head-to-head of exact quantum transmission and stable shooting.
+//!
+//! From the crossover temperature on there is no orbit. The row then holds the
+//! exact rate alone.
 
 use std::env;
 use std::fs;
@@ -6,6 +9,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use spectral_instanton::{cold_eckart_rate, exact_eckart_rate, shooting_eckart_rate, Eckart, SiError};
+
+/// Summary columns of the shooting rate and of its error, before `samples`.
+const ORBIT_COLUMNS: usize = 17;
+/// Summary columns of the cold rate, after `threads`.
+const COLD_COLUMNS: usize = 21;
 
 fn argument(name: &str) -> Option<String> {
     let args: Vec<String> = env::args().collect();
@@ -84,6 +92,34 @@ fn run() -> Result<(), SiError> {
         "temperature_K,sample,exact_wall_s,shooting_wall_s,cold_wall_s,exact_ln_kappa,shooting_ln_kappa,cold_ln_kappa,shooting_forces,shooting_hvps,cold_forces,cold_hvps\n",
     );
     for temperature in &temperatures {
+        if *temperature >= crossover {
+            let mut walls = Vec::with_capacity(samples);
+            let mut rates = Vec::with_capacity(samples);
+            for sample in 0..samples {
+                let started = Instant::now();
+                let exact = exact_eckart_rate(&barrier, *temperature)?;
+                let wall = started.elapsed().as_secs_f64();
+                walls.push(wall);
+                sample_rows.push_str(&format!(
+                    "{temperature:.16e},{sample},{wall:.16e},,,{:.16e},,,,,,\n",
+                    exact.log_kappa
+                ));
+                rates.push(exact);
+            }
+            let exact = &rates[0];
+            let (median, iqr) = quantiles(walls)?;
+            summary.push_str(&format!(
+                "{temperature:.16e},{:.16e},{:.16e},{},{},{:.16e},{median:.16e},{iqr:.16e}{},{samples},1{}\n",
+                exact.log_kappa,
+                exact.bar,
+                exact.energy_evaluations,
+                exact.panels,
+                exact.upper_scaled_energy,
+                ",".repeat(ORBIT_COLUMNS),
+                ",".repeat(COLD_COLUMNS),
+            ));
+            continue;
+        }
         let mut exact_walls = Vec::with_capacity(samples);
         let mut shooting_walls = Vec::with_capacity(samples);
         let mut cold_walls = Vec::with_capacity(samples);

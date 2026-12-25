@@ -19,7 +19,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{comp_clenshaw, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, comp_clenshaw, exact_sum_f64, exp_certified, ln_certified};
 
 use crate::error::SiError;
 
@@ -61,8 +61,9 @@ pub struct AtEnergy {
     pub beta: f64,
     /// The next order `c` of steepest descent. `log` contains a negative one.
     pub next_order: f64,
-    /// Estimated error of `next_order`: its change with a polynomial of one degree more. More
-    /// accurate samples make it smaller only where their errors jump.
+    /// Estimated error of `next_order`: its change with a polynomial of one degree more, and
+    /// two standard errors from the errors of the samples that jump from one temperature to
+    /// the next. More accurate samples make it smaller only where their errors jump.
     pub next_order_error: f64,
     /// Number of temperatures at which `F` was evaluated.
     pub samples: usize,
@@ -194,6 +195,29 @@ impl Interpolant {
     }
 }
 
+/// Standard error of the next order at `t` from errors of the samples that jump. The
+/// polynomial of degree [`SMOOTH_DEGREE`] leaves the coefficients of the higher Chebyshev
+/// polynomials out. A smooth `ln F` has almost nothing there, so their size is taken as that
+/// of the error in each coefficient that the polynomial keeps.
+fn next_order_scatter(centre: f64, energy: f64, values: &[f64], t: f64) -> f64 {
+    let n = values.len() - 1;
+    let full = Interpolant::new(centre, energy, values, n);
+    let rest = &full.series[0][SMOOTH_DEGREE + 1..];
+    let size = blue_norm2(rest) / (rest.len() as f64).sqrt();
+    let next_order =
+        |values: &[f64]| Interpolant::new(centre, energy, values, SMOOTH_DEGREE).next_order(t);
+    let without = next_order(values);
+    let changes: Vec<f64> = (1..=SMOOTH_DEGREE)
+        .map(|k| {
+            let moved: Vec<f64> = (0..=n)
+                .map(|j| values[j] + size * ((j * k) as f64 * PI / n as f64).cos())
+                .collect();
+            next_order(&moved) - without
+        })
+        .collect();
+    blue_norm2(&changes)
+}
+
 /// The inverse Laplace transform of `F` at `energy`, from `ln F` at a few temperatures near
 /// the one of steepest descent. The search for it starts at `start`, a value of `beta`.
 ///
@@ -264,13 +288,14 @@ pub fn inverse_laplace_at(
         let [next_order, higher] = [SMOOTH_DEGREE, SMOOTH_DEGREE + 1]
             .map(|degree| Interpolant::new(centre, energy, &values, degree))
             .map(|smooth| smooth.next_order(minimum));
+        let scatter = 2.0 * next_order_scatter(centre, energy, &values, minimum);
         let samples_error = found.iter().map(|one| one.error).fold(0.0, f64::max);
         return Ok(AtEnergy {
             log: leading + next_order.min(0.0),
             error: change + samples_error,
             beta: fine.beta(minimum),
             next_order,
-            next_order_error: (higher - next_order).abs(),
+            next_order_error: (higher - next_order).abs() + scatter,
             samples,
         });
     }
@@ -338,6 +363,33 @@ mod tests {
         assert!((got.next_order * 72.0 + 1.0).abs() < 1e-3);
         assert!((got.log - exact).abs() < 5e-4);
         assert!(got.error >= 1e-4);
+    }
+
+    /// The next order takes a fourth derivative, so errors of the samples that jump from one
+    /// temperature to the next change it far more than the result without it.
+    #[test]
+    fn the_error_of_the_next_order_covers_samples_that_jump() {
+        let transform = |jump: f64, seed: u64| {
+            let mut state = seed;
+            inverse_laplace_at(2.0, 1.0, &mut |beta| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let uniform = (state >> 11) as f64 / (1_u64 << 53) as f64;
+                Ok(ThermalLog {
+                    log: -6.0 * beta.ln() + jump * (2.0 * uniform - 1.0),
+                    error: 0.0,
+                })
+            })
+            .unwrap()
+        };
+        let clean = transform(0.0, 1);
+        assert!(clean.next_order_error < 1e-4, "{clean:?}");
+        let covered = (1..=200)
+            .map(|seed| transform(1e-5, seed))
+            .filter(|got| (got.next_order - clean.next_order).abs() <= got.next_order_error)
+            .count();
+        assert!(covered >= 180, "{covered} of 200");
     }
 
     /// The first step from the left is too long, because `W` is steeper on the right.

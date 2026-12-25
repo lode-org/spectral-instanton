@@ -247,7 +247,7 @@ impl Pes for EngineSide<'_> {
             energy.push(value - self.zero);
             gradient.extend(slope);
             if deriv >= 2 {
-                hessian.extend(engine.central_hessian(x, FOUR_CALL_STEP_BOHR)?);
+                hessian.extend(engine.checked_hessian(x, FOUR_CALL_STEP_BOHR)?);
             }
         }
         Ok(PesDeriv {
@@ -269,7 +269,7 @@ impl State {
     fn of_engine(engine: &RefCell<EngineGate>, x: &[f64]) -> Result<Self, SiError> {
         let mut engine = engine.borrow_mut();
         let (energy, gradient) = engine.one(x)?;
-        let hessian = engine.central_hessian(x, FOUR_CALL_STEP_BOHR)?;
+        let hessian = engine.checked_hessian(x, FOUR_CALL_STEP_BOHR)?;
         Ok(Self {
             energy,
             gradient,
@@ -387,7 +387,7 @@ impl Engines {
             Some(Well {
                 energy: report.value - self.zero,
                 hessian: engine
-                    .central_hessian(&coordinates, FOUR_CALL_STEP_BOHR)
+                    .checked_hessian(&coordinates, FOUR_CALL_STEP_BOHR)
                     .ok()?,
                 coordinates,
             })
@@ -1451,6 +1451,34 @@ mod tests {
         let channels = molecule.channels().unwrap();
         let levels = channels[0].lowest_levels(&mut Cost::default());
         assert_eq!(levels, [None, None]);
+    }
+
+    /// One displaced gradient in about a hundred is that of another electronic state.
+    #[test]
+    fn a_path_survives_an_engine_that_changes_its_state_now_and_then() {
+        let smooth = pyramid([LIGHT; 3], true).thermal_row(400.0, 1e-4);
+        let mut molecule = pyramid([LIGHT; 3], true);
+        let changed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&changed);
+        let (mut calls, mut last) = (0_usize, vec![0.0_f64; 12]);
+        let jumping: EngineEval = Box::new(move |x: &[f64]| {
+            let (energy, mut gradient) = springs(x, true);
+            let displaced = x.iter().zip(&last).all(|(a, b)| (a - b).abs() < 0.011);
+            last.copy_from_slice(x);
+            calls += 1;
+            if displaced && calls % 97 == 0 {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                gradient[3] += 0.2;
+                gradient[0] -= 0.2;
+            }
+            Ok((energy, gradient))
+        });
+        let engines = molecule.engines.as_mut().unwrap();
+        engines.states[1] = RefCell::new(RgpotGate::new(jumping));
+        let row = molecule.thermal_row(400.0, 1e-4);
+        assert!(changed.load(std::sync::atomic::Ordering::Relaxed) > 5);
+        let (jumped, smooth) = (row.ln_rate.unwrap(), smooth.ln_rate.unwrap());
+        assert!((jumped - smooth).abs() < 1e-5, "{jumped} {smooth}");
     }
 
     #[test]

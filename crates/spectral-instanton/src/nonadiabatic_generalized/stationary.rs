@@ -19,7 +19,7 @@ use super::branch::{Bounds, Branch};
 use super::closed_ring::{NewtonStep, Reduction, Ring};
 use super::half_ring::Mesh;
 use super::model::Reduced;
-use super::Refusal;
+use super::{Refusal, PI};
 
 /// Longest step of `sigma`.
 const LONGEST_STEP: f64 = 0.1;
@@ -62,6 +62,7 @@ const FIRST_SHIFT: f64 = 10.0;
 const LARGEST_SHIFT: f64 = 1e9;
 
 /// Discretised two-state problem in reduced units.
+#[derive(Clone)]
 pub(super) struct Problem<'a> {
     pub(super) system: Reduced<'a>,
     pub(super) mesh: Mesh,
@@ -138,6 +139,43 @@ impl Problem<'_> {
             larger *= 10.0;
         }
         Err(Refusal::NoAmplitude)
+    }
+
+    /// Whether the path of `point` is mostly on different diabatic states in its reactant
+    /// and in its product half.
+    ///
+    /// A fluctuation inside one well can also have a maximum of the action in the imaginary
+    /// time, and at low temperature its action can lie far below that of the reaction, so
+    /// neither tells the two apart.
+    pub(super) fn crosses(&self, point: &Stationary) -> Result<bool, Refusal> {
+        self.ring_evaluations.set(self.ring_evaluations.get() + 1);
+        let [reactant, product] =
+            point
+                .ring
+                .occupations(&self.system, &self.mesh, &point.branch)?;
+        Ok((reactant > 0.5) != (product > 0.5))
+    }
+
+    /// Exponent `2 pi Delta^2 / (hbar v |F_0 - F_1|)` of the Landau--Zener probability to stay
+    /// on the diabatic state, the larger one of the two flux vertices.
+    ///
+    /// The speed `v` is that of the path, together with the thermal one. At high temperature
+    /// the path is at rest, and the average of `1 / v` over the thermal flux is
+    /// `sqrt(pi / 2)` in reduced units.
+    pub(super) fn hop_exponent(&self, path: &[f64]) -> f64 {
+        let nodes = path.len();
+        let degree = nodes / (4 * self.mesh.elements);
+        // One element of the reactant and one of the product panels lie next to the vertex.
+        let time = 0.5 / self.mesh.elements as f64;
+        let at = |v: usize| {
+            let vertex = v * nodes / 4;
+            let distance =
+                path[(vertex + degree) % nodes] - path[(vertex + nodes - degree) % nodes];
+            let speed = (distance / time).hypot((2.0 / PI).sqrt());
+            let [reactant, product] = self.system.states(path[vertex]);
+            2.0 * PI * self.system.coupling.powi(2) / (speed * (reactant[1] - product[1]).abs())
+        };
+        at(0).max(at(2))
     }
 
     /// Straight lines between the vertices.

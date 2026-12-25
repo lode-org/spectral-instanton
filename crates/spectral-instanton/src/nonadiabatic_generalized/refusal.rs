@@ -24,6 +24,18 @@ pub enum GeneralizedNaRefusal {
         share: f64,
         x_alpha: f64,
     },
+    /// The quantum fluctuations of the path reach places where the diabatic potentials are
+    /// not harmonic, and the rate would change by about the fraction `change`. The largest
+    /// part comes from the potential around `x`.
+    Anharmonic { change: f64, place: Place, x: f64 },
+    /// The action is stationary at the fraction `path` of the imaginary time, but with the
+    /// fluctuations `c(0)` has its minimum at `minimum`, and the rate is too large. It would
+    /// change by about the fraction `change`, which is negative.
+    ImaginaryTime {
+        change: f64,
+        path: f64,
+        minimum: f64,
+    },
     /// The contributions of the branches cancel.
     Cancelled { x_alpha: f64 },
     /// The rate still changes by the fraction `change` when the elements of a panel are
@@ -56,6 +68,23 @@ impl fmt::Display for GeneralizedNaRefusal {
                     100.0 * share
                 )
             }
+            Self::Anharmonic { change, place, x } => write!(
+                f,
+                "{place} is not harmonic over the quantum fluctuations of the path around x = {x:.6e}, \
+                 which changes the rate by about {:+.0} %",
+                100.0 * change
+            ),
+            Self::ImaginaryTime {
+                change,
+                path,
+                minimum,
+            } => write!(
+                f,
+                "the path is stationary at {path:.2} of the imaginary time, but with its quantum \
+                 fluctuations c(0) is smallest at {minimum:.2}, which changes the rate by about \
+                 {:+.0} %",
+                100.0 * change
+            ),
             Self::Cancelled { x_alpha } => write!(
                 f,
                 "the contributions of the branches cancel at x_alpha = {x_alpha:.6e}"
@@ -89,6 +118,24 @@ impl From<GeneralizedNaRefusal> for SiError {
             GeneralizedNaRefusal::Invalid(error) => error,
             other => Self::runtime(other.to_string()),
         }
+    }
+}
+
+/// Part of the potentials along a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    ReactantWell,
+    ProductWell,
+    Barrier,
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ReactantWell => "the reactant well",
+            Self::ProductWell => "the product well",
+            Self::Barrier => "the barrier",
+        })
     }
 }
 
@@ -136,7 +183,9 @@ impl From<SpdRefusal> for Refusal {
 /// Why a path has no rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoRate {
-    /// The action has no maximum in the imaginary time.
+    /// The action has no maximum in the imaginary time, or with the fluctuations the
+    /// correlation function of the path grows in real time or falls much more slowly than
+    /// that of the others.
     NoMaximum,
     /// The path stays on one diabatic state, and the projection on the other well holds
     /// it on the dividing surface. Its time integral vanishes.
@@ -145,4 +194,8 @@ pub enum NoRate {
     /// amplitude visits the other state. The action has no maximum in the imaginary
     /// time, and the time integral is not zero.
     Held,
+    /// Both halves of the path are mostly on the same diabatic state. It is a fluctuation
+    /// inside one well that a flux operator or a projection takes to the other state for a
+    /// moment, and its part of the rate is unknown.
+    OneWell,
 }

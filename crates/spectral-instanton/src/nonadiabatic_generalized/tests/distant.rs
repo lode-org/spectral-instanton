@@ -75,6 +75,27 @@ fn a_cold_exothermic_reaction_has_its_golden_rule() {
     }
 }
 
+/// At the crossing the part of one pair of flux operators grows in real time and has 40 % of
+/// `c(0)`. One Gaussian for the sum hid this, and the rate was 2.9 to 4.8 times the golden
+/// rule.
+#[test]
+fn a_part_that_grows_in_time_does_not_hide_in_the_sum() {
+    for (bias, beta) in [(-1.2, 40.0), (1.2, 40.0), (-1.2, 100.0)] {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0: 2.0,
+            bias,
+        };
+        let found = solve(&model, beta, 1e-3).unwrap();
+        let expected = biased_golden_rule_rate_zr(&model, beta, 1e-3);
+        let what = format!("bias = {bias}, beta = {beta}");
+        assert_close(found.rate_zr / expected, 1.0, 0.01, &what);
+        assert!(found.position_error.is_some(), "{what}");
+    }
+}
+
 /// Fluctuations inside the product well are 1e21 times the rate here.
 #[test]
 fn a_path_inside_one_well_has_no_part_in_the_rate() {

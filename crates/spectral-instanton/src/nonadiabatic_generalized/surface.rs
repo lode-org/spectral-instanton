@@ -48,6 +48,18 @@ const LEAST_SHIFT: f64 = std::f64::consts::LN_10;
 /// bonds with an exponent below this limit it was 0.82 to 1.06 times the exact one.
 pub const LARGEST_HOP_EXPONENT: f64 = 0.2;
 
+/// Largest next order of the integral over real time by the different widths of the
+/// branches, relative to the rate.
+///
+/// This is the limit of [`LARGEST_EXPANSION_CHANGE`](super::LARGEST_EXPANSION_CHANGE) for
+/// the other parts of the next order. The spread is at most 0.07 for bonds with one branch
+/// that is flat in time. For biased wells where the rate was 1.9 to 4.9 times the golden rule
+/// it is 0.37 to 4.4.
+const LARGEST_TIME_SPREAD: f64 = 0.2;
+
+/// Relative difference of the widths of two branches on the same path, by rounding.
+const SAME_WIDTH: f64 = 1e-6;
+
 /// Factor from the coupling to one where the rate is of second order in it.
 const WEAKER: f64 = 1e-3;
 
@@ -128,16 +140,39 @@ impl Surface {
     /// The value and the second derivative of this sum at `t = 0` are exact. A Gaussian for
     /// every branch has them too, but the one of a branch becomes infinitely wide where its
     /// own second derivative goes through zero, and the rate had a narrow peak there.
+    ///
+    /// The sum is no Gaussian when the second derivatives are too different. The paths whose
+    /// part falls most slowly or grows then have no known rate, one pair of flux operators
+    /// after the other, until the rest is one.
     fn integrate_time(&mut self) {
-        let curvature = self.sum(|p| p.flux * p.curvature) / self.sum(|p| p.flux);
-        for path in self.paths.iter_mut().filter(|p| p.rate.is_ok()) {
-            path.rate = if curvature < 0.0 {
-                let average = path.flux + path.response / curvature;
-                Ok(average * (2.0 * PI / -curvature).sqrt())
-            } else {
-                Err(NoRate::NoMaximum)
-            };
+        while self.known().next().is_some() {
+            let width = -self.sum(|p| p.flux * p.curvature) / self.sum(|p| p.flux);
+            if width > 0.0 && self.time_spread(width) <= LARGEST_TIME_SPREAD {
+                let integral = (2.0 * PI / width).sqrt();
+                for path in self.paths.iter_mut().filter(|p| p.rate.is_ok()) {
+                    path.rate = Ok((path.flux - path.response / width) * integral);
+                }
+                return;
+            }
+            let slowest = self.known().map(|p| p.curvature);
+            let slowest = slowest.fold(f64::NEG_INFINITY, f64::max);
+            let limit = slowest - SAME_WIDTH * slowest.abs();
+            for path in self.paths.iter_mut().filter(|p| p.rate.is_ok()) {
+                if path.curvature >= limit {
+                    path.rate = Err(NoRate::NoMaximum);
+                }
+            }
         }
+    }
+
+    /// Next order of the integral of the paths with a rate over real time by the spread of
+    /// their second derivatives `k` about the mean `K = width`.
+    ///
+    /// The integral of `exp(-k t^2 / 2)` is that of `exp(-K t^2 / 2)` times
+    /// `1 - (k - K) / (2 K) + 3 (k - K)^2 / (8 K^2)`, and the mean of the second term is zero.
+    fn time_spread(&self, width: f64) -> f64 {
+        let square = |p: &Contribution| p.flux.abs() * (p.curvature / width + 1.0).powi(2);
+        0.375 * self.sum(square) / self.sum(|p| p.flux).abs()
     }
 
     /// The paths that change the state.

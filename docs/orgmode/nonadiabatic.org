@@ -134,6 +134,12 @@ k Z_R = \left( \frac{2\pi\hbar}{-\overline{S''}} \right)^{1/2} \sum_b c_b(0) , \
 \]
 This form keeps the value and the second derivative of the sum at $t = 0$. The reference has a Gaussian for every term instead, with the width of its own $S''_b$. The two agree where the terms have a similar width: for Table I of the reference the difference is at most 0.11 %. Close to the crossover they do not. $S''_b$ of a term with two nuclear fluxes goes through zero there, and its own Gaussian becomes infinitely wide although its $c_b(0)$ hardly changes. The rate then has a peak that is a few kelvin wide.
 
+The sum is no Gaussian either when the widths are too different. With $w = -\overline{S''}$ and $w_b = -S''_b$ the next order of the integral by the spread of the widths is
+\[
+\frac{3}{8} \, \frac{\sum_b \lvert c_b(0) \rvert \, (w_b - w)^2}{w^2 \, \lvert \sum_b c_b(0) \rvert} .
+\]
+Where it is above 20 %, the terms with the smallest $w_b$, which fall most slowly or grow in real time, are left out until the rest is below. They count as paths without a known rate, so that a distant surface is taken or the row is refused, as below. For biased wells at $x_0 = 2$ with a bias of 1.2 and $\beta = 100$ one pair of nuclear fluxes at the crossing grows in real time with 54 % of $c(0)$. One Gaussian for all terms gave 4.8 times the golden rule there, and the distant surface gives 0.999 times. A small spread does not prove a good rate: at $x_0 = 2.5$ with a bias of 2.4 it is 8 to 9 % between $\beta = 16$ and 36, and the rate is 1.4 to 1.5 times the golden rule.
+
 The vertices of the projections and of an electronic flux move only inside their bounds, and the Gaussian integral over the fluctuations in $c(0)$ and in $S''$ ends there. All other nodes are integrated in closed form. A nested quadrature covers the bounded vertices, of which there are at most four.
 
 Two nuclear flux operators on one state also have a path that never leaves this state. The projection on the other well holds it on the dividing surface. Its time integral vanishes, so it counts in $c(0)$ and has no rate. At weak coupling this path is the largest part of $c(0)$ when the surface is close to the crossing of the states, which moves the best surface away from the crossing.
@@ -242,7 +248,7 @@ The table has the ratio to the exact rate with all energies for the model of the
 
 At $\beta = 3$ the rate is 9 % above the exact rate at $\Delta = 0.25$, and 14 % at 1 and 1.5.
 
-Close to the crossover temperature the error is larger. With wells at $x_0 = 1.8$ and $\Delta = 10^{-4}$ the ratio is 0.83 at $\beta = 5$, with the distant surface, 1.03 at 5.25 and 0.93 at 5.5. The rate jumps where the surface changes. The largest ratio that was found is 1.28, for a surface near the crossing with an =action_margin= between 1.8 and 3. The [[file:any-coupling-command.org][page of the command]] has a table for other distances of the wells.
+Close to the crossover temperature the error is larger. With wells at $x_0 = 1.8$ and $\Delta = 10^{-4}$ the ratio is 0.83 at $\beta = 5$, with the distant surface, 1.03 at 5.25 and 0.93 at 5.5. The rate jumps where the surface changes. The largest ratio that was found without a bias is 1.28, for a surface near the crossing with an =action_margin= between 1.8 and 3. The [[file:any-coupling-command.org][page of the command]] has a table for other distances of the wells.
 
 At low temperature the rate is too small. The integral over the time between the flux operators is taken for a Gaussian, and the correlation function falls more slowly. At $\beta = 8$ and weak coupling the rate is 0.83 times the exact one for this reason. =energy_ratio= falls below 2 to 3 where this begins. The [[file:any-coupling-command.org][page of the command]] has the rates down to $\beta = 12$.
 

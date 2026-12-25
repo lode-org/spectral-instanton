@@ -9167,6 +9167,25 @@ fn residual_rung_holds(shift: f64, target: f64, slope_raise: bool) -> bool {
     shift <= target && !slope_raise
 }
 
+/// The path displacement at which the branch reaches `dlam`, for an arclength
+/// step `h` along `tangent` that ended beyond it.
+///
+/// `chord` and `chord_lam > dlam` lead from the branch point to the end of the
+/// step. The branch in between is the parabola through both points that leaves
+/// the first along `tangent`. The result lies less than `h` along `tangent`.
+fn overshot_jump(tangent: &Tangent, h: f64, chord: &[f64], chord_lam: f64, dlam: f64) -> Vec<f64> {
+    // λ(u) = slope u + bend u² at the fraction u of the step.
+    let slope = h * tangent.lam;
+    let bend = chord_lam - slope;
+    let u = 2.0 * dlam / (slope + (slope * slope + 4.0 * bend * dlam).sqrt());
+    tangent
+        .q
+        .iter()
+        .zip(chord)
+        .map(|(t, c)| u * (h * t + u * (c - h * t)))
+        .collect()
+}
+
 fn march_to<P: Pes>(
     machine: &mut Machine<'_, '_, '_, P>,
     mut point: Point,
@@ -9326,8 +9345,24 @@ fn march_to<P: Pes>(
                 // curved branch the corrected β can lie beyond the target
                 // although the predicted one does not. The target then lies
                 // between the last branch point and this one, and the step is
-                // retaken as the terminal jump from the last branch point.
+                // retaken as the terminal jump from the last branch point,
+                // aimed by both. Along the old tangent the jump would be
+                // longer than the step that has just gone too far, and the
+                // corrector can fall from it to the constant path at the
+                // saddle, which solves the same equations at every β.
                 if !terminal && !by_energy && tangent.lam > 0.0 && c.point.lam > lam_target {
+                    let k = point.k_count;
+                    let mut chord = machine.weighted(&c.point.coeff, k);
+                    for (far, near) in chord.iter_mut().zip(machine.weighted(&point.coeff, k)) {
+                        *far -= near;
+                    }
+                    let dlam = lam_target - point.lam;
+                    let dq = overshot_jump(&tangent, step, &chord, c.point.lam - point.lam, dlam);
+                    let norm = machine.correction_norm(&dq, dlam, k);
+                    tangent = Tangent {
+                        q: dq.iter().map(|v| v / norm).collect(),
+                        lam: dlam / norm,
+                    };
                     overshot = true;
                     break None;
                 }
@@ -23277,6 +23312,128 @@ pub(crate) mod tests {
         );
         assert!(orbit.rejected >= 1);
         assert!(orbit.forces < 4424, "forces {}", orbit.forces);
+        Ok(())
+    }
+
+    /// On a branch that is a parabola the jump is exact, from a point on the
+    /// way and from the crossover side where `λ` hardly changes at first.
+    #[test]
+    fn an_overshot_jump_lands_on_a_parabolic_branch() {
+        // q(s) = s, λ(s) = s² from s = a, in the tangent frame at a.
+        for a in [1e-3_f64, 0.3, 2.0] {
+            let norm = (1.0 + 4.0 * a * a).sqrt();
+            let tangent = Tangent {
+                q: vec![1.0 / norm],
+                lam: 2.0 * a / norm,
+            };
+            let chord = 0.7;
+            let chord_lam = 2.0 * a * chord + chord * chord;
+            // The step whose end has this q along the tangent's q.
+            let h = chord * norm;
+            for part in [0.05, 0.5, 0.95] {
+                let s = part * chord;
+                let jump = overshot_jump(&tangent, h, &[chord], chord_lam, 2.0 * a * s + s * s);
+                assert!((jump[0] - s).abs() < 1e-14, "a {a} s {s} jump {}", jump[0]);
+            }
+        }
+    }
+
+    /// `V(x) = V₀ exp(−u² − 0.45 u⁴)`, `u = x/a`, in units with `V₀ = m = 1`.
+    /// The top is a parabola up to `0.05 u⁴`, so β stays near the crossover
+    /// while the orbit grows and then rises within one arclength step.
+    struct NearParabola {
+        width: f64,
+    }
+
+    impl NearParabola {
+        /// `V` and its first four derivatives.
+        fn jet(&self, x: f64) -> [f64; 5] {
+            let u = x / self.width;
+            let value = (-u * u - 0.45 * u.powi(4)).exp();
+            // Derivatives of the exponent.
+            let one = -2.0 * u - 1.8 * u.powi(3);
+            let two = -2.0 - 5.4 * u * u;
+            let three = -10.8 * u;
+            let four = -10.8;
+            [
+                value,
+                value * one / self.width,
+                value * (one * one + two) / self.width.powi(2),
+                value * (one.powi(3) + 3.0 * one * two + three) / self.width.powi(3),
+                value
+                    * (one.powi(4)
+                        + 6.0 * one * one * two
+                        + 3.0 * two * two
+                        + 4.0 * one * three
+                        + four)
+                    / self.width.powi(4),
+            ]
+        }
+    }
+
+    impl Pes for NearParabola {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            _n_geom: usize,
+            _n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            let jets: Vec<_> = xs.iter().map(|x| self.jet(*x)).collect();
+            crate::pes::PesDeriv {
+                energy: jets.iter().map(|jet| jet[0]).collect(),
+                gradient: (deriv >= 1).then(|| jets.iter().map(|jet| jet[1]).collect()),
+                hessian: None,
+            }
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let jet = self.jet(x[0]);
+            let v = v[0];
+            Ok(crate::pes::DirectionalProduct {
+                value: vec![jet[2] * v],
+                cubic: vec![jet[3] * v * v],
+                quartic: vec![jet[4] * v * v * v],
+                ops: 40,
+                scale: jet[2..].iter().fold(0.0, |most, term| term.abs().max(most)),
+            })
+        }
+    }
+
+    /// The jump that replaces an overshooting step was longer than that step
+    /// and ended on the constant path, whose index is 2 or 3: four rates of
+    /// this barrier were refused. The references are quadratures of the
+    /// periodic orbit.
+    #[test]
+    fn an_overshot_step_does_not_fall_back_to_the_saddle() -> Result<(), SiError> {
+        for (opacity, ratio, exact) in [
+            (6.0, 1.3, 2.920_534_584),
+            (6.0, 1.4, 3.265_479_128),
+            (6.0, 2.5, 8.598_658_668),
+            (12.0, 1.2, 3.554_662_322),
+        ] {
+            // β_c = opacity in units of 1/V₀, and ω_b² = 2/a² for unit mass.
+            let width = opacity * 2.0_f64.sqrt() / (2.0 * PI);
+            let mut pes = NearParabola { width };
+            let system = ColdSystem {
+                masses: &[1.0],
+                x_ts: &[0.0],
+                e_ts: 1.0,
+                molecule: false,
+                periodic: false,
+            };
+            let rate = cold_ln_kappa(&mut pes, &system, ratio * opacity)?;
+            let error = (rate.log_kappa - exact).abs();
+            assert!(
+                error < 1e-4,
+                "opacity {opacity} ratio {ratio}: {} against {exact}",
+                rate.log_kappa
+            );
+        }
         Ok(())
     }
 

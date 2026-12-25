@@ -24,7 +24,9 @@
 //! integrated `κ` multiplies the same transition-state rate, with the same
 //! symmetry number, as the Gaussian one. Nothing is multiplied by `σ`. The
 //! symmetry number is not an input: it comes from the atoms that the turn
-//! exchanges, and each exchange is tested on the surface.
+//! exchanges, and each exchange is tested on the surface. The mirror image of
+//! a chiral saddle lies in the same period, so a factor of two for it is in
+//! the integral already.
 //!
 //! **Limits.** A stiff turn has a narrow integrand, `∫ = ∫_G`, and the
 //! Gaussian rate comes back. A free turn has a constant integrand and gives

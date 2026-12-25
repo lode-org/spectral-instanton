@@ -6,12 +6,15 @@
 //! has a nuclear part, the flux of state 0 at `x = x_alpha` and of state 1 at
 //! `x = -x_alpha`, and an electronic part, the transitions inside
 //! `[-x_alpha, x_alpha]`. Two flux operators and the projections on reactants and
-//! products give 36 branches. Each contributes
+//! products give 36 branches, and the rate is
 //! ```text
 //! k Z_R = sqrt(2 pi hbar / -S'') c(0),
 //! ```
-//! where the action `S` of its stationary path has a maximum in the imaginary time
-//! `tau` between the flux operators. The position `x_alpha` is that with the smallest sum
+//! where `c(0)` is the sum over the branches. The action `S` of the stationary path of a
+//! branch has a maximum in the imaginary time `tau` between the flux operators, and `S''` is
+//! the mean over the branches with the weight of their `c(0)`. The reference has the `S''` of
+//! each branch in its own part of the rate. That part diverges where one `S''` goes through
+//! zero, which happens close to the crossover temperature. The position `x_alpha` is that with the smallest sum
 //! of `c(0)`, with a small cost for the distance from the crossing of the states.
 //!
 //! The ring has four panels between the flux operators and the projections, each
@@ -140,12 +143,12 @@ pub const LARGEST_GAP: f64 = 0.01;
 /// path with two nuclear flux operators lies below the path at rest on the barrier. The
 /// expansion around a path that is closer also counts paths on the other side of the top.
 /// The number stands for the accuracy that is accepted: the rate of the reference model is
-/// 14 to 17 % too large at this depth. Close to the crossover it can be 45 % too large with
+/// 14 to 17 % too large at this depth. Close to the crossover it can be larger with
 /// other models, and the search takes another surface there, see [`NEAR_CROSSOVER`].
 pub const LEAST_DEPTH: f64 = 1.6;
 
 /// [`GeneralizedNaRate::action_margin`] below which the search takes a distant dividing
-/// surface, if one holds. Above it, the largest surplus that was found is 25 %.
+/// surface, if one holds. Above it, the largest surplus that was found is 28 %.
 pub const NEAR_CROSSOVER: f64 = 1.8;
 
 /// Largest relative change of the rate at a distant surface by the orders of the coupling

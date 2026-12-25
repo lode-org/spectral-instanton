@@ -9,38 +9,38 @@ There are three models: a double well, a double well with a bias, and a bond tha
 The theory goes from the golden rule at weak coupling to the Born--Oppenheimer limit at strong coupling. For the shipped example the rate is within 14 % of the exact one from a coupling of $10^{-4}$ to 6. It needs three things:
 
 - *A barrier.* The coupling lowers the barrier of the lower adiabatic surface. When hardly any is left, the row is refused. For the example this happens above a coupling of 6.1.
-- *A temperature clearly below the crossover, or a weak coupling.* At a higher temperature the row is refused, unless the coupling is so weak that the golden rule holds. Just below this limit =action_margin= is less than 3 and the rate is too large, by up to 1.67 times. At $\beta = 3$ the rate of the example is up to 14 % too large, and above a coupling of 1.5 it is refused.
+- *A temperature clearly below the crossover, or a weak coupling.* At a higher temperature the row is refused, unless the coupling is so weak that the golden rule holds. Just below this limit =action_margin= is less than 3 and the rate is too large, by up to 28 %. At $\beta = 3$ the rate of the example is up to 14 % too large, and above a coupling of 1.5 it is refused.
 - *A temperature that is not too low.* The rate becomes too small, see the section on low temperature. The row has a =warning= when the energy of the path is less than 1.8 times the zero-point energy of the reactant. When the wells are not harmonic any more, or the path is at the wrong imaginary time, the row is refused.
 
-Close to the crossover the maximum of the action in the imaginary time is flat for the paths with two nuclear fluxes, and the integral over time is too large. When =action_margin= would be less than 1.8, the solver takes a distant dividing surface if one holds, see the next section. It has no such paths. At a stronger coupling the surface near the crossing stays. The rate is not continuous in the temperature where the surface changes: the rate of the near surface is then still too large, and at small $x_0$ that of the distant one is too small. Between temperatures $0.25$ apart in $\beta$ the ratio to the exact rate rises by 11 to 59 % there. These are the ratios at a coupling of $10^{-4}$, with the distant surface in the first column of ratios and the near one after it:
+Close to the crossover the maximum of the action in the imaginary time is flat for the paths with two nuclear fluxes, and the integral over time is too large. When =action_margin= would be less than 1.8, the solver takes a distant dividing surface if one holds, see the next section. It has no such paths. At a stronger coupling the surface near the crossing stays. The rate is not continuous in the temperature where the surface changes: the rate of the near surface is then still too large, and at small $x_0$ that of the distant one is too small. Between temperatures $0.25$ apart in $\beta$ the ratio to the exact rate rises by 8 to 27 % there. These are the ratios at a coupling of $10^{-4}$, with the distant surface in the first column of ratios and the near one after it:
 
 | $x_0$ | Last $\beta$ | Ratio there | Ratio at $\beta + 0.25$ | Ratio at $\beta + 0.5$ |
 |-------+--------------+-------------+-------------------------+------------------------|
-|   1.6 |         5.75 |        0.79 |                    1.25 |                   1.01 |
-|   1.8 |            5 |        0.83 |                    1.10 |                   1.01 |
-|     2 |          4.5 |        0.87 |                    1.27 |                   1.00 |
-| 2.345 |            4 |        0.93 |                    1.06 |                   0.97 |
-|     3 |         3.25 |        0.98 |                    1.09 |                   1.02 |
-|   3.5 |         2.75 |        1.00 |                    1.14 |                   1.04 |
+|   1.6 |         5.75 |        0.79 |                    1.01 |                   0.92 |
+|   1.8 |            5 |        0.83 |                    1.03 |                   0.93 |
+|     2 |          4.5 |        0.87 |                    1.04 |                   0.94 |
+| 2.345 |            4 |        0.93 |                    1.03 |                   0.92 |
+|     3 |         3.25 |        0.98 |                    1.06 |                   1.01 |
+|   3.5 |         2.75 |        1.00 |                    1.12 |                   1.02 |
 
-The table misses narrow peaks just below the change. The largest ratio is 1.40 for $x_0 = 1.6$ at $\beta = 5.83$, and at a coupling of 100 cm^{-1} it is 1.67 for the SH bond below at 320 K and 1.47 for SD at 268 K. The SH peak is about 3 K wide.
+The step is larger between temperatures that are closer. For $x_0 = 1.6$ the ratio is 0.79 at $\beta = 5.75$ and 1.17 at 5.77. At a coupling of 100 cm^{-1} it is 0.86 at 324 K and 1.13 at 323 K for the SH bond below, and 1.00 at 271 K and 1.27 at 270 K for SD.
 
 =mesh_error= shows neither this nor the error at low temperature, so read =ratio_to_exact= too.
 
 ** Weak coupling and the distant surface
-At weak coupling a surface far from the crossing gives the golden rule, and the rate there does not depend on the position. The solver looks for such a surface when the paths near the crossing have no reliable rate, which happens for a strongly biased reaction and close to the crossover. The row then has =position_error=. The surface is used only while the coupling is weak enough for the golden rule. The [[file:nonadiabatic.org][page of the solver]] has the conditions. In 860 rows of double wells and of the SH and SD bonds where they hold, the rate was 0.79 to 1.15 times the exact one.
+At weak coupling a surface far from the crossing gives the golden rule, and the rate there does not depend on the position. The solver looks for such a surface when the paths near the crossing have no reliable rate, which happens for a strongly biased reaction and close to the crossover. The row then has =position_error=. The surface is used only while the coupling is weak enough for the golden rule. The [[file:nonadiabatic.org][page of the solver]] has the conditions. In 825 rows of double wells and of the SH and SD bonds where they hold, the rate was 0.79 to 1.15 times the exact one.
 
 For the double well without a bias at a coupling of $10^{-4}$ these are the ratios to the exact rate:
 
 | $x_0$ | $\beta = 1$ | $\beta = 1.5$ | $\beta = 2$ | $\beta = 3$ | $\beta = 4$ | $\beta = 5$ | $\beta = 6$ | $\beta = 8$ |
 |-------+-------------+---------------+-------------+-------------+-------------+-------------+-------------+-------------|
-|   1.6 |     refused |       refused |        0.95 |        0.90 |        0.85 |        0.81 |        1.25 |        0.79 |
-|   1.8 |     refused |          0.99 |        0.97 |        0.93 |        0.87 |        0.83 |        0.86 |        0.78 |
-|     2 |        1.00 |          0.99 |        0.98 |        0.95 |        0.90 |        1.00 |        0.82 |        0.78 |
-| 2.345 |        0.99 |          1.00 |        0.99 |        0.98 |        0.93 |        0.90 |        0.84 |        0.79 |
-|     3 |        1.00 |          0.99 |        1.00 |        0.99 |        0.99 |        0.94 |        0.89 |        0.80 |
-|   3.5 |        1.00 |          1.00 |        1.00 |        1.14 |        0.99 |        0.97 |        0.92 |        0.81 |
-|     4 |        1.09 |          1.04 |        1.02 |        1.00 |        1.00 |        0.98 |        0.95 |        0.83 |
+|   1.6 |     refused |       refused |        0.95 |        0.90 |        0.85 |        0.81 |        1.01 |        0.79 |
+|   1.8 |     refused |          0.99 |        0.97 |        0.93 |        0.87 |        0.83 |        0.85 |        0.78 |
+|     2 |        1.00 |          0.99 |        0.98 |        0.95 |        0.90 |        0.94 |        0.82 |        0.78 |
+| 2.345 |        0.99 |          1.00 |        0.99 |        0.98 |        0.93 |        0.89 |        0.84 |        0.79 |
+|     3 |        1.00 |          0.99 |        1.00 |        0.99 |        0.98 |        0.94 |        0.88 |        0.80 |
+|   3.5 |        1.00 |          1.00 |        1.00 |        1.12 |        0.99 |        0.97 |        0.92 |        0.81 |
+|     4 |        1.09 |          1.04 |        1.02 |        1.00 |        0.99 |        0.98 |        0.95 |        0.83 |
 
 ** Low temperature
 These are the ratios to the exact rate for the example. The last column is =expansion_change= at a coupling of $10^{-4}$.

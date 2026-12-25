@@ -27,7 +27,7 @@ use crate::workflow::{
 
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabatic surface; \
-    close to the crossover temperature the rate is up to 70 % too large, and at low \
+    close to the crossover temperature the rate is up to 30 % too large, and at low \
     temperature it is too small, so compare it with the exact rate, or with the golden rule at \
     weak coupling for a biased model";
 

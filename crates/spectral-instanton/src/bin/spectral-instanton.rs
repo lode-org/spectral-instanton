@@ -44,7 +44,7 @@ enum Command {
     /// the wrong imaginary time. A biased double well has no exact rate beside it, only its
     /// golden rule, and is often refused at medium and strong coupling.
     ///
-    /// The rate is up to 70 % too large just below the temperature at which it is refused as
+    /// The rate is up to 30 % too large just below the temperature at which it is refused as
     /// too close to the crossover. It is too small at low temperature, and a row has a
     /// warning when the energy of the path is below 1.8 times the zero-point energy of the
     /// reactant. The reported mesh error does not show this, so compare the rate with the

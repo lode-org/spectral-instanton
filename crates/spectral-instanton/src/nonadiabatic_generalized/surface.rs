@@ -5,7 +5,7 @@ use super::nested::Rules;
 use super::reference_element::Element;
 use super::stationary::{Problem, Stationary};
 use super::{
-    NoRate, Refusal, RefusedBranch, LARGEST_COUPLING_CHANGE, LARGEST_GAP, LEAST_DEPTH,
+    NoRate, PI, Refusal, RefusedBranch, LARGEST_COUPLING_CHANGE, LARGEST_GAP, LEAST_DEPTH,
     NEAR_CROSSOVER,
 };
 use crate::error::SiError;
@@ -77,7 +77,11 @@ pub(super) struct Contribution {
     /// `c(0)` and the rate are `flux` and `rate` times `exp(ln_weight)`.
     pub(super) ln_weight: f64,
     pub(super) flux: f64,
+    /// It is zero until [`Surface::integrate_time`].
     pub(super) rate: Result<f64, NoRate>,
+    /// See [`Fluctuation`](super::prefactor::Fluctuation).
+    response: f64,
+    curvature: f64,
     /// Action below the path at rest on the barrier, for a pair of nuclear flux operators
     /// with a maximum in `tau`. It is infinite for all others.
     pub(super) depth: f64,
@@ -116,6 +120,24 @@ impl Surface {
         };
         let depths = self.paths.iter().filter(relevant).map(|p| p.depth);
         depths.fold(f64::INFINITY, f64::min)
+    }
+
+    /// Integrate the correlation function over real time, with one Gaussian for the sum over
+    /// the paths with a rate.
+    ///
+    /// The value and the second derivative of this sum at `t = 0` are exact. A Gaussian for
+    /// every branch has them too, but the one of a branch becomes infinitely wide where its
+    /// own second derivative goes through zero, and the rate had a narrow peak there.
+    fn integrate_time(&mut self) {
+        let curvature = self.sum(|p| p.flux * p.curvature) / self.sum(|p| p.flux);
+        for path in self.paths.iter_mut().filter(|p| p.rate.is_ok()) {
+            path.rate = if curvature < 0.0 {
+                let average = path.flux + path.response / curvature;
+                Ok(average * (2.0 * PI / -curvature).sqrt())
+            } else {
+                Err(NoRate::NoMaximum)
+            };
+        }
     }
 
     /// The paths that change the state.
@@ -308,6 +330,7 @@ impl<'a> Branches<'a> {
                 Err(reason) => out.refuse_pair(pair, &reason),
             }
         }
+        out.integrate_time();
         let common = self.common_time(&out);
         for pair in without_maximum {
             let own = Branch::of_wells(pair.0);
@@ -418,7 +441,9 @@ impl<'a> Branches<'a> {
                 action: value.action,
                 ln_weight: value.ln_weight + part.ln(),
                 flux: value.flux,
-                rate: rate.and_then(|()| value.rate.ok_or(NoRate::NoMaximum)),
+                rate: rate.map(|()| 0.0),
+                response: value.response,
+                curvature: value.curvature,
                 depth,
                 residual: point.residual,
                 path: (branch == point.branch).then(|| point.ring.path.clone()),

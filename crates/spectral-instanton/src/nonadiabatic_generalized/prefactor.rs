@@ -13,15 +13,13 @@ const SMALLEST_PHASE: f64 = -6.25;
 
 /// Fluctuation integral of a branch around a stationary path.
 ///
-/// `c(0)` and the rate are `flux` and `rate` times `exp(ln_weight)`, in units of
-/// `1/(beta hbar)^2` and `1/(beta hbar)`.
+/// `c(0)` is `flux * exp(ln_weight)` in units of `1/(beta hbar)^2`. In real time `t` the branch
+/// is `(flux - response t^2) exp(ln_weight + curvature t^2 / 2)`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Fluctuation {
     pub(super) action: f64,
     pub(super) ln_weight: f64,
     pub(super) flux: f64,
-    /// `None` when the correlation function does not decay in real time.
-    pub(super) rate: Option<f64>,
     /// Product of the changes of the two flux operators with the imaginary time, with the
     /// sign of `flux`, and the curvature `K - h.C.h`.
     pub(super) response: f64,
@@ -107,10 +105,6 @@ impl Problem<'_> {
             flux: sign * path_average,
             response: sign * response[0] * response[1],
             curvature,
-            rate: (curvature < 0.0).then(|| {
-                let average = path_average + response[0] * response[1] / curvature;
-                sign * average * (2.0 * PI / -curvature).sqrt()
-            }),
         })
     }
 }

@@ -66,6 +66,19 @@ Any potential served by an rgpot engine shared library.
 
 Needs =system.geometry=.
 
+** =kind = "potlibc"=
+A surface of the [[https://github.com/OmniPotentRPC/potlibc][potlibc]] catalogue, by name. Works on Linux, where potlibc runs.
+
+| Key       | Type    | Default  | Meaning                                                                                                          |
+|-----------+---------+----------+------------------------------------------------------------------------------------------------------------------|
+| =surface= | string  | required | The name in the catalogue, for example ="ch52008"=. A name that does not exist is refused with the closest ones. |
+| =library= | path    | none     | =libpotlibc.so=. Without it the system's loader looks for potlibc. See [[file:install.org][installation]].       |
+| =charge=  | integer | =0=      | The total charge of the system. It must be =1= for the H_{3}^{+} surfaces and =0= for all others.                |
+
+Needs =system.geometry= with the atoms of the surface in the order that potlibc publishes. Other atoms, another order or another charge are refused, and the message has the order to use. A surface with a pseudo-atom, or with an atom whose element potlibc does not know, is refused too. The Hessian-vector products are the exact ones of potlibc.
+
+The surface runs in a process of its own. When it stops that process, returns a number that is not finite, or returns zero for the force and for the curvature, the temperature gets a refusal and no rate. See [[file:limitations.org][limitations]] for what these checks do not see.
+
 ** =kind = "gpridge"=
 Gaussian-process curvature over a true energy and force surface. Needs the crate built with =--features gpridge=; otherwise the run is refused with =route-unavailable=.
 

@@ -102,6 +102,7 @@ pub enum PesConfig {
         engine: PathBuf,
         config: PathBuf,
     },
+    Potlibc(crate::potlibc::PotlibcConfig),
     Gpridge {
         capi: PathBuf,
         oracle: Box<OracleConfig>,
@@ -125,6 +126,7 @@ impl PesConfig {
             Self::Proton => "proton",
             Self::Cbe { .. } => "cbe",
             Self::Rgpot { .. } => "rgpot",
+            Self::Potlibc(_) => "potlibc",
             Self::Gpridge { .. } => "gpridge",
         }
     }
@@ -272,6 +274,11 @@ impl WorkflowConfig {
             PesConfig::Rgpot { engine, config } => {
                 resolve_path(base, engine);
                 resolve_path(base, config);
+            }
+            PesConfig::Potlibc(potlibc) => {
+                if let Some(library) = &mut potlibc.library {
+                    resolve_path(base, library);
+                }
             }
             PesConfig::Gpridge { oracle, .. } => resolve_oracle_paths(base, oracle),
         }
@@ -462,6 +469,31 @@ pub fn execute(
                 &mut pes,
                 &mut report,
                 move |gate| engine_stats(gate, &stats),
+            );
+        }
+        PesConfig::Potlibc(potlibc) => {
+            let geometry = require_geometry(geometry.as_ref(), "potlibc")?;
+            let x = &geometry.coordinates_bohr;
+            let (mut pes, surface) = crate::potlibc::potlibc_gate(potlibc, &geometry.symbols, x)?;
+            let energy = pes.one(x)?.0;
+            run_generic_monitored(
+                config,
+                command,
+                geometry,
+                energy,
+                &mut pes,
+                &mut report,
+                move |gate| {
+                    let latched = gate.take_failure();
+                    SurfaceSnapshot {
+                        force_calls: Some(gate.calls()),
+                        failure: surface
+                            .take_failure()
+                            .or(latched)
+                            .map(|error| error.to_string()),
+                        gp: None,
+                    }
+                },
             );
         }
         PesConfig::Gpridge {

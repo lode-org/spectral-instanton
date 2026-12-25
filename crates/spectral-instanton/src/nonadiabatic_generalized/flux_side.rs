@@ -23,14 +23,25 @@ use crate::error::SiError;
 /// Polynomial degree of the elements.
 const DEGREE: usize = 8;
 
-/// Times that show how flat the plateau is, relative to that of the rate.
-const PLATEAU: [f64; 4] = [0.6, 0.8, 1.2, 1.4];
+/// Times that show how flat the plateau is, relative to that of the rate. Before the first
+/// one, particles that cross the surface and come back can still be there: for wells at 5
+/// and `beta = 6` they double the value at 0.6. Bound states that tunnel back and forth
+/// add a slow slope, which only the late times show.
+const PLATEAU: [f64; 7] = [0.8, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2];
 
 /// Largest part of the rate above `e_max`.
 const LARGEST_TAIL: f64 = 1e-6;
 
 /// Largest [`ExactFluxSideRate::rounding_error`]. A rate with a larger one is refused.
 pub const LARGEST_ROUNDING: f64 = 0.01;
+
+/// Largest [`ExactFluxSideRate::plateau_error`]. A rate with a larger one is refused.
+///
+/// With a constant slope, 10/12 of the change up to 2.2 times the time of the rate is
+/// already in the rate, so about a fifth of an accepted rate can be from the slope. For
+/// wells at 4 and `beta = 12` the change is 0.13 at a coupling of 3, 0.35 at 4 and 0.88
+/// at 5.
+pub const LARGEST_DRIFT: f64 = 0.25;
 
 /// Options for [`exact_two_channel_flux_side_rate`]. Lengths are in units of
 /// `sqrt(hbar / (m omega))`, energies in `hbar omega` and times in `1 / omega`.
@@ -40,7 +51,8 @@ pub struct ExactFluxSideOptions {
     /// the crossing and a well.
     pub surface: f64,
     /// Distance between a well and the wall behind it. Particles that come back from the
-    /// wall end the plateau.
+    /// wall end the plateau. Those with the energy of a barrier between wells at `x0` are
+    /// back at about `2 (x0 + wall) / x0`, which has to be later than 2.2 times `time`.
     pub wall: f64,
     /// Largest length of an element of degree 8.
     pub element: f64,
@@ -56,7 +68,7 @@ impl Default for ExactFluxSideOptions {
     fn default() -> Self {
         Self {
             surface: 0.25,
-            wall: 26.0,
+            wall: 52.0,
             element: 2.0,
             e_max: 20.0,
             time: 10.0,
@@ -86,8 +98,8 @@ impl ExactFluxSideOptions {
 pub struct ExactFluxSideRate {
     /// Rate times the reactant partition function.
     pub rate_zr: f64,
-    /// Largest relative change of the rate between 0.6 and 1.4 times
-    /// [`ExactFluxSideOptions::time`].
+    /// Largest relative change of the rate between 0.8 and 2.2 times
+    /// [`ExactFluxSideOptions::time`], at most [`LARGEST_DRIFT`].
     pub plateau_error: f64,
     /// Bound of the relative error of the rate from rounding, at most
     /// [`LARGEST_ROUNDING`].
@@ -187,9 +199,9 @@ impl Grid {
 ///
 /// The default options are for the temperatures of deep tunnelling. The error at weak
 /// coupling, about 0.1 %, is from slow particles that have not left the crossing. At
-/// strong coupling it is the slope from the bound states. A large
-/// [`plateau_error`](ExactFluxSideRate::plateau_error) means that there is no plateau, and
-/// then the value is no rate.
+/// strong coupling it is the slope from the bound states. When the value changes by more
+/// than [`LARGEST_DRIFT`], it depends on the time at which it is read and is no rate. This
+/// is so at strong coupling and low temperature.
 ///
 /// The sum is quadratic in the small flux through the barrier, so a rate far below the
 /// thermal flux is lost in rounding errors. Their bound is certified: every state has its
@@ -201,8 +213,9 @@ impl Grid {
 /// # Errors
 ///
 /// Options outside their range, a cutoff `e_max` that may leave out more than `1e-6` of
-/// the rate, a correlation function that is not positive, and as [`SiError::Runtime`] a
-/// rate whose rounding error may be larger than [`LARGEST_ROUNDING`].
+/// the rate, and as [`SiError::Runtime`] a correlation function that is not positive or
+/// does not settle with time, and a rate whose rounding error may be larger than
+/// [`LARGEST_ROUNDING`].
 pub fn exact_two_channel_flux_side_rate(
     model: &ZarotiadisDoubleHarmonic,
     delta: f64,
@@ -261,7 +274,7 @@ pub fn exact_two_channel_flux_side_rate(
     if !(error <= LARGEST_ROUNDING * rate.abs()) {
         return Err(SiError::runtime(format!(
             "the flux-side rate {:.1e} is below its rounding limit {:.1e}, because rounding \
-             may have changed it by {:.1e}; the scattering rate has no such limit",
+             may have changed it by {:.1e}",
             rate * model.omega,
             error / LARGEST_ROUNDING * model.omega,
             error * model.omega
@@ -273,10 +286,26 @@ pub fn exact_two_channel_flux_side_rate(
             rate * model.omega
         )));
     }
-    let changes = PLATEAU.map(|part| (correlation(part * opts.time).rate / rate - 1.0).abs());
+    let values = PLATEAU.map(|part| correlation(part * opts.time).rate);
+    let lowest = values.into_iter().fold(rate, f64::min);
+    let highest = values.into_iter().fold(rate, f64::max);
+    let plateau_error = (highest - rate).max(rate - lowest) / rate;
+    if !(plateau_error <= LARGEST_DRIFT) {
+        let time = |part: f64| part * opts.time / model.omega;
+        return Err(SiError::runtime(format!(
+            "the flux-side value does not settle with time: it is {:.2e} at the time {:.3}, \
+             and between {:.3} and {:.3} it goes from {:.2e} to {:.2e}",
+            rate * model.omega,
+            time(1.0),
+            time(PLATEAU[0]),
+            time(PLATEAU[PLATEAU.len() - 1]),
+            lowest * model.omega,
+            highest * model.omega
+        )));
+    }
     Ok(ExactFluxSideRate {
         rate_zr: rate * model.omega,
-        plateau_error: changes.into_iter().fold(0.0, f64::max),
+        plateau_error,
         rounding_error: error / rate,
     })
 }

@@ -1,0 +1,1 @@
+`kind = "cbe"` checks the order of the atoms before the solve. A geometry with the atoms in another order, or with another hydrogen in the place of the one that comes in, is refused, and the message names the expected and the given order. Before, the solve failed with `continuation_failure` or said that the saddle is the only orbit.

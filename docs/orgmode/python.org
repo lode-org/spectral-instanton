@@ -19,13 +19,15 @@ maturin develop --release
 spectral_instanton.run(config, command="rate", format="json") -> str
 #+end_src
 
-| Argument  | Type  | Meaning                                                                              |
-|-----------+-------+--------------------------------------------------------------------------------------|
+| Argument  | Type  | Meaning                                                          |
+|-----------+-------+------------------------------------------------------------------|
 | =config=  | =str= | Path of the TOML configuration. See the [[file:config.org][configuration reference]]. |
-| =command= | =str= | ="rate"=, ="orbit"= or ="scan"=.                                                     |
-| =format=  | =str= | ="json"= or ="csv"=.                                                                 |
+| =command= | =str= | ="rate"=, ="orbit"= or ="scan"=.                                 |
+| =format=  | =str= | ="json"=, ="csv"= or ="text"=.                                   |
 
 Returns the report as a string, byte for byte what the command prints for the same arguments. See the [[file:output.org][output reference]].
+
+=command="orbit"= also writes the orbit file that =[output].orbit_file= names.
 
 Raises:
 

@@ -86,7 +86,19 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
+    options: ColdOptions<'_>,
+) -> Result<InterpolatedRate, SiError> {
+    interpolated_with_orbit(pes, system, beta, options, |_, _, _| Ok(()))
+}
+
+/// [`cold_ln_kappa_interpolated`] that hands out the orbit before each
+/// determinant, so also when its Morse index is refused.
+pub(crate) fn interpolated_with_orbit<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
     mut options: ColdOptions<'_>,
+    mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
     if options.certify.strict
         || options.certify.jacobi_flow
@@ -99,11 +111,11 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
         ));
     }
     if options.curvature != ColdCurvature::Interpolated {
-        return converged(pes, system, beta, &mut options);
+        return converged(pes, system, beta, &mut options, &mut observe);
     }
     let (mut found, abandoned) =
         orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
-            converged(pes, system, beta, options)
+            converged(pes, system, beta, options, &mut observe)
         })?;
     if abandoned.is_some() {
         found.rate.carried_fallback = abandoned;
@@ -116,6 +128,7 @@ fn converged<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
+    mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
     let session = RefCell::new(Session::new(pes, system.masses));
     let mut previous: Option<f64> = None;
@@ -129,7 +142,10 @@ fn converged<P: Pes>(
             system,
             beta,
             &mut pass,
-            |coeff, k_count, map| session.borrow_mut().measure(coeff, k_count, map, nodes),
+            |coeff, k_count, map| {
+                observe(coeff, k_count, map)?;
+                session.borrow_mut().measure(coeff, k_count, map, nodes)
+            },
         );
         searched = pass.curvature;
         match attempt {

@@ -13,13 +13,13 @@ use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::hill::{action_tolerance, LN_KAPPA_TARGET};
 use crate::kink_nufft::production_prefactor;
-use crate::log_domain::log_cosh;
+use crate::log_domain::{log_cosh, softplus};
 use crate::orbit::{solve_orbit, OrbitFrame, OrbitSeed};
 use crate::pes::{DirectionalProduct, Pes, PesDeriv};
 use crate::resurgence::StieltjesWitness;
 use crate::spectral::{cosine_path, kinetic_integrals, thermal_phase, KB_DEFAULT};
 use maryada::{Interval, IntervalOps};
-use rgsafemath_core::{log_add_exp_certified, log_sinh_positive};
+use rgsafemath_core::log_sinh_positive;
 
 #[derive(Clone, Debug)]
 pub struct Eckart {
@@ -495,9 +495,10 @@ pub fn eckart_exact_transmission(barrier: &Eckart, energy: f64) -> Result<f64, S
     let alpha = barrier.opacity();
     let wave = 2.0 * alpha * (energy / barrier.barrier).sqrt();
     let shape = (4.0 * alpha * alpha - std::f64::consts::PI.powi(2)).sqrt();
-    let log_numerator = std::f64::consts::LN_2 + 2.0 * log_sinh_positive(0.5 * wave);
-    let log_denominator = log_add_exp_certified(log_cosh(wave), log_cosh(shape));
-    let probability = libm::exp(log_numerator - log_denominator);
+    // `1/P = 1 + cosh²(shape/2)/sinh²(wave/2)`. This form stays at most 1 when
+    // rounded, also far above the barrier, where `P` is 1 to the last bit.
+    let log_ratio = 2.0 * (log_cosh(0.5 * shape) - log_sinh_positive(0.5 * wave));
+    let probability = libm::exp(-softplus(log_ratio));
     if !(probability >= 0.0 && probability <= 1.0) {
         return Err(SiError::runtime(
             "Eckart transmission left the probability interval",
@@ -528,7 +529,9 @@ fn midpoint_integral(
 ///
 /// The integral is `exp(beta V0) ∫ exp(-u) P(u/beta) du`.  Refinement has no
 /// user-tuned cutoff: both the integration tail and the nested-grid change
-/// must fit the crate's common `ln kappa` target.
+/// must fit the crate's common `ln kappa` target. The transmission is analytic
+/// in `u`, so the midpoint error is a series in the squared step: the value
+/// drops its first term, a third of the change that the bar holds in full.
 pub fn exact_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<ExactQuantumRate, SiError> {
     if !(temperature > 0.0) {
         return Err(SiError::value("Eckart rate temperature"));
@@ -561,7 +564,8 @@ pub fn exact_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<ExactQuan
         }
         let roundoff = accumulation / (1.0 - accumulation) * fine;
         let relative = (discretization + tail + roundoff) / fine;
-        let log_kappa = beta * barrier.barrier + libm::log(fine);
+        let integral = fine + (fine - coarse) / 3.0;
+        let log_kappa = beta * barrier.barrier + libm::log(integral);
         let final_steps = certified_math::charged_steps(8)
             .ok_or_else(|| SiError::runtime("Eckart final roundoff count overflowed"))?;
         let final_accumulation = final_steps as f64 * f64::EPSILON;
@@ -930,6 +934,46 @@ mod tests {
         );
         assert!(rate.bar <= LN_KAPPA_TARGET);
         assert!(rate.energy_evaluations >= rate.panels as u64);
+    }
+
+    #[test]
+    fn exact_thermal_rate_holds_far_above_the_crossover() {
+        // `scripts/exact_eckart_crossover.py --opacity .. --ratios ..`
+        let cases = [
+            (4.0, 10.0, 0.054_360_381_703_415_47),
+            (6.0, 1.5, 0.769_336_818_454_758_9),
+            (6.0, 3.5, 0.194_180_216_511_887_86),
+            (6.0, 50.0, 0.006_100_460_651_882_649),
+            (12.0, 1.5, 0.796_556_565_974_661_4),
+            (12.0, 2.5, 0.304_608_100_306_108),
+            (12.0, 10.0, 0.029_652_969_879_014_506),
+        ];
+        for (opacity, ratio, reference) in cases {
+            let barrier = Eckart::from_opacity(opacity, 300.0).expect("barrier");
+            let rate = exact_eckart_rate(&barrier, 300.0 * ratio).expect("exact rate");
+            let error = (rate.log_kappa - reference).abs();
+            assert!(
+                error <= 1.0e-8 && error <= rate.bar,
+                "opacity {opacity}, T/Tc {ratio}: {} versus {reference}, bar {}",
+                rate.log_kappa,
+                rate.bar
+            );
+        }
+    }
+
+    #[test]
+    fn transmission_is_a_probability_at_any_energy() {
+        for opacity in [2.0, 6.0, 12.0, 24.0] {
+            let barrier = Eckart::from_opacity(opacity, 300.0).expect("barrier");
+            let mut last = 0.0;
+            for step in 1..4000 {
+                let energy = barrier.barrier * 1.0e-3 * 1.005_f64.powi(step);
+                let probability = eckart_exact_transmission(&barrier, energy).expect("energy");
+                assert!(probability >= last - 4.0 * f64::EPSILON && probability <= 1.0);
+                last = probability;
+            }
+            assert_eq!(last, 1.0);
+        }
     }
 
     #[test]

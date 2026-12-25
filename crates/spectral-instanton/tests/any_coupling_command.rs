@@ -224,6 +224,7 @@ fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
             "[output]",
             "[solver]\nsurface_position = -1.0\n[output]",
         ),
+        ("steps", "[output]", "[solver]\nnewton_steps = 0\n[output]"),
         ("schema", "schema_version = 1", "schema_version = 2"),
     ] {
         let output = any_coupling(&well(name, &[(old, new)]), &[]);
@@ -272,6 +273,31 @@ fn a_cold_biased_model_gives_its_golden_rule() {
         }
     }
     assert!(number(&rows[2], "position_error") < 0.01);
+}
+
+/// Four branches had no value on the mesh of this rate, and nothing in the row said so.
+#[test]
+fn a_rate_that_would_miss_branches_is_refused_by_name() {
+    let run = |name: &str, solver: &str| {
+        let change = [
+            ("double-harmonic\"", "biased-harmonic\"\nbias = 22.4"),
+            ("[6.0]", "[24.0]"),
+            (COUPLINGS, "[0.05]"),
+            ("[output]", solver),
+        ];
+        report(&any_coupling(&well(name, &change), &[]))["results"][0].take()
+    };
+    let row = run("every-branch", "[output]");
+    assert_eq!(row["status"], "ok");
+    assert_eq!(row["unresolved_branches"], 0);
+    let limit = number(&row, "golden_rule_rate_zr");
+    assert!(close(number(&row, "rate_zr"), limit, 0.05), "{row}");
+
+    let row = run("few-steps", "[solver]\nnewton_steps = 40\n[output]");
+    assert_eq!(row["refusal"]["kind"], "unresolved");
+    assert!(number(&row, "unresolved_branches") > 0.0 && row["rate_zr"].is_null());
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("Newton iteration stopped"), "{reason}");
 }
 
 #[test]

@@ -144,6 +144,8 @@ pub struct SolverConfig {
     /// Fixed position of the dividing surface. The solver searches for the best one
     /// without it.
     pub surface_position: Option<f64>,
+    /// Largest number of Newton steps for one path, the default of the solver without it.
+    pub newton_steps: Option<usize>,
 }
 
 /// The model at one inverse temperature.
@@ -246,10 +248,12 @@ fn check_wells(sizes: [f64; 4]) -> Result<(), SiError> {
 
 impl SolverConfig {
     fn options(&self) -> GeneralizedLobattoOptions {
+        let default = GeneralizedLobattoOptions::default();
         GeneralizedLobattoOptions {
             xa_grid: self.surface_position.into_iter().collect(),
             refine_xa: self.surface_position.is_none(),
-            ..GeneralizedLobattoOptions::default()
+            max_newton_iters: self.newton_steps.unwrap_or(default.max_newton_iters),
+            ..default
         }
     }
 }
@@ -279,6 +283,9 @@ impl AnyCouplingConfig {
             return Err(SiError::value(
                 "solver.surface_position must be finite and not negative",
             ));
+        }
+        if config.solver.newton_steps == Some(0) {
+            return Err(SiError::value("solver.newton_steps must be at least 1"));
         }
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         if let Some(path) = config
@@ -322,6 +329,9 @@ pub struct AnyCouplingRecord {
     /// Largest relative change of the rate when a distant surface moves further out. Absent
     /// for a surface near the crossing.
     pub position_error: Option<f64>,
+    /// Number of branches without a value at the surface: none for every rate, and the
+    /// branches that are in the way for an `unresolved` row. Absent for other refusals.
+    pub unresolved_branches: Option<usize>,
     /// Estimated relative error of `exact_rate_zr`.
     pub exact_error: Option<f64>,
     /// Which of the two exact rates `exact_rate_zr` is.
@@ -373,6 +383,7 @@ fn solver_refusal(refused: &GeneralizedNaRefusal) -> Refusal {
         GeneralizedNaRefusal::ImaginaryTime { .. } => "imaginary-time",
         GeneralizedNaRefusal::Cancelled { .. } => "cancelled",
         GeneralizedNaRefusal::Mesh { .. } => "mesh",
+        GeneralizedNaRefusal::Unresolved { .. } => "unresolved",
     };
     Refusal {
         kind: kind.to_string(),
@@ -551,6 +562,15 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
     ))
 }
 
+fn unresolved_branches(found: &Result<GeneralizedNaRate, GeneralizedNaRefusal>) -> Option<usize> {
+    let refused = match found {
+        Ok(rate) => &rate.refused,
+        Err(GeneralizedNaRefusal::Unresolved { refused, .. }) => refused,
+        Err(_) => return None,
+    };
+    Some(refused.iter().map(|branch| branch.multiplicity).sum())
+}
+
 fn row(
     model: &Model,
     beta: f64,
@@ -579,6 +599,7 @@ fn row(
             .map(|(rate, exact)| rate.rate_zr / exact.rate_zr),
         mesh_error: solved.and_then(|rate| rate.mesh_error),
         position_error: solved.and_then(|rate| rate.position_error),
+        unresolved_branches: unresolved_branches(&found),
         exact_error: exact.map(|exact| exact.error),
         exact_method: exact.map(|exact| exact.method),
         scattering_rate_zr: scattering.and_then(Result::ok).copied(),
@@ -628,7 +649,7 @@ pub fn execute(config: &AnyCouplingConfig) -> Result<AnyCouplingReport, SiError>
     })
 }
 
-const CSV_COLUMNS: [&str; 34] = [
+const CSV_COLUMNS: [&str; 35] = [
     "system",
     "command",
     "model",
@@ -640,6 +661,7 @@ const CSV_COLUMNS: [&str; 34] = [
     "ratio_to_exact",
     "mesh_error",
     "position_error",
+    "unresolved_branches",
     "exact_error",
     "exact_method",
     "scattering_rate_zr",
@@ -685,6 +707,7 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             optional(row.ratio_to_exact),
             optional(row.mesh_error),
             optional(row.position_error),
+            count(row.unresolved_branches),
             optional(row.exact_error),
             row.exact_method.unwrap_or_default().to_string(),
             optional(row.scattering_rate_zr),

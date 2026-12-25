@@ -120,6 +120,8 @@ The module =nonadiabatic_generalized= gives the rate between two coupled diabati
 | =exact_two_channel_flux_side_rate=                                     | The same with the energies below the asymptotes              |
 | =golden_rule_analytic_rate_zr=, =marcus_rate_zr=, =eyring_tst_rate_zr= | The limits of this model                                     |
 
+The command [[file:any-coupling-command.org][=spectral-instanton any-coupling=]] runs the first function for the model of the reference and prints the exact rate beside it.
+
 ** The rate
 The flux through the dividing surface has two parts. The nuclear part is the flux of state 0 at $x = x_\alpha$ and of state 1 at $x = -x_\alpha$. The electronic part is the transition between the states inside $[-x_\alpha, x_\alpha]$. Two flux operators divide the ring of the imaginary time $\beta\hbar$ into $\tau$ on the reactant side and $\beta\hbar - \tau$ on the product side. A projection in the middle of each part keeps the path on its side of the surface. The action of the ring is
 \[
@@ -180,6 +182,8 @@ The table has the ratio to the exact rate with all energies for the model of the
 | 6         |       0.04 |         1.13 |             1.7 |
 
 At $\beta = 3$ the rate is 13 to 14 % above the exact rate for couplings between 0.25 and 1.5.
+
+*At weak coupling the rate can be far too large without a refusal.* For the same model with $x_0 = 2.345$, $\beta = 6$ and $\Delta = 10^{-4}$ it is 100 times the exact rate, and =mesh_error= is $2\times 10^{-4}$. The surplus comes from paths with two nuclear fluxes that never change the electronic state. It does not become smaller with the coupling, while the rate falls with $\Delta^2$.
 
 The two exact rates differ at strong coupling. =exact_two_channel_scattering_rate= has only the energies above the asymptotes. The coupling lowers the adiabatic surface behind the wells, and there are bound states below the asymptotes. =exact_two_channel_flux_side_rate= has them too. It is the plateau of the flux-side correlation function (Miller, Schwartz and Tromp, J. Chem. Phys. 79, 4889 (1983), doi:10.1063/1.445581) between hard walls. The energies below the asymptotes are 2 % of the exact rate at $\Delta = 3$, 10 % at 5 and 17 % at 6, and hardly any at $\beta = 3$. The result has the largest change over the plateau as =plateau_error=. This is 0.2 % at weak coupling, 0.7 % at $\Delta = 3$ and 2.3 % at 6, where the bound states tunnel back and forth.
 

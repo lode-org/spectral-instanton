@@ -18,6 +18,8 @@ What you get:
   system, that writes JSON or CSV;
 - the command =spectral-instanton golden-rule= for electron transfer between two
   states, at [[file:golden-rule-command.org][weak coupling only]];
+- the command =spectral-instanton any-coupling= for a two-state model with one
+  coordinate, [[file:any-coupling-command.org][beside its exact rate]];
 - a Rust library with the same routes and a =Pes= trait for your own potential
   energy surface;
 - an optional Python module that runs the same TOML workflow;
@@ -43,6 +45,7 @@ Start with [[file:install.org][installation]], then the
    config
    output
    golden-rule-command
+   any-coupling-command
    python
    environment
 

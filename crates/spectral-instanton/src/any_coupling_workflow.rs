@@ -223,9 +223,9 @@ pub struct AnyCouplingRecord {
     pub electronic_share: Option<f64>,
     /// Absent also when no path with two nuclear flux operators matters.
     pub action_margin: Option<f64>,
-    /// Estimated relative change of the rate by the anharmonic part of the potentials. It
-    /// is not in `rate_zr`.
-    pub anharmonic_change: Option<f64>,
+    /// Estimated relative change of the rate by what the expansion around the paths leaves
+    /// out. It is not in `rate_zr`. Absent also when it is unknown.
+    pub expansion_change: Option<f64>,
     pub elements_per_panel: Option<usize>,
     pub potential_evaluations: Option<usize>,
     pub refusal: Option<Refusal>,
@@ -247,6 +247,7 @@ fn solver_refusal(refused: &GeneralizedNaRefusal) -> Refusal {
         GeneralizedNaRefusal::NoRate { .. } => "no-path",
         GeneralizedNaRefusal::NoMaximum { .. } => "no-maximum",
         GeneralizedNaRefusal::Anharmonic { .. } => "anharmonic",
+        GeneralizedNaRefusal::ImaginaryTime { .. } => "imaginary-time",
         GeneralizedNaRefusal::Cancelled { .. } => "cancelled",
         GeneralizedNaRefusal::Mesh { .. } => "mesh",
     };
@@ -348,7 +349,7 @@ fn row(
         action_margin: solved
             .map(|rate| rate.action_margin)
             .filter(|margin| margin.is_finite()),
-        anharmonic_change: solved.map(|rate| rate.anharmonic_change),
+        expansion_change: solved.and_then(|rate| rate.expansion_change),
         elements_per_panel: solved.map(|rate| rate.elems_per_panel),
         potential_evaluations: solved.map(|rate| rate.pot_evals),
         refusal: found.as_ref().err().map(solver_refusal),
@@ -405,7 +406,7 @@ const CSV_COLUMNS: [&str; 29] = [
     "mixed_share",
     "electronic_share",
     "action_margin",
-    "anharmonic_change",
+    "expansion_change",
     "elements_per_panel",
     "potential_evaluations",
     "refusal_kind",
@@ -445,7 +446,7 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             optional(row.mixed_share),
             optional(row.electronic_share),
             optional(row.action_margin),
-            optional(row.anharmonic_change),
+            optional(row.expansion_change),
             count(row.elements_per_panel),
             count(row.potential_evaluations),
             row.refusal

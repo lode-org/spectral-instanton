@@ -8,7 +8,7 @@ The theory goes from the golden rule at weak coupling to the Born--Oppenheimer l
 
 - *A barrier.* The coupling lowers the barrier of the lower adiabatic surface. When hardly any is left, the row is refused. For the example this happens above a coupling of 6.1.
 - *A temperature clearly below the crossover.* At a higher temperature the row is refused. Just below this limit =action_margin= is less than 2.3 and the rate is too large, see the table. At $\beta = 3$ the rate of the example is up to 14 % too large, and above a coupling of 1.5 it is refused.
-- *A temperature that is not too low.* The rate becomes too small, see the section on low temperature. When the wells are not harmonic any more, the row is refused.
+- *A temperature that is not too low.* The rate becomes too small, see the section on low temperature. When the wells are not harmonic any more, or the path is at the wrong imaginary time, the row is refused.
 - *A crossing near $x = 0$.* The model of the command is symmetric, so this is always so.
 
 Close to the crossover the ratio to the exact rate rises to 1.36. These are the ratios at a coupling of $10^{-4}$, from the first temperature that is not refused in steps of 0.25 in $\beta$:
@@ -24,21 +24,24 @@ Close to the crossover the ratio to the exact rate rises to 1.36. These are the 
 =mesh_error= shows neither this nor the error at low temperature, so read =ratio_to_exact= too.
 
 ** Low temperature
-These are the ratios to the exact rate for the example. The last column is =anharmonic_change= at a coupling of $10^{-4}$.
+These are the ratios to the exact rate for the example. The last column is =expansion_change= at a coupling of $10^{-4}$.
 
 | $\beta$ | Coupling $10^{-4}$ | Coupling 3 | Coupling 5 | Coupling 6 | Change |
 |---------+--------------------+------------+------------+------------+--------|
-|       6 | 0.95               |       0.92 |       0.98 |       1.13 | 0.0004 |
-|       8 | 0.83               |       0.80 |       0.77 |       0.76 |  0.011 |
-|      10 | 0.77               |       0.71 |            |            |   0.07 |
-|      12 | refused            |       0.69 |            |            |   0.23 |
+|       6 | 0.95               |       0.92 |       0.98 |       1.13 | -0.004 |
+|       8 | 0.83               |       0.80 |       0.77 |       0.76 | -0.015 |
+|      10 | 0.77               |       0.71 |            |            | -0.033 |
+|      12 | 0.74               |       0.69 |            |            |  0.020 |
+|      16 | refused            |            |            |            |   0.27 |
 
 The empty cells have no exact rate to compare with. The flux-side rate still grows with time there, because bound states tunnel back and forth, and the scattering rate leaves out most of the energies.
 
 At weak coupling there are two causes, and only the second is refused:
 
 - *The integral over time.* The rate is the integral of a correlation function over real time, and the theory takes this function for a Gaussian. At low temperature it falls more slowly. With exact correlation functions in the same formula, the rate at $\beta = 12$ is still 0.72 times the exact one for the wells of the model, and 0.74 times for harmonic wells that do not end. No field of the row shows this error.
-- *The wells.* The wells of the model are flat behind their minima, and the theory sees harmonic wells. At $\beta = 24$ the rate would be 0.25 times the exact one, and with the correlation function of the flat wells it would be 0.72 times. =anharmonic_change= estimates by how much the rate would change. A row where this is more than 20 % is refused as =anharmonic=, and the reason names the well.
+- *The wells.* The wells of the model are flat behind their minima, and the theory sees harmonic wells. This matters from about $\beta = 16$. At $\beta = 24$ the rate would be 0.25 times the exact one, and with the correlation function of the flat wells it would be 0.72 times. =expansion_change= estimates by how much the rate would change. A row where this is more than 20 % is refused as =anharmonic=, and the reason names the well.
+
+The same estimate finds paths at the wrong imaginary time, which are refused as =imaginary-time=. This happens where the action is flat in the imaginary time, and the wells of the example have none. The [[file:nonadiabatic.org][page of the theory]] has a case where the rate was 3 times too large.
 
 * Example
 The configuration =crates/spectral-instanton/examples/config/any-coupling-double-well.toml= is the model of Zarotiadis, Lawrence and Richardson, J. Chem. Phys. 163, 044114 (2025), doi:10.1063/5.0279454:
@@ -104,9 +107,9 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =prov
 | =surface_position=                                   | $x_\alpha$.                                                                                          |
 | =nuclear_share=, =mixed_share=, =electronic_share=   | Parts of the rate from paths with two, one and no nuclear flux operators.                            |
 | =action_margin=                                      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier. Null when no such path matters. |
-| =anharmonic_change=                                  | Estimated relative change of the rate because the potentials are not harmonic over the quantum fluctuations of the path. It is not in =rate_zr=. |
+| =expansion_change=                                   | Estimated relative change of the rate by the quantum fluctuations that the expansion around the paths leaves out. It is not in =rate_zr=. Null when it is unknown. |
 | =elements_per_panel=, =potential_evaluations=        | Mesh and cost.                                                                                       |
-| =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =anharmonic=, =mesh=, =no-path=, =cancelled= and =invalid-input=. |
+| =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =anharmonic=, =imaginary-time=, =mesh=, =no-path=, =cancelled= and =invalid-input=. |
 | =scattering_refusal=, =flux_side_refusal=            | Null, or the same for the exact rates.                                                               |
 | =wall_seconds=                                       | Wall time of the row.                                                                                |
 

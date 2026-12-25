@@ -54,7 +54,7 @@ fn columns(found: &GeneralizedNaRate) -> [(&'static str, Value); 16] {
         ("neglected_fraction", json!(found.neglected_fraction)),
         ("unknown_fraction", json!(found.unknown_fraction)),
         ("action_margin", json!(found.action_margin)),
-        ("anharmonic_change", json!(found.anharmonic_change)),
+        ("expansion_change", json!(found.expansion_change)),
         ("residual", json!(found.residual)),
         ("mesh_error", json!(found.mesh_error)),
         ("elems_per_panel", json!(found.elems_per_panel)),

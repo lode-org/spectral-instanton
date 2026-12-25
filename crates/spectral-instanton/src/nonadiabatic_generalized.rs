@@ -35,11 +35,12 @@
 //! [`GeneralizedNaRate::action_margin`] is the action between them, and a small margin is
 //! refused.
 //!
-//! The expansion has the potentials to second order in the fluctuations.
-//! [`GeneralizedNaRate::anharmonic_change`] estimates what the rest does to the rate, for
-//! example in a well that is flat behind its minimum, and a large change is refused. At low
-//! temperature the rate is also too small because the integral over the time between the
-//! flux operators is taken for a Gaussian, which no field shows.
+//! The expansion has the potentials to second order in the fluctuations, for example in a
+//! well that is flat behind its minimum, and its imaginary time comes from the action
+//! without the fluctuations. [`GeneralizedNaRate::expansion_change`] estimates what the
+//! rest does to the rate, and a large change is refused. At low temperature the rate is
+//! also too small because the integral over the time between the flux operators is taken
+//! for a Gaussian, which no field shows.
 //!
 //! The surface has one parameter, so the diabatic states of an asymmetric model
 //! have to cross near `x = 0`. The reference gives a second parameter for a crossing
@@ -55,6 +56,7 @@ mod bo_instanton;
 mod boundary;
 mod branch;
 mod closed_ring;
+mod expansion;
 mod exponential;
 mod flux_side;
 mod half_ring;
@@ -75,6 +77,7 @@ mod tests;
 use std::cell::Cell;
 
 use branch::Symmetry;
+use expansion::Change;
 use half_ring::Mesh;
 use model::Reduced;
 use nested::Rules;
@@ -123,8 +126,11 @@ pub const LARGEST_GAP: f64 = 0.01;
 /// a temperature close to the crossover.
 pub const LEAST_DEPTH: f64 = 1.6;
 
-/// Largest magnitude of [`GeneralizedNaRate::anharmonic_change`].
-pub const LARGEST_ANHARMONIC_CHANGE: f64 = 0.2;
+/// Largest magnitude of [`GeneralizedNaRate::expansion_change`].
+pub const LARGEST_EXPANSION_CHANGE: f64 = 0.2;
+
+/// Largest share in the rate of the paths without an estimate of this change.
+const LARGEST_UNKNOWN_CHANGE: f64 = 0.1;
 
 /// Options for [`lobatto_generalized_na_rate`].
 #[derive(Debug, Clone)]
@@ -259,10 +265,17 @@ pub struct GeneralizedNaRate {
     /// with `beta = 6`, it is 2 % below the exact rate at a margin of 3.0, 4 % above it at
     /// 2.3 and 13 % above it at 1.7. A margin below [`LEAST_DEPTH`] is refused.
     pub action_margin: f64,
-    /// Estimated relative change of the rate by the parts of the diabatic potentials that
-    /// are not harmonic over the quantum fluctuations of the path. It is not in the rate.
-    /// More than [`LARGEST_ANHARMONIC_CHANGE`] is refused.
-    pub anharmonic_change: f64,
+    /// Estimated relative change of the rate by what the expansion around the paths leaves
+    /// out: the minimum of `c(0)` in the imaginary time with the fluctuations, and diabatic
+    /// potentials that are not harmonic over them. It is not in the rate. More than
+    /// [`LARGEST_EXPANSION_CHANGE`] is refused when the value of `c(0)` at its minimum
+    /// changes by as much.
+    ///
+    /// It is `None` when it is unknown: a larger change comes only from the width of `c(0)`
+    /// around the minimum, which the estimate does not know well, or more than a tenth of
+    /// the rate is from paths without such a minimum nearby. This happens close to the
+    /// crossover and at very low temperature.
+    pub expansion_change: Option<f64>,
     /// Largest [`BranchPath::residual`].
     pub residual: f64,
     /// Contributions at `x_alpha_star`.
@@ -314,6 +327,8 @@ pub struct GeneralizedNaRate {
 ///   close to the crossover, and on a grid `xa_grid` that ends before the best position.
 /// - [`GeneralizedNaRefusal::Anharmonic`]: the potentials are not harmonic over the
 ///   fluctuations of the path, which would change the rate by more than 20 %.
+/// - [`GeneralizedNaRefusal::ImaginaryTime`]: with its fluctuations, `c(0)` has its minimum
+///   at another imaginary time, where the rate would be more than 20 % smaller.
 /// - [`GeneralizedNaRefusal::NoRate`]: no branch with a rate.
 /// - [`GeneralizedNaRefusal::Mesh`]: 64 elements per panel do not resolve the rate.
 pub fn lobatto_generalized_na_rate(
@@ -434,14 +449,7 @@ fn report(
         return Err(GeneralizedNaRefusal::Cancelled { x_alpha });
     }
     let before = problem.evaluations();
-    let (anharmonic_change, place, x) = anharmonic_change(problem, rules, &surface, rate)?;
-    if !(anharmonic_change.abs() <= LARGEST_ANHARMONIC_CHANGE) {
-        return Err(GeneralizedNaRefusal::Anharmonic {
-            change: anharmonic_change,
-            place,
-            x,
-        });
-    }
+    let expansion_change = expansion_change(problem, rules, &surface, rate)?;
     let evaluations = evaluations + problem.evaluations() - before;
 
     let ln_time = system.time.ln();
@@ -487,7 +495,7 @@ fn report(
         neglected_fraction: surface.share(|p| p.rate.is_err()),
         unknown_fraction: surface.hopping_share(|p| p.rate.is_err() && p.is_unknown()),
         action_margin: depths.fold(f64::INFINITY, f64::min),
-        anharmonic_change,
+        expansion_change,
         residual: residuals.fold(0.0, f64::max),
         paths,
         refused: surface.refused,
@@ -499,43 +507,65 @@ fn report(
     })
 }
 
-/// Estimated relative change of the `rate` of a surface by the anharmonic part of the
-/// potentials, and where its largest part comes from.
-fn anharmonic_change(
+/// Estimated relative change of the `rate` of a surface by what the expansion around its
+/// paths leaves out.
+fn expansion_change(
     problem: &Problem,
     rules: &Rules,
     surface: &Surface,
     rate: f64,
-) -> Result<(f64, Place, f64), SiError> {
-    let steps = problem.mesh.steps();
+) -> Result<Option<f64>, GeneralizedNaRefusal> {
     let mut total = 0.0;
-    let mut largest = (0.0, Place::Barrier, 0.0);
-    for own in surface.paths.iter().filter(|p| p.rate.is_ok()) {
-        let Some(path) = &own.path else { continue };
-        let found = problem
-            .anharmonicity(&own.branch, surface.x_alpha, own.sigma, path, rules)
-            .map_err(|reason| SiError::runtime(reason.to_string()))?;
-        let share = surface.sum(|p| match p.rate {
-            Ok(value) if p.branch.flux == own.branch.flux => value,
-            _ => 0.0,
-        });
-        let change = share / rate * found.ln_change.exp_m1();
+    let mut largest: Option<(f64, &Contribution, Change)> = None;
+    let mut unknown = 0.0;
+    for own in surface.paths.iter().filter(|p| p.path.is_some()) {
+        let same_pair = |p: &Contribution| p.rate.is_ok() && p.branch.flux == own.branch.flux;
+        let part = |p: &Contribution| p.rate.map_or(0.0, |r| if same_pair(p) { r } else { 0.0 });
+        let share = surface.sum(part) / rate;
+        if own.rate.is_err() || share.abs() <= LARGEST_GAP {
+            continue;
+        }
+        let Some(found) = problem.expansion_change(own, surface.x_alpha, rules) else {
+            unknown += share.abs();
+            continue;
+        };
+        let change = share * found.ln_rate.exp_m1();
         total += change;
-        if change.abs() > largest.0 {
-            // The nodes nearest in time to the projection on a well.
-            let place = match (2 * found.node + steps) / (2 * steps) % 4 {
-                1 => Place::ReactantWell,
-                3 => Place::ProductWell,
-                _ => Place::Barrier,
-            };
-            largest = (
-                change.abs(),
-                place,
-                path[found.node] * problem.system.length,
-            );
+        if largest.map_or(true, |(most, ..)| change.abs() > most) {
+            largest = Some((change.abs(), own, found));
         }
     }
-    Ok((total, largest.1, largest.2))
+    if total.abs() <= LARGEST_EXPANSION_CHANGE {
+        return Ok((unknown <= LARGEST_UNKNOWN_CHANGE).then_some(total));
+    }
+    // Only the width can be the reason without a like change of the minimum.
+    let supports = |found: &Change| {
+        let minimum = found.ln_minimum.exp_m1();
+        minimum * total.signum() > LARGEST_EXPANSION_CHANGE
+    };
+    let Some((_, own, found)) = largest.filter(|(.., found)| supports(found)) else {
+        return Ok(None);
+    };
+    if 2.0 * found.anharmonic / found.ln_minimum < 1.0 {
+        return Err(GeneralizedNaRefusal::ImaginaryTime {
+            change: total,
+            path: own.sigma,
+            minimum: found.sigma,
+        });
+    }
+    let steps = problem.mesh.steps();
+    // The nodes nearest in time to the projection on a well.
+    let place = match (2 * found.node + steps) / (2 * steps) % 4 {
+        1 => Place::ReactantWell,
+        3 => Place::ProductWell,
+        _ => Place::Barrier,
+    };
+    let x = own.path.as_ref().map_or(f64::NAN, |path| path[found.node]);
+    Err(GeneralizedNaRefusal::Anharmonic {
+        change: total,
+        place,
+        x: x * problem.system.length,
+    })
 }
 
 /// `exp(ln_value)`, or an error with the logarithm when it is no normal number.

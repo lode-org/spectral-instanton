@@ -94,14 +94,14 @@ fn a_weak_coupling_gives_a_rate_near_the_exact_one() {
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.2), "{row}");
 }
 
-/// The rate was 0.73 times the exact one here, and nothing in the row said why.
+/// The rate was 0.61 times the exact one at the second temperature, and nothing in the row said why.
 #[test]
 fn a_cold_well_that_is_not_harmonic_is_refused_by_name() {
-    let change = [("[6.0]", "[8.0, 12.0]"), (COUPLINGS, "[1e-4]")];
+    let change = [("[6.0]", "[8.0, 16.0]"), (COUPLINGS, "[1e-4]")];
     let report = report(&any_coupling(&well("cold", &change), &[]));
     let row = &report["results"][0];
     assert_eq!(row["status"], "ok");
-    assert!((0.0..0.05).contains(&number(row, "anharmonic_change")));
+    assert!(number(row, "expansion_change").abs() < 0.05);
     let row = &report["results"][1];
     assert_eq!(row["status"], "refused");
     assert_eq!(row["refusal"]["kind"], "anharmonic");
@@ -109,7 +109,7 @@ fn a_cold_well_that_is_not_harmonic_is_refused_by_name() {
     for part in ["well is not harmonic", "changes the rate by about +"] {
         assert!(reason.contains(part), "{reason}");
     }
-    assert!(row["anharmonic_change"].is_null());
+    assert!(row["expansion_change"].is_null());
     assert!(number(row, "exact_rate_zr") > 0.0);
 }
 

@@ -637,6 +637,13 @@ pub struct ColdRate {
     /// A-posteriori Romberg extrapolation step estimate in `ln det`, excluding
     /// determinant-leg floating-point roundoff.
     pub det_bar: f64,
+    /// Part of `det_bar` charged for the continuum remainder of the time
+    /// steps, [`crate::sector_det::SectorDet::continuum_estimate`]. It is an
+    /// estimate and not a bound, and `bar` already contains it.
+    ///
+    /// `None` on the Dirichlet-to-Neumann route, which itemises its estimate
+    /// in `dtn`, and on a rate read from a checkpoint older than the field.
+    pub continuum_estimate: Option<f64>,
     /// Allocated orbit tolerance, not a bound derived from `d(ln κ)/dz`.
     pub orbit_bar: f64,
     /// Nominal floating-point and eigenvalue roundoff terms for the orbit solve.
@@ -3282,9 +3289,13 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     }
 
     /// The bordered system `[J, R_λ; ⟨t_q, ·⟩, t_λ] (δq, δλ) = (rhs, c)` by
-    /// one GMRES run, to relative accuracy `rel` in the scaled norm whose
-    /// norm of the right-hand side is returned; its first block bounds the
-    /// linear residual in `‖P^{-1/2} ·‖`.
+    /// one GMRES run. The third value returned bounds the linear residual of
+    /// both blocks in the scaled norm, `rel ‖P^{-1/2} rhs‖`.
+    ///
+    /// The bound leaves the constraint row out, because the merit is the
+    /// orbit residual alone. Relative to the whole right-hand side it can
+    /// exceed that residual where the constraint row is the larger part, and
+    /// the step then promises no decrease of the merit.
     ///
     /// `J` alone is nearly singular below the crossover: the separation of
     /// kink and antikink costs an action of order `e^{−ωβ/2}`. Keller's block
@@ -3330,6 +3341,12 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         b.push(row * row_rhs);
         let scale = norm(&b);
         let n = s_lam.len();
+        let residual_norm = norm(&b[..n]);
+        let rel = if residual_norm > 0.0 {
+            rel * residual_norm / scale
+        } else {
+            rel
+        };
         // Newton corrections on adjacent points of one continuation branch
         // are close. Re-evaluate the previous correction on the current
         // operator and choose its coefficient by the one-dimensional least
@@ -3565,7 +3582,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         self.border_guess = Some(y.clone());
         let mut dq = pre.apply(&y[..n]);
         project(&mut dq, &local.rigid);
-        Ok((dq, column * y[n], scale))
+        Ok((dq, column * y[n], rel * scale))
     }
 
     /// `‖δz‖² = ω_b Σ_a (δq_{0a}² + ½ Σ_{k≥1} δq_{ka}²) + δλ²`: the path norm
@@ -4177,7 +4194,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 ),
                 Constraint::Arclength { from, tangent, h } => {
                     let n = self.arclength_offset(&point, from, tangent, *h);
-                    let (dq, dlam, scale) = self.bordered(BorderedCall {
+                    self.bordered(BorderedCall {
                         local: &local,
                         pre,
                         k_count: point.k_count,
@@ -4185,8 +4202,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         rhs: &rhs,
                         row_rhs: -n,
                         rel,
-                    })?;
-                    (dq, dlam, rel * scale)
+                    })?
                 }
             };
             let mut dc = self.scaled(&dq, point.k_count);
@@ -6435,7 +6451,7 @@ pub(crate) fn cold_path<P: Pes>(
         action: orbit.local.eval.action,
         b_int: orbit.local.eval.b_int,
         forces: orbit.forces,
-        hvps: orbit.hvps + index_hvps,
+        hvps: orbit.saddle.products + orbit.hvps + index_hvps,
     })
 }
 
@@ -11440,6 +11456,7 @@ fn finish_with_hill<P: Pes>(
     let (
         det_raw,
         det_bar,
+        continuum_estimate,
         det_products,
         det_levels,
         det_panels,
@@ -11495,6 +11512,7 @@ fn finish_with_hill<P: Pes>(
             (
                 det.raw,
                 det.bar,
+                Some(det.continuum_estimate),
                 det.products,
                 det.levels,
                 det.coarse_steps,
@@ -11556,6 +11574,7 @@ fn finish_with_hill<P: Pes>(
             (
                 det.raw,
                 det.estimate,
+                None,
                 det.products,
                 det.levels,
                 det.elements,
@@ -11688,6 +11707,7 @@ fn finish_with_hill<P: Pes>(
         log_kappa,
         bar,
         det_bar: split.det_bar,
+        continuum_estimate,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
@@ -11767,7 +11787,7 @@ fn finish_with_hill<P: Pes>(
                         levels: det_levels,
                         coarse: det_panels,
                         quarter,
-                        continuum_estimate: det_bar,
+                        continuum_estimate: continuum_estimate.unwrap_or(det_bar),
                         curvature,
                     },
                 )?)
@@ -12416,10 +12436,21 @@ fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
     }
 }
 
+/// Ladder files whose rates carry [`ColdRate::continuum_estimate`].
+const LADDER_VERSION_CONTINUUM: u32 = 14;
+
 /// Version 10 adds the time map and the amplitude, and version 12 the bounds and
 /// residuals of a Dirichlet-to-Neumann record. A ladder that needs neither keeps
-/// version 9. Version 11 is the prefix checkpoint of the `checkpoint` module.
+/// version 9. Version 14 stores what version 12 stores and, after each rate,
+/// its continuum estimate. Versions 11 and 13 are the prefix checkpoint of the
+/// `checkpoint` module.
 fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
+    if rows
+        .iter()
+        .any(|row| matches!(row, Ok(rate) if rate.continuum_estimate.is_some()))
+    {
+        return LADDER_VERSION_CONTINUUM;
+    }
     let panels = rows
         .iter()
         .any(|row| matches!(row, Ok(rate) if rate.dtn.is_some()));
@@ -12940,6 +12971,7 @@ fn read_rate(
         log_kappa,
         bar,
         det_bar,
+        continuum_estimate: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -16689,6 +16721,9 @@ fn encode_ladder(
             Ok(rate) => {
                 out.u8(0);
                 write_rate(&mut out, rate, true, true, true, record)?;
+                if version >= LADDER_VERSION_CONTINUUM {
+                    out.opt_f64(rate.continuum_estimate);
+                }
             }
             Err(err) => {
                 out.u8(1);
@@ -16823,14 +16858,23 @@ fn decode_ladder(
     let mut rows = Vec::with_capacity(n_row);
     for _ in 0..n_row {
         match inp.u8()? {
-            0 => rows.push(Ok(read_rate(
-                &mut inp,
-                version >= 7,
-                version >= 8,
-                version >= 9,
-                version >= 10,
-                version >= 12,
-            )?)),
+            0 => {
+                let mut rate = read_rate(
+                    &mut inp,
+                    version >= 7,
+                    version >= 8,
+                    version >= 9,
+                    version >= 10,
+                    version >= 12,
+                )?;
+                if version >= LADDER_VERSION_CONTINUUM {
+                    rate.continuum_estimate = inp.opt_f64()?;
+                    if let Some(value) = rate.continuum_estimate {
+                        require_finite_stored(value)?;
+                    }
+                }
+                rows.push(Ok(rate));
+            }
             1 => {
                 let err = if version == 3 {
                     read_error_v3(&mut inp)?
@@ -18721,6 +18765,7 @@ pub(crate) mod tests {
             log_kappa: 1.25,
             bar: 1e-6,
             det_bar: 1e-8,
+            continuum_estimate: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
@@ -19177,6 +19222,19 @@ pub(crate) mod tests {
         };
         match rows.as_slice() {
             [Ok(rate)] => assert_eq!(rate.dtn.as_ref(), Some(&expected)),
+            other => panic!("{other:?}"),
+        }
+        // A continuum estimate needs version 14, which keeps the panel record.
+        let mut separated = blank_rate();
+        separated.continuum_estimate = Some(7.0e-9);
+        separated.dtn = Some(panel_record());
+        let bytes = sealed(separated)?;
+        assert_eq!(open_sealed(&bytes)?.0, 14);
+        match decode(&bytes)?.as_slice() {
+            [Ok(rate)] => {
+                assert_eq!(rate.continuum_estimate, Some(7.0e-9));
+                assert_eq!(rate.dtn, Some(panel_record()));
+            }
             other => panic!("{other:?}"),
         }
         // A zero in the stored spectrum has no logarithm.
@@ -22205,6 +22263,7 @@ pub(crate) mod tests {
             log_kappa: 0.0,
             bar: 0.0,
             det_bar: 0.0,
+            continuum_estimate: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -22954,7 +23013,7 @@ pub(crate) mod tests {
         // solve. The residual values drift with the BLAS build (by up to half
         // their size deep in the hard solves), the sequence of sweeps does not;
         // the traced run still matches the untraced one bit for bit.
-        const COUPLED_WELL_150K_GMRES_SWEEPS: [(usize, usize); 80] = [
+        const COUPLED_WELL_150K_GMRES_SWEEPS: [(usize, usize); 78] = [
             (0, 0),
             (0, 1),
             (0, 2),
@@ -22965,10 +23024,8 @@ pub(crate) mod tests {
             (0, 0),
             (1, 0),
             (1, 1),
-            (2, 0),
+            (1, 2),
             (0, 0),
-            (0, 1),
-            (0, 2),
             (0, 0),
             (1, 0),
             (1, 1),
@@ -24876,6 +24933,7 @@ pub(crate) mod tests {
                 log_kappa,
                 bar,
                 det_bar,
+                continuum_estimate,
                 orbit_bar,
                 roundoff_bar,
                 symmetry_bar,
@@ -24948,6 +25006,8 @@ pub(crate) mod tests {
             ] {
                 assert_finite(value, field);
             }
+            let continuum = continuum_estimate.expect("a sector route separates its remainder");
+            assert!(continuum > 0.0 && continuum <= *det_bar);
             if let Some((gap, radius)) = index_margin {
                 assert_finite(*gap, "index_margin.gap");
                 assert_finite(*radius, "index_margin.radius");
@@ -27651,6 +27711,7 @@ pub(crate) mod tests {
         let det = |raw: f64, bar: f64| sector_det::SectorDet {
             raw,
             bar,
+            continuum_estimate: 0.0,
             products: 3,
             levels: 2,
             coarse_steps: 8,
@@ -28444,6 +28505,7 @@ pub(crate) mod tests {
             log_kappa: 0.0,
             bar: 0.0,
             det_bar: 0.0,
+            continuum_estimate: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -34003,20 +34065,41 @@ pub(crate) mod tests {
         (2.0 * PI / omega_b).ln() + 1.0
     }
 
-    /// A constraint long enough that the linear model predicts no decrease.
-    /// The radius must stay where it started: shrinking is not a response.
+    /// A constraint row much larger than the orbit residual. The linear solve
+    /// is held to the residual, so its model still predicts a decrease, and
+    /// the step is rejected on what it did to the residual.
     #[test]
-    fn a_non_positive_trust_model_is_refused_without_shrinking() -> Result<(), SiError> {
-        refuse_constraint_step(2.0)
+    fn a_long_constraint_row_leaves_a_descent_model() -> Result<(), SiError> {
+        let (outcome, before, after) = constraint_step(2.0)?;
+        assert!(matches!(outcome, Ok(Outcome::Rejected)));
+        assert!(after < before, "{after:e} {before:e}");
+        Ok(())
     }
 
-    /// The same guard on a step whose measured decrease overflows.
+    /// A step whose measured decrease overflows is refused. The radius must
+    /// stay where it started: shrinking is not a response.
     #[test]
     fn a_non_finite_trust_decrease_is_refused_without_shrinking() -> Result<(), SiError> {
-        refuse_constraint_step(50.0)
+        let (outcome, before, after) = constraint_step(50.0)?;
+        assert_eq!(after.to_bits(), before.to_bits());
+        match outcome {
+            Err(SiError::Continuation(message))
+                if message.starts_with("the trust-region model does not predict a descent:") =>
+            {
+                Ok(())
+            }
+            Err(other) => Err(SiError::runtime(format!(
+                "expected a non-descent refusal, got {other}"
+            ))),
+            Ok(_) => Err(SiError::runtime(
+                "a non-finite decrease was scored as a step",
+            )),
+        }
     }
 
-    fn refuse_constraint_step(step: f64) -> Result<(), SiError> {
+    /// Corrects towards a constraint `step` away from a point on the branch.
+    /// Returns the outcome and the trust radius before and after it.
+    fn constraint_step(step: f64) -> Result<(Result<Outcome, SiError>, f64, f64), SiError> {
         let NullBranch {
             masses,
             x_ts,
@@ -34066,7 +34149,7 @@ pub(crate) mod tests {
         let mut radius = RtrRadius::new(1.0);
         let before = radius.radius;
         let started = std::time::Instant::now();
-        let refusal = machine.correct(
+        let outcome = machine.correct(
             point.clone(),
             CorrectParams {
                 constraint: Constraint::Arclength {
@@ -34085,28 +34168,10 @@ pub(crate) mod tests {
         );
         if started.elapsed() >= std::time::Duration::from_secs(2) {
             return Err(SiError::runtime(
-                "the model refusal did not return within two seconds",
+                "the correction did not return within two seconds",
             ));
         }
-        if radius.radius.to_bits() != before.to_bits() {
-            return Err(SiError::runtime(format!(
-                "a failed model changed the radius from {before:.6e} to {:.6e}",
-                radius.radius
-            )));
-        }
-        match refusal {
-            Err(SiError::Continuation(message))
-                if message.starts_with("the trust-region model does not predict a descent:") =>
-            {
-                Ok(())
-            }
-            Err(other) => Err(SiError::runtime(format!(
-                "expected a non-descent refusal at h={step}, got {other}"
-            ))),
-            Ok(_) => Err(SiError::runtime(format!(
-                "a non-descent model at h={step} was scored as a step"
-            ))),
-        }
+        Ok((outcome, before, radius.radius))
     }
 
     /// A convex bowl `½ xᵀ A x + ¼ c Σ x⁴`: its Hessian moves along a path
@@ -38274,15 +38339,10 @@ pub(crate) mod tests {
     fn eckart_near_crossover_completes_or_refuses_with_typed_error() -> Result<(), SiError> {
         use crate::quantum_rate::{cold_eckart_rate, semiclassical_eckart_rate, Eckart};
         let barrier = Eckart::from_opacity(12.0, 300.0)?;
-        match cold_eckart_rate(&barrier, 270.0) {
-            Err(SiError::Continuation(_)) => {}
-            other => {
-                return Err(SiError::runtime(format!(
-                    "expected SiError::Continuation at 270.0 K, got {other:?}"
-                )));
-            }
-        }
-        for &t in &[285.0_f64, 294.0] {
+        // The sector gaps at 170 K and 200 K hold one that is small by chance.
+        // At 270 K a correction meets a constraint row larger than the orbit
+        // residual.
+        for &t in &[170.0_f64, 200.0, 270.0, 285.0, 294.0] {
             let rate = cold_eckart_rate(&barrier, t)?;
             let analytic = semiclassical_eckart_rate(&barrier, t)?;
             if !(rate.log_kappa.is_finite()

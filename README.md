@@ -68,8 +68,8 @@ prints:
 
 | `temperature_k` | `status` | `ln_kappa` | `stopping_bar.total` | `orbit.cosines` |
 |---|---|---|---|---|
-| 150.0 | `ok` | 8.161391858098668 | 7.97e-8 | 48 |
-| 100.0 | `ok` | 17.95865930404458 | 5.62e-8 | 96 |
+| 150.0 | `ok` | 8.161391858098671 | 8.02e-8 | 48 |
+| 100.0 | `ok` | 17.958659304044595 | 5.80e-8 | 96 |
 
 The last digits of `ln_kappa` can move with the BLAS library and the
 processor; the change stays inside the stopping bar. The whole run takes

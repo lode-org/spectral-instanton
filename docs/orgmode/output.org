@@ -85,19 +85,22 @@ All in units of =ln κ=. Each is null on a refused row.
 
 | Field         | Meaning                                                                                                                                |
 |---------------+----------------------------------------------------------------------------------------------------------------------------------------|
-| =total=       | An estimate that combines the four parts below.                                                                                        |
-| =determinant= | The a-posteriori extrapolation step of the fluctuation determinant under refinement. It excludes the determinant's own rounding error. |
-| =orbit=       | The tolerance allocated to the orbit solve. It is an allocation, not a bound derived from how =ln κ= depends on the orbit.             |
-| =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve.                                                               |
-| =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path.                                      |
+| =total= | An estimate that combines the five parts below. They add up to it. |
+| =continuum_estimate= | The continuum remainder of the fluctuation determinant: what its finite time steps leave of the limit of infinitely many. An estimate, not a bound. Null with =route = "uniform"=, where it is part of =determinant=. |
+| =determinant= | The rest of the determinant's error. With =determinant = "direct"= it is what the rounding error of the determinant exceeds =continuum_estimate= by, plus the rounding error of its matrix columns, and it is practically zero where the time steps decide the error. With =determinant = "interpolated"= it also contains =interpolation=. With =route = "uniform"= it is the whole error of the determinant. |
+| =orbit=       | The tolerance allocated to the orbit solve. It is an allocation, not a bound derived from how =ln κ= depends on the orbit. With =route = "uniform"= it also contains what the remaining residual of the orbit does to the rate. |
+| =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve. Null with =route = "uniform"=, where it is part of =determinant=. |
+| =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
 | =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]].
 
+The determinant is computed on finer and finer time steps and extrapolated to steps of length zero. =continuum_estimate= is formed from the last change of the extrapolated value and from the rate at which the changes shrink. It assumes that the changes still to come shrink at least as fast as the last ones did. A proof would need a bound on the derivatives of the Hessian along the orbit, which this route does not have.
+
 ** =evaluations=
 | Field                                           | Meaning                                                                                                                                                            |
 |-------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =forces=                                        | Gradient evaluations of the surface.                                                                                                                               |
+| =forces=                                        | Gradient evaluations of the surface. With =route = "uniform"= also the evaluations of the energy alone, and in the first accepted row the energy at the saddle: every energy or force call. |
 | =solver_force_requests=                         | Gradients the solver asked for, when a monitored engine reports its own count in =forces=. Otherwise null.                                                         |
 | =hvps=                                          | Hessian-vector products in total.                                                                                                                                  |
 | =saddle_hvps=, =orbit_hvps=, =determinant_hvps= | The same, split by stage. They sum to =hvps=.                                                                                                                      |
@@ -129,6 +132,8 @@ On a refused row each of these terms is null.
 | =residual_norm=  | The final mass-weighted residual before rigid motions are projected out, where the route reports it.                                |
 | =morse_index=    | The number of negative directions of the projected second variation on the orbit, where the route counts it. A returned rate has 1. |
 
+With =route = "uniform"= the fields =rungs=, =rejected_steps= and =residual_norm= are null.
+
 On a refused row each of these fields is null.
 
 ** =refusal=
@@ -142,7 +147,8 @@ In order:
 
 #+begin_src text
 system, command, strictness, kb_convention, temperature_k, status, ln_kappa,
-bar_total, bar_determinant, bar_orbit, bar_roundoff, bar_symmetry,
+bar_total, bar_continuum_estimate, bar_determinant, bar_orbit, bar_roundoff,
+bar_symmetry,
 forces, solver_force_requests, hvps, saddle_hvps, orbit_hvps, determinant_hvps,
 action, log_determinant, phase, rotation, stable_modes, cosines,
 gp_true_energy_calls, gp_true_gradient_calls, gp_true_hessian_calls,

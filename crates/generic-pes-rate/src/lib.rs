@@ -148,7 +148,7 @@ pub use structured::{
     logdet_auto, logdet_circulant_spikes, logdet_constant_ring, logdet_ring_plus_spikes,
     LogdetRoute, LOGDET_CROSSOVER,
 };
-pub use turning::{bond_difference, turning_observable, BondPair, OrthoCell};
+pub use turning::{bond_difference, turning_observable, BondPair};
 
 /// Harmonic partition `1 / (2 sinh(β ω / 2))` at `ℏ = 1`.
 pub fn harmonic_exact_log_q(omega: f64, beta: f64) -> f64 {

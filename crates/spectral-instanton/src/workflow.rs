@@ -590,8 +590,8 @@ pub fn execute(
         }
         PesConfig::Cbe { library } => {
             let geometry = require_geometry(geometry.as_ref(), "CBE")?;
+            crate::cbe::check_atoms(&geometry.symbols, &geometry.coordinates_bohr)?;
             let mut pes = CbePes::open(library)?;
-            validate_pes_dimension(geometry, pes.dimension(), "CBE")?;
             let point = pes.evaluate(
                 &geometry.coordinates_bohr,
                 1,
@@ -797,20 +797,6 @@ fn require_geometry<'a>(
     surface: &str,
 ) -> Result<&'a Geometry, SiError> {
     geometry.ok_or_else(|| SiError::value(format!("{surface} requires system.geometry")))
-}
-
-fn validate_pes_dimension(
-    geometry: &Geometry,
-    expected: usize,
-    surface: &str,
-) -> Result<(), SiError> {
-    if geometry.coordinates_bohr.len() != expected {
-        return Err(SiError::value(format!(
-            "{surface} reports {expected} coordinates but the geometry has {}",
-            geometry.coordinates_bohr.len()
-        )));
-    }
-    Ok(())
 }
 
 fn run_generic<P: Pes>(
@@ -1961,8 +1947,8 @@ fn build_oracle(
 ) -> Result<(WorkflowOracle, Option<EngineHandle>), SiError> {
     match config {
         OracleConfig::Cbe { library } => {
+            crate::cbe::check_atoms(&geometry.symbols, &geometry.coordinates_bohr)?;
             let pes = CbePes::open(library)?;
-            validate_pes_dimension(geometry, pes.dimension(), "CBE")?;
             Ok((WorkflowOracle::Cbe(pes), None))
         }
         OracleConfig::Rgpot {

@@ -291,6 +291,78 @@ fn proton_example_runs_through_generic_cold_rate() {
     assert!(row["evaluations"]["hvps"].as_u64().is_some());
 }
 
+/// Runs `rate` on the CBE surface with the atoms of the example in the order `atoms`, from a
+/// `.con` file. The library does not exist, so an accepted order fails when it is opened.
+fn cbe_refusal(directory: &Path, atoms: &[usize]) -> String {
+    let example = std::fs::read_to_string(manifest().join("examples/geometries/h-ch4-cbe.xyz"))
+        .expect("example geometry");
+    let example: Vec<_> = example.lines().skip(2).collect();
+    let count = atoms.len();
+    let mut con = format!(
+        "saddle\nx\n40 40 40\n90 90 90\n\n\n{count}\n{}\n{}\n",
+        vec!["1"; count].join(" "),
+        atoms
+            .iter()
+            .map(|&atom| if atom == 1 { "12.0107" } else { "1.00794" })
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    for (index, &atom) in atoms.iter().enumerate() {
+        let (symbol, position) = example[atom].split_once(' ').expect("symbol and position");
+        con += &format!(
+            "{symbol}\nCoordinates of Component {}\n{position} 0 {index}\n",
+            index + 1
+        );
+    }
+    std::fs::write(directory.join("saddle.con"), con).expect("write geometry");
+    let config = directory.join("cbe.toml");
+    std::fs::write(
+        &config,
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            [system]
+            name = "H + CH4"
+            geometry = "saddle.con"
+            molecule = true
+            [pes]
+            kind = "cbe"
+            library = "no-such-library.so"
+        "#,
+    )
+    .expect("write config");
+    let output = run("rate", &config, "json");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr).expect("refusal as text")
+}
+
+#[test]
+fn cbe_atoms_in_another_order_are_refused_with_the_expected_and_the_given_order() {
+    let directory = temporary_directory("spectral-instanton-cbe-order");
+    for (atoms, given) in [
+        (&[1, 0, 2, 3, 4, 5][..], "the geometry has C H H H H H."),
+        (&[0, 2, 3, 4, 5, 1], "the geometry has H H H H H C."),
+        (&[0, 1, 2, 3, 4], "the geometry has H C H H H."),
+        (
+            &[5, 1, 2, 3, 4, 0],
+            "in the geometry atom 1 is the hydrogen farthest from the carbon.",
+        ),
+    ] {
+        let refusal = cbe_refusal(&directory, atoms);
+        assert!(
+            refusal.contains("for the atoms H C H H H H in this order"),
+            "{refusal}"
+        );
+        assert!(refusal.contains(given), "{refusal}");
+    }
+    for accepted in [[0, 1, 2, 3, 4, 5], [2, 1, 0, 3, 4, 5]] {
+        let refusal = cbe_refusal(&directory, &accepted);
+        assert!(refusal.contains("libcbe: "), "{refusal}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
 #[test]
 fn the_interpolated_determinant_is_opt_in_and_reports_its_estimate() {
     let directory = temporary_directory("spectral-instanton-determinant");

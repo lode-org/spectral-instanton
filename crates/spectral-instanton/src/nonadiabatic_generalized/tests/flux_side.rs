@@ -155,6 +155,17 @@ fn a_negative_correlation_function_is_no_rate() {
 }
 
 #[test]
+fn a_rate_that_underflows_is_refused() {
+    let model = ZarotiadisDoubleHarmonic {
+        beta: 1e6,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let opts = ExactFluxSideOptions::default();
+    let error = exact_two_channel_flux_side_rate(&model, 1e-4, &opts).unwrap_err();
+    assert!(error.to_string().contains("range"), "{error}");
+}
+
+#[test]
 fn options_that_miss_the_rate_are_an_error() {
     let model = ZarotiadisDoubleHarmonic::paper_default();
     let base = ExactFluxSideOptions::default();

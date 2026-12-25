@@ -242,6 +242,12 @@ pub fn exact_two_channel_flux_side_rate(
         states.correlation(beta, times)
     };
     let Rounded { rate, error } = correlation(opts.time);
+    if !rate.is_normal() {
+        return Err(SiError::runtime(format!(
+            "the flux-side rate {:.1e} is outside the range of floating-point numbers",
+            rate * model.omega
+        )));
+    }
     // At most two channels are open on each side, so the energies above the cutoff add at
     // most the integral of `2 exp(-beta E) / (2 pi)`.
     let tail = (-beta * opts.e_max).exp() / (PI * beta);

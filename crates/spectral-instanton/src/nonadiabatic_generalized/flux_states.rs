@@ -11,8 +11,11 @@
 //! With `a = beta / 4`, `Phi = i [H, exp(-a H) P exp(-a H)]` and the average over the
 //! times `t` of the rate, the flux-side rate is
 //! ```text
-//! C = <Phi, W>,   W = mean of the integral over s from 0 to t of exp(i H s) Phi exp(-i H s).
+//! C = <Phi, W>,   W = mean of the integral over s from -t to t of exp(i H s) Phi exp(-i H s) / 2.
 //! ```
+//! The integral can start at `-t` because `<Phi, exp(i H s) Phi exp(-i H s)>` is even in
+//! `s`. Then `|W_mn| = |P_mn| exp(-a (E_m + E_n)) |mean of sin((E_m - E_n) t)|`.
+//!
 //! The computed states `X` with the energies `L` are, once they are made orthogonal, exact
 //! states of a matrix `H + E`. With `|.|` for the Frobenius norm and the residual
 //! `R = H X - X L`, `|E| <= sqrt(2) |R|` apart from the error of the orthogonality. When

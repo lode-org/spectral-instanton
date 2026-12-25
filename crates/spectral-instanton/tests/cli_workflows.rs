@@ -80,6 +80,48 @@ fn explicit_stdout_overrides_configured_output_path() {
 }
 
 #[test]
+fn a_config_given_by_its_bare_name_finds_the_library_beside_it() {
+    let directory = temporary_directory("spectral-instanton-bare-name");
+    std::fs::copy(
+        manifest().join("examples/geometries/h-ch4-cbe.xyz"),
+        directory.join("h-ch4-cbe.xyz"),
+    )
+    .expect("copy geometry");
+    std::fs::write(directory.join("surface.so"), "not a library").expect("write library");
+    std::fs::write(
+        directory.join("h.toml"),
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            [system]
+            name = "H + CH4"
+            geometry = "h-ch4-cbe.xyz"
+            masses_amu = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794]
+            molecule = true
+            [pes]
+            kind = "cbe"
+            library = "surface.so"
+        "#,
+    )
+    .expect("write config");
+
+    let refusal = |config: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .current_dir(&directory)
+            .args(["rate", config, "--format", "json", "--output", "-"])
+            .output()
+            .expect("run spectral-instanton");
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let with_folder = refusal("./h.toml");
+    assert!(with_folder.contains("./surface.so"), "{with_folder}");
+    assert_eq!(refusal("h.toml"), with_folder);
+
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
 fn every_row_refused_exits_three_after_writing_the_report() {
     let directory = temporary_directory("spectral-instanton-refused");
     let config = directory.join("eckart-hot.toml");

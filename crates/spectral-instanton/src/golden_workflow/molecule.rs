@@ -36,7 +36,7 @@ use crate::spectral::ExternalMotion;
 use crate::units::KB_HARTREE;
 use crate::RgpotGate;
 use crate::workflow::{
-    engine_gate, read_xyz, refusal_kind, resolve_path, EngineGate, Refusal, HVP_STEP_BOHR,
+    engine_gate, read_xyz, refusal_kind, resolve_path, EngineGate, Refusal, FOUR_CALL_STEP_BOHR,
 };
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
@@ -247,7 +247,7 @@ impl Pes for EngineSide<'_> {
             energy.push(value - self.zero);
             gradient.extend(slope);
             if deriv >= 2 {
-                hessian.extend(engine.central_hessian(x, HVP_STEP_BOHR)?);
+                hessian.extend(engine.central_hessian(x, FOUR_CALL_STEP_BOHR)?);
             }
         }
         Ok(PesDeriv {
@@ -269,7 +269,7 @@ impl State {
     fn of_engine(engine: &RefCell<EngineGate>, x: &[f64]) -> Result<Self, SiError> {
         let mut engine = engine.borrow_mut();
         let (energy, gradient) = engine.one(x)?;
-        let hessian = engine.central_hessian(x, HVP_STEP_BOHR)?;
+        let hessian = engine.central_hessian(x, FOUR_CALL_STEP_BOHR)?;
         Ok(Self {
             energy,
             gradient,
@@ -386,7 +386,9 @@ impl Engines {
             cost.hessians += 1;
             Some(Well {
                 energy: report.value - self.zero,
-                hessian: engine.central_hessian(&coordinates, HVP_STEP_BOHR).ok()?,
+                hessian: engine
+                    .central_hessian(&coordinates, FOUR_CALL_STEP_BOHR)
+                    .ok()?,
                 coordinates,
             })
         };
@@ -433,8 +435,15 @@ impl Molecule {
                 let open = |state: &EngineConfig| {
                     // A free molecule has no periodic images.
                     let check_images = false;
-                    engine_gate(&state.engine, &state.config, check_images, &minimum)
-                        .map(|(engine, _)| RefCell::new(engine))
+                    engine_gate(
+                        &state.engine,
+                        &state.config,
+                        None,
+                        None,
+                        check_images,
+                        &minimum,
+                    )
+                    .map(|(engine, _, _)| RefCell::new(engine))
                 };
                 let states = [open(reactant)?, open(product)?];
                 let well = State::of_engine(&states[0], &minimum.coordinates_bohr)?;

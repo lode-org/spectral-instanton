@@ -637,6 +637,13 @@ pub struct ColdRate {
     /// A-posteriori Romberg extrapolation step estimate in `ln det`, excluding
     /// determinant-leg floating-point roundoff.
     pub det_bar: f64,
+    /// Part of `det_bar` charged for the continuum remainder of the time
+    /// steps, [`crate::sector_det::SectorDet::continuum_estimate`]. It is an
+    /// estimate and not a bound, and `bar` already contains it.
+    ///
+    /// `None` on the Dirichlet-to-Neumann route, which itemises its estimate
+    /// in `dtn`, and on a rate read from a checkpoint older than the field.
+    pub continuum_estimate: Option<f64>,
     /// Allocated orbit tolerance, not a bound derived from `d(ln κ)/dz`.
     pub orbit_bar: f64,
     /// Nominal floating-point and eigenvalue roundoff terms for the orbit solve.
@@ -6225,7 +6232,7 @@ pub(crate) fn cold_path<P: Pes>(
         action: orbit.local.eval.action,
         b_int: orbit.local.eval.b_int,
         forces: orbit.forces,
-        hvps: orbit.hvps + index_hvps,
+        hvps: orbit.saddle.products + orbit.hvps + index_hvps,
     })
 }
 
@@ -11172,6 +11179,7 @@ fn finish_with_hill<P: Pes>(
     let (
         det_raw,
         det_bar,
+        continuum_estimate,
         det_products,
         det_levels,
         det_panels,
@@ -11205,6 +11213,7 @@ fn finish_with_hill<P: Pes>(
             (
                 det.raw,
                 det.bar,
+                Some(det.continuum_estimate),
                 det.products,
                 det.levels,
                 det.coarse_steps,
@@ -11266,6 +11275,7 @@ fn finish_with_hill<P: Pes>(
             (
                 det.raw,
                 det.estimate,
+                None,
                 det.products,
                 det.levels,
                 det.elements,
@@ -11398,6 +11408,7 @@ fn finish_with_hill<P: Pes>(
         log_kappa,
         bar,
         det_bar: split.det_bar,
+        continuum_estimate,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
@@ -11477,7 +11488,7 @@ fn finish_with_hill<P: Pes>(
                         levels: det_levels,
                         coarse: det_panels,
                         quarter,
-                        continuum_estimate: det_bar,
+                        continuum_estimate: continuum_estimate.unwrap_or(det_bar),
                         curvature,
                     },
                 )?)
@@ -12126,10 +12137,21 @@ fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
     }
 }
 
+/// Ladder files whose rates carry [`ColdRate::continuum_estimate`].
+const LADDER_VERSION_CONTINUUM: u32 = 14;
+
 /// Version 10 adds the time map and the amplitude, and version 12 the bounds and
 /// residuals of a Dirichlet-to-Neumann record. A ladder that needs neither keeps
-/// version 9. Version 11 is the prefix checkpoint of the `checkpoint` module.
+/// version 9. Version 14 stores what version 12 stores and, after each rate,
+/// its continuum estimate. Versions 11 and 13 are the prefix checkpoint of the
+/// `checkpoint` module.
 fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
+    if rows
+        .iter()
+        .any(|row| matches!(row, Ok(rate) if rate.continuum_estimate.is_some()))
+    {
+        return LADDER_VERSION_CONTINUUM;
+    }
     let panels = rows
         .iter()
         .any(|row| matches!(row, Ok(rate) if rate.dtn.is_some()));
@@ -12650,6 +12672,7 @@ fn read_rate(
         log_kappa,
         bar,
         det_bar,
+        continuum_estimate: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -16399,6 +16422,9 @@ fn encode_ladder(
             Ok(rate) => {
                 out.u8(0);
                 write_rate(&mut out, rate, true, true, true, record)?;
+                if version >= LADDER_VERSION_CONTINUUM {
+                    out.opt_f64(rate.continuum_estimate);
+                }
             }
             Err(err) => {
                 out.u8(1);
@@ -16533,14 +16559,23 @@ fn decode_ladder(
     let mut rows = Vec::with_capacity(n_row);
     for _ in 0..n_row {
         match inp.u8()? {
-            0 => rows.push(Ok(read_rate(
-                &mut inp,
-                version >= 7,
-                version >= 8,
-                version >= 9,
-                version >= 10,
-                version >= 12,
-            )?)),
+            0 => {
+                let mut rate = read_rate(
+                    &mut inp,
+                    version >= 7,
+                    version >= 8,
+                    version >= 9,
+                    version >= 10,
+                    version >= 12,
+                )?;
+                if version >= LADDER_VERSION_CONTINUUM {
+                    rate.continuum_estimate = inp.opt_f64()?;
+                    if let Some(value) = rate.continuum_estimate {
+                        require_finite_stored(value)?;
+                    }
+                }
+                rows.push(Ok(rate));
+            }
             1 => {
                 let err = if version == 3 {
                     read_error_v3(&mut inp)?
@@ -18431,6 +18466,7 @@ pub(crate) mod tests {
             log_kappa: 1.25,
             bar: 1e-6,
             det_bar: 1e-8,
+            continuum_estimate: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
@@ -18887,6 +18923,19 @@ pub(crate) mod tests {
         };
         match rows.as_slice() {
             [Ok(rate)] => assert_eq!(rate.dtn.as_ref(), Some(&expected)),
+            other => panic!("{other:?}"),
+        }
+        // A continuum estimate needs version 14, which keeps the panel record.
+        let mut separated = blank_rate();
+        separated.continuum_estimate = Some(7.0e-9);
+        separated.dtn = Some(panel_record());
+        let bytes = sealed(separated)?;
+        assert_eq!(open_sealed(&bytes)?.0, 14);
+        match decode(&bytes)?.as_slice() {
+            [Ok(rate)] => {
+                assert_eq!(rate.continuum_estimate, Some(7.0e-9));
+                assert_eq!(rate.dtn, Some(panel_record()));
+            }
             other => panic!("{other:?}"),
         }
         // A zero in the stored spectrum has no logarithm.
@@ -21914,6 +21963,7 @@ pub(crate) mod tests {
             log_kappa: 0.0,
             bar: 0.0,
             det_bar: 0.0,
+            continuum_estimate: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -24516,6 +24566,7 @@ pub(crate) mod tests {
                 log_kappa,
                 bar,
                 det_bar,
+                continuum_estimate,
                 orbit_bar,
                 roundoff_bar,
                 symmetry_bar,
@@ -24588,6 +24639,8 @@ pub(crate) mod tests {
             ] {
                 assert_finite(value, field);
             }
+            let continuum = continuum_estimate.expect("a sector route separates its remainder");
+            assert!(continuum > 0.0 && continuum <= *det_bar);
             if let Some((gap, radius)) = index_margin {
                 assert_finite(*gap, "index_margin.gap");
                 assert_finite(*radius, "index_margin.radius");
@@ -27980,6 +28033,7 @@ pub(crate) mod tests {
             log_kappa: 0.0,
             bar: 0.0,
             det_bar: 0.0,
+            continuum_estimate: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,

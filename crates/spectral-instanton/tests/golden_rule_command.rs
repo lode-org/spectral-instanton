@@ -165,6 +165,10 @@ fn a_bath_of_a_few_modes_says_that_its_rate_is_approximate() {
     let output = golden_rule(&config, &["--format", "csv"]);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains(",approximate,3.09"), "{text}");
+    let output = golden_rule(&config, &["--format", "text"]);
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("use json or csv"), "{message}");
 }
 
 /// Both times are long and not the same here.

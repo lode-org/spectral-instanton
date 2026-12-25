@@ -143,6 +143,8 @@ The vertices of the projections and of an electronic flux move only inside their
 
 Two nuclear flux operators on one state also have a path that never leaves this state. The projection on the other well holds it on the dividing surface. Its time integral vanishes, so it counts in $c(0)$ and has no rate. At weak coupling this path is the largest part of $c(0)$ when the surface is close to the crossing of the states, which moves the best surface away from the crossing.
 
+The branches with these two flux operators and a maximum in $\tau$ have the same amplitude that never changes the state as a part of theirs. It does not become smaller with the coupling, while the rate falls with $\Delta^2$. It is counted once, on the path that stays on this state, and the other branches have only the rest. At weak coupling the rest is lost in the rounding error of the amplitude. It is then taken from a larger coupling, as it is proportional to $\Delta^2$.
+
 ** The mesh
 The electronic part of an element is the time-ordered exponential of the potential matrix that is interpolated between its nodes. A commutator-free Magnus product of fourth order gives it (Blanes and Moan, Appl. Numer. Math. 56, 1519 (2006), doi:10.1016/j.apnum.2005.11.004). Elements of degree 1 are the primitive ring polymer.
 
@@ -163,14 +165,14 @@ The search starts from eleven positions between zero and $0.92\,X$ and refines t
 | =residual=           | Largest distance of a path from its stationary point, in standard deviations of its fluctuations             |
 | =mesh_error=         | Relative change of the rate when the elements were halved                                                    |
 | =neglected_fraction= | Share of $c(0)$ of the paths without a rate                                                                  |
-| =unknown_fraction=   | The part of this share whose contribution to the rate is unknown                                             |
+| =unknown_fraction=   | Share of $c(0)$ of the paths with an unknown part of the rate, among the paths that change the state         |
 | =action_margin=      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier |
 | =paths=, =refused=   | All contributions, and the branches without a value with the reason                                          |
 
 ** When there is no rate
 The answer is a =GeneralizedNaRefusal= with the reason.
 
-- =NoMaximum= names the pairs of flux operators whose action has no maximum in $\tau$ clear of the top of the barrier, when they are more than 1 % of $c(0)$. This happens where the coupling leaves hardly a barrier. The path of a pair then shrinks to the path at rest on the top, and the expansion also counts paths on the other side. A margin below $1.6\,\hbar$ is refused. For the model of the reference this begins at $\Delta = 6.1$ for $\beta = 6$, at 4.7 for $\beta = 5$ and at 1.5 for $\beta = 3$.
+- =NoMaximum= names the pairs of flux operators whose action has no maximum in $\tau$ clear of the top of the barrier, when they are more than 1 % of the $c(0)$ of all paths that change the state. This happens where the coupling leaves hardly a barrier. The path of a pair then shrinks to the path at rest on the top, and the expansion also counts paths on the other side. A margin below $1.6\,\hbar$ is refused. For the model of the reference this begins at $\Delta = 6.1$ for $\beta = 6$, at 4.7 for $\beta = 5$ and at 1.5 for $\beta = 3$.
 - =Mesh= says that 64 elements per panel do not resolve the rate, which happens at low temperature.
 - =NoRate=, =Cancelled= and =Invalid= are a surface without any path, contributions that cancel, and input outside its range.
 
@@ -188,9 +190,9 @@ The table has the ratio to the exact rate with all energies for the model of the
 | 5.5       |          0 |         1.04 |             2.3 |
 | 6         |       0.04 |         1.13 |             1.7 |
 
-At $\beta = 3$ the rate is 13 to 14 % above the exact rate for couplings between 0.25 and 1.5.
+At $\beta = 3$ the rate is 9 % above the exact rate at $\Delta = 0.25$, and 14 % at 1 and 1.5.
 
-*At weak coupling the rate can be far too large without a refusal.* For the same model with $x_0 = 2.345$, $\beta = 6$ and $\Delta = 10^{-4}$ it is 100 times the exact rate, and =mesh_error= is $2\times 10^{-4}$. The surplus comes from paths with two nuclear fluxes that never change the electronic state. It does not become smaller with the coupling, while the rate falls with $\Delta^2$.
+Close to the crossover temperature the rate is too large by more. With wells at $x_0 = 1.8$, $\beta = 5$ and $\Delta = 10^{-4}$ it is 1.36 times the exact rate, at a margin of 1.6, and at $\beta = 5.5$ it is 1.01 times the exact rate. The [[file:any-coupling-command.org][page of the command]] has a table for other distances of the wells.
 
 The two exact rates differ at strong coupling. =exact_two_channel_scattering_rate= has only the energies above the asymptotes. The coupling lowers the adiabatic surface behind the wells, and there are bound states below the asymptotes. =exact_two_channel_flux_side_rate= has them too. It is the plateau of the flux-side correlation function (Miller, Schwartz and Tromp, J. Chem. Phys. 79, 4889 (1983), doi:10.1063/1.445581) between hard walls. The energies below the asymptotes are 2 % of the exact rate at $\Delta = 3$, 10 % at 5 and 17 % at 6, and hardly any at $\beta = 3$. The result has the largest change over the plateau as =plateau_error=. This is 0.2 % at weak coupling, 0.7 % at $\Delta = 3$ and 2.3 % at 6, where the bound states tunnel back and forth. The correlation function is quadratic in the small flux through the barrier, so its rounding error does not fall with the rate. The result has a certified bound of it as =rounding_error=, and a rate with a bound above 1 % is refused. At $x_0 = 4$ and $\beta = 6$ this happens below a coupling of about $10^{-3}$, where the rate is $10^{-20}$. The scattering rate has no such limit and is the exact reference there.
 

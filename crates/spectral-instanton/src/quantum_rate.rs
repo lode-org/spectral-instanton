@@ -277,6 +277,8 @@ pub struct ColdEckartRate {
     pub bar: f64,
     pub conversion_bar: f64,
     pub det_bar: f64,
+    /// [`ColdRate::continuum_estimate`](crate::ColdRate::continuum_estimate).
+    pub continuum_estimate: Option<f64>,
     pub orbit_bar: f64,
     pub roundoff_bar: f64,
     pub symmetry_bar: f64,
@@ -762,6 +764,7 @@ pub fn cold_eckart_rate_with_options(
         bar: rate.bar,
         conversion_bar,
         det_bar: rate.det_bar,
+        continuum_estimate: rate.continuum_estimate,
         orbit_bar: rate.orbit_bar,
         roundoff_bar: rate.roundoff_bar,
         symmetry_bar: rate.symmetry_bar,

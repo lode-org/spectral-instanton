@@ -659,11 +659,11 @@ pub fn write_or_print(
     format: OutputFormat,
     path: Option<&Path>,
 ) -> Result<(), SiError> {
-    let text = match format {
+    let text = match format.without_text()? {
         OutputFormat::Json => serde_json::to_string_pretty(report)
             .map(|text| text + "\n")
             .map_err(|error| SiError::runtime(format!("serialize JSON: {error}")))?,
-        OutputFormat::Csv => render_csv(report)?,
+        OutputFormat::Csv | OutputFormat::Text => render_csv(report)?,
     };
     write_text(&text, path)
 }

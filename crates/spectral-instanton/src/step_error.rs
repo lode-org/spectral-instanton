@@ -1,0 +1,541 @@
+//! Error of `ln κ` from Hessian-vector products that are differences of
+//! forces.
+//!
+//! The orbit and its action come from the forces, so they have no part in
+//! this. The products enter `ln κ` through the determinant of the
+//! fluctuations and the vibrations of the saddle. To first order in the error
+//! `E` of the Hessian, `δ ln κ = −½ tr(G E)` with the Green's function `G` of
+//! the fluctuations, which is largest along a soft mode.
+//!
+//! `E` is measured at a few points of the orbit: each product is made with
+//! the step of the run and with half of it, and the order of the formula turns
+//! the difference into the error of the longer step.
+//!
+//! That error is not linear in the direction of a product, so `E` is not a
+//! matrix. On the bent orbit of H + CH4 at 55 K the error along the softest
+//! mode has the opposite sign and three times the size of the one put
+//! together from the coordinate axes. The determinant takes its products along
+//! propagated columns, which are neither. Both are therefore measured and
+//! their sizes added.
+//!
+//! The change is taken in [`GROUPS`] stretches of the orbit whose sizes are
+//! added too, so errors of opposite sign do not cancel. Noise in the forces
+//! enters the shorter step twice as strongly, and few products are averaged
+//! here, so noise makes the result larger. It is still a sample of the noise
+//! and not a bound on it.
+
+use std::f64::consts::{PI, SQRT_2};
+
+use crate::chirp::ChirpMap;
+use crate::cold::system_motion;
+use crate::error::SiError;
+use crate::spectral::ExternalMotion;
+use crate::{linalg, ColdSystem};
+
+/// Stretches of the orbit whose errors are added by size.
+const GROUPS: usize = 8;
+/// Modes along which the products are measured besides the coordinate axes.
+/// Two, for a degenerate bend.
+pub(crate) const SOFT_MODES: usize = 2;
+/// Largest number of cosines, and of sines, of the fluctuations.
+const WAVES: usize = 32;
+/// Largest order of a matrix that is diagonalized, unless eight waves need
+/// more.
+const ORDER: usize = 1152;
+
+/// A converged orbit `x(θ) = Σ_k c_k b_k(φ(θ))` in Cartesian coordinates.
+#[derive(Clone, Debug)]
+pub(crate) struct Orbit {
+    pub coeff: Vec<f64>,
+    pub k_count: usize,
+    pub map: ChirpMap,
+}
+
+impl Orbit {
+    pub fn new(coeff: &[f64], k_count: usize, map: ChirpMap) -> Self {
+        Self {
+            coeff: coeff.to_vec(),
+            k_count,
+            map,
+        }
+    }
+
+    fn at_mapped(&self, phi: f64) -> Vec<f64> {
+        let d = self.coeff.len() / self.k_count;
+        let mut x = vec![0.0; d];
+        for (k, row) in self.coeff.chunks_exact(d).enumerate() {
+            let basis = self.map.basis(k, phi, 0);
+            for (x, c) in x.iter_mut().zip(row) {
+                *x += basis * c;
+            }
+        }
+        x
+    }
+
+    /// Cartesian coordinates at the angle `2 π τ / β`.
+    pub fn at(&self, theta: f64) -> Result<Vec<f64>, SiError> {
+        Ok(self.at_mapped(self.map.forward(theta)?))
+    }
+}
+
+/// Mass-weighted Hessian and the error of its products at one geometry.
+struct Measured {
+    hessian: Vec<f64>,
+    error: Vec<f64>,
+}
+
+/// Products that [`ln_kappa_step_error`] asks for in `d` coordinates.
+pub(crate) fn step_error_products(d: usize, points: usize) -> usize {
+    d + points * (d + SOFT_MODES)
+}
+
+/// `pair(x, v)` returns `H v` from the step of the run and from half of it.
+/// `order` is the power of the step in the error of the first.
+pub(crate) fn ln_kappa_step_error(
+    system: &ColdSystem<'_>,
+    beta: f64,
+    orbit: &Orbit,
+    order: i32,
+    points: usize,
+    mut pair: impl FnMut(&[f64], &[f64]) -> Result<(Vec<f64>, Vec<f64>), SiError>,
+) -> Result<f64, SiError> {
+    let d = system.masses.len();
+    let root: Vec<f64> = system.masses.iter().map(|m| m.sqrt()).collect();
+    let extrapolate = 1.0 / (1.0 - 0.5_f64.powi(order));
+    let mut measure = |x: &[f64]| -> Result<Measured, SiError> {
+        let mut hessian = vec![0.0; d * d];
+        let mut error = vec![0.0; d * d];
+        for a in 0..d {
+            let mut v = vec![0.0; d];
+            v[a] = 1.0;
+            let (run, half) = pair(x, &v)?;
+            for b in 0..d {
+                let scale = 0.5 / (root[a] * root[b]);
+                let miss = extrapolate * (run[b] - half[b]);
+                for at in [a * d + b, b * d + a] {
+                    hessian[at] += scale * run[b];
+                    error[at] += scale * miss;
+                }
+            }
+        }
+        Ok(Measured { hessian, error })
+    };
+
+    let motion = system_motion(system)?;
+    let saddle = measure(system.x_ts)?;
+    let places: Vec<Vec<f64>> = (0..points)
+        .map(|i| orbit.at_mapped(PI * (i as f64 + 0.5) / points as f64))
+        .collect();
+    let along: Vec<Measured> = places
+        .iter()
+        .map(|x| measure(x))
+        .collect::<Result<_, _>>()?;
+    let response = Response::new(system, beta, orbit, motion, &along)?;
+
+    let count = GROUPS.min(points);
+    let mut axes = vec![0.0; count];
+    let mut soft = vec![0.0; count];
+    for (i, x) in places.iter().enumerate() {
+        let group = i * count / points;
+        axes[group] += 0.5 * dot(&response.green[i], &along[i].error);
+        for mode in &response.soft {
+            let v: Vec<f64> = mode.along[i * d..(i + 1) * d]
+                .iter()
+                .zip(&root)
+                .map(|(u, root)| u / root)
+                .collect();
+            let (run, half) = pair(x, &v)?;
+            let miss = extrapolate * (dot(&v, &run) - dot(&v, &half));
+            soft[group] += 0.5 * response.weight[i] / mode.value * miss;
+        }
+    }
+    let at_saddle = dot(
+        &saddle_response(system, beta, motion, &saddle.hessian)?,
+        &saddle.error,
+    );
+    let size = |groups: &[f64]| groups.iter().map(|g| g.abs()).sum::<f64>();
+    let total = size(&axes) + size(&soft) + at_saddle.abs();
+    if total.is_finite() {
+        Ok(total)
+    } else {
+        Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("step error of the products"),
+        })
+    }
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+/// Derivative of `Σ ln 2 sinh(β ω / 2)` over the vibrations of the saddle by
+/// its mass-weighted Hessian.
+fn saddle_response(
+    system: &ColdSystem<'_>,
+    beta: f64,
+    motion: ExternalMotion,
+    hessian: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = system.masses.len();
+    let (rigid, count) = rigid_motions(system.x_ts, system.masses, motion)?;
+    let mut projected = hessian.to_vec();
+    project_symmetric(&rigid, d, count, &mut projected);
+    let (values, vectors) = linalg::eigh(&projected, d)?;
+    let mut out = vec![0.0; d * d];
+    for (mode, value) in values.iter().enumerate() {
+        let v: Vec<f64> = (0..d).map(|a| vectors[a * d + mode]).collect();
+        if *value <= 0.0 || overlap(&rigid, count, &v) > 0.5 {
+            continue;
+        }
+        let omega = value.sqrt();
+        let slope = beta / (4.0 * omega * (0.5 * beta * omega).tanh());
+        for a in 0..d {
+            for b in 0..d {
+                out[a * d + b] += slope * v[a] * v[b];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A mode of the fluctuations with its shape at the measured points.
+struct Mode {
+    value: f64,
+    along: Vec<f64>,
+}
+
+/// Inverse `G` of the fluctuations `A = −∂²_τ + H` about the orbit.
+struct Response {
+    /// `δ ln |det A| = Σ_i tr(green_i δH_i)` over the measured points `i`.
+    green: Vec<Vec<f64>>,
+    /// Part of the period that each measured point stands for.
+    weight: Vec<f64>,
+    /// The [`SOFT_MODES`] modes of smallest `|value|`.
+    soft: Vec<Mode>,
+}
+
+/// Cosines or sines of the period, orthonormal under its mean.
+#[derive(Clone, Copy)]
+enum Parity {
+    Even,
+    Odd,
+}
+
+impl Parity {
+    fn wave(self, k: usize) -> usize {
+        match self {
+            Self::Even => k,
+            Self::Odd => k + 1,
+        }
+    }
+
+    fn at(self, k: usize, theta: f64) -> f64 {
+        let angle = self.wave(k) as f64 * theta;
+        match self {
+            Self::Even if k == 0 => 1.0,
+            Self::Even => SQRT_2 * angle.cos(),
+            Self::Odd => SQRT_2 * angle.sin(),
+        }
+    }
+}
+
+impl Response {
+    /// `A` is a dense matrix in cosines and sines of the period, without the
+    /// rigid motions and the velocity of the orbit. Eliminating a ring
+    /// polymer bead by bead would be cheaper, but it loses to rounding the
+    /// eigenvalue for turning a bent orbit about its axis.
+    fn new(
+        system: &ColdSystem<'_>,
+        beta: f64,
+        orbit: &Orbit,
+        motion: ExternalMotion,
+        along: &[Measured],
+    ) -> Result<Self, SiError> {
+        let (d, points) = (system.masses.len(), along.len());
+        let waves = orbit.k_count.min(WAVES).min(ORDER / d).max(8);
+        let n = 4 * waves;
+        let theta: Vec<f64> = (0..n).map(|j| PI * (j as f64 + 0.5) / n as f64).collect();
+        let mut x = Vec::with_capacity(n * d);
+        // Hessian at each node of `theta` from the measured ones.
+        let mut weights = vec![0.0; n * points];
+        for (theta, row) in theta.iter().zip(weights.chunks_exact_mut(points)) {
+            let phi = orbit.map.forward(*theta)?;
+            x.extend(orbit.at_mapped(phi));
+            for (i, w) in row.iter_mut().enumerate() {
+                let at = PI * (i as f64 + 0.5) / points as f64;
+                let series: f64 = (1..points)
+                    .map(|k| 2.0 * (k as f64 * at).cos() * (k as f64 * phi).cos())
+                    .sum();
+                *w = (1.0 + series) / points as f64;
+            }
+        }
+        // Mean of `H cos(mθ)` over the period.
+        let mut harmonics = vec![0.0; 2 * waves * d * d];
+        for (m, harmonic) in harmonics.chunks_exact_mut(d * d).enumerate() {
+            for (i, point) in along.iter().enumerate() {
+                let c = (0..n)
+                    .map(|j| (m as f64 * theta[j]).cos() * weights[j * points + i])
+                    .sum::<f64>()
+                    / n as f64;
+                for (h, v) in harmonic.iter_mut().zip(&point.hessian) {
+                    *h += c * v;
+                }
+            }
+        }
+        let measured: Vec<f64> = (0..points)
+            .map(|i| {
+                let phi = PI * (i as f64 + 0.5) / points as f64;
+                orbit.map.inverse(phi).map(|at| at.theta)
+            })
+            .collect::<Result<_, _>>()?;
+
+        let mut out = Self {
+            green: vec![vec![0.0; d * d]; points],
+            weight: (0..points)
+                .map(|i| (0..n).map(|j| weights[j * points + i]).sum::<f64>() / n as f64)
+                .collect(),
+            soft: Vec::new(),
+        };
+        let size = waves * d;
+        for parity in [Parity::Even, Parity::Odd] {
+            let mut a = fluctuations(parity, beta, d, waves, &harmonics);
+            let zero = zero_modes(parity, system, motion, &x, &theta, waves)?;
+            project_symmetric(&zero.0, size, zero.1, &mut a);
+            let (values, vectors) = linalg::eigh(&a, size)?;
+            let mut green = vec![0.0; n * d * d];
+            for (mode, value) in values.iter().enumerate() {
+                let v: Vec<f64> = (0..size).map(|i| vectors[i * size + mode]).collect();
+                if overlap(&zero.0, zero.1, &v) > 0.5 {
+                    continue;
+                }
+                let shape = |theta: f64| {
+                    let mut u = vec![0.0; d];
+                    for (k, row) in v.chunks_exact(d).enumerate() {
+                        let basis = parity.at(k, theta);
+                        for (u, v) in u.iter_mut().zip(row) {
+                            *u += basis * v;
+                        }
+                    }
+                    u
+                };
+                for (theta, block) in theta.iter().zip(green.chunks_exact_mut(d * d)) {
+                    let u = shape(*theta);
+                    for (row, left) in block.chunks_exact_mut(d).zip(&u) {
+                        let scale = left / (value * n as f64);
+                        for (g, right) in row.iter_mut().zip(&u) {
+                            *g += scale * right;
+                        }
+                    }
+                }
+                let place = out
+                    .soft
+                    .partition_point(|other| other.value.abs() <= value.abs());
+                if place < SOFT_MODES {
+                    let along = measured.iter().flat_map(|theta| shape(*theta)).collect();
+                    out.soft.insert(
+                        place,
+                        Mode {
+                            value: *value,
+                            along,
+                        },
+                    );
+                    out.soft.truncate(SOFT_MODES);
+                }
+            }
+            for (row, block) in weights.chunks_exact(points).zip(green.chunks_exact(d * d)) {
+                for (w, out) in row.iter().zip(&mut out.green) {
+                    for (out, g) in out.iter_mut().zip(block) {
+                        *out += w * g;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// `−∂²_τ + H` between the waves of one parity, from the harmonics of `H`.
+fn fluctuations(parity: Parity, beta: f64, d: usize, waves: usize, harmonics: &[f64]) -> Vec<f64> {
+    let size = waves * d;
+    let omega = 2.0 * PI / beta;
+    let mut a = vec![0.0; size * size];
+    for k in 0..waves {
+        for l in 0..waves {
+            let (p, q) = (parity.wave(k), parity.wave(l));
+            let near = &harmonics[p.abs_diff(q) * d * d..][..d * d];
+            // The last sine reaches one harmonic beyond the table.
+            let far = harmonics.get((p + q) * d * d..(p + q + 1) * d * d);
+            let (norm, sign) = match parity {
+                Parity::Even if k == 0 && l == 0 => (0.5, 1.0),
+                Parity::Even if k == 0 || l == 0 => (0.5 * SQRT_2, 1.0),
+                Parity::Even => (1.0, 1.0),
+                Parity::Odd => (1.0, -1.0),
+            };
+            for r in 0..d {
+                for c in 0..d {
+                    let e = r * d + c;
+                    a[(k * d + r) * size + l * d + c] =
+                        norm * (near[e] + sign * far.map_or(0.0, |far| far[e]));
+                }
+            }
+        }
+        for r in 0..d {
+            a[(k * d + r) * (size + 1)] += (parity.wave(k) as f64 * omega).powi(2);
+        }
+    }
+    a
+}
+
+/// Orthonormal zero modes of the orbit `x(theta)`: its rigid motions among the
+/// cosines and its velocity among the sines.
+fn zero_modes(
+    parity: Parity,
+    system: &ColdSystem<'_>,
+    motion: ExternalMotion,
+    x: &[f64],
+    theta: &[f64],
+    waves: usize,
+) -> Result<(Vec<f64>, usize), SiError> {
+    let d = system.masses.len();
+    let (fields, count) = match parity {
+        Parity::Even => rigid_motions(x, system.masses, motion)?,
+        Parity::Odd => {
+            let y = x
+                .iter()
+                .enumerate()
+                .map(|(i, x)| x * system.masses[i % d].sqrt());
+            (y.collect(), 1)
+        }
+    };
+    if count == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let mut out = vec![0.0; waves * d * count];
+    for (k, rows) in out.chunks_exact_mut(d * count).enumerate() {
+        for (theta, field) in theta.iter().zip(fields.chunks_exact(d * count)) {
+            let basis = match parity {
+                Parity::Even => parity.at(k, *theta),
+                // `∂_θ cos(kθ) = −k sin(kθ)` turns the cosines of the orbit
+                // into the sines of its velocity.
+                Parity::Odd => {
+                    let wave = parity.wave(k) as f64;
+                    wave * (wave * theta).cos()
+                }
+            };
+            for (out, field) in rows.iter_mut().zip(field) {
+                *out += basis * field;
+            }
+        }
+    }
+    linalg::orthonormal_span(&out, waves * d, count)
+}
+
+/// `P A P` with the projector `P` onto the complement of the orthonormal
+/// columns `q`.
+fn project_symmetric(q: &[f64], n: usize, count: usize, a: &mut [f64]) {
+    for _ in 0..2 {
+        for row in a.chunks_exact_mut(n) {
+            linalg::project_out(q, n, count, row);
+        }
+        for i in 0..n {
+            for j in 0..i {
+                a.swap(i * n + j, j * n + i);
+            }
+        }
+    }
+}
+
+/// Squared norm of the part of the unit vector `v` in the columns `q`.
+fn overlap(q: &[f64], count: usize, v: &[f64]) -> f64 {
+    linalg::apply_qt(q, v.len(), count, v)
+        .iter()
+        .map(|c| c * c)
+        .sum()
+}
+
+/// Orthonormal mass-weighted translations and rotations of the beads `x`.
+fn rigid_motions(
+    x: &[f64],
+    masses: &[f64],
+    motion: ExternalMotion,
+) -> Result<(Vec<f64>, usize), SiError> {
+    let columns = match motion {
+        ExternalMotion::None => return Ok((Vec::new(), 0)),
+        ExternalMotion::Periodic => 3,
+        ExternalMotion::Molecule { .. } => 6,
+    };
+    let d = masses.len();
+    let mut centre = [0.0; 3];
+    let mut total = 0.0;
+    for (i, v) in x.iter().enumerate() {
+        centre[i % 3] += masses[i % d] * v;
+        total += masses[i % d];
+    }
+    centre.iter_mut().for_each(|c| *c *= 3.0 / total);
+    let mut out = vec![0.0; x.len() * columns];
+    for (row, entries) in out.chunks_exact_mut(columns).enumerate() {
+        let axis = row % 3;
+        let first = row - axis;
+        let root = masses[row % d].sqrt();
+        entries[axis] = root;
+        if columns == 6 {
+            // Component `axis` of `e_k × r`.
+            let (next, last) = ((axis + 1) % 3, (axis + 2) % 3);
+            entries[3 + next] = root * (x[first + last] - centre[last]);
+            entries[3 + last] = -root * (x[first + next] - centre[next]);
+        }
+    }
+    linalg::orthonormal_span(&out, x.len(), columns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BETA: f64 = 9.0;
+
+    /// A barrier with a vibration across it whose error is `miss`, for a step
+    /// error of fourth order. Returns the estimate and the vibration's
+    /// squared frequency.
+    fn estimate(miss: f64) -> (f64, f64) {
+        let first = 2.0 * PI / BETA;
+        let barrier = -1.1 * first * first;
+        let vibration = 0.3 * first * first;
+        let system = ColdSystem {
+            masses: &[1.0, 1.0],
+            x_ts: &[0.0, 0.0],
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut coeff = vec![0.0; 2 * 24];
+        coeff[2] = 0.1;
+        let orbit = Orbit::new(&coeff, 24, ChirpMap::plain(0.5 * PI).expect("map"));
+        let error = ln_kappa_step_error(&system, BETA, &orbit, 4, 16, |_, v| {
+            let product = |miss: f64| vec![barrier * v[0], (vibration + miss) * v[1]];
+            Ok((product(miss), product(miss / 16.0)))
+        });
+        (error.expect("estimate"), vibration)
+    }
+
+    #[test]
+    fn the_step_error_of_a_vibration_has_its_closed_form() {
+        let miss = 1e-6;
+        let (error, square) = estimate(miss);
+        let omega = square.sqrt();
+        // The orbit and the saddle have the same vibration. Its slowest wave
+        // is also one of the soft modes.
+        let ring = BETA / (4.0 * omega * (0.5 * BETA * omega).tanh()) * miss;
+        let expected = 2.0 * ring + 0.5 * miss / square;
+        assert!(
+            (error / expected - 1.0).abs() < 0.01,
+            "{error:.6e} {expected:.6e}"
+        );
+        assert!((estimate(-miss).0 / error - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn products_without_a_step_error_add_nothing() {
+        assert_eq!(estimate(0.0).0, 0.0);
+    }
+}

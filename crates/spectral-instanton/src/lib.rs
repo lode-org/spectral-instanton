@@ -36,6 +36,7 @@ mod certified_math;
 mod climb;
 mod forcegate;
 mod index;
+mod interpolated;
 mod jet;
 mod kink_nufft;
 mod morse_index;
@@ -72,6 +73,7 @@ pub use pulse::{
     NonlinearChirpMap, PulseBasis, PulseGrid, SpectralTailJet, TruncationBar, TruncationInput,
 };
 pub use cold::cold_ln_kappa_from_orbit;
+pub use interpolated::{cold_ln_kappa_interpolated, DeterminantRoute, InterpolatedRate};
 mod counter;
 mod dct;
 mod fft;

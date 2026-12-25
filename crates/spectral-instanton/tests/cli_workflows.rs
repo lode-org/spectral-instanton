@@ -292,6 +292,88 @@ fn proton_example_runs_through_generic_cold_rate() {
 }
 
 #[test]
+fn the_interpolated_determinant_is_opt_in_and_reports_its_estimate() {
+    let directory = temporary_directory("spectral-instanton-determinant");
+    let config = directory.join("proton.toml");
+    let rows = |determinant: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                temperatures = [150.0, 100.0]
+                kb_convention = "pre_codata"
+                {determinant}
+                [system]
+                name = "proton"
+                [pes]
+                kind = "proton"
+            "#
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        report["results"].as_array().expect("rows").clone()
+    };
+    let default = rows("");
+    let direct = rows(r#"determinant = "direct""#);
+    let interpolated = rows(r#"determinant = "interpolated""#);
+    for ((default, direct), interpolated) in default.iter().zip(&direct).zip(&interpolated) {
+        for key in ["ln_kappa", "stopping_bar", "evaluations"] {
+            assert_eq!(default[key], direct[key]);
+        }
+        assert!(default["stopping_bar"].get("interpolation").is_none());
+        assert!(default["evaluations"].get("interpolation_nodes").is_none());
+
+        let bar = &interpolated["stopping_bar"];
+        let number = |value: &serde_json::Value| value.as_f64().expect("number");
+        let miss = (number(&interpolated["ln_kappa"]) - number(&direct["ln_kappa"])).abs();
+        assert!(miss <= number(&bar["total"]), "{miss:.3e}: {bar}");
+        assert!(number(&bar["interpolation"]) <= number(&bar["determinant"]));
+        let calls = &interpolated["evaluations"];
+        assert_eq!(
+            calls["determinant_hvps"].as_u64(),
+            calls["interpolation_nodes"].as_u64().map(|nodes| 2 * nodes)
+        );
+        assert!(
+            calls["determinant_hvps"].as_u64() < direct["evaluations"]["determinant_hvps"].as_u64()
+        );
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_interpolated_determinant_is_refused_where_it_has_no_route() {
+    let directory = temporary_directory("spectral-instanton-determinant-refused");
+    let config = directory.join("refused.toml");
+    let eckart = "kind = \"eckart\"\nopacity = 12.0\ncrossover_temperature = 300.0";
+    for (strictness, surface, reason) in [
+        ("certified", "kind = \"proton\"", "strictness"),
+        ("production", eckart, "proton, cbe or rgpot"),
+    ] {
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0]\nstrictness = \"{strictness}\"\n\
+                 determinant = \"interpolated\"\n\
+                 [system]\nname = \"refused\"\n[pes]\n{surface}\n"
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
 #[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
 fn h_ch4_cbe_example_runs_end_to_end() {
     let output = run(

@@ -371,6 +371,12 @@ pub enum SectorRefusal {
         roundoff: Option<f64>,
         tol: f64,
     },
+    /// The curvature along the orbit has no expansion in the square of the
+    /// time step: it jumps, has a cusp, or changes within less than a step.
+    ///
+    /// `defect` estimates what this does to the logarithm of the ratio, from
+    /// the sums of the curvature over the nodes of the levels up to `level`.
+    CurvatureUnresolved { level: usize, defect: f64, tol: f64 },
     /// `dgesdd` did not certify a singular value strictly above the column defect.
     ///
     /// `lower` is the singular value after the backward-error allowance is
@@ -2117,6 +2123,10 @@ impl fmt::Display for SectorRefusal {
                 "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}",
                 fmt_optional_tolerance(*roundoff)
             ),
+            SectorRefusal::CurvatureUnresolved { level, defect, tol } => write!(
+                f,
+                "sector_refusal:curvature_unresolved:level={level}:defect={defect:.6e}:tol={tol:.6e}"
+            ),
             SectorRefusal::Uncertified { injected, lower } => write!(
                 f,
                 "sector_refusal:uncertified:injected={injected:.6e}:lower={lower:.6e}"
@@ -3047,6 +3057,15 @@ mod tests {
         assert_eq!(
             stalled(None),
             "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=absent:tol=5.000000e-5"
+        );
+        let unresolved = SiError::sector(SectorRefusal::CurvatureUnresolved {
+            level: 5,
+            defect: 2.5e-3,
+            tol: 5.0e-5,
+        });
+        assert_eq!(
+            unresolved.to_string(),
+            "sector_refusal:curvature_unresolved:level=5:defect=2.500000e-3:tol=5.000000e-5"
         );
         let uncertified = SiError::sector(SectorRefusal::Uncertified {
             injected: 1.25,

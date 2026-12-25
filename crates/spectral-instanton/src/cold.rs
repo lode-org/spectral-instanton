@@ -15763,6 +15763,12 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
                     out.opt_f64(*roundoff);
                     out.f64(*tol);
                 }
+                SectorRefusal::CurvatureUnresolved { level, defect, tol } => {
+                    out.u8(5);
+                    put_usize(out, *level)?;
+                    out.f64(*defect);
+                    out.f64(*tol);
+                }
             }
         }
         SiError::UnresolvedKinkSign { value, radius } => {
@@ -16854,6 +16860,11 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
                 roundoff: inp.opt_f64()?,
                 tol: inp.f64()?,
             })),
+            5 => Ok(SiError::sector(SectorRefusal::CurvatureUnresolved {
+                level: get_usize(inp)?,
+                defect: inp.f64()?,
+                tol: inp.f64()?,
+            })),
             _ => Err(SiError::runtime("cold checkpoint sector tag is unknown")),
         },
         40 => Ok(SiError::UnresolvedKinkSign {
@@ -17890,6 +17901,7 @@ pub(crate) mod tests {
             SectorRefusal::NonFiniteGap { .. }
             | SectorRefusal::UnboundedGap { .. }
             | SectorRefusal::Stalled { .. }
+            | SectorRefusal::CurvatureUnresolved { .. }
             | SectorRefusal::Uncertified { .. } => {}
         }
     }
@@ -18547,6 +18559,11 @@ pub(crate) mod tests {
                 gap: 2.0e-3,
                 previous: 1.0e-3,
                 roundoff: None,
+                tol: 5.0e-5,
+            }),
+            SiError::sector(SectorRefusal::CurvatureUnresolved {
+                level: 5,
+                defect: 2.0e-3,
                 tol: 5.0e-5,
             }),
             SiError::UnresolvedKinkSign {

@@ -1281,6 +1281,43 @@ fn a_jump_or_a_cusp_stalls_above_rounding_and_is_refused() {
 }
 
 #[test]
+fn no_place_of_a_jump_or_a_cusp_gives_a_value_outside_its_bar() {
+    let beta = 16.0;
+    let mut kept = Vec::new();
+    for (shape, levels, slopes) in [
+        ("cusp", [2.0, 2.0], [3.0, 3.0]),
+        ("jump of 5 %", [2.0, 2.1], [0.0, 0.0]),
+        ("jump of 0.5 %", [2.0, 2.01], [0.0, 0.0]),
+        ("jump of 1e-4", [2.0, 2.0002], [0.0, 0.0]),
+        ("soft cusp", [2.0, 2.0], [0.1, 0.1]),
+        ("jump of 1e-9", [2.0, 2.0 + 2e-9], [0.0, 0.0]),
+    ] {
+        for tol in [5e-5, 5e-8] {
+            let mut certified = 0;
+            for place in 0..100 {
+                let at = 0.3 + 0.0731 * f64::from(place);
+                let problem = Problem::new(beta, 3.5, vec![bent(levels, slopes, at, beta)]);
+                match problem.shoot(problem.panels(), tol, 0) {
+                    Ok(det) => {
+                        problem.covered_by(&format!("{shape} at {at}, {tol:e}"), &det);
+                        certified += 1;
+                    }
+                    Err(SiError::Sector(
+                        SectorRefusal::Stalled { .. }
+                        | SectorRefusal::UnboundedGap { .. }
+                        | SectorRefusal::CurvatureUnresolved { .. },
+                    )) => {}
+                    Err(other) => panic!("{shape} at {at}, {tol:e}: {other}"),
+                }
+            }
+            kept.push(certified);
+        }
+    }
+    // A jump far inside the tolerance costs no value.
+    assert_eq!(kept[10], 100, "{kept:?}");
+}
+
+#[test]
 fn a_gap_that_is_small_by_chance_is_followed_to_a_certificate() -> Result<(), SiError> {
     // The third gap of this table is larger than the second.
     let (kink, beta) = pendulum(1.0, 0.1);

@@ -88,6 +88,16 @@
 //! fit the tolerance together, both charged at the contraction of the
 //! second-order rule without extrapolation, `((k − 1)/k)²`.
 //!
+//! A curvature with a jump or a cusp between the nodes has no series in `h²`,
+//! and the first gaps of a small one still contract before they reach its
+//! error. The trapezoidal sums of the curvature over the nodes show it: on the
+//! periodic orbit they agree beyond every power of `h` where the curvature is
+//! smooth. [`curvature_defect`] turns their spread into an error of the ratio
+//! without another call of the surface. The stored bar is never below it, and
+//! a value whose defect is more than the tolerance is taken one level further
+//! as long as the defect falls. Otherwise the refusal is
+//! [`SectorRefusal::CurvatureUnresolved`].
+//!
 //! The grid breaks the time translation of the kink, so the Dirichlet
 //! zero mode `Ψ` has `S = Q_fᵀ Ω Q_b` of order `h²` instead of zero. The
 //! even sector holds the instanton's negative mode, `Ψ` up to terms of the
@@ -101,6 +111,7 @@ use crate::error::{GoldenRefusal, SectorRefusal, SiError};
 use crate::linalg;
 use crate::pes::Pes;
 use crate::two_word::{logarithm, quotient};
+use ndarray::{Array2, ArrayView2};
 use std::collections::{HashMap, VecDeque};
 use twofloat::TwoFloat;
 
@@ -1014,6 +1025,10 @@ struct Propagator<'p, 'a, X, P> {
     leg_sensitivity: f64,
     /// `|δ ln D|` from [`column_roundoff_ln_bound`], summed over matched sectors.
     ln_bar: f64,
+    /// Trapezoidal sum of the curvature over the nodes of the Neumann legs.
+    /// `None` where a frame did not give the curvature back, and for the
+    /// integrators that do not sample it at equal steps.
+    curvature_sum: Option<Vec<f64>>,
     /// Insertion order of `projected`, oldest first. Eviction drops this end.
     order: VecDeque<Vec<u64>>,
     /// Projected curvature columns, keyed by the coordinate bits and the
@@ -1798,6 +1813,7 @@ where
         step_h: 0.0,
         leg_sensitivity: 0.0,
         ln_bar: 0.0,
+        curvature_sum: None,
         order: VecDeque::new(),
         projected: HashMap::new(),
     })
@@ -1964,6 +1980,25 @@ where
             out.push(mixed);
         }
         Ok(out)
+    }
+
+    /// Add `weight Ω` to [`Self::curvature_sum`], with `Ω` from its images
+    /// `Ω y` of a frame. The surface is not called again.
+    fn sum_curvature(&mut self, weight: f64, ys: &[Vec<TwoFloat>], images: &[Vec<TwoFloat>]) {
+        let Some(mut sum) = self.curvature_sum.take() else {
+            return;
+        };
+        // One frame vector and its image a row: `Yᵀ Ωᵀ = (Ω Y)ᵀ`.
+        let rows = |columns: &[Vec<TwoFloat>]| -> Vec<f64> {
+            columns.iter().flatten().copied().map(precise).collect()
+        };
+        let dim = self.problem.dim;
+        if let Ok(omega) = solve_columns(&rows(ys), &rows(images), dim) {
+            for (total, value) in sum.iter_mut().zip(&omega) {
+                *total += weight * value;
+            }
+            self.curvature_sum = Some(sum);
+        }
     }
 
     fn curvature_words(
@@ -2491,6 +2526,13 @@ where
             prev: y0.clone(),
             cur: y0,
         };
+        if !dirichlet {
+            let images: Vec<Vec<TwoFloat>> = f0
+                .iter()
+                .map(|image| image.iter().copied().map(TwoFloat::from).collect())
+                .collect();
+            self.sum_curvature(0.5 * h.abs(), &block.cur, &images);
+        }
         let hq = TwoFloat::from(h);
         for j in 0..block.cur.len() {
             for i in 0..dim {
@@ -2558,6 +2600,11 @@ where
                 }
             }
             let curvature = std::mem::take(&mut next);
+            if !dirichlet {
+                // The last node is the match, which both legs sample.
+                let share = if n == steps { 0.5 } else { 1.0 };
+                self.sum_curvature(share * h.abs(), &block.cur, &curvature);
+            }
             next = Vec::with_capacity(curvature.len());
             for (j, curvature_column) in curvature.iter().enumerate() {
                 let mut col = vec![TwoFloat::from(0.0); dim];
@@ -5455,6 +5502,15 @@ impl DiagonalGaps {
         }
     }
 
+    /// Take a certified table to the next level.
+    fn go_on(&mut self, gap: f64) {
+        if self.last != gap {
+            self.previous.push(gap);
+            self.last = gap;
+        }
+        self.confirming = false;
+    }
+
     /// The gap before `gap`, when it was small by chance and not because the
     /// table had converged.
     ///
@@ -5671,17 +5727,99 @@ fn held_contraction_ratio(previous: &[f64], held: usize, latest: f64) -> Option<
 /// of the value, amplified by the Lebesgue constant `Σ|ℓᵢ(0)|` of the
 /// polynomial extrapolation in `h²` through `nodes`.
 fn extrapolation_roundoff_floor(nodes: &[f64], amplification: f64, value: f64) -> f64 {
-    let mut lebesgue = 0.0;
-    for (i, &hi) in nodes.iter().enumerate() {
+    let lebesgue: f64 = extrapolation_weights(nodes).map(f64::abs).sum();
+    f64::EPSILON * lebesgue * (amplification.max(1.0) + value.abs())
+}
+
+/// `ℓᵢ(0)`, the weight of the value at every one of the `nodes` in the
+/// polynomial extrapolation to zero.
+fn extrapolation_weights(nodes: &[f64]) -> impl Iterator<Item = f64> + '_ {
+    nodes.iter().enumerate().map(move |(i, &hi)| {
         let mut weight = 1.0_f64;
         for (j, &hj) in nodes.iter().enumerate() {
             if i != j {
                 weight *= hj / (hj - hi);
             }
         }
-        lebesgue += weight.abs();
+        weight
+    })
+}
+
+/// Add `R S Rᵀ` to `S`: the other half of an orbit whose curvature at the
+/// mirrored time is `R Ω Rᵀ`.
+fn add_reflected(sum: &mut [f64], reflection: &[f64], dim: usize) -> Result<(), SiError> {
+    let view = |a| {
+        ArrayView2::from_shape((dim, dim), a)
+            .map_err(|_| SiError::runtime("a curvature sum does not fit the subspace"))
+    };
+    let turned = view(reflection)?
+        .dot(&view(sum)?)
+        .dot(&view(reflection)?.t());
+    for (total, value) in sum.iter_mut().zip(&turned) {
+        *total += value;
     }
-    f64::EPSILON * lebesgue * (amplification.max(1.0) + value.abs())
+    Ok(())
+}
+
+/// Factor on the node sums in [`curvature_defect`]. The finest sum stands for
+/// the integral and has an error of its own, and close to an instability the
+/// determinant responds more than at the mean curvature. In scans over jumps
+/// and cusps at all positions the error was at most 2.7 times the unscaled
+/// estimate.
+const CURVATURE_DEFECT_MARGIN: f64 = 4.0;
+
+/// Error of the ratio's logarithm from a curvature `Ω(τ)` that has no
+/// expansion in `h²`: a jump, a cusp, or a feature narrower than the step.
+///
+/// An orbit retraces its path, so `Ω` is even and periodic and its
+/// trapezoidal sums `S_j` over the nodes of the levels agree beyond every
+/// power of `h` where it is smooth. A jump `J` at a fraction `s` between two
+/// nodes moves `S_j` by `J h_j (½ − s)`, which no power of `h` describes, and
+/// `ln D` moves by the same sum in first order, `δ ln D = Σ h tr(G δΩ)`. `G`
+/// is the sum of the Dirichlet and the Neumann Green function at equal times,
+/// `Ω^{−1/2}` for a constant curvature, taken here at the mean of `Ω`. The
+/// extrapolation adds the errors of the levels with its weights `ℓ_j(0)`:
+///
+/// ```text
+/// ½ Σ_j |ℓ_j(0)| ‖Ω̄^{−1/4} (S_j − S_k) Ω̄^{−1/4}‖₁
+/// ```
+///
+/// with the finest sum `S_k` for the integral, times
+/// [`CURVATURE_DEFECT_MARGIN`]. The gaps do not show this error before they
+/// have reached it.
+fn curvature_defect(
+    nodes: &[f64],
+    sums: &[Vec<f64>],
+    dim: usize,
+    half: f64,
+) -> Result<f64, SiError> {
+    let Some(finest) = sums.last() else {
+        return Ok(0.0);
+    };
+    let symmetric = |a: &dyn Fn(usize) -> f64| -> Vec<f64> {
+        (0..dim * dim)
+            .map(|at| 0.5 * (a(at) + a(at % dim * dim + at / dim)))
+            .collect()
+    };
+    let (values, vectors) = linalg::eigh(&symmetric(&|at| finest[at] / half), dim)?;
+    // `V |λ|^{−1/4}`. A direction without curvature responds over the half
+    // period.
+    let frame = Array2::from_shape_fn((dim, dim), |(row, column)| {
+        vectors[row * dim + column] * values[column].abs().max(half.powi(-2)).powf(-0.25)
+    });
+    let mut total = 0.0;
+    for (weight, sum) in extrapolation_weights(nodes).zip(sums) {
+        let shift = symmetric(&|at| sum[at] - finest[at]);
+        let shift = ArrayView2::from_shape((dim, dim), &shift)
+            .map_err(|_| SiError::runtime("a curvature sum does not fit the subspace"))?;
+        let scaled: Vec<f64> = frame.t().dot(&shift).dot(&frame).iter().copied().collect();
+        let response: f64 = linalg::eigvalsh(&scaled, dim)?
+            .iter()
+            .map(|v| v.abs())
+            .sum();
+        total += weight.abs() * response;
+    }
+    Ok(0.5 * CURVATURE_DEFECT_MARGIN * total)
 }
 
 /// Bar stored on a certified gap.
@@ -5818,6 +5956,9 @@ where
         let mut h2: Vec<TwoFloat> = Vec::new();
         let mut table: Vec<TwoFloat> = Vec::new();
         let mut gaps = DiagonalGaps::new();
+        let mut sums: Vec<Vec<f64>> = Vec::new();
+        let mut defect_before: Option<f64> = None;
+        let mut fallback: Option<SectorDet> = None;
         let mut level = 0usize;
         let refusal = 'levels: loop {
             level += 1;
@@ -5827,7 +5968,17 @@ where
             let n_steps = coarse * level;
             let star = n_star * level;
             let odd = sector_log_det(&mut prop, n_steps, star, None)?;
+            let samples = options.integrator == SymplecticIntegrator::StormerTwoStep;
+            prop.curvature_sum = samples.then(|| vec![0.0; problem.dim * problem.dim]);
             let even = sector_log_det(&mut prop, n_steps, star, odd.state.as_ref())?;
+            if samples {
+                let sum = prop.curvature_sum.take();
+                let mut sum = sum.unwrap_or_else(|| vec![f64::NAN; problem.dim * problem.dim]);
+                if let Some(reflection) = quarter_reflection {
+                    add_reflected(&mut sum, reflection, problem.dim)?;
+                }
+                sums.push(sum);
+            }
             let value = odd.value + even.value;
             if !precise(value).is_finite() {
                 return Err(SiError::runtime("a sector determinant was not finite"));
@@ -5900,18 +6051,39 @@ where
                 // as long as a rate may carry it.
                 let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
                 if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
-                    return Ok(SectorDet {
+                    // The gaps do not show what the curvature does between
+                    // the nodes before they have reached it.
+                    let defect = if sums.iter().flatten().all(|value| value.is_finite()) {
+                        curvature_defect(&nodes, &sums, problem.dim, half)?
+                    } else {
+                        f64::INFINITY
+                    };
+                    let det = SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
-                        bar: summed_sector_bar(bar, prop.ln_bar)?,
-                        continuum_estimate: truncation,
+                        bar: summed_sector_bar(bar.max(defect), prop.ln_bar)?,
+                        continuum_estimate: truncation.max(defect),
                         products: prop.products,
                         levels: level,
                         coarse_steps: coarse,
                         dirichlet_cond: Some(odd.cond),
                         neumann_cond: Some(even.cond),
                         kink_schur_abs: Some(even.kink_schur_abs),
-                    });
+                    };
+                    if defect <= tol.max(bar) {
+                        return Ok(det);
+                    }
+                    // A smooth curvature that the coarse levels do not resolve
+                    // converges faster than any power of the step.
+                    if defect < defect_before.unwrap_or(f64::INFINITY) {
+                        defect_before = Some(defect);
+                        if defect <= limit {
+                            fallback = Some(det);
+                        }
+                        gaps.go_on(gap);
+                        continue;
+                    }
+                    break 'levels SectorRefusal::CurvatureUnresolved { level, defect, tol };
                 }
                 // More levels do not lower the rounding, and a diagnostic
                 // that is not finite stays so.
@@ -5919,6 +6091,11 @@ where
                     continue;
                 }
                 break 'levels match step {
+                    _ if defect_before.is_some() => SectorRefusal::CurvatureUnresolved {
+                        level,
+                        defect: defect_before.unwrap_or(f64::INFINITY),
+                        tol,
+                    },
                     DiagonalStep::Unbounded { floor } if bar.is_none() => {
                         SectorRefusal::UnboundedGap { level, gap, floor }
                     }
@@ -5935,6 +6112,10 @@ where
                 };
             }
         };
+        if let Some(mut det) = fallback {
+            det.products = prop.products;
+            return Ok(det);
+        }
         if doubling >= options.unbounded_grid_doublings {
             return Err(SiError::sector(refusal));
         }

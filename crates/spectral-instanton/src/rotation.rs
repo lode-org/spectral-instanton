@@ -60,8 +60,6 @@ const EXCHANGE_STEP: f64 = 0.05;
 const EXCHANGE_ENERGY: f64 = 1e-9;
 /// `1/3` of the change under a doubling is left of an error in `1/n²`.
 const RICHARDSON: f64 = 1.0 / 3.0;
-/// Two sides of the orbit whose log-weights agree to this are mirror images.
-const MIRROR: f64 = 1e-5;
 
 /// An internal rotation: `rotor` turns against `frame` about the axis from
 /// the first to the second atom of `axis`. Atoms count from zero.
@@ -772,35 +770,24 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
     /// integrand converges faster than any power of the step. Each doubling
     /// adds the angles midway between the old ones, which are the nodes of a
     /// Gauss–Chebyshev rule in `cos σ(φ − φ₀)` on either side of the orbit.
-    /// Without `both` the two sides count as mirror images. Returns the
-    /// largest difference between them too.
-    fn integral(&mut self, angles: usize, both: bool, fall: f64) -> Result<(f64, f64), SiError> {
+    fn integral(&mut self, angles: usize, fall: f64) -> Result<f64, SiError> {
         let origin = self.origin();
         let period = self.turn.period();
         let mut logs = vec![self.value(origin, fall)?];
         logs.push(self.value(origin + 0.5 * period, fall)?);
-        let mut skew = 0.0_f64;
         let mut order = 1;
         while 4 * order <= angles {
             let mut nodes = gauss_jacobi_rule(order, -0.5, -0.5)?.nodes;
             nodes.sort_by(|a, b| b.total_cmp(a));
             for x in nodes {
                 let offset = x.acos() / self.turn.symmetry as f64;
-                let right = self.value(origin + offset, fall)?;
-                let left = if both {
-                    self.value(origin - offset, fall)?
-                } else {
-                    right
-                };
-                if right != left {
-                    skew = skew.max((right - left).abs());
-                }
-                logs.extend([right, left]);
+                logs.push(self.value(origin + offset, fall)?);
+                logs.push(self.value(origin - offset, fall)?);
             }
             order *= 2;
         }
         let step = period / angles as f64;
-        Ok((log_sum_exp_certified(&logs) + step.ln(), skew))
+        Ok(log_sum_exp_certified(&logs) + step.ln())
     }
 }
 
@@ -1005,16 +992,15 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
     }
     let mut circle = Circle::new(&mut ring, &turn, coarse.saddle.clone(), false)?;
     let fall = settings.fall;
-    let (mut angles, mut both) = (2, true);
-    let mut low = circle.integral(angles, both, fall)?.0;
+    let mut angles = 2;
+    let mut low = circle.integral(angles, fall)?;
     let (high, change) = loop {
         if 2 * angles > settings.maximum_angles {
             return Err(SiError::runtime(format!(
                 "{angles} angles do not resolve the rotation"
             )));
         }
-        let (next, skew) = circle.integral(2 * angles, both, fall)?;
-        both = both && !(skew < MIRROR);
+        let next = circle.integral(2 * angles, fall)?;
         let change = (next - low).abs();
         // A symmetry of the surface that no exchange of atoms shows, such as
         // a threefold barrier between unlike atoms, can make two coarse rules
@@ -1032,9 +1018,8 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         });
     let inertia = inertia(&circle);
 
-    let tilted = Circle::new(&mut ring, &turn, coarse.saddle.clone(), true)?
-        .integral(angles, both, fall)?
-        .0;
+    let tilted =
+        Circle::new(&mut ring, &turn, coarse.saddle.clone(), true)?.integral(angles, fall)?;
 
     let turned = match (&coarse.turned, gaussian) {
         (Some(y), _) => Some(cosines_of(&ring, y)),
@@ -1050,9 +1035,8 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
              unstable",
         ));
     }
-    let fine_low = Circle::new(&mut ring, &turn, fine.saddle.clone(), false)?
-        .integral(angles, both, fall)?
-        .0;
+    let fine_low =
+        Circle::new(&mut ring, &turn, fine.saddle.clone(), false)?.integral(angles, fall)?;
     forces += ring.forces;
     hvps += ring.hvps;
 

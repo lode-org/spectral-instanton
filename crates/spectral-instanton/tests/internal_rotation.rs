@@ -59,6 +59,9 @@ struct Top {
     /// `A`, and how much of it is lost where the axis is stretched.
     hindrance: f64,
     loss: f64,
+    /// `B` of `B (sin 6φ − sin 12φ / 2)`, which tells the two senses of the
+    /// turn apart but vanishes a quarter of the period from the orbit.
+    skew: f64,
 }
 
 /// Pairs held by springs, with the constant.
@@ -92,6 +95,7 @@ impl Top {
             rest,
             hindrance,
             loss,
+            skew: 0.0,
         }
     }
 
@@ -162,7 +166,11 @@ impl Top {
         }
         let (sin, cos) = sum.re.sin_cos();
         let wave = Dual::jet(0.5 * cos, -0.5 * sin * sum.du);
-        let torque = height * Dual::jet(-0.5 * sin, -0.5 * cos * sum.du);
+        let (sin2, cos2) = (2.0 * sum.re).sin_cos();
+        let (sin4, cos4) = (4.0 * sum.re).sin_cos();
+        energy += self.skew * (sin2 - 0.5 * sin4);
+        let torque = height * Dual::jet(-0.5 * sin, -0.5 * cos * sum.du)
+            + real(self.skew) * Dual::jet(2.0 * (cos2 - cos4), (8.0 * sin4 - 4.0 * sin2) * sum.du);
         for (four, (_, slopes)) in fours.iter().zip(turns) {
             for (atom, part) in four.iter().zip(slopes) {
                 for k in 0..3 {
@@ -292,6 +300,7 @@ fn a_turn_from_stiff_to_free_follows_the_separable_rotor() {
 #[test]
 fn the_model_surface_has_consistent_derivatives() {
     let mut top = Top::new(5e-3, 3.0);
+    top.skew = 2e-3;
     let x: Vec<f64> = top
         .rest
         .iter()
@@ -333,6 +342,22 @@ fn unequal_frame_atoms_make_the_period_the_full_circle() {
     assert!(equal.exchange > 0.0 && unequal.exchange == 0.0);
     let copies = (unequal.log_kappa - equal.log_kappa).exp();
     assert!((copies - 3.0).abs() < 0.01, "{copies}");
+}
+
+/// A surface and its mirror image have the same rate, also where the two
+/// senses of the turn differ.
+#[test]
+fn a_turn_with_unlike_senses_has_the_rate_of_its_mirror_image() {
+    let [plain, right, left] = [0.0, 3e-4, -3e-4].map(|skew| {
+        let mut top = Top::new(1e-3, 0.0);
+        top.skew = skew;
+        solve(&mut top, &Top::masses(), 170.0)
+            .expect("rate")
+            .log_kappa
+    });
+    println!("{plain:.6} {right:.6} {left:.6}");
+    assert!((right - plain).abs() > 0.01, "the skew does nothing");
+    assert!((right - left).abs() < 1e-6, "{right} {left}");
 }
 
 /// The hindrance changes sign where the orbit goes, so the orbit from the

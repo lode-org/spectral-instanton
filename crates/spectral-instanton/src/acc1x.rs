@@ -53,6 +53,7 @@ use crate::next_order::{
     action_diagrams, apply_first_order, spectral_second_derivative, DiagramBoundary, DiagramPath,
 };
 use crate::orbit::{solve_orbit, OrbitFrame, OrbitSeed};
+use crate::outward::{add_up, div_up, neg_ln_one_minus_up, sub_down};
 use crate::pes::Pes;
 use crate::quantum_rate::{AsymmetricEckart, Eckart};
 use crate::spectral::{cosine_path, ExternalMotion, PI};
@@ -466,9 +467,10 @@ fn assemble(
     })
 }
 
+/// `bar_leading − ln(1 − δ/(1 + Γ₁))`, with every step rounded upward.
 fn linear_bound(bar_leading: f64, delta_gamma: f64, gamma1: f64) -> Result<f64, SiError> {
-    let denom = 1.0 + gamma1;
-    let ratio = delta_gamma / denom;
+    let denom = sub_down(1.0, -gamma1);
+    let ratio = div_up(delta_gamma, denom);
     if !ratio.is_finite() || !(ratio < 1.0) {
         return Err(SiError::acc1x(Acc1xRefusal::JetNotConverged {
             stage: std::borrow::Cow::Borrowed("linear_bound"),
@@ -476,7 +478,7 @@ fn linear_bound(bar_leading: f64, delta_gamma: f64, gamma1: f64) -> Result<f64, 
             tolerance: denom,
         }));
     }
-    let bound = bar_leading - (1.0 - ratio).ln();
+    let bound = add_up(bar_leading, neg_ln_one_minus_up(ratio));
     if !bound.is_finite() || !(bound >= 0.0) {
         return Err(SiError::acc1x(Acc1xRefusal::JetNotConverged {
             stage: std::borrow::Cow::Borrowed("linear_bound"),
@@ -2320,6 +2322,17 @@ mod tests {
     use super::*;
     use crate::quantum_rate::exact_eckart_rate;
     use crate::spectral::KB_DEFAULT;
+
+    #[test]
+    fn linear_bound_stays_above_a_ratio_too_small_to_change_one() {
+        // `−ln(1 − x) > x`, also where `1 − x` rounds to one.
+        assert!(linear_bound(0.0, 1e-17, 0.0).unwrap() > 1e-17);
+        assert!(linear_bound(1e-6, 1e-24, 0.25).unwrap() > 1e-6);
+        assert_eq!(linear_bound(1e-6, 0.0, 0.25).unwrap(), 1e-6);
+        let wide = linear_bound(0.125, 0.5, 0.25).unwrap();
+        assert!((wide - (0.125 - 0.6_f64.ln())).abs() <= 1e-15);
+        assert!(linear_bound(0.0, 1.0, 0.0).is_err());
+    }
 
     fn assert_near_crossover(reduced: f64, recorded: f64) {
         const TOLERANCE: f64 = 1.0e-12;

@@ -22,6 +22,7 @@
 //! `(q * d - n) / d` for a quotient `q = n / d`, and `root^2 - x` for a root.
 
 use rgsafemath_core::eft::{two_prod, two_sum};
+use rgsafemath_core::ln1p_certified;
 
 /// Smallest product magnitude whose [`two_prod`] residual cannot underflow.
 pub(crate) const EXACT_PRODUCT: f64 = f64::MIN_POSITIVE / (f64::EPSILON * f64::EPSILON);
@@ -72,6 +73,24 @@ pub(crate) fn sqrt_up(value: f64) -> f64 {
 #[must_use]
 pub(crate) fn sqrt_down(value: f64) -> f64 {
     directed_sqrt(value, false)
+}
+
+/// `-ln(1 - x)` at or above the exact value, for `x` in `[0, 1]`.
+///
+/// The value is zero at `x = 0`, infinite at `x = 1` and NaN outside the
+/// interval. [`ln1p_certified`] keeps its error under
+/// [`rgsafemath_core::elem::ELEM_CERTIFIED_MAX_ULP`], which is less than the
+/// one step taken here. Unlike the other functions of this module, the step is
+/// always taken for `0 < x < 1`, because the sign of that error is unknown.
+#[must_use]
+pub(crate) fn neg_ln_one_minus_up(x: f64) -> f64 {
+    if !(0.0..=1.0).contains(&x) {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    (-ln1p_certified(-x)).next_up()
 }
 
 fn directed_sum(left: f64, right: f64, upward: bool) -> f64 {
@@ -274,6 +293,34 @@ mod tests {
         assert_eq!(mul_up(tiny, 1.0).to_bits(), tiny.to_bits());
         assert_eq!(mul_down(tiny, 1.0).to_bits(), tiny.to_bits());
         assert_eq!(add_up(-0.0, -0.0).to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn neg_ln_one_minus_up_is_above_the_exact_value_and_at_most_two_steps_away() {
+        assert_eq!(neg_ln_one_minus_up(0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(neg_ln_one_minus_up(1.0), f64::INFINITY);
+        for outside in [-1e-300, 1.0_f64.next_up(), f64::NAN, f64::INFINITY] {
+            assert!(neg_ln_one_minus_up(outside).is_nan(), "{outside}");
+        }
+        // The smallest binary64 at or above `-ln(1 - x)`, from mpmath at 1200 digits.
+        for (x, ceiling) in [
+            (5e-324, 1e-323),
+            (1e-300, 1.0000000000000002e-300),
+            (1e-17, 1.0000000000000002e-17),
+            (1.1e-16, 1.1000000000000001e-16),
+            (1.017e-06, 1.0170005171448507e-06),
+            (0.001, 0.0010005003335835337),
+            (0.1, 0.10536051565782631),
+            (0.25, 0.28768207245178096),
+            (0.5, 0.6931471805599454),
+            (0.75, 1.3862943611198908),
+            (0.999, 6.907755278982137),
+            (0.9999999999999999, 36.73680056967711),
+        ] {
+            let up = neg_ln_one_minus_up(x);
+            assert!(up >= ceiling, "{x:e}: {up:e} < {ceiling:e}");
+            assert!(up <= ceiling.next_up(), "{x:e}: {up:e} > {ceiling:e}");
+        }
     }
 
     #[test]

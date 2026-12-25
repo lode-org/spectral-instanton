@@ -60,7 +60,7 @@ Progress messages go to standard error. The report goes to standard output or to
 *The returned value jumps where the formula changes.* On the Corchado 2009 (CBE) surface of H + CH4 this is at 57.52 K. The Gaussian rate diverges on both sides of that temperature and the integrated rate does not. The split belongs to the CBE surface and not to the reaction, see [[file:method.org][the method page]]. Do not join the =ln_kappa= of rows with different formulas into one curve: take =bend.integrated.ln_kappa=, which is on both sides, or stay on one side.
 
 ** =bend=
-Null when the bend is not integrated (=bend_integral= in [[file:config.org][the configuration]]) and on a refused row. Both rates are given on every row that has it.
+Null when the bend is not integrated (=bend_integral= in [[file:config.org][the configuration]]) and on a refused row. Both rates are given on every row that has it. On a =gaussian= row the integral is relative to the returned =ln_kappa=.
 
 | Field                               | Meaning                                                                                                                                                  |
 |-------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -165,6 +165,8 @@ On a refused row each of these terms is null.
 | =turning_points= | The two geometries where the orbit turns round, one =[x, y, z]= per atom in ångström. Null for a surface that is not one of atoms. JSON only. |
 
 With =route = "uniform"= the fields =rungs=, =rejected_steps= and =residual_norm= are null.
+
+The orbit can be solved more than once for one rate. The fields of a row, the error of its products and the orbit file then all belong to the orbit of the returned rate.
 
 On a refused row each of these fields is null.
 

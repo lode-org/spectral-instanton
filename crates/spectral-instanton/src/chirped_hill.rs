@@ -9,7 +9,7 @@
 
 use crate::log_domain::softplus;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
-use rgsafemath_core::expm1_certified;
+use rgsafemath_core::{exact_sum_f64, expm1_certified, log1mexp, log_sinh_positive};
 use std::fmt;
 
 /// Errors of the chirped Hill operator and the Goswami factor.
@@ -2052,11 +2052,8 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
     let alpha_e = 2.0 * delta_e_reactant * half_period_corrected / input.hbar;
     let b0 = 0.5 * bounce_action_corrected / input.hbar + alpha_e;
     let d1 = 1.0 - 2.0 * eta_shape;
-    let zeta = if 1.0 + r > 1e-12 {
-        (1.0 - r) / (1.0 + r)
-    } else {
-        1.0
-    };
+    // (1 − r)/(1 + r) without the cancellation of 1 − r at the top.
+    let zeta = delta_e_top / delta_v_barrier / ((1.0 + r) * (1.0 + r));
 
     let (eta2_shape, eckart_null_residual, anharmonic_weight) = if let Some(i3) = input.moment_i3 {
         if !(i3.is_finite() && i3 > 0.0 && one_way_action_corr > 0.0) {
@@ -2092,7 +2089,9 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
             (Some(eta2), eckart_null, 0.0)
         }
     } else {
-        let w_1mom = if 1.0 - r > 1e-9 {
+        // The weight multiplies a relative error of the action or the half
+        // period by 1 / ζ. At this cut the rounding of exact inputs reaches 1e-3.
+        let w_1mom = if zeta > 1e-12 {
             (d1 / zeta).clamp(0.0, 1.0)
         } else {
             0.0
@@ -2100,18 +2099,28 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
         (None, 0.0, w_1mom)
     };
 
+    // The Eckart shift ln[cosh²(½√(4 b_0² − π²)) / sinh²(α_E)] − S_0/ℏ.
     let delta_sigma_dunham = if alpha_e > 0.0 && anharmonic_weight > 0.0 {
-        let pi_sq = std::f64::consts::PI * std::f64::consts::PI;
-        let d_eff = (4.0 * b0 * b0 - pi_sq).max(0.0).sqrt();
-        // `d_eff − 2 b0`, from the difference of the squares.
-        let d_shift = if d_eff > 0.0 {
-            -pi_sq / (d_eff + 2.0 * b0)
+        let pi = std::f64::consts::PI;
+        let disc = 4.0 * b0 * b0 - pi * pi;
+        let shift = if disc >= 0.0 {
+            let d_eff = disc.sqrt();
+            exact_sum_f64(&[
+                -(pi * pi) / (d_eff + 2.0 * b0),
+                2.0 * (-d_eff).exp().ln_1p(),
+                -2.0 * log1mexp(2.0 * alpha_e),
+            ])
         } else {
-            -2.0 * b0
+            // cosh becomes the cosine of ½√(π² − 4 b_0²). The sine of the
+            // complement keeps its digits as b_0 → 0, where the cosine cancels.
+            let cosine = (2.0 * b0 * b0 / (pi + (-disc).sqrt())).sin();
+            exact_sum_f64(&[
+                2.0 * cosine.ln(),
+                -2.0 * log_sinh_positive(alpha_e),
+                -bounce_action_corrected / input.hbar,
+            ])
         };
-        let one_minus_exp = -expm1_certified(-2.0 * alpha_e);
-        let cosh_tail = 2.0 * (-d_eff).exp().ln_1p();
-        anharmonic_weight * (d_shift + cosh_tail - 2.0 * one_minus_exp.ln())
+        anharmonic_weight * shift
     } else {
         0.0
     };
@@ -2454,33 +2463,68 @@ mod tests {
     }
 
     #[test]
-    fn goswami_factor_keeps_the_dunham_shift_near_the_reactant_energy() {
-        // V(s) = cos² s with the closed W = 2√2 [E(k) − ε K(k)] and τ = √2 K(k)
-        // at k² = 1 − ε, and the shift from mpmath at 60 digits.
-        for (energy, action, half_period, shift) in [
+    fn goswami_factor_keeps_the_dunham_shift_at_the_ends_of_its_range() {
+        // Barriers of height 1 with the reactant at 0. The exact shifts come
+        // from the closed form in 80 digits, at these doubles.
+        let top = 1.0 - 2.0_f64.powi(-34);
+        let cases = [
+            // cos² s just above the reactant energy.
             (
                 1e-8,
-                2.828_426_967_816_076_5,
-                14.985_904_588_987_497,
-                22.492_669_376_023_44,
+                2.8284269678160765,
+                14.985904588987497,
+                1.0,
+                22.49266937602344,
             ),
             (
                 1e-10,
-                2.828_427_122_851_254,
-                18.242_251_622_509_265,
-                30.872_712_022_204_844,
+                2.828427122851254,
+                18.242251622509265,
+                1.0,
+                30.872712022204844,
             ),
             (
                 1e-14,
-                2.828_427_124_745_935_4,
-                24.754_945_756_149_21,
-                48.137_672_534_088_38,
+                2.8284271247459354,
+                24.75494575614921,
+                1.0,
+                48.13767253408838,
             ),
-        ] {
-            let input = GoswamiInput::new(energy, 1.0, 0.0, action, half_period, 1.0);
+            // Eckart barriers with b_0 < π/2.
+            (
+                0.5,
+                1.301290284568573,
+                3.141592653589793,
+                10.0,
+                -3.4720402608802087,
+            ),
+            (
+                0.5,
+                1.301290284568573,
+                3.141592653589793,
+                1e8,
+                -35.455067152810646,
+            ),
+            // An Eckart barrier at 2⁻³⁴ below its top.
+            (
+                top,
+                1.293049117731576e-10,
+                2.221441469143836,
+                1.0,
+                -0.5731251797128429,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (energy, action, half_period, hbar, exact) in cases {
+            let input = GoswamiInput::new(energy, 1.0, 0.0, action, half_period, hbar);
             let got = goswami_factor(&input).unwrap().delta_sigma_dunham;
-            assert!((got - shift).abs() < 3e-14, "{energy:e}: {got} vs {shift}");
+            // The weight at the top is good to 4 ε / 2⁻³⁴.
+            let allowed = if energy > 0.9 { 2e-5 } else { 3e-14 };
+            if (got - exact).abs() > allowed {
+                wrong.push(format!("E = {energy}, hbar = {hbar}: {got} vs {exact}"));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

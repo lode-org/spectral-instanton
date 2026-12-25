@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use spectral_instanton::golden_workflow::{self, GoldenConfig};
 use spectral_instanton::workflow::{
-    execute, write_or_print, OutputFormat, WorkflowCommand, WorkflowConfig,
+    execute, write_or_print, OutputConfig, OutputFormat, WorkflowCommand, WorkflowConfig,
 };
 
 #[derive(Parser)]
@@ -24,6 +25,13 @@ enum Command {
     Orbit(Arguments),
     /// Evaluate every configured temperature as a scan.
     Scan(Arguments),
+    /// Golden-rule rate of a two-state model, at weak coupling only.
+    ///
+    /// Compares the instanton with the exact golden-rule rate of the same model and with
+    /// classical (Marcus) theory. All three are of second order in the diabatic
+    /// coupling. They do not hold at strong coupling, and the command does not check how
+    /// strong the coupling is.
+    GoldenRule(Arguments),
 }
 
 #[derive(clap::Args)]
@@ -56,6 +64,24 @@ impl From<Format> for OutputFormat {
 /// Exit status when the report was written but every row in it is a refusal.
 const EVERY_ROW_REFUSED: i32 = 3;
 
+/// Format and path of the report. The command line comes before the configuration.
+fn destination<'a>(
+    arguments: &'a Arguments,
+    configured: Option<&'a OutputConfig>,
+) -> (OutputFormat, Option<&'a Path>) {
+    let format = arguments
+        .format
+        .map(Into::into)
+        .or_else(|| configured.map(|output| output.format))
+        .unwrap_or(OutputFormat::Json);
+    let path = arguments
+        .output
+        .as_deref()
+        .or_else(|| configured.and_then(|output| output.path.as_deref()))
+        .filter(|path| *path != Path::new("-"));
+    (format, path)
+}
+
 /// Run one command and write its report. `Ok(false)` means every row was
 /// refused, so no temperature produced a rate.
 fn run(
@@ -63,21 +89,17 @@ fn run(
     arguments: Arguments,
 ) -> Result<bool, spectral_instanton::SiError> {
     let config = WorkflowConfig::from_path(&arguments.config)?;
-    let configured = config.output.as_ref();
-    let format = arguments
-        .format
-        .map(Into::into)
-        .or_else(|| configured.map(|output| output.format))
-        .unwrap_or(OutputFormat::Json);
-    let output = match arguments.output.as_deref() {
-        Some(path) if path == Path::new("-") => None,
-        Some(path) => Some(path),
-        None => configured
-            .and_then(|value| value.path.as_deref())
-            .filter(|path| *path != Path::new("-")),
-    };
+    let (format, output) = destination(&arguments, config.output.as_ref());
     let report = execute(&config, command)?;
     write_or_print(&report, format, output)?;
+    Ok(report.results.iter().any(|row| row.refusal.is_none()))
+}
+
+fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiError> {
+    let config = GoldenConfig::from_path(&arguments.config)?;
+    let (format, output) = destination(&arguments, config.output.as_ref());
+    let report = golden_workflow::execute(&config)?;
+    golden_workflow::write_or_print(&report, format, output)?;
     Ok(report.results.iter().any(|row| row.refusal.is_none()))
 }
 
@@ -87,6 +109,7 @@ fn main() {
         Command::Rate(arguments) => run(WorkflowCommand::Rate, arguments),
         Command::Orbit(arguments) => run(WorkflowCommand::Orbit, arguments),
         Command::Scan(arguments) => run(WorkflowCommand::Scan, arguments),
+        Command::GoldenRule(arguments) => run_golden_rule(arguments),
     };
     match result {
         Ok(true) => {}

@@ -28,7 +28,7 @@ use crate::cold::{cold_path, ColdSystem};
 use crate::error::SiError;
 use crate::golden::gauss_legendre;
 use crate::log_domain::softplus;
-use crate::pes::Pes;
+use crate::pes::{CallTally, Pes};
 use crate::spectral::PI;
 use rgmin::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
 use rgsafemath_core::log_sum_exp_certified;
@@ -87,7 +87,9 @@ pub struct DunhamFamily {
     /// A known lower bound on `E - V‡` (a reactant asymptote or well
     /// bottom); it bounds the width of the omitted low-energy range.
     pub energy_floor: Option<f64>,
+    /// Gradient evaluations, those of the skipped orbits too.
     pub forces: u64,
+    /// Hessian-vector products, those of the skipped orbits too.
     pub hvps: u64,
 }
 
@@ -319,12 +321,15 @@ pub fn dunham_family<P: Pes>(
             mid + half * (PI * j as f64 / intervals as f64).cos()
         };
         let beta = lam.exp();
-        let rate = match cold_path(pes, system, beta) {
+        let mut calls = CallTally::new(pes);
+        let rate = match cold_path(&mut calls, system, beta) {
             Ok(rate) => {
                 window = false;
                 rate
             }
             Err(SiError::Index { .. }) if window => {
+                forces += calls.geometries;
+                hvps += calls.products;
                 skipped.push(beta);
                 continue;
             }
@@ -917,6 +922,27 @@ mod tests {
             "{factor:?}"
         );
         assert!(factor.log_g.is_some());
+    }
+
+    #[test]
+    fn the_family_counts_every_call_with_and_without_skipped_orbits() {
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let beta_c = 2.0 * PI / 2.0_f64.sqrt();
+        for (beta_max, intervals, skipped) in [(3.0, 12, 0), (1.2, 24, 1)] {
+            let mut surface = Gaussian;
+            let mut calls = CallTally::new(&mut surface);
+            let family =
+                dunham_family(&mut calls, &system, beta_max * beta_c, intervals).expect("family");
+            assert_eq!(family.skipped.len(), skipped);
+            assert_eq!(family.forces, calls.geometries);
+            assert_eq!(family.hvps, calls.products);
+        }
     }
 
     #[test]

@@ -5,11 +5,10 @@ use std::time::Instant;
 use serde::Serialize;
 
 use super::{
-    effective_temperature, optional, row_is_refused, RateFormula, RateRecord, Refusal,
+    effective_temperature, optional, row_is_refused, RateFormula, RateRecord, RateRoute, Refusal,
     SurfaceSnapshot, WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
 use crate::cold::CountedPes;
-use crate::counter::CallCounter;
 use crate::uniform_rate::crossover_beta_of;
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
@@ -78,14 +77,16 @@ pub enum Formula {
     Uniform,
     Plain,
     BendIntegrated,
+    RotationIntegrated,
 }
 
 impl Formula {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Uniform => "uniform",
             Self::Plain => "plain",
             Self::BendIntegrated => "bend-integrated",
+            Self::RotationIntegrated => "rotation-integrated",
         }
     }
 }
@@ -156,10 +157,7 @@ fn counted<P: Pes, T>(
     work: impl FnOnce(&mut CountedPes<'_, P>) -> Result<T, SiError>,
 ) -> (Result<T, SiError>, UniformCalls) {
     let before = monitor(pes);
-    let mut surface = CountedPes {
-        inner: pes,
-        counter: CallCounter::default(),
-    };
+    let mut surface = CountedPes::new(pes);
     let mut result = work(&mut surface);
     let calls = surface.counter;
     let after = monitor(pes);
@@ -179,6 +177,57 @@ fn counted<P: Pes, T>(
     )
 }
 
+/// The uniform route returns no orbit that this rate could use, so each row
+/// would solve the chirped one as well.
+fn is_asked(config: &WorkflowConfig) -> bool {
+    config.uniform.unwrap_or(config.route == RateRoute::Chirped)
+}
+
+/// The formula of a row whose `ln_kappa` is integrated over a soft mode. The
+/// uniform one is Gaussian in every mode across the path and does not hold
+/// there.
+fn integrated_formula(row: &RateRecord) -> Option<Formula> {
+    match row.formula? {
+        RateFormula::Gaussian => None,
+        RateFormula::BendIntegrated => Some(Formula::BendIntegrated),
+        RateFormula::RotationIntegrated => Some(Formula::RotationIntegrated),
+    }
+}
+
+/// `ln κ` integrated over the soft mode of the row, with its formula and bar.
+fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, f64)> {
+    let bend = row.bend.as_ref().map(|bend| {
+        let rate = &bend.integrated;
+        (Formula::BendIntegrated, rate.ln_kappa, rate.bar.total)
+    });
+    let turn = row.internal_rotation.as_ref().map(|turn| {
+        let rate = &turn.integrated;
+        (Formula::RotationIntegrated, rate.ln_kappa, rate.bar.total)
+    });
+    let (formula, ln_kappa, bar) = bend.or(turn)?;
+    Some((formula, ln_kappa?, bar?))
+}
+
+/// `ln κ` of the row to use, with the bar of the calculation. The error of the
+/// approximation is not in this bar.
+pub(super) fn best(row: &RateRecord) -> Option<(f64, Option<f64>)> {
+    if row_is_refused(row.status, row.refusal.is_some()) {
+        return None;
+    }
+    let formula = row.recommended.as_ref().map(|best| best.formula);
+    match (formula, &row.uniform, over_soft_mode(row)) {
+        (Some(Formula::Uniform), Some(uniform), _) => {
+            let bar = &uniform.bar;
+            let parts = [bar.continuation, bar.orbits, bar.numerical];
+            Some((uniform.ln_kappa?, parts.into_iter().sum()))
+        }
+        (Some(formula), _, Some((integrated, ln_kappa, bar))) if formula == integrated => {
+            Some((ln_kappa, Some(bar)))
+        }
+        _ => row.ln_kappa.map(|value| (value, row.stopping_bar.total)),
+    }
+}
+
 /// Put the uniform rate and the recommendation in every row. The plain rows
 /// are finished before the first call here, so their values do not depend on
 /// it, also on a surface that learns from its calls.
@@ -191,7 +240,7 @@ pub(super) fn add_uniform<P: Pes>(
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
 ) {
-    if !config.uniform || report.command == WorkflowCommand::Orbit {
+    if !is_asked(config) || report.command == WorkflowCommand::Orbit {
         return;
     }
     let started = Instant::now();
@@ -217,6 +266,7 @@ pub(super) fn add_uniform<P: Pes>(
     let family = report
         .results
         .iter()
+        .filter(|row| integrated_formula(row).is_none())
         .any(|row| {
             let ratio = beta_of(row) / beta_c;
             ratio < CrossoverFamily::OWN_ORBIT_FROM
@@ -250,12 +300,19 @@ pub(super) fn add_uniform<P: Pes>(
         let ratio = beta / beta_c;
         summary.temperature_k = Some(row.temperature_k * ratio);
         let mut calls = UniformCalls::default();
-        let rate = if row.formula == Some(RateFormula::BendIntegrated) {
-            Err("the straight orbit is unstable against the bend at this temperature".to_string())
+        let rate = if integrated_formula(row).is_some() {
+            Err(
+                "the plain orbit is unstable against the integrated mode at this temperature"
+                    .to_string(),
+            )
         } else if ratio >= CrossoverFamily::OWN_ORBIT_FROM && row.ln_kappa.is_some() {
+            let products = row.stopping_bar.products.unwrap_or(0.0);
             let (rate, spent) = counted(pes, monitor, |pes| {
                 let orbit = match orbit {
-                    Some(orbit) => orbit,
+                    Some(mut orbit) => {
+                        orbit.bar += products;
+                        orbit
+                    }
                     None => cold_ln_kappa_with_options(pes, system, beta, options())?,
                 };
                 OwnOrbit::new(pes, system, beta, beta_c, &orbit)?.uniform()
@@ -300,7 +357,7 @@ fn apply(
                 orbits: Some(rate.bar.orbits),
                 numerical: Some(rate.bar.numerical),
             };
-            row.recommended = Some(over_the_bend(row, recommend(row, &rate, ratio)));
+            row.recommended = Some(or_integrated(row, recommend(row, &rate, ratio)));
             if row_is_refused(row.status, row.refusal.is_some()) {
                 row.status = "ok";
                 row.plain_refusal = row.refusal.take();
@@ -314,16 +371,13 @@ fn apply(
     row.uniform = Some(summary);
 }
 
-/// Both the plain and the uniform rate diverge where the bend of the straight
-/// orbit softens to zero. The rate integrated over the bend replaces a plain
-/// one that lies further from it than its bar, or than [`NEIGHBOUR_TOLERANCE`]
-/// where the plain one has no bar.
-fn over_the_bend(row: &RateRecord, best: Recommendation) -> Recommendation {
-    let integrated = row.bend.as_ref().map(|bend| &bend.integrated);
-    let (Formula::Plain, Some((ln_kappa, own))) = (
-        best.formula,
-        integrated.and_then(|rate| rate.ln_kappa.zip(rate.bar.total)),
-    ) else {
+/// Both the plain and the uniform rate diverge where a mode across the orbit
+/// softens to zero. The rate integrated over that mode replaces a plain one
+/// that lies further from it than its bar, or than [`NEIGHBOUR_TOLERANCE`] where
+/// the plain one has no bar.
+fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
+    let (Formula::Plain, Some((formula, ln_kappa, own))) = (best.formula, over_soft_mode(row))
+    else {
         return best;
     };
     let gap = (ln_kappa - best.ln_kappa).abs();
@@ -331,12 +385,12 @@ fn over_the_bend(row: &RateRecord, best: Recommendation) -> Recommendation {
         return best;
     }
     Recommendation {
-        formula: Formula::BendIntegrated,
+        formula,
         ln_kappa,
         bar: best.bar.map(|bar| bar + own),
         reason: format!(
-            "the bend of the orbit is soft here: the plain rate lies {gap:.2} from the one \
-             integrated over the bend{}",
+            "a mode across the orbit is soft here: the plain rate lies {gap:.2} from the one \
+             integrated over that mode{}",
             match best.bar {
                 Some(_) => ", more than the bar".to_string(),
                 None => format!(". Nothing measures the rest of the error: {}", best.reason),
@@ -347,13 +401,13 @@ fn over_the_bend(row: &RateRecord, best: Recommendation) -> Recommendation {
 
 /// The rate of a row whose uniform rate was refused for `reason`.
 fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
-    if row.formula == Some(RateFormula::BendIntegrated) {
+    if let Some(formula) = integrated_formula(row) {
         return row.ln_kappa.map(|ln_kappa| Recommendation {
-            formula: Formula::BendIntegrated,
+            formula,
             ln_kappa,
             bar: row.stopping_bar.total,
-            reason: "the straight orbit is unstable against the bend, so only the rate integrated \
-                     over the bend is left. The bar is that of the integral"
+            reason: "the plain orbit is unstable against a soft mode, so only the rate integrated \
+                     over that mode is left. The bar is that of the integral"
                 .to_string(),
         });
     }
@@ -366,7 +420,7 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
              {reason}"
         ),
     });
-    plain.map(|plain| over_the_bend(row, plain))
+    plain.map(|plain| or_integrated(row, plain))
 }
 
 fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendation {
@@ -424,7 +478,7 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
 
 #[cfg(test)]
 mod tests {
-    use super::super::{refused, BendSummary};
+    use super::super::{refused, BendSummary, RotationSummary};
     use super::*;
 
     fn row(plain: f64, integrated: f64) -> RateRecord {
@@ -451,9 +505,9 @@ mod tests {
 
     #[test]
     fn a_soft_bend_replaces_the_plain_rate_it_leaves_behind() {
-        let near = over_the_bend(&row(80.0, 79.95), best(Formula::Plain, 80.0));
+        let near = or_integrated(&row(80.0, 79.95), best(Formula::Plain, 80.0));
         assert_eq!((near.formula, near.ln_kappa), (Formula::Plain, 80.0));
-        let soft = over_the_bend(&row(80.0, 78.0), best(Formula::Plain, 80.0));
+        let soft = or_integrated(&row(80.0, 78.0), best(Formula::Plain, 80.0));
         assert_eq!(
             (soft.formula, soft.ln_kappa),
             (Formula::BendIntegrated, 78.0)
@@ -465,7 +519,7 @@ mod tests {
         assert_eq!((soft.formula, soft.bar), (Formula::BendIntegrated, None));
         assert!(soft.reason.contains("why"), "{}", soft.reason);
         // The integral corrects the bend, not the crossover.
-        let hot = over_the_bend(&row(2.0, 1.0), best(Formula::Uniform, 1.5));
+        let hot = or_integrated(&row(2.0, 1.0), best(Formula::Uniform, 1.5));
         assert_eq!((hot.formula, hot.ln_kappa), (Formula::Uniform, 1.5));
     }
 
@@ -477,5 +531,23 @@ mod tests {
         let best = plain_alone(&row, "unused").expect("rate");
         assert_eq!(best.formula, Formula::BendIntegrated);
         assert_eq!((best.ln_kappa, best.bar), (88.0, Some(0.02)));
+    }
+
+    #[test]
+    fn a_soft_rotation_is_read_from_its_own_integral() {
+        let mut row = row(80.0, 80.0);
+        row.bend = None;
+        let mut turn = RotationSummary::default();
+        turn.integrated.ln_kappa = Some(78.0);
+        turn.integrated.bar.total = Some(0.02);
+        row.internal_rotation = Some(turn);
+        row.stopping_bar.total = Some(1.0e-5);
+        row.recommended = Some(or_integrated(&row, best(Formula::Plain, 80.0)));
+        let formula = row.recommended.as_ref().map(|best| best.formula);
+        assert_eq!(formula, Some(Formula::RotationIntegrated));
+        assert_eq!(super::best(&row), Some((78.0, Some(0.02))));
+
+        row.recommended = Some(best(Formula::Plain, 80.0));
+        assert_eq!(super::best(&row), Some((80.0, Some(1.0e-5))));
     }
 }

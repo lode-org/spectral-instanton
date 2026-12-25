@@ -18,6 +18,15 @@ pub const HALVING: f64 = 0.5;
 /// Iterations `newton_cc` takes before it gives up.
 pub const ORBIT_STEPS: usize = 200;
 
+/// Contraction of a step above which a measured Jacobian is replaced.
+///
+/// A step costs one gradient at each node and a Jacobian costs `n_dof`
+/// products there, each worth about two gradients. A Jacobian that would not
+/// halve the residual in that many steps is worth less than its successor.
+fn stale_contraction(n_dof: usize) -> f64 {
+    HALVING.powf(1.0 / (2.0 * n_dof as f64))
+}
+
 pub fn dealias_m(k_count: usize) -> usize {
     2 * k_count
 }
@@ -1524,7 +1533,7 @@ pub fn product_jacobian_matvec<P: Pes>(
         }
         y[t * d..(t + 1) * d].copy_from_slice(&hv);
     }
-    counter.add(nodes, 2);
+    counter.add_products(nodes);
     let mut out = vec![0.0; k_count * d];
     for t in 0..nodes {
         for k in 0..k_count {
@@ -1656,7 +1665,7 @@ pub fn certify_cosine_galerkin_index_whole_space<P: Pes>(
             let mut direction = vec![Interval::ZERO; d];
             direction[direction_axis] = Interval::ONE;
             let image = pes.enclosed_product(&x[node * d..(node + 1) * d], &direction)?;
-            counter.add(1, 2);
+            counter.add_products(1);
             if image.value.len() != d || image.enclosure.len() != d {
                 let actual = if image.value.len() != d {
                     image.value.len()
@@ -1891,7 +1900,7 @@ fn bordered_matrix<P: Pes>(
             if hv.len() != d {
                 return Err(SiError::value("orbit Jacobian product length"));
             }
-            counter.add(1, 2);
+            counter.add_products(1);
             for a in 0..d {
                 columns[(t * d + a) * d + b] = hv[a];
             }
@@ -2426,7 +2435,8 @@ pub fn newton_cc<P: Pes>(
     let mut options = ChordOptions::default()
         .with_tolerance(tol)
         .with_max_steps(ORBIT_STEPS)
-        .with_slow_contraction(HALVING);
+        .with_slow_contraction(HALVING)
+        .with_refresh_above(Some(stale_contraction(masses.len())));
     options.floor = floor;
     options.secant = secant.then_some(SecantKind::Bofill);
     let solved = chord_newton(&mut problem, coeff_in.to_vec(), initial, &options).map_err(

@@ -21,6 +21,10 @@ use crate::{
 const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
 const TWO_CALL_STEP_BOHR: f64 = 3.0e-4;
 
+mod uniform;
+
+pub use uniform::RateRoute;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Strictness {
@@ -65,12 +69,18 @@ pub struct WorkflowConfig {
     pub system: SystemConfig,
     pub pes: PesConfig,
     pub temperatures: Vec<f64>,
+    /// How the orbit is laid out in imaginary time.
+    #[serde(default)]
+    pub route: RateRoute,
+    /// Where the Hessians of the fluctuation determinant come from.
+    #[serde(default)]
+    pub determinant: crate::DeterminantRoute,
     #[serde(default)]
     pub strictness: Strictness,
     #[serde(default)]
     pub kb_convention: KbConvention,
     /// Integrate the rate over a soft, doubly degenerate bend of the orbit.
-    /// Default: yes with `kind = "cbe"` and no on every other surface.
+    /// Default: yes with `kind = "cbe"` on the chirped route and no otherwise.
     #[serde(default)]
     pub bend_integral: Option<bool>,
     #[serde(default)]
@@ -264,7 +274,7 @@ pub struct Provenance {
     pub thread_policy: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct RateRecord {
     pub temperature_k: f64,
     pub status: &'static str,
@@ -405,10 +415,18 @@ impl BendSummary {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StoppingBar {
     pub total: Option<f64>,
+    /// What the finite time steps of the determinant leave of its continuum
+    /// limit. An estimate, not a bound.
+    pub continuum_estimate: Option<f64>,
+    /// The rest of the determinant's bar, so that the parts add up to `total`.
     pub determinant: Option<f64>,
     pub orbit: Option<f64>,
     pub roundoff: Option<f64>,
     pub symmetry: Option<f64>,
+    /// Part of `determinant` that comes from interpolated Hessians. Absent
+    /// with the direct determinant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolation: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -421,6 +439,10 @@ pub struct Evaluations {
     pub saddle_hvps: u64,
     pub orbit_hvps: u64,
     pub determinant_hvps: u64,
+    /// Points on the orbit where the Hessian was measured. Absent with the
+    /// direct determinant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolation_nodes: Option<usize>,
     pub gpridge: Option<GpridgeStats>,
 }
 
@@ -600,10 +622,15 @@ pub fn execute(
                         ln_kappa: Some(rate.log_kappa),
                         stopping_bar: StoppingBar {
                             total: Some(rate.bar),
-                            determinant: Some(rate.det_bar),
+                            continuum_estimate: rate.continuum_estimate,
+                            determinant: Some(determinant_rest(
+                                rate.det_bar,
+                                rate.continuum_estimate,
+                            )),
                             orbit: Some(rate.orbit_bar),
                             roundoff: Some(rate.roundoff_bar),
                             symmetry: Some(rate.symmetry_bar),
+                            interpolation: None,
                         },
                         evaluations: Evaluations {
                             forces: rate.forces,
@@ -760,7 +787,31 @@ fn effective_temperature(config: &WorkflowConfig, temperature: f64) -> f64 {
     }
 }
 
+/// The interpolation is judged by an estimate, so `certified` keeps the direct
+/// determinant. The Eckart barrier and the surrogate have routes of their own.
+fn validate_determinant(config: &WorkflowConfig) -> Result<(), SiError> {
+    if config.determinant == crate::DeterminantRoute::Direct {
+        return Ok(());
+    }
+    if config.strictness == Strictness::Certified {
+        return Err(SiError::value(
+            "determinant = \"interpolated\" needs strictness = \"production\"",
+        ));
+    }
+    if matches!(
+        config.pes,
+        PesConfig::Eckart { .. } | PesConfig::Gpridge { .. }
+    ) {
+        return Err(SiError::value(
+            "determinant = \"interpolated\" needs a proton, cbe or rgpot surface",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Result<(), SiError> {
+    validate_determinant(config)?;
+    uniform::validate(config)?;
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
     if config.bend_integral == Some(true)
         && !matches!(config.pes, PesConfig::Cbe { .. } | PesConfig::Rgpot { .. })
@@ -857,6 +908,9 @@ fn run_generic_monitored<P: Pes>(
         }
         return;
     }
+    // `execute` asked for the energy at the saddle before this loop. The first
+    // accepted row of the uniform route counts it.
+    let mut saddle_calls = u64::from(config.route == RateRoute::Uniform);
     for &temperature in command_temperatures(config, command) {
         let started = Instant::now();
         let system = ColdSystem {
@@ -866,33 +920,64 @@ fn run_generic_monitored<P: Pes>(
             molecule: config.system.molecule,
             periodic: false,
         };
-        let result = cold_ln_kappa_with_options(
-            pes,
-            &system,
-            1.0 / (KB_DEFAULT * effective_temperature(config, temperature)),
-            ColdOptions {
-                minimum_cosines: 3,
-                grid_map: ColdGridMap::KineticMoments,
-                determinant: crate::cold::ColdDeterminant::UniformStormer,
-                certify: CertifyOptions {
-                    strict: config.strictness == Strictness::Certified,
-                    jacobi_flow: false,
-                },
-                fluctuation: ColdFluctuation::Shooting,
-                estimate: Default::default(),
-                principal_axes: false,
-                ..ColdOptions::default()
+        let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, temperature));
+        let options = ColdOptions {
+            minimum_cosines: 3,
+            grid_map: ColdGridMap::KineticMoments,
+            determinant: crate::cold::ColdDeterminant::UniformStormer,
+            certify: CertifyOptions {
+                strict: config.strictness == Strictness::Certified,
+                jacobi_flow: false,
             },
-        );
+            fluctuation: ColdFluctuation::Shooting,
+            estimate: Default::default(),
+            principal_axes: false,
+            ..ColdOptions::default()
+        };
+        let mut interpolation = None;
+        // The uniform route also asks for energies alone, and counts them in
+        // `forces`.
+        let mut gradients = None;
+        let result = match (config.route, config.determinant) {
+            (RateRoute::Uniform, _) => {
+                let kelvin = effective_temperature(config, temperature);
+                uniform::record(pes, &system, temperature, kelvin, started).map(|(row, asked)| {
+                    gradients = Some(asked);
+                    row
+                })
+            }
+            (RateRoute::Chirped, crate::DeterminantRoute::Direct) => {
+                cold_ln_kappa_with_options(pes, &system, beta, options)
+                    .map(|rate| record_from_cold(temperature, rate, started))
+            }
+            (RateRoute::Chirped, crate::DeterminantRoute::Interpolated) => {
+                crate::cold_ln_kappa_interpolated(pes, &system, beta, options).map(|found| {
+                    interpolation = Some((found.nodes, found.change));
+                    record_from_cold(temperature, found.rate, started)
+                })
+            }
+        };
         let current = monitor(pes);
         let surface_failure = current.failure.as_deref();
         let failed = surface_failure.is_some();
         let mut record = match (result, surface_failure) {
             (_, Some(reason)) => refused(temperature, SiError::runtime(reason), started),
-            (Ok(rate), None) => record_from_cold(temperature, rate, started),
+            (Ok(row), None) => row,
             (Err(error), None) => refused(temperature, error, started),
         };
+        if let Some((nodes, change)) = interpolation.filter(|_| record.refusal.is_none()) {
+            record.evaluations.interpolation_nodes = Some(nodes);
+            record.stopping_bar.interpolation = Some(change);
+        }
         apply_surface_delta(&mut record, &previous, &current);
+        if let (Some(requests), Some(asked)) =
+            (&mut record.evaluations.solver_force_requests, gradients)
+        {
+            *requests = asked;
+        }
+        if record.refusal.is_none() {
+            record.evaluations.forces += std::mem::take(&mut saddle_calls);
+        }
         previous = current;
         if !failed && integrates_bend(config) && takes_bend(&record) {
             let mut before_bent = None;
@@ -921,9 +1006,9 @@ fn run_generic_monitored<P: Pes>(
 }
 
 fn integrates_bend(config: &WorkflowConfig) -> bool {
-    config
-        .bend_integral
-        .unwrap_or(matches!(config.pes, PesConfig::Cbe { .. }))
+    config.bend_integral.unwrap_or(
+        config.route == RateRoute::Chirped && matches!(config.pes, PesConfig::Cbe { .. }),
+    )
 }
 
 /// The bend is integrated next to a rate, and in place of one when the orbit
@@ -1049,6 +1134,19 @@ fn apply_bend_delta(
     }
 }
 
+/// The determinant's bar without its continuum remainder. The two parts add up
+/// to `det_bar` in `f64`, or to the next number above it when no `f64` rest
+/// gives it exactly, and never to less.
+fn determinant_rest(det_bar: f64, continuum: Option<f64>) -> f64 {
+    let continuum = continuum.unwrap_or(0.0);
+    let rest = det_bar - continuum;
+    if continuum + rest < det_bar {
+        rest.next_up()
+    } else {
+        rest
+    }
+}
+
 fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateRecord {
     RateRecord {
         temperature_k: temperature,
@@ -1057,10 +1155,12 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
             total: Some(rate.bar),
-            determinant: Some(rate.det_bar),
+            continuum_estimate: rate.continuum_estimate,
+            determinant: Some(determinant_rest(rate.det_bar, rate.continuum_estimate)),
             orbit: Some(rate.orbit_bar),
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
+            interpolation: None,
         },
         evaluations: Evaluations {
             forces: rate.forces,
@@ -1209,6 +1309,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
             "status",
             "ln_kappa",
             "bar_total",
+            "bar_continuum_estimate",
             "bar_determinant",
             "bar_orbit",
             "bar_roundoff",
@@ -1278,6 +1379,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 row.status.to_string(),
                 publish_cell(refused, optional(row.ln_kappa)),
                 publish_cell(refused, optional(row.stopping_bar.total)),
+                publish_cell(refused, optional(row.stopping_bar.continuum_estimate)),
                 publish_cell(refused, optional(row.stopping_bar.determinant)),
                 publish_cell(refused, optional(row.stopping_bar.orbit)),
                 publish_cell(refused, optional(row.stopping_bar.roundoff)),
@@ -2521,11 +2623,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -2558,10 +2660,12 @@ mod tests {
             ln_kappa: Some(1.25),
             stopping_bar: StoppingBar {
                 total: Some(0.5),
+                continuum_estimate: Some(0.75),
                 determinant: Some(0.25),
                 orbit: Some(-1.5),
                 roundoff: Some(0.0),
                 symmetry: Some(1.25),
+                interpolation: None,
             },
             evaluations: Evaluations {
                 forces: 8,
@@ -2571,6 +2675,7 @@ mod tests {
                 orbit_hvps: 1,
                 determinant_hvps: 0,
                 exact_hvps: Some(2),
+                interpolation_nodes: None,
                 gpridge: Some(gp_stats([3, 4, 5, 5, 6, 7, 8])),
             },
             components: RateComponents {
@@ -2600,12 +2705,28 @@ mod tests {
         }
     }
 
+    /// Both parts of the determinant's bar. The continuum remainder is more
+    /// than its rounding on these systems.
+    fn determinant_bar(bar: &StoppingBar) -> f64 {
+        let continuum = bar.continuum_estimate.expect("continuum estimate");
+        let rounding = bar.determinant.expect("determinant bar");
+        assert!(continuum > rounding && rounding >= 0.0, "{bar:?}");
+        continuum + rounding
+    }
+
     fn assert_measurements_withheld(report: &WorkflowReport, kind: &str, reason: &str) {
         let json = render(report, OutputFormat::Json).expect("json");
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
         let row = &parsed["results"][0];
         assert!(row["ln_kappa"].is_null(), "ln_kappa {}", row["ln_kappa"]);
-        for key in ["total", "determinant", "orbit", "roundoff", "symmetry"] {
+        for key in [
+            "total",
+            "continuum_estimate",
+            "determinant",
+            "orbit",
+            "roundoff",
+            "symmetry",
+        ] {
             assert!(
                 row["stopping_bar"][key].is_null(),
                 "bar {key} {}",
@@ -2666,6 +2787,7 @@ mod tests {
         for key in [
             "ln_kappa",
             "bar_total",
+            "bar_continuum_estimate",
             "bar_determinant",
             "bar_orbit",
             "bar_roundoff",
@@ -2970,6 +3092,26 @@ mod tests {
     }
 
     #[test]
+    fn the_parts_of_the_determinant_bar_add_up_to_it() {
+        let mut inexact = 0;
+        for k in 1..=2000_u32 {
+            let whole = 1.791_657_268_537_793e-8 * (1.0 + f64::from(k) * 1.234_567_8e-3);
+            for share in [1.0, 0.999_999_9, 0.7, 0.5, 0.3, 1e-3, 1e-9] {
+                let part = whole * share;
+                let sum = part + determinant_rest(whole, Some(part));
+                assert!(
+                    sum == whole || sum == whole.next_up(),
+                    "{part:e} of {whole:e}"
+                );
+                inexact += u32::from(sum != whole);
+            }
+            assert_eq!(determinant_rest(whole, None), whole);
+        }
+        // Only a sum half way between two numbers has no exact answer.
+        assert!(inexact < 2000 * 7 / 10, "{inexact}");
+    }
+
+    #[test]
     fn production_reports_the_library_bar_split() {
         let config: WorkflowConfig = toml::from_str(
             r#"
@@ -2987,7 +3129,7 @@ mod tests {
         let row = &report.results[0];
         assert_eq!(row.status, "ok");
         let total = row.stopping_bar.total.expect("total bar");
-        let determinant = row.stopping_bar.determinant.expect("determinant bar");
+        let determinant = determinant_bar(&row.stopping_bar);
         let orbit = row.stopping_bar.orbit.expect("orbit bar");
         let roundoff = row.stopping_bar.roundoff.expect("roundoff bar");
         let symmetry = row.stopping_bar.symmetry.expect("symmetry bar");
@@ -3017,7 +3159,7 @@ mod tests {
         .expect("quarter-symmetric cold rate");
         let record = record_from_cold(150.0, symmetric, Instant::now());
         let total = record.stopping_bar.total.expect("total bar");
-        let determinant = record.stopping_bar.determinant.expect("determinant bar");
+        let determinant = determinant_bar(&record.stopping_bar);
         let orbit = record.stopping_bar.orbit.expect("orbit bar");
         let roundoff = record.stopping_bar.roundoff.expect("roundoff bar");
         let symmetry = record.stopping_bar.symmetry.expect("symmetry bar");
@@ -3054,7 +3196,7 @@ mod tests {
         for row in [&production.results[0], &certified.results[0]] {
             assert_eq!(row.status, "ok");
             let total = row.stopping_bar.total.expect("total bar");
-            let determinant = row.stopping_bar.determinant.expect("determinant bar");
+            let determinant = determinant_bar(&row.stopping_bar);
             let orbit = row.stopping_bar.orbit.expect("orbit bar");
             let roundoff = row.stopping_bar.roundoff.expect("roundoff bar");
             let symmetry = row.stopping_bar.symmetry.expect("symmetry bar");

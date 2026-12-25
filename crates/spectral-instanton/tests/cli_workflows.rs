@@ -116,7 +116,14 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "the canonical Eckart instanton exists only below crossover"
         );
         assert!(row["ln_kappa"].is_null());
-        for key in ["total", "determinant", "orbit", "roundoff", "symmetry"] {
+        for key in [
+            "total",
+            "continuum_estimate",
+            "determinant",
+            "orbit",
+            "roundoff",
+            "symmetry",
+        ] {
             assert!(row["stopping_bar"][key].is_null(), "{key}");
         }
         for key in [
@@ -270,9 +277,14 @@ fn proton_example_runs_through_generic_cold_rate() {
         "proton {ln_kappa:.16e}, referee {:.16e}, bar {bar:.3e}",
         PROTON_150K_REFEREE
     );
-    let split = row["stopping_bar"]["determinant"]
+    let continuum = row["stopping_bar"]["continuum_estimate"]
         .as_f64()
-        .expect("determinant bar")
+        .expect("continuum estimate");
+    assert!(continuum > 0.0);
+    let split = continuum
+        + row["stopping_bar"]["determinant"]
+            .as_f64()
+            .expect("determinant bar")
         + row["stopping_bar"]["orbit"].as_f64().expect("orbit bar")
         + row["stopping_bar"]["roundoff"]
             .as_f64()
@@ -289,6 +301,170 @@ fn proton_example_runs_through_generic_cold_rate() {
     );
     assert!(row["evaluations"]["forces"].as_u64().is_some());
     assert!(row["evaluations"]["hvps"].as_u64().is_some());
+}
+
+#[test]
+fn the_interpolated_determinant_is_opt_in_and_reports_its_estimate() {
+    let directory = temporary_directory("spectral-instanton-determinant");
+    let config = directory.join("proton.toml");
+    let rows = |determinant: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                temperatures = [150.0, 100.0]
+                kb_convention = "pre_codata"
+                {determinant}
+                [system]
+                name = "proton"
+                [pes]
+                kind = "proton"
+            "#
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        report["results"].as_array().expect("rows").clone()
+    };
+    let default = rows("");
+    let direct = rows(r#"determinant = "direct""#);
+    let interpolated = rows(r#"determinant = "interpolated""#);
+    for ((default, direct), interpolated) in default.iter().zip(&direct).zip(&interpolated) {
+        for key in ["ln_kappa", "stopping_bar", "evaluations"] {
+            assert_eq!(default[key], direct[key]);
+        }
+        assert!(default["stopping_bar"].get("interpolation").is_none());
+        assert!(default["evaluations"].get("interpolation_nodes").is_none());
+
+        let bar = &interpolated["stopping_bar"];
+        let number = |value: &serde_json::Value| value.as_f64().expect("number");
+        let miss = (number(&interpolated["ln_kappa"]) - number(&direct["ln_kappa"])).abs();
+        assert!(miss <= number(&bar["total"]), "{miss:.3e}: {bar}");
+        assert!(number(&bar["interpolation"]) <= number(&bar["determinant"]));
+        let calls = &interpolated["evaluations"];
+        assert_eq!(
+            calls["determinant_hvps"].as_u64(),
+            calls["interpolation_nodes"].as_u64().map(|nodes| 2 * nodes)
+        );
+        assert!(
+            calls["determinant_hvps"].as_u64() < direct["evaluations"]["determinant_hvps"].as_u64()
+        );
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_interpolated_determinant_is_refused_where_it_has_no_route() {
+    let directory = temporary_directory("spectral-instanton-determinant-refused");
+    let config = directory.join("refused.toml");
+    let eckart = "kind = \"eckart\"\nopacity = 12.0\ncrossover_temperature = 300.0";
+    for (strictness, surface, reason) in [
+        ("certified", "kind = \"proton\"", "strictness"),
+        ("production", eckart, "proton, cbe or rgpot"),
+    ] {
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0]\nstrictness = \"{strictness}\"\n\
+                 determinant = \"interpolated\"\n\
+                 [system]\nname = \"refused\"\n[pes]\n{surface}\n"
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_uniform_route_is_opt_in_and_agrees_with_the_chirped_one() {
+    let directory = temporary_directory("spectral-instanton-uniform");
+    let config = directory.join("proton.toml");
+    let rows = |route: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0, 100.0]\nkb_convention = \"pre_codata\"\n{route}\n\
+                 [system]\nname = \"proton\"\n[pes]\nkind = \"proton\"\n"
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        report["results"].as_array().expect("rows").clone()
+    };
+    let default = rows("");
+    let chirped = rows(r#"route = "chirped""#);
+    let uniform = rows(r#"route = "uniform""#);
+    for ((default, chirped), uniform) in default.iter().zip(&chirped).zip(&uniform) {
+        for key in ["ln_kappa", "stopping_bar", "evaluations", "orbit"] {
+            assert_eq!(default[key], chirped[key]);
+        }
+        let number = |value: &serde_json::Value| value.as_f64().expect("number");
+        let bar = &uniform["stopping_bar"];
+        let miss = (number(&uniform["ln_kappa"]) - number(&chirped["ln_kappa"])).abs();
+        let allowed = number(&bar["total"]) + number(&chirped["stopping_bar"]["total"]);
+        assert!(miss <= allowed, "{miss:.3e}: {bar}");
+        assert!(number(&bar["total"]) <= 1e-4);
+        assert!(number(&bar["determinant"]) > 0.0 && number(&bar["orbit"]) > 0.0);
+        let terms = &uniform["components"];
+        let sum = number(&terms["log_determinant"])
+            + number(&terms["phase"])
+            + number(&terms["stable_modes"])
+            + terms["rotation"].as_f64().unwrap_or(0.0)
+            - number(&terms["action"]);
+        assert!((sum - number(&uniform["ln_kappa"])).abs() < 1e-9, "{terms}");
+        assert!(uniform["evaluations"]["hvps"].as_u64() < chirped["evaluations"]["hvps"].as_u64());
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_uniform_route_is_refused_where_it_does_not_apply() {
+    let directory = temporary_directory("spectral-instanton-uniform-refused");
+    let config = directory.join("refused.toml");
+    std::fs::write(directory.join("atom.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("write geometry");
+    let proton = "[system]\nname = \"refused\"\n[pes]\nkind = \"proton\"";
+    let eckart = "[system]\nname = \"refused\"\n[pes]\nkind = \"eckart\"\n\
+                  opacity = 12.0\ncrossover_temperature = 300.0";
+    let molecule = "[system]\nname = \"refused\"\ngeometry = \"atom.xyz\"\n\
+                    masses_amu = [1.0]\nmolecule = true\n[pes]\nkind = \"rgpot\"\n\
+                    engine = \"absent.so\"\nconfig = \"absent.bin\"";
+    for (settings, tables, reason) in [
+        ("strictness = \"certified\"", proton, "strictness"),
+        (
+            "determinant = \"interpolated\"",
+            proton,
+            "determinant setting",
+        ),
+        ("", eckart, "proton, cbe or rgpot"),
+        ("", molecule, "free molecule through rgpot"),
+    ] {
+        std::fs::write(
+            &config,
+            format!("temperatures = [150.0]\nroute = \"uniform\"\n{settings}\n{tables}\n"),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
 #[test]

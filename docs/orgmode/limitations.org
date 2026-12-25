@@ -4,7 +4,7 @@
 Read this page before relying on a number from this software. It lists what the checks do not cover and where a route is narrower than its name suggests.
 
 * What the stopping bar is
-=stopping_bar.total= combines an extrapolation step for the determinant, the tolerance allocated to the orbit, and nominal rounding terms. It is an estimate of how far the calculation was from converged when it stopped. It is not a rigorous enclosure of the error in =ln κ=.
+=stopping_bar.total= combines an estimate of what the finite time steps leave in the determinant (=stopping_bar.continuum_estimate=), the tolerance allocated to the orbit, and rounding terms. It is an estimate of how far the calculation was from converged when it stopped. It is not a rigorous enclosure of the error in =ln κ=.
 
 One part of it is a bound and not an estimate: the effect of the couplings between Fourier modes that the band elimination of the Hill matrix drops, and the rounding of that factorization and of the dense factorization used when the band is not kept. The dropped-coupling part is proved for the matrix of the sampled Hessians in exact arithmetic. It is evaluated on the computed inverse, so the bar divides it by one minus the relative rounding bound when that bound is below one. The derivation is the documentation of the core's =error= and the module documentation of the banded factorization.
 
@@ -25,6 +25,22 @@ A fluctuation determinant evaluated once, on one mesh of imaginary-time nodes, h
 - the nested-interpolation route of the H + CH4 code path when its interpolation test does not pass: it falls back to the full grid and reports an interpolation error of zero, which means "not estimated", not "exact".
 
 Treat such a value as uncertified. A change of a few tenths in =ln κ= between two meshes, or a change of sign of the determinant, means the mesh is not resolved.
+
+* The interpolated determinant is checked by an estimate
+With =determinant = "interpolated"= the Hessians of the determinant are interpolated between points of the orbit. =stopping_bar.interpolation= is the change of =ln κ= when the number of points was last doubled. This is an estimate and not a bound.
+
+- A change of the curvature that is narrower than the spacing of the points is not seen. A surface with a switching function or a seam on the path is an example. =determinant = "direct"= samples every time step.
+- The count of negative directions that gates the rate reads the interpolated Hessians too.
+- It was compared with the direct determinant on H + CH4 from 300 K to 60 K and on the =proton= model from 300 K to 50 K. The two values of =ln κ= differed by less than the bar, at most by =1e-5=. No other molecule and no bent orbit was compared.
+- =strictness = "certified"= refuses it.
+
+* The uniform route is checked by an estimate
+With =route = "uniform"= the bar holds the change of =ln κ= between nested grids, the interpolation of the Hessians and the effect of the orbit's residual. This is an estimate and not a bound.
+
+- It was compared with the chirped route on H + CH4 from 300 K to 60 K, on the =proton= model from 300 K to 75 K, and on a one-atom rgpot surface at 200 K and 100 K. The values of =ln κ= differed by less than either bar, at most by =8e-6=. No other molecule and no bent orbit was compared.
+- Each route refuses some temperatures that the other accepts. The uniform one refuses the =proton= model at 50 K, where its bar is =2e-2=, and the one-atom surface at 150 K, where the search for the orbit stops. The chirped one refuses the =proton= model at 200 K.
+- A free molecule through =rgpot= is refused, see [[file:config.org][the configuration]].
+- =strictness = "certified"= refuses it.
 
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.

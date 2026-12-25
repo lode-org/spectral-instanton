@@ -637,6 +637,14 @@ pub struct ColdRate {
     /// A-posteriori Romberg extrapolation step estimate in `ln det`, excluding
     /// determinant-leg floating-point roundoff.
     pub det_bar: f64,
+    /// Part of `det_bar` charged for the continuum remainder of the time
+    /// steps, [`crate::sector_det::SectorDet::continuum_estimate`]. It is an
+    /// estimate and not a bound, and `bar` already contains it.
+    ///
+    /// `None` on the Dirichlet-to-Neumann route, which itemises its estimate
+    /// in `dtn`, and on a rate read from a checkpoint, which stores `det_bar`
+    /// only.
+    pub continuum_estimate: Option<f64>,
     /// Allocated orbit tolerance, not a bound derived from `d(ln κ)/dz`.
     pub orbit_bar: f64,
     /// Nominal floating-point and eigenvalue roundoff terms for the orbit solve.
@@ -11143,6 +11151,7 @@ fn finish_with_hill<P: Pes>(
     let (
         det_raw,
         det_bar,
+        continuum_estimate,
         det_products,
         det_levels,
         det_panels,
@@ -11176,6 +11185,7 @@ fn finish_with_hill<P: Pes>(
             (
                 det.raw,
                 det.bar,
+                Some(det.continuum_estimate),
                 det.products,
                 det.levels,
                 det.coarse_steps,
@@ -11237,6 +11247,7 @@ fn finish_with_hill<P: Pes>(
             (
                 det.raw,
                 det.estimate,
+                None,
                 det.products,
                 det.levels,
                 det.elements,
@@ -11369,6 +11380,7 @@ fn finish_with_hill<P: Pes>(
         log_kappa,
         bar,
         det_bar: split.det_bar,
+        continuum_estimate,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
@@ -11448,7 +11460,7 @@ fn finish_with_hill<P: Pes>(
                         levels: det_levels,
                         coarse: det_panels,
                         quarter,
-                        continuum_estimate: det_bar,
+                        continuum_estimate: continuum_estimate.unwrap_or(det_bar),
                         curvature,
                     },
                 )?)
@@ -12621,6 +12633,7 @@ fn read_rate(
         log_kappa,
         bar,
         det_bar,
+        continuum_estimate: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -18436,6 +18449,7 @@ pub(crate) mod tests {
             log_kappa: 1.25,
             bar: 1e-6,
             det_bar: 1e-8,
+            continuum_estimate: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
@@ -21919,6 +21933,7 @@ pub(crate) mod tests {
             log_kappa: 0.0,
             bar: 0.0,
             det_bar: 0.0,
+            continuum_estimate: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -24481,6 +24496,7 @@ pub(crate) mod tests {
                 log_kappa,
                 bar,
                 det_bar,
+                continuum_estimate,
                 orbit_bar,
                 roundoff_bar,
                 symmetry_bar,
@@ -24553,6 +24569,8 @@ pub(crate) mod tests {
             ] {
                 assert_finite(value, field);
             }
+            let continuum = continuum_estimate.expect("a sector route separates its remainder");
+            assert!(continuum > 0.0 && continuum <= *det_bar);
             if let Some((gap, radius)) = index_margin {
                 assert_finite(*gap, "index_margin.gap");
                 assert_finite(*radius, "index_margin.radius");
@@ -27945,6 +27963,7 @@ pub(crate) mod tests {
             log_kappa: 0.0,
             bar: 0.0,
             det_bar: 0.0,
+            continuum_estimate: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,

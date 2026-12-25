@@ -187,6 +187,10 @@ pub struct RateRecord {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StoppingBar {
     pub total: Option<f64>,
+    /// What the finite time steps of the determinant leave of its continuum
+    /// limit. An estimate, not a bound.
+    pub continuum_estimate: Option<f64>,
+    /// The rest of the determinant's bar, so that the parts add up to `total`.
     pub determinant: Option<f64>,
     pub orbit: Option<f64>,
     pub roundoff: Option<f64>,
@@ -373,7 +377,11 @@ pub fn execute(
                         ln_kappa: Some(rate.log_kappa),
                         stopping_bar: StoppingBar {
                             total: Some(rate.bar),
-                            determinant: Some(rate.det_bar),
+                            continuum_estimate: rate.continuum_estimate,
+                            determinant: Some(determinant_rest(
+                                rate.det_bar,
+                                rate.continuum_estimate,
+                            )),
                             orbit: Some(rate.orbit_bar),
                             roundoff: Some(rate.roundoff_bar),
                             symmetry: Some(rate.symmetry_bar),
@@ -678,6 +686,11 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
     }
 }
 
+/// The determinant's bar without its continuum remainder, rounded upward.
+fn determinant_rest(det_bar: f64, continuum: Option<f64>) -> f64 {
+    crate::outward::add_up(det_bar, -continuum.unwrap_or(0.0))
+}
+
 fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateRecord {
     RateRecord {
         temperature_k: temperature,
@@ -685,7 +698,8 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
             total: Some(rate.bar),
-            determinant: Some(rate.det_bar),
+            continuum_estimate: rate.continuum_estimate,
+            determinant: Some(determinant_rest(rate.det_bar, rate.continuum_estimate)),
             orbit: Some(rate.orbit_bar),
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
@@ -832,6 +846,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
             "status",
             "ln_kappa",
             "bar_total",
+            "bar_continuum_estimate",
             "bar_determinant",
             "bar_orbit",
             "bar_roundoff",
@@ -878,6 +893,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 row.status.to_string(),
                 publish_cell(refused, optional(row.ln_kappa)),
                 publish_cell(refused, optional(row.stopping_bar.total)),
+                publish_cell(refused, optional(row.stopping_bar.continuum_estimate)),
                 publish_cell(refused, optional(row.stopping_bar.determinant)),
                 publish_cell(refused, optional(row.stopping_bar.orbit)),
                 publish_cell(refused, optional(row.stopping_bar.roundoff)),
@@ -1663,11 +1679,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -1699,6 +1715,7 @@ mod tests {
             ln_kappa: Some(1.25),
             stopping_bar: StoppingBar {
                 total: Some(0.5),
+                continuum_estimate: Some(0.75),
                 determinant: Some(0.25),
                 orbit: Some(-1.5),
                 roundoff: Some(0.0),
@@ -1738,7 +1755,14 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
         let row = &parsed["results"][0];
         assert!(row["ln_kappa"].is_null(), "ln_kappa {}", row["ln_kappa"]);
-        for key in ["total", "determinant", "orbit", "roundoff", "symmetry"] {
+        for key in [
+            "total",
+            "continuum_estimate",
+            "determinant",
+            "orbit",
+            "roundoff",
+            "symmetry",
+        ] {
             assert!(
                 row["stopping_bar"][key].is_null(),
                 "bar {key} {}",
@@ -1798,6 +1822,7 @@ mod tests {
         for key in [
             "ln_kappa",
             "bar_total",
+            "bar_continuum_estimate",
             "bar_determinant",
             "bar_orbit",
             "bar_roundoff",
@@ -2100,6 +2125,15 @@ mod tests {
         fs::remove_file(path).expect("remove temporary CON");
     }
 
+    /// Both parts of the determinant's bar. The continuum remainder is more
+    /// than its rounding on these systems.
+    fn determinant_bar(bar: &StoppingBar) -> f64 {
+        let continuum = bar.continuum_estimate.expect("continuum estimate");
+        let rounding = bar.determinant.expect("determinant bar");
+        assert!(continuum > rounding && rounding >= 0.0, "{bar:?}");
+        continuum + rounding
+    }
+
     #[test]
     fn production_reports_the_library_bar_split() {
         let config: WorkflowConfig = toml::from_str(
@@ -2118,7 +2152,7 @@ mod tests {
         let row = &report.results[0];
         assert_eq!(row.status, "ok");
         let total = row.stopping_bar.total.expect("total bar");
-        let determinant = row.stopping_bar.determinant.expect("determinant bar");
+        let determinant = determinant_bar(&row.stopping_bar);
         let orbit = row.stopping_bar.orbit.expect("orbit bar");
         let roundoff = row.stopping_bar.roundoff.expect("roundoff bar");
         let symmetry = row.stopping_bar.symmetry.expect("symmetry bar");
@@ -2148,7 +2182,7 @@ mod tests {
         .expect("quarter-symmetric cold rate");
         let record = record_from_cold(150.0, symmetric, Instant::now());
         let total = record.stopping_bar.total.expect("total bar");
-        let determinant = record.stopping_bar.determinant.expect("determinant bar");
+        let determinant = determinant_bar(&record.stopping_bar);
         let orbit = record.stopping_bar.orbit.expect("orbit bar");
         let roundoff = record.stopping_bar.roundoff.expect("roundoff bar");
         let symmetry = record.stopping_bar.symmetry.expect("symmetry bar");
@@ -2185,7 +2219,7 @@ mod tests {
         for row in [&production.results[0], &certified.results[0]] {
             assert_eq!(row.status, "ok");
             let total = row.stopping_bar.total.expect("total bar");
-            let determinant = row.stopping_bar.determinant.expect("determinant bar");
+            let determinant = determinant_bar(&row.stopping_bar);
             let orbit = row.stopping_bar.orbit.expect("orbit bar");
             let roundoff = row.stopping_bar.roundoff.expect("roundoff bar");
             let symmetry = row.stopping_bar.symmetry.expect("symmetry bar");

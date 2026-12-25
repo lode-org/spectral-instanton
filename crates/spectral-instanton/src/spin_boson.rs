@@ -239,6 +239,11 @@ impl SpinBoson {
         terms.map(|(omega, factor)| omega * factor).sum()
     }
 
+    /// Lowest level of the product above that of the reactant. Both have the same vibrations.
+    pub(crate) fn product_level(&self) -> f64 {
+        -self.driving_force
+    }
+
     pub fn zero_point_energy(&self) -> f64 {
         0.5 * exact_sum_f64(&self.omega)
     }

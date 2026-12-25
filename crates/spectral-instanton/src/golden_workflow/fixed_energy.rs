@@ -18,8 +18,9 @@ use crate::spin_boson::{log_vibrational_partition, SpinBoson, APPROXIMATE_RETURN
 use crate::units::KB_HARTREE;
 use crate::workflow::{optional, refusal_kind, Refusal};
 
-/// Next order of steepest descent above which a rate is approximate.
-const APPROXIMATE_DESCENT: f64 = 0.05;
+/// Next orders of steepest descent between which a rate is not approximate. A negative one is
+/// in the rate, and about its square is missing. A positive one is missing itself.
+const DESCENT: std::ops::Range<f64> = -0.2..0.05;
 
 /// One energy. The numbers of the instanton are absent from a refused row, and those of the
 /// exact result stay.
@@ -41,7 +42,8 @@ pub struct EnergyRecord {
     /// Estimated error of `ln N(E)` as a solution of the equations, with that of the density
     /// of states. The distance of the instanton from the exact result is not part of it.
     pub ln_error: Option<f64>,
-    /// Next order of steepest descent of `N(E)`, as a part of it. It is not applied.
+    /// Next order of steepest descent in the logarithm of `N(E)`. A negative one is contained
+    /// in `N(E)`, see [`crate::laplace_inversion`].
     pub next_order: Option<f64>,
     /// The same for the density of states.
     pub reactant_next_order: Option<f64>,
@@ -132,6 +134,22 @@ pub(super) fn require_bound_energy(energy: f64) -> Result<(), NoResult> {
     ))
 }
 
+/// Refusal of an energy at or below the lowest level of `state`. Both count from the lowest
+/// level of the reactant. The thermal instantons have no stationary temperature there, and
+/// the search for one would run into the cold.
+pub(super) fn require_level(state: &str, level: f64, energy: f64) -> Result<(), NoResult> {
+    if energy > level {
+        return Ok(());
+    }
+    Err(NoResult::new(
+        "no-rate",
+        format!(
+            "the {state} has no state at this energy: its lowest vibrational level is at {:.2} kcal/mol",
+            level / KCAL_MOL
+        ),
+    ))
+}
+
 /// A model of one crossing with rates at a fixed energy.
 pub(super) trait FixedEnergy: ThermalPaths {
     /// Whether the method holds at this energy.
@@ -156,14 +174,15 @@ pub(super) trait FixedEnergy: ThermalPaths {
 
 impl FixedEnergy for SpinBoson {
     fn require_energy(&self, energy: f64) -> Result<(), NoResult> {
-        require_bound_energy(energy)
+        require_bound_energy(energy)?;
+        require_level("product", self.product_level(), energy)
     }
 
     fn reactant_density(&self, energy: f64) -> Result<Option<Density>, SiError> {
         vibrational_density(self.frequencies(), energy).map(|found| {
             Some(Density {
                 log: found.log,
-                error: found.error,
+                error: found.total_error(),
                 next_order: Some(found.next_order),
             })
         })
@@ -301,9 +320,9 @@ pub(super) fn log_rate(log_probability: f64, density: &Density) -> f64 {
     log_probability - ln_certified(2.0 * PI) - density.log - ln_certified(AU_TIME_S)
 }
 
-/// Whether the next order of steepest descent is small.
+/// Whether steepest descent is good enough with this next order.
 pub(super) fn descends(next_order: Option<f64>) -> bool {
-    next_order.is_none_or(|next| next.abs() < APPROXIMATE_DESCENT)
+    next_order.is_none_or(|next| DESCENT.contains(&next))
 }
 
 pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) -> EnergyRecord {
@@ -360,7 +379,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         reactant_states_per_kcal_mol: density.map(|density| exp_certified(density.log) * KCAL_MOL),
         ln_cumulative_probability: log_probability,
         ln_error: flux
-            .map(|flux| flux.at.error + density.map_or(0.0, |density| density.error))
+            .map(|flux| flux.at.total_error() + density.map_or(0.0, |density| density.error))
             .filter(|error| error.is_finite()),
         next_order,
         reactant_next_order,
@@ -434,6 +453,78 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bath_has_no_rate_below_the_lowest_level_of_the_product() {
+        let bath = SpinBoson::debye(12, 40.0 * KCAL_MOL, 2.278e-3, -10.0 * KCAL_MOL).unwrap();
+        let refused = row(&bath, 9.9, 5e-5);
+        let refusal = refused.refusal.unwrap();
+        assert_eq!(refusal.kind, "no-rate");
+        assert!(refusal.reason.contains("10.00"), "{}", refusal.reason);
+        assert_eq!(refused.thermal_paths, 0);
+        assert_ne!(row(&bath, 13.0, 5e-5).status, "refused");
+    }
+
+    /// Logarithm of the residue of `Z(beta) exp(beta E)` at `beta = 0`, the density of states
+    /// without its oscillations, for `E` from the lowest level.
+    fn log_smooth_density(omega: &[f64], energy: f64) -> f64 {
+        let modes = omega.len();
+        // Series of x / (1 - exp(-x)), from its reciprocal.
+        let mut series = vec![1.0];
+        for k in 1..modes {
+            let mut factorial = 1.0;
+            let mut next = 0.0;
+            for j in 1..=k {
+                factorial *= -((j + 1) as f64);
+                next -= series[k - j] / factorial;
+            }
+            series.push(next);
+        }
+        let scale = omega.iter().sum::<f64>() / modes as f64;
+        let mut product = vec![0.0; modes];
+        product[0] = 1.0;
+        for omega in omega {
+            product = (0..modes)
+                .map(|k| {
+                    (0..=k)
+                        .map(|j| product[k - j] * series[j] * (omega / scale).powi(j as i32))
+                        .sum()
+                })
+                .collect();
+        }
+        // The coefficient of beta^(modes - 1), by Horner's rule from 1 / 0! to 1 / (modes - 1)!.
+        let reduced = energy / scale;
+        let sum = (0..modes).fold(0.0, |sum, k| {
+            sum * reduced / (modes - k) as f64 + product[k]
+        });
+        let logs: f64 = omega.iter().map(|omega| (omega / scale).ln()).sum();
+        sum.ln() - logs - scale.ln()
+    }
+
+    #[test]
+    fn the_density_of_states_is_the_smooth_one() {
+        let single = log_smooth_density(&[0.01], 0.3);
+        assert!((single + 0.01_f64.ln()).abs() < 1e-12);
+        // Two equal vibrations have the levels n w with n + 1 states.
+        let pair = log_smooth_density(&[0.01, 0.01], 0.3);
+        assert!((pair - (31.0_f64 / 0.01).ln()).abs() < 1e-12, "{pair}");
+
+        // A molecule of five atoms, in cm^-1.
+        let molecule = [
+            900.0, 1000.0, 1100.0, 1400.0, 1450.0, 1500.0, 2900.0, 3000.0, 3100.0,
+        ]
+        .map(|wavenumber| wavenumber / 219_474.63);
+        for (energy, second_order) in [(2.0, 0.12), (4.0, 0.07), (6.0, 0.05), (20.0, 0.02)] {
+            let found = vibrational_density(&molecule, energy * KCAL_MOL).unwrap();
+            let exact = log_smooth_density(&molecule, energy * KCAL_MOL);
+            let distance = found.log - exact;
+            assert!(distance.abs() < 0.01, "{energy}: {distance}");
+            assert!(
+                distance - found.next_order > second_order,
+                "{energy}: {found:?}"
+            );
+        }
+    }
 
     /// The exact thermal rate of the bath has the same descent as the instanton, so only the
     /// error of the thermal instanton is between the two.

@@ -314,7 +314,13 @@ fn two_lines_have_the_rate_of_the_airy_function_below_the_crossing() {
             ("cumulative_probability", "exact_cumulative_probability"),
         ] {
             let ratio = number(row, key) / number(row, exact);
-            assert!((ratio - 1.0).abs() < 0.02, "{row}");
+            // From two natural units below the crossing the next order of steepest descent
+            // takes most of the rest.
+            let deep = number(row, "energy_kcal_mol") < -6.0;
+            assert!(
+                (ratio - 1.0).abs() < if deep { 2e-3 } else { 0.02 },
+                "{row}"
+            );
         }
         assert!(number(row, "ln_error") < 5e-3, "{row}");
         assert!((number(row, "product_time_fraction") - 0.4).abs() < 1e-6);
@@ -553,7 +559,10 @@ fn isotopes_split_the_crossings_and_the_rate_is_their_sum() {
 #[test]
 fn a_molecule_has_a_rate_at_a_fixed_energy() {
     let change = [
-        ("temperatures = [600.0]", "energies_kcal_mol = [8.0, -1.0]"),
+        (
+            "temperatures = [600.0]",
+            "energies_kcal_mol = [8.0, -1.0, 0.5]",
+        ),
         (LIGHT, MIXED),
     ];
     let output = golden_rule(&molecule("energy-of-molecule", &change), &[]);
@@ -573,6 +582,10 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
         / (number(row, "reactant_states_per_kcal_mol") * 6.626_070_15e-34 * 1.439_326_2e20);
     assert_close("k(E)", number(row, "rate_per_s"), from_probability, 1e-6);
     assert_eq!(report["results"][1]["refusal"]["kind"], "no-rate");
+    // The quadratic surface of the reactant has its lowest level above this energy.
+    let low = &report["results"][2];
+    assert_eq!(low["refusal"]["kind"], "no-rate");
+    assert_eq!(low["thermal_paths"], 0);
 }
 
 #[test]

@@ -1,0 +1,1 @@
+`EckartSoftModeModel::pot_jet` lost digits of its derivatives far to the product side, up to 0.1% of the slope at `αx = 30`, and `exact_quantum_kappa` lost digits of the transmission just above the asymptote. Both now use forms without a difference of nearly equal numbers.

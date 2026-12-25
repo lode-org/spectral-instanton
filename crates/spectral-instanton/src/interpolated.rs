@@ -13,9 +13,9 @@
 //! and not a bound: a feature of the curvature that is narrower than the
 //! spacing of the points is not seen.
 //!
-//! The orbit search is that of the direct route. Its surface answers are kept
-//! and replayed when the determinant is formed again on more points, so the
-//! search is paid once.
+//! The orbit search is the one of the caller's [`ColdCurvature`]. Its surface
+//! answers are kept and replayed when the determinant is formed again on more
+//! points, so the search is paid once.
 
 use std::cell::RefCell;
 use std::f64::consts::PI;
@@ -26,11 +26,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::bound::publish_cold_split;
 use crate::chirp::ChirpMap;
-use crate::cold::{
-    cold_ln_kappa_with_orbit, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem,
-};
+use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
 use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+use crate::orbit_hessians;
 use crate::pes::{dense_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
@@ -91,7 +90,7 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
 ) -> Result<InterpolatedRate, SiError> {
     if options.certify.strict
         || options.certify.jacobi_flow
-        || options.curvature != ColdCurvature::Surface
+        || options.curvature == ColdCurvature::Carried
         || options.fluctuation != ColdFluctuation::Shooting
     {
         return Err(SiError::value(
@@ -99,18 +98,40 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
              without strict certification or the Jacobi flow",
         ));
     }
+    if options.curvature != ColdCurvature::Interpolated {
+        return converged(pes, system, beta, &mut options);
+    }
+    let (mut found, abandoned) =
+        orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
+            converged(pes, system, beta, options)
+        })?;
+    if abandoned.is_some() {
+        found.rate.carried_fallback = abandoned;
+    }
+    Ok(found)
+}
+
+fn converged<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &mut ColdOptions<'_>,
+) -> Result<InterpolatedRate, SiError> {
     let session = RefCell::new(Session::new(pes, system.masses));
     let mut previous: Option<f64> = None;
     let mut refusal: Option<SiError> = None;
+    let mut searched = options.curvature;
     for (level, &nodes) in LEVELS.iter().enumerate() {
         session.borrow_mut().rewind();
-        let attempt = cold_ln_kappa_with_orbit(
+        let mut pass = options.reborrow(level == 0);
+        let attempt = orbit_rate(
             &mut Interpolating(&session),
             system,
             beta,
-            options.reborrow(level == 0),
+            &mut pass,
             |coeff, k_count, map| session.borrow_mut().measure(coeff, k_count, map, nodes),
         );
+        searched = pass.curvature;
         match attempt {
             Ok(rate) => {
                 let change = previous.map(|value| (rate.log_kappa - value).abs());
@@ -127,6 +148,7 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
                     session.path.is_none() || session.surface_refused
                 } || (nodes >= TRUSTED_REFUSAL && refusal.is_some());
                 if final_refusal {
+                    options.curvature = searched;
                     return Err(error);
                 }
                 previous = None;
@@ -134,6 +156,7 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
             }
         }
     }
+    options.curvature = searched;
     Err(refusal.unwrap_or_else(|| {
         SiError::coarse(format!(
             "ln kappa still changes with the Hessians interpolated between {} points of the \
@@ -176,6 +199,29 @@ fn settled(
     })
 }
 
+/// The length of the polygon through `positions` up to each of them.
+pub(crate) fn lengths_along(positions: impl IntoIterator<Item = Vec<f64>>) -> Vec<f64> {
+    let mut length = Neumaier::new();
+    let mut lengths = Vec::new();
+    let mut last: Option<Vec<f64>> = None;
+    for next in positions {
+        if let Some(last) = &last {
+            let step: Vec<f64> = next.iter().zip(last).map(|(a, b)| a - b).collect();
+            length.add(blue_norm2(&step));
+        }
+        lengths.push(length.total());
+        last = Some(next);
+    }
+    lengths
+}
+
+/// `count` Chebyshev–Lobatto points from 1 to -1.
+pub(crate) fn chebyshev_lobatto(count: usize) -> Vec<f64> {
+    (0..count)
+        .map(|j| (PI * j as f64 / (count - 1) as f64).cos())
+        .collect()
+}
+
 /// Equal cells of mass-weighted length along the orbit from one turning point
 /// to the other.
 struct Path {
@@ -206,18 +252,8 @@ impl Path {
             out.iter().zip(roots).map(|(x, root)| x * root).collect()
         };
         let phase = |sample: f64| PI * sample / samples as f64;
-        let mut length = Neumaier::new();
-        let mut lengths = Vec::with_capacity(samples + 1);
-        lengths.push(0.0);
-        let mut last = position(0.0);
-        for sample in 1..=samples {
-            let next = position(phase(sample as f64));
-            let step: Vec<f64> = next.iter().zip(&last).map(|(a, b)| a - b).collect();
-            length.add(blue_norm2(&step));
-            lengths.push(length.total());
-            last = next;
-        }
-        let total = length.total();
+        let lengths = lengths_along((0..=samples).map(|sample| position(phase(sample as f64))));
+        let total = lengths[samples];
         if !(total.is_finite() && total > 0.0) {
             return Err(SiError::runtime(
                 "the orbit has no finite positive length to interpolate along",
@@ -306,15 +342,49 @@ impl Path {
     }
 }
 
+/// Hessians measured at points of `[-1, 1]`, interpolated between them with the
+/// barycentric formula.
+#[derive(Default)]
+pub(crate) struct HessianTable {
+    nodes: Vec<f64>,
+    weights: Vec<f64>,
+    /// The values of one matrix entry at all nodes side by side.
+    entries: Vec<f64>,
+}
+
+impl HessianTable {
+    pub(crate) fn new(nodes: Vec<f64>, measured: &[&[f64]]) -> Result<Self, SiError> {
+        let size = measured.first().map_or(0, |hessian| hessian.len());
+        if nodes.len() != measured.len() || measured.iter().any(|h| h.len() != size) {
+            return Err(SiError::value(
+                "the interpolated Hessians do not match their points",
+            ));
+        }
+        Ok(Self {
+            weights: barycentric_weights(&nodes)?,
+            nodes,
+            entries: (0..size)
+                .flat_map(|entry| measured.iter().map(move |hessian| hessian[entry]))
+                .collect(),
+        })
+    }
+
+    pub(crate) fn at(&self, place: f64) -> Result<Vec<f64>, SiError> {
+        let cardinals = lagrange_cardinals(&self.nodes, &self.weights, place)?;
+        Ok(self
+            .entries
+            .chunks_exact(cardinals.len())
+            .map(|entry| dot2(entry, &cardinals))
+            .collect())
+    }
+}
+
 /// Cartesian Hessians at Chebyshev–Lobatto points of the path length.
 #[derive(Default)]
 struct HessianFit {
-    nodes: Vec<f64>,
-    weights: Vec<f64>,
-    /// One symmetric `d × d` Hessian for each node.
+    /// One symmetric `d × d` Hessian for each point.
     measured: Vec<Vec<f64>>,
-    /// The same values with those of one entry at all nodes side by side.
-    entries: Vec<f64>,
+    table: HessianTable,
     /// The geometry whose Hessian is in `hessian`.
     at: Vec<f64>,
     hessian: Vec<f64>,
@@ -328,9 +398,7 @@ impl HessianFit {
         count: usize,
         products: &mut u64,
     ) -> Result<(), SiError> {
-        let nodes: Vec<f64> = (0..count)
-            .map(|j| (PI * j as f64 / (count - 1) as f64).cos())
-            .collect();
+        let nodes = chebyshev_lobatto(count);
         let nested = 2 * self.measured.len() == count + 1;
         let mut kept = std::mem::take(&mut self.measured).into_iter();
         for (j, &node) in nodes.iter().enumerate() {
@@ -348,12 +416,8 @@ impl HessianFit {
                 }
             });
         }
-        let size = self.measured[0].len();
-        self.entries = (0..size)
-            .flat_map(|entry| self.measured.iter().map(move |hessian| hessian[entry]))
-            .collect();
-        self.weights = barycentric_weights(&nodes)?;
-        self.nodes = nodes;
+        let measured: Vec<&[f64]> = self.measured.iter().map(Vec::as_slice).collect();
+        self.table = HessianTable::new(nodes, &measured)?;
         self.at.clear();
         Ok(())
     }
@@ -364,12 +428,7 @@ impl HessianFit {
             let Some(place) = path.locate(x) else {
                 return Ok(None);
             };
-            let cardinals = lagrange_cardinals(&self.nodes, &self.weights, place)?;
-            self.hessian = self
-                .entries
-                .chunks_exact(cardinals.len())
-                .map(|entry| dot2(entry, &cardinals))
-                .collect();
+            self.hessian = self.table.at(place)?;
             self.at = x.to_vec();
         }
         Ok(Some(

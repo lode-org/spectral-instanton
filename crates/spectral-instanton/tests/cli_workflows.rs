@@ -374,6 +374,74 @@ fn the_interpolated_determinant_is_refused_where_it_has_no_route() {
 }
 
 #[test]
+fn the_orbit_search_reads_interpolated_hessians_unless_told_otherwise() {
+    let directory = temporary_directory("spectral-instanton-orbit-route");
+    let config = directory.join("proton.toml");
+    let report = |keys: &str, surface: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0]\nkb_convention = \"pre_codata\"\n{keys}\n\
+                 [system]\nname = \"orbit\"\n[pes]\n{surface}\n"
+            ),
+        )
+        .expect("write config");
+        run("rate", &config, "json")
+    };
+    let proton = "kind = \"proton\"";
+    let eckart = "kind = \"eckart\"\nopacity = 12.0\ncrossover_temperature = 300.0";
+    let certified = "strictness = \"certified\"";
+    let direct = "orbit = \"direct\"";
+    let interpolated = "orbit = \"interpolated\"";
+
+    let row = |keys: &str| {
+        let output = report(keys, proton);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        report["results"][0].clone()
+    };
+    let products = |row: &serde_json::Value| row["evaluations"]["orbit_hvps"].as_u64();
+    let number = |value: &serde_json::Value| value.as_f64().expect("number");
+    let default = row("");
+    let asked = row(interpolated);
+    let surface = row(direct);
+    for key in ["ln_kappa", "stopping_bar", "evaluations"] {
+        assert_eq!(default[key], asked[key]);
+    }
+    assert!(products(&default) < products(&surface));
+    assert!(default["evaluations"].get("orbit_fallback").is_none());
+    let miss = (number(&default["ln_kappa"]) - number(&surface["ln_kappa"])).abs();
+    assert!(miss <= number(&default["stopping_bar"]["total"]));
+    assert_eq!(
+        products(&row(certified)),
+        products(&row(&format!("{certified}\n{direct}")))
+    );
+
+    for (keys, surface, reason) in [
+        (
+            format!("{certified}\n{interpolated}"),
+            proton,
+            "orbit = \"interpolated\" needs strictness",
+        ),
+        (
+            interpolated.to_owned(),
+            eckart,
+            "orbit = \"interpolated\" needs a proton, cbe or rgpot",
+        ),
+    ] {
+        let output = report(&keys, surface);
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
 #[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
 fn h_ch4_cbe_example_runs_end_to_end() {
     let output = run(

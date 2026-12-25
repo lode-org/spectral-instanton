@@ -10,6 +10,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 |------------------+----------------------------------+----------------+-----------------------------------------------------------------------------|
 | =schema_version= | integer                          | =1=            | Must be =1=.                                                                |
 | =temperatures=   | array of numbers                 | required       | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
+| =orbit=          | ="direct"= or ="interpolated"=   | see below      | Where the Hessians that steer the search of the orbit come from. See below. |
 | =determinant=    | ="direct"= or ="interpolated"=   | ="direct"=     | Where the Hessians of the fluctuation determinant come from. See below.     |
 | =strictness=     | ="production"= or ="certified"=  | ="production"= | ="certified"= tightens the orbit and determinant checks.                    |
 | =kb_convention=  | ="codata2018"= or ="pre_codata"= | ="codata2018"= | Which Boltzmann constant turns a temperature into =β=. See below.           |
@@ -22,13 +23,35 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 ** =kb_convention=
 ="codata2018"= uses =k_B = 3.1668115634556e-6= Hartree per kelvin. ="pre_codata"= uses =3.1668152e-6=, the constant behind the published proton and H + CH4 reference values. With ="pre_codata"= the orbit is solved at the =β= the older constant gives, and the row still reports the nominal temperature you wrote.
 
+** =orbit=
+The search for the orbit solves Newton's equations, and each step needs the Hessian along the path.
+
+="direct"= asks the surface for a Hessian-vector product at every node of the path in every iteration of the linear solver.
+
+="interpolated"= measures the Hessian at 9 nodes of the path, interpolates it between them and updates it with the gradients of the next steps. When a step does not lower the residual enough, the Hessian is measured again. When it fails from the same path once more, the number of nodes is doubled, up to all of them. After that the search takes the ="direct"= step.
+
+It is the default for the =proton=, =cbe= and =rgpot= surfaces with =strictness = "production"=. Any other combination uses ="direct"= and refuses ="interpolated"=.
+
+- *The orbit is held to the same residual.* The interpolated Hessian decides only how fast the search converges. The residual of the orbit is made of true gradients, and its limit is that of ="direct"=.
+- *A refused search is repeated with ="direct"=.* The row then has =evaluations.orbit_fallback= with the reason, and the calls of both searches are counted. A refusal is therefore always the one of ="direct"=, but it takes longer.
+- *The gain grows when the temperature falls.* The table counts the search on H + CH4 in gradients, with two gradients for a Hessian-vector product.
+
+| Temperature | Gradients, ="direct"= | Gradients, ="interpolated"= |
+|-------------+-----------------------+-----------------------------|
+| 300 K       | 4 349                 | 1 398                       |
+| 150 K       | 19 473                | 4 497                       |
+| 100 K       | 57 957                | 9 222                       |
+| 70 K        | 154 755               | 12 853                      |
+
+With =determinant = "interpolated"= as well, the whole rate at 100 K takes 11 586 gradients instead of 94 077.
+
 ** =determinant=
 ="direct"= asks the surface for a Hessian-vector product at every time step of the determinant.
 
 ="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until =ln κ= changes by at most =1e-5=. The orbit search is the same as with ="direct"=, and so are its surface calls.
 
 - *The accuracy check is an estimate, not a bound.* The change of =ln κ= at the last doubling is added to the bar and reported as =stopping_bar.interpolation=. A feature of the curvature that is narrower than the spacing of the points can escape it.
-- *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls.
+- *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls, with =orbit = "direct"=.
 - *It can be slower when the surface is cheap.* The determinant is formed again for each set of points, and the search for the orbit is repeated from its stored answers. In the runs of the table this took 0.1 s more at 300 K, 1 s more at 150 K and 7 s more at 100 K, on a surface that answers in about ten microseconds. A surface whose force call takes a millisecond gains at each of these temperatures.
 
 | Temperature | Force calls, ="direct"= | Force calls, ="interpolated"= | Points |

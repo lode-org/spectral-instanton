@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, cold_ln_kappa_with_options, CbePes, CertifyOptions,
-    ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, Pes, RgpotGate, SiError, AMU,
-    KB_DEFAULT,
+    ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, OrbitRoute, Pes, RgpotGate,
+    SiError, AMU, KB_DEFAULT,
 };
 
 const HVP_STEP_BOHR: f64 = 5.0e-3;
@@ -64,6 +64,10 @@ pub struct WorkflowConfig {
     pub system: SystemConfig,
     pub pes: PesConfig,
     pub temperatures: Vec<f64>,
+    /// Where the Hessians that steer the search of the orbit come from. Absent
+    /// is `interpolated` where that is available and `direct` elsewhere.
+    #[serde(default)]
+    pub orbit: Option<OrbitRoute>,
     /// Where the Hessians of the fluctuation determinant come from.
     #[serde(default)]
     pub determinant: crate::DeterminantRoute,
@@ -212,6 +216,10 @@ pub struct Evaluations {
     /// direct determinant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpolation_nodes: Option<usize>,
+    /// The interpolated orbit search was given up and the direct one ran. The
+    /// calls of both are in the counts above.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orbit_fallback: Option<String>,
     pub gpridge: Option<GpridgeStats>,
 }
 
@@ -539,30 +547,48 @@ fn effective_temperature(config: &WorkflowConfig, temperature: f64) -> f64 {
     }
 }
 
-/// The interpolation is judged by an estimate, so `certified` keeps the direct
-/// determinant. The Eckart barrier and the surrogate have routes of their own.
-fn validate_determinant(config: &WorkflowConfig) -> Result<(), SiError> {
-    if config.determinant == crate::DeterminantRoute::Direct {
-        return Ok(());
-    }
-    if config.strictness == Strictness::Certified {
-        return Err(SiError::value(
-            "determinant = \"interpolated\" needs strictness = \"production\"",
-        ));
-    }
-    if matches!(
-        config.pes,
-        PesConfig::Eckart { .. } | PesConfig::Gpridge { .. }
-    ) {
-        return Err(SiError::value(
-            "determinant = \"interpolated\" needs a proton, cbe or rgpot surface",
-        ));
+/// The Eckart barrier and the surrogate have routes of their own.
+fn has_interpolated_routes(pes: &PesConfig) -> bool {
+    !matches!(pes, PesConfig::Eckart { .. } | PesConfig::Gpridge { .. })
+}
+
+fn orbit_route(config: &WorkflowConfig) -> OrbitRoute {
+    config.orbit.unwrap_or(
+        if config.strictness == Strictness::Production && has_interpolated_routes(&config.pes) {
+            OrbitRoute::Interpolated
+        } else {
+            OrbitRoute::Direct
+        },
+    )
+}
+
+/// `certified` keeps the direct routes: the interpolation of the determinant is
+/// judged by an estimate, and the interpolated search was not tried at the
+/// tighter residual.
+fn validate_interpolation(config: &WorkflowConfig) -> Result<(), SiError> {
+    for (key, asked) in [
+        ("orbit", config.orbit == Some(OrbitRoute::Interpolated)),
+        (
+            "determinant",
+            config.determinant == crate::DeterminantRoute::Interpolated,
+        ),
+    ] {
+        if asked && config.strictness == Strictness::Certified {
+            return Err(SiError::value(format!(
+                "{key} = \"interpolated\" needs strictness = \"production\""
+            )));
+        }
+        if asked && !has_interpolated_routes(&config.pes) {
+            return Err(SiError::value(format!(
+                "{key} = \"interpolated\" needs a proton, cbe or rgpot surface"
+            )));
+        }
     }
     Ok(())
 }
 
 fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Result<(), SiError> {
-    validate_determinant(config)?;
+    validate_interpolation(config)?;
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
     if analytic {
         if config.system.geometry.is_some()
@@ -672,6 +698,7 @@ fn run_generic_monitored<P: Pes>(
             fluctuation: ColdFluctuation::Shooting,
             estimate: Default::default(),
             principal_axes: false,
+            curvature: orbit_route(config).into(),
             ..ColdOptions::default()
         };
         let mut interpolation = None;
@@ -726,6 +753,10 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
 }
 
 fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateRecord {
+    let (abandoned_forces, abandoned_hvps) = rate
+        .carried_fallback
+        .as_ref()
+        .map_or((0, 0), |abandoned| (abandoned.forces, abandoned.hvps));
     RateRecord {
         temperature_k: temperature,
         status: "ok",
@@ -739,11 +770,12 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             interpolation: None,
         },
         evaluations: Evaluations {
-            forces: rate.forces,
-            hvps: rate.hvps,
+            forces: rate.forces + abandoned_forces,
+            hvps: rate.hvps + abandoned_hvps,
             saddle_hvps: rate.saddle_hvps,
-            orbit_hvps: rate.orbit_hvps,
+            orbit_hvps: rate.orbit_hvps + abandoned_hvps,
             determinant_hvps: rate.det_hvps,
+            orbit_fallback: rate.carried_fallback.map(|abandoned| abandoned.reason),
             ..Evaluations::default()
         },
         components: RateComponents {
@@ -1761,6 +1793,7 @@ mod tests {
                 orbit_hvps: 1,
                 determinant_hvps: 0,
                 interpolation_nodes: None,
+                orbit_fallback: None,
                 gpridge: Some(gp_stats([3, 4, 5, 5, 6, 7, 8])),
             },
             components: RateComponents {

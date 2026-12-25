@@ -564,6 +564,7 @@ pub(super) fn curvature_tag(curvature: ColdCurvature) -> u8 {
     match curvature {
         ColdCurvature::Surface => 0,
         ColdCurvature::Carried => 1,
+        ColdCurvature::Interpolated => 2,
     }
 }
 
@@ -571,6 +572,7 @@ fn curvature_from_tag(tag: u8) -> Result<ColdCurvature, SiError> {
     match tag {
         0 => Ok(ColdCurvature::Surface),
         1 => Ok(ColdCurvature::Carried),
+        2 => Ok(ColdCurvature::Interpolated),
         _ => Err(SiError::runtime("cold checkpoint curvature tag is unknown")),
     }
 }

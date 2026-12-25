@@ -68,6 +68,7 @@ These are stopping criteria and estimates. =total= is not an enclosure of every 
 | =hvps=                                          | Hessian-vector products in total.                                                                                                                                  |
 | =saddle_hvps=, =orbit_hvps=, =determinant_hvps= | The same, split by stage. They sum to =hvps=.                                                                                                                      |
 | =interpolation_nodes=                           | Points on the orbit where the Hessian was measured. Only present with =determinant = "interpolated"=. Then =determinant_hvps= counts the products at these points. |
+| =orbit_fallback= | Why the search on interpolated Hessians was given up. The search with =orbit = "direct"= ran after it, and the counts above include both. Absent when that did not happen, see [[file:config.org][the configuration]]. |
 | =gpridge=                                       | Null, or the Gaussian-process counters: =true_energy_calls=, =true_gradient_calls=, =true_hessian_calls=, =gp_hessians=, =gp_predictions=, =fits=, =observations=. |
 
 On a refused row every field in this object is null.

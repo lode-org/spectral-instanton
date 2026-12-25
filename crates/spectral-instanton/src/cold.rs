@@ -32,6 +32,7 @@ use rgmin::rtr::RtrRadius;
 
 use crate::bordered::{BorderedIteration, BorderedOperator, BorderedSolver};
 use crate::carried::{propagated_curvature, NodalCurvature, Provenance};
+use crate::orbit_hessians::{self, OrbitHessians};
 use crate::cbe::{rounding_gamma, saddle_log_2sinh, saddle_modes, SaddleModes};
 use crate::chirp::{self, ChirpEval, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
@@ -439,6 +440,19 @@ pub enum ColdCurvature {
     /// (the index, its Weyl gap, the saddle enclosure, the bar) are returned
     /// as they are, not retried.
     Carried,
+    /// The Jacobian of every Newton solve reads nodal Hessians that are
+    /// measured at a few nodes and interpolated along the path. They only
+    /// steer Newton: every test reads the true residual, and the orbit is
+    /// converged a hundred times below its target. The index and the
+    /// determinant call the surface as [`Self::Surface`] does. An error while
+    /// the orbit is built falls back as on [`Self::Carried`].
+    /// [`cold_ln_kappa_with_options`] and
+    /// [`cold_ln_kappa_interpolated`](crate::cold_ln_kappa_interpolated) fall
+    /// back for a refusal at the final orbit too.
+    ///
+    /// Strict certification and the fixed-energy routes refuse it. The routes
+    /// that start from another orbit search on the surface.
+    Interpolated,
 }
 
 /// Opt-in rules for adapting the chirped grid to a converged branch point.
@@ -613,10 +627,10 @@ pub enum ColdLadderRoute {
     BetaTangent,
 }
 
-/// A carried orbit attempt abandoned for the Surface route.
+/// A carried or interpolated attempt abandoned for the Surface route.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarriedFallback {
-    /// The error that ended the carried attempt.
+    /// The error that ended the attempt.
     pub reason: String,
     /// Surface gradients the abandoned attempt evaluated.
     pub forces: u64,
@@ -718,8 +732,8 @@ pub struct ColdRate {
     /// `ln 2 sinh(β√λ/2)` over the saddle spectrum's enclosure. Part of
     /// `bar`; zero on the surface route.
     pub spectrum_bar: f64,
-    /// [`ColdCurvature::Carried`] only: the carried orbit attempt that failed
-    /// and was replaced by the Surface route, using the same bordered
+    /// [`ColdCurvature::Carried`] and [`ColdCurvature::Interpolated`] only: the
+    /// attempt that failed and was replaced by the Surface route, using the same bordered
     /// preconditioner, restart, forcing and observer. Every other field is
     /// then that Surface route's, bit for bit; `forces` and `hvps` exclude
     /// the abandoned attempt, which is counted here.
@@ -2317,8 +2331,8 @@ struct Local {
     /// `M^{-1/2} β∂R/∂β`, rigid part removed.
     rq_lam: Vec<f64>,
     rigid: Vec<Vec<f64>>,
-    /// [`ColdCurvature::Carried`]: the nodal Hessians the Newton Jacobian
-    /// reads. `None` on the surface route, whose Jacobian calls the surface.
+    /// [`ColdCurvature::Carried`] and [`ColdCurvature::Interpolated`]: the
+    /// nodal Hessians the Newton Jacobian reads. `None` on the surface route, whose Jacobian calls the surface.
     curvature: Option<NodalCurvature>,
     /// Surface declaration that built `rigid`. `None` when dimension three
     /// stays on [`ColdSystem`].
@@ -2361,6 +2375,9 @@ struct Machine<'s, 'l, 't, P> {
     /// A residual test failed on carried curvature; the next Jacobian reads
     /// surface Hessians.
     stale: bool,
+    /// [`ColdCurvature::Interpolated`]: where a refresh gets its Hessians.
+    /// Locals then carry nodal curvature at fixed β too.
+    interpolation: Option<OrbitHessians>,
     /// Shorten an overshooting fixed-β Newton step whose model decrease is
     /// positive. The asymptotic ladder sets this for a stage that at most
     /// doubles β. Other solves reject that step.
@@ -2625,6 +2642,24 @@ enum Constraint<'t> {
     },
     /// `λ` held where it starts.
     Fixed,
+}
+
+/// Where Newton's method left the descent of its merit, and how far its last
+/// step from there reached.
+///
+/// Moving the kink along the period costs almost no action. The correct step
+/// along this soft and curved direction can raise the stiff part of the
+/// residual by orders of magnitude before the next step removes it. The merit
+/// rejects such a step at any quality of the Hessian. The corrector therefore
+/// follows it, as long as each step is at most half as long as the one before,
+/// until the merit is below its value here, and returns otherwise (the watchdog
+/// of Chamberlain, Powell, Lemarechal and Pedersen 1982).
+struct Excursion {
+    point: Point,
+    local: Local,
+    radius: RtrRadius,
+    step: f64,
+    merit: f64,
 }
 
 struct BorderedCall<'a> {
@@ -2934,7 +2969,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let mut rq_lam = self.scaled(&eval.residual_log_beta, point.k_count);
         project(&mut rq, &rigid);
         project(&mut rq_lam, &rigid);
-        let curvature = if self.carry {
+        let curvature = if self.carry || self.interpolation.is_some() {
             Some(self.carried_curvature(&eval)?)
         } else {
             None
@@ -3028,16 +3063,29 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         {
             return Ok(());
         }
-        let surface = NodalCurvature::surface(
-            self.pes,
-            self.system.masses,
-            self.system.molecule,
-            &local.eval.path,
-            &local.eval.gradient,
-            &mut self.counter,
-        )?;
-        self.reference = Some(surface.clone());
-        local.curvature = Some(surface);
+        let measured = match &mut self.interpolation {
+            Some(interpolation) => interpolation.refresh(
+                self.pes,
+                self.system,
+                &local.eval.path,
+                &local.eval.gradient,
+                self.last_krylov.iterations,
+                &mut self.counter,
+            )?,
+            None => Some(NodalCurvature::surface(
+                self.pes,
+                self.system.masses,
+                self.system.molecule,
+                &local.eval.path,
+                &local.eval.gradient,
+                &mut self.counter,
+            )?),
+        };
+        // Without Hessians the next step asks the surface for its products.
+        if measured.is_some() {
+            self.reference.clone_from(&measured);
+        }
+        local.curvature = measured;
         Ok(())
     }
 
@@ -3874,6 +3922,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         // Each call is its own Newton solve. The index restarts at zero here
         // and counts the steps this call scores, accepted and rejected.
         let mut iteration = 0usize;
+        let mut excursion: Option<Excursion> = None;
+        let mut may_leave = self.interpolation.is_some();
         loop {
             self.refresh(&mut local)?;
             let mut g = inf_norm(&local.rq)?;
@@ -3957,6 +4007,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 .solver
                 .forcing
                 .tolerance(g, previous_forcing, target, derived)?;
+            let rel = if self.interpolation.is_some() && local.curvature.is_some() {
+                rel.min(orbit_hessians::FORCING)
+            } else {
+                rel
+            };
             self.linear.step = iteration;
             let rhs: Vec<f64> = local.rq.iter().map(|v| -v).collect();
             let s0 = pre.apply(&local.rq);
@@ -3981,6 +4036,16 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     (dq, dlam, rel * scale)
                 }
             };
+            let dz = self.correction_norm(&dq, dlam, point.k_count);
+            if let Some(away) = excursion.take_if(|away| !(dz <= HALVING * away.step)) {
+                (point, local, *radius) = (away.point, away.local, away.radius);
+                (quadratic, previous_forcing) = (None, None);
+                self.stale = true;
+                continue;
+            }
+            if let Some(away) = &mut excursion {
+                away.step = dz;
+            }
             let mut dc = self.scaled(&dq, point.k_count);
             let mut trial = point.clone();
             for i in 0..dc.len() {
@@ -4048,12 +4113,23 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             // A non-positive or non-finite model decrease is not a descent
             // direction. Shrinking the trust radius cannot repair it, and a
             // non-finite score makes the ratio comparison fail open.
-            trust_scores_are_usable(actual, certified)?;
+            if let Err(error) = trust_scores_are_usable(actual, certified) {
+                if let Some(away) = &mut excursion {
+                    // No step from here is short enough to go on.
+                    away.step = 0.0;
+                    continue;
+                }
+                if carried && self.interpolation.is_some() {
+                    self.stale = true;
+                    continue;
+                }
+                return Err(error);
+            }
             let linear_trace = self.last_krylov;
             let system_norm = self.last_system_norm;
             let trust_radius = radius.radius;
             let radius_before = *radius;
-            let accepted = if matches!(constraint, Constraint::Fixed) {
+            let mut accepted = if matches!(constraint, Constraint::Fixed) {
                 // Both the measured and certified merit decreases must be
                 // positive. A step that does not means the terminal jump from
                 // the last branch point did not converge; the jump is rejected
@@ -4097,6 +4173,20 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 }
                 ok
             };
+            let mut leaves = false;
+            if let Some(away) = &excursion {
+                accepted = true;
+                *radius = radius_before;
+                if f1 < away.merit {
+                    excursion = None;
+                    may_leave = true;
+                }
+            } else if !accepted && may_leave && local.curvature.is_some() && dz <= trust_radius {
+                accepted = true;
+                may_leave = false;
+                *radius = radius_before;
+                leaves = true;
+            }
             // A carried arclength rejection puts the radius back. The event
             // reports the radius left in force, which the next decision reads.
             let reported_radius = if !accepted && carried {
@@ -4120,7 +4210,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 (Constraint::Arclength { .. }, true) => LinearResidual::GmresEstimate,
                 (Constraint::Arclength { .. }, false) => LinearResidual::True,
             };
-            let step_norm = self.correction_norm(&dq, dlam, point.k_count);
+            let step_norm = dz;
             let krylov_solver = self.last_krylov_solver;
             let krylov_final_relative_residual = match krylov_solver {
                 Some(_) => linear_trace.relative_to(system_norm),
@@ -4167,10 +4257,14 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             let theta = g1 / g;
             // An exact Newton step from a converging iterate at least halves
             // the residual. One that does not on carried curvature, and still
-            // misses the residual target, refreshes it.
-            let (halved, met) = (theta <= HALVING, g1 <= target);
-            self.stale |= carried && !halved && !met;
-            let dz = self.correction_norm(&dq, dlam, point.k_count);
+            // misses the residual target, refreshes it. Interpolated curvature
+            // is cheaper to refresh and has to contract faster.
+            let contraction = match self.interpolation {
+                Some(_) => orbit_hessians::CONTRACTION,
+                None => HALVING,
+            };
+            let (contracted, met) = (theta <= contraction, g1 <= target);
+            self.stale |= carried && !contracted && !met;
             // Residual contraction remains the iteration's gate. Fixed β also
             // requires the path-metric contraction diagnostic to meet the target.
             // That diagnostic is a monitor, not an error certificate.
@@ -4191,7 +4285,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         }
                     };
                 } else {
-                    if carried {
+                    if carried && self.interpolation.is_none() {
                         self.stale = true;
                     }
                     diagnostic = None;
@@ -4199,8 +4293,19 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 }
             }
             quadratic = Some(g1 / (g * g));
-            point = trial;
-            local = trial_local;
+            let from = (
+                std::mem::replace(&mut point, trial),
+                std::mem::replace(&mut local, trial_local),
+            );
+            if leaves {
+                excursion = Some(Excursion {
+                    point: from.0,
+                    local: from.1,
+                    radius: radius_before,
+                    step: dz,
+                    merit: f0,
+                });
+            }
         }
     }
 }
@@ -5730,9 +5835,19 @@ pub fn cold_ln_kappa_with_options<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions<'_>,
+    mut options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
-    cold_ln_kappa_with_orbit(pes, system, beta, options, |_, _, _| Ok(()))
+    if options.curvature != ColdCurvature::Interpolated {
+        return cold_ln_kappa_with_orbit(pes, system, beta, options, |_, _, _| Ok(()));
+    }
+    let (mut rate, abandoned) =
+        orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
+            orbit_rate(pes, system, beta, options, |_, _, _| Ok(()))
+        })?;
+    if abandoned.is_some() {
+        rate.carried_fallback = abandoned;
+    }
+    Ok(rate)
 }
 
 /// Observe the converged chirped path before evaluating its fluctuation determinant.
@@ -5743,11 +5858,23 @@ pub fn cold_ln_kappa_with_orbit<P: Pes>(
     mut options: ColdOptions<'_>,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
+    orbit_rate(pes, system, beta, &mut options, observe)
+}
+
+/// [`cold_ln_kappa_with_orbit`], which leaves [`ColdCurvature::Surface`] in the
+/// options when the search fell back to it.
+pub(crate) fn orbit_rate<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &mut ColdOptions<'_>,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
     observed_rate(
         pes,
         system,
         beta,
-        &mut options,
+        options,
         RateControls {
             sector_options: sector_det::SectorOptions::default(),
             symmetry: QuarterSymmetry::HalfPeriod,
@@ -5762,9 +5889,18 @@ pub fn cold_ln_kappa_with_orbit<P: Pes>(
 
 /// Forwards every call to `inner` and counts gradients and Hessian-vector
 /// products, so an abandoned attempt still reports its cost.
-struct CountedPes<'p, P: Pes> {
+pub(crate) struct CountedPes<'p, P: Pes> {
     inner: &'p mut P,
-    counter: CallCounter,
+    pub(crate) counter: CallCounter,
+}
+
+impl<'p, P: Pes> CountedPes<'p, P> {
+    pub(crate) fn new(inner: &'p mut P) -> Self {
+        Self {
+            inner,
+            counter: CallCounter::default(),
+        }
+    }
 }
 
 impl<P: Pes> Pes for CountedPes<'_, P> {
@@ -5779,9 +5915,45 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
         self.inner.evaluate(xs, n_geom, n_dof, deriv)
     }
 
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<crate::pes::PesDeriv, SiError> {
+        self.counter.add(n_geom, deriv);
+        self.inner.try_evaluate(xs, n_geom, n_dof, deriv)
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.counter.hessian += 1;
         self.inner.product(x, v)
+    }
+
+    fn enclosed_product(
+        &mut self,
+        x: &[maryada::Interval],
+        v: &[maryada::Interval],
+    ) -> Result<crate::pes::EnclosedProduct, SiError> {
+        self.counter.hessian += 1;
+        self.inner.enclosed_product(x, v)
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        self.inner.curvature_without_surface_calls()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        self.inner.values_without_surface_calls()
+    }
+
+    fn generation(&self) -> u64 {
+        self.inner.generation()
+    }
+
+    fn linear_product(&self) -> bool {
+        self.inner.linear_product()
     }
 
     fn directional(
@@ -5952,6 +6124,11 @@ fn observed_rate<P: Pes>(
         ));
     }
     let curvature = options.curvature;
+    if curvature == ColdCurvature::Interpolated && options.certify.strict {
+        return Err(SiError::value(
+            "strict certification needs an orbit search with surface or carried curvature",
+        ));
+    }
     let orbit = match curvature {
         ColdCurvature::Surface => cold_orbit_with_linear(
             pes,
@@ -5971,15 +6148,12 @@ fn observed_rate<P: Pes>(
             },
         )
         .map_err(|refused| refused.error)?,
-        ColdCurvature::Carried => {
+        ColdCurvature::Carried | ColdCurvature::Interpolated => {
             // `counted` borrows `pes`. Ending the block drops that borrow
             // before the surface fallback, and the refusal returns the
             // bordered solver so the fallback keeps its configuration.
             let (attempt, abandoned) = {
-                let mut counted = CountedPes {
-                    inner: &mut *pes,
-                    counter: CallCounter::default(),
-                };
+                let mut counted = CountedPes::new(&mut *pes);
                 let attempt = cold_orbit_with_linear(
                     &mut counted,
                     system,
@@ -6933,6 +7107,7 @@ fn correct_seeded_orbit<P: Pes>(
         carry: false,
         reference: None,
         stale: false,
+        interpolation: None,
         shorten_overshoot: false,
         trace: None,
     };
@@ -8360,6 +8535,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         carry: false,
         reference: None,
         stale: false,
+        interpolation: None,
         shorten_overshoot: false,
         trace: None,
     };
@@ -8695,6 +8871,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -9749,12 +9926,13 @@ fn cold_orbit_with_linear<'s, P: Pes>(
             principal_axes,
             carry: curvature == ColdCurvature::Carried,
             reference: match curvature {
-                ColdCurvature::Carried => {
+                ColdCurvature::Carried | ColdCurvature::Interpolated => {
                     NodalCurvature::at_saddle(&saddle, system.x_ts, system.masses, system.molecule)
                 }
                 ColdCurvature::Surface => None,
             },
             stale: false,
+            interpolation: (curvature == ColdCurvature::Interpolated).then(OrbitHessians::default),
             shorten_overshoot: false,
             trace: match options.trace.as_mut() {
                 Some(sink) => {
@@ -9793,9 +9971,10 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         // fluctuation determinant is read on the same orbit and moves at
         // first order in the orbit error. Carried curvature lets the march
         // stop just inside the action's target, where the determinant can
-        // still miss the bar; surface Newton from there converges
-        // quadratically, so a few steps take the residual well below it.
-        if machine.carry && !options.certify.strict {
+        // still miss the bar. A few more steps take the residual well below it:
+        // surface Newton from there converges quadratically, and Newton on
+        // interpolated curvature only needs the forces.
+        if curvature != ColdCurvature::Surface && !options.certify.strict {
             let tol = cold_budget_half();
             let target = CARRIED_DETERMINANT_RESIDUAL_FRACTION * tol
                 / (marched.point.coeff.len() as f64).sqrt();
@@ -10687,7 +10866,7 @@ fn finish_with_hill<P: Pes>(
     let shooting_index = match fluctuation {
         ColdFluctuation::Shooting => {
             let projected = match curvature {
-                ColdCurvature::Surface => {
+                ColdCurvature::Surface | ColdCurvature::Interpolated => {
                     let resolution = if sector_options.fairgrieve_jepson {
                         MorseResolution::FairgrieveJepson
                     } else {
@@ -16307,6 +16486,7 @@ fn curvature_from_tag(tag: u8) -> Result<ColdCurvature, SiError> {
     match tag {
         0 => Ok(ColdCurvature::Surface),
         1 => Ok(ColdCurvature::Carried),
+        2 => Ok(ColdCurvature::Interpolated),
         _ => Err(SiError::runtime(
             "cold checkpoint curvature route is unknown",
         )),
@@ -22181,6 +22361,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace,
         };
@@ -22253,6 +22434,7 @@ pub(crate) mod tests {
                 carry: false,
                 reference: None,
                 stale: false,
+                interpolation: None,
                 shorten_overshoot: false,
                 trace: None,
             };
@@ -22408,6 +22590,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -22517,6 +22700,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: Some(&mut two_mode_sink),
         };
@@ -23082,6 +23266,7 @@ pub(crate) mod tests {
             carry: true,
             reference: NodalCurvature::at_saddle(&saddle, &x_ts, &masses, false),
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: Some(&mut sink),
         };
@@ -25212,6 +25397,7 @@ pub(crate) mod tests {
                 carry: false,
                 reference: None,
                 stale: false,
+                interpolation: None,
                 shorten_overshoot: false,
                 trace: None,
             };
@@ -25272,6 +25458,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -25401,6 +25588,7 @@ pub(crate) mod tests {
                 carry: false,
                 reference: None,
                 stale: false,
+                interpolation: None,
                 shorten_overshoot: false,
                 trace: None,
             };
@@ -26099,6 +26287,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -29929,6 +30118,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -30999,6 +31189,7 @@ pub(crate) mod tests {
                 carry: false,
                 reference: None,
                 stale: false,
+                interpolation: None,
                 shorten_overshoot: false,
                 trace: None,
             };
@@ -31103,6 +31294,7 @@ pub(crate) mod tests {
                 carry: false,
                 reference: None,
                 stale: false,
+                interpolation: None,
                 shorten_overshoot: false,
                 trace: None,
             };
@@ -31349,6 +31541,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -31635,6 +31828,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -33357,6 +33551,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -33447,6 +33642,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -33531,6 +33727,7 @@ pub(crate) mod tests {
                 carry: false,
                 reference: None,
                 stale: false,
+                interpolation: None,
                 shorten_overshoot: false,
                 trace: None,
             };
@@ -33638,6 +33835,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -33856,6 +34054,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -35236,6 +35435,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };

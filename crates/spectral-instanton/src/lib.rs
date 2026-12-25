@@ -36,6 +36,7 @@ mod climb;
 mod forcegate;
 mod index;
 mod interpolated;
+mod orbit_hessians;
 mod jet;
 mod kink_nufft;
 mod morse_index;
@@ -73,6 +74,7 @@ pub use pulse::{
 };
 pub use cold::cold_ln_kappa_from_orbit;
 pub use interpolated::{cold_ln_kappa_interpolated, DeterminantRoute, InterpolatedRate};
+pub use orbit_hessians::OrbitRoute;
 mod counter;
 mod dct;
 mod fft;

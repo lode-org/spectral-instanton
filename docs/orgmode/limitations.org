@@ -34,6 +34,12 @@ With =determinant = "interpolated"= the Hessians of the determinant are interpol
 - It was compared with the direct determinant on H + CH4 from 300 K to 60 K and on the =proton= model from 300 K to 50 K. The two values of =ln κ= differed by less than the bar, at most by =1e-5=. No other molecule and no bent orbit was compared.
 - =strictness = "certified"= refuses it.
 
+* Where the interpolated orbit search was tested
+With =orbit = "interpolated"= the search reads interpolated Hessians. The orbit meets the residual limit of ="direct"=, but the path to it is another one, so a surface with two orbits at one temperature could give the other one.
+
+- It was compared with the direct search on H + CH4 from 58 K to 295 K, on D + CH4 and D + CD4 from 60 K to 200 K, on H + H2 from 100 K to 300 K and on the =proton= model from 40 K to 300 K. The two values of =ln κ= differed by at most =1e-5=, less than the bar. No bent orbit was compared.
+- When both searches are refused, the refusal takes about twice as long as with ="direct"=.
+
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
 

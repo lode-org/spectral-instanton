@@ -37,6 +37,7 @@ struct Case<'a> {
     surface: &'a str,
     atoms: &'a str,
     keys: &'a str,
+    options: &'a str,
 }
 
 fn scan(case: &Case) -> Output {
@@ -63,6 +64,7 @@ fn scan(case: &Case) -> Output {
         &config,
         format!(
             r#"
+                {}
                 temperatures = [290.0, 150.0]
                 [system]
                 name = "stand-in"
@@ -74,6 +76,7 @@ fn scan(case: &Case) -> Output {
                 library = "{}"
                 {}
             "#,
+            case.options,
             case.surface,
             case.library.display(),
             case.keys
@@ -100,11 +103,16 @@ fn rows(output: &Output) -> Vec<serde_json::Value> {
 }
 
 fn barrier(surface: &str) -> Output {
+    barrier_with(surface, "")
+}
+
+fn barrier_with(surface: &str, options: &str) -> Output {
     scan(&Case {
         library: &libraries()[0],
         surface,
         atoms: "H",
         keys: "",
+        options,
     })
 }
 
@@ -115,6 +123,7 @@ fn refusal(library: &Path, surface: &str, atoms: &str, keys: &str) -> String {
         surface,
         atoms,
         keys,
+        options: "",
     });
     assert_eq!(output.status.code(), Some(2), "{surface} {atoms} {keys}");
     assert!(output.stdout.is_empty());
@@ -147,6 +156,28 @@ fn a_named_surface_gives_the_rate_of_its_barrier() {
         let difference = found["ln_kappa"].as_f64().expect("rate")
             - expected["ln_kappa"].as_f64().expect("rate");
         assert!(difference.abs() <= bar, "{difference:e} beside {bar:e}");
+    }
+}
+
+#[test]
+fn the_interpolated_determinant_and_the_bend_integral_take_a_named_surface() {
+    let direct = rows(&barrier("barrier"));
+    let interpolated = "determinant = \"interpolated\"\nstrictness = \"production\"";
+    for (found, direct) in rows(&barrier_with("barrier", interpolated))
+        .iter()
+        .zip(&direct)
+    {
+        assert_eq!(found["status"], "ok", "{found}");
+        assert!(found["evaluations"]["interpolation_nodes"].is_number());
+        assert!(found["bend"].is_null(), "the default is off: {found}");
+        let rate = |row: &serde_json::Value| row["ln_kappa"].as_f64().expect("rate");
+        assert!((rate(found) - rate(direct)).abs() < 1e-5);
+    }
+    // One atom has no bend. The option is taken and the row says why.
+    for row in rows(&barrier_with("barrier", "bend_integral = true")) {
+        assert_eq!(row["status"], "ok", "{row}");
+        let reason = row["bend"]["refusal"].as_str().expect("reason");
+        assert!(reason.contains("free nonlinear molecule"), "{reason}");
     }
 }
 

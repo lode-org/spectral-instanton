@@ -354,7 +354,7 @@ fn the_interpolated_determinant_is_refused_where_it_has_no_route() {
     let eckart = "kind = \"eckart\"\nopacity = 12.0\ncrossover_temperature = 300.0";
     for (strictness, surface, reason) in [
         ("certified", "kind = \"proton\"", "strictness"),
-        ("production", eckart, "proton, cbe or rgpot"),
+        ("production", eckart, "proton, cbe, rgpot or potlibc"),
     ] {
         std::fs::write(
             &config,

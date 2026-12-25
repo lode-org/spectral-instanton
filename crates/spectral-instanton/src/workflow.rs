@@ -713,7 +713,7 @@ fn validate_determinant(config: &WorkflowConfig) -> Result<(), SiError> {
         PesConfig::Eckart { .. } | PesConfig::Gpridge { .. }
     ) {
         return Err(SiError::value(
-            "determinant = \"interpolated\" needs a proton, cbe or rgpot surface",
+            "determinant = \"interpolated\" needs a proton, cbe, rgpot or potlibc surface",
         ));
     }
     Ok(())
@@ -723,10 +723,13 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     validate_determinant(config)?;
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
     if config.bend_integral == Some(true)
-        && !matches!(config.pes, PesConfig::Cbe { .. } | PesConfig::Rgpot { .. })
+        && !matches!(
+            config.pes,
+            PesConfig::Cbe { .. } | PesConfig::Rgpot { .. } | PesConfig::Potlibc(_)
+        )
     {
         return Err(SiError::value(
-            "bend_integral needs a molecule on a cbe or rgpot surface",
+            "bend_integral needs a molecule on a cbe, rgpot or potlibc surface",
         ));
     }
     if analytic {

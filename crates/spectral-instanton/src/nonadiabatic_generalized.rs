@@ -520,7 +520,7 @@ fn energy_ratio(system: &Reduced, surface: &Surface) -> Option<f64> {
     let largest = surface
         .paths
         .iter()
-        .filter(|p| p.path.is_some())
+        .filter(|p| p.path.is_some() && p.rate.is_ok())
         .max_by(|a, b| part(a).total_cmp(&part(b)))?;
     let turn = largest
         .path

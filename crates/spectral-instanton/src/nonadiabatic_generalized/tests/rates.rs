@@ -546,13 +546,18 @@ fn the_energy_of_the_path_is_that_of_the_harmonic_well() {
 }
 
 /// The main path is that of the pair of flux operators with the largest rate over all its
-/// branches. The largest single branch belongs to another pair here, with a ratio of 0.93.
+/// branches. With `beta = 5` the largest single branch belongs to another pair, whose path has
+/// a ratio of 2.36. With `beta = 6` the pair also has a path that is held on the dividing
+/// surface and has no rate, with a ratio of 1.18.
 #[test]
 fn the_energy_is_that_of_the_largest_pair_of_flux_operators() {
-    let model = ZarotiadisDoubleHarmonic {
-        x0: 3.0,
-        ..ZarotiadisDoubleHarmonic::paper_default()
-    };
-    let found = rate(&model, 3.0, &GeneralizedLobattoOptions::default());
-    assert_close(found.energy_ratio.unwrap(), 1.184, 5e-3, "energy ratio");
+    for (beta, coupling, ratio) in [(5.0, 2.0, 2.152), (6.0, 3.0, 0.931)] {
+        let model = ZarotiadisDoubleHarmonic {
+            x0: 3.0,
+            beta,
+            ..ZarotiadisDoubleHarmonic::paper_default()
+        };
+        let found = rate(&model, coupling, &GeneralizedLobattoOptions::default());
+        assert_close(found.energy_ratio.unwrap(), ratio, 5e-3, "energy ratio");
+    }
 }

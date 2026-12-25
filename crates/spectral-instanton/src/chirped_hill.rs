@@ -2317,29 +2317,23 @@ mod tests {
     }
 
     #[test]
-    fn continuum_traces_keep_their_accuracy_for_a_soft_reference_mode() {
+    fn the_odd_continuum_trace_keeps_its_accuracy_for_a_soft_reference_mode() {
         // As ω → 0 the odd Green's function is τ(T − τ)/T on the diagonal, so a
-        // constant ΔW has the trace ΔW T²/6. The even one is 1/(ω² T).
+        // constant ΔW has the trace ΔW T²/6. The even sector is left to the
+        // test above: its lowest reference eigenvalue is ω² itself, far below
+        // the rounding error of the eigensolver, so the solver may refuse it.
         let half_period = 8.0;
         let omega = 1e-9_f64;
         let n_modes = 16;
         let hessians = vec![Array2::from_elem((1, 1), 4.0); 2 * n_modes + 1];
         let w_ref = Array2::from_elem((1, 1), omega * omega);
         let schedule = ChirpSchedule::Uniform { half_period };
-        for (sector, exact) in [
-            (HillSector::OddDirichlet, 4.0 * 64.0 / 6.0),
-            (HillSector::EvenNeumann, 4.0 / (omega * omega)),
-        ] {
-            let cfg = ChirpedHillConfig::new(schedule, sector, n_modes)
-                .with_expected_negative_modes(None);
-            let got = chirped_cosine_hill(&cfg, &hessians, w_ref.view())
-                .unwrap()
-                .trace_continuum;
-            assert!(
-                (got / exact - 1.0).abs() < 1e-13,
-                "{sector:?}: {got} vs {exact}"
-            );
-        }
+        let cfg = ChirpedHillConfig::new(schedule, HillSector::OddDirichlet, n_modes);
+        let got = chirped_cosine_hill(&cfg, &hessians, w_ref.view())
+            .unwrap()
+            .trace_continuum;
+        let exact = 4.0 * half_period * half_period / 6.0;
+        assert!((got / exact - 1.0).abs() < 1e-13, "{got} vs {exact}");
     }
 
     #[test]

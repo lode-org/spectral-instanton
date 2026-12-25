@@ -4,7 +4,21 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Git sets these for its hooks. They would lead `git` out of the test's own
+/// repository.
+const REPOSITORY_VARIABLES: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_NAMESPACE",
+];
+
 fn stdout(command: &mut Command) -> String {
+    for name in REPOSITORY_VARIABLES {
+        command.env_remove(name);
+    }
     let output = command.output().expect("start the command");
     assert!(
         output.status.success(),
@@ -19,6 +33,7 @@ fn git(checkout: &Path, arguments: &[&str]) -> String {
         Command::new("git")
             .current_dir(checkout)
             .args(["-c", "user.name=test", "-c", "user.email=test@localhost"])
+            .args(["-c", "commit.gpgsign=false"])
             .args(arguments),
     )
 }

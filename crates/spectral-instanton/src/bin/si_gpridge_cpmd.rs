@@ -3352,12 +3352,16 @@ mod nq_max_parse_tests {
 mod shared_cbe_tests {
     use super::*;
 
+    /// A process holds one handle on the surface at a time.
+    static CBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
     fn cbe_shared_continuation_survives_the_prefactor() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         shared_cbe_climb(
             &spectral_instanton::locate_cbe_library().expect("libcbe"),
@@ -3373,6 +3377,7 @@ mod shared_cbe_tests {
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
     fn cbe_nq_max_one_is_the_typed_ceiling_refusal() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let cbe = spectral_instanton::locate_cbe_library().expect("libcbe");
         let saddle = root.join("testdata/cbe_saddle_x.f64");

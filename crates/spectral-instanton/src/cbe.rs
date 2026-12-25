@@ -2918,7 +2918,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "cold 18-DOF CBE solve at 50 K takes about 38 minutes"]
+    #[ignore = "cold 18-DOF CBE solve at 50 K takes about 4 minutes; the nightly workflow runs it"]
     fn shared_50_kelvin_orbit_load_bears_the_public_index_gates() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let (mut pes, saddle, energy) = physical_cbe();
@@ -3005,7 +3005,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "cold 18-DOF CBE solve at 40 K takes about 28 minutes"]
+    #[ignore = "cold 18-DOF CBE solve at 40 K takes about 30 seconds; the nightly workflow runs it"]
     fn cbe_ln_kappa_refuses_the_40_kelvin_collinear_orbit() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let (mut pes, saddle, energy) = physical_cbe();

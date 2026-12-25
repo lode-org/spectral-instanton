@@ -59,6 +59,49 @@ impl Ring {
         sigma: f64,
         path: Vec<f64>,
     ) -> Result<Self, Refusal> {
+        let states: Vec<_> = path.iter().map(|&x| system.states(x)).collect();
+        Self::with_states(system, mesh, branch, sigma, path, &states)
+    }
+
+    /// Mean of `values` over the electronic state at every node, times the imaginary time
+    /// of the node. `values` belong to the two diabatic states.
+    pub(super) fn electronic_mean(
+        system: &Reduced,
+        mesh: &Mesh,
+        branch: &Branch,
+        sigma: f64,
+        path: &[f64],
+        values: &[[f64; 2]],
+    ) -> Result<Vec<f64>, Refusal> {
+        // A half ring averages the second derivatives of the potentials in this way.
+        let states: Vec<_> = path
+            .iter()
+            .zip(values)
+            .map(|(&x, value)| {
+                let mut states = system.states(x);
+                states[0][2] = value[0];
+                states[1][2] = value[1];
+                states
+            })
+            .collect();
+        let ring = Self::with_states(system, mesh, branch, sigma, path.to_vec(), &states)?;
+        let mut out = vec![0.0; path.len()];
+        for (half, part) in ring.halves.iter().enumerate() {
+            for (k, value) in part.curvature.iter().enumerate() {
+                out[(first_node(half, ring.steps()) + k) % path.len()] += value;
+            }
+        }
+        Ok(out)
+    }
+
+    fn with_states(
+        system: &Reduced,
+        mesh: &Mesh,
+        branch: &Branch,
+        sigma: f64,
+        path: Vec<f64>,
+        states: &[[[f64; 3]; 2]],
+    ) -> Result<Self, Refusal> {
         let [reactant, product] = panel_times(sigma, mesh.elements);
         let [kappa_1, kappa_2] = branch.projection;
         let specs = [
@@ -76,7 +119,6 @@ impl Ring {
             },
         ];
         let steps = mesh.steps();
-        let states: Vec<_> = path.iter().map(|&x| system.states(x)).collect();
         let half_ring = |half: usize| {
             let nodes = (0..=2 * steps).map(|k| (first_node(half, steps) + k) % path.len());
             let (part, states): (Vec<_>, Vec<_>) = nodes.map(|i| (path[i], states[i])).unzip();
@@ -90,6 +132,28 @@ impl Ring {
             sign: halves[0].sign * halves[1].sign,
             halves,
         })
+    }
+
+    /// Share of diabatic state 1 in the electronic amplitude, averaged over the imaginary
+    /// time of the reactant panels and over that of the product panels.
+    pub(super) fn occupations(
+        &self,
+        system: &Reduced,
+        mesh: &Mesh,
+        branch: &Branch,
+    ) -> Result<[f64; 2], Refusal> {
+        let ones = vec![[0.0, 1.0]; self.path.len()];
+        let shares = Self::electronic_mean(system, mesh, branch, self.sigma, &self.path, &ones)?;
+        // A flux vertex has half of its time on either side.
+        let side = |first: usize| -> f64 {
+            let last = first + 2 * self.steps();
+            let ends = shares[first] + shares[last % self.path.len()];
+            shares[first + 1..last].iter().sum::<f64>() + 0.5 * ends
+        };
+        Ok([
+            side(0) / self.sigma,
+            side(2 * self.steps()) / (1.0 - self.sigma),
+        ])
     }
 
     pub(super) fn steps(&self) -> usize {

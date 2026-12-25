@@ -212,7 +212,7 @@ fn a_distant_surface_gives_the_golden_rule() {
 fn an_exothermic_reaction_has_its_golden_rule() {
     let model = BiasedHarmonic { bias: 22.4 };
     let found = lobatto_generalized_na_rate(&model, 6.0, 1e-4, &at(30.0)).unwrap();
-    assert_close(found.rate_zr / 5.308_29e-11, 1.0, 0.02, "biased");
+    assert_close(found.rate_zr / 5.308_35e-11, 1.0, 0.02, "biased");
     let electronic = found
         .paths
         .iter()

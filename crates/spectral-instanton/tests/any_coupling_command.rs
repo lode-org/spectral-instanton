@@ -198,3 +198,40 @@ fn the_help_and_the_report_say_where_the_rate_is_too_large() {
         );
     }
 }
+
+/// The states cross far from the middle of the wells. All three rows were refused.
+#[test]
+fn a_cold_biased_model_gives_its_golden_rule() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 22.4"),
+        ("[6.0]", "[6.0, 12.0, 40.0]"),
+        (COUPLINGS, "[1e-4]"),
+    ];
+    let report = report(&any_coupling(&well("biased", &change), &[]));
+    let rows = report["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row["status"], "ok");
+        let (rate, limit) = (number(row, "rate_zr"), number(row, "golden_rule_rate_zr"));
+        assert!(close(rate, limit, 0.05), "{rate:e}, golden rule {limit:e}");
+        for key in ["exact_rate_zr", "ratio_to_exact", "exact_method"] {
+            assert!(row[key].is_null(), "{key}");
+        }
+    }
+    assert!(number(&rows[2], "position_error") < 0.01);
+}
+
+#[test]
+fn a_bias_belongs_to_the_biased_model_only() {
+    for (name, model) in [
+        ("no-bias", "biased-harmonic\""),
+        ("extra-bias", "double-harmonic\"\nbias = 1.0"),
+        ("infinite-bias", "biased-harmonic\"\nbias = inf"),
+    ] {
+        let config = well(name, &[("double-harmonic\"", model)]);
+        let output = any_coupling(&config, &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(errors.contains("bias"), "{errors}");
+    }
+}

@@ -1,0 +1,167 @@
+//! A distant dividing surface, where no closer one has a reliable rate.
+
+use super::super::*;
+use super::{assert_close, BiasedHarmonic};
+
+fn solve(
+    model: &dyn GeneralizedNaModel,
+    beta: f64,
+    delta: f64,
+) -> Result<GeneralizedNaRate, GeneralizedNaRefusal> {
+    lobatto_generalized_na_rate(model, beta, delta, &GeneralizedLobattoOptions::default())
+}
+
+fn golden_rule(bias: f64, beta: f64) -> f64 {
+    let model = BiasedDoubleHarmonic {
+        hbar: 1.0,
+        mass: 1.0,
+        omega: 1.0,
+        x0: 4.0,
+        bias,
+    };
+    biased_golden_rule_rate_zr(&model, beta, 1e-4)
+}
+
+fn double_well(beta: f64) -> ZarotiadisDoubleHarmonic {
+    ZarotiadisDoubleHarmonic {
+        beta,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    }
+}
+
+/// Wells at -4 and 4 that are flat behind their minima, the product lower by `bias`.
+struct BiasedFlat {
+    bias: f64,
+}
+
+impl GeneralizedNaModel for BiasedFlat {
+    fn v0_jet(&self, x: f64) -> (f64, f64, f64) {
+        double_well(1.0).v0_jet(x)
+    }
+
+    fn v1_jet(&self, x: f64) -> (f64, f64, f64) {
+        let (v, dv, ddv) = double_well(1.0).v1_jet(x);
+        (v - self.bias, dv, ddv)
+    }
+
+    fn mass(&self) -> f64 {
+        1.0
+    }
+
+    fn hbar(&self) -> f64 {
+        1.0
+    }
+
+    fn x_reactant_guess(&self) -> f64 {
+        -2.3
+    }
+
+    fn x_product_guess(&self) -> f64 {
+        2.3
+    }
+}
+
+/// The states cross at -2.8. The guess for the reactant well at -2.3 is on the side of the
+/// product, and a path from there ends in the product well.
+#[test]
+fn a_cold_exothermic_reaction_has_its_golden_rule() {
+    for beta in [6.0, 12.0, 40.0] {
+        let found = solve(&BiasedHarmonic { bias: 22.4 }, beta, 1e-4).unwrap();
+        let ratio = found.rate_zr / golden_rule(22.4, beta);
+        assert_close(ratio, 1.0, 0.05, &format!("beta = {beta}"));
+        if let Some(error) = found.position_error {
+            assert!(error <= LARGEST_GAP, "{error}");
+        }
+    }
+}
+
+/// Fluctuations inside the product well are 1e21 times the rate here.
+#[test]
+fn a_path_inside_one_well_has_no_part_in_the_rate() {
+    let opts = GeneralizedLobattoOptions {
+        xa_grid: vec![10.0],
+        refine_xa: false,
+        ..GeneralizedLobattoOptions::default()
+    };
+    let model = BiasedHarmonic { bias: 22.4 };
+    let found = lobatto_generalized_na_rate(&model, 6.0, 1e-4, &opts).unwrap();
+    assert_close(found.rate_zr / golden_rule(22.4, 6.0), 1.0, 0.05, "rate");
+    assert!(found
+        .paths
+        .iter()
+        .any(|p| p.rate_zr == Err(NoRate::OneWell)));
+    assert!(found.position_error.is_some());
+}
+
+/// The rate at a distant surface is also constant here, at 0.39 and 0.07 times the exact
+/// one, because it misses that the reaction paths hop back.
+#[test]
+fn a_distant_surface_is_not_used_at_strong_coupling() {
+    for delta in [5.0, 9.0] {
+        let error = solve(&double_well(1.0), 1.0, delta).unwrap_err();
+        assert!(
+            matches!(error, GeneralizedNaRefusal::NoMaximum { .. }),
+            "Delta = {delta}: {error}"
+        );
+    }
+}
+
+/// Without a barrier the path stays near the crossing for long. The expansion counts too many
+/// hops, 11 % above the square of the coupling, and the exact rate does not rise.
+#[test]
+fn a_distant_surface_is_not_used_for_more_than_two_hops() {
+    let model = BiasedHarmonic { bias: 30.0 };
+    let found = solve(&model, 12.0, 1e-4).unwrap();
+    assert_close(found.rate_zr / golden_rule(30.0, 12.0), 1.0, 0.05, "rate");
+    let error = solve(&model, 12.0, 0.05).unwrap_err();
+    assert!(
+        matches!(error, GeneralizedNaRefusal::NoRate { .. }),
+        "{error}"
+    );
+}
+
+/// The exact rates are the scattering rates of the same wells. The wells are flat behind their
+/// minima, and at low temperature the exact rate is far above that of harmonic wells.
+#[test]
+fn cold_biased_wells_that_are_not_harmonic_have_no_rate() {
+    for (bias, exact) in [(-8.0, 1.879_342e-36), (8.0, 1.315_227e-15)] {
+        let found = solve(&BiasedFlat { bias }, 6.0, 1e-4).unwrap();
+        assert_close(found.rate_zr / exact, 1.0, 0.06, &format!("bias = {bias}"));
+    }
+    for (bias, beta) in [(-8.0, 12.0), (8.0, 12.0), (16.0, 12.0), (22.4, 6.0)] {
+        let error = solve(&BiasedFlat { bias }, beta, 1e-4).unwrap_err();
+        assert!(
+            matches!(error, GeneralizedNaRefusal::Anharmonic { .. }),
+            "bias = {bias}, beta = {beta}: {error}"
+        );
+    }
+    // No surface near the crossing has a rate here, and no distant one is used.
+    let error = solve(&BiasedFlat { bias: 26.0 }, 12.0, 1e-4).unwrap_err();
+    assert!(
+        matches!(error, GeneralizedNaRefusal::NoMaximum { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_first_model_stays_refused_at_very_low_temperature() {
+    assert!(solve(&double_well(36.0), 36.0, 1e-4).is_err());
+}
+
+#[test]
+fn the_golden_rule_of_biased_wells_agrees_with_its_limits() {
+    for beta in [1.0, 6.0, 12.0] {
+        let symmetric = golden_rule_analytic_rate_zr(&double_well(beta), 1e-4);
+        let what = format!("beta = {beta}");
+        assert_close(golden_rule(0.0, beta) / symmetric, 1.0, 1e-12, &what);
+        // Detailed balance of the forward and the backward rate, here and past the
+        // activationless reaction at a bias of 32.
+        for bias in [8.0, 22.4, 33.0] {
+            let ratio = golden_rule(bias, beta) / golden_rule(-bias, beta);
+            assert_close(ratio.ln() / (beta * bias), 1.0, 1e-12, &what);
+        }
+    }
+    assert_close(golden_rule(22.4, 6.0) / 5.308_346_5e-11, 1.0, 1e-8, "value");
+    // sinh(750) exceeds the range of f64.
+    assert!(golden_rule(-0.1, 1500.0).is_finite());
+}

@@ -119,11 +119,12 @@ The module =nonadiabatic_generalized= gives the rate between two coupled diabati
 | =exact_two_channel_scattering_rate=                                    | The exact rate of the one-dimensional model of the reference |
 | =exact_two_channel_flux_side_rate=                                     | The same with the energies below the asymptotes              |
 | =golden_rule_analytic_rate_zr=, =marcus_rate_zr=, =eyring_tst_rate_zr= | The limits of this model                                     |
+| =biased_golden_rule_rate_zr=                                           | The golden rule of two harmonic wells with a bias            |
 
-The command [[file:any-coupling-command.org][=spectral-instanton any-coupling=]] runs the first function for the model of the reference and prints the exact rate beside it.
+The command [[file:any-coupling-command.org][=spectral-instanton any-coupling=]] runs the first function for the model of the reference, with the exact rate beside it, and for two harmonic wells with a bias.
 
 ** The rate
-The flux through the dividing surface has two parts. The nuclear part is the flux of state 0 at $x = x_\alpha$ and of state 1 at $x = -x_\alpha$. The electronic part is the transition between the states inside $[-x_\alpha, x_\alpha]$. Two flux operators divide the ring of the imaginary time $\beta\hbar$ into $\tau$ on the reactant side and $\beta\hbar - \tau$ on the product side. A projection in the middle of each part keeps the path on its side of the surface. The action of the ring is
+The flux through the dividing surface has two parts. Positions count from the crossing of the diabatic potentials. The nuclear part is the flux of state 0 at $x = x_\alpha$ and of state 1 at $x = -x_\alpha$. The electronic part is the transition between the states inside $[-x_\alpha, x_\alpha]$. Two flux operators divide the ring of the imaginary time $\beta\hbar$ into $\tau$ on the reactant side and $\beta\hbar - \tau$ on the product side. A projection in the middle of each part keeps the path on its side of the surface. The action of the ring is
 \[
 S = \int_0^{\beta\hbar} \frac{m}{2}\, \dot x^2\, \mathrm{d}t - \hbar \ln \left\lvert \operatorname{tr}\left( F_1 U_1 P_R U_2 F_2 U_3 P_P U_4 \right) \right\rvert ,
 \]
@@ -152,6 +153,19 @@ where $X$ is half the distance between the two wells. The second term is a cost 
 
 The search starts from eleven positions between zero and $0.92\,X$ and refines the best one. =xa_grid= sets other positions, which have to reach further out at weak coupling and high temperature. A surface far from the crossing leaves only the electronic flux, and the rate there is that of the golden rule.
 
+** A distant surface at weak coupling
+For a strongly biased reaction, paths inside the product well are a large part of $c(0)$ at every position. They have no hop between the states: the path is mostly on state 1 in both halves of the ring. Their fluctuations can be $e^{750}$ times the reaction at low temperature, and what they add to the rate is unknown. The solver detects them from the state of each half, with =NoRate::OneWell=, and gives them no rate.
+
+Where such paths, or pairs without a maximum in $\tau$, are more than 1 % of $c(0)$, the solver looks for a distant surface where they do not matter. The exact rate does not depend on $x_\alpha$, so the rate has to be constant. It is used when all of these hold:
+
+- The rate is the same within 1 % at 1.25, 1.5 and 2 times the distance. Two neighbouring positions do not suffice, because the rate has a flat maximum near the crossing. It is 10 % too high for a bias of 22.4 at $x_0 = 4$.
+- Over the same distance, $c(0)$ of the paths with an unknown rate changes by a factor of 10 or more. A part of the rate from them would show.
+- The Landau--Zener exponent $2\pi\Delta^2 / (\hbar v \lvert F_0 - F_1 \rvert)$ of the hop is at most 0.1. A reaction path can hop back at a stronger coupling, and a distant surface misses this at every position. At $\beta = 1$ and $\Delta = 5$ the constant rate of the model of the reference is 0.39 times the exact one.
+- The rate is within 5 % of the $\Delta^2$ law of the golden rule. A path that stays near the crossing for a long time has more than two hops, and the expansion counts too many of them. For a bias of 30 at $x_0 = 4$, $\beta = 12$ and $\Delta = 0.05$ the constant rate rises 11 % above this law and the exact one does not.
+- The potentials differ from their quadratic expansions by at most $0.2\,\hbar$ of action over the fluctuations of the path. In biased wells that are flat behind their minima the rate would be as low as 0.05 of the exact one at low temperature. For a model that is not symmetric this limit also holds for a surface near the crossing.
+
+=position_error= is the largest change over the three distances. The rate is refused as before when no position passes.
+
 ** What the result contains
 | Field                | Meaning                                                                                                      |
 |----------------------+--------------------------------------------------------------------------------------------------------------|
@@ -160,6 +174,7 @@ The search starts from eleven positions between zero and $0.92\,X$ and refines t
 | =neglected_fraction= | Share of $c(0)$ of the paths without a rate                                                                  |
 | =unknown_fraction=   | Share of $c(0)$ of the paths with an unknown part of the rate, among the paths that change the state         |
 | =action_margin=      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier |
+| =position_error=     | Largest relative change of the rate when a distant surface moves further out, absent for one near the crossing |
 | =paths=, =refused=   | All contributions, and the branches without a value with the reason                                          |
 
 ** When there is no rate
@@ -167,6 +182,7 @@ The answer is a =GeneralizedNaRefusal= with the reason.
 
 - =NoMaximum= names the pairs of flux operators whose action has no maximum in $\tau$ clear of the top of the barrier, when they are more than 1 % of the $c(0)$ of all paths that change the state. This happens where the coupling leaves hardly a barrier. The path of a pair then shrinks to the path at rest on the top, and the expansion also counts paths on the other side. A margin below $1.6\,\hbar$ is refused. For the model of the reference this begins at $\Delta = 6.1$ for $\beta = 6$, at 4.7 for $\beta = 5$ and at 1.5 for $\beta = 3$.
 - =Mesh= says that 64 elements per panel do not resolve the rate, which happens at low temperature.
+- =Anharmonic= has the action by which the potentials differ from their quadratic expansions over the fluctuations of a path of the golden rule, when it is above $0.2\,\hbar$. The rate would be much too low. For two wells with a bias of 8 that are flat behind their minima it is 0.96 of the exact one at $\beta = 6$, and at $\beta = 12$, where it is refused, it would be 0.25. A symmetric model is not checked near the crossing. The rate of the model of the reference is 0.73 of the exact one at $\beta = 12$ and 0.25 at $\beta = 24$, without a refusal.
 - =NoRate=, =Cancelled= and =Invalid= are a surface without any path, contributions that cancel, and input outside its range.
 
 ** Accuracy and limits
@@ -189,7 +205,7 @@ Close to the crossover temperature the rate is too large by more. With wells at 
 
 The two exact rates differ at strong coupling. =exact_two_channel_scattering_rate= has only the energies above the asymptotes. The coupling lowers the adiabatic surface behind the wells, and there are bound states below the asymptotes. =exact_two_channel_flux_side_rate= has them too. It is the plateau of the flux-side correlation function (Miller, Schwartz and Tromp, J. Chem. Phys. 79, 4889 (1983), doi:10.1063/1.445581) between hard walls. The energies below the asymptotes are 2 % of the exact rate at $\Delta = 3$, 10 % at 5 and 17 % at 6, and hardly any at $\beta = 3$. The result has the largest change over the plateau as =plateau_error=. This is 0.2 % at weak coupling, 0.7 % at $\Delta = 3$ and 2.3 % at 6, where the bound states tunnel back and forth.
 
-The surface has one parameter, so the diabatic states have to cross near $x = 0$. The reference describes a second parameter for a crossing elsewhere, which the module does not have.
+The surface has one parameter and is symmetric about the crossing of the diabatic states. The reference describes a second parameter, which the module does not have. A biased reaction is therefore often refused at medium and strong coupling.
 
 * Quadrature backends
 =quad= has Gauss--Legendre (=gauss_legendre_rule=), Gauss--Lobatto--Legendre (=gauss_lobatto_rule=) and Gauss--Jacobi (=gauss_jacobi_rule=) rules from =gauss-jacobi-quad=. Every node and weight is rounded once from a double-double value, for any order and any exponents above -1. A default build uses the rules that =gauss-jacobi-quad= has in Rust. =--features gjp-native= takes the same rules from its Fortran library, which [[file:install.org][the installation page]] says how to link.

@@ -19,7 +19,7 @@ use super::branch::{Bounds, Branch};
 use super::closed_ring::{NewtonStep, Reduction, Ring};
 use super::half_ring::Mesh;
 use super::model::Reduced;
-use super::Refusal;
+use super::{Refusal, PI};
 
 /// Longest step of `sigma`.
 const LONGEST_STEP: f64 = 0.1;
@@ -98,6 +98,20 @@ impl Stationary {
 }
 
 impl Problem<'_> {
+    /// The same problem with the coupling scaled by `factor`.
+    pub(super) fn with_coupling(&self, factor: f64) -> Self {
+        let mut system = self.system;
+        system.coupling *= factor;
+        Self {
+            system,
+            mesh: self.mesh.clone(),
+            max_newton_iters: self.max_newton_iters,
+            tolerance: self.tolerance,
+            ring_evaluations: Cell::new(0),
+            coarse: Cell::new(false),
+        }
+    }
+
     /// Positions at which the potentials were evaluated.
     pub(super) fn evaluations(&self) -> usize {
         self.ring_evaluations.get() * self.mesh.ring_nodes()
@@ -138,6 +152,79 @@ impl Problem<'_> {
             larger *= 10.0;
         }
         Err(Refusal::NoAmplitude)
+    }
+
+    /// Whether the path of `point` is mostly on different diabatic states in its reactant
+    /// and in its product half.
+    ///
+    /// A fluctuation inside one well can also have a maximum of the action in the imaginary
+    /// time, and at low temperature its action can lie far below that of the reaction, so
+    /// neither tells the two apart.
+    pub(super) fn crosses(&self, point: &Stationary) -> Result<bool, Refusal> {
+        self.ring_evaluations.set(self.ring_evaluations.get() + 1);
+        let [reactant, product] =
+            point
+                .ring
+                .occupations(&self.system, &self.mesh, &point.branch)?;
+        Ok((reactant > 0.5) != (product > 0.5))
+    }
+
+    /// Exponent `2 pi Delta^2 / (hbar v |F_0 - F_1|)` of the Landau--Zener probability to stay
+    /// on the diabatic state, the larger one of the two flux vertices.
+    ///
+    /// The speed `v` is that of the path, together with the thermal one. At high temperature
+    /// the path is at rest, and the average of `1 / v` over the thermal flux is
+    /// `sqrt(pi / 2)` in reduced units.
+    pub(super) fn hop_exponent(&self, path: &[f64]) -> f64 {
+        let nodes = path.len();
+        let degree = nodes / (4 * self.mesh.elements);
+        // One element of the reactant and one of the product panels lie next to the vertex.
+        let time = 0.5 / self.mesh.elements as f64;
+        let at = |v: usize| {
+            let vertex = v * nodes / 4;
+            let distance =
+                path[(vertex + degree) % nodes] - path[(vertex + nodes - degree) % nodes];
+            let speed = (distance / time).hypot((2.0 / PI).sqrt());
+            let [reactant, product] = self.system.states(path[vertex]);
+            2.0 * PI * self.system.coupling.powi(2) / (speed * (reactant[1] - product[1]).abs())
+        };
+        at(0).max(at(2))
+    }
+
+    /// Mean difference between the potentials and their quadratic expansions around the nodes,
+    /// one standard deviation away, as an action over the whole imaginary time.
+    ///
+    /// The width is that of a thermal oscillator in the well of each state, which a node has
+    /// deep in the well. This is an estimate for a refusal and no correction of the rate.
+    pub(super) fn anharmonic_action(
+        &self,
+        branch: &Branch,
+        sigma: f64,
+        path: &[f64],
+    ) -> Result<f64, Refusal> {
+        let system = &self.system;
+        let width = [0, 1].map(|state| {
+            // A potential can have a kink at its minimum. The side of the crossing counts.
+            let [_, _, curvature] = system.states(0.999 * system.wells[state])[state];
+            let frequency = curvature.sqrt();
+            (0.5 / (frequency * (0.5 * frequency).tanh())).sqrt()
+        });
+        let difference = |x: f64, state: usize| {
+            let [value, slope, curvature] = system.states(x)[state];
+            let at = |u: f64| {
+                let expansion = value + u * (slope + 0.5 * u * curvature);
+                (system.states(x + u)[state][0] - expansion).abs()
+            };
+            0.5 * (at(width[state]) + at(-width[state]))
+        };
+        let values: Vec<_> = path
+            .iter()
+            .map(|&x| [difference(x, 0), difference(x, 1)])
+            .collect();
+        self.ring_evaluations.set(self.ring_evaluations.get() + 4);
+        let action = Ring::electronic_mean(system, &self.mesh, branch, sigma, path, &values)?;
+        let total: f64 = action.iter().sum();
+        Ok(if total.is_nan() { f64::INFINITY } else { total })
     }
 
     /// Straight lines between the vertices.

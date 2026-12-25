@@ -36,12 +36,13 @@ enum Command {
     /// Rate of a one-coordinate two-state model at any coupling, beside the exact rate.
     ///
     /// Holds from weak to strong coupling while the lower adiabatic surface keeps a clear
-    /// barrier, for diabatic states that cross near x = 0, at a temperature that is neither
-    /// close to the crossover nor so low that the zero-point energy of the wells matters.
+    /// barrier, at a temperature that is neither close to the crossover nor so low that the
+    /// zero-point energy of the wells matters. A biased model has no exact rate beside it, only
+    /// its golden rule, and is often refused at medium and strong coupling.
     ///
     /// The rate is up to 40 % too large just below the temperature at which it is refused as
     /// too close to the crossover, and too small at low temperature. The reported mesh error
-    /// does not show this, so compare the rate with the exact one in the same row.
+    /// does not show this, so compare the rate with the exact one in the same row where there is one.
     AnyCoupling(Arguments),
 }
 

@@ -394,8 +394,8 @@ fn crossing_of_the_diabatic_states() {
     // 8 x + 22.4 = 0.
     let biased = BiasedHarmonic { bias: 22.4 };
     let system = Reduced::new(&biased, 6.0, 1.0).unwrap();
-    let crossing = system.crossing(-30.0, 30.0) * system.length;
-    assert_close(crossing, -2.8, 1e-14, "biased");
+    assert!(system.crossing(-30.0, 30.0).abs() < 1e-14);
+    assert_close(system.centre(), -2.8, 1e-14, "biased");
 }
 
 #[test]

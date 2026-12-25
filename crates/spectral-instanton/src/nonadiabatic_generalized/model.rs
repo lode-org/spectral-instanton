@@ -101,7 +101,8 @@ impl GeneralizedNaModel for ZarotiadisDoubleHarmonic {
 ///
 /// The length unit is `hbar sqrt(beta / m)`, the energy unit `1 / beta` and the
 /// time unit `beta hbar`. Every tolerance of the solver is a pure number here,
-/// so a change of the units of the model changes no decision.
+/// so a change of the units of the model changes no decision. Positions count from the
+/// crossing of the diabatic potentials, where the dividing surface has its centre.
 #[derive(Clone, Copy)]
 pub(super) struct Reduced<'a> {
     model: &'a dyn GeneralizedNaModel,
@@ -112,9 +113,16 @@ pub(super) struct Reduced<'a> {
     pub(super) time: f64,
     /// Electronic coupling `beta Delta`.
     pub(super) coupling: f64,
-    /// Guesses for the reactant and the product well.
+    /// Minima of the reactant and of the product well.
     pub(super) wells: [f64; 2],
+    /// Position in the model where the diabatic potentials cross.
+    centre: f64,
+    /// Distance between the two well guesses, the length scale of a path.
+    span: f64,
 }
+
+/// Largest number of steps from the guess for a well to its minimum.
+const LONGEST_DESCENT: usize = 200;
 
 impl<'a> Reduced<'a> {
     pub(super) fn new(
@@ -136,23 +144,62 @@ impl<'a> Reduced<'a> {
             }
         }
         let length = model.hbar() * (beta / model.mass()).sqrt();
-        let wells = [
+        let guesses = [
             model.x_reactant_guess() / length,
             model.x_product_guess() / length,
         ];
-        if !(wells[0] < wells[1]) || wells.iter().any(|x| !x.is_finite()) {
+        if !(guesses[0] < guesses[1]) || guesses.iter().any(|x| !x.is_finite()) {
             return Err(SiError::value(
                 "the reactant guess must lie on the left of the product guess",
             ));
         }
-        Ok(Self {
+        let mut out = Self {
             model,
             beta,
             length,
             time: beta * model.hbar(),
             coupling: beta * delta,
-            wells,
-        })
+            wells: guesses,
+            centre: 0.0,
+            span: guesses[1] - guesses[0],
+        };
+        let wells = [0, 1].map(|state| out.minimum(state, guesses[state]));
+        if wells[0] < wells[1] {
+            out.wells = wells;
+        }
+        if !model.is_symmetric() {
+            let crossing = out.crossing(out.wells[0], out.wells[1]);
+            out.centre = crossing * length;
+            out.wells = out.wells.map(|x| x - crossing);
+        }
+        Ok(out)
+    }
+
+    /// Minimum of a diabatic potential downhill of `guess`, or `guess` when there is none
+    /// within twice the distance between the guesses.
+    ///
+    /// A guess can lie on the other side of the crossing, and the search for a path that
+    /// starts there ends in the well of the other state.
+    fn minimum(&self, state: usize, guess: f64) -> f64 {
+        let mut x = guess;
+        for _ in 0..LONGEST_DESCENT {
+            let [_, slope, curvature] = self.states(x)[state];
+            let longest = 0.1 * self.span;
+            let step = if curvature > 0.0 {
+                (-slope / curvature).clamp(-longest, longest)
+            } else {
+                -longest * slope.signum() * f64::from(u8::from(slope != 0.0))
+            };
+            let next = x + step;
+            if !next.is_finite() || (next - guess).abs() > 2.0 * self.span {
+                return guess;
+            }
+            if step.abs() <= f64::EPSILON * self.span {
+                return next;
+            }
+            x = next;
+        }
+        guess
     }
 
     /// Value, first and second derivative of both diabatic potentials.
@@ -164,7 +211,7 @@ impl<'a> Reduced<'a> {
                 self.beta * self.length * self.length * ddv,
             ]
         };
-        let position = self.length * x;
+        let position = self.length * x + self.centre;
         [
             scale(self.model.v0_jet(position)),
             scale(self.model.v1_jet(position)),
@@ -206,8 +253,12 @@ impl<'a> Reduced<'a> {
         self.model.hbar()
     }
 
-    /// Distance between the two well guesses, the length scale of a path.
     pub(super) fn span(&self) -> f64 {
-        self.wells[1] - self.wells[0]
+        self.span
+    }
+
+    /// Position in the model where the diabatic potentials cross.
+    pub(super) fn centre(&self) -> f64 {
+        self.centre
     }
 }

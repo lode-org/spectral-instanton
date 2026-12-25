@@ -24,6 +24,9 @@ pub enum GeneralizedNaRefusal {
         share: f64,
         x_alpha: f64,
     },
+    /// Over the fluctuations of a path, the potentials differ from their quadratic expansion
+    /// by this `action` in units of `hbar`.
+    Anharmonic { action: f64, x_alpha: f64 },
     /// The contributions of the branches cancel.
     Cancelled { x_alpha: f64 },
     /// The rate still changes by the fraction `change` when the elements of a panel are
@@ -56,6 +59,10 @@ impl fmt::Display for GeneralizedNaRefusal {
                     100.0 * share
                 )
             }
+            Self::Anharmonic { action, x_alpha } => write!(
+                f,
+                "the potentials are not harmonic over the fluctuations of the path, by an action of {action:.2} hbar at x_alpha = {x_alpha:.6e}"
+            ),
             Self::Cancelled { x_alpha } => write!(
                 f,
                 "the contributions of the branches cancel at x_alpha = {x_alpha:.6e}"
@@ -145,4 +152,8 @@ pub enum NoRate {
     /// amplitude visits the other state. The action has no maximum in the imaginary
     /// time, and the time integral is not zero.
     Held,
+    /// Both halves of the path are mostly on the same diabatic state. It is a fluctuation
+    /// inside one well that a flux operator or a projection takes to the other state for a
+    /// moment, and its part of the rate is unknown.
+    OneWell,
 }

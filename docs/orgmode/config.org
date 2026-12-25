@@ -72,7 +72,7 @@ Any potential served by an rgpot engine shared library.
 
 Needs =system.geometry=.
 
-Almost all the work of a rate is Hessian-vector products. Without =hvp= and =hvp_step_bohr= a run takes the engine's exact product when the engine reports one, and differences of four force calls when it does not. With =hvp_step_bohr= alone the products are the four-call differences of that step. The report names the products used in =hvp= and counts the exact ones in =exact_hvps=, apart from the force calls.
+Almost all the work of a rate is Hessian-vector products. Without =hvp= and =hvp_step_bohr= a run takes the engine's exact product when the engine reports one, and differences of four force calls when it does not. With =hvp_step_bohr= alone the products are the four-call differences of that step. The report names the products used in =hvp= and counts the exact ones in =exact_hvps=, apart from the force calls. An exact product can take longer than four force calls where forces are cheap, as on the analytic H + CH4 surface below.
 
 | =hvp=         | Force calls a product | Default step (bohr) | Error of a product                                                                       |
 |---------------+-----------------------+---------------------+------------------------------------------------------------------------------------------|

@@ -156,7 +156,7 @@ The =si-cbe-doublet= binary (feature =cbe-surface=) finds the pair on the H + CH
 * A rate integrated over the bend
 The =rate= command integrates over the pair by default on the Corchado 2009 (CBE) surface of H + CH4 (=bend_integrated_rate= in the library). On that surface $\lambda$ falls through zero on cooling, at 57.52 K. This is the split temperature. Below it the straight orbit has Morse index 3, and three equivalent bent orbits of index 1 lie around it.
 
-*The split and the bent orbits belong to the CBE surface.* They are not established as a property of H + CH4. On another surface, a neural-network fit to UCCSD(T)-F12a/AVTZ energies, $\lambda$ stays positive and the straight orbit stable at every temperature solved from 150 to 55 K. Lower temperatures are not known there, and neither is which surface describes the bend better.
+*The split and the bent orbits belong to the CBE surface, not to H + CH4 itself.* CCSD(T) energies give a positive $\lambda$ at 55 K, so the straight orbit is stable there. A neural-network fit to UCCSD(T)-F12a/AVTZ energies agrees: on it the straight orbit is stable at every temperature solved from 150 to 29.5 K, where the values below 40 K are not checked for convergence in beads. The CBE surface is wrong where the H$_2$ product leaves: turning H$_2$ sideways lowers its energy, and in CCSD(T) that raises it. CCSD(T) itself was not tested far below 50 K.
 
 On the CBE surface, down to 40 K, the bent orbits lie less than $0.1\,\hbar$ below the straight one, so none of them has a neighbourhood of its own: the Gaussian factor of any one orbit is too large by one or two orders of magnitude, and multiplying it by three makes it worse.
 

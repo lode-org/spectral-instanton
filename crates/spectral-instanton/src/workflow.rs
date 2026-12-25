@@ -852,7 +852,6 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
         }
         (None, GaussianOrbit::Bent) => {
             let gaussian = &rate.gaussian;
-            let saddle_hvps = gaussian.saddle_hvps + gaussian.rayleigh_hvps;
             record.status = "ok";
             record.refusal = None;
             record.formula = Some(RateFormula::BendIntegrated);
@@ -861,9 +860,9 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
             record.evaluations = Evaluations {
                 forces: gaussian.forces,
                 hvps: gaussian.hvps,
-                saddle_hvps,
+                saddle_hvps: gaussian.saddle_hvps,
                 orbit_hvps: gaussian.orbit_hvps,
-                determinant_hvps: gaussian.hvps - saddle_hvps - gaussian.orbit_hvps,
+                determinant_hvps: gaussian.det_hvps,
                 ..Evaluations::default()
             };
             bend.evaluations.forces -= gaussian.forces;
@@ -1791,6 +1790,20 @@ mod tests {
         assert_eq!(kept_parsed["results"][0]["evaluations"]["forces"], 4);
     }
 
+    fn any_cold_rate() -> crate::ColdRate {
+        let mut pes = crate::CoupledWell::new(1.0);
+        let masses = crate::coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: pes.evaluate(&x_ts, 1, 2, 0).energy[0],
+            molecule: false,
+            periodic: false,
+        };
+        crate::cold_ln_kappa(&mut pes, &system, 1.0 / (KB_DEFAULT * 150.0)).expect("cold rate")
+    }
+
     fn bend_rate(orbit: GaussianOrbit) -> BendRate {
         BendRate {
             log_kappa: 5.0,
@@ -1802,28 +1815,16 @@ mod tests {
                 cut: 0.0,
                 coordinate: 1e-2,
             },
-            gaussian: crate::CbeLnKappa {
-                coeff: Vec::new(),
-                k_count: 128,
+            gaussian: crate::ColdRate {
                 log_kappa: 8.0,
                 bar: 1e-6,
+                k_count: 128,
                 forces: 100,
                 hvps: 60,
-                products: 60,
-                nodes: 1,
-                d: 18,
-                action: 1.0,
-                log_det: 0.0,
-                phase: 0.0,
-                log_rot: 0.0,
-                log_2sinh: 0.0,
-                orbit_forces: 100,
+                saddle_hvps: 11,
                 orbit_hvps: 30,
-                saddle_hvps: 10,
-                rayleigh_hvps: 1,
-                hill_final_hvps: 19,
-                orbit_response: Default::default(),
-                newton: Vec::new(),
+                det_hvps: 19,
+                ..any_cold_rate()
             },
             gaussian_orbit: orbit,
             straight_index: match orbit {

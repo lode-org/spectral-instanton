@@ -29,8 +29,10 @@
 //! multiplied by three. At the split `κ_G` and `∫_G` diverge together and the
 //! integrated rate stays finite.
 //!
-//! `κ_G` comes from the cosine solver and the two integrals from one ring
+//! `κ_G` comes from the cold solver and the two integrals from one ring
 //! polymer, on which most of the discretization error cancels between them.
+//! Both use the surface through products along single directions, so a product
+//! that is a difference of forces serves as well as an exact one.
 //!
 //! The gauge is one fixed slice: `y = g·(y₀ + C z + w)` with `w` orthogonal
 //! to `C`, to the rigid generators at `y₀` and to its velocity. The Jacobian
@@ -48,12 +50,14 @@ use rgmin::continuation::{
     continue_natural, Advance, ContinuationError, Leg, NaturalBranch, NaturalOptions,
 };
 
-use crate::cbe::{self, CbeLnKappa, UniformOrbit};
+use crate::cbe;
 use crate::cbe_ring::{Factor, Sector};
+use crate::chirp::ChirpMap;
+use crate::cold::{
+    cold_ln_kappa_from_uniform, cold_ln_kappa_with_orbit, system_motion, ColdOptions, ColdRate,
+};
 use crate::error::SiError;
-use crate::hill::HillOptions;
-use crate::orbit::OrbitOptions;
-use crate::pes::Pes;
+use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::gauss_jacobi_rule;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 
@@ -146,7 +150,7 @@ pub struct BendRate {
     pub bar: BendBar,
     /// Gaussian `ln κ` of the orbit of Morse index 1 at this temperature.
     /// Below the split this is one bent orbit, counted once.
-    pub gaussian: CbeLnKappa,
+    pub gaussian: ColdRate,
     pub gaussian_orbit: GaussianOrbit,
     /// Morse index of the straight orbit: 1 above the split and 3 below.
     pub straight_index: usize,
@@ -157,6 +161,146 @@ pub struct BendRate {
     pub beads: [usize; 2],
     pub forces: u64,
     pub hvps: u64,
+}
+
+/// A surface with a count of its calls, which a refused rate does not return.
+struct Counted<'p, P: Pes> {
+    pes: &'p mut P,
+    forces: u64,
+    hvps: u64,
+}
+
+impl<P: Pes> Counted<'_, P> {
+    fn batch(&mut self, n_geom: usize, n_dof: usize, deriv: u8) {
+        self.forces += if deriv > 0 { n_geom as u64 } else { 0 };
+        self.hvps += if deriv > 1 {
+            (n_geom * n_dof) as u64
+        } else {
+            0
+        };
+    }
+}
+
+impl<P: Pes> Pes for Counted<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.batch(n_geom, n_dof, deriv);
+        self.pes.evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        self.batch(n_geom, n_dof, deriv);
+        self.pes.try_evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.hvps += 1;
+        self.pes.product(x, v)
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        self.hvps += 1;
+        self.pes.directional(x, v)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        self.pes.has_directional_second_derivative()
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.pes.set_phase(phase);
+    }
+
+    fn generation(&self) -> u64 {
+        self.pes.generation()
+    }
+
+    fn linear_product(&self) -> bool {
+        self.pes.linear_product()
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        self.pes.spatial_dimension()
+    }
+
+    fn periodic(&self) -> bool {
+        self.pes.periodic()
+    }
+}
+
+/// The orbit that keeps the symmetry of the saddle.
+struct Straight {
+    coeff: Vec<f64>,
+    k_count: usize,
+    map: ChirpMap,
+    /// Its Gaussian rate, or its Morse index when that is not one.
+    rate: Result<ColdRate, usize>,
+    /// Largest vibrational frequency of the saddle.
+    stiffest: f64,
+    forces: u64,
+    hvps: u64,
+}
+
+impl Straight {
+    fn solve<P: Pes>(pes: &mut P, system: &ColdSystem<'_>, beta: f64) -> Result<Self, SiError> {
+        let mut pes = Counted {
+            pes,
+            forces: 0,
+            hvps: 0,
+        };
+        let saddle =
+            cbe::saddle_modes(&mut pes, system.x_ts, system.masses, system_motion(system)?)?;
+        let stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v)).sqrt();
+        let mut orbit = None;
+        let rate = cold_ln_kappa_with_orbit(
+            &mut pes,
+            system,
+            beta,
+            ColdOptions::default(),
+            |coeff, k_count, map| {
+                orbit = Some((coeff.to_vec(), k_count, map));
+                Ok(())
+            },
+        );
+        let rate = match rate {
+            Ok(rate) => Ok(rate),
+            Err(SiError::Index { found, .. }) if orbit.is_some() => Err(found),
+            Err(error) => return Err(error),
+        };
+        let (coeff, k_count, map) =
+            orbit.ok_or_else(|| SiError::runtime("the cold solver returned no orbit"))?;
+        Ok(Self {
+            coeff,
+            k_count,
+            map,
+            rate,
+            stiffest,
+            forces: pes.forces,
+            hvps: pes.hvps,
+        })
+    }
+
+    fn index(&self) -> usize {
+        self.rate.as_ref().map_or_else(|index| *index, |_| 1)
+    }
+
+    /// Cartesian coordinates at the angle `2 π τ / β`.
+    fn at(&self, theta: f64, d: usize) -> Result<Vec<f64>, SiError> {
+        let phi = self.map.forward(theta)?;
+        let mut x = vec![0.0; d];
+        for (k, row) in self.coeff.chunks_exact(d).take(self.k_count).enumerate() {
+            let basis = self.map.basis(k, phi, 0);
+            for (x, c) in x.iter_mut().zip(row) {
+                *x += basis * c;
+            }
+        }
+        Ok(x)
+    }
 }
 
 /// A ring that is even in imaginary time, stored as its `n` distinct beads at
@@ -822,15 +966,13 @@ fn direction(angle: f64, offset: f64) -> [f64; 2] {
 /// Straight ring of `n` beads from the cosines of the orbit.
 fn straight_ring<P: Pes>(
     ring: &mut Ring<'_, P>,
-    orbit: &UniformOrbit,
-    beta: f64,
+    orbit: &Straight,
 ) -> Result<(Vec<f64>, f64, Vec<f64>), SiError> {
-    let tau: Vec<f64> = (0..ring.n).map(|j| (j as f64 + 0.5) * ring.step).collect();
-    let path = spectral::cosine_path(&orbit.coeff, orbit.k_count, ring.d, beta, &tau);
-    let start = path
-        .chunks_exact(ring.d)
-        .flat_map(|bead| bead.iter().zip(&ring.root).map(|(x, r)| x * r))
-        .collect();
+    let mut start = Vec::with_capacity(ring.n * ring.d);
+    for j in 0..ring.n {
+        let x = orbit.at(PI * (j as f64 + 0.5) / ring.n as f64, ring.d)?;
+        start.extend(x.iter().zip(&ring.root).map(|(x, r)| x * r));
+    }
     let y = ring.relax(start)?;
     let rigid = orthonormal(&ring.generators(&y), RIGID)?;
     let (eigenvalue, plane) = ring.soft_pair(&y, &rigid)?;
@@ -915,7 +1057,7 @@ pub fn bend_integrated_rate<P: Pes>(
     settings: &BendSettings,
 ) -> Result<BendRate, SiError> {
     if !matches!(
-        crate::cold::system_motion(system)?,
+        system_motion(system)?,
         spectral::ExternalMotion::Molecule { linear: false }
     ) {
         return Err(SiError::value(
@@ -928,14 +1070,14 @@ pub fn bend_integrated_rate<P: Pes>(
         ));
     }
     let beta = 1.0 / (KB_DEFAULT * temperature);
-    let straight = cbe::straight_orbit(pes, system, temperature)?;
+    let straight = Straight::solve(pes, system, beta)?;
     let mut n = settings.minimum_beads.max(8).next_power_of_two();
     while beta * straight.stiffest > settings.stiffest_step * (2 * n) as f64 {
         n *= 2;
     }
 
     let mut ring = Ring::new(pes, system, beta, n);
-    let (y, coarse_eigenvalue, plane) = straight_ring(&mut ring, &straight, beta)?;
+    let (y, coarse_eigenvalue, plane) = straight_ring(&mut ring, &straight)?;
     let frame = ring.frame(y, plane)?;
     let (radius, beyond) = Ray {
         ring: &mut ring,
@@ -1003,7 +1145,7 @@ pub fn bend_integrated_rate<P: Pes>(
     let coordinate = tilted_low + other.centre.over(&frame.centre) - low;
 
     // The orbit of index 1 on the coarse ring.
-    let bent = if straight.index == 1 {
+    let bent = if straight.index() == 1 {
         None
     } else {
         let along = direction(PI, offset);
@@ -1021,8 +1163,8 @@ pub fn bend_integrated_rate<P: Pes>(
     let (mut forces, mut hvps) = (ring.forces, ring.hvps);
 
     let mut fine = Ring::new(pes, system, beta, 2 * n);
-    let (y, soft_eigenvalue, plane) = straight_ring(&mut fine, &straight, beta)?;
-    if (soft_eigenvalue > 0.0) != (straight.index == 1) {
+    let (y, soft_eigenvalue, plane) = straight_ring(&mut fine, &straight)?;
+    if (soft_eigenvalue > 0.0) != (straight.index() == 1) {
         return Err(SiError::runtime(
             "the temperature is too close to the split to tell the index of the straight orbit",
         ));
@@ -1054,23 +1196,18 @@ pub fn bend_integrated_rate<P: Pes>(
     forces += fine.forces + straight.forces;
     hvps += fine.hvps + straight.hvps;
 
+    let straight_index = straight.index();
     let (gaussian, gaussian_orbit) = match (straight.rate, seed) {
-        (Some(rate), None) => (rate, GaussianOrbit::Straight),
-        (None, Some((coeff, k))) => {
-            // An unchanged factor contracts too slowly along the soft bend.
-            let options = OrbitOptions {
-                secant_jacobian: true,
-                ..OrbitOptions::default()
-            };
-            let rate = cbe::uniform_ln_kappa_refined_with(
+        (Ok(rate), None) => (rate, GaussianOrbit::Straight),
+        (Err(_), Some((coeff, k))) => {
+            let rate = cold_ln_kappa_from_uniform(
                 pes,
                 system,
-                temperature,
-                0,
-                Some((&coeff, k)),
-                &options,
-                &HillOptions::default(),
-                |_, _| Ok(()),
+                beta,
+                ColdOptions::default(),
+                &coeff,
+                k,
+                |_, _, _| Ok(()),
             )?;
             forces += rate.forces;
             hvps += rate.hvps;
@@ -1098,7 +1235,7 @@ pub fn bend_integrated_rate<P: Pes>(
         bar,
         gaussian,
         gaussian_orbit,
-        straight_index: straight.index,
+        straight_index,
         soft_eigenvalue,
         beads: [2 * n, 4 * n],
         forces,
@@ -1147,17 +1284,37 @@ mod tests {
         }
     }
 
-    /// The change of `ln κ` at 150 K, from a second program with its own
-    /// Newton solver, determinants and quadrature, on 256 beads. A Gaussian
-    /// pair would give zero.
-    #[test]
-    #[cfg_attr(
-        not(feature = "cbe-surface"),
-        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
-    )]
-    fn the_bend_lowers_the_150_kelvin_rate_as_a_second_program_finds() {
-        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
-        let mut pes = CbePes::open_located().expect("libcbe");
+    /// A surface of which only the forces are used. A product is a central difference of four of
+    /// them, as with an rgpot engine.
+    struct Differenced(CbePes);
+
+    impl Pes for Differenced {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            self.0.evaluate(xs, n_geom, n_dof, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let step = 5.0e-3 / dot(v, v).sqrt();
+            let mut out = vec![0.0; x.len()];
+            for (at, weight) in [(1.0, 8.0), (-1.0, -8.0), (2.0, -1.0), (-2.0, 1.0)] {
+                let moved: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + at * step * v).collect();
+                let gradient = self
+                    .evaluate(&moved, 1, x.len(), 1)
+                    .gradient
+                    .expect("gradient");
+                for (out, g) in out.iter_mut().zip(gradient) {
+                    *out += weight * g / (12.0 * step);
+                }
+            }
+            Ok(out)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    fn rate_at_150_kelvin<P: Pes>(pes: &mut P) -> BendRate {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let x_ts: Vec<f64> = std::fs::read(root.join("testdata/cbe_saddle_x.f64"))
             .expect("saddle")
@@ -1173,13 +1330,44 @@ mod tests {
             molecule: true,
             periodic: false,
         };
-        let rate = bend_integrated_rate(&mut pes, &system, 150.0, &BendSettings::default())
-            .expect("integrated rate");
+        bend_integrated_rate(pes, &system, 150.0, &BendSettings::default())
+            .expect("integrated rate")
+    }
+
+    /// The change of `ln κ` at 150 K, from a second program with its own
+    /// Newton solver, determinants and quadrature, on 256 beads. A Gaussian
+    /// pair would give zero.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_bend_lowers_the_150_kelvin_rate_as_a_second_program_finds() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let rate = rate_at_150_kelvin(&mut pes);
         assert_eq!(rate.straight_index, 1);
         assert_eq!(rate.gaussian_orbit, GaussianOrbit::Straight);
         assert!(rate.soft_eigenvalue > 0.0);
         let shift = rate.log_kappa - rate.gaussian.log_kappa;
         assert!((shift + 0.1463).abs() < 3e-3, "{shift}");
         assert!(rate.bar.total() < 0.02, "{:?}", rate.bar);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn products_made_of_force_differences_give_the_same_rate() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let exact = rate_at_150_kelvin(&mut pes);
+        let mut pes = Differenced(pes);
+        let differenced = rate_at_150_kelvin(&mut pes);
+        let miss = (differenced.gaussian.log_kappa - exact.gaussian.log_kappa).abs();
+        assert!(miss < exact.gaussian.bar, "{miss}");
+        let miss = (differenced.log_kappa - exact.log_kappa).abs();
+        assert!(miss < exact.bar.total(), "{miss}");
     }
 }

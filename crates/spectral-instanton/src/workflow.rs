@@ -12,7 +12,7 @@ use readcon_core::types::lengths_and_angles;
 use rgpot_core::engine::{EngineCaps, EnginePotential, EngineRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::pbc::con_cell;
+use crate::pbc::{con_cell, con_periodic_axes, has_length, translation, Translation};
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, cold_ln_kappa_with_options, BendRate, BendSettings, CbePes,
@@ -92,6 +92,10 @@ pub struct SystemConfig {
     pub geometry: Option<PathBuf>,
     #[serde(default)]
     pub molecule: bool,
+    /// Nothing holds the atoms of a periodic system in place: the three
+    /// translations are left out of the rate, and no rotation.
+    #[serde(default)]
+    pub periodic: bool,
     /// Required for XYZ files. CON masses are read from the frame.
     pub masses_amu: Option<Vec<f64>>,
 }
@@ -171,6 +175,11 @@ struct Geometry {
     coordinates_bohr: Vec<f64>,
     masses_au: Vec<f64>,
     cell_angstrom: [f64; 9],
+    /// Axes along which the cell repeats: those with a length that the `pbc`
+    /// metadata does not leave open. An XYZ file has none.
+    periodic_axes: [bool; 3],
+    /// A CON file marks at least one coordinate as fixed.
+    has_fixed_atoms: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -563,6 +572,8 @@ pub fn execute(
                 coordinates_bohr,
                 masses_au,
                 cell_angstrom: [0.0; 9],
+                periodic_axes: [false; 3],
+                has_fixed_atoms: false,
             };
             let point = pes.evaluate(
                 &proton.coordinates_bohr,
@@ -592,6 +603,12 @@ pub fn execute(
                 .first()
                 .copied()
                 .ok_or_else(|| SiError::runtime("CBE returned no saddle energy"))?;
+            check_translation(&config.system, geometry, |x| {
+                let point = pes.evaluate(x, 1, x.len(), 1);
+                point
+                    .gradient
+                    .ok_or_else(|| SiError::runtime("CBE returned no gradient"))
+            })?;
             run_generic(config, command, geometry, energy, &mut pes, &mut report);
         }
         PesConfig::Rgpot {
@@ -603,6 +620,7 @@ pub fn execute(
             let (mut pes, stats) =
                 engine_gate(engine, engine_config, *check_periodic_images, geometry)?;
             let energy = pes.one(&geometry.coordinates_bohr)?.0;
+            check_translation(&config.system, geometry, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
                 command,
@@ -624,6 +642,7 @@ pub fn execute(
                 let geometry = require_geometry(geometry.as_ref(), "gpridge")?;
                 let (mut oracle, oracle_stats) = build_oracle(oracle, geometry)?;
                 let energy = oracle.saddle_energy(&geometry.coordinates_bohr)?;
+                check_translation(&config.system, geometry, |x| oracle.gradient(x))?;
                 let hessian = read_f64_inline(saddle_hessian)?;
                 let policy = if *hill_true {
                     crate::HillPolicy::True
@@ -712,9 +731,10 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
         if config.system.geometry.is_some()
             || config.system.masses_amu.is_some()
             || config.system.molecule
+            || config.system.periodic
         {
             return Err(SiError::value(
-                "analytic toy systems must omit system.geometry and system.masses_amu and set system.molecule = false",
+                "analytic toy systems must omit system.geometry and system.masses_amu and set system.molecule = false and system.periodic = false",
             ));
         }
         return Ok(());
@@ -725,7 +745,51 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     {
         return Err(SiError::value("geometry coordinates and masses disagree"));
     }
+    if config.system.periodic {
+        if config.system.molecule {
+            return Err(SiError::value(
+                "system.molecule and system.periodic exclude each other: a periodic system does not turn freely",
+            ));
+        }
+        if geometry.has_fixed_atoms {
+            return Err(SiError::value(
+                "rates with fixed coordinates in a periodic cell are not supported yet: system.periodic = true, but the CON file marks coordinates as fixed",
+            ));
+        }
+        match geometry.periodic_axes.iter().filter(|axis| **axis).count() {
+            0 => return Err(SiError::value(
+                "system.periodic = true, but the geometry repeats along no axis: an XYZ file has no cell, and the pbc metadata of a CON file can leave every axis open; use system.molecule for a free molecule",
+            )),
+            1 => return Err(SiError::value(
+                "system.periodic = true removes no rotation, and a system that is periodic along one axis turns freely about it",
+            )),
+            _ => {}
+        }
+    }
     Ok(())
+}
+
+/// Hold `system.periodic` against the surface: free translations must be left
+/// out of the rate, and the vibrations of a held system must stay in it.
+fn check_translation(
+    system: &SystemConfig,
+    geometry: &Geometry,
+    gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<(), SiError> {
+    // The rate does not leave fixed coordinates out yet, and a common shift
+    // would move them.
+    if system.molecule || geometry.has_fixed_atoms {
+        return Ok(());
+    }
+    match (translation(&geometry.coordinates_bohr, gradient)?, system.periodic) {
+        (Translation::Free, false) => Err(SiError::value(
+            "the forces do not change when all atoms move together, so nothing holds the system in place; set system.periodic = true for a periodic system or system.molecule = true for a free molecule",
+        )),
+        (Translation::Held, true) => Err(SiError::value(
+            "system.periodic = true, but the forces change when all atoms move together, so something holds the system in place; set system.periodic = false",
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn require_geometry<'a>(
@@ -802,7 +866,7 @@ fn run_generic_monitored<P: Pes>(
             x_ts: &geometry.coordinates_bohr,
             e_ts: saddle_energy,
             molecule: config.system.molecule,
-            periodic: false,
+            periodic: config.system.periodic,
         };
         let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, temperature));
         let options = ColdOptions {
@@ -1394,12 +1458,38 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
         )?;
         masses_au.extend_from_slice(&[mass, mass, mass]);
     }
+    let cell_angstrom = con_cell(&frame.header)?;
     Ok(Geometry {
         symbols,
         coordinates_bohr,
         masses_au,
-        cell_angstrom: con_cell(&frame.header)?,
+        cell_angstrom,
+        periodic_axes: con_periodic_axes(&frame.header, &cell_angstrom)?,
+        has_fixed_atoms: frame
+            .atom_data
+            .iter()
+            .any(|atom| atom.fixed() != [false; 3]),
     })
+}
+
+/// Refuse an axis that is open and has a length. The rgpot engine interface has
+/// the lattice vectors only, so the engine would repeat the atoms along it. An
+/// engine that is told the open axes needs no refusal.
+fn refuse_open_axes(geometry: &Geometry) -> Result<(), SiError> {
+    let open: Vec<_> = (0..3)
+        .filter(|&axis| !geometry.periodic_axes[axis] && has_length(&geometry.cell_angstrom, axis))
+        .map(|axis| ["a", "b", "c"][axis])
+        .collect();
+    if open.is_empty() {
+        return Ok(());
+    }
+    let (axes, them) = match open.len() {
+        1 => (format!("axis {}", open[0]), "it"),
+        _ => (format!("axes {}", open.join(", ")), "them"),
+    };
+    Err(SiError::value(format!(
+        "the pbc metadata of the CON file leaves {axes} open, but an rgpot engine cannot be told so and would repeat the atoms along {them}; if there is enough empty space along {them} for the images not to matter, mark {them} as periodic in pbc"
+    )))
 }
 
 /// The angles of a cell that is not rectangular, for a message.
@@ -1518,6 +1608,8 @@ fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
         coordinates_bohr,
         masses_au,
         cell_angstrom: [0.0; 9],
+        periodic_axes: [false; 3],
+        has_fixed_atoms: false,
     })
 }
 
@@ -1552,6 +1644,7 @@ impl EngineSurface {
                 "rgpot geometry contains an unknown element symbol",
             ));
         }
+        refuse_open_axes(geometry)?;
         let load = || {
             Ok(Self {
                 engine: unsafe { EnginePotential::load(engine, &bytes) }
@@ -1763,6 +1856,16 @@ impl WorkflowOracle {
                 .copied()
                 .ok_or_else(|| SiError::runtime("CBE returned no saddle energy")),
             Self::Rgpot(pes) => pes.one(coordinates).map(|point| point.0),
+        }
+    }
+
+    fn gradient(&mut self, coordinates: &[f64]) -> Result<Vec<f64>, SiError> {
+        match self {
+            Self::Cbe(pes) => pes
+                .evaluate(coordinates, 1, coordinates.len(), 1)
+                .gradient
+                .ok_or_else(|| SiError::runtime("CBE returned no gradient")),
+            Self::Rgpot(pes) => pes.one(coordinates).map(|point| point.1),
         }
     }
 
@@ -2651,6 +2754,7 @@ mod tests {
             name: "CON".to_string(),
             geometry: Some(con),
             molecule: true,
+            periodic: false,
             masses_amu: Some(vec![1.0]),
         };
         let error = read_geometry(&system).expect_err("CON masses must not be ignored");
@@ -2836,6 +2940,40 @@ mod tests {
         assert!(skew_angles(&cell)
             .expect("skew")
             .contains("alpha = 60.0000"));
+    }
+
+    #[test]
+    fn an_open_axis_of_a_con_file_is_kept_and_refused_by_name() {
+        let read = |name: &str, pbc: &str, lengths: &str| {
+            let metadata = format!(r#"{{"con_spec_version":2{pbc}}}"#);
+            con_with_cell(name, &metadata, lengths, "90.0 90.0 90.0")
+        };
+        let slab = read("slab", r#","pbc":[true,true,false]"#, "4.0 5.0 6.0").expect("slab");
+        assert_eq!(slab.periodic_axes, [true, true, false]);
+        let message = refuse_open_axes(&slab).expect_err("slab").to_string();
+        assert!(message.contains("leaves axis c open"), "{message}");
+
+        let wire = read("wire", r#","pbc":[false,true,false]"#, "4.0 5.0 6.0").expect("wire");
+        let message = refuse_open_axes(&wire).expect_err("wire").to_string();
+        assert!(message.contains("leaves axes a, c open"), "{message}");
+
+        // Nothing repeats along a vector of no length.
+        let flat = read("flat", r#","pbc":[true,true,false]"#, "4.0 5.0 0.0").expect("flat");
+        refuse_open_axes(&flat).expect("no length");
+        let flat = read("unmarked", "", "4.0 5.0 0.0").expect("flat");
+        assert_eq!(flat.periodic_axes, [true, true, false]);
+        for pbc in ["", r#","pbc":[true,true,true]"#] {
+            let crystal = read("crystal", pbc, "4.0 5.0 6.0").expect("crystal");
+            assert_eq!(crystal.periodic_axes, [true; 3]);
+            refuse_open_axes(&crystal).expect("crystal");
+        }
+        for pbc in [
+            r#","pbc":[1,1,0]"#,
+            r#","pbc":"TTF""#,
+            r#","pbc":[true,false]"#,
+        ] {
+            assert!(read("malformed", pbc, "4.0 5.0 6.0").is_err(), "{pbc}");
+        }
     }
 
     #[test]

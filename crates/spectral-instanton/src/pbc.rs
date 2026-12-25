@@ -74,6 +74,28 @@ pub fn box_cell(lengths: [f64; 3], angles: [f64; 3]) -> Result<[f64; 9], SiError
     Ok(rows([cell.a(), cell.b(), cell.c()]))
 }
 
+/// Whether a lattice vector of a cell has a length.
+pub(crate) fn has_length(cell: &[f64; 9], axis: usize) -> bool {
+    cell[3 * axis..3 * axis + 3] != [0.0; 3]
+}
+
+/// Axes along which the [`con_cell`] of a CON header repeats. Without `pbc`
+/// metadata these are all that have a length.
+pub(crate) fn con_periodic_axes(
+    header: &FrameHeader,
+    cell: &[f64; 9],
+) -> Result<[bool; 3], SiError> {
+    if header.pbc().is_none() && header.metadata.contains_key("pbc") {
+        return Err(SiError::value(
+            "the pbc metadata of a CON file must be three booleans, one per lattice vector",
+        ));
+    }
+    let marked = header.pbc_effective();
+    Ok(std::array::from_fn(|axis| {
+        marked[axis] && has_length(cell, axis)
+    }))
+}
+
 /// Lengths and angles of a CON header, for code that carries the cell in that
 /// form. It puts `a` along x and `b` in the xy plane, so `lattice_vectors` in
 /// another orientation are refused: the coordinates would not belong to it.
@@ -474,4 +496,80 @@ pub fn ring_neighbours(
         atoms,
         pairs,
     })
+}
+
+/// What a surface does when all atoms move together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Translation {
+    /// Nothing changes.
+    Free,
+    /// The forces change like those of a real vibration.
+    Held,
+    /// The forces change little: a weak hold, or the noise of the surface.
+    Unclear,
+}
+
+/// Move all atoms by one vector and compare the change of the gradient with
+/// the change when neighbours in the list move against each other. `x` is in
+/// bohr. The vector points along no axis or diagonal of a usual cell.
+pub(crate) fn translation(
+    x: &[f64],
+    mut gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<Translation, SiError> {
+    const STEP: [f64; 3] = [0.171, 0.113, 0.067];
+    let start = gradient(x)?;
+    let mut change = |against: bool| -> Result<f64, SiError> {
+        let moved: Vec<f64> = x
+            .iter()
+            .enumerate()
+            .map(|(dof, value)| {
+                let back = against && (dof / 3) % 2 == 1;
+                value + if back { -STEP[dof % 3] } else { STEP[dof % 3] }
+            })
+            .collect();
+        Ok(gradient(&moved)?
+            .iter()
+            .zip(&start)
+            .map(|(new, old)| (new - old).powi(2))
+            .sum::<f64>()
+            .sqrt())
+    };
+    let together = change(false)?;
+    let against = if x.len() > 3 { change(true)? } else { 0.0 };
+    Ok(if together <= (1e-6 * against).max(1e-9) {
+        Translation::Free
+    } else if together > 1e-2 * against {
+        Translation::Held
+    } else {
+        Translation::Unclear
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gradient of a spring between two atoms and one from the first to a point.
+    fn pair(x: &[f64], spring: f64, hold: f64) -> Result<Vec<f64>, SiError> {
+        let mut gradient = vec![0.0; 6];
+        for axis in 0..3 {
+            let pull = spring * (x[3 + axis] - x[axis]);
+            gradient[axis] = hold * x[axis] - pull;
+            gradient[3 + axis] = pull;
+        }
+        Ok(gradient)
+    }
+
+    #[test]
+    fn a_held_system_is_told_from_a_free_one() {
+        let x = [0.3, 0.1, -0.2, 1.4, 2.0, 0.7];
+        let of = |spring: f64, hold: f64| translation(&x, |x| pair(x, spring, hold));
+        assert_eq!(of(0.4, 0.0).expect("free"), Translation::Free);
+        assert_eq!(of(0.4, 0.3).expect("held"), Translation::Held);
+        assert_eq!(of(0.4, 1e-3).expect("weak"), Translation::Unclear);
+        let atom = |hold: f64| translation(&x[..3], |x| Ok(x.iter().map(|v| hold * v).collect()));
+        assert_eq!(atom(0.0).expect("free atom"), Translation::Free);
+        assert_eq!(atom(1e-3).expect("held atom"), Translation::Held);
+        assert!(translation(&x, |_| Err(SiError::runtime("no"))).is_err());
+    }
 }

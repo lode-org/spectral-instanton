@@ -50,10 +50,15 @@ It is available for the =proton=, =cbe= and =rgpot= surfaces with =strictness = 
 | =geometry=   | path             | none     | The saddle-point geometry, =.con= or =.xyz=. Coordinates are in ångström.                              |
 | =masses_amu= | array of numbers | none     | One mass per atom in daltons. Required with =.xyz=; refused with =.con=, which carries its own masses. |
 | =molecule=   | boolean          | =false=  | =true= removes the three translations and three rotations of a free molecule.                          |
+| =periodic=   | boolean          | =false=  | =true= removes the three translations of a periodic system in which no atom is held, and no rotation.  |
 
-The analytic surfaces (=eckart=, =proton=) take no geometry: =geometry= and =masses_amu= must be absent and =molecule= must be =false=, or the configuration is refused.
+The analytic surfaces (=eckart=, =proton=) take no geometry: =geometry= and =masses_amu= must be absent and =molecule= and =periodic= must be =false=, or the configuration is refused.
+
+Set =periodic = true= for a crystal or a slab whose atoms can all move together without a change of the energy. The three translations then cost nothing and must not count as vibrations. Leave it =false= when anything holds the system in place, such as a substrate: its lowest vibrations are real. The file cannot decide this, because a =.con= file without =pbc= metadata counts as periodic along every axis. The command therefore moves all atoms together by about 0.2 bohr at the saddle point, which takes three gradients, and refuses the run when the key contradicts the forces. The message says which value to set. =molecule = true= skips this test and excludes =periodic = true=. A =.con= file that marks coordinates as fixed also skips it, and =periodic = true= is refused for such a file: rates with fixed coordinates in a periodic cell are not supported yet (see [[file:limitations.org][limitations]]). A system that is periodic along one axis also turns freely about it; that rotation is not removed, so =periodic = true= is refused there. It is also refused for a geometry that repeats along no axis, such as an =.xyz= file, which has no cell.
 
 An =.xyz= file is an atom count, a comment line, then one =symbol x y z= line per atom. For a =.con= file the cell comes from its box lengths and angles, or from =lattice_vectors= in its metadata when they are there. The run is refused when the angles make no cell, and when an rgpot engine cannot take a cell that is not rectangular (see [[file:limitations.org][limitations]]). The message names the angles.
+
+The =pbc= metadata of a =.con= file says along which axes the cell repeats. The rgpot engine interface has no place for it, so an rgpot engine would repeat the atoms along an open axis too. A file with an open axis of non-zero length is refused with a message that names the axis. When the empty space along that axis is long enough for the images not to matter, mark it as periodic.
 
 * =[pes]=
 =kind= selects the surface. The other keys depend on it.

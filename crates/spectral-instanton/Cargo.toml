@@ -221,5 +221,11 @@ name = "surface_rates"
 test = true
 crate-type = ["cdylib"]
 
+# The command-line tests load this one through the rgpot engine interface.
+[[example]]
+name = "pair_lattice_engine"
+test = true
+crate-type = ["cdylib"]
+
 [dev-dependencies]
 serde_json = "1.0.154"

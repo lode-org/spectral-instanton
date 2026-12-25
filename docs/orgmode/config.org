@@ -101,7 +101,7 @@ H + CH4 on the Corchado--Bravo--Espinosa-García surface.
 |-----------+------+-----------------------------------------------------------------------------------------|
 | =library= | path | The =libcbe.so= built from the vendored Fortran. See [[file:install.org][installation]]. |
 
-Needs =system.geometry= with six atoms.
+Needs =system.geometry= with the atoms H C H H H H in this order. The sixth is the hydrogen that comes in, and the surface treats the other four alike. Another order is refused before the solve. In a =.con= file the order of the lines counts and not the atom numbers in the last column, so the carbon needs a component of its own between two of hydrogen.
 
 ** =kind = "rgpot"=
 Any potential served by an rgpot engine shared library.

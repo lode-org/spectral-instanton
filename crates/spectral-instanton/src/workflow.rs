@@ -533,8 +533,8 @@ impl WorkflowConfig {
                 "temperatures must contain positive finite kelvin values",
             ));
         }
-        // The parent of a bare file name is empty, and a library path without a
-        // folder is looked up in the loader's search path.
+        // The parent of a bare file name is the empty path. A library joined to
+        // it has no slash, and the loader looks for it in the system folders.
         let base = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -729,8 +729,8 @@ pub fn execute(
         }
         PesConfig::Cbe { library } => {
             let geometry = require_geometry(geometry.as_ref(), "CBE")?;
+            crate::cbe::check_atoms(&geometry.symbols, &geometry.coordinates_bohr)?;
             let mut pes = CbePes::open(library)?;
-            validate_pes_dimension(geometry, pes.dimension(), "CBE")?;
             let point = pes.evaluate(
                 &geometry.coordinates_bohr,
                 1,
@@ -1009,20 +1009,6 @@ fn require_geometry<'a>(
     surface: &str,
 ) -> Result<&'a Geometry, SiError> {
     geometry.ok_or_else(|| SiError::value(format!("{surface} requires system.geometry")))
-}
-
-fn validate_pes_dimension(
-    geometry: &Geometry,
-    expected: usize,
-    surface: &str,
-) -> Result<(), SiError> {
-    if geometry.coordinates_bohr.len() != expected {
-        return Err(SiError::value(format!(
-            "{surface} reports {expected} coordinates but the geometry has {}",
-            geometry.coordinates_bohr.len()
-        )));
-    }
-    Ok(())
 }
 
 fn run_generic<P: Pes>(
@@ -2356,8 +2342,8 @@ fn build_oracle(
 ) -> Result<(WorkflowOracle, Option<EngineHandle>, Option<HvpSource>), SiError> {
     match config {
         OracleConfig::Cbe { library } => {
+            crate::cbe::check_atoms(&geometry.symbols, &geometry.coordinates_bohr)?;
             let pes = CbePes::open(library)?;
-            validate_pes_dimension(geometry, pes.dimension(), "CBE")?;
             Ok((WorkflowOracle::Cbe(pes), None, None))
         }
         OracleConfig::Rgpot {

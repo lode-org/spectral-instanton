@@ -41,17 +41,19 @@ For the double well without a bias at a coupling of $10^{-4}$ these are the rati
 |     4 |        1.09 |          1.04 |        1.02 |        1.00 |        1.00 |        0.98 |        0.95 |        0.83 |
 
 ** Low temperature
-These are the ratios to the exact rate for the example. The last column is =expansion_change= at a coupling of $10^{-4}$.
+These are the ratios for the example, at a coupling of $10^{-4}$ to =exact_rate_zr= and at the others to =projected_rate_zr=. The last column is =expansion_change= at a coupling of $10^{-4}$.
 
 | $\beta$ | Coupling $10^{-4}$ | Coupling 3 | Coupling 5 | Coupling 6 | Change |
 |---------+--------------------+------------+------------+------------+--------|
-|       6 | 0.95               |       0.92 |       0.98 |       1.13 | -0.004 |
-|       8 | 0.83               |       0.80 |       0.77 |       0.76 | -0.015 |
-|      10 | 0.77               |       0.71 |            |            | -0.033 |
-|      12 | 0.74               |       0.69 |            |            |  0.020 |
-|      16 | refused            |            |            |            |   0.27 |
+|       6 | 0.95               |       0.92 |       0.98 |       1.14 | -0.004 |
+|       8 | 0.83               |       0.81 |       0.82 |       0.82 | -0.015 |
+|      10 | 0.77               |       0.73 |       0.74 |       0.73 | -0.033 |
+|      12 | 0.74               |       0.70 |       0.75 |       0.75 |  0.020 |
+|      16 | refused            |       0.64 |            |            |   0.27 |
 
-The empty cells have no exact rate to compare with. The flux-side rate still grows with time there, because bound states tunnel back and forth, and the scattering rate leaves out most of the energies.
+At couplings of 5 and 6 the projected rate itself is uncertain by 6 % and 9 % at $\beta = 8$, 16 % and 20 % at $\beta = 10$, and 25 % and 31 % at $\beta = 12$. At a coupling of 3 the error is at most 11 %, at $\beta = 16$.
+
+The two empty cells have no reference. At $\beta = 16$ and these couplings the projected rate depends by more than 25 % on where the product is cut off or on the time, and is refused.
 
 At weak coupling there are two causes, and only the second is refused:
 

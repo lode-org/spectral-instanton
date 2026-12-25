@@ -1,0 +1,135 @@
+From 77bf76648a38b7a6f9a6edc5ca2daa290a10f0ae Mon Sep 17 00:00:00 2001
+From: gjq-fortran <gjq-fortran@example.com>
+Date: Fri, 25 Dec 2026 02:21:59 +0000
+Subject: [PATCH 2/2] docs: name the current rgsafemath dependency 0.12.0
+
+These lines describe the dependency that is linked now. The benchmark
+and accuracy tables stay at 0.6.0 because those numbers were measured
+with that version.
+---
+ README.org                              | 4 ++--
+ docs/assets/og-card.svg                 | 2 +-
+ docs/llms.txt                           | 2 +-
+ docs/orgmode/explanation/benchmarks.org | 2 +-
+ docs/orgmode/explanation/methods.org    | 2 +-
+ docs/orgmode/index.org                  | 2 +-
+ docs/orgmode/reference/c-api.org        | 2 +-
+ python/README.md                        | 2 +-
+ 8 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/README.org b/README.org
+index 6a616de..be96b39 100644
+--- a/README.org
++++ b/README.org
+@@ -3,7 +3,7 @@
+ ** About
+ A permissively licensed modern *Fortran* implementation of Gauss-Jacobi quadrature:
+ nodes and weights on =[-1, 1]= for weight =(1-x)^a (1+x)^b= (a, b > -1), with
+-Radau and Lobatto rules for the same weight, backed by =rgsafemath= (=v0.6.0=)
++Radau and Lobatto rules for the same weight, backed by =rgsafemath= (=v0.12.0=)
+ certified SIMD/EFT primitives, auto method selection, Coarray Fortran, and
+ C / Python / Rust bindings.
+ 
+@@ -94,7 +94,7 @@ meson compile -C bbdir
+ ./bbdir/c_cli_gjpq 40 0.5 0.5 glr
+ #+end_src
+ 
+-Meson links =rgsafemath= (=v0.6.0=, from pkg-config or =subprojects/rgsafemath.wrap=)
++Meson links =rgsafemath= (=v0.12.0=, from pkg-config or =subprojects/rgsafemath.wrap=)
+ for certified SIMD/EFT primitives.
+ 
+ 
+diff --git a/docs/assets/og-card.svg b/docs/assets/og-card.svg
+index a93bbec..4986b84 100644
+--- a/docs/assets/og-card.svg
++++ b/docs/assets/og-card.svg
+@@ -141,7 +141,7 @@
+   <text x="196" y="162" font-family="'Atkinson Hyperlegible Next SmBd', 'Atkinson Hyperlegible', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="22" font-weight="600" fill="#d5e6da">O(n) Gauss-Jacobi, Radau and Lobatto rules</text>
+   <text x="72" y="214" font-family="'Atkinson Hyperlegible Next', 'Atkinson Hyperlegible', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="22" fill="#e8f0e6">Nodes and weights on [-1, 1] for weight (1-x)^a (1+x)^b.</text>
+   <text x="72" y="250" font-family="'Atkinson Hyperlegible Next', 'Atkinson Hyperlegible', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="22" fill="#e8f0e6">Fortran, C, Python (DLPack), and Rust.</text>
+-  <text x="72" y="292" font-family="'Atkinson Hyperlegible Next SmBd', 'Atkinson Hyperlegible', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="600" fill="#fbbf24">Backed by rgsafemath v0.6.0</text>
++  <text x="72" y="292" font-family="'Atkinson Hyperlegible Next SmBd', 'Atkinson Hyperlegible', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="600" fill="#fbbf24">Backed by rgsafemath v0.12.0</text>
+   <rect x="792" y="176" width="356" height="168" rx="16" fill="#102019" stroke="#2f4a3c" stroke-width="1.4"/>
+   <path d="M 845.8 263.42 L 845.9 263.06 L 845.99 262.7 L 846.09 262.34 L 846.18 261.98
+       L 846.28 261.63 L 846.37 261.27 L 846.47 260.93 L 846.56 260.58 L 846.66 260.23
+diff --git a/docs/llms.txt b/docs/llms.txt
+index 2c61cef..4879de6 100644
+--- a/docs/llms.txt
++++ b/docs/llms.txt
+@@ -50,7 +50,7 @@
+ 
+ ## Why GaussJacobiQuad?
+ 
+-- O(n) Gauss-Legendre (Bogaert 2014) and general Gauss-Jacobi (fourth-order iteration of Gil, Segura and Temme in double-double), backed by `rgsafemath` v0.6.0 certified SIMD/EFT primitives.
++- O(n) Gauss-Legendre (Bogaert 2014) and general Gauss-Jacobi (fourth-order iteration of Gil, Segura and Temme in double-double), backed by `rgsafemath` v0.12.0 certified SIMD/EFT primitives.
+ - Relative errors against 60-digit rules for up to 10,000 nodes: at most 6.3e-16 for Legendre and 1.2e-16 for the other weights.
+ - Measured speedups (Intel Xeon Platinum 8358, SciPy 1.18.1, NumPy 2.5.5): 39x faster than `scipy.special.roots_legendre` at n=64, 1,316x at n=1024 (4,537x vs NumPy `leggauss`, 37,400x vs LAPACK `dsteqr`), and 131,000x at n=65536 (0.90 ms vs 118 s); 2.6x to 78x faster than `scipy.special.roots_jacobi` across general Jacobi (3.7x to 78x for alpha=beta=0.5); 97x faster on 8-thread Python batches via GIL release and zero-boxing buffer transfer.
+ - DLPack v1.0: zero-copy on CPU into writable float64 NumPy, PyTorch, and JAX; in-place fills of pinned `kDLCUDAHost` / `kDLROCMHost` / `kDLCUDAManaged` buffers; explicit single-hop host-to-device placement with `device="cuda"` or CuPy. Fortran solves on the CPU and does not silently copy device memory back to the host. Free-threaded wheels: `cp313t` / `cp314t`.
+diff --git a/docs/orgmode/explanation/benchmarks.org b/docs/orgmode/explanation/benchmarks.org
+index 91e525a..be819ba 100644
+--- a/docs/orgmode/explanation/benchmarks.org
++++ b/docs/orgmode/explanation/benchmarks.org
+@@ -34,7 +34,7 @@ sits inside a solver loop or spans general Jacobi weights \((1-x)^{\alpha}(1+x)^
+ weights are double-double values rounded once. The recurrence (=rec=), Glaser-Liu-Rokhlin
+ marching (=glr=), ACM 655 (=algo665=), divide and conquer (=algo665_dc=) and Sturm
+ bisection (=sturm=) are there by name; [[file:methods.org][Methods, ranking, and auto policy]] compares them.
+-The kernels use certified SIMD and error-free primitives of =rgsafemath= (=v0.6.0=):
++The kernels use certified SIMD and error-free primitives of =rgsafemath= (=v0.12.0=):
+ =sincospi_certified_slice=, =blue_norm2=, =safe_givens=, =sum2= and =dot2=.
+ 
+ * User stories: who this library is built for
+diff --git a/docs/orgmode/explanation/methods.org b/docs/orgmode/explanation/methods.org
+index a350023..7483ca6 100644
+--- a/docs/orgmode/explanation/methods.org
++++ b/docs/orgmode/explanation/methods.org
+@@ -95,7 +95,7 @@ A rule also has:
+ 
+ ** Certified primitives via =rgsafemath=
+ 
+-=GaussJacobiQuad= links =rgsafemath= (=v0.6.0=, =rgsafemath= + =rgsafemath_f90=,
++=GaussJacobiQuad= links =rgsafemath= (=v0.12.0=, =rgsafemath= + =rgsafemath_f90=,
+ resolved via pkg-config or =subprojects/rgsafemath.wrap=) directly from its
+ Fortran kernels: =sincospi_certified_slice= and =sum2= in =bogaert=, Blue's
+ overflow-safe =blue_norm2= in =sturm= and =algo665_dc=, Anderson's =safe_givens= and the
+diff --git a/docs/orgmode/index.org b/docs/orgmode/index.org
+index ecf4278..eede5a1 100644
+--- a/docs/orgmode/index.org
++++ b/docs/orgmode/index.org
+@@ -47,7 +47,7 @@ Live charts: [[https://gjq.rgoswami.me/bench/][interactive ASV dashboard]].
+   Stable ABI =cp39-abi3= + free-threaded ~cp313t~ / ~cp314t~ wheels); Rust:
+   [[https://crates.io/crates/gauss-jacobi-quad][crates.io]] =gauss-jacobi-quad= (=native=, =dlpack= via =dlpk=, and pure-Rust
+   =spectral= with the same rules)
+-- Certified SIMD/EFT math via =rgsafemath= (=v0.6.0=) in Fortran and
++- Certified SIMD/EFT math via =rgsafemath= (=v0.12.0=) in Fortran and
+   =rgsafemath-core= in Rust
+ - SymPy accuracy harness for regime checks
+ - Measured-range sweep (=scripts/accuracy_ranges.py=) over =npts= and =(alpha, beta)=
+diff --git a/docs/orgmode/reference/c-api.org b/docs/orgmode/reference/c-api.org
+index e330607..39abb93 100644
+--- a/docs/orgmode/reference/c-api.org
++++ b/docs/orgmode/reference/c-api.org
+@@ -146,7 +146,7 @@ parameters and exits with =EXIT_FAILURE= on error), =gauss_jacobi_rec_c=,
+   single-image builds; OpenCoarrays/MPICH for multi-image CAF).
+ - Linear algebra links against =liblapacke= backed by OpenBLAS or FlexiBLAS
+   (=meson.build= discovers LAPACKE via pkg-config or library probe).
+-- Certified/SIMD math dependency: =meson.build= links =rgsafemath= (=v0.6.0=)
++- Certified/SIMD math dependency: =meson.build= links =rgsafemath= (=v0.12.0=)
+   and =rgsafemath_f90= (from pkg-config or =subprojects/rgsafemath.wrap=).
+ - The Rust workspace ships a committed =Cargo.lock= (MSRV =1.89=, edition 2021)
+   and CI builds and tests run with =cargo --locked= so resolver drift cannot
+diff --git a/python/README.md b/python/README.md
+index 9a77233..e5759eb 100644
+--- a/python/README.md
++++ b/python/README.md
+@@ -13,7 +13,7 @@ CPython **extension** for [GaussJacobiQuad](https://github.com/HaoZeke/GaussJaco
+ 
+ Drop-in speed and accuracy upgrade over `scipy.special.roots_legendre`,
+ `scipy.special.roots_jacobi`, and `numpy.polynomial.legendre.leggauss` backed
+-by modern Fortran O(n) kernels and `rgsafemath` v0.6.0 certified SIMD/EFT math:
++by modern Fortran O(n) kernels and `rgsafemath` v0.12.0 certified SIMD/EFT math:
+ 
+ - **O(n) scaling**: 39x faster than SciPy at `n = 64` (6.5 us), 1,316x at
+   `n = 1024` (30.9 us vs 40.7 ms; 4,537x vs NumPy `leggauss`), and **131,000x**
+-- 
+2.43.0
+

@@ -1,0 +1,70 @@
+From c2327d4f98c2974c3e5eac993c1868ae82081a55 Mon Sep 17 00:00:00 2001
+From: gjq-fortran <gjq-fortran@example.com>
+Date: Fri, 25 Dec 2026 02:21:59 +0000
+Subject: [PATCH 1/2] build(deps): require rgsafemath 0.12.0
+
+Meson and the CAF image still took 0.6.0, so an older install could
+shadow the wrap. The Fortran calls of sum2, dot2, blue_norm2,
+safe_givens and sincospi_certified_slice keep the same arguments.
+---
+ docker/caf/ci-entrypoint.sh                 | 2 +-
+ meson.build                                 | 8 ++++----
+ newsfragments/+rgsafemath-0.12.0.feature.md | 1 +
+ subprojects/rgsafemath.wrap                 | 2 +-
+ 4 files changed, 7 insertions(+), 6 deletions(-)
+ create mode 100644 newsfragments/+rgsafemath-0.12.0.feature.md
+
+diff --git a/docker/caf/ci-entrypoint.sh b/docker/caf/ci-entrypoint.sh
+index 5118de3..27918cf 100755
+--- a/docker/caf/ci-entrypoint.sh
++++ b/docker/caf/ci-entrypoint.sh
+@@ -16,7 +16,7 @@ command -v fpm
+ if [[ -z "${RGSAFEMATH_DIR:-}" ]]; then
+   RG_TMP="$(mktemp -d)"
+   trap 'rm -rf "$RG_TMP"' EXIT
+-  RG_VER="v0.6.0"
++  RG_VER="v0.12.0"
+   git clone --depth 1 --branch "$RG_VER" https://github.com/OmniPotentRPC/rgsafemath.git "$RG_TMP/src"
+   python3 - "$RG_VER" "$RG_TMP" <<'PY'
+ import os, platform, sys, tarfile, urllib.request
+diff --git a/meson.build b/meson.build
+index 783784b..386dec5 100644
+--- a/meson.build
++++ b/meson.build
+@@ -104,10 +104,10 @@ if not cc.has_function('LAPACKE_dsteqr', dependencies: _deps)
+ endif
+ 
+ # Required rgsafemath certified SIMD/EFT math dependency.
+-# Prefer an installed pkg-config dep at >=0.6.0. Older installs (for example
+-# 0.5.3) are ignored so they cannot shadow subprojects/rgsafemath.wrap.
+-_rg_dep = dependency('rgsafemath', version: '>=0.6.0', required: false)
+-_rg_f90_dep = dependency('rgsafemath_f90', version: '>=0.6.0', required: false)
++# Prefer an installed pkg-config dep at >=0.12.0. Older installs (for example
++# 0.6.0) are ignored so they cannot shadow subprojects/rgsafemath.wrap.
++_rg_dep = dependency('rgsafemath', version: '>=0.12.0', required: false)
++_rg_f90_dep = dependency('rgsafemath_f90', version: '>=0.12.0', required: false)
+ if not _rg_dep.found() or not _rg_f90_dep.found()
+   _rg_sp = subproject(
+     'rgsafemath',
+diff --git a/newsfragments/+rgsafemath-0.12.0.feature.md b/newsfragments/+rgsafemath-0.12.0.feature.md
+new file mode 100644
+index 0000000..b5663fd
+--- /dev/null
++++ b/newsfragments/+rgsafemath-0.12.0.feature.md
+@@ -0,0 +1 @@
++The Fortran, C and Python builds take rgsafemath 0.12.0. Meson accepts an installed copy only from that version on, and otherwise uses `subprojects/rgsafemath.wrap`. The CAF image builds the Fortran module of that release. `sum2`, `dot2`, `blue_norm2`, `safe_givens` and `sincospi_certified_slice` keep the same arguments.
+diff --git a/subprojects/rgsafemath.wrap b/subprojects/rgsafemath.wrap
+index 5d7459e..2695aa7 100644
+--- a/subprojects/rgsafemath.wrap
++++ b/subprojects/rgsafemath.wrap
+@@ -1,6 +1,6 @@
+ [wrap-git]
+ url = https://github.com/OmniPotentRPC/rgsafemath.git
+-revision = v0.6.0
++revision = v0.12.0
+ depth = 1
+ 
+ [provide]
+-- 
+2.43.0
+

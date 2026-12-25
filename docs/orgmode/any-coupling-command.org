@@ -23,10 +23,12 @@ Close to the crossover the maximum of the action in the imaginary time is flat f
 |     3 |         3.25 |        0.98 |                    1.09 |                   1.02 |
 |   3.5 |         2.75 |        1.00 |                    1.14 |                   1.04 |
 
+The table misses narrow peaks just below the change. The largest ratio is 1.40 for $x_0 = 1.6$ at $\beta = 5.83$, and at a coupling of 100 cm^{-1} it is 1.67 for the SH bond below at 320 K and 1.47 for SD at 268 K. The SH peak is about 3 K wide.
+
 =mesh_error= shows neither this nor the error at low temperature, so read =ratio_to_exact= too, and =ratio_to_projected= where a row has it.
 
 ** Weak coupling and the distant surface
-At weak coupling a surface far from the crossing gives the golden rule, and the rate there does not depend on the position. The solver looks for such a surface when the paths near the crossing have no reliable rate, which happens for a strongly biased reaction and close to the crossover. The row then has =position_error=. The surface is used only while the coupling is weak enough for the golden rule. The [[file:nonadiabatic.org][page of the solver]] has the conditions. In 323 rows of double wells and of the SH and SD bonds where they hold, the rate was 0.78 to 1.07 times the exact one.
+At weak coupling a surface far from the crossing gives the golden rule, and the rate there does not depend on the position. The solver looks for such a surface when the paths near the crossing have no reliable rate, which happens for a strongly biased reaction and close to the crossover. The row then has =position_error=. The surface is used only while the coupling is weak enough for the golden rule. The [[file:nonadiabatic.org][page of the solver]] has the conditions. In 860 rows of double wells and of the SH and SD bonds where they hold, the rate was 0.79 to 1.15 times the exact one.
 
 For the double well without a bias at a coupling of $10^{-4}$ these are the ratios to the exact rate:
 

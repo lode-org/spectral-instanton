@@ -45,9 +45,22 @@ fn rows([a, b, c]: [[f64; 3]; 3]) -> [f64; 9] {
 
 /// Lattice vectors in the rows of the lengths in angstrom and the angles in
 /// degrees of a CON file. Right angles give exact zeros off the diagonal, which
-/// engines test for, and take a length of zero: such an axis does not repeat.
+/// engines test for, and take a length of zero: such an axis does not repeat. A
+/// negative length is refused.
 pub fn box_cell(lengths: [f64; 3], angles: [f64; 3]) -> Result<[f64; 9], SiError> {
     let [a, b, c] = lengths;
+    let refused = || {
+        SiError::value(format!(
+            "the CON lengths {a}, {b}, {c} and angles {}, {}, {} degrees do not make a cell",
+            angles[0], angles[1], angles[2]
+        ))
+    };
+    if !lengths
+        .iter()
+        .all(|length| *length >= 0.0 && length.is_finite())
+    {
+        return Err(refused());
+    }
     // `0 0 0` stands for angles that were not given.
     if angles == [0.0; 3] || angles.iter().all(|angle| (angle - 90.0).abs() < 1e-9) {
         return Ok([a, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, c]);
@@ -57,12 +70,7 @@ pub fn box_cell(lengths: [f64; 3], angles: [f64; 3]) -> Result<[f64; 9], SiError
         .all(|angle| *angle > 0.0 && *angle < 180.0)
         .then(|| Cell::from_con_box_exact(lengths, angles).ok())
         .flatten()
-        .ok_or_else(|| {
-            SiError::value(format!(
-                "the CON lengths {a}, {b}, {c} and angles {}, {}, {} degrees do not make a cell",
-                angles[0], angles[1], angles[2]
-            ))
-        })?;
+        .ok_or_else(refused)?;
     Ok(rows([cell.a(), cell.b(), cell.c()]))
 }
 
@@ -113,13 +121,25 @@ pub fn con_box(header: &FrameHeader) -> Result<([f64; 3], [f64; 3]), SiError> {
 const SHORT_AXIS: f64 = 30.0;
 
 /// The axes of a cell in Angstrom along which a cutoff can reach over more than
-/// one image. A cell without a volume has none.
+/// one image. An axis of length zero does not repeat, and is left out. A cell of
+/// three axes without a volume has none.
 pub(crate) fn short_axes(cell: &[f64; 9]) -> [bool; 3] {
     let row = |axis: usize| [cell[3 * axis], cell[3 * axis + 1], cell[3 * axis + 2]];
-    match Cell::from_vectors(row(0), row(1), row(2), [0.0; 3]) {
-        Ok(cell) => cell.widths().map(|width| width < SHORT_AXIS),
-        Err(_) => [false; 3],
+    let dot = |a: usize, b: usize| -> f64 { (0..3).map(|k| row(a)[k] * row(b)[k]).sum() };
+    let repeats: [bool; 3] = std::array::from_fn(|axis| dot(axis, axis) > 0.0);
+    if repeats == [true; 3] {
+        return match Cell::from_vectors(row(0), row(1), row(2), [0.0; 3]) {
+            Ok(cell) => cell.widths().map(|width| width < SHORT_AXIS),
+            Err(_) => [false; 3],
+        };
     }
+    std::array::from_fn(|axis| {
+        // At most one other axis repeats. The width is at right angles to it.
+        let along = (0..3)
+            .find(|&other| other != axis && repeats[other])
+            .map_or(0.0, |other| dot(axis, other).powi(2) / dot(other, other));
+        repeats[axis] && dot(axis, axis) - along < SHORT_AXIS.powi(2)
+    })
 }
 
 /// What a surface answers for a crystal in a cell doubled along its short axes.
@@ -146,6 +166,32 @@ pub(crate) struct CellDifference {
     pub gradient_noise: f64,
 }
 
+fn largest_change<'a>(new: &[f64], old: impl IntoIterator<Item = &'a f64>) -> f64 {
+    (new.iter().zip(old)).fold(0.0, |most, (new, old)| most.max((new - old).abs()))
+}
+
+/// How the energy and the largest gradient component of `old` change when every
+/// `step`-th atom moves by a vector of the cell. A surface that takes no atom
+/// outside the cell shows no change.
+fn change_when_moved(
+    surface: &mut impl FnMut(&[f64], &[i32], &[f64; 9]) -> Result<(f64, Vec<f64>), SiError>,
+    step: usize,
+    (x, numbers, cell): (&[f64], &[i32], &[f64; 9]),
+    old: (f64, &[f64]),
+) -> (f64, f64) {
+    let shift: [f64; 3] =
+        std::array::from_fn(|k| (cell[k] + cell[3 + k] + cell[6 + k]) * ANGSTROM_TO_BOHR);
+    let x: Vec<f64> = (x.iter().enumerate())
+        .map(|(dof, value)| match dof / 3 % step {
+            0 => value + shift[dof % 3],
+            _ => *value,
+        })
+        .collect();
+    surface(&x, numbers, cell).map_or((0.0, 0.0), |(energy, gradient)| {
+        ((energy - old.0).abs(), largest_change(&gradient, old.1))
+    })
+}
+
 /// Compare a crystal with itself in a cell doubled along every short axis. A
 /// surface that takes only the nearest image of each atom answers differently
 /// when its cutoff is longer than half the cell. `x` is in bohr and `cell` in
@@ -157,33 +203,10 @@ pub(crate) fn doubled_cell(
     mut surface: impl FnMut(&[f64], &[i32], &[f64; 9]) -> Result<(f64, Vec<f64>), SiError>,
 ) -> Result<DoubledCell, SiError> {
     let axes = short_axes(cell);
-    let largest = |new: &[f64], old: &mut dyn Iterator<Item = f64>| {
-        new.iter()
-            .zip(old)
-            .fold(0.0_f64, |most, (new, old)| most.max((new - old).abs()))
-    };
     let vector = |axis: usize, k: usize| cell[3 * axis + k] * ANGSTROM_TO_BOHR;
     let (single, gradient) = surface(x, numbers, cell)?;
-    let diagonal: [f64; 3] = std::array::from_fn(|k| (0..3).map(|axis| vector(axis, k)).sum());
-    // The changes when every `step`-th atom moves by a lattice vector. A surface
-    // that takes no atom outside the cell shows none.
-    let mut moved = |step: usize| {
-        let x: Vec<f64> = x
-            .iter()
-            .enumerate()
-            .map(|(dof, value)| match dof / 3 % step {
-                0 => value + diagonal[dof % 3],
-                _ => *value,
-            })
-            .collect();
-        surface(&x, numbers, cell).map_or((0.0, 0.0), |(energy, moved)| {
-            (
-                (energy - single).abs(),
-                largest(&moved, &mut gradient.iter().copied()),
-            )
-        })
-    };
-    let (energy_noise, gradient_noise) = moved(1);
+    let (energy_noise, gradient_noise) =
+        change_when_moved(&mut surface, 1, (x, numbers, cell), (single, &gradient));
     // Ten times the noise that the surface shows, and at least 1e-5 eV,
     // 1e-5 eV/Angstrom and the rounding of a sum in single precision.
     let floor = 1e-5 * EV_TO_HARTREE;
@@ -191,7 +214,12 @@ pub(crate) fn doubled_cell(
     let gradient_level = (10.0 * gradient_noise).max(floor / ANGSTROM_TO_BOHR);
     let same =
         |(energy, gradient): (f64, f64)| energy <= energy_level && gradient <= gradient_level;
-    if !same(moved(2)) {
+    if !same(change_when_moved(
+        &mut surface,
+        2,
+        (x, numbers, cell),
+        (single, &gradient),
+    )) {
         return Ok(DoubledCell::NotPeriodic);
     }
 
@@ -232,24 +260,30 @@ pub(crate) fn doubled_cell(
         Err(error) => return Ok(DoubledCell::Refused(error)),
     };
     let doubled = energy / shifts.len() as f64;
-    let difference = largest(
+    let difference = largest_change(
         &forces,
-        &mut order
-            .iter()
-            .flat_map(|&(atom, _)| gradient[3 * atom..3 * atom + 3].iter().copied()),
+        (order.iter()).flat_map(|&(atom, _)| &gradient[3 * atom..3 * atom + 3]),
     );
-    Ok(if same(((doubled - single).abs(), difference)) {
-        DoubledCell::Same
-    } else {
-        DoubledCell::Differs(CellDifference {
-            axes,
-            single,
-            doubled,
-            gradient: difference,
-            energy_noise,
-            gradient_noise,
-        })
-    })
+    if same(((doubled - single).abs(), difference)) {
+        return Ok(DoubledCell::Same);
+    }
+    // A single atom can move against its copies only. They are half the doubled
+    // cell away, where a nearest image is not unique, so its force says nothing.
+    if numbers.len() == 1 {
+        let doubled_crystal = (&positions[..], &elements[..], &large);
+        let (change, _) = change_when_moved(&mut surface, 2, doubled_crystal, (energy, &forces));
+        if change / shifts.len() as f64 > energy_level {
+            return Ok(DoubledCell::NotPeriodic);
+        }
+    }
+    Ok(DoubledCell::Differs(CellDifference {
+        axes,
+        single,
+        doubled,
+        gradient: difference,
+        energy_noise,
+        gradient_noise,
+    }))
 }
 
 /// One linkcell row and the single shifted distance.

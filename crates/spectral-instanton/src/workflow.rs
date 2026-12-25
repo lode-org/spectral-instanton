@@ -262,7 +262,12 @@ impl WorkflowConfig {
                 "temperatures must contain positive finite kelvin values",
             ));
         }
-        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        // The parent of a bare file name is the empty path. A library joined to
+        // it has no slash, and the loader looks for it in the system folders.
+        let base = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         if let Some(geometry) = &mut config.system.geometry {
             resolve_path(base, geometry);
         }

@@ -119,6 +119,43 @@ fn half_ring_derivatives() {
     }
 }
 
+/// The spring energy of a path depends only on its differences, and its rounding error must
+/// not grow with the mesh and the position. At low temperature the action is almost flat in
+/// `sigma`, and a larger error hides its maximum.
+#[test]
+fn springs_do_not_cancel_on_a_fine_mesh() {
+    let mesh = Mesh::new(64, Element::new(5).unwrap());
+    let nodes = 2 * mesh.steps() + 1;
+    let straight = |slope: f64| {
+        let path: Vec<f64> = (0..mesh.steps() * 2 + 1)
+            .map(|i| {
+                let (e, k) = (i / 5, i % 5);
+                let local = 0.5 * (mesh.element.nodes[k] + 1.0);
+                0.7 + slope * (e as f64 + local) / 128.0
+            })
+            .collect();
+        let panel = |rate: f64| PanelTime {
+            length: 0.5 / 128.0,
+            rate,
+        };
+        let spec = HalfRingSpec {
+            start: 0,
+            flux: E,
+            end: 1,
+            panels: [panel(2.0), panel(-2.0)],
+        };
+        let free = vec![[[0.0; 3]; 2]; nodes];
+        HalfRing::new(&mesh, &spec, 1.0, &path, &free).unwrap()
+    };
+    let rest = straight(0.0);
+    assert!(rest.gradient.iter().all(|&g| g == 0.0));
+    // A straight path has the energy `slope^2 / 2 t`, here in the time `t = 1/2`, and the
+    // two panels change it by opposite amounts.
+    let moving = straight(0.6);
+    assert_close(moving.action - rest.action, 0.36, 1e-14, "action");
+    assert_close(moving.time[0] - rest.time[0], 0.0, 1e-14, "slope");
+}
+
 /// `Z` of the reactant well, with both flux operators replaced by the projection on
 /// its state. The primitive ring polymer with `N` beads has a closed form as well.
 #[test]
@@ -327,6 +364,25 @@ fn distant_bounds_give_the_golden_rule() {
     assert_close(decay, -curvature[0], 1e-7, "curvature");
 }
 
+/// The part at a coupling of 1e-5 is a plain difference far above the rounding error. The
+/// next term of the amplitude is smaller by the part itself.
+#[test]
+fn excursions_to_the_other_state_grow_with_the_square_of_the_coupling() {
+    let model = ZarotiadisDoubleHarmonic::paper_default();
+    let part = |delta: f64| {
+        let problem = problem(&model, delta, (4, 6));
+        let point = summit(&problem, [N0, N0], 0.5).unwrap();
+        let branch = Branch::on_one_state([N0, N0]).unwrap();
+        problem.excursions(&branch, &point).unwrap()
+    };
+    let known = part(1e-5);
+    assert!((1e-5..1e-3).contains(&known), "{known:e}");
+    for delta in [1e-6_f64, 1e-10, 1e-20] {
+        let ratio = part(delta) / known / (delta / 1e-5).powi(2);
+        assert_close(ratio, 1.0, known, &format!("Delta = {delta:e}"));
+    }
+}
+
 #[test]
 fn crossing_of_the_diabatic_states() {
     let model = ZarotiadisDoubleHarmonic::paper_default();
@@ -338,8 +394,8 @@ fn crossing_of_the_diabatic_states() {
     // 8 x + 22.4 = 0.
     let biased = BiasedHarmonic { bias: 22.4 };
     let system = Reduced::new(&biased, 6.0, 1.0).unwrap();
-    let crossing = system.crossing(-30.0, 30.0) * system.length;
-    assert_close(crossing, -2.8, 1e-14, "biased");
+    assert!(system.crossing(-30.0, 30.0).abs() < 1e-14);
+    assert_close(system.centre(), -2.8, 1e-14, "biased");
 }
 
 #[test]

@@ -1,0 +1,29 @@
+# The A state of SH or SD and the repulsive 4Sigma- state, with the curves of
+# Wheeler, Orr-Ewing and Ashfold, J. Chem. Phys. 107, 7591 (1997), doi:10.1063/1.475108,
+# in atomic units.
+schema_version = 1
+betas = [1263.100099] # 250 K
+couplings = [0.000455634, 0.001822534] # 100, 400 cm-1
+
+[system]
+name = "predissociation of SD at 250 K"
+
+[model]
+kind = "predissociation"
+mass = 3453.902093
+
+[model.bound]
+depth = 0.0395262083
+position = 2.68908028
+steepness = 1.5346139116
+quadratic = -0.6524664529
+
+[model.repulsive]
+asymptote = -0.0025697731
+height = 0.0210783815
+position = 3.17473989
+steepness = 1.7251177075
+quadratic = 0.0364037077
+
+[output]
+format = "json"

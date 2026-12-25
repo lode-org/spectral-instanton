@@ -88,6 +88,37 @@ fn the_flux_side_rate_is_refused_below_its_rounding_limit() {
         0.1
     ));
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.1));
+    // No energy below the asymptotes matters, so there is one convention.
+    assert!(row["projected_rate_zr"].is_null() && row["projected_refusal"].is_null());
+}
+
+/// Paths that never change the state gave 100 times the exact rate here.
+#[test]
+fn a_weak_coupling_gives_a_rate_near_the_exact_one() {
+    let change = [("x0 = 4.0", "x0 = 2.345"), (COUPLINGS, "[1e-4]")];
+    let report = report(&any_coupling(&well("weak", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(close(number(row, "ratio_to_exact"), 1.0, 0.2), "{row}");
+}
+
+/// The rate was 0.61 times the exact one at the second temperature, and nothing in the row said why.
+#[test]
+fn a_cold_well_that_is_not_harmonic_is_refused_by_name() {
+    let change = [("[6.0]", "[8.0, 16.0]"), (COUPLINGS, "[1e-4]")];
+    let report = report(&any_coupling(&well("cold", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(number(row, "expansion_change").abs() < 0.05);
+    let row = &report["results"][1];
+    assert_eq!(row["status"], "refused");
+    assert_eq!(row["refusal"]["kind"], "anharmonic");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    for part in ["well is not harmonic", "changes the rate by about +"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    assert!(row["expansion_change"].is_null());
+    assert!(number(row, "exact_rate_zr") > 0.0);
 }
 
 /// At strong coupling a tenth of the rate has energies below the asymptotes.
@@ -121,6 +152,28 @@ fn a_flux_side_value_that_does_not_settle_leaves_no_exact_rate() {
         assert!(fast[key].is_null(), "{key}");
     }
     assert!(number(fast, "scattering_rate_zr") > 0.0);
+    // The open product has a plateau, and separate code gave 2.12e-5 for it.
+    let error = number(fast, "projected_error");
+    assert!((0.25..0.35).contains(&error), "{error}");
+    assert!(close(number(fast, "projected_rate_zr"), 2.12e-5, error));
+    assert!(close(number(fast, "ratio_to_projected"), 0.73, error));
+    assert!(fast["projected_refusal"].is_null());
+    // At a coupling of 3 both are there, and separate code gave 7.664e-13 for the open one.
+    for (rate, error) in [
+        ("exact_rate_zr", "exact_error"),
+        ("projected_rate_zr", "projected_error"),
+    ] {
+        assert!(close(number(slow, rate), 7.664e-13, number(slow, error)));
+    }
+    assert!(number(slow, "projected_error") < 0.07);
+    assert!(close(number(slow, "product_end"), 3.93, 0.001));
+    let conventions = report["conventions"].as_str().unwrap();
+    for text in [
+        "constant beyond product_end",
+        "compare an instanton rate, such as rate_zr, with projected_rate_zr",
+    ] {
+        assert!(conventions.contains(text), "{conventions}");
+    }
     for key in ["exact_refusal", "flux_side_refusal"] {
         assert_eq!(fast[key]["kind"], "numerical-refusal");
         let reason = fast[key]["reason"].as_str().unwrap();
@@ -195,6 +248,7 @@ fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
             "[output]",
             "[solver]\nsurface_position = -1.0\n[output]",
         ),
+        ("time", "[output]", "[exact]\ntime = 0.0\n[output]"),
         ("schema", "schema_version = 1", "schema_version = 2"),
     ] {
         let output = any_coupling(&well(name, &[(old, new)]), &[]);
@@ -205,20 +259,138 @@ fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
 }
 
 #[test]
-fn the_help_and_the_report_warn_of_weak_coupling() {
+fn the_help_and_the_report_say_where_the_rate_is_too_large() {
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .args(["any-coupling", "--help"])
         .output()
         .expect("run spectral-instanton");
     let help = String::from_utf8(output.stdout).unwrap();
     let report = report(&any_coupling(
-        &well("warning", &[(COUPLINGS, "[1.5]")]),
+        &well("validity", &[(COUPLINGS, "[1.5]")]),
         &[],
     ));
     for text in [help.as_str(), report["validity"].as_str().unwrap()] {
         assert!(
-            text.contains("weak coupling") && text.contains("far too large"),
+            text.contains("crossover") && text.contains("too large"),
             "{text}"
         );
     }
+}
+
+/// The states cross far from the middle of the wells. All three rows were refused.
+#[test]
+fn a_cold_biased_model_gives_its_golden_rule() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 22.4"),
+        ("[6.0]", "[6.0, 12.0, 40.0]"),
+        (COUPLINGS, "[1e-4]"),
+    ];
+    let report = report(&any_coupling(&well("biased", &change), &[]));
+    let rows = report["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row["status"], "ok");
+        let (rate, limit) = (number(row, "rate_zr"), number(row, "golden_rule_rate_zr"));
+        assert!(close(rate, limit, 0.05), "{rate:e}, golden rule {limit:e}");
+        for key in ["exact_rate_zr", "ratio_to_exact", "exact_method"] {
+            assert!(row[key].is_null(), "{key}");
+        }
+    }
+    assert!(number(&rows[2], "position_error") < 0.01);
+}
+
+#[test]
+fn a_bias_belongs_to_the_biased_model_only() {
+    for (name, model) in [
+        ("no-bias", "biased-harmonic\""),
+        ("extra-bias", "double-harmonic\"\nbias = 1.0"),
+        ("infinite-bias", "biased-harmonic\"\nbias = inf"),
+    ] {
+        let config = well(name, &[("double-harmonic\"", model)]);
+        let output = any_coupling(&config, &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(errors.contains("bias"), "{errors}");
+    }
+}
+
+/// These rates were 1.45 and 3 times the exact ones.
+#[test]
+fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
+    let bond = include_str!("../examples/config/any-coupling-predissociation.toml");
+    let run = |name: &str, betas: &str, mass: Option<&str>| {
+        let text: String = bond
+            .lines()
+            .map(|line| match line.split(" =").next() {
+                Some("betas") => format!("betas = {betas}\n"),
+                Some("couplings") => "couplings = [0.000455634]\n".to_string(),
+                Some("mass") if mass.is_some() => format!("mass = {}\n", mass.unwrap()),
+                _ => format!("{line}\n"),
+            })
+            .collect();
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("any-coupling-{name}.toml"));
+        std::fs::write(&path, text).expect("write the configuration");
+        report(&any_coupling(&path, &[]))
+    };
+
+    let deuteride = run("sd", "[1148.272817, 1578.875124]", None);
+    let row = &deuteride["results"][0];
+    assert_eq!(deuteride["model"], "predissociation");
+    assert_eq!(
+        (&row["status"], &row["exact_method"]),
+        (&"ok".into(), &"flux-side".into())
+    );
+    assert!(close(number(row, "ratio_to_exact"), 1.0, 0.05), "{row}");
+    assert!(row["warning"].is_null() && row["scattering_rate_zr"].is_null());
+    let row = &deuteride["results"][1];
+    assert!(close(number(row, "energy_ratio"), 1.4, 0.05), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("zero-point energy"), "{warning}");
+
+    let hydride = run("sh", "[2105.166832]", Some("1781.011519"));
+    let row = &hydride["results"][0];
+    assert_eq!(row["refusal"]["kind"], "imaginary-time");
+    assert!(number(row, "exact_rate_zr") > 0.0);
+}
+
+/// `exact.time` counts from the frequency of the bound state, whose default is `10 / omega`.
+#[test]
+fn the_time_of_the_exact_rate_also_belongs_to_a_bond() {
+    let bond = include_str!("../examples/config/any-coupling-predissociation.toml")
+        .replace("[0.000455634, 0.001822534]", "[0.000455634]");
+    let (depth, steepness, quadratic) = (0.0395262083_f64, 1.5346139116_f64, -0.6524664529_f64);
+    let omega = (depth * (steepness.powi(2) - 2.0 * quadratic) / 3453.902093).sqrt();
+    let rate = |name: &str, end: &str| {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("any-coupling-{name}.toml"));
+        std::fs::write(&path, format!("{bond}{end}")).expect("write the configuration");
+        let report = report(&any_coupling(&path, &[]));
+        assert!(report["results"][0]["projected_rate_zr"].is_null());
+        number(&report["results"][0], "flux_side_rate_zr")
+    };
+    let default = rate("bond", "");
+    let same = rate(
+        "bond-same",
+        &format!("\n[exact]\ntime = {}\n", 10.0 / omega),
+    );
+    assert!(close(same / default, 1.0, 1e-6), "{same:e} {default:e}");
+    let later = rate(
+        "bond-later",
+        &format!("\n[exact]\ntime = {}\n", 12.0 / omega),
+    );
+    assert!(
+        later != default && close(later / default, 1.0, 0.05),
+        "{later:e} {default:e}"
+    );
+}
+
+#[test]
+fn a_model_without_an_exact_rate_takes_no_time_for_it() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 1.0"),
+        ("[output]", "[exact]\ntime = 8.0\n[output]"),
+    ];
+    let output = any_coupling(&well("biased-time", &change), &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(errors.contains("no exact rate"), "{errors}");
 }

@@ -16653,8 +16653,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "certify_mpfr")]
-    #[test]
-    fn coupled_well_returns_a_fixed_orbit_determinant_certificate() {
+    fn certified_coupled_well(temperature: f64) -> Result<ColdHill, SiError> {
         let mut pes = CoupledWell::new(1.0);
         let masses = coupled_masses();
         let x_ts = [0.0, 0.0];
@@ -16666,125 +16665,92 @@ pub(crate) mod tests {
             molecule: false,
             periodic: false,
         };
-        let beta = 1.0 / (spectral::KB_DEFAULT * 450.0);
-        let hill = cold_ln_kappa_hill(
+        let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
+        cold_ln_kappa_hill(
             &mut pes,
             &system,
             beta,
             ColdOptions::default(),
             HillHessian::lobatto(1.2, 1.0e-6).expect("ellipse"),
         )
-        .expect("finite determinant");
+    }
+
+    /// The interval must be far narrower than the bars of the rate, and the
+    /// propagated determinant must agree with it to its own rounding. Returns
+    /// the certified value.
+    #[cfg(feature = "certify_mpfr")]
+    fn routes_agree(temperature: f64, hill: &ColdHill) -> f64 {
         let certificate = hill
             .determinant_certificate
             .as_ref()
             .expect("typed determinant certificate");
-        let precision = 420;
-        let reference = rug::Float::with_val(
-            precision,
-            rug::Float::parse("-3.15856741838738785104842122555060906354")
-                .expect("independent reference"),
-        );
-        let midpoint = rug::Float::with_val(precision, &certificate.midpoint);
-        let radius = rug::Float::with_val(precision, &certificate.radius);
-        let lower = rug::Float::with_val(precision, &midpoint - &radius);
-        let upper = rug::Float::with_val(precision, &midpoint + &radius);
+        let radius = certificate.radius.to_f64_round(rug::float::Round::Up);
+        let gap = (certificate.value - hill.rate.log_det).abs();
         eprintln!(
-            "retained finite determinant {:.16e} radius {:.6e} degree {} precision {} bits",
+            "{temperature} K: certified {:.16e} radius {radius:.3e} gap {gap:.3e} degree {} precision {} bits",
             certificate.value,
-            certificate.radius.to_f64_round(rug::float::Round::Up),
             certificate.assumptions.chebyshev_degree,
             certificate.assumptions.mpfr_precision_bits,
         );
-        let radius_f64 = certificate.radius.to_f64_round(rug::float::Round::Up);
-        let historical = hill.rate.log_det;
-        eprintln!(
-            "historical log_det {historical:.16e} projection gap {:.6e}",
-            (certificate.value - historical).abs()
-        );
-        assert!(certificate.radius.is_finite() && certificate.radius > 0);
+        assert!(radius < 1.0e-15, "{temperature} K: radius {radius:.3e}");
         assert!(
-            lower <= reference && reference <= upper,
-            "reference {reference} is outside [{lower}, {upper}]"
+            gap < 1.0e-10,
+            "{temperature} K: the routes differ by {gap:.3e}"
         );
-        let historical_mp = rug::Float::with_val(precision, historical);
-        assert!(
-            lower <= historical_mp && historical_mp <= upper,
-            "historical log_det {historical_mp} is outside [{lower}, {upper}]"
-        );
-        // This tree's retained grids enclose the reference in a ball wider
-        // than the 1e-6 reprint. The measured radius is recorded here.
-        assert!(
-            radius_f64 <= 1.0e-4,
-            "determinant radius {radius_f64:.6e} exceeded 1e-4"
-        );
-        assert!(certificate.assumptions.given_orbit_binary_inputs);
-        assert!(certificate.assumptions.excludes_orbit_error);
-        assert!(certificate.assumptions.excludes_continuum_truncation);
-        assert!(certificate.assumptions.treats_f64_beta_as_exact);
-        assert!(certificate.assumptions.treats_f64_masses_as_exact);
-        assert!(certificate.assumptions.treats_f64_basis_as_exact);
-        assert!(certificate.assumptions.treats_f64_zero_modes_as_exact);
-        assert!(certificate.assumptions.treats_f64_matching_data_as_exact);
-        assert!(
-            certificate
-                .assumptions
-                .treats_f64_surface_parameters_as_exact
-        );
-        assert!(
-            certificate
-                .assumptions
-                .excludes_error_beyond_first_order_zero_mode_formula
-        );
-        assert!(certificate.assumptions.panel_levels_selected_by_estimate);
+        certificate.value
     }
 
     #[cfg(feature = "certify_mpfr")]
     #[test]
-    fn coupled_well_low_temperature_lobatto_refusals_are_typed() {
-        let refusal = |temperature: f64| {
-            let mut pes = CoupledWell::new(1.0);
-            let masses = coupled_masses();
-            let x_ts = [0.0, 0.0];
-            let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
-            let system = ColdSystem {
-                masses: &masses,
-                x_ts: &x_ts,
-                e_ts,
-                molecule: false,
-                periodic: false,
-            };
-            let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
-            cold_ln_kappa_hill(
-                &mut pes,
-                &system,
-                beta,
-                ColdOptions::default(),
-                HillHessian::lobatto(1.2, 1.0e-6).expect("ellipse"),
-            )
-            .expect_err("the low-temperature interval proof must refuse")
-        };
-        match refusal(50.0) {
+    fn coupled_well_returns_a_fixed_orbit_determinant_certificate() {
+        // scripts/coupled_well_determinant_mpmath.py integrates the orbit and
+        // its variational equations. The certificate leaves out the error of
+        // the orbit and the steps to the continuum, so their bars are allowed.
+        for (temperature, reference) in [
+            (450.0, -3.158_590_209_377_392_6),
+            (300.0, -9.030_080_481_955_644),
+        ] {
+            let hill = certified_coupled_well(temperature).expect("finite determinant");
+            let value = routes_agree(temperature, &hill);
+            let allowed = hill.rate.orbit_bar + hill.rate.det_bar;
+            assert!(
+                (value - reference).abs() < allowed,
+                "{temperature} K: {value} against {reference}, allowed {allowed:.3e}"
+            );
+            let assumptions = &hill
+                .determinant_certificate
+                .as_ref()
+                .expect("certificate")
+                .assumptions;
+            assert!(assumptions.given_orbit_binary_inputs);
+            assert!(assumptions.excludes_orbit_error);
+            assert!(assumptions.excludes_continuum_truncation);
+            assert!(assumptions.treats_f64_beta_as_exact);
+            assert!(assumptions.treats_f64_masses_as_exact);
+            assert!(assumptions.treats_f64_basis_as_exact);
+            assert!(assumptions.treats_f64_zero_modes_as_exact);
+            assert!(assumptions.treats_f64_matching_data_as_exact);
+            assert!(assumptions.treats_f64_surface_parameters_as_exact);
+            assert!(assumptions.excludes_error_beyond_first_order_zero_mode_formula);
+            assert!(assumptions.panel_levels_selected_by_estimate);
+        }
+    }
+
+    /// 250 time steps on the finest level. The intervals widen on every one of
+    /// them, and a precision that leaves this out refuses the orbit.
+    #[cfg(feature = "certify_mpfr")]
+    #[test]
+    fn coupled_well_certifies_the_determinant_of_a_cold_orbit() {
+        let hill = certified_coupled_well(100.0).expect("finite determinant");
+        routes_agree(100.0, &hill);
+    }
+
+    #[cfg(feature = "certify_mpfr")]
+    #[test]
+    fn coupled_well_refuses_an_overflowing_chebyshev_remainder() {
+        match certified_coupled_well(50.0).expect_err("the remainder overflows") {
             SiError::Uncertified(Uncertified::Overflow(CertifiedQuantity::ChebyshevRemainder)) => {}
             other => panic!("expected the 50 K Chebyshev remainder overflow, got {other}"),
-        }
-        match refusal(100.0) {
-            SiError::Uncertified(
-                reason @ Uncertified::Sector {
-                    fault:
-                        MpfrSectorError::Indeterminate(
-                            "the verified midpoint QR has no positive Gram determinant",
-                        ),
-                    degree: 2340,
-                    precision: 408,
-                    ..
-                },
-            ) => {
-                let text = reason.to_string();
-                assert!(text.contains("sampled mass-weighted HVP radius"), "{text}");
-                assert!(text.contains("required eta"), "{text}");
-            }
-            other => panic!("expected the 100 K Gram refusal at degree 2340, got {other}"),
         }
     }
 

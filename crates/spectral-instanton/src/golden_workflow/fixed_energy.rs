@@ -6,12 +6,15 @@ use std::time::Instant;
 use rgsafemath_core::{exp_certified, ln_certified};
 use serde::Serialize;
 
-use super::{better, instanton_options, long_panels, Model, ELEMENTS, FINE_ENOUGH, KCAL_MOL};
+use super::{
+    better, instanton_options, long_panels, ChannelRecord, Lines, ThermalPaths, ELEMENTS,
+    FINE_ENOUGH, KCAL_MOL,
+};
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::laplace_inversion::{inverse_laplace_at, AtEnergy, ThermalLog};
 use crate::nonadiabatic_lobatto::{LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck};
-use crate::spin_boson::{SpinBoson, APPROXIMATE_RETURN};
+use crate::spin_boson::{log_vibrational_partition, SpinBoson, APPROXIMATE_RETURN};
 use crate::units::KB_HARTREE;
 use crate::workflow::{optional, refusal_kind, Refusal};
 
@@ -55,22 +58,25 @@ pub struct EnergyRecord {
     pub hessians: usize,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
+    /// The crossing points of a molecule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels: Option<Vec<ChannelRecord>>,
     pub wall_seconds: f64,
 }
 
 /// Why a row has no result, with the kind of the report.
-struct NoResult {
+pub(super) struct NoResult {
     kind: &'static str,
     reason: String,
 }
 
 impl NoResult {
-    fn new(kind: &'static str, reason: impl Into<String>) -> Self {
+    pub fn new(kind: &'static str, reason: impl Into<String>) -> Self {
         let reason = reason.into();
         Self { kind, reason }
     }
 
-    fn refusal(&self) -> Refusal {
+    pub fn refusal(&self) -> Refusal {
         Refusal {
             kind: self.kind.to_string(),
             reason: self.reason.clone(),
@@ -85,156 +91,222 @@ impl From<SiError> for NoResult {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Cost {
-    paths: usize,
-    gradients: usize,
-    hessians: usize,
+pub(super) struct Cost {
+    pub paths: usize,
+    pub gradients: usize,
+    pub hessians: usize,
 }
 
 /// `N(E) / (2 pi hbar)`, and the thermal path at its stationary temperature.
-struct Flux {
-    at: AtEnergy,
-    path: LobattoGoldenRate,
+pub(super) struct Flux {
+    pub at: AtEnergy,
+    pub path: LobattoGoldenRate,
 }
 
 /// Density of states of the reactant.
-struct Density {
-    log: f64,
-    error: f64,
-    next_order: Option<f64>,
+pub(super) struct Density {
+    pub log: f64,
+    pub error: f64,
+    pub next_order: Option<f64>,
 }
 
-impl SpinBoson {
-    /// The smooth density of states of the reactant at `energy` above its lowest level.
-    fn density(&self, energy: f64) -> Result<AtEnergy, SiError> {
-        let start = self.modes() as f64 / energy;
-        inverse_laplace_at(energy, start, &mut |beta| {
-            Ok(ThermalLog {
-                log: self.log_reactant_partition(beta),
-                error: 0.0,
+/// The smooth density of states of harmonic vibrations at `energy` above their lowest level.
+pub(super) fn vibrational_density(omega: &[f64], energy: f64) -> Result<AtEnergy, SiError> {
+    let start = omega.len() as f64 / energy;
+    inverse_laplace_at(energy, start, &mut |beta| {
+        Ok(ThermalLog {
+            log: log_vibrational_partition(omega, beta),
+            error: 0.0,
+        })
+    })
+}
+
+/// Refusal of an energy that a bound reactant does not have.
+pub(super) fn require_bound_energy(energy: f64) -> Result<(), NoResult> {
+    if energy > 0.0 {
+        return Ok(());
+    }
+    Err(NoResult::new(
+        "no-rate",
+        "the reactant has no state at this energy: it has to be above the lowest vibrational level",
+    ))
+}
+
+/// A model of one crossing with rates at a fixed energy.
+pub(super) trait FixedEnergy: ThermalPaths {
+    /// Whether the method holds at this energy.
+    fn require_energy(&self, energy: f64) -> Result<(), NoResult>;
+
+    /// Density of states of the reactant, where there is a bound one.
+    fn reactant_density(&self, energy: f64) -> Result<Option<Density>, SiError>;
+
+    /// `energy` on the scale of the surfaces.
+    fn surface_energy(&self, energy: f64) -> f64;
+
+    /// Start of the search for the stationary `beta`.
+    fn start(&self, energy: f64) -> Result<f64, SiError>;
+
+    /// Share of the correlation function that comes back at `beta`, or the refusal of one
+    /// that does not decay.
+    fn correlation_return(&self, beta: f64) -> (Option<f64>, Result<(), NoResult>);
+
+    /// Logarithm of the exact `N(E)`.
+    fn exact(&self, energy: f64, coupling: f64) -> Result<f64, NoResult>;
+}
+
+impl FixedEnergy for SpinBoson {
+    fn require_energy(&self, energy: f64) -> Result<(), NoResult> {
+        require_bound_energy(energy)
+    }
+
+    fn reactant_density(&self, energy: f64) -> Result<Option<Density>, SiError> {
+        vibrational_density(self.frequencies(), energy).map(|found| {
+            Some(Density {
+                log: found.log,
+                error: found.error,
+                next_order: Some(found.next_order),
             })
         })
     }
+
+    fn surface_energy(&self, energy: f64) -> f64 {
+        energy + self.zero_point_energy()
+    }
+
+    /// The bath of the reactant alone is colder when it also has to reach the barrier.
+    fn start(&self, energy: f64) -> Result<f64, SiError> {
+        Ok(vibrational_density(self.frequencies(), energy)?.beta)
+    }
+
+    fn correlation_return(&self, beta: f64) -> (Option<f64>, Result<(), NoResult>) {
+        let no_rate = |error: SiError| NoResult::new("no-rate", error.to_string());
+        (
+            SpinBoson::correlation_return(self, beta).ok(),
+            self.require_rate(beta).map(|_| ()).map_err(no_rate),
+        )
+    }
+
+    fn exact(&self, _energy: f64, _coupling: f64) -> Result<f64, NoResult> {
+        Err(NoResult::new(
+            "no-exact-result",
+            "a finite bath has separate levels, so its exact rate at one energy is no smooth function",
+        ))
+    }
 }
 
-impl Model {
-    /// What the energies of the configuration count from.
-    pub(super) fn energy_reference(&self) -> &'static str {
-        match self {
-            Self::SpinBoson(_) => "lowest vibrational level of the reactant",
-            Self::CrossedLines { .. } => "crossing of the two lines",
-        }
-    }
-
-    /// Whether the method holds at this energy.
+impl FixedEnergy for Lines {
     fn require_energy(&self, energy: f64) -> Result<(), NoResult> {
-        match self {
-            Self::SpinBoson(_) if energy <= 0.0 => Err(NoResult::new(
-                "no-rate",
-                "the reactant has no state at this energy: it has to be above the lowest vibrational level",
-            )),
-            Self::CrossedLines { .. } if energy > 0.0 => Err(NoResult::new(
-                "above-crossing",
-                "above the crossing two paths in real time interfere, and one instanton does not contain this",
-            )),
-            _ => Ok(()),
+        if energy <= 0.0 {
+            return Ok(());
         }
+        Err(NoResult::new(
+            "above-crossing",
+            "above the crossing two paths in real time interfere, and one instanton does not contain this",
+        ))
     }
 
-    /// Density of states of the reactant, where there is a bound one.
-    fn reactant_density(&self, energy: f64) -> Result<Option<Density>, SiError> {
-        match self {
-            Self::SpinBoson(model) => model.density(energy).map(|found| {
-                Some(Density {
-                    log: found.log,
-                    error: found.error,
-                    next_order: Some(found.next_order),
-                })
-            }),
-            // The levels of a vibration are one quantum apart.
-            Self::CrossedLines { attempt, .. } => Ok(attempt.map(|quantum| Density {
-                log: -ln_certified(quantum),
-                error: 0.0,
-                next_order: None,
-            })),
-        }
+    /// The levels of a vibration are one quantum apart.
+    fn reactant_density(&self, _energy: f64) -> Result<Option<Density>, SiError> {
+        Ok(self.attempt.map(|quantum| Density {
+            log: -ln_certified(quantum),
+            error: 0.0,
+            next_order: None,
+        }))
     }
 
-    /// `energy` on the scale of the surfaces.
     fn surface_energy(&self, energy: f64) -> f64 {
-        match self {
-            Self::SpinBoson(model) => energy + model.zero_point_energy(),
-            Self::CrossedLines { .. } => energy,
-        }
+        energy
     }
 
     fn start(&self, energy: f64) -> Result<f64, SiError> {
-        match self {
-            // The bath of the reactant alone is colder when it also has to reach the barrier.
-            Self::SpinBoson(model) => Ok(model.density(energy)?.beta),
-            Self::CrossedLines { lines, .. } => Ok(lines.leading_beta(energy)),
-        }
+        Ok(self.lines.leading_beta(energy))
     }
 
-    /// `N(E)` from paths on a mesh that is the same at all temperatures, since a mesh that
-    /// changes would leave a step in `ln(k Z)`. The first mesh with an error below
-    /// [`FINE_ENOUGH`] counts, or else the one with the smallest error.
-    fn flux(&self, energy: f64, coupling: f64, cost: &mut Cost) -> Result<Flux, SiError> {
-        let mut beta = self.start(energy)?;
-        let mut tau = self.seed(beta).tau;
-        let mut best: Option<Result<Flux, SiError>> = None;
-        for elements in ELEMENTS {
-            let options = LobattoGoldenOptions {
-                reactant_check: ReactantCheck::NoReactant,
-                ..instanton_options(self, elements, long_panels(tau, beta))
-            };
-            let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
-                let found = self.path(beta, coupling, &options)?;
-                cost.paths += 1;
-                cost.gradients += found.calls.gradients;
-                cost.hessians += found.calls.hessians;
-                Ok(found)
-            };
-            let found = inverse_laplace_at(self.surface_energy(energy), beta, &mut |beta| {
-                let found = path(beta)?;
-                Ok(ThermalLog {
-                    log: found.log_rate,
-                    error: found.error.total().unwrap_or(f64::INFINITY),
-                })
-            })
-            .and_then(|at| {
-                Ok(Flux {
-                    at,
-                    path: path(at.beta)?,
-                })
-            });
-            if let Ok(flux) = &found {
-                if flux.at.error <= FINE_ENOUGH {
-                    return found;
-                }
-                (beta, tau) = (flux.at.beta, flux.path.orbit.tau());
-            }
-            if better(&best, &found, |flux| flux.at.error) {
-                best = Some(found);
-            }
-        }
-        best.unwrap_or_else(|| Err(SiError::value("the instanton path has no elements")))
+    fn correlation_return(&self, _beta: f64) -> (Option<f64>, Result<(), NoResult>) {
+        (None, Ok(()))
     }
 
     fn exact(&self, energy: f64, coupling: f64) -> Result<f64, NoResult> {
-        match self {
-            Self::SpinBoson(_) => Err(NoResult::new(
-                "no-exact-result",
-                "a finite bath has separate levels, so its exact rate at one energy is no smooth function",
-            )),
-            Self::CrossedLines { lines, .. } => {
-                Ok(lines.log_exact_probability(energy, coupling)?.log)
-            }
-        }
+        Ok(self.lines.log_exact_probability(energy, coupling)?.log)
     }
 }
 
-pub(super) fn row(model: &Model, energy_kcal_mol: f64, coupling: f64) -> EnergyRecord {
+/// Error over that of the coarser mesh from which on a finer mesh does not help.
+const HELPFUL: f64 = 0.7;
+
+/// `N(E)` at an energy on the scale of the surfaces, from paths on a mesh that is the same at
+/// all temperatures, since a mesh that changes would leave a step in `ln(k Z)`. The first mesh
+/// with an error below [`FINE_ENOUGH`] counts, or else the one with the smallest error. A mesh
+/// that hardly makes the error smaller is the last one, because the error is then that of the
+/// interpolation in the temperature.
+pub(super) fn flux(
+    model: &(impl ThermalPaths + ?Sized),
+    surface_energy: f64,
+    start: f64,
+    coupling: f64,
+    cost: &mut Cost,
+) -> Result<Flux, SiError> {
+    let mut beta = start;
+    let mut tau = model.start_tau(beta);
+    let mut best: Option<Result<Flux, SiError>> = None;
+    for elements in ELEMENTS {
+        let options = LobattoGoldenOptions {
+            reactant_check: ReactantCheck::NoReactant,
+            ..instanton_options(model.options(beta), elements, long_panels(tau, beta))
+        };
+        let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
+            let found = model.path(beta, coupling, &options)?;
+            cost.paths += 1;
+            cost.gradients += found.calls.gradients;
+            cost.hessians += found.calls.hessians;
+            Ok(found)
+        };
+        let found = inverse_laplace_at(surface_energy, beta, &mut |beta| {
+            let found = path(beta)?;
+            Ok(ThermalLog {
+                log: model.log_internal_flux(&found, beta),
+                error: found.error.total().unwrap_or(f64::INFINITY),
+            })
+        })
+        .and_then(|at| {
+            Ok(Flux {
+                at,
+                path: path(at.beta)?,
+            })
+        });
+        if let Ok(flux) = &found {
+            let error = flux.at.error;
+            if error <= FINE_ENOUGH {
+                return found;
+            }
+            let before = best.as_ref().and_then(|best| best.as_ref().ok());
+            if before.is_some_and(|before| error > HELPFUL * before.at.error) {
+                return if better(&best, &found, |flux| flux.at.error) {
+                    found
+                } else {
+                    best.unwrap_or(found)
+                };
+            }
+            (beta, tau) = (flux.at.beta, flux.path.orbit.tau());
+        }
+        if better(&best, &found, |flux| flux.at.error) {
+            best = Some(found);
+        }
+    }
+    best.unwrap_or_else(|| Err(SiError::value("the instanton path has no elements")))
+}
+
+/// `ln k` in inverse seconds from `ln N` and the density of states: `k = N / (2 pi hbar rho)`.
+pub(super) fn log_rate(log_probability: f64, density: &Density) -> f64 {
+    log_probability - ln_certified(2.0 * PI) - density.log - ln_certified(AU_TIME_S)
+}
+
+/// Whether the next order of steepest descent is small.
+pub(super) fn descends(next_order: Option<f64>) -> bool {
+    next_order.is_none_or(|next| next.abs() < APPROXIMATE_DESCENT)
+}
+
+pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) -> EnergyRecord {
     let started = Instant::now();
     let energy = energy_kcal_mol * KCAL_MOL;
     let mut cost = Cost::default();
@@ -242,13 +314,17 @@ pub(super) fn row(model: &Model, energy_kcal_mol: f64, coupling: f64) -> EnergyR
     let mut solve = || -> Result<(Flux, Option<Density>), NoResult> {
         model.require_energy(energy)?;
         let density = model.reactant_density(energy)?;
-        let flux = model.flux(energy, coupling, &mut cost)?;
-        if let Model::SpinBoson(bath) = model {
-            returned = bath.correlation_return(flux.at.beta).ok();
-            if let Err(error) = bath.require_rate(flux.at.beta) {
-                return Err(NoResult::new("no-rate", error.to_string()));
-            }
-        }
+        let start = model.start(energy)?;
+        let flux = flux(
+            model,
+            model.surface_energy(energy),
+            start,
+            coupling,
+            &mut cost,
+        )?;
+        let (share, has_rate) = model.correlation_return(flux.at.beta);
+        returned = share;
+        has_rate?;
         Ok((flux, density))
     };
     let solved = solve();
@@ -258,13 +334,9 @@ pub(super) fn row(model: &Model, energy_kcal_mol: f64, coupling: f64) -> EnergyR
     let density = found.and_then(|(_, density)| density.as_ref());
     let exact_density = model.reactant_density(energy).ok().flatten();
 
-    let log_circle = ln_certified(2.0 * PI);
-    // k = N / (2 pi hbar rho).
-    let rate = |log_probability: f64, density: &Density| {
-        exp_certified(log_probability - log_circle - density.log - ln_certified(AU_TIME_S))
-    };
-    let log_probability = flux.map(|flux| flux.at.log + log_circle);
-    let descent = |next: Option<f64>| next.is_none_or(|next| next.abs() < APPROXIMATE_DESCENT);
+    let rate =
+        |log_probability: f64, density: &Density| exp_certified(log_rate(log_probability, density));
+    let log_probability = flux.map(|flux| flux.at.log + ln_certified(2.0 * PI));
     let next_order = flux.map(|flux| flux.at.next_order);
     let reactant_next_order = density.and_then(|density| density.next_order);
     let damped = returned.is_none_or(|share| share < APPROXIMATE_RETURN);
@@ -272,7 +344,7 @@ pub(super) fn row(model: &Model, energy_kcal_mol: f64, coupling: f64) -> EnergyR
         energy_kcal_mol,
         status: match found {
             None => "refused",
-            Some(_) if damped && descent(next_order) && descent(reactant_next_order) => "ok",
+            Some(_) if damped && descends(next_order) && descends(reactant_next_order) => "ok",
             Some(_) => "approximate",
         },
         cumulative_probability: log_probability.map(exp_certified),
@@ -301,6 +373,7 @@ pub(super) fn row(model: &Model, energy_kcal_mol: f64, coupling: f64) -> EnergyR
         hessians: cost.hessians,
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
+        channels: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
 }
@@ -368,9 +441,8 @@ mod tests {
     fn the_bath_follows_its_exact_thermal_rate() {
         let coupling = 5e-5;
         let bath = SpinBoson::debye(12, 40.0 * KCAL_MOL, 2.278e-3, 10.0 * KCAL_MOL).unwrap();
-        let model = Model::SpinBoson(bath.clone());
         for (energy, largest) in [(3.0, 0.01), (10.0, 0.02), (25.0, 0.03)] {
-            let row = row(&model, energy, coupling);
+            let row = row(&bath, energy, coupling);
             assert_eq!(row.status, "ok", "{row:?}");
             let start = 1.0 / (KB_HARTREE * row.stationary_temperature_k.unwrap());
             let exact = inverse_laplace_at(energy * KCAL_MOL, start, &mut |beta| {

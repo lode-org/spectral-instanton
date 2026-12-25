@@ -265,7 +265,7 @@ fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
             "modes = 12",
             "modes = 12\nstrong_coupling = true",
         ),
-        ("unknown-model", "spin-boson", "molecule"),
+        ("unknown-model", "spin-boson", "crystal"),
         ("no-modes", "modes = 12", "modes = 0"),
         ("no-coupling", "coupling_cm1 = 10.0", "coupling_cm1 = 0.0"),
         ("negative-energy", "= 40.0", "= -40.0"),
@@ -434,4 +434,190 @@ fn the_help_says_that_the_command_is_for_weak_coupling_only() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("weak coupling only"), "{text}");
     assert!(text.contains("do not hold at strong coupling"), "{text}");
+}
+
+const MOLECULE: &str = include_str!("../examples/config/golden-rule-molecule.toml");
+const LIGHT: &str = "1.00782503, 1.00782503, 1.00782503";
+const MIXED: &str = "1.00782503, 2.01410178, 2.01410178";
+
+/// The shipped molecule with some of its lines replaced. It still finds its files.
+fn molecule(name: &str, changes: &[(&str, &str)]) -> PathBuf {
+    let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");
+    let changes: Vec<_> = changes
+        .iter()
+        .copied()
+        .chain([("../../testdata/", files)])
+        .collect();
+    changed(MOLECULE, &format!("molecule-{name}"), &changes)
+}
+
+fn assert_close(what: &str, value: f64, expected: f64, largest: f64) {
+    let gap = (value / expected - 1.0).abs();
+    assert!(gap < largest, "{what}: {value:e} and {expected:e}");
+}
+
+#[test]
+fn the_shipped_molecule_has_the_rate_of_three_equal_crossings() {
+    let config =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/config/golden-rule-molecule.toml");
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    assert_eq!(report["modes"], 6);
+    let molecule = &report["molecule"];
+    assert_close(
+        "height",
+        number(molecule, "crossing_height_kcal_mol"),
+        0.5 * 0.3 * 0.36 * 0.36 * 627.509_474,
+        1e-8,
+    );
+    assert_eq!(number(molecule, "crossing_gap_kcal_mol"), 0.0);
+    let frequencies = molecule["reactant_frequencies_cm1"].as_array().unwrap();
+    assert_eq!(frequencies.len(), 6);
+
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["exact_refusal"]["kind"], "no-exact-result");
+    let channels = row["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0]["equivalent_crossings"], 3);
+    assert_close(
+        "rate",
+        number(&channels[0], "rate_per_s"),
+        number(row, "rate_per_s"),
+        1e-12,
+    );
+    assert_close(
+        "ratio",
+        number(row, "rate_per_s") / number(row, "classical_rate_per_s"),
+        number(row, "ratio_to_classical"),
+        1e-12,
+    );
+}
+
+/// The classical limit counts the crossings, the rigid motions and the vibrations of both
+/// theories in the same way.
+#[test]
+fn a_hot_molecule_has_the_classical_rate() {
+    let mut last = f64::INFINITY;
+    for (name, temperature, largest) in [
+        ("hot", "[2000.0]", 0.2),
+        ("hotter", "[8000.0]", 0.01),
+        ("hottest", "[32000.0]", 0.002),
+    ] {
+        let config = molecule(name, &[("[600.0]", temperature), (LIGHT, MIXED)]);
+        let row = &report(&golden_rule(&config, &[]))["results"][0];
+        let above = (number(row, "ratio_to_classical") - 1.0).abs();
+        assert!(above < largest && above < last, "{row}");
+        last = above;
+    }
+}
+
+#[test]
+fn isotopes_split_the_crossings_and_the_rate_is_their_sum() {
+    let config = molecule("mixed", &[(LIGHT, MIXED)]);
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let row = &report(&output)["results"][0];
+    let channels = row["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 2);
+    let mut sum = 0.0;
+    for channel in channels {
+        let leaves = channel["masses_amu"][1].as_f64().unwrap();
+        let count = if leaves < 1.5 { 1 } else { 2 };
+        assert_eq!(channel["equivalent_crossings"], count, "{channel}");
+        sum += number(channel, "rate_per_s");
+    }
+    assert_close("sum", sum, number(row, "rate_per_s"), 1e-12);
+    // Two paths have no action together.
+    assert!(row["action"].is_null() && row["product_time_fraction"].is_null());
+
+    let light = &report(&golden_rule(&molecule("light", &[]), &[]))["results"][0];
+    let per_path =
+        |channel: &Value| number(channel, "rate_per_s") / number(channel, "equivalent_crossings");
+    let of_light = per_path(&light["channels"][0]);
+    let deuterium = channels
+        .iter()
+        .find(|channel| channel["equivalent_crossings"] == 2)
+        .unwrap();
+    assert!(per_path(deuterium) < 0.5 * of_light);
+
+    let output = golden_rule(&config, &["--format", "csv"]);
+    let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+    let header = reader.headers().unwrap().clone();
+    let cells = reader.records().next().unwrap().unwrap();
+    let place = header.iter().position(|item| item == "rate_per_s").unwrap();
+    assert_close("csv", cells[place].parse().unwrap(), sum, 1e-9);
+}
+
+#[test]
+fn a_molecule_has_a_rate_at_a_fixed_energy() {
+    let change = [
+        ("temperatures = [600.0]", "energies_kcal_mol = [8.0, -1.0]"),
+        (LIGHT, MIXED),
+    ];
+    let output = golden_rule(&molecule("energy-of-molecule", &change), &[]);
+    let report = report(&output);
+    assert_eq!(
+        report["energy_reference"],
+        "lowest vibrational level of the reactant"
+    );
+    let row = &report["results"][0];
+    assert_ne!(row["status"], "refused", "{row}");
+    assert!(number(row, "ln_error") < 5e-3, "{row}");
+    let channels = row["channels"].as_array().unwrap();
+    let sum: f64 = channels.iter().map(|one| number(one, "rate_per_s")).sum();
+    assert_close("sum", sum, number(row, "rate_per_s"), 1e-12);
+    // h in kcal/mol s.
+    let from_probability = number(row, "cumulative_probability")
+        / (number(row, "reactant_states_per_kcal_mol") * 6.626_070_15e-34 * 1.439_326_2e20);
+    assert_close("k(E)", number(row, "rate_per_s"), from_probability, 1e-6);
+    assert_eq!(report["results"][1]["refusal"]["kind"], "no-rate");
+}
+
+#[test]
+fn the_height_of_the_crossing_can_come_from_another_method() {
+    let height = "kind = \"quadratic\"\ncrossing_height_kcal_mol = 9.0";
+    let config = molecule("height", &[("kind = \"quadratic\"", height)]);
+    let report = report(&golden_rule(&config, &[]));
+    let used = number(&report["molecule"], "crossing_height_kcal_mol");
+    assert_close("height", used, 9.0, 1e-9);
+}
+
+#[test]
+fn a_molecule_that_cannot_be_used_exits_two() {
+    let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");
+    let short = Path::new(env!("CARGO_TARGET_TMPDIR")).join("golden-rule-short.json");
+    let text = std::fs::read_to_string(format!("{files}model_pyramid_product.json")).unwrap();
+    std::fs::write(&short, text.replace("\"N\", ", "")).unwrap();
+    let other = Path::new(env!("CARGO_TARGET_TMPDIR")).join("golden-rule-other.json");
+    std::fs::write(&other, text.replace("\"N\"", "\"P\"")).unwrap();
+    let product = "../../testdata/model_pyramid_product.json";
+    for (name, old, new) in [
+        ("few-masses", LIGHT, "1.00782503, 1.00782503"),
+        ("no-mass-of-an-atom", LIGHT, "0.0, 1.00782503, 1.00782503"),
+        ("no-file", "pyramid_product", "pyramid_nothing"),
+        ("no-minimum", "pyramid_minimum", "pyramid_reactant"),
+        ("other-place", "pyramid_product", "pyramid_minimum"),
+        ("short-lists", product, short.to_str().unwrap()),
+        ("other-atoms", product, other.to_str().unwrap()),
+        ("no-molecule-coupling", "= 10.0", "= 0.0"),
+        ("unknown-surface", "\"quadratic\"", "\"cubic\""),
+    ] {
+        let output = golden_rule(&molecule(name, &[(old, new)]), &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(!output.stderr.is_empty(), "{name}");
+    }
+}
+
+/// Without an engine the shipped files still have to be complete.
+#[test]
+fn the_methoxy_examples_differ_in_their_masses_only() {
+    let [light, mixed] = [
+        include_str!("../examples/config/golden-rule-ch3o.toml"),
+        include_str!("../examples/config/golden-rule-chd2o.toml"),
+    ];
+    assert_ne!(light, mixed);
+    assert_eq!(light.replace(LIGHT, MIXED), mixed);
 }

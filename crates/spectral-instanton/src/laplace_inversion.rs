@@ -26,8 +26,8 @@ const INTERVALS: usize = 8;
 /// Part of the interval in which the minimum has to be.
 const CENTRE: f64 = 0.6;
 /// Largest change of `ln beta` from one interval to the next.
-const LARGEST_MOVE: f64 = 1.0;
-const MAX_MOVES: usize = 20;
+const LARGEST_MOVE: f64 = 0.5;
+const MAX_MOVES: usize = 10;
 const BISECTIONS: usize = 60;
 
 /// `ln F` at one temperature.
@@ -194,6 +194,7 @@ pub fn inverse_laplace_at(
         }
     };
     let mut centre = ln_certified(start);
+    let mut last: Option<f64> = None;
     for _ in 0..MAX_MOVES {
         let mut found = [ThermalLog {
             log: 0.0,
@@ -203,11 +204,21 @@ pub fn inverse_laplace_at(
             let values: Vec<f64> = found.iter().step_by(every).map(|one| one.log).collect();
             Interpolant::new(centre, energy, &values)
         };
-        for j in [0, INTERVALS / 2, INTERVALS] {
-            found[j] = sample(centre, j)?;
+        let ends = [0, INTERVALS / 2, INTERVALS]
+            .into_iter()
+            .try_for_each(|j| sample(centre, j).map(|one| found[j] = one));
+        match (ends, last) {
+            (Ok(()), _) => {}
+            // `F` need not have a value everywhere, and the step may have been too long.
+            (Err(_), Some(last)) if (centre - last).abs() > HALF_WIDTH => {
+                centre = 0.5 * (last + centre);
+                continue;
+            }
+            (Err(error), _) => return Err(error),
         }
         let first = interpolant(&found, INTERVALS / 2);
         if first.minimum(CENTRE).is_none() {
+            last = Some(centre);
             centre = first.next_centre();
             continue;
         }
@@ -231,7 +242,7 @@ pub fn inverse_laplace_at(
         });
     }
     Err(SiError::runtime(format!(
-        "no stationary temperature after {MAX_MOVES} intervals, the last one at beta = {:.6e}; the energy may be below the lowest level",
+        "no stationary temperature after {MAX_MOVES} intervals, the last one at beta = {:.6e}; the energy may be at or below the lowest level of a state",
         exp_certified(centre)
     )))
 }
@@ -293,6 +304,25 @@ mod tests {
         assert!((got.next_order * 72.0 + 1.0).abs() < 1e-3);
         assert!((got.log + got.next_order - exact).abs() < 5e-4);
         assert!(got.error >= 1e-4);
+    }
+
+    /// The first step from the left is too long, because `W` is steeper on the right.
+    #[test]
+    fn a_step_to_where_nothing_is_known_is_taken_back() {
+        let mut refusals = 0;
+        let got = inverse_laplace_at(1.0, 0.3, &mut |beta| {
+            if beta > 1.1 {
+                refusals += 1;
+                return Err(SiError::runtime("no value there"));
+            }
+            Ok(ThermalLog {
+                log: beta.powi(3) / 3.0 - 2.0 * beta,
+                error: 0.0,
+            })
+        })
+        .unwrap();
+        assert!((got.beta - 1.0).abs() < 1e-5, "{}", got.beta);
+        assert!(refusals > 0);
     }
 
     #[test]

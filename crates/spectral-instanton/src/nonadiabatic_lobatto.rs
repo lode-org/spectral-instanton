@@ -70,7 +70,12 @@ use start::{search_split, SplitSearch};
 
 pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
+pub(crate) use dense::{mass_weighted, row_major};
 pub(crate) use mesh::PanelSamples;
+pub(crate) use partition::{
+    height_of_minimum, log_rigid_factor, minimum_offset, per_root_mass, reactant_partition,
+    RigidSplit,
+};
 pub use mesh::SurfaceCalls;
 pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantCheck, ReactantWell};
 pub use path_curvature::{

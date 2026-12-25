@@ -21,7 +21,7 @@ The module =nonadiabatic_lobatto= solves the rate in two steps that can be used 
 | Prefactor        | =lobatto_golden_rule_prefactor=, =lobatto_golden_rule_path_rate=            | =LobattoGoldenRate=          |
 | Both in one call | =lobatto_golden_rule_rate=, =lobatto_golden_rule_surrogate_rate=            | =LobattoGoldenRate=          |
 
-The command [[file:golden-rule-command.org][=spectral-instanton golden-rule=]] runs both steps for a spin-boson model and compares the rate with the exact one. It also gives [[file:golden-rule-command.org][rates at a fixed energy]].
+The command [[file:golden-rule-command.org][=spectral-instanton golden-rule=]] runs both steps for a spin-boson model and compares the rate with the exact one, or for a molecule from files. It also gives [[file:golden-rule-command.org][rates at a fixed energy]].
 
 =golden::SegmentBasis::Lobatto { elements, degree }= sends =golden::golden_rule_rate= through the same solver. =SegmentBasis::Cosine= keeps the half-range sine series.
 

@@ -1,7 +1,7 @@
 #+TITLE: Golden-rule command
 #+OPTIONS: toc:nil num:nil
 
-=spectral-instanton golden-rule <config.toml>= computes the rate of electron transfer between two states with the instanton of [[file:nonadiabatic.org][the two-panel solver]]. The same report has the exact golden-rule rate of the model and the classical rate of Marcus theory. With energies in place of temperatures in the file it gives [[*Rates at a fixed energy][rates at a fixed energy]].
+=spectral-instanton golden-rule <config.toml>= computes the rate of electron transfer between two states with the instanton of [[file:nonadiabatic.org][the two-panel solver]]. The same report has the exact golden-rule rate of the model and the classical rate of Marcus theory. With energies in place of temperatures in the file it gives [[*Rates at a fixed energy][rates at a fixed energy]]. A [[*A molecule from files][molecule from files]] has no exact rate, and its classical rate is that of nonadiabatic transition-state theory.
 
 * Weak coupling only
 All three rates are of second order in the electronic coupling $\Delta$. They hold when the coupling is so weak that a passage of the crossing point seldom changes the state. At a stronger coupling they are wrong, and the command gives them all the same: it does not check how strong the coupling is. The number of the exact rate is exact within the golden rule, so it does not show this either.
@@ -60,6 +60,13 @@ with the modes $\omega_j = \omega_c \tan\frac{(j - 1/2) \pi}{2 f}$, $j = 1, \dot
 | =attempt_frequency_cm1=            | number | Optional. Vibration $\omega_0$ of the reactant as a wavenumber. It turns the probability into a rate. |
 
 This is every diabatic crossing seen from close by, and the exact result is known. The lines have no bound reactant, so the model has rates at fixed energies only.
+
+** =[model]= with =kind = "molecule"=
+| Key            | Type            | Meaning                                                                                   |
+|----------------+-----------------+-------------------------------------------------------------------------------------------|
+| =masses_amu=   | list of numbers | Mass of each atom, in the order of the atoms in the files. They decide the isotopes.       |
+| =coupling_cm1= | number          | Coupling $\Delta$ as a wavenumber, not zero. It is the same at every geometry.              |
+| =surfaces=     | table           | The two states, see [[*A molecule from files][below]].                                                              |
 
 * Report
 The report has =schema_version=, =command=, =validity=, =system=, =model=, =modes=, =provenance= as for the [[file:output.org][other commands]], and =results= with one row for each temperature. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused.
@@ -215,3 +222,101 @@ Rows are refused in these cases:
 - The bath at or below its lowest level, or with a =correlation_return= of 0.9 and above, with the kind =no-rate=.
 
 The bath has no exact result at a fixed energy. Its levels are separate, so =exact_refusal= has the kind =no-exact-result=.
+
+* A molecule from files
+The molecule is free to move and turn. It starts at a minimum of the reactant and changes the state at a crossing of the two surfaces. The configuration =crates/spectral-instanton/examples/config/golden-rule-molecule.toml= is a model of a pyramid that loses one of three hydrogen atoms. It needs no engine:
+
+#+begin_src toml
+schema_version = 1
+temperatures = [600.0]
+
+[system]
+name = "model of a pyramid that loses one of three hydrogen atoms"
+
+[model]
+kind = "molecule"
+masses_amu = [14.003074, 1.00782503, 1.00782503, 1.00782503]
+coupling_cm1 = 10.0
+
+[model.surfaces]
+kind = "quadratic"
+minimum = "../../testdata/model_pyramid_minimum.json"
+reactant = "../../testdata/model_pyramid_reactant.json"
+product = "../../testdata/model_pyramid_product.json"
+#+end_src
+
+Relative paths start at the directory of the configuration. The structures have to be a minimum of the reactant and the lowest point of the crossing. The command does not search for them. It refuses a reactant with a force that moves its minimum too far, and it gives no classical rate at a crossing point that is not the lowest one.
+
+The rate has no degeneracy of the electronic states in it. For a triplet that goes to a singlet, =coupling_cm1= is the root of the mean square over the three components: each one is a third of the reactant and has a rate of its own.
+
+** Surfaces from rgpot
+With =kind = "rgpot"= each state is an engine of [[https://github.com/OmniPotentRPC/rgpot][rgpot]] with settings of its own, and the settings have the charge and the spin. The files =golden-rule-ch3o.toml= and =golden-rule-chd2o.toml= beside the first example are the methoxy cation, which goes from the triplet to the singlet and loses hydrogen:
+
+#+begin_src toml
+[model.surfaces]
+kind = "rgpot"
+minimum = "../../testdata/ch3o_am1_minimum.xyz"
+crossing = "../../testdata/ch3o_am1_crossing.xyz"
+reactant = { engine = "../../../../build/libmopac_engine.so", config = "../../../../build/ch3o_am1_triplet.bin" }
+product = { engine = "../../../../build/libmopac_engine.so", config = "../../../../build/ch3o_am1_singlet.bin" }
+#+end_src
+
+| Key                   | Meaning                                                                                                     |
+|-----------------------+-------------------------------------------------------------------------------------------------------------|
+| =minimum=             | XYZ file of the minimum of the reactant in ångström.                                                        |
+| =crossing=            | XYZ file of the lowest crossing, with the same atoms in the same order.                                     |
+| =reactant=, =product= | =engine= is the shared library. =config= has its settings as an encoded =BuiltinParams= message of rgpot. |
+
+An engine does not read the text of its settings. =capnp= encodes it with the schema of the same rgpot:
+
+#+begin_src sh
+for state in triplet singlet; do
+  capnp encode rgpot/CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
+    < crates/spectral-instanton/testdata/ch3o_am1_$state.capnp \
+    > build/ch3o_am1_$state.bin
+done
+#+end_src
+
+The =mopac= settings need an rgpot whose MOPAC engine reads them. In rgpot 3.9.0 that engine knows the neutral singlet only and refuses them.
+
+The path uses differences of gradients as Hessians. Errors of the gradients that change from one geometry to the next are amplified there, so the self-consistent field has to be tight. With =tolerance = 1e-3= in the settings above the thermal rates change by less than 0.1 %, but the error at a fixed energy grows from 0.001 to 0.03.
+
+A rate at one temperature takes about 9000 gradients for each crossing point of this molecule with five atoms, and a rate at one energy ten to twenty times as many.
+
+** Quadratic surfaces
+With =kind = "quadratic"= a state is its energy, gradient and Hessian at the crossing point, from any method. The keys =minimum=, =reactant= and =product= name JSON files with these fields. The first one is the reactant at its minimum, the other two are the states at the crossing point.
+
+| Field                    | Meaning                                                       |
+|--------------------------+---------------------------------------------------------------|
+| =elements=               | Symbols of the atoms.                                         |
+| =coordinates_bohr=       | Three numbers for each atom.                                  |
+| =energy_hartree=         | Energy, on one scale in all three files.                      |
+| =gradient_hartree_bohr=  | Three numbers for each atom.                                  |
+| =hessian_hartree_bohr2=  | All second derivatives in Cartesian coordinates, row by row.  |
+
+The optional key =crossing_height_kcal_mol= replaces the energies: it is the height of the crossing point above the minimum, for example from a better method. The surfaces are quadratic in the mass-weighted coordinates without the rigid motions at the crossing point. The path has to stay where this holds.
+
+When the reactant file has a small force left, the energies count from the minimum of its quadratic surface, up to 1 kcal/mol below the structure.
+
+** Equivalent crossings
+A minimum often reaches several crossings that are the same but for the numbers of the atoms or a reflection. The command finds them from the two structures: every rearrangement of atoms of one element that leaves the minimum as it is takes the crossing point to one of them. The rate is the sum over all. The methoxy cation has three, one for each hydrogen atom that stays.
+
+Isotopes make some of them different. =channels= in a row has one entry for each kind:
+
+| Field                      | Meaning                                                                    |
+|----------------------------+----------------------------------------------------------------------------|
+| =masses_amu=               | Masses at the crossing point, in the order of the atoms in its file.       |
+| =equivalent_crossings=     | Number of crossings of this kind.                                          |
+| =rate_per_s=               | Rate through all of them.                                                  |
+| =ln_error=                 | As =ln_rate_error= or =ln_error=, for this kind.                           |
+| =action=, =product_time_fraction=, =stationary_temperature_k= | Those of its path. The last one is for a fixed energy. |
+| =refusal=                  | Null, or why this kind has no rate. The row is then refused too.           |
+
+A row with more than one kind has no =action= and no =product_time_fraction= of its own. CSV has the sum only.
+
+A path that leaves the symmetry of its crossing point is refused, because its mirror image is a second path that the count does not contain.
+
+** Fields of a molecule
+=molecule= in the report has the elements, the masses, the wavenumbers of the reactant, the height of the crossing point and the difference of the two energies there. =modes= is the number of vibrations.
+
+=classical_rate_per_s= is nonadiabatic transition-state theory: classical motion through the lowest crossing with quantum vibrations of the reactant and in the crossing. =classical_refusal= says why it is missing. =exact_rate_per_s= is always null.

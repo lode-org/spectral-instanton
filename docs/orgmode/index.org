@@ -16,8 +16,8 @@ What you get:
 
 - a command, =spectral-instanton rate|orbit|scan=, driven by one TOML file per
   system, that writes JSON or CSV;
-- the command =spectral-instanton golden-rule= for electron transfer between two
-  states, at [[file:golden-rule-command.org][weak coupling only]];
+- the command =spectral-instanton golden-rule= for electron transfer in a bath
+  or a change of the state in a molecule, at [[file:golden-rule-command.org][weak coupling only]];
 - a Rust library with the same routes and a =Pes= trait for your own potential
   energy surface;
 - an optional Python module that runs the same TOML workflow;

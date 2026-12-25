@@ -9,7 +9,7 @@ pub(super) fn symmetrize(a: &Array2<f64>) -> Array2<f64> {
     (a + &a.t()) * 0.5
 }
 
-pub(super) fn row_major(a: &Array2<f64>) -> Vec<f64> {
+pub(crate) fn row_major(a: &Array2<f64>) -> Vec<f64> {
     a.iter().copied().collect()
 }
 
@@ -45,7 +45,7 @@ pub(super) fn log_abs_inertia(a: &Array2<f64>) -> Result<(f64, usize), SiError> 
 }
 
 /// Mass-weighted block `h_ij / sqrt(m_i m_j)` of a row-major Cartesian Hessian.
-pub(super) fn mass_weighted(hessian: &[f64], masses: &[f64]) -> Result<Array2<f64>, SiError> {
+pub(crate) fn mass_weighted(hessian: &[f64], masses: &[f64]) -> Result<Array2<f64>, SiError> {
     let d = masses.len();
     let mut weighted = from_row_major(d, d, hessian.to_vec())?;
     for ((row, column), value) in weighted.indexed_iter_mut() {

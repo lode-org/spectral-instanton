@@ -18,7 +18,7 @@ use crate::{
     KB_DEFAULT,
 };
 
-const HVP_STEP_BOHR: f64 = 5.0e-3;
+pub(crate) const HVP_STEP_BOHR: f64 = 5.0e-3;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -143,9 +143,9 @@ fn default_format() -> OutputFormat {
 }
 
 #[derive(Clone, Debug)]
-struct Geometry {
-    symbols: Vec<String>,
-    coordinates_bohr: Vec<f64>,
+pub(crate) struct Geometry {
+    pub symbols: Vec<String>,
+    pub coordinates_bohr: Vec<f64>,
     masses_au: Vec<f64>,
     cell_angstrom: [f64; 9],
 }
@@ -1051,7 +1051,7 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
     })
 }
 
-fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
+pub(crate) fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
     let text = fs::read_to_string(path)
         .map_err(|error| SiError::runtime(format!("read {}: {error}", path.display())))?;
     let mut lines = text.lines();
@@ -1067,15 +1067,15 @@ fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
         ));
     }
     let _comment = lines.next();
-    let masses = masses.ok_or_else(|| SiError::value("XYZ geometry requires system.masses_amu"))?;
+    let masses = masses.ok_or_else(|| SiError::value("XYZ geometry requires masses_amu"))?;
     if masses.len() != count {
         return Err(SiError::value(
-            "system.masses_amu must contain one value per XYZ atom",
+            "masses_amu must contain one value per XYZ atom",
         ));
     }
     if masses.iter().any(|mass| !mass.is_finite() || *mass <= 0.0) {
         return Err(SiError::value(
-            "system.masses_amu values must be positive and finite",
+            "masses_amu values must be positive and finite",
         ));
     }
     let mut symbols = Vec::with_capacity(count);
@@ -1104,7 +1104,7 @@ fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
         }
         let mass = finite_after_conversion(
             masses[atom] * AMU,
-            "system.masses_amu values must be finite after conversion to atomic units",
+            "masses_amu values must be finite after conversion to atomic units",
         )?;
         masses_au.extend_from_slice(&[mass, mass, mass]);
     }
@@ -1119,7 +1119,7 @@ fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
     })
 }
 
-struct EngineSurface {
+pub(crate) struct EngineSurface {
     engine: EnginePotential,
     atomic_numbers: Vec<i32>,
     cell: [f64; 9],
@@ -1173,9 +1173,10 @@ impl EngineSurface {
     }
 }
 
-type EngineHandle = Arc<Mutex<EngineSurface>>;
-type EngineEval = Box<dyn FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send + 'static>;
-type EngineGate = RgpotGate<EngineEval>;
+pub(crate) type EngineHandle = Arc<Mutex<EngineSurface>>;
+pub(crate) type EngineEval =
+    Box<dyn FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send + 'static>;
+pub(crate) type EngineGate = RgpotGate<EngineEval>;
 
 fn lock_engine(handle: &EngineHandle) -> Result<std::sync::MutexGuard<'_, EngineSurface>, SiError> {
     handle
@@ -1218,7 +1219,7 @@ fn finite_difference_product(
         .collect())
 }
 
-fn engine_gate(
+pub(crate) fn engine_gate(
     engine: &Path,
     config: &Path,
     geometry: &Geometry,
@@ -2025,7 +2026,7 @@ mod tests {
             assert!(matches!(error, SiError::Value(_)), "{mass}: {error}");
             assert_eq!(
                 error.to_string(),
-                "system.masses_amu values must be positive and finite"
+                "masses_amu values must be positive and finite"
             );
         }
         fs::remove_file(path).expect("remove temporary XYZ");
@@ -2064,7 +2065,7 @@ mod tests {
         assert!(matches!(error, SiError::Value(_)), "{error}");
         assert_eq!(
             error.to_string(),
-            "system.masses_amu values must be finite after conversion to atomic units"
+            "masses_amu values must be finite after conversion to atomic units"
         );
 
         fs::write(&path, "1\nlarge finite\nH 1e307 0 0\n").expect("write large XYZ");

@@ -59,10 +59,11 @@ Needs =system.geometry= with six atoms.
 ** =kind = "rgpot"=
 Any potential served by an rgpot engine shared library.
 
-| Key      | Type | Meaning                             |
-|----------+------+-------------------------------------|
-| =engine= | path | The engine shared library.          |
-| =config= | path | The engine's configuration message. |
+| Key                     | Type    | Default  | Meaning                                                                                                                          |
+|-------------------------+---------+----------+----------------------------------------------------------------------------------------------------------------------------------|
+| =engine=                | path    | required | The engine shared library.                                                                                                       |
+| =config=                | path    | required | The engine's configuration message.                                                                                              |
+| =check_periodic_images= | boolean | =true=   | Refuse an engine that misses periodic images in a short cell. Read [[file:limitations.org][limitations]] before you turn it off. |
 
 Needs =system.geometry=.
 
@@ -74,7 +75,7 @@ Gaussian-process curvature over a true energy and force surface. Needs the crate
 | =capi=           | path    | required | The gpridge C API shared library.                                                                               |
 | =saddle_hessian= | path    | required | The saddle-point Hessian as raw little-endian 64-bit floats.                                                    |
 | =hill_true=      | boolean | =false=  | Ask for true-surface curvature in the fluctuation determinant. Read [[file:limitations.org][limitations]] first. |
-| =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with =engine= and =config=.                |
+| =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with the keys above.                      |
 
 Needs =system.geometry=.
 

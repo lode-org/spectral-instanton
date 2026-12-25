@@ -16,6 +16,7 @@ use minimage::Cell;
 use readcon_core::types::{lengths_and_angles, FrameHeader};
 
 use crate::error::SiError;
+use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 
 /// `reduce_tilts` of a cell with `a` along x and `b` in the xy plane, the
 /// LAMMPS / eOn / HOOMD / GROMACS frame. A cell in another orientation is
@@ -77,6 +78,137 @@ pub fn con_box(header: &FrameHeader) -> Result<([f64; 3], [f64; 3]), SiError> {
         )));
     }
     Ok((lengths, angles))
+}
+
+/// Faces closer together than this in Angstrom make an axis short. The nearest
+/// image is enough from twice the cutoff on, and few cutoffs exceed 15.
+const SHORT_AXIS: f64 = 30.0;
+
+/// The axes of a cell in Angstrom along which a cutoff can reach over more than
+/// one image. A cell without a volume has none.
+pub(crate) fn short_axes(cell: &[f64; 9]) -> [bool; 3] {
+    let row = |axis: usize| [cell[3 * axis], cell[3 * axis + 1], cell[3 * axis + 2]];
+    match Cell::from_vectors(row(0), row(1), row(2), [0.0; 3]) {
+        Ok(cell) => cell.widths().map(|width| width < SHORT_AXIS),
+        Err(_) => [false; 3],
+    }
+}
+
+/// What a surface answers for a crystal in a cell doubled along its short axes.
+pub(crate) enum DoubledCell {
+    /// The same energy per cell and the same forces.
+    Same,
+    Differs(CellDifference),
+    /// It takes no other number of atoms.
+    Refused(SiError),
+}
+
+/// Energies per cell in hartree, gradients in hartree per bohr.
+#[derive(Debug)]
+pub(crate) struct CellDifference {
+    pub axes: [bool; 3],
+    pub single: f64,
+    pub doubled: f64,
+    /// Largest difference of a gradient component.
+    pub gradient: f64,
+    /// Differences of the same cell moved by a lattice vector.
+    pub energy_noise: f64,
+    pub gradient_noise: f64,
+}
+
+/// Compare a crystal with itself in a cell doubled along every short axis. A
+/// surface that takes only the nearest image of each atom answers differently
+/// when its cutoff is longer than half the cell. `x` is in bohr and `cell` in
+/// Angstrom.
+pub(crate) fn doubled_cell(
+    x: &[f64],
+    numbers: &[i32],
+    cell: &[f64; 9],
+    mut surface: impl FnMut(&[f64], &[i32], &[f64; 9]) -> Result<(f64, Vec<f64>), SiError>,
+) -> Result<DoubledCell, SiError> {
+    let axes = short_axes(cell);
+    let largest = |new: &[f64], old: &mut dyn Iterator<Item = f64>| {
+        new.iter()
+            .zip(old)
+            .fold(0.0_f64, |most, (new, old)| most.max((new - old).abs()))
+    };
+    let vector = |axis: usize, k: usize| cell[3 * axis + k] * ANGSTROM_TO_BOHR;
+    let (single, gradient) = surface(x, numbers, cell)?;
+    let moved: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(dof, value)| value + (0..3).map(|axis| vector(axis, dof % 3)).sum::<f64>())
+        .collect();
+    // A surface that takes no atom outside the cell shows no noise.
+    let (energy_noise, gradient_noise) = match surface(&moved, numbers, cell) {
+        Ok((energy, moved)) => (
+            (energy - single).abs(),
+            largest(&moved, &mut gradient.iter().copied()),
+        ),
+        Err(_) => (0.0, 0.0),
+    };
+
+    let mut large = *cell;
+    for axis in (0..3).filter(|&axis| axes[axis]) {
+        large[3 * axis..3 * axis + 3]
+            .iter_mut()
+            .for_each(|entry| *entry *= 2.0);
+    }
+    let shifts: Vec<[f64; 3]> = (0..8)
+        .map(|image: usize| [image & 1, image >> 1 & 1, image >> 2 & 1])
+        .filter(|image| (0..3).all(|axis| axes[axis] || image[axis] == 0))
+        .map(|image| {
+            std::array::from_fn(|k| {
+                (0..3)
+                    .map(|axis| image[axis] as f64 * vector(axis, k))
+                    .sum()
+            })
+        })
+        .collect();
+    // A water potential reads its hydrogens in pairs before its oxygens, so the
+    // copies of a run of one element stay together.
+    let mut order = Vec::with_capacity(numbers.len() * shifts.len());
+    let mut first = 0;
+    for run in numbers.chunk_by(|a, b| a == b) {
+        for shift in &shifts {
+            order.extend((first..first + run.len()).map(|atom| (atom, shift)));
+        }
+        first += run.len();
+    }
+    let positions: Vec<f64> = order
+        .iter()
+        .flat_map(|&(atom, shift)| (0..3).map(move |k| x[3 * atom + k] + shift[k]))
+        .collect();
+    let elements: Vec<i32> = order.iter().map(|&(atom, _)| numbers[atom]).collect();
+    let (energy, forces) = match surface(&positions, &elements, &large) {
+        Ok(answer) => answer,
+        Err(error) => return Ok(DoubledCell::Refused(error)),
+    };
+    let doubled = energy / shifts.len() as f64;
+    let difference = largest(
+        &forces,
+        &mut order
+            .iter()
+            .flat_map(|&(atom, _)| gradient[3 * atom..3 * atom + 3].iter().copied()),
+    );
+    // Ten times the noise that the surface shows, and at least 1e-5 eV,
+    // 1e-5 eV/Angstrom and the rounding of a sum in single precision.
+    let floor = 1e-5 * EV_TO_HARTREE;
+    let energy_level = (10.0 * energy_noise).max(floor).max(1e-6 * single.abs());
+    let gradient_level = (10.0 * gradient_noise).max(floor / ANGSTROM_TO_BOHR);
+    let same = (doubled - single).abs() <= energy_level && difference <= gradient_level;
+    Ok(if same {
+        DoubledCell::Same
+    } else {
+        DoubledCell::Differs(CellDifference {
+            axes,
+            single,
+            doubled,
+            gradient: difference,
+            energy_noise,
+            gradient_noise,
+        })
+    })
 }
 
 /// One linkcell row and the single shifted distance.

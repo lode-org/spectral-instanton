@@ -276,3 +276,21 @@ fn a_surface_without_a_product_minimum_has_no_projected_rate() {
         assert!(error.to_string().contains(reason), "{error}");
     }
 }
+
+/// The error of the end compares two ends, and both have to be in the box. A hot rate
+/// without an average over the time settles so early that the walls leave no room.
+#[test]
+fn walls_close_to_the_end_of_the_potentials_have_no_projected_rate() {
+    let model = ZarotiadisDoubleHarmonic {
+        beta: 0.05,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let opts = ExactFluxSideOptions {
+        e_max: 600.0,
+        width: 0.0,
+        ..ExactFluxSideOptions::at_time(0.05)
+    };
+    let error = projected_two_channel_flux_side_rate(&model, 0.16, &opts).unwrap_err();
+    assert!(matches!(error, SiError::Value(_)), "{error:?}");
+    assert!(error.to_string().contains("no room"), "{error}");
+}

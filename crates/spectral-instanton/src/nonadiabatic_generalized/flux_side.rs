@@ -494,8 +494,9 @@ impl ProjectedFluxSideRate {
 /// # Errors
 ///
 /// Those of [`exact_two_channel_flux_side_rate`], and as [`SiError::Value`] a coupling of
-/// `m omega^2 x0^2` or more, for which the lower surface has only one minimum. A rate that
-/// depends on the end by more than [`LARGEST_DRIFT`] is an [`SiError::Runtime`].
+/// `m omega^2 x0^2` or more, for which the lower surface has only one minimum, and walls
+/// less than `0.5` behind the end of the potentials. A rate that depends on the end by more
+/// than [`LARGEST_DRIFT`] is an [`SiError::Runtime`].
 pub fn projected_two_channel_flux_side_rate(
     model: &ZarotiadisDoubleHarmonic,
     delta: f64,
@@ -521,12 +522,18 @@ pub fn projected_two_channel_flux_side_rate(
             surface * model.x0 / well
         )));
     }
+    let wall = opts.position_of_walls(well);
+    if !(end + FREEZE_STEP < wall) {
+        return Err(SiError::value(format!(
+            "the walls at {:.3} leave no room to shift the end of the potentials at {:.3} \
+             outwards by {:.3}",
+            wall * model.x0 / well,
+            end * model.x0 / well,
+            FREEZE_STEP * model.x0 / well
+        )));
+    }
     let open = |end: f64| {
-        let wall = opts.position_of_walls(well);
-        let mut corners = vec![-wall, -well, wall];
-        if end < wall {
-            corners.push(end);
-        }
+        let mut corners = vec![-wall, -well, wall, end];
         // Behind `end` there is no kink at the well.
         if end > well + SMALLEST_ELEMENT {
             corners.push(well);

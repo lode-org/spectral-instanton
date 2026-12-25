@@ -533,8 +533,8 @@ impl WorkflowConfig {
                 "temperatures must contain positive finite kelvin values",
             ));
         }
-        // The parent of a bare file name is empty, and a library path without a
-        // folder is looked up in the loader's search path.
+        // The parent of a bare file name is the empty path. A library joined to
+        // it has no slash, and the loader looks for it in the system folders.
         let base = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())

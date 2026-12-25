@@ -132,7 +132,7 @@ where $F_1$ and $F_2$ are the electronic matrices of the flux operators, $P_R$ a
 \[
 k Z_R = \left( \frac{2\pi\hbar}{-\overline{S''}} \right)^{1/2} \sum_b c_b(0) , \qquad \overline{S''} = \frac{\sum_b S''_b\, c_b(0)}{\sum_b c_b(0)} .
 \]
-This form keeps the value and the second derivative of the sum at $t = 0$. The reference has a Gaussian for every term instead, with the width of its own $S''_b$. The two agree where the terms have a similar width: for Table I of the reference the difference is at most 0.04 %. Close to the crossover they do not. $S''_b$ of a term with two nuclear fluxes goes through zero there, and its own Gaussian becomes infinitely wide although its $c_b(0)$ hardly changes. The rate then has a peak that is a few kelvin wide.
+This form keeps the value and the second derivative of the sum at $t = 0$. The reference has a Gaussian for every term instead, with the width of its own $S''_b$. The two agree where the terms have a similar width: for Table I of the reference the difference is at most 0.11 %. Close to the crossover they do not. $S''_b$ of a term with two nuclear fluxes goes through zero there, and its own Gaussian becomes infinitely wide although its $c_b(0)$ hardly changes. The rate then has a peak that is a few kelvin wide.
 
 The vertices of the projections and of an electronic flux move only inside their bounds, and the Gaussian integral over the fluctuations in $c(0)$ and in $S''$ ends there. All other nodes are integrated in closed form. A nested quadrature covers the bounded vertices, of which there are at most four.
 

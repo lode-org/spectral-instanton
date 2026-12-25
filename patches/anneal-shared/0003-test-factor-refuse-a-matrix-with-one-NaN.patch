@@ -1,0 +1,126 @@
+From e455032ff88ea16b0318f59778052be771c70523 Mon Sep 17 00:00:00 2001
+From: anneal-shared <anneal-shared@example.com>
+Date: Fri, 25 Dec 2026 02:31:25 +0000
+Subject: [PATCH 3/4] test(factor): refuse a matrix with one NaN
+
+Five Cholesky copies accept a pivot that is NaN, because a comparison
+with zero is false for NaN and the square root then fills the factor.
+Each test asks that matrix to be refused.
+---
+ src/dos.rs            | 10 ++++++++++
+ src/funnel_bo.rs      | 11 +++++++++++
+ src/residual_field.rs | 10 ++++++++++
+ src/soap.rs           | 11 +++++++++++
+ src/soap_gp.rs        | 10 ++++++++++
+ 5 files changed, 52 insertions(+)
+
+diff --git a/src/dos.rs b/src/dos.rs
+index 09678989a..666b45111 100644
+--- a/src/dos.rs
++++ b/src/dos.rs
+@@ -775,6 +775,16 @@ mod tests {
+     use rand::SeedableRng;
+     use rand::rngs::StdRng;
+ 
++    /// A NaN on the diagonal is not a positive pivot. The comparison with zero
++    /// is false for a NaN, so the factor has to be refused rather than filled
++    /// with NaN.
++    #[test]
++    fn a_matrix_with_one_nan_is_refused() {
++        let mut matrix = Array2::<f64>::eye(2);
++        matrix[[1, 1]] = f64::NAN;
++        assert!(cholesky(&matrix).is_none());
++    }
++
+     #[test]
+     fn paving_makes_a_sat_in_bin_easier_to_leave() {
+         let mut paving = EnergyLandscapePaving::new(1.0, 1.0, 0.0, 1.0);
+diff --git a/src/funnel_bo.rs b/src/funnel_bo.rs
+index 091256212..06e26b6f4 100644
+--- a/src/funnel_bo.rs
++++ b/src/funnel_bo.rs
+@@ -1208,6 +1208,17 @@ pub(crate) fn normal_pdf(z: f64) -> f64 {
+ 
+ #[cfg(test)]
+ mod tests {
++    /// A NaN on the diagonal is not a positive pivot. Adding no jitter leaves
++    /// that NaN in place, and the comparison with zero is false for it, so the
++    /// factor has to be refused rather than filled with NaN.
++    #[test]
++    fn a_matrix_with_one_nan_is_refused() {
++        use super::cholesky_with_jitter;
++        let mut matrix = ndarray::Array2::<f64>::eye(2);
++        matrix[[1, 1]] = f64::NAN;
++        assert!(cholesky_with_jitter(&matrix, 0.0).is_none());
++    }
++
+     #[test]
+     fn inverse_mills_at_zero_is_twice_the_standard_density() {
+         use super::inverse_mills_lower;
+diff --git a/src/residual_field.rs b/src/residual_field.rs
+index 407d20944..b651adf74 100644
+--- a/src/residual_field.rs
++++ b/src/residual_field.rs
+@@ -238,6 +238,16 @@ fn solve_factor(l: &Array2<f64>, b: &Array1<f64>) -> Option<Array1<f64>> {
+ mod tests {
+     use super::*;
+ 
++    /// A NaN on the diagonal is not a positive pivot. The comparison with zero
++    /// is false for a NaN, so the factor has to be refused rather than filled
++    /// with NaN.
++    #[test]
++    fn a_matrix_with_one_nan_is_refused() {
++        let mut matrix = Array2::<f64>::eye(2);
++        matrix[[1, 1]] = f64::NAN;
++        assert!(cholesky(&matrix).is_none());
++    }
++
+     #[test]
+     fn unobserved_scores_above_a_pinned_node() {
+         let mut f = ResidualField::new();
+diff --git a/src/soap.rs b/src/soap.rs
+index 42c416c4a..5fc9d3248 100644
+--- a/src/soap.rs
++++ b/src/soap.rs
+@@ -3459,6 +3459,17 @@ mod tests {
+     use rand::SeedableRng;
+     use rand::rngs::StdRng;
+ 
++    /// A NaN on the diagonal is not a positive pivot. The comparison with zero
++    /// is false for a NaN, so the solve has to be refused rather than returned
++    /// full of NaN.
++    #[test]
++    fn a_matrix_with_one_nan_is_refused() {
++        let mut matrix = Array2::<f64>::eye(2);
++        matrix[[0, 0]] = f64::NAN;
++        let rhs = Array1::from_vec(vec![1.0, 0.0]);
++        assert!(chol_solve(&matrix, &rhs).is_none());
++    }
++
+     fn tetra() -> Array1<f64> {
+         // Regular tetrahedron, edge ~√8.
+         Array1::from_vec(vec![
+diff --git a/src/soap_gp.rs b/src/soap_gp.rs
+index c176ddb7d..b691b3177 100644
+--- a/src/soap_gp.rs
++++ b/src/soap_gp.rs
+@@ -475,6 +475,16 @@ fn solve_chol(l: &Array2<f64>, b: &Array1<f64>) -> Array1<f64> {
+ mod tests {
+     use super::*;
+ 
++    /// A NaN on the diagonal is not a positive pivot. The comparison with zero
++    /// is false for a NaN, so the factor has to be refused rather than filled
++    /// with NaN.
++    #[test]
++    fn a_matrix_with_one_nan_is_refused() {
++        let mut matrix = Array2::<f64>::eye(2);
++        matrix[[1, 1]] = f64::NAN;
++        assert!(cholesky(&matrix).is_none());
++    }
++
+     /// Descriptors on a circle in the first two of four components, so they are
+     /// unit length and the kernel is the one the model will meet.
+     fn ring(t: f64) -> Vec<f64> {
+-- 
+2.43.0
+

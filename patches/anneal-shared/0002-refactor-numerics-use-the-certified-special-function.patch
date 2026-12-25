@@ -1,0 +1,562 @@
+From 00b7ff50c38b02818336b71cb7086a285f745611 Mon Sep 17 00:00:00 2001
+From: anneal-shared <anneal-shared@example.com>
+Date: Fri, 25 Dec 2026 02:25:42 +0000
+Subject: [PATCH 2/4] refactor(numerics): use the certified special functions
+
+The same Lanczos table lived in the move kernel and the screen, and the
+same incomplete-beta continued fraction lived in the screen and the value
+of information. The normal distribution was four one-line wrappers around
+the complementary error function. rgsafemath-core 0.12 owns all three, and
+every caller of the incomplete beta wanted the Student t probability,
+which the certified function returns directly.
+---
+ .../+certified-special-functions.changed.rst  |   4 +
+ src/funnel_bo.rs                              |  23 ++--
+ src/gpr.rs                                    |   2 +-
+ src/info_rl/voi_screen.rs                     |  91 ++-----------
+ src/methods/portfolio.rs                      |  23 ++--
+ src/movekernel.rs                             |  43 +++---
+ src/screen.rs                                 | 127 ++----------------
+ src/soap_gp.rs                                |   3 +-
+ src/universal_coverage.rs                     |  30 ++++-
+ 9 files changed, 98 insertions(+), 248 deletions(-)
+ create mode 100644 docs/newsfragments/+certified-special-functions.changed.rst
+
+diff --git a/docs/newsfragments/+certified-special-functions.changed.rst b/docs/newsfragments/+certified-special-functions.changed.rst
+new file mode 100644
+index 000000000..00493f5a0
+--- /dev/null
++++ b/docs/newsfragments/+certified-special-functions.changed.rst
+@@ -0,0 +1,4 @@
++The logarithm of the gamma function, the Student t distribution and the normal
++distribution function are the certified functions of ``rgsafemath-core`` 0.12.
++The private Lanczos approximation, the continued fraction for the incomplete
++beta and the one-line wrappers of the complementary error function are gone.
+diff --git a/src/funnel_bo.rs b/src/funnel_bo.rs
+index 10d6ae456..091256212 100644
+--- a/src/funnel_bo.rs
++++ b/src/funnel_bo.rs
+@@ -614,7 +614,7 @@ impl FunnelModel {
+         }
+         let z = (best - mean) / sd;
+         // EI = (best - mean) Phi(z) + sd phi(z).
+-        (best - mean) * normal_cdf(z) + sd * normal_pdf(z)
++        (best - mean) * rgsafemath_core::normal_cdf_certified(z) + sd * normal_pdf(z)
+     }
+ 
+     /// Largest expected improvement at the morphologies already observed.
+@@ -1094,7 +1094,7 @@ fn hellinger2(p: &[f64], q: &[f64]) -> f64 {
+ /// \(\gamma = (\mu - \eta)/\sigma\).
+ fn mes_given_min(mean: f64, sd: f64, eta: f64) -> f64 {
+     let gamma = (mean - eta) / sd;
+-    let cdf = normal_cdf(gamma).clamp(1e-15, 1.0 - 1e-15);
++    let cdf = rgsafemath_core::normal_cdf_certified(gamma).clamp(1e-15, 1.0 - 1e-15);
+     (gamma * normal_pdf(gamma)) / (2.0 * cdf) - cdf.ln()
+ }
+ 
+@@ -1104,7 +1104,7 @@ pub(crate) fn inverse_mills_lower(value: f64) -> f64 {
+         let inverse = 1.0 / magnitude;
+         magnitude + inverse - 2.0 * inverse.powi(3) + 10.0 * inverse.powi(5)
+     } else {
+-        normal_pdf(value) / normal_cdf(value).max(f64::MIN_POSITIVE)
++        normal_pdf(value) / rgsafemath_core::normal_cdf_certified(value).max(f64::MIN_POSITIVE)
+     }
+ }
+ 
+@@ -1206,14 +1206,19 @@ pub(crate) fn normal_pdf(z: f64) -> f64 {
+     (-0.5 * z * z).exp() / (std::f64::consts::TAU).sqrt()
+ }
+ 
+-/// Standard normal distribution function.
+-#[inline]
+-pub(crate) fn normal_cdf(z: f64) -> f64 {
+-    0.5 * rgsafemath_core::erfc_certified(-z / std::f64::consts::SQRT_2)
+-}
+-
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn inverse_mills_at_zero_is_twice_the_standard_density() {
++        use super::inverse_mills_lower;
++        let got = inverse_mills_lower(0.0);
++        let closed = 2.0 / std::f64::consts::TAU.sqrt();
++        assert!(
++            (got - closed).abs() <= 4.0 * f64::EPSILON * closed,
++            "inverse Mills at 0 is {got}, closed form {closed}"
++        );
++    }
++
+     #[test]
+     fn a_sweep_over_near_duplicate_sites_fits_once() {
+         use super::*;
+diff --git a/src/gpr.rs b/src/gpr.rs
+index 0920dda32..057a7866f 100644
+--- a/src/gpr.rs
++++ b/src/gpr.rs
+@@ -690,7 +690,7 @@ pub fn expected_improvement(mean: f64, variance: f64, best: f64) -> f64 {
+         return (best - mean).max(0.0);
+     }
+     let z = (best - mean) / sd;
+-    (best - mean) * crate::funnel_bo::normal_cdf(z) + sd * crate::funnel_bo::normal_pdf(z)
++    (best - mean) * rgsafemath_core::normal_cdf_certified(z) + sd * crate::funnel_bo::normal_pdf(z)
+ }
+ 
+ impl GpSurrogate {
+diff --git a/src/info_rl/voi_screen.rs b/src/info_rl/voi_screen.rs
+index c2bc54f70..30f246066 100644
+--- a/src/info_rl/voi_screen.rs
++++ b/src/info_rl/voi_screen.rs
+@@ -14,92 +14,23 @@ pub fn student_t_pdf(z: f64, nu: f64) -> f64 {
+     if !z.is_finite() || !nu.is_finite() || nu <= 0.0 {
+         return 0.0;
+     }
+-    let log_norm = libm::lgamma(0.5 * (nu + 1.0))
+-        - libm::lgamma(0.5 * nu)
++    let log_norm = rgsafemath_core::ln_gamma_certified(0.5 * (nu + 1.0))
++        - rgsafemath_core::ln_gamma_certified(0.5 * nu)
+         - 0.5 * libm::log(nu * std::f64::consts::PI);
+     let log_kernel = -0.5 * (nu + 1.0) * libm::log1p((z * z) / nu);
+     libm::exp(log_norm + log_kernel)
+ }
+ 
+-/// Lentz's continued fraction for the regularized incomplete beta function `I_x(a, b)`.
+-fn betacf(a: f64, b: f64, x: f64) -> f64 {
+-    const MAX_IT: usize = 200;
+-    const EPS: f64 = 3e-13;
+-    const FPMIN: f64 = 1e-300;
+-    let qab = a + b;
+-    let qap = a + 1.0;
+-    let qam = a - 1.0;
+-    let mut c = 1.0;
+-    let mut d = 1.0 - qab * x / qap;
+-    if d.abs() < FPMIN {
+-        d = FPMIN;
+-    }
+-    d = 1.0 / d;
+-    let mut h = d;
+-    for m in 1..=MAX_IT {
+-        let mf = m as f64;
+-        let m2 = 2.0 * mf;
+-        let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2));
+-        d = 1.0 + aa * d;
+-        if d.abs() < FPMIN {
+-            d = FPMIN;
+-        }
+-        c = 1.0 + aa / c;
+-        if c.abs() < FPMIN {
+-            c = FPMIN;
+-        }
+-        d = 1.0 / d;
+-        h *= d * c;
+-        let aa2 = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
+-        d = 1.0 + aa2 * d;
+-        if d.abs() < FPMIN {
+-            d = FPMIN;
+-        }
+-        c = 1.0 + aa2 / c;
+-        if c.abs() < FPMIN {
+-            c = FPMIN;
+-        }
+-        d = 1.0 / d;
+-        let del = d * c;
+-        h *= del;
+-        if (del - 1.0).abs() < EPS {
+-            break;
+-        }
+-    }
+-    h
+-}
+-
+-/// Regularized incomplete beta function `I_x(a, b)` for `0 <= x <= 1`, `a > 0, b > 0`.
+-fn betai(a: f64, b: f64, x: f64) -> f64 {
+-    if x <= 0.0 {
+-        return 0.0;
+-    }
+-    if x >= 1.0 {
+-        return 1.0;
+-    }
+-    let bt = libm::exp(
+-        libm::lgamma(a + b) - libm::lgamma(a) - libm::lgamma(b)
+-            + a * libm::log(x)
+-            + b * libm::log1p(-x),
+-    );
+-    if x < (a + 1.0) / (a + b + 2.0) {
+-        bt * betacf(a, b, x) / a
+-    } else {
+-        1.0 - bt * betacf(b, a, 1.0 - x) / b
+-    }
+-}
+-
+-/// Exact Student-t cumulative distribution function `F_nu(z)` for `nu > 0`.
++/// Student-t cumulative distribution function `F_nu(z)` for `nu > 0`.
++///
++/// At one degree of freedom this is the Cauchy distribution, and at two
++/// degrees of freedom `1/2 + z / (2 sqrt(z^2 + 2))`. A non-finite `z` is the
++/// corresponding endpoint of the distribution.
+ pub fn student_t_cdf(z: f64, nu: f64) -> f64 {
+     if !z.is_finite() {
+         return if z.is_sign_positive() { 1.0 } else { 0.0 };
+     }
+-    if z == 0.0 {
+-        return 0.5;
+-    }
+-    let x = nu / (nu + z * z);
+-    let ib = betai(0.5 * nu, 0.5, x);
+-    if z > 0.0 { 1.0 - 0.5 * ib } else { 0.5 * ib }
++    rgsafemath_core::student_t_cdf_certified(z, nu)
+ }
+ 
+ /// Exact Student-t Expected Value of Quench Continuation `E[(tau - Y)_+]` where
+@@ -431,6 +362,12 @@ mod tests {
+ 
+     #[test]
+     fn student_t_cdf_and_evqc_satisfy_lean_verified_properties() {
++        // nu = 1 is the Cauchy distribution, nu = 2 is elementary.
++        let cauchy = 0.5 + 1.0_f64.atan() / std::f64::consts::PI;
++        assert!((student_t_cdf(1.0, 1.0) - cauchy).abs() <= 4.0 * f64::EPSILON);
++        let two = 0.5 + 1.0 / (2.0 * 3.0_f64.sqrt());
++        assert!((student_t_cdf(1.0, 2.0) - two).abs() <= 4.0 * f64::EPSILON);
++        assert!((student_t_cdf(-1.0, 2.0) - (1.0 - two)).abs() <= 4.0 * f64::EPSILON);
+         // Symmetry and exact median at z = 0.
+         for &nu in &[2.0, 4.0, 10.0, 50.0] {
+             assert!((student_t_cdf(0.0, nu) - 0.5).abs() < 1e-12);
+diff --git a/src/methods/portfolio.rs b/src/methods/portfolio.rs
+index 4e9590e0b..3a18d6555 100644
+--- a/src/methods/portfolio.rs
++++ b/src/methods/portfolio.rs
+@@ -250,11 +250,6 @@ fn run_endgame_coordinate_microrefine<O>(
+     }
+ }
+ 
+-#[inline]
+-fn normal_cdf(z: f64) -> f64 {
+-    0.5 * rgsafemath_core::erfc_certified(-z / std::f64::consts::SQRT_2)
+-}
+-
+ /// Normal-Inverse-Gamma posterior over the per-work-unit polish
+ /// log-contraction.
+ ///
+@@ -307,7 +302,7 @@ impl ContractionPosterior {
+     /// with 2 alpha degrees of freedom; a moment-matched normal
+     /// approximates it well past nu = 4.
+     fn prob_log_rho_below(&self, x: f64) -> f64 {
+-        normal_cdf((x - self.mu) / self.param_sd())
++        rgsafemath_core::normal_cdf_certified((x - self.mu) / self.param_sd())
+     }
+ 
+     /// Posterior probability that `wu` work units of polish close
+@@ -5815,10 +5810,18 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn normal_cdf_matches_known_quantiles() {
+-        assert!((normal_cdf(0.0) - 0.5).abs() < 1e-7);
+-        assert!((normal_cdf(1.959_963_985) - 0.975).abs() < 1e-4);
+-        assert!((normal_cdf(-1.959_963_985) - 0.025).abs() < 1e-4);
++    fn contraction_probability_is_one_half_at_the_prior_mean() {
++        let post = ContractionPosterior::new();
++        let centre = post.prob_log_rho_below(post.mu);
++        assert!(
++            (centre - 0.5).abs() <= f64::EPSILON,
++            "probability at the mean is {centre}"
++        );
++        let shift = post.param_sd();
++        let above = post.prob_log_rho_below(post.mu + shift);
++        let below = post.prob_log_rho_below(post.mu - shift);
++        assert!(above > centre && below < centre);
++        assert!((above + below - 1.0).abs() <= 8.0 * f64::EPSILON);
+     }
+ 
+     #[test]
+diff --git a/src/movekernel.rs b/src/movekernel.rs
+index 16a7869c4..afe8dcca9 100644
+--- a/src/movekernel.rs
++++ b/src/movekernel.rs
+@@ -119,35 +119,12 @@ impl MoveKernel<f64> for Cauchy {
+     }
+ }
+ 
+-/// `ln Gamma(x)` for real `x > 0`: the Lanczos approximation (g = 7, n = 9,
+-/// accurate to ~1e-13) summed in logarithms, so it stays finite where
+-/// `Gamma(x)` itself overflows (`x` beyond about 171). Near `q_v = 1` the
+-/// visiting scale needs `ln Gamma(1 / (q_v - 1) - 1/2)` for arguments in the
+-/// thousands.
++/// `ln Gamma(x)` for real `x`.
++///
++/// The visiting scale needs the logarithm: `Gamma(x)` overflows for the
++/// arguments that `q_v` near 1 produces, while the logarithm stays finite.
+ fn ln_gamma(x: f64) -> f64 {
+-    const G: f64 = 7.0;
+-    const C: [f64; 9] = [
+-        0.999_999_999_999_809_9,
+-        676.520_368_121_885_1,
+-        -1_259.139_216_722_402_8,
+-        771.323_428_777_653_1,
+-        -176.615_029_162_140_6,
+-        12.507_343_278_686_905,
+-        -0.138_571_095_265_720_12,
+-        9.984_369_578_019_572e-6,
+-        1.505_632_735_149_311_6e-7,
+-    ];
+-    if x < 0.5 {
+-        let pi = std::f64::consts::PI;
+-        return pi.ln() - (pi * x).sin().abs().ln() - ln_gamma(1.0 - x);
+-    }
+-    let x = x - 1.0;
+-    let mut a = C[0];
+-    let t = x + G + 0.5;
+-    for (i, &c) in C.iter().enumerate().skip(1) {
+-        a += c / (x + i as f64);
+-    }
+-    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
++    rgsafemath_core::ln_gamma_certified(x)
+ }
+ 
+ /// Generalized (Tsallis) simulated-annealing visiting kernel
+@@ -599,6 +576,16 @@ mod tests {
+         assert!((y - 0.25).abs() < 1e-12 && s == 1.0);
+     }
+ 
++    #[test]
++    fn ln_gamma_of_one_half_is_half_the_logarithm_of_pi() {
++        let closed = 0.5 * std::f64::consts::PI.ln();
++        let got = ln_gamma(0.5);
++        assert!(
++            (got - closed).abs() <= f64::EPSILON * closed,
++            "ln_gamma(1/2) = {got}, closed form {closed}"
++        );
++    }
++
+     #[test]
+     fn ln_gamma_matches_gamma_and_survives_overflow() {
+         // Reference values of ln Gamma(x) from libm's lgamma.
+diff --git a/src/screen.rs b/src/screen.rs
+index dda737f6d..4cafd8a21 100644
+--- a/src/screen.rs
++++ b/src/screen.rs
+@@ -332,126 +332,17 @@ fn quad_form(a: ndarray::ArrayView2<f64>, x: ArrayView1<f64>) -> Option<f64> {
+ 
+ /// Student-t cdf at `t` with `nu` degrees of freedom.
+ ///
+-/// `P(T ≤ t) = 1 - ½ I_x(ν/2, ½)` for `t ≥ 0`, and the complement for
+-/// `t < 0`, with `x = ν / (ν + t²)`. `I_x` is the regularized incomplete
+-/// beta. At `ν = 1` this is the Cauchy cdf `½ + arctan(t)/π`.
++/// At `nu = 1` this is the Cauchy cdf `1/2 + arctan(t)/pi`. At `nu = 2` it is
++/// `1/2 + t / (2 sqrt(t^2 + 2))`. A non-finite `nu`, a non-positive `nu` or a
++/// NaN `t` has no distribution.
+ fn student_t_cdf(t: f64, nu: f64) -> f64 {
+-    if !nu.is_finite() || nu <= 0.0 {
+-        return f64::NAN;
+-    }
+-    if t.is_nan() {
++    if !nu.is_finite() || nu <= 0.0 || t.is_nan() {
+         return f64::NAN;
+     }
+     if t.is_infinite() {
+         return if t.is_sign_positive() { 1.0 } else { 0.0 };
+     }
+-    let x = nu / (nu + t * t);
+-    let tail = 0.5 * regularized_incomplete_beta(0.5 * nu, 0.5, x);
+-    if t >= 0.0 { 1.0 - tail } else { tail }
+-}
+-
+-/// Regularized incomplete beta `I_x(a, b)`, by Lentz's continued fraction.
+-fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
+-    if x <= 0.0 {
+-        return 0.0;
+-    }
+-    if x >= 1.0 {
+-        return 1.0;
+-    }
+-    let ln_prefix = a * x.ln() + b * (1.0 - x).ln() - ln_beta(a, b);
+-    let prefix = ln_prefix.exp();
+-    if x < (a + 1.0) / (a + b + 2.0) {
+-        prefix * beta_continued_fraction(a, b, x) / a
+-    } else {
+-        1.0 - prefix * beta_continued_fraction(b, a, 1.0 - x) / b
+-    }
+-}
+-
+-/// Continued fraction for the incomplete beta, Numerical Recipes `betacf`.
+-fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
+-    const MAXIT: usize = 200;
+-    const EPS: f64 = 3.0e-14;
+-    const FPMIN: f64 = 1.0e-30;
+-    let qab = a + b;
+-    let qap = a + 1.0;
+-    let qam = a - 1.0;
+-    let mut c = 1.0;
+-    let mut d = 1.0 - qab * x / qap;
+-    if d.abs() < FPMIN {
+-        d = FPMIN;
+-    }
+-    d = 1.0 / d;
+-    let mut h = d;
+-    for m in 1..=MAXIT {
+-        let m = m as f64;
+-        let m2 = 2.0 * m;
+-        let mut aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+-        d = 1.0 + aa * d;
+-        if d.abs() < FPMIN {
+-            d = FPMIN;
+-        }
+-        c = 1.0 + aa / c;
+-        if c.abs() < FPMIN {
+-            c = FPMIN;
+-        }
+-        d = 1.0 / d;
+-        h *= d * c;
+-        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+-        d = 1.0 + aa * d;
+-        if d.abs() < FPMIN {
+-            d = FPMIN;
+-        }
+-        c = 1.0 + aa / c;
+-        if c.abs() < FPMIN {
+-            c = FPMIN;
+-        }
+-        d = 1.0 / d;
+-        let del = d * c;
+-        h *= del;
+-        if (del - 1.0).abs() < EPS {
+-            break;
+-        }
+-    }
+-    h
+-}
+-
+-/// `ln B(a, b)` from the Lanczos approximation of `ln Γ`.
+-fn ln_beta(a: f64, b: f64) -> f64 {
+-    ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b)
+-}
+-
+-/// Lanczos `ln Γ(z)` for `z > 0`, reflection below `1/2`.
+-fn ln_gamma(z: f64) -> f64 {
+-    if z < 0.5 {
+-        return (std::f64::consts::PI / (std::f64::consts::PI * z).sin()).ln() - ln_gamma(1.0 - z);
+-    }
+-    const COEFFICIENTS: [f64; 9] = [
+-        0.999_999_999_999_809_9,
+-        676.520_368_121_885_1,
+-        -1_259.139_216_722_402_8,
+-        771.323_428_777_653_1,
+-        -176.615_029_162_140_6,
+-        12.507_343_278_686_905,
+-        -0.138_571_095_265_720_12,
+-        9.984_369_578_019_572e-6,
+-        1.505_632_735_149_311_6e-7,
+-    ];
+-    let z = z - 1.0;
+-    let mut acc = COEFFICIENTS[0];
+-    for (i, coefficient) in COEFFICIENTS.iter().enumerate().skip(1) {
+-        acc += coefficient / (z + i as f64);
+-    }
+-    let t = z + 7.5;
+-    (2.0 * std::f64::consts::PI).sqrt().ln() + (z + 0.5) * t.ln() - t + acc.ln()
+-}
+-
+-/// Standard normal CDF via certified complementary error function,
+-/// avoiding catastrophic lower-tail cancellation in `1 + erf(z / sqrt(2))`.
+-///
+-/// Kept for the Student-t reference test. The screen tail does not call it.
+-#[cfg(test)]
+-fn normal_cdf(z: f64) -> f64 {
+-    0.5 * rgsafemath_core::erfc_certified(-z * std::f64::consts::FRAC_1_SQRT_2)
++    rgsafemath_core::student_t_cdf_certified(t, nu)
+ }
+ 
+ #[cfg(test)]
+@@ -472,11 +363,15 @@ mod tests {
+         let cauchy = 0.5 + 1.0_f64.atan() / std::f64::consts::PI;
+         assert!((student_t_cdf(1.0, 1.0) - cauchy).abs() < 1e-12);
+         assert!((student_t_cdf(-1.0, 1.0) - (1.0 - cauchy)).abs() < 1e-12);
++        // nu = 2: F(t) = 1/2 + t / (2 sqrt(t^2 + 2)).
++        let closed = 0.5 + 1.0 / (2.0 * 3.0_f64.sqrt());
++        assert!((student_t_cdf(1.0, 2.0) - closed).abs() <= 4.0 * f64::EPSILON);
++        assert!((student_t_cdf(-1.0, 2.0) - (1.0 - closed)).abs() <= 4.0 * f64::EPSILON);
+         // t_5 0.95 quantile, to 9 digits.
+         assert!((student_t_cdf(2.015_048_373, 5.0) - 0.95).abs() < 1e-8);
+         assert!((student_t_cdf(-2.015_048_373, 5.0) - 0.05).abs() < 1e-8);
+         let z = 1.644_853_626_951_472_2;
+-        assert!((student_t_cdf(z, 1.0e6) - normal_cdf(z)).abs() < 1e-5);
++        assert!((student_t_cdf(z, 1.0e6) - rgsafemath_core::normal_cdf_certified(z)).abs() < 1e-5);
+     }
+ 
+     #[test]
+@@ -503,7 +398,7 @@ mod tests {
+             .unwrap();
+         assert!((off - student_t_cdf(z_off, 2.0 * screen.a)).abs() < 1e-12);
+         assert!(
+-            (off - normal_cdf(z_off)).abs() > 1e-3,
++            (off - rgsafemath_core::normal_cdf_certified(z_off)).abs() > 1e-3,
+             "the Student-t tail must not collapse to the normal at nu {}",
+             2.0 * screen.a
+         );
+diff --git a/src/soap_gp.rs b/src/soap_gp.rs
+index 4e652e57c..c176ddb7d 100644
+--- a/src/soap_gp.rs
++++ b/src/soap_gp.rs
+@@ -400,7 +400,8 @@ impl SoapGp {
+             return (best - mean).max(0.0);
+         }
+         let z = (best - mean) / sd;
+-        (best - mean) * crate::funnel_bo::normal_cdf(z) + sd * crate::funnel_bo::normal_pdf(z)
++        (best - mean) * rgsafemath_core::normal_cdf_certified(z)
++            + sd * crate::funnel_bo::normal_pdf(z)
+     }
+ }
+ 
+diff --git a/src/universal_coverage.rs b/src/universal_coverage.rs
+index 18d9857bd..29bd240ce 100644
+--- a/src/universal_coverage.rs
++++ b/src/universal_coverage.rs
+@@ -913,18 +913,15 @@ fn gaussian_expected_improvement(
+         return (incumbent - mean).max(0.0);
+     }
+     let z = (incumbent - mean) / standard_deviation;
+-    ((incumbent - mean) * normal_cdf(z) + standard_deviation * normal_pdf(z)).max(0.0)
++    ((incumbent - mean) * rgsafemath_core::normal_cdf_certified(z)
++        + standard_deviation * normal_pdf(z))
++    .max(0.0)
+ }
+ 
+ fn normal_pdf(value: f64) -> f64 {
+     (-0.5 * value * value).exp() / std::f64::consts::TAU.sqrt()
+ }
+ 
+-#[inline]
+-fn normal_cdf(value: f64) -> f64 {
+-    0.5 * rgsafemath_core::erfc_certified(-value / std::f64::consts::SQRT_2)
+-}
+-
+ fn signed_unit(state: &mut u64) -> f64 {
+     let raw = splitmix64(state) as f64 / u64::MAX as f64;
+     2.0 * raw - 1.0
+@@ -937,3 +934,24 @@ fn splitmix64(state: &mut u64) -> u64 {
+     value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+     value ^ (value >> 31)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::gaussian_expected_improvement;
++
++    /// `EI(mean + gap) - EI(mean - gap) = gap` when the distribution function
++    /// sums with its reflection to one and the density is even.
++    #[test]
++    fn improvement_about_the_mean_differs_by_the_gap() {
++        let mean = 3.0;
++        let deviation = 1.5;
++        let gap = 0.4;
++        let above = gaussian_expected_improvement(Some(mean + gap), mean, deviation, 1.0);
++        let below = gaussian_expected_improvement(Some(mean - gap), mean, deviation, 1.0);
++        let got = above - below;
++        assert!(
++            (got - gap).abs() <= 8.0 * f64::EPSILON * (1.0 + gap),
++            "difference {got}, gap {gap}"
++        );
++    }
++}
+-- 
+2.43.0
+

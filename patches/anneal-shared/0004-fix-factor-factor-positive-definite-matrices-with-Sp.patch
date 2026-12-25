@@ -1,0 +1,947 @@
+From 72b2a329b6f79bb55f4101ed44c52952ce7bc72a Mon Sep 17 00:00:00 2001
+From: anneal-shared <anneal-shared@example.com>
+Date: Fri, 25 Dec 2026 02:43:07 +0000
+Subject: [PATCH 4/4] fix(factor): factor positive definite matrices with
+ SpdFactor
+
+The private Cholesky copies treated a NaN pivot as positive, because a
+comparison with zero is false for NaN, and then filled the factor with
+NaN. rgsafemath_core::SpdFactor refuses a pivot that is not finite and
+positive. Each caller keeps its own rule for a matrix that is not
+positive definite: a jitter loop, a refusal, or a diagonal fallback.
+The funnel kernel still extends a stored triangle by one row, because
+that update is not a factorisation the shared factor can adopt, and the
+solves against the extended triangle stay with it.
+---
+ .../+shared-cholesky.changed.rst              |  5 ++
+ src/dense_factor.rs                           | 80 +++++++++++++++++
+ src/descriptor_space/pullback.rs              | 45 +---------
+ src/dos.rs                                    | 58 +++---------
+ src/funnel_bo.rs                              | 90 ++++++-------------
+ src/hmc/metric.rs                             | 90 +++++++++++--------
+ src/lib.rs                                    |  1 +
+ src/methods/amsa.rs                           | 23 +----
+ src/methods/bond_preconditioner.rs            | 61 ++++---------
+ src/residual_field.rs                         | 55 ++----------
+ src/soap.rs                                   | 39 +-------
+ src/soap_gp.rs                                | 60 ++-----------
+ 12 files changed, 217 insertions(+), 390 deletions(-)
+ create mode 100644 docs/newsfragments/+shared-cholesky.changed.rst
+ create mode 100644 src/dense_factor.rs
+
+diff --git a/docs/newsfragments/+shared-cholesky.changed.rst b/docs/newsfragments/+shared-cholesky.changed.rst
+new file mode 100644
+index 000000000..70f6f87db
+--- /dev/null
++++ b/docs/newsfragments/+shared-cholesky.changed.rst
+@@ -0,0 +1,5 @@
++Cholesky factors are ``rgsafemath_core::SpdFactor``. A pivot that is not
++finite and positive, including a NaN, is refused. A caller that jitters a
++diagonal, refuses the matrix, or falls back to a diagonal keeps that rule.
++The rank-one extension of a funnel kernel still stores its own triangle,
++because that extension is not a factorisation the shared factor can adopt.
+diff --git a/src/dense_factor.rs b/src/dense_factor.rs
+new file mode 100644
+index 000000000..88c007dbc
+--- /dev/null
++++ b/src/dense_factor.rs
+@@ -0,0 +1,80 @@
++//! Copies a square matrix into the layout [`rgsafemath_core::SpdFactor`] reads.
++//!
++//! The factorisation, the triangular solves and the log-determinant belong to
++//! that crate. A pivot that is not finite and positive is a failure there, so
++//! a NaN is refused rather than propagated through a square root.
++
++use ndarray::{Array1, Array2};
++use rgsafemath_core::{SpdFactor, StorageOrder};
++
++/// Row-major copy of a square matrix, or `None` when the matrix is not square.
++pub(crate) fn pack_square(matrix: &Array2<f64>) -> Option<Vec<f64>> {
++    let n = matrix.nrows();
++    if matrix.ncols() != n {
++        return None;
++    }
++    if let Some(slice) = matrix.as_slice() {
++        return Some(slice.to_vec());
++    }
++    let mut packed = Vec::with_capacity(n.saturating_mul(n));
++    for row in matrix.rows() {
++        packed.extend(row.iter().copied());
++    }
++    Some(packed)
++}
++
++/// Factors `matrix`, reading only its lower triangle.
++pub(crate) fn factor(matrix: &Array2<f64>) -> Option<SpdFactor> {
++    let n = matrix.nrows();
++    let packed = pack_square(matrix)?;
++    SpdFactor::factor(packed, n, StorageOrder::RowMajor).ok()
++}
++
++/// Factors `matrix + shift I`. The shift is added to the diagonal once.
++pub(crate) fn factor_with_shift(matrix: &Array2<f64>, shift: f64) -> Option<SpdFactor> {
++    let n = matrix.nrows();
++    let packed = pack_square(matrix)?;
++    SpdFactor::factor_with_shift(packed, n, StorageOrder::RowMajor, shift).ok()
++}
++
++/// Solves `(A + shift I) y = rhs` and returns the vector the substitution
++/// wrote. `None` when the lengths disagree.
++pub(crate) fn solve(factor: &SpdFactor, rhs: &Array1<f64>) -> Option<Array1<f64>> {
++    if rhs.len() != factor.dimension() {
++        return None;
++    }
++    let mut x = rhs.to_vec();
++    let _ = factor.solve(&mut x, 1, StorageOrder::ColMajor);
++    Some(Array1::from(x))
++}
++
++/// Solves `(A + shift I) y = rhs`. `None` when the lengths disagree or the
++/// solution is not finite, which is the refusal a caller already applied to
++/// its own substitution.
++pub(crate) fn solve_finite(factor: &SpdFactor, rhs: &Array1<f64>) -> Option<Array1<f64>> {
++    if rhs.len() != factor.dimension() {
++        return None;
++    }
++    let mut x = rhs.to_vec();
++    factor
++        .solve(&mut x, 1, StorageOrder::ColMajor)
++        .ok()
++        .map(|_| Array1::from(x))
++}
++
++/// Solves `L y = rhs` and returns the vector the substitution wrote.
++pub(crate) fn forward(factor: &SpdFactor, rhs: &Array1<f64>) -> Option<Array1<f64>> {
++    if rhs.len() != factor.dimension() {
++        return None;
++    }
++    let mut x = rhs.to_vec();
++    let _ = factor.forward(&mut x, 1, StorageOrder::ColMajor);
++    Some(Array1::from(x))
++}
++
++/// Lower triangle with zeros above the diagonal, for a product with `L`.
++pub(crate) fn lower_array(factor: &SpdFactor) -> Array2<f64> {
++    let n = factor.dimension();
++    Array2::from_shape_vec((n, n), factor.lower(StorageOrder::RowMajor))
++        .expect("the lower triangle has one entry per matrix element")
++}
+diff --git a/src/descriptor_space/pullback.rs b/src/descriptor_space/pullback.rs
+index 22268bf64..fc6b44662 100644
+--- a/src/descriptor_space/pullback.rs
++++ b/src/descriptor_space/pullback.rs
+@@ -346,46 +346,9 @@ fn weighted_norm(values: ArrayView1<f64>, weights: ArrayView1<f64>) -> f64 {
+         .sqrt()
+ }
+ 
++/// Solves `matrix x = rhs`. `None` when the matrix is not square, a pivot is
++/// not finite and positive, or the solution is not finite.
+ fn cholesky_solve(matrix: &Array2<f64>, rhs: &Array1<f64>) -> Option<Array1<f64>> {
+-    let dimension = matrix.nrows();
+-    if matrix.ncols() != dimension || rhs.len() != dimension {
+-        return None;
+-    }
+-    let mut lower = Array2::<f64>::zeros((dimension, dimension));
+-    for row in 0..dimension {
+-        for column in 0..=row {
+-            let mut value = matrix[[row, column]];
+-            for inner in 0..column {
+-                value -= lower[[row, inner]] * lower[[column, inner]];
+-            }
+-            if row == column {
+-                if !value.is_finite() || value <= 0.0 {
+-                    return None;
+-                }
+-                lower[[row, column]] = value.sqrt();
+-            } else {
+-                lower[[row, column]] = value / lower[[column, column]];
+-            }
+-        }
+-    }
+-    let mut intermediate = Array1::<f64>::zeros(dimension);
+-    for row in 0..dimension {
+-        let mut value = rhs[row];
+-        for column in 0..row {
+-            value -= lower[[row, column]] * intermediate[column];
+-        }
+-        intermediate[row] = value / lower[[row, row]];
+-    }
+-    let mut solution = Array1::<f64>::zeros(dimension);
+-    for row in (0..dimension).rev() {
+-        let mut value = intermediate[row];
+-        for column in row + 1..dimension {
+-            value -= lower[[column, row]] * solution[column];
+-        }
+-        solution[row] = value / lower[[row, row]];
+-    }
+-    solution
+-        .iter()
+-        .all(|value| value.is_finite())
+-        .then_some(solution)
++    let factor = crate::dense_factor::factor(matrix)?;
++    crate::dense_factor::solve_finite(&factor, rhs)
+ }
+diff --git a/src/dos.rs b/src/dos.rs
+index 666b45111..b733c0329 100644
+--- a/src/dos.rs
++++ b/src/dos.rs
+@@ -87,6 +87,7 @@
+ 
+ use ndarray::{Array1, Array2};
+ use rand::Rng;
++use rgsafemath_core::SpdFactor;
+ 
+ /// Default number of energy bins.
+ pub const BINS: usize = 96;
+@@ -513,12 +514,10 @@ impl DensityOfStates {
+         let pen = 0.5 * s.dot(&p.dot(&s));
+         let lh = cholesky(&h)?;
+         let lp = cholesky(&p)?;
+-        let mut logdet_h = 0.0;
+-        let mut logdet_p = 0.0;
+-        for k in 0..n {
+-            logdet_h += lh[[k, k]].ln();
+-            logdet_p += lp[[k, k]].ln();
+-        }
++        // `log_det` is twice the sum of the log pivots. The Laplace term
++        // subtracts that sum, so each determinant contributes half.
++        let logdet_h = 0.5 * lh.log_det();
++        let logdet_p = 0.5 * lp.log_det();
+         let evidence = ll - pen + logdet_p - logdet_h;
+         if !evidence.is_finite() {
+             return None;
+@@ -724,49 +723,14 @@ fn normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
+     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+ }
+ 
+-/// Lower Cholesky factor of a symmetric positive definite matrix.
+-fn cholesky(a: &Array2<f64>) -> Option<Array2<f64>> {
+-    let n = a.nrows();
+-    let mut l = Array2::<f64>::zeros((n, n));
+-    for i in 0..n {
+-        for j in 0..=i {
+-            let mut sum = a[[i, j]];
+-            for k in 0..j {
+-                sum -= l[[i, k]] * l[[j, k]];
+-            }
+-            if i == j {
+-                if sum <= 0.0 {
+-                    return None;
+-                }
+-                l[[i, j]] = sum.sqrt();
+-            } else {
+-                l[[i, j]] = sum / l[[j, j]];
+-            }
+-        }
+-    }
+-    Some(l)
++/// Lower Cholesky factor, or `None` when a pivot is not finite and positive.
++fn cholesky(a: &Array2<f64>) -> Option<SpdFactor> {
++    crate::dense_factor::factor(a)
+ }
+ 
+-/// Solves `L L^T x = b` for `x`.
+-fn cholesky_solve(l: &Array2<f64>, b: &Array1<f64>) -> Array1<f64> {
+-    let n = l.nrows();
+-    let mut y = Array1::<f64>::zeros(n);
+-    for i in 0..n {
+-        let mut sum = b[i];
+-        for k in 0..i {
+-            sum -= l[[i, k]] * y[k];
+-        }
+-        y[i] = sum / l[[i, i]];
+-    }
+-    let mut x = Array1::<f64>::zeros(n);
+-    for i in (0..n).rev() {
+-        let mut sum = y[i];
+-        for k in i + 1..n {
+-            sum -= l[[k, i]] * x[k];
+-        }
+-        x[i] = sum / l[[i, i]];
+-    }
+-    x
++/// Solves `L L^T x = b`.
++fn cholesky_solve(factor: &SpdFactor, b: &Array1<f64>) -> Array1<f64> {
++    crate::dense_factor::solve(factor, b).unwrap_or_else(|| Array1::zeros(b.len()))
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/funnel_bo.rs b/src/funnel_bo.rs
+index 06e26b6f4..4fe326d73 100644
+--- a/src/funnel_bo.rs
++++ b/src/funnel_bo.rs
+@@ -1051,30 +1051,13 @@ fn hellinger2_roots(u: &[f64], v: &[f64]) -> f64 {
+     0.5 * acc
+ }
+ 
+-/// Lower Cholesky factor of `k + jitter I`, or `None` at a non-positive pivot.
++/// Lower triangle of `k + jitter I`, or `None` when a pivot is not finite and
++/// positive. The triangle is what a later rank-one extension appends to;
++/// that extension is not a factorisation the shared factor can adopt, so the
++/// solves against the stored triangle stay here.
+ fn cholesky_with_jitter(k: &Array2<f64>, jitter: f64) -> Option<Array2<f64>> {
+-    let n = k.nrows();
+-    let mut l = Array2::<f64>::zeros((n, n));
+-    for i in 0..n {
+-        for j in 0..=i {
+-            let mut s = k[[i, j]];
+-            if i == j {
+-                s += jitter;
+-            }
+-            for m in 0..j {
+-                s -= l[[i, m]] * l[[j, m]];
+-            }
+-            if i == j {
+-                if s <= 0.0 {
+-                    return None;
+-                }
+-                l[[i, j]] = s.sqrt();
+-            } else {
+-                l[[i, j]] = s / l[[j, j]];
+-            }
+-        }
+-    }
+-    Some(l)
++    crate::dense_factor::factor_with_shift(k, jitter)
++        .map(|factor| crate::dense_factor::lower_array(&factor))
+ }
+ 
+ #[cfg(test)]
+@@ -1139,50 +1122,29 @@ fn positive_definite_cholesky(matrix: &Array2<f64>) -> Option<Array2<f64>> {
+     if matrix.nrows() != matrix.ncols() {
+         return None;
+     }
+-    let mut cholesky = Array2::<f64>::zeros(matrix.raw_dim());
+-    for row in 0..matrix.nrows() {
+-        for column in 0..=row {
+-            let mut value = matrix[[row, column]];
+-            for inner in 0..column {
+-                value -= cholesky[[row, inner]] * cholesky[[column, inner]];
+-            }
+-            if row == column {
+-                if !value.is_finite() || value <= 0.0 {
+-                    return None;
+-                }
+-                cholesky[[row, column]] = value.sqrt();
+-            } else {
+-                cholesky[[row, column]] = value / cholesky[[column, column]];
+-            }
+-        }
+-    }
+-    Some(cholesky)
++    crate::dense_factor::factor(matrix).map(|factor| crate::dense_factor::lower_array(&factor))
+ }
+ 
+ pub(crate) fn positive_definite_log_determinant(matrix: &Array2<f64>) -> Option<f64> {
+-    let cholesky = positive_definite_cholesky(matrix).or_else(|| {
+-        // Predictive correlation matrices are positive semidefinite. An
+-        // observation-noise variance below one ULP can make duplicate rows
+-        // numerically exact, so a scale-relative numerical nugget defines the
+-        // log determinant without weakening their redundancy penalty.
+-        let diagonal_scale = (0..matrix.nrows())
+-            .map(|index| matrix[[index, index]].abs())
+-            .fold(0.0_f64, f64::max);
+-        if !diagonal_scale.is_finite() || diagonal_scale <= 0.0 {
+-            return None;
+-        }
+-        let mut stabilized = matrix.clone();
+-        let nugget = diagonal_scale * f64::EPSILON.sqrt();
+-        for index in 0..stabilized.nrows() {
+-            stabilized[[index, index]] += nugget;
+-        }
+-        positive_definite_cholesky(&stabilized)
+-    })?;
+-    Some(
+-        2.0 * (0..cholesky.nrows())
+-            .map(|i| cholesky[[i, i]].ln())
+-            .sum::<f64>(),
+-    )
++    if let Some(factor) = crate::dense_factor::factor(matrix) {
++        return Some(factor.log_det());
++    }
++    // Predictive correlation matrices are positive semidefinite. An
++    // observation-noise variance below one ULP can make duplicate rows
++    // numerically exact, so a scale-relative numerical nugget defines the
++    // log determinant without weakening their redundancy penalty.
++    let diagonal_scale = (0..matrix.nrows())
++        .map(|index| matrix[[index, index]].abs())
++        .fold(0.0_f64, f64::max);
++    if !diagonal_scale.is_finite() || diagonal_scale <= 0.0 {
++        return None;
++    }
++    let mut stabilized = matrix.clone();
++    let nugget = diagonal_scale * f64::EPSILON.sqrt();
++    for index in 0..stabilized.nrows() {
++        stabilized[[index, index]] += nugget;
++    }
++    crate::dense_factor::factor(&stabilized).map(|factor| factor.log_det())
+ }
+ 
+ fn xorshift64(state: &mut u64) -> u64 {
+diff --git a/src/hmc/metric.rs b/src/hmc/metric.rs
+index 0d8764dbd..bc8b087c5 100644
+--- a/src/hmc/metric.rs
++++ b/src/hmc/metric.rs
+@@ -72,6 +72,7 @@
+ use ndarray::{Array1, Array2, ArrayView1};
+ use rand::Rng;
+ use rand_distr::{Distribution, StandardNormal};
++use rgsafemath_core::SpdFactor;
+ 
+ /// Mass multiplier applied to the six rigid modes.
+ ///
+@@ -220,8 +221,10 @@ pub struct Metric {
+     rigid: RigidModes,
+     /// `c` in `M = D + c Z Z^T`, or in `M = H + c Z Z^T`.
+     rigid_c: f64,
+-    /// Lower Cholesky factor of the full `M`, for the model-Hessian metric.
+-    chol: Option<Array2<f64>>,
++    /// Cholesky factor of the full `M`, for the model-Hessian metric.
++    chol: Option<SpdFactor>,
++    /// Lower triangle of `chol`. A momentum draw is a product with `L`.
++    chol_lower: Option<Array2<f64>>,
+     /// `(c^-1 I + Z^T D^-1 Z)^-1`, precomputed for the Woodbury path.
+     woodbury: Option<Vec<Vec<f64>>>,
+ }
+@@ -244,7 +247,7 @@ impl Metric {
+     /// independence of `z` and `w`.
+     pub fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> Array1<f64> {
+         let z: Array1<f64> = Array1::from_iter((0..self.dim).map(|_| StandardNormal.sample(rng)));
+-        match &self.chol {
++        match &self.chol_lower {
+             Some(l) => {
+                 let mut p = Array1::<f64>::zeros(self.dim);
+                 for i in 0..self.dim {
+@@ -273,9 +276,21 @@ impl Metric {
+ 
+     /// `M^-1 p`, the drift velocity.
+     pub fn velocity(&self, p: ArrayView1<f64>) -> Array1<f64> {
+-        match &self.chol {
++        if let Some(factor) = &self.chol {
++            let mut v = Vec::with_capacity(self.dim);
++            for i in 0..self.dim {
++                v.push(p[i]);
++            }
++            // The substitution writes a non-finite entry before reporting it.
++            // The velocity keeps that entry.
++            let _ = factor.solve(&mut v, 1, rgsafemath_core::StorageOrder::ColMajor);
++            return Array1::from(v);
++        }
++        match &self.chol_lower {
+             Some(l) => {
+-                // Forward then back substitution on L L^T v = p.
++                // The diagonal fallback did not factor. Its triangle is still
++                // the metric a draw multiplies, so the velocity is that
++                // substitution.
+                 let mut y = Array1::<f64>::zeros(self.dim);
+                 for i in 0..self.dim {
+                     let mut s = p[i];
+@@ -346,7 +361,7 @@ impl Metric {
+     /// chose rather than the curvature the structure has.
+     pub fn condition_bound(&self) -> f64 {
+         let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+-        match &self.chol {
++        match &self.chol_lower {
+             Some(l) => {
+                 for i in 0..self.dim {
+                     let v = l[[i, i]] * l[[i, i]];
+@@ -501,6 +516,7 @@ impl MetricAdaptation {
+                     rigid,
+                     rigid_c: c,
+                     chol: None,
++                    chol_lower: None,
+                     woodbury,
+                 }
+             }
+@@ -519,14 +535,15 @@ impl MetricAdaptation {
+                         }
+                     }
+                 }
+-                let chol = cholesky(&h, mean_mass);
++                let (chol, chol_lower) = cholesky(&h, mean_mass);
+                 Metric {
+                     kind: self.kind,
+                     dim,
+                     diag: Array1::ones(dim),
+                     rigid,
+                     rigid_c: c,
+-                    chol: Some(chol),
++                    chol,
++                    chol_lower: Some(chol_lower),
+                     woodbury: None,
+                 }
+             }
+@@ -601,37 +618,17 @@ fn invert_small(mut a: Vec<Vec<f64>>) -> Option<Vec<Vec<f64>>> {
+ /// and is positive definite in exact arithmetic. The retry is for the case the
+ /// caller hands in a structure with coincident points, where the exponential
+ /// force constant overflows the conditioning rather than the arithmetic.
+-fn cholesky(a: &Array2<f64>, scale: f64) -> Array2<f64> {
++///
++/// The second value is the lower triangle a draw multiplies. When every shift
++/// fails, that triangle is the diagonal of square roots and the factor is the
++/// same diagonal matrix when the factorisation completes.
++fn cholesky(a: &Array2<f64>, scale: f64) -> (Option<SpdFactor>, Array2<f64>) {
+     let n = a.nrows();
+-    let mut jitter = 0.0f64;
++    let mut jitter = 0.0_f64;
+     for attempt in 0..8 {
+-        let mut l = Array2::<f64>::zeros((n, n));
+-        let mut ok = true;
+-        for i in 0..n {
+-            for j in 0..=i {
+-                let mut s = a[[i, j]];
+-                if i == j {
+-                    s += jitter;
+-                }
+-                for t in 0..j {
+-                    s -= l[[i, t]] * l[[j, t]];
+-                }
+-                if i == j {
+-                    if !(s > 0.0) {
+-                        ok = false;
+-                        break;
+-                    }
+-                    l[[i, i]] = s.sqrt();
+-                } else {
+-                    l[[i, j]] = s / l[[j, j]];
+-                }
+-            }
+-            if !ok {
+-                break;
+-            }
+-        }
+-        if ok {
+-            return l;
++        if let Some(factor) = crate::dense_factor::factor_with_shift(a, jitter) {
++            let lower = crate::dense_factor::lower_array(&factor);
++            return (Some(factor), lower);
+         }
+         jitter = if attempt == 0 {
+             1e-8 * scale.max(1e-12)
+@@ -639,10 +636,25 @@ fn cholesky(a: &Array2<f64>, scale: f64) -> Array2<f64> {
+             jitter * 10.0
+         };
+     }
+-    // Every shift failed, which means the geometry is degenerate. A unit
++    // Every shift failed, which means the geometry is degenerate. A diagonal
+     // metric is a proposal that still runs, and the caller's divergence
+     // counter is what reports the structure.
+-    Array2::from_diag(&Array1::from_elem(n, scale.max(1e-12).sqrt()))
++    let floor = scale.max(1e-12);
++    let mut lower = Array2::<f64>::zeros((n, n));
++    for i in 0..n {
++        lower[[i, i]] = floor.sqrt();
++    }
++    let mut diagonal = Array2::<f64>::zeros((n, n));
++    for i in 0..n {
++        diagonal[[i, i]] = floor;
++    }
++    match crate::dense_factor::factor(&diagonal) {
++        Some(factor) => {
++            let lower = crate::dense_factor::lower_array(&factor);
++            (Some(factor), lower)
++        }
++        None => (None, lower),
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/lib.rs b/src/lib.rs
+index 2301c7ae2..fc9ac8549 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -117,6 +117,7 @@ pub mod decaf;
+ #[cfg(feature = "bank-rpc")]
+ pub mod decree_bus;
+ pub mod delayed;
++mod dense_factor;
+ /// Versioned multiscale invariant coordinates for basin catalogs.
+ pub mod descriptor_space;
+ /// Same-PES basin/ridge assignment by minimum-value information.
+diff --git a/src/methods/amsa.rs b/src/methods/amsa.rs
+index 3b190005f..b6d19b384 100644
+--- a/src/methods/amsa.rs
++++ b/src/methods/amsa.rs
+@@ -129,27 +129,10 @@ impl AmSaState {
+     }
+ }
+ 
+-/// Dense lower Cholesky for the small proposal covariances (d <= ~64).
++/// Lower triangle of a proposal covariance, or `None` when a pivot is not
++/// finite and positive. The caller falls back to the diagonal.
+ pub(crate) fn cholesky_lower(a: &Array2<f64>) -> Option<Array2<f64>> {
+-    let d = a.nrows();
+-    let mut l: Array2<f64> = Array2::zeros((d, d));
+-    for i in 0..d {
+-        for j in 0..=i {
+-            let mut s = a[(i, j)];
+-            for k in 0..j {
+-                s -= l[(i, k)] * l[(j, k)];
+-            }
+-            if i == j {
+-                if s <= 0.0 || !s.is_finite() {
+-                    return None;
+-                }
+-                l[(i, j)] = s.sqrt();
+-            } else {
+-                l[(i, j)] = s / l[(j, j)];
+-            }
+-        }
+-    }
+-    Some(l)
++    crate::dense_factor::factor(a).map(|factor| crate::dense_factor::lower_array(&factor))
+ }
+ 
+ /// Result of one standalone AmSa run.
+diff --git a/src/methods/bond_preconditioner.rs b/src/methods/bond_preconditioner.rs
+index 623591fe7..328f00e9c 100644
+--- a/src/methods/bond_preconditioner.rs
++++ b/src/methods/bond_preconditioner.rs
+@@ -28,6 +28,7 @@
+ //! gradient.
+ 
+ use ndarray::{Array1, ArrayView1};
++use rgsafemath_core::{SpdFactor, StorageOrder};
+ 
+ use crate::methods::cluster_hopping::covalent_radius;
+ 
+@@ -42,8 +43,8 @@ const STABILISER: f64 = 0.1;
+ #[derive(Debug, Clone)]
+ pub struct BondPreconditioner {
+     atoms: usize,
+-    /// Lower-triangular factor, row major.
+-    lower: Vec<f64>,
++    /// Cholesky factor of the bond-graph matrix.
++    factor: SpdFactor,
+ }
+ 
+ impl BondPreconditioner {
+@@ -82,7 +83,8 @@ impl BondPreconditioner {
+                 p[j * atoms + j] += w;
+             }
+         }
+-        cholesky(&mut p, atoms).then_some(Self { atoms, lower: p })
++        let factor = SpdFactor::factor(p, atoms, StorageOrder::RowMajor).ok()?;
++        Some(Self { atoms, factor })
+     }
+ 
+     /// The reduced gradient \(L^{-1} g\).
+@@ -90,12 +92,11 @@ impl BondPreconditioner {
+         let n = self.atoms;
+         let mut out = gradient.to_owned();
+         for k in 0..3 {
++            let mut column: Vec<f64> = (0..n).map(|i| out[3 * i + k]).collect();
++            // `L^-1` on this Cartesian component.
++            let _ = self.factor.forward(&mut column, 1, StorageOrder::ColMajor);
+             for i in 0..n {
+-                let mut v = out[3 * i + k];
+-                for j in 0..i {
+-                    v -= self.lower[i * n + j] * out[3 * j + k];
+-                }
+-                out[3 * i + k] = v / self.lower[i * n + i];
++                out[3 * i + k] = column[i];
+             }
+         }
+         out
+@@ -106,46 +107,17 @@ impl BondPreconditioner {
+         let n = self.atoms;
+         let mut step = reduced.to_owned();
+         for k in 0..3 {
+-            for i in (0..n).rev() {
+-                let mut v = step[3 * i + k];
+-                for j in i + 1..n {
+-                    v -= self.lower[j * n + i] * step[3 * j + k];
+-                }
+-                step[3 * i + k] = v / self.lower[i * n + i];
++            let mut column: Vec<f64> = (0..n).map(|i| step[3 * i + k]).collect();
++            // `L^-T` on this Cartesian component.
++            let _ = self.factor.backward(&mut column, 1, StorageOrder::ColMajor);
++            for i in 0..n {
++                step[3 * i + k] = column[i];
+             }
+         }
+         step + origin
+     }
+ }
+ 
+-/// In-place Cholesky factorisation of a symmetric `n` by `n` matrix,
+-/// leaving the lower factor and zeroing the upper triangle. False when the
+-/// matrix is not positive definite.
+-fn cholesky(a: &mut [f64], n: usize) -> bool {
+-    for j in 0..n {
+-        let mut d = a[j * n + j];
+-        for k in 0..j {
+-            d -= a[j * n + k] * a[j * n + k];
+-        }
+-        if !(d > 0.0) {
+-            return false;
+-        }
+-        let d = d.sqrt();
+-        a[j * n + j] = d;
+-        for i in j + 1..n {
+-            let mut v = a[i * n + j];
+-            for k in 0..j {
+-                v -= a[i * n + k] * a[j * n + k];
+-            }
+-            a[i * n + j] = v / d;
+-        }
+-        for i in 0..j {
+-            a[i * n + j] = 0.0;
+-        }
+-    }
+-    true
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -163,12 +135,11 @@ mod tests {
+     fn matrix(x: ArrayView1<f64>, species: &[u32]) -> Vec<f64> {
+         let n = species.len();
+         let p = BondPreconditioner::new(x, species).expect("preconditioner");
++        let lower = p.factor.lower(StorageOrder::RowMajor);
+         let mut full = vec![0.0; n * n];
+         for i in 0..n {
+             for j in 0..n {
+-                full[i * n + j] = (0..n)
+-                    .map(|k| p.lower[i * n + k] * p.lower[j * n + k])
+-                    .sum();
++                full[i * n + j] = (0..n).map(|k| lower[i * n + k] * lower[j * n + k]).sum();
+             }
+         }
+         full
+diff --git a/src/residual_field.rs b/src/residual_field.rs
+index b651adf74..174bd2b1d 100644
+--- a/src/residual_field.rs
++++ b/src/residual_field.rs
+@@ -17,6 +17,7 @@
+ use std::cell::RefCell;
+ 
+ use ndarray::{Array1, Array2};
++use rgsafemath_core::SpdFactor;
+ 
+ /// Field on the class graph.
+ #[derive(Debug, Clone, Default)]
+@@ -32,7 +33,7 @@ pub struct ResidualField {
+     /// Likelihood precision.
+     noise: f64,
+     /// Cached Cholesky factor of the graph posterior precision.
+-    factor: RefCell<Option<Array2<f64>>>,
++    factor: RefCell<Option<SpdFactor>>,
+ }
+ 
+ impl ResidualField {
+@@ -185,53 +186,15 @@ impl ResidualField {
+     }
+ }
+ 
+-fn cholesky(a: &Array2<f64>) -> Option<Array2<f64>> {
+-    let n = a.nrows();
+-    if a.ncols() != n {
+-        return None;
+-    }
+-    let mut l = Array2::<f64>::zeros((n, n));
+-    for i in 0..n {
+-        for j in 0..=i {
+-            let mut s = a[[i, j]];
+-            for k in 0..j {
+-                s -= l[[i, k]] * l[[j, k]];
+-            }
+-            if i == j {
+-                if s <= 0.0 {
+-                    return None;
+-                }
+-                l[[i, j]] = s.sqrt();
+-            } else {
+-                l[[i, j]] = s / l[[j, j]];
+-            }
+-        }
+-    }
+-    Some(l)
++/// Lower Cholesky factor, or `None` when the matrix is not square or a pivot
++/// is not finite and positive.
++fn cholesky(a: &Array2<f64>) -> Option<SpdFactor> {
++    crate::dense_factor::factor(a)
+ }
+ 
+-fn solve_factor(l: &Array2<f64>, b: &Array1<f64>) -> Option<Array1<f64>> {
+-    let n = b.len();
+-    if l.nrows() != n || l.ncols() != n {
+-        return None;
+-    }
+-    let mut y = Array1::<f64>::zeros(n);
+-    for i in 0..n {
+-        let mut s = b[i];
+-        for k in 0..i {
+-            s -= l[[i, k]] * y[k];
+-        }
+-        y[i] = s / l[[i, i]];
+-    }
+-    let mut z = Array1::<f64>::zeros(n);
+-    for i in (0..n).rev() {
+-        let mut s = y[i];
+-        for k in (i + 1)..n {
+-            s -= l[[k, i]] * z[k];
+-        }
+-        z[i] = s / l[[i, i]];
+-    }
+-    Some(z)
++/// Solves `L L^T x = b`.
++fn solve_factor(factor: &SpdFactor, b: &Array1<f64>) -> Option<Array1<f64>> {
++    crate::dense_factor::solve(factor, b)
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/soap.rs b/src/soap.rs
+index 5fc9d3248..03f3a5d03 100644
+--- a/src/soap.rs
++++ b/src/soap.rs
+@@ -3414,42 +3414,11 @@ fn tikhonov_jtj(j: &Array2<f64>, dp: ArrayView1<f64>, lambda: f64) -> Array1<f64
+     chol_solve(&a, &rhs).unwrap_or_else(|| Array1::zeros(ncoord))
+ }
+ 
++/// Solves `A x = b` by a Cholesky factor, or `None` when `A` is not the order
++/// of `b` or a pivot is not finite and positive.
+ fn chol_solve(a: &Array2<f64>, b: &Array1<f64>) -> Option<Array1<f64>> {
+-    let n = b.len();
+-    let mut l = Array2::<f64>::zeros((n, n));
+-    for i in 0..n {
+-        for j in 0..=i {
+-            let mut s = a[[i, j]];
+-            for k in 0..j {
+-                s -= l[[i, k]] * l[[j, k]];
+-            }
+-            if i == j {
+-                if s <= 0.0 {
+-                    return None;
+-                }
+-                l[[i, j]] = s.sqrt();
+-            } else {
+-                l[[i, j]] = s / l[[j, j]];
+-            }
+-        }
+-    }
+-    let mut y = Array1::<f64>::zeros(n);
+-    for i in 0..n {
+-        let mut s = b[i];
+-        for k in 0..i {
+-            s -= l[[i, k]] * y[k];
+-        }
+-        y[i] = s / l[[i, i]];
+-    }
+-    let mut z = Array1::<f64>::zeros(n);
+-    for i in (0..n).rev() {
+-        let mut s = y[i];
+-        for k in (i + 1)..n {
+-            s -= l[[k, i]] * z[k];
+-        }
+-        z[i] = s / l[[i, i]];
+-    }
+-    Some(z)
++    let factor = crate::dense_factor::factor(a)?;
++    crate::dense_factor::solve(&factor, b)
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/soap_gp.rs b/src/soap_gp.rs
+index b691b3177..71a62057e 100644
+--- a/src/soap_gp.rs
++++ b/src/soap_gp.rs
+@@ -71,6 +71,7 @@
+ //! doi:10.1103/PhysRevB.87.184115, equation 36, at zeta = 4.
+ 
+ use ndarray::{Array1, Array2};
++use rgsafemath_core::SpdFactor;
+ 
+ /// Which linear functionals of the surface the model conditions on.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+@@ -126,7 +127,7 @@ pub struct SoapGp {
+     obs: Vec<Obs>,
+     rows: Vec<Row>,
+     prior_mean: f64,
+-    chol: Option<Array2<f64>>,
++    chol: Option<SpdFactor>,
+     alpha: Option<Array1<f64>>,
+ }
+ 
+@@ -356,7 +357,7 @@ impl SoapGp {
+                 Some(k) => self.obs[r.obs].dvals[k],
+             };
+         }
+-        let a = solve_chol(&l, &target);
++        let a = crate::dense_factor::solve(&l, &target).unwrap_or_else(|| Array1::zeros(n));
+         self.chol = Some(l);
+         self.alpha = Some(a);
+     }
+@@ -376,7 +377,7 @@ impl SoapGp {
+         let n = self.rows.len();
+         let ks: Array1<f64> = (0..n).map(|i| self.k_query(p, self.rows[i])).collect();
+         let mean = self.prior_mean + ks.iter().zip(alpha.iter()).map(|(a, b)| a * b).sum::<f64>();
+-        let v = forward_substitute(l, &ks);
++        let v = crate::dense_factor::forward(l, &ks).unwrap_or_else(|| Array1::zeros(n));
+         let var = (self.k_vv(p, p) - v.iter().map(|z| z * z).sum::<f64>()).max(0.0);
+         (mean, var.sqrt())
+     }
+@@ -419,56 +420,9 @@ fn powi(x: f64, n: usize) -> f64 {
+     acc
+ }
+ 
+-/// Lower-triangular Cholesky factor, or `None` if not positive definite.
+-fn cholesky(k: &Array2<f64>) -> Option<Array2<f64>> {
+-    let n = k.shape()[0];
+-    let mut l = Array2::<f64>::zeros((n, n));
+-    for i in 0..n {
+-        for j in 0..=i {
+-            let mut s = k[[i, j]];
+-            for m in 0..j {
+-                s -= l[[i, m]] * l[[j, m]];
+-            }
+-            if i == j {
+-                if s <= 0.0 {
+-                    return None;
+-                }
+-                l[[i, j]] = s.sqrt();
+-            } else {
+-                l[[i, j]] = s / l[[j, j]];
+-            }
+-        }
+-    }
+-    Some(l)
+-}
+-
+-/// `L^-1 b`.
+-fn forward_substitute(l: &Array2<f64>, b: &Array1<f64>) -> Array1<f64> {
+-    let n = b.len();
+-    let mut v = Array1::<f64>::zeros(n);
+-    for i in 0..n {
+-        let mut s = b[i];
+-        for m in 0..i {
+-            s -= l[[i, m]] * v[m];
+-        }
+-        v[i] = s / l[[i, i]];
+-    }
+-    v
+-}
+-
+-/// `(L L^T)^-1 b`.
+-fn solve_chol(l: &Array2<f64>, b: &Array1<f64>) -> Array1<f64> {
+-    let n = b.len();
+-    let v = forward_substitute(l, b);
+-    let mut a = Array1::<f64>::zeros(n);
+-    for i in (0..n).rev() {
+-        let mut s = v[i];
+-        for m in (i + 1)..n {
+-            s -= l[[m, i]] * a[m];
+-        }
+-        a[i] = s / l[[i, i]];
+-    }
+-    a
++/// Lower Cholesky factor, or `None` when a pivot is not finite and positive.
++fn cholesky(k: &Array2<f64>) -> Option<SpdFactor> {
++    crate::dense_factor::factor(k)
+ }
+ 
+ #[cfg(test)]
+-- 
+2.43.0
+

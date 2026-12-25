@@ -73,6 +73,7 @@ standard error. The first command prints this report on standard output
   },
   "results": [
     {
+      "bend": null,
       "components": {
         "action": -5.999999999999997,
         "log_determinant": 2.264029852483418e-9,
@@ -89,6 +90,7 @@ standard error. The first command prints this report on standard output
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
+      "formula": "gaussian",
       "ln_kappa": 8.161391858098671,
       "orbit": {
         "cosines": 48,
@@ -112,6 +114,7 @@ standard error. The first command prints this report on standard output
       "wall_seconds": 0.014531945
     },
     {
+      "bend": null,
       "components": {
         "action": -16.000000000000004,
         "log_determinant": -0.34657359081362316,
@@ -128,6 +131,7 @@ standard error. The first command prints this report on standard output
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
+      "formula": "gaussian",
       "ln_kappa": 17.958659304044595,
       "orbit": {
         "cosines": 96,

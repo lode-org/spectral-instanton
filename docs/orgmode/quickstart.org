@@ -54,6 +54,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
   },
   "results": [
     {
+      "bend": null,
       "components": {
         "action": -5.999999999999997,
         "log_determinant": 2.264029852483418e-9,
@@ -70,6 +71,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
+      "formula": "gaussian",
       "ln_kappa": 8.161391858098671,
       "orbit": {
         "cosines": 48,
@@ -93,6 +95,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "wall_seconds": 0.014531945
     },
     {
+      "bend": null,
       "components": {
         "action": -16.000000000000004,
         "log_determinant": -0.34657359081362316,
@@ -109,6 +112,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
+      "formula": "gaussian",
       "ln_kappa": 17.958659304044595,
       "orbit": {
         "cosines": 96,

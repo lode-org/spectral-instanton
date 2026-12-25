@@ -38,13 +38,47 @@ Progress messages go to standard error. The report goes to standard output or to
 |-----------------+----------------+-------------------------------------------------|
 | =temperature_k= | number         | The nominal temperature from the configuration. |
 | =status=        | string         | =ok= or =refused=.                              |
+| =formula=       | string or null | The formula behind =ln_kappa=, see below.       |
 | =ln_kappa=      | number or null | =ln κ=. Null on a refused row.                  |
 | =stopping_bar=  | object         | The bars the calculation stopped at.            |
 | =evaluations=   | object         | Counts of surface calls.                        |
 | =components=    | object         | The terms that add up to =ln_kappa=.            |
 | =orbit=         | object         | Orbit diagnostics.                              |
+| =bend=          | object or null | The integrated and the Gaussian rate, compared. |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
+
+** =formula=
+| Value             | =ln_kappa= is                                                                                                                        |
+|-------------------+--------------------------------------------------------------------------------------------------------------------------------------|
+| =gaussian=        | The Gaussian rate of one orbit of Morse index 1.                                                                                     |
+| =bend-integrated= | The rate integrated over the soft bend. The straight orbit has Morse index 3 at this temperature, so it has no Gaussian rate. |
+
+*The returned value jumps where the formula changes.* On the Corchado 2009 (CBE) surface of H + CH4 this is at 57.52 K. The Gaussian rate diverges on both sides of that temperature and the integrated rate does not. The split belongs to the CBE surface and not to the reaction, see [[file:method.org][the method page]]. Do not join the =ln_kappa= of rows with different formulas into one curve: take =bend.integrated.ln_kappa=, which is on both sides, or stay on one side.
+
+** =bend=
+Null when the bend is not integrated (=bend_integral= in [[file:config.org][the configuration]]) and on a refused row. Both rates are given on every row that has it.
+
+| Field                               | Meaning                                                                                                                                                                        |
+|-------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =integrated.ln_kappa=               | The rate integrated over the bend. It is the returned =ln_kappa= of a =bend-integrated= row.                                                                                   |
+| =integrated.bar.total=              | The sum of the parts below.                                                                                                                                                    |
+| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to.                                                                                                             |
+| =integrated.bar.beads=              | Estimate: the change when the beads are doubled.                                                                                                                               |
+| =integrated.bar.radial=             | Estimate: the change between two orders of the radial quadrature.                                                                                                              |
+| =integrated.bar.angular=            | Estimate: the change between one and two directions of the bend.                                                                                                               |
+| =integrated.bar.cut=                | Estimate: the integral beyond the largest bend.                                                                                                                                |
+| =integrated.bar.coordinate=         | Estimate: the change under another choice of the bend coordinates. It shows part of what the Gaussian treatment of the other modes leaves out.                                  |
+| =gaussian.orbit=                    | =straight=, or =one-bent-orbit= for one of the three equivalent bent orbits.                                                                                                   |
+| =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that one orbit. It is *not* multiplied by three. It is the returned =ln_kappa= of a =gaussian= row.                                                       |
+| =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                                       |
+| =straight_orbit_morse_index=        | 1 where the straight orbit is stable against the bend and 3 where it is not.                                                                                                   |
+| =soft_eigenvalue=                   | The eigenvalue of the bend on the straight orbit, in atomic units of a squared frequency. It is zero at a split.                                                              |
+| =beads=                             | The two ring sizes of the integral.                                                                                                                                            |
+| =evaluations=                       | =forces= and =hvps= that the integral took. The =evaluations= of the row leave them out.                                                                                        |
+| =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                                        |
+
+On a =bend-integrated= row the =orbit= fields describe the bent orbit, =stopping_bar= has only its =total=, and =components= is null, because the integral is not a sum of those terms.
 
 ** =stopping_bar=
 All in units of =ln κ=. Each is null on a refused row.
@@ -52,11 +86,12 @@ All in units of =ln κ=. Each is null on a refused row.
 | Field         | Meaning                                                                                                                                |
 |---------------+----------------------------------------------------------------------------------------------------------------------------------------|
 | =total= | An estimate that combines the five parts below. They add up to it. |
-| =continuum_estimate= | The continuum remainder of the fluctuation determinant: what its finite time steps leave of the limit of infinitely many. An estimate, not a bound. |
-| =determinant= | The rest of the determinant's error. It is what the rounding error of the determinant exceeds =continuum_estimate= by, plus the rounding error of its matrix columns. It is practically zero where the time steps decide the error. |
-| =orbit=       | The tolerance allocated to the orbit solve. It is an allocation, not a bound derived from how =ln κ= depends on the orbit.             |
-| =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve.                                                               |
-| =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path.                                      |
+| =continuum_estimate= | The continuum remainder of the fluctuation determinant: what its finite time steps leave of the limit of infinitely many. An estimate, not a bound. Null with =route = "uniform"=, where it is part of =determinant=. |
+| =determinant= | The rest of the determinant's error. With =determinant = "direct"= it is what the rounding error of the determinant exceeds =continuum_estimate= by, plus the rounding error of its matrix columns, and it is practically zero where the time steps decide the error. With =determinant = "interpolated"= it also contains =interpolation=. With =route = "uniform"= it is the whole error of the determinant. |
+| =orbit=       | The tolerance allocated to the orbit solve. It is an allocation, not a bound derived from how =ln κ= depends on the orbit. With =route = "uniform"= it also contains what the remaining residual of the orbit does to the rate. |
+| =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve. Null with =route = "uniform"=, where it is part of =determinant=. |
+| =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
+| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]].
 
@@ -65,16 +100,17 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 ** =evaluations=
 | Field                                           | Meaning                                                                                                                                                            |
 |-------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =forces=                                        | Gradient evaluations of the surface.                                                                                                                               |
+| =forces=                                        | Gradient evaluations of the surface. With =route = "uniform"= also the evaluations of the energy alone, and in the first accepted row the energy at the saddle: every energy or force call. |
 | =solver_force_requests=                         | Gradients the solver asked for, when a monitored engine reports its own count in =forces=. Otherwise null.                                                         |
 | =hvps=                                          | Hessian-vector products in total.                                                                                                                                  |
 | =saddle_hvps=, =orbit_hvps=, =determinant_hvps= | The same, split by stage. They sum to =hvps=.                                                                                                                      |
+| =interpolation_nodes=                           | Points on the orbit where the Hessian was measured. Only present with =determinant = "interpolated"=. Then =determinant_hvps= counts the products at these points. |
 | =gpridge=                                       | Null, or the Gaussian-process counters: =true_energy_calls=, =true_gradient_calls=, =true_hessian_calls=, =gp_hessians=, =gp_predictions=, =fits=, =observations=. |
 
 On a refused row every field in this object is null.
 
 ** =components=
-=ln_kappa= is =log_determinant + phase + rotation + stable_modes − action=, with a null term counted as zero. [[file:method.org][The method page]] defines each term.
+On a =gaussian= row =ln_kappa= is =log_determinant + phase + rotation + stable_modes − action=, with a null term counted as zero. [[file:method.org][The method page]] defines each term.
 
 | Field             | Meaning                                                                                                        |
 |-------------------+----------------------------------------------------------------------------------------------------------------|
@@ -96,6 +132,8 @@ On a refused row each of these terms is null.
 | =residual_norm=  | The final mass-weighted residual before rigid motions are projected out, where the route reports it.                                |
 | =morse_index=    | The number of negative directions of the projected second variation on the orbit, where the route counts it. A returned rate has 1. |
 
+With =route = "uniform"= the fields =rungs=, =rejected_steps= and =residual_norm= are null.
+
 On a refused row each of these fields is null.
 
 ** =refusal=
@@ -115,7 +153,12 @@ forces, solver_force_requests, hvps, saddle_hvps, orbit_hvps, determinant_hvps,
 action, log_determinant, phase, rotation, stable_modes, cosines,
 gp_true_energy_calls, gp_true_gradient_calls, gp_true_hessian_calls,
 gp_hessians, gp_predictions, gp_fits, gp_observations,
-refusal_kind, refusal_reason, git_sha, blas
+refusal_kind, refusal_reason, git_sha, blas, formula,
+bend_integrated_ln_kappa, bend_integrated_bar, bend_bar_gaussian,
+bend_bar_beads, bend_bar_radial, bend_bar_angular, bend_bar_cut,
+bend_bar_coordinate, gaussian_orbit, gaussian_ln_kappa, gaussian_bar,
+gaussian_morse_index, straight_orbit_morse_index, soft_eigenvalue,
+bend_refusal
 #+end_src
 
 Null values are empty cells. Computed floating-point values are written in scientific notation with 18 significant digits.

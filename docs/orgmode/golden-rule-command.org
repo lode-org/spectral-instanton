@@ -321,7 +321,9 @@ Isotopes make some of them different. =channels= in a row has one entry for each
 | =rate_per_s=               | Rate through all of them.                                                  |
 | =ln_error=                 | As =ln_rate_error= or =ln_error=, for this kind.                           |
 | =action=, =product_time_fraction=, =stationary_temperature_k= | Those of its path. The last one is for a fixed energy. |
-| =refusal=                  | Null, or why this kind has no rate. The row is then refused too.           |
+| =refusal=                  | Null, or why this kind has no rate.                                        |
+
+A row is refused with the first of its kinds that has no rate. The exception is a fixed energy below the lowest level of the product of one kind: no state is open there, so this kind adds nothing to the sum of the others. When this holds for every kind, the row is refused.
 
 A row with more than one kind has no =action= and no =product_time_fraction= of its own. CSV has the sum only.
 

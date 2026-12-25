@@ -73,6 +73,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =prov
 | =exact_method=                                       | =scattering= or =flux-side=, see below.                                                              |
 | =scattering_rate_zr=, =flux_side_rate_zr=            | Both exact rates.                                                                                    |
 | =flux_side_plateau_error=                            | Largest relative change of the flux-side rate over its plateau.                                      |
+| =flux_side_rounding_error=                           | Certified bound of the relative rounding error of the flux-side rate, at most 0.01.                  |
 | =golden_rule_rate_zr=                                | Weak-coupling limit for harmonic wells that do not end at their minimum.                             |
 | =surface_position=                                   | $x_\alpha$.                                                                                          |
 | =nuclear_share=, =mixed_share=, =electronic_share=   | Parts of the rate from paths with two, one and no nuclear flux operators.                            |
@@ -88,6 +89,6 @@ CSV has one line for each row with these columns in this order, after =system=, 
 There are two exact rates, and each fails somewhere:
 
 - The *scattering* rate has only the energies above the asymptotes. The coupling lowers the adiabatic surface below them by $D$, and the rate misses at most about $e^{\beta D} - 1$ of itself. This is an estimate for a reaction probability that falls towards low energies. It is tiny at weak coupling.
-- The *flux-side* rate has all energies. It is a sum with large cancellations, and at low rates only its rounding error is left. Its plateau can be flat there: with $x_0 = 6$, $\beta = 6$ and a coupling of $10^{-4}$ it is $10^{10}$ times too large.
+- The *flux-side* rate has all energies. It is a sum with large cancellations, and a low rate is lost in rounding errors. Their size has a certified bound. When it is more than 1 % of the rate, there is no flux-side rate, and =flux_side_refusal= has the rate limit of the row. This limit is about $10^{-20}$ at $\beta = 6$. With $x_0 = 6$ and a coupling of $10^{-4}$ the exact rate is $2.4 \times 10^{-38}$, and only the scattering rate gives it.
 
-=exact_rate_zr= is the one with the smaller estimated error. The flux-side rate is used only when it lies between the scattering rate and the largest value that the missing energies allow. When =exact_error= is large, as at low temperature and strong coupling, neither rate is certain, and =ratio_to_exact= is no test of the solver.
+=exact_rate_zr= is the one with the smaller estimated error. The flux-side rate is used only when it lies between the scattering rate and the largest value that the missing energies allow. Its error is =flux_side_plateau_error= plus =flux_side_rounding_error=. When =exact_error= is large, as at low temperature and strong coupling, neither rate is certain, and =ratio_to_exact= is no test of the solver.

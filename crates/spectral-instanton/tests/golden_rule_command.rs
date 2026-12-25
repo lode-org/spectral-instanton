@@ -65,6 +65,7 @@ fn the_shipped_bath_gives_the_published_rates() {
         "0.3116"
     );
     assert!(number(row, "ln_rate_error") < 1e-7);
+    assert!(number(row, "correlation_return") < 1e-8);
     let rate = number(row, "rate_per_s") / number(row, "classical_rate_per_s");
     assert!((rate / number(row, "ratio_to_classical") - 1.0).abs() < 1e-12);
     assert!((number(row, "ln_rate").exp() / number(row, "rate_per_s") - 1.0).abs() < 1e-12);
@@ -90,9 +91,119 @@ fn the_ratio_does_not_depend_on_the_coupling() {
     }
 }
 
+fn assert_near_the_exact_rate(row: &Value, largest: f64) {
+    assert_ne!(row["status"], "refused", "{row}");
+    assert!(row["refusal"].is_null(), "{row}");
+    let ratio = number(row, "ratio_to_classical") / number(row, "exact_ratio_to_classical");
+    assert!((ratio - 1.0).abs() < largest, "{row}");
+    assert!(number(row, "ln_rate_error") < 5e-3, "{row}");
+}
+
+#[test]
+fn a_cold_bath_has_a_rate_close_to_the_exact_one() {
+    let change = [("[300.0]", "[120.0, 100.0, 50.0]")];
+    let report = report(&golden_rule(&bath("cold", &change), &[]));
+    let rows = report["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_near_the_exact_rate(row, 0.01);
+    }
+    // At 50 K a part of the correlation function comes back also in this bath.
+    let status = [0, 1, 2].map(|row| rows[row]["status"].as_str().unwrap());
+    assert_eq!(status, ["ok", "ok", "approximate"]);
+}
+
+/// The temperatures are `hbar w_c / 6 k_B`, `/ 12` and `/ 24` for the shipped cutoff.
+#[test]
+fn a_bath_that_comes_back_in_full_has_no_rate() {
+    for (name, temperatures) in [
+        ("one-mode-cold", "[119.9, 59.95, 29.97]"),
+        ("one-mode-warm", "[300.0]"),
+    ] {
+        let change = [("modes = 12", "modes = 1"), ("[300.0]", temperatures)];
+        let config = bath(name, &change);
+        let output = golden_rule(&config, &[]);
+        assert_eq!(output.status.code(), Some(3), "{name}");
+        for row in report(&output)["results"].as_array().unwrap() {
+            assert_eq!(row["status"], "refused", "{row}");
+            assert!(
+                (number(row, "correlation_return") - 1.0).abs() < 1e-9,
+                "{row}"
+            );
+            for key in ["refusal", "exact_refusal"] {
+                assert_eq!(row[key]["kind"], "no-rate", "{row}");
+                let reason = row[key]["reason"].as_str().unwrap();
+                assert!(reason.contains("this bath has no rate"), "{reason}");
+            }
+            for key in ["rate_per_s", "ratio_to_classical", "exact_rate_per_s"] {
+                assert!(row[key].is_null(), "{key}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bath_of_a_few_modes_says_that_its_rate_is_approximate() {
+    let config = bath("few-modes", &[("modes = 12", "modes = 4")]);
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let row = &report(&output)["results"][0];
+    assert_eq!(row["status"], "approximate");
+    assert!((number(row, "correlation_return") - 0.31).abs() < 0.01);
+    assert_near_the_exact_rate(row, 0.02);
+
+    let output = golden_rule(&config, &["--format", "csv"]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(",approximate,3.09"), "{text}");
+}
+
+/// Both times are long and not the same here.
+#[test]
+fn a_small_driving_force_gives_both_surfaces_a_fine_path() {
+    let changes = [
+        ("[300.0]", "[30.0]"),
+        ("energy_kcal_mol = 40.0", "energy_kcal_mol = 160.0"),
+        ("force_kcal_mol = 10.0", "force_kcal_mol = 1.6"),
+    ];
+    let report = report(&golden_rule(&bath("two-long", &changes), &[]));
+    assert_near_the_exact_rate(&report["results"][0], 0.01);
+}
+
+/// At 50 kcal/mol the instanton itself is 9 % above the exact rate.
+#[test]
+fn every_driving_force_has_a_rate_close_to_the_exact_one() {
+    for (force, largest) in [
+        ("-60.0", 0.05),
+        ("0.0", 0.05),
+        ("40.0", 0.05),
+        ("50.0", 0.1),
+        ("60.0", 0.05),
+    ] {
+        let change = [(
+            "driving_force_kcal_mol = 10.0",
+            &*format!("driving_force_kcal_mol = {force}"),
+        )];
+        let report = report(&golden_rule(&bath(&format!("force{force}"), &change), &[]));
+        let row = &report["results"][0];
+        assert_near_the_exact_rate(row, largest);
+        let on_the_product = number(row, "product_time_fraction");
+        let inverted = matches!(force, "50.0" | "60.0");
+        assert_eq!(on_the_product < 0.0, inverted, "{row}");
+    }
+}
+
+/// Far in the inverted regime at 10 K the finest path is still too coarse.
+const REFUSED: [(&str, &str); 2] = [
+    ("modes = 12", "modes = 6"),
+    (
+        "driving_force_kcal_mol = 10.0",
+        "driving_force_kcal_mol = 100.0",
+    ),
+];
+
 #[test]
 fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
-    let change = [("[300.0]", "[300.0, 50.0]")];
+    let change = [("[300.0]", "[300.0, 10.0]"), REFUSED[0], REFUSED[1]];
     let config = bath("mixed", &change);
     let output = golden_rule(&config, &[]);
     assert_eq!(output.status.code(), Some(0));
@@ -110,7 +221,7 @@ fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
     ] {
         assert!(row[key].is_null(), "{key}");
     }
-    assert!(number(row, "exact_ratio_to_classical") > 1.0);
+    assert!(number(row, "exact_rate_per_s") > 0.0);
 
     let output = golden_rule(&config, &["--format", "csv"]);
     let text = String::from_utf8(output.stdout).unwrap();
@@ -120,7 +231,7 @@ fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
     let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
     assert_eq!(rows.len(), 2);
     let ratio: f64 = rows[0][place("ratio_to_classical")].parse().unwrap();
-    assert_eq!(format!("{ratio:.1}"), "36.3");
+    assert!(ratio > 1.0);
     assert_eq!(&rows[1][place("status")], "refused");
     assert_eq!(&rows[1][place("ratio_to_classical")], "");
     assert!(!rows[1][place("refusal_reason")].is_empty());
@@ -128,7 +239,10 @@ fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
 
 #[test]
 fn the_exit_status_is_three_when_every_row_is_refused() {
-    let output = golden_rule(&bath("refused", &[("[300.0]", "[50.0]")]), &[]);
+    let output = golden_rule(
+        &bath("refused", &[("[300.0]", "[10.0]"), REFUSED[0], REFUSED[1]]),
+        &[],
+    );
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(report(&output)["results"][0]["status"], "refused");
 }

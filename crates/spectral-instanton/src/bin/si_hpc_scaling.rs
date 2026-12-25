@@ -241,8 +241,7 @@ fn read_con(path: &Path) -> Result<ConGeometry, SiError> {
     let masses_amu: Vec<f64> = (0..frame.atom_data.len())
         .map(|atom| frame.masses.get_f64(atom))
         .collect();
-    let box_a = frame.header.boxl;
-    let angles_deg = frame.header.angles;
+    let (box_a, angles_deg) = spectral_instanton::con_box(&frame.header)?;
     Ok(ConGeometry {
         frame,
         box_a,

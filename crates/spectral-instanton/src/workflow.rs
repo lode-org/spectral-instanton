@@ -8,9 +8,11 @@ use std::time::Instant;
 
 use readcon_core::helpers::symbol_to_atomic_number;
 use readcon_core::iterators::ConFrameIterator;
-use rgpot_core::engine::{EnginePotential, EngineRequest};
+use readcon_core::types::lengths_and_angles;
+use rgpot_core::engine::{EngineCaps, EnginePotential, EngineRequest};
 use serde::{Deserialize, Serialize};
 
+use crate::pbc::{con_cell, con_periodic_axes, has_length, translation, Translation};
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, cold_ln_kappa_with_options, BendRate, BendSettings, CbePes,
@@ -90,6 +92,10 @@ pub struct SystemConfig {
     pub geometry: Option<PathBuf>,
     #[serde(default)]
     pub molecule: bool,
+    /// Nothing holds the atoms of a periodic system in place: the three
+    /// translations are left out of the rate, and no rotation.
+    #[serde(default)]
+    pub periodic: bool,
     /// Required for XYZ files. CON masses are read from the frame.
     pub masses_amu: Option<Vec<f64>>,
 }
@@ -108,6 +114,9 @@ pub enum PesConfig {
     Rgpot {
         engine: PathBuf,
         config: PathBuf,
+        /// Refuse an engine that misses periodic images in a short cell.
+        #[serde(default = "default_check_periodic_images")]
+        check_periodic_images: bool,
     },
     Potlibc(crate::potlibc::PotlibcConfig),
     Gpridge {
@@ -122,8 +131,19 @@ pub enum PesConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum OracleConfig {
-    Cbe { library: PathBuf },
-    Rgpot { engine: PathBuf, config: PathBuf },
+    Cbe {
+        library: PathBuf,
+    },
+    Rgpot {
+        engine: PathBuf,
+        config: PathBuf,
+        #[serde(default = "default_check_periodic_images")]
+        check_periodic_images: bool,
+    },
+}
+
+fn default_check_periodic_images() -> bool {
+    true
 }
 
 impl PesConfig {
@@ -157,6 +177,11 @@ struct Geometry {
     coordinates_bohr: Vec<f64>,
     masses_au: Vec<f64>,
     cell_angstrom: [f64; 9],
+    /// Axes along which the cell repeats: those with a length that the `pbc`
+    /// metadata does not leave open. An XYZ file has none.
+    periodic_axes: [bool; 3],
+    /// A CON file marks at least one coordinate as fixed.
+    has_fixed_atoms: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -406,7 +431,7 @@ impl WorkflowConfig {
         match &mut config.pes {
             PesConfig::Eckart { .. } | PesConfig::Proton => {}
             PesConfig::Cbe { library } => resolve_path(base, library),
-            PesConfig::Rgpot { engine, config } => {
+            PesConfig::Rgpot { engine, config, .. } => {
                 resolve_path(base, engine);
                 resolve_path(base, config);
             }
@@ -440,7 +465,7 @@ impl WorkflowConfig {
 fn resolve_oracle_paths(base: &Path, oracle: &mut OracleConfig) {
     match oracle {
         OracleConfig::Cbe { library } => resolve_path(base, library),
-        OracleConfig::Rgpot { engine, config } => {
+        OracleConfig::Rgpot { engine, config, .. } => {
             resolve_path(base, engine);
             resolve_path(base, config);
         }
@@ -554,6 +579,8 @@ pub fn execute(
                 coordinates_bohr,
                 masses_au,
                 cell_angstrom: [0.0; 9],
+                periodic_axes: [false; 3],
+                has_fixed_atoms: false,
             };
             let point = pes.evaluate(
                 &proton.coordinates_bohr,
@@ -583,15 +610,24 @@ pub fn execute(
                 .first()
                 .copied()
                 .ok_or_else(|| SiError::runtime("CBE returned no saddle energy"))?;
+            check_translation(&config.system, geometry, |x| {
+                let point = pes.evaluate(x, 1, x.len(), 1);
+                point
+                    .gradient
+                    .ok_or_else(|| SiError::runtime("CBE returned no gradient"))
+            })?;
             run_generic(config, command, geometry, energy, &mut pes, &mut report);
         }
         PesConfig::Rgpot {
             engine,
             config: engine_config,
+            check_periodic_images,
         } => {
             let geometry = require_geometry(geometry.as_ref(), "rgpot")?;
-            let (mut pes, stats) = engine_gate(engine, engine_config, geometry)?;
+            let (mut pes, stats) =
+                engine_gate(engine, engine_config, *check_periodic_images, geometry)?;
             let energy = pes.one(&geometry.coordinates_bohr)?.0;
+            check_translation(&config.system, geometry, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
                 command,
@@ -638,6 +674,7 @@ pub fn execute(
                 let geometry = require_geometry(geometry.as_ref(), "gpridge")?;
                 let (mut oracle, oracle_stats) = build_oracle(oracle, geometry)?;
                 let energy = oracle.saddle_energy(&geometry.coordinates_bohr)?;
+                check_translation(&config.system, geometry, |x| oracle.gradient(x))?;
                 let hessian = read_f64_inline(saddle_hessian)?;
                 let policy = if *hill_true {
                     crate::HillPolicy::True
@@ -729,9 +766,10 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
         if config.system.geometry.is_some()
             || config.system.masses_amu.is_some()
             || config.system.molecule
+            || config.system.periodic
         {
             return Err(SiError::value(
-                "analytic toy systems must omit system.geometry and system.masses_amu and set system.molecule = false",
+                "analytic toy systems must omit system.geometry and system.masses_amu and set system.molecule = false and system.periodic = false",
             ));
         }
         return Ok(());
@@ -742,7 +780,51 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     {
         return Err(SiError::value("geometry coordinates and masses disagree"));
     }
+    if config.system.periodic {
+        if config.system.molecule {
+            return Err(SiError::value(
+                "system.molecule and system.periodic exclude each other: a periodic system does not turn freely",
+            ));
+        }
+        if geometry.has_fixed_atoms {
+            return Err(SiError::value(
+                "rates with fixed coordinates in a periodic cell are not supported yet: system.periodic = true, but the CON file marks coordinates as fixed",
+            ));
+        }
+        match geometry.periodic_axes.iter().filter(|axis| **axis).count() {
+            0 => return Err(SiError::value(
+                "system.periodic = true, but the geometry repeats along no axis: an XYZ file has no cell, and the pbc metadata of a CON file can leave every axis open; use system.molecule for a free molecule",
+            )),
+            1 => return Err(SiError::value(
+                "system.periodic = true removes no rotation, and a system that is periodic along one axis turns freely about it",
+            )),
+            _ => {}
+        }
+    }
     Ok(())
+}
+
+/// Hold `system.periodic` against the surface: free translations must be left
+/// out of the rate, and the vibrations of a held system must stay in it.
+fn check_translation(
+    system: &SystemConfig,
+    geometry: &Geometry,
+    gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<(), SiError> {
+    // The rate does not leave fixed coordinates out yet, and a common shift
+    // would move them.
+    if system.molecule || geometry.has_fixed_atoms {
+        return Ok(());
+    }
+    match (translation(&geometry.coordinates_bohr, gradient)?, system.periodic) {
+        (Translation::Free, false) => Err(SiError::value(
+            "the forces do not change when all atoms move together, so nothing holds the system in place; set system.periodic = true for a periodic system or system.molecule = true for a free molecule",
+        )),
+        (Translation::Held, true) => Err(SiError::value(
+            "system.periodic = true, but the forces change when all atoms move together, so something holds the system in place; set system.periodic = false",
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn require_geometry<'a>(
@@ -819,7 +901,7 @@ fn run_generic_monitored<P: Pes>(
             x_ts: &geometry.coordinates_bohr,
             e_ts: saddle_energy,
             molecule: config.system.molecule,
-            periodic: false,
+            periodic: config.system.periodic,
         };
         let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, temperature));
         let options = ColdOptions {
@@ -1375,7 +1457,13 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
     let frame = ConFrameIterator::new(&text)
         .next()
         .ok_or_else(|| SiError::value(format!("{}: no CON frame", path.display())))?
-        .map_err(|error| SiError::value(format!("{}: {error}", path.display())))?;
+        .map_err(|error| {
+            let mut message = format!("{}: {error}", path.display());
+            if let (true, Some(angles)) = (message.contains("cell angles"), text.lines().nth(3)) {
+                message += &format!(" (angles {})", angles.trim());
+            }
+            SiError::value(message)
+        })?;
     if frame.atom_data.is_empty() {
         return Err(SiError::value(
             "CON geometry must contain at least one atom",
@@ -1405,13 +1493,89 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
         )?;
         masses_au.extend_from_slice(&[mass, mass, mass]);
     }
-    let [a, b, c] = frame.header.boxl;
+    let cell_angstrom = con_cell(&frame.header)?;
     Ok(Geometry {
         symbols,
         coordinates_bohr,
         masses_au,
-        cell_angstrom: [a, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, c],
+        cell_angstrom,
+        periodic_axes: con_periodic_axes(&frame.header, &cell_angstrom)?,
+        has_fixed_atoms: frame
+            .atom_data
+            .iter()
+            .any(|atom| atom.fixed() != [false; 3]),
     })
+}
+
+/// Refuse an axis that is open and has a length. The rgpot engine interface has
+/// the lattice vectors only, so the engine would repeat the atoms along it. An
+/// engine that is told the open axes needs no refusal.
+fn refuse_open_axes(geometry: &Geometry) -> Result<(), SiError> {
+    let open: Vec<_> = (0..3)
+        .filter(|&axis| !geometry.periodic_axes[axis] && has_length(&geometry.cell_angstrom, axis))
+        .map(|axis| ["a", "b", "c"][axis])
+        .collect();
+    if open.is_empty() {
+        return Ok(());
+    }
+    let (axes, them) = match open.len() {
+        1 => (format!("axis {}", open[0]), "it"),
+        _ => (format!("axes {}", open.join(", ")), "them"),
+    };
+    Err(SiError::value(format!(
+        "the pbc metadata of the CON file leaves {axes} open, but an rgpot engine cannot be told so and would repeat the atoms along {them}; if there is enough empty space along {them} for the images not to matter, mark {them} as periodic in pbc"
+    )))
+}
+
+/// The angles of a cell that is not rectangular, for a message.
+fn skew_angles(cell: &[f64; 9]) -> Option<String> {
+    let skew = (0..9).any(|entry| entry % 4 != 0 && cell[entry] != 0.0);
+    skew.then(|| {
+        let row = |axis: usize| [cell[3 * axis], cell[3 * axis + 1], cell[3 * axis + 2]];
+        let (_, [alpha, beta, gamma]) = lengths_and_angles([row(0), row(1), row(2)]);
+        format!("alpha = {alpha:.4}, beta = {beta:.4}, gamma = {gamma:.4} degrees")
+    })
+}
+
+/// Whether an engine reads only the diagonal of a cell that is not
+/// rectangular. The engine ABI has no flag for this. The test moves a lattice
+/// vector by one part in a hundred, first along its diagonal entry and then
+/// along the others: an engine that answers to the first and not to the
+/// second does not see the angles. An atom that feels no image answers to
+/// neither, and either cell is right for it.
+fn reads_only_the_diagonal(
+    cell: &[f64; 9],
+    mut force: impl FnMut(&[f64; 9]) -> Result<(f64, Vec<f64>), SiError>,
+) -> Result<bool, SiError> {
+    let (energy, gradient) = force(cell)?;
+    let mut change = |moved: &[f64; 9]| {
+        // A moved cell that the engine refuses decides nothing.
+        force(moved).map_or(f64::NAN, |(e, g)| {
+            g.iter()
+                .zip(&gradient)
+                .fold((e - energy).abs(), |sum, (new, old)| {
+                    sum + (new - old).abs()
+                })
+        })
+    };
+    for axis in 0..3 {
+        let row = 3 * axis..3 * axis + 3;
+        let step = 0.01 * cell[row.clone()].iter().map(|v| v * v).sum::<f64>().sqrt();
+        let mut stretched = *cell;
+        stretched[4 * axis] += step;
+        let mut sheared = *cell;
+        for entry in row.filter(|entry| entry % 4 != 0 && cell[*entry] != 0.0) {
+            sheared[entry] += step;
+        }
+        if sheared == *cell {
+            continue;
+        }
+        let stretch = change(&stretched);
+        if stretch > 0.0 && change(&sheared) <= 1e-6 * stretch {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
@@ -1479,8 +1643,15 @@ fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
         coordinates_bohr,
         masses_au,
         cell_angstrom: [0.0; 9],
+        periodic_axes: [false; 3],
+        has_fixed_atoms: false,
     })
 }
+
+/// `RgpotEngineCaps::reentrancy` of an engine with one calculation per process.
+const PROCESS_SERIAL: i32 = 2;
+/// An engine slower than this is not asked for a larger cell.
+const SLOW_ENGINE_SECONDS: f64 = 10.0;
 
 struct EngineSurface {
     engine: EnginePotential,
@@ -1490,7 +1661,12 @@ struct EngineSurface {
 }
 
 impl EngineSurface {
-    fn open(engine: &Path, config: &Path, geometry: &Geometry) -> Result<Self, SiError> {
+    fn open(
+        engine: &Path,
+        config: &Path,
+        check_images: bool,
+        geometry: &Geometry,
+    ) -> Result<Self, SiError> {
         let bytes = fs::read(config)
             .map_err(|error| SiError::runtime(format!("read {}: {error}", config.display())))?;
         let atomic_numbers: Vec<i32> = geometry
@@ -1503,14 +1679,97 @@ impl EngineSurface {
                 "rgpot geometry contains an unknown element symbol",
             ));
         }
-        let engine = unsafe { EnginePotential::load(engine, &bytes) }
-            .map_err(|error| SiError::runtime(format!("rgpot engine: {error}")))?;
-        Ok(Self {
-            engine,
-            atomic_numbers,
-            cell: geometry.cell_angstrom,
-            calls: 0,
-        })
+        refuse_open_axes(geometry)?;
+        let load = || {
+            Ok(Self {
+                engine: unsafe { EnginePotential::load(engine, &bytes) }
+                    .map_err(|error| SiError::runtime(format!("rgpot engine: {error}")))?,
+                atomic_numbers: atomic_numbers.clone(),
+                cell: geometry.cell_angstrom,
+                calls: 0,
+            })
+        };
+        if let Some(angles) = skew_angles(&geometry.cell_angstrom) {
+            // An instance of its own, so that an engine that learns from its
+            // calls does not learn from the moved cells.
+            let mut probe: Self = load()?;
+            let diagonal = reads_only_the_diagonal(&geometry.cell_angstrom, |cell| {
+                probe.cell = *cell;
+                probe.one(&geometry.coordinates_bohr)
+            })?;
+            if diagonal {
+                return Err(SiError::value(format!(
+                    "the rgpot engine ignores the cell angles {angles}: it reads only the diagonal of the cell matrix, so the rate would be that of another cell. The TIP4P, SPC/E, TIP4P-Pt and EAM potentials of rgpot read the full cell from rgpot 3.10.0 on"
+                )));
+            }
+        }
+        if check_images && crate::pbc::short_axes(&geometry.cell_angstrom) != [false; 3] {
+            load()?.require_every_image(geometry)?;
+        }
+        load()
+    }
+
+    /// Refuse an engine that counts too few periodic images in a short cell.
+    /// `self` is an instance of its own, as in [`Self::open`].
+    fn require_every_image(mut self, geometry: &Geometry) -> Result<(), SiError> {
+        // An engine that gives no capabilities is taken as periodic.
+        let caps = self.engine.caps().unwrap_or(EngineCaps {
+            periodic: true,
+            ..EngineCaps::default()
+        });
+        if !caps.periodic {
+            return Ok(());
+        }
+        let skipped = |why: &str| {
+            eprintln!("spectral-instanton: the cell is short, and whether the rgpot engine counts every periodic image was not checked: {why}");
+            Ok(())
+        };
+        if caps.reentrancy == PROCESS_SERIAL {
+            return skipped(
+                "it runs one calculation at a time, as programs for electronic structure do",
+            );
+        }
+        let started = Instant::now();
+        self.one(&geometry.coordinates_bohr)?;
+        let seconds = started.elapsed().as_secs_f64();
+        if seconds > SLOW_ENGINE_SECONDS {
+            return skipped(&format!("one call takes {seconds:.0} s, and the check needs a cell with up to eight times the atoms"));
+        }
+        let numbers = self.atomic_numbers.clone();
+        let check = crate::pbc::doubled_cell(
+            &geometry.coordinates_bohr,
+            &numbers,
+            &geometry.cell_angstrom,
+            |x, numbers, cell| {
+                self.atomic_numbers = numbers.to_vec();
+                self.cell = *cell;
+                self.one(x)
+            },
+        )?;
+        let difference = match check {
+            crate::pbc::DoubledCell::Same => return Ok(()),
+            crate::pbc::DoubledCell::Refused(error) => {
+                return skipped(&format!("it does not take the doubled cell ({error})"))
+            }
+            crate::pbc::DoubledCell::NotPeriodic => {
+                return skipped("the energy or the forces change when some atoms move by a lattice vector, so it does not take the system as periodic")
+            }
+            crate::pbc::DoubledCell::Differs(difference) => difference,
+        };
+        let axes: Vec<_> = (0..3)
+            .filter(|&axis| difference.axes[axis])
+            .map(|axis| ["a", "b", "c"][axis])
+            .collect();
+        let force = ANGSTROM_TO_BOHR / EV_TO_HARTREE;
+        Err(SiError::value(format!(
+            "the rgpot engine misses periodic images in this short cell: with the cell doubled along {}, the same crystal has {:.6} eV per cell in place of {:.6} eV, and a force differs by up to {:.1e} eV/Angstrom (the same cell moved by a lattice vector differs by {:.1e} eV and {:.1e} eV/Angstrom). An engine that takes only the nearest image needs a cell whose faces are at least twice its cutoff apart; the classical potentials of rgpot count every image from rgpot 3.10.0 on, but not in a cell with a length of zero: give that axis a long length with vacuum in place of the zero. If the engine is right and its energy is meant to depend on the cell, as in electronic structure with one k-point, set check_periodic_images = false beside engine",
+            axes.join(", "),
+            difference.doubled / EV_TO_HARTREE,
+            difference.single / EV_TO_HARTREE,
+            difference.gradient * force,
+            difference.energy_noise / EV_TO_HARTREE,
+            difference.gradient_noise * force,
+        )))
     }
 
     fn one(&mut self, coordinates: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
@@ -1526,7 +1785,12 @@ impl EngineSurface {
                 atomic_numbers: &self.atomic_numbers,
                 box_matrix: &self.cell,
             })
-            .map_err(|error| SiError::runtime(format!("rgpot force: {error}")))?;
+            .map_err(|error| {
+                let cell = skew_angles(&self.cell)
+                    .map(|angles| format!(" (cell angles {angles})"))
+                    .unwrap_or_default();
+                SiError::runtime(format!("rgpot force: {error}{cell}"))
+            })?;
         let gradient = result
             .forces
             .into_iter()
@@ -1584,9 +1848,15 @@ fn finite_difference_product(
 fn engine_gate(
     engine: &Path,
     config: &Path,
+    check_images: bool,
     geometry: &Geometry,
 ) -> Result<(EngineGate, EngineHandle), SiError> {
-    let handle = Arc::new(Mutex::new(EngineSurface::open(engine, config, geometry)?));
+    let handle = Arc::new(Mutex::new(EngineSurface::open(
+        engine,
+        config,
+        check_images,
+        geometry,
+    )?));
     let evaluator = Arc::clone(&handle);
     let callback: EngineEval =
         Box::new(move |coordinates| lock_engine(&evaluator)?.one(coordinates));
@@ -1621,6 +1891,16 @@ impl WorkflowOracle {
                 .copied()
                 .ok_or_else(|| SiError::runtime("CBE returned no saddle energy")),
             Self::Rgpot(pes) => pes.one(coordinates).map(|point| point.0),
+        }
+    }
+
+    fn gradient(&mut self, coordinates: &[f64]) -> Result<Vec<f64>, SiError> {
+        match self {
+            Self::Cbe(pes) => pes
+                .evaluate(coordinates, 1, coordinates.len(), 1)
+                .gradient
+                .ok_or_else(|| SiError::runtime("CBE returned no gradient")),
+            Self::Rgpot(pes) => pes.one(coordinates).map(|point| point.1),
         }
     }
 
@@ -1720,8 +2000,12 @@ fn build_oracle(
             validate_pes_dimension(geometry, pes.dimension(), "CBE")?;
             Ok((WorkflowOracle::Cbe(pes), None))
         }
-        OracleConfig::Rgpot { engine, config } => {
-            let (pes, handle) = engine_gate(engine, config, geometry)?;
+        OracleConfig::Rgpot {
+            engine,
+            config,
+            check_periodic_images,
+        } => {
+            let (pes, handle) = engine_gate(engine, config, *check_periodic_images, geometry)?;
             Ok((WorkflowOracle::Rgpot(pes), Some(handle)))
         }
     }
@@ -2505,6 +2789,7 @@ mod tests {
             name: "CON".to_string(),
             geometry: Some(con),
             molecule: true,
+            periodic: false,
             masses_amu: Some(vec![1.0]),
         };
         let error = read_geometry(&system).expect_err("CON masses must not be ignored");
@@ -2614,6 +2899,306 @@ mod tests {
             "CON masses must be finite after conversion to atomic units"
         );
         fs::remove_file(path).expect("remove temporary CON");
+    }
+
+    fn con_with_cell(
+        name: &str,
+        metadata: &str,
+        lengths: &str,
+        angles: &str,
+    ) -> Result<Geometry, SiError> {
+        let source = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/malonaldehyde_saddle.con"),
+        )
+        .expect("read CON fixture")
+        .replace(r#"{"con_spec_version":2}"#, metadata)
+        .replace("100.0 100.0 100.0", lengths)
+        .replace("90.0 90.0 90.0", angles);
+        let path = std::env::temp_dir().join(format!(
+            "spectral-instanton-cell-{name}-{}.con",
+            std::process::id()
+        ));
+        fs::write(&path, source).expect("write CON");
+        let geometry = read_con(&path);
+        fs::remove_file(path).expect("remove temporary CON");
+        geometry
+    }
+
+    #[test]
+    fn a_con_cell_keeps_its_angles() {
+        let version = r#"{"con_spec_version":2}"#;
+        let cell = con_with_cell("hexagonal", version, "4.0 5.0 6.0", "90.0 90.0 120.0")
+            .expect("hexagonal cell")
+            .cell_angstrom;
+        let expected = [
+            4.0,
+            0.0,
+            0.0,
+            -2.5,
+            2.5 * 3.0_f64.sqrt(),
+            0.0,
+            0.0,
+            0.0,
+            6.0,
+        ];
+        for (entry, want) in cell.iter().zip(expected) {
+            assert!((entry - want).abs() < 1e-14, "{cell:?}");
+        }
+        assert_eq!([cell[1], cell[2], cell[5], cell[6], cell[7]], [0.0; 5]);
+
+        let (lengths, angles) = {
+            let c = con_with_cell("triclinic", version, "4.0 5.0 6.0", "70.0 80.0 100.0")
+                .expect("triclinic cell")
+                .cell_angstrom;
+            lengths_and_angles([[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]])
+        };
+        for (got, want) in lengths
+            .iter()
+            .chain(&angles)
+            .zip([4.0, 5.0, 6.0, 70.0, 80.0, 100.0])
+        {
+            assert!((got - want).abs() < 1e-12, "{got} {want}");
+        }
+
+        for angles in ["90.0 90.0 90.0", "0.0 0.0 0.0"] {
+            let cell = con_with_cell("rectangular", version, "4.0 0.0 6.0", angles)
+                .expect("rectangular cell")
+                .cell_angstrom;
+            assert_eq!(cell, [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0]);
+        }
+
+        let vectors = r#"{"con_spec_version":2,"lattice_vectors":[[0,2,2],[2,0,2],[2,2,0]]}"#;
+        let cell = con_with_cell("vectors", vectors, "4.0 5.0 6.0", "90.0 90.0 90.0")
+            .expect("lattice vectors")
+            .cell_angstrom;
+        assert_eq!(cell, [0.0, 2.0, 2.0, 2.0, 0.0, 2.0, 2.0, 2.0, 0.0]);
+        assert!(skew_angles(&cell)
+            .expect("skew")
+            .contains("alpha = 60.0000"));
+    }
+
+    #[test]
+    fn an_open_axis_of_a_con_file_is_kept_and_refused_by_name() {
+        let read = |name: &str, pbc: &str, lengths: &str| {
+            let metadata = format!(r#"{{"con_spec_version":2{pbc}}}"#);
+            con_with_cell(name, &metadata, lengths, "90.0 90.0 90.0")
+        };
+        let slab = read("slab", r#","pbc":[true,true,false]"#, "4.0 5.0 6.0").expect("slab");
+        assert_eq!(slab.periodic_axes, [true, true, false]);
+        let message = refuse_open_axes(&slab).expect_err("slab").to_string();
+        assert!(message.contains("leaves axis c open"), "{message}");
+
+        let wire = read("wire", r#","pbc":[false,true,false]"#, "4.0 5.0 6.0").expect("wire");
+        let message = refuse_open_axes(&wire).expect_err("wire").to_string();
+        assert!(message.contains("leaves axes a, c open"), "{message}");
+
+        // Nothing repeats along a vector of no length.
+        let flat = read("flat", r#","pbc":[true,true,false]"#, "4.0 5.0 0.0").expect("flat");
+        refuse_open_axes(&flat).expect("no length");
+        let flat = read("unmarked", "", "4.0 5.0 0.0").expect("flat");
+        assert_eq!(flat.periodic_axes, [true, true, false]);
+        for pbc in ["", r#","pbc":[true,true,true]"#] {
+            let crystal = read("crystal", pbc, "4.0 5.0 6.0").expect("crystal");
+            assert_eq!(crystal.periodic_axes, [true; 3]);
+            refuse_open_axes(&crystal).expect("crystal");
+        }
+        for pbc in [
+            r#","pbc":[1,1,0]"#,
+            r#","pbc":"TTF""#,
+            r#","pbc":[true,false]"#,
+        ] {
+            assert!(read("malformed", pbc, "4.0 5.0 6.0").is_err(), "{pbc}");
+        }
+    }
+
+    #[test]
+    fn angles_that_make_no_cell_are_refused_by_name() {
+        let version = r#"{"con_spec_version":2}"#;
+        for angles in [
+            "90.0 90.0 270.0",
+            "90.0 180.0 90.0",
+            "90.0 -60.0 90.0",
+            "10.0 20.0 90.0",
+        ] {
+            let error = con_with_cell("impossible", version, "4.0 5.0 6.0", angles)
+                .expect_err("impossible angles");
+            assert!(matches!(error, SiError::Value(_)), "{error}");
+            for angle in angles.split(' ') {
+                let angle = angle.trim_end_matches(".0");
+                assert!(error.to_string().contains(angle), "{error}");
+            }
+        }
+        for angles in [[90.0; 3], [0.0; 3], [90.0, 90.0, 60.0]] {
+            for length in [-5.0, f64::NAN] {
+                let error = crate::pbc::box_cell([4.0, length, 6.0], angles);
+                assert!(error.is_err(), "{length} with {angles:?}");
+            }
+        }
+        assert!(crate::pbc::box_cell([4.0, 0.0, 6.0], [90.0; 3]).is_ok());
+    }
+
+    #[test]
+    fn an_engine_that_reads_only_the_diagonal_is_found() {
+        let cell = [4.0, 0.0, 0.0, -2.0, 3.5, 0.0, 0.0, 0.0, 6.0];
+        // The nearest images of an atom at a point off every symmetry axis.
+        let image_sum = |cell: &[f64; 9], range: f64| {
+            let mut energy = 0.0;
+            for a in -2..=2 {
+                for b in -2..=2 {
+                    for c in -2..=2 {
+                        let shift = |k: usize| {
+                            f64::from(a) * cell[k]
+                                + f64::from(b) * cell[3 + k]
+                                + f64::from(c) * cell[6 + k]
+                        };
+                        let distance = (shift(0) - 0.3).hypot(shift(1) - 0.7).hypot(shift(2) - 0.2);
+                        if distance < range {
+                            energy += (-distance).exp();
+                        }
+                    }
+                }
+            }
+            Ok((energy, vec![energy, 0.0, 0.0]))
+        };
+        let diagonal = |cell: &[f64; 9]| {
+            let mut only = [0.0; 9];
+            for entry in [0, 4, 8] {
+                only[entry] = cell[entry];
+            }
+            only
+        };
+        assert!(!reads_only_the_diagonal(&cell, |c| image_sum(c, 9.0)).expect("full cell"));
+        assert!(!reads_only_the_diagonal(&cell, |c| image_sum(c, 1.0)).expect("no image"));
+        assert!(
+            reads_only_the_diagonal(&cell, |c| image_sum(&diagonal(c), 9.0)).expect("diagonal")
+        );
+        assert!(reads_only_the_diagonal(&cell, |_| Err(SiError::runtime("no"))).is_err());
+    }
+
+    /// Pairs that attract with a range of 5 Angstrom: every image, or the
+    /// nearest one of each partner. Numbers other than 1 feel nothing.
+    fn image_pairs(nearest: bool, x: &[f64], numbers: &[i32], cell: &[f64; 9]) -> (f64, Vec<f64>) {
+        let range = 5.0 * ANGSTROM_TO_BOHR;
+        let mut energy = 0.0;
+        let mut gradient = vec![0.0; x.len()];
+        let atoms = numbers.len();
+        for (i, j) in (0..atoms).flat_map(|i| (0..atoms).map(move |j| (i, j))) {
+            let mut images: Vec<[f64; 3]> = Vec::new();
+            for n in 0..7_i32.pow(3) {
+                let n = [n % 7 - 3, n / 7 % 7 - 3, n / 49 - 3].map(f64::from);
+                let d: [f64; 3] = std::array::from_fn(|k| {
+                    let shift: f64 = (0..3).map(|axis| n[axis] * cell[3 * axis + k]).sum();
+                    x[3 * j + k] - x[3 * i + k] + shift * ANGSTROM_TO_BOHR
+                });
+                images.push(d);
+            }
+            let length = |d: &[f64; 3]| d[0].hypot(d[1]).hypot(d[2]);
+            images.retain(|d| length(d) > 1e-6 && numbers[i] == 1 && numbers[j] == 1);
+            if nearest {
+                images.sort_by(|a, b| length(a).total_cmp(&length(b)));
+                images.truncate(usize::from(i != j));
+            }
+            for d in images {
+                let gap = 1.0 - length(&d) / range;
+                if gap > 0.0 {
+                    energy -= 0.5 * gap.powi(3);
+                    for k in 0..3 {
+                        gradient[3 * i + k] -= 3.0 * gap * gap / range * d[k] / length(&d);
+                    }
+                }
+            }
+        }
+        (energy, gradient)
+    }
+
+    #[test]
+    fn a_surface_that_takes_only_the_nearest_image_is_found_in_a_short_cell() {
+        use crate::pbc::{doubled_cell, short_axes, DoubledCell};
+        let short = [6.0, 0.0, 0.0, 2.0, 7.0, 0.0, 0.0, 0.0, 40.0];
+        assert_eq!(short_axes(&short), [true, true, false]);
+        assert_eq!(short_axes(&[0.0; 9]), [false; 3]);
+        let slab = [6.0, 0.0, 0.0, 2.0, 40.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(short_axes(&slab), [true, false, false]);
+        let tilted = [31.0, 0.0, 0.0, 31.0, 5.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(short_axes(&tilted), [true, true, false]);
+        let wire = [0.0, 0.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(short_axes(&wire), [false, true, false]);
+        let long = [12.0, 0.0, 0.0, 3.0, 13.0, 0.0, 0.0, 0.0, 40.0];
+        let x = [0.4, 0.1, 0.3, 5.0, 3.0, 1.0, 2.0, 7.0, -1.0];
+        let numbers = [1, 1, 8];
+        let check = |nearest: bool, cell: &[f64; 9]| {
+            let mut largest = 0;
+            let found = doubled_cell(&x, &numbers, cell, |x, numbers, cell| {
+                // The copies of one element stay together.
+                assert!(numbers.is_sorted());
+                largest = largest.max(numbers.len());
+                Ok(image_pairs(nearest, x, numbers, cell))
+            });
+            assert_eq!(largest, 12);
+            found.expect("surface")
+        };
+        assert!(matches!(check(false, &short), DoubledCell::Same));
+        let mut open = short;
+        open[8] = 0.0;
+        assert!(matches!(check(true, &open), DoubledCell::Differs(_)));
+        assert!(matches!(check(true, &long), DoubledCell::Same));
+        let DoubledCell::Differs(found) = check(true, &short) else {
+            panic!("the nearest image alone must be found");
+        };
+        assert_eq!(found.axes, [true, true, false]);
+        assert!((found.doubled - found.single).abs() > 1e-4);
+        assert!(found.energy_noise < 1e-12 && found.gradient_noise < 1e-12);
+
+        // Single precision answers with its own noise.
+        let single_precision = doubled_cell(&x, &numbers, &short, |x, numbers, cell| {
+            let x: Vec<f64> = x.iter().map(|v| f64::from(*v as f32)).collect();
+            let (energy, gradient) = image_pairs(false, &x, numbers, cell);
+            let round = |v: f64| f64::from((v + 0.25) as f32) - 0.25;
+            Ok((round(energy), gradient.into_iter().map(round).collect()))
+        });
+        assert!(matches!(single_precision, Ok(DoubledCell::Same)));
+
+        // A surface that ignores the cell is not asked for images, also when the
+        // cell has a single atom.
+        let wide = [1e3, 0.0, 0.0, 0.0, 1e3, 0.0, 0.0, 0.0, 1e3];
+        let own_images = [4.0, 0.0, 0.0, 1.0, 4.5, 0.0, 0.0, 0.0, 40.0];
+        for atoms in [1, 3] {
+            let (x, numbers) = (&x[..3 * atoms], &numbers[..atoms]);
+            let isolated = doubled_cell(x, numbers, &own_images, |x, numbers, _| {
+                Ok(image_pairs(true, x, numbers, &wide))
+            });
+            assert!(matches!(isolated, Ok(DoubledCell::NotPeriodic)), "{atoms}");
+            let nearest = doubled_cell(x, numbers, &own_images, |x, numbers, cell| {
+                Ok(image_pairs(true, x, numbers, cell))
+            });
+            assert!(matches!(nearest, Ok(DoubledCell::Differs(_))), "{atoms}");
+        }
+
+        let of_three_atoms = doubled_cell(&x, &numbers, &short, |x, numbers, cell| {
+            if numbers.len() != 3 {
+                return Err(SiError::value("three atoms"));
+            }
+            Ok(image_pairs(false, x, numbers, cell))
+        });
+        assert!(matches!(of_three_atoms, Ok(DoubledCell::Refused(_))));
+    }
+
+    #[test]
+    fn the_image_check_is_on_unless_the_file_turns_it_off() {
+        let read = |extra: &str| {
+            let text = format!(
+                "schema_version = 1\ntemperatures = [100.0]\n[system]\nname = \"x\"\ngeometry = \"x.con\"\n[pes]\nkind = \"rgpot\"\nengine = \"./e.so\"\nconfig = \"c.bin\"\n{extra}"
+            );
+            match toml::from_str::<WorkflowConfig>(&text).expect("config").pes {
+                PesConfig::Rgpot {
+                    check_periodic_images,
+                    ..
+                } => check_periodic_images,
+                _ => panic!("rgpot"),
+            }
+        };
+        assert!(read(""));
+        assert!(!read("check_periodic_images = false"));
     }
 
     #[test]

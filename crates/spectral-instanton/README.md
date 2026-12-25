@@ -127,7 +127,7 @@ minimizers of `rgmin` do not apply, since the Jacobian has index one.
 
 Periodic pairs are `linkcell::pairs_within`, then `Cell::dist2_shifted`
 on the image the row already carries. A bare difference is
-`Cell::displacement` after `to_restricted` and `reduce_tilts`.
+`Cell::displacement_euclidean`, the nearest image also in a skewed cell.
 `RgpotForcePes` turns an rgpot force into deriv 0 and 1 by storing minus
 the force. deriv 2 is an analytic Hessian, the CBE difference, or
 `rgsaddle::sparse_hessian`. `PesBand` implements `BandSurface::eval`

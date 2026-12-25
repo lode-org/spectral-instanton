@@ -591,6 +591,29 @@ pub(super) fn total_time_curvature(
     hessian: &Array2<f64>,
     rigid: Option<&Array2<f64>>,
 ) -> Result<f64, SiError> {
+    Ok(time_relaxation(hessian, rigid)?.0)
+}
+
+/// First and second derivative by `tau` of the action with the path relaxed, from its
+/// `gradient` close to the relaxed path. What is left of the gradient by the coordinates
+/// enters to first order.
+pub(super) fn total_time_derivatives(
+    gradient: &[f64],
+    hessian: &Array2<f64>,
+    rigid: Option<&Array2<f64>>,
+) -> Result<[f64; 2], SiError> {
+    let (curvature, relaxation) = time_relaxation(hessian, rigid)?;
+    let n = relaxation.len();
+    let slope = gradient[n] - exact_dot_f64(&gradient[..n], &relaxation);
+    Ok([slope, curvature])
+}
+
+/// [`total_time_curvature`], and the change `H_cc^-1 h_ct` of the relaxed coordinates with
+/// a shorter `tau`.
+fn time_relaxation(
+    hessian: &Array2<f64>,
+    rigid: Option<&Array2<f64>>,
+) -> Result<(f64, Vec<f64>), SiError> {
     let n = hessian.nrows() - 1;
     let size = n + rigid.map_or(0, Array2::ncols);
     let block = hessian.slice(s![..n, ..n]);
@@ -605,10 +628,11 @@ pub(super) fn total_time_curvature(
     let coupling = hessian.slice(s![..n, n]).to_vec();
     let mut load = coupling.clone();
     load.resize(size, 0.0);
-    let relaxation = linalg::solve(&row_major(&system), size, &load)?;
-    let curvature = hessian[[n, n]] - exact_dot_f64(&coupling, &relaxation[..n]);
+    let mut relaxation = linalg::solve(&row_major(&system), size, &load)?;
+    relaxation.truncate(n);
+    let curvature = hessian[[n, n]] - exact_dot_f64(&coupling, &relaxation);
     if curvature.is_finite() && curvature < 0.0 {
-        Ok(curvature)
+        Ok((curvature, relaxation))
     } else {
         Err(SiError::golden(GoldenRefusal::NonMaximumCurvature {
             curvature,

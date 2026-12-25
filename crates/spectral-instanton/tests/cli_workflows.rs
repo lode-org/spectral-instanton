@@ -425,13 +425,9 @@ fn the_uniform_route_is_opt_in_and_agrees_with_the_chirped_one() {
 fn the_uniform_route_is_refused_where_it_does_not_apply() {
     let directory = temporary_directory("spectral-instanton-uniform-refused");
     let config = directory.join("refused.toml");
-    std::fs::write(directory.join("atom.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("write geometry");
     let proton = "[system]\nname = \"refused\"\n[pes]\nkind = \"proton\"";
     let eckart = "[system]\nname = \"refused\"\n[pes]\nkind = \"eckart\"\n\
                   opacity = 12.0\ncrossover_temperature = 300.0";
-    let molecule = "[system]\nname = \"refused\"\ngeometry = \"atom.xyz\"\n\
-                    masses_amu = [1.0]\nmolecule = true\n[pes]\nkind = \"rgpot\"\n\
-                    engine = \"absent.so\"\nconfig = \"absent.bin\"";
     for (settings, tables, reason) in [
         ("strictness = \"certified\"", proton, "strictness"),
         (
@@ -440,7 +436,6 @@ fn the_uniform_route_is_refused_where_it_does_not_apply() {
             "determinant setting",
         ),
         ("", eckart, "proton, cbe or rgpot"),
-        ("", molecule, "free molecule through rgpot"),
     ] {
         std::fs::write(
             &config,

@@ -10,13 +10,20 @@
 # Fetch one revision of the sources and the crates it locks, on a node with
 # network access. The build jobs then run offline.
 #
-#   sbatch stage.sbatch SITE_ENV REVISION
+#   sbatch stage.sbatch [RUN_ENV [REVISION]]
+#
+# RUN_ENV defaults to job.env in the directory the job is submitted from;
+# job.env.example shows what it holds.
 set -euo pipefail
 
-CONFIG_FILE="${1:?usage: sbatch stage.sbatch SITE_ENV REVISION}"
-REVISION="${2:?usage: sbatch stage.sbatch SITE_ENV REVISION}"
+CONFIG_FILE="${1:-job.env}"
+if [[ ! -f "${CONFIG_FILE}" ]]; then
+  echo "run settings not found: ${CONFIG_FILE}" >&2
+  exit 2
+fi
 # shellcheck source=/dev/null
 source "${CONFIG_FILE}"
+REVISION="${2:-${SI_REVISION:?set SI_REVISION in ${CONFIG_FILE}}}"
 
 echo "=== provenance ==="
 echo "utc_start    : $(date -u +%Y-%m-%dT%H:%M:%SZ)"

@@ -11,17 +11,27 @@
 # Build one staged revision offline in node-local scratch and run its tests.
 # stage.sbatch must have fetched the revision first.
 #
-#   sbatch build-test.sbatch SITE_ENV REVISION [CRATE] [CARGO_TEST_ARGS...]
+#   sbatch build-test.sbatch [RUN_ENV [REVISION [CRATE [CARGO_TEST_ARGS...]]]]
 #
-# CRATE is spectral-instanton (default) or generic-pes-rate.
+# RUN_ENV defaults to job.env in the directory the job is submitted from;
+# job.env.example shows what it holds. CRATE is spectral-instanton (default)
+# or generic-pes-rate.
 set -euo pipefail
 
-CONFIG_FILE="${1:?usage: sbatch build-test.sbatch SITE_ENV REVISION [CRATE] [CARGO_TEST_ARGS...]}"
-REVISION="${2:?usage: sbatch build-test.sbatch SITE_ENV REVISION [CRATE] [CARGO_TEST_ARGS...]}"
-CRATE="${3:-spectral-instanton}"
-shift $(( $# < 3 ? $# : 3 ))
+CONFIG_FILE="${1:-job.env}"
+if [[ ! -f "${CONFIG_FILE}" ]]; then
+  echo "run settings not found: ${CONFIG_FILE}" >&2
+  exit 2
+fi
 # shellcheck source=/dev/null
 source "${CONFIG_FILE}"
+REVISION="${2:-${SI_REVISION:?set SI_REVISION in ${CONFIG_FILE}}}"
+CRATE="${3:-${SI_CRATE:-spectral-instanton}}"
+if [[ $# -gt 3 ]]; then
+  TEST_ARGS=("${@:4}")
+else
+  read -r -a TEST_ARGS <<< "${SI_TEST_ARGS:-}"
+fi
 
 CPUS="${SLURM_CPUS_PER_TASK:-1}"
 JOB="${SLURM_JOB_ID:-local}"
@@ -95,7 +105,7 @@ rc=0
 echo "build_exit    : ${rc}" | tee -a "${out}/provenance.txt"
 if [[ ${rc} -eq 0 ]]; then
   /usr/bin/time -v -o "${out}/test.time" \
-    cargo test --release --locked --no-fail-fast "$@" > "${out}/test.log" 2>&1 || rc=$?
+    cargo test --release --locked --no-fail-fast "${TEST_ARGS[@]}" > "${out}/test.log" 2>&1 || rc=$?
   echo "test_exit     : ${rc}" | tee -a "${out}/provenance.txt"
   grep -E '^test result:|^test .* (FAILED|failed)$|^failures:$|panicked at' "${out}/test.log" \
     > "${out}/test.summary" || true

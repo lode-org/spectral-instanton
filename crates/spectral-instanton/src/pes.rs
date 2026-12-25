@@ -161,6 +161,13 @@ pub trait Pes {
         Ok(self.directional(x, v)?.value)
     }
 
+    /// The whole Hessian at `x`, row-major, from a surface that makes one for
+    /// less than its products along every coordinate. `None` from any other.
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        let _ = x;
+        Ok(None)
+    }
+
     /// Batched Hessian-vector products.
     ///
     /// `points` is `(n_points, n_dof)` and `directions` is
@@ -431,6 +438,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.product(x, v)
     }
 
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.surface.whole_hessian(x)
+    }
+
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
         self.surface.directional(x, v)
     }
@@ -684,6 +695,44 @@ pub fn dense_hessian<P: Pes + ?Sized>(pes: &mut P, x: &[f64]) -> Result<Vec<f64>
         }
     }
     Ok(h)
+}
+
+/// The symmetric Hessian at `x` and the number of products it took: none from a
+/// surface with a [`Pes::whole_hessian`], and one for each coordinate with
+/// [`dense_hessian`].
+pub(crate) fn measured_hessian<P: Pes + ?Sized>(
+    pes: &mut P,
+    x: &[f64],
+) -> Result<(Vec<f64>, u64), SiError> {
+    match whole_hessian(pes, x)? {
+        Some(h) => Ok((h, 0)),
+        None => Ok((dense_hessian(pes, x)?, x.len() as u64)),
+    }
+}
+
+/// The checked and symmetrized [`Pes::whole_hessian`].
+pub(crate) fn whole_hessian<P: Pes + ?Sized>(
+    pes: &mut P,
+    x: &[f64],
+) -> Result<Option<Vec<f64>>, SiError> {
+    let d = x.len();
+    let Some(mut h) = pes.whole_hessian(x)? else {
+        return Ok(None);
+    };
+    if h.len() != d * d {
+        return Err(SiError::value("whole Hessian: length differs from d²"));
+    }
+    if !h.iter().all(|value| value.is_finite()) {
+        return Err(SiError::runtime("whole Hessian: an entry is not finite"));
+    }
+    for i in 0..d {
+        for j in 0..i {
+            let mean = symmetric_mean(h[j * d + i], h[i * d + j])?;
+            h[j * d + i] = mean;
+            h[i * d + j] = mean;
+        }
+    }
+    Ok(Some(h))
 }
 
 /// The stage of the spectral calculation a `Pes` call belongs to.

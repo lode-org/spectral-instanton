@@ -31,7 +31,7 @@ use crate::cold::{
 };
 use crate::error::SiError;
 use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
-use crate::pes::{dense_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
 
@@ -66,7 +66,8 @@ pub enum DeterminantRoute {
 #[derive(Clone, Debug)]
 pub struct InterpolatedRate {
     /// `det_bar` and `bar` contain [`Self::change`]. `det_hvps` counts the
-    /// products that the surface answered after the orbit was found.
+    /// products that the surface answered after the orbit was found. A
+    /// [`Pes::whole_hessian`] is not among them.
     pub rate: ColdRate,
     /// Points on the path where the Hessian was measured.
     pub nodes: usize,
@@ -343,8 +344,9 @@ impl HessianFit {
                 Some(hessian) => hessian,
                 None => {
                     let x = path.position(node);
-                    *products += x.len() as u64;
-                    dense_hessian(surface, &x)?
+                    let (hessian, asked) = measured_hessian(surface, &x)?;
+                    *products += asked;
+                    hessian
                 }
             });
         }
@@ -384,6 +386,7 @@ impl HessianFit {
 /// One surface answer.
 #[derive(Clone)]
 enum Answer {
+    Hessian(Result<Option<Vec<f64>>, SiError>),
     Values(Result<PesDeriv, SiError>),
     Product(Result<Vec<f64>, SiError>),
     Directional(Result<DirectionalProduct, SiError>),
@@ -547,6 +550,20 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         }
     }
 
+    /// The orbit search only: on the orbit the products of the fit are cheaper.
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        let session = &mut *self.0.borrow_mut();
+        if session.on_orbit {
+            return Ok(None);
+        }
+        match session.answer(question(0x22, [x.len(), 0], [x, &[]]), |surface| {
+            Answer::Hessian(surface.whole_hessian(x))
+        }) {
+            Answer::Hessian(hessian) => hessian,
+            _ => Err(SiError::runtime("a replayed answer has another kind")),
+        }
+    }
+
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
         let asked = question(0x21, [x.len(), v.len()], [x, v]);
         match self.0.borrow_mut().answer(asked, |surface| {
@@ -601,7 +618,7 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
 mod tests {
     use super::*;
     use crate::cold::{cold_ln_kappa_with_options, CertifyOptions};
-    use crate::{coupled_masses, CoupledWell, KB_DEFAULT};
+    use crate::{coupled_masses, dense_hessian, CoupledWell, KB_DEFAULT};
 
     /// [`CoupledWell`] with a count of every call.
     struct Counted {
@@ -610,6 +627,9 @@ mod tests {
         products: u64,
         /// Products from this one on are refused.
         limit: u64,
+        /// Whether the surface makes whole Hessians, and how many it made.
+        whole: bool,
+        hessians: u64,
     }
 
     impl Counted {
@@ -619,6 +639,8 @@ mod tests {
                 gradients: 0,
                 products: 0,
                 limit: u64::MAX,
+                whole: false,
+                hessians: 0,
             }
         }
     }
@@ -637,6 +659,14 @@ mod tests {
                 return Err(SiError::runtime("the surface is gone"));
             }
             self.well.directional(x, v)
+        }
+
+        fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+            if !self.whole {
+                return Ok(None);
+            }
+            self.hessians += 1;
+            dense_hessian(&mut self.well, x).map(Some)
         }
 
         fn set_phase(&mut self, phase: Phase) {
@@ -695,6 +725,34 @@ mod tests {
                 rate.saddle_hvps + rate.orbit_hvps + rate.det_hvps
             );
             assert!(surface.products < products);
+        });
+    }
+
+    #[test]
+    fn whole_hessians_replace_the_products_and_keep_the_rate() {
+        proton(|system, beta| {
+            let run = |whole| {
+                let mut surface = Counted {
+                    whole,
+                    ..Counted::new()
+                };
+                let found =
+                    cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default())
+                        .expect("interpolated rate");
+                (surface, found)
+            };
+            let (products, expected) = run(false);
+            let (surface, found) = run(true);
+            let miss = (found.rate.log_kappa - expected.rate.log_kappa).abs();
+            assert!(miss < 1e-10, "{miss:.3e}");
+            assert_eq!(found.nodes, expected.nodes);
+            assert_eq!(products.hessians, 0);
+            assert_eq!(surface.products, found.rate.hvps);
+            assert_eq!(found.rate.det_hvps, 0);
+            // The orbit search asks for products at its saddle only.
+            assert_eq!(found.rate.orbit_hvps, 0);
+            assert!(surface.hessians > found.nodes as u64);
+            assert!(10 * surface.products < products.products);
         });
     }
 

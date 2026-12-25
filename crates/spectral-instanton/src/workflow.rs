@@ -357,6 +357,8 @@ pub struct BendEvaluations {
     pub hvps: u64,
     /// Those of `hvps` that an rgpot engine served as exact products.
     pub exact_hvps: Option<u64>,
+    /// Whole Hessians of the rgpot engine, which are not among `hvps`.
+    pub hessians: Option<u64>,
 }
 
 impl BendSummary {
@@ -399,6 +401,7 @@ impl BendSummary {
                 solver_force_requests: None,
                 hvps: rate.hvps,
                 exact_hvps: None,
+                hessians: None,
             },
             refusal: None,
         }
@@ -425,6 +428,8 @@ pub struct Evaluations {
     pub hvps: u64,
     /// Those of `hvps` that an rgpot engine served as exact products.
     pub exact_hvps: Option<u64>,
+    /// Whole Hessians of the rgpot engine, which are not among `hvps`.
+    pub hessians: Option<u64>,
     pub saddle_hvps: u64,
     pub orbit_hvps: u64,
     pub determinant_hvps: u64,
@@ -697,6 +702,9 @@ pub fn execute(
             let (mut pes, stats, source) =
                 engine_gate(engine, engine_config, *hvp, *hvp_step_bohr, geometry)?;
             report.hvp = Some(source);
+            if config.determinant == crate::DeterminantRoute::Interpolated {
+                use_whole_hessians(&mut pes, &stats)?;
+            }
             let energy = pes.one(&geometry.coordinates_bohr)?.0;
             run_generic_monitored(
                 config,
@@ -868,6 +876,7 @@ fn run_generic<P: Pes>(
 struct SurfaceSnapshot {
     force_calls: Option<u64>,
     exact_hvps: Option<u64>,
+    hessians: Option<u64>,
     failure: Option<String>,
     gp: Option<GpridgeStats>,
 }
@@ -1059,6 +1068,9 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
     if let (Some(before), Some(after)) = (before.exact_hvps, after.exact_hvps) {
         record.evaluations.exact_hvps = Some(after - before);
     }
+    if let (Some(before), Some(after)) = (before.hessians, after.hessians) {
+        record.evaluations.hessians = Some(after - before);
+    }
     if let (Some(before), Some(after)) = (before.gp, after.gp) {
         record.evaluations.gpridge = Some(GpridgeStats {
             true_energy_calls: after.true_energy_calls - before.true_energy_calls,
@@ -1090,6 +1102,9 @@ fn apply_bend_delta(
     }
     if let (Some(before), Some(end)) = (before.exact_hvps, end.exact_hvps) {
         bend.evaluations.exact_hvps = Some(end - before);
+    }
+    if let (Some(before), Some(end)) = (before.hessians, end.hessians) {
+        bend.evaluations.hessians = Some(end - before);
     }
     if let Some(before_bent) = before_bent {
         apply_surface_delta(record, before_bent, after);
@@ -1301,6 +1316,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
             "soft_eigenvalue",
             "bend_refusal",
             "exact_hvps",
+            "hessians",
         ])
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
     for row in &report.results {
@@ -1420,6 +1436,13 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                     refused,
                     row.evaluations
                         .exact_hvps
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                ),
+                publish_cell(
+                    refused,
+                    row.evaluations
+                        .hessians
                         .map(|value| value.to_string())
                         .unwrap_or_default(),
                 ),
@@ -1608,6 +1631,7 @@ struct EngineSurface {
     cell: [f64; 9],
     calls: u64,
     exact_products: u64,
+    hessians: u64,
 }
 
 impl EngineSurface {
@@ -1632,6 +1656,7 @@ impl EngineSurface {
             cell: geometry.cell_angstrom,
             calls: 0,
             exact_products: 0,
+            hessians: 0,
         })
     }
 
@@ -1660,12 +1685,15 @@ impl EngineSurface {
 
     fn exact_product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.exact_products += 1;
-        let positions = angstrom(x);
+        self.engine_product(&angstrom(x), v)
+    }
+
+    fn engine_product(&mut self, positions: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         let product = self
             .engine
             .hvp(
                 &EngineRequest {
-                    positions: &positions,
+                    positions,
                     atomic_numbers: &self.atomic_numbers,
                     box_matrix: &self.cell,
                 },
@@ -1674,6 +1702,26 @@ impl EngineSurface {
             .map_err(|error| SiError::runtime(format!("rgpot hvp: {error}")))?;
         let scale = EV_TO_HARTREE / (ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR);
         Ok(product.into_iter().map(|value| value * scale).collect())
+    }
+
+    /// The Hessian from the exact products along every coordinate. An engine
+    /// that keeps the Hessian of its last geometry, such as that of NWChem,
+    /// calculates it once for all of them.
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.hessians += 1;
+        let positions = angstrom(x);
+        let d = x.len();
+        let mut hessian = vec![0.0; d * d];
+        let mut unit = vec![0.0; d];
+        for column in 0..d {
+            unit[column] = 1.0;
+            let product = self.engine_product(&positions, &unit)?;
+            unit[column] = 0.0;
+            for (row, value) in product.into_iter().enumerate() {
+                hessian[row * d + column] = value;
+            }
+        }
+        Ok(hessian)
     }
 
     /// `H v` from central differences of the gradient along `v`.
@@ -1765,13 +1813,24 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
     (gate, handle)
 }
 
+/// Let the gate answer with whole Hessians where the engine has exact products,
+/// whichever way it makes a single product.
+fn use_whole_hessians(gate: &mut EngineGate, handle: &EngineHandle) -> Result<(), SiError> {
+    if lock_engine(handle)?.has_exact_products() {
+        let engine = Arc::clone(handle);
+        gate.set_hessian(move |x| lock_engine(&engine)?.whole_hessian(x));
+    }
+    Ok(())
+}
+
 fn engine_stats(gate: &mut EngineGate, handle: &EngineHandle) -> SurfaceSnapshot {
     let counts = lock_engine(handle)
         .ok()
-        .map(|engine| (engine.calls, engine.exact_products));
+        .map(|engine| (engine.calls, engine.exact_products, engine.hessians));
     SurfaceSnapshot {
-        force_calls: counts.map(|(calls, _)| calls),
-        exact_hvps: counts.map(|(_, products)| products),
+        force_calls: counts.map(|(calls, _, _)| calls),
+        exact_hvps: counts.map(|(_, products, _)| products),
+        hessians: counts.map(|(_, _, hessians)| hessians),
         failure: gate.take_failure().map(|error| error.to_string()),
         gp: None,
     }
@@ -1916,10 +1975,11 @@ fn gpridge_stats(
     let counts = handle
         .as_ref()
         .and_then(|engine| lock_engine(engine).ok())
-        .map(|engine| (engine.calls, engine.exact_products));
+        .map(|engine| (engine.calls, engine.exact_products, engine.hessians));
     SurfaceSnapshot {
-        force_calls: counts.map(|(calls, _)| calls),
-        exact_hvps: counts.map(|(_, products)| products),
+        force_calls: counts.map(|(calls, _, _)| calls),
+        exact_hvps: counts.map(|(_, products, _)| products),
+        hessians: counts.map(|(_, _, hessians)| hessians),
         failure,
         gp: Some(GpridgeStats {
             true_energy_calls: stats.true_energy_calls,
@@ -2146,6 +2206,7 @@ mod tests {
         let counted = |force_calls| SurfaceSnapshot {
             force_calls: Some(force_calls),
             exact_hvps: Some(3 * force_calls),
+            hessians: Some(force_calls / 100),
             failure: None,
             gp: None,
         };
@@ -2172,9 +2233,11 @@ mod tests {
         let bend = row.bend.as_ref().expect("bend");
         assert_eq!(bend.evaluations.forces, 30_000);
         assert_eq!(bend.evaluations.exact_hvps, Some(90_000));
+        assert_eq!(bend.evaluations.hessians, Some(300));
         assert_eq!(bend.evaluations.solver_force_requests, Some(900));
         assert_eq!(row.evaluations.forces, 400);
         assert_eq!(row.evaluations.exact_hvps, Some(1_200));
+        assert_eq!(row.evaluations.hessians, Some(4));
         assert_eq!(row.evaluations.solver_force_requests, Some(gaussian));
 
         let mut row = gaussian_row(8.0);
@@ -2258,6 +2321,7 @@ mod tests {
                 cell: [0.0; 9],
                 calls: 0,
                 exact_products: 0,
+                hessians: 0,
             }
         }
     }
@@ -2299,6 +2363,36 @@ mod tests {
             assert_eq!(counts.force_calls, Some(calls));
             assert_eq!(counts.exact_hvps, Some(exact_products));
         }
+    }
+
+    #[test]
+    fn whole_hessians_come_from_exact_products_and_are_counted_apart() {
+        let x = [0.7, -0.4, 1.1];
+        let positions = x.map(|value| value / ANGSTROM_TO_BOHR);
+        let to_atomic = EV_TO_HARTREE / (ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR);
+        // Differenced products do not keep the engine from whole Hessians.
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+
+        let (mut gate, handle) = surface_gate(quartic::surface(true), source);
+        assert!(gate.whole_hessian(&x).expect("no Hessian").is_none());
+        use_whole_hessians(&mut gate, &handle).expect("engine");
+        let hessian = gate.whole_hessian(&x).expect("Hessian").expect("whole");
+        for column in 0..3 {
+            let mut unit = [0.0; 3];
+            unit[column] = 1.0;
+            let exact = quartic::product(positions, unit);
+            for row in 0..3 {
+                assert!((hessian[row * 3 + column] - exact[row] * to_atomic).abs() < 1e-15);
+            }
+        }
+        let counts = engine_stats(&mut gate, &handle);
+        assert_eq!(counts.hessians, Some(1));
+        assert_eq!(counts.exact_hvps, Some(0));
+        assert_eq!(counts.force_calls, Some(0));
+
+        let (mut gate, handle) = surface_gate(quartic::surface(false), source);
+        use_whole_hessians(&mut gate, &handle).expect("engine");
+        assert!(gate.whole_hessian(&x).expect("no Hessian").is_none());
     }
 
     #[test]
@@ -2415,12 +2509,14 @@ mod tests {
         let before = SurfaceSnapshot {
             force_calls: Some(10),
             exact_hvps: Some(3),
+            hessians: Some(1),
             failure: None,
             gp: Some(gp_stats([1, 2, 3, 4, 5, 6, 7])),
         };
         let after = SurfaceSnapshot {
             force_calls: Some(18),
             exact_hvps: Some(7),
+            hessians: Some(3),
             failure: None,
             gp: Some(gp_stats([4, 6, 8, 9, 11, 13, 15])),
         };
@@ -2532,12 +2628,14 @@ mod tests {
         let before = SurfaceSnapshot {
             force_calls: Some(10),
             exact_hvps: Some(3),
+            hessians: Some(1),
             failure: None,
             gp: Some(gp_stats([1, 2, 3, 4, 5, 6, 7])),
         };
         let after = SurfaceSnapshot {
             force_calls: Some(18),
             exact_hvps: Some(7),
+            hessians: Some(3),
             failure: None,
             gp: Some(gp_stats([4, 6, 8, 9, 11, 13, 15])),
         };
@@ -2569,11 +2667,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,hessians"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,5"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -2620,6 +2718,7 @@ mod tests {
                 orbit_hvps: 1,
                 determinant_hvps: 0,
                 exact_hvps: Some(2),
+                hessians: Some(5),
                 interpolation_nodes: None,
                 gpridge: Some(gp_stats([3, 4, 5, 5, 6, 7, 8])),
             },
@@ -2670,6 +2769,7 @@ mod tests {
             "orbit_hvps",
             "determinant_hvps",
             "exact_hvps",
+            "hessians",
             "gpridge",
         ] {
             assert!(

@@ -13,7 +13,7 @@ use crate::cbe::{rounding_gamma, SaddleModes};
 use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::linalg;
-use crate::pes::Pes;
+use crate::pes::{whole_hessian, Pes};
 
 /// Where a set of nodal Hessians came from.
 #[derive(Clone, Debug, PartialEq)]
@@ -169,6 +169,41 @@ impl NodalCurvature {
             hessians,
             provenance: Provenance::Surface,
         })
+    }
+
+    /// The surface's own [`Pes::whole_hessian`] at every node, or `None` from
+    /// a surface without one. Bitwise-identical geometries share one.
+    pub(crate) fn whole<P: Pes>(
+        pes: &mut P,
+        masses: &[f64],
+        path: &[f64],
+        gradient: &[f64],
+    ) -> Result<Option<Self>, SiError> {
+        let mut d = masses.len();
+        let mut hessians: Vec<Vec<f64>> = Vec::new();
+        for (t, geometry) in path.chunks_exact(d.max(1)).enumerate() {
+            if let Some(u) = (0..t).find(|u| path[u * d..(u + 1) * d] == *geometry) {
+                let copy = hessians[u].clone();
+                hessians.push(copy);
+                continue;
+            }
+            let Some(mut w) = whole_hessian(pes, geometry)? else {
+                return Ok(None);
+            };
+            d = check_path(masses, path, gradient)?;
+            for (ab, value) in w.iter_mut().enumerate() {
+                *value /= (masses[ab / d] * masses[ab % d]).sqrt();
+            }
+            hessians.push(w);
+        }
+        let (q, f) = Self::weigh(path, gradient, masses);
+        Ok(Some(Self {
+            d,
+            q,
+            f,
+            hessians,
+            provenance: Provenance::Surface,
+        }))
     }
 
     /// Hessians at every node from `d` directional products each, with a

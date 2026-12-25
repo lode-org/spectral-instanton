@@ -22,7 +22,7 @@
 //! integers disagree. The default leaves that gate off.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2320,9 +2320,35 @@ struct Local {
     /// [`ColdCurvature::Carried`]: the nodal Hessians the Newton Jacobian
     /// reads. `None` on the surface route, whose Jacobian calls the surface.
     curvature: Option<NodalCurvature>,
+    /// The whole Hessians of the surface at the nodes, or `None` within when
+    /// it makes none. Asked for by [`Local::nodal`] at the first use.
+    whole: OnceCell<Option<NodalCurvature>>,
     /// Surface declaration that built `rigid`. `None` when dimension three
     /// stays on [`ColdSystem`].
     symmetry: Option<crate::rigid::RigidSymmetry>,
+}
+
+impl Local {
+    /// The nodal Hessians that answer a Jacobian product, or `None` when each
+    /// one calls the surface.
+    fn nodal<P: Pes>(
+        &self,
+        pes: &mut P,
+        masses: &[f64],
+    ) -> Result<Option<&NodalCurvature>, SiError> {
+        if self.curvature.is_some() {
+            return Ok(self.curvature.as_ref());
+        }
+        let whole = match self.whole.get() {
+            Some(whole) => whole,
+            None => {
+                let made =
+                    NodalCurvature::whole(pes, masses, &self.eval.path, &self.eval.gradient)?;
+                self.whole.get_or_init(|| made)
+            }
+        };
+        Ok(whole.as_ref())
+    }
 }
 
 struct Machine<'s, 'l, 't, P> {
@@ -2584,7 +2610,7 @@ fn preconditioned_product<P: Pes>(
             q[k * d + a] /= masses[a].sqrt();
         }
     }
-    let mut out = match &local.curvature {
+    let mut out = match local.nodal(pes, masses)? {
         None => chirp::jacobian_matvec(
             &local.eval.path,
             k_count,
@@ -2946,6 +2972,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             rq_lam,
             rigid,
             curvature,
+            whole: OnceCell::new(),
             symmetry,
         })
     }
@@ -3130,7 +3157,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     q[k * d + a] /= masses[a].sqrt();
                 }
             }
-            let mut out = match &local.curvature {
+            let mut out = match local.nodal(&mut *pes, masses)? {
                 None => chirp::jacobian_matvec(
                     &local.eval.path,
                     k_count,
@@ -4506,7 +4533,8 @@ fn morse_index(negative: usize, border_negative: usize) -> Result<usize, SiError
 }
 
 /// Coefficient Jacobian of the chirped action, the operator inside
-/// [`chirp::jacobian_matvec`]. Columns are directional products.
+/// [`chirp::jacobian_matvec`]. Columns are directional products, unless `nodal`
+/// has the Hessian of every node.
 type ActionJacobianCurvatures = (Vec<f64>, Vec<Vec<f64>>, u64);
 
 fn action_jacobian_with_curvatures<P: Pes>(
@@ -4515,6 +4543,7 @@ fn action_jacobian_with_curvatures<P: Pes>(
     k_count: usize,
     grid: &ChirpGrid,
     path: &[f64],
+    nodal: Option<&NodalCurvature>,
     retain_curvatures: bool,
 ) -> Result<ActionJacobianCurvatures, SiError> {
     let d = masses.len();
@@ -4534,22 +4563,32 @@ fn action_jacobian_with_curvatures<P: Pes>(
             return Err(SiError::runtime("the chirp grid rate is not positive"));
         }
         let weight = 2.0 * grid.weights[t] / rate;
-        let mut hessian = vec![0.0; d * d];
         let geometry = &path[t * d..(t + 1) * d];
-        for b in 0..d {
-            let mut direction = vec![0.0; d];
-            direction[b] = 1.0;
-            let column = pes.product(geometry, &direction)?;
-            if column.len() != d {
-                return Err(SiError::value("directional product length"));
+        let hessian = match nodal {
+            Some(nodal) => nodal.hessians[t]
+                .iter()
+                .enumerate()
+                .map(|(ab, value)| value * (masses[ab / d] * masses[ab % d]).sqrt())
+                .collect(),
+            None => {
+                let mut hessian = vec![0.0; d * d];
+                for b in 0..d {
+                    let mut direction = vec![0.0; d];
+                    direction[b] = 1.0;
+                    let column = pes.product(geometry, &direction)?;
+                    if column.len() != d {
+                        return Err(SiError::value("directional product length"));
+                    }
+                    products = products
+                        .checked_add(1)
+                        .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+                    for a in 0..d {
+                        hessian[a * d + b] = column[a];
+                    }
+                }
+                hessian
             }
-            products = products
-                .checked_add(1)
-                .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
-            for a in 0..d {
-                hessian[a * d + b] = column[a];
-            }
-        }
+        };
         if retain_curvatures {
             let mut w_node = vec![0.0; d * d];
             for a in 0..d {
@@ -5008,12 +5047,17 @@ fn projected_morse_index<P: Pes>(
     let d = masses.len();
     let k_count = point.k_count;
     let n = k_count * d;
+    let nodal = match local.curvature {
+        Some(_) => None,
+        None => local.nodal(pes, masses)?,
+    };
     let (jac, curvatures, products) = action_jacobian_with_curvatures(
         pes,
         masses,
         k_count,
         &local.grid,
         &local.eval.path,
+        nodal,
         matches!(resolution, MorseResolution::FairgrieveJepson),
     )?;
     let mut mass_roots = Vec::with_capacity(d);
@@ -5782,6 +5826,10 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.counter.hessian += 1;
         self.inner.product(x, v)
+    }
+
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.inner.whole_hessian(x)
     }
 
     fn directional(
@@ -28403,6 +28451,7 @@ pub(crate) mod tests {
             rq_lam: vec![0.0],
             rigid: Vec::new(),
             curvature: None,
+            whole: OnceCell::new(),
             symmetry: None,
         };
         let pre = Precond::Nodal(AbsoluteRoot {
@@ -29714,6 +29763,7 @@ pub(crate) mod tests {
             orbit.point.k_count,
             &orbit.local.grid,
             &orbit.local.eval.path,
+            None,
             false,
         )?;
         let mut weighted = vec![0.0; n * n];
@@ -29874,6 +29924,7 @@ pub(crate) mod tests {
             rq_lam: Vec::new(),
             rigid: vec![direction],
             curvature: None,
+            whole: OnceCell::new(),
             symmetry: None,
         };
         match projected_morse_index(&mut pes, &masses, &point, &local, MorseResolution::Discrete) {
@@ -30895,15 +30946,17 @@ pub(crate) mod tests {
             &mut pes,
             &mut counter,
         )?;
-        let (jac, retained, _) =
-            action_jacobian_with_curvatures(&mut pes, &masses, k_count, &grid, &eval.path, false)?;
+        let (jac, retained, _) = action_jacobian_with_curvatures(
+            &mut pes, &masses, k_count, &grid, &eval.path, None, false,
+        )?;
         if !retained.is_empty() {
             return Err(SiError::runtime(
                 "the default Jacobian retained node curvatures",
             ));
         }
-        let (_, retained_on, _) =
-            action_jacobian_with_curvatures(&mut pes, &masses, k_count, &grid, &eval.path, true)?;
+        let (_, retained_on, _) = action_jacobian_with_curvatures(
+            &mut pes, &masses, k_count, &grid, &eval.path, None, true,
+        )?;
         if retained_on.len() != grid.nodes() {
             return Err(SiError::runtime(
                 "the Fairgrieve-Jepson Jacobian dropped a node curvature",
@@ -33811,6 +33864,7 @@ pub(crate) mod tests {
             rq_lam: (0..n).map(|i| 0.2 + 0.03 * i as f64).collect(),
             rigid: Vec::new(),
             curvature: None,
+            whole: OnceCell::new(),
             symmetry: None,
         };
         let pre = Precond::Nodal(AbsoluteRoot {
@@ -34787,6 +34841,7 @@ pub(crate) mod tests {
             },
             local: Local {
                 grid,
+                whole: OnceCell::new(),
                 eval: ChirpEval {
                     residual: vec![0.0; 3],
                     residual_log_beta: vec![0.0; 3],
@@ -36610,6 +36665,7 @@ pub(crate) mod tests {
             },
             local: Local {
                 grid,
+                whole: OnceCell::new(),
                 eval: ChirpEval {
                     residual: vec![0.0; 3],
                     residual_log_beta: vec![0.0; 3],

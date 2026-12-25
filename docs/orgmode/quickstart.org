@@ -65,6 +65,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "evaluations": {
         "determinant_hvps": 619,
         "exact_hvps": null,
+        "hessians": null,
         "forces": 1393,
         "gpridge": null,
         "hvps": 3869,
@@ -106,6 +107,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "evaluations": {
         "determinant_hvps": 1113,
         "exact_hvps": null,
+        "hessians": null,
         "forces": 2431,
         "gpridge": null,
         "hvps": 8102,

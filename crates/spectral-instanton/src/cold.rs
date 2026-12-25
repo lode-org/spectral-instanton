@@ -2658,6 +2658,9 @@ struct Excursion {
     point: Point,
     local: Local,
     radius: RtrRadius,
+    /// No step had been taken when it began. An arclength predictor is not an
+    /// answer before one, whatever its residual.
+    first: bool,
     step: f64,
     merit: f64,
 }
@@ -3924,6 +3927,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let mut iteration = 0usize;
         let mut excursion: Option<Excursion> = None;
         let mut may_leave = self.interpolation.is_some();
+        // A failed excursion is back at a predictor that no step has corrected.
+        // Unlike `first`, this does not let the trust radius grow.
+        let mut uncorrected = false;
         loop {
             self.refresh(&mut local)?;
             let mut g = inf_norm(&local.rq)?;
@@ -3980,7 +3986,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             }
             let done = match constraint {
                 Constraint::Fixed => settled,
-                Constraint::Arclength { .. } => !first,
+                Constraint::Arclength { .. } => !first && !uncorrected,
             };
             if g <= target && done {
                 let residual_norm = inf_norm(&self.scaled(&local.eval.residual, point.k_count))?;
@@ -4039,6 +4045,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             let dz = self.correction_norm(&dq, dlam, point.k_count);
             if let Some(away) = excursion.take_if(|away| !(dz <= HALVING * away.step)) {
                 (point, local, *radius) = (away.point, away.local, away.radius);
+                uncorrected = away.first;
                 (quadratic, previous_forcing) = (None, None);
                 self.stale = true;
                 continue;
@@ -4253,7 +4260,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 return Ok(Outcome::Rejected);
             }
             previous_forcing = Some((g, rel));
-            first = false;
+            let was_first = std::mem::take(&mut first);
+            uncorrected = false;
             let theta = g1 / g;
             // An exact Newton step from a converging iterate at least halves
             // the residual. One that does not on carried curvature, and still
@@ -4302,6 +4310,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     point: from.0,
                     local: from.1,
                     radius: radius_before,
+                    first: was_first,
                     step: dz,
                     merit: f0,
                 });
@@ -33883,6 +33892,121 @@ pub(crate) mod tests {
                 "a non-descent model at h={step} was scored as a step"
             ))),
         }
+    }
+
+    /// A surface that gives a wrong gradient for one path.
+    struct SpoiledOnce {
+        well: CoupledWell,
+        paths_before: Option<usize>,
+    }
+
+    impl Pes for SpoiledOnce {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            let mut values = self.well.evaluate(xs, n_geom, n_dof, deriv);
+            if n_geom > 1 && deriv == 1 {
+                if self.paths_before == Some(0) {
+                    for value in values.gradient.iter_mut().flatten() {
+                        *value *= 1.0e3;
+                    }
+                }
+                self.paths_before = self.paths_before.and_then(|left| left.checked_sub(1));
+            }
+            values
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.well.product(x, v)
+        }
+    }
+
+    /// The first step from a predictor that meets the residual target already
+    /// is followed and given up. The predictor is still not an answer: a step
+    /// that the merit accepts has to follow.
+    #[test]
+    fn a_predictor_is_corrected_after_a_failed_excursion() -> Result<(), SiError> {
+        let NullBranch {
+            masses,
+            x_ts,
+            e_ts,
+            saddle,
+            omega_b,
+            mut point,
+            tangent,
+            dc,
+        } = reflected_null_branch()?;
+        let from = point.clone();
+        let step = 0.2;
+        for (slot, delta) in point.coeff.iter_mut().zip(&dc) {
+            *slot += step * delta;
+        }
+        let mut well = SpoiledOnce {
+            well: CoupledWell::new(1.0),
+            // The residual below, then the start of the corrector.
+            paths_before: Some(2),
+        };
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let mut machine = Machine {
+            preconditioner: ColdPreconditioner::Saddle,
+            rotor: None,
+            system: &system,
+            saddle: &saddle,
+            pes: &mut well,
+            counter: CallCounter::default(),
+            omega_b,
+            newton_steps: 0,
+            border_guess: None,
+            newton: Vec::new(),
+            last_krylov: KrylovTrace::exact_zero(),
+            last_system_norm: 0.0,
+            last_krylov_solver: None,
+            solve_guess: None,
+            linear: Linear::default(),
+            principal_axes: false,
+            carry: false,
+            reference: None,
+            stale: false,
+            interpolation: Some(OrbitHessians::default()),
+            shorten_overshoot: false,
+            trace: None,
+        };
+        let residual = inf_norm(&machine.local(&point)?.rq)?;
+        let mut radius = RtrRadius::new(10.0);
+        let outcome = machine.correct(
+            point.clone(),
+            CorrectParams {
+                constraint: Constraint::Arclength {
+                    from: &from,
+                    tangent: &tangent,
+                    h: step,
+                },
+                target: 1.5 * residual,
+                radius: &mut radius,
+                step_length: step,
+                quadratic: None,
+                carried_diagnostic: None,
+                resume: false,
+                strict: false,
+            },
+        )?;
+        let Outcome::Accepted(found) = outcome else {
+            return Err(SiError::runtime("the corrector rejected the predictor"));
+        };
+        let steps: Vec<bool> = machine.newton.iter().map(|step| step.accepted).collect();
+        assert_eq!(steps, [true, true]);
+        assert_ne!(found.point.coeff, point.coeff);
+        Ok(())
     }
 
     /// A convex bowl `½ xᵀ A x + ¼ c Σ x⁴`: its Hessian moves along a path

@@ -237,7 +237,8 @@ fn follow_the_gradient(curvature: &mut NodalCurvature) -> Result<(), SiError> {
 /// Runs a rate on [`ColdCurvature::Interpolated`], and again on
 /// [`ColdCurvature::Surface`] when it is refused.
 ///
-/// A refusal is then always the one of the surface route. `run` leaves
+/// A refusal is then always the one of the surface route. Strict certification
+/// does not accept this curvature, and that refusal stands. `run` leaves
 /// [`ColdCurvature::Surface`] in the options when it took that route already.
 /// The second value is what the abandoned run cost.
 pub(crate) fn or_on_the_surface<P: Pes, R>(
@@ -248,7 +249,9 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
     let mut counted = CountedPes::new(pes);
     match run(&mut counted, options) {
         Ok(rate) => Ok((rate, None)),
-        Err(error) if options.curvature == ColdCurvature::Surface => Err(error),
+        Err(error) if options.curvature == ColdCurvature::Surface || options.certify.strict => {
+            Err(error)
+        }
         Err(error) => {
             let spent = std::mem::take(&mut counted.counter);
             options.curvature = ColdCurvature::Surface;
@@ -349,7 +352,7 @@ mod tests {
     #[test]
     fn strict_certification_and_fixed_energies_refuse_the_model() {
         proton(150.0, |system, beta| {
-            let options = ColdOptions {
+            let strict = || ColdOptions {
                 certify: CertifyOptions {
                     strict: true,
                     jacobi_flow: false,
@@ -358,7 +361,11 @@ mod tests {
             };
             let mut well = CoupledWell::new(1.0);
             assert!(matches!(
-                cold_ln_kappa_with_orbit(&mut well, system, beta, options),
+                cold_ln_kappa_with_orbit(&mut well, system, beta, strict()),
+                Err(SiError::Value(_))
+            ));
+            assert!(matches!(
+                cold_ln_kappa_with_options(&mut well, system, beta, strict()),
                 Err(SiError::Value(_))
             ));
             assert!(matches!(

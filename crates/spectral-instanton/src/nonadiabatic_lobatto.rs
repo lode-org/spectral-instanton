@@ -49,6 +49,7 @@ mod partition;
 mod path_curvature;
 mod refine;
 mod ring;
+mod start;
 #[cfg(test)]
 mod tests;
 
@@ -65,6 +66,7 @@ use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERA
 use partition::{log_unnormalized_rate, reactant_factor, rigid_force, ReactantFactor};
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 use refine::Tube;
+use start::{search_split, SplitSearch};
 
 pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
@@ -168,6 +170,7 @@ impl LobattoGoldenOptions {
             tolerance: self.newton_tolerance,
             max_iterations: self.max_iterations,
             min_split: self.min_split,
+            whole_steps: false,
             trace: trace_label("SI_TRACE_LOBATTO", "lobatto"),
         }
     }
@@ -538,6 +541,9 @@ fn set_phase<R: Pes, P: Pes>(pair: &mut DiabaticPair<R, P>, phase: Phase) {
 }
 
 /// Stationary path with the gradients and Hessians of the surfaces.
+///
+/// A search along the split of the period brings the seed close to the path, so the time
+/// of the seed may be far from the stationary one and may leave a surface no time at all.
 pub fn lobatto_golden_rule_orbit<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     seed: &LobattoGoldenSeed,
@@ -546,7 +552,8 @@ pub fn lobatto_golden_rule_orbit<R: Pes, P: Pes>(
     options.validate()?;
     let mesh = options.mesh(pair.masses.len())?;
     let period = pair.period;
-    let mut z = mesh.seed(seed, period, options.min_split)?;
+    let straight = mesh.seed(seed, period, 0.0)?;
+    let mut z = straight.clone();
     let mut action = LobattoAction {
         pair,
         mesh: &mesh,
@@ -554,7 +561,25 @@ pub fn lobatto_golden_rule_orbit<R: Pes, P: Pes>(
         curvature: Curvature::Surface,
         calls: SurfaceCalls::default(),
     };
-    let path = find_stationary_path(&mut action, &mut z, None, &options.newton())?;
+    let mut newton = options.newton();
+    let search = match search_split(&mut action, &mut z, &newton) {
+        Ok(search) => search,
+        // Without a maximum on the way the iteration of all variables still finds the
+        // path from a seed that is close to it.
+        Err(_) if split_allowed(seed.tau, period, options.min_split) => {
+            z = straight;
+            SplitSearch::default()
+        }
+        Err(error) => return Err(error),
+    };
+    if search.at_stop.is_some() {
+        newton.max_iterations = 0;
+    }
+    let mut path = find_stationary_path(&mut action, &mut z, None, &newton)?;
+    path.iterations += search.iterations;
+    if let Some(resolution) = search.at_stop {
+        path.tolerance = path.tolerance.max(resolution).min(LARGEST_TOLERANCE);
+    }
     let calls = action.calls;
     LobattoGoldenOrbit::new(pair, mesh, z, path, calls, options.free_cartesian)
 }
@@ -685,6 +710,7 @@ fn surrogate_orbit_from<R: Pes, P: Pes>(
         tolerance: options.surrogate_tolerance,
         max_iterations: options.surrogate_max_iterations,
         min_split: base.min_split,
+        whole_steps: false,
         trace: trace_label("SI_TRACE_SURR", "surrogate"),
     };
 

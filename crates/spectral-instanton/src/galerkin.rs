@@ -1524,7 +1524,7 @@ pub fn product_jacobian_matvec<P: Pes>(
         }
         y[t * d..(t + 1) * d].copy_from_slice(&hv);
     }
-    counter.add(nodes, 2);
+    counter.add_products(nodes);
     let mut out = vec![0.0; k_count * d];
     for t in 0..nodes {
         for k in 0..k_count {
@@ -1656,7 +1656,7 @@ pub fn certify_cosine_galerkin_index_whole_space<P: Pes>(
             let mut direction = vec![Interval::ZERO; d];
             direction[direction_axis] = Interval::ONE;
             let image = pes.enclosed_product(&x[node * d..(node + 1) * d], &direction)?;
-            counter.add(1, 2);
+            counter.add_products(1);
             if image.value.len() != d || image.enclosure.len() != d {
                 let actual = if image.value.len() != d {
                     image.value.len()
@@ -1891,7 +1891,7 @@ fn bordered_matrix<P: Pes>(
             if hv.len() != d {
                 return Err(SiError::value("orbit Jacobian product length"));
             }
-            counter.add(1, 2);
+            counter.add_products(1);
             for a in 0..d {
                 columns[(t * d + a) * d + b] = hv[a];
             }

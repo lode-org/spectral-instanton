@@ -80,6 +80,48 @@ fn explicit_stdout_overrides_configured_output_path() {
 }
 
 #[test]
+fn a_config_given_by_its_bare_name_finds_the_library_beside_it() {
+    let directory = temporary_directory("spectral-instanton-bare-name");
+    std::fs::copy(
+        manifest().join("examples/geometries/h-ch4-cbe.xyz"),
+        directory.join("h-ch4-cbe.xyz"),
+    )
+    .expect("copy geometry");
+    std::fs::write(directory.join("surface.so"), "not a library").expect("write library");
+    std::fs::write(
+        directory.join("h.toml"),
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            [system]
+            name = "H + CH4"
+            geometry = "h-ch4-cbe.xyz"
+            masses_amu = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794]
+            molecule = true
+            [pes]
+            kind = "cbe"
+            library = "surface.so"
+        "#,
+    )
+    .expect("write config");
+
+    let refusal = |config: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .current_dir(&directory)
+            .args(["rate", config, "--format", "json", "--output", "-"])
+            .output()
+            .expect("run spectral-instanton");
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let with_folder = refusal("./h.toml");
+    assert!(with_folder.contains("./surface.so"), "{with_folder}");
+    assert_eq!(refusal("h.toml"), with_folder);
+
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
 fn every_row_refused_exits_three_after_writing_the_report() {
     let directory = temporary_directory("spectral-instanton-refused");
     let config = directory.join("eckart-hot.toml");
@@ -118,6 +160,7 @@ fn every_row_refused_exits_three_after_writing_the_report() {
         assert!(row["ln_kappa"].is_null());
         for key in [
             "total",
+            "continuum_estimate",
             "determinant",
             "orbit",
             "roundoff",
@@ -278,9 +321,14 @@ fn proton_example_runs_through_generic_cold_rate() {
         "proton {ln_kappa:.16e}, referee {:.16e}, bar {bar:.3e}",
         PROTON_150K_REFEREE
     );
-    let split = row["stopping_bar"]["determinant"]
+    let continuum = row["stopping_bar"]["continuum_estimate"]
         .as_f64()
-        .expect("determinant bar")
+        .expect("continuum estimate");
+    assert!(continuum > 0.0);
+    let split = continuum
+        + row["stopping_bar"]["determinant"]
+            .as_f64()
+            .expect("determinant bar")
         + row["stopping_bar"]["orbit"].as_f64().expect("orbit bar")
         + row["stopping_bar"]["roundoff"]
             .as_f64()
@@ -298,6 +346,237 @@ fn proton_example_runs_through_generic_cold_rate() {
     );
     assert!(row["evaluations"]["forces"].as_u64().is_some());
     assert!(row["evaluations"]["hvps"].as_u64().is_some());
+}
+
+/// Runs `rate` on the CBE surface with the atoms of the example in the order `atoms`, from a
+/// `.con` file. The library does not exist, so an accepted order fails when it is opened.
+fn cbe_refusal(directory: &Path, atoms: &[usize]) -> String {
+    let example = std::fs::read_to_string(manifest().join("examples/geometries/h-ch4-cbe.xyz"))
+        .expect("example geometry");
+    let example: Vec<_> = example.lines().skip(2).collect();
+    let count = atoms.len();
+    let mut con = format!(
+        "saddle\nx\n40 40 40\n90 90 90\n\n\n{count}\n{}\n{}\n",
+        vec!["1"; count].join(" "),
+        atoms
+            .iter()
+            .map(|&atom| if atom == 1 { "12.0107" } else { "1.00794" })
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    for (index, &atom) in atoms.iter().enumerate() {
+        let (symbol, position) = example[atom].split_once(' ').expect("symbol and position");
+        con += &format!(
+            "{symbol}\nCoordinates of Component {}\n{position} 0 {index}\n",
+            index + 1
+        );
+    }
+    std::fs::write(directory.join("saddle.con"), con).expect("write geometry");
+    let config = directory.join("cbe.toml");
+    std::fs::write(
+        &config,
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            [system]
+            name = "H + CH4"
+            geometry = "saddle.con"
+            molecule = true
+            [pes]
+            kind = "cbe"
+            library = "no-such-library.so"
+        "#,
+    )
+    .expect("write config");
+    let output = run("rate", &config, "json");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr).expect("refusal as text")
+}
+
+#[test]
+fn cbe_atoms_in_another_order_are_refused_with_the_expected_and_the_given_order() {
+    let directory = temporary_directory("spectral-instanton-cbe-order");
+    for (atoms, given) in [
+        (&[1, 0, 2, 3, 4, 5][..], "the geometry has C H H H H H."),
+        (&[0, 2, 3, 4, 5, 1], "the geometry has H H H H H C."),
+        (&[0, 1, 2, 3, 4], "the geometry has H C H H H."),
+        (
+            &[5, 1, 2, 3, 4, 0],
+            "in the geometry atom 1 is the hydrogen farthest from the carbon.",
+        ),
+    ] {
+        let refusal = cbe_refusal(&directory, atoms);
+        assert!(
+            refusal.contains("for the atoms H C H H H H in this order"),
+            "{refusal}"
+        );
+        assert!(refusal.contains(given), "{refusal}");
+    }
+    for accepted in [[0, 1, 2, 3, 4, 5], [2, 1, 0, 3, 4, 5]] {
+        let refusal = cbe_refusal(&directory, &accepted);
+        assert!(refusal.contains("libcbe: "), "{refusal}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_interpolated_determinant_is_opt_in_and_reports_its_estimate() {
+    let directory = temporary_directory("spectral-instanton-determinant");
+    let config = directory.join("proton.toml");
+    let rows = |determinant: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                temperatures = [150.0, 100.0]
+                kb_convention = "pre_codata"
+                {determinant}
+                [system]
+                name = "proton"
+                [pes]
+                kind = "proton"
+            "#
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        report["results"].as_array().expect("rows").clone()
+    };
+    let default = rows("");
+    let direct = rows(r#"determinant = "direct""#);
+    let interpolated = rows(r#"determinant = "interpolated""#);
+    for ((default, direct), interpolated) in default.iter().zip(&direct).zip(&interpolated) {
+        for key in ["ln_kappa", "stopping_bar", "evaluations"] {
+            assert_eq!(default[key], direct[key]);
+        }
+        assert!(default["stopping_bar"].get("interpolation").is_none());
+        assert!(default["evaluations"].get("interpolation_nodes").is_none());
+
+        let bar = &interpolated["stopping_bar"];
+        let number = |value: &serde_json::Value| value.as_f64().expect("number");
+        let miss = (number(&interpolated["ln_kappa"]) - number(&direct["ln_kappa"])).abs();
+        assert!(miss <= number(&bar["total"]), "{miss:.3e}: {bar}");
+        assert!(number(&bar["interpolation"]) <= number(&bar["determinant"]));
+        let calls = &interpolated["evaluations"];
+        assert_eq!(
+            calls["determinant_hvps"].as_u64(),
+            calls["interpolation_nodes"].as_u64().map(|nodes| 2 * nodes)
+        );
+        assert!(
+            calls["determinant_hvps"].as_u64() < direct["evaluations"]["determinant_hvps"].as_u64()
+        );
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_interpolated_determinant_is_refused_where_it_has_no_route() {
+    let directory = temporary_directory("spectral-instanton-determinant-refused");
+    let config = directory.join("refused.toml");
+    let eckart = "kind = \"eckart\"\nopacity = 12.0\ncrossover_temperature = 300.0";
+    for (strictness, surface, reason) in [
+        ("certified", "kind = \"proton\"", "strictness"),
+        ("production", eckart, "proton, cbe, rgpot or potlibc"),
+    ] {
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0]\nstrictness = \"{strictness}\"\n\
+                 determinant = \"interpolated\"\n\
+                 [system]\nname = \"refused\"\n[pes]\n{surface}\n"
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_uniform_route_is_opt_in_and_agrees_with_the_chirped_one() {
+    let directory = temporary_directory("spectral-instanton-uniform");
+    let config = directory.join("proton.toml");
+    let rows = |route: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0, 100.0]\nkb_convention = \"pre_codata\"\n{route}\n\
+                 [system]\nname = \"proton\"\n[pes]\nkind = \"proton\"\n"
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        report["results"].as_array().expect("rows").clone()
+    };
+    let default = rows("");
+    let chirped = rows(r#"route = "chirped""#);
+    let uniform = rows(r#"route = "uniform""#);
+    for ((default, chirped), uniform) in default.iter().zip(&chirped).zip(&uniform) {
+        for key in ["ln_kappa", "stopping_bar", "evaluations", "orbit"] {
+            assert_eq!(default[key], chirped[key]);
+        }
+        let number = |value: &serde_json::Value| value.as_f64().expect("number");
+        let bar = &uniform["stopping_bar"];
+        let miss = (number(&uniform["ln_kappa"]) - number(&chirped["ln_kappa"])).abs();
+        let allowed = number(&bar["total"]) + number(&chirped["stopping_bar"]["total"]);
+        assert!(miss <= allowed, "{miss:.3e}: {bar}");
+        assert!(number(&bar["total"]) <= 1e-4);
+        assert!(number(&bar["determinant"]) > 0.0 && number(&bar["orbit"]) > 0.0);
+        let terms = &uniform["components"];
+        let sum = number(&terms["log_determinant"])
+            + number(&terms["phase"])
+            + number(&terms["stable_modes"])
+            + terms["rotation"].as_f64().unwrap_or(0.0)
+            - number(&terms["action"]);
+        assert!((sum - number(&uniform["ln_kappa"])).abs() < 1e-9, "{terms}");
+        assert!(uniform["evaluations"]["hvps"].as_u64() < chirped["evaluations"]["hvps"].as_u64());
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_uniform_route_is_refused_where_it_does_not_apply() {
+    let directory = temporary_directory("spectral-instanton-uniform-refused");
+    let config = directory.join("refused.toml");
+    let proton = "[system]\nname = \"refused\"\n[pes]\nkind = \"proton\"";
+    let eckart = "[system]\nname = \"refused\"\n[pes]\nkind = \"eckart\"\n\
+                  opacity = 12.0\ncrossover_temperature = 300.0";
+    for (settings, tables, reason) in [
+        ("strictness = \"certified\"", proton, "strictness"),
+        (
+            "determinant = \"interpolated\"",
+            proton,
+            "determinant setting",
+        ),
+        ("", eckart, "proton, cbe, rgpot or potlibc"),
+    ] {
+        std::fs::write(
+            &config,
+            format!("temperatures = [150.0]\nroute = \"uniform\"\n{settings}\n{tables}\n"),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
 #[test]
@@ -403,34 +682,150 @@ fn malonaldehyde_xtb_example_runs_end_to_end() {
     assert_eq!(report["results"][0]["status"], "ok");
 }
 
-#[test]
-fn a_library_beside_a_config_without_a_folder_is_found() {
-    let directory = temporary_directory("spectral-instanton-bare-name");
-    std::fs::write(directory.join("surface.so"), "not a library").expect("write library");
-    std::fs::write(directory.join("h.xyz"), "1\nH\nH 0 0 0\n").expect("write geometry");
-    std::fs::write(
-        directory.join("h.toml"),
-        r#"
-            schema_version = 1
-            temperatures = [150.0]
-            [system]
-            name = "H"
-            geometry = "h.xyz"
-            masses_amu = [1.0]
-            [pes]
-            kind = "cbe"
-            library = "surface.so"
-        "#,
-    )
-    .expect("write config");
-    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
-        .current_dir(&directory)
-        .args(["rate", "h.toml"])
+/// The engine of `examples/pair_lattice_engine.rs`. `cargo test` builds that
+/// example as a test program only, so the library is built here.
+fn pair_lattice_engine() -> PathBuf {
+    let profile = Path::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .parent()
+        .expect("profile directory");
+    let name = profile.file_name().expect("profile").to_string_lossy();
+    let build = Command::new(env!("CARGO"))
+        .args(["build", "--locked", "--example", "pair_lattice_engine"])
+        .args(["--profile", if name == "debug" { "dev" } else { &name }])
+        .arg("--target-dir")
+        .arg(profile.parent().expect("target directory"))
+        .current_dir(manifest())
         .output()
-        .expect("run spectral-instanton");
-    std::fs::remove_dir_all(&directory).expect("remove temporary directory");
+        .expect("run cargo");
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    profile.join("examples").join(format!(
+        "{}pair_lattice_engine{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ))
+}
+
+#[test]
+fn two_atoms_of_a_periodic_crystal_have_a_rate_without_their_translations() {
+    // scripts/pair_lattice_rate.py --strength 5 --width 0.8 --cell 3 3 3
+    //   --masses 1.008 47.867 --temperatures 95 70
+    const REFERENCE: [(f64, f64); 2] = [(95.0, 6.744_438_32), (70.0, 21.182_213_77)];
+    const FREE: &str = "5.0 0.8";
+    const HELD: &str = "5.0 0.8 2.0 0.4 0.3 0.2";
+
+    let engine = pair_lattice_engine();
+    let directory = temporary_directory("spectral-instanton-crystal");
+    let rate = |settings: &str, metadata: &str, pairs: &str| {
+        std::fs::write(
+            directory.join("saddle.con"),
+            format!(
+                "saddle of a pair lattice\n{metadata}\n3.0 3.0 3.0\n90.0 90.0 90.0\n0 0\n0 0 1\n\
+                 2\n1 1\n47.867 1.008\nTi\nCoordinates of Component 1\n0.4 0.3 0.2 0 0\n\
+                 H\nCoordinates of Component 2\n0.4 1.8 1.7 0 1\n"
+            ),
+        )
+        .expect("write geometry");
+        std::fs::write(directory.join("pairs.txt"), pairs).expect("write engine configuration");
+        let config = directory.join("rate.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                    temperatures = [95.0, 70.0]
+                    [system]
+                    name = "pair lattice"
+                    geometry = "saddle.con"
+                    {settings}
+                    [pes]
+                    kind = "rgpot"
+                    engine = "{}"
+                    config = "pairs.txt"
+                    check_periodic_images = {}
+                "#,
+                engine.display(),
+                // The spring to a fixed point is not repeated with the cell.
+                pairs == FREE
+            ),
+        )
+        .expect("write config");
+        run("rate", &config, "json")
+    };
+    let refusal = |settings: &str, metadata: &str, pairs: &str| {
+        let output = rate(settings, metadata, pairs);
+        assert_eq!(output.status.code(), Some(2));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let version = r#"{"con_spec_version":2}"#;
+
+    let output = rate("periodic = true", version, FREE);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse JSON report");
+    for (row, (temperature, reference)) in REFERENCE.iter().enumerate() {
+        let row = &report["results"][row];
+        assert_eq!(row["temperature_k"], *temperature);
+        let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
+        let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
+        assert!((ln_kappa - reference).abs() < bar, "{ln_kappa} {reference}");
+    }
+
+    let message = refusal("", version, FREE);
+    assert!(message.contains("system.periodic = true"), "{message}");
+    let message = refusal("periodic = true", version, HELD);
+    assert!(message.contains("system.periodic = false"), "{message}");
+    let message = refusal("periodic = true\nmolecule = true", version, FREE);
+    assert!(message.contains("exclude each other"), "{message}");
+    assert!(rate("", version, HELD).status.success());
+
+    let slab = r#"{"con_spec_version":2,"pbc":[true,true,false]}"#;
+    let message = refusal("", slab, HELD);
+    assert!(message.contains("leaves axis c open"), "{message}");
+    let wire = r#"{"con_spec_version":2,"pbc":[true,false,false]}"#;
+    let message = refusal("periodic = true", wire, FREE);
+    assert!(message.contains("turns freely"), "{message}");
+    let molecule = r#"{"con_spec_version":2,"pbc":[false,false,false]}"#;
+    let message = refusal("periodic = true", molecule, FREE);
+    assert!(message.contains("system.molecule"), "{message}");
+
+    let config = directory.join("rate.toml");
+    let geometry = directory.join("saddle.con");
+    rate("periodic = true", version, FREE);
+    let fixed = std::fs::read_to_string(&geometry)
+        .expect("read geometry")
+        .replace("0.4 0.3 0.2 0 0", "0.4 0.3 0.2 1 0");
+    std::fs::write(&geometry, fixed).expect("write geometry");
+    let output = run("rate", &config, "json");
+    assert_eq!(output.status.code(), Some(2));
     let message = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(message.contains("./surface.so"), "{message}");
-    assert!(!message.contains("No such file"), "{message}");
+    assert!(
+        message.contains("fixed coordinates in a periodic cell are not supported yet"),
+        "{message}"
+    );
+
+    // The same atoms without a cell.
+    std::fs::write(
+        directory.join("saddle.xyz"),
+        "2\nno cell\nTi 0.4 0.3 0.2\nH 0.4 1.8 1.7\n",
+    )
+    .expect("write geometry");
+    let text = std::fs::read_to_string(&config)
+        .expect("read config")
+        .replace(
+            r#"geometry = "saddle.con""#,
+            "geometry = \"saddle.xyz\"\nmasses_amu = [47.867, 1.008]",
+        );
+    std::fs::write(&config, text).expect("write config");
+    let output = run("rate", &config, "json");
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("repeats along no axis"), "{message}");
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }

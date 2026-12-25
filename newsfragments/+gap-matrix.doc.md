@@ -1,0 +1,1 @@
+The gap matrix of the Richardson survey lists what the crates now have for golden-rule, spin-boson, intersystem-crossing and arbitrary-coupling rates, for the uniform rate through the crossover, for the first correction of the ring-polymer instanton and for microcanonical transmission.

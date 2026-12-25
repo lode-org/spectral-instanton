@@ -514,6 +514,149 @@ impl<P: Pes> Pes for FreeCartesian<P> {
     }
 }
 
+/// The calls that a surface receives, also from a calculation that ends in a
+/// refusal and returns no counts.
+pub(crate) struct CallTally<'a, P> {
+    surface: &'a mut P,
+    /// Geometries at which an energy was asked for, alone or with derivatives.
+    pub geometries: u64,
+    /// Geometries at which a gradient was asked for.
+    pub gradients: u64,
+    /// Hessian-vector products.
+    pub products: u64,
+}
+
+impl<'a, P> CallTally<'a, P> {
+    pub fn new(surface: &'a mut P) -> Self {
+        Self {
+            surface,
+            geometries: 0,
+            gradients: 0,
+            products: 0,
+        }
+    }
+
+    fn count(&mut self, n_geom: usize, deriv: u8) {
+        self.geometries += n_geom as u64;
+        if deriv >= 1 {
+            self.gradients += n_geom as u64;
+        }
+    }
+}
+
+impl<P: Pes> Pes for CallTally<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.count(n_geom, deriv);
+        self.surface.evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        self.count(n_geom, deriv);
+        self.surface.try_evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.products += 1;
+        self.surface.product(x, v)
+    }
+
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        self.products += (n_points * n_directions) as u64;
+        self.surface
+            .products(points, directions, n_points, n_dof, n_directions)
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        self.products += 1;
+        self.surface.directional(x, v)
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        self.surface.curvature_without_surface_calls()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        self.surface.values_without_surface_calls()
+    }
+
+    fn enclosed_product(
+        &mut self,
+        x: &[maryada::Interval],
+        v: &[maryada::Interval],
+    ) -> Result<EnclosedProduct, SiError> {
+        self.surface.enclosed_product(x, v)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        self.surface.has_directional_second_derivative()
+    }
+
+    fn taylor_jet(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        order: usize,
+    ) -> Result<Vec<maryada::Interval>, TaylorRefusal> {
+        self.surface.taylor_jet(x, v, order)
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.surface.set_phase(phase)
+    }
+
+    fn generation(&self) -> u64 {
+        self.surface.generation()
+    }
+
+    fn linear_product(&self) -> bool {
+        self.surface.linear_product()
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        self.surface.spatial_dimension()
+    }
+
+    fn periodic(&self) -> bool {
+        self.surface.periodic()
+    }
+
+    fn rigid_symmetry(
+        &self,
+        x: &[f64],
+        masses: &[f64],
+    ) -> Result<crate::rigid::RigidSymmetry, SiError> {
+        self.surface.rigid_symmetry(x, masses)
+    }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        self.surface.certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(&mut self, orbit: &BernsteinOrbit<'_>) -> Result<f64, SiError> {
+        self.surface.certified_real_hessian_bound(orbit)
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        self.surface.coupled_well_mpfr_v0()
+    }
+}
+
 /// Caller-set budgets for a projected-column cache.
 ///
 /// [`Self::generation_restarts`] is how many times one column build may

@@ -224,6 +224,22 @@ run the tests that need it:
 cargo test --features cbe-surface
 ```
 
+## Optional: a surface of the potlibc catalogue
+
+**Needs:** the [potlibc](https://github.com/OmniPotentRPC/potlibc) library with
+its surfaces, built or installed separately. The installation page of the
+documentation (`docs/orgmode/install.org` in the repository) says how it is
+found.
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-potlibc.toml
+```
+
+`pes.surface` names the surface. This one, `ch52008`, is the surface of the
+H + CH4 example above, and gives the same `ln κ`. For another surface change the
+name, the geometry and the masses.
+
 ## Optional: malonaldehyde with an rgpot xtb engine
 
 **Needs:** the generic xtb engine shared library from the

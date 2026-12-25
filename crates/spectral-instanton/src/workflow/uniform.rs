@@ -44,7 +44,7 @@ pub(super) fn validate(config: &WorkflowConfig) -> Result<(), SiError> {
         PesConfig::Eckart { .. } | PesConfig::Gpridge { .. }
     ) {
         return Err(SiError::value(
-            "route = \"uniform\" needs a proton, cbe or rgpot surface",
+            "route = \"uniform\" needs a proton, cbe, rgpot or potlibc surface",
         ));
     }
     Ok(())

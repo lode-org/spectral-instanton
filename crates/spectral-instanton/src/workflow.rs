@@ -119,6 +119,7 @@ pub enum PesConfig {
         hvp: Option<HvpMethod>,
         hvp_step_bohr: Option<f64>,
     },
+    Potlibc(crate::potlibc::PotlibcConfig),
     Gpridge {
         capi: PathBuf,
         oracle: Box<OracleConfig>,
@@ -225,6 +226,7 @@ impl PesConfig {
             Self::Proton => "proton",
             Self::Cbe { .. } => "cbe",
             Self::Rgpot { .. } => "rgpot",
+            Self::Potlibc(_) => "potlibc",
             Self::Gpridge { .. } => "gpridge",
         }
     }
@@ -520,6 +522,11 @@ impl WorkflowConfig {
                 resolve_path(base, engine);
                 resolve_path(base, config);
             }
+            PesConfig::Potlibc(potlibc) => {
+                if let Some(library) = &mut potlibc.library {
+                    resolve_path(base, library);
+                }
+            }
             PesConfig::Gpridge { oracle, .. } => resolve_oracle_paths(base, oracle),
         }
         if let PesConfig::Gpridge {
@@ -723,6 +730,32 @@ pub fn execute(
                 move |gate| engine_stats(gate, &stats),
             );
         }
+        PesConfig::Potlibc(potlibc) => {
+            let geometry = require_geometry(geometry.as_ref(), "potlibc")?;
+            let x = &geometry.coordinates_bohr;
+            let (mut pes, surface) = crate::potlibc::potlibc_gate(potlibc, &geometry.symbols, x)?;
+            let energy = pes.one(x)?.0;
+            run_generic_monitored(
+                config,
+                command,
+                geometry,
+                energy,
+                &mut pes,
+                &mut report,
+                move |gate| {
+                    let latched = gate.take_failure();
+                    SurfaceSnapshot {
+                        force_calls: Some(gate.calls()),
+                        exact_hvps: None,
+                        failure: surface
+                            .take_failure()
+                            .or(latched)
+                            .map(|error| error.to_string()),
+                        gp: None,
+                    }
+                },
+            );
+        }
         PesConfig::Gpridge {
             capi,
             oracle,
@@ -803,7 +836,7 @@ fn validate_determinant(config: &WorkflowConfig) -> Result<(), SiError> {
         PesConfig::Eckart { .. } | PesConfig::Gpridge { .. }
     ) {
         return Err(SiError::value(
-            "determinant = \"interpolated\" needs a proton, cbe or rgpot surface",
+            "determinant = \"interpolated\" needs a proton, cbe, rgpot or potlibc surface",
         ));
     }
     Ok(())
@@ -814,10 +847,13 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     uniform::validate(config)?;
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
     if config.bend_integral == Some(true)
-        && !matches!(config.pes, PesConfig::Cbe { .. } | PesConfig::Rgpot { .. })
+        && !matches!(
+            config.pes,
+            PesConfig::Cbe { .. } | PesConfig::Rgpot { .. } | PesConfig::Potlibc(_)
+        )
     {
         return Err(SiError::value(
-            "bend_integral needs a molecule on a cbe or rgpot surface",
+            "bend_integral needs a molecule on a cbe, rgpot or potlibc surface",
         ));
     }
     if analytic {

@@ -702,7 +702,10 @@ fn check_atoms(
     if !others.is_empty() {
         let others: Vec<_> = others
             .iter()
-            .map(|(what, positions)| format!("position {}: {what}", positions.join(", ")))
+            .map(|(what, positions)| {
+                let plural = if positions.len() > 1 { "s" } else { "" };
+                format!("position{plural} {}: {what}", positions.join(", "))
+            })
             .collect();
         return Err(format!(
             "potlibc surface `{surface}` is not made of elements alone, and a rate needs \

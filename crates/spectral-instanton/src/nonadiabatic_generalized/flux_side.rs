@@ -14,11 +14,11 @@
 //! adiabatic surface behind the wells below them, and the states that are bound there
 //! belong to this rate too. They tunnel back and forth, so `C(t)` keeps a small slope.
 
+use super::flux_states::{FluxStates, Rounded, Times};
 use super::reference_element::Element;
 use super::scattering::Channels;
 use super::{ZarotiadisDoubleHarmonic, PI};
 use crate::error::SiError;
-use crate::linalg;
 
 /// Polynomial degree of the elements.
 const DEGREE: usize = 8;
@@ -28,6 +28,9 @@ const PLATEAU: [f64; 4] = [0.6, 0.8, 1.2, 1.4];
 
 /// Largest part of the rate above `e_max`.
 const LARGEST_TAIL: f64 = 1e-6;
+
+/// Largest [`ExactFluxSideRate::rounding_error`]. A rate with a larger one is refused.
+pub const LARGEST_ROUNDING: f64 = 0.01;
 
 /// Options for [`exact_two_channel_flux_side_rate`]. Lengths are in units of
 /// `sqrt(hbar / (m omega))`, energies in `hbar omega` and times in `1 / omega`.
@@ -86,6 +89,9 @@ pub struct ExactFluxSideRate {
     /// Largest relative change of the rate between 0.6 and 1.4 times
     /// [`ExactFluxSideOptions::time`].
     pub plateau_error: f64,
+    /// Bound of the relative error of the rate from rounding, at most
+    /// [`LARGEST_ROUNDING`].
+    pub rounding_error: f64,
 }
 
 /// The two diabatic states between hard walls on the nodes of Lobatto elements, for
@@ -181,12 +187,22 @@ impl Grid {
 ///
 /// The default options are for the temperatures of deep tunnelling. The error at weak
 /// coupling, about 0.1 %, is from slow particles that have not left the crossing. At
-/// strong coupling it is the slope from the bound states.
+/// strong coupling it is the slope from the bound states. A large
+/// [`plateau_error`](ExactFluxSideRate::plateau_error) means that there is no plateau, and
+/// then the value is no rate.
+///
+/// The sum is quadratic in the small flux through the barrier, so a rate far below the
+/// thermal flux is lost in rounding errors. Their bound is certified: every state has its
+/// exact residual, and a Cholesky factorization proves that none is missing. The limit is
+/// at a rate of about `1e-20 omega` for the default options and `beta = 6`. Below it,
+/// [`exact_two_channel_scattering_rate`](super::exact_two_channel_scattering_rate) is the
+/// exact reference: at weak coupling hardly any energy is below the asymptotes.
 ///
 /// # Errors
 ///
 /// Options outside their range, a cutoff `e_max` that may leave out more than `1e-6` of
-/// the rate, and a correlation function that is not positive.
+/// the rate, a correlation function that is not positive, and as [`SiError::Runtime`] a
+/// rate whose rounding error may be larger than [`LARGEST_ROUNDING`].
 pub fn exact_two_channel_flux_side_rate(
     model: &ZarotiadisDoubleHarmonic,
     delta: f64,
@@ -202,46 +218,65 @@ pub fn exact_two_channel_flux_side_rate(
         well + opts.wall,
         opts.element,
     )?;
-    let (energies, states) = linalg::eigh(&grid.hamiltonian, grid.size)?;
-    let kept = energies.partition_point(|&energy| energy < opts.e_max);
-    // Projection on the products between the states.
-    let mut projection = vec![0.0; kept * kept];
-    for (row, share) in states.chunks(grid.size).zip(&grid.product) {
-        if *share > 0.0 {
-            for (left, line) in row.iter().zip(projection.chunks_mut(kept.max(1))) {
-                for (total, value) in line.iter_mut().zip(row) {
-                    *total += share * left * value;
-                }
-            }
-        }
-    }
-    let correlation = |time: f64| -> f64 {
-        let mut sum = 0.0;
-        for m in 0..kept {
-            for n in 0..m {
-                let gap = energies[m] - energies[n];
-                let exponent =
-                    0.5 * beta * (energies[m] + energies[n]) + 0.5 * (gap * opts.width).powi(2);
-                let element = projection[m * kept + n];
-                sum += 2.0 * (-exponent).exp() * gap * (gap * time).sin() * element * element;
-            }
-        }
-        sum
+    // State 1 is the mirror image of state 0.
+    let inner = grid.size / 2;
+    let diabatic: Vec<f64> = grid
+        .hamiltonian
+        .chunks(grid.size)
+        .take(inner)
+        .flat_map(|row| &row[..inner])
+        .copied()
+        .collect();
+    let states = FluxStates::new(
+        &diabatic,
+        DEGREE,
+        channels.coupling,
+        &grid.product[..inner],
+        opts.e_max,
+    )?;
+    let correlation = |time: f64| {
+        let times = Times {
+            mean: time,
+            width: opts.width,
+        };
+        states.correlation(beta, times)
     };
-    let rate = correlation(opts.time);
+    let Rounded { rate, error } = correlation(opts.time);
+    if !rate.is_normal() {
+        return Err(SiError::runtime(format!(
+            "the flux-side rate {:.1e} is outside the range of floating-point numbers",
+            rate * model.omega
+        )));
+    }
     // At most two channels are open on each side, so the energies above the cutoff add at
     // most the integral of `2 exp(-beta E) / (2 pi)`.
     let tail = (-beta * opts.e_max).exp() / (PI * beta);
-    if !(rate > 0.0 && tail <= LARGEST_TAIL * rate) {
+    if !(tail <= LARGEST_TAIL * rate.abs()) {
         return Err(SiError::value(format!(
             "the flux-side correlation function is {rate:e}, and the energies above e_max = {} \
              add up to {tail:e}",
             opts.e_max
         )));
     }
-    let changes = PLATEAU.map(|part| (correlation(part * opts.time) / rate - 1.0).abs());
+    if !(error <= LARGEST_ROUNDING * rate.abs()) {
+        return Err(SiError::runtime(format!(
+            "the flux-side rate {:.1e} is below its rounding limit {:.1e}, because rounding \
+             may have changed it by {:.1e}; the scattering rate has no such limit",
+            rate * model.omega,
+            error / LARGEST_ROUNDING * model.omega,
+            error * model.omega
+        )));
+    }
+    if rate < 0.0 {
+        return Err(SiError::runtime(format!(
+            "the flux-side correlation function is negative, {:.1e}, so it has no plateau",
+            rate * model.omega
+        )));
+    }
+    let changes = PLATEAU.map(|part| (correlation(part * opts.time).rate / rate - 1.0).abs());
     Ok(ExactFluxSideRate {
         rate_zr: rate * model.omega,
         plateau_error: changes.into_iter().fold(0.0, f64::max),
+        rounding_error: error / rate,
     })
 }

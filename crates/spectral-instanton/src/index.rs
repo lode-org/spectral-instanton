@@ -1,6 +1,7 @@
 //! Saddle index and the lowest mode, from rgsaddle.
 //!
-//! [`index_at`] is the Lanczos index check added in `c0838c9e`. The lowest
+//! [`index_at`] is the Lanczos index check added in `c0838c9e`. An index
+//! that it cannot settle is refused, never returned as a count. The lowest
 //! mode is a Lanczos estimate from [`MinModeSession`], with the Hessian
 //! action supplied by the rgpot gate. Neither call diagonalises a dense
 //! finite-difference Hessian.
@@ -64,7 +65,39 @@ fn take<F>(surface: GateSurface<F>) -> RgpotGate<F> {
         .unwrap_or_else(|err| err.into_inner())
 }
 
-/// Projected index at `x`, using [`IndexCheck::first_order`].
+/// [`index_at`] with a count that is certain. A report with modes whose sign
+/// is open is [`SiError::UnresolvedMorse`], since its count is a lower bound
+/// only: a second-order point can look like a first-order saddle there. The
+/// error names the listed mode that is the hardest to place.
+pub(crate) fn settled_index<S: PointSurface>(
+    surface: &S,
+    x: ArrayView1<f64>,
+    check: IndexCheck,
+) -> Result<IndexReport, SiError> {
+    let report = index_at(surface, x, check)
+        .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
+    if report.unresolved == 0 {
+        return Ok(report);
+    }
+    let overlap = |&(value, residual): &(f64, f64)| residual - (value - check.negative).abs();
+    let (value, residual) = report
+        .values
+        .iter()
+        .copied()
+        .zip(report.residuals.iter().copied())
+        .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
+        .unwrap_or((f64::NAN, f64::NAN));
+    Err(SiError::unresolved_morse(
+        report.negative,
+        report.unresolved,
+        residual,
+        value.abs(),
+    ))
+}
+
+/// Projected index at `x`, using [`IndexCheck::first_order`]. An index that
+/// stays open within its limit of Hessian products is refused with
+/// [`SiError::UnresolvedMorse`].
 pub fn saddle_index<F>(
     gate: RgpotGate<F>,
     x: &[f64],
@@ -75,8 +108,7 @@ where
     let surface = GateSurface {
         gate: Mutex::new(gate),
     };
-    let report = index_at(&surface, ArrayView1::from(x), IndexCheck::first_order())
-        .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
+    let report = settled_index(&surface, ArrayView1::from(x), IndexCheck::first_order())?;
     Ok((take(surface), report))
 }
 
@@ -314,6 +346,68 @@ mod tests {
             assert!((got - want).abs() < 1e-12, "{got} != {want}");
         }
         Ok(())
+    }
+
+    type Evaluate = Box<dyn FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send>;
+
+    /// `x . H x / 2` with the eigenvalues -3, -0.05 and the rest from 0.1 to
+    /// 60 on the discrete sine vectors.
+    fn soft_index_two(n: usize) -> RgpotGate<Evaluate> {
+        let width = n as f64 + 1.0;
+        let sine = move |i: usize, j: usize| {
+            (2.0 / width).sqrt() * (std::f64::consts::PI * ((i + 1) * (j + 1)) as f64 / width).sin()
+        };
+        let vectors: Vec<Vec<f64>> = (0..n)
+            .map(|j| (0..n).map(|i| sine(i, j)).collect())
+            .collect();
+        let values: Vec<f64> = (0..n)
+            .map(|j| match (j * 37 + 11) % n {
+                0 => -3.0,
+                1 => -0.05,
+                k => 0.1 * 600f64.powf((k - 2) as f64 / (n - 3) as f64),
+            })
+            .collect();
+        let evaluate: Evaluate = Box::new(move |x: &[f64]| {
+            let mut gradient = vec![0.0; n];
+            for (vector, value) in vectors.iter().zip(&values) {
+                let part = value * vector.iter().zip(x).map(|(v, x)| v * x).sum::<f64>();
+                for (g, v) in gradient.iter_mut().zip(vector) {
+                    *g += part * v;
+                }
+            }
+            let energy = 0.5 * x.iter().zip(&gradient).map(|(x, g)| x * g).sum::<f64>();
+            Ok((energy, gradient))
+        });
+        RgpotGate::new(evaluate)
+    }
+
+    #[test]
+    fn a_soft_second_negative_mode_is_counted() -> Result<(), SiError> {
+        let (_, report) = saddle_index(soft_index_two(480), &[0.0; 480])?;
+        assert_eq!(report.negative, 2, "{:?}", report.values);
+        assert!(!report.is_first_order());
+        Ok(())
+    }
+
+    #[test]
+    fn an_index_that_stays_open_is_refused() {
+        let surface = GateSurface {
+            gate: Mutex::new(soft_index_two(240)),
+        };
+        let check = IndexCheck::first_order().with_max_actions(20);
+        match settled_index(&surface, ArrayView1::from(&[0.0; 240]), check) {
+            Err(SiError::UnresolvedMorse {
+                certified_negative,
+                unresolved,
+                tolerance,
+                smallest_abs,
+            }) => {
+                assert!(certified_negative <= 2);
+                assert!(unresolved > 0);
+                assert!(tolerance > (smallest_abs - 1.0e-4).abs());
+            }
+            other => panic!("the open index gave {other:?}"),
+        }
     }
 
     struct ScaledLeak {

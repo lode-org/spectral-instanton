@@ -29,9 +29,9 @@ enum Command {
     Scan(Arguments),
     /// Golden-rule rate of a two-state model, at weak coupling only.
     ///
-    /// Compares the instanton with the exact golden-rule rate of the same model and with
-    /// classical (Marcus) theory. All three are of second order in the diabatic
-    /// coupling. They do not hold at strong coupling, and the command does not check how
+    /// Compares the instanton with the exact golden-rule rate of the same model, at the
+    /// configured temperatures also with classical (Marcus) theory, or at fixed energies.
+    /// All of them are of second order in the diabatic coupling. They do not hold at strong coupling, and the command does not check how
     /// strong the coupling is.
     GoldenRule(Arguments),
     /// Rate of a one-coordinate two-state model at any coupling, beside the exact rate.
@@ -201,7 +201,7 @@ fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiE
     let (format, output) = destination(&arguments, config.output.as_ref());
     let report = golden_workflow::execute(&config)?;
     golden_workflow::write_or_print(&report, format, output)?;
-    Ok(report.results.iter().any(|row| row.refusal.is_none()))
+    Ok(!report.every_row_refused())
 }
 
 fn run_any_coupling(arguments: Arguments) -> Result<bool, spectral_instanton::SiError> {
@@ -225,7 +225,7 @@ fn main() {
     match result {
         Ok(true) => {}
         Ok(false) => {
-            eprintln!("spectral-instanton: every configured temperature was refused");
+            eprintln!("spectral-instanton: every configured temperature or energy was refused");
             std::process::exit(EVERY_ROW_REFUSED);
         }
         Err(error) => {

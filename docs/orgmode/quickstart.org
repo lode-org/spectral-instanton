@@ -287,9 +287,12 @@ cargo run --release --bin spectral-instanton -- \
 =pes.surface= names the surface. This one, =ch52008=, is the surface of the H + CH4 example above, and gives the same =ln κ=. For another surface change the name, the geometry and the masses.
 
 * Optional: malonaldehyde with an rgpot xtb engine
-*Needs:* the generic xtb engine shared library from the [[https://github.com/OmniPotentRPC/rgpot][rgpot]] project, built separately. This repository does not build it. Set =pes.engine= in =examples/config/malonaldehyde-xtb.toml= to the path of that library. The engine configuration (=testdata/malonaldehyde_xtb.capnp=) and the saddle geometry (=testdata/malonaldehyde_saddle.con=) are in the repository.
+*Needs:* the generic xtb engine shared library from the [[https://github.com/OmniPotentRPC/rgpot][rgpot]] project, built separately. This repository does not build it. Set =pes.engine= in =examples/config/malonaldehyde-xtb.toml= to the path of that library. The text of the engine configuration (=testdata/malonaldehyde_xtb.capnp=) and the saddle geometry (=testdata/malonaldehyde_saddle.con=) are in the repository. The engine reads an encoded message and refuses the text. =capnp= encodes it with the schema of the same rgpot:
 
 #+begin_src sh
+mkdir -p ../../build
+capnp encode /path/to/rgpot/CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
+  < testdata/malonaldehyde_xtb.capnp > ../../build/malonaldehyde_xtb.bin
 cargo run --release --bin spectral-instanton -- \
   scan examples/config/malonaldehyde-xtb.toml
 #+end_src

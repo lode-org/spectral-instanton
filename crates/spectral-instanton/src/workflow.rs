@@ -24,7 +24,7 @@ use crate::{
 };
 use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile};
 
-const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
+pub(crate) const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
 const TWO_CALL_STEP_BOHR: f64 = 3.0e-4;
 
 mod crossover;
@@ -305,9 +305,9 @@ fn default_format() -> OutputFormat {
 }
 
 #[derive(Clone, Debug)]
-struct Geometry {
-    symbols: Vec<String>,
-    coordinates_bohr: Vec<f64>,
+pub(crate) struct Geometry {
+    pub symbols: Vec<String>,
+    pub coordinates_bohr: Vec<f64>,
     masses_au: Vec<f64>,
     cell_angstrom: [f64; 9],
     /// Axes along which the cell repeats: those with a length that the `pbc`
@@ -2576,23 +2576,23 @@ fn read_geometry(config: &SystemConfig) -> Result<Option<Geometry>, SiError> {
 
 /// `system.masses_amu` for each coordinate of `count` atoms.
 fn masses_au(masses: Option<&[f64]>, count: usize, source: &str) -> Result<Vec<f64>, SiError> {
-    let masses = masses
-        .ok_or_else(|| SiError::value(format!("{source} geometry requires system.masses_amu")))?;
+    let masses =
+        masses.ok_or_else(|| SiError::value(format!("{source} geometry requires masses_amu")))?;
     if masses.len() != count {
         return Err(SiError::value(format!(
-            "system.masses_amu must contain one value per {source} atom"
+            "masses_amu must contain one value per {source} atom"
         )));
     }
     if masses.iter().any(|mass| !mass.is_finite() || *mass <= 0.0) {
         return Err(SiError::value(
-            "system.masses_amu values must be positive and finite",
+            "masses_amu values must be positive and finite",
         ));
     }
     let mut masses_au = Vec::with_capacity(3 * count);
     for mass in masses {
         let mass = finite_after_conversion(
             mass * AMU,
-            "system.masses_amu values must be finite after conversion to atomic units",
+            "masses_amu values must be finite after conversion to atomic units",
         )?;
         masses_au.extend_from_slice(&[mass, mass, mass]);
     }
@@ -2735,7 +2735,7 @@ fn reads_only_the_diagonal(
     Ok(false)
 }
 
-fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
+pub(crate) fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
     let text = fs::read_to_string(path)
         .map_err(|error| SiError::runtime(format!("read {}: {error}", path.display())))?;
     let mut lines = text.lines();
@@ -2795,7 +2795,7 @@ const PROCESS_SERIAL: i32 = 2;
 /// An engine slower than this is not asked for a larger cell.
 const SLOW_ENGINE_SECONDS: f64 = 10.0;
 
-struct EngineSurface {
+pub(crate) struct EngineSurface {
     engine: EnginePotential,
     atomic_numbers: Vec<i32>,
     cell: [f64; 9],
@@ -3067,9 +3067,10 @@ fn angstrom(bohr: &[f64]) -> Vec<f64> {
     bohr.iter().map(|value| value / ANGSTROM_TO_BOHR).collect()
 }
 
-type EngineHandle = Arc<Mutex<EngineSurface>>;
-type EngineEval = Box<dyn FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send + 'static>;
-type EngineGate = RgpotGate<EngineEval>;
+pub(crate) type EngineHandle = Arc<Mutex<EngineSurface>>;
+pub(crate) type EngineEval =
+    Box<dyn FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send + 'static>;
+pub(crate) type EngineGate = RgpotGate<EngineEval>;
 
 fn lock_engine(handle: &EngineHandle) -> Result<std::sync::MutexGuard<'_, EngineSurface>, SiError> {
     handle
@@ -3077,7 +3078,7 @@ fn lock_engine(handle: &EngineHandle) -> Result<std::sync::MutexGuard<'_, Engine
         .map_err(|_| SiError::runtime("the rgpot engine lock was poisoned"))
 }
 
-fn engine_gate(
+pub(crate) fn engine_gate(
     engine: &Path,
     config: &Path,
     hvp: Option<HvpMethod>,
@@ -4749,7 +4750,7 @@ mod tests {
             assert!(matches!(error, SiError::Value(_)), "{mass}: {error}");
             assert_eq!(
                 error.to_string(),
-                "system.masses_amu values must be positive and finite"
+                "masses_amu values must be positive and finite"
             );
         }
         fs::remove_file(path).expect("remove temporary XYZ");
@@ -4788,7 +4789,7 @@ mod tests {
         assert!(matches!(error, SiError::Value(_)), "{error}");
         assert_eq!(
             error.to_string(),
-            "system.masses_amu values must be finite after conversion to atomic units"
+            "masses_amu values must be finite after conversion to atomic units"
         );
 
         fs::write(&path, "1\nlarge finite\nH 1e307 0 0\n").expect("write large XYZ");

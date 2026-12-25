@@ -522,6 +522,24 @@ fn a_free_molecule_matches_ring_polymers() {
     assert_close("ln k", panels.log_rate, limit, 5e-5);
 }
 
+/// The determinant with the hop in it is the same number in either order.
+#[test]
+fn a_held_hop_gives_the_rate_of_a_relaxed_one() {
+    let relaxed = free_molecule();
+    let held = LobattoGoldenOptions {
+        hop_held: true,
+        ..relaxed.clone()
+    };
+    let rate = |options: &LobattoGoldenOptions| {
+        lobatto_golden_rule_rate(&mut triangle_pair(), &triangle_seed(), options).unwrap()
+    };
+    let (relaxed, held) = (rate(&relaxed), rate(&held));
+    assert_close("ln k", held.log_rate, relaxed.log_rate, 1e-9);
+    assert!((held.tau_curvature / relaxed.tau_curvature - 1.0).abs() > 0.01);
+    let bars = [&held, &relaxed].map(|rate| rate.error.total().unwrap());
+    assert!(bars[0] < 2.0 * bars[1] + 1e-9, "{bars:?}");
+}
+
 #[test]
 fn rigid_motions_of_a_path_do_no_work() {
     let mut pair = triangle_pair();

@@ -1,8 +1,9 @@
 //! The `any-coupling` command: rates of a one-coordinate model at any coupling.
 //!
-//! Every row has the rate of [`crate::nonadiabatic_generalized`] next to the exact rate
-//! of the same model. The solver reports how well its equations are solved, and not how
-//! far its theory is from the exact rate, so the exact rate belongs in every report.
+//! Every row has the rate of [`crate::nonadiabatic_generalized`] next to the exact rate of the
+//! same model, or next to its golden rule for the biased model, which has no exact rate here.
+//! The solver reports how well its equations are solved, and not how far its theory is from
+//! the exact rate, so the report always has a reference.
 
 use std::fs;
 use std::path::Path;
@@ -13,11 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::SiError;
 use crate::nonadiabatic_generalized::{
-    exact_predissociation_rate, exact_two_channel_flux_side_rate,
+    biased_golden_rule_rate_zr, exact_predissociation_rate, exact_two_channel_flux_side_rate,
     exact_two_channel_scattering_rate, golden_rule_analytic_rate_zr, lobatto_generalized_na_rate,
-    BoundCurve, ExactFluxSideOptions, ExactFluxSideRate, ExactScatteringOptions,
-    GeneralizedLobattoOptions, GeneralizedNaModel, GeneralizedNaRate, GeneralizedNaRefusal,
-    Predissociation, RepulsiveCurve, ZarotiadisDoubleHarmonic, LARGEST_DRIFT,
+    BiasedDoubleHarmonic, BoundCurve, ExactFluxSideOptions, ExactFluxSideRate,
+    ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel, GeneralizedNaRate,
+    GeneralizedNaRefusal, Predissociation, RepulsiveCurve, ZarotiadisDoubleHarmonic, LARGEST_DRIFT,
 };
 use crate::workflow::{
     optional, provenance, refusal_kind, resolve_path, write_text, OutputConfig, OutputFormat,
@@ -27,7 +28,8 @@ use crate::workflow::{
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabatic surface; \
     close to the crossover temperature the rate is up to 30 % too large, and at low \
-    temperature it is too small, so compare it with the exact rate";
+    temperature it is too small, so compare it with the exact rate, or with the golden rule at \
+    weak coupling for a biased model";
 
 /// Relative numerical error of the scattering rate. Its largest change with twice the
 /// sectors was 2e-4, for wells at 2.3 to 6 and `beta` from 1.5 to 12 in units with
@@ -87,6 +89,17 @@ pub enum OneCoordinateModel {
         #[serde(default = "one")]
         hbar: f64,
     },
+    /// Two harmonic wells at `-x0` and `x0` without an end, the product lower by `bias`.
+    BiasedHarmonic {
+        x0: f64,
+        bias: f64,
+        #[serde(default = "one")]
+        omega: f64,
+        #[serde(default = "one")]
+        mass: f64,
+        #[serde(default = "one")]
+        hbar: f64,
+    },
     /// A bound state that crosses a repulsive one, along the length of a bond.
     Predissociation {
         mass: f64,
@@ -136,6 +149,7 @@ pub struct SolverConfig {
 /// The model at one inverse temperature.
 enum Model {
     Wells(ZarotiadisDoubleHarmonic),
+    Biased(BiasedDoubleHarmonic),
     Bond(Predissociation),
 }
 
@@ -143,6 +157,7 @@ impl Model {
     fn states(&self) -> &dyn GeneralizedNaModel {
         match self {
             Self::Wells(model) => model,
+            Self::Biased(model) => model,
             Self::Bond(model) => model,
         }
     }
@@ -152,6 +167,7 @@ impl OneCoordinateModel {
     fn kind(&self) -> &'static str {
         match self {
             Self::DoubleHarmonic { .. } => "double-harmonic",
+            Self::BiasedHarmonic { .. } => "biased-harmonic",
             Self::Predissociation { .. } => "predissociation",
         }
     }
@@ -164,18 +180,32 @@ impl OneCoordinateModel {
                 mass,
                 hbar,
             } => {
-                if ![x0, omega, mass, hbar].into_iter().all(positive) {
-                    return Err(SiError::value(
-                        "model.x0, model.omega, model.mass and model.hbar must be positive and \
-                         finite",
-                    ));
-                }
+                check_wells([x0, omega, mass, hbar])?;
                 Ok(Model::Wells(ZarotiadisDoubleHarmonic {
                     hbar,
                     mass,
                     omega,
                     x0,
                     beta,
+                }))
+            }
+            Self::BiasedHarmonic {
+                x0,
+                bias,
+                omega,
+                mass,
+                hbar,
+            } => {
+                check_wells([x0, omega, mass, hbar])?;
+                if !bias.is_finite() {
+                    return Err(SiError::value("model.bias must be finite"));
+                }
+                Ok(Model::Biased(BiasedDoubleHarmonic {
+                    hbar,
+                    mass,
+                    omega,
+                    x0,
+                    bias,
                 }))
             }
             Self::Predissociation {
@@ -200,6 +230,17 @@ impl OneCoordinateModel {
                 Predissociation::new(mass, hbar, bound, repulsive).map(Model::Bond)
             }
         }
+    }
+}
+
+/// Check `x0`, `omega`, `mass` and `hbar` of a model with two wells.
+fn check_wells(sizes: [f64; 4]) -> Result<(), SiError> {
+    if sizes.into_iter().all(positive) {
+        Ok(())
+    } else {
+        Err(SiError::value(
+            "model.x0, model.omega, model.mass and model.hbar must be positive and finite",
+        ))
     }
 }
 
@@ -278,6 +319,9 @@ pub struct AnyCouplingRecord {
     /// Relative change of the rate at the last refinement of the mesh. The distance of the
     /// theory from the exact rate is not part of it.
     pub mesh_error: Option<f64>,
+    /// Largest relative change of the rate when a distant surface moves further out. Absent
+    /// for a surface near the crossing.
+    pub position_error: Option<f64>,
     /// Estimated relative error of `exact_rate_zr`.
     pub exact_error: Option<f64>,
     /// Which of the two exact rates `exact_rate_zr` is.
@@ -469,6 +513,17 @@ impl References {
                     golden_rule: Some(golden_rule_analytic_rate_zr(model, delta)),
                 }
             }
+            Model::Biased(model) => {
+                let no_rate =
+                    SiError::value("the model biased-harmonic has no exact rate at any coupling");
+                Self {
+                    exact: None,
+                    exact_refusal: Some(refusal(&no_rate)),
+                    scattering: None,
+                    flux_side: Err(no_rate),
+                    golden_rule: Some(biased_golden_rule_rate_zr(model, beta, delta)),
+                }
+            }
             Model::Bond(model) => {
                 let opts = ExactFluxSideOptions::for_a_bound_state();
                 let flux_side = exact_predissociation_rate(model, beta, delta, &opts);
@@ -523,6 +578,7 @@ fn row(
             .zip(exact)
             .map(|(rate, exact)| rate.rate_zr / exact.rate_zr),
         mesh_error: solved.and_then(|rate| rate.mesh_error),
+        position_error: solved.and_then(|rate| rate.position_error),
         exact_error: exact.map(|exact| exact.error),
         exact_method: exact.map(|exact| exact.method),
         scattering_rate_zr: scattering.and_then(Result::ok).copied(),
@@ -572,7 +628,7 @@ pub fn execute(config: &AnyCouplingConfig) -> Result<AnyCouplingReport, SiError>
     })
 }
 
-const CSV_COLUMNS: [&str; 33] = [
+const CSV_COLUMNS: [&str; 34] = [
     "system",
     "command",
     "model",
@@ -583,6 +639,7 @@ const CSV_COLUMNS: [&str; 33] = [
     "exact_rate_zr",
     "ratio_to_exact",
     "mesh_error",
+    "position_error",
     "exact_error",
     "exact_method",
     "scattering_rate_zr",
@@ -627,6 +684,7 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             optional(row.exact_rate_zr),
             optional(row.ratio_to_exact),
             optional(row.mesh_error),
+            optional(row.position_error),
             optional(row.exact_error),
             row.exact_method.unwrap_or_default().to_string(),
             optional(row.scattering_rate_zr),

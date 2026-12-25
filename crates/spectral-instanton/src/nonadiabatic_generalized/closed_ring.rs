@@ -134,6 +134,28 @@ impl Ring {
         })
     }
 
+    /// Share of diabatic state 1 in the electronic amplitude, averaged over the imaginary
+    /// time of the reactant panels and over that of the product panels.
+    pub(super) fn occupations(
+        &self,
+        system: &Reduced,
+        mesh: &Mesh,
+        branch: &Branch,
+    ) -> Result<[f64; 2], Refusal> {
+        let ones = vec![[0.0, 1.0]; self.path.len()];
+        let shares = Self::electronic_mean(system, mesh, branch, self.sigma, &self.path, &ones)?;
+        // A flux vertex has half of its time on either side.
+        let side = |first: usize| -> f64 {
+            let last = first + 2 * self.steps();
+            let ends = shares[first] + shares[last % self.path.len()];
+            shares[first + 1..last].iter().sum::<f64>() + 0.5 * ends
+        };
+        Ok([
+            side(0) / self.sigma,
+            side(2 * self.steps()) / (1.0 - self.sigma),
+        ])
+    }
+
     pub(super) fn steps(&self) -> usize {
         self.path.len() / 4
     }

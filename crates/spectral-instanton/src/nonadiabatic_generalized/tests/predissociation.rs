@@ -146,6 +146,27 @@ fn a_distant_surface_repairs_the_rate_close_to_the_crossover() {
     }
 }
 
+/// One of the four branches of a pair of nuclear flux operators has no decay in time at
+/// 320 K. With a Gaussian of its own the rate was 1.67 times the exact one there and 1.25
+/// times at 318 K.
+#[test]
+fn a_branch_that_is_flat_in_time_gives_no_peak() {
+    let model = hydride(HYDROGEN);
+    let opts = ExactFluxSideOptions::for_a_bound_state();
+    let ratios = [316.0, 318.0, 320.0].map(|kelvin| {
+        let rate = instanton(&model, kelvin, 100.0).unwrap();
+        assert!(rate.x_alpha_star < 0.2, "{}", rate.x_alpha_star);
+        let beta = 1.0 / (kelvin * KELVIN);
+        let exact = exact_predissociation_rate(&model, beta, 100.0 * WAVENUMBER, &opts);
+        rate.rate_zr / exact.unwrap().rate_zr
+    });
+    for pair in ratios.windows(2) {
+        let step = pair[1] / pair[0];
+        assert!((step - 1.0).abs() < 0.05, "{ratios:?}");
+    }
+    assert!((1.0..1.15).contains(&ratios[2]), "{ratios:?}");
+}
+
 /// Far below the crossover the surface stays where `c(0)` is smallest.
 #[test]
 fn a_cold_rate_keeps_its_surface() {

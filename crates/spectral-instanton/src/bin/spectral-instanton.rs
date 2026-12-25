@@ -36,19 +36,20 @@ enum Command {
     GoldenRule(Arguments),
     /// Rate of a one-coordinate two-state model at any coupling, beside the exact rate.
     ///
-    /// The model is a double well, or a bound state that crosses a repulsive one.
+    /// The model is a double well, with or without a bias, or a bound state that crosses a repulsive one.
     ///
     /// Holds from weak to strong coupling while the lower adiabatic surface keeps a clear
-    /// barrier, for diabatic states that cross near x = 0, at a temperature that is neither
-    /// close to the crossover nor low. A row is refused when the quantum fluctuations around
-    /// the path would change the rate by more than about 20 %, because the wells are not
-    /// harmonic over them or because the path is at the wrong imaginary time.
+    /// barrier, at a temperature that is neither close to the crossover nor low. A row is
+    /// refused when the quantum fluctuations around the path would change the rate by more
+    /// than about 20 %, because the wells are not harmonic over them or because the path is at
+    /// the wrong imaginary time. A biased double well has no exact rate beside it, only its
+    /// golden rule, and is often refused at medium and strong coupling.
     ///
     /// The rate is up to 30 % too large just below the temperature at which it is refused as
     /// too close to the crossover. It is too small at low temperature, and a row has a
     /// warning when the energy of the path is below 1.8 times the zero-point energy of the
     /// reactant. The reported mesh error does not show this, so compare the rate with the
-    /// exact one in the same row.
+    /// exact one in the same row, where there is one.
     AnyCoupling(Arguments),
 }
 

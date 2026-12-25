@@ -145,6 +145,24 @@ fn a_cold_flat_well_is_refused_by_name() {
     assert!((3.5..4.5).contains(&(side * x)), "{place}: {x}");
 }
 
+/// The rate was 0.015 of the exact one. The width cancels the change of `c(0)` in the
+/// estimate of the change of the rate, which was -19 % at the weaker coupling.
+#[test]
+fn a_change_of_the_width_does_not_hide_a_cold_flat_well() {
+    let opts = GeneralizedLobattoOptions::default();
+    let model = ZarotiadisDoubleHarmonic {
+        x0: 1.6,
+        ..flat(36.0)
+    };
+    for coupling in [1e-4, 0.05] {
+        let error = lobatto_generalized_na_rate(&model, 36.0, coupling, &opts).unwrap_err();
+        let GeneralizedNaRefusal::Anharmonic { change, .. } = error else {
+            panic!("{error}");
+        };
+        assert!(change > 10.0, "{change}");
+    }
+}
+
 /// The rate was 3 times the exact one. The minimum of the exact correlation function is at
 /// 0.6 of the imaginary time, and the rate from there is 0.37 times that of the path.
 #[test]

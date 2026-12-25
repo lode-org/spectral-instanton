@@ -208,6 +208,14 @@ cargo run --release --bin spectral-instanton -- \
   rate examples/config/h-ch4-cbe.toml
 ```
 
+`orbit` can also write the path of the atoms, with energies and forces,
+to a file that chemparseplot and rgpycrumbs read:
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  orbit examples/config/h-ch4-cbe.toml --orbit-file orbit.con
+```
+
 The research programs (`src/bin/si-*`), the examples and the tests find
 the library at run time. They
 look, in order, at the path in the `SPECTRAL_INSTANTON_CBE_LIB` environment

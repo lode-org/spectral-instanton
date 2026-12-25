@@ -17,6 +17,7 @@ use crate::{
     CertifyOptions, ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, GaussianOrbit,
     Pes, RgpotGate, SiError, AMU, KB_DEFAULT,
 };
+use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile};
 
 const HVP_STEP_BOHR: f64 = 5.0e-3;
 
@@ -140,6 +141,8 @@ pub struct OutputConfig {
     #[serde(default = "default_format")]
     pub format: OutputFormat,
     pub path: Option<PathBuf>,
+    /// Trajectory of the orbit, written by the `orbit` command only.
+    pub orbit_file: Option<PathBuf>,
 }
 
 fn default_format() -> OutputFormat {
@@ -165,6 +168,10 @@ pub struct WorkflowReport {
     pub geometry: Option<String>,
     pub provenance: Provenance,
     pub results: Vec<RateRecord>,
+    /// The orbit of an `orbit` run whose configuration names a file for it. See
+    /// [`crate::write_orbit_file`].
+    #[serde(skip)]
+    pub orbit_file: Option<OrbitFile>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -414,6 +421,11 @@ impl WorkflowConfig {
                     resolve_path(base, path);
                 }
             }
+            if let Some(path) = &mut output.orbit_file {
+                if path != Path::new("-") {
+                    resolve_path(base, path);
+                }
+            }
         }
         Ok(config)
     }
@@ -444,10 +456,17 @@ pub fn execute(
     config: &WorkflowConfig,
     command: WorkflowCommand,
 ) -> Result<WorkflowReport, SiError> {
+    orbit_file::check_request(config, command)?;
     if matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton) {
         validate_config(config, None)?;
     }
     let geometry = read_geometry(&config.system)?;
+    if let Some(geometry) = geometry
+        .as_ref()
+        .filter(|_| config.orbit_file(command).is_some())
+    {
+        orbit_file::check_masses(&orbit_atoms(config, geometry))?;
+    }
     validate_config(config, geometry.as_ref())?;
     let provenance = Provenance {
         git_sha: option_env!("SPECTRAL_INSTANTON_GIT_SHA")
@@ -471,6 +490,7 @@ pub fn execute(
             .map(|path| path.display().to_string()),
         provenance,
         results: Vec::new(),
+        orbit_file: None,
     };
     match &config.pes {
         PesConfig::Eckart {
@@ -682,6 +702,39 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     Ok(())
 }
 
+fn orbit_atoms<'a>(config: &'a WorkflowConfig, geometry: &'a Geometry) -> OrbitAtoms<'a> {
+    OrbitAtoms {
+        symbols: &geometry.symbols,
+        masses_au: &geometry.masses_au,
+        source: config.system.geometry.as_deref(),
+    }
+}
+
+/// The orbit of `rate` for the file that `config` names, if any. The gradients it takes
+/// are added to the count of `rate`.
+fn sample_orbit<P: Pes>(
+    config: &WorkflowConfig,
+    command: WorkflowCommand,
+    geometry: &Geometry,
+    saddle_energy: f64,
+    temperature: f64,
+    pes: &mut P,
+    rate: &mut ColdRate,
+) -> Result<Option<OrbitFile>, SiError> {
+    if config.orbit_file(command).is_none() {
+        return Ok(None);
+    }
+    let (file, forces) = OrbitFile::sample(
+        pes,
+        &orbit_atoms(config, geometry),
+        saddle_energy,
+        effective_temperature(config, temperature),
+        &CosineOrbit::from_cold(rate)?,
+    )?;
+    rate.forces += forces;
+    Ok(Some(file))
+}
+
 fn require_geometry<'a>(
     geometry: Option<&'a Geometry>,
     surface: &str,
@@ -776,6 +829,18 @@ fn run_generic_monitored<P: Pes>(
                 ..ColdOptions::default()
             },
         );
+        let result = result.and_then(|mut rate| {
+            report.orbit_file = sample_orbit(
+                config,
+                command,
+                geometry,
+                saddle_energy,
+                temperature,
+                pes,
+                &mut rate,
+            )?;
+            Ok(rate)
+        });
         let current = monitor(pes);
         let surface_failure = current.failure.as_deref();
         let failed = surface_failure.is_some();
@@ -2290,6 +2355,7 @@ mod tests {
                 thread_policy: "serial".to_string(),
             },
             results: vec![row],
+            orbit_file: None,
         }
     }
 

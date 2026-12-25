@@ -1,0 +1,152 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use readcon_core::iterators::ConFrameIterator;
+use readcon_core::types::ConFrame;
+use spectral_instanton::AMU;
+
+fn manifest() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn temporary_directory(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+    std::fs::create_dir(&path).expect("create temporary directory");
+    path
+}
+
+#[test]
+fn an_orbit_file_that_cannot_be_written_is_refused_before_the_run() {
+    let directory = temporary_directory("spectral-instanton-orbit-file");
+    let orbit = directory.join("orbit.con");
+    let run_orbit = |command: &str, config: &str, path: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .arg(command)
+            .arg(manifest().join("examples/config").join(config))
+            .arg("--orbit-file")
+            .arg(path)
+            .output()
+            .expect("run spectral-instanton")
+    };
+    for (command, config, path, reason) in [
+        ("orbit", "eckart.toml", orbit.as_path(), "have none"),
+        ("orbit", "proton.toml", orbit.as_path(), "have none"),
+        ("orbit", "h-ch4-cbe.toml", Path::new("-"), "needs a path"),
+        ("rate", "h-ch4-cbe.toml", orbit.as_path(), "--orbit-file"),
+    ] {
+        let output = run_orbit(command, config, path);
+        assert_eq!(output.status.code(), Some(2), "{command} {config}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{command} {config}: {stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(!orbit.exists());
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn one_file_cannot_hold_the_report_and_the_orbit() {
+    let directory = temporary_directory("spectral-instanton-one-file");
+    std::fs::create_dir(directory.join("below")).expect("create directory");
+    for (report, orbit) in [
+        ("orbit.con", "orbit.con"),
+        ("orbit.con", "./orbit.con"),
+        ("below/../orbit.con", "orbit.con"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .current_dir(&directory)
+            .arg("orbit")
+            .arg(manifest().join("examples/config/h-ch4-cbe.toml"))
+            .args(["--output", report, "--orbit-file", orbit])
+            .output()
+            .expect("run spectral-instanton");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{report} {orbit}: {stderr}");
+        assert!(stderr.contains("different paths"), "{stderr}");
+        assert!(!directory.join("orbit.con").exists());
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+fn h_ch4_cbe_orbit_file_gives_the_printed_action() {
+    const HARTREE_EV: f64 = 27.211_386_245_988;
+    const KB: f64 = 3.166_811_563_455_6e-6;
+    const BOHR: f64 = 0.529_177_210_903;
+    let directory = temporary_directory("spectral-instanton-orbit-cbe");
+    let path = directory.join("orbit.con");
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg("orbit")
+        .arg(manifest().join("examples/config/h-ch4-cbe.toml"))
+        .arg("--orbit-file")
+        .arg(&path)
+        .output()
+        .expect("run spectral-instanton");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+    let printed = report["results"][0]["components"]["action"]
+        .as_f64()
+        .expect("action");
+
+    // Only what a reader of the file has: the action from its energies and positions.
+    let text = std::fs::read_to_string(&path).expect("orbit file");
+    let frames: Vec<_> = ConFrameIterator::new(&text)
+        .map(|frame| frame.expect("CON frame"))
+        .collect();
+    let number = |frame: &ConFrame, key: &str| {
+        frame
+            .header
+            .metadata
+            .get(key)
+            .and_then(|v| v.as_f64())
+            .expect("number")
+    };
+    let record = frames[0]
+        .header
+        .metadata
+        .get("spectral_orbit")
+        .expect("record")
+        .clone();
+    let reference = record["reference_energy_eV"].as_f64().expect("reference");
+    let cosines = record["cosines"].as_u64().expect("cosines") as usize;
+    let beta = 1.0 / (KB * number(&frames[0], "temperature_K"));
+    let panels = frames.len() - 1;
+    let weight = |node: usize| {
+        if node == 0 || node == panels {
+            0.5 / panels as f64
+        } else {
+            1.0 / panels as f64
+        }
+    };
+    let mut action = 0.0;
+    for (node, frame) in frames.iter().enumerate() {
+        action += beta * weight(node) * (number(frame, "energy") - reference) / HARTREE_EV;
+    }
+    for k in 1..cosines {
+        for atom in 0..frames[0].atom_data.len() {
+            for axis in 0..3 {
+                let c: f64 = frames
+                    .iter()
+                    .enumerate()
+                    .map(|(node, frame)| {
+                        let phase = std::f64::consts::PI * (k * node) as f64 / panels as f64;
+                        2.0 * weight(node) * frame.positions.as_f64_row(atom)[axis] * phase.cos()
+                    })
+                    .sum();
+                let mass = frames[0].masses.get_f64(atom) * AMU;
+                let speed = std::f64::consts::PI * k as f64 * c / BOHR;
+                action += mass * speed * speed / beta;
+            }
+        }
+    }
+    assert!(
+        (action - printed).abs() < 1.0e-6,
+        "the file gives {action}, the report {printed}"
+    );
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}

@@ -21,7 +21,7 @@ enum Command {
     /// Compute ln kappa for the configured temperatures.
     Rate(Arguments),
     /// Solve and summarize the first configured temperature's orbit.
-    Orbit(Arguments),
+    Orbit(OrbitArguments),
     /// Evaluate every configured temperature as a scan.
     Scan(Arguments),
 }
@@ -36,6 +36,27 @@ struct Arguments {
     /// Override the output path; use '-' for stdout.
     #[arg(long)]
     output: Option<PathBuf>,
+    #[arg(skip)]
+    orbit_file: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct OrbitArguments {
+    #[command(flatten)]
+    common: Arguments,
+    /// Write the orbit to this CON trajectory, with its energies and forces.
+    /// Overrides orbit_file in the configuration.
+    #[arg(long, value_name = "PATH")]
+    orbit_file: Option<PathBuf>,
+}
+
+impl From<OrbitArguments> for Arguments {
+    fn from(arguments: OrbitArguments) -> Self {
+        Self {
+            orbit_file: arguments.orbit_file,
+            ..arguments.common
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -56,13 +77,34 @@ impl From<Format> for OutputFormat {
 /// Exit status when the report was written but every row in it is a refusal.
 const EVERY_ROW_REFUSED: i32 = 3;
 
+/// Whether two paths name one file, which may not exist yet.
+fn same_file(first: &Path, second: &Path) -> bool {
+    let resolve = |path: &Path| {
+        std::fs::canonicalize(path).ok().or_else(|| {
+            let directory = match path.parent()? {
+                parent if parent.as_os_str().is_empty() => Path::new("."),
+                parent => parent,
+            };
+            Some(
+                std::fs::canonicalize(directory)
+                    .ok()?
+                    .join(path.file_name()?),
+            )
+        })
+    };
+    first == second || resolve(first).is_some_and(|path| Some(path) == resolve(second))
+}
+
 /// Run one command and write its report. `Ok(false)` means every row was
 /// refused, so no temperature produced a rate.
 fn run(
     command: WorkflowCommand,
     arguments: Arguments,
 ) -> Result<bool, spectral_instanton::SiError> {
-    let config = WorkflowConfig::from_path(&arguments.config)?;
+    let mut config = WorkflowConfig::from_path(&arguments.config)?;
+    if let Some(path) = arguments.orbit_file {
+        config.set_orbit_file(path);
+    }
     let configured = config.output.as_ref();
     let format = arguments
         .format
@@ -76,8 +118,15 @@ fn run(
             .and_then(|value| value.path.as_deref())
             .filter(|path| *path != Path::new("-")),
     };
+    let orbit_file = config.orbit_file(command);
+    if output.is_some_and(|report| orbit_file.is_some_and(|orbit| same_file(report, orbit))) {
+        return Err(spectral_instanton::SiError::value(
+            "the report and the orbit file need different paths",
+        ));
+    }
     let report = execute(&config, command)?;
     write_or_print(&report, format, output)?;
+    spectral_instanton::write_orbit_file(&config, command, &report)?;
     Ok(report.results.iter().any(|row| row.refusal.is_none()))
 }
 
@@ -85,7 +134,7 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Rate(arguments) => run(WorkflowCommand::Rate, arguments),
-        Command::Orbit(arguments) => run(WorkflowCommand::Orbit, arguments),
+        Command::Orbit(arguments) => run(WorkflowCommand::Orbit, arguments.into()),
         Command::Scan(arguments) => run(WorkflowCommand::Scan, arguments),
     };
     match result {

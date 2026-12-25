@@ -2374,6 +2374,13 @@ mod tests {
                 assert!(error.to_string().contains(angle), "{error}");
             }
         }
+        for angles in [[90.0; 3], [0.0; 3], [90.0, 90.0, 60.0]] {
+            for length in [-5.0, f64::NAN] {
+                let error = crate::pbc::box_cell([4.0, length, 6.0], angles);
+                assert!(error.is_err(), "{length} with {angles:?}");
+            }
+        }
+        assert!(crate::pbc::box_cell([4.0, 0.0, 6.0], [90.0; 3]).is_ok());
     }
 
     #[test]
@@ -2488,16 +2495,21 @@ mod tests {
         });
         assert!(matches!(single_precision, Ok(DoubledCell::Same)));
 
-        // A surface that ignores the cell is not asked for images.
-        let isolated = doubled_cell(&x, &numbers, &short, |x, numbers, _| {
-            Ok(image_pairs(
-                true,
-                x,
-                numbers,
-                &[1e3, 0.0, 0.0, 0.0, 1e3, 0.0, 0.0, 0.0, 1e3],
-            ))
-        });
-        assert!(matches!(isolated, Ok(DoubledCell::NotPeriodic)));
+        // A surface that ignores the cell is not asked for images, also when the
+        // cell has a single atom.
+        let wide = [1e3, 0.0, 0.0, 0.0, 1e3, 0.0, 0.0, 0.0, 1e3];
+        let own_images = [4.0, 0.0, 0.0, 1.0, 4.5, 0.0, 0.0, 0.0, 40.0];
+        for atoms in [1, 3] {
+            let (x, numbers) = (&x[..3 * atoms], &numbers[..atoms]);
+            let isolated = doubled_cell(x, numbers, &own_images, |x, numbers, _| {
+                Ok(image_pairs(true, x, numbers, &wide))
+            });
+            assert!(matches!(isolated, Ok(DoubledCell::NotPeriodic)), "{atoms}");
+            let nearest = doubled_cell(x, numbers, &own_images, |x, numbers, cell| {
+                Ok(image_pairs(true, x, numbers, cell))
+            });
+            assert!(matches!(nearest, Ok(DoubledCell::Differs(_))), "{atoms}");
+        }
 
         let of_three_atoms = doubled_cell(&x, &numbers, &short, |x, numbers, cell| {
             if numbers.len() != 3 {

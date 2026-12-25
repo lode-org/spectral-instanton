@@ -130,6 +130,24 @@ pub struct WorkflowConfig {
     /// Reactants of an absolute rate constant.
     #[serde(default)]
     pub rate_constant: Option<RateConstantConfig>,
+    /// Solve each temperature on a Gaussian process that learns the forces and
+    /// Hessians of the surface.
+    #[serde(default)]
+    pub surrogate: Option<SurrogateConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SurrogateConfig {
+    /// The gpridge C library, with C ABI 1.30 or newer.
+    pub library: PathBuf,
+    /// Largest accepted error estimate of `ln κ`.
+    #[serde(default = "default_surrogate_target")]
+    pub target: f64,
+}
+
+fn default_surrogate_target() -> f64 {
+    1e-2
 }
 
 fn schema_version() -> u32 {
@@ -662,6 +680,9 @@ pub struct Evaluations {
     /// direct determinant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpolation_nodes: Option<usize>,
+    /// The values of `ln κ` on the way with `[surrogate]`, the accepted one last.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub surrogate_steps: Vec<crate::SurrogateStep>,
     /// The interpolated orbit search was given up and the direct one ran. The
     /// calls of both are in the counts above.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -764,6 +785,9 @@ impl WorkflowConfig {
         }
         if let Some(settings) = &mut config.rate_constant {
             settings.resolve_paths(base);
+        }
+        if let Some(surrogate) = &mut config.surrogate {
+            resolve_path(base, &mut surrogate.library);
         }
         if let Some(output) = &mut config.output {
             if let Some(path) = &mut output.path {
@@ -1152,12 +1176,44 @@ fn validate_interpolation(config: &WorkflowConfig) -> Result<(), SiError> {
     Ok(())
 }
 
+/// The process is one of an isolated molecule, and its rate stands beside no
+/// other: the other rates ask the surface for far more than it saves.
+fn validate_surrogate(config: &WorkflowConfig) -> Result<(), SiError> {
+    let Some(surrogate) = &config.surrogate else {
+        return Ok(());
+    };
+    let refuse = |what: &str| Err(SiError::value(format!("[surrogate] {what}")));
+    if !(surrogate.target.is_finite() && surrogate.target > 0.0) {
+        return refuse("needs a positive finite target");
+    }
+    if !config.system.molecule || !surface_takes_bend(&config.pes) {
+        return refuse("needs system.molecule = true and a cbe, rgpot or potlibc surface");
+    }
+    if config.strictness == Strictness::Certified {
+        return refuse("needs strictness = \"production\": its error is an estimate");
+    }
+    if config.route == RateRoute::Uniform
+        || config.orbit.is_some()
+        || config.determinant != crate::DeterminantRoute::Direct
+    {
+        return refuse("takes no route, orbit or determinant setting");
+    }
+    if config.uniform == Some(true)
+        || config.bend_integral == Some(true)
+        || config.internal_rotation.is_some()
+    {
+        return refuse("cannot be combined with uniform, bend_integral or internal_rotation");
+    }
+    Ok(())
+}
+
 fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Result<(), SiError> {
     if let Some(settings) = &config.rate_constant {
         settings.validate(config, geometry)?;
     }
     validate_interpolation(config)?;
     uniform::validate(config)?;
+    validate_surrogate(config)?;
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
     if config.bend_integral == Some(true) && !surface_takes_bend(&config.pes) {
         return Err(SiError::value(
@@ -1385,6 +1441,46 @@ fn run_generic<P: Pes + Send>(
     );
 }
 
+/// The rate from the process of `[surrogate]`.
+fn surrogate_rate<P: Pes>(
+    config: &WorkflowConfig,
+    geometry: &Geometry,
+    free: Option<&FreeCoordinates>,
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    found_orbit: impl FnMut(&[f64], usize, crate::ChirpMap) -> Result<(), SiError>,
+) -> Result<crate::SurrogateRate, SiError> {
+    let Some(surrogate) = config.surrogate.as_ref().filter(|_| free.is_none()) else {
+        return Err(SiError::value(
+            "[surrogate] needs a molecule without fixed atoms",
+        ));
+    };
+    let mut elements: Vec<&str> = Vec::new();
+    let atom_types: Vec<i32> = geometry
+        .symbols
+        .iter()
+        .map(|symbol| {
+            let known = elements.iter().position(|element| element == symbol);
+            known.unwrap_or_else(|| {
+                elements.push(symbol);
+                elements.len() - 1
+            }) as i32
+        })
+        .collect();
+    crate::surrogate::surrogate_with_orbit(
+        pes,
+        system,
+        beta,
+        crate::SurrogateOptions {
+            library: &surrogate.library,
+            atom_types: &atom_types,
+            target: surrogate.target,
+        },
+        found_orbit,
+    )
+}
+
 fn calls_between(before: &SurfaceSnapshot, after: &SurfaceSnapshot) -> u64 {
     before
         .force_calls
@@ -1539,12 +1635,24 @@ fn run_rows<P: Pes>(
             rate.forces += forces;
             Ok::<_, SiError>(Some(file))
         };
+        let mut surrogate_steps = Vec::new();
         let mut keep_orbit = |pes: &mut P, rate: &mut ColdRate| -> Result<(), SiError> {
             solved = Some(rate.clone());
             report.orbit_file = sample_orbit(pes, rate)?;
             Ok(())
         };
         let result = match (config.route, config.determinant) {
+            _ if config.surrogate.is_some() => {
+                surrogate_rate(config, geometry, free, pes, &system, beta, &mut found_orbit)
+                    .and_then(|mut found| {
+                        keep_orbit(pes, &mut found.rate)?;
+                        if let Some(last) = found.steps.last() {
+                            interpolation = Some((last.nodes, last.error()));
+                        }
+                        surrogate_steps = found.steps;
+                        Ok(record_from_cold(temperature, found.rate, started))
+                    })
+            }
             (RateRoute::Uniform, _) => {
                 let keep = |pes: &mut P, orbit: &CosineOrbit<'_>| {
                     if !writes_orbit {
@@ -1633,6 +1741,7 @@ fn run_rows<P: Pes>(
             record.evaluations.interpolation_nodes = Some(nodes);
             record.stopping_bar.interpolation = Some(change);
         }
+        record.evaluations.surrogate_steps = surrogate_steps;
         apply_surface_delta(&mut record, &previous, &current);
         if let (Some(requests), Some(asked)) =
             (&mut record.evaluations.solver_force_requests, gradients)
@@ -1841,7 +1950,9 @@ fn cold_options(config: &WorkflowConfig) -> ColdOptions<'static> {
 
 fn integrates_bend(config: &WorkflowConfig) -> bool {
     config.bend_integral.unwrap_or(
-        config.route == RateRoute::Chirped && matches!(config.pes, PesConfig::Cbe { .. }),
+        config.route == RateRoute::Chirped
+            && config.surrogate.is_none()
+            && matches!(config.pes, PesConfig::Cbe { .. }),
     )
 }
 

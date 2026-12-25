@@ -183,7 +183,9 @@ fn counted<P: Pes, T>(
 /// The uniform route returns no orbit that this rate could use, so each row
 /// would solve the chirped one as well.
 fn is_asked(config: &WorkflowConfig) -> bool {
-    config.uniform.unwrap_or(config.route == RateRoute::Chirped)
+    config
+        .uniform
+        .unwrap_or(config.route == RateRoute::Chirped && config.surrogate.is_none())
 }
 
 /// The formula of a row whose `ln_kappa` is integrated over a soft mode. The

@@ -1,0 +1,915 @@
+//! A cold rate for surfaces where only the number of forces and Hessians counts.
+//!
+//! A Gaussian process of gpridge learns energies, gradients and whole Hessians
+//! of an isolated molecule, and the orbit and its determinant are solved on
+//! that process. The surface is asked in two stages:
+//!
+//! 1. Forces fix the orbit. On the way down from the crossover temperature the
+//!    orbit is solved on the process, and a force is bought where the process
+//!    knows the energy least, until it is sure of all of the orbit and its last
+//!    predictions held.
+//! 2. Hessians are measured at nested Chebyshev–Lobatto points of the length of
+//!    the orbit, 5 at first, and learnt. Then forces are bought halfway between
+//!    them. The process has not seen those, so they test its orbit too, and the
+//!    next Hessians are measured at the same geometries.
+//!
+//! The error estimate is the change of `ln κ` with the last Hessians plus the
+//! change with the forces after them. It is an estimate and not a bound.
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr};
+use std::f64::consts::PI;
+use std::path::Path as FilePath;
+
+use libloading::Library;
+
+use crate::cold::{cold_ln_kappa_with_orbit, ColdOptions, ColdRate, ColdSystem};
+use crate::error::SiError;
+use crate::interpolated::{chebyshev_lobatto, Path};
+use crate::linalg::eigh;
+use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
+
+/// Nested counts of Hessians along the orbit.
+const HESSIANS: [usize; 5] = [5, 9, 17, 33, 65];
+
+/// Displacement along the unstable mode of the two forces beside the saddle, in
+/// bohr.
+const BESIDE: f64 = 0.25;
+
+/// Ratio between the inverse temperatures at which the orbit is solved on the
+/// way down from the crossover.
+const COOLING: f64 = 1.2;
+
+/// Standard deviation of the energy accepted along the orbit on the way down,
+/// in hartree.
+const LOOSE: f64 = 1e-4;
+
+/// Largest standard deviation at the ends of an orbit that the search may walk
+/// to, in hartree.
+const LOST: f64 = 5e-3;
+
+/// Part of the target that the energies along the orbit may use.
+const ENERGY_SHARE: f64 = 1.0 / 3.0;
+
+/// Points of the orbit where the standard deviation is read.
+const LOOKED_AT: usize = 65;
+
+/// Forces bought between two solves of the orbit.
+const BOUGHT: usize = 3;
+
+/// No force is bought within this part of the orbit's length from a known one.
+const NEAR: f64 = 4e-3;
+
+/// Orbit solves before the route gives up.
+const MAX_SOLVES: usize = 150;
+
+/// With more Hessians the likelihood no longer moves the length scales enough
+/// to pay for its maximization.
+const FITTED_HESSIANS: usize = 10;
+
+/// `GPR_SUCCESS`.
+const SUCCESS: c_int = 0;
+
+/// The C ABI that has `gpr_hgp_t`.
+const ABI: (c_int, c_int) = (1, 30);
+
+type Check = unsafe extern "C" fn(c_int, c_int) -> c_int;
+type LastError = unsafe extern "C" fn() -> *const c_char;
+type Create = unsafe extern "C" fn(*const c_int, usize) -> *mut c_void;
+type Destroy = unsafe extern "C" fn(*mut c_void);
+type Observe = unsafe extern "C" fn(
+    *mut c_void,
+    *const f64,
+    usize,
+    *const f64,
+    usize,
+    *const f64,
+    usize,
+    *const f64,
+    usize,
+    c_int,
+    c_int,
+    f64,
+    f64,
+    f64,
+) -> c_int;
+type Fit = unsafe extern "C" fn(*mut c_void, c_int, *mut f64) -> c_int;
+type Predict = unsafe extern "C" fn(
+    *mut c_void,
+    *const f64,
+    usize,
+    c_int,
+    c_int,
+    *mut f64,
+    usize,
+    *mut f64,
+    usize,
+    *mut f64,
+    usize,
+    *mut f64,
+    usize,
+) -> c_int;
+
+/// `gpr_hgp_t` of a loaded gpridge.
+struct Process {
+    handle: *mut c_void,
+    create: Create,
+    destroy: Destroy,
+    observe: Observe,
+    fit: Fit,
+    predict: Predict,
+    last_error: LastError,
+    atom_types: Vec<c_int>,
+    _library: Library,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // SAFETY: the handle is the live one of `create`.
+        unsafe { (self.destroy)(self.handle) }
+    }
+}
+
+impl Process {
+    fn open(path: &FilePath, atom_types: Vec<c_int>) -> Result<Self, SiError> {
+        let named = |error: libloading::Error| {
+            SiError::runtime(format!("gpridge C API {}: {error}", path.display()))
+        };
+        // SAFETY: the signatures are those of gpr/capi/gpridge_c.h, and the ABI
+        // check comes before every other call.
+        unsafe {
+            let library = Library::new(path).map_err(named)?;
+            let last_error = *library
+                .get::<LastError>(b"gpr_last_error\0")
+                .map_err(named)?;
+            let check = *library.get::<Check>(b"gpr_abi_check\0").map_err(named)?;
+            if check(ABI.0, ABI.1) != SUCCESS {
+                return Err(SiError::runtime(format!(
+                    "the surrogate learns Hessians, which needs gpridge C ABI {}.{}: {}",
+                    ABI.0,
+                    ABI.1,
+                    message(last_error)
+                )));
+            }
+            let create = *library.get::<Create>(b"gpr_hgp_create\0").map_err(named)?;
+            let mut process = Self {
+                handle: std::ptr::null_mut(),
+                create,
+                destroy: *library
+                    .get::<Destroy>(b"gpr_hgp_destroy\0")
+                    .map_err(named)?,
+                observe: *library
+                    .get::<Observe>(b"gpr_hgp_observe_checked\0")
+                    .map_err(named)?,
+                fit: *library
+                    .get::<Fit>(b"gpr_hgp_fit_checked\0")
+                    .map_err(named)?,
+                predict: *library
+                    .get::<Predict>(b"gpr_hgp_predict_checked\0")
+                    .map_err(named)?,
+                last_error,
+                atom_types,
+                _library: library,
+            };
+            process.clear()?;
+            Ok(process)
+        }
+    }
+
+    /// A process without observations.
+    fn clear(&mut self) -> Result<(), SiError> {
+        // SAFETY: `atom_types` outlives the call. The old handle is live or null.
+        unsafe {
+            (self.destroy)(self.handle);
+            self.handle = (self.create)(self.atom_types.as_ptr(), self.atom_types.len());
+        }
+        if self.handle.is_null() {
+            return Err(self.refusal("create"));
+        }
+        Ok(())
+    }
+
+    fn refusal(&self, call: &str) -> SiError {
+        SiError::runtime(format!("gpr_hgp {call}: {}", message(self.last_error)))
+    }
+
+    fn observe(&mut self, point: &Point) -> Result<(), SiError> {
+        let d = point.x.len();
+        let (hessian, len) = match &point.hessian {
+            Some(hessian) => (hessian.as_ptr(), hessian.len()),
+            None => (std::ptr::null(), 0),
+        };
+        // SAFETY: every pointer comes with the length of its live buffer.
+        let status = unsafe {
+            (self.observe)(
+                self.handle,
+                point.x.as_ptr(),
+                d,
+                &point.energy,
+                1,
+                point.gradient.as_ptr(),
+                d,
+                hessian,
+                len,
+                1,
+                d as c_int,
+                0.0,
+                0.0,
+                0.0,
+            )
+        };
+        if status == SUCCESS {
+            Ok(())
+        } else {
+            Err(self.refusal("observe"))
+        }
+    }
+
+    fn fit(&mut self, optimize: bool) -> Result<(), SiError> {
+        // SAFETY: the output is optional.
+        let status =
+            unsafe { (self.fit)(self.handle, c_int::from(optimize), std::ptr::null_mut()) };
+        if status == SUCCESS {
+            Ok(())
+        } else {
+            Err(self.refusal("fit"))
+        }
+    }
+
+    fn predict(&self, xs: &[f64], d: usize, want: Want) -> Result<Prediction, SiError> {
+        let n = xs.len() / d;
+        let mut out = Prediction {
+            energy: vec![0.0; n],
+            gradient: vec![0.0; if want.gradient { n * d } else { 0 }],
+            hessian: vec![0.0; if want.hessian { n * d * d } else { 0 }],
+            deviation: vec![0.0; if want.deviation { n } else { 0 }],
+        };
+        let at = |values: &mut Vec<f64>| {
+            if values.is_empty() {
+                (std::ptr::null_mut(), 0)
+            } else {
+                (values.as_mut_ptr(), values.len())
+            }
+        };
+        let (gradient, hessian, deviation) = (
+            at(&mut out.gradient),
+            at(&mut out.hessian),
+            at(&mut out.deviation),
+        );
+        // SAFETY: every pointer comes with the length of its live buffer.
+        let status = unsafe {
+            (self.predict)(
+                self.handle,
+                xs.as_ptr(),
+                xs.len(),
+                n as c_int,
+                d as c_int,
+                out.energy.as_mut_ptr(),
+                n,
+                gradient.0,
+                gradient.1,
+                hessian.0,
+                hessian.1,
+                deviation.0,
+                deviation.1,
+            )
+        };
+        if status == SUCCESS {
+            Ok(out)
+        } else {
+            Err(self.refusal("predict"))
+        }
+    }
+}
+
+fn message(last_error: LastError) -> String {
+    // SAFETY: gpridge returns null or a string that lives until its next call.
+    unsafe {
+        let text = last_error();
+        if text.is_null() {
+            "no message".to_string()
+        } else {
+            CStr::from_ptr(text).to_string_lossy().into_owned()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Want {
+    gradient: bool,
+    hessian: bool,
+    deviation: bool,
+}
+
+struct Prediction {
+    energy: Vec<f64>,
+    gradient: Vec<f64>,
+    hessian: Vec<f64>,
+    deviation: Vec<f64>,
+}
+
+/// What the surface answered at one geometry.
+struct Point {
+    x: Vec<f64>,
+    energy: f64,
+    gradient: Vec<f64>,
+    hessian: Option<Vec<f64>>,
+}
+
+/// The process as the surface of the cold solver.
+struct Learnt {
+    process: Process,
+    points: Vec<Point>,
+    roots: Vec<f64>,
+    phase: Phase,
+    /// The last orbit that the solver asked about.
+    nodes: Vec<f64>,
+    /// Hessians of the current fit.
+    hessians: HashMap<Vec<u64>, Vec<f64>>,
+    /// True forces, and true Hessian-vector products behind the Hessians.
+    forces: u64,
+    products: u64,
+}
+
+impl Learnt {
+    fn d(&self) -> usize {
+        self.roots.len()
+    }
+
+    fn distance(&self, a: &[f64], b: &[f64]) -> f64 {
+        a.iter()
+            .zip(b)
+            .zip(&self.roots)
+            .map(|((a, b), root)| ((a - b) * root).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    }
+
+    fn nearest(&self, x: &[f64]) -> Option<(usize, f64)> {
+        self.points
+            .iter()
+            .map(|point| self.distance(&point.x, x))
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    fn deviations(&self, xs: &[f64]) -> Result<Vec<f64>, SiError> {
+        let want = Want {
+            deviation: true,
+            ..Want::default()
+        };
+        Ok(self.process.predict(xs, self.d(), want)?.deviation)
+    }
+
+    /// Learns the true force at `x`. Returns the largest error of the gradient
+    /// that the process had predicted, or `None` before its first fit.
+    fn buy_force<P: Pes>(
+        &mut self,
+        surface: &mut P,
+        x: &[f64],
+        fitted: bool,
+    ) -> Result<Option<f64>, SiError> {
+        let miss = if fitted {
+            let want = Want {
+                gradient: true,
+                ..Want::default()
+            };
+            Some(self.process.predict(x, self.d(), want)?.gradient)
+        } else {
+            None
+        };
+        let (energy, gradient) = force(surface, x)?;
+        self.forces += 1;
+        let miss = miss.map(|ours| {
+            ours.iter()
+                .zip(&gradient)
+                .fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()))
+        });
+        let point = Point {
+            x: x.to_vec(),
+            energy,
+            gradient,
+            hessian: None,
+        };
+        self.process.observe(&point)?;
+        self.points.push(point);
+        Ok(miss)
+    }
+
+    /// Measures the Hessian at `x`, or at a known force within `near` of it.
+    fn buy_hessian<P: Pes>(
+        &mut self,
+        surface: &mut P,
+        x: &[f64],
+        near: f64,
+    ) -> Result<(), SiError> {
+        let at = match self.nearest(x) {
+            Some((at, distance)) if distance <= near => at,
+            _ => {
+                let (energy, gradient) = force(surface, x)?;
+                self.forces += 1;
+                self.points.push(Point {
+                    x: x.to_vec(),
+                    energy,
+                    gradient,
+                    hessian: None,
+                });
+                self.points.len() - 1
+            }
+        };
+        if self.points[at].hessian.is_none() {
+            surface.set_phase(Phase::Hill);
+            let (hessian, products) = measured_hessian(surface, &self.points[at].x)?;
+            self.products += products;
+            self.points[at].hessian = Some(hessian);
+        }
+        Ok(())
+    }
+
+    fn hessians(&self) -> usize {
+        self.points
+            .iter()
+            .filter(|point| point.hessian.is_some())
+            .count()
+    }
+
+    fn fit(&mut self, optimize: bool) -> Result<(), SiError> {
+        self.hessians.clear();
+        self.process.fit(optimize)
+    }
+
+    /// Learns all points again. A point cannot gain a Hessian otherwise.
+    fn learn_again(&mut self) -> Result<(), SiError> {
+        self.process.clear()?;
+        for point in &self.points {
+            self.process.observe(point)?;
+        }
+        self.fit(true)
+    }
+}
+
+impl Pes for Learnt {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.try_evaluate(xs, n_geom, n_dof, deriv)
+            .unwrap_or_else(|_| PesDeriv {
+                energy: vec![f64::NAN; n_geom],
+                gradient: (deriv > 0).then(|| vec![f64::NAN; n_geom * n_dof]),
+                hessian: None,
+            })
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        if self.phase == Phase::Orbit && deriv > 0 && n_geom > 1 {
+            self.nodes = xs.to_vec();
+            let ends = [&xs[..n_dof], &xs[xs.len() - n_dof..]];
+            for (end, deviation) in ends.iter().zip(self.deviations(&ends.concat())?) {
+                if deviation > LOST {
+                    return Err(SiError::OutsidePredictionSupport(end.to_vec()));
+                }
+            }
+        }
+        let want = Want {
+            gradient: deriv > 0,
+            ..Want::default()
+        };
+        let got = self.process.predict(xs, n_dof, want)?;
+        Ok(PesDeriv {
+            energy: got.energy,
+            gradient: (deriv > 0).then_some(got.gradient),
+            hessian: None,
+        })
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let key: Vec<u64> = x.iter().map(|value| value.to_bits()).collect();
+        if !self.hessians.contains_key(&key) {
+            let known = self
+                .points
+                .iter()
+                .find(|point| point.x == x)
+                .and_then(|point| point.hessian.clone());
+            let hessian = match known {
+                Some(hessian) => hessian,
+                None => {
+                    let want = Want {
+                        hessian: true,
+                        ..Want::default()
+                    };
+                    self.process.predict(x, x.len(), want)?.hessian
+                }
+            };
+            self.hessians.insert(key.clone(), hessian);
+        }
+        Ok(self.hessians[&key]
+            .chunks_exact(v.len())
+            .map(|row| rgsafemath_core::dot2(row, v))
+            .collect())
+    }
+
+    fn directional(&mut self, _: &[f64], _: &[f64]) -> Result<DirectionalProduct, SiError> {
+        Err(SiError::NoDirectional)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        true
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        true
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.phase = phase;
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        Some(3)
+    }
+}
+
+/// Options of [`surrogate_ln_kappa`].
+#[derive(Clone, Copy, Debug)]
+pub struct SurrogateOptions<'a> {
+    /// The gpridge C library, with C ABI 1.30 or newer.
+    pub library: &'a FilePath,
+    /// One label for each atom. Atoms of one element have the same.
+    pub atom_types: &'a [i32],
+    /// Largest accepted error estimate of `ln κ`.
+    pub target: f64,
+}
+
+/// One value of `ln κ` with its error estimate and the cost up to it.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct SurrogateStep {
+    pub ln_kappa: f64,
+    /// `|Δ ln κ|` with the last Hessians. Infinite for the first.
+    pub hessian_change: f64,
+    /// `|Δ ln κ|` with the forces after them.
+    pub force_change: f64,
+    /// Points of the orbit with a true Hessian.
+    pub nodes: usize,
+    /// True energies with gradients so far.
+    pub forces: u64,
+    /// True Hessians so far, with that of the saddle.
+    pub hessians: usize,
+}
+
+impl SurrogateStep {
+    /// The error estimate.
+    pub fn error(&self) -> f64 {
+        self.hessian_change + self.force_change
+    }
+}
+
+/// The rate of [`surrogate_ln_kappa`].
+#[derive(Clone, Debug)]
+pub struct SurrogateRate {
+    /// `forces` and the products count the true surface. `det_bar` and `bar`
+    /// contain the error estimate of the last step.
+    pub rate: ColdRate,
+    /// Every value on the way, the accepted one last.
+    pub steps: Vec<SurrogateStep>,
+}
+
+/// `ln κ` of an isolated molecule from a Gaussian process that learns true
+/// forces and Hessians on the orbit.
+///
+/// The rate is refused with [`SiError::Coarse`] when the estimate is above the
+/// target with 65 Hessians.
+pub fn surrogate_ln_kappa<P: Pes>(
+    surface: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: SurrogateOptions<'_>,
+) -> Result<SurrogateRate, SiError> {
+    surrogate_with_orbit(surface, system, beta, options, |_, _, _| Ok(()))
+}
+
+/// [`surrogate_ln_kappa`] that hands out the orbit before each determinant.
+pub(crate) fn surrogate_with_orbit<P: Pes>(
+    surface: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: SurrogateOptions<'_>,
+    mut observe: impl FnMut(&[f64], usize, crate::chirp::ChirpMap) -> Result<(), SiError>,
+) -> Result<SurrogateRate, SiError> {
+    let d = system.x_ts.len();
+    let target = options.target;
+    if !(target.is_finite() && target > 0.0 && beta.is_finite() && beta > 0.0) {
+        return Err(SiError::value(
+            "surrogate: target and beta must be positive and finite",
+        ));
+    }
+    if d != 3 * options.atom_types.len() || !system.molecule {
+        return Err(SiError::value(
+            "surrogate: it needs a free molecule and one type for each atom",
+        ));
+    }
+    let mut learnt = Learnt {
+        process: Process::open(options.library, options.atom_types.to_vec())?,
+        points: Vec::new(),
+        roots: system.masses.iter().map(|mass| mass.sqrt()).collect(),
+        phase: Phase::Saddle,
+        nodes: Vec::new(),
+        hessians: HashMap::new(),
+        forces: 0,
+        products: 0,
+    };
+    learnt.buy_hessian(surface, system.x_ts, 0.0)?;
+    let saddle_products = learnt.products;
+    // The rate counts energies from this one.
+    learnt.points[0].energy = system.e_ts;
+    let saddle_hessian = learnt.points[0].hessian.clone().unwrap_or_default();
+    let (crossover, mode) = unstable_mode(&saddle_hessian, &learnt.roots)?;
+    if beta <= crossover {
+        return Err(SiError::value(
+            "surrogate: the temperature is not below the crossover of the saddle",
+        ));
+    }
+    learnt.learn_again()?;
+    for side in [-BESIDE, BESIDE] {
+        let x: Vec<f64> = (system.x_ts.iter().zip(&mode))
+            .map(|(x, m)| x + side * m)
+            .collect();
+        learnt.buy_force(surface, &x, false)?;
+    }
+    learnt.fit(true)?;
+    let mut solves = 0;
+    let mut warm = COOLING * crossover;
+    while warm * COOLING.sqrt() < beta {
+        settle_orbit(
+            &mut learnt,
+            surface,
+            system,
+            warm,
+            LOOSE,
+            f64::INFINITY,
+            &mut solves,
+        )?;
+        warm *= COOLING;
+    }
+    let sigma = ENERGY_SHARE * target / beta;
+    let held = if target > 1e-3 { 1e-4 } else { 1e-5 };
+    let mut path = settle_orbit(&mut learnt, surface, system, beta, sigma, held, &mut solves)?;
+    let mut steps: Vec<SurrogateStep> = Vec::new();
+    let mut before: Option<f64> = None;
+    let mut refusal = SiError::coarse("surrogate: no rate");
+    for (level, &nodes) in HESSIANS.iter().enumerate() {
+        let near = NEAR * path.length();
+        for place in chebyshev_lobatto(nodes) {
+            learnt.buy_hessian(surface, &path.position(place), near)?;
+        }
+        learnt.learn_again()?;
+        let with_hessians = match rate_of(&mut learnt, system, beta, &mut observe) {
+            Ok((rate, found)) => {
+                path = found;
+                Some(rate.log_kappa)
+            }
+            Err(Failed::Refused(error)) => {
+                refusal = error;
+                None
+            }
+            Err(Failed::Broken(error)) => return Err(error),
+        };
+        if with_hessians.is_none() && level == HESSIANS.len() - 1 {
+            break;
+        }
+        let near = NEAR * path.length();
+        for place in chebyshev_lobatto(2 * nodes - 1)
+            .into_iter()
+            .skip(1)
+            .step_by(2)
+        {
+            let x = path.position(place);
+            if learnt.nearest(&x).is_none_or(|(_, gap)| gap > near) {
+                learnt.buy_force(surface, &x, true)?;
+            }
+        }
+        learnt.fit(learnt.hessians() <= FITTED_HESSIANS)?;
+        let mut rate = match rate_of(&mut learnt, system, beta, &mut observe) {
+            Ok((rate, found)) => {
+                path = found;
+                rate
+            }
+            Err(Failed::Refused(error)) => {
+                refusal = error;
+                before = None;
+                continue;
+            }
+            Err(Failed::Broken(error)) => return Err(error),
+        };
+        let change = |from: Option<f64>, to: Option<f64>| {
+            from.zip(to)
+                .map_or(f64::INFINITY, |(from, to)| (to - from).abs())
+        };
+        let step = SurrogateStep {
+            ln_kappa: rate.log_kappa,
+            hessian_change: change(before, with_hessians),
+            force_change: change(with_hessians, Some(rate.log_kappa)),
+            nodes,
+            forces: learnt.forces,
+            hessians: learnt.hessians(),
+        };
+        steps.push(step);
+        let error = step.error();
+        if error <= target {
+            rate.forces = learnt.forces;
+            rate.saddle_hvps = saddle_products;
+            rate.orbit_hvps = 0;
+            rate.det_hvps = learnt.products - saddle_products;
+            rate.hvps = learnt.products;
+            rate.index_products = 0;
+            rate.det_bar += error;
+            rate.bar += error;
+            return Ok(SurrogateRate { rate, steps });
+        }
+        refusal = SiError::coarse(format!(
+            "surrogate: the error estimate of ln kappa is {error:.1e} with {nodes} Hessians on the \
+             orbit, and the target is {target:.1e}"
+        ));
+        before = Some(rate.log_kappa);
+    }
+    Err(refusal)
+}
+
+/// Why a solve on the process gave no rate.
+enum Failed {
+    /// The process may know better with more data.
+    Refused(SiError),
+    Broken(SiError),
+}
+
+impl From<SiError> for Failed {
+    fn from(error: SiError) -> Self {
+        match error {
+            SiError::Value(_) => Self::Broken(error),
+            _ => Self::Refused(error),
+        }
+    }
+}
+
+/// The rate of the process and the path of its orbit.
+fn rate_of(
+    learnt: &mut Learnt,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    observe: &mut impl FnMut(&[f64], usize, crate::chirp::ChirpMap) -> Result<(), SiError>,
+) -> Result<(ColdRate, Path), Failed> {
+    let roots = learnt.roots.clone();
+    let mut path = None;
+    let rate = cold_ln_kappa_with_orbit(
+        learnt,
+        system,
+        beta,
+        ColdOptions::default(),
+        |coeff, k_count, map| {
+            path = Some(Path::of_orbit(&roots, coeff, k_count, map)?);
+            observe(coeff, k_count, map)
+        },
+    )?;
+    let path = path.ok_or_else(|| SiError::runtime("surrogate: the solver found no orbit"))?;
+    Ok((rate, path))
+}
+
+/// Solves the orbit on the process and buys forces until the process is sure of
+/// the energy along it to `sigma` and its last gradients were right to `held`.
+fn settle_orbit<P: Pes>(
+    learnt: &mut Learnt,
+    surface: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    sigma: f64,
+    held: f64,
+    solves: &mut usize,
+) -> Result<Path, SiError> {
+    let d = learnt.d();
+    let roots = learnt.roots.clone();
+    let mut last = f64::INFINITY;
+    loop {
+        if *solves == MAX_SOLVES {
+            return Err(SiError::coarse(format!(
+                "surrogate: no settled orbit after {MAX_SOLVES} solves"
+            )));
+        }
+        *solves += 1;
+        learnt.nodes.clear();
+        let mut found = None;
+        let outcome = cold_ln_kappa_with_orbit(
+            learnt,
+            system,
+            beta,
+            ColdOptions::default(),
+            |coeff, k_count, map| {
+                found = Some(Path::of_orbit(&roots, coeff, k_count, map)?);
+                Err(SiError::runtime("surrogate: the orbit is found"))
+            },
+        );
+        let (points, length) = match &found {
+            Some(path) => {
+                let step = 2.0 / (LOOKED_AT - 1) as f64;
+                let points: Vec<f64> = (0..LOOKED_AT)
+                    .flat_map(|i| path.position(i as f64 * step - 1.0))
+                    .collect();
+                (points, path.length())
+            }
+            None => {
+                let nodes = std::mem::take(&mut learnt.nodes);
+                if nodes.is_empty() {
+                    return Err(outcome.err().unwrap_or_else(|| {
+                        SiError::runtime("surrogate: the solver asked for no orbit")
+                    }));
+                }
+                let length = nodes
+                    .chunks_exact(d)
+                    .zip(nodes.chunks_exact(d).skip(1))
+                    .map(|(a, b)| learnt.distance(a, b))
+                    .sum();
+                (nodes, length)
+            }
+        };
+        let mut bought = 0;
+        let mut miss = 0.0_f64;
+        while bought < BOUGHT {
+            let mut deviation = learnt.deviations(&points)?;
+            for (x, value) in points.chunks_exact(d).zip(&mut deviation) {
+                if learnt
+                    .nearest(x)
+                    .is_some_and(|(_, gap)| gap < NEAR * length)
+                {
+                    *value = 0.0;
+                }
+            }
+            let Some(at) = (0..deviation.len())
+                .max_by(|&a, &b| deviation[a].total_cmp(&deviation[b]))
+                .filter(|&at| deviation[at] > 0.0)
+            else {
+                break;
+            };
+            let sure = found.is_some() && deviation[at] < sigma;
+            if sure && (bought > 0 || last <= held) {
+                break;
+            }
+            let x = points[at * d..(at + 1) * d].to_vec();
+            miss = miss.max(learnt.buy_force(surface, &x, true)?.unwrap_or(0.0));
+            learnt.fit(false)?;
+            bought += 1;
+        }
+        if bought > 0 {
+            last = miss;
+            learnt.fit(true)?;
+        } else {
+            return found.ok_or_else(|| {
+                outcome
+                    .err()
+                    .unwrap_or_else(|| SiError::runtime("surrogate: no orbit"))
+            });
+        }
+    }
+}
+
+/// The inverse temperature below which the saddle has no instanton, and the
+/// Cartesian direction of its unstable mode with length 1.
+fn unstable_mode(hessian: &[f64], roots: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+    let d = roots.len();
+    let weighted: Vec<f64> = (0..d * d)
+        .map(|at| hessian[at] / (roots[at / d] * roots[at % d]))
+        .collect();
+    let (values, vectors) = eigh(&weighted, d)?;
+    if values[0] >= 0.0 {
+        return Err(SiError::value("surrogate: the saddle has no unstable mode"));
+    }
+    let mode: Vec<f64> = (0..d).map(|a| vectors[a * d] / roots[a]).collect();
+    let norm = rgsafemath_core::dot2(&mode, &mode).sqrt();
+    Ok((
+        2.0 * PI / (-values[0]).sqrt(),
+        mode.iter().map(|m| m / norm).collect(),
+    ))
+}
+
+/// The true energy and gradient at `x`.
+fn force<P: Pes>(surface: &mut P, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+    surface.set_phase(Phase::Orbit);
+    let got = surface.try_evaluate(x, 1, x.len(), 1)?;
+    match (got.energy.as_slice(), got.gradient) {
+        (&[energy], Some(gradient))
+            if gradient.len() == x.len()
+                && energy.is_finite()
+                && gradient.iter().all(|value| value.is_finite()) =>
+        {
+            Ok((energy, gradient))
+        }
+        _ => Err(SiError::runtime(
+            "surrogate: the surface gave no finite energy and gradient",
+        )),
+    }
+}

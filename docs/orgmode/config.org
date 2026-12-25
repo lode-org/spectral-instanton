@@ -26,15 +26,15 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 ** =route=
 ="chirped"= places the time steps near the fast part of the orbit.
 
-="uniform"= spaces them evenly and takes the determinant from the Hill matrix of the orbit, with Hessians interpolated between nested grids. It asks the surface for fewer Hessian-vector products. It can ask for more forces. Compare the two when one kind of call dominates the cost of your surface. The table shows H + CH4 on the =cbe= surface.
+="uniform"= spaces them evenly and takes the determinant from the Hill matrix of the orbit, with Hessians interpolated between nested grids. It asks the surface for fewer Hessian-vector products. It can ask for more forces. Compare the two when one kind of call dominates the cost of your surface. The table shows H + CH4 on the =cbe= surface, with one run for each temperature.
 
 | Temperature | Products, ="chirped"= | Products, ="uniform"= | Force calls, ="chirped"= | Force calls, ="uniform"= |
 |-------------+-----------------------+-----------------------+--------------------------+--------------------------|
 | 300 K       | 5 997                 | 1 778                 | 827                      | 528                      |
-| 150 K       | 20 086                | 12 326                | 2 065                    | 3 204                    |
-| 100 K       | 45 065                | 14 252                | 3 947                    | 6 119                    |
-| 80 K        | 66 439                | 31 208                | 5 250                    | 21 646                   |
-| 60 K        | 168 828               | 24 026                | 16 585                   | 5 613                    |
+| 150 K       | 20 086                | 12 326                | 2 065                    | 3 205                    |
+| 100 K       | 45 065                | 14 252                | 3 947                    | 6 120                    |
+| 80 K        | 66 439                | 31 208                | 5 250                    | 21 647                   |
+| 60 K        | 168 828               | 24 026                | 16 585                   | 5 614                    |
 
 The route aims at an error of =5e-5= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =1e-4= is refused.
 

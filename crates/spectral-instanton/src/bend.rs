@@ -52,13 +52,13 @@ use rgmin::continuation::{
 
 use crate::cbe;
 use crate::cbe_ring::{Factor, Sector};
-use crate::chirp::ChirpMap;
 use crate::cold::{
     cold_ln_kappa_from_uniform, cold_ln_kappa_with_orbit, system_motion, ColdOptions, ColdRate,
 };
 use crate::error::SiError;
 use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::gauss_jacobi_rule;
+use crate::step_error::Orbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 
 /// Rigid motions of a free nonlinear molecule.
@@ -152,6 +152,8 @@ pub struct BendRate {
     /// Below the split this is one bent orbit, counted once.
     pub gaussian: ColdRate,
     pub gaussian_orbit: GaussianOrbit,
+    /// The bent orbit when `gaussian` belongs to one.
+    pub(crate) bent_orbit: Option<Orbit>,
     /// Morse index of the straight orbit: 1 above the split and 3 below.
     pub straight_index: usize,
     /// Eigenvalue `λ` of the pair on the straight orbit, in atomic units of a
@@ -235,9 +237,7 @@ impl<P: Pes> Pes for Counted<'_, P> {
 
 /// The orbit that keeps the symmetry of the saddle.
 struct Straight {
-    coeff: Vec<f64>,
-    k_count: usize,
-    map: ChirpMap,
+    orbit: Orbit,
     /// Its Gaussian rate, or its Morse index when that is not one.
     rate: Result<ColdRate, usize>,
     /// Largest vibrational frequency of the saddle.
@@ -263,7 +263,7 @@ impl Straight {
             beta,
             ColdOptions::default(),
             |coeff, k_count, map| {
-                orbit = Some((coeff.to_vec(), k_count, map));
+                orbit = Some(Orbit::new(coeff, k_count, map));
                 Ok(())
             },
         );
@@ -272,12 +272,9 @@ impl Straight {
             Err(SiError::Index { found, .. }) if orbit.is_some() => Err(found),
             Err(error) => return Err(error),
         };
-        let (coeff, k_count, map) =
-            orbit.ok_or_else(|| SiError::runtime("the cold solver returned no orbit"))?;
+        let orbit = orbit.ok_or_else(|| SiError::runtime("the cold solver returned no orbit"))?;
         Ok(Self {
-            coeff,
-            k_count,
-            map,
+            orbit,
             rate,
             stiffest,
             forces: pes.forces,
@@ -287,19 +284,6 @@ impl Straight {
 
     fn index(&self) -> usize {
         self.rate.as_ref().map_or_else(|index| *index, |_| 1)
-    }
-
-    /// Cartesian coordinates at the angle `2 π τ / β`.
-    fn at(&self, theta: f64, d: usize) -> Result<Vec<f64>, SiError> {
-        let phi = self.map.forward(theta)?;
-        let mut x = vec![0.0; d];
-        for (k, row) in self.coeff.chunks_exact(d).take(self.k_count).enumerate() {
-            let basis = self.map.basis(k, phi, 0);
-            for (x, c) in x.iter_mut().zip(row) {
-                *x += basis * c;
-            }
-        }
-        Ok(x)
     }
 }
 
@@ -970,7 +954,7 @@ fn straight_ring<P: Pes>(
 ) -> Result<(Vec<f64>, f64, Vec<f64>), SiError> {
     let mut start = Vec::with_capacity(ring.n * ring.d);
     for j in 0..ring.n {
-        let x = orbit.at(PI * (j as f64 + 0.5) / ring.n as f64, ring.d)?;
+        let x = orbit.orbit.at(PI * (j as f64 + 0.5) / ring.n as f64)?;
         start.extend(x.iter().zip(&ring.root).map(|(x, r)| x * r));
     }
     let y = ring.relax(start)?;
@@ -1210,6 +1194,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     hvps += fine.hvps + straight.hvps;
 
     let straight_index = straight.index();
+    let mut bent_orbit = None;
     let (gaussian, gaussian_orbit) = match (straight.rate, seed) {
         (Ok(rate), None) => (rate, GaussianOrbit::Straight),
         (Err(_), Some((coeff, k))) => {
@@ -1221,7 +1206,10 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
                 ColdOptions::default(),
                 &coeff,
                 k,
-                |_, _, _| Ok(()),
+                |coeff, k_count, map| {
+                    bent_orbit = Some(Orbit::new(coeff, k_count, map));
+                    Ok(())
+                },
             )?;
             forces += rate.forces;
             hvps += rate.hvps;
@@ -1249,6 +1237,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         bar,
         gaussian,
         gaussian_orbit,
+        bent_orbit,
         straight_index,
         soft_eigenvalue,
         beads: [2 * n, 4 * n],

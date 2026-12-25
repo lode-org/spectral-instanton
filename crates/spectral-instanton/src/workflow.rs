@@ -11,9 +11,10 @@ use readcon_core::iterators::ConFrameIterator;
 use rgpot_core::engine::{EnginePotential, EngineRequest};
 use serde::{Deserialize, Serialize};
 
+use crate::step_error::{ln_kappa_step_error, step_error_products, Orbit};
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
-    cold_eckart_rate_with_options, cold_ln_kappa_with_options, BendRate, BendSettings, CbePes,
+    cold_eckart_rate_with_options, cold_ln_kappa_with_orbit, BendRate, BendSettings, CbePes,
     CertifyOptions, ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, GaussianOrbit,
     Pes, RgpotGate, SiError, AMU, KB_DEFAULT,
 };
@@ -147,7 +148,7 @@ pub enum HvpMethod {
     Exact,
 }
 
-/// The products that a run used. Not part of the stopping bar.
+/// The products that a run used.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 pub struct HvpSource {
     pub method: HvpMethod,
@@ -409,6 +410,16 @@ pub struct StoppingBar {
     pub orbit: Option<f64>,
     pub roundoff: Option<f64>,
     pub symmetry: Option<f64>,
+    /// Estimated error of `ln κ` from products that are differences of
+    /// forces. `None` where it is not estimated.
+    pub products: Option<f64>,
+}
+
+impl StoppingBar {
+    fn add_products(&mut self, error: Option<f64>) {
+        self.products = error;
+        self.total = self.total.map(|total| total + error.unwrap_or(0.0));
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -604,6 +615,7 @@ pub fn execute(
                             orbit: Some(rate.orbit_bar),
                             roundoff: Some(rate.roundoff_bar),
                             symmetry: Some(rate.symmetry_bar),
+                            products: Some(0.0),
                         },
                         evaluations: Evaluations {
                             forces: rate.forces,
@@ -693,7 +705,10 @@ pub fn execute(
                 energy,
                 &mut pes,
                 &mut report,
-                move |gate| engine_stats(gate, &stats),
+                |gate| engine_stats(gate, &stats),
+                |system, beta, orbit, calls| {
+                    engine_step_error(&stats, source, system, beta, orbit, calls).map(Some)
+                },
             );
         }
         PesConfig::Gpridge {
@@ -731,6 +746,7 @@ pub fn execute(
                     &mut pes,
                     &mut report,
                     move |gp| gpridge_stats(gp, &oracle_stats),
+                    |_, _, _, _| Ok(None),
                 );
             }
             #[cfg(not(feature = "gpridge"))]
@@ -826,7 +842,15 @@ fn run_generic<P: Pes>(
         pes,
         report,
         |_| SurfaceSnapshot::default(),
+        |_, _, _, _| Ok(Some(0.0)),
     );
+}
+
+fn calls_between(before: &SurfaceSnapshot, after: &SurfaceSnapshot) -> u64 {
+    before
+        .force_calls
+        .zip(after.force_calls)
+        .map_or(0, |(before, after)| after - before)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -837,6 +861,7 @@ struct SurfaceSnapshot {
     gp: Option<GpridgeStats>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_generic_monitored<P: Pes>(
     config: &WorkflowConfig,
     command: WorkflowCommand,
@@ -845,6 +870,7 @@ fn run_generic_monitored<P: Pes>(
     pes: &mut P,
     report: &mut WorkflowReport,
     mut monitor: impl FnMut(&mut P) -> SurfaceSnapshot,
+    mut step_error: impl FnMut(&ColdSystem<'_>, f64, &Orbit, u64) -> Result<Option<f64>, SiError>,
 ) {
     let mut previous = monitor(pes);
     if let Some(reason) = previous.failure.as_deref() {
@@ -866,10 +892,12 @@ fn run_generic_monitored<P: Pes>(
             molecule: config.system.molecule,
             periodic: false,
         };
-        let result = cold_ln_kappa_with_options(
+        let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, temperature));
+        let mut orbit = None;
+        let result = cold_ln_kappa_with_orbit(
             pes,
             &system,
-            1.0 / (KB_DEFAULT * effective_temperature(config, temperature)),
+            beta,
             ColdOptions {
                 minimum_cosines: 3,
                 grid_map: ColdGridMap::KineticMoments,
@@ -883,13 +911,31 @@ fn run_generic_monitored<P: Pes>(
                 principal_axes: false,
                 ..ColdOptions::default()
             },
+            |coeff, k_count, map| {
+                orbit = Some(Orbit::new(coeff, k_count, map));
+                Ok(())
+            },
         );
-        let current = monitor(pes);
+        let mut current = monitor(pes);
+        let mut products = None;
+        let result = match (result, &orbit) {
+            (Ok(rate), Some(orbit)) if current.failure.is_none() => {
+                let calls = calls_between(&previous, &current);
+                let failure = step_error(&system, beta, orbit, calls).map(|error| products = error);
+                current = monitor(pes);
+                failure.map(|()| rate)
+            }
+            (result, _) => result,
+        };
         let surface_failure = current.failure.as_deref();
         let failed = surface_failure.is_some();
         let mut record = match (result, surface_failure) {
             (_, Some(reason)) => refused(temperature, SiError::runtime(reason), started),
-            (Ok(rate), None) => record_from_cold(temperature, rate, started),
+            (Ok(rate), None) => {
+                let mut record = record_from_cold(temperature, rate, started);
+                record.stopping_bar.add_products(products);
+                record
+            }
             (Err(error), None) => refused(temperature, error, started),
         };
         apply_surface_delta(&mut record, &previous, &current);
@@ -903,15 +949,36 @@ fn run_generic_monitored<P: Pes>(
                 &BendSettings::default(),
                 |pes| before_bent = Some(monitor(pes)),
             );
+            let mut bend_failure = None;
+            if let (Ok(bend), Some(before)) = (&mut rate, &before_bent) {
+                let after = monitor(pes);
+                bend_failure = after.failure.clone();
+                let calls = calls_between(before, &after);
+                let orbit = bend.bent_orbit.take();
+                match orbit.map(|orbit| step_error(&system, beta, &orbit, calls)) {
+                    Some(Ok(error)) => products = error,
+                    Some(Err(error)) => rate = Err(error),
+                    None => {}
+                }
+            }
             let current = monitor(pes);
             let failure = before_bent
                 .as_ref()
                 .and_then(|snapshot| snapshot.failure.as_deref())
+                .or(bend_failure.as_deref())
                 .or(current.failure.as_deref());
             if let Some(reason) = failure {
                 rate = Err(SiError::runtime(reason));
             }
+            if let Ok(bend) = &mut rate {
+                let error = products.unwrap_or(0.0);
+                bend.gaussian.bar += error;
+                bend.bar.gaussian += error;
+            }
             apply_bend(&mut record, rate);
+            if record.formula == Some(RateFormula::BendIntegrated) {
+                record.stopping_bar.products = products;
+            }
             apply_bend_delta(&mut record, &previous, before_bent.as_ref(), &current);
             previous = current;
             record.wall_seconds = started.elapsed().as_secs_f64();
@@ -1061,6 +1128,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             orbit: Some(rate.orbit_bar),
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
+            products: None,
         },
         evaluations: Evaluations {
             forces: rate.forces,
@@ -1253,6 +1321,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
             "soft_eigenvalue",
             "bend_refusal",
             "exact_hvps",
+            "bar_products",
         ])
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
     for row in &report.results {
@@ -1375,6 +1444,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                         .map(|value| value.to_string())
                         .unwrap_or_default(),
                 ),
+                number(row.stopping_bar.products),
             ])
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
     }
@@ -1660,12 +1730,24 @@ impl EngineSurface {
         if method == HvpMethod::TwoCall {
             return Ok(narrow);
         }
+        Ok(fourth_order(&narrow, &central(2.0 * step)?))
+    }
+
+    /// Products along the unit vectors with the step and with half of it.
+    fn step_pair(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        method: HvpMethod,
+        step: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+        let mut central = |step| self.difference_product(x, v, HvpMethod::TwoCall, step);
+        let (half, run) = (central(0.5 * step)?, central(step)?);
+        if method == HvpMethod::TwoCall {
+            return Ok((run, half));
+        }
         let wide = central(2.0 * step)?;
-        Ok(narrow
-            .iter()
-            .zip(&wide)
-            .map(|(narrow, wide)| (4.0 * narrow - wide) / 3.0)
-            .collect())
+        Ok((fourth_order(&run, &wide), fourth_order(&half, &run)))
     }
 
     fn product(&mut self, source: HvpSource, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
@@ -1677,6 +1759,16 @@ impl EngineSurface {
             None => self.exact_product(x, v),
         }
     }
+}
+
+/// Error of second order removed from two central differences, the second of
+/// twice the step.
+fn fourth_order(narrow: &[f64], wide: &[f64]) -> Vec<f64> {
+    narrow
+        .iter()
+        .zip(wide)
+        .map(|(narrow, wide)| (4.0 * narrow - wide) / 3.0)
+        .collect()
 }
 
 fn angstrom(bohr: &[f64]) -> Vec<f64> {
@@ -1715,6 +1807,38 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
     let curvature = Arc::clone(&handle);
     gate.set_product(move |x, v| lock_engine(&curvature)?.product(source, x, v));
     (gate, handle)
+}
+
+/// Share of a row's force calls that the estimate of the step error may add.
+const STEP_ERROR_SHARE: f64 = 0.03;
+const STEP_ERROR_POINTS: std::ops::RangeInclusive<usize> = 3..=64;
+
+/// Error of `ln κ` from the step of differenced products. Zero with exact
+/// products. `calls` is what the rate of `orbit` took.
+fn engine_step_error(
+    handle: &EngineHandle,
+    source: HvpSource,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    orbit: &Orbit,
+    calls: u64,
+) -> Result<f64, SiError> {
+    let Some(step) = source.step_bohr else {
+        return Ok(0.0);
+    };
+    let (order, each) = match source.method {
+        HvpMethod::FourCall => (4, 6),
+        HvpMethod::TwoCall => (2, 4),
+        HvpMethod::Exact => return Ok(0.0),
+    };
+    let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
+    let points = STEP_ERROR_POINTS
+        .rev()
+        .find(|points| step_error_products(system.masses.len(), *points) <= budget)
+        .unwrap_or(*STEP_ERROR_POINTS.start());
+    ln_kappa_step_error(system, beta, orbit, order, points, |x, v| {
+        lock_engine(handle)?.step_pair(x, v, source.method, step)
+    })
 }
 
 fn engine_stats(gate: &mut EngineGate, handle: &EngineHandle) -> SurfaceSnapshot {
@@ -2040,6 +2164,7 @@ mod tests {
                 ..any_cold_rate()
             },
             gaussian_orbit: orbit,
+            bent_orbit: None,
             straight_index: match orbit {
                 GaussianOrbit::Straight => 1,
                 GaussianOrbit::Bent => 3,
@@ -2251,6 +2376,28 @@ mod tests {
             assert_eq!(counts.force_calls, Some(calls));
             assert_eq!(counts.exact_hvps, Some(exact_products));
         }
+    }
+
+    #[test]
+    fn half_a_step_shows_the_error_of_a_product() {
+        let x = [0.7, -0.4, 1.1];
+        let v = [0.0, 0.0, 1.0];
+        let exact = quartic::product(x.map(|value| value / ANGSTROM_TO_BOHR), v)[2] * EV_TO_HARTREE
+            / ANGSTROM_TO_BOHR.powi(2);
+        let mut engine = quartic::surface(false);
+        let (run, half) = engine
+            .step_pair(&x, &v, HvpMethod::TwoCall, 1.0e-2)
+            .expect("pair");
+        assert_eq!(engine.calls, 4);
+        let miss = run[2] - exact;
+        assert!(miss > 1e-6, "{miss}");
+        assert!((run[2] - half[2] - 0.75 * miss).abs() < 1e-12);
+
+        let (run, half) = engine
+            .step_pair(&x, &v, HvpMethod::FourCall, 1.0e-2)
+            .expect("pair");
+        assert_eq!(engine.calls, 10);
+        assert!((run[2] - exact).abs() < 1e-12 && (half[2] - exact).abs() < 1e-12);
     }
 
     #[test]
@@ -2521,11 +2668,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,bar_products"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,0.00000000000000000e0"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -2562,6 +2709,7 @@ mod tests {
                 orbit: Some(-1.5),
                 roundoff: Some(0.0),
                 symmetry: Some(1.25),
+                products: Some(0.0),
             },
             evaluations: Evaluations {
                 forces: 8,
@@ -2605,7 +2753,14 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
         let row = &parsed["results"][0];
         assert!(row["ln_kappa"].is_null(), "ln_kappa {}", row["ln_kappa"]);
-        for key in ["total", "determinant", "orbit", "roundoff", "symmetry"] {
+        for key in [
+            "total",
+            "determinant",
+            "orbit",
+            "roundoff",
+            "symmetry",
+            "products",
+        ] {
             assert!(
                 row["stopping_bar"][key].is_null(),
                 "bar {key} {}",
@@ -2689,6 +2844,7 @@ mod tests {
             "gp_predictions",
             "gp_fits",
             "gp_observations",
+            "bar_products",
         ] {
             let index = headers.iter().position(|name| name == key).expect(key);
             let cell = record.get(index).unwrap_or("missing");
@@ -2775,6 +2931,7 @@ mod tests {
             "gp_predictions",
             "gp_fits",
             "gp_observations",
+            "bar_products",
         ] {
             let index = headers.iter().position(|name| name == key).expect(key);
             let cell = record.get(index).unwrap_or("");

@@ -116,7 +116,14 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "the canonical Eckart instanton exists only below crossover"
         );
         assert!(row["ln_kappa"].is_null());
-        for key in ["total", "determinant", "orbit", "roundoff", "symmetry"] {
+        for key in [
+            "total",
+            "determinant",
+            "orbit",
+            "roundoff",
+            "symmetry",
+            "products",
+        ] {
             assert!(row["stopping_bar"][key].is_null(), "{key}");
         }
         for key in [
@@ -186,6 +193,7 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "gp_predictions",
             "gp_fits",
             "gp_observations",
+            "bar_products",
         ] {
             let index = header.iter().position(|name| *name == key).expect(key);
             assert!(cells[index].is_empty(), "{key} printed {}", cells[index]);
@@ -281,6 +289,7 @@ fn proton_example_runs_through_generic_cold_rate() {
             .as_f64()
             .expect("symmetry bar");
     assert_eq!(split, bar);
+    assert_eq!(row["stopping_bar"]["products"], 0.0);
     assert!(
         row["stopping_bar"]["roundoff"]
             .as_f64()

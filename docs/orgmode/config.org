@@ -80,16 +80,29 @@ Almost all the work of a rate is Hessian-vector products. Without =hvp= and =hvp
 | ="two-call"=  |                     2 |                3e-4 | Falls with the square of the step.                                                       |
 | ="exact"=     |                     0 |                none | That of the engine's own product. An engine that reports none is refused at once.        |
 
-*The error of a product is not in the stopping bar.* How far =ln_kappa= moves on H + CH4 from its value with exact products, on a surface that is smooth to rounding:
+*The stopping bar contains an estimate of what the step does to* =ln_kappa=. It is =stopping_bar.products=, and it is zero with exact products. A few more products are made at up to 64 points of the orbit, with the step and with half of it, and their differences are weighted by how strongly =ln κ= depends on them. This adds at most 3 % to the force calls, or three points where 3 % does not pay for them. On H + CH4, on a surface that is smooth to rounding, =ln_kappa= is off from its value with exact products by:
 
-| Products        |  300 K |  150 K |  100 K |
-|-----------------+--------+--------+--------|
-| four-call, 5e-3 | 1.3e-8 | 8.2e-9 | 8.4e-8 |
-| two-call, 3e-4  | 6.2e-7 | 1.4e-6 | 8.0e-6 |
-| two-call, 1e-3  | 3.6e-6 | 2.1e-5 | 9.8e-5 |
-| stopping bar    | 5.2e-5 | 5.3e-5 | 5.8e-5 |
+| Products        | Quantity |  300 K |  150 K |  100 K |
+|-----------------+----------+--------+--------+--------|
+| four-call, 5e-3 | error    | 1.3e-8 | 8.2e-9 | 8.4e-8 |
+|                 | estimate | 6.9e-8 | 4.6e-7 | 2.0e-6 |
+| two-call, 3e-4  | error    | 6.2e-7 | 1.4e-6 | 8.0e-6 |
+|                 | estimate | 5.3e-6 | 2.1e-5 | 6.7e-5 |
+| two-call, 1e-3  | error    | 3.6e-6 | 2.1e-5 | 9.8e-5 |
+|                 | estimate | 5.9e-5 | 2.4e-4 | 7.5e-4 |
 
-The difference formula errs most where a mode is soft. For the bent orbit of the same system at 55 K, whose stopping bar is 6.2e-5, the Gaussian =ln κ= moves by 2.9e-4 with four-call products at 5e-3, by 5.4e-6 at 2e-3 and by 3.3e-7 at 1e-3. The rate integrated over the bend has a bar of 0.02 there. With ="two-call"= at its default step that run is refused.
+The other parts of the bar add up to between 5.2e-5 and 5.8e-5 there.
+
+The difference formula errs most where a mode is soft. For the bent orbit of the same system at 55 K with four-call products, the Gaussian =ln κ= is off by:
+
+| Step (bohr) |   5e-3 |   2e-3 |   1e-3 |
+|-------------+--------+--------+--------|
+| error       | 2.9e-4 | 5.4e-6 | 3.3e-7 |
+| estimate    | 3.4e-3 | 8.7e-5 | 5.4e-6 |
+
+The other parts of that bar are 6.2e-5. Exact products or a shorter step narrow it. The rate integrated over the bend has a bar of about 0.02 there and gains little. With ="two-call"= at its default step that run is refused. At 40 K the four-call products need the shorter step too: at 5e-3 the row is refused, because the bend is lost. At 2e-3 the row is accepted, off by 9.3e-6 with an estimate of 6.8e-5.
+
+The estimate is a cautious one and not a bound. It adds sizes where errors can cancel, and it sees the orbit only at its points. Noise in the forces makes it larger, but it is then one sample of that noise. In 415 accepted runs at 300, 150 and 100 K with independent random noise on the forces of the products, it was smaller than the error once, by 8 %, and the total bar covered the error every time. Noise that is the same in every call, or that follows the geometry, was not tested. The more noise, the more often the determinant refuses the row.
 
 Noise in the forces enters a product divided by the step. The forces of an electronic-structure code are converged to a threshold and carry such noise, so ="two-call"= needs a larger step there than its default. Vary =hvp_step_bohr= on one temperature before relying on it. It has no meaning with ="exact"= and is refused.
 

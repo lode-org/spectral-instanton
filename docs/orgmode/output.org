@@ -64,7 +64,7 @@ Null when the bend is not integrated (=bend_integral= in [[file:config.org][the 
 |-------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =integrated.ln_kappa=               | The rate integrated over the bend. It is the returned =ln_kappa= of a =bend-integrated= row.                                                             |
 | =integrated.bar.total=              | The sum of the parts below.                                                                                                                              |
-| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to.                                                                                       |
+| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to, with the error of its products.                                                       |
 | =integrated.bar.beads=              | Estimate: the change when the beads are doubled.                                                                                                         |
 | =integrated.bar.radial=             | Estimate: the change between two orders of the radial quadrature.                                                                                        |
 | =integrated.bar.angular=            | Estimate: the change between one and two directions of the bend.                                                                                         |
@@ -79,20 +79,21 @@ Null when the bend is not integrated (=bend_integral= in [[file:config.org][the 
 | =evaluations=                       | =forces=, =solver_force_requests=, =hvps= and =exact_hvps= that the integral took, with the meanings below. The =evaluations= of the row leave them out. |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                  |
 
-On a =bend-integrated= row the =orbit= fields describe the bent orbit, =stopping_bar= has only its =total=, and =components= is null, because the integral is not a sum of those terms. No count contains the calls of the first attempt, which ended when the straight orbit turned out to have index 3.
+On a =bend-integrated= row the =orbit= fields describe the bent orbit, =stopping_bar= has only its =total= and =products=, and =components= is null, because the integral is not a sum of those terms. No count contains the calls of the first attempt, which ended when the straight orbit turned out to have index 3.
 
 ** =stopping_bar=
 All in units of =ln κ=. Each is null on a refused row.
 
-| Field         | Meaning                                                                                                                                |
-|---------------+----------------------------------------------------------------------------------------------------------------------------------------|
-| =total=       | An estimate that combines the four parts below.                                                                                        |
-| =determinant= | The a-posteriori extrapolation step of the fluctuation determinant under refinement. It excludes the determinant's own rounding error. |
-| =orbit=       | The tolerance allocated to the orbit solve. It is an allocation, not a bound derived from how =ln κ= depends on the orbit.             |
-| =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve.                                                               |
-| =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path.                                      |
+| Field         | Meaning                                                                                                                                                                 |
+|---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =total=       | An estimate that combines the five parts below.                                                                                                                         |
+| =determinant= | The a-posteriori extrapolation step of the fluctuation determinant under refinement. It excludes the determinant's own rounding error.                                  |
+| =orbit=       | The tolerance allocated to the orbit solve. It is an allocation, not a bound derived from how =ln κ= depends on the orbit.                                              |
+| =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve.                                                                                                |
+| =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path.                                                                       |
+| =products=    | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. |
 
-These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]].
+These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
 
 ** =evaluations=
 | Field                                           | Meaning                                                                                                                                                            |
@@ -152,7 +153,7 @@ bend_integrated_ln_kappa, bend_integrated_bar, bend_bar_gaussian,
 bend_bar_beads, bend_bar_radial, bend_bar_angular, bend_bar_cut,
 bend_bar_coordinate, gaussian_orbit, gaussian_ln_kappa, gaussian_bar,
 gaussian_morse_index, straight_orbit_morse_index, soft_eigenvalue,
-bend_refusal, exact_hvps
+bend_refusal, exact_hvps, bar_products
 #+end_src
 
 Null values are empty cells. Computed floating-point values are written in scientific notation with 18 significant digits.

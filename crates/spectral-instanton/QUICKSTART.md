@@ -106,6 +106,7 @@ standard error. The first command prints this report on standard output
       "stopping_bar": {
         "determinant": 2.9712413296903184e-8,
         "orbit": 5e-8,
+        "products": 0.0,
         "roundoff": 6.268279838263749e-12,
         "symmetry": 0.0,
         "total": 7.971868157674145e-8
@@ -147,6 +148,7 @@ standard error. The first command prints this report on standard output
       "stopping_bar": {
         "determinant": 6.1534463860899776e-9,
         "orbit": 5e-8,
+        "products": 0.0,
         "roundoff": 2.855338721084662e-11,
         "symmetry": 0.0,
         "total": 5.618199977330082e-8

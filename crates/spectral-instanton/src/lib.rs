@@ -262,6 +262,7 @@ mod rigid;
 mod rpipc;
 mod shooting;
 mod spectral;
+mod step_error;
 mod surface;
 mod twoloop;
 #[cfg(feature = "thimble")]

@@ -45,6 +45,7 @@ static const surface surfaces[] = {
     {"not-finite", 1, {1}},  {"zero", 1, {1}},       {"no-energy", 1, {1}},
     {"water", 3, {8, 1, 1}}, {"methyl", 2, {0, 1}},  {"h3plusuno", 3, {1, 1, 1}},
     {"any-size", 0, {0}},    {"turn", 4, {1, 6, 8, 1}},
+    {"free-pair", 2, {1, 1}},
 };
 
 /* sech^2 barrier of mass 1 u with opacity 12 at its crossover of 300 K, and two
@@ -56,6 +57,15 @@ static const double across = 0.05;
 static int is(const surface *s, const char *id)
 {
     return strcmp(s->id, id) == 0;
+}
+
+/* The force on the first of two atoms on a spring that nothing else holds. */
+static void spring(const double *between, double *pull)
+{
+    for (int k = 0; k < 3; ++k) {
+        pull[k] = across * (between[3 + k] - between[k]);
+        pull[3 + k] = -pull[k];
+    }
 }
 
 static double height(void)
@@ -175,6 +185,14 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
         *energy = turn(x, force);
         return SUCCESS;
     }
+    if (is(s, "free-pair")) {
+        spring(x, force);
+        *energy = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            *energy += 0.5 * force[k] * force[k] / across;
+        }
+        return SUCCESS;
+    }
     if (is(s, "zero")) {
         *energy = force[0] = force[1] = force[2] = 0.0;
         return SUCCESS;
@@ -221,6 +239,14 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
         }
         for (int i = 0; i < 12; ++i) {
             product[i] = (behind[i] - ahead[i]) / (2.0 * step);
+        }
+        return SUCCESS;
+    }
+    if (is(s, "free-pair")) {
+        double pull[6];
+        spring(v, pull);
+        for (int k = 0; k < 6; ++k) {
+            product[k] = -pull[k];
         }
         return SUCCESS;
     }

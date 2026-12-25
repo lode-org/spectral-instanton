@@ -387,6 +387,12 @@ fn a_surface_that_returns_zero_is_refused() {
 }
 
 #[test]
+fn a_surface_that_nothing_holds_must_be_a_molecule() {
+    let free = refusal(&libraries()[0], "free-pair", "H H", "");
+    assert!(free.contains("system.molecule = true"), "{free}");
+}
+
+#[test]
 fn atoms_order_and_charge_must_be_those_of_the_surface() {
     for library in libraries() {
         let order = refusal(library, "water", "H O H", "");

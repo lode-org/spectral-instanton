@@ -35,15 +35,19 @@ enum Command {
     GoldenRule(Arguments),
     /// Rate of a one-coordinate two-state model at any coupling, beside the exact rate.
     ///
+    /// The model is a double well, or a bound state that crosses a repulsive one.
+    ///
     /// Holds from weak to strong coupling while the lower adiabatic surface keeps a clear
     /// barrier, for diabatic states that cross near x = 0, at a temperature that is neither
     /// close to the crossover nor low. A row is refused when the quantum fluctuations around
     /// the path would change the rate by more than about 20 %, because the wells are not
     /// harmonic over them or because the path is at the wrong imaginary time.
     ///
-    /// The rate is up to 40 % too large just below the temperature at which it is refused as
-    /// too close to the crossover, and too small at low temperature. The reported mesh error
-    /// does not show this, so compare the rate with the exact one in the same row.
+    /// The rate is up to 30 % too large just below the temperature at which it is refused as
+    /// too close to the crossover. It is too small at low temperature, and a row has a
+    /// warning when the energy of the path is below 1.8 times the zero-point energy of the
+    /// reactant. The reported mesh error does not show this, so compare the rate with the
+    /// exact one in the same row.
     AnyCoupling(Arguments),
 }
 
@@ -119,7 +123,7 @@ fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiE
 fn run_any_coupling(arguments: Arguments) -> Result<bool, spectral_instanton::SiError> {
     let config = AnyCouplingConfig::from_path(&arguments.config)?;
     let (format, output) = destination(&arguments, config.output.as_ref());
-    let report = any_coupling_workflow::execute(&config);
+    let report = any_coupling_workflow::execute(&config)?;
     any_coupling_workflow::write_or_print(&report, format, output)?;
     Ok(report.results.iter().any(|row| row.refusal.is_none()))
 }

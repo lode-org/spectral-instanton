@@ -217,3 +217,42 @@ fn the_help_and_the_report_say_where_the_rate_is_too_large() {
         );
     }
 }
+
+/// These rates were 1.45 and 3 times the exact ones.
+#[test]
+fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
+    let bond = include_str!("../examples/config/any-coupling-predissociation.toml");
+    let run = |name: &str, betas: &str, mass: Option<&str>| {
+        let text: String = bond
+            .lines()
+            .map(|line| match line.split(" =").next() {
+                Some("betas") => format!("betas = {betas}\n"),
+                Some("couplings") => "couplings = [0.000455634]\n".to_string(),
+                Some("mass") if mass.is_some() => format!("mass = {}\n", mass.unwrap()),
+                _ => format!("{line}\n"),
+            })
+            .collect();
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("any-coupling-{name}.toml"));
+        std::fs::write(&path, text).expect("write the configuration");
+        report(&any_coupling(&path, &[]))
+    };
+
+    let deuteride = run("sd", "[1148.272817, 1578.875124]", None);
+    let row = &deuteride["results"][0];
+    assert_eq!(deuteride["model"], "predissociation");
+    assert_eq!(
+        (&row["status"], &row["exact_method"]),
+        (&"ok".into(), &"flux-side".into())
+    );
+    assert!(close(number(row, "ratio_to_exact"), 1.0, 0.05), "{row}");
+    assert!(row["warning"].is_null() && row["scattering_rate_zr"].is_null());
+    let row = &deuteride["results"][1];
+    assert!(close(number(row, "energy_ratio"), 1.4, 0.05), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("zero-point energy"), "{warning}");
+
+    let hydride = run("sh", "[2105.166832]", Some("1781.011519"));
+    let row = &hydride["results"][0];
+    assert_eq!(row["refusal"]["kind"], "imaginary-time");
+    assert!(number(row, "exact_rate_zr") > 0.0);
+}

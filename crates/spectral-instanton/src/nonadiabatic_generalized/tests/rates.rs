@@ -497,3 +497,50 @@ fn input_outside_its_range_is_an_error() {
         assert!(rpi_generalized_na_rate(&model, 6.0, 0.5, beads, Some(0.3)).is_err());
     }
 }
+
+/// The rate was up to 1.44 times the exact one here. At the last coupling the rate of a distant
+/// surface would be 0.55 times the exact one, although it does not depend on the position.
+#[test]
+fn the_rate_close_to_the_crossover_is_near_the_exact_one() {
+    for (x0, beta, delta, distant) in [
+        (1.8, 5.0, 1e-4, true),
+        (2.345, 4.0, 1e-4, true),
+        (2.345, 4.0, 0.35, true),
+        (3.5, 3.0, 0.5, true),
+        (2.0, 5.0, 0.5, false),
+        (4.0, 3.0, 1.5, false),
+    ] {
+        let model = ZarotiadisDoubleHarmonic {
+            x0,
+            beta,
+            ..ZarotiadisDoubleHarmonic::paper_default()
+        };
+        let opts = GeneralizedLobattoOptions::default();
+        let rate = lobatto_generalized_na_rate(&model, beta, delta, &opts).unwrap();
+        let scattering = ExactScatteringOptions::default();
+        let exact = exact_two_channel_scattering_rate(&model, delta, &scattering).unwrap();
+        let ratio = rate.rate_zr / exact;
+        let what = format!("x0 = {x0}, beta = {beta}, Delta = {delta}");
+        assert!((0.8..1.2).contains(&ratio), "{what}: {ratio}");
+        assert_eq!(rate.frac_ee > 0.999, distant, "{what}");
+    }
+}
+
+/// The path turns at `x0 (1 - 1 / cosh(beta / 4))` behind the crossing in a harmonic well.
+#[test]
+fn the_energy_of_the_path_is_that_of_the_harmonic_well() {
+    for beta in [6.0, 8.0, 10.0] {
+        let model = ZarotiadisDoubleHarmonic {
+            beta,
+            ..ZarotiadisDoubleHarmonic::paper_default()
+        };
+        let opts = GeneralizedLobattoOptions {
+            xa_grid: vec![10.0],
+            refine_xa: false,
+            ..Default::default()
+        };
+        let rate = lobatto_generalized_na_rate(&model, beta, 1e-4, &opts).unwrap();
+        let expected = 16.0 / (0.25 * beta).cosh().powi(2);
+        assert_close(rate.energy_ratio.unwrap(), expected, 1e-3, "energy ratio");
+    }
+}

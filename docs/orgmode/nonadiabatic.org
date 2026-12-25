@@ -120,7 +120,7 @@ The module =nonadiabatic_generalized= gives the rate between two coupled diabati
 | =exact_two_channel_flux_side_rate=                                     | The same with the energies below the asymptotes              |
 | =golden_rule_analytic_rate_zr=, =marcus_rate_zr=, =eyring_tst_rate_zr= | The limits of this model                                     |
 
-The command [[file:any-coupling-command.org][=spectral-instanton any-coupling=]] runs the first function for the model of the reference and prints the exact rate beside it.
+The command [[file:any-coupling-command.org][=spectral-instanton any-coupling=]] runs the first function for the model of the reference, or for a bond that breaks at a crossing, and prints the exact rate beside it.
 
 ** The rate
 The flux through the dividing surface has two parts. The nuclear part is the flux of state 0 at $x = x_\alpha$ and of state 1 at $x = -x_\alpha$. The electronic part is the transition between the states inside $[-x_\alpha, x_\alpha]$. Two flux operators divide the ring of the imaginary time $\beta\hbar$ into $\tau$ on the reactant side and $\beta\hbar - \tau$ on the product side. A projection in the middle of each part keeps the path on its side of the surface. The action of the ring is
@@ -152,6 +152,13 @@ where $X$ is half the distance between the two wells. The second term is a cost 
 
 The search starts from eleven positions between zero and $0.92\,X$ and refines the best one. =xa_grid= sets other positions, which have to reach further out at weak coupling and high temperature. A surface far from the crossing leaves only the electronic flux, and the rate there is that of the golden rule.
 
+Close to the crossover, the action of a pair of nuclear fluxes on one state has a flat maximum in $\tau$, and the integral over the time between them is too large. This is a limit of the expansion around one path, as for the instanton on one surface. When =action_margin= is less than 1.8, the search therefore tries the surface at $2.5\,X$, where only the electronic flux is left. It takes this surface when
+
+- the paths there without a rate are at most 3 % of $c(0)$, and
+- $k / \Delta^2$ is within 20 % of its value at a coupling 1000 times weaker.
+
+The second condition is necessary. The rate at a distant surface hardly depends on the position, but this does not show that it is right: for $x_0 = 1.8$, $\beta = 5$ and $\Delta = 1$ it is 0.55 times the exact rate at three positions. A surface that is refused near the crossing is not replaced.
+
 ** What the result contains
 | Field                | Meaning                                                                                                      |
 |----------------------+--------------------------------------------------------------------------------------------------------------|
@@ -161,6 +168,7 @@ The search starts from eleven positions between zero and $0.92\,X$ and refines t
 | =unknown_fraction=   | Share of $c(0)$ of the paths with an unknown part of the rate, among the paths that change the state         |
 | =action_margin=      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier |
 | =expansion_change=   | Estimated relative change of the rate by what the expansion leaves out, see below; none when unknown         |
+| =energy_ratio=       | Energy of the main path above the reactant minimum, over the zero-point energy there                         |
 | =paths=, =refused=   | All contributions, and the branches without a value with the reason                                          |
 
 ** What the expansion leaves out
@@ -218,9 +226,9 @@ The table has the ratio to the exact rate with all energies for the model of the
 
 At $\beta = 3$ the rate is 9 % above the exact rate at $\Delta = 0.25$, and 14 % at 1 and 1.5.
 
-Close to the crossover temperature the rate is too large by more. With wells at $x_0 = 1.8$, $\beta = 5$ and $\Delta = 10^{-4}$ it is 1.36 times the exact rate, at a margin of 1.6, and at $\beta = 5.5$ it is 1.01 times the exact rate. The [[file:any-coupling-command.org][page of the command]] has a table for other distances of the wells.
+Close to the crossover temperature the error is larger. With wells at $x_0 = 1.8$ and $\Delta = 10^{-4}$ the ratio is 0.83 at $\beta = 5$, with the distant surface, 1.10 at 5.25 and 1.01 at 5.5. The largest ratio that was found is 1.25. The [[file:any-coupling-command.org][page of the command]] has a table for other distances of the wells.
 
-At low temperature the rate is too small. The integral over the time between the flux operators is taken for a Gaussian, and the correlation function falls more slowly. At $\beta = 8$ and weak coupling the rate is 0.83 times the exact one for this reason, and no field of the result shows it. The [[file:any-coupling-command.org][page of the command]] has the rates down to $\beta = 12$.
+At low temperature the rate is too small. The integral over the time between the flux operators is taken for a Gaussian, and the correlation function falls more slowly. At $\beta = 8$ and weak coupling the rate is 0.83 times the exact one for this reason. =energy_ratio= falls below 2 to 3 where this begins. The [[file:any-coupling-command.org][page of the command]] has the rates down to $\beta = 12$.
 
 The two exact rates differ at strong coupling. =exact_two_channel_scattering_rate= has only the energies above the asymptotes. The coupling lowers the adiabatic surface behind the wells, and there are bound states below the asymptotes. =exact_two_channel_flux_side_rate= has them too. It is the plateau of the flux-side correlation function (Miller, Schwartz and Tromp, J. Chem. Phys. 79, 4889 (1983), doi:10.1063/1.445581) between hard walls. The energies below the asymptotes are 2 % of the exact rate at $\Delta = 3$, 10 % at 5 and 17 % at 6, and hardly any at $\beta = 3$. The result has the largest change over the plateau as =plateau_error=. This is 0.2 % at weak coupling, 0.7 % at $\Delta = 3$ and 2.3 % at 6, where the bound states tunnel back and forth.
 

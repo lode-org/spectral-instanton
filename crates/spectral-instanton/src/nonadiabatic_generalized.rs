@@ -64,6 +64,7 @@ mod limits;
 mod mat2;
 mod model;
 mod nested;
+mod predissociation;
 mod prefactor;
 mod propagator;
 mod reference_element;
@@ -92,6 +93,7 @@ pub use branch::{Branch, Flux};
 pub use flux_side::{exact_two_channel_flux_side_rate, ExactFluxSideOptions, ExactFluxSideRate};
 pub use limits::{eyring_tst_rate_zr, golden_rule_analytic_rate_zr, marcus_rate_zr};
 pub use model::{GeneralizedNaModel, ZarotiadisDoubleHarmonic};
+pub use predissociation::{exact_predissociation_rate, BoundCurve, Predissociation, RepulsiveCurve};
 pub use refusal::{GeneralizedNaRefusal, NoRate, Place, Refusal};
 pub use scattering::{
     exact_two_channel_scattering_rate, two_channel_cumulative_reaction_prob, ExactScatteringOptions,
@@ -122,9 +124,25 @@ pub const LARGEST_GAP: f64 = 0.01;
 /// path with two nuclear flux operators lies below the path at rest on the barrier. The
 /// expansion around a path that is closer also counts paths on the other side of the top.
 /// The number stands for the accuracy that is accepted: the rate of the reference model is
-/// 14 to 17 % too large at this depth, and up to 37 % with other distances of the wells at
-/// a temperature close to the crossover.
+/// 14 to 17 % too large at this depth. Close to the crossover it can be 45 % too large with
+/// other models, and the search takes another surface there, see [`NEAR_CROSSOVER`].
 pub const LEAST_DEPTH: f64 = 1.6;
+
+/// [`GeneralizedNaRate::action_margin`] below which the search takes a distant dividing
+/// surface, if one holds. Above it, the largest surplus that was found is 25 %.
+pub const NEAR_CROSSOVER: f64 = 1.8;
+
+/// Position of this distant surface, as a fraction of half the distance between the guesses
+/// for the two wells.
+pub const DISTANT_POSITION: f64 = 2.5;
+
+/// Largest relative change of the rate at the distant surface by the orders of the coupling
+/// above the second.
+pub const LARGEST_COUPLING_CHANGE: f64 = 0.2;
+
+/// [`LARGEST_GAP`] at the distant surface. The paths that are missing there have no flat
+/// maximum, and the rate misses only their share.
+pub const LARGEST_DISTANT_GAP: f64 = 0.03;
 
 /// Largest magnitude of [`GeneralizedNaRate::expansion_change`].
 pub const LARGEST_EXPANSION_CHANGE: f64 = 0.2;
@@ -276,6 +294,12 @@ pub struct GeneralizedNaRate {
     /// the rate is from paths without such a minimum nearby. This happens close to the
     /// crossover and at very low temperature.
     pub expansion_change: Option<f64>,
+    /// Energy of the path with the largest part of the rate above the minimum of the reactant
+    /// potential, in units of the zero-point energy of a harmonic well with the curvature
+    /// there. It is `None` when this potential has no minimum near the guess.
+    ///
+    /// Below about 2, the integral over time makes the rate too small.
+    pub energy_ratio: Option<f64>,
     /// Largest [`BranchPath::residual`].
     pub residual: f64,
     /// Contributions at `x_alpha_star`.
@@ -310,6 +334,11 @@ pub struct GeneralizedNaRate {
 /// A position goes before all others when fewer of its branches are refused, and then when
 /// the pairs of flux operators without a maximum in `tau` are at most 1 % of the `c(0)` of
 /// the paths that change the state: a sum over fewer branches is no upper bound of the rate.
+///
+/// Close to the crossover, where [`GeneralizedNaRate::action_margin`] is less than
+/// [`NEAR_CROSSOVER`], an empty `xa_grid` also stands for a surface behind the wells. It has
+/// no nuclear flux, whose maximum in `tau` is flat there. The search takes it while the rate
+/// is of second order in the coupling.
 ///
 /// The position is searched on a mesh of `elems_per_panel` elements. The rate is that of
 /// a mesh with halved elements at this position. Both are refined until the two rates
@@ -359,13 +388,22 @@ pub fn lobatto_generalized_na_rate(
     let mut evaluations = 0;
     loop {
         let mesh = problem(elements);
-        let surface = Branches::new(&mesh, symmetry, &rules).best(&surfaces, opts.refine_xa)?;
+        let branches = Branches::new(&mesh, symmetry, &rules);
+        let mut surface = branches.best(&surfaces, opts.refine_xa)?;
+        if opts.xa_grid.is_empty() {
+            if let Some(distant) = branches.beyond_crossover(&surface) {
+                surface = distant;
+            }
+        }
         evaluations += mesh.evaluations();
         if opts.degree == 1 {
             return report(&mesh, &rules, surface, evaluations, None);
         }
         let halved = problem(2 * elements);
-        let finer = Branches::new(&halved, symmetry, &rules).at(surface.x_alpha);
+        let finer = Surface {
+            largest_gap: surface.largest_gap,
+            ..Branches::new(&halved, symmetry, &rules).at(surface.x_alpha)
+        };
         evaluations += halved.evaluations();
         let change = if mesh.coarse.get() || halved.coarse.get() {
             f64::INFINITY
@@ -412,6 +450,31 @@ pub fn rpi_generalized_na_rate(
     lobatto_generalized_na_rate(model, beta, delta, &opts)
 }
 
+/// See [`GeneralizedNaRate::energy_ratio`]. The path has no kinetic energy where it turns in
+/// the reactant well.
+fn energy_ratio(system: &Reduced, surface: &Surface) -> Option<f64> {
+    let scale = surface.ln_scale();
+    let part = |p: &Contribution| {
+        p.rate
+            .map_or(0.0, |rate| rate * (p.ln_weight - scale).exp())
+    };
+    let largest = surface
+        .paths
+        .iter()
+        .filter(|p| p.path.is_some())
+        .max_by(|a, b| part(a).total_cmp(&part(b)))?;
+    let turn = largest
+        .path
+        .iter()
+        .flatten()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let [reactant, product] = system.states(turn).map(|state| state[0]);
+    let energy = 0.5 * (reactant + product) - (0.5 * (reactant - product)).hypot(system.coupling);
+    let well = system.reactant_well()?;
+    Some(2.0 * (energy - well.value) / well.frequency)
+}
+
 /// Convert the best surface to the units of the model.
 fn report(
     problem: &Problem,
@@ -429,7 +492,7 @@ fn report(
         });
     }
     let share = surface.hopping_share(Contribution::is_unknown);
-    if share > LARGEST_GAP {
+    if share > surface.largest_gap {
         let mut branches: Vec<Branch> = Vec::new();
         for path in surface.paths.iter().filter(|p| p.is_unknown()) {
             // A branch has two paths when a projection holds one of them.
@@ -477,10 +540,6 @@ fn report(
             residual: p.residual,
         })
         .collect();
-    let relevant = |p: &&Contribution| {
-        surface.hopping_share(|other| other.branch.flux == p.branch.flux) > LARGEST_GAP
-    };
-    let depths = surface.paths.iter().filter(relevant).map(|p| p.depth);
     let residuals = surface.paths.iter().map(|p| p.residual);
     Ok(GeneralizedNaRate {
         rate_zr,
@@ -494,8 +553,9 @@ fn report(
         frac_ee,
         neglected_fraction: surface.share(|p| p.rate.is_err()),
         unknown_fraction: surface.hopping_share(|p| p.rate.is_err() && p.is_unknown()),
-        action_margin: depths.fold(f64::INFINITY, f64::min),
+        action_margin: surface.action_margin(),
         expansion_change,
+        energy_ratio: energy_ratio(system, &surface),
         residual: residuals.fold(0.0, f64::max),
         paths,
         refused: surface.refused,

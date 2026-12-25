@@ -4,7 +4,10 @@ use super::branch::{Branch, Flux, Symmetry};
 use super::nested::Rules;
 use super::reference_element::Element;
 use super::stationary::{Problem, Stationary};
-use super::{NoRate, Refusal, RefusedBranch, LARGEST_GAP, LEAST_DEPTH};
+use super::{
+    NoRate, Refusal, RefusedBranch, DISTANT_POSITION, LARGEST_COUPLING_CHANGE, LARGEST_DISTANT_GAP,
+    LARGEST_GAP, LEAST_DEPTH, NEAR_CROSSOVER,
+};
 use crate::error::SiError;
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 
@@ -25,6 +28,9 @@ pub const REFINEMENT_DEGREE: usize = 8;
 /// the smallest value that was computed. The polynomial does not describe the cost
 /// when it is larger, for example because a path ends between the nodes.
 const RESOLVED_MINIMUM: f64 = 1e-9;
+
+/// Factor from the coupling to one where the rate is of second order in it.
+const WEAKER: f64 = 1e-3;
 
 /// Contribution of one stationary path of a branch in reduced units.
 #[derive(Debug, Clone)]
@@ -66,9 +72,27 @@ pub(super) struct Surface {
     pub(super) x_alpha: f64,
     pub(super) paths: Vec<Contribution>,
     pub(super) refused: Vec<RefusedBranch>,
+    /// Largest share of paths with an unknown part of the rate.
+    pub(super) largest_gap: f64,
 }
 
 impl Surface {
+    /// `ln` of the rate, when all paths that matter have one.
+    fn ln_rate(&self) -> Option<f64> {
+        let rate = self.sum(|p| p.rate.unwrap_or(0.0));
+        let known = self.hopping_share(Contribution::is_unknown) <= self.largest_gap;
+        (known && rate > 0.0).then(|| self.ln_scale() + rate.ln())
+    }
+
+    /// Smallest [`Contribution::depth`] among the pairs of flux operators that matter.
+    pub(super) fn action_margin(&self) -> f64 {
+        let relevant = |p: &&Contribution| {
+            self.hopping_share(|other| other.branch.flux == p.branch.flux) > LARGEST_GAP
+        };
+        let depths = self.paths.iter().filter(relevant).map(|p| p.depth);
+        depths.fold(f64::INFINITY, f64::min)
+    }
+
     /// Largest exponent of the contributions.
     pub(super) fn ln_scale(&self) -> f64 {
         self.paths
@@ -205,6 +229,7 @@ impl<'a> Branches<'a> {
             x_alpha,
             paths: Vec::new(),
             refused: Vec::new(),
+            largest_gap: LARGEST_GAP,
         };
         let present = |flux: [Flux; 2]| !Branch::of_wells(flux).vanishes(x_alpha);
         let pairs = || {
@@ -365,6 +390,33 @@ impl<'a> Branches<'a> {
             out.push(next);
         }
         out
+    }
+
+    /// The surface to use in place of `near` close to the crossover.
+    ///
+    /// The action of a pair of nuclear flux operators has a flat maximum in `tau` there, and
+    /// its integral over time is too large. A distant surface has no such pair. It only
+    /// holds while the rate is of second order in the coupling. At a stronger one its
+    /// rate still does not depend on the position, but it is too small.
+    pub(super) fn beyond_crossover(&self, near: &Surface) -> Option<Surface> {
+        if near.action_margin() >= NEAR_CROSSOVER {
+            return None;
+        }
+        near.ln_rate()?;
+        let x_alpha = DISTANT_POSITION * 0.5 * self.problem.system.span();
+        let distant = Surface {
+            largest_gap: LARGEST_DISTANT_GAP,
+            ..self.at(x_alpha)
+        };
+        let mut weaker = self.problem.clone();
+        weaker.system.coupling *= WEAKER;
+        let second_order = Branches::new(&weaker, self.symmetry, self.rules).at(x_alpha);
+        let before = second_order.ln_rate()? - 2.0 * WEAKER.ln();
+        self.problem
+            .ring_evaluations
+            .set(weaker.ring_evaluations.get());
+        let change = (distant.ln_rate()? - before).exp_m1();
+        (change.abs() <= LARGEST_COUPLING_CHANGE).then_some(distant)
     }
 
     /// Surface with the smallest cost.

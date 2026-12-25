@@ -1,6 +1,7 @@
 //! Estimated change of the rate by what the expansion around the paths leaves out.
 
 use super::super::*;
+use super::predissociation::{hydride, KELVIN, WAVENUMBER};
 use super::BiasedHarmonic;
 
 /// Wells at `-x0` and `x0` with a frequency of 1, for `hbar = m = 1`.
@@ -67,79 +68,6 @@ fn flat(beta: f64) -> ZarotiadisDoubleHarmonic {
     ZarotiadisDoubleHarmonic {
         beta,
         ..ZarotiadisDoubleHarmonic::paper_default()
-    }
-}
-
-const BOHR: f64 = 0.529177210903;
-const WAVENUMBER: f64 = 1.0 / 219474.6313632;
-const KELVIN: f64 = 1.0 / 315775.02480407;
-
-/// The S-H stretch at the bound state and at the repulsive state that breaks the bond, in
-/// atomic units, with `x = 0` at the crossing.
-struct Hydride {
-    mass: f64,
-    crossing: f64,
-}
-
-impl Hydride {
-    fn new(isotope: f64) -> Self {
-        let mut own = Self {
-            mass: 31.9720707 * isotope / (31.9720707 + isotope) * 1822.888486,
-            crossing: 0.0,
-        };
-        let (mut low, mut high) = (3.1, 3.6);
-        for _ in 0..60 {
-            let middle = 0.5 * (low + high);
-            if own.v0_jet(middle).0 < own.v1_jet(middle).0 {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        own.crossing = 0.5 * (low + high);
-        own
-    }
-}
-
-impl GeneralizedNaModel for Hydride {
-    fn v0_jet(&self, x: f64) -> (f64, f64, f64) {
-        let (depth, a, b) = (8675.0 * WAVENUMBER, 2.90, -2.33);
-        let y = (x + self.crossing) * BOHR - 1.423;
-        let p = 1.0 + a * y + b * y * y;
-        let dp = a + 2.0 * b * y;
-        let e = depth * (-a * y).exp();
-        (
-            depth - p * e,
-            -(dp - a * p) * e * BOHR,
-            -(2.0 * b - 2.0 * a * dp + a * a * p) * e * BOHR * BOHR,
-        )
-    }
-
-    fn v1_jet(&self, x: f64) -> (f64, f64, f64) {
-        let y = (x + self.crossing) * BOHR - 1.68;
-        let e = 4626.17 * WAVENUMBER * (-3.26 * y + 0.13 * y * y).exp();
-        let g = -3.26 + 0.26 * y;
-        (
-            e - 564.0 * WAVENUMBER,
-            e * g * BOHR,
-            e * (g * g + 0.26) * BOHR * BOHR,
-        )
-    }
-
-    fn mass(&self) -> f64 {
-        self.mass
-    }
-
-    fn hbar(&self) -> f64 {
-        1.0
-    }
-
-    fn x_reactant_guess(&self) -> f64 {
-        1.423 / BOHR - self.crossing
-    }
-
-    fn x_product_guess(&self) -> f64 {
-        0.7
     }
 }
 
@@ -222,7 +150,7 @@ fn a_cold_flat_well_is_refused_by_name() {
 #[test]
 fn a_path_at_the_wrong_imaginary_time_is_refused() {
     let coupling = 5.0 * WAVENUMBER;
-    let hydrogen = Hydride::new(1.00782503);
+    let hydrogen = hydride(1.00782503);
     let opts = GeneralizedLobattoOptions::default();
     let beta = 1.0 / (150.0 * KELVIN);
     for found in [
@@ -243,7 +171,7 @@ fn a_path_at_the_wrong_imaginary_time_is_refused() {
         assert!((minimum - 0.60).abs() < 0.03, "{minimum}");
     }
 
-    let deuterium = Hydride::new(2.01410178);
+    let deuterium = hydride(2.01410178);
     for (model, kelvin) in [(&hydrogen, 200.0), (&deuterium, 150.0)] {
         let beta = 1.0 / (kelvin * KELVIN);
         let rate = lobatto_generalized_na_rate(model, beta, coupling, &opts).unwrap();

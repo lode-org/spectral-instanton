@@ -43,7 +43,7 @@ use rgmin::continuation::{
 };
 use rgsafemath_core::log_sum_exp_certified;
 
-use crate::bend::{beside, cosines_of, dot, gram, orthonormal, Ring, RIGID};
+use crate::bend::{beside, chirped_position, cosines_of, dot, gram, orthonormal, Ring, RIGID};
 use crate::cbe_ring::{Factor, Sector};
 use crate::chirp::ChirpMap;
 use crate::dual::Dual;
@@ -190,18 +190,9 @@ impl OrbitCosines {
     fn on<P: Pes>(&self, ring: &Ring<'_, P>) -> Result<Vec<f64>, SiError> {
         let mut out = Vec::with_capacity(ring.n * ring.d);
         for j in 0..ring.n {
-            let phi = self.map.forward(PI * (j as f64 + 0.5) / ring.n as f64)?;
-            let basis: Vec<f64> = (0..self.k_count)
-                .map(|k| self.map.basis(k, phi, 0))
-                .collect();
-            out.extend((0..ring.d).map(|a| {
-                let x: f64 = basis
-                    .iter()
-                    .enumerate()
-                    .map(|(k, b)| b * self.coeff[k * ring.d + a])
-                    .sum();
-                x * ring.root[a]
-            }));
+            let theta = PI * (j as f64 + 0.5) / ring.n as f64;
+            let x = chirped_position(&self.coeff, self.k_count, &self.map, theta, ring.d)?;
+            out.extend(x.iter().zip(&ring.root).map(|(x, r)| x * r));
         }
         Ok(out)
     }

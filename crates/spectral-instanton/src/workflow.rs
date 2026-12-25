@@ -2112,23 +2112,7 @@ mod tests {
     }
 
     fn rotation_rate(orbit: RotationOrbit) -> RotationRate {
-        let turned = (orbit == RotationOrbit::HalfPeriod).then(|| {
-            let masses = crate::coupled_masses();
-            let system = ColdSystem {
-                masses: &masses,
-                x_ts: &[0.0, 0.0],
-                e_ts: 0.0,
-                molecule: false,
-                periodic: false,
-            };
-            let beta = 1.0 / (KB_DEFAULT * 150.0);
-            let mut well = crate::CoupledWell::new(1.0);
-            let options = ColdOptions::default();
-            Box::new(
-                crate::cold_ln_kappa_with_options(&mut well, &system, beta, options)
-                    .expect("proton rate"),
-            )
-        });
+        let turned = (orbit == RotationOrbit::HalfPeriod).then(|| Box::new(any_cold_rate()));
         RotationRate {
             log_kappa: 5.0,
             bar: crate::RotationBar {

@@ -291,16 +291,27 @@ impl Straight {
 
     /// Cartesian coordinates at the angle `2 π τ / β`.
     fn at(&self, theta: f64, d: usize) -> Result<Vec<f64>, SiError> {
-        let phi = self.map.forward(theta)?;
-        let mut x = vec![0.0; d];
-        for (k, row) in self.coeff.chunks_exact(d).take(self.k_count).enumerate() {
-            let basis = self.map.basis(k, phi, 0);
-            for (x, c) in x.iter_mut().zip(row) {
-                *x += basis * c;
-            }
-        }
-        Ok(x)
+        chirped_position(&self.coeff, self.k_count, &self.map, theta, d)
     }
+}
+
+/// Position on an orbit of the cold solver at the angle `2 π τ / β`.
+pub(crate) fn chirped_position(
+    coeff: &[f64],
+    k_count: usize,
+    map: &ChirpMap,
+    theta: f64,
+    d: usize,
+) -> Result<Vec<f64>, SiError> {
+    let phi = map.forward(theta)?;
+    let mut x = vec![0.0; d];
+    for (k, row) in coeff.chunks_exact(d).take(k_count).enumerate() {
+        let basis = map.basis(k, phi, 0);
+        for (x, c) in x.iter_mut().zip(row) {
+            *x += basis * c;
+        }
+    }
+    Ok(x)
 }
 
 /// A ring that is even in imaginary time, stored as its `n` distinct beads at

@@ -1770,7 +1770,8 @@ pub struct TurningQuadrature {
 /// `s(ϑ) = ½(s_L + s_R) − ½(s_R − s_L) cos ϑ`, `ds = ½(s_R − s_L) sin ϑ dϑ`,
 /// which analytically cancels the `1/√(V − E) ∝ 1/sin ϑ` turning-point singularity
 /// and yields geometric (`O(e^{−2ρ M})`) midpoint-rule convergence for all moments
-/// at zero extra potential evaluations.
+/// at zero extra potential evaluations. The sums are those of
+/// [`rginstanton::desingularized_turning_quadrature`].
 pub fn desingularized_turning_quadrature(
     s_left: f64,
     s_right: f64,
@@ -1778,53 +1779,19 @@ pub fn desingularized_turning_quadrature(
     samples: usize,
     potential: impl Fn(f64) -> f64,
 ) -> Result<TurningQuadrature, SaddleError> {
-    if !(s_left.is_finite() && s_right.is_finite() && s_right > s_left && energy.is_finite()) {
-        return Err(SaddleError::Invalid(
-            "desingularized_turning_quadrature requires finite s_right > s_left and energy".into(),
-        ));
-    }
-    if samples < 4 {
-        return Err(SaddleError::Invalid(
-            "desingularized_turning_quadrature requires at least 4 quadrature nodes".into(),
-        ));
-    }
-    let mid = 0.5 * (s_left + s_right);
-    let half_span = 0.5 * (s_right - s_left);
-    let dtheta = std::f64::consts::PI / samples as f64;
-    let mut w_sum = 0.0;
-    let mut tau_sum = 0.0;
-    let mut i3_sum = 0.0;
-    let mut i5_sum = 0.0;
-    for j in 0..samples {
-        let theta = (j as f64 + 0.5) * dtheta;
-        let s = mid - half_span * theta.cos();
-        let ds_dtheta = half_span * theta.sin();
-        let v = potential(s);
-        if !v.is_finite() {
-            return Err(SaddleError::NonFinite("turning quadrature potential"));
-        }
-        let gap = v - energy;
-        if gap <= 0.0 {
-            return Err(SaddleError::Invalid(
-                "potential fell at or below E inside the open turning bracket".into(),
-            ));
-        }
-        let sigma2 = 2.0 * gap;
-        let sigma = sigma2.sqrt();
-        let ds = ds_dtheta * dtheta;
-        let w_j = sigma * ds;
-        let i3_j = w_j * sigma2;
-        w_sum += w_j;
-        tau_sum += ds / sigma;
-        i3_sum += i3_j;
-        i5_sum += i3_j * sigma2;
-    }
+    let quad =
+        rginstanton::desingularized_turning_quadrature(s_left, s_right, energy, samples, potential)
+            .map_err(|error| match error {
+                rginstanton::SaddleError::NonFinite(name) => SaddleError::NonFinite(name),
+                rginstanton::SaddleError::Invalid(reason) => SaddleError::Invalid(reason),
+                other => SaddleError::Invalid(other.to_string()),
+            })?;
     Ok(TurningQuadrature {
-        one_way_action: w_sum,
-        bounce_action: 2.0 * w_sum,
-        half_period: tau_sum,
-        moment_i3: i3_sum,
-        moment_i5: i5_sum,
+        one_way_action: quad.one_way_action,
+        bounce_action: quad.bounce_action,
+        half_period: quad.half_period,
+        moment_i3: quad.moment_i3,
+        moment_i5: quad.moment_i5,
     })
 }
 
@@ -2133,17 +2100,18 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
         (None, 0.0, w_1mom)
     };
 
-    let delta_sigma_dunham = if alpha_e > 1e-12 && anharmonic_weight > 0.0 {
-        let d_eff = (4.0 * b0 * b0 - std::f64::consts::PI * std::f64::consts::PI)
-            .max(0.0)
-            .sqrt();
-        let one_minus_exp = 1.0 - (-2.0 * alpha_e).exp();
-        if one_minus_exp > 0.0 {
-            let cosh_tail = 2.0 * (-d_eff).exp().ln_1p();
-            anharmonic_weight * (d_eff - 2.0 * b0 + cosh_tail - 2.0 * one_minus_exp.ln())
+    let delta_sigma_dunham = if alpha_e > 0.0 && anharmonic_weight > 0.0 {
+        let pi_sq = std::f64::consts::PI * std::f64::consts::PI;
+        let d_eff = (4.0 * b0 * b0 - pi_sq).max(0.0).sqrt();
+        // `d_eff − 2 b0`, from the difference of the squares.
+        let d_shift = if d_eff > 0.0 {
+            -pi_sq / (d_eff + 2.0 * b0)
         } else {
-            0.0
-        }
+            -2.0 * b0
+        };
+        let one_minus_exp = -expm1_certified(-2.0 * alpha_e);
+        let cosh_tail = 2.0 * (-d_eff).exp().ln_1p();
+        anharmonic_weight * (d_shift + cosh_tail - 2.0 * one_minus_exp.ln())
     } else {
         0.0
     };
@@ -2483,6 +2451,36 @@ mod tests {
             "Gaussian anharmonic_weight = {}",
             gf_g.anharmonic_weight
         );
+    }
+
+    #[test]
+    fn goswami_factor_keeps_the_dunham_shift_near_the_reactant_energy() {
+        // V(s) = cos² s with the closed W = 2√2 [E(k) − ε K(k)] and τ = √2 K(k)
+        // at k² = 1 − ε, and the shift from mpmath at 60 digits.
+        for (energy, action, half_period, shift) in [
+            (
+                1e-8,
+                2.828_426_967_816_076_5,
+                14.985_904_588_987_497,
+                22.492_669_376_023_44,
+            ),
+            (
+                1e-10,
+                2.828_427_122_851_254,
+                18.242_251_622_509_265,
+                30.872_712_022_204_844,
+            ),
+            (
+                1e-14,
+                2.828_427_124_745_935_4,
+                24.754_945_756_149_21,
+                48.137_672_534_088_38,
+            ),
+        ] {
+            let input = GoswamiInput::new(energy, 1.0, 0.0, action, half_period, 1.0);
+            let got = goswami_factor(&input).unwrap().delta_sigma_dunham;
+            assert!((got - shift).abs() < 3e-14, "{energy:e}: {got} vs {shift}");
+        }
     }
 
     #[test]

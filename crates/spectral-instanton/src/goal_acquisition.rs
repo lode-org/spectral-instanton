@@ -33,10 +33,15 @@
 
 use crate::error::SiError;
 use crate::linalg;
+use crate::outward::{add_up, div_up, mul_down, mul_up, neg_ln_one_minus_up, sub_down};
 
 /// Signed indefinite log-determinant remainder certificate after linear trace:
 /// `|ln|det(I + H⁻¹ Δ)| − tr(H⁻¹ Δ)| ≤ ‖H⁻¹ Δ‖_F² [−ln(1 − r) − r] / r²`
 /// for `r = ‖H⁻¹ Δ‖_2 < 1`.
+///
+/// `frobenius_sq` and `certified_remainder_bound` are rounded upward from the
+/// computed `H⁻¹ Δ` and the stored `spectral_radius_r`. The rounding of the
+/// solve and of the eigenvalue behind those two is not in the bound.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SignedLogDetRemainder {
     pub spectral_radius_r: f64,
@@ -45,6 +50,20 @@ pub struct SignedLogDetRemainder {
     pub exact_log_abs_det: f64,
     pub actual_remainder: f64,
     pub certified_remainder_bound: f64,
+}
+
+/// `[−ln(1 − r) − r] / r²` at or above the exact value, for `0 ≤ r < 1`.
+///
+/// The closed form loses `1/r` of its relative precision to cancellation.
+/// Below `1e-6` the first terms of `Σ_{k≥2} r^{k−2}/k` are closer; its terms
+/// from `k = 4` on are at most the geometric sum `r² / (4 (1 − r))`.
+fn remainder_factor_up(r: f64) -> f64 {
+    if r < 1e-6 {
+        let tail = div_up(mul_up(r, r), mul_down(4.0, sub_down(1.0, r)));
+        add_up(0.5, add_up(div_up(r, 3.0), tail))
+    } else {
+        div_up(add_up(neg_ln_one_minus_up(r), -r), mul_down(r, r))
+    }
 }
 
 pub fn signed_logdet_remainder_certificate(
@@ -59,7 +78,7 @@ pub fn signed_logdet_remainder_certificate(
     }
     // M = H⁻¹ Δ via dense multi-column solve.
     let m_mat = linalg::solve_columns(h_mat, n, delta_mat, n)?;
-    let frob_sq: f64 = m_mat.iter().map(|&v| v * v).sum();
+    let frob_sq = m_mat.iter().fold(0.0, |sum, &v| add_up(sum, mul_up(v, v)));
     let linear_trace: f64 = (0..n).map(|i| m_mat[i * n + i]).sum();
 
     // Spectral norm ‖M‖_2 = √λ_max(Mᵀ M).
@@ -83,12 +102,7 @@ pub fn signed_logdet_remainder_certificate(
             "signed logdet certificate requires spectral norm ||H^-1 Delta||_2 < 1",
         ));
     }
-    let factor = if r < 1e-6 {
-        0.5 + r / 3.0 + r * r / 4.0
-    } else {
-        (-(1.0 - r).ln() - r) / (r * r)
-    };
-    let bound = frob_sq * factor;
+    let bound = mul_up(frob_sq, remainder_factor_up(r));
 
     // Exact ln|det(I + M)| = ln|det(H + Δ)| − ln|det H| (both symmetric).
     let h_plus: Vec<f64> = h_mat.iter().zip(delta_mat).map(|(a, b)| a + b).collect();
@@ -448,6 +462,7 @@ pub fn select_rate_directed_nodes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outward::div_down;
 
     /// `phi phi^T` for deterministic pseudo-random features.
     fn feature_covariance(order: usize, rank: usize) -> Vec<f64> {
@@ -565,6 +580,31 @@ mod tests {
             cert.actual_remainder,
             cert.certified_remainder_bound
         );
+    }
+
+    /// For `H = [1]` and `Δ = [r]` the bound is `−ln(1 − r) − r` itself. The
+    /// reference is the partial sum of `Σ_{k≥2} r^k/k` rounded downward, so it
+    /// is below the exact value.
+    #[test]
+    fn scalar_remainder_bound_is_not_below_the_exact_remainder() {
+        for r in [
+            1e-9, 9.99e-7, 1e-6, 1.017e-6, 1.3e-6, 2e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1, 0.4,
+        ] {
+            let cert = signed_logdet_remainder_certificate(&[1.0], &[r], 1).unwrap();
+            assert_eq!(cert.spectral_radius_r, r);
+            let mut below = 0.0;
+            let mut power = r;
+            for k in 2..=60 {
+                power = mul_down(power, r);
+                below = sub_down(below, -div_down(power, f64::from(k)));
+            }
+            let bound = cert.certified_remainder_bound;
+            assert!(bound >= below, "r={r:e}: {bound:e} < {below:e}");
+            assert!(
+                bound <= below * (1.0 + 1e-9),
+                "r={r:e}: {bound:e} {below:e}"
+            );
+        }
     }
 
     #[test]

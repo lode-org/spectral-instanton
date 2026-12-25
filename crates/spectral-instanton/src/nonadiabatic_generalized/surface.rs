@@ -136,11 +136,12 @@ impl Surface {
     }
 
     /// Number of branches without a value, and whether the pairs of flux operators
-    /// without a maximum are a relevant part of `c(0)`.
+    /// without a clear maximum are a relevant part of `c(0)`.
     fn gaps(&self) -> (usize, bool) {
+        let unclear = |p: &Contribution| p.rate != Err(NoRate::Held) && p.is_unknown();
         (
             self.refused.iter().map(|r| r.multiplicity).sum(),
-            self.hopping_share(|p| p.rate == Err(NoRate::NoMaximum)) > LARGEST_GAP,
+            self.hopping_share(unclear) > LARGEST_GAP,
         )
     }
 

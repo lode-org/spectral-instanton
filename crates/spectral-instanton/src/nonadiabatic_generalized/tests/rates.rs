@@ -186,7 +186,8 @@ fn rate_approaches_the_born_oppenheimer_instanton() {
     assert!((strong - 1.0).abs() < 0.25, "{strong}");
 }
 
-/// A distant surface leaves only the electronic flux, which is the golden rule.
+/// A distant surface leaves only the electronic flux, which is the golden rule. The wells
+/// do not end at their minima, which would change the rate at the low temperature.
 #[test]
 fn a_distant_surface_gives_the_golden_rule() {
     for (beta, error) in [(6.0, 1e-5), (48.0, 1e-4)] {
@@ -194,7 +195,8 @@ fn a_distant_surface_gives_the_golden_rule() {
             beta,
             ..ZarotiadisDoubleHarmonic::paper_default()
         };
-        let found = rate(&model, 1e-4, &at(10.0));
+        let wells = BiasedHarmonic { bias: 0.0 };
+        let found = lobatto_generalized_na_rate(&wells, beta, 1e-4, &at(10.0)).unwrap();
         let expected = golden_rule_analytic_rate_zr(&model, 1e-4);
         assert_close(
             found.rate_zr / expected,
@@ -417,11 +419,14 @@ fn the_rate_is_the_sum_over_its_paths() {
 
 /// At high temperature and weak coupling, the sum over the paths also has a minimum near
 /// the crossing, where the rate is 2e5 times the exact one. At the larger coupling, the
-/// smallest sum lies where a pair has no maximum, and that sum is no upper bound.
+/// smallest sum lies where a pair has no maximum, and that sum is no upper bound. In the
+/// last case the pairs near the crossing have a maximum that is too close to the top of the
+/// barrier.
 #[test]
 fn the_best_surface_is_found_at_high_temperature() {
-    for (beta, delta) in [(3.0, 1e-4), (2.0, 0.25)] {
+    for (x0, beta, delta) in [(4.0, 3.0, 1e-4), (4.0, 2.0, 0.25), (5.0, 2.0, 0.25)] {
         let model = ZarotiadisDoubleHarmonic {
+            x0,
             beta,
             ..ZarotiadisDoubleHarmonic::paper_default()
         };
@@ -430,7 +435,7 @@ fn the_best_surface_is_found_at_high_temperature() {
         let exact = exact_two_channel_scattering_rate(&model, delta, &scattering).unwrap();
         assert!(
             (found.rate_zr / exact - 1.0).abs() < 0.1,
-            "beta = {beta}: {:e}, exact {exact:e}",
+            "x0 = {x0}, beta = {beta}: {:e}, exact {exact:e}",
             found.rate_zr
         );
         assert!(found.neglected_fraction < LARGEST_GAP);

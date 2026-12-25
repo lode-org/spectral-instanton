@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
-use crate::step_error::{ln_kappa_step_error, step_error_products, Orbit};
+use crate::step_error::{ln_kappa_step_error, saddle_step_error, step_error_products, Orbit};
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, cold_ln_kappa_with_orbit, BendRate, BendSettings, CbePes,
@@ -924,8 +924,8 @@ pub fn execute(
                 &mut pes,
                 &mut report,
                 |gate| engine_stats(gate, &stats),
-                |system, beta, orbit, calls, free| {
-                    engine_step_error(&stats, source, system, beta, orbit, calls, free).map(Some)
+                |system, beta, products, calls, free| {
+                    engine_step_error(&stats, source, system, beta, products, calls, free).map(Some)
                 },
             );
         }
@@ -1309,7 +1309,7 @@ fn run_generic_monitored<P: Pes>(
     step_error: impl FnMut(
         &ColdSystem<'_>,
         f64,
-        &Orbit,
+        Differenced<'_>,
         u64,
         Option<&FreeCoordinates>,
     ) -> Result<Option<f64>, SiError>,
@@ -1368,7 +1368,7 @@ fn run_rows<P: Pes>(
     mut step_error: impl FnMut(
         &ColdSystem<'_>,
         f64,
-        &Orbit,
+        Differenced<'_>,
         u64,
         Option<&FreeCoordinates>,
     ) -> Result<Option<f64>, SiError>,
@@ -1480,8 +1480,15 @@ fn run_rows<P: Pes>(
         let result = match (result, &orbit) {
             (Ok(row), Some(orbit)) if current.failure.is_none() => {
                 let calls = calls_between(&previous, &current);
-                let failure =
-                    step_error(&system, beta, orbit, calls, free).map(|error| products = error);
+                // The interpolated determinant takes whole Hessians where the
+                // surface makes them. The integrals below never do.
+                let differenced = if current.hessians > previous.hessians {
+                    Differenced::Saddle
+                } else {
+                    Differenced::Along(orbit)
+                };
+                let failure = step_error(&system, beta, differenced, calls, free)
+                    .map(|error| products = error);
                 current = monitor(pes);
                 failure.map(|()| row)
             }
@@ -1527,7 +1534,7 @@ fn run_rows<P: Pes>(
                 bend_failure = after.failure.clone();
                 let calls = calls_between(before, &after);
                 match (bend.bent_orbit.as_ref())
-                    .map(|orbit| step_error(&system, beta, orbit, calls, free))
+                    .map(|orbit| step_error(&system, beta, Differenced::Along(orbit), calls, free))
                 {
                     Some(Ok(error)) => products = error,
                     Some(Err(error)) => rate = Err(error),
@@ -1610,7 +1617,7 @@ fn run_rows<P: Pes>(
                 match turn.turned_orbit().map(|orbit| {
                     let orbit = orbit?;
                     turned_points = turning(Some(&orbit));
-                    step_error(&system, beta, &orbit, calls, free)
+                    step_error(&system, beta, Differenced::Along(&orbit), calls, free)
                 }) {
                     Some(Ok(error)) => {
                         products = error;
@@ -2719,6 +2726,9 @@ impl EngineSurface {
         for column in 0..d {
             unit[column] = 1.0;
             let product = self.engine_product(&positions, &unit)?;
+            if product.len() != d {
+                return Err(SiError::value("Hessian action length"));
+            }
             unit[column] = 0.0;
             for (row, value) in product.into_iter().enumerate() {
                 hessian[row * d + column] = value;
@@ -2853,14 +2863,23 @@ fn use_whole_hessians(gate: &mut EngineGate, handle: &EngineHandle) -> Result<()
 const STEP_ERROR_SHARE: f64 = 0.03;
 const STEP_ERROR_POINTS: std::ops::RangeInclusive<usize> = 3..=64;
 
+/// Where a rate took differenced products that `ln κ` depends on.
+#[derive(Clone, Copy)]
+enum Differenced<'a> {
+    /// At the saddle and in the determinant along this orbit.
+    Along(&'a Orbit),
+    /// At the saddle only. The determinant had whole Hessians.
+    Saddle,
+}
+
 /// Error of `ln κ` from the step of differenced products. Zero with exact
-/// products. `calls` is what the rate of `orbit` took.
+/// products. `calls` is what the rate took.
 fn engine_step_error(
     handle: &EngineHandle,
     source: HvpSource,
     system: &ColdSystem<'_>,
     beta: f64,
-    orbit: &Orbit,
+    products: Differenced<'_>,
     calls: u64,
     free: Option<&FreeCoordinates>,
 ) -> Result<f64, SiError> {
@@ -2872,12 +2891,7 @@ fn engine_step_error(
         HvpMethod::TwoCall => (2, 4),
         HvpMethod::Exact => return Ok(0.0),
     };
-    let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
-    let points = STEP_ERROR_POINTS
-        .rev()
-        .find(|points| step_error_products(system.masses.len(), *points) <= budget)
-        .unwrap_or(*STEP_ERROR_POINTS.start());
-    ln_kappa_step_error(system, beta, orbit, order, points, |x, v| {
+    let pair = |x: &[f64], v: &[f64]| {
         let mut engine = lock_engine(handle)?;
         let Some(free) = free else {
             return engine.step_pair(x, v, source.method, step);
@@ -2885,7 +2899,16 @@ fn engine_step_error(
         let (run, half) =
             engine.step_pair(&free.point(x), &free.direction(v), source.method, step)?;
         Ok((free.gradient(&run), free.gradient(&half)))
-    })
+    };
+    let Differenced::Along(orbit) = products else {
+        return saddle_step_error(system, beta, order, pair);
+    };
+    let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
+    let points = STEP_ERROR_POINTS
+        .rev()
+        .find(|points| step_error_products(system.masses.len(), *points) <= budget)
+        .unwrap_or(*STEP_ERROR_POINTS.start());
+    ln_kappa_step_error(system, beta, orbit, order, points, pair)
 }
 
 fn engine_stats(gate: &mut EngineGate, handle: &EngineHandle) -> SurfaceSnapshot {
@@ -3591,6 +3614,39 @@ mod tests {
         let (mut gate, handle) = surface_gate(quartic::surface(false), source);
         use_whole_hessians(&mut gate, &handle).expect("engine");
         assert!(gate.whole_hessian(&x).expect("no Hessian").is_none());
+    }
+
+    #[test]
+    fn whole_hessians_leave_only_the_saddle_to_the_step_error() {
+        let (_, handle) = surface_gate(
+            quartic::surface(true),
+            HvpSource::new(HvpMethod::FourCall, None).expect("source"),
+        );
+        let system = ColdSystem {
+            masses: &[1836.0; 3],
+            x_ts: &[1.0, -0.5, 1.0],
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let error = |method| {
+            let source = HvpSource::new(method, None).expect("source");
+            engine_step_error(
+                &handle,
+                source,
+                &system,
+                1000.0,
+                Differenced::Saddle,
+                1_000_000,
+                None,
+            )
+            .expect("step error")
+        };
+        // Six calls for each coordinate, however many the rate took.
+        assert!(error(HvpMethod::FourCall) < 1e-6);
+        assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
+        assert_eq!(error(HvpMethod::Exact), 0.0);
+        assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
     }
 
     #[test]

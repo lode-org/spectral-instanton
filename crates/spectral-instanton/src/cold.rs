@@ -3927,10 +3927,22 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         self.linear.mirror = Some(mirror);
         let outcome = self.correct_carrying(start, params, f64::INFINITY);
         self.linear.mirror = None;
-        Ok(match outcome? {
-            Outcome::Accepted(corrected) if corrected.residual_norm <= target => Some(corrected),
-            _ => None,
-        })
+        let Outcome::Accepted(mut corrected) = outcome? else {
+            return Ok(None);
+        };
+        let Local {
+            eval,
+            rq,
+            rq_lam,
+            rigid,
+            ..
+        } = &mut corrected.local;
+        *rq = self.scaled(&eval.residual, corrected.point.k_count);
+        *rq_lam = self.scaled(&eval.residual_log_beta, corrected.point.k_count);
+        corrected.residual_norm = inf_norm(rq)?;
+        project(rq, rigid);
+        project(rq_lam, rigid);
+        Ok((corrected.residual_norm <= target).then_some(corrected))
     }
 
     /// The reflection of coordinates about the saddle that maps `point` onto
@@ -10846,12 +10858,13 @@ fn finish<P: Pes>(pes: &mut P, params: FinishParams<'_, '_>) -> Result<ColdRate,
 /// as `e^{−ωβ/2}` with the rounding of blocks of order one. `expanded` writes
 /// the difference as a sum whose every term has that size
 /// ([`SectorOptions::fairgrieve_jepson`]). Two values that differ by more than
-/// their bars prove one bar wrong, and neither is returned.
+/// their bars prove one bar wrong, and neither is returned. The caller counts
+/// the products, because a refused form reports none.
 fn better_determinant(
     removed: Result<sector_det::SectorDet, SiError>,
     expanded: Result<sector_det::SectorDet, SiError>,
 ) -> Result<sector_det::SectorDet, SiError> {
-    let (removed, mut expanded) = match (removed, expanded) {
+    let (removed, expanded) = match (removed, expanded) {
         (removed, Err(_)) => return removed,
         (Err(_), expanded) => return expanded,
         (Ok(removed), Ok(expanded)) => (removed, expanded),
@@ -10863,14 +10876,11 @@ fn better_determinant(
             removed.bar, expanded.bar
         )));
     }
-    if expanded.bar >= removed.bar {
-        expanded = removed.clone();
-    }
-    expanded.products = removed
-        .products
-        .checked_add(expanded.products)
-        .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
-    Ok(expanded)
+    Ok(if expanded.bar < removed.bar {
+        expanded
+    } else {
+        removed
+    })
 }
 
 fn finish_with_hill<P: Pes>(
@@ -11445,11 +11455,24 @@ fn finish_with_hill<P: Pes>(
         Some((index_one_count, index_hvps, morse_hessian_cond, morse_kink_schur)) => {
             let det = match determinant {
                 ColdDeterminant::UniformStormer => {
+                    let mut counted = CountedPes {
+                        inner: pes,
+                        counter: CallCounter::default(),
+                    };
                     let mut ratio = |options| match &reflection {
                         Some(reflection) => sector_det::sector_ratio_with_verified_reflection(
-                            &problem, pes, tol, options, reflection,
+                            &problem,
+                            &mut counted,
+                            tol,
+                            options,
+                            reflection,
                         ),
-                        None => sector_det::sector_ratio_with_options(&problem, pes, tol, options),
+                        None => sector_det::sector_ratio_with_options(
+                            &problem,
+                            &mut counted,
+                            tol,
+                            options,
+                        ),
                     };
                     let removed = ratio(sector_options);
                     let limited = match &removed {
@@ -11458,7 +11481,9 @@ fn finish_with_hill<P: Pes>(
                     };
                     if limited && !sector_options.fairgrieve_jepson {
                         let expanded = ratio(sector_options.with_fairgrieve_jepson(true));
-                        better_determinant(removed, expanded)?
+                        let mut det = better_determinant(removed, expanded)?;
+                        det.products = counted.counter.hessian;
+                        det
                     } else {
                         removed?
                     }
@@ -27589,6 +27614,38 @@ pub(crate) mod tests {
         assert!(matches!(tilted, Err(SiError::Runtime(_))), "{tilted:?}");
     }
 
+    /// The cosine count is judged by the whole residual of the orbit. The part
+    /// outside the reflection's class, which the mirrored corrector leaves out
+    /// of its steps, is back in it.
+    #[test]
+    fn a_mirrored_orbit_keeps_its_whole_residual() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut pes = CoupledWell::new(1.0);
+        let x_ts = [0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let mut options = ColdOptions::default();
+        options.certify.strict = true;
+        let beta = beta_at_pre_codata(40.0);
+        let orbit = cold_orbit(&mut pes, &system, beta, options, ColdPreconditioner::Saddle)?;
+        let whole: Vec<f64> = orbit
+            .local
+            .eval
+            .residual
+            .iter()
+            .enumerate()
+            .map(|(at, value)| value / masses[at % 2].sqrt())
+            .collect();
+        assert_eq!(orbit.local.rq, whole);
+        Ok(())
+    }
+
     #[test]
     fn better_determinant_keeps_the_smaller_bar_and_refuses_a_contradiction() {
         let det = |raw: f64, bar: f64| sector_det::SectorDet {
@@ -27604,13 +27661,10 @@ pub(crate) mod tests {
         let refused = || Err(SiError::runtime("refused"));
         let kept = better_determinant(Ok(det(1.0, 1.0e-6)), Ok(det(1.0 + 5.0e-7, 1.0e-9)))
             .expect("the bars overlap");
-        assert_eq!(
-            (kept.raw, kept.bar, kept.products),
-            (1.0 + 5.0e-7, 1.0e-9, 6)
-        );
+        assert_eq!((kept.raw, kept.bar), (1.0 + 5.0e-7, 1.0e-9));
         let kept = better_determinant(Ok(det(1.0, 1.0e-9)), Ok(det(1.0, 1.0e-6)))
             .expect("the bars overlap");
-        assert_eq!((kept.bar, kept.products), (1.0e-9, 6));
+        assert_eq!(kept.bar, 1.0e-9);
         assert!(better_determinant(Ok(det(1.0, 1.0e-9)), Ok(det(1.1, 1.0e-9))).is_err());
         assert_eq!(
             better_determinant(refused(), Ok(det(2.0, 0.0)))

@@ -5097,14 +5097,11 @@ pub(crate) fn fj_grid_kink_schur(
     // Without rotations the order-one block enters `M_00` alone, and every
     // other entry of `M` is a sum of terms with one factor `E`. A frame error
     // reaches `σ` through that factor.
-    let growth = [
-        (&r_inv_f_d, &r_log_f_d, &r_inv_f_n, &r_log_f_n),
-        (&r_inv_b_d, &r_log_b_d, &r_inv_b_n, &r_log_b_n),
-    ]
-    .into_iter()
-    .map(|(r_d, log_d, r_n, log_n)| inverse_growth_size(r_d, log_d, r_n, log_n))
-    .fold(0.0, widened_nonnegative_sum);
-    let carried = outward_mul(E_FACTORS * propagated, growth);
+    let growth = widened_nonnegative_sum(
+        inverse_growth_size(&r_inv_f_d, &r_log_f_d, &r_inv_f_n, &r_log_f_n)?,
+        inverse_growth_size(&r_inv_b_d, &r_log_b_d, &r_inv_b_n, &r_log_b_n)?,
+    );
+    let carried = outward_mul(outward_mul(E_FACTORS, propagated), growth);
     let extra = widened_nonnegative_sum(border_error, inverse_error);
     let numerator_error = widened_nonnegative_sum(carried, extra)
         .min(widened_nonnegative_sum(propagated, border_error));
@@ -5123,21 +5120,25 @@ fn inverse_growth_size(
     log_d: &[f64],
     r_n: &[Vec<TwoFloat>],
     log_n: &[f64],
-) -> f64 {
-    let size = |frame: &[Vec<TwoFloat>], log: &[f64]| -> f64 {
-        frame
-            .iter()
-            .zip(log)
-            .map(|(row, scale)| {
-                let largest = row
-                    .iter()
-                    .map(|value| precise(*value).abs())
-                    .fold(0.0, f64::max);
-                largest * scale.exp()
-            })
-            .sum()
+) -> Result<f64, SiError> {
+    // The exponential is within one ulp, which is two roundings.
+    const SCALE_ROUNDINGS: usize = 2;
+    let widen = 1.0 + 2.0 * rounding_gamma(SCALE_ROUNDINGS)?;
+    let size = |frame: &[Vec<TwoFloat>], log: &[f64]| -> Result<f64, SiError> {
+        let mut total = 0.0;
+        for (row, scale) in frame.iter().zip(log) {
+            let mut largest = 0.0_f64;
+            for value in row {
+                largest = largest.max(twofloat_abs_upper(*value)?);
+            }
+            // An underflow must not make the bound zero.
+            let scale = scale.exp().max(f64::MIN_POSITIVE);
+            total = widened_nonnegative_sum(total, outward_mul(largest, scale));
+        }
+        Ok(outward_mul(total, widen))
     };
-    r_d.len() as f64 * size(r_d, log_d) * size(r_n, log_n)
+    let pair = outward_mul(size(r_d, log_d)?, size(r_n, log_n)?);
+    Ok(outward_mul(r_d.len() as f64, pair))
 }
 
 /// Running diagonal gaps of one Neville table.

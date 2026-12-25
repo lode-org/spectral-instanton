@@ -3743,6 +3743,45 @@ mod tests {
         assert_eq!(negative, 1);
     }
 
+    /// From 70 to 74 K the terminal jump of the strict continuation raises the
+    /// merit. It is retaken in shorter rungs and ends on the orbit of the
+    /// default route.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn h_ch4_72k_strict_rate_retakes_its_terminal_jump() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, x_ts, e_ts) = physical_cbe();
+        let masses = masses();
+        let beta = 1.0 / (KB_DEFAULT * spectral::pre_codata_kelvin(72.0));
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        let mut rate = |strict: bool| {
+            let mut options = crate::ColdOptions::default();
+            options.certify.strict = strict;
+            crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options).expect("cold rate")
+        };
+        let default = rate(false);
+        let strict = rate(true);
+        assert_eq!(strict.index_one_count, 1);
+        assert!(strict.rejected > 0, "no jump was retaken");
+        assert!(
+            (strict.log_kappa - default.log_kappa).abs() <= strict.bar + default.bar,
+            "strict {} bar {:.3e}, default {} bar {:.3e}",
+            strict.log_kappa,
+            strict.bar,
+            default.log_kappa,
+            default.bar
+        );
+    }
+
     #[test]
     fn leps_saddle_has_one_negative_curvature() {
         let (x_ts, energy) = leps_saddle();

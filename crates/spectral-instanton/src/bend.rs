@@ -10,8 +10,8 @@
 //! orbits, so neither orbit has a Gaussian neighbourhood.
 //!
 //! The Corchado 2009 (CBE) surface of H + CH4 splits at 57.52 K. That is a
-//! property of the surface: on a neural-network fit to UCCSD(T)-F12a/AVTZ
-//! energies the straight orbit stays stable down to at least 55 K.
+//! property of the surface and not of the reaction: CCSD(T) energies keep the
+//! straight orbit stable at 55 K.
 //!
 //! The pair is integrated instead. With `z` the amplitude of the pair and
 //! every other mode relaxed at fixed `z`,
@@ -1056,6 +1056,19 @@ pub fn bend_integrated_rate<P: Pes>(
     temperature: f64,
     settings: &BendSettings,
 ) -> Result<BendRate, SiError> {
+    integrated_rate_watched(pes, system, temperature, settings, |_| {})
+}
+
+/// [`bend_integrated_rate`] that calls `before_bent` once the integral is done
+/// and only the Gaussian rate of a bent orbit remains. Every later call of the
+/// surface belongs to that rate.
+pub(crate) fn integrated_rate_watched<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    temperature: f64,
+    settings: &BendSettings,
+    before_bent: impl FnOnce(&mut P),
+) -> Result<BendRate, SiError> {
     if !matches!(
         system_motion(system)?,
         spectral::ExternalMotion::Molecule { linear: false }
@@ -1200,6 +1213,7 @@ pub fn bend_integrated_rate<P: Pes>(
     let (gaussian, gaussian_orbit) = match (straight.rate, seed) {
         (Ok(rate), None) => (rate, GaussianOrbit::Straight),
         (Err(_), Some((coeff, k))) => {
+            before_bent(pes);
             let rate = cold_ln_kappa_from_uniform(
                 pes,
                 system,

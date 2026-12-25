@@ -1294,15 +1294,16 @@ fn quartic_coefficient<P: Pes>(
     x_ts: &[f64],
     mode: &[f64],
     pes: &mut P,
+    counter: &mut CallCounter,
 ) -> Result<Option<f64>, SiError> {
     if mode.is_empty() {
         return Err(SiError::value("the saddle quartic needs a non-empty mode"));
     }
-    // The seed jet is not charged to the orbit counter. The published CBE
-    // force certificates were measured without it, and counting it moves
-    // those certificates by one.
     let jet = match pes.directional(x_ts, mode) {
-        Ok(jet) => jet,
+        Ok(jet) => {
+            counter.add_products(1);
+            jet
+        }
         Err(SiError::NoDirectional) => return Ok(None),
         Err(err) => return Err(err),
     };
@@ -1413,6 +1414,7 @@ fn quartic_period_floor(beta_c: f64, c4: f64, rayleigh: f64, tol: f64) -> Result
 /// halving above the crossover is the last pull. A failed, malformed or
 /// non-finite jet and a floor past the largest finite period are refused.
 /// A surface with no positive quartic keeps this geometric schedule.
+#[allow(clippy::too_many_arguments)]
 fn instanton_seed_beta<P: Pes>(
     x_ts: &[f64],
     rayleigh: f64,
@@ -1420,6 +1422,7 @@ fn instanton_seed_beta<P: Pes>(
     masses: &[f64],
     beta: f64,
     pes: &mut P,
+    counter: &mut CallCounter,
     tol: f64,
 ) -> Result<f64, SiError> {
     let beta_c = crossover_beta(mode, masses, rayleigh)?;
@@ -1434,7 +1437,7 @@ fn instanton_seed_beta<P: Pes>(
             ));
         }
     }
-    let window = match quartic_coefficient(x_ts, mode, pes)? {
+    let window = match quartic_coefficient(x_ts, mode, pes, counter)? {
         Some(c4) => Some(quartic_period_floor(beta_c, c4, rayleigh, tol)?),
         None => None,
     };
@@ -1564,7 +1567,7 @@ fn find_instanton_any_index<P: Pes>(
             "beta is not below the crossover; the saddle is the only orbit",
         ));
     }
-    let seed_beta = instanton_seed_beta(x_ts, rayleigh, mode, masses, beta, pes, tol)?;
+    let seed_beta = instanton_seed_beta(x_ts, rayleigh, mode, masses, beta, pes, counter, tol)?;
     eprintln!("crossover beta {beta_c:.5e}; seed beta {seed_beta:.5e}; target beta {beta:.5e}");
     // A seed below the requested period only starts the continuation: its
     // determinant is never read, so a rate calculation carries it as a
@@ -2944,13 +2947,35 @@ mod surrogate_fallback_tests {
 mod crossover_tests {
     use super::{
         certify_returned_orbit, cosine_morse_index, crossover_beta, find_instanton,
-        find_instanton_continue, find_instanton_from, instanton_seed_beta, quartic_coefficient,
-        quartic_period_floor, unstable_curvature, HALVING, Instanton,
+        find_instanton_continue, find_instanton_from, quartic_period_floor, unstable_curvature,
+        HALVING, Instanton,
     };
+    use crate::counter::CallCounter;
     use crate::error::SiError;
     use crate::hill::action_tolerance;
     use crate::pes::{DirectionalProduct, Pes, PesDeriv};
     use crate::spectral::PI;
+
+    fn quartic_coefficient<P: Pes>(
+        x_ts: &[f64],
+        mode: &[f64],
+        pes: &mut P,
+    ) -> Result<Option<f64>, SiError> {
+        super::quartic_coefficient(x_ts, mode, pes, &mut CallCounter::default())
+    }
+
+    fn instanton_seed_beta<P: Pes>(
+        x_ts: &[f64],
+        rayleigh: f64,
+        mode: &[f64],
+        masses: &[f64],
+        beta: f64,
+        pes: &mut P,
+        tol: f64,
+    ) -> Result<f64, SiError> {
+        let counter = &mut CallCounter::default();
+        super::instanton_seed_beta(x_ts, rayleigh, mode, masses, beta, pes, counter, tol)
+    }
 
     struct CountingWell {
         inner: crate::doublewell::DoubleWell,
@@ -3088,9 +3113,8 @@ mod crossover_tests {
             }
         }
         assert_eq!(
-            pes.hessian_points,
-            counter.hessian + 1,
-            "the saddle quartic jet is the one product outside the orbit counter"
+            pes.hessian_points, counter.hessian,
+            "every product of the search is counted, the saddle quartic jet too"
         );
     }
 

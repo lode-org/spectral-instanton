@@ -4,7 +4,7 @@
 Read this page before relying on a number from this software. It lists what the checks do not cover and where a route is narrower than its name suggests.
 
 * What the stopping bar is
-=stopping_bar.total= combines an extrapolation step for the determinant, the tolerance allocated to the orbit, and nominal rounding terms. It is an estimate of how far the calculation was from converged when it stopped. It is not a rigorous enclosure of the error in =ln κ=.
+=stopping_bar.total= combines an estimate of what the finite time steps leave in the determinant (=stopping_bar.continuum_estimate=), the tolerance allocated to the orbit, and rounding terms. It is an estimate of how far the calculation was from converged when it stopped. It is not a rigorous enclosure of the error in =ln κ=.
 
 One part of it is a bound and not an estimate: the effect of the couplings between Fourier modes that the band elimination of the Hill matrix drops, and the rounding of that factorization and of the dense factorization used when the band is not kept. The dropped-coupling part is proved for the matrix of the sampled Hessians in exact arithmetic. It is evaluated on the computed inverse, so the bar divides it by one minus the relative rounding bound when that bound is below one. The derivation is the documentation of the core's =error= and the module documentation of the banded factorization.
 
@@ -12,7 +12,7 @@ The bars of the uniform rates (=uniform_ln_kappa=, =cbe_ln_kappa=, =spectral_kap
 
 It does not include:
 
-- finite-difference noise in a Hessian or a Hessian-vector product built from differences of gradients;
+- the error of a Hessian or a Hessian-vector product built from differences of gradients, both of the difference formula and of noise in the gradients. The choices for an rgpot engine are =hvp= and =hvp_step_bohr= in [[file:config.org][the configuration]];
 - the model error of a Gaussian-process surrogate;
 - the error of the semiclassical approximation itself.
 
@@ -25,6 +25,22 @@ A fluctuation determinant evaluated once, on one mesh of imaginary-time nodes, h
 - the nested-interpolation route of the H + CH4 code path when its interpolation test does not pass: it falls back to the full grid and reports an interpolation error of zero, which means "not estimated", not "exact".
 
 Treat such a value as uncertified. A change of a few tenths in =ln κ= between two meshes, or a change of sign of the determinant, means the mesh is not resolved.
+
+* The interpolated determinant is checked by an estimate
+With =determinant = "interpolated"= the Hessians of the determinant are interpolated between points of the orbit. =stopping_bar.interpolation= is the change of =ln κ= when the number of points was last doubled. This is an estimate and not a bound.
+
+- A change of the curvature that is narrower than the spacing of the points is not seen. A surface with a switching function or a seam on the path is an example. =determinant = "direct"= samples every time step.
+- The count of negative directions that gates the rate reads the interpolated Hessians too.
+- It was compared with the direct determinant on H + CH4 from 300 K to 60 K and on the =proton= model from 300 K to 50 K. The two values of =ln κ= differed by less than the bar, at most by =1e-5=. No other molecule and no bent orbit was compared.
+- =strictness = "certified"= refuses it.
+
+* The uniform route is checked by an estimate
+With =route = "uniform"= the bar holds the change of =ln κ= between nested grids, the interpolation of the Hessians and the effect of the orbit's residual. This is an estimate and not a bound.
+
+- It was compared with the chirped route on H + CH4 from 300 K to 60 K, on the =proton= model from 300 K to 75 K, and on a one-atom rgpot surface at 200 K and 100 K. The values of =ln κ= differed by less than either bar, at most by =8e-6=. No other molecule and no bent orbit was compared.
+- Each route refuses some temperatures that the other accepts. The uniform one refuses the =proton= model at 50 K, where its bar is =2e-2=, and the one-atom surface at 150 K, where the search for the orbit stops. The chirped one refuses the =proton= model at 200 K.
+- A free molecule through =rgpot= is refused, see [[file:config.org][the configuration]].
+- =strictness = "certified"= refuses it.
 
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
@@ -48,6 +64,12 @@ For =lobatto_golden_rule_surrogate_rate= the size of this error follows in close
 \]
 about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\beta\hbar\omega$. An error of 10 % in one mode of 1400 cm$^{-1}$ changes $\ln k$ by $-0.16$ at 300 K, and the changes of several modes add up. Neither the action nor the convergence of the path shows it, because both use true energies and gradients. =lobatto_golden_rule_path_rate= takes the prefactor from true Hessians and estimates its error.
 
+* What is not checked about a potlibc surface
+- potlibc publishes elements and not which atom of an element is which. The surface =ch52008=, for example, is for the atoms H C H H H H, and the first of them is the one that comes in. A geometry with two hydrogen atoms exchanged passes the check, and then usually has no stationary point there.
+- The published order is taken as true. A surface for which potlibc publishes a wrong order accepts the wrong geometry.
+- potlibc publishes no charge. =kind = "potlibc"= takes the H_{3}^{+} surfaces to have the charge one and all others none.
+- A surface that is wrong but gives finite numbers that are not all zero is not noticed.
+
 * The golden-rule path rate
 - =lobatto_golden_rule_path_rate= estimates its error by the change of $\ln k$ between two orders of the interpolation. This is not a bound: a change of the curvature that is narrower than the distance of the sampled points is not seen, and neither is a fluctuation that it makes unstable. =PathCurvatureRate::levels= lists the orders and their rates.
 - =LobattoGoldenRate::error= is an estimate and not a bound. It interpolates the surfaces between the quadrature nodes of the path, so it does not see a change of the curvature that is narrower than the distance of these nodes. In a test the frequency of a mode across the path doubled within a fifth of the way from the hop to the turning point. With two elements of degree 8, $\ln k$ was off by $3 \times 10^{-5}$ beside an estimate of $8 \times 10^{-7}$. A second solve with other elements shows such a change.
@@ -64,7 +86,7 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - A Gaussian uncertainty in the cubic coefficient makes every moment of the polynomial infinite on the whole plane, so a posterior over the integral is meaningful on a bounded chart only.
 
 * The rate integrated over the bend
-- The split belongs to the surface and is not established for H + CH4 itself. It lies at 57.52 K on the Corchado 2009 (CBE) surface. Another surface does not show it down to 55 K. See [[file:method.org][the method page]].
+- The split at 57.52 K belongs to the Corchado 2009 (CBE) surface and not to H + CH4 itself: CCSD(T) energies keep the straight orbit stable at 55 K. Rates below the split are rates of the CBE surface. See [[file:method.org][the method page]].
 - The returned =ln_kappa= changes its formula at the split temperature and jumps there. The row's =formula= names it.
 - Only the bar part =gaussian= is a stopping bar. The parts =beads=, =radial=, =angular=, =cut= and =coordinate= are estimates from the change of one numerical setting.
 - Every mode other than the bend stays Gaussian. The =coordinate= part shows how far the result depends on the choice of the two bend coordinates, which an exact integral does not. It is not a bound on this approximation. In a model with a barrier and a two-dimensional bend of similar softness, the integrated =ln κ= was off by 0.1 to 0.2 between 150 and 50 K and by 0.3 at 40 K against the exact rate. Most of that is the error of the semiclassical barrier factor itself.
@@ -97,7 +119,11 @@ These limits hold for =rate= and =rate_sweep= of =generic-pes-rate= and for its 
 - =ward_rigid_basis=, =ward_complete_from_internal_hvps=, and =ward_hessian_from_pes= (=WardRigidBasis=, =WardHessian=, =FiniteDiffStencil=) reconstruct rigid Hessian columns from the gradient under exact rigid equivariance. Gradient noise or broken symmetry is amplified by $1/\sigma_{\min}(T)$ (=min_rigid_singular_value=) and appears in =rigid_skew= and =rigid_residual=. Pass =include_rotations = false= when rotational invariance does not hold.
 
 * Input handling
-- *Cell angles.* For a =.con= geometry only the box lengths are read. A cell with angles other than 90° is treated as orthorhombic, with no error.
+- *Periodic images in a short cell.* An rgpot engine that takes only the nearest image of each atom is wrong when two opposite faces of the cell are closer together than twice its cutoff. The classical potentials of rgpot did this up to 3.8.0; from 3.10.0 on they count every image. The engine interface does not tell the cutoff. The command therefore looks at every axis whose faces are less than 30 Angstrom apart: it doubles the cell along all of them at once and refuses the engine when the energy per cell or a force changes. The level is ten times the change under a shift by a lattice vector, and at least 1e-5 eV, 1e-5 eV/Angstrom and one part in a million of the energy. A message on standard error says when an engine is not checked: one that runs one calculation at a time (CPMD, CP2K), one whose call takes more than 10 s, one that takes a fixed number of atoms, and one that does not repeat the atoms, so that its energy changes when some of them move by a lattice vector. An engine that is right and whose energy depends on the cell, such as electronic structure with one k-point, needs =check_periodic_images = false= (see [[file:config.org][configuration]]). The check looks at the saddle point only.
+- *Cell angles.* The rgpot engine gets the full cell of a =.con= geometry. rgpot has no flag for an engine that takes rectangular cells only. When the cell is not rectangular, the command therefore moves the lattice vectors at the saddle point before the rate, and refuses an engine whose result follows the diagonal of the cell matrix and not the rest. The check looks at what the loaded engine does and not at its version. The TIP4P, SPC/E, TIP4P-Pt and EAM potentials of rgpot 3.8.0 are refused; rgpot 3.10.0 is the first release in which they read the full cell, and they are accepted from that release on. An engine that is exact in only part of the angles, or whose error shows only away from the saddle point, is not found this way.
+- *Open axes.* The rgpot engine interface carries the lattice vectors and no periodicity per axis. A =.con= file whose =pbc= metadata leaves an axis open is refused for an rgpot engine. The other surfaces do not read the cell.
+- *Translations of a periodic system.* The test of =system.periodic= compares the forces before and after one small common shift of the atoms. It accepts either value when the forces change by between one part in a million and one part in a hundred of what an internal motion of the same size does. A surface with noise, such as a plane-wave energy on a real-space grid, lands there, and so does a layer that is held very weakly.
+- *Fixed coordinates.* The rate does not use the fixed flags of a =.con= file: a coordinate that is marked as fixed moves like every other. =system.periodic = true= is refused for a file that has such a flag.
 - *Closure surfaces.* =CallbackPes= wraps a closure that returns energies, gradients and Hessians. The rate routes need a directional second derivative, which the wrapper does not provide, so they refuse it. Implement the =Pes= trait, including =directional= or =product=, for your own surface.
 - *Missing derivatives.* A surface that omits a requested gradient or Hessian is refused with an error. The H + CH4 adapter returns no dense Hessian; it provides Hessian-vector products.
 - *Research programs.* =spectral-instanton= is the command meant for users, and the only one with =--help= and full validation. The =si-*= programs in =crates/spectral-instanton/src/bin/= are the research drivers behind the measurements and the manuscript workflow, run with =cargo run --release --bin NAME= (some need =--features gpridge= or =--features con=; see =Cargo.toml=). They reject unknown flags, but several still stop with a panic message on a missing required flag or an unparsable value, and they do not all validate temperatures.

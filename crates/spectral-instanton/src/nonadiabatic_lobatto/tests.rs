@@ -14,6 +14,7 @@ use crate::pes::{CallbackPes, DirectionalProduct, PesDeriv};
 
 mod broken;
 mod error_bars;
+mod starts;
 
 /// Energy, gradient and row-major Hessian at one point.
 type PointValues = (f64, Vec<f64>, Vec<f64>);
@@ -1115,6 +1116,7 @@ fn the_radius_grows_with_a_hessian_that_is_not_exact() {
         tolerance: 1e-2,
         max_iterations: 200,
         min_split: 1e-4,
+        whole_steps: false,
         trace: None,
     };
     let path = find_stationary_path(&mut action, &mut z, None, &options).unwrap();

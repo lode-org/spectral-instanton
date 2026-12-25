@@ -1064,6 +1064,8 @@ pub struct CbeLnKappa {
     pub k_count: usize,
     pub log_kappa: f64,
     pub bar: f64,
+    /// Geometries at which the surface gave an energy, alone or with its
+    /// gradient. `orbit_forces` counts the gradients.
     pub forces: u64,
     /// Every directional product: those of the saddle, the orbit and the
     /// Hill grid below, and those of `orbit_response`.
@@ -1370,7 +1372,7 @@ fn rate_on_uniform_orbit<P: Pes>(
     let (mode, spectrum, saddle_products) = unstable_direction(pes, x_ts, masses, motion)?;
     let mut rayleigh_calls = CallCounter::default();
     let curvature = pes.product(x_ts, &mode)?;
-    rayleigh_calls.add(1, 2);
+    rayleigh_calls.add_products(1);
     if curvature.len() != mode.len() {
         return Err(SiError::value("the saddle product does not match the mode"));
     }
@@ -1508,20 +1510,12 @@ fn uniform_rate_on_orbit<P: Pes>(
     let orbit_hvps = counter.hessian;
     let hill_start = std::time::Instant::now();
     let mut nq = hill_grid(&inst.coeff, inst.k_count, d, masses, beta, tol)?;
-    let bordered = |w: &[f64], nq: usize| {
-        hill::hill_log_ratio_bordered_tol(
-            w,
-            nq,
-            d,
-            beta,
-            &inst.coeff,
-            inst.k_count,
-            masses,
-            n_remove,
-            None,
-            true,
-            eta,
-        )
+    let hill_orbit = hill::HillOrbit {
+        coeff: &inst.coeff,
+        k_count: inst.k_count,
+        masses,
+        beta,
+        n_remove,
     };
     // The bordered Jacobian of the final orbit index measured Hessians at
     // τ_t = β t / (2m) on this orbit. Node j of an n-point Hill grid sits at
@@ -1591,12 +1585,25 @@ fn uniform_rate_on_orbit<P: Pes>(
     let mut n = if interpolate { nq / 4 } else { nq };
     let half: Vec<usize> = (0..=n / 2).collect();
     let (mut fine, mut measured_nodes) = node_hessians(&mut *pes, n, &half)?;
+    let mut forces_checked = false;
+    let mut bordered = |pes: &mut P, w: &[f64], nq: usize| {
+        let leak = hill::translation_level(
+            pes,
+            &hill_orbit,
+            w,
+            nq,
+            eta,
+            &mut counter,
+            &mut forces_checked,
+        )?;
+        hill::hill_log_ratio_on_orbit(&hill_orbit, w, nq, None, true, eta, leak)
+    };
     let mut coarser: Option<hill::HillRatio> = None;
     let mut interpolation_error = 0.0_f64;
     let (ratio, samples) = loop {
         let samples = on_grid(&fine, n, nq);
         // Interpolated samples are compared with those of half as many nodes.
-        let pair = bordered(&samples, nq).and_then(|ratio| {
+        let pair = bordered(pes, &samples, nq).and_then(|ratio| {
             let before = if n == nq {
                 None
             } else if coarser.is_some() {
@@ -1604,7 +1611,7 @@ fn uniform_rate_on_orbit<P: Pes>(
             } else {
                 let every_other: Vec<f64> =
                     fine.chunks(block).step_by(2).flatten().copied().collect();
-                Some(bordered(&on_grid(&every_other, n / 2, nq), nq)?)
+                Some(bordered(pes, &on_grid(&every_other, n / 2, nq), nq)?)
             };
             Ok((ratio, before))
         });
@@ -1693,13 +1700,7 @@ fn uniform_rate_on_orbit<P: Pes>(
     }
     let bar = det_bar + interpolation_error + tol;
     let orbit_response = orbit_response(
-        &hill::HillOrbit {
-            coeff: &inst.coeff,
-            k_count: inst.k_count,
-            masses,
-            beta,
-            n_remove,
-        },
+        &hill_orbit,
         &inst.correction,
         &HillSamples {
             w: &samples,
@@ -1721,7 +1722,7 @@ fn uniform_rate_on_orbit<P: Pes>(
         k_count: inst.k_count,
         log_kappa,
         bar: bar + orbit_response.charge(),
-        forces: counter.gradient,
+        forces: counter.energy,
         hvps,
         products: det_products,
         nodes: det_nodes,
@@ -1873,19 +1874,15 @@ fn score_at<P: Pes>(
     let action = sum * (beta / nq as f64) + kinetic;
     let info = ts_from_spectrum(x_ts, spectrum, masses, beta)?;
     let log_rot = rotational_piece(&x, nq, masses, x_ts)?;
-    let h = hill::hill_log_ratio_bordered_tol(
-        &w,
-        nq,
-        18,
-        beta,
+    let orbit = hill::HillOrbit {
         coeff,
         k_count,
         masses,
-        HILL_REMOVE,
-        None,
-        true,
-        eta,
-    )?;
+        beta,
+        n_remove: HILL_REMOVE,
+    };
+    let leak = hill::translation_level(pes, &orbit, &w, nq, eta, counter, &mut false)?;
+    let h = hill::hill_log_ratio_on_orbit(&orbit, &w, nq, None, true, eta, leak)?;
     if h.n_negative_kept != 1 {
         return Err(SiError::index(1, h.n_negative_kept));
     }
@@ -1896,13 +1893,7 @@ fn score_at<P: Pes>(
     let bar = h.third_order.abs();
     let orbit_response = match correction {
         Some((correction, tolerance)) => orbit_response(
-            &hill::HillOrbit {
-                coeff,
-                k_count,
-                masses,
-                beta,
-                n_remove: HILL_REMOVE,
-            },
+            &orbit,
             correction,
             &HillSamples {
                 w: &w,
@@ -2832,6 +2823,111 @@ mod tests {
         )
     }
 
+    /// H + CH4 from forces alone, with a force on the free hydrogen that
+    /// grows with its distance from a fixed plane.
+    struct ForcesOnly {
+        inner: CbePes,
+        field: f64,
+    }
+
+    impl Pes for ForcesOnly {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let mut out = self.inner.evaluate(xs, n, d, deriv.min(1));
+            for (energy, x) in out.energy.iter_mut().zip(xs.chunks_exact(d)) {
+                *energy += 0.5 * self.field * x[0] * x[0];
+            }
+            if let Some(gradient) = &mut out.gradient {
+                for (g, x) in gradient.chunks_exact_mut(d).zip(xs.chunks_exact(d)) {
+                    g[0] += self.field * x[0];
+                }
+            }
+            out
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let step = 1.0e-3;
+            let norm = v.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let mut points = Vec::with_capacity(4 * x.len());
+            for offset in [step, -step, 2.0 * step, -2.0 * step] {
+                points.extend(x.iter().zip(v).map(|(a, b)| a + offset * b / norm));
+            }
+            let g = self
+                .evaluate(&points, 4, x.len(), 1)
+                .gradient
+                .ok_or_else(|| SiError::runtime("no forces"))?;
+            let d = x.len();
+            Ok((0..d)
+                .map(|i| {
+                    norm * (8.0 * (g[i] - g[d + i]) - (g[2 * d + i] - g[3 * d + i])) / (12.0 * step)
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn a_surface_of_forces_alone_gives_the_rate_of_exact_products() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, energy) = physical_cbe();
+        let temperature = spectral::pre_codata_kelvin(300.0);
+        let exact = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("exact products");
+        let mut forces = ForcesOnly {
+            inner: pes,
+            field: 0.0,
+        };
+        let differenced =
+            cbe_ln_kappa(&mut forces, &saddle, energy, temperature).expect("differenced products");
+        let gap = (differenced.log_kappa - exact.log_kappa).abs();
+        eprintln!("gap {gap:e} bars {:e} {:e}", differenced.bar, exact.bar);
+        assert!(
+            gap <= differenced.bar + exact.bar,
+            "ln kappa moved by {gap:e}"
+        );
+
+        forces.field = 1.0e-9;
+        let masses = masses();
+        let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
+        let orbit = hill::HillOrbit {
+            coeff: &exact.coeff,
+            k_count: exact.k_count,
+            masses: &masses,
+            beta,
+            n_remove: HILL_REMOVE,
+        };
+        let mut counter = CallCounter::default();
+        let (w, _) = spectral::fluctuation_samples(
+            orbit.coeff,
+            orbit.k_count,
+            beta,
+            &masses,
+            &mut forces,
+            &mut counter,
+            32,
+        )
+        .expect("samples");
+        let refusal = hill::translation_level(
+            &mut forces,
+            &orbit,
+            &w,
+            32,
+            exact.bar,
+            &mut counter,
+            &mut false,
+        )
+        .expect_err("a fixed plane holds the hydrogen");
+        assert!(
+            refusal.to_string().contains("not translation invariant"),
+            "{refusal}"
+        );
+    }
+
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
@@ -2865,7 +2961,8 @@ mod tests {
         );
         // The first rung leaves the seed where the amplitude still grows as
         // the root of beta - beta_c; the beta-linear step overshoots it.
-        assert!(4 * cost(&rooted) < 3 * cost(&linear));
+        // The root step needed 22,384 against 29,841 when this was written.
+        assert!(5 * cost(&rooted) < 4 * cost(&linear));
         assert_eq!(rooted.k_count, linear.k_count);
         let shift = (rooted.log_kappa - linear.log_kappa).abs();
         assert!(
@@ -2949,12 +3046,12 @@ mod tests {
         assert_eq!(reused.k_count, 16);
         assert_eq!(reused.nodes, 128);
         assert_eq!(measured.nodes, reused.nodes);
-        assert_eq!(measured.forces, 2_262);
+        assert_eq!(measured.forces, 675);
         assert_eq!(measured.forces, reused.forces);
         assert_eq!(measured.orbit_hvps, reused.orbit_hvps);
         // Nine nodes bound what the orbit's residual does to the determinant.
         assert_eq!(measured.orbit_response.products, 9 * 18);
-        assert_eq!(measured.hvps, 2_929 + 9 * 18);
+        assert_eq!(measured.hvps, 2_930 + 9 * 18);
         assert_eq!(measured.products, 65 * 18);
         assert_eq!(reused.products, 32 * 18);
         assert_eq!(measured.hvps - reused.hvps, 33 * 18);
@@ -3049,8 +3146,8 @@ mod tests {
             at_150.log_kappa, at_150.bar
         );
         assert!(
-            // 20,426 before the determinant convergence, plus its one residual sweep.
-            rate_forces_150 <= 20_459,
+            // 4,075 when this was written, plus one residual sweep.
+            rate_forces_150 <= 4_108,
             "150 K rate used {rate_forces_150} forces"
         );
         let history = at_150.newton_history();

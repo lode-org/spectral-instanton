@@ -928,12 +928,14 @@ pub fn rotation_integrated_rate<P: Pes>(
         &orbit,
         gaussian,
         ColdOptions::default(),
+        |_| {},
     )
 }
 
 /// [`rotation_integrated_rate`] about an orbit that is already solved.
 /// `gaussian` is its rate and bar, and `None` when its Morse index is not
 /// one. `options` are those of a solve for the orbit turned by half a period.
+/// `before_turned` is called before that solve, once the integral is done.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn integrate_over_rotation<P: Pes>(
     pes: &mut P,
@@ -944,6 +946,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
     orbit: &OrbitCosines,
     gaussian: Option<(f64, f64)>,
     options: ColdOptions<'_>,
+    before_turned: impl FnOnce(&mut P),
 ) -> Result<RotationRate, SiError> {
     if !matches!(
         crate::cold::system_motion(system)?,
@@ -1044,6 +1047,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
     let (gaussian, gaussian_bar, gaussian_orbit) = match (gaussian, turned) {
         (Some((value, bar)), _) => (value, bar, RotationOrbit::Saddle),
         (None, Some((coeff, k))) => {
+            before_turned(pes);
             let solved = crate::cold::cold_ln_kappa_from_uniform(
                 pes,
                 system,

@@ -53,6 +53,28 @@ fn rates_from_weak_to_strong_coupling() {
     }
 }
 
+/// Paths that never change the state have an amplitude without any factor of the coupling.
+/// With it, the rate was 100 times the exact one in the first well at a coupling of 1e-4.
+#[test]
+fn weak_coupling_leaves_no_paths_on_one_state_in_the_rate() {
+    for (x0, beta) in [(2.345, 6.0), (3.0, 5.0), (4.0, 3.0)] {
+        let model = ZarotiadisDoubleHarmonic {
+            x0,
+            beta,
+            ..ZarotiadisDoubleHarmonic::paper_default()
+        };
+        for delta in [1e-10, 1e-6, 1e-4, 1e-3, 1e-2] {
+            let found = rate(&model, delta, &GeneralizedLobattoOptions::default()).rate_zr;
+            let scattering = ExactScatteringOptions::default();
+            let exact = exact_two_channel_scattering_rate(&model, delta, &scattering).unwrap();
+            assert!(
+                (found / exact - 1.0).abs() < 0.2,
+                "x0 = {x0}, beta = {beta}, Delta = {delta:e}: {found:e}, exact {exact:e}"
+            );
+        }
+    }
+}
+
 /// The position of the surface depends on the coupling, and the error of the rate changes
 /// slowly with both.
 #[test]

@@ -160,8 +160,9 @@ pub struct HillRatio {
     pub coupling: f64,
     /// Error budget of the log-determinant, charged by its magnitude: the
     /// third-order diagram, the omitted terms of the tail, the bound on the
-    /// couplings the bordered core drops, and `rounding`. The sign is that of
-    /// the diagram.
+    /// couplings the bordered core drops, `rounding`, and the error of
+    /// differenced Hessian products on a translation. The sign is that of the
+    /// diagram.
     pub third_order: f64,
     /// Bound on the rounding error of the log-determinant of the section. The
     /// eigenvalue nearest zero sets it, so it grows as `exp(omega beta / 2)`
@@ -2430,10 +2431,12 @@ pub(crate) fn hill_log_ratio_with_index<const EXPECTED_INDEX: usize>(
 /// invariant under total translations. The three translations are then null
 /// vectors of every sampled Hessian, and the sums over the modes past the
 /// cutoff run in their orthogonal complement. The function refuses unequal
-/// masses within an atom. It also refuses when `||W t|| / ||W||` for one of
-/// the three translations is above the rounding level of a dot product of
+/// masses within an atom. It also refuses when `||W t|| / ||W||` over the
+/// three translations is above the rounding level of a dot product of
 /// length `d`: a pinned atom or an external field moves those channels, and
-/// dropping them would drop physical curvature. A curvature at zero would put
+/// dropping them would drop physical curvature. Samples formed from
+/// differences of forces are above that level too. The rates on an orbit
+/// settle those with the forces of the surface. A curvature at zero would put
 /// an infinite price on an omitted harmonic that couples to it. The retained
 /// section and its normalization keep all coordinates. A non-finite
 /// `log_ratio`, `raw` or `third_order` is refused.
@@ -2479,17 +2482,56 @@ pub fn hill_log_ratio_bordered_tol(
     coupling_tail: bool,
     eta: f64,
 ) -> Result<HillRatio, SiError> {
-    hill_log_ratio_tol_impl::<1>(
+    if masses.len() != d {
+        return Err(SiError::value("analytic phase mode dimensions"));
+    }
+    let orbit = HillOrbit {
+        coeff,
+        k_count,
+        masses,
+        beta,
+        n_remove,
+    };
+    let leak = translation_rounding(d);
+    hill_log_ratio_on_orbit(&orbit, w_samples, nq, modes, coupling_tail, eta, leak)
+}
+
+/// [`hill_log_ratio_bordered_tol`] that accepts `||W t|| / ||W||` up to
+/// `leak`, a level from [`translation_level`].
+///
+/// What a ratio above the rounding level can do to `ln kappa` is added to the
+/// error budget `third_order`.
+pub(crate) fn hill_log_ratio_on_orbit(
+    orbit: &HillOrbit<'_>,
+    w_samples: &[f64],
+    nq: usize,
+    modes: Option<usize>,
+    coupling_tail: bool,
+    eta: f64,
+    leak: f64,
+) -> Result<HillRatio, SiError> {
+    let d = orbit.masses.len();
+    let mut result = hill_log_ratio_tol_impl::<1>(
         w_samples,
         nq,
         d,
-        beta,
-        n_remove,
+        orbit.beta,
+        orbit.n_remove,
         modes,
         coupling_tail,
         eta,
-        Some((coeff, k_count, masses)),
-    )
+        Some((orbit, leak)),
+    )?;
+    let rounding = translation_rounding(d);
+    if orbit.n_remove > 1 && leak > rounding {
+        let (ratio, norm) = translation_leak(w_samples, nq, d, orbit.masses);
+        if ratio > rounding {
+            // `ln kappa` holds minus one half of the log-determinant.
+            let charge = 2.0 * translation_charge(ratio, norm, orbit.beta);
+            result.third_order += charge.copysign(result.third_order);
+        }
+    }
+    Ok(result)
 }
 
 /// [`hill_log_ratio_bordered`] with a rigid border: a border of the phase mode
@@ -2526,20 +2568,20 @@ pub fn hill_log_ratio_bordered_translation_tail(
     )
 }
 
-/// Refuse a Hessian that a translation moves by more than rounding.
+/// Largest `||W t|| / ||W||` that the rounding of a dot product of length `d`
+/// explains.
 ///
-/// `t` is the mass-weighted Cartesian translation, normalized. A
-/// translation-invariant surface has `W t = 0`. The computed product is then
-/// only the rounding of a dot product of length `d`, which Higham's Theorem
-/// 3.1 bounds by `gamma_d = d u / (1 - d u)` times `||W||`. A larger ratio
-/// means the translation is a physical direction, and stripping it from the
-/// tail would drop that curvature.
-fn refuse_translation_leak(
-    w_samples: &[f64],
-    nq: usize,
-    d: usize,
-    masses: &[f64],
-) -> Result<(), SiError> {
+/// `t` is a mass-weighted Cartesian translation, normalized. A translation
+/// invariant surface has `W t = 0`, and Higham's Theorem 3.1 bounds what is
+/// left of the computed product by `gamma_d = d u / (1 - d u)` times `||W||`.
+fn translation_rounding(d: usize) -> f64 {
+    let width = d as f64;
+    width * f64::EPSILON / (1.0 - width * f64::EPSILON)
+}
+
+/// `||W t|| / ||W||` over the three translations and all samples, and the
+/// root mean square of `||W||` over the samples.
+fn translation_leak(w_samples: &[f64], nq: usize, d: usize, masses: &[f64]) -> (f64, f64) {
     let atoms = d / 3;
     let total: f64 = masses.iter().step_by(3).sum();
     let mut w2 = 0.0;
@@ -2565,14 +2607,178 @@ fn refuse_translation_leak(
     } else {
         0.0
     };
-    let width = d as f64;
-    let gamma = width * f64::EPSILON / (1.0 - width * f64::EPSILON);
-    if !(ratio.is_finite() && ratio <= gamma) {
+    (ratio, (w2 / nq as f64).sqrt())
+}
+
+/// Bound on the change of `ln kappa` from curvatures on the three translations
+/// that give `||W t|| / ||W|| = ratio`.
+///
+/// The modes of a free coordinate with the small curvature `lambda` change
+/// `ln kappa` by `sum_{k >= 1} lambda / (2 pi k / beta)^2 = lambda beta^2 / 24`.
+/// The three curvatures add up to at most `sqrt(3)` times their norm.
+fn translation_charge(ratio: f64, norm: f64, beta: f64) -> f64 {
+    3.0_f64.sqrt() * ratio * norm * beta * beta / 24.0
+}
+
+/// Refuse a Hessian that a translation moves by more than `level`.
+///
+/// A larger ratio means the translation is a physical direction, and
+/// stripping it from the tail would drop that curvature.
+fn refuse_translation_leak(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    masses: &[f64],
+    level: f64,
+) -> Result<(), SiError> {
+    let (ratio, _) = translation_leak(w_samples, nq, d, masses);
+    if !(ratio.is_finite() && ratio <= level) {
         return Err(SiError::runtime(format!(
-            "the Hessian is not translation invariant: ||W t||/||W|| is {ratio:.6e}, above the rounding level {gamma:.6e}"
+            "the Hessian is not translation invariant: ||W t||/||W|| is {ratio:.6e}, above the level {level:.6e}"
         )));
     }
     Ok(())
+}
+
+/// Displacement in bohr of the whole molecule in
+/// [`refuse_forces_of_a_translation`]. It is short against the length over
+/// which an external field changes and long against the rounding of a
+/// coordinate.
+const TRANSLATION_SHIFT: f64 = 0.0625;
+
+/// Half-period points of the orbit where the forces are compared.
+const TRANSLATION_POINTS: usize = 9;
+
+/// Refuse a surface whose forces change when the whole molecule is displaced.
+///
+/// The forces are compared at both ends of a displacement along each axis. The
+/// odd part of the change is the curvature along the translation. The even
+/// part is zero for a molecule on its own, so its measured size is the error
+/// of the forces. `norm` is the size of the mass-weighted Hessian.
+fn refuse_forces_of_a_translation<P: crate::pes::Pes>(
+    pes: &mut P,
+    orbit: &HillOrbit<'_>,
+    norm: f64,
+    counter: &mut crate::counter::CallCounter,
+) -> Result<(), SiError> {
+    let HillOrbit {
+        coeff,
+        k_count,
+        masses,
+        beta,
+        ..
+    } = *orbit;
+    let d = masses.len();
+    let tau: Vec<f64> = (0..TRANSLATION_POINTS)
+        .map(|j| 0.5 * beta * j as f64 / (TRANSLATION_POINTS - 1) as f64)
+        .collect();
+    let path = crate::spectral::cosine_path(coeff, k_count, d, beta, &tau);
+    let mut moved = Vec::with_capacity(7 * path.len());
+    for x in path.chunks_exact(d) {
+        moved.extend_from_slice(x);
+        for axis in 0..3 {
+            for shift in [TRANSLATION_SHIFT, -TRANSLATION_SHIFT] {
+                moved.extend(x.iter().enumerate().map(|(i, value)| {
+                    if i % 3 == axis {
+                        value + shift
+                    } else {
+                        *value
+                    }
+                }));
+            }
+        }
+    }
+    let geometries = 7 * TRANSLATION_POINTS;
+    let gradient = pes
+        .try_evaluate(&moved, geometries, d, 1)?
+        .gradient
+        .filter(|g| g.len() == moved.len() && g.iter().all(|value| value.is_finite()))
+        .ok_or_else(|| {
+            SiError::runtime("the translation check needs the forces of the displaced molecule")
+        })?;
+    counter.add(geometries, 1);
+    let total: f64 = masses.iter().step_by(3).sum();
+    let mut odd2 = 0.0;
+    let mut even2 = 0.0;
+    let mut place2 = 0.0;
+    for (g, x) in gradient.chunks_exact(7 * d).zip(path.chunks_exact(d)) {
+        for axis in 0..3 {
+            for i in 0..d {
+                let plus = g[(1 + 2 * axis) * d + i];
+                let minus = g[(2 + 2 * axis) * d + i];
+                let odd = 0.5 * (plus - minus);
+                let even = 0.5 * (plus + minus) - g[i];
+                odd2 += odd * odd / masses[i];
+                even2 += even * even / masses[i];
+            }
+        }
+        for (value, mass) in x.iter().zip(masses) {
+            place2 += mass * (value.abs() + TRANSLATION_SHIFT).powi(2);
+        }
+    }
+    let scale = norm * TRANSLATION_SHIFT * (total * TRANSLATION_POINTS as f64).sqrt();
+    let felt = odd2.sqrt() / scale;
+    // A displaced coordinate is rounded once, along each of the three axes,
+    // and `||W||` carries that to the forces.
+    let place = rgsafemath_core::unit_roundoff() * norm * (3.0 * place2).sqrt();
+    let resolved = (even2.sqrt() + place) / scale;
+    if !(felt.is_finite() && felt <= resolved) {
+        return Err(SiError::runtime(format!(
+            "the Hessian is not translation invariant: the forces change along a translation by {felt:.6e} of the curvature, above their own error {resolved:.6e}"
+        )));
+    }
+    Ok(())
+}
+
+/// The `||W t|| / ||W||` that the samples `w_samples` of the surface `pes` may
+/// show, for [`hill_log_ratio_on_orbit`].
+///
+/// A ratio within [`translation_rounding`] needs no more than that. Products
+/// formed from differences of the forces exceed it on every surface, because
+/// the error of a difference is far above the rounding of a sum. The samples
+/// alone cannot tell that error from a surface that feels the translation, so
+/// a larger ratio is settled by [`refuse_forces_of_a_translation`]. That
+/// verdict belongs to the orbit, and `forces_checked` keeps it for the next
+/// grid. The level depends on the samples, so each grid needs its own.
+///
+/// When the forces do not change, all of `W t` is the error of the products.
+/// It is accepted while [`translation_charge`] stays within `eta`.
+pub(crate) fn translation_level<P: crate::pes::Pes>(
+    pes: &mut P,
+    orbit: &HillOrbit<'_>,
+    w_samples: &[f64],
+    nq: usize,
+    eta: f64,
+    counter: &mut crate::counter::CallCounter,
+    forces_checked: &mut bool,
+) -> Result<f64, SiError> {
+    let HillOrbit {
+        masses,
+        beta,
+        n_remove,
+        ..
+    } = *orbit;
+    let d = masses.len();
+    let rounding = translation_rounding(d);
+    if n_remove <= 1 || d < 6 || d % 3 != 0 || nq == 0 || w_samples.len() != nq * d * d {
+        return Ok(rounding);
+    }
+    let (ratio, norm) = translation_leak(w_samples, nq, d, masses);
+    // The refusal of a ratio that is not finite belongs to the determinant.
+    if !ratio.is_finite() || ratio <= rounding {
+        return Ok(rounding);
+    }
+    if !*forces_checked {
+        refuse_forces_of_a_translation(pes, orbit, norm, counter)?;
+        *forces_checked = true;
+    }
+    let harmless = eta / translation_charge(1.0, norm, beta);
+    if !(harmless.is_finite() && ratio <= harmless) {
+        return Err(SiError::runtime(format!(
+            "the Hessian products are not accurate enough: ||W t||/||W|| is {ratio:.6e} where the forces do not change, and the tolerance allows {harmless:.6e}"
+        )));
+    }
+    Ok(harmless)
 }
 
 /// Householder on atom indices, tensored with the three Cartesian axes.
@@ -2914,17 +3120,15 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     modes: Option<usize>,
     coupling_tail: bool,
     eta: f64,
-    phase: Option<(&[f64], usize, &[f64])>,
+    border: Option<(&HillOrbit<'_>, f64)>,
 ) -> Result<HillRatio, SiError> {
+    let phase = border.map(|(orbit, _)| (orbit.coeff, orbit.k_count, orbit.masses));
     let hat = fft_axis0(w_samples, nq, d)?;
-    if phase.is_some_and(|(_, _, masses)| masses.len() != d) {
-        return Err(SiError::value("analytic phase mode dimensions"));
-    }
-    let reduced_hat = match phase {
-        Some((_, _, masses)) if n_remove > 1 => {
+    let reduced_hat = match border {
+        Some((orbit, leak)) if n_remove > 1 => {
             let _ = hill_border_motion(d, n_remove)?;
-            let reduced = translation_free_harmonics(&hat, masses, d, nq)?;
-            refuse_translation_leak(w_samples, nq, d, masses)?;
+            let reduced = translation_free_harmonics(&hat, orbit.masses, d, nq)?;
+            refuse_translation_leak(w_samples, nq, d, orbit.masses, leak)?;
             Some(reduced)
         }
         _ => None,
@@ -5949,5 +6153,241 @@ mod coalescing_and_translation_tail_tests {
             &w_base, &w_huge, nq, d, beta, &coeff, k_count, &masses, 7, 8
         )
         .is_err());
+    }
+
+    /// Three atoms joined by springs. `field` couples the first atom to a
+    /// fixed point. With a `step`, products are differences of the forces.
+    struct Springs {
+        field: f64,
+        step: Option<f64>,
+    }
+
+    impl Springs {
+        const PAIRS: [(usize, usize, f64, f64); 3] =
+            [(0, 1, 1.4, 1.3), (0, 2, 2.1, 1.2), (1, 2, 0.8, 2.3)];
+
+        fn forces(&self, x: &[f64]) -> (f64, Vec<f64>) {
+            let mut energy = 0.5 * self.field * x[0] * x[0];
+            let mut gradient = vec![0.0; 9];
+            gradient[0] = self.field * x[0];
+            for (a, b, stiffness, length) in Self::PAIRS {
+                let r: Vec<f64> = (0..3).map(|c| x[3 * a + c] - x[3 * b + c]).collect();
+                let distance = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let stretch = distance - length;
+                energy += 0.5 * stiffness * stretch * stretch;
+                for c in 0..3 {
+                    let pull = stiffness * stretch * r[c] / distance;
+                    gradient[3 * a + c] += pull;
+                    gradient[3 * b + c] -= pull;
+                }
+            }
+            (energy, gradient)
+        }
+    }
+
+    impl crate::pes::Pes for Springs {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            _n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            let rows: Vec<_> = xs.chunks_exact(n_dof).map(|x| self.forces(x)).collect();
+            crate::pes::PesDeriv {
+                energy: rows.iter().map(|row| row.0).collect(),
+                gradient: (deriv >= 1).then(|| rows.iter().flat_map(|row| row.1.clone()).collect()),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            if let Some(step) = self.step {
+                let at = |sign: f64| {
+                    let point: Vec<f64> =
+                        x.iter().zip(v).map(|(a, b)| a + sign * step * b).collect();
+                    self.forces(&point).1
+                };
+                let (plus, minus) = (at(1.0), at(-1.0));
+                return Ok(plus
+                    .iter()
+                    .zip(&minus)
+                    .map(|(p, m)| (p - m) / (2.0 * step))
+                    .collect());
+            }
+            let mut out = vec![0.0; 9];
+            out[0] = self.field * v[0];
+            for (a, b, stiffness, length) in Self::PAIRS {
+                let r: Vec<f64> = (0..3).map(|c| x[3 * a + c] - x[3 * b + c]).collect();
+                let u: Vec<f64> = (0..3).map(|c| v[3 * a + c] - v[3 * b + c]).collect();
+                let distance = r.iter().map(|w| w * w).sum::<f64>().sqrt();
+                let along = r.iter().zip(&u).map(|(p, q)| p * q).sum::<f64>() / distance;
+                let bend = 1.0 - length / distance;
+                for c in 0..3 {
+                    let unit = r[c] / distance;
+                    let pull = stiffness * (along * unit + bend * (u[c] - along * unit));
+                    out[3 * a + c] += pull;
+                    out[3 * b + c] -= pull;
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// The level for `pes` on the fixture orbit, the measured ratio, and the
+    /// gradients that the check spent.
+    fn level_on_springs(mut pes: Springs) -> (Result<f64, SiError>, f64, u64) {
+        let nq = 32;
+        let (_, coeff, masses, k_count, beta) = triatomic_orbit_fixture(nq, 0.0);
+        let mut counter = crate::counter::CallCounter::default();
+        let (w, _) = crate::spectral::fluctuation_samples(
+            &coeff,
+            k_count,
+            beta,
+            &masses,
+            &mut pes,
+            &mut counter,
+            nq,
+        )
+        .expect("samples");
+        let orbit = HillOrbit {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            beta,
+            n_remove: 7,
+        };
+        let spent = counter.gradient;
+        let level = translation_level(&mut pes, &orbit, &w, nq, 1.0e-7, &mut counter, &mut false);
+        let (ratio, _) = translation_leak(&w, nq, 9, &masses);
+        (level, ratio, counter.gradient - spent)
+    }
+
+    #[test]
+    fn exact_products_keep_the_rounding_level_and_spend_no_forces() {
+        let (level, ratio, spent) = level_on_springs(Springs {
+            field: 0.0,
+            step: None,
+        });
+        assert_eq!(level.expect("exact products"), translation_rounding(9));
+        assert!(ratio <= translation_rounding(9), "{ratio:e}");
+        assert_eq!(spent, 0);
+    }
+
+    #[test]
+    fn differenced_products_of_a_free_molecule_are_accepted() {
+        for step in [1.0e-3, 1.0e-4, 1.0e-5] {
+            let (level, ratio, spent) = level_on_springs(Springs {
+                field: 0.0,
+                step: Some(step),
+            });
+            assert!(ratio > translation_rounding(9), "{step:e}: {ratio:e}");
+            assert!(
+                ratio <= level.expect("free molecule"),
+                "{step:e}: {ratio:e}"
+            );
+            assert_eq!(spent, 7 * TRANSLATION_POINTS as u64);
+        }
+    }
+
+    #[test]
+    fn each_grid_gets_its_own_level_and_the_forces_are_compared_once() {
+        let nq = 32;
+        let (_, coeff, masses, k_count, beta) = triatomic_orbit_fixture(nq, 0.0);
+        let orbit = HillOrbit {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            beta,
+            n_remove: 7,
+        };
+        let mut pes = Springs {
+            field: 0.0,
+            step: None,
+        };
+        let mut counter = crate::counter::CallCounter::default();
+        let mut samples = |pes: &mut Springs| {
+            let unused = &mut crate::counter::CallCounter::default();
+            crate::spectral::fluctuation_samples(&coeff, k_count, beta, &masses, pes, unused, nq)
+                .expect("samples")
+                .0
+        };
+        let exact = samples(&mut pes);
+        pes.step = Some(1.0e-4);
+        let differenced = samples(&mut pes);
+        let stiffer: Vec<f64> = differenced.iter().map(|value| 2.0 * value).collect();
+        let mut checked = false;
+        let mut level = |w: &[f64]| {
+            let level =
+                translation_level(&mut pes, &orbit, w, nq, 1.0e-7, &mut counter, &mut checked)
+                    .expect("free molecule");
+            (level, counter.gradient)
+        };
+        assert_eq!(level(&exact), (translation_rounding(9), 0));
+        let probe = 7 * TRANSLATION_POINTS as u64;
+        let (first, spent) = level(&differenced);
+        assert_eq!(spent, probe);
+        let (second, spent) = level(&stiffer);
+        assert_eq!(spent, probe);
+        assert!((2.0 * second - first).abs() <= 1.0e-12 * first);
+    }
+
+    #[test]
+    fn a_field_is_refused_however_the_products_are_formed() {
+        for field in [1.0, 1.0e-4, 1.0e-8, 1.0e-12] {
+            for step in [None, Some(1.0e-4)] {
+                let (level, ratio, _) = level_on_springs(Springs { field, step });
+                let refusal = level.expect_err("the forces feel the translation");
+                assert!(
+                    refusal.to_string().contains("not translation invariant"),
+                    "field {field:e} step {step:?} ratio {ratio:e}: {refusal}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn products_too_inaccurate_for_the_tolerance_are_refused() {
+        let (level, ratio, _) = level_on_springs(Springs {
+            field: 0.0,
+            step: Some(1.0e-12),
+        });
+        let refusal = level.expect_err("the difference is mostly rounding");
+        assert!(
+            refusal.to_string().contains("not accurate enough"),
+            "ratio {ratio:e}: {refusal}"
+        );
+    }
+
+    #[test]
+    fn the_error_of_differenced_products_enters_the_error_budget() {
+        let nq = 64;
+        let (clean, coeff, masses, k_count, beta) = triatomic_orbit_fixture(nq, 0.0);
+        let (noisy, _, _, _, _) = triatomic_orbit_fixture(nq, 1.0e-8);
+        let orbit = HillOrbit {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            beta,
+            n_remove: 7,
+        };
+        let solve = |w: &[f64], leak: f64| {
+            hill_log_ratio_on_orbit(&orbit, w, nq, Some(8), true, 1.0e-7, leak)
+        };
+        let exact = solve(&clean, translation_rounding(9)).expect("clean");
+        assert!(solve(&noisy, translation_rounding(9)).is_err());
+        let charged = solve(&noisy, 1.0e-6).expect("within the level");
+        let (ratio, norm) = translation_leak(&noisy, nq, 9, &masses);
+        let charge = 2.0 * translation_charge(ratio, norm, beta);
+        let growth = charged.third_order.abs() - exact.third_order.abs();
+        assert!(
+            (growth - charge).abs() <= 1.0e-3 * charge,
+            "{growth:e} against {charge:e}"
+        );
+        assert!(
+            2.0 * (charged.raw - exact.raw).abs() <= charge,
+            "ln kappa moved by {:e}, charged {charge:e}",
+            charged.raw - exact.raw
+        );
     }
 }

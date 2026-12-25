@@ -10,20 +10,42 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 |------------------+----------------------------------+----------------+-----------------------------------------------------------------------------|
 | =schema_version= | integer                          | =1=            | Must be =1=.                                                                |
 | =temperatures=   | array of numbers                 | required       | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
+| =determinant=    | ="direct"= or ="interpolated"=   | ="direct"=     | Where the Hessians of the fluctuation determinant come from. See below.     |
 | =strictness=     | ="production"= or ="certified"=  | ="production"= | ="certified"= tightens the orbit and determinant checks.                    |
 | =uniform=        | boolean                          | =true=         | Give the rate that holds through the crossover temperature. See below.      |
 | =kb_convention=  | ="codata2018"= or ="pre_codata"= | ="codata2018"= | Which Boltzmann constant turns a temperature into =β=. See below.           |
 | =[system]=       | table                            | required       | What is being computed.                                                     |
 | =[pes]=          | table                            | required       | The potential energy surface.                                               |
 | =[output]=       | table                            | none           | Default output format and path.                                             |
+| =bend_integral=  | boolean                          | see below      | Integrate the rate over a soft, doubly degenerate bend of the orbit.        |
 
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
 ** =uniform=
 With =true= the =rate= and =scan= commands print a second rate beside the plain one of the single orbit. It holds just below, at and above the crossover temperature, and the report says which of the two to use. A temperature at least 6 % in =β= below the crossover costs 32 more gradients and 32 more products. The =eckart= surface solves the orbit a second time instead. Every other temperature is read from four orbits below the crossover, which are solved once per run. On H + CH4 they took 3922 gradients and 30688 products. Set =uniform = false= to leave this out when a surface is expensive. The plain rate does not change.
 
+** =bend_integral=
+The default is =true= with =kind = "cbe"= and =false= with every other surface. It can be set to =true= with =cbe= and =rgpot=, for a free molecule whose straight orbit has a threefold axis. The integral takes some hundred thousand gradients and up to about two million Hessian-vector products per temperature, so set it to =false= when only the Gaussian rate is wanted. Where the straight orbit is unstable against the bend, as on the =cbe= surface below 57.52 K, a run with =false= refuses the row. [[file:method.org][The method page]] has the formula and [[file:output.org][the output page]] the fields.
+
 ** =kb_convention=
 ="codata2018"= uses =k_B = 3.1668115634556e-6= Hartree per kelvin. ="pre_codata"= uses =3.1668152e-6=, the constant behind the published proton and H + CH4 reference values. With ="pre_codata"= the orbit is solved at the =β= the older constant gives, and the row still reports the nominal temperature you wrote.
+
+** =determinant=
+="direct"= asks the surface for a Hessian-vector product at every time step of the determinant.
+
+="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until =ln κ= changes by at most =1e-5=. The orbit search is the same as with ="direct"=, and so are its surface calls.
+
+- *The accuracy check is an estimate, not a bound.* The change of =ln κ= at the last doubling is added to the bar and reported as =stopping_bar.interpolation=. A feature of the curvature that is narrower than the spacing of the points can escape it.
+- *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls.
+- *It can be slower when the surface is cheap.* The determinant is formed again for each set of points, and the search for the orbit is repeated from its stored answers. In the runs of the table this took 0.1 s more at 300 K, 1 s more at 150 K and 7 s more at 100 K, on a surface that answers in about ten microseconds. A surface whose force call takes a millisecond gains at each of these temperatures.
+
+| Temperature | Force calls, ="direct"= | Force calls, ="interpolated"= | Points |
+|-------------+-------------------------+-------------------------------+--------|
+| 300 K       | 24 676                  | 9 004                         | 17     |
+| 150 K       | 82 149                  | 39 045                        | 33     |
+| 100 K       | 185 273                 | 117 761                       | 65     |
+
+It is available for the =proton=, =cbe= and =rgpot= surfaces with =strictness = "production"=. Any other combination is refused. See [[file:limitations.org][limitations]] for what was tested.
 
 * =[system]=
 | Key          | Type             | Default  | Meaning                                                                                                |

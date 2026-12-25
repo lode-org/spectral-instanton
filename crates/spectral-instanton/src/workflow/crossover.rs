@@ -5,8 +5,8 @@ use std::time::Instant;
 use serde::Serialize;
 
 use super::{
-    effective_temperature, optional, row_is_refused, RateRecord, Refusal, SurfaceSnapshot,
-    WorkflowCommand, WorkflowConfig, WorkflowReport,
+    effective_temperature, optional, row_is_refused, RateFormula, RateRecord, Refusal,
+    SurfaceSnapshot, WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
 use crate::cold::CountedPes;
 use crate::counter::CallCounter;
@@ -77,6 +77,7 @@ pub struct UniformBar {
 pub enum Formula {
     Uniform,
     Plain,
+    BendIntegrated,
 }
 
 impl Formula {
@@ -84,6 +85,7 @@ impl Formula {
         match self {
             Self::Uniform => "uniform",
             Self::Plain => "plain",
+            Self::BendIntegrated => "bend-integrated",
         }
     }
 }
@@ -248,7 +250,9 @@ pub(super) fn add_uniform<P: Pes>(
         let ratio = beta / beta_c;
         summary.temperature_k = Some(row.temperature_k * ratio);
         let mut calls = UniformCalls::default();
-        let rate = if ratio >= CrossoverFamily::OWN_ORBIT_FROM && row.ln_kappa.is_some() {
+        let rate = if row.formula == Some(RateFormula::BendIntegrated) {
+            Err("the straight orbit is unstable against the bend at this temperature".to_string())
+        } else if ratio >= CrossoverFamily::OWN_ORBIT_FROM && row.ln_kappa.is_some() {
             let (rate, spent) = counted(pes, monitor, |pes| {
                 let orbit = match orbit {
                     Some(orbit) => orbit,
@@ -296,7 +300,7 @@ fn apply(
                 orbits: Some(rate.bar.orbits),
                 numerical: Some(rate.bar.numerical),
             };
-            row.recommended = Some(recommend(row, &rate, ratio));
+            row.recommended = Some(over_the_bend(row, recommend(row, &rate, ratio)));
             if row_is_refused(row.status, row.refusal.is_some()) {
                 row.status = "ok";
                 row.plain_refusal = row.refusal.take();
@@ -310,8 +314,45 @@ fn apply(
     row.uniform = Some(summary);
 }
 
-/// The plain rate of a row whose uniform rate was refused for `reason`.
+/// Both the plain and the uniform rate diverge where the bend of the straight
+/// orbit softens to zero. The rate integrated over the bend replaces a plain
+/// one that lies further from it than its bar.
+fn over_the_bend(row: &RateRecord, best: Recommendation) -> Recommendation {
+    let integrated = row.bend.as_ref().map(|bend| &bend.integrated);
+    let (Formula::Plain, Some(bar), Some((ln_kappa, own))) = (
+        best.formula,
+        best.bar,
+        integrated.and_then(|rate| rate.ln_kappa.zip(rate.bar.total)),
+    ) else {
+        return best;
+    };
+    let gap = (ln_kappa - best.ln_kappa).abs();
+    if gap <= bar {
+        return best;
+    }
+    Recommendation {
+        formula: Formula::BendIntegrated,
+        ln_kappa,
+        bar: Some(bar + own),
+        reason: format!(
+            "the bend of the orbit is soft here: the plain rate lies {gap:.2} from the one \
+             integrated over the bend, more than the bar"
+        ),
+    }
+}
+
+/// The rate of a row whose uniform rate was refused for `reason`.
 fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
+    if row.formula == Some(RateFormula::BendIntegrated) {
+        return row.ln_kappa.map(|ln_kappa| Recommendation {
+            formula: Formula::BendIntegrated,
+            ln_kappa,
+            bar: row.stopping_bar.total,
+            reason: "the straight orbit is unstable against the bend, so only the rate integrated \
+                     over the bend is left. The bar is that of the integral"
+                .to_string(),
+        });
+    }
     row.ln_kappa.map(|ln_kappa| Recommendation {
         formula: Formula::Plain,
         ln_kappa,
@@ -373,5 +414,58 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
             "far below the crossover temperature the two are the same rate: they differ by \
              {gap:.1e}, less than a tenth of the bar"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{refused, BendSummary};
+    use super::*;
+
+    fn row(plain: f64, integrated: f64) -> RateRecord {
+        let mut row = refused(60.0, SiError::runtime("none"), Instant::now());
+        row.status = "ok";
+        row.refusal = None;
+        row.formula = Some(RateFormula::Gaussian);
+        row.ln_kappa = Some(plain);
+        let mut bend = BendSummary::default();
+        bend.integrated.ln_kappa = Some(integrated);
+        bend.integrated.bar.total = Some(0.01);
+        row.bend = Some(bend);
+        row
+    }
+
+    fn best(formula: Formula, ln_kappa: f64) -> Recommendation {
+        Recommendation {
+            formula,
+            ln_kappa,
+            bar: Some(0.1),
+            reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_soft_bend_replaces_the_plain_rate_it_leaves_behind() {
+        let near = over_the_bend(&row(80.0, 79.95), best(Formula::Plain, 80.0));
+        assert_eq!((near.formula, near.ln_kappa), (Formula::Plain, 80.0));
+        let soft = over_the_bend(&row(80.0, 78.0), best(Formula::Plain, 80.0));
+        assert_eq!(
+            (soft.formula, soft.ln_kappa),
+            (Formula::BendIntegrated, 78.0)
+        );
+        assert!((soft.bar.expect("bar") - 0.11).abs() < 1.0e-15);
+        // The integral corrects the bend, not the crossover.
+        let hot = over_the_bend(&row(2.0, 1.0), best(Formula::Uniform, 1.5));
+        assert_eq!((hot.formula, hot.ln_kappa), (Formula::Uniform, 1.5));
+    }
+
+    #[test]
+    fn a_bend_integrated_row_is_recommended_under_its_own_name() {
+        let mut row = row(88.0, 88.0);
+        row.formula = Some(RateFormula::BendIntegrated);
+        row.stopping_bar.total = Some(0.02);
+        let best = plain_alone(&row, "unused").expect("rate");
+        assert_eq!(best.formula, Formula::BendIntegrated);
+        assert_eq!((best.ln_kappa, best.bar), (88.0, Some(0.02)));
     }
 }

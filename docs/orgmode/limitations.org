@@ -34,6 +34,15 @@ With =determinant = "interpolated"= the Hessians of the determinant are interpol
 - It was compared with the direct determinant on H + CH4 from 300 K to 60 K and on the =proton= model from 300 K to 50 K. The two values of =ln κ= differed by less than the bar, at most by =1e-5=. No other molecule and no bent orbit was compared.
 - =strictness = "certified"= refuses it.
 
+* How cold the =proton= model can get
+At low temperature the orbit is a jump out of the well and a jump back. Moving the two against each other costs almost nothing, and the eigenvalue of that motion falls exponentially with =β=. The determinant and the count of negative directions both have to resolve it.
+
+- The chirped route, which is the default, first takes the determinant as a difference of two nearly equal terms. Where that is refused or its bar is above the tolerance, the route computes the same difference as a sum of small terms and keeps the value with the smaller bar. It refuses when the two values differ by more than their bars. The count of negative directions is repeated in the same way.
+- It gives a rate from 3 K to 150 K at every whole kelvin with =strictness = "production"=, and from 20 K to 150 K with =strictness = "certified"=. The two agree within their bars.
+- With =strictness = "certified"= the bar rises from =1.1e-7= at 34 K to =1.6e-7= at 20 K. The action is then larger than =8e3=, and its rounding takes most of the bar.
+- From about 45 K down the certified orbit is found with the help of a reflection that the model has. A surface that lacks it, even by =1e-14= of its energy, is still refused at 40 K and below.
+- This holds for the chirped route. A route that spaces the time steps evenly and takes the determinant from the Hill matrix in double precision does not use the sum of small terms. Rounding stops it earlier, at 44 K for this model.
+
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
 

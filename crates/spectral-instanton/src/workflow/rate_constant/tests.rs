@@ -498,18 +498,39 @@ fn a_saddle_with_fixed_atoms_is_refused() {
 #[test]
 fn reactants_that_do_not_fit_in_the_box_are_refused() {
     let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
-    let mut geometry = leps_geometry();
-    geometry.cell_angstrom = [25.0, 0.0, 0.0, 0.0, 25.0, 0.0, 0.0, 0.0, 25.0];
-    let mut pes = Distances { leps: true };
     let settings = config.rate_constant.as_ref().unwrap();
-    let error = Reaction::solve(settings, &geometry, 0.0, &mut pes)
-        .err()
-        .expect("a refusal")
-        .to_string();
-    assert!(
-        error.contains("too small to set the reactants apart"),
-        "{error}"
-    );
+    let mut geometry = leps_geometry();
+    let mut pes = Distances { leps: true };
+    let energy = pes.gradient(&geometry.coordinates_bohr).0;
+    let mut refusal = |cell: [f64; 9]| {
+        geometry.cell_angstrom = cell;
+        Reaction::solve(settings, &geometry, energy, &mut pes)
+            .err()
+            .map(|error| error.to_string())
+    };
+    let skewed = |angle: f64| {
+        let (sine, cosine) = angle.to_radians().sin_cos();
+        [
+            70.0,
+            0.0,
+            0.0,
+            70.0 * cosine,
+            70.0 * sine,
+            0.0,
+            0.0,
+            0.0,
+            70.0,
+        ]
+    };
+    assert_eq!(refusal(skewed(90.0)), None);
+    // The edges are as long, and the nearest image is 36 angstrom away.
+    for cell in [skewed(30.0), skewed(90.0).map(|edge| edge * 0.35)] {
+        let error = refusal(cell).expect("a refusal");
+        assert!(
+            error.contains("too small to set the reactants apart"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

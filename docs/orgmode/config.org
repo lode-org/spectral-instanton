@@ -232,7 +232,7 @@ The symmetry numbers enter as $\sigma_A\sigma_B/\sigma^{\ddagger}$ and the degen
 - A saddle with a mirror image that is not the same saddle has two forms. Give half its symmetry number.
 - A rotation that swaps the reactants with the products, as in a symmetric exchange, does not count for the saddle. For H + H_2 the saddle has 1, not 2.
 
-The table needs =system.molecule = true= with no fixed atoms and a surface of kind =cbe=, =rgpot= or =potlibc=. An rgpot engine or a potlibc surface sees all atoms of the saddle at once with the reactants =separation_angstrom= apart, so the box of the geometry needs edges of three times that distance and the size of the molecules. A box that is too small gives no rate constant. The =cbe= surface has no box and ignores the one of the geometry.
+The table needs =system.molecule = true= with no fixed atoms and a surface of kind =cbe=, =rgpot= or =potlibc=. An rgpot engine or a potlibc surface sees all atoms of the saddle at once with the reactants =separation_angstrom= apart, so the opposite faces of the box must be three times that distance and the size of the molecules apart. A box that is too small gives no rate constant. The =cbe= surface has no box and ignores the one of the geometry.
 
 * =[output]=
 | Key          | Type                | Default  | Meaning                                                                                                                                                |

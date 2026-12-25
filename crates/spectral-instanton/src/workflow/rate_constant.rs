@@ -23,6 +23,7 @@ use super::{
 use crate::cartesian::canonical_minimum;
 use crate::cbe::{saddle_log_2sinh, saddle_modes};
 use crate::outward::{add_up, sub_down};
+use crate::pbc::face_distances;
 use crate::spectral::{self, ExternalMotion};
 use crate::units::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM};
 use crate::{DirectionalProduct, Pes, PesDeriv, Phase, SiError, AMU, KB_DEFAULT};
@@ -830,15 +831,12 @@ fn place(
     let gap = settings.separation_angstrom.unwrap_or(SEPARATION) * ANGSTROM_TO_BOHR;
     let distance = gap + seeds[0].radius + seeds[1].radius;
     let farthest = 2.0 * distance + seeds[0].radius + seeds[1].radius;
-    for edge in saddle.cell_angstrom.chunks(3) {
-        let length = edge.iter().map(|value| value * value).sum::<f64>().sqrt() * ANGSTROM_TO_BOHR;
-        if length > 0.0 && length < farthest + gap {
-            return Err(SiError::value(format!(
-                "the box of the saddle geometry is too small to set the reactants apart: it needs \
-                 edges of {:.1} angstrom, or a smaller rate_constant.separation_angstrom",
-                (farthest + gap) * BOHR_TO_ANGSTROM
-            )));
-        }
+    let needed = (farthest + gap) * BOHR_TO_ANGSTROM;
+    if (face_distances(&saddle.cell_angstrom).iter().flatten()).any(|width| *width < needed) {
+        return Err(SiError::value(format!(
+            "the box of the saddle geometry is too small to set the reactants apart: its opposite \
+             faces must be {needed:.1} angstrom apart, or rate_constant.separation_angstrom smaller"
+        )));
     }
     let [from, to] = [0, 1].map(|i| {
         let atoms = &settings.reactants[i].atoms;

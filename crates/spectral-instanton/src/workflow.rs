@@ -2621,7 +2621,7 @@ impl EngineSurface {
             .collect();
         let force = ANGSTROM_TO_BOHR / EV_TO_HARTREE;
         Err(SiError::value(format!(
-            "the rgpot engine misses periodic images in this short cell: with the cell doubled along {}, the same crystal has {:.6} eV per cell in place of {:.6} eV, and a force differs by up to {:.1e} eV/Angstrom (the same cell moved by a lattice vector differs by {:.1e} eV and {:.1e} eV/Angstrom). An engine that takes only the nearest image needs a cell whose faces are at least twice its cutoff apart; the classical potentials of rgpot count every image from rgpot 3.10.0 on, but not in a cell with a length of zero: give that axis a long length with vacuum in place of the zero. If the engine is right and its energy is meant to depend on the cell, as in electronic structure with one k-point, set check_periodic_images = false beside engine",
+            "the rgpot engine misses periodic images in this short cell: with the cell doubled along {} it gives {:.6} eV per cell in place of {:.6} eV, and a force differs by up to {:.1e} eV/Angstrom (the same cell moved by a lattice vector differs by {:.1e} eV and {:.1e} eV/Angstrom). An engine that takes only the nearest image needs a cell whose faces are at least twice its cutoff apart; the classical potentials of rgpot count every image from rgpot 3.10.0 on, but not in a cell with a length of zero: give that axis a long length with vacuum in place of the zero. If the engine is right and its energy is meant to depend on the cell, as in electronic structure with one k-point, set check_periodic_images = false beside engine",
             axes.join(", "),
             difference.doubled / EV_TO_HARTREE,
             difference.single / EV_TO_HARTREE,

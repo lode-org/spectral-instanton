@@ -47,7 +47,7 @@ use rgsaddle::SparsityPattern;
 use crate::action::{choose_action_stepper, ActionStepper};
 use crate::chirped_hill::ChirpedHillConfig;
 use crate::error::SiError;
-use crate::pbc::prepare_cell;
+use crate::pbc::{con_cell, displacement, prepare_cell};
 use crate::pes::{Pes, PesDeriv};
 
 struct OwnedF64DlpackCtx {
@@ -423,8 +423,14 @@ pub fn con_frames_to_dlpack(
     let d = 3 * n_atoms;
     let n_frames = frames.len();
     let cell = if unwrap_periodic {
-        let raw_cell = Cell::from_con_box(frames[0].header.boxl, frames[0].header.angles)
-            .map_err(|e| SiError::runtime(format!("minimage Cell: {e}")))?;
+        let h = con_cell(&frames[0].header)?;
+        let raw_cell = Cell::from_vectors(
+            [h[0], h[1], h[2]],
+            [h[3], h[4], h[5]],
+            [h[6], h[7], h[8]],
+            [0.0; 3],
+        )
+        .map_err(|e| SiError::runtime(format!("minimage Cell: {e}")))?;
         Some(prepare_cell(raw_cell)?)
     } else {
         None
@@ -452,8 +458,7 @@ pub fn con_frames_to_dlpack(
                     prev_frame_pos[3 * atom + 1],
                     prev_frame_pos[3 * atom + 2],
                 ];
-                // displacement(prev, row) returns minimum-image wrap(row - prev)
-                let delta = c.displacement(prev, row);
+                let delta = displacement(c, prev, row);
                 cur.push(prev[0] + delta[0]);
                 cur.push(prev[1] + delta[1]);
                 cur.push(prev[2] + delta[2]);
@@ -505,9 +510,15 @@ pub fn dlpack_to_con_frames(
                 mass,
             );
         }
-        let built = builder
+        let mut built = builder
             .build()
             .map_err(|e| SiError::runtime(format!("ConFrameBuilder: {e}")))?;
+        if let Some(vectors) = template.header.lattice_vectors() {
+            built
+                .header
+                .set_lattice_vectors(vectors)
+                .map_err(|e| SiError::runtime(format!("lattice_vectors: {e}")))?;
+        }
         out.push(built);
     }
     Ok(out)
@@ -830,6 +841,27 @@ mod tests {
         assert_eq!(roundtrip.energy.len(), 33);
         assert_eq!(roundtrip.gradient.as_ref().unwrap().len(), 33);
         assert_eq!(roundtrip.hessian.as_ref().unwrap().len(), 33);
+    }
+
+    #[test]
+    fn con_frames_unwrap_in_the_cell_of_the_lattice_vectors() {
+        let vectors = [[0.0, 5.0, 5.0], [5.0, 0.0, 5.0], [5.0, 5.0, 0.0]];
+        let frame = |x: [f64; 3]| {
+            let mut builder = ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+            builder.add_atom("H", x[0], x[1], x[2], [false; 3], 0, 1.008);
+            let mut frame = builder.build().unwrap();
+            frame.header.set_lattice_vectors(vectors).unwrap();
+            frame
+        };
+        let frames = [frame([0.1, 0.2, 0.3]), frame([0.2, 5.2, 5.3])];
+        let tensor = con_frames_to_dlpack(&frames, true).unwrap();
+        let view = dlpack_as_array_view(&tensor).unwrap();
+        for (got, want) in view.as_slice().unwrap()[3..].iter().zip([0.2, 0.2, 0.3]) {
+            assert!((got - want).abs() < 1e-12, "{view:?}");
+        }
+        let rebuilt = dlpack_to_con_frames(&tensor, &frames[0]).unwrap();
+        assert_eq!(rebuilt[1].header.lattice_vectors(), Some(vectors));
+        assert!(crate::con_box(&rebuilt[1].header).is_err());
     }
 
     #[test]

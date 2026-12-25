@@ -1,28 +1,233 @@
 //! Periodic deltas for a surface.
 //!
-//! A Cartesian difference on the PES or Hessian path is
-//! [`Cell::displacement`]: wrap(`q - p`). The stored origin does not
-//! enter that wrap. Call [`prepare_cell`] before the first delta so the
-//! box is restricted triclinic with reduced tilts.
+//! A Cartesian difference on the PES or Hessian path is [`displacement`]: the
+//! nearest image of `q - p` by [`Cell::displacement_euclidean`]. The stored
+//! origin does not enter it. The wrap in fractional coordinates,
+//! [`Cell::displacement`], is the same in a rectangular cell but misses the
+//! nearest image of a long difference in a skewed one.
 //!
 //! Neighbour rows come from [`linkcell::pairs_within`]. The row already
 //! carries the image `S`. The distance is [`Cell::dist2_shifted`] with
 //! [`Cell::lattice_shift`] of that `S`, once. The shifted delta is not
-//! wrapped again, and [`Cell::displacement_euclidean`] is not used.
+//! wrapped again.
 
 use linkcell::pairs_within;
 use minimage::Cell;
+use readcon_core::types::{lengths_and_angles, FrameHeader};
 
 use crate::error::SiError;
+use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 
-/// `to_restricted` then `reduce_tilts`, the LAMMPS / eOn / HOOMD / GROMACS frame.
+/// `reduce_tilts` of a cell with `a` along x and `b` in the xy plane, the
+/// LAMMPS / eOn / HOOMD / GROMACS frame. A cell in another orientation is
+/// returned as it is. Turning it into that frame would leave the coordinates
+/// behind, and `linkcell` and the nearest image take any orientation.
 pub fn prepare_cell(cell: Cell) -> Result<Cell, SiError> {
-    let restricted = cell
-        .to_restricted()
-        .map_err(|e| SiError::runtime(format!("to_restricted: {e}")))?;
-    restricted
-        .reduce_tilts()
+    if !cell.is_restricted() {
+        return Ok(cell);
+    }
+    cell.reduce_tilts()
         .map_err(|e| SiError::runtime(format!("reduce_tilts: {e}")))
+}
+
+/// Lattice vectors of a CON header in the rows, in angstrom. The
+/// `lattice_vectors` of the metadata win over the lengths and angles.
+pub fn con_cell(header: &FrameHeader) -> Result<[f64; 9], SiError> {
+    match header.lattice_vectors() {
+        Some(vectors) => Ok(rows(vectors)),
+        None => box_cell(header.boxl, header.angles),
+    }
+}
+
+fn rows([a, b, c]: [[f64; 3]; 3]) -> [f64; 9] {
+    [a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]]
+}
+
+/// Lattice vectors in the rows of the lengths in angstrom and the angles in
+/// degrees of a CON file. Right angles give exact zeros off the diagonal, which
+/// engines test for, and take a length of zero: such an axis does not repeat.
+pub fn box_cell(lengths: [f64; 3], angles: [f64; 3]) -> Result<[f64; 9], SiError> {
+    let [a, b, c] = lengths;
+    // `0 0 0` stands for angles that were not given.
+    if angles == [0.0; 3] || angles.iter().all(|angle| (angle - 90.0).abs() < 1e-9) {
+        return Ok([a, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, c]);
+    }
+    let cell = angles
+        .iter()
+        .all(|angle| *angle > 0.0 && *angle < 180.0)
+        .then(|| Cell::from_con_box_exact(lengths, angles).ok())
+        .flatten()
+        .ok_or_else(|| {
+            SiError::value(format!(
+                "the CON lengths {a}, {b}, {c} and angles {}, {}, {} degrees do not make a cell",
+                angles[0], angles[1], angles[2]
+            ))
+        })?;
+    Ok(rows([cell.a(), cell.b(), cell.c()]))
+}
+
+/// Lengths and angles of a CON header, for code that carries the cell in that
+/// form. It puts `a` along x and `b` in the xy plane, so `lattice_vectors` in
+/// another orientation are refused: the coordinates would not belong to it.
+pub fn con_box(header: &FrameHeader) -> Result<([f64; 3], [f64; 3]), SiError> {
+    let Some(vectors) = header.lattice_vectors() else {
+        return Ok((header.boxl, header.angles));
+    };
+    let (lengths, angles) = lengths_and_angles(vectors);
+    let cell = Cell::from_con_box_exact(lengths, angles)
+        .map_err(|e| SiError::value(format!("CON lattice_vectors {vectors:?}: {e}")))?;
+    let scale = lengths.iter().copied().fold(0.0, f64::max);
+    let mut entries = cell.h().into_iter().flatten().zip(vectors.iter().flatten());
+    if entries.any(|(new, old)| (new - old).abs() > 1e-6 * scale) {
+        return Err(SiError::value(format!(
+            "CON lattice_vectors {vectors:?} must have a along x and b in the xy plane"
+        )));
+    }
+    Ok((lengths, angles))
+}
+
+/// Faces closer together than this in Angstrom make an axis short. The nearest
+/// image is enough from twice the cutoff on, and few cutoffs exceed 15.
+const SHORT_AXIS: f64 = 30.0;
+
+/// The axes of a cell in Angstrom along which a cutoff can reach over more than
+/// one image. A cell without a volume has none.
+pub(crate) fn short_axes(cell: &[f64; 9]) -> [bool; 3] {
+    let row = |axis: usize| [cell[3 * axis], cell[3 * axis + 1], cell[3 * axis + 2]];
+    match Cell::from_vectors(row(0), row(1), row(2), [0.0; 3]) {
+        Ok(cell) => cell.widths().map(|width| width < SHORT_AXIS),
+        Err(_) => [false; 3],
+    }
+}
+
+/// What a surface answers for a crystal in a cell doubled along its short axes.
+pub(crate) enum DoubledCell {
+    /// The same energy per cell and the same forces.
+    Same,
+    Differs(CellDifference),
+    /// It takes no other number of atoms.
+    Refused(SiError),
+    /// The energy or the forces change when some atoms move by a lattice vector.
+    NotPeriodic,
+}
+
+/// Energies per cell in hartree, gradients in hartree per bohr.
+#[derive(Debug)]
+pub(crate) struct CellDifference {
+    pub axes: [bool; 3],
+    pub single: f64,
+    pub doubled: f64,
+    /// Largest difference of a gradient component.
+    pub gradient: f64,
+    /// Differences of the same cell moved by a lattice vector.
+    pub energy_noise: f64,
+    pub gradient_noise: f64,
+}
+
+/// Compare a crystal with itself in a cell doubled along every short axis. A
+/// surface that takes only the nearest image of each atom answers differently
+/// when its cutoff is longer than half the cell. `x` is in bohr and `cell` in
+/// Angstrom.
+pub(crate) fn doubled_cell(
+    x: &[f64],
+    numbers: &[i32],
+    cell: &[f64; 9],
+    mut surface: impl FnMut(&[f64], &[i32], &[f64; 9]) -> Result<(f64, Vec<f64>), SiError>,
+) -> Result<DoubledCell, SiError> {
+    let axes = short_axes(cell);
+    let largest = |new: &[f64], old: &mut dyn Iterator<Item = f64>| {
+        new.iter()
+            .zip(old)
+            .fold(0.0_f64, |most, (new, old)| most.max((new - old).abs()))
+    };
+    let vector = |axis: usize, k: usize| cell[3 * axis + k] * ANGSTROM_TO_BOHR;
+    let (single, gradient) = surface(x, numbers, cell)?;
+    let diagonal: [f64; 3] = std::array::from_fn(|k| (0..3).map(|axis| vector(axis, k)).sum());
+    // The changes when every `step`-th atom moves by a lattice vector. A surface
+    // that takes no atom outside the cell shows none.
+    let mut moved = |step: usize| {
+        let x: Vec<f64> = x
+            .iter()
+            .enumerate()
+            .map(|(dof, value)| match dof / 3 % step {
+                0 => value + diagonal[dof % 3],
+                _ => *value,
+            })
+            .collect();
+        surface(&x, numbers, cell).map_or((0.0, 0.0), |(energy, moved)| {
+            (
+                (energy - single).abs(),
+                largest(&moved, &mut gradient.iter().copied()),
+            )
+        })
+    };
+    let (energy_noise, gradient_noise) = moved(1);
+    // Ten times the noise that the surface shows, and at least 1e-5 eV,
+    // 1e-5 eV/Angstrom and the rounding of a sum in single precision.
+    let floor = 1e-5 * EV_TO_HARTREE;
+    let energy_level = (10.0 * energy_noise).max(floor).max(1e-6 * single.abs());
+    let gradient_level = (10.0 * gradient_noise).max(floor / ANGSTROM_TO_BOHR);
+    let same =
+        |(energy, gradient): (f64, f64)| energy <= energy_level && gradient <= gradient_level;
+    if !same(moved(2)) {
+        return Ok(DoubledCell::NotPeriodic);
+    }
+
+    let mut large = *cell;
+    for axis in (0..3).filter(|&axis| axes[axis]) {
+        large[3 * axis..3 * axis + 3]
+            .iter_mut()
+            .for_each(|entry| *entry *= 2.0);
+    }
+    let shifts: Vec<[f64; 3]> = (0..8)
+        .map(|image: usize| [image & 1, image >> 1 & 1, image >> 2 & 1])
+        .filter(|image| (0..3).all(|axis| axes[axis] || image[axis] == 0))
+        .map(|image| {
+            std::array::from_fn(|k| {
+                (0..3)
+                    .map(|axis| image[axis] as f64 * vector(axis, k))
+                    .sum()
+            })
+        })
+        .collect();
+    // A water potential reads its hydrogens in pairs before its oxygens, so the
+    // copies of a run of one element stay together.
+    let mut order = Vec::with_capacity(numbers.len() * shifts.len());
+    let mut first = 0;
+    for run in numbers.chunk_by(|a, b| a == b) {
+        for shift in &shifts {
+            order.extend((first..first + run.len()).map(|atom| (atom, shift)));
+        }
+        first += run.len();
+    }
+    let positions: Vec<f64> = order
+        .iter()
+        .flat_map(|&(atom, shift)| (0..3).map(move |k| x[3 * atom + k] + shift[k]))
+        .collect();
+    let elements: Vec<i32> = order.iter().map(|&(atom, _)| numbers[atom]).collect();
+    let (energy, forces) = match surface(&positions, &elements, &large) {
+        Ok(answer) => answer,
+        Err(error) => return Ok(DoubledCell::Refused(error)),
+    };
+    let doubled = energy / shifts.len() as f64;
+    let difference = largest(
+        &forces,
+        &mut order
+            .iter()
+            .flat_map(|&(atom, _)| gradient[3 * atom..3 * atom + 3].iter().copied()),
+    );
+    Ok(if same(((doubled - single).abs(), difference)) {
+        DoubledCell::Same
+    } else {
+        DoubledCell::Differs(CellDifference {
+            axes,
+            single,
+            doubled,
+            gradient: difference,
+            energy_noise,
+            gradient_noise,
+        })
+    })
 }
 
 /// One linkcell row and the single shifted distance.
@@ -57,9 +262,9 @@ pub fn shifted_pairs(
     Ok(out)
 }
 
-/// Minimum-image `q - p` for one atom pair. Origin is not added.
+/// Nearest-image `q - p` for one atom pair. Origin is not added.
 pub fn displacement(cell: &Cell, p: [f64; 3], q: [f64; 3]) -> [f64; 3] {
-    cell.displacement(p, q)
+    cell.displacement_euclidean(p, q)
 }
 
 /// Columns of one `pairs_within` update. `shift` is the integer image

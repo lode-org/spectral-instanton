@@ -215,6 +215,8 @@ pub struct AnyCouplingRecord {
     pub scattering_rate_zr: Option<f64>,
     pub flux_side_rate_zr: Option<f64>,
     pub flux_side_plateau_error: Option<f64>,
+    /// Certified bound of the relative rounding error of `flux_side_rate_zr`.
+    pub flux_side_rounding_error: Option<f64>,
     /// Golden rule for harmonic wells without an end.
     pub golden_rule_rate_zr: f64,
     pub surface_position: Option<f64>,
@@ -280,9 +282,8 @@ fn depth_below_asymptotes(model: &ZarotiadisDoubleHarmonic, delta: f64) -> f64 {
 /// The scattering rate has no energies below the asymptotes. The reaction probability
 /// falls towards low energies, so the missing part is at most about `exp(beta D) - 1` of
 /// the rate, where `D` is the depth of the lower adiabatic surface. The flux-side rate
-/// has all energies, but it is a sum with large cancellations, and its plateau is flat
-/// also where only rounding errors are left. It counts when it lies between the
-/// scattering rate and the largest value that the missing energies allow.
+/// has all energies, but there is none below its rounding limit. It counts when it lies
+/// between the scattering rate and the largest value that the missing energies allow.
 fn exact(depth: f64, scattering: f64, flux_side: Option<&ExactFluxSideRate>) -> Exact {
     let scattering_rate = Exact {
         method: "scattering",
@@ -291,7 +292,7 @@ fn exact(depth: f64, scattering: f64, flux_side: Option<&ExactFluxSideRate>) -> 
     };
     flux_side
         .filter(|found| {
-            let (ratio, error) = (found.rate_zr / scattering, found.plateau_error);
+            let (ratio, error) = (found.rate_zr / scattering, flux_side_error(found));
             error < scattering_rate.error.min(1.0)
                 && ratio >= 1.0 - error
                 && ratio <= exp_certified(depth) * (1.0 + error)
@@ -299,8 +300,12 @@ fn exact(depth: f64, scattering: f64, flux_side: Option<&ExactFluxSideRate>) -> 
         .map_or(scattering_rate, |found| Exact {
             method: "flux-side",
             rate_zr: found.rate_zr,
-            error: found.plateau_error,
+            error: flux_side_error(found),
         })
+}
+
+fn flux_side_error(found: &ExactFluxSideRate) -> f64 {
+    found.plateau_error + found.rounding_error
 }
 
 fn row(
@@ -337,6 +342,7 @@ fn row(
         scattering_rate_zr: scattering.as_ref().ok().copied(),
         flux_side_rate_zr: flux_side.as_ref().ok().map(|rate| rate.rate_zr),
         flux_side_plateau_error: flux_side.as_ref().ok().map(|rate| rate.plateau_error),
+        flux_side_rounding_error: flux_side.as_ref().ok().map(|rate| rate.rounding_error),
         golden_rule_rate_zr: golden_rule_analytic_rate_zr(model, delta),
         surface_position: solved.map(|rate| rate.x_alpha_star),
         nuclear_share: solved.map(|rate| rate.frac_nn),
@@ -379,7 +385,7 @@ pub fn execute(config: &AnyCouplingConfig) -> AnyCouplingReport {
     }
 }
 
-const CSV_COLUMNS: [&str; 28] = [
+const CSV_COLUMNS: [&str; 29] = [
     "system",
     "command",
     "model",
@@ -395,6 +401,7 @@ const CSV_COLUMNS: [&str; 28] = [
     "scattering_rate_zr",
     "flux_side_rate_zr",
     "flux_side_plateau_error",
+    "flux_side_rounding_error",
     "golden_rule_rate_zr",
     "surface_position",
     "nuclear_share",
@@ -434,6 +441,7 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             optional(row.scattering_rate_zr),
             optional(row.flux_side_rate_zr),
             optional(row.flux_side_plateau_error),
+            optional(row.flux_side_rounding_error),
             optional(Some(row.golden_rule_rate_zr)),
             optional(row.surface_position),
             optional(row.nuclear_share),
@@ -510,10 +518,11 @@ mod tests {
         let flux_side = |rate_zr, plateau_error| ExactFluxSideRate {
             rate_zr,
             plateau_error,
+            rounding_error: 0.001,
         };
         let chosen = |depth, found| exact(depth, 1.0, Some(&found));
         assert_eq!(chosen(1.0, flux_side(1.1, 0.01)).method, "flux-side");
-        assert_eq!(chosen(1.0, flux_side(1.1, 0.01)).error, 0.01);
+        assert_eq!(chosen(1.0, flux_side(1.1, 0.01)).error, 0.011);
         for (depth, found) in [
             (1e-9, flux_side(1.0, 0.002)),
             (0.1, flux_side(1.5, 0.002)),

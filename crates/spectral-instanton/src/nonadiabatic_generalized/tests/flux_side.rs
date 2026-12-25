@@ -15,7 +15,7 @@ fn rate(
 #[test]
 fn weak_coupling_has_the_scattering_rate() {
     let model = ZarotiadisDoubleHarmonic::paper_default();
-    for delta in [1e-4, 1e-3, 1e-2, 0.1, 0.25, 0.5, 1.0] {
+    for delta in [1e-3, 1e-2, 0.1, 0.25, 0.5, 1.0] {
         let found = rate(&model, delta, &ExactFluxSideOptions::default());
         let scattering = ExactScatteringOptions::default();
         let expected = exact_two_channel_scattering_rate(&model, delta, &scattering).unwrap();
@@ -24,6 +24,27 @@ fn weak_coupling_has_the_scattering_rate() {
             error < 2e-3 && found.plateau_error < 5e-3,
             "Delta = {delta}: {found:?} against {expected:e}"
         );
+        assert!((0.0..=LARGEST_ROUNDING).contains(&found.rounding_error));
+    }
+}
+
+/// The expected values are the golden rule with the energy-normalized wave functions of
+/// the two diabatic states, parabolic cylinder functions on one side of each well and
+/// waves on the other, in 30 digits.
+#[test]
+fn a_rate_below_the_rounding_limit_is_refused_and_has_a_scattering_rate() {
+    for (x0, expected) in [(4.0, 1.959_371_7e-22), (6.0, 2.365_78e-38)] {
+        let model = ZarotiadisDoubleHarmonic {
+            x0,
+            ..ZarotiadisDoubleHarmonic::paper_default()
+        };
+        let all_energies = ExactFluxSideOptions::default();
+        let error = exact_two_channel_flux_side_rate(&model, 1e-4, &all_energies).unwrap_err();
+        assert!(matches!(error, SiError::Runtime(_)), "{error:?}");
+        assert!(error.to_string().contains("rounding limit"), "{error}");
+        let scattering = ExactScatteringOptions::default();
+        let found = exact_two_channel_scattering_rate(&model, 1e-4, &scattering).unwrap();
+        assert_close(found / expected, 1.0, 1e-4, &format!("x0 = {x0}"));
     }
 }
 
@@ -119,6 +140,18 @@ fn rate_does_not_depend_on_the_units() {
             assert_close(found / expected, 1.0, 1e-6, &what);
         }
     }
+}
+
+/// The bound states tunnel back and forth so fast that the correlation function changes sign.
+#[test]
+fn a_negative_correlation_function_is_no_rate() {
+    let model = ZarotiadisDoubleHarmonic {
+        x0: 6.0,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let opts = ExactFluxSideOptions::default();
+    let error = exact_two_channel_flux_side_rate(&model, 15.0, &opts).unwrap_err();
+    assert!(error.to_string().contains("no plateau"), "{error}");
 }
 
 #[test]

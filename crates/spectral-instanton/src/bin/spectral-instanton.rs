@@ -20,7 +20,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Compute ln kappa for the configured temperatures.
+    /// Compute ln kappa, and rate constants when reactants are given, for the
+    /// configured temperatures.
     Rate(Arguments),
     /// Solve and summarize the first configured temperature's orbit.
     Orbit(OrbitArguments),
@@ -82,6 +83,7 @@ impl From<OrbitArguments> for Arguments {
 enum Format {
     Json,
     Csv,
+    Text,
 }
 
 impl From<Format> for OutputFormat {
@@ -89,6 +91,7 @@ impl From<Format> for OutputFormat {
         match value {
             Format::Json => Self::Json,
             Format::Csv => Self::Csv,
+            Format::Text => Self::Text,
         }
     }
 }
@@ -181,8 +184,20 @@ fn run(
     Ok(accepted)
 }
 
+/// Before the calculation, for a command whose report has no text form.
+fn refuse_text(
+    arguments: &Arguments,
+    configured: Option<&OutputConfig>,
+) -> Result<(), spectral_instanton::SiError> {
+    destination(arguments, configured)
+        .0
+        .without_text()
+        .map(drop)
+}
+
 fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiError> {
     let config = GoldenConfig::from_path(&arguments.config)?;
+    refuse_text(&arguments, config.output.as_ref())?;
     let (format, output) = destination(&arguments, config.output.as_ref());
     let report = golden_workflow::execute(&config)?;
     golden_workflow::write_or_print(&report, format, output)?;
@@ -191,6 +206,7 @@ fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiE
 
 fn run_any_coupling(arguments: Arguments) -> Result<bool, spectral_instanton::SiError> {
     let config = AnyCouplingConfig::from_path(&arguments.config)?;
+    refuse_text(&arguments, config.output.as_ref())?;
     let (format, output) = destination(&arguments, config.output.as_ref());
     let report = any_coupling_workflow::execute(&config);
     any_coupling_workflow::write_or_print(&report, format, output)?;

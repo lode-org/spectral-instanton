@@ -61,7 +61,35 @@ For bound reactants with common external factors, the vibrational contribution t
 k_{\text{HQTST}} = \frac{1}{2\pi\beta}\; \frac{\prod_{j \in r} 2\sinh(\beta\omega^{r}_j/2)}{\prod_{j \in \text{TS}} 2\sinh(\beta\omega_j/2)}\; e^{-\beta\,\Delta V},
 \]
 
-where $\Delta V$ is the saddle energy minus the reactant minimum. Absolute rate calculations require consistent rotational, translational and symmetry factors. The rate is $k=\kappa\,k_{\text{HQTST}}$. The action referenced to the reactant is the output =action= plus $\beta\,\Delta V$.
+where $\Delta V$ is the saddle energy minus the reactant minimum. The rate is $k=\kappa\,k_{\text{HQTST}}$. The action referenced to the reactant is the output =action= plus $\beta\,\Delta V$.
+
+** Absolute rate constants
+With =[rate_constant]= in the configuration the command also reports $k$ and $k_{\text{HQTST}}$ themselves, with all factors of the reactants:
+
+\[
+k_{\text{HQTST}} = \frac{\prod_r\sigma_r}{\sigma^{\ddagger}}\,\frac{g^{\ddagger}}{\prod_r g_r}\;
+\frac{1}{2\pi\beta}\;\frac{q^{\ddagger}_{\text{vib}}\,q^{\ddagger}_{\text{rot}}}{\prod_r q^r_{\text{vib}}\,q^r_{\text{rot}}}\;
+\left(\frac{2\pi\beta}{\mu}\right)^{3/2} e^{-\beta\,\Delta V}.
+\]
+
+The factor with the reduced mass $\mu$ of the relative motion is there for two reactants only. The vibrational factors are $\prod_j [2\sinh(\beta\omega_j/2)]^{-1}$. The rotational ones are $\sqrt{\pi\prod_i 2I_i/\beta}$, or $2I/\beta$ for a linear molecule, and 1 for an atom.
+
+$\Delta V$ takes the energy of two reactants from one geometry with both of them far apart, so a surface that takes a fixed number of atoms is enough.
+
+$\kappa$ is the one of the row, whichever formula it comes from. The energy, the vibrations and the rotation of the saddle cancel in $k$, and only the symmetry number and the degeneracy of the saddle remain.
+
+* Through the crossover temperature
+The formula above belongs to one orbit. It overestimates the rate as the temperature approaches $T_c = 1/(k_B\beta_c)$ from below, and at $T_c$ the orbit is gone. The =rate= command therefore also evaluates the uniform formula of Lawrence ([[https://doi.org/10.1063/5.0237368][doi:10.1063/5.0237368]], Eq. 51). It joins the orbit and the saddle through a complementary error function,
+
+\[
+\kappa = \kappa_{\text{pb}} + \sum_{n\ge1}(-1)^{n+1}\left[
+\operatorname{sgn}(\beta-n\beta_c)\,\frac{\kappa_n e^{-\Delta S_n}}{\sqrt{4\pi\Delta S_n}}
++ \tfrac12\kappa_n\operatorname{erfc}\!\left(\operatorname{sgn}(n\beta_c-\beta)\sqrt{\Delta S_n}\right)\right],
+\]
+
+with the parabolic barrier $\kappa_{\text{pb}}$, the action gap $\Delta S_n$ between the saddle and the orbit run through $n$ times, and that orbit's factor $\kappa_n$. The poles of $\kappa_{\text{pb}}$ at $\beta=n\beta_c$ cancel those of the second term. Far below $T_c$ the formula becomes the plain rate.
+
+At and above $T_c$, where there is no orbit, the action and the prefactor are continued from four orbits below it. The report gives both rates, an estimated error and a recommendation; see the [[file:output.org][output reference]]. The derivation is in =docs/derivations/uniform-crossover.md=.
 
 * The fluctuation factor
 In mass-weighted coordinates the periodic second variation is the matrix Hill operator

@@ -20,8 +20,8 @@ use crate::error::SiError;
 use crate::hill;
 use crate::newton::NewtonIterate;
 use crate::orbit::{self, Instanton};
-use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse};
-use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse, SIGN_OPEN};
+use crate::pes::{CallTally, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::spectral::{self, KB_DEFAULT};
 
 #[cfg(test)]
@@ -1118,7 +1118,8 @@ pub struct CbeLnKappa {
     /// gradient. `orbit_forces` counts the gradients.
     pub forces: u64,
     /// Every directional product: those of the saddle, the orbit and the
-    /// Hill grid below, and those of `orbit_response`.
+    /// Hill grid below, and those of `orbit_response`. When the orbit was
+    /// solved again for its determinant, also those of the first determinant.
     pub hvps: u64,
     pub products: u64,
     pub nodes: usize,
@@ -1262,6 +1263,8 @@ pub fn uniform_ln_kappa<P: Pes>(
 }
 
 /// Observe the unchirped path before evaluating its Hill determinant.
+/// Where the determinant asks for a smaller residual, [`CbeLnKappa::coeff`]
+/// holds the orbit that was solved again and not the one observed here.
 pub fn uniform_ln_kappa_with_orbit<P: Pes>(
     pes: &mut P,
     system: &crate::ColdSystem<'_>,
@@ -1358,6 +1361,42 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
         seed,
         options,
         hill,
+        once(observe),
+        false,
+    )
+}
+
+/// `observe` for the first orbit only.
+fn once(
+    observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
+) -> impl FnMut(&[f64], usize) -> Result<(), SiError> {
+    let mut observe = Some(observe);
+    move |coeff, k_count| {
+        observe
+            .take()
+            .map_or(Ok(()), |observe| observe(coeff, k_count))
+    }
+}
+
+/// [`uniform_ln_kappa_refined_with`] from the saddle, for a caller that uses
+/// the orbit beside the rate. `observe` is called again when the orbit is
+/// solved again. Its last call has the orbit of the returned rate, or the one
+/// that was refused.
+pub(crate) fn uniform_ln_kappa_watched<P: Pes>(
+    pes: &mut P,
+    system: &crate::ColdSystem<'_>,
+    temperature: f64,
+    hill: &hill::HillOptions,
+    observe: impl FnMut(&[f64], usize) -> Result<(), SiError>,
+) -> Result<CbeLnKappa, SiError> {
+    rate_on_uniform_orbit(
+        pes,
+        system,
+        temperature,
+        0,
+        None,
+        &orbit::OrbitOptions::default(),
+        hill,
         observe,
         false,
     )
@@ -1372,7 +1411,7 @@ fn rate_on_uniform_orbit<P: Pes>(
     seed: Option<(&[f64], usize)>,
     options: &orbit::OrbitOptions,
     hill: &hill::HillOptions,
-    observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
+    mut observe: impl FnMut(&[f64], usize) -> Result<(), SiError>,
     drop_hessians: bool,
 ) -> Result<CbeLnKappa, SiError> {
     hill.check()?;
@@ -1488,28 +1527,89 @@ fn rate_on_uniform_orbit<P: Pes>(
         inst.hessians = None;
     }
     observe(&inst.coeff, inst.k_count)?;
+    let setting = UniformSetting {
+        masses,
+        x_ts,
+        e_ts,
+        motion,
+        n_remove,
+        beta,
+        log_2sinh,
+        spectrum_products: saddle_products,
+        rayleigh_products: rayleigh_calls.hessian,
+    };
+    require_index_one(&inst)?;
+    let mut calls = CallTally::new(&mut *pes);
+    let first = uniform_rate_on_orbit(&setting, &inst, counter, &mut calls, hill);
+    let share = match &first {
+        Ok(rate) if rate.orbit_response.charge() <= tol => return first,
+        Ok(rate) => ORBIT_CHARGE_FRACTION * tol / rate.orbit_response.charge(),
+        Err(error) if orbit_hides_index(error) => f64::EPSILON,
+        Err(_) => return first,
+    };
+    // The determinant answers the residual of the orbit in proportion, so the
+    // same grid is solved once more to a smaller residual.
+    let (geometries, products) = (calls.geometries, calls.products);
+    counter.energy += geometries;
+    calls.set_phase(Phase::Orbit);
+    let second = orbit::tighten_orbit(
+        inst,
+        &frame,
+        beta,
+        &mut calls,
+        &mut counter,
+        share,
+        &options,
+    )
+    .and_then(|mut tighter| {
+        if drop_hessians {
+            tighter.hessians = None;
+        }
+        observe(&tighter.coeff, tighter.k_count)?;
+        require_index_one(&tighter)?;
+        uniform_rate_on_orbit(&setting, &tighter, counter, &mut calls, hill)
+    });
+    match (first, second) {
+        (_, Ok(mut rate)) => {
+            rate.hvps += products;
+            Ok(rate)
+        }
+        // The bar of the first rate already holds the charge for its orbit. A
+        // smaller residual that shows another index speaks against that rate.
+        (Ok(mut rate), Err(error)) if !matches!(error, SiError::Index { .. }) => {
+            eprintln!("the tighter orbit gave no rate, the first one stands: {error}");
+            observe(&rate.coeff, rate.k_count)?;
+            rate.forces += calls.geometries - geometries;
+            rate.hvps += calls.products - products;
+            rate.orbit_forces = counter.gradient;
+            rate.orbit_hvps = counter.hessian;
+            Ok(rate)
+        }
+        (_, Err(error)) => Err(error),
+    }
+}
+
+/// Share of the action tolerance that the charge of a tightened orbit aims at.
+const ORBIT_CHARGE_FRACTION: f64 = 1e-2;
+
+/// Whether the determinant failed on an eigenvalue that is smaller than what
+/// the residual of the orbit does to it. An index above one is not of this
+/// kind: a bent orbit lies elsewhere.
+fn orbit_hides_index(error: &SiError) -> bool {
+    match error {
+        SiError::Index { found, .. } => *found == 0,
+        SiError::Runtime(reason) => reason == SIGN_OPEN,
+        _ => false,
+    }
+}
+
+fn require_index_one(inst: &Instanton) -> Result<(), SiError> {
     let found =
         usize::try_from(inst.index).map_err(|_| SiError::runtime("the orbit index is negative"))?;
     if found != 1 {
         return Err(SiError::index(1, found));
     }
-    uniform_rate_on_orbit(
-        &UniformSetting {
-            masses,
-            x_ts,
-            e_ts,
-            motion,
-            n_remove,
-            beta,
-            log_2sinh,
-            spectrum_products: saddle_products,
-            rayleigh_products: rayleigh_calls.hessian,
-        },
-        inst,
-        counter,
-        pes,
-        hill,
-    )
+    Ok(())
 }
 
 /// A uniform rate after its saddle stage.
@@ -1532,7 +1632,7 @@ struct UniformSetting<'a> {
 /// The rate on a solved orbit. `counter` holds what the solve has spent.
 fn uniform_rate_on_orbit<P: Pes>(
     setting: &UniformSetting<'_>,
-    inst: Instanton,
+    inst: &Instanton,
     mut counter: CallCounter,
     pes: &mut P,
     hill: &hill::HillOptions,
@@ -1768,7 +1868,7 @@ fn uniform_rate_on_orbit<P: Pes>(
         .and_then(|total| total.checked_add(orbit_response.products))
         .ok_or_else(|| SiError::runtime("CBE HVP count overflowed"))?;
     Ok(CbeLnKappa {
-        coeff: inst.coeff,
+        coeff: inst.coeff.clone(),
         k_count: inst.k_count,
         log_kappa,
         bar: bar + orbit_response.charge(),
@@ -2336,7 +2436,7 @@ mod tests {
             };
             uniform_rate_on_orbit(
                 &setting,
-                inst,
+                &inst,
                 CallCounter::default(),
                 pes,
                 &hill::HillOptions::default(),
@@ -2432,6 +2532,101 @@ mod tests {
             );
             assert!(distance.abs() <= rate.bar, "{context}");
             assert!(response.charge() <= 1.2 * distance.abs(), "{context}");
+        }
+    }
+
+    /// The 50 K proton orbit is solved again because its charge is large. When
+    /// the surface fails from then on, the first rate stands with its bar, and
+    /// the calls of the failed attempt are counted.
+    #[test]
+    fn a_failed_second_orbit_keeps_the_first_rate() {
+        struct Fading {
+            well: crate::doublewell::CoupledWell,
+            entered: u32,
+            phase: Phase,
+            fails_in: Phase,
+        }
+        impl Fading {
+            fn fails(&self) -> Result<(), SiError> {
+                if self.entered >= 2 && self.phase == self.fails_in {
+                    return Err(SiError::runtime("the surface stopped"));
+                }
+                Ok(())
+            }
+        }
+        impl Pes for Fading {
+            fn set_phase(&mut self, phase: Phase) {
+                self.entered += u32::from(phase == Phase::Orbit);
+                self.phase = phase;
+                self.well.set_phase(phase);
+            }
+            fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+                self.well.evaluate(xs, n_geom, n_dof, deriv)
+            }
+            fn try_evaluate(
+                &mut self,
+                xs: &[f64],
+                n_geom: usize,
+                n_dof: usize,
+                deriv: u8,
+            ) -> Result<PesDeriv, SiError> {
+                self.fails()?;
+                self.well.try_evaluate(xs, n_geom, n_dof, deriv)
+            }
+            fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+                self.fails()?;
+                self.well.directional(x, v)
+            }
+        }
+        let masses = crate::doublewell::coupled_masses();
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let hill = hill::HillOptions::default()
+            .with_interpolation(true)
+            .with_ln_kappa_target(Some(5e-5))
+            .expect("target");
+        let run = |pes: &mut CallTally<'_, Fading>| {
+            let mut seen = Vec::new();
+            let temperature = spectral::pre_codata_kelvin(50.0);
+            let rate = uniform_ln_kappa_watched(pes, &system, temperature, &hill, |coeff, _| {
+                seen.push(coeff.to_vec());
+                Ok(())
+            })
+            .expect("rate");
+            assert_eq!(seen.last(), Some(&rate.coeff));
+            assert!(seen.len() >= 2);
+            rate
+        };
+        let surface = |fails_in| Fading {
+            well: crate::doublewell::CoupledWell::new(1.0),
+            entered: 0,
+            phase: Phase::Saddle,
+            fails_in,
+        };
+        // `Phase::Saddle` is over by then, so this surface never fails.
+        let mut sound = surface(Phase::Saddle);
+        let tightened = run(&mut CallTally::new(&mut sound));
+        assert_eq!(sound.entered, 2);
+        assert!(tightened.bar < 1e-4, "{:e}", tightened.bar);
+        for fails_in in [Phase::Orbit, Phase::Hill] {
+            let mut fading = surface(fails_in);
+            let mut pes = CallTally::new(&mut fading);
+            let rate = run(&mut pes);
+            let received = [pes.geometries, pes.products];
+            let distance = (rate.log_kappa - tightened.log_kappa).abs();
+            assert!(rate.orbit_response.charge() > hill.action_tolerance());
+            assert!(
+                distance > tightened.bar && distance <= rate.bar,
+                "{distance:e} against {:e}",
+                rate.bar
+            );
+            assert_eq!([rate.forces, rate.hvps], received);
+            assert_eq!(fading.entered, 2);
         }
     }
 
@@ -3096,12 +3291,12 @@ mod tests {
         assert_eq!(reused.k_count, 16);
         assert_eq!(reused.nodes, 128);
         assert_eq!(measured.nodes, reused.nodes);
-        assert_eq!(measured.forces, 675);
+        assert_eq!(measured.forces, 711);
         assert_eq!(measured.forces, reused.forces);
         assert_eq!(measured.orbit_hvps, reused.orbit_hvps);
         // Nine nodes bound what the orbit's residual does to the determinant.
         assert_eq!(measured.orbit_response.products, 9 * 18);
-        assert_eq!(measured.hvps, 2_930 + 9 * 18);
+        assert_eq!(measured.hvps, 3_092 + 9 * 18);
         assert_eq!(measured.products, 65 * 18);
         assert_eq!(reused.products, 32 * 18);
         assert_eq!(measured.hvps - reused.hvps, 33 * 18);
@@ -3196,8 +3391,8 @@ mod tests {
             at_150.log_kappa, at_150.bar
         );
         assert!(
-            // 4,075 when this was written, plus one residual sweep.
-            rate_forces_150 <= 4_108,
+            // 4,111 when this was written, plus one residual sweep.
+            rate_forces_150 <= 4_144,
             "150 K rate used {rate_forces_150} forces"
         );
         let history = at_150.newton_history();
@@ -3887,6 +4082,45 @@ mod tests {
         assert_eq!(negative, 1);
     }
 
+    /// From 70 to 74 K the terminal jump of the strict continuation raises the
+    /// merit. It is retaken in shorter rungs and ends on the orbit of the
+    /// default route.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn h_ch4_72k_strict_rate_retakes_its_terminal_jump() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, x_ts, e_ts) = physical_cbe();
+        let masses = masses();
+        let beta = 1.0 / (KB_DEFAULT * spectral::pre_codata_kelvin(72.0));
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        let mut rate = |strict: bool| {
+            let mut options = crate::ColdOptions::default();
+            options.certify.strict = strict;
+            crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options).expect("cold rate")
+        };
+        let default = rate(false);
+        let strict = rate(true);
+        assert_eq!(strict.index_one_count, 1);
+        assert!(strict.rejected > 0, "no jump was retaken");
+        assert!(
+            (strict.log_kappa - default.log_kappa).abs() <= strict.bar + default.bar,
+            "strict {} bar {:.3e}, default {} bar {:.3e}",
+            strict.log_kappa,
+            strict.bar,
+            default.log_kappa,
+            default.bar
+        );
+    }
+
     #[test]
     fn leps_saddle_has_one_negative_curvature() {
         let (x_ts, energy) = leps_saddle();
@@ -4053,6 +4287,79 @@ mod tests {
             ),
             "a forced nonlinear frame must refuse, got {forced:?}"
         );
+    }
+
+    /// Orbit calls in gradients, with two for a Hessian-vector product.
+    fn orbit_cost(rate: &crate::ColdRate) -> u64 {
+        rate.forces + 2 * rate.orbit_hvps
+    }
+
+    /// The rate on interpolated and on surface Hessians, which have to agree
+    /// within the bar with at most half the calls and no second search.
+    fn both_searches<P: Pes>(
+        surface: &mut P,
+        system: &crate::ColdSystem<'_>,
+        beta: f64,
+    ) -> [crate::ColdRate; 2] {
+        let [direct, found] = [
+            crate::ColdCurvature::Surface,
+            crate::ColdCurvature::Interpolated,
+        ]
+        .map(|curvature| {
+            let options = crate::ColdOptions {
+                curvature,
+                ..crate::ColdOptions::default()
+            };
+            crate::cold_ln_kappa_with_options(surface, system, beta, options).expect("cold rate")
+        });
+        let miss = (found.log_kappa - direct.log_kappa).abs();
+        assert!(miss <= direct.bar.min(found.bar), "{miss:.3e}");
+        assert!(
+            found.carried_fallback.is_none(),
+            "{:?}",
+            found.carried_fallback
+        );
+        let costs = (orbit_cost(&found), orbit_cost(&direct));
+        assert!(2 * costs.0 <= costs.1, "{costs:?}");
+        [direct, found]
+    }
+
+    #[test]
+    fn h_h2_orbit_search_on_interpolated_hessians_agrees_with_the_direct_one() {
+        let (x_ts, e_ts) = leps_saddle();
+        let masses = vec![H_MASS; 9];
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        for kelvin in [300.0, 200.0, 150.0, 120.0, 100.0] {
+            both_searches(&mut LepsH2, &system, 1.0 / (KB_DEFAULT * kelvin));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn cbe_orbit_search_on_interpolated_hessians_keeps_the_100_kelvin_certificate() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, energy) = physical_cbe();
+        let system = crate::ColdSystem {
+            masses: &masses(),
+            x_ts: &saddle,
+            e_ts: energy,
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * spectral::pre_codata_kelvin(100.0));
+        for rate in both_searches(&mut pes, &system, beta) {
+            let miss = (rate.log_kappa - 28.543_903_915_777).abs();
+            assert!(miss <= rate.bar, "{miss:.3e} against {:.3e}", rate.bar);
+        }
     }
 
     /// Call profile of the uniform route on H + CH4 under each cost switch.

@@ -161,7 +161,7 @@ fn proton_warm_and_moderate_rates_match_referees_and_certify_codata2018() -> Res
 }
 
 #[test]
-fn proton_twenty_and_ten_kelvin_refuse_cleanly() -> Result<(), SiError> {
+fn proton_twenty_and_ten_kelvin_match_referees() -> Result<(), SiError> {
     let masses = coupled_masses();
     let x_ts = vec![0.0, 0.0];
     let mut pes = HvpOnlyPes {
@@ -176,16 +176,21 @@ fn proton_twenty_and_ten_kelvin_refuse_cleanly() -> Result<(), SiError> {
         periodic: false,
     };
 
-    for temperature in [20.0, 10.0] {
-        for scaled in [temperature, pre_codata_kelvin(temperature)] {
-            let beta = 1.0 / (KB_DEFAULT * scaled);
-            if let Ok(rate) = cold_ln_kappa(&mut pes, &system, beta) {
-                return Err(SiError::runtime(format!(
-                    "proton {scaled} K unexpectedly returned {}",
-                    rate.log_kappa
-                )));
-            }
-        }
+    for (temperature, referee) in [
+        (20.0, 14_647.750_782_643_44),
+        (10.0, 30_268.254_155_744_762),
+    ] {
+        let beta_2014 = 1.0 / (KB_DEFAULT * pre_codata_kelvin(temperature));
+        let rate_2014 = cold_ln_kappa(&mut pes, &system, beta_2014)?;
+        assert_rate_matches_referee(
+            &format!("proton {temperature} K (pre-CODATA)"),
+            &rate_2014,
+            referee,
+        );
+
+        let beta_2018 = 1.0 / (KB_DEFAULT * temperature);
+        let rate_2018 = cold_ln_kappa(&mut pes, &system, beta_2018)?;
+        assert_rate_certified(&format!("proton {temperature} K (CODATA 2018)"), &rate_2018);
     }
     Ok(())
 }

@@ -62,6 +62,18 @@ standard error. The first command prints this report on standard output
 ```json
 {
   "command": "rate",
+  "crossover": {
+    "evaluations": {
+      "forces": 0,
+      "hessians": null,
+      "hvps": 1
+    },
+    "failed_orbits": [],
+    "orbits_at": [],
+    "refusal": null,
+    "temperature_k": 300.0,
+    "wall_seconds": 0.164866957
+  },
   "geometry": null,
   "kb_convention": "codata2018",
   "pes": "eckart",
@@ -103,6 +115,13 @@ standard error. The first command prints this report on standard output
         "residual_norm": null,
         "rungs": 5
       },
+      "plain_refusal": null,
+      "recommended": {
+        "bar": 0.4134683012818469,
+        "formula": "plain",
+        "ln_kappa": 8.161391858098671,
+        "reason": "far below the crossover temperature the two are the same rate: they differ by 2.2e-3, less than a tenth of the bar"
+      },
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
@@ -115,6 +134,23 @@ standard error. The first command prints this report on standard output
         "total": 8.018946192597123e-8
       },
       "temperature_k": 150.0,
+      "uniform": {
+        "bar": {
+          "continuation": 0.0,
+          "next_order": 0.41123351679940234,
+          "numerical": 8.018946192597123e-8,
+          "orbits": 0.0,
+          "total": 0.41123359698886425
+        },
+        "evaluations": {
+          "forces": 1425,
+          "hessians": null,
+          "hvps": 3901
+        },
+        "ln_kappa": 8.159157153805689,
+        "refusal": null,
+        "temperature_ratio": 0.5
+      },
       "wall_seconds": 0.014531945
     },
     {
@@ -148,6 +184,13 @@ standard error. The first command prints this report on standard output
         "residual_norm": null,
         "rungs": 5
       },
+      "plain_refusal": null,
+      "recommended": {
+        "bar": 0.4112468547017719,
+        "formula": "plain",
+        "ln_kappa": 17.958659304044595,
+        "reason": "far below the crossover temperature the two are the same rate: they differ by 1.2e-5, less than a tenth of the bar"
+      },
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
@@ -160,6 +203,23 @@ standard error. The first command prints this report on standard output
         "total": 5.80285597359804e-8
       },
       "temperature_k": 100.0,
+      "uniform": {
+        "bar": {
+          "continuation": 0.0,
+          "next_order": 0.4112346638035841,
+          "numerical": 5.80285597359804e-8,
+          "orbits": 0.0,
+          "total": 0.4112347218321438
+        },
+        "evaluations": {
+          "forces": 2463,
+          "hessians": null,
+          "hvps": 7941
+        },
+        "ln_kappa": 17.958647171174967,
+        "refusal": null,
+        "temperature_ratio": 0.3333333333333333
+      },
       "wall_seconds": 0.067373959
     }
   ],
@@ -217,6 +277,25 @@ The example configuration points at that file (`pes.library =
 cargo run --release --bin spectral-instanton -- \
   rate examples/config/h-ch4-cbe.toml
 ```
+
+The same reaction with its two reactants gives absolute rate constants in
+cm³/s:
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-cbe-rate-constant.toml
+```
+
+```text
+T (K)   ln kappa            harmonic TST k (cm³/s)   instanton k (cm³/s)
+300     2.273406 ± 5.2e-5   1.8985e-20 ± 1.5e-28     1.8439e-19 ± 9.7e-24
+250     2.933131 ± 5.1e-5   2.2486e-22 ± 2.0e-30     4.2244e-21 ± 2.1e-25
+200     5.244089 ± 5.1e-5   2.9840e-25 ± 3.3e-33     5.6531e-23 ± 2.9e-27
+```
+
+The report also lists the barrier, the frequencies, the symmetry numbers and
+degeneracies it used, and what the rate constants leave out. The table
+`[rate_constant]` of the configuration names the atoms of each reactant.
 
 `orbit` can also write the path of the atoms, with energies and forces,
 to a file that chemparseplot and rgpycrumbs read:
@@ -309,7 +388,7 @@ reads `CPMD_ENGINE`, `CPMD_PARAMS`, `CPMD_SADDLE`, `CPMD_HESSIAN`,
 
 JSON keeps nested stopping-bar components, force and Hessian-vector-product
 counts, rate terms, orbit diagnostics, refusals and provenance. CSV
-flattens the same fields. Use `--format json|csv` and `--output FILE`
+flattens the same fields. Use `--format json|csv|text` and `--output FILE`
 (`-` for standard output); command-line values override `[output]` in the
 TOML file. Provenance includes the source commit and the BLAS
 implementation found in the executable's dynamic links.

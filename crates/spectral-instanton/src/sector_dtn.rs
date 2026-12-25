@@ -135,7 +135,7 @@
 //!   doi:10.1016/0024-3795(68)90050-5 (inertia of a Schur complement).
 
 use ndarray::{concatenate, Array2, Axis};
-use rgsafemath_core::{blue_norm2, exact_sum_f64, gamma};
+use rgsafemath_core::{blue_norm2, exact_sum_f64, expm1_certified, gamma};
 
 use crate::dtn_chain::{
     condense, frobenius, rect, resolve, row_major, row_sum, shifted, square, sweep, symmetrized,
@@ -143,6 +143,7 @@ use crate::dtn_chain::{
 };
 use crate::error::{DtnRefusal, DtnStage, SiError};
 use crate::linalg;
+use crate::outward::{add_up, div_up, mul_up, neg_ln_one_minus_up, sub_down};
 use crate::pes::Pes;
 
 /// Lowest Lobatto degree of the refinement ladder: an asymptotic start
@@ -495,15 +496,26 @@ impl Gauged {
     /// Bound of the change of `ln |det|` when the scaled matrix moves by
     /// `distance` in norm; infinite where that hides a sign.
     fn log_change(&self, distance: f64) -> f64 {
+        self.further_log_change(0.0, distance)
+    }
+
+    /// Bound of what the last `distance` of a move adds to that change, after
+    /// the matrix has moved by `before`. It is `−ln(1 − distance/(|λ| − before))`
+    /// for each eigenvalue, without the difference of two bounds.
+    fn further_log_change(&self, before: f64, distance: f64) -> f64 {
         let change = |eigenvalue: &f64| {
-            let part = distance / eigenvalue.abs();
+            let room = sub_down(eigenvalue.abs(), before);
+            if room <= 0.0 {
+                return f64::INFINITY;
+            }
+            let part = div_up(distance, room);
             if part < 1.0 {
-                -(-part).ln_1p()
+                neg_ln_one_minus_up(part)
             } else {
                 f64::INFINITY
             }
         };
-        self.eigenvalues.iter().map(change).sum()
+        self.eigenvalues.iter().map(change).fold(0.0, add_up)
     }
 }
 
@@ -772,7 +784,7 @@ fn match_sectors(
         .sum(),
         response,
         disturbance,
-        tilt: gauged.log_change(gauged.margin + moved) - gauged.log_change(gauged.margin),
+        tilt: gauged.further_log_change(gauged.margin, moved),
         dirichlet_complement_negative: d.block.negative,
         neumann_complement_negative: n.block.negative,
         gauged_schur_negative: gauged.negative,
@@ -1057,9 +1069,14 @@ where
 fn degree_remainder(gap: f64, degree: usize) -> f64 {
     let now = ((degree + 1) as f64).powi(2);
     let before = ((degree + 1 - DEGREE_STEP) as f64).powi(2);
-    let part = (before / (now - before)).max(1.0) * gap.exp_m1();
+    let growth = if gap == 0.0 {
+        0.0
+    } else {
+        expm1_certified(gap).next_up()
+    };
+    let part = mul_up(div_up(before, now - before).max(1.0), growth);
     if part < 1.0 {
-        -(-part).ln_1p()
+        neg_ln_one_minus_up(part)
     } else {
         f64::INFINITY
     }
@@ -1199,6 +1216,48 @@ mod tests {
 
     use super::*;
     use crate::dtn_chain::Link;
+
+    #[test]
+    fn the_logarithm_bounds_are_not_below_their_exact_values() {
+        // The smallest binary64 at or above each logarithm, from mpmath.
+        for (distance, exact) in [
+            (1.017e-6, 1.017_000_517_144_850_7e-6),
+            (0.2, 0.223_143_551_314_209_8),
+            (0.45, 0.597_837_000_755_620_5),
+        ] {
+            let gauged = Gauged {
+                eigenvalues: vec![-1.0],
+                ..Gauged::default()
+            };
+            let bound = gauged.log_change(distance);
+            assert!(bound >= exact, "{distance}: {bound:e} is below {exact:e}");
+            assert!(bound <= exact * (1.0 + 1e-15), "{distance}: {bound:e}");
+        }
+        // A further move by 1e-9 from 0.2, and one where 0.2 hides the sign.
+        let mut gauged = Gauged {
+            eigenvalues: vec![-1.0],
+            ..Gauged::default()
+        };
+        let bound = gauged.further_log_change(0.2, 1e-9);
+        let exact = 1.2500000007812502e-09;
+        assert!(
+            bound >= exact && bound <= exact * (1.0 + 1e-15),
+            "{bound:e}"
+        );
+        assert_eq!(gauged.further_log_change(0.2, 0.0), 0.0);
+        gauged.eigenvalues = vec![0.2];
+        assert_eq!(gauged.further_log_change(0.2, 1e-9), f64::INFINITY);
+        assert_eq!(degree_remainder(0.0, 12), 0.0);
+        for (gap, exact) in [
+            (0.001, 0.001001001001084585),
+            (0.05, 0.052632186488979014),
+            (0.1, 0.11112254886128287),
+        ] {
+            let bound = degree_remainder(gap, 12);
+            assert!(bound >= exact, "{gap}: {bound:e} is below {exact:e}");
+            assert!(bound <= exact * (1.0 + 2e-15), "{gap}: {bound:e}");
+        }
+    }
 
     #[test]
     fn the_degree_remainder_bounds_what_a_slow_enough_fall_leaves() {

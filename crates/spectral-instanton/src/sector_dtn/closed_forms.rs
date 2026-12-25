@@ -1281,15 +1281,39 @@ fn a_jump_or_a_cusp_stalls_above_rounding_and_is_refused() {
 }
 
 #[test]
-fn a_finer_grid_certifies_a_table_that_began_outside_its_series() -> Result<(), SiError> {
+fn a_gap_that_is_small_by_chance_is_followed_to_a_certificate() -> Result<(), SiError> {
+    // The third gap of this table is larger than the second.
     let (kink, beta) = pendulum(1.0, 0.1);
     let problem = Problem::new(beta, 1.3, vec![kink, harmonic(0.4, beta), free()]);
-    let panels = problem.panels();
+    let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+    problem.covered_by("kink", &det);
+    assert_eq!((det.levels, det.coarse_steps), (7, problem.panels()));
+    // One temperature after another, as a scan of the rate asks for them.
+    for tol in [5e-5, 5e-8] {
+        for kelvin in 60..300 {
+            let beta = 2.0 * PI * 300.0 / f64::from(kelvin);
+            let bounce = Problem::new(beta, 1.0, vec![eckart(1.0, beta)]);
+            let name = format!("{kelvin} K at {tol:e}");
+            let det = bounce.shoot(bounce.panels(), tol, 0)?;
+            bounce.covered_by(&name, &det);
+            assert!(det.bar <= tol, "{name}: {:e}", det.bar);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_finer_grid_certifies_a_table_that_began_outside_its_series() -> Result<(), SiError> {
+    // Four panels are a third of what the kink asks for. At level 7 the last
+    // three ratios fit the tolerance, and the value is off by 1.6e-4.
+    let (kink, beta) = pendulum(1.0, 0.03);
+    let problem = Problem::new(beta, 1.3, vec![kink, harmonic(1.3, beta), free()]);
+    let panels = 4;
     let refused = problem.shoot(panels, 5e-5, 0);
     assert!(
         matches!(
             refused,
-            Err(SiError::Sector(SectorRefusal::Stalled { level: 3, .. }))
+            Err(SiError::Sector(SectorRefusal::UnboundedGap { .. }))
         ),
         "{refused:?}"
     );

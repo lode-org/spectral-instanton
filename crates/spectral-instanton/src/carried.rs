@@ -1,4 +1,5 @@
-//! Nodal curvature for the opt-in [`crate::cold::ColdCurvature::Carried`] route.
+//! Nodal curvature for [`crate::cold::ColdCurvature::Carried`] and
+//! [`crate::cold::ColdCurvature::Interpolated`].
 //!
 //! The Newton Jacobian reads Hessians at the orbit's nodes. Between surface
 //! refreshes they are carried by Bofill updates on secant pairs that the
@@ -18,7 +19,8 @@ use crate::pes::{whole_hessian, Pes};
 /// Where a set of nodal Hessians came from.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Provenance {
-    /// Bofill updates of earlier matrices: a Newton model with no error bound.
+    /// Bofill updates of earlier matrices, or matrices interpolated between
+    /// nodes: a Newton model with no error bound.
     Carried,
     /// Surface products at every node. For a molecule the rigid-motion
     /// columns come from the computed gradient, so no bound is claimed.
@@ -33,9 +35,9 @@ pub(crate) enum Provenance {
 /// `M^{-1/2} ∇V(x_t)` they belong to.
 #[derive(Clone)]
 pub(crate) struct NodalCurvature {
-    d: usize,
-    q: Vec<f64>,
-    f: Vec<f64>,
+    pub d: usize,
+    pub q: Vec<f64>,
+    pub f: Vec<f64>,
     pub hessians: Vec<Vec<f64>>,
     pub provenance: Provenance,
 }
@@ -97,7 +99,7 @@ impl NodalCurvature {
         self.provenance == Provenance::Carried
     }
 
-    fn weigh(path: &[f64], gradient: &[f64], masses: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    pub(crate) fn weigh(path: &[f64], gradient: &[f64], masses: &[f64]) -> (Vec<f64>, Vec<f64>) {
         let d = masses.len();
         let q = path
             .iter()

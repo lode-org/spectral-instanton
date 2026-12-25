@@ -73,11 +73,20 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 * The soft-doublet factor is local
 =si-cbe-doublet= and =C3vDoubletJet= correct the Gaussian factor of one finite ring for one soft pair.
 
-- The correction is not extrapolated in the number of beads and is not divided by a reactant factor. No command of this software applies it to a rate.
+- The correction is not extrapolated in the number of beads and is not divided by a reactant factor. The =rate= command has its own integral, described next.
 - The disk integral covers a stated number of thermal radii. The contribution from outside the disk is not bounded.
 - The quartic form is a diagnostic. On H + CH4 at 150 K the determinant and gauge factors move the disk integral away from the quartic value in the second decimal.
 - The value bracket and the completion bound hold under curvature bounds on a ball that the caller supplies. The module does not prove those bounds for a surface.
 - A Gaussian uncertainty in the cubic coefficient makes every moment of the polynomial infinite on the whole plane, so a posterior over the integral is meaningful on a bounded chart only.
+
+* The rate integrated over the bend
+- The split at 57.52 K belongs to the Corchado 2009 (CBE) surface and not to H + CH4 itself: CCSD(T) energies keep the straight orbit stable at 55 K. Rates below the split are rates of the CBE surface. See [[file:method.org][the method page]].
+- The returned =ln_kappa= changes its formula at the split temperature and jumps there. The row's =formula= names it.
+- Only the bar part =gaussian= is a stopping bar. The parts =beads=, =radial=, =angular=, =cut= and =coordinate= are estimates from the change of one numerical setting.
+- Every mode other than the bend stays Gaussian. The =coordinate= part shows how far the result depends on the choice of the two bend coordinates, which an exact integral does not. It is not a bound on this approximation. In a model with a barrier and a two-dimensional bend of similar softness, the integrated =ln κ= was off by 0.1 to 0.2 between 150 and 50 K and by 0.3 at 40 K against the exact rate. Most of that is the error of the semiclassical barrier factor itself.
+- =κ= remains a ratio to the harmonic transition-state rate. The anharmonicity of the saddle's own bend is not in the denominator.
+- Close to the split the =beads= part grows, because the two rings split at slightly different temperatures. It is about 0.01 at 0.03 K from the split, against 0.001 or less a few kelvin away. Closer than that the row can be refused: on the CBE surface at 57.52 K the Gaussian solver itself does not reach its tolerance.
+- The cubic term lets the bent orbits exist slightly above the split. On the CBE surface this window is about 1e-5 K wide. The integral contains these orbits.
 
 * The surrogate orbit loop
 The surrogate loop (=surrogate_orbit=) returns its last orbit together with the true residual it reached. An orbit at the true-residual tolerance has its Morse index counted on the true surface and is refused unless that index is one. An orbit above the tolerance (the loop stalled or ran out of passes) is returned uncertified, so that the caller can finish the solve on the true surface: the H + CH4 scoring route and =si-gpridge-cpmd= do that with =solve_orbit=, which counts the index of the orbit it returns. If you call =surrogate_orbit= yourself, compare the returned residual with the tolerance and finish the solve the same way before scoring.

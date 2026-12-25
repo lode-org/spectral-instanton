@@ -478,6 +478,67 @@ fn h_ch4_cbe_example_runs_end_to_end() {
         "CBE {ln_kappa:.16e}, referee {:.16e}, bar {bar:.3e}",
         CBE_300K_REFEREE
     );
+    assert_eq!(row["formula"], "gaussian");
+    assert_eq!(row["bend"]["gaussian"]["ln_kappa"], row["ln_kappa"]);
+    assert_eq!(row["bend"]["straight_orbit_morse_index"], 1);
+    let integrated = row["bend"]["integrated"]["ln_kappa"]
+        .as_f64()
+        .expect("integrated rate");
+    // Multiplied by the stiffening of the bend, which is weak at 300 K.
+    assert!(integrated < ln_kappa && integrated > ln_kappa - 0.1);
+}
+
+/// `ln ∫ − ln ∫_G` of the plane integral at 50 K from a second program, which
+/// has its own Newton solver, determinants and quadrature, about the straight
+/// orbit, on 192 and 256 beads.
+const CBE_50K_SHIFT: f64 = -2.4416;
+/// `ln` of the straight orbit's Gaussian with `|λ|`, from
+/// `docs/measurements/cbe-50k.md`.
+const CBE_50K_STRAIGHT: f64 = 91.196_011_789_9;
+
+#[test]
+#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
+    let directory = temporary_directory("spectral-instanton-bend");
+    let config = directory.join("cbe.toml");
+    let shipped = manifest().join("examples/config");
+    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml"))
+        .expect("read config")
+        .replace("[300.0]", "[50.0]")
+        .replace("\"../", &format!("\"{}/../", shipped.display()));
+    std::fs::write(&config, &text).expect("write config");
+    let output = run("rate", &config, "json");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert_eq!(row["formula"], "bend-integrated");
+    let bend = &row["bend"];
+    assert_eq!(bend["straight_orbit_morse_index"], 3);
+    assert_eq!(bend["gaussian"]["orbit"], "one-bent-orbit");
+    assert_eq!(bend["gaussian"]["morse_index"], 1);
+    assert_eq!(bend["integrated"]["ln_kappa"], row["ln_kappa"]);
+    let ln_kappa = row["ln_kappa"].as_f64().expect("integrated rate");
+    let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
+    let referee = CBE_50K_STRAIGHT + CBE_50K_SHIFT;
+    assert!(
+        (ln_kappa - referee).abs() <= bar && bar < 0.05,
+        "integrated {ln_kappa}, referee {referee}, bar {bar}"
+    );
+    let gaussian = bend["gaussian"]["ln_kappa"].as_f64().expect("bent orbit");
+    assert!((gaussian - ln_kappa - 4.54).abs() < 0.05, "{gaussian}");
+
+    std::fs::write(&config, format!("bend_integral = false\n{text}")).expect("write config");
+    let output = run("rate", &config, "json");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
+    let row = &report["results"][0];
+    assert_eq!(row["refusal"]["kind"], "morse-index");
+    assert!(row["bend"].is_null() && row["ln_kappa"].is_null());
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
 #[test]

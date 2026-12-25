@@ -89,6 +89,7 @@ pub(super) fn record<P: Pes>(
     let row = RateRecord {
         temperature_k: nominal,
         status: "ok",
+        formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
             total: Some(rate.bar),
@@ -171,8 +172,33 @@ mod tests {
         let calls = [pes.geometries, pes.gradients, pes.products];
         for row in &report.results {
             assert_eq!(row.status, "ok", "{:?}", row.refusal);
+            assert_eq!(row.formula, Some(RateFormula::Gaussian));
         }
         (report.results, calls)
+    }
+
+    #[test]
+    fn the_bend_is_integrated_on_this_route_only_when_the_file_asks() {
+        let integrates = |settings: &str| {
+            let config: WorkflowConfig = toml::from_str(&format!(
+                r#"
+                    temperatures = [300.0]
+                    {settings}
+                    [system]
+                    name = "h-ch4"
+                    molecule = true
+                    [pes]
+                    kind = "cbe"
+                    library = "libcbe.so"
+                "#
+            ))
+            .expect("config");
+            integrates_bend(&config)
+        };
+        assert!(integrates(""));
+        assert!(!integrates("route = \"uniform\""));
+        assert!(integrates("route = \"uniform\"\nbend_integral = true"));
+        assert!(!integrates("bend_integral = false"));
     }
 
     fn sum(rows: &[RateRecord], count: fn(&Evaluations) -> u64) -> u64 {

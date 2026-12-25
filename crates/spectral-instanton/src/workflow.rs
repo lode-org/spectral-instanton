@@ -687,7 +687,8 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
 }
 
 /// The determinant's bar without its continuum remainder. The two parts add up
-/// to `det_bar` in `f64`, and never to less.
+/// to `det_bar` in `f64`, or to the next number above it when no `f64` rest
+/// gives it exactly, and never to less.
 fn determinant_rest(det_bar: f64, continuum: Option<f64>) -> f64 {
     let continuum = continuum.unwrap_or(0.0);
     let rest = det_bar - continuum;

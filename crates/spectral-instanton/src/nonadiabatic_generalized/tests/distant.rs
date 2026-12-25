@@ -93,6 +93,31 @@ fn a_path_inside_one_well_has_no_part_in_the_rate() {
     assert!(found.position_error.is_some());
 }
 
+/// Close to the crossover the paths near the crossing have a maximum of the action, but one
+/// that is too close to the path at rest.
+#[test]
+fn a_distant_surface_replaces_one_with_a_low_action_margin() {
+    let beta = 3.0;
+    let model = ZarotiadisDoubleHarmonic {
+        x0: 3.0,
+        ..double_well(beta)
+    };
+    let near = GeneralizedLobattoOptions {
+        xa_grid: SURFACE_POSITIONS[..7].iter().map(|x| 3.0 * x).collect(),
+        ..GeneralizedLobattoOptions::default()
+    };
+    let error = lobatto_generalized_na_rate(&model, beta, 1e-4, &near).unwrap_err();
+    assert!(
+        matches!(error, GeneralizedNaRefusal::NoMaximum { .. }),
+        "{error}"
+    );
+    let found = solve(&model, beta, 1e-4).unwrap();
+    assert!(found.position_error.is_some());
+    let exact = exact_two_channel_scattering_rate(&model, 1e-4, &ExactScatteringOptions::default())
+        .unwrap();
+    assert_close(found.rate_zr / exact, 1.0, 0.02, "rate");
+}
+
 /// The rate at a distant surface is also constant here, at 0.39 and 0.07 times the exact
 /// one, because it misses that the reaction paths hop back.
 #[test]

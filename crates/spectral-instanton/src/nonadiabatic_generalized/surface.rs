@@ -155,6 +155,11 @@ impl Surface {
         largest_exponent(unknown.clone()) + scaled_sum(unknown, |p| p.flux.abs()).ln()
     }
 
+    /// Whether every path that changes the state has a value and a rate.
+    fn is_complete(&self) -> bool {
+        self.refused.is_empty() && self.hopping().all(|p| p.rate.is_ok())
+    }
+
     /// Share of the paths that are `chosen` in the sum of `|c(0)|` of those with a rate.
     pub(super) fn known_share(&self, chosen: impl Fn(&Contribution) -> bool) -> f64 {
         self.sum(|p| if chosen(p) { p.flux.abs() } else { 0.0 }) / self.sum(|p| p.flux.abs())
@@ -464,7 +469,7 @@ impl<'a> Branches<'a> {
     /// with an unknown rate are a relevant part of `c(0)` there.
     pub(super) fn choose(&self, grids: &Grids, refine: bool) -> Result<Choice, SiError> {
         let surface = self.best(&grids.near, refine)?;
-        let unknown = surface.hopping_share(|p| p.rate.is_err());
+        let unknown = surface.hopping_share(Contribution::is_unknown);
         let distant = if unknown > LARGEST_GAP {
             self.distant(&grids.distant)
         } else {
@@ -482,7 +487,7 @@ impl<'a> Branches<'a> {
     /// The exact rate does not depend on the position of the surface. When the sum over the
     /// paths with a rate does not either, the part that is missing cannot depend on it. The
     /// paths with an unknown rate have a `c(0)` that changes by orders of magnitude over the
-    /// same distance, so they have no part in the rate.
+    /// same distance, so they have no part in the rate. Without such a path nothing is missing.
     fn distant(&self, grid: &[f64]) -> Option<Choice> {
         grid.iter().filter(|&&x| x > 0.0).find_map(|&x| {
             let surface = self.at(x);
@@ -495,16 +500,19 @@ impl<'a> Branches<'a> {
                 return None;
             }
             let mut largest = 0.0_f64;
-            let mut farthest = f64::NAN;
+            let mut shift = f64::NAN;
             for farther in FARTHER_SURFACES {
                 let other = self.at(farther * x);
                 largest = largest.max(surface.rate_change(&other));
                 if largest > LARGEST_GAP {
                     return None;
                 }
-                farthest = other.ln_unknown();
+                shift = if surface.is_complete() && other.is_complete() {
+                    f64::INFINITY
+                } else {
+                    (other.ln_unknown() - surface.ln_unknown()).abs()
+                };
             }
-            let shift = (farthest - surface.ln_unknown()).abs();
             (shift >= LEAST_SHIFT).then_some(Choice {
                 surface,
                 position_error: Some(largest),

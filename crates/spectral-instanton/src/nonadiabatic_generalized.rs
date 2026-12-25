@@ -319,7 +319,8 @@ pub struct GeneralizedNaRate {
 /// the pairs of flux operators without a maximum in `tau` are at most 1 % of the `c(0)` of
 /// the paths that change the state: a sum over fewer branches is no upper bound of the rate.
 ///
-/// When paths without a rate are more than 1 % of this `c(0)`, the solver looks for a distant
+/// When paths with an unknown rate, among them those of a maximum that is too close to the
+/// path at rest, are more than 1 % of this `c(0)`, the solver looks for a distant
 /// surface, at [`DISTANT_POSITIONS`] or on the given grid, where they do not matter. The exact
 /// rate does not depend on the position, so the rate has to stay within 1 % at
 /// [`FARTHER_SURFACES`] times the distance, while `c(0)` of the paths with an unknown rate

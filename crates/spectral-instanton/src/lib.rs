@@ -25,6 +25,8 @@
 
 mod acc1x;
 mod action;
+mod bend;
+mod rotation;
 mod bound;
 mod outward;
 mod cartesian;
@@ -35,6 +37,7 @@ mod certified_math;
 mod climb;
 mod forcegate;
 mod index;
+mod interpolated;
 mod jet;
 mod kink_nufft;
 mod morse_index;
@@ -71,6 +74,7 @@ pub use pulse::{
     NonlinearChirpMap, PulseBasis, PulseGrid, SpectralTailJet, TruncationBar, TruncationInput,
 };
 pub use cold::cold_ln_kappa_from_orbit;
+pub use interpolated::{cold_ln_kappa_interpolated, DeterminantRoute, InterpolatedRate};
 mod counter;
 mod dct;
 mod fft;
@@ -249,6 +253,8 @@ mod metrics;
 mod net_saddle;
 mod odd_wkb;
 mod orbit;
+mod orbit_file;
+pub use orbit_file::{write_orbit_file, OrbitFile};
 mod orbit_response;
 mod pbc;
 mod pes;
@@ -262,6 +268,7 @@ mod rigid;
 mod rpipc;
 mod shooting;
 mod spectral;
+mod step_error;
 mod surface;
 mod twoloop;
 #[cfg(feature = "thimble")]
@@ -270,7 +277,12 @@ mod uniform_crossover;
 mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
+mod potlibc;
+pub use potlibc::PotlibcConfig;
 pub mod workflow;
+pub mod any_coupling_workflow;
+pub mod golden_workflow;
+pub mod spin_boson;
 #[cfg(feature = "conf")]
 pub mod conf;
 
@@ -288,6 +300,10 @@ pub use acc1x::{
 };
 pub use action::{action_solver_step, choose_action_stepper, ActionStepper};
 pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
+pub use bend::{bend_integrated_rate, BendBar, BendRate, BendSettings, GaussianOrbit};
+pub use rotation::{
+    rotation_integrated_rate, Rotation, RotationBar, RotationOrbit, RotationRate, RotationSettings,
+};
 pub use cbe::{
     cbe_hill_grid, cbe_ln_kappa, hill_grid, uniform_ln_kappa, uniform_ln_kappa_with_orbit,
     uniform_ln_kappa_refined, uniform_ln_kappa_refined_with, masses as cbe_masses, spectral_kappa,
@@ -390,8 +406,8 @@ pub use orbit::{
 };
 pub use orbit_response::OrbitResponse;
 pub use pbc::{
-    con_box, con_cell, displacement, prepare_cell, ring_neighbours, shifted_pairs, ShiftedPair,
-    VerletSkin,
+    box_cell, con_box, con_cell, displacement, prepare_cell, ring_neighbours, shifted_pairs,
+    ShiftedPair, VerletSkin,
 };
 pub use pes::{
     dense_hessian, cartesian_rigid_symmetry, CallbackPes, CurvatureBudget, DirectionalProduct,

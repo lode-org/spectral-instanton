@@ -78,8 +78,9 @@ jobs:
       - name: Test with the surface
         run: >-
           cargo test --release --locked --no-fail-fast --features cbe-surface
-          --lib --test prefactor_tail_mesh --
-          orbit_response:: hill orbit:: galerkin:: cbe:: doublewell::
+          --lib --test prefactor_tail_mesh --test parity --
+          orbit_response:: hill orbit:: galerkin:: cbe:: bend:: doublewell::
+          cbe_kappa_matches_python
 
   # No other job compiles the programs and the modules behind `gpridge`. Their
   # tests that call the gpridge library stay ignored, because it is a separate

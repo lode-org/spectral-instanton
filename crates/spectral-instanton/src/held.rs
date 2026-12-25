@@ -148,7 +148,7 @@ impl FreeCoordinates {
     }
 
     /// The displacement of all coordinates that belongs to one of the kept.
-    fn direction(&self, reduced: &[f64]) -> Vec<f64> {
+    pub(crate) fn direction(&self, reduced: &[f64]) -> Vec<f64> {
         let mut full = vec![0.0; self.origin.len()];
         for (&dof, value) in self.kept.iter().zip(reduced) {
             full[dof] = *value;
@@ -178,6 +178,16 @@ impl FreeCoordinates {
             }
         }
         full
+    }
+
+    /// The cosine series of all coordinates for one of the kept.
+    pub(crate) fn series(&self, reduced: &[f64]) -> Vec<f64> {
+        let mut rows = reduced.chunks_exact(self.kept.len());
+        let mean = rows.next().map(|mean| self.point(mean));
+        (mean.into_iter())
+            .chain(rows.map(|row| self.direction(row)))
+            .flatten()
+            .collect()
     }
 
     /// The motion of all atoms along an axis with no fixed coordinate.

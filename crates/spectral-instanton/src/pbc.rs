@@ -31,17 +31,23 @@ pub fn prepare_cell(cell: Cell) -> Result<Cell, SiError> {
 }
 
 /// Lattice vectors of a CON header in the rows, in angstrom. The
-/// `lattice_vectors` of the metadata win over the lengths and angles. Right
-/// angles give exact zeros off the diagonal, which engines test for.
+/// `lattice_vectors` of the metadata win over the lengths and angles.
 pub fn con_cell(header: &FrameHeader) -> Result<[f64; 9], SiError> {
-    let rows = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
-        [a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]]
-    };
-    if let Some([a, b, c]) = header.lattice_vectors() {
-        return Ok(rows(a, b, c));
+    match header.lattice_vectors() {
+        Some(vectors) => Ok(rows(vectors)),
+        None => box_cell(header.boxl, header.angles),
     }
-    let [a, b, c] = header.boxl;
-    let angles = header.angles;
+}
+
+fn rows([a, b, c]: [[f64; 3]; 3]) -> [f64; 9] {
+    [a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]]
+}
+
+/// Lattice vectors in the rows of the lengths in angstrom and the angles in
+/// degrees of a CON file. Right angles give exact zeros off the diagonal, which
+/// engines test for, and take a length of zero: such an axis does not repeat.
+pub fn box_cell(lengths: [f64; 3], angles: [f64; 3]) -> Result<[f64; 9], SiError> {
+    let [a, b, c] = lengths;
     // `0 0 0` stands for angles that were not given.
     if angles == [0.0; 3] || angles.iter().all(|angle| (angle - 90.0).abs() < 1e-9) {
         return Ok([a, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, c]);
@@ -49,7 +55,7 @@ pub fn con_cell(header: &FrameHeader) -> Result<[f64; 9], SiError> {
     let cell = angles
         .iter()
         .all(|angle| *angle > 0.0 && *angle < 180.0)
-        .then(|| Cell::from_con_box_exact(header.boxl, angles).ok())
+        .then(|| Cell::from_con_box_exact(lengths, angles).ok())
         .flatten()
         .ok_or_else(|| {
             SiError::value(format!(
@@ -57,7 +63,7 @@ pub fn con_cell(header: &FrameHeader) -> Result<[f64; 9], SiError> {
                 angles[0], angles[1], angles[2]
             ))
         })?;
-    Ok(rows(cell.a(), cell.b(), cell.c()))
+    Ok(rows([cell.a(), cell.b(), cell.c()]))
 }
 
 /// Whether a lattice vector of a cell has a length.
@@ -123,6 +129,8 @@ pub(crate) enum DoubledCell {
     Differs(CellDifference),
     /// It takes no other number of atoms.
     Refused(SiError),
+    /// The energy or the forces change when some atoms move by a lattice vector.
+    NotPeriodic,
 }
 
 /// Energies per cell in hartree, gradients in hartree per bohr.
@@ -156,19 +164,36 @@ pub(crate) fn doubled_cell(
     };
     let vector = |axis: usize, k: usize| cell[3 * axis + k] * ANGSTROM_TO_BOHR;
     let (single, gradient) = surface(x, numbers, cell)?;
-    let moved: Vec<f64> = x
-        .iter()
-        .enumerate()
-        .map(|(dof, value)| value + (0..3).map(|axis| vector(axis, dof % 3)).sum::<f64>())
-        .collect();
-    // A surface that takes no atom outside the cell shows no noise.
-    let (energy_noise, gradient_noise) = match surface(&moved, numbers, cell) {
-        Ok((energy, moved)) => (
-            (energy - single).abs(),
-            largest(&moved, &mut gradient.iter().copied()),
-        ),
-        Err(_) => (0.0, 0.0),
+    let diagonal: [f64; 3] = std::array::from_fn(|k| (0..3).map(|axis| vector(axis, k)).sum());
+    // The changes when every `step`-th atom moves by a lattice vector. A surface
+    // that takes no atom outside the cell shows none.
+    let mut moved = |step: usize| {
+        let x: Vec<f64> = x
+            .iter()
+            .enumerate()
+            .map(|(dof, value)| match dof / 3 % step {
+                0 => value + diagonal[dof % 3],
+                _ => *value,
+            })
+            .collect();
+        surface(&x, numbers, cell).map_or((0.0, 0.0), |(energy, moved)| {
+            (
+                (energy - single).abs(),
+                largest(&moved, &mut gradient.iter().copied()),
+            )
+        })
     };
+    let (energy_noise, gradient_noise) = moved(1);
+    // Ten times the noise that the surface shows, and at least 1e-5 eV,
+    // 1e-5 eV/Angstrom and the rounding of a sum in single precision.
+    let floor = 1e-5 * EV_TO_HARTREE;
+    let energy_level = (10.0 * energy_noise).max(floor).max(1e-6 * single.abs());
+    let gradient_level = (10.0 * gradient_noise).max(floor / ANGSTROM_TO_BOHR);
+    let same =
+        |(energy, gradient): (f64, f64)| energy <= energy_level && gradient <= gradient_level;
+    if !same(moved(2)) {
+        return Ok(DoubledCell::NotPeriodic);
+    }
 
     let mut large = *cell;
     for axis in (0..3).filter(|&axis| axes[axis]) {
@@ -213,13 +238,7 @@ pub(crate) fn doubled_cell(
             .iter()
             .flat_map(|&(atom, _)| gradient[3 * atom..3 * atom + 3].iter().copied()),
     );
-    // Ten times the noise that the surface shows, and at least 1e-5 eV,
-    // 1e-5 eV/Angstrom and the rounding of a sum in single precision.
-    let floor = 1e-5 * EV_TO_HARTREE;
-    let energy_level = (10.0 * energy_noise).max(floor).max(1e-6 * single.abs());
-    let gradient_level = (10.0 * gradient_noise).max(floor / ANGSTROM_TO_BOHR);
-    let same = (doubled - single).abs() <= energy_level && difference <= gradient_level;
-    Ok(if same {
+    Ok(if same(((doubled - single).abs(), difference)) {
         DoubledCell::Same
     } else {
         DoubledCell::Differs(CellDifference {

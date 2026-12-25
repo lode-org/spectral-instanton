@@ -80,6 +80,48 @@ fn explicit_stdout_overrides_configured_output_path() {
 }
 
 #[test]
+fn a_config_given_by_its_bare_name_finds_the_library_beside_it() {
+    let directory = temporary_directory("spectral-instanton-bare-name");
+    std::fs::copy(
+        manifest().join("examples/geometries/h-ch4-cbe.xyz"),
+        directory.join("h-ch4-cbe.xyz"),
+    )
+    .expect("copy geometry");
+    std::fs::write(directory.join("surface.so"), "not a library").expect("write library");
+    std::fs::write(
+        directory.join("h.toml"),
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            [system]
+            name = "H + CH4"
+            geometry = "h-ch4-cbe.xyz"
+            masses_amu = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794]
+            molecule = true
+            [pes]
+            kind = "cbe"
+            library = "surface.so"
+        "#,
+    )
+    .expect("write config");
+
+    let refusal = |config: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .current_dir(&directory)
+            .args(["rate", config, "--format", "json", "--output", "-"])
+            .output()
+            .expect("run spectral-instanton");
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let with_folder = refusal("./h.toml");
+    assert!(with_folder.contains("./surface.so"), "{with_folder}");
+    assert_eq!(refusal("h.toml"), with_folder);
+
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
 fn every_row_refused_exits_three_after_writing_the_report() {
     let directory = temporary_directory("spectral-instanton-refused");
     let config = directory.join("eckart-hot.toml");
@@ -116,7 +158,15 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "the canonical Eckart instanton exists only below crossover"
         );
         assert!(row["ln_kappa"].is_null());
-        for key in ["total", "determinant", "orbit", "roundoff", "symmetry"] {
+        for key in [
+            "total",
+            "continuum_estimate",
+            "determinant",
+            "orbit",
+            "roundoff",
+            "symmetry",
+            "products",
+        ] {
             assert!(row["stopping_bar"][key].is_null(), "{key}");
         }
         for key in [
@@ -186,6 +236,7 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "gp_predictions",
             "gp_fits",
             "gp_observations",
+            "bar_products",
         ] {
             let index = header.iter().position(|name| *name == key).expect(key);
             assert!(cells[index].is_empty(), "{key} printed {}", cells[index]);
@@ -270,9 +321,14 @@ fn proton_example_runs_through_generic_cold_rate() {
         "proton {ln_kappa:.16e}, referee {:.16e}, bar {bar:.3e}",
         PROTON_150K_REFEREE
     );
-    let split = row["stopping_bar"]["determinant"]
+    let continuum = row["stopping_bar"]["continuum_estimate"]
         .as_f64()
-        .expect("determinant bar")
+        .expect("continuum estimate");
+    assert!(continuum > 0.0);
+    let split = continuum
+        + row["stopping_bar"]["determinant"]
+            .as_f64()
+            .expect("determinant bar")
         + row["stopping_bar"]["orbit"].as_f64().expect("orbit bar")
         + row["stopping_bar"]["roundoff"]
             .as_f64()
@@ -281,6 +337,7 @@ fn proton_example_runs_through_generic_cold_rate() {
             .as_f64()
             .expect("symmetry bar");
     assert_eq!(split, bar);
+    assert_eq!(row["stopping_bar"]["products"], 0.0);
     assert!(
         row["stopping_bar"]["roundoff"]
             .as_f64()
@@ -289,6 +346,237 @@ fn proton_example_runs_through_generic_cold_rate() {
     );
     assert!(row["evaluations"]["forces"].as_u64().is_some());
     assert!(row["evaluations"]["hvps"].as_u64().is_some());
+}
+
+/// Runs `rate` on the CBE surface with the atoms of the example in the order `atoms`, from a
+/// `.con` file. The library does not exist, so an accepted order fails when it is opened.
+fn cbe_refusal(directory: &Path, atoms: &[usize]) -> String {
+    let example = std::fs::read_to_string(manifest().join("examples/geometries/h-ch4-cbe.xyz"))
+        .expect("example geometry");
+    let example: Vec<_> = example.lines().skip(2).collect();
+    let count = atoms.len();
+    let mut con = format!(
+        "saddle\nx\n40 40 40\n90 90 90\n\n\n{count}\n{}\n{}\n",
+        vec!["1"; count].join(" "),
+        atoms
+            .iter()
+            .map(|&atom| if atom == 1 { "12.0107" } else { "1.00794" })
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    for (index, &atom) in atoms.iter().enumerate() {
+        let (symbol, position) = example[atom].split_once(' ').expect("symbol and position");
+        con += &format!(
+            "{symbol}\nCoordinates of Component {}\n{position} 0 {index}\n",
+            index + 1
+        );
+    }
+    std::fs::write(directory.join("saddle.con"), con).expect("write geometry");
+    let config = directory.join("cbe.toml");
+    std::fs::write(
+        &config,
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            [system]
+            name = "H + CH4"
+            geometry = "saddle.con"
+            molecule = true
+            [pes]
+            kind = "cbe"
+            library = "no-such-library.so"
+        "#,
+    )
+    .expect("write config");
+    let output = run("rate", &config, "json");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr).expect("refusal as text")
+}
+
+#[test]
+fn cbe_atoms_in_another_order_are_refused_with_the_expected_and_the_given_order() {
+    let directory = temporary_directory("spectral-instanton-cbe-order");
+    for (atoms, given) in [
+        (&[1, 0, 2, 3, 4, 5][..], "the geometry has C H H H H H."),
+        (&[0, 2, 3, 4, 5, 1], "the geometry has H H H H H C."),
+        (&[0, 1, 2, 3, 4], "the geometry has H C H H H."),
+        (
+            &[5, 1, 2, 3, 4, 0],
+            "in the geometry atom 1 is the hydrogen farthest from the carbon.",
+        ),
+    ] {
+        let refusal = cbe_refusal(&directory, atoms);
+        assert!(
+            refusal.contains("for the atoms H C H H H H in this order"),
+            "{refusal}"
+        );
+        assert!(refusal.contains(given), "{refusal}");
+    }
+    for accepted in [[0, 1, 2, 3, 4, 5], [2, 1, 0, 3, 4, 5]] {
+        let refusal = cbe_refusal(&directory, &accepted);
+        assert!(refusal.contains("libcbe: "), "{refusal}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_interpolated_determinant_is_opt_in_and_reports_its_estimate() {
+    let directory = temporary_directory("spectral-instanton-determinant");
+    let config = directory.join("proton.toml");
+    let rows = |determinant: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                temperatures = [150.0, 100.0]
+                kb_convention = "pre_codata"
+                {determinant}
+                [system]
+                name = "proton"
+                [pes]
+                kind = "proton"
+            "#
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        report["results"].as_array().expect("rows").clone()
+    };
+    let default = rows("");
+    let direct = rows(r#"determinant = "direct""#);
+    let interpolated = rows(r#"determinant = "interpolated""#);
+    for ((default, direct), interpolated) in default.iter().zip(&direct).zip(&interpolated) {
+        for key in ["ln_kappa", "stopping_bar", "evaluations"] {
+            assert_eq!(default[key], direct[key]);
+        }
+        assert!(default["stopping_bar"].get("interpolation").is_none());
+        assert!(default["evaluations"].get("interpolation_nodes").is_none());
+
+        let bar = &interpolated["stopping_bar"];
+        let number = |value: &serde_json::Value| value.as_f64().expect("number");
+        let miss = (number(&interpolated["ln_kappa"]) - number(&direct["ln_kappa"])).abs();
+        assert!(miss <= number(&bar["total"]), "{miss:.3e}: {bar}");
+        assert!(number(&bar["interpolation"]) <= number(&bar["determinant"]));
+        let calls = &interpolated["evaluations"];
+        assert_eq!(
+            calls["determinant_hvps"].as_u64(),
+            calls["interpolation_nodes"].as_u64().map(|nodes| 2 * nodes)
+        );
+        assert!(
+            calls["determinant_hvps"].as_u64() < direct["evaluations"]["determinant_hvps"].as_u64()
+        );
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_interpolated_determinant_is_refused_where_it_has_no_route() {
+    let directory = temporary_directory("spectral-instanton-determinant-refused");
+    let config = directory.join("refused.toml");
+    let eckart = "kind = \"eckart\"\nopacity = 12.0\ncrossover_temperature = 300.0";
+    for (strictness, surface, reason) in [
+        ("certified", "kind = \"proton\"", "strictness"),
+        ("production", eckart, "proton, cbe, rgpot or potlibc"),
+    ] {
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0]\nstrictness = \"{strictness}\"\n\
+                 determinant = \"interpolated\"\n\
+                 [system]\nname = \"refused\"\n[pes]\n{surface}\n"
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_uniform_route_is_opt_in_and_agrees_with_the_chirped_one() {
+    let directory = temporary_directory("spectral-instanton-uniform");
+    let config = directory.join("proton.toml");
+    let rows = |route: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0, 100.0]\nkb_convention = \"pre_codata\"\n{route}\n\
+                 [system]\nname = \"proton\"\n[pes]\nkind = \"proton\"\n"
+            ),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        report["results"].as_array().expect("rows").clone()
+    };
+    let default = rows("");
+    let chirped = rows(r#"route = "chirped""#);
+    let uniform = rows(r#"route = "uniform""#);
+    for ((default, chirped), uniform) in default.iter().zip(&chirped).zip(&uniform) {
+        for key in ["ln_kappa", "stopping_bar", "evaluations", "orbit"] {
+            assert_eq!(default[key], chirped[key]);
+        }
+        let number = |value: &serde_json::Value| value.as_f64().expect("number");
+        let bar = &uniform["stopping_bar"];
+        let miss = (number(&uniform["ln_kappa"]) - number(&chirped["ln_kappa"])).abs();
+        let allowed = number(&bar["total"]) + number(&chirped["stopping_bar"]["total"]);
+        assert!(miss <= allowed, "{miss:.3e}: {bar}");
+        assert!(number(&bar["total"]) <= 1e-4);
+        assert!(number(&bar["determinant"]) > 0.0 && number(&bar["orbit"]) > 0.0);
+        let terms = &uniform["components"];
+        let sum = number(&terms["log_determinant"])
+            + number(&terms["phase"])
+            + number(&terms["stable_modes"])
+            + terms["rotation"].as_f64().unwrap_or(0.0)
+            - number(&terms["action"]);
+        assert!((sum - number(&uniform["ln_kappa"])).abs() < 1e-9, "{terms}");
+        assert!(uniform["evaluations"]["hvps"].as_u64() < chirped["evaluations"]["hvps"].as_u64());
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_uniform_route_is_refused_where_it_does_not_apply() {
+    let directory = temporary_directory("spectral-instanton-uniform-refused");
+    let config = directory.join("refused.toml");
+    let proton = "[system]\nname = \"refused\"\n[pes]\nkind = \"proton\"";
+    let eckart = "[system]\nname = \"refused\"\n[pes]\nkind = \"eckart\"\n\
+                  opacity = 12.0\ncrossover_temperature = 300.0";
+    for (settings, tables, reason) in [
+        ("strictness = \"certified\"", proton, "strictness"),
+        (
+            "determinant = \"interpolated\"",
+            proton,
+            "determinant setting",
+        ),
+        ("", eckart, "proton, cbe, rgpot or potlibc"),
+    ] {
+        std::fs::write(
+            &config,
+            format!("temperatures = [150.0]\nroute = \"uniform\"\n{settings}\n{tables}\n"),
+        )
+        .expect("write config");
+        let output = run("rate", &config, "json");
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
 #[test]
@@ -314,6 +602,67 @@ fn h_ch4_cbe_example_runs_end_to_end() {
         "CBE {ln_kappa:.16e}, referee {:.16e}, bar {bar:.3e}",
         CBE_300K_REFEREE
     );
+    assert_eq!(row["formula"], "gaussian");
+    assert_eq!(row["bend"]["gaussian"]["ln_kappa"], row["ln_kappa"]);
+    assert_eq!(row["bend"]["straight_orbit_morse_index"], 1);
+    let integrated = row["bend"]["integrated"]["ln_kappa"]
+        .as_f64()
+        .expect("integrated rate");
+    // Multiplied by the stiffening of the bend, which is weak at 300 K.
+    assert!(integrated < ln_kappa && integrated > ln_kappa - 0.1);
+}
+
+/// `ln ∫ − ln ∫_G` of the plane integral at 50 K from a second program, which
+/// has its own Newton solver, determinants and quadrature, about the straight
+/// orbit, on 192 and 256 beads.
+const CBE_50K_SHIFT: f64 = -2.4416;
+/// `ln` of the straight orbit's Gaussian with `|λ|`, from
+/// `docs/measurements/cbe-50k.md`.
+const CBE_50K_STRAIGHT: f64 = 91.196_011_789_9;
+
+#[test]
+#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
+    let directory = temporary_directory("spectral-instanton-bend");
+    let config = directory.join("cbe.toml");
+    let shipped = manifest().join("examples/config");
+    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml"))
+        .expect("read config")
+        .replace("[300.0]", "[50.0]")
+        .replace("\"../", &format!("\"{}/../", shipped.display()));
+    std::fs::write(&config, &text).expect("write config");
+    let output = run("rate", &config, "json");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert_eq!(row["formula"], "bend-integrated");
+    let bend = &row["bend"];
+    assert_eq!(bend["straight_orbit_morse_index"], 3);
+    assert_eq!(bend["gaussian"]["orbit"], "one-bent-orbit");
+    assert_eq!(bend["gaussian"]["morse_index"], 1);
+    assert_eq!(bend["integrated"]["ln_kappa"], row["ln_kappa"]);
+    let ln_kappa = row["ln_kappa"].as_f64().expect("integrated rate");
+    let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
+    let referee = CBE_50K_STRAIGHT + CBE_50K_SHIFT;
+    assert!(
+        (ln_kappa - referee).abs() <= bar && bar < 0.05,
+        "integrated {ln_kappa}, referee {referee}, bar {bar}"
+    );
+    let gaussian = bend["gaussian"]["ln_kappa"].as_f64().expect("bent orbit");
+    assert!((gaussian - ln_kappa - 4.54).abs() < 0.05, "{gaussian}");
+
+    std::fs::write(&config, format!("bend_integral = false\n{text}")).expect("write config");
+    let output = run("rate", &config, "json");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
+    let row = &report["results"][0];
+    assert_eq!(row["refusal"]["kind"], "morse-index");
+    assert!(row["bend"].is_null() && row["ln_kappa"].is_null());
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
 #[test]
@@ -412,6 +761,28 @@ fn a_molecule_with_fixed_atoms_has_a_rate_when_nothing_can_turn() {
         let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
         let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
         assert!((ln_kappa - REFERENCE).abs() < bar, "{ln_kappa}");
+    }
+    // The orbit file has all atoms, and the forces on those that do not move.
+    rate([7, 7], "", false);
+    for route in ["uniform", "chirped"] {
+        let settings = std::fs::read_to_string(directory.join("rate.toml")).expect("read config");
+        let config = directory.join("orbit.toml");
+        std::fs::write(&config, format!("route = \"{route}\"\n{settings}")).expect("write config");
+        let orbit = directory.join("orbit.con");
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .args(["orbit", "--orbit-file"])
+            .args([&orbit, &config])
+            .output()
+            .expect("run command");
+        assert!(output.status.success(), "{output:?}");
+        let frames = std::fs::read_to_string(orbit).expect("read orbit file");
+        let of = |flags: &str| frames.lines().filter(|line| line.ends_with(flags)).count();
+        let nodes = of(" 0 0") / 2;
+        assert!(nodes > 64, "{nodes}");
+        let still = |place: &str| frames.lines().filter(|line| *line == place).count();
+        assert_eq!(still("10.0 10.0 10.0 7 1"), nodes);
+        assert_eq!(still("11.6 10.0 10.0 7 2"), nodes);
+        assert_eq!(still("0.0 0.0 0.0 7 1"), 0);
     }
     // One fixed atom, and two with a free one beside their line.
     for (flags, further) in [([7, 0], ""), ([7, 7], "10.8 11.0 10.0 0 3\n")] {

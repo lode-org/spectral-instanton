@@ -1,0 +1,1 @@
+A configuration given by its bare file name, as in `spectral-instanton rate h.toml`, finds a library named without a folder beside it. The library was looked for in the system folders before, and the command ended with "cannot open shared object file".

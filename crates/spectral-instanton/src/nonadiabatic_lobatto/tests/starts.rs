@@ -164,3 +164,83 @@ fn the_rate_is_continuous_where_the_barrier_vanishes() {
         }
     }
 }
+
+/// `S = c^2 / 2 - (tau - peak)^2 / 2`, without a path where `fails`.
+struct Broken {
+    peak: f64,
+    fails: fn(f64) -> bool,
+    tried: Vec<f64>,
+}
+
+impl DiscreteAction for Broken {
+    type Samples = ();
+
+    fn period(&self) -> f64 {
+        1.0
+    }
+
+    fn hbar(&self) -> f64 {
+        1.0
+    }
+
+    fn sample(&mut self, z: &[f64]) -> Result<(), SiError> {
+        self.tried.push(z[1]);
+        Ok(())
+    }
+
+    fn gradient(&self, z: &[f64], (): &()) -> ActionGradient {
+        ActionGradient {
+            action: 0.5 * (z[0].powi(2) - (z[1] - self.peak).powi(2)),
+            gradient: vec![z[0], self.peak - z[1]],
+            tau_magnitude: 1.0,
+        }
+    }
+
+    fn hessian(&mut self, z: &[f64], (): &()) -> Result<Array2<f64>, SiError> {
+        let stiffness = if (self.fails)(z[1]) { 0.0 } else { 1.0 };
+        Ok(Array2::from_diag(&arr1(&[stiffness, -1.0])))
+    }
+
+    fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
+        Ok(None)
+    }
+}
+
+/// Splits that the search tries from `start`, and whether it finds the maximum.
+fn tried(start: f64, peak: f64, fails: fn(f64) -> bool) -> (Vec<f64>, bool) {
+    let mut action = Broken {
+        peak,
+        fails,
+        tried: Vec::new(),
+    };
+    let options = NewtonOptions {
+        tolerance: 1e-11,
+        max_iterations: 60,
+        min_split: 1e-4,
+        whole_steps: false,
+        trace: None,
+    };
+    let found = search_split(&mut action, &mut [0.0, start], &options).is_ok();
+    (action.tried, found)
+}
+
+#[test]
+fn a_split_without_a_path_sends_the_search_back_and_never_onto_a_stop() {
+    // The stop itself has no path, and neither has the end of the first long step.
+    let (_, found) = tried(1.5, 1.2, |x| (x - 1.0).abs() < 1e-3 || x > 1.4);
+    assert!(found);
+
+    // Nothing beyond the stop has a path.
+    let (splits, found) = tried(0.5, 1.5, |x| x > 1.0);
+    assert!(!found);
+    assert!(splits.iter().any(|x| *x > 1.0));
+    assert!(
+        splits.iter().all(|x| (x - 1.0).abs() > 0.99e-4),
+        "{splits:?}"
+    );
+
+    // A path between the stop and the split without one is not left behind.
+    let (splits, found) = tried(1.5, 1.0 + 1.2e-4, |x| x > 1.0 + 1.1e-4);
+    assert!(!found);
+    assert!(splits.iter().all(|x| *x < 1.0 + 1.3e-4), "{splits:?}");
+}

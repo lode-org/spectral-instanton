@@ -34,8 +34,10 @@
 //! closer than that is not found, because the path at the end of the wider interval does
 //! not stand for it.
 //!
-//! A step that is too long for a stiff mode can end where no path relaxes. Such a split is
-//! an end of the bracket, and the search goes back towards the last path that it had.
+//! A step that is too long for a stiff mode can end where no path relaxes, or where the
+//! action has no maximum in `tau`. The slope there can have either sign in the rounding
+//! error of that mode, so it is not used. Such a split is an end of the bracket, and the
+//! search goes back towards the last path that it had.
 
 use ndarray::Array2;
 
@@ -137,13 +139,16 @@ impl Stops {
             .map(ends)
     }
 
-    /// Wider intervals and their end at `x`, when `x` is an end of these.
-    fn wider(self, x: f64) -> Option<(Self, f64)> {
+    /// Wider intervals and their end at `x`, when `x` is an end of these and the last path
+    /// at `kept` is not between it and the stop.
+    fn wider(self, x: f64, kept: Option<f64>) -> Option<(Self, f64)> {
         let width = WIDEN * self.width;
         let stop = [0.0, 1.0]
             .into_iter()
             .find(|stop| (x - stop).abs() < 1.5 * self.width)?;
-        (width < SPLIT_STEP).then(|| (Self { width }, stop + width.copysign(x - stop)))
+        let closer = |path: f64| (0.0..1.0).contains(&((path - stop) / (x - stop)));
+        (width < SPLIT_STEP && !kept.is_some_and(closer))
+            .then(|| (Self { width }, stop + width.copysign(x - stop)))
     }
 }
 
@@ -219,7 +224,7 @@ pub(super) fn search_split<A: DiscreteAction>(
                 }
                 z.copy_from_slice(&kept.1);
                 steps = [f64::INFINITY; 2];
-                if let Some((wider, end)) = stops.wider(x) {
+                if let Some((wider, end)) = stops.wider(x, kept.0) {
                     (stops, x) = (wider, end);
                     continue;
                 }
@@ -231,7 +236,7 @@ pub(super) fn search_split<A: DiscreteAction>(
                 } else {
                     bracket.low = x;
                 }
-                if bracket.is_closed() {
+                if bracket.is_closed() || stops.between(from, x).is_some() {
                     return Err(refusal);
                 }
                 x = 0.5 * (from + x);
@@ -298,7 +303,7 @@ pub(super) fn search_split<A: DiscreteAction>(
 }
 
 /// Relax `z` at its `tau`, and count the Newton steps in `iterations`. The inner error is
-/// that of a split without a path, and the outer one that of a surface.
+/// that of a split without a path or a maximum, and the outer one that of a surface.
 fn relaxed_slope<A: DiscreteAction>(
     action: &mut A,
     z: &mut [f64],

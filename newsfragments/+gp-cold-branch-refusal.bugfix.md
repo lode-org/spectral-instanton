@@ -1,0 +1,1 @@
+`local_gp_rate` ended with `continuation_failure:step_below_branch_resolution` when the cold solver could not follow the orbit on a process that knew too little of the surface, for example H + CH4 at 150 K in the first round. It now records the round as refused, measures the least certain point and goes on, as after the other refusals of the solver.

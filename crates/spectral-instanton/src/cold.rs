@@ -26921,6 +26921,13 @@ pub(crate) mod tests {
 
     pub(crate) fn assert_certified(rate: &ColdRate, index: usize) {
         let tol = crate::hill::action_tolerance() / (rate.coeff.len() as f64).sqrt();
+        assert_certified_to(rate, index, tol);
+    }
+
+    /// [`assert_certified`] with a limit of its own on the contraction
+    /// diagnostic. The limits on the bar and the residual stay.
+    pub(crate) fn assert_certified_to(rate: &ColdRate, index: usize, contraction: f64) {
+        let tol = crate::hill::action_tolerance() / (rate.coeff.len() as f64).sqrt();
         assert!(
             rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             "bar {} exceeds certification bar {}",
@@ -26933,8 +26940,8 @@ pub(crate) mod tests {
             rate.residual_norm
         );
         assert!(
-            rate.contraction_diagnostic <= tol,
-            "contraction diagnostic {} tol {tol}",
+            rate.contraction_diagnostic <= contraction,
+            "contraction diagnostic {} tol {contraction}",
             rate.contraction_diagnostic
         );
         assert_eq!(rate.index_one_count, index);

@@ -80,6 +80,48 @@ fn explicit_stdout_overrides_configured_output_path() {
 }
 
 #[test]
+fn a_config_given_by_its_bare_name_finds_the_library_beside_it() {
+    let directory = temporary_directory("spectral-instanton-bare-name");
+    std::fs::copy(
+        manifest().join("examples/geometries/h-ch4-cbe.xyz"),
+        directory.join("h-ch4-cbe.xyz"),
+    )
+    .expect("copy geometry");
+    std::fs::write(directory.join("surface.so"), "not a library").expect("write library");
+    std::fs::write(
+        directory.join("h.toml"),
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            [system]
+            name = "H + CH4"
+            geometry = "h-ch4-cbe.xyz"
+            masses_amu = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794]
+            molecule = true
+            [pes]
+            kind = "cbe"
+            library = "surface.so"
+        "#,
+    )
+    .expect("write config");
+
+    let refusal = |config: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .current_dir(&directory)
+            .args(["rate", config, "--format", "json", "--output", "-"])
+            .output()
+            .expect("run spectral-instanton");
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let with_folder = refusal("./h.toml");
+    assert!(with_folder.contains("./surface.so"), "{with_folder}");
+    assert_eq!(refusal("h.toml"), with_folder);
+
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
 fn every_row_refused_exits_three_after_writing_the_report() {
     let directory = temporary_directory("spectral-instanton-refused");
     let config = directory.join("eckart-hot.toml");
@@ -116,7 +158,15 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "the canonical Eckart instanton exists only below crossover"
         );
         assert!(row["ln_kappa"].is_null());
-        for key in ["total", "determinant", "orbit", "roundoff", "symmetry"] {
+        for key in [
+            "total",
+            "continuum_estimate",
+            "determinant",
+            "orbit",
+            "roundoff",
+            "symmetry",
+            "products",
+        ] {
             assert!(row["stopping_bar"][key].is_null(), "{key}");
         }
         for key in [
@@ -186,6 +236,7 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "gp_predictions",
             "gp_fits",
             "gp_observations",
+            "bar_products",
         ] {
             let index = header.iter().position(|name| *name == key).expect(key);
             assert!(cells[index].is_empty(), "{key} printed {}", cells[index]);
@@ -270,9 +321,14 @@ fn proton_example_runs_through_generic_cold_rate() {
         "proton {ln_kappa:.16e}, referee {:.16e}, bar {bar:.3e}",
         PROTON_150K_REFEREE
     );
-    let split = row["stopping_bar"]["determinant"]
+    let continuum = row["stopping_bar"]["continuum_estimate"]
         .as_f64()
-        .expect("determinant bar")
+        .expect("continuum estimate");
+    assert!(continuum > 0.0);
+    let split = continuum
+        + row["stopping_bar"]["determinant"]
+            .as_f64()
+            .expect("determinant bar")
         + row["stopping_bar"]["orbit"].as_f64().expect("orbit bar")
         + row["stopping_bar"]["roundoff"]
             .as_f64()
@@ -281,6 +337,7 @@ fn proton_example_runs_through_generic_cold_rate() {
             .as_f64()
             .expect("symmetry bar");
     assert_eq!(split, bar);
+    assert_eq!(row["stopping_bar"]["products"], 0.0);
     assert!(
         row["stopping_bar"]["roundoff"]
             .as_f64()
@@ -289,6 +346,78 @@ fn proton_example_runs_through_generic_cold_rate() {
     );
     assert!(row["evaluations"]["forces"].as_u64().is_some());
     assert!(row["evaluations"]["hvps"].as_u64().is_some());
+}
+
+/// Runs `rate` on the CBE surface with the atoms of the example in the order `atoms`, from a
+/// `.con` file. The library does not exist, so an accepted order fails when it is opened.
+fn cbe_refusal(directory: &Path, atoms: &[usize]) -> String {
+    let example = std::fs::read_to_string(manifest().join("examples/geometries/h-ch4-cbe.xyz"))
+        .expect("example geometry");
+    let example: Vec<_> = example.lines().skip(2).collect();
+    let count = atoms.len();
+    let mut con = format!(
+        "saddle\nx\n40 40 40\n90 90 90\n\n\n{count}\n{}\n{}\n",
+        vec!["1"; count].join(" "),
+        atoms
+            .iter()
+            .map(|&atom| if atom == 1 { "12.0107" } else { "1.00794" })
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    for (index, &atom) in atoms.iter().enumerate() {
+        let (symbol, position) = example[atom].split_once(' ').expect("symbol and position");
+        con += &format!(
+            "{symbol}\nCoordinates of Component {}\n{position} 0 {index}\n",
+            index + 1
+        );
+    }
+    std::fs::write(directory.join("saddle.con"), con).expect("write geometry");
+    let config = directory.join("cbe.toml");
+    std::fs::write(
+        &config,
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            [system]
+            name = "H + CH4"
+            geometry = "saddle.con"
+            molecule = true
+            [pes]
+            kind = "cbe"
+            library = "no-such-library.so"
+        "#,
+    )
+    .expect("write config");
+    let output = run("rate", &config, "json");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr).expect("refusal as text")
+}
+
+#[test]
+fn cbe_atoms_in_another_order_are_refused_with_the_expected_and_the_given_order() {
+    let directory = temporary_directory("spectral-instanton-cbe-order");
+    for (atoms, given) in [
+        (&[1, 0, 2, 3, 4, 5][..], "the geometry has C H H H H H."),
+        (&[0, 2, 3, 4, 5, 1], "the geometry has H H H H H C."),
+        (&[0, 1, 2, 3, 4], "the geometry has H C H H H."),
+        (
+            &[5, 1, 2, 3, 4, 0],
+            "in the geometry atom 1 is the hydrogen farthest from the carbon.",
+        ),
+    ] {
+        let refusal = cbe_refusal(&directory, atoms);
+        assert!(
+            refusal.contains("for the atoms H C H H H H in this order"),
+            "{refusal}"
+        );
+        assert!(refusal.contains(given), "{refusal}");
+    }
+    for accepted in [[0, 1, 2, 3, 4, 5], [2, 1, 0, 3, 4, 5]] {
+        let refusal = cbe_refusal(&directory, &accepted);
+        assert!(refusal.contains("libcbe: "), "{refusal}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
 #[test]
@@ -580,6 +709,93 @@ fn pair_lattice_engine() -> PathBuf {
     ))
 }
 
+/// The report of a run in which every temperature has a rate.
+fn rates(output: &std::process::Output) -> serde_json::Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("parse JSON report")
+}
+
+#[test]
+fn a_molecule_with_fixed_atoms_has_a_rate_when_nothing_can_turn() {
+    // scripts/pair_lattice_rate.py --strength -1 --width 0.5 --pair 1.6
+    //   --masses 47.867 1.008 --temperatures 150
+    const REFERENCE: f64 = 7.402_705_16;
+    let engine = pair_lattice_engine();
+    let directory = temporary_directory("spectral-instanton-held-molecule");
+    std::fs::write(directory.join("pairs.txt"), "-1.0 0.5").expect("write engine configuration");
+    let config = directory.join("rate.toml");
+    // Hydrogen between two heavy atoms, with empty space round them.
+    let rate = |flags: [u8; 2], further: &str, molecule: bool| {
+        let atoms = 2 + usize::from(!further.is_empty());
+        std::fs::write(
+            directory.join("saddle.con"),
+            format!(
+                "molecule\n{{\"con_spec_version\":2}}\n40.0 40.0 40.0\n90.0 90.0 90.0\n0 0\n\
+                 0 0 1\n2\n1 {atoms}\n1.008 47.867\nH\nCoordinates of Component 1\n\
+                 10.8 10.0 10.0 0 0\nTi\nCoordinates of Component 2\n\
+                 10.0 10.0 10.0 {} 1\n11.6 10.0 10.0 {} 2\n{further}",
+                flags[0], flags[1]
+            ),
+        )
+        .expect("write geometry");
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0]\n[system]\nname = \"molecule\"\n\
+                 geometry = \"saddle.con\"\nmolecule = {molecule}\n[pes]\nkind = \"rgpot\"\n\
+                 engine = \"{}\"\nconfig = \"pairs.txt\"\n",
+                engine.display()
+            ),
+        )
+        .expect("write config");
+        run("rate", &config, "json")
+    };
+    // Two fixed atoms leave a turn about their line, which moves no atom on it.
+    for (further, molecule) in [("", false), ("", true), ("10.8 18.0 10.0 7 3\n", false)] {
+        let report = rates(&rate([7, 7], further, molecule));
+        let row = &report["results"][0];
+        let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
+        let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
+        assert!((ln_kappa - REFERENCE).abs() < bar, "{ln_kappa}");
+    }
+    // The orbit file has all atoms, and the forces on those that do not move.
+    rate([7, 7], "", false);
+    for route in ["uniform", "chirped"] {
+        let settings = std::fs::read_to_string(directory.join("rate.toml")).expect("read config");
+        let config = directory.join("orbit.toml");
+        std::fs::write(&config, format!("route = \"{route}\"\n{settings}")).expect("write config");
+        let orbit = directory.join("orbit.con");
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .args(["orbit", "--orbit-file"])
+            .args([&orbit, &config])
+            .output()
+            .expect("run command");
+        assert!(output.status.success(), "{output:?}");
+        let frames = std::fs::read_to_string(orbit).expect("read orbit file");
+        let of = |flags: &str| frames.lines().filter(|line| line.ends_with(flags)).count();
+        let nodes = of(" 0 0") / 2;
+        assert!(nodes > 64, "{nodes}");
+        let still = |place: &str| frames.lines().filter(|line| *line == place).count();
+        assert_eq!(still("10.0 10.0 10.0 7 1"), nodes);
+        assert_eq!(still("11.6 10.0 10.0 7 2"), nodes);
+        assert_eq!(still("0.0 0.0 0.0 7 1"), 0);
+    }
+    // One fixed atom, and two with a free one beside their line.
+    for (flags, further) in [([7, 0], ""), ([7, 7], "10.8 11.0 10.0 0 3\n")] {
+        for molecule in [false, true] {
+            let output = rate(flags, further, molecule);
+            assert_eq!(output.status.code(), Some(2));
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert!(message.contains("let the system turn"), "{message}");
+        }
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
 #[test]
 fn two_atoms_of_a_periodic_crystal_have_a_rate_without_their_translations() {
     // scripts/pair_lattice_rate.py --strength 5 --width 0.8 --cell 3 3 3
@@ -669,17 +885,57 @@ fn two_atoms_of_a_periodic_crystal_have_a_rate_without_their_translations() {
     let config = directory.join("rate.toml");
     let geometry = directory.join("saddle.con");
     rate("periodic = true", version, FREE);
-    let fixed = std::fs::read_to_string(&geometry)
-        .expect("read geometry")
-        .replace("0.4 0.3 0.2 0 0", "0.4 0.3 0.2 1 0");
-    std::fs::write(&geometry, fixed).expect("write geometry");
+    // The heavy atom is fixed along x, along z and everywhere: the last lines with
+    // --held x, --held z and --held xyz in addition.
+    let free = std::fs::read_to_string(&geometry).expect("read geometry");
+    for (flag, axes, reference) in [
+        (1, &[0][..], [6.477_068_04, 20.719_371_06]),
+        (4, &[2], [6.738_175_43, 21.163_993_45]),
+        (7, &[0, 1, 2], [6.465_164_06, 20.683_437_95]),
+    ] {
+        let fixed = free.replace("0.4 0.3 0.2 0 0", &format!("0.4 0.3 0.2 {flag} 0"));
+        std::fs::write(&geometry, fixed).expect("write geometry");
+        let report = rates(&run("rate", &config, "json"));
+        for (row, reference) in reference.iter().enumerate() {
+            let row = &report["results"][row];
+            let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
+            let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
+            assert!((ln_kappa - reference).abs() < bar, "{ln_kappa} {reference}");
+            for turn in 0..2 {
+                let atom = |atom: usize, axis: usize| {
+                    let points = &row["orbit"]["turning_points"][turn];
+                    points[atom][axis].as_f64().expect("position")
+                };
+                for &axis in axes {
+                    assert!((atom(0, axis) - [0.4, 0.3, 0.2][axis]).abs() < 1e-15);
+                }
+                assert!((atom(1, 0) - 0.4).abs() > 0.5);
+            }
+        }
+    }
+    // What the fixed coordinates leave free must be said to be.
+    let fixed = free.replace("0.4 0.3 0.2 0 0", "0.4 0.3 0.2 4 0");
+    rate("", version, FREE);
+    std::fs::write(&geometry, &fixed).expect("write geometry");
     let output = run("rate", &config, "json");
     assert_eq!(output.status.code(), Some(2));
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(
-        message.contains("fixed coordinates in a periodic cell are not supported yet"),
+        message.contains("no coordinate along x, y is fixed"),
         "{message}"
     );
+    std::fs::write(
+        &geometry,
+        fixed
+            .replace("1.7 0 1", "1.7 7 1")
+            .replace("0.2 4 0", "0.2 7 0"),
+    )
+    .expect("write geometry");
+    let output = run("rate", &config, "json");
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("nothing is left to move"), "{message}");
+    rate("periodic = true", version, FREE);
 
     // The same atoms without a cell.
     std::fs::write(

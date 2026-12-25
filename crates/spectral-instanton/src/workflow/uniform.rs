@@ -8,6 +8,7 @@
 //! library.
 
 use super::*;
+use crate::ChirpMap;
 
 /// Target of `ln κ`. The library solves to [`crate::ln_kappa_target`].
 const TARGET: f64 = 5e-5;
@@ -51,17 +52,22 @@ pub(super) fn validate(config: &WorkflowConfig) -> Result<(), SiError> {
 }
 
 /// The row of one temperature. `kelvin` is the temperature whose `β` is
-/// solved, `nominal` the one that the row reports.
+/// solved, `nominal` the one that the row reports. `found_orbit` gets the
+/// solved orbit. `keep_orbit` gets the orbit of an accepted rate and returns
+/// the gradients that it took.
 pub(super) fn record<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     nominal: f64,
     kelvin: f64,
     started: Instant,
+    mut found_orbit: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+    keep_orbit: impl FnOnce(&mut P, &CosineOrbit<'_>) -> Result<u64, SiError>,
 ) -> Result<(RateRecord, u64), SiError> {
     let hill = crate::HillOptions::default()
         .with_interpolation(true)
         .with_ln_kappa_target(Some(TARGET))?;
+    let plain = ChirpMap::plain(0.5 * std::f64::consts::PI)?;
     let rate = crate::uniform_ln_kappa_refined_with(
         pes,
         system,
@@ -70,7 +76,7 @@ pub(super) fn record<P: Pes>(
         None,
         &crate::OrbitOptions::default(),
         &hill,
-        |_, _| Ok(()),
+        |coeff, k_count| found_orbit(coeff, k_count, plain),
     )?;
     let largest = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
     if rate.bar.is_nan() || rate.bar > largest {
@@ -79,6 +85,7 @@ pub(super) fn record<P: Pes>(
             rate.bar
         )));
     }
+    let kept = keep_orbit(pes, &CosineOrbit::from_uniform(&rate)?)?;
     let orbit_bar = hill.action_tolerance() + rate.orbit_response.charge();
     let saddle_hvps = rate.saddle_hvps + rate.rayleigh_hvps;
     let row = RateRecord {
@@ -93,7 +100,7 @@ pub(super) fn record<P: Pes>(
             ..StoppingBar::default()
         },
         evaluations: Evaluations {
-            forces: rate.forces,
+            forces: rate.forces + kept,
             hvps: rate.hvps,
             saddle_hvps,
             orbit_hvps: rate.orbit_hvps,
@@ -117,7 +124,7 @@ pub(super) fn record<P: Pes>(
         wall_seconds: started.elapsed().as_secs_f64(),
         ..RateRecord::default()
     };
-    Ok((row, rate.orbit_forces))
+    Ok((row, rate.orbit_forces + kept))
 }
 
 #[cfg(test)]
@@ -155,7 +162,7 @@ mod tests {
             masses_au: crate::coupled_masses(),
             cell_angstrom: [0.0; 9],
             periodic_axes: [false; 3],
-            has_fixed_atoms: false,
+            fixed: vec![false; 2],
         };
         let mut well = CoupledWell::new(1.0);
         let mut pes = CallTally::new(&mut well);
@@ -172,6 +179,7 @@ mod tests {
             &mut pes,
             &mut report,
             monitor,
+            |_, _, _, _, _| Ok(Some(0.0)),
         );
         let calls = [pes.geometries, pes.gradients, pes.products];
         for row in &report.results {
@@ -238,6 +246,11 @@ mod tests {
         }
         assert!(!applies(cbe, true, &straight, 3));
         assert!(!applies(cbe, false, &bent, 3));
+        let turn = format!("{cbe}\n[internal_rotation]\naxis = [0, 1]\nrotor = [2]\nframe = [0]\n");
+        assert!(
+            !applies(&turn, true, &bent, 3),
+            "the two integrals exclude each other"
+        );
         assert!(!applies("kind = \"proton\"", true, &bent, 3));
     }
 
@@ -276,7 +289,7 @@ mod tests {
             masses_au: crate::cbe::masses().to_vec(),
             cell_angstrom: [0.0; 9],
             periodic_axes: [false; 3],
-            has_fixed_atoms: false,
+            fixed: vec![false; 18],
         };
         let mut pes = crate::cbe::CbePes::open_located().expect("libcbe");
         let saddle = pes.evaluate(&geometry.coordinates_bohr, 1, 18, 0).energy[0];
@@ -290,6 +303,7 @@ mod tests {
             &mut pes,
             &mut report,
             |_| SurfaceSnapshot::default(),
+            |_, _, _, _, _| Ok(Some(0.0)),
         );
         let row = &report.results[0];
         let refusal = row.refusal.as_ref().expect("a refused row");

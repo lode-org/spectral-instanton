@@ -13,6 +13,8 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use readcon_core::helpers::symbol_to_atomic_number;
+
 use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::hill;
@@ -63,6 +65,54 @@ pub const HILL_REMOVE: usize = spectral::rigid_modes(
 )
 .with_phase();
 const ATOM_AMU: [f64; 6] = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794];
+/// The atoms of the surface in its own order. libcbe has no call that states them, so this
+/// repeats `INDEXES`, `nnc` and `nnb` of `cbe-surface/pot/ch52008.f`.
+const ATOM_SYMBOLS: [&str; 6] = ["H", "C", "H", "H", "H", "H"];
+const CARBON: usize = 1;
+/// The hydrogen that comes in. The surface treats the other four alike.
+const INCOMING: usize = 5;
+/// How much farther from the carbon another hydrogen must be to count as the one that comes
+/// in. Geometries with two hydrogens at the same distance up to rounding stay valid.
+const INCOMING_MARGIN_BOHR: f64 = 0.1;
+
+/// Refuse a geometry whose atoms are not in the order of the surface.
+///
+/// The surface takes coordinates alone. In another order it returns finite numbers for a
+/// different geometry, and the solve then fails far from the cause.
+pub(crate) fn check_atoms(symbols: &[String], x: &[f64]) -> Result<(), SiError> {
+    let refusal = |problem: String| {
+        Err(SiError::value(format!(
+            "the CBE surface is for the atoms {} in this order, where atom {} is the hydrogen \
+             that comes in; {problem}. Put the atoms of system.geometry, and their masses, in \
+             that order",
+            ATOM_SYMBOLS.join(" "),
+            INCOMING + 1
+        )))
+    };
+    let same_elements = symbols.len() == ATOM_SYMBOLS.len()
+        && symbols.iter().zip(ATOM_SYMBOLS).all(|(given, expected)| {
+            symbol_to_atomic_number(given) == symbol_to_atomic_number(expected)
+        });
+    if !same_elements {
+        return refusal(format!("the geometry has {}", symbols.join(" ")));
+    }
+    let from_carbon = |atom: usize| {
+        (0..3)
+            .map(|axis| (x[3 * atom + axis] - x[3 * CARBON + axis]).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    let farthest = (0..ATOM_SYMBOLS.len())
+        .max_by(|&a, &b| from_carbon(a).total_cmp(&from_carbon(b)))
+        .expect("the surface has atoms");
+    if from_carbon(farthest) > from_carbon(INCOMING) + INCOMING_MARGIN_BOHR {
+        return refusal(format!(
+            "in the geometry atom {} is the hydrogen farthest from the carbon",
+            farthest + 1
+        ));
+    }
+    Ok(())
+}
 
 pub fn masses() -> Vec<f64> {
     let mut m = Vec::with_capacity(18);

@@ -18,11 +18,32 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =[pes]=          | table                            | required       | The potential energy surface.                                               |
 | =[output]=       | table                            | none           | Default output format and path.                                             |
 | =bend_integral=  | boolean                          | see below      | Integrate the rate over a soft, doubly degenerate bend of the orbit.        |
+| =[internal_rotation]= | table                       | none           | Integrate the rate over a hindered internal rotation. See below.            |
 
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
 ** =bend_integral=
 The default is =true= with =kind = "cbe"= and =route = "chirped"=, and =false= with every other surface or route. It can be set to =true= with =cbe=, =rgpot= and =potlibc=, for a free molecule whose straight orbit has a threefold axis. The integral takes some hundred thousand gradients and up to about two million Hessian-vector products per temperature, so set it to =false= when only the Gaussian rate is wanted. Where the straight orbit is unstable against the bend, as on the =cbe= surface below 57.52 K, a run with =false= refuses the row. [[file:method.org][The method page]] has the formula and [[file:output.org][the output page]] the fields.
+
+** =[internal_rotation]=
+Names one part of a molecule that turns against the rest about a bond that forms or breaks. The rate is then integrated over the turn and printed beside the Gaussian rate. It needs a free nonlinear molecule on a =cbe=, =rgpot= or =potlibc= surface, and cannot be combined with =bend_integral=. With =route = "uniform"= an orbit that is unstable against the turn is refused; the chirped route integrates there too.
+
+| Key     | Type              | Meaning                                                                          |
+|---------+-------------------+----------------------------------------------------------------------------------|
+| =axis=  | array of 2 atoms  | The two ends of the axis.                                                        |
+| =rotor= | array of atoms    | The atoms that turn.                                                             |
+| =frame= | array of atoms    | The atoms they turn against. The angle is the mean over all rotor-frame pairs.   |
+
+Atoms are numbered from *zero* in the order of the geometry file. An atom on or near the axis, such as a hydrogen that is passed along it, must not be in =rotor= or =frame=. For OH + CH4 with the atoms H, C, H, H, H, O, H, where the first hydrogen is transferred:
+
+#+begin_src toml
+[internal_rotation]
+axis = [1, 5]
+rotor = [6]
+frame = [2, 3, 4]
+#+end_src
+
+The symmetry number of the turn is found, not given: it follows from the atoms of each group that a turn exchanges, and each exchange is tested on the surface. See [[file:method.org][the method page]].
 
 ** =kb_convention=
 ="codata2018"= uses =k_B = 3.1668115634556e-6= Hartree per kelvin. ="pre_codata"= uses =3.1668152e-6=, the constant behind the published proton and H + CH4 reference values. With ="pre_codata"= the orbit is solved at the =β= the older constant gives, and the row still reports the nominal temperature you wrote.
@@ -70,11 +91,19 @@ It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =st
 | =geometry=   | path             | none     | The saddle-point geometry, =.con= or =.xyz=. Coordinates are in ångström.                              |
 | =masses_amu= | array of numbers | none     | One mass per atom in daltons. Required with =.xyz=; refused with =.con=, which carries its own masses. |
 | =molecule=   | boolean          | =false=  | =true= removes the three translations and three rotations of a free molecule.                          |
-| =periodic=   | boolean          | =false=  | =true= removes the three translations of a periodic system in which no atom is held, and no rotation.  |
+| =periodic=   | boolean          | =false=  | =true= removes the translations of a periodic system that nothing holds, and no rotation.              |
 
 The analytic surfaces (=eckart=, =proton=) take no geometry: =geometry= and =masses_amu= must be absent and =molecule= and =periodic= must be =false=, or the configuration is refused.
 
-Set =periodic = true= for a crystal or a slab whose atoms can all move together without a change of the energy. The three translations then cost nothing and must not count as vibrations. Leave it =false= when anything holds the system in place, such as a substrate: its lowest vibrations are real. The file cannot decide this, because a =.con= file without =pbc= metadata counts as periodic along every axis. The command therefore moves all atoms together by about 0.2 bohr at the saddle point, which takes three gradients, and refuses the run when the key contradicts the forces. The message says which value to set. =molecule = true= skips this test and excludes =periodic = true=. A =.con= file that marks coordinates as fixed also skips it, and =periodic = true= is refused for such a file: rates with fixed coordinates in a periodic cell are not supported yet (see [[file:limitations.org][limitations]]). A system that is periodic along one axis also turns freely about it; that rotation is not removed, so =periodic = true= is refused there. It is also refused for a geometry that repeats along no axis, such as an =.xyz= file, which has no cell.
+Set =periodic = true= for a crystal or a slab whose atoms can all move together without a change of the energy. The three translations then cost nothing and must not count as vibrations. Leave it =false= when anything holds the system in place, such as a substrate: its lowest vibrations are real. The file cannot decide this, because a =.con= file without =pbc= metadata counts as periodic along every axis. The command therefore moves all atoms together by about 0.2 bohr at the saddle point, which takes three gradients, and refuses the run when the key contradicts the forces. The message says which value to set. =molecule = true= skips this test and excludes =periodic = true=. A system that is periodic along one axis also turns freely about it; that rotation is not removed, so =periodic = true= is refused there unless fixed atoms prevent it. It is also refused for a geometry that repeats along no axis, such as an =.xyz= file, which has no cell, and for a surface that does not repeat the atoms, whose rate would be that of isolated ones: every second atom is moved by a lattice vector, and the forces must stay the same.
+
+A coordinate that a =.con= file marks as fixed keeps its value from the file. It is no coordinate of the orbit, and the vibrations and the determinant leave it out. The flag before the atom number is 1 for =x=, 2 for =y= and 4 for =z=, and the sum for several of them, such as 7 for an atom that is fixed altogether. In a file without =con_spec_version= any flag but 0 fixes all three. What the fixed coordinates leave free still needs a word:
+
+- A slab with fixed atoms runs with =periodic= at either value. =true= is the better one, because the run is then refused when the surface does not repeat the atoms, or fails for atoms outside the cell so that this cannot be checked.
+- Along an axis on which no coordinate is fixed, such as =x= and =y= when only =z= is fixed, all atoms can still move together. =periodic = true= or =molecule = true= removes these translations only. Without either, the run is refused when the forces do not change under them.
+- One fixed atom of a molecule, or fixed atoms on one line, leave the molecule free to turn about them. The rate for this is missing, and the run is refused with a message that says so. Fix three atoms that are not on one line. Two are enough when all other atoms lie on their line.
+
+The tests take five gradients for each such motion and five more.
 
 An =.xyz= file is an atom count, a comment line, then one =symbol x y z= line per atom. For a =.con= file the cell comes from its box lengths and angles, or from =lattice_vectors= in its metadata when they are there. The run is refused when the angles make no cell, and when an rgpot engine cannot take a cell that is not rectangular (see [[file:limitations.org][limitations]]). The message names the angles.
 
@@ -101,18 +130,54 @@ H + CH4 on the Corchado--Bravo--Espinosa-García surface.
 |-----------+------+-----------------------------------------------------------------------------------------|
 | =library= | path | The =libcbe.so= built from the vendored Fortran. See [[file:install.org][installation]]. |
 
-Needs =system.geometry= with six atoms.
+Needs =system.geometry= with the atoms H C H H H H in this order. The sixth is the hydrogen that comes in, and the surface treats the other four alike. Another order is refused before the solve. In a =.con= file the order of the lines counts and not the atom numbers in the last column, so the carbon needs a component of its own between two of hydrogen.
 
 ** =kind = "rgpot"=
 Any potential served by an rgpot engine shared library.
 
-| Key                     | Type    | Default  | Meaning                                                                                                                          |
-|-------------------------+---------+----------+----------------------------------------------------------------------------------------------------------------------------------|
-| =engine=                | path    | required | The engine shared library.                                                                                                       |
-| =config=                | path    | required | The engine's configuration message.                                                                                              |
-| =check_periodic_images= | boolean | =true=   | Refuse an engine that misses periodic images in a short cell. Read [[file:limitations.org][limitations]] before you turn it off. |
+| Key                     | Type                                     | Default   | Meaning                                                                                                                          |
+|-------------------------+------------------------------------------+-----------+----------------------------------------------------------------------------------------------------------------------------------|
+| =engine=                | path                                     | required  | The engine shared library.                                                                                                       |
+| =config=                | path                                     | required  | The engine's configuration message.                                                                                              |
+| =hvp=                   | ="four-call"=, ="two-call"= or ="exact"= | see below | How a Hessian-vector product is made.                                                                                            |
+| =hvp_step_bohr=         | number                                   | see below | Length of the displacement of a differenced product.                                                                             |
+| =check_periodic_images= | boolean                                  | =true=    | Refuse an engine that misses periodic images in a short cell. Read [[file:limitations.org][limitations]] before you turn it off. |
 
 Needs =system.geometry=.
+
+Almost all the work of a rate is Hessian-vector products. Without =hvp= and =hvp_step_bohr= a run takes the engine's exact product when the engine reports one, and differences of four force calls when it does not. With =hvp_step_bohr= alone the products are the four-call differences of that step. The report names the products used in =hvp= and counts the exact ones in =exact_hvps=, apart from the force calls. An exact product can take longer than four force calls where forces are cheap, as on the analytic H + CH4 surface below.
+
+| =hvp=         | Force calls a product | Default step (bohr) | Error of a product                                                                       |
+|---------------+-----------------------+---------------------+------------------------------------------------------------------------------------------|
+| ="four-call"= |                     4 |                5e-3 | Falls with the fourth power of the step.                                                 |
+| ="two-call"=  |                     2 |                3e-4 | Falls with the square of the step.                                                       |
+| ="exact"=     |                     0 |                none | That of the engine's own product. An engine that reports none is refused at once.        |
+
+*The stopping bar contains an estimate of what the step does to* =ln_kappa=. It is =stopping_bar.products=, and it is zero with exact products. A few more products are made at up to 64 points of the orbit, with the step and with half of it, and their differences are weighted by how strongly =ln κ= depends on them. This adds at most 3 % to the force calls, or three points where 3 % does not pay for them. On H + CH4, on a surface that is smooth to rounding, =ln_kappa= is off from its value with exact products by:
+
+| Products        | Quantity |  300 K |  150 K |  100 K |
+|-----------------+----------+--------+--------+--------|
+| four-call, 5e-3 | error    | 1.3e-8 | 8.2e-9 | 8.4e-8 |
+|                 | estimate | 6.9e-8 | 4.6e-7 | 2.0e-6 |
+| two-call, 3e-4  | error    | 6.2e-7 | 1.4e-6 | 8.0e-6 |
+|                 | estimate | 5.3e-6 | 2.1e-5 | 6.7e-5 |
+| two-call, 1e-3  | error    | 3.6e-6 | 2.1e-5 | 9.8e-5 |
+|                 | estimate | 5.9e-5 | 2.4e-4 | 7.5e-4 |
+
+The other parts of the bar add up to between 5.2e-5 and 5.8e-5 there.
+
+The difference formula errs most where a mode is soft. For the bent orbit of the same system at 55 K with four-call products, the Gaussian =ln κ= is off by:
+
+| Step (bohr) |   5e-3 |   2e-3 |   1e-3 |
+|-------------+--------+--------+--------|
+| error       | 2.9e-4 | 5.4e-6 | 3.3e-7 |
+| estimate    | 3.4e-3 | 8.7e-5 | 5.4e-6 |
+
+The other parts of that bar are 6.2e-5. Exact products or a shorter step narrow it. The rate integrated over the bend has a bar of about 0.02 there and gains little. With ="two-call"= at its default step that run is refused. At 40 K the four-call products need the shorter step too: at 5e-3 the row is refused, because the bend is lost. At 2e-3 the row is accepted, off by 9.3e-6 with an estimate of 6.8e-5.
+
+The estimate is a cautious one and not a bound. It adds sizes where errors can cancel, and it sees the orbit only at its points. Noise in the forces makes it larger, but it is then one sample of that noise. In 415 accepted runs at 300, 150 and 100 K with independent random noise on the forces of the products, it was smaller than the error once, by 8 %, and the total bar covered the error every time. Noise that is the same in every call, or that follows the geometry, was not tested. The more noise, the more often the determinant refuses the row.
+
+Noise in the forces enters a product divided by the step. The forces of an electronic-structure code are converged to a threshold and carry such noise, so ="two-call"= needs a larger step there than its default. Vary =hvp_step_bohr= on one temperature before relying on it. It has no meaning with ="exact"= and is refused.
 
 ** =kind = "potlibc"=
 A surface of the [[https://github.com/OmniPotentRPC/potlibc][potlibc]] catalogue, by name. Works on Linux, where potlibc runs.
@@ -130,22 +195,23 @@ The surface runs in a process of its own. When it stops that process, returns a 
 ** =kind = "gpridge"=
 Gaussian-process curvature over a true energy and force surface. Needs the crate built with =--features gpridge=; otherwise the run is refused with =route-unavailable=.
 
-| Key              | Type    | Default  | Meaning                                                                                                         |
-|------------------+---------+----------+-----------------------------------------------------------------------------------------------------------------|
-| =capi=           | path    | required | The gpridge C API shared library.                                                                               |
-| =saddle_hessian= | path    | required | The saddle-point Hessian as raw little-endian 64-bit floats.                                                    |
+| Key              | Type    | Default  | Meaning                                                                                                          |
+|------------------+---------+----------+------------------------------------------------------------------------------------------------------------------|
+| =capi=           | path    | required | The gpridge C API shared library.                                                                                |
+| =saddle_hessian= | path    | required | The saddle-point Hessian as raw little-endian 64-bit floats.                                                     |
 | =hill_true=      | boolean | =false=  | Ask for true-surface curvature in the fluctuation determinant. Read [[file:limitations.org][limitations]] first. |
-| =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with the keys above.                      |
+| =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with its keys above.                        |
 
 Needs =system.geometry=.
 
 * =[output]=
-| Key      | Type                | Default  | Meaning                                                           |
-|----------+---------------------+----------+-------------------------------------------------------------------|
-| =format= | ="json"= or ="csv"= | ="json"= | Report format.                                                    |
-| =path=   | path                | none     | Where to write the report. ="-"= or absent means standard output. |
+| Key          | Type                | Default  | Meaning                                                                                                                                                |
+|--------------+---------------------+----------+--------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =format=     | ="json"= or ="csv"= | ="json"= | Report format.                                                                                                                                         |
+| =path=       | path                | none     | Where to write the report. ="-"= or absent means standard output.                                                                                      |
+| =orbit_file= | path                | none     | Where =orbit= writes the path of the atoms, as a =.con= trajectory. =rate= and =scan= ignore it. See [[file:output.org][the output reference]]. |
 
-=--format= and =--output= on the command line override this table.
+=--format=, =--output= and, for =orbit=, =--orbit-file= on the command line override this table. A path on the command line is resolved from the working directory.
 
 * Examples
 The symmetric Eckart barrier, as shipped in =crates/spectral-instanton/examples/config/eckart.toml=:

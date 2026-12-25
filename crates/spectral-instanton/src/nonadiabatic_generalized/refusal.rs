@@ -17,8 +17,8 @@ pub enum GeneralizedNaRefusal {
         refused: Vec<RefusedBranch>,
     },
     /// The action of these branches has no maximum in the imaginary time, or one that is
-    /// too close to the path at rest on the barrier. Their `share` of `c(0)` is too large
-    /// to leave them out of the rate.
+    /// too close to the path at rest on the barrier. Their `share` of `c(0)`, without the
+    /// paths that stay on one state, is too large to leave them out of the rate.
     NoMaximum {
         branches: Vec<Branch>,
         share: f64,
@@ -52,7 +52,7 @@ impl fmt::Display for GeneralizedNaRefusal {
                 branches.iter().try_for_each(|b| write!(f, " {b}"))?;
                 write!(
                     f,
-                    ", which are {:.1} % of c(0) at x_alpha = {x_alpha:.6e}",
+                    ", which are {:.1} % of c(0) without the paths on one state at x_alpha = {x_alpha:.6e}",
                     100.0 * share
                 )
             }

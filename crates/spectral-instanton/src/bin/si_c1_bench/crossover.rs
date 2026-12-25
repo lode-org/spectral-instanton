@@ -69,14 +69,18 @@ fn columns(found: &GeneralizedNaRate) -> [(&'static str, Value); 15] {
 fn rates(model: &ZarotiadisDoubleHarmonic, coupling: f64) -> Result<Value, SiError> {
     let scattering = ExactScatteringOptions::default();
     let all_energies = ExactFluxSideOptions::default();
-    let all_energies = exact_two_channel_flux_side_rate(model, coupling, &all_energies)?;
+    let all_energies = exact_two_channel_flux_side_rate(model, coupling, &all_energies);
+    let resolved = all_energies.as_ref().ok();
     let mut row = json!({
         "delta": coupling,
         "in_table_1": published::TABLE.iter().any(|entry| entry.delta == coupling),
         // The energies above the asymptotes.
         "qm_k_zr": exact_two_channel_scattering_rate(model, coupling, &scattering)?,
-        "qm_all_energies_k_zr": all_energies.rate_zr,
-        "qm_all_energies_error": all_energies.plateau_error,
+        // Refused at weak coupling, where `qm_k_zr` is the exact rate.
+        "qm_all_energies_k_zr": resolved.map(|rate| rate.rate_zr),
+        "qm_all_energies_error": resolved.map(|rate| rate.plateau_error),
+        "qm_all_energies_rounding_error": resolved.map(|rate| rate.rounding_error),
+        "qm_all_energies_refusal": all_energies.as_ref().err().map(ToString::to_string),
         "bo_k_zr": bo_instanton_1d_rate_zr(model, coupling),
         "gr_k_zr": golden_rule_analytic_rate_zr(model, coupling),
         "marcus_k_zr": marcus_rate_zr(model, coupling),

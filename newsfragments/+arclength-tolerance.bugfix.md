@@ -1,0 +1,1 @@
+A cold rate is no longer refused with "the trust-region model does not predict a descent" when a continuation step is long beside the residual it corrects. That step was solved to an accuracy set by its length and not by the residual. The proton model was refused from 190 to 206 K, and an Eckart barrier with an opacity of 12 at 0.9 of its crossover temperature.

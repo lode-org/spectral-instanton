@@ -3252,9 +3252,15 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     }
 
     /// The bordered system `[J, R_λ; ⟨t_q, ·⟩, t_λ] (δq, δλ) = (rhs, c)` by
-    /// one GMRES run, to relative accuracy `rel` in the scaled norm whose
-    /// norm of the right-hand side is returned; its first block bounds the
-    /// linear residual in `‖P^{-1/2} ·‖`.
+    /// one GMRES run, to relative accuracy `rel` in the scaled norm. The
+    /// absolute accuracy is returned; it bounds the linear residual in
+    /// `‖P^{-1/2} ·‖`.
+    ///
+    /// `rel` is relative to both blocks, and the merit counts the first one
+    /// alone. Where the constraint row carries most of the right-hand side,
+    /// an accuracy of `rel` can exceed the residual that the step has to
+    /// reduce, and the model then predicts no descent. The accuracy is then
+    /// half that residual.
     ///
     /// `J` alone is nearly singular below the crossover: the separation of
     /// kink and antikink costs an action of order `e^{−ωβ/2}`. Keller's block
@@ -3297,8 +3303,14 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             .sqrt()
             .recip();
         let mut b = pre.apply(rhs);
+        let residual_norm = norm(&b);
         b.push(row * row_rhs);
         let scale = norm(&b);
+        let rel = if residual_norm > 0.0 && rel * scale >= residual_norm {
+            HALVING * residual_norm / scale
+        } else {
+            rel
+        };
         let n = s_lam.len();
         // Newton corrections on adjacent points of one continuation branch
         // are close. Re-evaluate the previous correction on the current
@@ -3535,7 +3547,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         self.border_guess = Some(y.clone());
         let mut dq = pre.apply(&y[..n]);
         project(&mut dq, &local.rigid);
-        Ok((dq, column * y[n], scale))
+        Ok((dq, column * y[n], rel * scale))
     }
 
     /// `‖δz‖² = ω_b Σ_a (δq_{0a}² + ½ Σ_{k≥1} δq_{ka}²) + δλ²`: the path norm
@@ -3969,7 +3981,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 ),
                 Constraint::Arclength { from, tangent, h } => {
                     let n = self.arclength_offset(&point, from, tangent, *h);
-                    let (dq, dlam, scale) = self.bordered(BorderedCall {
+                    self.bordered(BorderedCall {
                         local: &local,
                         pre,
                         k_count: point.k_count,
@@ -3977,8 +3989,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         rhs: &rhs,
                         row_rhs: -n,
                         rel,
-                    })?;
-                    (dq, dlam, rel * scale)
+                    })?
                 }
             };
             let mut dc = self.scaled(&dq, point.k_count);
@@ -33581,20 +33592,37 @@ pub(crate) mod tests {
         (2.0 * PI / omega_b).ln() + 1.0
     }
 
-    /// A constraint long enough that the linear model predicts no decrease.
-    /// The radius must stay where it started: shrinking is not a response.
+    /// A constraint row that carries most of the right-hand side: the forcing
+    /// tolerance alone allows a linear residual above the orbit residual. The
+    /// step is solved tightly enough to be scored, and is taken shorter.
     #[test]
-    fn a_non_positive_trust_model_is_refused_without_shrinking() -> Result<(), SiError> {
-        refuse_constraint_step(2.0)
+    fn a_long_constraint_is_scored_and_taken_shorter() -> Result<(), SiError> {
+        let (outcome, before, after) = constraint_step(2.0)?;
+        assert!(matches!(outcome, Ok(Outcome::Rejected)));
+        assert!(after < before, "{after} is not below {before}");
+        Ok(())
     }
 
     /// The same guard on a step whose measured decrease overflows.
     #[test]
     fn a_non_finite_trust_decrease_is_refused_without_shrinking() -> Result<(), SiError> {
-        refuse_constraint_step(50.0)
+        let (outcome, before, after) = constraint_step(50.0)?;
+        assert_eq!(before.to_bits(), after.to_bits());
+        match outcome {
+            Err(SiError::Continuation(message))
+                if message.starts_with("the trust-region model does not predict a descent:") =>
+            {
+                Ok(())
+            }
+            Err(other) => Err(other),
+            Ok(_) => Err(SiError::runtime(
+                "a non-finite decrease was scored as a step",
+            )),
+        }
     }
 
-    fn refuse_constraint_step(step: f64) -> Result<(), SiError> {
+    /// The outcome of one arclength step, with the radius before and after it.
+    fn constraint_step(step: f64) -> Result<(Result<Outcome, SiError>, f64, f64), SiError> {
         let NullBranch {
             masses,
             x_ts,
@@ -33644,7 +33672,7 @@ pub(crate) mod tests {
         let mut radius = RtrRadius::new(1.0);
         let before = radius.radius;
         let started = std::time::Instant::now();
-        let refusal = machine.correct(
+        let outcome = machine.correct(
             point.clone(),
             CorrectParams {
                 constraint: Constraint::Arclength {
@@ -33666,25 +33694,7 @@ pub(crate) mod tests {
                 "the model refusal did not return within two seconds",
             ));
         }
-        if radius.radius.to_bits() != before.to_bits() {
-            return Err(SiError::runtime(format!(
-                "a failed model changed the radius from {before:.6e} to {:.6e}",
-                radius.radius
-            )));
-        }
-        match refusal {
-            Err(SiError::Continuation(message))
-                if message.starts_with("the trust-region model does not predict a descent:") =>
-            {
-                Ok(())
-            }
-            Err(other) => Err(SiError::runtime(format!(
-                "expected a non-descent refusal at h={step}, got {other}"
-            ))),
-            Ok(_) => Err(SiError::runtime(format!(
-                "a non-descent model at h={step} was scored as a step"
-            ))),
-        }
+        Ok((outcome, before, radius.radius))
     }
 
     /// A convex bowl `½ xᵀ A x + ¼ c Σ x⁴`: its Hessian moves along a path
@@ -37899,15 +37909,7 @@ pub(crate) mod tests {
     fn eckart_near_crossover_completes_or_refuses_with_typed_error() -> Result<(), SiError> {
         use crate::quantum_rate::{cold_eckart_rate, semiclassical_eckart_rate, Eckart};
         let barrier = Eckart::from_opacity(12.0, 300.0)?;
-        match cold_eckart_rate(&barrier, 270.0) {
-            Err(SiError::Continuation(_)) => {}
-            other => {
-                return Err(SiError::runtime(format!(
-                    "expected SiError::Continuation at 270.0 K, got {other:?}"
-                )));
-            }
-        }
-        for &t in &[285.0_f64, 294.0] {
+        for &t in &[270.0_f64, 285.0, 294.0] {
             let rate = cold_eckart_rate(&barrier, t)?;
             let analytic = semiclassical_eckart_rate(&barrier, t)?;
             if !(rate.log_kappa.is_finite()

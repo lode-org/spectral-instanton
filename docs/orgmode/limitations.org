@@ -65,7 +65,8 @@ For =lobatto_golden_rule_surrogate_rate= the size of this error follows in close
 about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\beta\hbar\omega$. An error of 10 % in one mode of 1400 cm$^{-1}$ changes $\ln k$ by $-0.16$ at 300 K, and the changes of several modes add up. Neither the action nor the convergence of the path shows it, because both use true energies and gradients. =lobatto_golden_rule_path_rate= takes the prefactor from true Hessians and estimates its error.
 
 * What is not checked about a potlibc surface
-- potlibc publishes elements and not which atom of an element is which. The surface =ch52008=, for example, is for the atoms H C H H H H, and the first of them is the one that comes in. A geometry with two hydrogen atoms exchanged passes the check, and then usually has no stationary point there.
+- potlibc publishes elements and not which atom of an element is which. The surface =ch52008=, for example, is for the atoms H C H H H H, and the last of them is the one that comes in. The other four hydrogen atoms are equal, and exchanging two of these changes nothing. A geometry with the incoming atom in one of their places passes the check, and then usually has no stationary point there.
+- The H_{3}^{+} surfaces of potlibc give the first diagonal element of a diabatic $3 \times 3$ matrix and not the ground state. The first two atoms are equal, and the third is not. A rate from them is not one of the ground state.
 - The published order is taken as true. A surface for which potlibc publishes a wrong order accepts the wrong geometry.
 - potlibc publishes no charge. =kind = "potlibc"= takes the H_{3}^{+} surfaces to have the charge one and all others none.
 - A surface that is wrong but gives finite numbers that are not all zero is not noticed.

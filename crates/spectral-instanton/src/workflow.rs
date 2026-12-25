@@ -18,7 +18,8 @@ use crate::{
     Pes, RgpotGate, SiError, AMU, KB_DEFAULT,
 };
 
-const HVP_STEP_BOHR: f64 = 5.0e-3;
+const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
+const TWO_CALL_STEP_BOHR: f64 = 3.0e-4;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -105,6 +106,10 @@ pub enum PesConfig {
     Rgpot {
         engine: PathBuf,
         config: PathBuf,
+        #[serde(default)]
+        hvp: HvpMethod,
+        #[serde(default)]
+        hvp_step_bohr: Option<f64>,
     },
     Gpridge {
         capi: PathBuf,
@@ -118,8 +123,69 @@ pub enum PesConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum OracleConfig {
-    Cbe { library: PathBuf },
-    Rgpot { engine: PathBuf, config: PathBuf },
+    Cbe {
+        library: PathBuf,
+    },
+    Rgpot {
+        engine: PathBuf,
+        config: PathBuf,
+        #[serde(default)]
+        hvp: HvpMethod,
+        #[serde(default)]
+        hvp_step_bohr: Option<f64>,
+    },
+}
+
+/// How a Hessian-vector product is made on an rgpot engine.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum HvpMethod {
+    /// Central difference of four force calls, with an error of fourth order
+    /// in the step.
+    #[default]
+    FourCall,
+    /// Central difference of two force calls, with an error of second order
+    /// in the step.
+    TwoCall,
+    /// The second derivatives of the engine itself. An engine without them is
+    /// refused.
+    Exact,
+}
+
+/// The products that a run used. Not part of the stopping bar.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+pub struct HvpSource {
+    pub method: HvpMethod,
+    /// Length of the displacement in bohr. `None` with [`HvpMethod::Exact`].
+    pub step_bohr: Option<f64>,
+}
+
+impl HvpSource {
+    pub fn new(method: HvpMethod, step_bohr: Option<f64>) -> Result<Self, SiError> {
+        let default = match method {
+            HvpMethod::FourCall => FOUR_CALL_STEP_BOHR,
+            HvpMethod::TwoCall => TWO_CALL_STEP_BOHR,
+            HvpMethod::Exact if step_bohr.is_some() => {
+                return Err(SiError::value(
+                    "hvp_step_bohr has no meaning with hvp = \"exact\"",
+                ));
+            }
+            HvpMethod::Exact => {
+                return Ok(Self {
+                    method,
+                    step_bohr: None,
+                });
+            }
+        };
+        let step = step_bohr.unwrap_or(default);
+        if !(step.is_finite() && step > 0.0) {
+            return Err(SiError::value("hvp_step_bohr must be positive and finite"));
+        }
+        Ok(Self {
+            method,
+            step_bohr: Some(step),
+        })
+    }
 }
 
 impl PesConfig {
@@ -130,6 +196,22 @@ impl PesConfig {
             Self::Cbe { .. } => "cbe",
             Self::Rgpot { .. } => "rgpot",
             Self::Gpridge { .. } => "gpridge",
+        }
+    }
+
+    /// The products of an rgpot engine. `None` on every other surface.
+    fn hvp(&self) -> Result<Option<HvpSource>, SiError> {
+        match self {
+            Self::Rgpot {
+                hvp, hvp_step_bohr, ..
+            } => HvpSource::new(*hvp, *hvp_step_bohr).map(Some),
+            Self::Gpridge { oracle, .. } => match **oracle {
+                OracleConfig::Rgpot {
+                    hvp, hvp_step_bohr, ..
+                } => HvpSource::new(hvp, hvp_step_bohr).map(Some),
+                OracleConfig::Cbe { .. } => Ok(None),
+            },
+            Self::Eckart { .. } | Self::Proton | Self::Cbe { .. } => Ok(None),
         }
     }
 }
@@ -162,6 +244,9 @@ pub struct WorkflowReport {
     pub strictness: Strictness,
     pub kb_convention: KbConvention,
     pub pes: String,
+    /// Absent on a surface that is not an rgpot engine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hvp: Option<HvpSource>,
     pub geometry: Option<String>,
     pub provenance: Provenance,
     pub results: Vec<RateRecord>,
@@ -395,7 +480,7 @@ impl WorkflowConfig {
         match &mut config.pes {
             PesConfig::Eckart { .. } | PesConfig::Proton => {}
             PesConfig::Cbe { library } => resolve_path(base, library),
-            PesConfig::Rgpot { engine, config } => {
+            PesConfig::Rgpot { engine, config, .. } => {
                 resolve_path(base, engine);
                 resolve_path(base, config);
             }
@@ -424,7 +509,7 @@ impl WorkflowConfig {
 fn resolve_oracle_paths(base: &Path, oracle: &mut OracleConfig) {
     match oracle {
         OracleConfig::Cbe { library } => resolve_path(base, library),
-        OracleConfig::Rgpot { engine, config } => {
+        OracleConfig::Rgpot { engine, config, .. } => {
             resolve_path(base, engine);
             resolve_path(base, config);
         }
@@ -466,6 +551,7 @@ pub fn execute(
         strictness: config.strictness,
         kb_convention: config.kb_convention,
         pes: config.pes.kind().to_string(),
+        hvp: config.pes.hvp()?,
         geometry: config
             .system
             .geometry
@@ -578,9 +664,16 @@ pub fn execute(
         PesConfig::Rgpot {
             engine,
             config: engine_config,
+            hvp,
+            hvp_step_bohr,
         } => {
             let geometry = require_geometry(geometry.as_ref(), "rgpot")?;
-            let (mut pes, stats) = engine_gate(engine, engine_config, geometry)?;
+            let (mut pes, stats) = engine_gate(
+                engine,
+                engine_config,
+                HvpSource::new(*hvp, *hvp_step_bohr)?,
+                geometry,
+            )?;
             let energy = pes.one(&geometry.coordinates_bohr)?.0;
             run_generic_monitored(
                 config,
@@ -1467,10 +1560,7 @@ impl EngineSurface {
 
     fn one(&mut self, coordinates: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         self.calls += 1;
-        let positions: Vec<f64> = coordinates
-            .iter()
-            .map(|value| value / ANGSTROM_TO_BOHR)
-            .collect();
+        let positions = angstrom(coordinates);
         let result = self
             .engine
             .force(&EngineRequest {
@@ -1486,6 +1576,82 @@ impl EngineSurface {
             .collect();
         Ok((result.energy * EV_TO_HARTREE, gradient))
     }
+
+    fn has_exact_products(&self) -> bool {
+        self.engine.caps().is_ok_and(|caps| caps.analytic_hvp)
+    }
+
+    /// `H v` from the engine's own second derivatives.
+    fn exact_product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let positions = angstrom(x);
+        let product = self
+            .engine
+            .hvp(
+                &EngineRequest {
+                    positions: &positions,
+                    atomic_numbers: &self.atomic_numbers,
+                    box_matrix: &self.cell,
+                },
+                v,
+            )
+            .map_err(|error| SiError::runtime(format!("rgpot hvp: {error}")))?;
+        let scale = EV_TO_HARTREE / (ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR);
+        Ok(product.into_iter().map(|value| value * scale).collect())
+    }
+
+    /// `H v` from central differences of the gradient along `v`.
+    fn difference_product(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        method: HvpMethod,
+        step: f64,
+    ) -> Result<Vec<f64>, SiError> {
+        let norm = v.iter().map(|value| value * value).sum::<f64>().sqrt();
+        if norm <= f64::EPSILON {
+            return Ok(vec![0.0; x.len()]);
+        }
+        let mut central = |width: f64| -> Result<Vec<f64>, SiError> {
+            let mut displaced = |sign: f64| {
+                let point: Vec<f64> = x
+                    .iter()
+                    .zip(v)
+                    .map(|(point, direction)| point + sign * width * direction / norm)
+                    .collect();
+                self.one(&point).map(|(_, gradient)| gradient)
+            };
+            let (plus, minus) = (displaced(1.0)?, displaced(-1.0)?);
+            Ok(plus
+                .iter()
+                .zip(&minus)
+                .map(|(plus, minus)| (plus - minus) * norm / (2.0 * width))
+                .collect())
+        };
+        let narrow = central(step)?;
+        if method == HvpMethod::TwoCall {
+            return Ok(narrow);
+        }
+        let wide = central(2.0 * step)?;
+        Ok(narrow
+            .iter()
+            .zip(&wide)
+            .map(|(narrow, wide)| (4.0 * narrow - wide) / 3.0)
+            .collect())
+    }
+
+    fn product(&mut self, source: HvpSource, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        if x.len() != v.len() {
+            return Err(SiError::value("HVP dimensions disagree"));
+        }
+        match source.step_bohr {
+            Some(step) => self.difference_product(x, v, source.method, step),
+            None => self.exact_product(x, v),
+        }
+    }
+}
+
+fn angstrom(bohr: &[f64]) -> Vec<f64> {
+    bohr.iter().map(|value| value / ANGSTROM_TO_BOHR).collect()
 }
 
 type EngineHandle = Arc<Mutex<EngineSurface>>;
@@ -1498,53 +1664,32 @@ fn lock_engine(handle: &EngineHandle) -> Result<std::sync::MutexGuard<'_, Engine
         .map_err(|_| SiError::runtime("the rgpot engine lock was poisoned"))
 }
 
-fn finite_difference_product(
-    handle: &EngineHandle,
-    x: &[f64],
-    v: &[f64],
-) -> Result<Vec<f64>, SiError> {
-    if x.len() != v.len() {
-        return Err(SiError::value("HVP dimensions disagree"));
-    }
-    let norm = v.iter().map(|value| value * value).sum::<f64>().sqrt();
-    if norm <= f64::EPSILON {
-        return Ok(vec![0.0; x.len()]);
-    }
-    let displaced = |sign: f64, width: f64| {
-        x.iter()
-            .zip(v)
-            .map(|(point, direction)| point + sign * width * direction / norm)
-            .collect::<Vec<_>>()
-    };
-    let mut engine = lock_engine(handle)?;
-    let (_, gp) = engine.one(&displaced(1.0, HVP_STEP_BOHR))?;
-    let (_, gm) = engine.one(&displaced(-1.0, HVP_STEP_BOHR))?;
-    let (_, wp) = engine.one(&displaced(1.0, 2.0 * HVP_STEP_BOHR))?;
-    let (_, wm) = engine.one(&displaced(-1.0, 2.0 * HVP_STEP_BOHR))?;
-    Ok(gp
-        .iter()
-        .zip(gm)
-        .zip(wp.iter().zip(wm))
-        .map(|((gp, gm), (wp, wm))| {
-            let narrow = (gp - gm) * norm / (2.0 * HVP_STEP_BOHR);
-            let wide = (wp - wm) * norm / (4.0 * HVP_STEP_BOHR);
-            (4.0 * narrow - wide) / 3.0
-        })
-        .collect())
-}
-
 fn engine_gate(
     engine: &Path,
     config: &Path,
+    source: HvpSource,
     geometry: &Geometry,
 ) -> Result<(EngineGate, EngineHandle), SiError> {
-    let handle = Arc::new(Mutex::new(EngineSurface::open(engine, config, geometry)?));
+    surface_gate(EngineSurface::open(engine, config, geometry)?, source)
+}
+
+fn surface_gate(
+    surface: EngineSurface,
+    source: HvpSource,
+) -> Result<(EngineGate, EngineHandle), SiError> {
+    if source.method == HvpMethod::Exact && !surface.has_exact_products() {
+        return Err(SiError::value(
+            "hvp = \"exact\" needs an rgpot engine with second derivatives of its own, and this \
+             one has none; choose \"four-call\" or \"two-call\"",
+        ));
+    }
+    let handle = Arc::new(Mutex::new(surface));
     let evaluator = Arc::clone(&handle);
     let callback: EngineEval =
         Box::new(move |coordinates| lock_engine(&evaluator)?.one(coordinates));
     let mut gate = RgpotGate::new(callback);
     let curvature = Arc::clone(&handle);
-    gate.set_product(move |x, v| finite_difference_product(&curvature, x, v));
+    gate.set_product(move |x, v| lock_engine(&curvature)?.product(source, x, v));
     Ok((gate, handle))
 }
 
@@ -1672,8 +1817,14 @@ fn build_oracle(
             validate_pes_dimension(geometry, pes.dimension(), "CBE")?;
             Ok((WorkflowOracle::Cbe(pes), None))
         }
-        OracleConfig::Rgpot { engine, config } => {
-            let (pes, handle) = engine_gate(engine, config, geometry)?;
+        OracleConfig::Rgpot {
+            engine,
+            config,
+            hvp,
+            hvp_step_bohr,
+        } => {
+            let source = HvpSource::new(*hvp, *hvp_step_bohr)?;
+            let (pes, handle) = engine_gate(engine, config, source, geometry)?;
             Ok((WorkflowOracle::Rgpot(pes), Some(handle)))
         }
     }
@@ -1950,6 +2101,177 @@ mod tests {
         let bend = row.bend.expect("bend");
         assert_eq!(bend.evaluations.forces, 0);
         assert!(bend.evaluations.solver_force_requests.is_none());
+    }
+
+    /// One atom with `E = y x² + z⁴` in eV and Å.
+    mod quartic {
+        use rgpot_core::engine::{
+            CoordTransformFn, EnginePotential, EngineSymbols, RgpotEngineCaps, RgpotEnginePot,
+        };
+        use std::ffi::{c_char, c_int, c_long, c_void};
+        use std::ptr::NonNull;
+
+        unsafe extern "C" fn version() -> c_int {
+            1
+        }
+        unsafe extern "C" fn create(
+            _: *const c_void,
+            _: usize,
+            _: *mut c_char,
+            _: usize,
+        ) -> *mut RgpotEnginePot {
+            NonNull::dangling().as_ptr()
+        }
+        unsafe extern "C" fn destroy(_: *mut RgpotEnginePot) {}
+        unsafe extern "C" fn force(
+            _: *mut RgpotEnginePot,
+            _: c_long,
+            r: *const f64,
+            _: *const c_int,
+            forces: *mut f64,
+            energy: *mut f64,
+            _: *mut f64,
+            _: *const f64,
+            _: Option<CoordTransformFn>,
+            _: *mut c_void,
+        ) -> c_int {
+            unsafe {
+                let [x, y, z] = *r.cast::<[f64; 3]>();
+                *energy = y * x * x + z.powi(4);
+                *forces.cast::<[f64; 3]>() = [-2.0 * x * y, -x * x, -4.0 * z.powi(3)];
+            }
+            0
+        }
+        unsafe extern "C" fn hvp(
+            _: *mut RgpotEnginePot,
+            _: c_long,
+            r: *const f64,
+            _: *const c_int,
+            v: *const f64,
+            out: *mut f64,
+            _: *const f64,
+        ) -> c_int {
+            unsafe {
+                *out.cast::<[f64; 3]>() = product(*r.cast(), *v.cast());
+            }
+            0
+        }
+        unsafe extern "C" fn caps(_: *const RgpotEnginePot, out: *mut RgpotEngineCaps) -> c_int {
+            unsafe { (*out).analytic_hvp = 1 };
+            0
+        }
+
+        pub fn product([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> [f64; 3] {
+            [2.0 * (y * a + x * b), 2.0 * x * a, 12.0 * z * z * c]
+        }
+
+        pub fn surface(exact: bool) -> super::EngineSurface {
+            let mut symbols = EngineSymbols::new(version, create, destroy, force);
+            if exact {
+                symbols = symbols.with_hvp(hvp).with_caps(caps);
+            }
+            super::EngineSurface {
+                engine: unsafe { EnginePotential::from_symbols(symbols, &[]) }.expect("engine"),
+                atomic_numbers: vec![1],
+                cell: [0.0; 9],
+                calls: 0,
+            }
+        }
+    }
+
+    #[test]
+    fn a_product_costs_and_errs_as_its_method_says() {
+        let x = [0.7, -0.4, 1.1];
+        let v = [0.3, 1.2, -2.0];
+        let norm = v.iter().map(|value| value * value).sum::<f64>().sqrt();
+        let to_atomic = EV_TO_HARTREE / (ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR);
+        let exact = quartic::product(x.map(|value| value / ANGSTROM_TO_BOHR), v)
+            .map(|value| value * to_atomic);
+
+        for (method, step, calls) in [
+            (HvpMethod::FourCall, None, 4),
+            (HvpMethod::TwoCall, Some(1.0e-2), 2),
+            (HvpMethod::Exact, None, 0),
+        ] {
+            let source = HvpSource::new(method, step).expect("source");
+            let (mut gate, handle) = surface_gate(quartic::surface(true), source).expect("gate");
+            let product = gate.product(&x, &v).expect("product");
+            // The quartic term leaves `4 h² v_z³` in a two-call product.
+            let width = 1.0e-2 / ANGSTROM_TO_BOHR / norm;
+            let left = [0.0, 0.0, 4.0 * width * width * v[2].powi(3) * to_atomic];
+            for i in 0..3 {
+                let miss = if method == HvpMethod::TwoCall {
+                    left[i]
+                } else {
+                    0.0
+                };
+                assert!(
+                    (product[i] - exact[i] - miss).abs() < 1e-12,
+                    "{method:?} {i}: {} {}",
+                    product[i],
+                    exact[i]
+                );
+            }
+            assert_eq!(lock_engine(&handle).expect("engine").calls, calls);
+        }
+    }
+
+    #[test]
+    fn exact_products_need_an_engine_that_has_them() {
+        let source = HvpSource::new(HvpMethod::Exact, None).expect("source");
+        let error = surface_gate(quartic::surface(false), source)
+            .err()
+            .expect("refusal")
+            .to_string();
+        assert!(error.contains("second derivatives"), "{error}");
+        for method in [HvpMethod::FourCall, HvpMethod::TwoCall] {
+            let source = HvpSource::new(method, None).expect("source");
+            assert!(surface_gate(quartic::surface(false), source).is_ok());
+        }
+    }
+
+    #[test]
+    fn the_product_keys_are_read_and_checked() {
+        let read = |keys: &str| {
+            toml::from_str::<PesConfig>(&format!(
+                "kind = \"rgpot\"\nengine = \"e.so\"\nconfig = \"c.bin\"\n{keys}"
+            ))
+            .map_err(|error| error.to_string())
+            .and_then(|pes| pes.hvp().map_err(|error| error.to_string()))
+        };
+        let source = |method, step_bohr| Ok(Some(HvpSource { method, step_bohr }));
+        assert_eq!(read(""), source(HvpMethod::FourCall, Some(5.0e-3)));
+        assert_eq!(
+            read("hvp = \"two-call\""),
+            source(HvpMethod::TwoCall, Some(3.0e-4))
+        );
+        assert_eq!(
+            read("hvp = \"two-call\"\nhvp_step_bohr = 0.01"),
+            source(HvpMethod::TwoCall, Some(0.01))
+        );
+        assert_eq!(read("hvp = \"exact\""), source(HvpMethod::Exact, None));
+        for keys in [
+            "hvp = \"exact\"\nhvp_step_bohr = 0.01",
+            "hvp_step_bohr = 0.0",
+            "hvp_step_bohr = -0.01",
+            "hvp_step_bohr = inf",
+            "hvp_step_bohr = nan",
+            "hvp = \"three-call\"",
+        ] {
+            assert!(read(keys).is_err(), "{keys}");
+        }
+
+        let oracle: PesConfig = toml::from_str(
+            "kind = \"gpridge\"\ncapi = \"g.so\"\nsaddle_hessian = \"h.bin\"\n[oracle]\n\
+             kind = \"rgpot\"\nengine = \"e.so\"\nconfig = \"c.bin\"\nhvp = \"exact\"",
+        )
+        .expect("gpridge");
+        assert_eq!(
+            oracle.hvp().map_err(|error| error.to_string()),
+            source(HvpMethod::Exact, None)
+        );
+        let cbe: PesConfig = toml::from_str("kind = \"cbe\"\nlibrary = \"l.so\"").expect("cbe");
+        assert!(cbe.hvp().expect("cbe").is_none());
     }
 
     #[test]
@@ -2354,6 +2676,7 @@ mod tests {
             strictness: Strictness::Production,
             kb_convention: KbConvention::Codata2018,
             pes: "toy".to_string(),
+            hvp: None,
             geometry: None,
             provenance: Provenance {
                 git_sha: "0".to_string(),

@@ -63,22 +63,43 @@ Needs =system.geometry= with six atoms.
 ** =kind = "rgpot"=
 Any potential served by an rgpot engine shared library.
 
-| Key      | Type | Meaning                             |
-|----------+------+-------------------------------------|
-| =engine= | path | The engine shared library.          |
-| =config= | path | The engine's configuration message. |
+| Key             | Type                                     | Default       | Meaning                                              |
+|-----------------+------------------------------------------+---------------+------------------------------------------------------|
+| =engine=        | path                                     | required      | The engine shared library.                           |
+| =config=        | path                                     | required      | The engine's configuration message.                  |
+| =hvp=           | ="four-call"=, ="two-call"= or ="exact"= | ="four-call"= | How a Hessian-vector product is made, see below.     |
+| =hvp_step_bohr= | number                                   | see below     | Length of the displacement of a differenced product. |
 
 Needs =system.geometry=.
+
+Almost all the work of a rate is Hessian-vector products, so =hvp= sets the cost of a run on an engine that only has forces.
+
+| =hvp=         | Force calls a product | Default step (bohr) | Error of a product                                                                       |
+|---------------+-----------------------+---------------------+------------------------------------------------------------------------------------------|
+| ="four-call"= |                     4 |                5e-3 | Falls with the fourth power of the step.                                                 |
+| ="two-call"=  |                     2 |                3e-4 | Falls with the square of the step.                                                       |
+| ="exact"=     |                     0 |                none | That of the engine's own second derivatives. An engine that has none is refused at once. |
+
+*The error of a product is not in the stopping bar.* How far =ln_kappa= moves on H + CH4 from its value with exact products, on a surface that is smooth to rounding:
+
+| Products        |  300 K |  150 K |  100 K |
+|-----------------+--------+--------+--------|
+| four-call, 5e-3 | 1.3e-8 | 8.2e-9 | 8.4e-8 |
+| two-call, 3e-4  | 6.2e-7 | 1.4e-6 | 8.0e-6 |
+| two-call, 1e-3  | 3.6e-6 | 2.1e-5 | 9.8e-5 |
+| stopping bar    | 5.2e-5 | 5.3e-5 | 5.8e-5 |
+
+Noise in the forces enters a product divided by the step. The forces of an electronic-structure code are converged to a threshold and carry such noise, so ="two-call"= needs a larger step there than its default. Vary =hvp_step_bohr= on one temperature before relying on it. It has no meaning with ="exact"= and is refused.
 
 ** =kind = "gpridge"=
 Gaussian-process curvature over a true energy and force surface. Needs the crate built with =--features gpridge=; otherwise the run is refused with =route-unavailable=.
 
-| Key              | Type    | Default  | Meaning                                                                                                         |
-|------------------+---------+----------+-----------------------------------------------------------------------------------------------------------------|
-| =capi=           | path    | required | The gpridge C API shared library.                                                                               |
-| =saddle_hessian= | path    | required | The saddle-point Hessian as raw little-endian 64-bit floats.                                                    |
+| Key              | Type    | Default  | Meaning                                                                                                          |
+|------------------+---------+----------+------------------------------------------------------------------------------------------------------------------|
+| =capi=           | path    | required | The gpridge C API shared library.                                                                                |
+| =saddle_hessian= | path    | required | The saddle-point Hessian as raw little-endian 64-bit floats.                                                     |
 | =hill_true=      | boolean | =false=  | Ask for true-surface curvature in the fluctuation determinant. Read [[file:limitations.org][limitations]] first. |
-| =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with =engine= and =config=.                |
+| =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with its keys above.                        |
 
 Needs =system.geometry=.
 

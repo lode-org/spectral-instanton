@@ -972,6 +972,11 @@ fn end_of<S>(
             // The integrand falls ever faster, so this slope is too small and
             // the tail too large.
             let decay = (inside.1 - here) / (next - inside.0);
+            if !(decay > 0.0) {
+                return Err(SiError::runtime(
+                    "the bend integral has no end: the integrand rises again where it should have fallen",
+                ));
+            }
             return Ok(End {
                 radius: next,
                 beyond: here - decay.ln(),
@@ -1355,6 +1360,19 @@ mod tests {
             assert!((0.0..10.0_f64.ln()).contains(&excess), "{unit}: {excess}");
         }
         assert!(end_of((), 0.3, 10.0, |(), r| Ok(((), r.ln()))).is_err());
+    }
+
+    /// Without a fall there is no tail estimate, and the other ray must not hide that.
+    #[test]
+    fn an_integrand_that_rises_again_at_its_end_is_refused() {
+        let log = |r: f64| match r {
+            r if r < 2.0 => 0.0,
+            r if r < 3.0 => -9.8,
+            r if r < 3.5 => -9.2,
+            _ => -50.0,
+        };
+        let error = end_of((), 1.0, 10.0, |(), r| Ok(((), log(r)))).expect_err("no tail");
+        assert!(error.to_string().contains("rises again"), "{error}");
     }
 
     /// Neither ray may be cut off early, in either order.

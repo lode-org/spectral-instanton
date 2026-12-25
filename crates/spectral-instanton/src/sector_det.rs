@@ -75,9 +75,12 @@
 //! `2F`, an exactly zero one among them, are rounding and no ratio: the tail
 //! then takes the contractions seen above `2F`. A bar that rounding sets may
 //! exceed the tolerance up to [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`]. A
-//! gap that stops falling above `2F` is not rounding and is refused as
-//! [`SectorRefusal::Stalled`], and so is a table whose `F` is more than a rate
-//! may carry.
+//! gap that stops falling above `2F` is not rounding. It may follow a gap
+//! that is small by chance, where the error of the diagonal changes sign, so
+//! up to three more levels are taken per table. They certify by the same test
+//! and are charged at least the whole newest gap. A table that they do not
+//! certify is refused as [`SectorRefusal::Stalled`], and so is a table whose
+//! `F` is more than a rate may carry.
 //!
 //! The grid breaks the time translation of the kink, so the Dirichlet
 //! zero mode `Ψ` has `S = Q_fᵀ Ω Q_b` of order `h²` instead of zero. The
@@ -154,7 +157,7 @@ pub struct SectorOptions {
     /// Doublings of the coarse Störmer count after a table that certified
     /// nothing, [`SectorRefusal::UnboundedGap`] or [`SectorRefusal::Stalled`].
     ///
-    /// Zero, the default, returns the refusal at once. Each doubling
+    /// Zero, the default, returns that table's refusal. Each doubling
     /// discards the uncertified Neville table and rebuilds it on twice as
     /// many panels. The gap test, the contraction floor and the tolerance
     /// are unchanged. A refused gap is never accepted: only a later table
@@ -5097,6 +5100,8 @@ struct DiagonalGaps {
     held_index: usize,
     /// Sum of the gaps observed after the held extrapolant.
     moved: f64,
+    /// Levels left for [`DiagonalGaps::refine_past`].
+    spare_levels: usize,
 }
 
 /// Consecutive gap ratios a certificate needs.
@@ -5154,6 +5159,7 @@ impl DiagonalGaps {
             held_level: 0,
             held_index: 0,
             moved: 0.0,
+            spare_levels: CERTIFYING_RATIOS,
         }
     }
 
@@ -5224,7 +5230,7 @@ impl DiagonalGaps {
         }
         if self.confirming {
             if 0.5 * gap <= tol {
-                if let Some(tail) = geometric_tail_of_newest(&self.previous, gap) {
+                if let Some(tail) = self.tail_of_newest(gap) {
                     if tail <= tol {
                         return DiagonalStep::Certify {
                             bar: advertised_gap_bar(tail, gap),
@@ -5255,7 +5261,7 @@ impl DiagonalGaps {
                     return DiagonalStep::Continue;
                 }
                 Some(_) => {
-                    return match geometric_tail_of_newest(&self.previous, gap) {
+                    return match self.tail_of_newest(gap) {
                         Some(tail) if tail <= tol => DiagonalStep::Certify {
                             bar: advertised_gap_bar(tail, gap),
                             level,
@@ -5271,6 +5277,38 @@ impl DiagonalGaps {
         self.last = gap;
         self.previous.push(gap);
         DiagonalStep::Continue
+    }
+
+    /// [`geometric_tail_of_newest`], and never less than `gap` once the table
+    /// went past a gap that certified nothing. A gap that was small by chance
+    /// can come again, and then the newest one is no measure of a fast tail.
+    fn tail_of_newest(&self, gap: f64) -> Option<f64> {
+        let tail = geometric_tail_of_newest(&self.previous, gap)?;
+        Some(if self.spare_levels < CERTIFYING_RATIOS {
+            tail.max(gap)
+        } else {
+            tail
+        })
+    }
+
+    /// Go on to the next level past a gap that certified nothing, and say
+    /// whether a level was left for it.
+    ///
+    /// The error of the diagonal can change sign from one level to the next.
+    /// The gap there is small by chance, and the next one then grows or shows
+    /// a ratio near one although the table converges. [`CERTIFYING_RATIOS`]
+    /// further levels move the chance gap out of the window of ratios that a
+    /// certificate rests on. A table that converges to nothing is refused
+    /// once they are spent.
+    fn refine_past(&mut self, gap: f64) -> bool {
+        if self.spare_levels == 0 {
+            return false;
+        }
+        self.spare_levels -= 1;
+        self.confirming = false;
+        self.last = gap;
+        self.previous.push(gap);
+        true
     }
 
     /// Judge the `step` that [`DiagonalGaps::observe`] made of `gap` by the
@@ -5739,6 +5777,11 @@ where
                         neumann_cond: Some(even.cond),
                         kink_schur_abs: Some(even.kink_schur_abs),
                     });
+                }
+                // More levels do not lower the rounding, and a diagnostic
+                // that is not finite stays so.
+                if bar.is_none() && roundoff.is_some() && gaps.refine_past(gap) {
+                    continue;
                 }
                 break 'levels match step {
                     DiagonalStep::Unbounded { floor } if bar.is_none() => {
@@ -6513,6 +6556,47 @@ mod tests {
     #[test]
     fn a_repeated_gap_stalls() {
         assert!(matches!(drive(&[1.0, 1.0], 5.0e-5), DiagonalStep::Stall));
+    }
+
+    /// Drives a table with no rounding past the gaps that certify nothing, as
+    /// the sector determinant does. Returns the level and the bar, or `None`
+    /// where the table is refused.
+    fn bar_past_chance(gaps: impl IntoIterator<Item = f64>, tol: f64) -> Option<(usize, f64)> {
+        let mut watch = DiagonalGaps::new();
+        for (i, gap) in gaps.into_iter().enumerate() {
+            match watch.observe(gap, tol, i + 2) {
+                DiagonalStep::Continue => {}
+                DiagonalStep::Certify { bar, level } => return Some((level, bar)),
+                _ if watch.refine_past(gap) => {}
+                _ => return None,
+            }
+        }
+        panic!("the table was never decided")
+    }
+
+    #[test]
+    fn a_gap_that_is_small_by_chance_does_not_end_the_table() {
+        // A contraction by ten with one gap a hundred times too small.
+        let chance = [1e-1, 1e-2, 1e-5, 1e-4, 1e-5, 1e-6, 1e-7];
+        assert!(matches!(
+            drive(&chance[..4], 5e-5),
+            DiagonalStep::Unbounded { .. }
+        ));
+        // The rise is out of the last three ratios at the seventh gap. The
+        // tail alone is a ninth of it.
+        assert_eq!(bar_past_chance(chance, 5e-5), Some((8, 1e-7)));
+    }
+
+    #[test]
+    fn gaps_that_do_not_shrink_are_refused_after_the_spare_levels() {
+        for (name, gap) in [
+            ("constant", Box::new(|_| 1e-5) as Box<dyn Fn(i32) -> f64>),
+            ("growing", Box::new(|k| 1e-5 * 1.1_f64.powi(k))),
+            ("a ratio of 0.9", Box::new(|k| 1e-3 * 0.9_f64.powi(k))),
+            ("to and fro", Box::new(|k| 1e-5 * f64::from(2 + k % 2))),
+        ] {
+            assert_eq!(bar_past_chance((0..200).map(gap), 5e-5), None, "{name}");
+        }
     }
 
     /// Drives a table whose extrapolants round by up to `roundoff` until it is

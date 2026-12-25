@@ -8,7 +8,7 @@ A run writes one report. JSON is the full form; CSV flattens the same fields to 
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
 | 3      | The report was written and every row is =refused=.                          |
-| 2      | The configuration could not be read, or the run could not start. No report. |
+| 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
 
@@ -115,6 +115,34 @@ refusal_kind, refusal_reason, git_sha, blas
 #+end_src
 
 Null values are empty cells. Computed floating-point values are written in scientific notation with 18 significant digits.
+
+* Orbit file
+=spectral-instanton orbit= with =--orbit-file PATH= or =[output].orbit_file= also writes the orbit itself. The file is a CON trajectory of the half period: one frame per node, evenly spaced in imaginary time from =τ = 0= to =β/2=. The other half is the same path backwards. The file is written after the report. A refused temperature writes no file and leaves an existing one as it is.
+
+=chemparseplot.parse.spectral_instanton.read_orbit= and =rgpycrumbs instanton audit-orbit= read it, and any CON reader shows the path.
+
+| Key of a frame         | Meaning                                                                                                                                            |
+|------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------|
+| =units=                | Ångström, eV and unified atomic mass units. Forces are in eV/Å.                                                                                    |
+| =energy=               | The energy of the surface at this node.                                                                                                            |
+| =tau_over_beta=        | The imaginary time of the node over =β=, from 0 to 1/2.                                                                                            |
+| =temperature_K=        | The temperature that gives the =β= of the orbit with the CODATA 2018 constant. With ="pre_codata"= it differs slightly from the nominal temperature. |
+| =pbc=                  | Three times false for an =.xyz= geometry, which has no cell. The box of the file is then empty space around the orbit.                             |
+| =spectral_orbit=       | In the first frame only: the record below.                                                                                                         |
+
+| Key of =spectral_orbit= | Meaning                                                                                                                                                                 |
+|-------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =version=               | =1=, the version of this record.                                                                                                                                        |
+| =status=                | =converged=.                                                                                                                                                            |
+| =nodes=, =cosines=      | The number of frames, and the number of cosines in imaginary time that give all of them. It can differ from =orbit.cosines= of the report, which counts the cosines of the solver in its own time. |
+| =reference_energy_eV=   | The energy of the saddle point, the zero of the action.                                                                                                                 |
+| =action_over_hbar=      | =components.action= of the report. The energies of the file give it to 1e-6 or better, or the row is refused.                                                            |
+| =residual=              | =orbit.residual_norm= of the report.                                                                                                                                    |
+| =producer=              | The program and its version.                                                                                                                                            |
+
+The cell, its orientation, the boundary conditions and the atom ids come from a =.con= geometry. With an =.xyz= geometry the ids count the atoms from 0 in the order of that file. A CON file groups atoms by element, so compare atoms by id. It also stores one mass per element symbol: give an isotope its own symbol, such as =D=, or the run is refused. The analytic surfaces have no atoms and no orbit file.
+
+The surface is evaluated at 65 nodes or more for the file. =evaluations.forces= includes them.
 
 * Chirp map from a surface-provider calculation
 The =surface_rates= example exports a C interface for applications that supply their own potential. A strict chirped rate can use a map fitted on independent data. Call =spectral_surface_rate_refined_on_map= with mode 2, a physical-time cosine seed, and a two-double array containing the center in radians and the width. A null map selects the configured fit. The ordinary =spectral_surface_rate_refined= entry point also uses that fit.

@@ -79,12 +79,13 @@ Gaussian-process curvature over a true energy and force surface. Needs the crate
 Needs =system.geometry=.
 
 * =[output]=
-| Key      | Type                | Default  | Meaning                                                           |
-|----------+---------------------+----------+-------------------------------------------------------------------|
-| =format= | ="json"= or ="csv"= | ="json"= | Report format.                                                    |
-| =path=   | path                | none     | Where to write the report. ="-"= or absent means standard output. |
+| Key          | Type                | Default  | Meaning                                                                                                                                                |
+|--------------+---------------------+----------+--------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =format=     | ="json"= or ="csv"= | ="json"= | Report format.                                                                                                                                         |
+| =path=       | path                | none     | Where to write the report. ="-"= or absent means standard output.                                                                                      |
+| =orbit_file= | path                | none     | Where =orbit= writes the path of the atoms, as a =.con= trajectory. =rate= and =scan= ignore it. See [[file:output.org][the output reference]]. |
 
-=--format= and =--output= on the command line override this table.
+=--format=, =--output= and, for =orbit=, =--orbit-file= on the command line override this table. A path on the command line is resolved from the working directory.
 
 * Examples
 The symmetric Eckart barrier, as shipped in =crates/spectral-instanton/examples/config/eckart.toml=:

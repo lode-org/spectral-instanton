@@ -170,6 +170,13 @@ cargo run --release --bin spectral-instanton -- \
   rate examples/config/h-ch4-cbe.toml
 #+end_src
 
+=orbit= can also write the path of the atoms, with energies and forces, to a file that chemparseplot and rgpycrumbs read ([[file:output.org][format]]):
+
+#+begin_src sh
+cargo run --release --bin spectral-instanton -- \
+  orbit examples/config/h-ch4-cbe.toml --orbit-file orbit.con
+#+end_src
+
 The research programs (=src/bin/si-*=), the examples and the tests find the library at run time. They look, in order, at the path in the =SPECTRAL_INSTANTON_CBE_LIB= environment variable, at the library built by the =cbe-surface= cargo feature, at =build/libcbe.so= under the working directory or any directory above it, and beside the executable. To build the library as part of the crate and run the tests that need it:
 
 #+begin_src sh

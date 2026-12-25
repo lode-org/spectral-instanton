@@ -21,7 +21,7 @@ enum Command {
     /// Compute ln kappa for the configured temperatures.
     Rate(Arguments),
     /// Solve and summarize the first configured temperature's orbit.
-    Orbit(Arguments),
+    Orbit(OrbitArguments),
     /// Evaluate every configured temperature as a scan.
     Scan(Arguments),
 }
@@ -36,6 +36,27 @@ struct Arguments {
     /// Override the output path; use '-' for stdout.
     #[arg(long)]
     output: Option<PathBuf>,
+    #[arg(skip)]
+    orbit_file: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct OrbitArguments {
+    #[command(flatten)]
+    common: Arguments,
+    /// Write the orbit to this CON trajectory, with its energies and forces.
+    /// Overrides orbit_file in the configuration.
+    #[arg(long, value_name = "PATH")]
+    orbit_file: Option<PathBuf>,
+}
+
+impl From<OrbitArguments> for Arguments {
+    fn from(arguments: OrbitArguments) -> Self {
+        Self {
+            orbit_file: arguments.orbit_file,
+            ..arguments.common
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -62,7 +83,10 @@ fn run(
     command: WorkflowCommand,
     arguments: Arguments,
 ) -> Result<bool, spectral_instanton::SiError> {
-    let config = WorkflowConfig::from_path(&arguments.config)?;
+    let mut config = WorkflowConfig::from_path(&arguments.config)?;
+    if let Some(path) = arguments.orbit_file {
+        config.set_orbit_file(path);
+    }
     let configured = config.output.as_ref();
     let format = arguments
         .format
@@ -76,8 +100,14 @@ fn run(
             .and_then(|value| value.path.as_deref())
             .filter(|path| *path != Path::new("-")),
     };
+    if output.is_some() && output == config.orbit_file(command) {
+        return Err(spectral_instanton::SiError::value(
+            "the report and the orbit file need different paths",
+        ));
+    }
     let report = execute(&config, command)?;
     write_or_print(&report, format, output)?;
+    spectral_instanton::write_orbit_file(&config, command, &report)?;
     Ok(report.results.iter().any(|row| row.refusal.is_none()))
 }
 
@@ -85,7 +115,7 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Rate(arguments) => run(WorkflowCommand::Rate, arguments),
-        Command::Orbit(arguments) => run(WorkflowCommand::Orbit, arguments),
+        Command::Orbit(arguments) => run(WorkflowCommand::Orbit, arguments.into()),
         Command::Scan(arguments) => run(WorkflowCommand::Scan, arguments),
     };
     match result {

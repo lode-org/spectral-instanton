@@ -248,6 +248,8 @@ mod metrics;
 mod net_saddle;
 mod odd_wkb;
 mod orbit;
+mod orbit_file;
+pub use orbit_file::{write_orbit_file, OrbitFile};
 mod orbit_response;
 mod pbc;
 mod pes;

@@ -445,6 +445,43 @@ pub fn ring_neighbours(
     })
 }
 
+/// Whether a surface repeats the atoms: its forces stay when every second atom
+/// moves by the lattice vectors of the periodic `axes`. A surface that takes no
+/// atom outside the cell is not known to ignore it. `x` is in bohr and `cell` in
+/// Angstrom.
+pub(crate) fn repeats_atoms(
+    x: &[f64],
+    cell: &[f64; 9],
+    axes: [bool; 3],
+    mut gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<bool, SiError> {
+    let start = gradient(x)?;
+    let mut shift = [0.0; 3];
+    for row in (0..3).filter(|&row| axes[row]) {
+        for (k, shift) in shift.iter_mut().enumerate() {
+            *shift += cell[3 * row + k] * ANGSTROM_TO_BOHR;
+        }
+    }
+    let mut change = |step: usize| {
+        let moved: Vec<f64> = x
+            .iter()
+            .enumerate()
+            .map(|(dof, value)| match dof / 3 % step {
+                0 => value + shift[dof % 3],
+                _ => *value,
+            })
+            .collect();
+        gradient(&moved).map_or(0.0, |moved| {
+            (moved.iter().zip(&start)).fold(0.0_f64, |most, (new, old)| most.max((new - old).abs()))
+        })
+    };
+    // In eV/A. Forces that change by more than the second number when all atoms
+    // move by a lattice vector are not noisy: something outside is not repeated.
+    let [floor, ceiling] = [1e-5, 1e-2].map(|force| force * EV_TO_HARTREE / ANGSTROM_TO_BOHR);
+    let noise = change(1);
+    Ok(change(2) <= (10.0 * noise).clamp(floor, ceiling))
+}
+
 /// What a surface does when all atoms move together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Translation {

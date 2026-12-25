@@ -360,6 +360,71 @@ fn pair_lattice_engine() -> PathBuf {
     ))
 }
 
+/// The report of a run in which every temperature has a rate.
+fn rates(output: &std::process::Output) -> serde_json::Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("parse JSON report")
+}
+
+#[test]
+fn a_molecule_with_fixed_atoms_has_a_rate_when_nothing_can_turn() {
+    // scripts/pair_lattice_rate.py --strength -1 --width 0.5 --pair 1.6
+    //   --masses 47.867 1.008 --temperatures 150
+    const REFERENCE: f64 = 7.402_705_16;
+    let engine = pair_lattice_engine();
+    let directory = temporary_directory("spectral-instanton-held-molecule");
+    std::fs::write(directory.join("pairs.txt"), "-1.0 0.5").expect("write engine configuration");
+    let config = directory.join("rate.toml");
+    // Hydrogen between two heavy atoms, with empty space round them.
+    let rate = |flags: [u8; 2], further: &str, molecule: bool| {
+        let atoms = 2 + usize::from(!further.is_empty());
+        std::fs::write(
+            directory.join("saddle.con"),
+            format!(
+                "molecule\n{{\"con_spec_version\":2}}\n40.0 40.0 40.0\n90.0 90.0 90.0\n0 0\n\
+                 0 0 1\n2\n1 {atoms}\n1.008 47.867\nH\nCoordinates of Component 1\n\
+                 10.8 10.0 10.0 0 0\nTi\nCoordinates of Component 2\n\
+                 10.0 10.0 10.0 {} 1\n11.6 10.0 10.0 {} 2\n{further}",
+                flags[0], flags[1]
+            ),
+        )
+        .expect("write geometry");
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0]\n[system]\nname = \"molecule\"\n\
+                 geometry = \"saddle.con\"\nmolecule = {molecule}\n[pes]\nkind = \"rgpot\"\n\
+                 engine = \"{}\"\nconfig = \"pairs.txt\"\n",
+                engine.display()
+            ),
+        )
+        .expect("write config");
+        run("rate", &config, "json")
+    };
+    // Two fixed atoms leave a turn about their line, which moves no atom on it.
+    for (further, molecule) in [("", false), ("", true), ("10.8 18.0 10.0 7 3\n", false)] {
+        let report = rates(&rate([7, 7], further, molecule));
+        let row = &report["results"][0];
+        let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
+        let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
+        assert!((ln_kappa - REFERENCE).abs() < bar, "{ln_kappa}");
+    }
+    // One fixed atom, and two with a free one beside their line.
+    for (flags, further) in [([7, 0], ""), ([7, 7], "10.8 11.0 10.0 0 3\n")] {
+        for molecule in [false, true] {
+            let output = rate(flags, further, molecule);
+            assert_eq!(output.status.code(), Some(2));
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert!(message.contains("let the system turn"), "{message}");
+        }
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
 #[test]
 fn two_atoms_of_a_periodic_crystal_have_a_rate_without_their_translations() {
     // scripts/pair_lattice_rate.py --strength 5 --width 0.8 --cell 3 3 3
@@ -449,17 +514,57 @@ fn two_atoms_of_a_periodic_crystal_have_a_rate_without_their_translations() {
     let config = directory.join("rate.toml");
     let geometry = directory.join("saddle.con");
     rate("periodic = true", version, FREE);
-    let fixed = std::fs::read_to_string(&geometry)
-        .expect("read geometry")
-        .replace("0.4 0.3 0.2 0 0", "0.4 0.3 0.2 1 0");
-    std::fs::write(&geometry, fixed).expect("write geometry");
+    // The heavy atom is fixed along x, along z and everywhere: the last lines with
+    // --held x, --held z and --held xyz in addition.
+    let free = std::fs::read_to_string(&geometry).expect("read geometry");
+    for (flag, axes, reference) in [
+        (1, &[0][..], [6.477_068_04, 20.719_371_06]),
+        (4, &[2], [6.738_175_43, 21.163_993_45]),
+        (7, &[0, 1, 2], [6.465_164_06, 20.683_437_95]),
+    ] {
+        let fixed = free.replace("0.4 0.3 0.2 0 0", &format!("0.4 0.3 0.2 {flag} 0"));
+        std::fs::write(&geometry, fixed).expect("write geometry");
+        let report = rates(&run("rate", &config, "json"));
+        for (row, reference) in reference.iter().enumerate() {
+            let row = &report["results"][row];
+            let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
+            let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
+            assert!((ln_kappa - reference).abs() < bar, "{ln_kappa} {reference}");
+            for turn in 0..2 {
+                let atom = |atom: usize, axis: usize| {
+                    let points = &row["orbit"]["turning_points"][turn];
+                    points[atom][axis].as_f64().expect("position")
+                };
+                for &axis in axes {
+                    assert!((atom(0, axis) - [0.4, 0.3, 0.2][axis]).abs() < 1e-15);
+                }
+                assert!((atom(1, 0) - 0.4).abs() > 0.5);
+            }
+        }
+    }
+    // What the fixed coordinates leave free must be said to be.
+    let fixed = free.replace("0.4 0.3 0.2 0 0", "0.4 0.3 0.2 4 0");
+    rate("", version, FREE);
+    std::fs::write(&geometry, &fixed).expect("write geometry");
     let output = run("rate", &config, "json");
     assert_eq!(output.status.code(), Some(2));
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(
-        message.contains("fixed coordinates in a periodic cell are not supported yet"),
+        message.contains("no coordinate along x, y is fixed"),
         "{message}"
     );
+    std::fs::write(
+        &geometry,
+        fixed
+            .replace("1.7 0 1", "1.7 7 1")
+            .replace("0.2 4 0", "0.2 7 0"),
+    )
+    .expect("write geometry");
+    let output = run("rate", &config, "json");
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("nothing is left to move"), "{message}");
+    rate("periodic = true", version, FREE);
 
     // The same atoms without a cell.
     std::fs::write(

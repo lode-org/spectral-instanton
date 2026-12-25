@@ -1,7 +1,7 @@
 #+TITLE: Output reference
 #+OPTIONS: toc:nil num:nil
 
-A run writes one report. JSON is the full form; CSV flattens the same fields to one line per temperature. The schema is the =WorkflowReport= type in =crates/spectral-instanton/src/workflow.rs=.
+A run writes one report. JSON is the full form; CSV flattens the same fields, without the turning points of the orbit, to one line per temperature. The schema is the =WorkflowReport= type in =crates/spectral-instanton/src/workflow.rs=.
 
 * Exit status of the command
 | Status | Meaning                                                                     |
@@ -84,14 +84,15 @@ On a refused row every field in this object is null.
 On a refused row each of these terms is null.
 
 ** =orbit=
-| Field            | Meaning                                                                                                                             |
-|------------------+-------------------------------------------------------------------------------------------------------------------------------------|
-| =cosines=        | The number of cosine coefficients per coordinate.                                                                                   |
-| =rungs=          | Continuation rungs in =β= taken to reach the temperature.                                                                           |
-| =rejected_steps= | Continuation steps that were rejected.                                                                                              |
-| =newton_steps=   | Newton iterations in total.                                                                                                         |
-| =residual_norm=  | The final mass-weighted residual before rigid motions are projected out, where the route reports it.                                |
-| =morse_index=    | The number of negative directions of the projected second variation on the orbit, where the route counts it. A returned rate has 1. |
+| Field            | Meaning                                                                                                                                       |
+|------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|
+| =cosines=        | The number of cosine coefficients per coordinate.                                                                                             |
+| =rungs=          | Continuation rungs in =β= taken to reach the temperature.                                                                                     |
+| =rejected_steps= | Continuation steps that were rejected.                                                                                                        |
+| =newton_steps=   | Newton iterations in total.                                                                                                                   |
+| =residual_norm=  | The final mass-weighted residual before rigid motions are projected out, where the route reports it.                                          |
+| =morse_index=    | The number of negative directions of the projected second variation on the orbit, where the route counts it. A returned rate has 1.           |
+| =turning_points= | The two geometries where the orbit turns round, one =[x, y, z]= per atom in ångström. Null for a surface that is not one of atoms. JSON only. |
 
 On a refused row each of these fields is null.
 

@@ -12,7 +12,8 @@ use readcon_core::types::lengths_and_angles;
 use rgpot_core::engine::{EngineCaps, EnginePotential, EngineRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::pbc::{con_cell, con_periodic_axes, has_length, translation, Translation};
+use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
+use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, cold_ln_kappa_with_options, CbePes, CertifyOptions,
@@ -171,8 +172,14 @@ struct Geometry {
     /// Axes along which the cell repeats: those with a length that the `pbc`
     /// metadata does not leave open. An XYZ file has none.
     periodic_axes: [bool; 3],
-    /// A CON file marks at least one coordinate as fixed.
-    has_fixed_atoms: bool,
+    /// The coordinates that a CON file marks as fixed.
+    fixed: Vec<bool>,
+}
+
+impl Geometry {
+    fn has_fixed(&self) -> bool {
+        self.fixed.contains(&true)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -257,6 +264,9 @@ pub struct OrbitSummary {
     pub newton_steps: Option<usize>,
     pub residual_norm: Option<f64>,
     pub morse_index: Option<usize>,
+    /// Positions of all atoms in Angstrom where the orbit turns round, one row
+    /// per atom. `None` for a surface that is not one of atoms.
+    pub turning_points: Option<[Vec<[f64; 3]>; 2]>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -442,7 +452,7 @@ pub fn execute(
                 masses_au,
                 cell_angstrom: [0.0; 9],
                 periodic_axes: [false; 3],
-                has_fixed_atoms: false,
+                fixed: vec![false; 2],
             };
             let point = pes.evaluate(
                 &proton.coordinates_bohr,
@@ -584,22 +594,23 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     {
         return Err(SiError::value("geometry coordinates and masses disagree"));
     }
+    if free_coordinates(&config.system, geometry).is_some_and(|free| free.masses().is_empty()) {
+        return Err(SiError::value(
+            "the CON file fixes every coordinate that a rate depends on, so nothing is left to move",
+        ));
+    }
     if config.system.periodic {
         if config.system.molecule {
             return Err(SiError::value(
                 "system.molecule and system.periodic exclude each other: a periodic system does not turn freely",
             ));
         }
-        if geometry.has_fixed_atoms {
-            return Err(SiError::value(
-                "rates with fixed coordinates in a periodic cell are not supported yet: system.periodic = true, but the CON file marks coordinates as fixed",
-            ));
-        }
         match geometry.periodic_axes.iter().filter(|axis| **axis).count() {
             0 => return Err(SiError::value(
                 "system.periodic = true, but the geometry repeats along no axis: an XYZ file has no cell, and the pbc metadata of a CON file can leave every axis open; use system.molecule for a free molecule",
             )),
-            1 => return Err(SiError::value(
+            // Fixed atoms can hold the rotation, which `check_held` finds out.
+            1 if !geometry.has_fixed() => return Err(SiError::value(
                 "system.periodic = true removes no rotation, and a system that is periodic along one axis turns freely about it",
             )),
             _ => {}
@@ -613,22 +624,125 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
 fn check_translation(
     system: &SystemConfig,
     geometry: &Geometry,
-    gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+    mut gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
 ) -> Result<(), SiError> {
-    // The rate does not leave fixed coordinates out yet, and a common shift
-    // would move them.
-    if system.molecule || geometry.has_fixed_atoms {
+    if geometry.has_fixed() {
+        check_repeats(system, geometry, &mut gradient)?;
+        return check_held(system, geometry, gradient);
+    }
+    if system.molecule {
         return Ok(());
     }
-    match (translation(&geometry.coordinates_bohr, gradient)?, system.periodic) {
+    match (
+        translation(&geometry.coordinates_bohr, &mut gradient)?,
+        system.periodic,
+    ) {
         (Translation::Free, false) => Err(SiError::value(
             "the forces do not change when all atoms move together, so nothing holds the system in place; set system.periodic = true for a periodic system or system.molecule = true for a free molecule",
         )),
         (Translation::Held, true) => Err(SiError::value(
             "system.periodic = true, but the forces change when all atoms move together, so something holds the system in place; set system.periodic = false",
         )),
-        _ => Ok(()),
+        _ => check_repeats(system, geometry, gradient),
     }
+}
+
+/// Refuse a periodic system on a surface that takes its atoms as they are: it
+/// would give the rate of isolated atoms.
+fn check_repeats(
+    system: &SystemConfig,
+    geometry: &Geometry,
+    gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<(), SiError> {
+    if system.periodic
+        && !repeats_atoms(
+            &geometry.coordinates_bohr,
+            &geometry.cell_angstrom,
+            geometry.periodic_axes,
+            gradient,
+        )?
+    {
+        return Err(SiError::value(
+            "system.periodic = true, but the forces change when some atoms move by a lattice vector, so the surface does not repeat the atoms and the rate would be that of isolated ones",
+        ));
+    }
+    Ok(())
+}
+
+/// Hold the flags of the system against what its fixed coordinates leave free. A
+/// translation is left out of the rate when it is free and refused when nothing
+/// says so. A free rotation is refused: its factor in the rate is missing.
+fn check_held(
+    system: &SystemConfig,
+    geometry: &Geometry,
+    mut gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<(), SiError> {
+    // Shares of the change under a motion of neighbours against each other. The
+    // rounding of a surface in single precision is below the first. Above the
+    // second a translation counts as a vibration, as in `pbc::translation`.
+    const FREE: f64 = 1e-4;
+    const HELD: f64 = 1e-2;
+    let open = FreeCoordinates::open_axes(&geometry.fixed);
+    let names: Vec<_> = (0..3)
+        .filter(|&axis| open[axis])
+        .map(|axis| ["x", "y", "z"][axis])
+        .collect();
+    let along = names.join(", ");
+    let without = |centred: [bool; 3]| {
+        FreeCoordinates::new(
+            &geometry.coordinates_bohr,
+            &geometry.masses_au,
+            &geometry.fixed,
+            centred,
+        )
+    };
+    let all = without([false; 3]);
+    let free = without(open);
+    if !names.is_empty() {
+        let translations: Vec<_> = (0..3)
+            .filter(|&axis| open[axis])
+            .map(|axis| all.translation(axis))
+            .collect();
+        let (least, most) = changes_of_the_gradient(&all, &translations, &mut gradient)?;
+        if !(system.periodic || system.molecule) && least <= FREE {
+            return Err(SiError::value(format!(
+                "no coordinate along {along} is fixed, and the forces do not change when all atoms move together along {along}, so nothing holds the system there; set system.periodic = true for a periodic system or system.molecule = true for a molecule, or fix a coordinate"
+            )));
+        }
+        if (system.periodic || system.molecule) && most > HELD {
+            let key = if system.periodic {
+                "periodic"
+            } else {
+                "molecule"
+            };
+            return Err(SiError::value(format!(
+                "system.{key} = true, and no coordinate along {along} is fixed, but the forces change when all atoms move together along {along}, so something else holds the system there; set system.{key} = false"
+            )));
+        }
+    }
+    let turns = free.rigid_motions()?;
+    if !turns.is_empty() {
+        let (least, _) = changes_of_the_gradient(&free, &turns, &mut gradient)?;
+        if least <= FREE {
+            return Err(SiError::value(
+                "the fixed coordinates let the system turn as a whole without a change of the forces, and the rate with such a rotation is not supported; fix more coordinates, such as three atoms that are not on one line",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The coordinates that the solver moves, when that is not all of them.
+fn free_coordinates(system: &SystemConfig, geometry: &Geometry) -> Option<FreeCoordinates> {
+    let declared = system.periodic || system.molecule;
+    geometry.has_fixed().then(|| {
+        FreeCoordinates::new(
+            &geometry.coordinates_bohr,
+            &geometry.masses_au,
+            &geometry.fixed,
+            FreeCoordinates::open_axes(&geometry.fixed).map(|open| open && declared),
+        )
+    })
 }
 
 fn require_geometry<'a>(
@@ -698,44 +812,85 @@ fn run_generic_monitored<P: Pes>(
         }
         return;
     }
+    let free = free_coordinates(&config.system, geometry);
     for &temperature in command_temperatures(config, command) {
         let started = Instant::now();
+        // The translations that fixed coordinates leave free are taken out of the
+        // free ones already, and no rotation is left.
+        let moves = |flag: bool| flag && free.is_none();
         let system = ColdSystem {
-            masses: &geometry.masses_au,
-            x_ts: &geometry.coordinates_bohr,
+            masses: free
+                .as_ref()
+                .map_or(&geometry.masses_au, |free| free.masses()),
+            x_ts: free
+                .as_ref()
+                .map_or(&geometry.coordinates_bohr, |free| free.start()),
             e_ts: saddle_energy,
-            molecule: config.system.molecule,
-            periodic: config.system.periodic,
+            molecule: moves(config.system.molecule),
+            periodic: moves(config.system.periodic),
         };
-        let result = cold_ln_kappa_with_options(
-            pes,
-            &system,
-            1.0 / (KB_DEFAULT * effective_temperature(config, temperature)),
-            ColdOptions {
-                minimum_cosines: 3,
-                grid_map: ColdGridMap::KineticMoments,
-                determinant: crate::cold::ColdDeterminant::UniformStormer,
-                certify: CertifyOptions {
-                    strict: config.strictness == Strictness::Certified,
-                    jacobi_flow: false,
-                },
-                fluctuation: ColdFluctuation::Shooting,
-                estimate: Default::default(),
-                principal_axes: false,
-                ..ColdOptions::default()
+        let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, temperature));
+        let options = ColdOptions {
+            minimum_cosines: 3,
+            grid_map: ColdGridMap::KineticMoments,
+            determinant: crate::cold::ColdDeterminant::UniformStormer,
+            certify: CertifyOptions {
+                strict: config.strictness == Strictness::Certified,
+                jacobi_flow: false,
             },
-        );
+            fluctuation: ColdFluctuation::Shooting,
+            estimate: Default::default(),
+            principal_axes: false,
+            ..ColdOptions::default()
+        };
+        let result = match &free {
+            None => cold_ln_kappa_with_options(pes, &system, beta, options),
+            Some(free) => {
+                let mut surface = FreeSurface { surface: pes, free };
+                cold_ln_kappa_with_options(&mut surface, &system, beta, options)
+            }
+        };
         let current = monitor(pes);
         let surface_failure = current.failure.as_deref();
         let mut record = match (result, surface_failure) {
             (_, Some(reason)) => refused(temperature, SiError::runtime(reason), started),
-            (Ok(rate), None) => record_from_cold(temperature, rate, started),
+            (Ok(rate), None) => {
+                let turning_points = turning_points(&rate, free.as_ref());
+                let mut record = record_from_cold(temperature, rate, started);
+                record.orbit.turning_points = turning_points;
+                record
+            }
             (Err(error), None) => refused(temperature, error, started),
         };
         apply_surface_delta(&mut record, &previous, &current);
         report.results.push(record);
         previous = current;
     }
+}
+
+/// Where the atoms of the orbit turn round, in Angstrom.
+fn turning_points(rate: &ColdRate, free: Option<&FreeCoordinates>) -> Option<[Vec<[f64; 3]>; 2]> {
+    let dimension = rate.coeff.len().checked_div(rate.k_count)?;
+    // The modes are `cos(k phi)`, and the orbit turns at 0 and at pi.
+    let [start, end] = [1.0, -1.0].map(|cosine: f64| {
+        let mut point = vec![0.0; dimension];
+        let mut value = 1.0;
+        for mode in rate.coeff.chunks_exact(dimension.max(1)) {
+            for (entry, coefficient) in point.iter_mut().zip(mode) {
+                *entry += value * coefficient;
+            }
+            value *= cosine;
+        }
+        let point = free.map_or(point.clone(), |free| free.point(&point));
+        let (atoms, rest) = point.as_chunks::<3>();
+        rest.is_empty().then(|| {
+            atoms
+                .iter()
+                .map(|atom| atom.map(|x| x / ANGSTROM_TO_BOHR))
+                .collect()
+        })
+    });
+    Some([start?, end?])
 }
 
 fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after: &SurfaceSnapshot) {
@@ -794,6 +949,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             newton_steps: Some(rate.newton_steps),
             residual_norm: Some(rate.residual_norm),
             morse_index: Some(rate.index_one_count),
+            turning_points: None,
         },
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
@@ -1141,10 +1297,11 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
         masses_au,
         cell_angstrom,
         periodic_axes: con_periodic_axes(&frame.header, &cell_angstrom)?,
-        has_fixed_atoms: frame
+        fixed: frame
             .atom_data
             .iter()
-            .any(|atom| atom.fixed() != [false; 3]),
+            .flat_map(|atom| atom.fixed())
+            .collect(),
     })
 }
 
@@ -1279,13 +1436,14 @@ fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
     if symbols.len() != count {
         return Err(SiError::value("XYZ has fewer atoms than its header"));
     }
+    let fixed = vec![false; coordinates_bohr.len()];
     Ok(Geometry {
         symbols,
         coordinates_bohr,
         masses_au,
         cell_angstrom: [0.0; 9],
         periodic_axes: [false; 3],
-        has_fixed_atoms: false,
+        fixed,
     })
 }
 
@@ -2008,6 +2166,7 @@ mod tests {
                 newton_steps: Some(9),
                 residual_norm: Some(0.25),
                 morse_index: Some(1),
+                turning_points: None,
             },
             refusal,
             wall_seconds: 0.0,
@@ -2490,6 +2649,63 @@ mod tests {
         ] {
             assert!(read("malformed", pbc, "4.0 5.0 6.0").is_err(), "{pbc}");
         }
+    }
+
+    #[test]
+    fn a_periodic_system_needs_a_surface_that_repeats_its_atoms() {
+        let version = r#"{"con_spec_version":2}"#;
+        let crystal = con_with_cell("repeats", version, "8.0 8.0 8.0", "90.0 90.0 90.0");
+        let mut geometry = crystal.expect("crystal");
+        geometry.coordinates_bohr = vec![0.1, 0.2, 0.3, 4.0, 5.0, 1.0];
+        geometry.masses_au = vec![1.0; 6];
+        geometry.symbols = vec!["H".to_string(); 2];
+        let length = 8.0 * ANGSTROM_TO_BOHR;
+        let pair = |repeats: bool| {
+            move |x: &[f64]| {
+                let force = |k: usize| {
+                    let d = x[3 + k] - x[k];
+                    if repeats {
+                        (std::f64::consts::TAU * d / length).sin()
+                    } else {
+                        d
+                    }
+                };
+                Ok((0..6)
+                    .map(|dof| force(dof % 3) * if dof < 3 { -1.0 } else { 1.0 })
+                    .collect())
+            }
+        };
+        let system = SystemConfig {
+            name: "pair".to_string(),
+            geometry: None,
+            molecule: false,
+            periodic: true,
+            masses_amu: None,
+        };
+        let held = [true, true, true, false, false, false];
+        for fixed in [[false; 6], held] {
+            geometry.fixed = fixed.to_vec();
+            check_translation(&system, &geometry, pair(true)).expect("a crystal");
+            let error = check_translation(&system, &geometry, pair(false)).expect_err("isolated");
+            assert!(error.to_string().contains("does not repeat"), "{error}");
+        }
+
+        let spring = |x: &[f64]| {
+            let mut forces = pair(true)(x)?;
+            (forces.iter_mut().zip(x)).for_each(|(force, x)| *force += x);
+            Ok(forces)
+        };
+        let error = check_translation(&system, &geometry, spring).expect_err("a fixed point");
+        assert!(error.to_string().contains("does not repeat"), "{error}");
+
+        let layer = |x: &[f64]| {
+            let mut forces = pair(true)(x)?;
+            let height = x[5] - x[2];
+            (forces[2], forces[5]) = (-height, height);
+            Ok(forces)
+        };
+        geometry.periodic_axes = [true, true, false];
+        check_translation(&system, &geometry, layer).expect("a slab with an open axis");
     }
 
     #[test]

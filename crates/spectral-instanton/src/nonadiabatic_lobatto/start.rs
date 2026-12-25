@@ -18,9 +18,12 @@
 //! sign of that energy tells the normal from the inverted regime of any pair of surfaces,
 //! and with an energy of zero the instanton is this path. Nothing is singular there except
 //! the coordinates of a panel without a length. The search therefore stops at `min_split`
-//! on either side. A zero between the two stops is taken at the stop, where the gradient
-//! is that of `min_split` and the action misses its maximum by `S'' (min_split beta
-//! hbar)^2 / 2`. The other end, `tau = 0`, is the same for the product.
+//! on either side. The other end, `tau = 0`, is the same for the product.
+//!
+//! A zero close to such a time is not resolved. The path at a distance `w` from it, as a
+//! part of `beta hbar`, stands for the instanton. Its action misses the maximum by at most
+//! `2 S'' (w beta hbar)^2`, while the rounding error of the prefactor grows as `1 / w`. The
+//! distance is therefore not `min_split` but the one where the action misses by [`REST`].
 //!
 //! In the inverted regime a stiff mode grows as `exp(omega |T|)` with the negative
 //! duration `T` and a start that is too long is lost in its rounding error. The search
@@ -30,9 +33,7 @@
 //!
 //! A panel without a length is stiffer than the softest mode by `1 / (omega^2 beta hbar |T|)`.
 //! For a soft bath this is beyond the precision of a number, and the linear system at the
-//! stop is singular. The search then keeps ten times farther away from the stops. A zero
-//! closer than that is not found, because the path at the end of the wider interval does
-//! not stand for it.
+//! stop is singular. The search then keeps ten times farther away from the stops.
 //!
 //! A step that is too long for a stiff mode can end where no path relaxes, or where the
 //! action has no maximum in `tau`. The slope there can have either sign in the rounding
@@ -42,7 +43,9 @@
 use ndarray::Array2;
 
 use super::mesh::total_time_derivatives;
-use super::newton::{find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions};
+use super::newton::{
+    find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions, LARGEST_TOLERANCE,
+};
 use crate::error::{GoldenRefusal, SiError};
 
 /// Largest step of `tau / (beta hbar)`.
@@ -55,9 +58,12 @@ const RELAXED: f64 = 1e-8;
 const MAX_SPLITS: usize = 60;
 /// Factor of the distance from the stops when the path there cannot be resolved.
 const WIDEN: f64 = 10.0;
+/// Largest difference of `S / hbar` between a path beside a stop and the maximum that it
+/// stands for.
+const REST: f64 = 2e-9;
 
 /// The action at a fixed `tau`, with a decoupled last variable.
-struct FixedSplit<'a, A>(&'a mut A);
+pub(super) struct FixedSplit<'a, A>(pub &'a mut A);
 
 impl<A: DiscreteAction> DiscreteAction for FixedSplit<'_, A> {
     type Samples = A::Samples;
@@ -150,6 +156,18 @@ impl Stops {
         (width < SPLIT_STEP && !kept.is_some_and(closer))
             .then(|| (Self { width }, stop + width.copysign(x - stop)))
     }
+
+    /// The split beside a stop that stands for a zero of the slope at `zero`, when `x` and
+    /// the zero are both closer to the stop than it. `curvature` is that of the slope.
+    fn rest(self, x: f64, zero: f64, curvature: f64) -> Option<f64> {
+        let allowed = (REST / (2.0 * curvature.abs())).sqrt();
+        let resolved = LARGEST_TOLERANCE / (2.0 * curvature.abs());
+        let width = allowed.min(resolved).max(self.width);
+        [0.0, 1.0]
+            .into_iter()
+            .find(|stop| (x - stop).abs() < 1.5 * width && (zero - stop).abs() <= width)
+            .map(|stop| stop + width.copysign(x - stop))
+    }
 }
 
 /// Distance from `x` to the closest stop.
@@ -201,7 +219,6 @@ pub(super) fn search_split<A: DiscreteAction>(
     let mut stops = Stops {
         width: options.min_split + 4.0 * f64::EPSILON,
     };
-    let narrow = stops.width;
     let last = z.len() - 1;
     let mut x = stops.start(z[last] / period);
     let mut bracket = Bracket {
@@ -257,6 +274,15 @@ pub(super) fn search_split<A: DiscreteAction>(
             bracket.high = x;
         }
         let step = -slope / relaxed.curvature;
+        if let Some(rest) = stops.rest(x, x + step, relaxed.curvature) {
+            z[last] = rest * period;
+            let relaxed = relaxed_slope(action, z, options, &mut iterations)??;
+            let resolution = 2.0 * shorter(rest) * relaxed.curvature.abs();
+            return Ok(SplitSearch {
+                at_stop: Some(relaxed.tolerance.max(resolution)),
+                iterations,
+            });
+        }
         let crossed = stops.between(x, x + step);
         if step.abs() <= SMALL_STEP * shorter(x) && crossed.is_none() {
             return Ok(SplitSearch {
@@ -274,21 +300,10 @@ pub(super) fn search_split<A: DiscreteAction>(
         steps = [steps[1], next - x];
         if let Some((near, far)) = stops.between(x, next) {
             steps = [f64::INFINITY; 2];
-            let inside = step.abs() <= (far - near).abs();
             next = if x != near {
                 near
-            } else if inside || !bracket.contains(far) {
-                if stops.width > narrow {
-                    break;
-                }
-                return Ok(SplitSearch {
-                    at_stop: Some(
-                        relaxed
-                            .tolerance
-                            .max(2.0 * stops.width * relaxed.curvature.abs()),
-                    ),
-                    iterations,
-                });
+            } else if !bracket.contains(far) {
+                break;
             } else {
                 far
             };

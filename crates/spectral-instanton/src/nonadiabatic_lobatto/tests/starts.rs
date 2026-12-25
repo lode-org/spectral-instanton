@@ -165,6 +165,32 @@ fn the_rate_is_continuous_where_the_barrier_vanishes() {
     }
 }
 
+/// The bath is that of `a_soft_bath_far_in_the_inverted_regime_is_solved_from_any_time`. The
+/// path rests at one of the minima, or it is too close to that to be resolved.
+#[test]
+fn a_soft_bath_without_a_barrier_has_a_rate_from_any_time() {
+    let (beta, lambda) = (0.09592, 699.5);
+    for side in [1.0, -1.0] {
+        for away in [0.0, 1e-10, -1e-8, 1e-8, -1e-6, 1e-6, -1e-4, 1e-4] {
+            let bias = side * (1.0 + away);
+            let wells = bath(12, lambda, bias, beta);
+            // The closed form has no value at the stop itself.
+            let beside = if away == 0.0 { 1e-10 } else { away };
+            let exact = bath(12, lambda, side * (1.0 + beside), beta).exact();
+            let mut seed = classical_seed(&wells, lambda);
+            for time in [seed.tau / beta, 0.0, 0.5, 1.0, 1.4] {
+                seed.tau = time * beta;
+                let rate = solve(&wells, &seed, 2);
+                let what = format!("bias {side} (1 + {away:e}) from {time}");
+                let error = rate.error.total().unwrap();
+                assert!(error < 5e-3, "{what}: {error:e}");
+                assert_close(&what, rate.log_rate, exact.log_rate, error);
+                assert_close(&what, rate.orbit.action(), exact.action, 1e-8);
+            }
+        }
+    }
+}
+
 /// `S = c^2 / 2 - (tau - peak)^2 / 2`, without a path where `fails`.
 struct Broken {
     peak: f64,

@@ -37,6 +37,7 @@ use super::mesh::{
 };
 use super::newton::{find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions};
 use super::path_curvature::path_points;
+use super::start::FixedSplit;
 use super::LobattoGoldenOptions;
 use crate::error::{GoldenRefusal, SiError};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
@@ -64,12 +65,27 @@ pub(crate) struct StoredPath<'a> {
     pub tau: f64,
     pub action: f64,
     pub time: TimeCurvature,
+    /// `tau` is beside a surface without time and stands for a stationary one that is
+    /// closer to it. The finer paths keep it, because they cannot resolve the closer one.
+    pub beside_stop: bool,
     /// Quadrature nodes of an element.
     pub nodes: &'a [f64],
     /// Path and surfaces at these nodes. `dx` is the derivative by their coordinate.
     pub samples: &'a OrbitSamples,
     pub hessians: &'a [Vec<Vec<f64>>; 2],
     pub clock: &'a Clock<'a>,
+}
+
+impl StoredPath<'_> {
+    /// `tau` at twice the distance from the stop that the path is beside.
+    fn twice_as_far(&self) -> Option<f64> {
+        let stop = if self.tau.abs() < 0.5 * self.period {
+            0.0
+        } else {
+            self.period
+        };
+        self.beside_stop.then_some(2.0 * self.tau - stop)
+    }
 }
 
 /// Interpolation from the quadrature nodes of an element.
@@ -402,11 +418,12 @@ impl<'a> Tube<'a> {
     }
 
     /// Stationary path of the tube with every element of the stored one in `parts`
-    /// equal parts of `degree`.
+    /// equal parts of `degree`. It starts from `tau`, and keeps it beside a stop.
     fn refine(
         &self,
         parts: [usize; 2],
         degree: usize,
+        tau: f64,
         sweep: &SweepMesh,
     ) -> Result<Refined, SiError> {
         let path = self.path;
@@ -434,6 +451,7 @@ impl<'a> Tube<'a> {
             hessians: [hessians(0)?, hessians(1)?],
         };
         let mut z = self.start(&action, parts)?;
+        z[mesh.layout.n_coord] = tau;
         let newton = NewtonOptions {
             // The rounding error of the gradient decides.
             tolerance: 1e-13,
@@ -442,7 +460,11 @@ impl<'a> Tube<'a> {
             whole_steps: false,
             trace: None,
         };
-        let found = or_too_coarse(find_stationary_path(&mut action, &mut z, None, &newton))?;
+        let found = or_too_coarse(if path.beside_stop {
+            find_stationary_path(&mut FixedSplit(&mut action), &mut z, None, &newton)
+        } else {
+            find_stationary_path(&mut action, &mut z, None, &newton)
+        })?;
         if !found.converged() {
             return Err(too_coarse(f64::INFINITY, f64::INFINITY));
         }
@@ -470,7 +492,7 @@ impl<'a> Tube<'a> {
         })
     }
 
-    /// The stored path in the basis of `action`.
+    /// The stored path in the basis of `action`, without its `tau`.
     fn start(&self, action: &TubeAction<'_>, parts: [usize; 2]) -> Result<Vec<f64>, SiError> {
         let (mesh, d) = (action.mesh, self.path.masses.len());
         let mut z = vec![0.0; mesh.layout.n_coord + 1];
@@ -498,7 +520,6 @@ impl<'a> Tube<'a> {
                 }
             }
         }
-        z[mesh.layout.n_coord] = self.path.tau;
         Ok(z)
     }
 
@@ -508,6 +529,9 @@ impl<'a> Tube<'a> {
     /// the stored one, which is divided into `parts` equal parts. The elements of `sweep`
     /// give the determinants of all paths and need a small error of their own. `coupling`
     /// is asked for its value at the hops.
+    ///
+    /// A path beside a stop has the change of `ln k` between it and the stationary one in its
+    /// error too, from the path twice as far away.
     ///
     /// Refused with [`GoldenRefusal::CoarsePath`] when there is no finer path, when `S''`
     /// changes by more than a quarter, and when the error is one or more.
@@ -524,8 +548,12 @@ impl<'a> Tube<'a> {
             action: path.action / path.hbar,
             prefactor: log_fluctuation - 0.5 * (-path.time.value).ln(),
         };
-        let middle = self.refine(parts, degree + 2, sweep)?;
-        let finest = self.refine(parts, degree + 4, sweep)?;
+        let middle = self.refine(parts, degree + 2, path.tau, sweep)?;
+        let finest = self.refine(parts, degree + 4, path.tau, sweep)?;
+        let farther = match path.twice_as_far() {
+            Some(tau) => Some(self.refine(parts, degree + 4, tau, sweep)?),
+            None => None,
+        };
         let beside = (self.prefactor_there(&finest, sweep)? - finest.level.prefactor).abs();
         let mut with_coupling = |level: Level, hop: &[f64]| -> Result<Level, SiError> {
             let coupling = or_too_coarse(coupling(hop))?;
@@ -540,7 +568,12 @@ impl<'a> Tube<'a> {
             with_coupling(finest.level, finest.hop())?,
         ];
         let steps = [levels[0].distance(levels[1]), levels[1].distance(levels[2])];
-        let error = levels[0].distance(levels[2]) + beside + remainder(steps);
+        let mut error = levels[0].distance(levels[2]) + beside + remainder(steps);
+        if let Some(farther) = farther {
+            // The stationary path can be as far away on the other side of the stop.
+            let farther = with_coupling(farther.level, farther.hop())?;
+            error += 2.0 * levels[2].distance(farther);
+        }
         let (own, finer) = (path.time.value, finest.time.value);
         let curvature_change = (own - finer).abs() / own.abs().min(finer.abs());
         if curvature_change <= LARGEST_CHANGE && error < 1.0 {

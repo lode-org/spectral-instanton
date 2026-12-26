@@ -139,11 +139,13 @@ impl Diabatic {
         }
     }
 
-    /// Hessians of both states at every crossing, and the masses of the coordinates.
-    pub fn crossing_hessians(&self) -> (Vec<Vec<f64>>, Vec<f64>) {
+    /// Hessians of both states at every crossing, with the masses of the coordinates.
+    pub fn crossing_hessians(&self) -> Vec<(Vec<f64>, Vec<f64>)> {
         let points = self.crossings.iter();
         let hessians = points.flat_map(|x| self.states.each_ref().map(|state| state.hessian(x)));
-        (hessians.collect(), self.masses.clone())
+        hessians
+            .map(|hessian| (hessian, self.masses.clone()))
+            .collect()
     }
 
     /// Nonadiabatic transition-state theory for one crossing.

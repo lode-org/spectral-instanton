@@ -69,10 +69,11 @@ pub fn cc_synthesize(
         for a in 0..d {
             spec.fill(Complex::new(0.0, 0.0));
             spec[0] = Complex::new(coeff[a], 0.0);
+            // The two halves of mode `m` meet in one entry.
             for k in 1..k_count {
                 let half = Complex::new(0.5 * coeff[k * d + a], 0.0);
-                spec[k] = half;
-                spec[len - k] = half;
+                spec[k] += half;
+                spec[len - k] += half;
             }
             plan.process(&mut spec);
             for t in 0..=m {
@@ -281,6 +282,21 @@ mod tests {
             assert!((fft[a] - end0).abs() < 1e-12);
             assert!((fft[m * d + a] - endm).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn fft_synthesis_reaches_the_last_mode_of_the_grid() {
+        let (m, d) = (16usize, 3usize);
+        let coeff = sample(m, d, 11);
+        let fft = cc_synthesize(&coeff, m + 1, d, m).expect("cc_synthesize");
+        let (theta, _, _) = crate::galerkin::cc_grid(m, 1.0).expect("cc_grid");
+        let direct = crate::spectral::cosine_at(&coeff, m + 1, d, &theta);
+        let gap = fft
+            .iter()
+            .zip(&direct)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(gap < 1e-12, "synthesis gap {gap}");
     }
 
     #[test]

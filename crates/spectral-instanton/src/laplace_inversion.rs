@@ -19,7 +19,9 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{blue_norm2, comp_clenshaw, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{
+    blue_norm2, comp_clenshaw, cospi_certified, exact_sum_f64, exp_certified, ln_certified,
+};
 
 use crate::error::SiError;
 
@@ -97,7 +99,7 @@ impl Interpolant {
         let end = |j: usize| if j == 0 || j == n { 0.5 } else { 1.0 };
         let coefficient = |k: usize| {
             let terms: Vec<f64> = (0..=n)
-                .map(|j| end(j) * values[j] * ((j * k) as f64 * PI / n as f64).cos())
+                .map(|j| end(j) * values[j] * cospi_certified((j * k) as f64 / n as f64))
                 .collect();
             2.0 * end(k) / n as f64 * exact_sum_f64(&terms)
         };
@@ -210,7 +212,7 @@ fn next_order_scatter(centre: f64, energy: f64, values: &[f64], t: f64) -> f64 {
     let changes: Vec<f64> = (1..=SMOOTH_DEGREE)
         .map(|k| {
             let moved: Vec<f64> = (0..=n)
-                .map(|j| values[j] + size * ((j * k) as f64 * PI / n as f64).cos())
+                .map(|j| values[j] + size * cospi_certified((j * k) as f64 / n as f64))
                 .collect();
             next_order(&moved) - without
         })
@@ -235,7 +237,7 @@ pub fn inverse_laplace_at(
     }
     let mut samples = 0;
     let mut sample = |centre: f64, j: usize| -> Result<ThermalLog, SiError> {
-        let node = (j as f64 * PI / INTERVALS as f64).cos();
+        let node = cospi_certified(j as f64 / INTERVALS as f64);
         samples += 1;
         let found = thermal(exp_certified(centre + HALF_WIDTH * node))?;
         if found.log.is_finite() {

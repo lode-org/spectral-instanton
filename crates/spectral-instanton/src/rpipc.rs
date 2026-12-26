@@ -15,7 +15,7 @@
 //!
 //! Coordinates are mass weighted, so every degree of freedom has unit mass.
 
-use crate::chirp::ChirpMap;
+use crate::chirp::{cosine_series, ChirpMap};
 use crate::cold::ColdRate;
 use crate::error::{RpiPcRefusal, SiError};
 use crate::linalg::{self, dot};
@@ -137,14 +137,7 @@ pub fn spectral_orbit(
         let theta = (omega * tau).rem_euclid(2.0 * PI);
         let folded = if theta > PI { 2.0 * PI - theta } else { theta };
         let phi = map.forward(folded)?;
-        let mut sample = vec![0.0; dimensions];
-        for k in 0..k_count {
-            let wave = map.basis(k, phi, 0);
-            for (coordinate, slot) in sample.iter_mut().enumerate() {
-                *slot += wave * rate.coeff[k * dimensions + coordinate];
-            }
-        }
-        Ok(sample)
+        Ok(cosine_series(&rate.coeff, k_count, dimensions, map, phi, 0))
     })
 }
 

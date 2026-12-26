@@ -11,11 +11,11 @@
 //! Each node applies `W` to the vibrational frame and discards the map after
 //! the transfer step. The stored state is the monodromy.
 
-use crate::chirp::ChirpMap;
+use crate::chirp::{cosine_series, ChirpMap};
 use crate::error::SiError;
 use crate::linalg::{self, dot, eigh};
 use crate::pes::Pes;
-use crate::spectral::PI;
+use crate::spectral::{cosine_path, cosine_slope, PI};
 use rgsafemath_core::{atan2_certified, ln_certified};
 
 pub struct FluctuationDet {
@@ -1820,24 +1820,6 @@ pub(crate) fn fold_half_period(theta: f64) -> f64 {
     }
 }
 
-fn cosine_series_on_map(
-    coeff: &[f64],
-    k_count: usize,
-    d: usize,
-    map: ChirpMap,
-    phi: f64,
-    order: u32,
-) -> Vec<f64> {
-    let mut out = vec![0.0; d];
-    for k in 0..k_count {
-        let sample = map.basis(k, phi, order);
-        for coordinate in 0..d {
-            out[coordinate] += coeff[k * d + coordinate] * sample;
-        }
-    }
-    out
-}
-
 fn orbit_point(
     coeff: &[f64],
     k_count: usize,
@@ -1847,10 +1829,10 @@ fn orbit_point(
     map: Option<ChirpMap>,
 ) -> Result<Vec<f64>, SiError> {
     match map {
-        None => Ok(cosine_point(coeff, k_count, d, beta, tau)),
+        None => Ok(cosine_path(coeff, k_count, d, beta, &[tau])),
         Some(map) => {
             let phi = map.forward(fold_half_period(2.0 * PI * tau / beta))?;
-            Ok(cosine_series_on_map(coeff, k_count, d, map, phi, 0))
+            Ok(cosine_series(coeff, k_count, d, map, phi, 0))
         }
     }
 }
@@ -1864,7 +1846,7 @@ fn orbit_velocity(
     map: Option<ChirpMap>,
 ) -> Result<Vec<f64>, SiError> {
     let Some(map) = map else {
-        return Ok(cosine_velocity(coeff, k_count, d, beta, tau));
+        return Ok(cosine_slope(coeff, k_count, d, beta, tau));
     };
     let theta = 2.0 * PI * tau / beta;
     let phi = map.forward(fold_half_period(theta))?;
@@ -1874,27 +1856,11 @@ fn orbit_velocity(
     }
     let direction = if theta > PI { -1.0 } else { 1.0 };
     let dphi_dtau = direction * (2.0 * PI / beta) / stretch;
-    let mut velocity = vec![0.0; d];
-    for k in 1..k_count {
-        let weight = map.basis(k, phi, 1) * dphi_dtau;
-        for coordinate in 0..d {
-            velocity[coordinate] += weight * coeff[k * d + coordinate];
-        }
+    let mut velocity = cosine_series(coeff, k_count, d, map, phi, 1);
+    for value in &mut velocity {
+        *value *= dphi_dtau;
     }
     Ok(velocity)
-}
-
-fn cosine_velocity(coeff: &[f64], k_count: usize, d: usize, beta: f64, tau: f64) -> Vec<f64> {
-    let frequency = 2.0 * PI / beta;
-    let mut velocity = vec![0.0; d];
-    for mode in 1..k_count {
-        let rate = frequency * mode as f64;
-        let weight = -rate * (rate * tau).sin();
-        for coordinate in 0..d {
-            velocity[coordinate] += weight * coeff[mode * d + coordinate];
-        }
-    }
-    velocity
 }
 
 fn samples_period(samples: &[(f64, Vec<f64>)]) -> Result<f64, SiError> {
@@ -1906,18 +1872,6 @@ fn samples_period(samples: &[(f64, Vec<f64>)]) -> Result<f64, SiError> {
         return Err(SiError::runtime("the shooting period vanished"));
     }
     Ok(period)
-}
-
-fn cosine_point(coeff: &[f64], k_count: usize, d: usize, beta: f64, tau: f64) -> Vec<f64> {
-    let omega = 2.0 * PI / beta;
-    let mut x = vec![0.0; d];
-    for k in 0..k_count {
-        let weight = (omega * k as f64 * tau).cos();
-        for a in 0..d {
-            x[a] += weight * coeff[k * d + a];
-        }
-    }
-    x
 }
 
 fn reduced_curvature<P: Pes>(

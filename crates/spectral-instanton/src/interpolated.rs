@@ -25,7 +25,7 @@ use rgsafemath_core::{blue_norm2, dot2, Neumaier};
 use serde::{Deserialize, Serialize};
 
 use crate::bound::publish_cold_split;
-use crate::chirp::ChirpMap;
+use crate::chirp::{cosine_series, ChirpMap};
 use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
 use crate::orbit_hessians;
@@ -261,14 +261,8 @@ impl Path {
     ) -> Result<Self, SiError> {
         let d = roots.len();
         let position = |phi: f64| -> Vec<f64> {
-            let mut out = vec![0.0; d];
-            for k in 0..k_count {
-                let sample = map.basis(k, phi, 0);
-                for a in 0..d {
-                    out[a] += coeff[k * d + a] * sample;
-                }
-            }
-            out.iter().zip(roots).map(|(x, root)| x * root).collect()
+            let x = cosine_series(coeff, k_count, d, map, phi, 0);
+            x.iter().zip(roots).map(|(x, root)| x * root).collect()
         };
         let phase = |sample: f64| PI * sample / samples as f64;
         let lengths = lengths_along((0..=samples).map(|sample| position(phase(sample as f64))));

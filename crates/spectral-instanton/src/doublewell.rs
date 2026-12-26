@@ -6,10 +6,11 @@
 use maryada::{EnclosureOps, Interval, IntervalOps};
 
 use crate::error::{CertifiedQuantity, SiError, Uncertified};
+use crate::harmonics;
 use crate::hill::{self, HillRatio, LN_KAPPA_TARGET};
 use crate::pes::{Pes, PesDeriv};
 use crate::resurgence::StieltjesWitness;
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{cospi_certified, exp_certified, ln_certified};
 
 const PI: f64 = std::f64::consts::PI;
 
@@ -1408,14 +1409,14 @@ fn coarse_jacobian(
         }
     }
     let omega = 2.0 * PI / beta;
+    let cos = harmonics::cosine_table(&theta, k_coarse);
     for k in 0..k_coarse {
         for l in 0..k_coarse {
             for a in 0..d {
                 for b in 0..d {
                     let mut sum = 0.0;
                     for t in 0..nodes {
-                        let weight =
-                            weights[t] * (theta[t] * k as f64).cos() * (theta[t] * l as f64).cos();
+                        let weight = weights[t] * cos[t * k_coarse + k] * cos[t * k_coarse + l];
                         sum += weight * columns[(t * d + a) * d + b];
                     }
                     block[(k * d + a) * n_c + (l * d + b)] = sum;
@@ -1697,16 +1698,13 @@ fn sample_coupled(well: &CoupledWell, gamma: f64, panels: usize) -> Vec<f64> {
     let x0 = well.x0();
     let alpha = well.alpha();
     for j in 0..panels {
-        let theta = 2.0 * PI * j as f64 / panels as f64;
-        let x = x0 * (gamma * theta.cos()).tanh();
+        let turns = 2.0 * j as f64 / panels as f64;
+        let x = x0 * (gamma * cospi_certified(turns)).tanh();
         let y = alpha * x * x;
-        let point = [x, y];
-        for k in 0..modes {
-            let weight = (k as f64 * theta).cos();
-            for a in 0..2 {
-                coeff[k * 2 + a] += point[a] * weight;
-            }
-        }
+        harmonics::for_each_cosine(turns, modes, |k, weight| {
+            coeff[k * 2] += x * weight;
+            coeff[k * 2 + 1] += y * weight;
+        });
     }
     let inv = 1.0 / panels as f64;
     for a in 0..2 {
@@ -1733,16 +1731,14 @@ fn transverse_response(
         .checked_mul(4)
         .ok_or_else(|| SiError::runtime("the transverse response grid overflowed"))?;
     let mut square = vec![0.0; modes];
+    let mut row = vec![0.0; modes];
     for j in 0..panels {
-        let theta = 2.0 * PI * j as f64 / panels as f64;
         let mut x = 0.0;
-        for k in 0..modes {
-            x += coeff[k * 2] * (k as f64 * theta).cos();
-        }
-        let value = x * x;
-        for k in 0..modes {
-            square[k] += value * (k as f64 * theta).cos();
-        }
+        harmonics::for_each_cosine(2.0 * j as f64 / panels as f64, modes, |k, cosine| {
+            row[k] = cosine;
+            x += coeff[k * 2] * cosine;
+        });
+        harmonics::add_scaled(&mut square, x * x, &row);
     }
     let inv = 1.0 / panels as f64;
     square[0] *= inv;

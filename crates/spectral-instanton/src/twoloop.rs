@@ -44,6 +44,7 @@ use std::f64::consts::PI;
 
 use crate::counter::CallCounter;
 use crate::error::{SiError, TwoLoopRefusal};
+use crate::harmonics::{self, cosine_table};
 use crate::hill::{action_tolerance, LN_KAPPA_CERTIFICATION_BAR};
 use crate::linalg;
 use crate::orbit::{solve_orbit, OrbitSeed};
@@ -126,7 +127,8 @@ fn derivatives<P: Pes>(pes: &mut P, x: &[f64]) -> Result<Derivs, SiError> {
 }
 
 fn cos_matrix(k_count: usize, theta: &[f64]) -> Array2<f64> {
-    Array2::from_shape_fn((theta.len(), k_count), |(j, k)| (theta[j] * k as f64).cos())
+    let table = cosine_table(theta, k_count);
+    Array2::from_shape_fn((theta.len(), k_count), |(j, k)| table[j * k_count + k])
 }
 
 fn full_circle(n: usize) -> Vec<f64> {
@@ -391,14 +393,17 @@ impl<'a> Setup<'a> {
             }
             force[j] = -mass * nu * nu * s;
         }
-        let mut what = vec![0.0; n_modes + 1];
-        for (n, w) in what.iter_mut().enumerate() {
-            let mut s = 0.0;
-            for (v, th) in d.v2.iter().zip(theta.iter()) {
-                s += v * (n as f64 * th).cos();
-            }
-            *w = s / nf as f64;
-        }
+        let orders = n_modes + 1;
+        let waves = cosine_table(&theta, orders);
+        let what: Vec<f64> = (0..orders)
+            .map(|n| {
+                let mut s = 0.0;
+                for (v, waves) in d.v2.iter().zip(waves.chunks_exact(orders)) {
+                    s += v * waves[n];
+                }
+                s / nf as f64
+            })
+            .collect();
         let mut b_kin = 0.0;
         for (k, ck) in coeff.iter().enumerate().skip(1) {
             b_kin += (k * k) as f64 * ck * ck;
@@ -612,13 +617,15 @@ fn diagrams_on_grid(s: &Setup, sp: &Spectrum, n: usize) -> Result<Grid, SiError>
     let mut ec = Array2::<f64>::zeros((n, kf));
     let mut es = Array2::<f64>::zeros((n, ko));
     for j in 0..n {
-        let th = 2.0 * PI * j as f64 / n as f64;
-        ec[[j, 0]] = 1.0 / beta.sqrt();
-        for k in 1..kf {
-            let amp = (2.0 / beta).sqrt();
-            ec[[j, k]] = amp * (k as f64 * th).cos();
-            es[[j, k - 1]] = amp * (k as f64 * th).sin();
-        }
+        let amp = (2.0 / beta).sqrt();
+        harmonics::for_each(2.0 * j as f64 / n as f64, kf, |k, sine, cosine| {
+            if k == 0 {
+                ec[[j, 0]] = 1.0 / beta.sqrt();
+            } else {
+                ec[[j, k]] = amp * cosine;
+                es[[j, k - 1]] = amp * sine;
+            }
+        });
     }
     let mut g = ec.dot(ge).dot(&ec.t());
     g += &es.dot(go).dot(&es.t());

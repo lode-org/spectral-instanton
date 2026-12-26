@@ -372,15 +372,22 @@ pub struct AnyCouplingRecord {
     pub coupling: f64,
     pub status: &'static str,
     pub rate_zr: Option<f64>,
+    /// Relative change that is already in `rate_zr`, from the sum over the paths towards the
+    /// golden rule with its next order. Absent unless the coupling is weak and no path with two
+    /// nuclear flux operators matters.
+    pub correction: Option<f64>,
     pub exact_rate_zr: Option<f64>,
     pub ratio_to_exact: Option<f64>,
     /// Estimated relative error of `rate_zr` against the exact rate: the sum of
-    /// `surface_error`, the size of `next_order` up to 0.2 or that of `return_excess` when it is
-    /// larger, `theory_error` and `numerical_error`. It is no bound.
+    /// `surface_error`, `time_error`, `theory_error` and `numerical_error`. It is no bound.
     pub rate_error: Option<f64>,
-    /// Part of the error from the choice of the dividing surface. Absent without another
-    /// surface to compare with.
+    /// Part of the error from the choice of the dividing surface, and where `correction` is not
+    /// zero the difference that this leaves. Absent without another surface to compare with.
     pub surface_error: Option<f64>,
+    /// Part of the error from the integral over time: the size of `next_order` up to 0.2, or
+    /// that of `return_excess` when it is larger. Where `correction` is not zero it is half of
+    /// what this has for it.
+    pub time_error: Option<f64>,
     /// Part of the error from the expansion around the paths.
     pub theory_error: Option<f64>,
     /// Only the numerical part of the error: the relative change of the rate at the last
@@ -680,9 +687,12 @@ impl References {
     }
 }
 
-fn warning(rate: &GeneralizedNaRate) -> Option<String> {
+fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String> {
     let excess = rate.return_excess.filter(|&x| x > LARGE_RETURN_EXCESS);
     let energies = rate.energy_ratio.zip(rate.product_energy_ratio);
+    // With less energy the rate can be too small although the next order is negative.
+    let clear = energies.is_some_and(|(r, p)| r.min(p) >= LEAST_ENERGY_RATIO);
+    let surplus = rate.next_order.filter(|_| clear).map_or(0.0, |size| -size);
     let change = rate
         .surface_change
         .filter(|change| change.abs() > LARGE_SURFACE_CHANGE);
@@ -703,8 +713,13 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
     });
     let large_order = rate.next_order.filter(|t| t.abs() > LARGE_NEXT_ORDER);
     let large_order = large_order.map(|size| {
+        let too_large = if surplus > 0.0 {
+            ", so it is too large by about this part"
+        } else {
+            ""
+        };
         format!(
-            "the next order of the integral over time is {:+.0} % of the rate",
+            "the next order of the integral over time is {:+.0} % of the rate{too_large}",
             100.0 * size
         )
     });
@@ -717,13 +732,20 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
             if too_large { "large" } else { "small" },
         )
     });
-    let comes_back = excess.map(|excess| {
-        format!(
+    // The golden rule has the same error where the two agree. Elsewhere it can be too small.
+    let same = |excess: f64| {
+        golden_rule.is_some_and(|golden| (golden / rate.rate_zr - 1.0).abs() < 0.5 * excess)
+    };
+    let excess = excess.filter(|_| surplus <= LARGE_NEXT_ORDER);
+    let comes_back =
+        excess.map(|excess| {
+            format!(
             "about {:.0} % of the rate is not in its integral over one period of the two closed \
-             wells, so it is too large, and the golden rule with it",
-            100.0 * excess
+             wells, so it is too large{}",
+            100.0 * excess,
+            if same(excess) { ", and the golden rule with it" } else { "" }
         )
-    });
+        });
     let warnings: Vec<_> = [surface, comes_back, low_energy, large_order]
         .into_iter()
         .flatten()
@@ -767,12 +789,14 @@ fn row(
         coupling: delta,
         status: if solved.is_some() { "ok" } else { "refused" },
         rate_zr: solved.map(|rate| rate.rate_zr),
+        correction: solved.and_then(|rate| rate.correction),
         exact_rate_zr: exact.map(|exact| exact.rate_zr),
         ratio_to_exact: solved
             .zip(exact)
             .map(|(rate, exact)| rate.rate_zr / exact.rate_zr),
         rate_error: solved.map(GeneralizedNaRate::relative_error),
         surface_error: solved.and_then(GeneralizedNaRate::surface_error),
+        time_error: solved.map(|rate| rate.time_error),
         theory_error: solved.map(|rate| rate.theory_error),
         numerical_error: solved.and_then(|rate| rate.mesh_error),
         position_error: solved.and_then(|rate| rate.position_error),
@@ -802,7 +826,7 @@ fn row(
         product_energy_ratio: solved.and_then(|rate| rate.product_energy_ratio),
         next_order: solved.and_then(|rate| rate.next_order),
         return_excess: solved.and_then(|rate| rate.return_excess),
-        warning: solved.and_then(warning),
+        warning: solved.and_then(|rate| warning(rate, golden_rule)),
         elements_per_panel: solved.map(|rate| rate.elems_per_panel),
         potential_evaluations: solved.map(|rate| rate.pot_evals),
         refusal: found.as_ref().err().map(solver_refusal),
@@ -840,7 +864,7 @@ pub fn execute(config: &AnyCouplingConfig) -> Result<AnyCouplingReport, SiError>
     })
 }
 
-const CSV_COLUMNS: [&str; 46] = [
+const CSV_COLUMNS: [&str; 48] = [
     "system",
     "command",
     "model",
@@ -848,10 +872,12 @@ const CSV_COLUMNS: [&str; 46] = [
     "coupling",
     "status",
     "rate_zr",
+    "correction",
     "exact_rate_zr",
     "ratio_to_exact",
     "rate_error",
     "surface_error",
+    "time_error",
     "theory_error",
     "numerical_error",
     "position_error",
@@ -905,10 +931,12 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             row.coupling.to_string(),
             row.status.to_string(),
             optional(row.rate_zr),
+            optional(row.correction),
             optional(row.exact_rate_zr),
             optional(row.ratio_to_exact),
             optional(row.rate_error),
             optional(row.surface_error),
+            optional(row.time_error),
             optional(row.theory_error),
             optional(row.numerical_error),
             optional(row.position_error),

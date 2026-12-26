@@ -5,9 +5,10 @@ use super::nested::Rules;
 use super::reference_element::Element;
 use super::stationary::{Problem, Stationary};
 use super::{
-    energy_ratios, LEAST_ENERGY_RATIO, GeneralizedNaRefusal, NoRate, PI, Refusal, RefusedBranch,
-    FAR_FROM_CROSSOVER, LARGEST_COUPLING_CHANGE, LARGEST_DISAGREEMENT, LARGEST_GAP,
-    LARGEST_NEAR_SPREAD, LARGEST_SUBSTITUTE_CHANGE, LEAST_DEPTH, NEAR_CROSSOVER,
+    energy_ratios, next_order, return_excess, LEAST_ENERGY_RATIO, GeneralizedNaRefusal, NoRate, PI,
+    Refusal, RefusedBranch, FAR_FROM_CROSSOVER, LARGEST_COUPLING_CHANGE, LARGEST_DISAGREEMENT,
+    LARGEST_GAP, LARGEST_NEAR_SPREAD, LARGEST_SUBSTITUTE_CHANGE, LARGEST_SURPLUS,
+    LARGEST_TIME_ERROR, LEAST_DEPTH, NEAR_CROSSOVER,
 };
 use crate::error::SiError;
 use crate::quad::{barycentric_weights, lagrange_cardinals};
@@ -58,11 +59,18 @@ pub const LARGEST_HOP_EXPONENT: f64 = 0.2;
 /// the crossing without a reliable rate.
 ///
 /// It is above [`LARGEST_HOP_EXPONENT`] because the choice is then between this rate and none.
-/// For biased wells with a coupling of 0.1 to 1.5 and an exponent of 0.2 to 0.45 the rate was
-/// 0.85 to 1.08 times the exact one. Above it the rate is too small by up to 40 %. These are
+/// For biased wells with a coupling of 0.1 to 1.5 and an exponent of 0.2 to 0.5 the rate was
+/// 0.84 to 1.08 times the exact one. Above it the rate is too small by up to 40 %. These are
 /// the exponents on a mesh of 4 elements for each panel. The speed at the crossing is that over
 /// one element, so with twice as many the exponent is up to a fifth smaller.
-pub const LARGEST_SUBSTITUTE_EXPONENT: f64 = 0.45;
+pub const LARGEST_SUBSTITUTE_EXPONENT: f64 = 0.5;
+
+/// The same limit where the rate near the crossing is only in doubt, and for a surface near the
+/// crossing that has the golden rule alone.
+///
+/// Between the two limits such a rate near the crossing was 1.07 to 1.10 times the exact one, and
+/// the distant one 0.86 to 0.89 times.
+pub const LARGEST_DOUBTFUL_EXPONENT: f64 = 0.45;
 
 /// Largest coupling at a distant surface that stands in for one near the crossing, relative to
 /// the diabatic barrier above the higher of the two wells.
@@ -90,6 +98,10 @@ const LARGEST_TIME_SPREAD: f64 = 0.2;
 /// 1.01 times the exact one, and that near the crossing 1.12 to 1.21 times.
 const NOTICEABLE_SPREAD: f64 = 0.01;
 
+/// Surplus of the rate by the next order of the integral over time above which the rate near the
+/// crossing has to agree with that of a distant surface, if one holds.
+const NOTICEABLE_SURPLUS: f64 = 0.2;
+
 /// Relative difference of the widths of two branches on the same path, by rounding.
 const SAME_WIDTH: f64 = 1e-6;
 
@@ -115,6 +127,36 @@ pub(super) struct Choice {
     /// Relative change of the rate to the other surface, near the crossing or distant, when
     /// that one holds too.
     pub(super) surface_change: Option<f64>,
+}
+
+/// What the exact golden rule says about the rate of a surface that has only this rule, see
+/// [`Branches::golden_limit`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct GoldenLimit {
+    /// Rate of second order in the coupling at a surface far out, relative to that at this one.
+    pub(super) farther: f64,
+    /// Relative change of the rate far out by what its integral over time leaves out.
+    pub(super) time_change: f64,
+    /// Relative change of the rate by the orders of the coupling above the second.
+    pub(super) coupling_change: f64,
+    /// Landau--Zener exponent of the hop.
+    pub(super) hop_exponent: f64,
+}
+
+impl GoldenLimit {
+    /// Relative change of the rate to the best value that is known at weak coupling.
+    ///
+    /// The smaller number of hops counts: where the rate changes faster with the coupling than
+    /// the exponent, the expansion counts too many of them.
+    pub(super) fn correction(&self) -> f64 {
+        let hops = self.coupling_change.min(self.hop_exponent);
+        self.farther * (1.0 + self.time_change) * (1.0 + hops) / (1.0 + self.coupling_change) - 1.0
+    }
+
+    /// Error of the number of hops, half of the larger one.
+    pub(super) fn hops_error(&self) -> f64 {
+        0.5 * self.coupling_change.abs().max(self.hop_exponent)
+    }
 }
 
 /// Contribution of one stationary path of a branch in reduced units.
@@ -581,10 +623,22 @@ impl<'a> Branches<'a> {
         let gap = near.hopping_share(Contribution::is_unknown) > LARGEST_GAP;
         let margin = near.action_margin();
         let spread = self.spread(&near);
-        let unreliable = gap || margin < NEAR_CROSSOVER || spread > LARGEST_NEAR_SPREAD;
-        let compared = margin > FAR_FROM_CROSSOVER || spread > NOTICEABLE_SPREAD;
+        let surplus = if gap { 0.0 } else { self.surplus(&near) };
+        let unreliable = gap
+            || margin < NEAR_CROSSOVER
+            || spread > LARGEST_NEAR_SPREAD
+            || surplus > LARGEST_SURPLUS;
+        let noticeable = spread > NOTICEABLE_SPREAD || surplus > NOTICEABLE_SURPLUS;
+        let compared = margin > FAR_FROM_CROSSOVER || noticeable;
+        let limit = if unreliable {
+            LARGEST_SUBSTITUTE_EXPONENT
+        } else if noticeable {
+            LARGEST_DOUBTFUL_EXPONENT
+        } else {
+            LARGEST_HOP_EXPONENT
+        };
         let distant = (unreliable || compared || margin < CROSSOVER_BAND)
-            .then(|| self.distant(&grids.distant, gap || spread > NOTICEABLE_SPREAD))
+            .then(|| self.distant(&grids.distant, limit))
             .flatten();
         let mut change = None;
         if let Some(distant) = distant {
@@ -630,13 +684,14 @@ impl<'a> Branches<'a> {
     /// one has a value, there and at the farther positions, the result is the first one that
     /// is [unresolved](Surface::is_unresolved).
     ///
-    /// The limits for the golden rule are wider when the rate near the crossing is `in_doubt`.
-    fn distant(&self, grid: &[f64], in_doubt: bool) -> Option<Choice> {
+    /// The exponent of the hop is at most `limit`. The other limits for the golden rule are wider
+    /// too when it is above [`LARGEST_HOP_EXPONENT`].
+    fn distant(&self, grid: &[f64], limit: f64) -> Option<Choice> {
         let mut unresolved = None;
         let found = grid.iter().filter(|&&x| x > 0.0).find_map(|&x| {
             let surface = self.at(x);
             let shallow = surface.known_share(Contribution::is_unknown);
-            if !(shallow <= LARGEST_GAP && self.is_golden(&surface, in_doubt)) {
+            if !(shallow <= LARGEST_GAP && self.is_golden(&surface, limit)) {
                 return None;
             }
             let mut largest = 0.0_f64;
@@ -674,18 +729,18 @@ impl<'a> Branches<'a> {
         found.or(unresolved)
     }
 
-    /// Whether the rate of a distant surface is that of the golden rule and holds, with wider
-    /// limits when the rate near the crossing is `in_doubt`.
-    fn is_golden(&self, surface: &Surface, in_doubt: bool) -> bool {
+    /// Whether the rate of a distant surface is that of the golden rule and holds, with an
+    /// exponent of the hop up to `limit`.
+    fn is_golden(&self, surface: &Surface, limit: f64) -> bool {
         let exponent = self.hop_exponent(surface);
-        if exponent > LARGEST_SUBSTITUTE_EXPONENT {
+        if exponent > limit {
             return false;
         }
         let change = self.coupling_change(surface);
         let system = &self.problem.system;
         let golden = exponent <= LARGEST_HOP_EXPONENT && change <= LARGEST_COUPLING_CHANGE;
         golden
-            || in_doubt
+            || limit > LARGEST_HOP_EXPONENT
                 && change <= LARGEST_SUBSTITUTE_CHANGE
                 && system.coupling <= LARGEST_SUBSTITUTE_COUPLING * system.barrier()
                 && !self.is_cold(surface)
@@ -711,6 +766,23 @@ impl<'a> Branches<'a> {
         surface.time_spread(surface.time_width().0)
     }
 
+    /// Part of the rate by which the next order of the integral over time shows it to be too
+    /// large, and zero where it does not show this.
+    ///
+    /// The correlation function of a path whose action has a flat maximum in the imaginary time
+    /// falls faster in real time than its Gaussian. The next order is a term of an expansion in
+    /// the inverse of the energy of the path, so it counts only for one with an energy above both
+    /// wells. With less energy the rate can be too small where this term is negative.
+    fn surplus(&self, surface: &Surface) -> f64 {
+        let energies = energy_ratios(&self.problem.system, surface);
+        if energies.is_none_or(|[r, p]| r.min(p) < LEAST_ENERGY_RATIO) {
+            return 0.0;
+        }
+        let rate = surface.sum(|p| p.rate.unwrap_or(0.0));
+        let size = (rate > 0.0).then(|| next_order(self.problem, surface, rate));
+        size.flatten().map_or(0.0, |size| (-size).max(0.0))
+    }
+
     /// Why the rate of a surface near the crossing does not hold although every relevant path
     /// has one.
     ///
@@ -726,12 +798,17 @@ impl<'a> Branches<'a> {
         if spread > LARGEST_NEAR_SPREAD {
             return Some(GeneralizedNaRefusal::TimeSpread { spread });
         }
+        let surplus = self.surplus(surface);
+        if surplus > LARGEST_SURPLUS {
+            return Some(GeneralizedNaRefusal::TimeIntegral {
+                next_order: -surplus,
+            });
+        }
         if surface.action_margin() < f64::INFINITY {
             return None;
         }
         let (hop_exponent, change) = (self.hop_exponent(surface), self.coupling_change(surface));
-        let strong =
-            hop_exponent > LARGEST_SUBSTITUTE_EXPONENT || change > LARGEST_SUBSTITUTE_CHANGE;
+        let strong = hop_exponent > LARGEST_DOUBTFUL_EXPONENT || change > LARGEST_SUBSTITUTE_CHANGE;
         strong.then_some(GeneralizedNaRefusal::StrongCoupling {
             hop_exponent,
             change,
@@ -756,16 +833,65 @@ impl<'a> Branches<'a> {
     /// barrier, has more than two hops at a coupling that is weak for a fast passage. The
     /// expansion counts too many of them. Their number does not depend on the position.
     fn coupling_change(&self, surface: &Surface) -> f64 {
-        let mut weaker = self.problem.clone();
-        weaker.system.coupling *= WEAKER;
+        let weaker = self.weaker();
         let second_order = Branches::new(&weaker, self.symmetry, self.rules).at(surface.x_alpha);
         self.problem
             .ring_evaluations
             .set(weaker.ring_evaluations.get());
-        match (surface.ln_rate(), second_order.ln_rate()) {
-            (Some(rate), Some(limit)) => (rate - limit + 2.0 * WEAKER.ln()).exp_m1().abs(),
-            _ => f64::INFINITY,
+        higher_orders(surface, &second_order).map_or(f64::INFINITY, f64::abs)
+    }
+
+    /// The problem with a coupling so weak that the rate is of second order in it.
+    fn weaker(&self) -> Problem<'a> {
+        let mut weaker = self.problem.clone();
+        weaker.system.coupling *= WEAKER;
+        weaker
+    }
+
+    /// The golden rule beside a surface that has only this rule: no pair of nuclear flux
+    /// operators matters there. `None` for the others, and where the coupling is too strong
+    /// ([`LARGEST_COUPLING_CHANGE`]) or no surface of `grid` from there on has a rate.
+    ///
+    /// The rate of second order goes to a limit with the distance from the crossing. Halfway to
+    /// the wells it can still be 3 % above it. The farthest surface with a rate stands for it.
+    pub(super) fn golden_limit(&self, surface: &Surface, grid: &[f64]) -> Option<GoldenLimit> {
+        if surface.action_margin() < f64::INFINITY {
+            return None;
         }
+        let weaker = self.weaker();
+        let branches = Branches::new(&weaker, self.symmetry, self.rules);
+        let found = || {
+            let own = branches.at(surface.x_alpha);
+            let coupling_change = higher_orders(surface, &own)?;
+            if coupling_change.abs() > LARGEST_COUPLING_CHANGE {
+                return None;
+            }
+            let farther = grid.iter().rev().filter(|&&x| x >= surface.x_alpha);
+            let mut found = farther.map(|&x| branches.at(x));
+            let far = found.find(|far| far.ln_rate().is_some() && !far.is_unresolved())?;
+            Some(GoldenLimit {
+                farther: (far.ln_rate()? - own.ln_rate()?).exp(),
+                time_change: branches.time_change(&far)?,
+                coupling_change,
+                hop_exponent: self.hop_exponent(surface),
+            })
+        };
+        let limit = found();
+        self.problem
+            .ring_evaluations
+            .set(weaker.ring_evaluations.get());
+        limit
+    }
+
+    /// Relative change of the rate by what its integral over time leaves out: the return of the
+    /// correlation function of closed wells, and otherwise the next order up to its limit.
+    fn time_change(&self, surface: &Surface) -> Option<f64> {
+        if let Some(excess) = return_excess(&self.problem.system, surface) {
+            return Some(-excess);
+        }
+        let rate = surface.sum(|p| p.rate.unwrap_or(0.0));
+        let change = next_order(self.problem, surface, rate)?;
+        Some(change.clamp(-LARGEST_TIME_ERROR, LARGEST_TIME_ERROR))
     }
 
     /// Surface with the smallest cost.
@@ -829,6 +955,12 @@ impl<'a> Branches<'a> {
             && self.cost(&lowest) <= self.cost(&chosen) + RESOLVED_MINIMUM;
         Ok(if accepted { lowest } else { chosen })
     }
+}
+
+/// Relative change of the rate of a surface to that of second order in the coupling.
+fn higher_orders(surface: &Surface, second_order: &Surface) -> Option<f64> {
+    let (rate, limit) = (surface.ln_rate()?, second_order.ln_rate()?);
+    Some((rate - limit + 2.0 * WEAKER.ln()).exp_m1())
 }
 
 /// Position in `[-1, 1]` of the smallest value of the polynomial through

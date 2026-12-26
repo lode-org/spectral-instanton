@@ -1,6 +1,7 @@
 //! A distant dividing surface, where no closer one has a reliable rate.
 
 use super::super::*;
+use super::predissociation::{hydride, instanton, DEUTERIUM};
 use super::{assert_close, BiasedHarmonic};
 
 fn solve(
@@ -258,6 +259,46 @@ fn two_closed_wells_whose_correlation_does_not_decay_have_no_rate() {
     assert!(solve(&double_well(12.0), 12.0, 1e-4).is_ok());
 }
 
+/// Wells at -4 and 4 with guesses for them that are closer to the crossing.
+struct CloseGuesses;
+
+impl GeneralizedNaModel for CloseGuesses {
+    fn v0_jet(&self, x: f64) -> (f64, f64, f64) {
+        BiasedHarmonic { bias: 0.03 }.v0_jet(x)
+    }
+
+    fn v1_jet(&self, x: f64) -> (f64, f64, f64) {
+        BiasedHarmonic { bias: 0.03 }.v1_jet(x)
+    }
+
+    fn mass(&self) -> f64 {
+        1.0
+    }
+
+    fn hbar(&self) -> f64 {
+        1.0
+    }
+
+    fn x_reactant_guess(&self) -> f64 {
+        -1.5
+    }
+
+    fn x_product_guess(&self) -> f64 {
+        1.5
+    }
+}
+
+/// At the distance between the guesses behind their minima these wells are below the crossing.
+#[test]
+fn closed_wells_are_found_from_their_minima_and_not_from_the_guesses() {
+    match solve(&CloseGuesses, 16.0, 1e-3) {
+        Err(GeneralizedNaRefusal::NoDecay { half_period, .. }) => {
+            assert_close(half_period / PI, 1.0, 1e-9, "half a period");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The first number is `1 - I / rate` with the golden rule `I` integrated over one period. The
 /// two terms of the next order cancel for the first wells, so it does not show their error.
 #[test]
@@ -377,6 +418,28 @@ fn a_distant_surface_replaces_one_at_medium_coupling() {
     }
 }
 
+/// The action of the paths over a high barrier is flat in the imaginary time, and their
+/// correlation function falls faster than its Gaussian. The rates were 1.57, 1.41, 1.27 and 1.32
+/// times the exact ones. The first and the third have an action margin below [`NEAR_CROSSOVER`].
+/// In the second and the last one only the next order of the integral over time shows the error.
+#[test]
+fn a_distant_surface_replaces_one_above_a_high_barrier() {
+    for (x0, bias, beta, delta) in [
+        (4.9064, -15.06315, 3.16624, 1.05814),
+        (4.6546, -13.21023, 3.57673, 1.14802),
+        (4.5923, -7.04524, 2.68473, 0.95119),
+        (5.8033, -21.96595, 3.07474, 0.83885),
+    ] {
+        let model = biased_wells(x0, bias);
+        let exact = biased_decay_width_rate(&model, beta, delta).unwrap();
+        let found = solve(&model, beta, delta).unwrap();
+        let what = format!("x0 = {x0}, bias = {bias}");
+        assert!(exact.error() < 0.05, "{what}: {}", exact.error());
+        assert_close(found.rate_zr / exact.rate_zr, 1.0, 0.13, &what);
+        assert!(is_steady(&found), "{what}");
+    }
+}
+
 /// The rates were 1.21, 0.77 and 0.81 times the exact ones. The coupling is too strong for the
 /// golden rule, at a distant surface in the first case and at the one near the crossing in the
 /// others. On the mesh of the rate the exponent of the last one is below the limit.
@@ -394,10 +457,22 @@ fn a_rate_that_stays_undecided_is_refused() {
         let error = solve(&biased_wells(x0, bias), beta, delta).unwrap_err();
         assert!(
             matches!(error, GeneralizedNaRefusal::StrongCoupling { hop_exponent, .. }
-                if hop_exponent > LARGEST_SUBSTITUTE_EXPONENT),
+                if hop_exponent > LARGEST_DOUBTFUL_EXPONENT),
             "x0 = {x0}: {error}"
         );
     }
+}
+
+/// The S--D bond close to the crossover, where the rate was 1.23 times the exact one and no distant
+/// surface holds. The next order is negative and has its limit from the energy above both wells.
+#[test]
+fn a_rate_that_the_next_order_shows_to_be_too_large_is_refused() {
+    let error = instanton(&hydride(DEUTERIUM), 256.95, 500.0).unwrap_err();
+    assert!(
+        matches!(error, GeneralizedNaRefusal::TimeIntegral { next_order }
+            if next_order < -LARGEST_SURPLUS && next_order > -LARGEST_NEXT_ORDER),
+        "{error}"
+    );
 }
 
 /// With hardly a diabatic barrier the expansion counts too many hops. The distant surfaces have

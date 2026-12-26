@@ -65,10 +65,8 @@ fn the_shipped_model_gives_the_published_rates_beside_the_exact_ones() {
         assert!(number(row, "numerical_error") < 5e-3 && number(row, "exact_error") < 0.01);
         let error = number(row, "rate_error");
         assert!((exact / rate - 1.0).abs() < error && error < 0.15, "{row}");
-        let parts = ["theory_error", "numerical_error"].map(|key| number(row, key));
-        let sum = parts.iter().sum::<f64>()
-            + number(row, "next_order").abs()
-            + row["surface_error"].as_f64().unwrap_or(0.0);
+        let parts = ["time_error", "theory_error", "numerical_error"].map(|key| number(row, key));
+        let sum = parts.iter().sum::<f64>() + row["surface_error"].as_f64().unwrap_or(0.0);
         assert!(close(error, sum, 1e-12), "{row}");
         let shares =
             ["nuclear_share", "mixed_share", "electronic_share"].map(|key| number(row, key));
@@ -418,6 +416,42 @@ fn a_rate_that_is_too_large_because_the_correlation_comes_back_has_a_warning() {
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("17 % of the rate"), "{warning}");
     assert!(!warning.contains("too small"), "{warning}");
+    assert!(warning.contains("golden rule"), "{warning}");
+}
+
+/// The rate near the crossing is 33 % larger, and close to the crossover nothing shows which one of
+/// the two is right.
+#[test]
+fn a_distant_surface_close_to_the_crossover_has_a_warning() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = -3.34852"),
+        ("x0 = 4.0", "x0 = 5.51762"),
+        ("[6.0]", "[2.25197]"),
+        (COUPLINGS, "[1.26388]"),
+    ];
+    let report = report(&any_coupling(&well("crossover-step", &change), &[]));
+    let row = &report["results"][0];
+    assert!(row["action_margin"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("may be too small"), "{warning}");
+}
+
+/// The golden rule is 0.24 times the exact rate here, and the warning said that it is too large.
+#[test]
+fn a_warning_says_nothing_about_a_golden_rule_with_another_error() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 6.52126"),
+        ("x0 = 4.0", "x0 = 3.66178"),
+        ("[6.0]", "[5.56151]"),
+        (COUPLINGS, "[1.5127]"),
+    ];
+    let report = report(&any_coupling(&well("other-error", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(number(row, "golden_rule_rate_zr") < 0.5 * number(row, "projected_rate_zr"));
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("too large"), "{warning}");
+    assert!(!warning.contains("golden rule"), "{warning}");
 }
 
 /// Four branches had no value on the mesh of this rate, and nothing in the row said so.
@@ -488,9 +522,8 @@ fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
     );
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.05), "{row}");
     assert!(row["scattering_rate_zr"].is_null());
-    // The rate near the crossing is larger there, and which one is right is not known.
-    let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("may be too small"), "{warning}");
+    // The rate near the crossing is 36 % larger there, and its next order shows that this is wrong.
+    assert!(row["warning"].is_null(), "{row}");
     let row = &deuteride["results"][1];
     assert!(close(number(row, "energy_ratio"), 1.4, 0.05), "{row}");
     let warning = row["warning"].as_str().unwrap();

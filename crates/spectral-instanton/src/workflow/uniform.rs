@@ -3,15 +3,12 @@
 //!
 //! The orbit is an unchirped cosine series and the determinant that of its Hill
 //! matrix ([`crate::uniform_ln_kappa_refined_with`]). The Hessians of the
-//! matrix are interpolated between nested grids. Its target of `ln κ` is
-//! [`TARGET`], that of the chirped route, and not the tighter one of the
-//! library.
+//! matrix are interpolated between nested grids. It is solved to half of the
+//! target in the configuration, as the chirped route is, and not to the tighter
+//! [`crate::ln_kappa_target`] of the library.
 
 use super::*;
 use crate::ChirpMap;
-
-/// Target of `ln κ`. The library solves to [`crate::ln_kappa_target`].
-const TARGET: f64 = 5e-5;
 
 /// How the orbit is laid out in imaginary time.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -56,13 +53,14 @@ pub(super) fn validate(config: &WorkflowConfig) -> Result<(), SiError> {
     Ok(())
 }
 
-/// The row of one temperature. `kelvin` is the temperature whose `β` is
+/// The row of one temperature, solved to `target`. `kelvin` is the temperature whose `β` is
 /// solved, `nominal` the one that the row reports. `found_orbit` gets each
 /// solved orbit, and that of the rate last. `keep_orbit` gets the orbit of an
 /// accepted rate and returns the gradients that it took.
 pub(super) fn record<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
+    target: f64,
     nominal: f64,
     kelvin: f64,
     started: Instant,
@@ -71,16 +69,15 @@ pub(super) fn record<P: Pes>(
 ) -> Result<(RateRecord, u64), SiError> {
     let hill = crate::HillOptions::default()
         .with_interpolation(true)
-        .with_ln_kappa_target(Some(TARGET))?;
+        .with_ln_kappa_target(Some(0.5 * target))?;
     let plain = ChirpMap::plain(0.5 * std::f64::consts::PI)?;
     let rate =
         crate::cbe::uniform_ln_kappa_watched(pes, system, kelvin, &hill, |coeff, k_count| {
             found_orbit(coeff, k_count, plain)
         })?;
-    let largest = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
-    if rate.bar.is_nan() || rate.bar > largest {
+    if rate.bar.is_nan() || rate.bar > target {
         return Err(SiError::runtime(format!(
-            "uniform ln kappa bar {:.6e} exceeds certification bar {largest:.6e}",
+            "uniform ln kappa bar {:.6e} exceeds certification bar {target:.6e}",
             rate.bar
         )));
     }
@@ -204,6 +201,7 @@ mod tests {
         record(
             &mut well,
             &system,
+            crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             50.0,
             crate::spectral::pre_codata_kelvin(50.0),
             Instant::now(),

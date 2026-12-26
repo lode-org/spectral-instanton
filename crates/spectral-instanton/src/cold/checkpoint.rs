@@ -29,6 +29,7 @@ use super::{
     EstimatorOptions,
 };
 use crate::error::{CheckpointRefusal, NumericRefusal, SiError};
+use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::newton::{KrylovSolver, LinearResidual, NewtonIterate, StepMetric};
 
 const SICD_MAGIC: &[u8; 4] = b"SICD";
@@ -81,6 +82,7 @@ pub fn write_cold_ladder_checkpoint(
     checkpoint: &ColdCheckpoint<'_>,
 ) -> Result<(), SiError> {
     refuse_caller(system, betas)?;
+    refuse_target(&checkpoint.options)?;
     if rates.len() > betas.len() {
         return Err(SiError::value(
             "cold checkpoint has more stations than temperatures",
@@ -132,6 +134,17 @@ pub fn read_cold_ladder_checkpoint(
         route,
         betas,
     )
+}
+
+/// The file has no field for the target, so a resumed ladder could not tell
+/// which one its stations were solved to.
+pub(crate) fn refuse_target(options: &ColdOptions<'_>) -> Result<(), SiError> {
+    if options.ln_kappa_target.to_bits() == LN_KAPPA_CERTIFICATION_BAR.to_bits() {
+        return Ok(());
+    }
+    Err(SiError::value(
+        "a cold checkpoint holds only stations solved to the default target of ln kappa",
+    ))
 }
 
 fn refuse_caller(system: &ColdSystem<'_>, betas: &[f64]) -> Result<(), SiError> {
@@ -1136,6 +1149,7 @@ fn decode(
         map,
         amplitude,
         amplitude_coefficient,
+        ln_kappa_target: LN_KAPPA_CERTIFICATION_BAR,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
@@ -1404,6 +1418,7 @@ mod tests {
             map: ColdMap::Plain,
             amplitude: AmplitudeMode::WeightedGram,
             amplitude_coefficient: -0.25,
+            ln_kappa_target: LN_KAPPA_CERTIFICATION_BAR,
         }
     }
 
@@ -1518,6 +1533,43 @@ mod tests {
             other => return Err(SiError::runtime(format!("truncated returned {other:?}"))),
         }
         let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_holds_only_the_default_target() -> Result<(), SiError> {
+        let path = path("target");
+        write_sample(&path, &[sample_rate(Vec::new())])?;
+        let system = ColdSystem {
+            masses: &[1.0, -0.0],
+            x_ts: &[0.25, -0.5],
+            e_ts: -1.25,
+            molecule: false,
+            periodic: false,
+        };
+        let options = ColdOptions {
+            ln_kappa_target: 1.0e-2,
+            ..varied_options()
+        };
+        let before = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
+        let written = write_cold_ladder_checkpoint(
+            &system,
+            &[1.0],
+            ColdLadderRoute::Independent,
+            &[],
+            &ColdCheckpoint {
+                path: &path,
+                model_digest: b"model",
+                options,
+            },
+        );
+        match written {
+            Err(SiError::Value(text)) if text.contains("default target") => {}
+            other => return Err(SiError::runtime(format!("the write returned {other:?}"))),
+        }
+        let after = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
+        let _ = fs::remove_file(&path);
+        assert_eq!(before, after);
         Ok(())
     }
 

@@ -87,3 +87,72 @@ fn the_whole_error_holds_the_exact_rate() {
         );
     }
 }
+
+/// Biased wells at weak coupling whose exact rate was outside the estimate. The surface is
+/// halfway to the wells, and in the second case the expansion counts too many hops.
+#[test]
+fn the_known_excess_at_weak_coupling_is_taken_out_of_the_rate() {
+    for (x0, bias, beta, delta, exact, exact_error) in [
+        (
+            3.700_096,
+            14.831_215,
+            4.990_806,
+            0.022_321_53,
+            8.8741e-7,
+            0.0015,
+        ),
+        (
+            2.114_604,
+            -7.270_511,
+            4.660_079,
+            0.077_068_31,
+            8.7006e-19,
+            0.0191,
+        ),
+        (
+            4.189_770,
+            16.784_265,
+            6.588_095,
+            0.034_245_59,
+            7.1596e-8,
+            0.0012,
+        ),
+        (
+            3.570_905,
+            8.236_873,
+            5.791_857,
+            0.020_063_82,
+            7.3466e-9,
+            0.0033,
+        ),
+    ] {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0,
+            bias,
+        };
+        let options = GeneralizedLobattoOptions::default();
+        let rate = lobatto_generalized_na_rate(&model, beta, delta, &options).unwrap();
+        let correction = rate.correction.unwrap();
+        let distance = (exact / rate.rate_zr - 1.0).abs();
+        let without = (exact * (1.0 + correction) / rate.rate_zr - 1.0).abs();
+        assert!(correction < 0.0 && distance < without, "{x0}: {correction}");
+        assert!(
+            distance < rate.relative_error() + exact_error,
+            "{x0}: {distance}"
+        );
+        assert_eq!(rate.surface_error(), rate.correction_left.map(f64::abs));
+
+        let given = GeneralizedLobattoOptions {
+            xa_grid: vec![rate.x_alpha_star],
+            refine_xa: false,
+            ..options
+        };
+        let of_surface = lobatto_generalized_na_rate(&model, beta, delta, &given).unwrap();
+        assert!(of_surface.correction.is_none());
+        let ratio = rate.rate_zr / of_surface.rate_zr;
+        assert!((ratio - 1.0 - correction).abs() < 1e-3, "{x0}: {ratio}");
+    }
+}

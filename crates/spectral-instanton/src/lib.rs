@@ -286,6 +286,7 @@ pub use potlibc::{PotlibcConfig, SurfaceCharge};
 pub mod workflow;
 pub mod any_coupling_workflow;
 pub mod golden_workflow;
+mod fast_modes;
 mod lower_adiabatic;
 pub mod spin_boson;
 pub mod crossed_lines;

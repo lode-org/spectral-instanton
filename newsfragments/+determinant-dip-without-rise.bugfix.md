@@ -1,0 +1,1 @@
+`rate` no longer refuses a temperature with `unbounded_gap` because the gap between two levels of the sector determinant is small by chance and the next one is almost as large, as for the barrier `V₀ exp(−u² − 2u⁴)` at 0.36 of its crossover temperature. Such a table now gets the same further levels as one whose gap rose. The error bar and the test that certifies it are unchanged.

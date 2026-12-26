@@ -10,7 +10,9 @@
 //! rates of its counted states, with the golden rule and with Landau-Zener, next to the
 //! instanton.
 
+mod bound_to_free;
 mod crossing_point;
+mod diabatic;
 mod fixed_energy;
 mod molecule;
 
@@ -32,8 +34,11 @@ use crate::workflow::{
     Provenance, Refusal,
 };
 
+pub use crate::diabatic_states::StatesConfig;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
 use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
+use diabatic::Diabatic;
+pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
 pub use fixed_energy::EnergyRecord;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
 use molecule::Molecule;
@@ -45,6 +50,8 @@ const INVERSE_CM: f64 = 4.556_335_252_912e-6;
 
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "weak coupling only: the rate is of second order in the coupling";
+
+const DIABATIC_ENERGIES: &str = "diabatic has rates at temperatures only; give temperatures";
 
 fn schema_version() -> u32 {
     1
@@ -108,6 +115,12 @@ pub enum ModelConfig {
         rotation: bool,
         surfaces: SurfacesConfig,
     },
+    /// Diabatic states in coordinates of their own, with a coupling that can depend on them.
+    Diabatic {
+        /// Masses in the order of the coordinates in the file of the states.
+        masses_amu: Vec<f64>,
+        states: StatesConfig,
+    },
     /// A crossing point with its vibrations, its rotation and two straight lines through it.
     CrossingPoint {
         /// Mass of the coordinate that crosses. The gradients give it when it is missing.
@@ -155,6 +168,7 @@ enum Model {
     SpinBoson(SpinBoson),
     CrossedLines(Lines),
     Molecule(Box<Molecule>),
+    Diabatic(Box<Diabatic>),
     CrossingPoint(Box<StatisticalCrossing>),
 }
 
@@ -170,6 +184,7 @@ impl Model {
             Self::SpinBoson(bath) => bath.modes(),
             Self::CrossedLines(_) => 1,
             Self::Molecule(molecule) => molecule.modes(),
+            Self::Diabatic(model) => model.modes(),
             Self::CrossingPoint(crossing) => crossing.modes(),
         }
     }
@@ -177,7 +192,7 @@ impl Model {
     /// What the energies of the configuration count from.
     fn energy_reference(&self) -> &'static str {
         match self {
-            Self::SpinBoson(_) | Self::Molecule(_) | Self::CrossingPoint(_) => {
+            Self::SpinBoson(_) | Self::Molecule(_) | Self::Diabatic(_) | Self::CrossingPoint(_) => {
                 "lowest vibrational level of the reactant"
             }
             Self::CrossedLines(_) => "crossing of the two lines",
@@ -253,13 +268,22 @@ impl ModelConfig {
             Self::SpinBoson { .. } => "spin-boson",
             Self::CrossingLines { .. } => "crossing-lines",
             Self::Molecule { .. } => "molecule",
+            Self::Diabatic { .. } => "diabatic",
             Self::CrossingPoint { .. } => "crossing-point",
         }
     }
 
-    /// The model and its coupling in atomic units.
+    /// The model and its coupling in atomic units. The file of diabatic states has a coupling
+    /// of its own, and the one here is 1.
     fn build(&self) -> Result<(Model, f64), SiError> {
         let (model, coupling_cm1) = match *self {
+            Self::Diabatic {
+                ref masses_amu,
+                ref states,
+            } => {
+                let model = Diabatic::read(masses_amu, states)?;
+                return Ok((Model::Diabatic(Box::new(model)), 1.0));
+            }
             Self::Molecule {
                 ref masses_amu,
                 coupling_cm1,
@@ -394,6 +418,7 @@ impl GoldenConfig {
         match &mut config.model {
             // The files are read once, for the report.
             ModelConfig::Molecule { surfaces, .. } => surfaces.resolve(base),
+            ModelConfig::Diabatic { states, .. } => states.resolve(base),
             model => {
                 model.build()?;
             }
@@ -433,6 +458,9 @@ impl GoldenConfig {
                 return Err(SiError::value(
                     "energies_kcal_mol must contain finite values",
                 ));
+            }
+            if matches!(self.model, ModelConfig::Diabatic { .. }) {
+                return Err(SiError::value(DIABATIC_ENERGIES));
             }
         }
         if scales.temperatures.is_none() && scales.energies.is_none() {
@@ -489,6 +517,9 @@ pub struct GoldenReport {
     /// What the files of a molecule contain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub molecule: Option<MoleculeSummary>,
+    /// What the file of the diabatic states contains.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub states: Option<StatesSummary>,
     /// What the data of a crossing point amount to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crossing_point: Option<CrossingPointSummary>,
@@ -563,6 +594,9 @@ pub struct GoldenRecord {
     /// The crossing points of a molecule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<Vec<ChannelRecord>>,
+    /// The paths through the crossings of diabatic states.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<PathRecord>>,
     pub wall_seconds: f64,
 }
 
@@ -682,6 +716,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         exact_refusal: exact.as_ref().err().map(refusal),
         classical_refusal: None,
         channels: None,
+        paths: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
 }
@@ -706,6 +741,9 @@ fn thermal_rows(
                 .map(|at| crossing.thermal_row(at, coupling))
                 .collect(),
         ),
+        Model::Diabatic(model) => {
+            GoldenResults::Temperatures(kelvin.map(|at| model.thermal_row(at)).collect())
+        }
         Model::CrossedLines(_) => {
             return Err(SiError::value(
                 "crossing-lines has no rate at a temperature",
@@ -718,8 +756,8 @@ fn energy_rows(
     model: &Model,
     energies: impl Iterator<Item = (f64, Option<u32>)>,
     coupling: f64,
-) -> GoldenResults {
-    match model {
+) -> Result<GoldenResults, SiError> {
+    Ok(match model {
         Model::CrossingPoint(crossing) => GoldenResults::CrossingEnergies(
             energies
                 .map(|(energy, momentum)| crossing.energy_row(energy, momentum, coupling))
@@ -740,7 +778,8 @@ fn energy_rows(
                 .map(|(energy, momentum)| molecule.energy_row(energy, momentum, coupling))
                 .collect(),
         ),
-    }
+        Model::Diabatic(_) => return Err(SiError::value(DIABATIC_ENERGIES)),
+    })
 }
 
 pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
@@ -748,7 +787,8 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     let (model, coupling) = config.model.build()?;
     let at_energies = scales
         .energies
-        .map(|energies| energy_rows(&model, config.at_energies(energies), coupling));
+        .map(|energies| energy_rows(&model, config.at_energies(energies), coupling))
+        .transpose()?;
     let thermal = scales
         .temperatures
         .map(|temperatures| thermal_rows(&model, temperatures, coupling))
@@ -770,6 +810,10 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
         energy_reference,
         molecule: match &model {
             Model::Molecule(molecule) => Some(molecule.summary()),
+            _ => None,
+        },
+        states: match &model {
+            Model::Diabatic(model) => Some(model.summary()),
             _ => None,
         },
         crossing_point: match &model {

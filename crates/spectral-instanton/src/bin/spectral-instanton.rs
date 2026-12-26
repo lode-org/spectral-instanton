@@ -43,14 +43,15 @@ enum Command {
     /// barrier, at a temperature that is neither close to the crossover nor low. A row is
     /// refused when the quantum fluctuations around the path would change the rate by more
     /// than about 20 %, because the wells are not harmonic over them or because the path is at
-    /// the wrong imaginary time. A biased double well has no exact rate beside it, only its
+    /// the wrong imaginary time. It is also refused when the next order of the integral over
+    /// time is larger than the rate. A biased double well has no exact rate beside it, only its
     /// golden rule, and is often refused at medium and strong coupling.
     ///
     /// The rate is up to 30 % too large just below the temperature at which it is refused as
     /// too close to the crossover. It is too small at low temperature, and a row has a
-    /// warning when the energy of the path is below 1.8 times the zero-point energy of the
-    /// reactant. The reported mesh error does not show this, so compare the rate with the
-    /// exact one in the same row, where there is one.
+    /// warning when the path has little energy above both the reactant and the product, or when
+    /// this next order is above 20 % of the rate. The reported mesh error does not show this,
+    /// so compare the rate with the exact one in the same row, where there is one.
     AnyCoupling(Arguments),
 }
 

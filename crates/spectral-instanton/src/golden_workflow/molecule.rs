@@ -701,6 +701,7 @@ impl Molecule {
                 reason: error.to_string(),
             }),
             channels: Some(self.records(&solved, |solved| solved.log)),
+            paths: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
     }

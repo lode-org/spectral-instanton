@@ -42,7 +42,7 @@ The counts below are what the release tests assert. Shooting walls are whatever 
 | 100 | 1 | 1 | 1 | projected index 1 |
 | 50 | 1 | 1 | 1 | projected index 1 |
 
-Proton 20 K is still `SiError::Index`.
+At 20 K the cold rate has projected index 1. The conjugate-point count loses the soft crossing in rounding and gives 0, so with `jacobi_flow` on the rate is refused as `SiError::IndexDisagreement`.
 
 ## CBE, chirped orbit
 

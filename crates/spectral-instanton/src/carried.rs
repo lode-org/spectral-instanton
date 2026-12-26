@@ -1,4 +1,5 @@
-//! Nodal curvature for the opt-in [`crate::cold::ColdCurvature::Carried`] route.
+//! Nodal curvature for [`crate::cold::ColdCurvature::Carried`] and
+//! [`crate::cold::ColdCurvature::Interpolated`].
 //!
 //! The Newton Jacobian reads Hessians at the orbit's nodes. Between surface
 //! refreshes they are carried by Bofill updates on secant pairs that the
@@ -13,12 +14,13 @@ use crate::cbe::{rounding_gamma, SaddleModes};
 use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::linalg;
-use crate::pes::Pes;
+use crate::pes::{whole_hessian, Pes};
 
 /// Where a set of nodal Hessians came from.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Provenance {
-    /// Bofill updates of earlier matrices: a Newton model with no error bound.
+    /// Bofill updates of earlier matrices, or matrices interpolated between
+    /// nodes: a Newton model with no error bound.
     Carried,
     /// Surface products at every node. For a molecule the rigid-motion
     /// columns come from the computed gradient, so no bound is claimed.
@@ -33,9 +35,9 @@ pub(crate) enum Provenance {
 /// `M^{-1/2} ∇V(x_t)` they belong to.
 #[derive(Clone)]
 pub(crate) struct NodalCurvature {
-    d: usize,
-    q: Vec<f64>,
-    f: Vec<f64>,
+    pub d: usize,
+    pub q: Vec<f64>,
+    pub f: Vec<f64>,
     pub hessians: Vec<Vec<f64>>,
     pub provenance: Provenance,
 }
@@ -97,7 +99,7 @@ impl NodalCurvature {
         self.provenance == Provenance::Carried
     }
 
-    fn weigh(path: &[f64], gradient: &[f64], masses: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    pub(crate) fn weigh(path: &[f64], gradient: &[f64], masses: &[f64]) -> (Vec<f64>, Vec<f64>) {
         let d = masses.len();
         let q = path
             .iter()
@@ -169,6 +171,57 @@ impl NodalCurvature {
             hessians,
             provenance: Provenance::Surface,
         })
+    }
+
+    /// The surface's own [`Pes::whole_hessian`] at every node, or `None` from
+    /// a surface without one. Bitwise-identical geometries share one.
+    pub(crate) fn whole<P: Pes>(
+        pes: &mut P,
+        masses: &[f64],
+        path: &[f64],
+        gradient: &[f64],
+    ) -> Result<Option<Self>, SiError> {
+        let mut d = masses.len();
+        let mut hessians: Vec<Vec<f64>> = Vec::new();
+        for (t, geometry) in path.chunks_exact(d.max(1)).enumerate() {
+            if let Some(u) = (0..t).find(|u| path[u * d..(u + 1) * d] == *geometry) {
+                let copy = hessians[u].clone();
+                hessians.push(copy);
+                continue;
+            }
+            let Some(mut w) = whole_hessian(pes, geometry)? else {
+                return Ok(None);
+            };
+            d = check_path(masses, path, gradient)?;
+            for (ab, value) in w.iter_mut().enumerate() {
+                *value /= (masses[ab / d] * masses[ab % d]).sqrt();
+            }
+            hessians.push(w);
+        }
+        let (q, f) = Self::weigh(path, gradient, masses);
+        Ok(Some(Self {
+            d,
+            q,
+            f,
+            hessians,
+            provenance: Provenance::Surface,
+        }))
+    }
+
+    /// The Hessians of [`Self::whole`], or those of [`Self::surface`] from a
+    /// surface that makes no whole ones.
+    pub(crate) fn measured<P: Pes>(
+        pes: &mut P,
+        masses: &[f64],
+        molecule: bool,
+        path: &[f64],
+        gradient: &[f64],
+        counter: &mut CallCounter,
+    ) -> Result<Self, SiError> {
+        match Self::whole(pes, masses, path, gradient)? {
+            Some(whole) => Ok(whole),
+            None => Self::surface(pes, masses, molecule, path, gradient, counter),
+        }
     }
 
     /// Hessians at every node from `d` directional products each, with a

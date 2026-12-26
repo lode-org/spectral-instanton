@@ -160,8 +160,9 @@ pub struct HillRatio {
     pub coupling: f64,
     /// Error budget of the log-determinant, charged by its magnitude: the
     /// third-order diagram, the omitted terms of the tail, the bound on the
-    /// couplings the bordered core drops, and `rounding`. The sign is that of
-    /// the diagram.
+    /// couplings the bordered core drops, `rounding`, and the error of
+    /// differenced Hessian products on a translation. The sign is that of the
+    /// diagram.
     pub third_order: f64,
     /// Bound on the rounding error of the log-determinant of the section. The
     /// eigenvalue nearest zero sets it, so it grows as `exp(omega beta / 2)`
@@ -644,6 +645,23 @@ fn scaled_hurwitz_zeta(s: u32, j: f64) -> f64 {
     partial + tail
 }
 
+/// [`scaled_hurwitz_zeta`] at `s = 4, 5, ...` for each start `J` met so far.
+///
+/// The Laurent coefficients carry the curvatures and the lag, so the pairs
+/// that start at one `J` share these values.
+#[derive(Default)]
+struct ZetaTable(std::collections::HashMap<i64, Vec<f64>>);
+
+impl ZetaTable {
+    fn first(&mut self, j: i64, count: usize) -> &[f64] {
+        let values = self.0.entry(j).or_default();
+        while values.len() < count {
+            values.push(scaled_hurwitz_zeta(values.len() as u32 + 4, j as f64));
+        }
+        &values[..count]
+    }
+}
+
 /// Subtraction-free exterior pair sum `Σ_{j ∉ [lo, hi]} g(j; ω_a) g(j - n; ω_b)`
 /// for `|n| ≤ 2 M + 1` via wing reflection (`j → n - j`) and the reciprocal
 /// Laurent / Hurwitz-zeta series.
@@ -658,6 +676,7 @@ fn exterior_pair_laurent(
     omega_b: f64,
     nu: f64,
     modes: usize,
+    zeta: &mut ZetaTable,
 ) -> Result<Option<f64>, ()> {
     const MAX_PEEL: i64 = 4096;
     const MAX_K: usize = 96;
@@ -680,7 +699,7 @@ fn exterior_pair_laurent(
     }
     if r_max == 0.0 {
         let jf = j_start as f64;
-        let val = 2.0 * scaled_hurwitz_zeta(4, jf) / (jf.powi(4) * nu * nu);
+        let val = 2.0 * zeta.first(j_start, 1)[0] / (jf.powi(4) * nu * nu);
         return if val.is_finite() {
             Ok(Some(val))
         } else {
@@ -740,7 +759,7 @@ fn exterior_pair_laurent(
     let (Some(m_uv), Some(m_vu)) = (major(u, a, v, b), major(v, b, u, a)) else {
         return Ok(None);
     };
-    let z4 = scaled_hurwitz_zeta(4, jf);
+    let z4 = zeta.first(j_eff, 1)[0];
     let target = 1.0e-17 * z4;
     let mut rem = (m_uv + m_vu) * z4 / (1.0 - q);
     let mut k_terms = 1usize;
@@ -781,11 +800,8 @@ fn exterior_pair_laurent(
         c_vu.push(s_vu);
     }
     let mut scaled_sum = (c_uv[0] + c_vu[0]) * z4;
-    for k in 1..k_terms {
-        let coeff = c_uv[k] + c_vu[k];
-        if coeff != 0.0 {
-            scaled_sum += coeff * scaled_hurwitz_zeta((k + 4) as u32, jf);
-        }
+    for (k, value) in zeta.first(j_eff, k_terms).iter().enumerate().skip(1) {
+        scaled_sum += (c_uv[k] + c_vu[k]) * value;
     }
     let tail_phys = scaled_sum / (jf.powi(4) * nu * nu);
     let total = peeled + tail_phys;
@@ -801,7 +817,16 @@ fn exterior_pair_laurent(
 ///
 /// `None` means a pole or a dropped denominator the closed sum does not
 /// reproduce. The caller then uses the integral tail.
-fn exterior_matrix_closed(n: i32, omega: &[f64], beta: f64, modes: usize) -> Option<Vec<f64>> {
+///
+/// `j -> n - j` keeps the window and exchanges the curvatures, so the matrix
+/// is symmetric and the pairs below the diagonal are copied.
+fn exterior_matrix_closed(
+    n: i32,
+    omega: &[f64],
+    beta: f64,
+    modes: usize,
+    zeta: &mut ZetaTable,
+) -> Option<Vec<f64>> {
     let d = omega.len();
     let nu = (2.0 * PI / beta).powi(2);
     if !(nu.is_finite() && nu > 0.0) {
@@ -834,12 +859,12 @@ fn exterior_matrix_closed(n: i32, omega: &[f64], beta: f64, modes: usize) -> Opt
     }
     let mut ext = vec![0.0; d * d];
     for a in 0..d {
-        for b in 0..d {
+        for b in a..d {
             let value = if lo > hi {
                 // Interior window is empty; the closed sum needs no subtraction.
                 matsubara_pair_sum(n, omega[a], omega[b], nu)?
             } else {
-                match exterior_pair_laurent(n, omega[a], omega[b], nu, modes) {
+                match exterior_pair_laurent(n, omega[a], omega[b], nu, modes, zeta) {
                     Ok(Some(v)) => v,
                     Err(()) => return None,
                     Ok(None) => {
@@ -863,6 +888,7 @@ fn exterior_matrix_closed(n: i32, omega: &[f64], beta: f64, modes: usize) -> Opt
                 return None;
             }
             ext[a * d + b] = value;
+            ext[b * d + a] = value;
         }
     }
     Some(ext)
@@ -879,8 +905,9 @@ fn exterior_matrix(
     beta: f64,
     modes: usize,
     j_cut: Option<usize>,
+    zeta: &mut ZetaTable,
 ) -> Result<Vec<f64>, SiError> {
-    if let Some(closed) = exterior_matrix_closed(n, omega, beta, modes) {
+    if let Some(closed) = exterior_matrix_closed(n, omega, beta, modes, zeta) {
         return Ok(closed);
     }
     exterior_matrix_integral(n, omega, beta, modes, j_cut)
@@ -1128,6 +1155,7 @@ fn g_abs_upper(j: i64, omega: f64, nu: f64, curvature_guard: f64) -> Option<f64>
 /// Each factor uses [`g_abs_upper`].
 /// The closed cotangent sum is singular at a removable lag.
 /// This sum is the bound on that lag.
+/// A window whose tail is too large grows by the terms it lacks.
 fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
     let n_abs = i64::from(n.unsigned_abs());
     let reach = |w: f64| -> Option<i64> {
@@ -1145,19 +1173,23 @@ fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
         .saturating_add(8)
         .clamp(8, 200_000);
     let curvature_guard = 8.0 * EPS * (w_a.abs() + w_b.abs());
+    let term = |j: i64| -> Option<f64> {
+        let ga = g_abs_upper(j, w_a, nu, curvature_guard)?;
+        let gb = g_abs_upper(j - i64::from(n), w_b, nu, curvature_guard)?;
+        Some(ga * gb)
+    };
+    let mut partial = term(0)?;
+    let mut summed = 0i64;
     loop {
-        let mut window = 0.0;
-        let mut terms = 0.0;
-        for j in -j_cap..=j_cap {
-            let ga = g_abs_upper(j, w_a, nu, curvature_guard)?;
-            let gb = g_abs_upper(j - i64::from(n), w_b, nu, curvature_guard)?;
-            window += ga * gb;
-            terms += 1.0;
+        for j in summed + 1..=j_cap {
+            partial += term(j)? + term(-j)?;
         }
-        if !window.is_finite() {
+        summed = j_cap;
+        if !partial.is_finite() {
             return None;
         }
-        let window = window * (1.0 + 8.0 * terms * f64::EPSILON);
+        let terms = (2 * j_cap + 1) as f64;
+        let window = partial * (1.0 + 8.0 * terms * f64::EPSILON);
         let gap = (j_cap - n_abs) as f64;
         let tail = absolute_pair_tail(gap, w_a, w_b, nu)?;
         if tail <= window * 1.0e-9 + 1.0e-18 || j_cap >= 200_000 {
@@ -1231,6 +1263,9 @@ fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
 }
 
 /// Absolute second order charge of one rotated Fourier bin.
+///
+/// `j -> -j` maps the pair sum at `-lag` to the one at `lag`, and `j -> lag - j`
+/// exchanges its curvatures. One sum prices both signs and both orders.
 fn harmonic_abs_charge(
     rotated: &[Complex<f64>],
     d: usize,
@@ -1241,21 +1276,21 @@ fn harmonic_abs_charge(
 ) -> f64 {
     let mut acc = 0.0;
     for a in 0..d {
-        for b in 0..d {
+        for b in a..d {
             if !bad[a] && !bad[b] {
                 continue;
             }
-            let power = rotated[a * d + b].norm_sqr();
+            let mut power = rotated[a * d + b].norm_sqr();
+            if b != a {
+                power += rotated[b * d + a].norm_sqr();
+            }
             if power == 0.0 {
                 continue;
             }
-            let Some(forward) = absolute_pair_sum(lag, omega[a], omega[b], nu) else {
+            let Some(sum) = absolute_pair_sum(lag, omega[a], omega[b], nu) else {
                 return f64::INFINITY;
             };
-            let Some(backward) = absolute_pair_sum(-lag, omega[a], omega[b], nu) else {
-                return f64::INFINITY;
-            };
-            acc += 0.25 * power * (forward + backward);
+            acc += 0.5 * power * sum;
             if !acc.is_finite() {
                 return f64::INFINITY;
             }
@@ -1359,13 +1394,12 @@ fn soft_curvature(omega: &[f64]) -> (f64, Vec<bool>) {
     (w_pos, bad)
 }
 
+/// Last harmonic of the vertex sum, from the `suffix` of [`fourier_tail_suffix`].
 fn fourier_vertex_nmax(
-    hat: &[Complex<f64>],
+    suffix: &[FourierTail],
     nq: usize,
     beta: f64,
     eta: f64,
-    omega: &[f64],
-    rot: &[f64],
 ) -> Result<usize, SiError> {
     let n_avail = nq / 2 - 1;
     if n_avail < 1 {
@@ -1374,7 +1408,6 @@ fn fourier_vertex_nmax(
         ));
     }
     let massless_coeff = (beta / (2.0 * PI)).powi(4) / 3.0;
-    let suffix = fourier_tail_suffix(hat, nq, omega, rot, beta);
     for (n, tail) in suffix.iter().enumerate().skip(1) {
         let covered = (tail.power * massless_coeff).max(tail.bubble);
         if covered <= eta {
@@ -1400,10 +1433,16 @@ fn coupling_logdet_tail(
     // would ignore a caller that asked for a different target.
     let nmax = match nmax {
         Some(n) => n,
-        None => fourier_vertex_nmax(hat, nq, beta, eta, omega, rot)?,
+        None => {
+            let suffix = fourier_tail_suffix(hat, nq, omega, rot, beta);
+            fourier_vertex_nmax(&suffix, nq, beta, eta)?
+        }
     };
     let mut acc = 0.0;
+    let mut zeta = ZetaTable::default();
     for n in 1..=nmax {
+        // `j -> -j` maps the exterior sum at `-n` to the one at `n`.
+        let mut exterior: Option<Vec<f64>> = None;
         for sign in [1i32, -1] {
             let nn = sign * n as i32;
             let un = rotate(blk_c(hat, mod_index(nn, nq), d), rot, d);
@@ -1418,10 +1457,14 @@ fn coupling_logdet_tail(
             if !any {
                 continue;
             }
-            let ext = exterior_matrix(nn, omega, beta, modes, j_cut)?;
+            let ext = match exterior.take() {
+                Some(ext) => ext,
+                None => exterior_matrix(n as i32, omega, beta, modes, j_cut, &mut zeta)?,
+            };
             for i in 0..d * d {
                 acc += mag2[i] * ext[i];
             }
+            exterior = Some(ext);
         }
     }
     Ok(-0.5 * acc)
@@ -1873,6 +1916,7 @@ fn explicit_cutoff_charge(
     modes: usize,
     diagram: f64,
     v_nmax: usize,
+    suffix: &[FourierTail],
 ) -> f64 {
     let (norms, _, _) = vertex_shell(hat, nq, omega.len());
     let n_avail = nq / 2 - 1;
@@ -1899,7 +1943,6 @@ fn explicit_cutoff_charge(
     let mut cache = RotatedHarmonics::new(omega.len());
     cache.ensure(hat, nq, rot, 2 * n_hi.max(1));
     let matsubara_remainder = diagram_matsubara_bound_cached(&cache, omega, beta, modes, n_hi);
-    let suffix = fourier_tail_suffix(hat, nq, omega, rot, beta);
     let tail = suffix.get(modes).copied().unwrap_or(FourierTail {
         power: f64::INFINITY,
         bubble: f64::INFINITY,
@@ -2227,6 +2270,7 @@ fn select_modes(
     rot: &[f64],
     beta: f64,
     tol: f64,
+    suffix: &[FourierTail],
 ) -> Result<Cutoff, SiError> {
     let d = omega.len();
     let n_avail = nq / 2 - 1;
@@ -2240,7 +2284,6 @@ fn select_modes(
         ));
     }
     let scale = (beta / (2.0 * PI)).powi(4);
-    let suffix = fourier_tail_suffix(hat, nq, omega, rot, beta);
     let (norms, v_nmax, relative) = vertex_shell(hat, nq, d);
     let mut cache = RotatedHarmonics::new(d);
     cache.ensure(hat, nq, rot, 2 * v_nmax);
@@ -2430,10 +2473,12 @@ pub(crate) fn hill_log_ratio_with_index<const EXPECTED_INDEX: usize>(
 /// invariant under total translations. The three translations are then null
 /// vectors of every sampled Hessian, and the sums over the modes past the
 /// cutoff run in their orthogonal complement. The function refuses unequal
-/// masses within an atom. It also refuses when `||W t|| / ||W||` for one of
-/// the three translations is above the rounding level of a dot product of
+/// masses within an atom. It also refuses when `||W t|| / ||W||` over the
+/// three translations is above the rounding level of a dot product of
 /// length `d`: a pinned atom or an external field moves those channels, and
-/// dropping them would drop physical curvature. A curvature at zero would put
+/// dropping them would drop physical curvature. Samples formed from
+/// differences of forces are above that level too. The rates on an orbit
+/// settle those with the forces of the surface. A curvature at zero would put
 /// an infinite price on an omitted harmonic that couples to it. The retained
 /// section and its normalization keep all coordinates. A non-finite
 /// `log_ratio`, `raw` or `third_order` is refused.
@@ -2479,17 +2524,56 @@ pub fn hill_log_ratio_bordered_tol(
     coupling_tail: bool,
     eta: f64,
 ) -> Result<HillRatio, SiError> {
-    hill_log_ratio_tol_impl::<1>(
+    if masses.len() != d {
+        return Err(SiError::value("analytic phase mode dimensions"));
+    }
+    let orbit = HillOrbit {
+        coeff,
+        k_count,
+        masses,
+        beta,
+        n_remove,
+    };
+    let leak = translation_rounding(d);
+    hill_log_ratio_on_orbit(&orbit, w_samples, nq, modes, coupling_tail, eta, leak)
+}
+
+/// [`hill_log_ratio_bordered_tol`] that accepts `||W t|| / ||W||` up to
+/// `leak`, a level from [`translation_level`].
+///
+/// What a ratio above the rounding level can do to `ln kappa` is added to the
+/// error budget `third_order`.
+pub(crate) fn hill_log_ratio_on_orbit(
+    orbit: &HillOrbit<'_>,
+    w_samples: &[f64],
+    nq: usize,
+    modes: Option<usize>,
+    coupling_tail: bool,
+    eta: f64,
+    leak: f64,
+) -> Result<HillRatio, SiError> {
+    let d = orbit.masses.len();
+    let mut result = hill_log_ratio_tol_impl::<1>(
         w_samples,
         nq,
         d,
-        beta,
-        n_remove,
+        orbit.beta,
+        orbit.n_remove,
         modes,
         coupling_tail,
         eta,
-        Some((coeff, k_count, masses)),
-    )
+        Some((orbit, leak)),
+    )?;
+    let rounding = translation_rounding(d);
+    if orbit.n_remove > 1 && leak > rounding {
+        let (ratio, norm) = translation_leak(w_samples, nq, d, orbit.masses);
+        if ratio > rounding {
+            // `ln kappa` holds minus one half of the log-determinant.
+            let charge = 2.0 * translation_charge(ratio, norm, orbit.beta);
+            result.third_order += charge.copysign(result.third_order);
+        }
+    }
+    Ok(result)
 }
 
 /// [`hill_log_ratio_bordered`] with a rigid border: a border of the phase mode
@@ -2526,20 +2610,20 @@ pub fn hill_log_ratio_bordered_translation_tail(
     )
 }
 
-/// Refuse a Hessian that a translation moves by more than rounding.
+/// Largest `||W t|| / ||W||` that the rounding of a dot product of length `d`
+/// explains.
 ///
-/// `t` is the mass-weighted Cartesian translation, normalized. A
-/// translation-invariant surface has `W t = 0`. The computed product is then
-/// only the rounding of a dot product of length `d`, which Higham's Theorem
-/// 3.1 bounds by `gamma_d = d u / (1 - d u)` times `||W||`. A larger ratio
-/// means the translation is a physical direction, and stripping it from the
-/// tail would drop that curvature.
-fn refuse_translation_leak(
-    w_samples: &[f64],
-    nq: usize,
-    d: usize,
-    masses: &[f64],
-) -> Result<(), SiError> {
+/// `t` is a mass-weighted Cartesian translation, normalized. A translation
+/// invariant surface has `W t = 0`, and Higham's Theorem 3.1 bounds what is
+/// left of the computed product by `gamma_d = d u / (1 - d u)` times `||W||`.
+fn translation_rounding(d: usize) -> f64 {
+    let width = d as f64;
+    width * f64::EPSILON / (1.0 - width * f64::EPSILON)
+}
+
+/// `||W t|| / ||W||` over the three translations and all samples, and the
+/// root mean square of `||W||` over the samples.
+fn translation_leak(w_samples: &[f64], nq: usize, d: usize, masses: &[f64]) -> (f64, f64) {
     let atoms = d / 3;
     let total: f64 = masses.iter().step_by(3).sum();
     let mut w2 = 0.0;
@@ -2565,14 +2649,178 @@ fn refuse_translation_leak(
     } else {
         0.0
     };
-    let width = d as f64;
-    let gamma = width * f64::EPSILON / (1.0 - width * f64::EPSILON);
-    if !(ratio.is_finite() && ratio <= gamma) {
+    (ratio, (w2 / nq as f64).sqrt())
+}
+
+/// Bound on the change of `ln kappa` from curvatures on the three translations
+/// that give `||W t|| / ||W|| = ratio`.
+///
+/// The modes of a free coordinate with the small curvature `lambda` change
+/// `ln kappa` by `sum_{k >= 1} lambda / (2 pi k / beta)^2 = lambda beta^2 / 24`.
+/// The three curvatures add up to at most `sqrt(3)` times their norm.
+fn translation_charge(ratio: f64, norm: f64, beta: f64) -> f64 {
+    3.0_f64.sqrt() * ratio * norm * beta * beta / 24.0
+}
+
+/// Refuse a Hessian that a translation moves by more than `level`.
+///
+/// A larger ratio means the translation is a physical direction, and
+/// stripping it from the tail would drop that curvature.
+fn refuse_translation_leak(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    masses: &[f64],
+    level: f64,
+) -> Result<(), SiError> {
+    let (ratio, _) = translation_leak(w_samples, nq, d, masses);
+    if !(ratio.is_finite() && ratio <= level) {
         return Err(SiError::runtime(format!(
-            "the Hessian is not translation invariant: ||W t||/||W|| is {ratio:.6e}, above the rounding level {gamma:.6e}"
+            "the Hessian is not translation invariant: ||W t||/||W|| is {ratio:.6e}, above the level {level:.6e}"
         )));
     }
     Ok(())
+}
+
+/// Displacement in bohr of the whole molecule in
+/// [`refuse_forces_of_a_translation`]. It is short against the length over
+/// which an external field changes and long against the rounding of a
+/// coordinate.
+const TRANSLATION_SHIFT: f64 = 0.0625;
+
+/// Half-period points of the orbit where the forces are compared.
+const TRANSLATION_POINTS: usize = 9;
+
+/// Refuse a surface whose forces change when the whole molecule is displaced.
+///
+/// The forces are compared at both ends of a displacement along each axis. The
+/// odd part of the change is the curvature along the translation. The even
+/// part is zero for a molecule on its own, so its measured size is the error
+/// of the forces. `norm` is the size of the mass-weighted Hessian.
+fn refuse_forces_of_a_translation<P: crate::pes::Pes>(
+    pes: &mut P,
+    orbit: &HillOrbit<'_>,
+    norm: f64,
+    counter: &mut crate::counter::CallCounter,
+) -> Result<(), SiError> {
+    let HillOrbit {
+        coeff,
+        k_count,
+        masses,
+        beta,
+        ..
+    } = *orbit;
+    let d = masses.len();
+    let tau: Vec<f64> = (0..TRANSLATION_POINTS)
+        .map(|j| 0.5 * beta * j as f64 / (TRANSLATION_POINTS - 1) as f64)
+        .collect();
+    let path = crate::spectral::cosine_path(coeff, k_count, d, beta, &tau);
+    let mut moved = Vec::with_capacity(7 * path.len());
+    for x in path.chunks_exact(d) {
+        moved.extend_from_slice(x);
+        for axis in 0..3 {
+            for shift in [TRANSLATION_SHIFT, -TRANSLATION_SHIFT] {
+                moved.extend(x.iter().enumerate().map(|(i, value)| {
+                    if i % 3 == axis {
+                        value + shift
+                    } else {
+                        *value
+                    }
+                }));
+            }
+        }
+    }
+    let geometries = 7 * TRANSLATION_POINTS;
+    let gradient = pes
+        .try_evaluate(&moved, geometries, d, 1)?
+        .gradient
+        .filter(|g| g.len() == moved.len() && g.iter().all(|value| value.is_finite()))
+        .ok_or_else(|| {
+            SiError::runtime("the translation check needs the forces of the displaced molecule")
+        })?;
+    counter.add(geometries, 1);
+    let total: f64 = masses.iter().step_by(3).sum();
+    let mut odd2 = 0.0;
+    let mut even2 = 0.0;
+    let mut place2 = 0.0;
+    for (g, x) in gradient.chunks_exact(7 * d).zip(path.chunks_exact(d)) {
+        for axis in 0..3 {
+            for i in 0..d {
+                let plus = g[(1 + 2 * axis) * d + i];
+                let minus = g[(2 + 2 * axis) * d + i];
+                let odd = 0.5 * (plus - minus);
+                let even = 0.5 * (plus + minus) - g[i];
+                odd2 += odd * odd / masses[i];
+                even2 += even * even / masses[i];
+            }
+        }
+        for (value, mass) in x.iter().zip(masses) {
+            place2 += mass * (value.abs() + TRANSLATION_SHIFT).powi(2);
+        }
+    }
+    let scale = norm * TRANSLATION_SHIFT * (total * TRANSLATION_POINTS as f64).sqrt();
+    let felt = odd2.sqrt() / scale;
+    // A displaced coordinate is rounded once, along each of the three axes,
+    // and `||W||` carries that to the forces.
+    let place = rgsafemath_core::unit_roundoff() * norm * (3.0 * place2).sqrt();
+    let resolved = (even2.sqrt() + place) / scale;
+    if !(felt.is_finite() && felt <= resolved) {
+        return Err(SiError::runtime(format!(
+            "the Hessian is not translation invariant: the forces change along a translation by {felt:.6e} of the curvature, above their own error {resolved:.6e}"
+        )));
+    }
+    Ok(())
+}
+
+/// The `||W t|| / ||W||` that the samples `w_samples` of the surface `pes` may
+/// show, for [`hill_log_ratio_on_orbit`].
+///
+/// A ratio within [`translation_rounding`] needs no more than that. Products
+/// formed from differences of the forces exceed it on every surface, because
+/// the error of a difference is far above the rounding of a sum. The samples
+/// alone cannot tell that error from a surface that feels the translation, so
+/// a larger ratio is settled by [`refuse_forces_of_a_translation`]. That
+/// verdict belongs to the orbit, and `forces_checked` keeps it for the next
+/// grid. The level depends on the samples, so each grid needs its own.
+///
+/// When the forces do not change, all of `W t` is the error of the products.
+/// It is accepted while [`translation_charge`] stays within `eta`.
+pub(crate) fn translation_level<P: crate::pes::Pes>(
+    pes: &mut P,
+    orbit: &HillOrbit<'_>,
+    w_samples: &[f64],
+    nq: usize,
+    eta: f64,
+    counter: &mut crate::counter::CallCounter,
+    forces_checked: &mut bool,
+) -> Result<f64, SiError> {
+    let HillOrbit {
+        masses,
+        beta,
+        n_remove,
+        ..
+    } = *orbit;
+    let d = masses.len();
+    let rounding = translation_rounding(d);
+    if n_remove <= 1 || d < 6 || d % 3 != 0 || nq == 0 || w_samples.len() != nq * d * d {
+        return Ok(rounding);
+    }
+    let (ratio, norm) = translation_leak(w_samples, nq, d, masses);
+    // The refusal of a ratio that is not finite belongs to the determinant.
+    if !ratio.is_finite() || ratio <= rounding {
+        return Ok(rounding);
+    }
+    if !*forces_checked {
+        refuse_forces_of_a_translation(pes, orbit, norm, counter)?;
+        *forces_checked = true;
+    }
+    let harmless = eta / translation_charge(1.0, norm, beta);
+    if !(harmless.is_finite() && ratio <= harmless) {
+        return Err(SiError::runtime(format!(
+            "the Hessian products are not accurate enough: ||W t||/||W|| is {ratio:.6e} where the forces do not change, and the tolerance allows {harmless:.6e}"
+        )));
+    }
+    Ok(harmless)
 }
 
 /// Householder on atom indices, tensored with the three Cartesian axes.
@@ -2914,17 +3162,15 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     modes: Option<usize>,
     coupling_tail: bool,
     eta: f64,
-    phase: Option<(&[f64], usize, &[f64])>,
+    border: Option<(&HillOrbit<'_>, f64)>,
 ) -> Result<HillRatio, SiError> {
+    let phase = border.map(|(orbit, _)| (orbit.coeff, orbit.k_count, orbit.masses));
     let hat = fft_axis0(w_samples, nq, d)?;
-    if phase.is_some_and(|(_, _, masses)| masses.len() != d) {
-        return Err(SiError::value("analytic phase mode dimensions"));
-    }
-    let reduced_hat = match phase {
-        Some((_, _, masses)) if n_remove > 1 => {
+    let reduced_hat = match border {
+        Some((orbit, leak)) if n_remove > 1 => {
             let _ = hill_border_motion(d, n_remove)?;
-            let reduced = translation_free_harmonics(&hat, masses, d, nq)?;
-            refuse_translation_leak(w_samples, nq, d, masses)?;
+            let reduced = translation_free_harmonics(&hat, orbit.masses, d, nq)?;
+            refuse_translation_leak(w_samples, nq, d, orbit.masses, leak)?;
             Some(reduced)
         }
         _ => None,
@@ -2934,8 +3180,15 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     let mean: Vec<f64> = blk_c(tail_hat, 0, dt).iter().map(|z| z.re).collect();
     let mean = sym_real(&mean, dt);
     let (omega, rot) = linalg::eigh(&mean, dt)?;
+    let suffix = if modes.is_none() || coupling_tail {
+        fourier_tail_suffix(tail_hat, nq, &omega, &rot, beta)
+    } else {
+        Vec::new()
+    };
     let selection = if modes.is_none() {
-        Some(select_modes(tail_hat, nq, &omega, &rot, beta, eta)?)
+        Some(select_modes(
+            tail_hat, nq, &omega, &rot, beta, eta, &suffix,
+        )?)
     } else {
         None
     };
@@ -2964,7 +3217,7 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
             &rot,
             beta,
             modes,
-            None,
+            Some(fourier_vertex_nmax(&suffix, nq, beta, eta)?),
             Some(j_cut),
             eta,
         )?;
@@ -2987,9 +3240,10 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
             let (_, v_nmax, _) = vertex_shell(tail_hat, nq, dt);
             let diagram = third_order(tail_hat, nq, &omega, &rot, beta, modes, v_nmax);
             coupling += diagram;
-            third =
-                explicit_cutoff_charge(tail_hat, nq, &omega, &rot, beta, modes, diagram, v_nmax)
-                    .copysign(diagram);
+            third = explicit_cutoff_charge(
+                tail_hat, nq, &omega, &rot, beta, modes, diagram, v_nmax, &suffix,
+            )
+            .copysign(diagram);
         }
     }
     // Callers charge the magnitude, so the error of the section adds to it.
@@ -3068,7 +3322,11 @@ pub fn hill_low_rank_audit(
     let (mean_eigenvalues, rot) = linalg::eigh(&mean, d)?;
     let modes = match explicit_modes {
         Some(modes) => modes,
-        None => select_modes(&hat, nq, &mean_eigenvalues, &rot, beta, logdet_tolerance())?.modes,
+        None => {
+            let suffix = fourier_tail_suffix(&hat, nq, &mean_eigenvalues, &rot, beta);
+            let tol = logdet_tolerance();
+            select_modes(&hat, nq, &mean_eigenvalues, &rot, beta, tol, &suffix)?.modes
+        }
     };
     if modes < 2 || 4 * modes >= nq {
         return Err(SiError::coarse(
@@ -3174,7 +3432,8 @@ pub fn hill_matrix_audit(
             (m, t)
         }
         None => {
-            let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance())?;
+            let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+            let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance(), &suffix)?;
             (sel.modes, sel.third_order)
         }
     };
@@ -4186,7 +4445,8 @@ mod exterior_pair {
     }
 
     fn assert_closed(n: i32, omega: &[f64], beta: f64, modes: usize, j_max: i32) {
-        let closed = exterior_matrix_closed(n, omega, beta, modes).expect("closed pair sum");
+        let closed = exterior_matrix_closed(n, omega, beta, modes, &mut ZetaTable::default())
+            .expect("closed pair sum");
         let direct = direct_exterior(n, omega, beta, modes, j_max);
         let nu = (2.0 * PI / beta).powi(2);
         let scale = 1.0 / (nu * nu);
@@ -4230,8 +4490,11 @@ mod exterior_pair {
         let omega = [-nu * 9.0];
         let modes = 4usize;
         let n = 1i32;
-        assert!(exterior_matrix_closed(n, &omega, beta, modes).is_none());
-        let kept = exterior_matrix(n, &omega, beta, modes, Some(64)).expect("exterior");
+        assert!(
+            exterior_matrix_closed(n, &omega, beta, modes, &mut ZetaTable::default()).is_none()
+        );
+        let kept = exterior_matrix(n, &omega, beta, modes, Some(64), &mut ZetaTable::default())
+            .expect("exterior");
         let integral =
             exterior_matrix_integral(n, &omega, beta, modes, Some(64)).expect("integral");
         assert_eq!(kept, integral);
@@ -4247,7 +4510,8 @@ mod exterior_pair {
             g_scalar(3, omega, nu).is_none(),
             "a pole was replaced by a finite Green function"
         );
-        let err = exterior_matrix(1, &[omega], beta, 1, Some(64)).expect_err("pole");
+        let err = exterior_matrix(1, &[omega], beta, 1, Some(64), &mut ZetaTable::default())
+            .expect_err("pole");
         assert!(
             err.to_string().contains("pole"),
             "a pole was replaced by a finite Green function: {err}"
@@ -4297,8 +4561,18 @@ mod exterior_pair {
         let omega = [-nu * (pole as f64).powi(2)];
         let j_cut = pole.unsigned_abs() as usize + modes;
         assert!(pole.unsigned_abs() as usize > modes);
-        assert!(exterior_matrix_closed(n, &omega, beta, modes).is_none());
-        let err = exterior_matrix(n, &omega, beta, modes, Some(j_cut)).expect_err("pole");
+        assert!(
+            exterior_matrix_closed(n, &omega, beta, modes, &mut ZetaTable::default()).is_none()
+        );
+        let err = exterior_matrix(
+            n,
+            &omega,
+            beta,
+            modes,
+            Some(j_cut),
+            &mut ZetaTable::default(),
+        )
+        .expect_err("pole");
         assert!(err.to_string().contains("pole"), "{err}");
     }
 
@@ -4309,7 +4583,8 @@ mod exterior_pair {
         let modes = 4usize;
         let n = 2i32;
         let j_cut = 32usize;
-        let closed = exterior_matrix_closed(n, &omega, beta, modes).expect("closed");
+        let closed = exterior_matrix_closed(n, &omega, beta, modes, &mut ZetaTable::default())
+            .expect("closed");
         let integral =
             exterior_matrix_integral(n, &omega, beta, modes, Some(j_cut)).expect("integral");
         let mut worst = 0.0_f64;
@@ -4690,7 +4965,9 @@ mod accepted_tail_charge {
         let hat = fft_axis0(&samples, nq, 1).expect("fft");
         let omega = [hat[0].re];
         let rot = [1.0];
-        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance()).expect("cutoff");
+        let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance(), &suffix)
+            .expect("cutoff");
         let diagram = sel.third_order.abs();
         let tails = sel.bound + sel.vertex_remainder + sel.matsubara_remainder;
         let budget = diagram + tails;
@@ -4804,7 +5081,9 @@ mod accepted_diagram_charge {
         let hat = fft_axis0(&samples, nq, 1).expect("fft");
         let omega = [hat[0].re];
         let rot = [1.0];
-        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance()).expect("cutoff");
+        let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance(), &suffix)
+            .expect("cutoff");
         let extended = third_order(&hat, nq, &omega, &rot, beta, sel.modes, nq / 2 - 2);
         let raw_move = 0.5 * (extended - sel.third_order).abs();
         let abs_sum =
@@ -4850,7 +5129,9 @@ mod accepted_diagram_charge {
         let hat = fft_axis0(&samples, nq, 1).expect("fft");
         let omega = [hat[0].re];
         let rot = [1.0];
-        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance()).expect("cutoff");
+        let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance(), &suffix)
+            .expect("cutoff");
         let diagram = sel.third_order;
         let vertex = sel.vertex_remainder;
         let matsubara = sel.matsubara_remainder;
@@ -5141,6 +5422,59 @@ mod near_pole_shell {
         }
     }
 
+    /// The window grows in place. It has to give the sum that a window of the
+    /// final size gives in one pass, for either sign of the lag and either
+    /// order of the curvatures.
+    #[test]
+    fn a_grown_window_is_the_pair_sum_of_its_final_size() {
+        // The negative mean curvature of H + CH4 at 300 K, in units of `nu`.
+        let nu = (2.0 * PI / 1052.58_f64).powi(2);
+        let soft = -0.5069 * nu;
+        for partner in [soft, 0.0015 * nu, 0.63 * nu, 5.8814 * nu] {
+            for lag in [2i32, 17, 63] {
+                let got = absolute_pair_direct(lag, soft, partner, nu).expect("pair sum");
+                let term = |j: i64| {
+                    let (a, b) = (j as f64, (j - i64::from(lag)) as f64);
+                    1.0 / ((nu * a * a + soft) * (nu * b * b + partner)).abs()
+                };
+                let partial: f64 = (-20_000..=20_000).map(term).sum();
+                assert!(
+                    got >= partial * (1.0 - 1.0e-12) && got <= partial * (1.0 + 2.0e-9),
+                    "lag {lag} partner {partner:e}: {got:.16e} against {partial:.16e}"
+                );
+                for mirrored in [
+                    absolute_pair_direct(-lag, soft, partner, nu),
+                    absolute_pair_direct(lag, partner, soft, nu),
+                ] {
+                    let mirrored = mirrored.expect("mirrored pair sum");
+                    assert!(
+                        (mirrored - got).abs() <= 1.0e-12 * got,
+                        "lag {lag} partner {partner:e}: {mirrored:.16e} against {got:.16e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One pair sum prices both orders of an off diagonal harmonic. The two
+    /// orders carry different powers when the bin is not Hermitian.
+    #[test]
+    fn a_bin_charges_the_power_of_both_orders() {
+        let nu = (2.0 * PI).powi(2);
+        let omega = [-0.5069 * nu, 0.63 * nu];
+        let bin = [0.0, 3.0, 2.0, 0.0].map(|re| Complex::new(re, 0.0));
+        let got = harmonic_abs_charge(&bin, 2, &omega, &[true, false], 5, nu);
+        let sum = |lag, a: usize, b: usize| {
+            absolute_pair_sum(lag, omega[a], omega[b], nu).expect("pair sum")
+        };
+        let want =
+            0.25 * (9.0 * (sum(5, 0, 1) + sum(-5, 0, 1)) + 4.0 * (sum(5, 1, 0) + sum(-5, 1, 0)));
+        assert!(
+            (got - want).abs() <= 1.0e-12 * want,
+            "charge {got:.16e} against {want:.16e}"
+        );
+    }
+
     /// Lag 17 on `w = -1.1409262687706278e4` mixed with `-0.5`.
     /// The partial through `|j| <= 4000` is `4.2572643906374566e7`.
     #[test]
@@ -5298,8 +5632,8 @@ fn fourier_vertex_soft_positive_survives_large_stiff_bin() {
     for n in [17, nq - 17] {
         hat[n * d * d + 3].re = 2.0_f64.powi(-28);
     }
-    let n = fourier_vertex_nmax(&hat, nq, beta, LN_KAPPA_TARGET, &omega, &rot)
-        .expect("valid Fourier inputs");
+    let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+    let n = fourier_vertex_nmax(&suffix, nq, beta, LN_KAPPA_TARGET).expect("valid Fourier inputs");
     let omitted =
         coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 2, None, None, LN_KAPPA_TARGET)
             .expect("valid auto coupling");
@@ -5337,8 +5671,8 @@ fn fourier_vertex_does_not_price_lag_17_as_lag_2() {
     let power = 2.0_f64.powi(-62);
     assert!(omitted_bubble_bound(power, 2, beta, omega[1]) > LN_KAPPA_TARGET);
     assert!(omitted_bubble_bound(power, 17, beta, omega[1]) < LN_KAPPA_TARGET);
-    let n = fourier_vertex_nmax(&hat, nq, beta, LN_KAPPA_TARGET, &omega, &rot)
-        .expect("valid Fourier inputs");
+    let suffix = fourier_tail_suffix(&hat, nq, &omega, &rot, beta);
+    let n = fourier_vertex_nmax(&suffix, nq, beta, LN_KAPPA_TARGET).expect("valid Fourier inputs");
     let short = coupling_logdet_tail(
         &hat,
         nq,
@@ -5402,7 +5736,8 @@ mod coalescing_and_translation_tail_tests {
         let beta = 2.0 * PI; // nu = 1
         let omega = [-0.0625_f64, -0.5624999999999999_f64];
         // At M = 131072, exact exterior is ~2.9597149e-16 (not ~8.66e-15 from full - interior).
-        let ext = exterior_matrix_closed(1, &omega, beta, 131_072).expect("exterior");
+        let ext = exterior_matrix_closed(1, &omega, beta, 131_072, &mut ZetaTable::default())
+            .expect("exterior");
         let got = ext[1]; // (a=0, b=1)
         let j = 131_073.0_f64;
         // Leading term 2 * zeta(4, J) ≈ 2 / (3 * J^3) = 2.9597e-16.
@@ -5413,7 +5748,8 @@ mod coalescing_and_translation_tail_tests {
             "M=131072 exterior {got:.16e} drifted from leading {leading:.16e}"
         );
         // Direct verification at M = 8 against long sum.
-        let ext8 = exterior_matrix_closed(1, &omega, beta, 8).expect("M=8 exterior");
+        let ext8 = exterior_matrix_closed(1, &omega, beta, 8, &mut ZetaTable::default())
+            .expect("M=8 exterior");
         let mut direct = 0.0;
         for jj in 9..=100_000 {
             let jf = jj as f64;
@@ -5426,6 +5762,31 @@ mod coalescing_and_translation_tail_tests {
             "M=8 exterior {got:.16e} vs direct {direct:.16e} rel {rel8:.3e}",
             got = ext8[1]
         );
+    }
+
+    /// A pair that needs fewer terms than an earlier one at the same start
+    /// takes a prefix of the table, not all of it.
+    #[test]
+    fn a_shared_zeta_table_gives_the_sums_of_a_fresh_one() {
+        let beta = 2.0 * PI;
+        let omega = [-0.5069, 0.0015, 0.63, 5.8814, 54.0];
+        let mut shared = ZetaTable::default();
+        for n in (1..=17).rev() {
+            let fresh = exterior_matrix_closed(n, &omega, beta, 8, &mut ZetaTable::default());
+            let fresh = fresh.expect("exterior");
+            let reused = exterior_matrix_closed(n, &omega, beta, 8, &mut shared).expect("exterior");
+            assert_eq!(reused, fresh, "lag {n}");
+            let mirrored =
+                exterior_matrix_closed(-n, &omega, beta, 8, &mut shared).expect("exterior");
+            for (left, right) in mirrored.iter().zip(&fresh) {
+                assert!(
+                    (left - right).abs() <= 1.0e-12 * right.abs(),
+                    "lag {n}: {left:.16e} against {right:.16e}"
+                );
+            }
+        }
+        assert_eq!(shared.first(9, 40).len(), 40);
+        assert_eq!(shared.first(9, 3).len(), 3);
     }
 
     #[test]
@@ -5949,5 +6310,241 @@ mod coalescing_and_translation_tail_tests {
             &w_base, &w_huge, nq, d, beta, &coeff, k_count, &masses, 7, 8
         )
         .is_err());
+    }
+
+    /// Three atoms joined by springs. `field` couples the first atom to a
+    /// fixed point. With a `step`, products are differences of the forces.
+    struct Springs {
+        field: f64,
+        step: Option<f64>,
+    }
+
+    impl Springs {
+        const PAIRS: [(usize, usize, f64, f64); 3] =
+            [(0, 1, 1.4, 1.3), (0, 2, 2.1, 1.2), (1, 2, 0.8, 2.3)];
+
+        fn forces(&self, x: &[f64]) -> (f64, Vec<f64>) {
+            let mut energy = 0.5 * self.field * x[0] * x[0];
+            let mut gradient = vec![0.0; 9];
+            gradient[0] = self.field * x[0];
+            for (a, b, stiffness, length) in Self::PAIRS {
+                let r: Vec<f64> = (0..3).map(|c| x[3 * a + c] - x[3 * b + c]).collect();
+                let distance = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let stretch = distance - length;
+                energy += 0.5 * stiffness * stretch * stretch;
+                for c in 0..3 {
+                    let pull = stiffness * stretch * r[c] / distance;
+                    gradient[3 * a + c] += pull;
+                    gradient[3 * b + c] -= pull;
+                }
+            }
+            (energy, gradient)
+        }
+    }
+
+    impl crate::pes::Pes for Springs {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            _n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            let rows: Vec<_> = xs.chunks_exact(n_dof).map(|x| self.forces(x)).collect();
+            crate::pes::PesDeriv {
+                energy: rows.iter().map(|row| row.0).collect(),
+                gradient: (deriv >= 1).then(|| rows.iter().flat_map(|row| row.1.clone()).collect()),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            if let Some(step) = self.step {
+                let at = |sign: f64| {
+                    let point: Vec<f64> =
+                        x.iter().zip(v).map(|(a, b)| a + sign * step * b).collect();
+                    self.forces(&point).1
+                };
+                let (plus, minus) = (at(1.0), at(-1.0));
+                return Ok(plus
+                    .iter()
+                    .zip(&minus)
+                    .map(|(p, m)| (p - m) / (2.0 * step))
+                    .collect());
+            }
+            let mut out = vec![0.0; 9];
+            out[0] = self.field * v[0];
+            for (a, b, stiffness, length) in Self::PAIRS {
+                let r: Vec<f64> = (0..3).map(|c| x[3 * a + c] - x[3 * b + c]).collect();
+                let u: Vec<f64> = (0..3).map(|c| v[3 * a + c] - v[3 * b + c]).collect();
+                let distance = r.iter().map(|w| w * w).sum::<f64>().sqrt();
+                let along = r.iter().zip(&u).map(|(p, q)| p * q).sum::<f64>() / distance;
+                let bend = 1.0 - length / distance;
+                for c in 0..3 {
+                    let unit = r[c] / distance;
+                    let pull = stiffness * (along * unit + bend * (u[c] - along * unit));
+                    out[3 * a + c] += pull;
+                    out[3 * b + c] -= pull;
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// The level for `pes` on the fixture orbit, the measured ratio, and the
+    /// gradients that the check spent.
+    fn level_on_springs(mut pes: Springs) -> (Result<f64, SiError>, f64, u64) {
+        let nq = 32;
+        let (_, coeff, masses, k_count, beta) = triatomic_orbit_fixture(nq, 0.0);
+        let mut counter = crate::counter::CallCounter::default();
+        let (w, _) = crate::spectral::fluctuation_samples(
+            &coeff,
+            k_count,
+            beta,
+            &masses,
+            &mut pes,
+            &mut counter,
+            nq,
+        )
+        .expect("samples");
+        let orbit = HillOrbit {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            beta,
+            n_remove: 7,
+        };
+        let spent = counter.gradient;
+        let level = translation_level(&mut pes, &orbit, &w, nq, 1.0e-7, &mut counter, &mut false);
+        let (ratio, _) = translation_leak(&w, nq, 9, &masses);
+        (level, ratio, counter.gradient - spent)
+    }
+
+    #[test]
+    fn exact_products_keep_the_rounding_level_and_spend_no_forces() {
+        let (level, ratio, spent) = level_on_springs(Springs {
+            field: 0.0,
+            step: None,
+        });
+        assert_eq!(level.expect("exact products"), translation_rounding(9));
+        assert!(ratio <= translation_rounding(9), "{ratio:e}");
+        assert_eq!(spent, 0);
+    }
+
+    #[test]
+    fn differenced_products_of_a_free_molecule_are_accepted() {
+        for step in [1.0e-3, 1.0e-4, 1.0e-5] {
+            let (level, ratio, spent) = level_on_springs(Springs {
+                field: 0.0,
+                step: Some(step),
+            });
+            assert!(ratio > translation_rounding(9), "{step:e}: {ratio:e}");
+            assert!(
+                ratio <= level.expect("free molecule"),
+                "{step:e}: {ratio:e}"
+            );
+            assert_eq!(spent, 7 * TRANSLATION_POINTS as u64);
+        }
+    }
+
+    #[test]
+    fn each_grid_gets_its_own_level_and_the_forces_are_compared_once() {
+        let nq = 32;
+        let (_, coeff, masses, k_count, beta) = triatomic_orbit_fixture(nq, 0.0);
+        let orbit = HillOrbit {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            beta,
+            n_remove: 7,
+        };
+        let mut pes = Springs {
+            field: 0.0,
+            step: None,
+        };
+        let mut counter = crate::counter::CallCounter::default();
+        let mut samples = |pes: &mut Springs| {
+            let unused = &mut crate::counter::CallCounter::default();
+            crate::spectral::fluctuation_samples(&coeff, k_count, beta, &masses, pes, unused, nq)
+                .expect("samples")
+                .0
+        };
+        let exact = samples(&mut pes);
+        pes.step = Some(1.0e-4);
+        let differenced = samples(&mut pes);
+        let stiffer: Vec<f64> = differenced.iter().map(|value| 2.0 * value).collect();
+        let mut checked = false;
+        let mut level = |w: &[f64]| {
+            let level =
+                translation_level(&mut pes, &orbit, w, nq, 1.0e-7, &mut counter, &mut checked)
+                    .expect("free molecule");
+            (level, counter.gradient)
+        };
+        assert_eq!(level(&exact), (translation_rounding(9), 0));
+        let probe = 7 * TRANSLATION_POINTS as u64;
+        let (first, spent) = level(&differenced);
+        assert_eq!(spent, probe);
+        let (second, spent) = level(&stiffer);
+        assert_eq!(spent, probe);
+        assert!((2.0 * second - first).abs() <= 1.0e-12 * first);
+    }
+
+    #[test]
+    fn a_field_is_refused_however_the_products_are_formed() {
+        for field in [1.0, 1.0e-4, 1.0e-8, 1.0e-12] {
+            for step in [None, Some(1.0e-4)] {
+                let (level, ratio, _) = level_on_springs(Springs { field, step });
+                let refusal = level.expect_err("the forces feel the translation");
+                assert!(
+                    refusal.to_string().contains("not translation invariant"),
+                    "field {field:e} step {step:?} ratio {ratio:e}: {refusal}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn products_too_inaccurate_for_the_tolerance_are_refused() {
+        let (level, ratio, _) = level_on_springs(Springs {
+            field: 0.0,
+            step: Some(1.0e-12),
+        });
+        let refusal = level.expect_err("the difference is mostly rounding");
+        assert!(
+            refusal.to_string().contains("not accurate enough"),
+            "ratio {ratio:e}: {refusal}"
+        );
+    }
+
+    #[test]
+    fn the_error_of_differenced_products_enters_the_error_budget() {
+        let nq = 64;
+        let (clean, coeff, masses, k_count, beta) = triatomic_orbit_fixture(nq, 0.0);
+        let (noisy, _, _, _, _) = triatomic_orbit_fixture(nq, 1.0e-8);
+        let orbit = HillOrbit {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            beta,
+            n_remove: 7,
+        };
+        let solve = |w: &[f64], leak: f64| {
+            hill_log_ratio_on_orbit(&orbit, w, nq, Some(8), true, 1.0e-7, leak)
+        };
+        let exact = solve(&clean, translation_rounding(9)).expect("clean");
+        assert!(solve(&noisy, translation_rounding(9)).is_err());
+        let charged = solve(&noisy, 1.0e-6).expect("within the level");
+        let (ratio, norm) = translation_leak(&noisy, nq, 9, &masses);
+        let charge = 2.0 * translation_charge(ratio, norm, beta);
+        let growth = charged.third_order.abs() - exact.third_order.abs();
+        assert!(
+            (growth - charge).abs() <= 1.0e-3 * charge,
+            "{growth:e} against {charge:e}"
+        );
+        assert!(
+            2.0 * (charged.raw - exact.raw).abs() <= charge,
+            "ln kappa moved by {:e}, charged {charge:e}",
+            charged.raw - exact.raw
+        );
     }
 }

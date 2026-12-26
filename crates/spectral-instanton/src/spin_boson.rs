@@ -179,6 +179,16 @@ impl Correlation<'_> {
     }
 }
 
+/// Logarithm of the partition function of harmonic vibrations, with energies from the lowest
+/// level.
+pub(crate) fn log_vibrational_partition(omega: &[f64], beta: f64) -> f64 {
+    let terms: Vec<f64> = omega
+        .iter()
+        .map(|omega| -ln_certified(-expm1_certified(-beta * omega)))
+        .collect();
+    exact_sum_f64(&terms)
+}
+
 impl SpinBoson {
     /// Bath with the Debye spectral density
     /// `J(w) = (lambda / 2) w w_c / (w^2 + w_c^2)` in the discretization
@@ -219,9 +229,19 @@ impl SpinBoson {
         self.omega.len()
     }
 
+    /// Angular frequencies of the modes.
+    pub(crate) fn frequencies(&self) -> &[f64] {
+        &self.omega
+    }
+
     pub fn reorganization_energy(&self) -> f64 {
         let terms = self.omega.iter().zip(&self.huang_rhys);
         terms.map(|(omega, factor)| omega * factor).sum()
+    }
+
+    /// Lowest level of the product above that of the reactant. Both have the same vibrations.
+    pub(crate) fn product_level(&self) -> f64 {
+        -self.driving_force
     }
 
     pub fn zero_point_energy(&self) -> f64 {
@@ -231,11 +251,7 @@ impl SpinBoson {
     /// Logarithm of the partition function of the reactant, with energies from its lowest
     /// level.
     pub fn log_reactant_partition(&self, beta: f64) -> f64 {
-        let modes = self.omega.iter();
-        let terms: Vec<f64> = modes
-            .map(|omega| -ln_certified(-expm1_certified(-beta * omega)))
-            .collect();
-        exact_sum_f64(&terms)
+        log_vibrational_partition(&self.omega, beta)
     }
 
     /// Fraction of `beta` that the classical crossing point gives to the product.

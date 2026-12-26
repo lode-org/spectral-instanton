@@ -682,33 +682,88 @@ pub fn gram_matrices(k_count: usize, grid: &ChirpGrid) -> Result<(Vec<f64>, Vec<
         .ok_or_else(|| SiError::value("the Gram dimension overflowed"))?;
     let mut kin = vec![0.0; n];
     let mut pot = vec![0.0; n];
-    for t in 0..grid.nodes() {
-        let w = 2.0 * grid.weights[t];
-        let p = grid.phi[t];
-        let measure = grid.map.amplitude.measure(p);
-        for k in 0..k_count {
-            let (sk, ck) = if grid.map.amplitude.mode() == AmplitudeMode::None {
-                (k as f64 * (k as f64 * p).sin(), (k as f64 * p).cos())
-            } else {
-                (-basis_value(grid, k, p, 1), basis_value(grid, k, p, 0))
-            };
-            for l in 0..k_count {
-                let (sl, cl) = if grid.map.amplitude.mode() == AmplitudeMode::None {
-                    (l as f64 * (l as f64 * p).sin(), (l as f64 * p).cos())
+    let plain = grid.map.amplitude.mode() == AmplitudeMode::None;
+    sum_gram_nodes(
+        &mut kin,
+        &mut pot,
+        k_count,
+        grid.nodes(),
+        |t, slopes, values| {
+            let p = grid.phi[t];
+            for k in 0..k_count {
+                (slopes[k], values[k]) = if plain {
+                    (k as f64 * (k as f64 * p).sin(), (k as f64 * p).cos())
                 } else {
-                    (-basis_value(grid, l, p, 1), basis_value(grid, l, p, 0))
+                    (-basis_value(grid, k, p, 1), basis_value(grid, k, p, 0))
                 };
-                if grid.map.amplitude.mode() == AmplitudeMode::None {
-                    kin[k * k_count + l] += w * sk * sl * grid.rate[t];
-                    pot[k * k_count + l] += w * ck * cl / grid.rate[t];
-                } else {
-                    kin[k * k_count + l] += w * measure * sk * sl * grid.rate[t];
-                    pot[k * k_count + l] += w * measure * ck * cl / grid.rate[t];
+            }
+            let mut weight = 2.0 * grid.weights[t];
+            if !plain {
+                weight *= grid.map.amplitude.measure(p);
+            }
+            Ok((weight, grid.rate[t]))
+        },
+    )?;
+    Ok((kin, pot))
+}
+
+/// Nodes whose terms [`sum_gram_nodes`] adds to one row before the next row.
+const GRAM_NODE_BLOCK: usize = 16;
+
+/// Add the terms of `nodes` nodes to the `k_count` by `k_count` Gram matrices
+/// `kin` and `pot`.
+///
+/// `node(t, slopes, values)` writes the slopes and the values of the basis at
+/// node `t` and returns the weight and the phase rate there. It is called once
+/// per node, because at several hundred functions the evaluations would
+/// otherwise cost more than the rest of the orbit search. A row takes the
+/// terms of [`GRAM_NODE_BLOCK`] nodes at a time, so the matrices, which are
+/// larger than the cache at such a count, are read once per block and not once
+/// per node. Every entry adds its terms in the order of the nodes.
+pub(crate) fn sum_gram_nodes<F>(
+    kin: &mut [f64],
+    pot: &mut [f64],
+    k_count: usize,
+    nodes: usize,
+    mut node: F,
+) -> Result<(), SiError>
+where
+    F: FnMut(usize, &mut [f64], &mut [f64]) -> Result<(f64, f64), SiError>,
+{
+    if k_count == 0 {
+        return Ok(());
+    }
+    let mut slopes = vec![0.0; GRAM_NODE_BLOCK * k_count];
+    let mut values = vec![0.0; GRAM_NODE_BLOCK * k_count];
+    let mut factors = Vec::with_capacity(GRAM_NODE_BLOCK);
+    for start in (0..nodes).step_by(GRAM_NODE_BLOCK) {
+        factors.clear();
+        for ((t, slope), value) in (start..nodes)
+            .zip(slopes.chunks_exact_mut(k_count))
+            .zip(values.chunks_exact_mut(k_count))
+        {
+            factors.push(node(t, slope, value)?);
+        }
+        for (k, (kin_row, pot_row)) in kin
+            .chunks_exact_mut(k_count)
+            .zip(pot.chunks_exact_mut(k_count))
+            .enumerate()
+        {
+            for (&(weight, rate), slope) in factors.iter().zip(slopes.chunks_exact(k_count)) {
+                let left = weight * slope[k];
+                for (entry, right) in kin_row.iter_mut().zip(slope) {
+                    *entry += left * right * rate;
+                }
+            }
+            for (&(weight, rate), value) in factors.iter().zip(values.chunks_exact(k_count)) {
+                let left = weight * value[k];
+                for (entry, right) in pot_row.iter_mut().zip(value) {
+                    *entry += left * right / rate;
                 }
             }
         }
     }
-    Ok((kin, pot))
+    Ok(())
 }
 
 /// `(∫ρ τ dτ / ∫ρ dτ, (∫ρ dτ)² / ∫ρ² dτ)` for the kinetic density
@@ -1745,6 +1800,54 @@ mod tests {
                 1.0,
             ))
         }
+    }
+
+    #[test]
+    fn gram_matrices_keep_every_bit_of_the_sum_over_entries() {
+        let k_count = 24usize;
+        for mode in [
+            AmplitudeMode::None,
+            AmplitudeMode::Envelope,
+            AmplitudeMode::WeightedGram,
+        ] {
+            let map = ChirpMap::new(0.8, 5.0e-2)
+                .unwrap()
+                .with_amplitude(mode, 0.3)
+                .unwrap();
+            let grid = ChirpGrid::new(map, 7.0, 2 * k_count).unwrap();
+            let entry = |k: usize, p: f64| {
+                if mode == AmplitudeMode::None {
+                    (k as f64 * (k as f64 * p).sin(), (k as f64 * p).cos())
+                } else {
+                    (-basis_value(&grid, k, p, 1), basis_value(&grid, k, p, 0))
+                }
+            };
+            let (kin, pot) = gram_matrices(k_count, &grid).expect("gram");
+            for k in 0..k_count {
+                for l in 0..k_count {
+                    let (mut kinetic, mut potential) = (0.0, 0.0);
+                    for t in 0..grid.nodes() {
+                        let p = grid.phi[t];
+                        let mut w = 2.0 * grid.weights[t];
+                        if mode != AmplitudeMode::None {
+                            w *= grid.map.amplitude.measure(p);
+                        }
+                        let ((sk, ck), (sl, cl)) = (entry(k, p), entry(l, p));
+                        kinetic += w * sk * sl * grid.rate[t];
+                        potential += w * ck * cl / grid.rate[t];
+                    }
+                    let at = k * k_count + l;
+                    assert_eq!(kin[at].to_bits(), f64::to_bits(kinetic), "{mode:?} {k} {l}");
+                    assert_eq!(
+                        pot[at].to_bits(),
+                        f64::to_bits(potential),
+                        "{mode:?} {k} {l}"
+                    );
+                }
+            }
+        }
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 7.0, 4).unwrap();
+        assert_eq!(gram_matrices(0, &grid).unwrap(), (Vec::new(), Vec::new()));
     }
 
     #[test]

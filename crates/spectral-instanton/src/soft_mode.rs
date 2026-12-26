@@ -31,6 +31,7 @@
 use crate::golden::gauss_legendre;
 use crate::{linalg, SiError};
 use crate::log_jet::LogJet;
+use rgsafemath_core::expm1_certified;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 /// `Q[u⁴] − 3 cᵀ H_h⁻¹ c` with `c = C_h[u,u]` the mixed third derivative
@@ -709,13 +710,14 @@ impl EckartSoftModeModel {
     pub fn pot_jet(&self, dx: f64) -> (f64, f64, f64, f64, f64) {
         let z = self.alpha * (self.x_top + dx);
         // σ = 1 / (1 + e^{-z}) = 0.5 * (1 + tanh(z/2)), stable for all z.
-        let sig = if z >= 0.0 {
-            1.0 / (1.0 + (-z).exp())
+        let tail = (-z.abs()).exp();
+        let (major, minor) = (1.0 / (1.0 + tail), tail / (1.0 + tail));
+        // (σ, 1 - σ), each without a difference.
+        let (sig, q) = if z >= 0.0 {
+            (major, minor)
         } else {
-            let ez = z.exp();
-            ez / (1.0 + ez)
+            (minor, major)
         };
-        let q = 1.0 - sig; // 1 - σ
         let pq = sig * q; // σ(1 - σ) = 1 / (4 cosh^2(z/2))
         let d1 = q - sig; // 1 - 2σ
 
@@ -797,43 +799,49 @@ impl EckartSoftModeModel {
         }
     }
 
+    /// Eckart (1930) transmission probability `T(E)`, zero up to the asymptote:
+    /// `sinh(2πa₁) sinh(2πa₂) / (sinh²(π(a₁ + a₂)) + cosh²(πd))` with
+    /// `a₁ = √(2E)/α`, `a₂ = √(2(E − A))/α` and `4d² = 8B/α² − 1`. For `d² < 0`
+    /// the last term is `cos²(π|d|)`, small when `8B/α²` is. This form keeps the
+    /// digits that the ratio of sums of `cosh` loses for small arguments.
+    fn transmission(&self, e: f64) -> f64 {
+        let a = self.asymptote;
+        let al = self.alpha;
+        if e <= a {
+            return 0.0;
+        }
+        let depth = 8.0 * self.b_param / (al * al);
+        let a1 = 2.0 * PI * (2.0 * e).sqrt() / al;
+        let a2 = 2.0 * PI * (2.0 * (e - a)).sqrt() / al;
+        let p = a1 + a2;
+        let t = if p > 40.0 {
+            // Numerator and denominator over `¼ e^p`, which can overflow.
+            let num = expm1_certified(-2.0 * a1) * expm1_certified(-2.0 * a2);
+            let barrier = if depth >= 1.0 {
+                let d_arg = PI * (depth - 1.0).sqrt();
+                (d_arg - p).exp() + (-(p + d_arg)).exp()
+            } else {
+                2.0 * (-p).exp() * (PI * (1.0 - depth).sqrt()).cos()
+            };
+            num / (1.0 + (-2.0 * p).exp() + barrier)
+        } else {
+            let barrier = if depth >= 1.0 {
+                (0.5 * PI * (depth - 1.0).sqrt()).cosh()
+            } else {
+                // cos(½π√(1 − x)) = sin(½π (1 − √(1 − x)))
+                (0.5 * PI * depth / (1.0 + (1.0 - depth).sqrt())).sin()
+            };
+            a1.sinh() * a2.sinh() / ((0.5 * p).sinh().powi(2) + barrier * barrier)
+        };
+        t.clamp(0.0, 1.0)
+    }
+
     /// Exact quantum tunneling factor `κ_exact(β) = β ∫_A^∞ e^{-β(E-1)} T(E) dE`
     /// from the closed-form Eckart (1930) transmission probability `T(E)`.
     pub fn exact_quantum_kappa(&self) -> Result<f64, SiError> {
         let rule = gauss_legendre(96)?;
         let a = self.asymptote;
-        let b = self.b_param;
-        let al = self.alpha;
-        let disc = 8.0 * b / (al * al) - 1.0;
-        let cosh_2pi_d = if disc >= 0.0 {
-            (PI * disc.sqrt()).cosh()
-        } else {
-            (PI * (-disc).sqrt()).cos()
-        };
-        let transmission = |e: f64| -> f64 {
-            if e <= a {
-                return 0.0;
-            }
-            let a1 = (2.0 * e).sqrt() / al;
-            let a2 = (2.0 * (e - a)).sqrt() / al;
-            let p = 2.0 * PI * (a1 + a2);
-            let m = 2.0 * PI * (a1 - a2).abs();
-            // Overflow-safe T(E) = (cosh(p) - cosh(m)) / (cosh(p) + cosh(2*pi*d))
-            // = 2 sinh((p+m)/2) sinh((p-m)/2) / (cosh(p) + cosh(2*pi*d)).
-            if p > 40.0 && disc >= 0.0 {
-                let d_arg = PI * disc.sqrt();
-                let em = (m - p).exp();
-                let ed = (d_arg - p).exp();
-                // cosh(p) ≈ 0.5 e^p, cosh(m) ≈ 0.5 e^p e^{m-p} (plus e^{-m-p}), cosh(d) ≈ 0.5 e^p e^{d-p}
-                let num = 1.0 + (-2.0 * p).exp() - em - (-(p + m)).exp();
-                let den = 1.0 + (-2.0 * p).exp() + ed + (-(p + d_arg)).exp();
-                (num / den).clamp(0.0, 1.0)
-            } else {
-                let cp = p.cosh();
-                let cm = m.cosh();
-                ((cp - cm) / (cp + cosh_2pi_d)).clamp(0.0, 1.0)
-            }
-        };
+        let transmission = |e: f64| self.transmission(e);
         // Split integral at E = 1 (barrier top): [A, 1] and [1, inf) via E = 1 + u / beta.
         let mut integral = 0.0;
         let span = 1.0 - a;
@@ -1231,6 +1239,34 @@ mod tests {
             s += w * (-(a * v / 2. + b * v * v / 4.) / hbar).exp();
         }
         PI * s * h / 3.
+    }
+
+    #[test]
+    fn eckart_transmission_keeps_its_digits_near_the_threshold() {
+        // Energies `2^n` above the asymptote; the values are from mpmath.
+        for (asymptote, opacity, n, want) in [
+            (0.0, 0.1, -20, 0.0009384521683414598),
+            (0.0, 12.0, -34, 1.5560341633776857e-18),
+            (0.5, 80.0, -40, 2.178786782112982e-33),
+        ] {
+            let model = EckartSoftModeModel::new(asymptote, opacity, 1.0, 2).unwrap();
+            let got = model.transmission(asymptote + f64::powi(2.0, n));
+            assert!(
+                (got / want - 1.0).abs() < 1e-13,
+                "{opacity}: {got:e} vs {want:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_eckart_slope_keeps_its_digits_far_from_the_barrier() {
+        // `V'` at `α x = ±30` for `A = 0`, from mpmath.
+        let model = EckartSoftModeModel::new(0.0, 12.0, 1.0, 2).unwrap();
+        for side in [1.0, -1.0] {
+            let slope = model.pot_jet(side * 30.0 / model.alpha).1;
+            let want = -side * 2.771_654_895_330_885_6e-13;
+            assert!((slope / want - 1.0).abs() < 1e-13, "{slope:e} vs {want:e}");
+        }
     }
 
     #[test]

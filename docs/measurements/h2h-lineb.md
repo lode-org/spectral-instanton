@@ -47,6 +47,12 @@ image gradient at every proposed energy and every gradient used by a
 finite-difference Hessian. Reaching the budget records a loss; it does not
 impose a per-step or wall-time cutoff.
 
+The host forces of the `cbe_ln_kappa` rows are too high. Up to release 0.16.0
+the uniform route counted each Hessian-vector product of the orbit as a
+gradient too. On the current code the H + CH4 surface answers with a gradient
+516 times at 300 K. The budgets of those rows were therefore larger than ten
+times the true count.
+
 Each reported arm has six fresh repetitions. Each process was pinned to one
 core with OpenMP, OpenBLAS, MKL, and NumExpr restricted to one thread. Values
 below are type-7 medians with \([Q_1,Q_3]\) error bars. A dash means that the

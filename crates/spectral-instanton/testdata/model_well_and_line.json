@@ -1,0 +1,31 @@
+{
+  "coordinates": ["x"],
+  "states": [
+    {
+      "name": "bound",
+      "energy_hartree": [
+        {"coefficient": 0.17, "powers": {"x": 2}},
+        {"coefficient": -0.17, "powers": {"x": 3}},
+        {"coefficient": 0.1, "powers": {"x": 4}}
+      ],
+      "minima_bohr": [[0.0]]
+    },
+    {
+      "name": "repulsive",
+      "energy_hartree": [
+        {"coefficient": 0.0575},
+        {"coefficient": -0.06, "powers": {"x": 1}}
+      ]
+    }
+  ],
+  "couplings": [
+    {
+      "between": ["bound", "repulsive"],
+      "energy_hartree": [
+        {"coefficient": 2e-4},
+        {"coefficient": 2e-4, "powers": {"x": 1}}
+      ],
+      "crossings_bohr": [[0.5]]
+    }
+  ]
+}

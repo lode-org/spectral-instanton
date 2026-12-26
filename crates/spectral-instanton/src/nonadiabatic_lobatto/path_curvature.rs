@@ -655,7 +655,7 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
             .filter(|&change| order >= FIRST_ACCEPTED_ORDER && change <= refinement.tolerance);
         levels.push(level);
         if let (Some(factor), Some(mut rate), Some(change)) = (factor, rate, change) {
-            factor.estimate(pair, options.free_cartesian, &mut rate)?;
+            factor.estimate(pair, options, &mut rate)?;
             rate.error.hessians = Some(change);
             return Ok(PathCurvatureRate {
                 rate,

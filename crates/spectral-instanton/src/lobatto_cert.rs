@@ -135,6 +135,25 @@ fn mass_scaled_radius(peak: f64, mass: f64) -> f64 {
     quotient.to_f64_round(rug::float::Round::Up)
 }
 
+/// Bits of precision that `steps` Störmer steps of an interval frame cost.
+///
+/// A step takes the pair `(y₋, y)` to `(y, 2y − y₋ + h² W y)`. If every entry
+/// has the radius `r`, the new pair has an error of Frobenius norm at most
+/// `2 √(1 + (3 + √2 h² K)²) r`, with `K` the curvature bound. The verified QR
+/// of `mpfr_sector` turns an error `e` into the radius `2e / σ`, where `σ` is
+/// the smallest singular value of the step. The step has the determinant one,
+/// so `1 / σ` is its largest singular value, `(a + √(a² + 4)) / 2` with
+/// `a = 2 + h² K`. The radius therefore grows by a fixed factor on every step,
+/// also where the frame itself does not grow.
+#[cfg(feature = "certify_mpfr")]
+fn frame_widening_bits(curvature_bound: f64, h: f64, steps: usize) -> f64 {
+    let curvature = h * h * curvature_bound;
+    let error = 2.0 * 1.0_f64.hypot(3.0 + std::f64::consts::SQRT_2 * curvature);
+    let largest = 2.0 + curvature;
+    let inverse_sigma = 0.5 * (largest + largest.hypot(2.0));
+    (2.0 * error * inverse_sigma).log2() * steps as f64
+}
+
 #[cfg(feature = "certify_mpfr")]
 pub(crate) fn finite_determinant<P: Pes>(
     pes: &mut P,
@@ -181,8 +200,11 @@ pub(crate) fn finite_determinant<P: Pes>(
         real_max_norm,
     };
     let scale = crate::hvp_cheb::comparison(input.masses, 0.5 * input.beta, &certified_ellipse)?;
-    // Degree and precision sizing. K sets the growth factor and M(rho) sets
-    // the Bernstein remainder. Neither quantity enters the determinant interval.
+    // Degree and precision sizing. K sets the growth factor and the widening of
+    // the frames, and M(rho) sets the Bernstein remainder. Neither quantity
+    // enters the determinant interval. M(rho) weights the cosine coefficient k
+    // with a power that grows with k, so the last coefficients, which are
+    // rounding noise, decide it: the degree can differ by a few between machines.
     let round_trip_growth = crate::hvp_cheb::exp_upper(scale.curvature_bound.sqrt() * input.beta)?;
     let panel_pairs = total_panels.checked_mul(total_panels).ok_or_else(|| {
         SiError::uncertified(Uncertified::Overflow(CertifiedQuantity::PairedPanelCount))
@@ -241,6 +263,20 @@ pub(crate) fn finite_determinant<P: Pes>(
         )));
     }
     let accumulation_bits = accumulation_bits as u32;
+    let widening_bits = panel_levels
+        .iter()
+        .zip(&anchor_panels)
+        .map(|(&panels, &anchor)| {
+            let steps = anchor.max(panels - anchor);
+            frame_widening_bits(scale.curvature_bound, half / panels as f64, steps)
+        })
+        .fold(0.0_f64, f64::max)
+        .ceil();
+    if !(widening_bits.is_finite() && widening_bits <= u32::MAX as f64) {
+        return Err(SiError::uncertified(Uncertified::Overflow(
+            CertifiedQuantity::PrecisionCount,
+        )));
+    }
     let required_bits = eta_bits
         .checked_add(accumulation_bits.checked_mul(2).ok_or_else(|| {
             SiError::uncertified(Uncertified::Overflow(
@@ -248,6 +284,7 @@ pub(crate) fn finite_determinant<P: Pes>(
             ))
         })?)
         .and_then(|bits| bits.checked_add(2))
+        .and_then(|bits| bits.checked_add(widening_bits as u32))
         .ok_or_else(|| {
             SiError::uncertified(Uncertified::Overflow(CertifiedQuantity::PrecisionCount))
         })?;
@@ -408,13 +445,15 @@ mod tests {
     use super::*;
     use crate::doublewell::{coupled_masses, CoupledWell};
     use crate::hvp_cheb::HillHessian;
+    use crate::mpfr_error::{MpfrSectorError, SectorKind};
     use crate::sector_det::SectorModes;
     use rug::Float;
 
+    /// Precision of `rotated_proton_frame`.
+    const PRECISION: u32 = 99;
+
     /// Two-degree proton frame, ellipse parameter 1.2, beta 2.4, tolerance `1e-16`.
-    /// The shared mass weight keeps the findings division inside the 84-bit ball.
-    #[test]
-    fn rotated_proton_frame_encloses_the_shared_mass_weight() {
+    fn rotated_proton_frame(norm: f64) -> Result<DeterminantCertificate, SiError> {
         let mut pes = CoupledWell::new(1.0);
         let masses = coupled_masses();
         let theta = 2.0_f64 * std::f64::consts::PI / 180.0;
@@ -426,7 +465,7 @@ mod tests {
         let dirichlet = SectorModes {
             psi: vec![angle.sin(), 0.0],
             psi_dot: vec![(std::f64::consts::PI / period) * angle.cos(), 0.0],
-            norm: vec![0.8],
+            norm: vec![norm],
             count: 1,
         };
         let curvature = match HillHessian::lobatto(1.2, 1.0e-16).expect("ellipse") {
@@ -435,7 +474,7 @@ mod tests {
                 panic!("the Lobatto constructor stores a Lobatto curvature")
             }
         };
-        let certificate = finite_determinant(
+        finite_determinant(
             &mut pes,
             LobattoInput {
                 beta: 2.4,
@@ -457,34 +496,61 @@ mod tests {
                 curvature,
             },
         )
-        .expect("rotated proton frame");
+    }
+
+    #[test]
+    fn rotated_proton_frame_encloses_the_shared_mass_weight() {
+        let certificate = rotated_proton_frame(0.8).expect("rotated proton frame");
         assert_eq!(certificate.assumptions.finite_stormer_levels, vec![4]);
-        assert_eq!(certificate.assumptions.mpfr_precision_bits, 84);
+        assert_eq!(certificate.assumptions.mpfr_precision_bits, PRECISION);
         assert_eq!(certificate.assumptions.chebyshev_degree, 187);
-        let findings = Float::with_val(
+        // scripts/coupled_well_frame_mpmath.py, with the exact Hessian.
+        let reference = Float::with_val(
             160,
-            Float::parse("3.22916504169725340829835460").expect("findings division"),
+            Float::parse("3.229165041697253408295729680561528").expect("mpmath reference"),
         );
         let midpoint = Float::with_val(160, &certificate.midpoint);
         let radius = Float::with_val(160, &certificate.radius);
         let low = Float::with_val(160, &midpoint - &radius);
         let high = Float::with_val(160, &midpoint + &radius);
         assert!(
-            low <= findings && findings <= high,
-            "ball [{low}, {high}] excludes the findings division {findings}"
+            low <= reference && reference <= high,
+            "ball [{low}, {high}] excludes the reference {reference}"
         );
         let projection_center = Float::with_val(160, certificate.value);
         let projection_radius = Float::with_val(160, certificate.binary64_projection_radius);
         let projection_low = Float::with_val(160, &projection_center - &projection_radius);
         let projection_high = Float::with_val(160, &projection_center + &projection_radius);
         assert!(
-            projection_low <= findings && findings <= projection_high,
-            "binary64 ball [{projection_low}, {projection_high}] excludes {findings}"
+            projection_low <= reference && reference <= projection_high,
+            "binary64 ball [{projection_low}, {projection_high}] excludes {reference}"
         );
         let radius_f64 = certificate.radius.to_f64_round(rug::float::Round::Up);
         assert!(
-            radius_f64 < 1.0e-15,
-            "determinant radius {radius_f64:.6e} exceeded 1e-15"
+            radius_f64 < 1.0e-20,
+            "determinant radius {radius_f64:.6e} exceeded 1e-20"
         );
+    }
+
+    #[test]
+    fn a_refusal_of_the_sector_determinant_names_its_sizing() {
+        let error = rotated_proton_frame(0.0).expect_err("a zero mode without a norm");
+        match &error {
+            SiError::Uncertified(Uncertified::Sector {
+                fault:
+                    MpfrSectorError::DeterminantContainsZero {
+                        sector: SectorKind::Dirichlet,
+                        panels: 4,
+                        ..
+                    },
+                degree: 187,
+                precision: PRECISION,
+                ..
+            }) => {}
+            other => panic!("expected the refusal of the Dirichlet norm, got {other}"),
+        }
+        let text = error.to_string();
+        assert!(text.contains("sampled mass-weighted HVP radius"), "{text}");
+        assert!(text.contains("required eta"), "{text}");
     }
 }

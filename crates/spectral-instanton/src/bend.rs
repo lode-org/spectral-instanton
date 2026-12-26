@@ -210,6 +210,11 @@ impl<P: Pes> Pes for Counted<'_, P> {
         self.pes.product(x, v)
     }
 
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.hvps += 1;
+        self.pes.independent_product(x, v)
+    }
+
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
         self.hvps += 1;
         self.pes.directional(x, v)

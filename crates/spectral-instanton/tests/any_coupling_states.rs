@@ -184,6 +184,86 @@ fn a_row_without_one_of_the_limits_is_refused() {
     assert!(table.contains("inverted regime"), "{table}");
 }
 
+/// A harmonic well and a line that falls to an open product, with a coupling that grows
+/// across the path. The mode across has 1.3 at the saddle and 3 in the well, in units of the
+/// frequency along it.
+fn stiffening_mode(name: &str, betas: &[f64]) -> PathBuf {
+    let frequency = 0.005;
+    let mass: f64 = 1_822.888_486;
+    let length = 1.0 / (mass * frequency).sqrt();
+    let term = |value: f64, name: &str, power: i32| {
+        json!({
+            "coefficient": value * frequency / length.powi(power),
+            "powers": if power == 0 { json!({}) } else { json!({ name: power }) },
+        })
+    };
+    let [crossing, fall, across] = [4.0, 3.5, 3.0];
+    let bend = term(0.5 * across * across, "y", 2);
+    let height = 0.5 * crossing * crossing + fall * crossing;
+    let file = json!({
+        "coordinates": ["x", "y"],
+        "states": [
+            {
+                "name": "a",
+                "energy_hartree": [term(0.5, "x", 2), bend],
+                "minima_bohr": [[0.0, 0.0]],
+            },
+            {
+                "name": "b",
+                "energy_hartree": [term(height, "x", 0), term(-fall, "x", 1), bend],
+            },
+        ],
+        "couplings": [{
+            "between": ["a", "b"],
+            "energy_hartree": [term(2.5, "y", 0), term(3.66, "y", 2)],
+            "crossings_bohr": [[crossing * length, 0.0]],
+        }],
+    });
+    let folder = folder(name);
+    std::fs::write(folder.join("states.json"), file.to_string()).unwrap();
+    let temperatures: Vec<f64> = betas
+        .iter()
+        .map(|beta| frequency / (beta * 3.166_811_563e-6))
+        .collect();
+    let config = folder.join("config.toml");
+    let text = format!(
+        "temperatures = {temperatures:?}\ncoupling_factors = [1.0]\n\
+         [system]\nname = \"{name}\"\n\
+         [model]\nkind = \"diabatic\"\nmasses_amu = [1.0, 1.0]\n\
+         [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+         reactant = \"a\"\nproduct = \"b\"\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    config
+}
+
+/// The exact rates are from the scattering of both states in both coordinates, over the levels
+/// of the well.
+#[test]
+fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bars() {
+    let exact = [
+        (2.4825, -5.548),
+        (2.8962, -6.221),
+        (3.0341, -6.436),
+        (3.1720, -6.645),
+        (3.3099, -6.848),
+    ];
+    let config = stiffening_mode("stiffening-mode", &exact.map(|(beta, _)| beta));
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    let rows = report["results"].as_array().unwrap();
+    assert_eq!(rows.len(), exact.len());
+    for (row, (_, exact)) in rows.iter().zip(exact) {
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["lower_surface_method"], "uniform-instanton", "{row}");
+        let error = number(row, "log10_error");
+        let distance = (number(row, "log10_reduced_rate") - exact).abs();
+        assert!(distance < error && error < 0.35, "{exact}: {row}");
+        assert!(distance < 0.1, "{exact}: {row}");
+    }
+}
+
 /// The rate would miss the other wells of the reactant without a word.
 #[test]
 fn a_reactant_with_several_minima_is_refused() {

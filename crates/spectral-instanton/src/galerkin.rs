@@ -8,7 +8,7 @@ use crate::counter::CallCounter;
 use crate::error::{KrylovRefusal, ShapeContext, ShapeRefusal, SiError};
 use crate::linalg::{self, orthonormal_span};
 use crate::newton::{LinearResidual, NewtonIterate, StepMetric};
-use crate::pes::Pes;
+use crate::pes::{hessian_columns, Pes};
 use crate::spectral::{self, PI};
 #[cfg(test)]
 use crate::trace::{SolverEvent, SolverTraceSink};
@@ -1891,20 +1891,11 @@ fn bordered_matrix<P: Pes>(
     let (theta, _, _) = cc_grid(m, beta)?;
     let nodes = theta.len();
     let x = crate::dct::cc_synthesize(coeff, k_count, d, m)?;
-    let mut columns = vec![0.0; nodes * d * d];
-    for b in 0..d {
-        for t in 0..nodes {
-            let mut direction = vec![0.0; d];
-            direction[b] = 1.0;
-            let hv = pes.product(&x[t * d..(t + 1) * d], &direction)?;
-            if hv.len() != d {
-                return Err(SiError::value("orbit Jacobian product length"));
-            }
-            counter.add_products(1);
-            for a in 0..d {
-                columns[(t * d + a) * d + b] = hv[a];
-            }
-        }
+    let mut columns = Vec::with_capacity(nodes * d * d);
+    let unit = vec![1.0; d];
+    for t in 0..nodes {
+        columns.extend(hessian_columns(pes, &x[t * d..(t + 1) * d], &unit)?);
+        counter.add_products(d);
     }
     let measured = MeasuredHessians {
         m,

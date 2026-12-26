@@ -198,7 +198,8 @@ pub trait Pes {
     ///
     /// `points` is `(n_points, n_dof)` and `directions` is
     /// `(n_directions, n_points, n_dof)`, both row-major. The default calls
-    /// [`Self::product`] once for each point of each direction. A point, a
+    /// [`Self::product`] once for each point of each direction. A surface that
+    /// shares work between the directions at one point overrides it. A point, a
     /// direction, or a returned entry that is not finite is refused.
     fn products(
         &mut self,
@@ -208,65 +209,7 @@ pub trait Pes {
         n_dof: usize,
         n_directions: usize,
     ) -> Result<Vec<f64>, SiError> {
-        let Some(point_cells) = n_points.checked_mul(n_dof) else {
-            return Err(SiError::Shape(ShapeRefusal::Overflow {
-                context: ShapeContext::BatchedHvpPoints,
-            }));
-        };
-        let Some(direction_cells) = n_directions.checked_mul(point_cells) else {
-            return Err(SiError::Shape(ShapeRefusal::Overflow {
-                context: ShapeContext::BatchedHvpDirections,
-            }));
-        };
-        if points.len() != point_cells {
-            return Err(SiError::Shape(ShapeRefusal::Mismatch {
-                context: ShapeContext::BatchedHvpPoints,
-                expected: point_cells,
-                found: points.len(),
-            }));
-        }
-        if directions.len() != direction_cells {
-            return Err(SiError::Shape(ShapeRefusal::Mismatch {
-                context: ShapeContext::BatchedHvpDirections,
-                expected: direction_cells,
-                found: directions.len(),
-            }));
-        }
-        if points.iter().any(|value| !value.is_finite()) {
-            return Err(SiError::Shape(ShapeRefusal::NonFinite {
-                context: ShapeContext::BatchedHvpPoints,
-            }));
-        }
-        if directions.iter().any(|value| !value.is_finite()) {
-            return Err(SiError::Shape(ShapeRefusal::NonFinite {
-                context: ShapeContext::BatchedHvpDirections,
-            }));
-        }
-        let mut products = vec![0.0; direction_cells];
-        for direction in 0..n_directions {
-            for point in 0..n_points {
-                let point_begin = point * n_dof;
-                let direction_begin = direction * point_cells + point_begin;
-                let product = self.product(
-                    &points[point_begin..point_begin + n_dof],
-                    &directions[direction_begin..direction_begin + n_dof],
-                )?;
-                if product.len() != n_dof {
-                    return Err(SiError::Shape(ShapeRefusal::Mismatch {
-                        context: ShapeContext::BatchedHvpProduct,
-                        expected: n_dof,
-                        found: product.len(),
-                    }));
-                }
-                if product.iter().any(|value| !value.is_finite()) {
-                    return Err(SiError::Shape(ShapeRefusal::NonFinite {
-                        context: ShapeContext::BatchedHvpProduct,
-                    }));
-                }
-                products[direction_begin..direction_begin + n_dof].copy_from_slice(&product);
-            }
-        }
-        Ok(products)
+        products_one_by_one(self, points, directions, n_points, n_dof, n_directions)
     }
 
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
@@ -466,6 +409,18 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.surface.independent_product(x, v)
+    }
+
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        self.surface
+            .products(points, directions, n_points, n_dof, n_directions)
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -880,6 +835,121 @@ pub fn dense_hessian<P: Pes + ?Sized>(pes: &mut P, x: &[f64]) -> Result<Vec<f64>
     Ok(h)
 }
 
+/// The number of entries of `directions` in a batch for [`Pes::products`], after
+/// the checks of the shapes and of every entry that it promises.
+pub(crate) fn check_product_batch(
+    points: &[f64],
+    directions: &[f64],
+    n_points: usize,
+    n_dof: usize,
+    n_directions: usize,
+) -> Result<usize, SiError> {
+    let Some(point_cells) = n_points.checked_mul(n_dof) else {
+        return Err(SiError::Shape(ShapeRefusal::Overflow {
+            context: ShapeContext::BatchedHvpPoints,
+        }));
+    };
+    let Some(direction_cells) = n_directions.checked_mul(point_cells) else {
+        return Err(SiError::Shape(ShapeRefusal::Overflow {
+            context: ShapeContext::BatchedHvpDirections,
+        }));
+    };
+    for (values, expected, context) in [
+        (points, point_cells, ShapeContext::BatchedHvpPoints),
+        (
+            directions,
+            direction_cells,
+            ShapeContext::BatchedHvpDirections,
+        ),
+    ] {
+        if values.len() != expected {
+            return Err(SiError::Shape(ShapeRefusal::Mismatch {
+                context,
+                expected,
+                found: values.len(),
+            }));
+        }
+    }
+    for (values, context) in [
+        (points, ShapeContext::BatchedHvpPoints),
+        (directions, ShapeContext::BatchedHvpDirections),
+    ] {
+        check_finite_batch(values, context)?;
+    }
+    Ok(direction_cells)
+}
+
+/// Refuses a batch of [`Pes::products`] with an entry that is not finite.
+pub(crate) fn check_finite_batch(values: &[f64], context: ShapeContext) -> Result<(), SiError> {
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::Shape(ShapeRefusal::NonFinite { context }));
+    }
+    Ok(())
+}
+
+/// [`Pes::products`] with one call of [`Pes::product`] for each of them.
+pub(crate) fn products_one_by_one<P: Pes + ?Sized>(
+    pes: &mut P,
+    points: &[f64],
+    directions: &[f64],
+    n_points: usize,
+    n_dof: usize,
+    n_directions: usize,
+) -> Result<Vec<f64>, SiError> {
+    let cells = check_product_batch(points, directions, n_points, n_dof, n_directions)?;
+    let mut products = vec![0.0; cells];
+    for direction in 0..n_directions {
+        for point in 0..n_points {
+            let point_begin = point * n_dof;
+            let direction_begin = direction * points.len() + point_begin;
+            let product = pes.product(
+                &points[point_begin..point_begin + n_dof],
+                &directions[direction_begin..direction_begin + n_dof],
+            )?;
+            if product.len() != n_dof {
+                return Err(SiError::Shape(ShapeRefusal::Mismatch {
+                    context: ShapeContext::BatchedHvpProduct,
+                    expected: n_dof,
+                    found: product.len(),
+                }));
+            }
+            check_finite_batch(&product, ShapeContext::BatchedHvpProduct)?;
+            products[direction_begin..direction_begin + n_dof].copy_from_slice(&product);
+        }
+    }
+    Ok(products)
+}
+
+/// `H(x) S` for the diagonal matrix `S` of `scale`, row-major, from one batch of
+/// [`Pes::products`]. A scale of ones gives the Hessian. Column `j` is the
+/// product along coordinate `j`, and nothing is symmetrized.
+pub(crate) fn hessian_columns<P: Pes + ?Sized>(
+    pes: &mut P,
+    x: &[f64],
+    scale: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = x.len();
+    let mut directions = vec![0.0; d * d];
+    for (diagonal, value) in directions.iter_mut().step_by(d + 1).zip(scale) {
+        *diagonal = *value;
+    }
+    let products = pes.products(x, &directions, 1, d, d)?;
+    if products.len() != d * d {
+        return Err(SiError::Shape(ShapeRefusal::Mismatch {
+            context: ShapeContext::BatchedHvpProduct,
+            expected: d * d,
+            found: products.len(),
+        }));
+    }
+    let mut hessian = vec![0.0; d * d];
+    for (j, column) in products.chunks_exact(d.max(1)).enumerate() {
+        for (i, value) in column.iter().enumerate() {
+            hessian[i * d + j] = *value;
+        }
+    }
+    Ok(hessian)
+}
+
 /// The symmetric Hessian at `x` and the number of products it took: none from a
 /// surface with a [`Pes::whole_hessian`], and one for each coordinate with
 /// [`dense_hessian`].
@@ -1276,6 +1346,42 @@ mod tests {
                 context: ShapeContext::BatchedHvpPoints,
             }))
         ));
+    }
+
+    /// The product of a matrix that is not symmetric.
+    struct Skewed;
+
+    impl Pes for Skewed {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, _n_dof: usize, _deriv: u8) -> PesDeriv {
+            PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: Some(vec![0.0; xs.len()]),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, _x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![v[0] + 2.0 * v[1], 3.0 * v[0] + 4.0 * v[1]])
+        }
+    }
+
+    #[test]
+    fn the_columns_of_a_hessian_are_the_products_along_the_coordinates() -> Result<(), SiError> {
+        let hessian = hessian_columns(&mut Skewed, &[0.0, 0.0], &[1.0, 1.0])?;
+        assert_eq!(hessian, [1.0, 2.0, 3.0, 4.0]);
+        let scaled = hessian_columns(&mut Skewed, &[0.0, 0.0], &[1.0, 0.5])?;
+        assert_eq!(scaled, [1.0, 1.0, 3.0, 2.0]);
+        let mut wrapped = FreeCartesian {
+            surface: Skewed,
+            spatial_dimension: 1,
+        };
+        let mut tally = CallTally::new(&mut wrapped);
+        assert_eq!(
+            hessian_columns(&mut tally, &[0.0, 0.0], &[1.0, 1.0])?,
+            hessian
+        );
+        assert_eq!(tally.products, 2);
+        Ok(())
     }
 
     struct NanEngine;

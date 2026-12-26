@@ -53,7 +53,7 @@ use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
 };
 use crate::nonadiabatic_lobatto::CurvatureLevel;
-use crate::pes::{Pes, Phase};
+use crate::pes::{hessian_columns, Pes, Phase};
 use crate::sector_det::{self, SectorModes, SectorProblem};
 use crate::sector_dtn::{self, DtnDet, DtnModes, DtnProblem};
 use crate::spectral::{self, PI};
@@ -5468,6 +5468,7 @@ fn action_jacobian_with_curvatures<P: Pes>(
     let mut jac = vec![0.0; n * n];
     let mut curvatures = Vec::with_capacity(nodes);
     let mut products = 0u64;
+    let unit = vec![1.0; d];
     for t in 0..nodes {
         let rate = grid.rate[t];
         if !rate.is_finite() || rate <= 0.0 {
@@ -5482,21 +5483,10 @@ fn action_jacobian_with_curvatures<P: Pes>(
                 .map(|(ab, value)| value * (masses[ab / d] * masses[ab % d]).sqrt())
                 .collect(),
             None => {
-                let mut hessian = vec![0.0; d * d];
-                for b in 0..d {
-                    let mut direction = vec![0.0; d];
-                    direction[b] = 1.0;
-                    let column = pes.product(geometry, &direction)?;
-                    if column.len() != d {
-                        return Err(SiError::value("directional product length"));
-                    }
-                    products = products
-                        .checked_add(1)
-                        .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
-                    for a in 0..d {
-                        hessian[a * d + b] = column[a];
-                    }
-                }
+                let hessian = hessian_columns(pes, geometry, &unit)?;
+                products = products
+                    .checked_add(d as u64)
+                    .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
                 hessian
             }
         };
@@ -6800,6 +6790,19 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.counter.hessian += 1;
         self.inner.independent_product(x, v)
+    }
+
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        self.counter.add_products(n_points * n_directions);
+        self.inner
+            .products(points, directions, n_points, n_dof, n_directions)
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

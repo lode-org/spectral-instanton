@@ -14,7 +14,7 @@ The crate takes about nine minutes to build on eight cores, and its tests about 
 
 =lib.sh= has the steps the jobs share. =ci-steps.py= reads the steps from the workflow file. =bench-summary.py= reduces the timings to one table.
 
-=stage.sbatch= and =deny.sbatch= use the network. Every other job runs offline. It checks the revision out into the scratch directory of the job and builds there. It copies its results to =results/<job id>/= under the work directory and removes the build.
+=stage.sbatch= and =deny.sbatch= use the network. Every other job runs offline. It checks the revision out into the scratch directory of the job and builds there. It copies its results to =results/<job id>/= under the work directory and removes the build. Jobs that fetch at the same time wait for one another at the mirror of the repository.
 
 * Set up a run
 Copy the directory to the cluster and give it a settings file and a place for the logs:

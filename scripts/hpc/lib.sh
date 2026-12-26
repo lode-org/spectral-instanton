@@ -54,14 +54,19 @@ si_make_workdir() {
   trap 'rm -rf "${SI_WORK_DIR}"' EXIT
 }
 
-# Fetch every branch and tag of the remote. Needs network access.
+# Fetch every branch and tag of the remote. Needs network access. Jobs that
+# fetch at the same time take turns: a second fetch into one mirror fails on
+# the references that the first one has locked.
 si_update_mirror() {
   mkdir -p "$(dirname "${SI_MIRROR}")"
-  if [[ -d "${SI_MIRROR}" ]]; then
-    git -C "${SI_MIRROR}" remote update --prune
-  else
-    git clone --mirror "${SI_REMOTE}" "${SI_MIRROR}"
-  fi
+  (
+    flock 9
+    if [[ -d "${SI_MIRROR}" ]]; then
+      git -C "${SI_MIRROR}" remote update --prune
+    else
+      git clone --mirror "${SI_REMOTE}" "${SI_MIRROR}"
+    fi
+  ) 9> "${SI_MIRROR}.lock"
 }
 
 # Check a revision out of the mirror: si_checkout DIR [REVISION]. The commit

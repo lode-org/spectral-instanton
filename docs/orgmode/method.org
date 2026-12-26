@@ -182,11 +182,13 @@ The module also carries the checks that go with a surrogate for those coefficien
 The =si-cbe-doublet= binary (feature =cbe-surface=) finds the pair on the H + CH4 ring, measures $\gamma$ and $\kappa$ by gradient differences, and integrates the eliminated action with its determinant and gauge factors over a disk by Newton continuation on the surface. Its result multiplies the Gaussian factor of that finite ring only; see [[file:limitations.org][limitations]].
 
 * A rate integrated over the bend
-The =rate= command integrates over the pair by default on the Corchado 2009 (CBE) surface of H + CH4 (=bend_integrated_rate= in the library). On that surface $\lambda$ falls through zero on cooling, at 57.52 K. This is the split temperature. Below it the straight orbit has Morse index 3, and three equivalent bent orbits of index 1 lie around it.
+On the Corchado 2009 (CBE) surface of H + CH4 the =rate= command integrates over the pair where the recommended rate needs it, and everywhere with =bend_integral = true= (=bend_integrated_rate= in the library). On that surface $\lambda$ falls through zero on cooling, at 57.52 K. This is the split temperature. Below it the straight orbit has Morse index 3, and three equivalent bent orbits of index 1 lie around it.
 
 *The split and the bent orbits belong to the CBE surface, not to H + CH4 itself.* CCSD(T) energies give a positive $\lambda$ at 55 K, so the straight orbit is stable there. A neural-network fit to UCCSD(T)-F12a/AVTZ energies agrees: on it the straight orbit is stable at every temperature solved from 150 to 29.5 K, where the values below 40 K are not checked for convergence in beads. The CBE surface is wrong where the H$_2$ product leaves: turning H$_2$ sideways lowers its energy, and in CCSD(T) that raises it. CCSD(T) itself was not tested far below 50 K.
 
 On the CBE surface, down to 40 K, the bent orbits lie less than $0.1\,\hbar$ below the straight one, so none of them has a neighbourhood of its own: the Gaussian factor of any one orbit is too large by one or two orders of magnitude, and multiplying it by three makes it worse.
+
+The pair is the lowest one of equal modes of the straight orbit, and not the one nearest zero. On cooling another pair can come nearer to zero than the bend: on the CBE surface below about 46 K for T + CH4, 38 K for D + CH4 and 20 K for H + CH4.
 
 With $z$ the amplitude of the pair and every other mode relaxed and Gaussian at fixed $z$,
 

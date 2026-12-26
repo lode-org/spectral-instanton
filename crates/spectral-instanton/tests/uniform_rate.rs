@@ -1,8 +1,9 @@
 //! The rate that holds through the crossover, against exact scattering.
 
 use spectral_instanton::{
-    cold_ln_kappa, converged_1d_scattering, exact_eckart_rate, ColdOptions, ColdSystem,
-    CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes, PesDeriv, SiError, KB_DEFAULT,
+    cold_ln_kappa, converged_1d_scattering, exact_eckart_rate, ColdCurvature, ColdOptions,
+    ColdSystem, CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes, PesDeriv, SiError,
+    KB_DEFAULT,
 };
 
 const PI: f64 = std::f64::consts::PI;
@@ -103,6 +104,15 @@ fn narrow(x: f64) -> [f64; 3] {
     let slope = 2.0 * x + 8.0 * x.powi(3);
     let g = (-x * x - 2.0 * x.powi(4)).exp();
     [g, -slope * g, (slope * slope - 2.0 - 24.0 * x * x) * g]
+}
+
+/// A Gaussian that falls faster from `|x| = 0.1` on. The third derivative
+/// jumps at both places, so the curvature along an orbit has two corners.
+fn seamed(x: f64) -> [f64; 3] {
+    let past = (x.abs() - 0.1).max(0.0);
+    let slope = 2.0 * x + 3.0 * past * past * x.signum();
+    let g = (-x * x - past.powi(3)).exp();
+    [g, -slope * g, (slope * slope - 2.0 - 6.0 * past) * g]
 }
 
 /// Eckart barrier whose right asymptote lies 0.5 above the left one.
@@ -307,4 +317,25 @@ fn a_barrier_that_narrows_too_fast_is_refused_above_the_crossover() {
         Err(error) => error,
     };
     assert!(!refusal.to_string().is_empty());
+}
+
+#[test]
+fn an_orbit_whose_determinant_stalls_is_not_solved_again() {
+    let case = Case::new(seamed, 0.0, 0.0, 12.0);
+    let solves = std::cell::Cell::new(0);
+    let refusal = CrossoverFamily::new(
+        &mut Barrier::line(seamed),
+        &case.system(),
+        case.beta_c,
+        || {
+            solves.set(solves.get() + 1);
+            ColdOptions {
+                curvature: ColdCurvature::Surface,
+                ..ColdOptions::default()
+            }
+        },
+    )
+    .expect_err("the curvature has corners between the time steps");
+    assert!(refusal.to_string().contains("stalled"), "{refusal}");
+    assert_eq!(solves.get(), 4, "{refusal}");
 }

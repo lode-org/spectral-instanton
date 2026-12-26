@@ -458,6 +458,7 @@ mod tests {
                     beta,
                     tol: 5e-5,
                     strict: false,
+                    limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                     principal_axes: false,
                     sector_options: SectorOptions::default(),
                     symmetry: QuarterSymmetry::HalfPeriod,

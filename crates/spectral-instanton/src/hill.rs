@@ -6463,7 +6463,7 @@ mod coalescing_and_translation_tail_tests {
             step: None,
         };
         let mut counter = crate::counter::CallCounter::default();
-        let mut samples = |pes: &mut Springs| {
+        let samples = |pes: &mut Springs| {
             let unused = &mut crate::counter::CallCounter::default();
             crate::spectral::fluctuation_samples(&coeff, k_count, beta, &masses, pes, unused, nq)
                 .expect("samples")

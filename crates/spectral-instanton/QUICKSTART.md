@@ -126,12 +126,14 @@ standard error. The first command prints this report on standard output
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
+        "above_target": null,
         "continuum_estimate": 3.018319364613294e-8,
         "determinant": 6.617444900424222e-24,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 6.268279838284546e-12,
         "symmetry": 0.0,
+        "target_met": true,
         "total": 8.018946192597123e-8
       },
       "temperature_k": 150.0,
@@ -152,6 +154,7 @@ standard error. The first command prints this report on standard output
         "refusal": null,
         "temperature_ratio": 0.5
       },
+      "warning": null,
       "wall_seconds": 0.014531945
     },
     {
@@ -195,12 +198,14 @@ standard error. The first command prints this report on standard output
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
+        "above_target": null,
         "continuum_estimate": 8.000006348769544e-9,
         "determinant": 1.6543612251060553e-24,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 2.855338721085438e-11,
         "symmetry": 0.0,
+        "target_met": true,
         "total": 5.80285597359804e-8
       },
       "temperature_k": 100.0,
@@ -221,12 +226,14 @@ standard error. The first command prints this report on standard output
         "refusal": null,
         "temperature_ratio": 0.3333333333333333
       },
+      "warning": null,
       "wall_seconds": 0.067373959
     }
   ],
   "schema_version": 1,
   "strictness": "certified",
-  "system": "symmetric Eckart toy"
+  "system": "symmetric Eckart toy",
+  "target": 0.0001
 }
 ```
 

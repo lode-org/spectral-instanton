@@ -123,6 +123,44 @@ fn a_cold_bath_has_a_rate_close_to_the_exact_one() {
     assert_eq!(status, ["ok", "ok", "approximate"]);
 }
 
+/// A stiff bath in the inverted regime takes up the energy in quanta, and the instanton does not
+/// contain this. The path itself is good there.
+#[test]
+fn a_rate_far_from_the_exact_one_has_a_warning() {
+    let stiff = [
+        ("energy_kcal_mol = 40.0", "energy_kcal_mol = 25.0"),
+        ("cutoff_cm1 = 500.0", "cutoff_cm1 = 1000.0"),
+    ];
+    let warning = |row: &Value| row["warning"].as_str().map(str::to_string);
+    for (driving_force, times) in [
+        ("50.0", Some("2.32")),
+        ("35.0", None),
+        ("70.0", Some("0.77")),
+    ] {
+        let force = format!("driving_force_kcal_mol = {driving_force}");
+        let changes = [
+            stiff[0],
+            stiff[1],
+            ("driving_force_kcal_mol = 10.0", &force),
+        ];
+        let config = bath(&format!("stiff-{driving_force}"), &changes);
+        let row = &report(&golden_rule(&config, &[]))["results"][0];
+        assert_eq!(row["status"], "ok", "{row}");
+        assert!(number(row, "ln_rate_error") < 5e-3, "{row}");
+        let text = times.map(|times| {
+            format!("the instanton rate is {times} times the exact golden-rule rate of this model")
+        });
+        assert_eq!(warning(row), text);
+
+        let output = golden_rule(&config, &["--format", "csv"]);
+        let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+        let header = reader.headers().unwrap().clone();
+        let place = header.iter().position(|item| item == "warning").unwrap();
+        let cells = reader.records().next().unwrap().unwrap();
+        assert_eq!(cells[place], text.unwrap_or_default());
+    }
+}
+
 /// The temperatures are `hbar w_c / 6 k_B`, `/ 12` and `/ 24` for the shipped cutoff.
 #[test]
 fn a_bath_that_comes_back_in_full_has_no_rate() {
@@ -250,18 +288,52 @@ fn a_soft_bath_without_a_barrier_has_a_rate_close_to_the_exact_one() {
     }
 }
 
-/// Far in the inverted regime at 10 K the finest path is still too coarse.
-const REFUSED: [(&str, &str); 2] = [
-    ("modes = 12", "modes = 6"),
-    (
-        "driving_force_kcal_mol = 10.0",
-        "driving_force_kcal_mol = 100.0",
-    ),
-];
+/// The classical time on the product is longer than the shortest one of the solver, and still
+/// too short for a path.
+#[test]
+fn a_soft_bath_almost_without_a_barrier_has_a_rate_close_to_the_exact_one() {
+    for force in ["39.99996", "-39.99996"] {
+        let changes = [
+            ("cutoff_cm1 = 500.0", "cutoff_cm1 = 5.0"),
+            (
+                "driving_force_kcal_mol = 10.0",
+                &*format!("driving_force_kcal_mol = {force}"),
+            ),
+        ];
+        let name = format!("almost-no-barrier{force}");
+        let report = report(&golden_rule(&bath(&name, &changes), &[]));
+        let row = &report["results"][0];
+        assert_ne!(row["status"], "refused", "{row}");
+        let ratio = number(row, "ratio_to_classical") / number(row, "exact_ratio_to_classical");
+        assert!((ratio - 1.0).abs() < 1e-3, "{row}");
+        assert!(number(row, "ln_rate_error") < 0.02, "{row}");
+    }
+}
+
+/// Far above the reorganization energy the stiff modes of a cold bath move only close to the
+/// hop. Elements of one length did not resolve this.
+#[test]
+fn a_cold_bath_far_in_the_inverted_regime_has_a_rate_close_to_the_exact_one() {
+    for (force, temperature, largest) in [("100.0", "30.0", 0.05), ("120.0", "40.0", 0.04)] {
+        let changes = [
+            (
+                "driving_force_kcal_mol = 10.0",
+                &*format!("driving_force_kcal_mol = {force}"),
+            ),
+            ("[300.0]", &*format!("[{temperature}]")),
+        ];
+        let name = format!("cold-inverted{force}");
+        let report = report(&golden_rule(&bath(&name, &changes), &[]));
+        assert_near_the_exact_rate(&report["results"][0], largest);
+    }
+}
+
+/// At 1 K no path of this bath is found on the largest number of elements.
+const REFUSED: (&str, &str) = ("modes = 12", "modes = 6");
 
 #[test]
 fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
-    let change = [("[300.0]", "[300.0, 10.0]"), REFUSED[0], REFUSED[1]];
+    let change = [("[300.0]", "[300.0, 1.0]"), REFUSED];
     let config = bath("mixed", &change);
     let output = golden_rule(&config, &[]);
     assert_eq!(output.status.code(), Some(0));
@@ -269,7 +341,8 @@ fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
     assert_eq!(report["results"][0]["status"], "ok");
     let row = &report["results"][1];
     assert_eq!(row["status"], "refused");
-    assert!(!row["refusal"]["reason"].as_str().unwrap().is_empty());
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("at most 16"), "{reason}");
     for key in [
         "ratio_to_classical",
         "rate_per_s",
@@ -297,10 +370,7 @@ fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
 
 #[test]
 fn the_exit_status_is_three_when_every_row_is_refused() {
-    let output = golden_rule(
-        &bath("refused", &[("[300.0]", "[10.0]"), REFUSED[0], REFUSED[1]]),
-        &[],
-    );
+    let output = golden_rule(&bath("refused", &[("[300.0]", "[1.0]"), REFUSED]), &[]);
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(report(&output)["results"][0]["status"], "refused");
 }
@@ -321,9 +391,9 @@ fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
         ("negative-temperature", "[300.0]", "[-300.0]"),
         ("schema", "schema_version = 1", "schema_version = 2"),
         (
-            "both-scales",
+            "momenta-of-a-bath",
             "temperatures = [300.0]",
-            "temperatures = [300.0]\nenergies_kcal_mol = [5.0]",
+            "energies_kcal_mol = [5.0]\nangular_momenta = [1]",
         ),
         ("no-scale", "temperatures = [300.0]", ""),
         (
@@ -637,6 +707,49 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
 }
 
 #[test]
+fn energies_and_temperatures_together_give_rows_and_averages() {
+    let change = [(
+        "temperatures = [600.0]",
+        "temperatures = [600.0]\nenergies_kcal_mol = [8.0]\nangular_momenta = [0, 10]",
+    )];
+    let config = molecule("both-scales", &change);
+    let both = report(&golden_rule(&config, &[]));
+    let rows = both["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["angular_momentum"], 10);
+    assert!(number(&rows[1], "rate_per_s") < number(&rows[0], "rate_per_s"));
+    let alone = report(&golden_rule(&molecule("one-scale", &[]), &[]));
+    assert!(alone.get("averages").is_none());
+    assert_close(
+        "average",
+        number(&both["averages"][0], "rate_per_s"),
+        number(&alone["results"][0], "rate_per_s"),
+        1e-12,
+    );
+    let output = golden_rule(&config, &["--format", "csv"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("two tables"));
+}
+
+/// A rotating body takes a part of the energy, and at the crossing point it has about as many
+/// states as at the minimum.
+#[test]
+fn a_fixed_energy_can_contain_the_rotation() {
+    let energy = ("temperatures = [600.0]", "energies_kcal_mol = [8.0]");
+    let turning = (
+        "coupling_cm1 = 10.0",
+        "coupling_cm1 = 10.0\nrotation = true",
+    );
+    let still = report(&golden_rule(&molecule("still", &[energy]), &[]));
+    let turning = report(&golden_rule(&molecule("turning", &[energy, turning]), &[]));
+    let [still, turning] = [&still, &turning].map(|report| &report["results"][0]);
+    assert!(number(turning, "rate_per_s") < number(still, "rate_per_s"));
+    let states = "reactant_states_per_kcal_mol";
+    assert!(number(turning, states) > 100.0 * number(still, states));
+    assert!(turning.get("angular_momentum").is_none());
+}
+
+#[test]
 fn the_height_of_the_crossing_can_come_from_another_method() {
     let height = "kind = \"quadratic\"\ncrossing_height_kcal_mol = 9.0";
     let config = molecule("height", &[("kind = \"quadratic\"", height)]);
@@ -672,6 +785,17 @@ fn a_molecule_that_cannot_be_used_exits_two() {
     }
 }
 
+/// The time integral of one state with itself has no maximum, and rounding decided on a rate.
+#[test]
+fn one_state_twice_exits_two() {
+    let config = molecule("one-state", &[("pyramid_product", "pyramid_reactant")]);
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("one state"), "{error}");
+}
+
 /// Without an engine the shipped files still have to be complete.
 #[test]
 fn the_methoxy_examples_differ_in_their_masses_only() {
@@ -681,4 +805,236 @@ fn the_methoxy_examples_differ_in_their_masses_only() {
     ];
     assert_ne!(light, mixed);
     assert_eq!(light.replace(LIGHT, MIXED), mixed);
+}
+
+const CROSSING: &str = include_str!("../examples/config/golden-rule-crossing-point.toml");
+
+fn crossing(name: &str, changes: &[(&str, &str)]) -> PathBuf {
+    changed(CROSSING, &format!("crossing-{name}"), changes)
+}
+
+/// A mass that does not belong to the gradients of the shipped example.
+const OTHER_MASS: (&str, &str) = (
+    "coupling_cm1 = 45.7",
+    "coupling_cm1 = 45.7\nreduced_mass_amu = 2.5",
+);
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+/// The shipped example without the lines from the masses of the atoms to the coupling.
+fn lengths(name: &str, slopes: &str) -> PathBuf {
+    let start = CROSSING.find("masses_amu").unwrap();
+    let end = CROSSING.find("coupling_cm1").unwrap();
+    crossing(name, &[(&CROSSING[start..end], slopes)])
+}
+
+#[test]
+fn the_gradients_give_the_mass_of_the_shipped_crossing_point() {
+    let output = golden_rule(&crossing("gradients", &[]), &[]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+    let report = report(&output);
+    let point = &report["crossing_point"];
+    for (key, expected, tolerance) in [
+        ("reduced_mass_amu", 4.202_821_3, 1e-6),
+        ("matching_mass_amu", 4.202_821_3, 1e-6),
+        ("mean_gradient_hartree_bohr", 0.081_903_265_91, 1e-4),
+        ("gradient_difference_hartree_bohr", 0.165_756_391_7, 1e-7),
+    ] {
+        assert_close(key, number(point, key), expected, tolerance);
+    }
+    assert!(point["mass_warning"].is_null());
+    let level = number(point, "lowest_level_kcal_mol");
+    assert_close("level", level, 4498.0 / 349.7551, 1e-3);
+    let average = &report["averages"][0];
+    let weak = number(average, "weak_coupling_rate_per_s");
+    assert_close("weak coupling", weak, 1.151e5, 1e-3);
+    let landau_zener = number(average, "landau_zener_rate_per_s");
+    assert_close("Landau-Zener", landau_zener, 20.38, 1e-3);
+    assert_eq!(average["instanton_refusal"]["kind"], "below-lowest-level");
+    assert!(average["refusal"].is_null());
+
+    let rows = report["results"].as_array().unwrap();
+    for row in rows {
+        let below = number(row, "energy_kcal_mol") < level;
+        assert_eq!(number(row, "landau_zener_rate_per_s") == 0.0, below);
+    }
+    for row in &rows[2..] {
+        assert_eq!(row["instanton_status"], "ok");
+        let rate = number(row, "weak_coupling_rate_per_s");
+        assert_close("instanton", number(row, "instanton_rate_per_s"), rate, 0.05);
+    }
+}
+
+#[test]
+fn a_mass_that_does_not_belong_to_the_gradients_has_a_warning() {
+    let output = golden_rule(&crossing("other-mass", &[OTHER_MASS]), &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    let point = &report["crossing_point"];
+    assert_eq!(number(point, "reduced_mass_amu"), 2.5);
+    let warning = point["mass_warning"].as_str().unwrap();
+    assert!(warning.contains("2.5 amu") && warning.contains("4.2028 amu"));
+    assert!(stderr(&output).contains(warning));
+    // A lighter coordinate tunnels more.
+    let weak = number(&report["averages"][0], "weak_coupling_rate_per_s");
+    assert!(weak > 1.2e5, "{weak}");
+}
+
+/// The lengths of the gradients have the same rates, but nothing to compare the mass with.
+#[test]
+fn the_mass_next_to_lengths_is_not_checked() {
+    let slopes = "reduced_mass_amu = 4.2028213\nmean_gradient_hartree_bohr = 0.08190326591\ngradient_difference_hartree_bohr = 0.1657563917\n";
+    let output = golden_rule(&lengths("lengths", slopes), &[]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stderr(&output).contains("the mass of 4.2028213 amu was not checked"));
+    let short = report(&output);
+    assert!(short["crossing_point"]["matching_mass_amu"].is_null());
+    let whole = report(&golden_rule(&crossing("whole", &[]), &[]));
+    let [short, whole] =
+        [&short, &whole].map(|report| number(&report["averages"][0], "weak_coupling_rate_per_s"));
+    assert_close("weak coupling", short, whole, 1e-3);
+}
+
+#[test]
+fn symmetry_numbers_multiply_every_rate_of_a_crossing_point() {
+    let one_energy = (
+        "[2.0, 4.0, 6.0, 10.0, 14.0, 20.0, 40.0]",
+        "[20.0]\nangular_momenta = [0, 20]",
+    );
+    let symmetry = (
+        "coupling_cm1 = 45.7",
+        "coupling_cm1 = 45.7\nreactant_symmetry_number = 6\ncrossing_symmetry_number = 4\ncrossing_optical_isomers = 2",
+    );
+    let single = report(&golden_rule(&crossing("single", &[one_energy]), &[]));
+    let three = report(&golden_rule(
+        &crossing("three", &[one_energy, symmetry]),
+        &[],
+    ));
+    assert_eq!(number(&three["crossing_point"], "path_degeneracy"), 3.0);
+    let row = |report: &Value, index: usize| report["results"][index].clone();
+    for key in [
+        "weak_coupling_rate_per_s",
+        "landau_zener_rate_per_s",
+        "instanton_rate_per_s",
+    ] {
+        for index in [0, 1] {
+            let [one, all] = [&single, &three].map(|report| number(&row(report, index), key));
+            assert_close(key, all, 3.0 * one, 1e-12);
+        }
+        assert!(number(&row(&single, 1), key) < number(&row(&single, 0), key));
+    }
+    assert_eq!(row(&single, 1)["angular_momentum"], 20);
+    let [one, all] =
+        [&single, &three].map(|report| number(&report["averages"][0], "weak_coupling_rate_per_s"));
+    assert_close("average", all, 3.0 * one, 1e-12);
+}
+
+#[test]
+fn a_crossing_point_has_one_table_in_csv() {
+    for (name, removed, column) in [
+        (
+            "csv-energies",
+            "temperatures = [295.0]\n",
+            "landau_zener_rate_per_s",
+        ),
+        (
+            "csv-temperatures",
+            "energies_kcal_mol = [2.0, 4.0, 6.0, 10.0, 14.0, 20.0, 40.0]\n",
+            "temperature_k",
+        ),
+    ] {
+        let config = crossing(name, &[(removed, "")]);
+        let output = golden_rule(&config, &["--format", "csv"]);
+        assert_eq!(output.status.code(), Some(0), "{name}");
+        let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+        let header = reader.headers().unwrap().clone();
+        assert!(header.iter().any(|item| item == column), "{name}");
+        assert_eq!(&header[header.len() - 1], "git_sha");
+        assert!(reader.records().all(|record| record.is_ok()));
+    }
+}
+
+#[test]
+fn a_crossing_point_that_cannot_be_used_exits_two() {
+    for (name, old, new) in [
+        (
+            "no-mass",
+            OTHER_MASS.0,
+            "coupling_cm1 = 45.7\nreduced_mass_amu = 0.0",
+        ),
+        ("no-atom", "[12.0, 1.0", "[0.0, 1.0"),
+        ("few-atoms", "[12.0, 1.0", "[1.0"),
+        (
+            "few-gradients",
+            "    [-0.026004342, 0.024452360, -0.023572481],\n",
+            "",
+        ),
+        (
+            "one-gradient",
+            "product_gradient_hartree_bohr",
+            "reactant_gradient",
+        ),
+        (
+            "both-slopes",
+            "coupling_cm1 = 45.7",
+            "coupling_cm1 = 45.7\nmean_gradient_hartree_bohr = 0.08",
+        ),
+        ("many-vibrations", "2855.30, ", ""),
+        ("no-vibration", "670.56", "0.0"),
+        (
+            "one-body",
+            "reactant_moments_amu_bohr2 = [12.15054, 59.52699, 59.53090]\n",
+            "",
+        ),
+        ("linear", "[12.08498,", "[0.0,"),
+        (
+            "no-symmetry",
+            "coupling_cm1 = 45.7",
+            "coupling_cm1 = 45.7\ncrossing_symmetry_number = 0",
+        ),
+        (
+            "no-momentum",
+            "temperatures =",
+            "angular_momenta = []\ntemperatures =",
+        ),
+    ] {
+        let output = golden_rule(&crossing(name, &[(old, new)]), &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(!output.stderr.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn lengths_without_a_usable_mass_or_slope_exit_two() {
+    let both = |mean: f64| {
+        format!(
+            "mean_gradient_hartree_bohr = {mean}\ngradient_difference_hartree_bohr = 0.1657563917\n"
+        )
+    };
+    let mass = "reduced_mass_amu = 4.2\n";
+    for (name, slopes, word) in [
+        ("lengths-only", both(0.08), "reduced_mass_amu is missing"),
+        (
+            "negative-length",
+            mass.to_owned() + &both(-0.08),
+            "mean_gradient_hartree_bohr",
+        ),
+        (
+            "mass-only",
+            mass.to_owned(),
+            "the slopes of a crossing point",
+        ),
+    ] {
+        let output = golden_rule(&lengths(name, &slopes), &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(
+            stderr(&output).contains(word),
+            "{name}: {}",
+            stderr(&output)
+        );
+    }
 }

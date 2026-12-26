@@ -24,7 +24,7 @@ use crate::chirp::ChirpMap;
 use crate::cold::{
     cold_ln_kappa_with_options, system_motion, ColdMap, ColdOptions, ColdRate, ColdSystem,
 };
-use crate::error::SiError;
+use crate::error::{SectorRefusal, SiError};
 use crate::goswami_factor::orbit_moments;
 use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
@@ -438,6 +438,16 @@ impl OwnOrbit {
     }
 }
 
+/// Whether the determinant has no series in the time step. That lies in the
+/// curvature along the orbit, and a tighter orbit has the same curvature. Its
+/// basis grows without a limit where the surface is rough.
+fn stalls_on_the_curvature(error: &SiError) -> bool {
+    matches!(
+        error,
+        SiError::Sector(SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. })
+    )
+}
+
 impl CrossoverFamily {
     /// `β/β_c` from which the orbit of the temperature itself is used.
     pub const OWN_ORBIT_FROM: f64 = 1.0 + FAMILY[0];
@@ -458,7 +468,10 @@ impl CrossoverFamily {
                 let rate = cold_ln_kappa_with_options(pes, system, beta, options)?;
                 OwnOrbit::new(pes, system, beta, beta_c, &rate)
             };
-            let orbit = solve(options()).or_else(|_| {
+            let orbit = solve(options()).or_else(|error| {
+                if stalls_on_the_curvature(&error) {
+                    return Err(error);
+                }
                 solve(ColdOptions {
                     certify: CertifyOptions {
                         strict: true,
@@ -508,6 +521,25 @@ impl CrossoverFamily {
             dropped,
             next_order,
         })
+    }
+
+    /// `ln κ` from the integral over the unstable mode of the barrier with its quartic part,
+    /// `πρ / sin(πρ) √π φ erfcx(φ)` with `φ² = A δ² / ρ`. It takes only `A` from the fit, and
+    /// is a check of [`Self::uniform`] for `ρ < 1 + 0.36`.
+    pub(crate) fn soft_mode(&self, beta: f64) -> Result<f64, SiError> {
+        // Both factors have a pole at `ρ = 1`, and their product has none.
+        let delta = beta / self.beta_c - 1.0;
+        let delta = if delta.abs() < 1e-7 { -1e-7 } else { delta };
+        let ratio = 1.0 + delta;
+        let ([ln_a, ..], _) = self.fit.at(delta);
+        let phi = -delta * (0.5 * ln_a).exp() / ratio.sqrt();
+        let pair = PI * ratio / (PI * ratio).sin() * PI.sqrt() * phi;
+        if !(pair > 0.0 && pair.is_finite()) {
+            return Err(SiError::runtime(
+                "the unstable mode of the barrier has no thermal integral at this temperature",
+            ));
+        }
+        Ok(pair.ln() + ln_erfcx(phi)?)
     }
 
     /// The uniform rate at any temperature, from the fit alone.

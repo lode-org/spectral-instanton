@@ -112,6 +112,78 @@ fn a_cold_bath_far_in_the_inverted_regime_is_solved() {
     assert_close("time", rate.orbit.tau() / beta, exact.tau / beta, 1e-4);
 }
 
+/// The bath of the test before. The stiff modes move only close to the hop.
+#[test]
+fn short_elements_at_the_hop_resolve_a_cold_bath() {
+    let (beta, lambda) = (17.985, 27.98);
+    let wells = bath(12, lambda, 3.0, beta);
+    let seed = classical_seed(&wells, lambda);
+    let solve = |shares: Option<[Vec<f64>; 2]>, keep_coarse: bool| {
+        let options = LobattoGoldenOptions {
+            element_shares: shares,
+            keep_coarse,
+            ..LobattoGoldenOptions::default()
+        };
+        lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options)
+    };
+
+    let coarse = solve(None, true).unwrap();
+    assert_eq!(coarse.error.total(), Some(f64::INFINITY));
+    assert!(matches!(
+        solve(None, false),
+        Err(SiError::Golden(GoldenRefusal::CoarsePath { .. }))
+    ));
+
+    let on_samples = |keep_coarse: bool| {
+        let options = LobattoGoldenOptions {
+            keep_coarse,
+            ..LobattoGoldenOptions::default()
+        };
+        lobatto_golden_rule_path_rate(
+            &mut wells.pair(),
+            &coarse.orbit,
+            &seed,
+            &options,
+            &PathCurvatureOptions::default(),
+            &mut true_hessians,
+        )
+    };
+    let sampled = on_samples(true).unwrap().rate;
+    assert_eq!(sampled.error.total(), Some(f64::INFINITY));
+    assert_close("ln k", sampled.log_rate, coarse.log_rate, 1e-6);
+    assert!(matches!(
+        on_samples(false),
+        Err(SiError::Golden(GoldenRefusal::CoarsePath { .. }))
+    ));
+
+    let finer = ElementLengths::of(&LobattoGoldenOptions::default()).finer(Some(&coarse.orbit));
+    assert!(finer.count() <= 8, "{finer:?}");
+    let rate = solve(Some(finer.shares()), false).unwrap();
+    let error = rate.error.total().unwrap();
+    assert!(error < 1e-3, "{error:e}");
+    assert_close("ln k", rate.log_rate, wells.exact().log_rate, error + 1e-9);
+
+    for shares in [vec![0.5, 0.4], vec![1.5, -0.5], vec![]] {
+        let refused = solve(Some([shares, vec![1.0]]), true);
+        assert!(matches!(refused, Err(SiError::Value(_))), "{refused:?}");
+    }
+}
+
+/// Elements of one length are the same whether they are given by number or by length.
+#[test]
+fn equal_lengths_are_the_elements_of_their_number() {
+    let wells = bath(6, 27.98, 0.25, 2.398);
+    let seed = classical_seed(&wells, 27.98);
+    let mut options = LobattoGoldenOptions {
+        elements_reactant: 4,
+        ..LobattoGoldenOptions::default()
+    };
+    let by_number = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options).unwrap();
+    options.element_shares = Some([vec![0.25; 4], vec![0.5; 2]]);
+    let by_length = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options).unwrap();
+    assert_eq!(by_number.log_rate, by_length.log_rate);
+}
+
 #[test]
 fn a_transition_without_a_barrier_has_a_rate() {
     for beta in [0.5, 2.398, 7.194] {
@@ -280,5 +352,17 @@ fn a_path_beside_a_stop_is_kept_when_the_closer_one_fails() {
         let (splits, found) = tried(at(1.3e-4), at(0.5e-4), |x| x.min(1.0 - x) < 1.2e-4);
         assert!(found, "{splits:?}");
         assert!(splits.iter().any(|x| x.min(1.0 - x) < 1.1e-4), "{splits:?}");
+    }
+}
+
+#[test]
+fn a_start_too_close_to_a_stop_is_moved_out() {
+    // The start is farther from the stop than the smallest split, and no path relaxes there.
+    for side in [1.0, -1.0] {
+        let at = |distance: f64| if side > 0.0 { distance } else { 1.0 - distance };
+        for start in [1.2e-4, 5e-4, 3e-3] {
+            let (splits, found) = tried(at(start), at(0.3), |x| x.min(1.0 - x) < 5e-3);
+            assert!(found, "{start:e}: {splits:?}");
+        }
     }
 }

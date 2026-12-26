@@ -13,6 +13,7 @@ use serde::Deserialize;
 use crate::dft::AMU_TO_AU;
 use crate::error::SiError;
 use crate::linalg;
+use crate::lower_adiabatic::Local;
 use crate::pes::{Pes, PesDeriv};
 use crate::rearrangements::distance;
 use crate::workflow::resolve_path;
@@ -182,6 +183,14 @@ impl Polynomial {
     pub fn hessian(&self, x: &[f64]) -> Vec<f64> {
         let d = x.len();
         (0..d * d).map(|k| self.sum(x, &[k / d, k % d])).collect()
+    }
+
+    pub fn local(&self, x: &[f64]) -> Local {
+        Local {
+            energy: self.energy(x),
+            gradient: self.gradient(x),
+            hessian: self.hessian(x),
+        }
     }
 
     /// Value and two derivatives in one coordinate.

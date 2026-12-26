@@ -2418,6 +2418,18 @@ impl<O: Pes> Pes for GpCurvaturePes<O> {
         Ok(self.directional(x, v)?.value)
     }
 
+    /// From the surface where its products are used. Those of the process are
+    /// derivatives of one smooth function and carry no noise.
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        if !self.curvature_from_surface() {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let product = self.oracle.independent_product(x, v);
+        self.timers.oracle += started.elapsed();
+        product
+    }
+
     fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
         // The wrapped surface labels its own evaluation ledger by phase.

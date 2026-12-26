@@ -8,8 +8,10 @@
 //! Newton step to the next they are updated with the gradients that the
 //! residual needs anyway ([`crate::carried`]).
 //!
-//! The model decides only how fast the search converges. Every residual, every
-//! test of a step and the final residual limit read the forces of the surface.
+//! Every residual, every test of a step and the final residual limit read the
+//! forces of the surface. The residual does not show how far the jumps of a
+//! cold orbit are shifted against each other, so the surface is also asked for
+//! the stiffness of that shift before an orbit is accepted.
 //! A step that does not contract asks for new Hessians. When it fails from the
 //! same path again, the points are doubled, until the Hessian is measured at
 //! every node, which is the Jacobian of [`ColdCurvature::Surface`].
@@ -24,6 +26,7 @@ use crate::cold::{CarriedFallback, ColdCurvature, ColdOptions, ColdSystem, Count
 use crate::counter::CallCounter;
 use crate::dct::cc_synthesize;
 use crate::error::SiError;
+use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::interpolated::{chebyshev_lobatto, lengths_along, HessianTable};
 use crate::pes::Pes;
 
@@ -234,37 +237,49 @@ fn follow_the_gradient(curvature: &mut NodalCurvature) -> Result<(), SiError> {
     Ok(())
 }
 
-/// Runs a rate on [`ColdCurvature::Interpolated`], and again on
-/// [`ColdCurvature::Surface`] when it is refused.
+/// Whether a refused rate can be tried again with safer options.
+pub(crate) fn can_retry(options: &ColdOptions<'_>) -> bool {
+    options.curvature == ColdCurvature::Interpolated
+        || (!options.certify.strict && options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR)
+}
+
+/// Runs a rate, and again when it is refused: with the default target in place
+/// of a larger one, and then on [`ColdCurvature::Surface`] in place of
+/// [`ColdCurvature::Interpolated`].
 ///
-/// A refusal is then always the one of the surface route. Strict certification
-/// does not accept this curvature, and that refusal stands. `run` leaves
-/// [`ColdCurvature::Surface`] in the options when it took that route already.
-/// The second value is what the abandoned run cost.
+/// A refusal is then always the one of the surface route with the default
+/// target. Strict certification does not accept the interpolated curvature, and
+/// that refusal stands. `run` leaves [`ColdCurvature::Surface`] in the options
+/// when it took that route already. The second value is the first refusal and
+/// what all abandoned runs cost.
 pub(crate) fn or_on_the_surface<P: Pes, R>(
     pes: &mut P,
     options: &mut ColdOptions<'_>,
     mut run: impl FnMut(&mut CountedPes<'_, P>, &mut ColdOptions<'_>) -> Result<R, SiError>,
 ) -> Result<(R, Option<CarriedFallback>), SiError> {
     let mut counted = CountedPes::new(pes);
-    match run(&mut counted, options) {
-        Ok(rate) => Ok((rate, None)),
-        Err(error) if options.curvature == ColdCurvature::Surface || options.certify.strict => {
-            Err(error)
+    let mut abandoned: Option<CarriedFallback> = None;
+    loop {
+        let error = match run(&mut counted, options) {
+            Ok(rate) => return Ok((rate, abandoned)),
+            Err(error) => error,
+        };
+        if options.certify.strict {
+            return Err(error);
         }
-        Err(error) => {
-            let spent = std::mem::take(&mut counted.counter);
+        if options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR {
+            options.ln_kappa_target = LN_KAPPA_CERTIFICATION_BAR;
+        } else if options.curvature != ColdCurvature::Surface {
             options.curvature = ColdCurvature::Surface;
-            let rate = run(&mut counted, options)?;
-            Ok((
-                rate,
-                Some(CarriedFallback {
-                    reason: error.to_string(),
-                    forces: spent.gradient,
-                    hvps: spent.hessian,
-                }),
-            ))
+        } else {
+            return Err(error);
         }
+        let spent = &counted.counter;
+        abandoned = Some(CarriedFallback {
+            reason: abandoned.map_or_else(|| error.to_string(), |first| first.reason),
+            forces: spent.gradient,
+            hvps: spent.hessian,
+        });
     }
 }
 
@@ -272,7 +287,9 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
 mod tests {
     use super::*;
     use crate::cold::{cold_ln_kappa_jacobi, cold_ln_kappa_with_options, CertifyOptions, ColdRate};
-    use crate::{cold_ln_kappa_interpolated, coupled_masses, CoupledWell, KB_DEFAULT};
+    use crate::pes::DirectionalProduct;
+    use crate::spectral::KB_PRE_CODATA;
+    use crate::{cold_ln_kappa_interpolated, coupled_masses, CoupledWell, PesDeriv, KB_DEFAULT};
 
     fn proton<R>(kelvin: f64, run: impl FnOnce(&ColdSystem<'_>, f64) -> R) -> R {
         let masses = coupled_masses();
@@ -325,6 +342,163 @@ mod tests {
                     orbit_cost(&direct)
                 );
             });
+        }
+    }
+
+    /// `(kelvin, ln κ)` of the certified search under each Boltzmann constant.
+    /// The eigenvalue of the shift is below `1e-10` at the coldest.
+    #[test]
+    fn the_jumps_of_a_cold_proton_orbit_are_not_shifted() {
+        let under_2018 = [
+            (12.0, 25061.498324933),
+            (25.0, 11523.579946210),
+            (30.0, 9440.753869339),
+            (34.0, 8215.544144263),
+        ];
+        let before_2018 = [(4.0, 77128.601124237), (17.5, 16879.285774882)];
+        for (boltzmann, rates) in [
+            (KB_DEFAULT, &under_2018[..]),
+            (KB_PRE_CODATA, &before_2018[..]),
+        ] {
+            for &(kelvin, certified) in rates {
+                proton(kelvin * boltzmann / KB_DEFAULT, |system, beta| {
+                    let found = cold_ln_kappa_interpolated(
+                        &mut CoupledWell::new(1.0),
+                        system,
+                        beta,
+                        on(ColdCurvature::Interpolated),
+                    )
+                    .expect("interpolated rate")
+                    .rate;
+                    let miss = (found.log_kappa - certified).abs();
+                    assert!(miss <= found.bar, "{kelvin} K, k = {boltzmann}: {miss:.3e}");
+                    assert!(found.carried_fallback.is_none(), "{kelvin} K");
+                    assert!(orbit_cost(&found) < 80_000, "{}", orbit_cost(&found));
+                });
+            }
+        }
+    }
+
+    /// Hydrogen in a quartic well, dragging a heavier coordinate along:
+    /// `V = b (u² − 1)² + t u³ + ½ k (y − x/2)²` with `u = x/a`. The cubic
+    /// term keeps the saddle in place.
+    struct Dragged {
+        tilt: f64,
+        /// How many whole Hessians it made, or `None` when it makes none.
+        whole: Option<u64>,
+    }
+
+    impl Dragged {
+        const HALF_WIDTH: f64 = 0.7;
+        const BARRIER: f64 = 0.01;
+        const SPRING: f64 = 0.02;
+        const MASSES: [f64; 2] = [1836.0, 9180.0];
+    }
+
+    impl Pes for Dragged {
+        fn evaluate(&mut self, xs: &[f64], _n: usize, _d: usize, _deriv: u8) -> PesDeriv {
+            let (mut energy, mut gradient) = (Vec::new(), Vec::new());
+            for at in xs.chunks_exact(2) {
+                let (u, drag) = (at[0] / Self::HALF_WIDTH, at[1] - 0.5 * at[0]);
+                let w = u * u - 1.0;
+                energy.push(
+                    Self::BARRIER * w * w
+                        + self.tilt * u.powi(3)
+                        + 0.5 * Self::SPRING * drag * drag,
+                );
+                gradient.push(
+                    (4.0 * Self::BARRIER * u * w + 3.0 * self.tilt * u * u) / Self::HALF_WIDTH
+                        - 0.5 * Self::SPRING * drag,
+                );
+                gradient.push(Self::SPRING * drag);
+            }
+            PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            Ok(DirectionalProduct {
+                value: self.product(x, v)?,
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 40,
+                scale: 1.0,
+            })
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let u = x[0] / Self::HALF_WIDTH;
+            let along = (4.0 * Self::BARRIER * (3.0 * u * u - 1.0) + 6.0 * self.tilt * u)
+                / Self::HALF_WIDTH.powi(2);
+            let drag = Self::SPRING * (v[1] - 0.5 * v[0]);
+            Ok(vec![along * v[0] - 0.5 * drag, drag])
+        }
+
+        fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+            let Some(made) = &mut self.whole else {
+                return Ok(None);
+            };
+            *made += 1;
+            let columns = [self.product(x, &[1.0, 0.0])?, self.product(x, &[0.0, 1.0])?];
+            Ok(Some(columns.concat()))
+        }
+    }
+
+    fn dragged(surface: &mut Dragged, kelvin: f64, curvature: ColdCurvature) -> ColdRate {
+        let system = ColdSystem {
+            masses: &Dragged::MASSES,
+            x_ts: &[0.0, 0.0],
+            e_ts: Dragged::BARRIER,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        cold_ln_kappa_with_options(surface, &system, beta, on(curvature)).expect("cold rate")
+    }
+
+    #[test]
+    fn the_jumps_are_not_shifted_without_a_reflection_either() {
+        // Tilt, kelvin, certified `ln κ`, and whether the search stays on the
+        // interpolated Hessians. At 10 K a tilt of 1e-13 leaves the shift
+        // without a stiffness that they resolve. No certified rate exists
+        // there, and the reference is the symmetric one.
+        for (tilt, kelvin, certified, stays) in [
+            (0.0, 10.0, 175.503169094, true),
+            (1e-13, 10.0, 175.503169094, false),
+            (1e-13, 30.0, 56.333755814, true),
+            (1e-9, 30.0, 56.333755772, true),
+            (1e-4, 20.0, 81.581663780, true),
+        ] {
+            let mut surface = Dragged { tilt, whole: None };
+            let found = dragged(&mut surface, kelvin, ColdCurvature::Interpolated);
+            let miss = (found.log_kappa - certified).abs();
+            assert!(miss <= found.bar, "{tilt:e}, {kelvin} K: {miss:.3e}");
+            assert_eq!(
+                found.carried_fallback.is_none(),
+                stays,
+                "{tilt:e}, {kelvin} K"
+            );
+        }
+    }
+
+    #[test]
+    fn the_check_of_the_shift_asks_for_products_and_not_for_whole_hessians() {
+        for (tilt, kelvin, certified) in [(1e-9, 30.0, 56.333755772), (1e-4, 40.0, 40.189366154)] {
+            let run = |curvature| {
+                let whole = Some(0);
+                let mut surface = Dragged { tilt, whole };
+                let rate = dragged(&mut surface, kelvin, curvature);
+                (rate, surface.whole.expect("whole Hessians"))
+            };
+            let (_, all) = run(ColdCurvature::Surface);
+            let (found, few) = run(ColdCurvature::Interpolated);
+            let miss = (found.log_kappa - certified).abs();
+            assert!(miss <= found.bar, "{tilt:e}: {miss:.3e}");
+            assert!(found.carried_fallback.is_none() && found.orbit_hvps > 0);
+            assert!(8 * few < all, "{tilt:e}: {few} beside {all}");
         }
     }
 
@@ -489,5 +663,72 @@ mod tests {
         });
         assert!(refused.is_err());
         assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn a_refused_loose_run_is_repeated_with_the_default_target_first() {
+        let mut well = CoupledWell::new(1.0);
+        let mut runs = Vec::new();
+        let mut options = ColdOptions {
+            ln_kappa_target: 1e-2,
+            ..on(ColdCurvature::Interpolated)
+        };
+        let (_, abandoned) = or_on_the_surface(&mut well, &mut options, |pes, options| {
+            pes.evaluate(&[0.1, 0.0], 1, 2, 1);
+            runs.push((options.curvature, options.ln_kappa_target));
+            match runs.len() {
+                3 => Ok(()),
+                n => Err(SiError::index(1, n + 1)),
+            }
+        })
+        .expect("the third run");
+        assert_eq!(
+            runs,
+            [
+                (ColdCurvature::Interpolated, 1e-2),
+                (ColdCurvature::Interpolated, 1e-4),
+                (ColdCurvature::Surface, 1e-4)
+            ]
+        );
+        let abandoned = abandoned.expect("two abandoned runs");
+        assert_eq!(abandoned.forces, 2);
+        assert!(abandoned.reason.contains("Morse index 2"));
+    }
+
+    /// Next to the crossover a loose search often ends on the saddle.
+    #[test]
+    fn a_loose_target_answers_wherever_the_default_does() {
+        let mut barrier = crate::quantum_rate::Eckart::from_opacity(3.0, 100.0).expect("barrier");
+        let masses = [barrier.mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0],
+            e_ts: barrier.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let mut repeated = 0;
+        for tenth in (900..1000).step_by(2) {
+            let beta = 1.0 / (KB_DEFAULT * 0.1 * f64::from(tenth));
+            let mut rate = |target: f64| {
+                let options = ColdOptions {
+                    ln_kappa_target: target,
+                    ..ColdOptions::default()
+                };
+                cold_ln_kappa_with_options(&mut barrier, &system, beta, options)
+            };
+            let Ok(default) = rate(1e-4) else { continue };
+            for target in [1e-3, 1e-2, 1e-1] {
+                let loose = rate(target).expect("a loose rate");
+                let miss = (loose.log_kappa - default.log_kappa).abs();
+                assert!(loose.bar <= target);
+                assert!(
+                    miss <= loose.bar + default.bar,
+                    "{tenth}: {miss:.3e} at {target}"
+                );
+                repeated += usize::from(loose.carried_fallback.is_some());
+            }
+        }
+        assert!(repeated > 0);
     }
 }

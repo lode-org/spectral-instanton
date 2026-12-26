@@ -140,7 +140,7 @@ MPI communicator.
 `Cargo.toml` asks for the same release lines of `linkcell` and `minimage` as
 `rgmin`, `rgsaddle` and `rginstanton` do. A program that links them has one copy
 of each crate and of each C interface. Those three crates ask for
-`rgsafemath-core` 0.12 and this one for 0.14, so a build holds both. They have no
+`rgsafemath-core` 0.12 and this one for 0.14.1, so a build holds both. They have no
 C interface that could clash.
 
 ## Licence

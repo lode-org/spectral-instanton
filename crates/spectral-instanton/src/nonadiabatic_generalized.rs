@@ -156,15 +156,15 @@ pub const NEAR_CROSSOVER: f64 = 1.8;
 ///
 /// Closer to the crossover a disagreement does not show which of the two rates is better. For
 /// 341 rows of double wells and bonds with an exact rate and a margin below 5, the one near
-/// the crossing was closer in 189. For biased wells the margin was above 20 where the rates
-/// disagree, and the distant one was always closer.
+/// the crossing was closer in 189. For biased wells the rates disagree from a margin of 13 on,
+/// and the distant one was always closer.
 pub const FAR_FROM_CROSSOVER: f64 = 5.0;
 
 /// Largest factor between the rates of the two surfaces above [`FAR_FROM_CROSSOVER`].
 ///
 /// The exact rate does not depend on the surface. Near the crossing the correlation function
 /// of a branch can fall much more slowly in real time than a Gaussian, and nothing else at
-/// that surface shows this. For biased wells the rate was up to 1.8 times the golden rule.
+/// that surface shows this. For biased wells the rate was up to 2.3 times the golden rule.
 /// The limit is about the error of the theory. Below it the surface with the smallest `c(0)`
 /// stays, as in the reference.
 pub const LARGEST_DISAGREEMENT: f64 = 1.1;

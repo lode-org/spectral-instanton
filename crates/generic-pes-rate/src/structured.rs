@@ -17,7 +17,7 @@ use rustfft::FftPlanner;
 
 use crate::logdet::{dense_logabs, jacobi_sym};
 use crate::GenericPesError;
-use rgsafemath_core::{cospi_certified, ln_certified};
+use rgsafemath_core::{cospi_certified, hypot_certified, ln_certified};
 
 thread_local! {
     static DFT_FORWARD: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
@@ -108,7 +108,7 @@ pub fn logdet_circulant_spikes(
     let lam = fft_forward_real(first_column);
     let mut scale = 0.0_f64;
     for (re, im) in &lam {
-        let norm = re.hypot(*im);
+        let norm = hypot_certified(*re, *im);
         if norm > scale {
             scale = norm;
         }
@@ -116,7 +116,7 @@ pub fn logdet_circulant_spikes(
     let zero_tol = relative_zero_tolerance(scale, n);
     let mut log_c = 0.0;
     for (k, (re, im)) in lam.iter().enumerate() {
-        let norm = re.hypot(*im);
+        let norm = hypot_certified(*re, *im);
         if norm <= zero_tol {
             return Err(GenericPesError::Saddle(SaddleError::Singular(k)));
         }
@@ -143,7 +143,7 @@ fn circulant_solve(first_column: &[f64], rhs: &[f64]) -> Vec<f64> {
     let mut mixed = vec![(0.0, 0.0); n];
     let mut scale = 0.0_f64;
     for (re, im) in &lam {
-        let norm = re.hypot(*im);
+        let norm = hypot_certified(*re, *im);
         if norm > scale {
             scale = norm;
         }
@@ -151,7 +151,7 @@ fn circulant_solve(first_column: &[f64], rhs: &[f64]) -> Vec<f64> {
     let floor = relative_zero_tolerance(scale, n);
     for k in 0..n {
         let (lr, li) = lam[k];
-        let norm = lr.hypot(li);
+        let norm = hypot_certified(lr, li);
         let (lr, li) = if norm <= floor {
             (floor, 0.0)
         } else {

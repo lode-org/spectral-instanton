@@ -22,7 +22,7 @@ use crate::ring::{
     RigidFrame, Ring,
 };
 use crate::GenericPesError;
-use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified, pow_certified};
 
 /// Change of `ln κ` between two levels at which the refinement stops.
 const RESOLVED: f64 = 1.0e-7;
@@ -1057,7 +1057,7 @@ impl Orbit {
         Self {
             coeff: coeff.collect(),
             k: self.k,
-            beta: seed.beta * (self.beta / seed.beta).powf(growth.powi(2)),
+            beta: seed.beta * pow_certified(self.beta / seed.beta, growth.powi(2)),
         }
     }
 

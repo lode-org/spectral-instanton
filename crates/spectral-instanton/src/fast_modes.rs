@@ -12,7 +12,7 @@
 //! is the largest one that agrees with itself. The share `1 - (c / w)^4` of the reorganization
 //! energy of a mode with the frequency `w > c` is fast. A slower mode keeps all of it.
 
-use rgsafemath_core::{repro_dot, repro_sum, exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, repro_dot, repro_sum};
 
 use crate::error::SiError;
 use crate::linalg;

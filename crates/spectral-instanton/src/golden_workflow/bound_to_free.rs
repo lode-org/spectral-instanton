@@ -15,7 +15,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{repro_sum, exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, repro_sum};
 
 use crate::diabatic_states::Polynomial;
 use crate::error::SiError;

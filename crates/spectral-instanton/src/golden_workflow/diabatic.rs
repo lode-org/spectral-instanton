@@ -5,7 +5,7 @@
 use std::ops::Deref;
 use std::time::Instant;
 
-use rgsafemath_core::{blue_norm2, repro_dot, repro_sum, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exp_certified, ln_certified, repro_dot, repro_sum};
 use serde::Serialize;
 
 use super::bound_to_free::{BoundToFree, ExactRate};

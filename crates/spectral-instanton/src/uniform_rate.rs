@@ -31,7 +31,7 @@ use crate::soft_mode::ln_erfcx;
 use crate::spectral::PI;
 use crate::uniform_crossover::{erfcx_gap, regular_csc, UniformRefusal};
 use crate::CertifyOptions;
-use rgsafemath_core::{repro_sum, exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, repro_sum};
 
 /// Distances `β/β_c - 1` of the orbits behind the values next to the
 /// crossover. Closer in, the bifurcating eigenvalue is too small for the

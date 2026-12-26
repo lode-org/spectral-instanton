@@ -14,7 +14,7 @@
 //!
 //! The classical rate also says how much a coupling can speed up the reaction.
 
-use rgsafemath_core::{blue_norm2, repro_dot, repro_sum, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exp_certified, ln_certified, repro_dot, repro_sum};
 
 use crate::cold::{cold_ln_kappa_with_options, ColdOptions, ColdSystem};
 use crate::error::SiError;

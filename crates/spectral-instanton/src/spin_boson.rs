@@ -16,7 +16,7 @@
 use std::f64::consts::PI;
 
 use rgsafemath_core::{
-    blue_norm2, repro_dot, repro_sum, exp_certified, expm1_certified, gamma, ln_certified,
+    blue_norm2, exp_certified, expm1_certified, gamma, ln_certified, repro_dot, repro_sum,
     sincospi_certified,
 };
 

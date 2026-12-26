@@ -18,7 +18,7 @@
 //! therefore the one that the sweeps carry along, and not that of their own size.
 
 use ndarray::Array2;
-use rgsafemath_core::{repro_sum, gamma, ln_certified, log_sinh_positive};
+use rgsafemath_core::{gamma, ln_certified, log_sinh_positive, repro_sum};
 
 use super::dense::{mass_weighted, row_major, symmetrize};
 use super::mesh::{OrbitSamples, PanelMesh, Shares, SurfaceCalls, TimeCurvature};

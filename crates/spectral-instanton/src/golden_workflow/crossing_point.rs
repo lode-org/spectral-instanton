@@ -14,7 +14,7 @@
 
 use std::time::Instant;
 
-use rgsafemath_core::{repro_dot, repro_sum, exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, repro_dot, repro_sum};
 use serde::Serialize;
 
 use super::fixed_energy::{

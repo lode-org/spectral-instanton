@@ -5,7 +5,7 @@
 //! doi:10.1063/1.451472). Lengths are in units of `sqrt(hbar / (m omega))` and
 //! energies in units of `hbar omega`, so `W = 2 (V - E)`.
 
-use rgsafemath_core::{repro_sum, exp_certified, expm1_certified};
+use rgsafemath_core::{exp_certified, expm1_certified, repro_sum};
 
 use super::mat2::{add2x2, inv2x2, mul2x2, neg2x2, scale2x2, sub2x2, transpose2x2, Mat2};
 use super::{GeneralizedNaModel, ZarotiadisDoubleHarmonic, PI};

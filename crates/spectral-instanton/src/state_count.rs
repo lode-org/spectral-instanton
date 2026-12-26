@@ -9,7 +9,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{repro_sum, exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, repro_sum};
 
 use crate::error::SiError;
 use crate::linalg;
@@ -141,8 +141,7 @@ impl Rotor {
                 .iter()
                 .map(|level| exp_certified(-beta * (level - lowest)))
                 .collect();
-            log_scale - power * ln_certified(beta) + ln_certified(repro_sum(&terms))
-                - beta * lowest
+            log_scale - power * ln_certified(beta) + ln_certified(repro_sum(&terms)) - beta * lowest
         })
     }
 

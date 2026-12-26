@@ -12,8 +12,8 @@ use crate::linalg;
 use crate::log_domain::softplus;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use rgsafemath_core::{
-    repro_sum, exp_certified, expm1_certified, ln1p_certified, ln_certified, log1mexp,
-    log_sinh_positive, sincospi_certified,
+    exp_certified, expm1_certified, ln1p_certified, ln_certified, log1mexp, log_sinh_positive,
+    repro_sum, sincospi_certified,
 };
 use std::f64::consts::{PI, SQRT_2};
 use std::fmt;

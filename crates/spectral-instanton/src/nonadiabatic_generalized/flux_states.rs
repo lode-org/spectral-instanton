@@ -31,8 +31,8 @@
 use std::f64::consts::E;
 
 use rgsafemath_core::{
-    blue_norm2, repro_dot, exp_certified, gamma, proves_positive_definite, sinpi_certified,
-    unit_roundoff, StorageOrder,
+    StorageOrder, blue_norm2, exp_certified, gamma, proves_positive_definite, repro_dot,
+    sinpi_certified, unit_roundoff,
 };
 
 use super::PI;

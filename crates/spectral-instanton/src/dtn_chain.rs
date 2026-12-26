@@ -73,7 +73,7 @@ use std::f64::consts::PI;
 
 use ndarray::{s, Array2, ArrayView2};
 use rgsafemath_core::{
-    Neumaier, blue_norm2, repro_sum, exp_certified, gamma, ln1p_certified, ln_certified,
+    Neumaier, blue_norm2, exp_certified, gamma, ln1p_certified, ln_certified, repro_sum,
     unit_roundoff,
 };
 

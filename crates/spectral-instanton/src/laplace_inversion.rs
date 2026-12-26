@@ -20,7 +20,7 @@
 use std::f64::consts::PI;
 
 use rgsafemath_core::{
-    blue_norm2, comp_clenshaw, cospi_certified, repro_sum, exp_certified, ln_certified,
+    blue_norm2, comp_clenshaw, cospi_certified, exp_certified, ln_certified, repro_sum,
 };
 
 use crate::error::SiError;

@@ -383,6 +383,46 @@ fn a_second_coordinate_that_does_not_change_leaves_the_rate() {
     }
 }
 
+/// The time on a product well that lies higher than the reactant grows without a limit towards its
+/// bottom. The energy of a cold path is so close to it that no step of the search is there.
+#[test]
+fn a_cold_path_just_above_a_higher_product_has_a_rate() {
+    let (crossing, distance) = (2.4, 4.0);
+    let well = |shift: f64, energy: f64| {
+        vec![
+            constant(energy + 0.5 * shift * shift),
+            term(-shift, "x", 1),
+            term(0.5, "x", 2),
+        ]
+    };
+    let energy = 0.5 * f64::powi(crossing, 2) - 0.5 * f64::powi(crossing - distance, 2);
+    let model = Model {
+        coordinates: json!(["x"]),
+        reactant: well(0.0, 0.0),
+        product: well(distance, energy),
+        coupling: vec![constant(1e-4)],
+        minima: json!([[0.0]]),
+        crossings: json!([[crossing]]),
+    };
+    let betas = [7.0, 9.0, 11.0];
+    let report = model.run(
+        "cold-product",
+        &[1.0 / 1_822.888_486_209],
+        &betas.map(temperature),
+    );
+    // Two equal parabolas have the path in closed form.
+    let shift = 0.5 * distance * distance;
+    for (row, beta) in report["results"].as_array().unwrap().iter().zip(betas) {
+        let half = 0.5 * beta;
+        let past_half = (energy / shift * half.sinh()).asinh();
+        let time = half + past_half;
+        let action = energy * time + shift * (half.cosh() - past_half.cosh()) / half.sinh();
+        let share = number(row, "product_time_fraction") - time / beta;
+        assert!(share.abs() < 1e-5, "{row}");
+        assert!((number(row, "action") / action - 1.0).abs() < 1e-5, "{row}");
+    }
+}
+
 /// The reactant falls below its minimum behind the barrier, and the crossing is there.
 #[test]
 fn a_path_below_the_minimum_of_the_reactant_is_refused() {

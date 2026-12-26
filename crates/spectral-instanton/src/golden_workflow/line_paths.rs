@@ -49,6 +49,8 @@ struct Line<'a> {
     /// `ln` of the last distance between two samples over the first one.
     stretch: f64,
     energies: Vec<f64>,
+    /// Distance and energy of the bottom, which lies between two samples.
+    bottom: [f64; 2],
 }
 
 /// A path of one energy on a line, from the turning point back to the crossing.
@@ -90,9 +92,33 @@ impl<'a> Line<'a> {
             length,
             stretch,
             energies: Vec::new(),
+            bottom: [0.0; 2],
         };
         line.energies = (0..=SAMPLES).map(|i| line.energy(line.sample(i))).collect();
+        line.bottom = line.lowest();
         line
+    }
+
+    fn lowest(&self) -> [f64; 2] {
+        let energies = self.energies.iter().enumerate();
+        let least = energies.min_by(|a, b| a.1.total_cmp(b.1));
+        let least = least.map_or(0, |(i, _)| i);
+        let mut inner = self.sample(least.saturating_sub(1));
+        let mut outer = self.sample((least + 1).min(SAMPLES));
+        for _ in 0..BISECTIONS {
+            let middle = 0.5 * (inner + outer);
+            if self.slopes(middle)[0] < 0.0 {
+                inner = middle;
+            } else {
+                outer = middle;
+            }
+        }
+        let (own, sampled) = (self.energy(inner), self.energies[least]);
+        if own < sampled {
+            [inner, own]
+        } else {
+            [self.sample(least), sampled]
+        }
     }
 
     /// Distance of a sample from the crossing.
@@ -131,11 +157,20 @@ impl<'a> Line<'a> {
     /// Where a path of `energy` turns. With `to_the_end` the state has to stay below this
     /// energy from there to the end of the line, which is the well.
     fn turning(&self, energy: f64, to_the_end: bool) -> Option<f64> {
-        let first = self.energies.iter().position(|value| *value <= energy)?;
-        if first == 0 || (to_the_end && self.energies[first..].iter().any(|v| *v > energy)) {
-            return None;
-        }
-        let (mut above, mut below) = (self.sample(first - 1), self.sample(first));
+        let sampled = self.energies.iter().position(|value| *value <= energy);
+        let (mut above, mut below) = match sampled {
+            Some(0) => return None,
+            Some(first) if to_the_end && self.energies[first..].iter().any(|v| *v > energy) => {
+                return None;
+            }
+            Some(first) => (self.sample(first - 1), self.sample(first)),
+            // Only the bottom between two samples is below this energy.
+            None if !to_the_end && self.bottom[1] < energy => {
+                let next = (0..=SAMPLES).find(|i| self.sample(*i) >= self.bottom[0])?;
+                (self.sample(next.checked_sub(1)?), self.bottom[0])
+            }
+            None => return None,
+        };
         for _ in 0..BISECTIONS {
             let middle = 0.5 * (above + below);
             if self.energy(middle) > energy {
@@ -337,8 +372,11 @@ impl<'a> CrossingLines<'a> {
     /// The path of one energy along the product with this place in the list. `level` is
     /// `ln((E - V_min) / (V_crossing - E))`.
     pub(super) fn path(&'a self, product: usize, level: f64) -> Option<LinePath<'a>> {
-        let energy = self.bottom + (self.top - self.bottom) / (1.0 + (-level).exp());
-        self.path_of(product, energy)
+        self.path_of(product, self.energy(level))
+    }
+
+    fn energy(&self, level: f64) -> f64 {
+        self.bottom + (self.top - self.bottom) / (1.0 + (-level).exp())
     }
 
     /// [`Self::path`] with the energy below the crossing. The time is that of its own period.
@@ -382,15 +420,45 @@ impl<'a> CrossingLines<'a> {
             let level = |i: usize| -ENERGIES + i as f64 * ENERGY_STEP;
             for i in 1..=steps {
                 let own = path(level(i));
-                if let (Some((low, _)), Some((high, _))) = (&before, &own) {
-                    if *low >= 0.0 && *high < 0.0 {
+                match (&before, &own) {
+                    (Some((low, _)), Some((high, _))) if *low >= 0.0 && *high < 0.0 => {
                         keep(root(&path, level(i - 1), level(i)));
                     }
+                    // The bottom of a product that lies higher than the well is between them.
+                    (None, Some((high, _))) if *high < 0.0 => {
+                        keep(self.above_product(product, beta, [i - 1, i].map(level)));
+                    }
+                    _ => {}
                 }
                 before = own;
             }
         }
         found
+    }
+
+    /// The path at `beta` with an energy just above the bottom of the product, when this bottom
+    /// is between two levels. The time on the product has no limit there.
+    fn above_product(
+        &'a self,
+        product: usize,
+        beta: f64,
+        levels: [f64; 2],
+    ) -> Option<LinePath<'a>> {
+        let (sigma, line) = &self.products[product];
+        let mut low = line.bottom[1];
+        let [before, mut high] = levels.map(|level| self.energy(level));
+        if *sigma < 0.0 || !(before..high).contains(&low) {
+            return None;
+        }
+        for _ in 0..BISECTIONS {
+            let middle = 0.5 * (low + high);
+            match self.path_of(product, middle) {
+                Some(path) if path.period() < beta => high = middle,
+                _ => low = middle,
+            }
+        }
+        // What a path colder than the lowest energy lacks is spent on the product.
+        self.path_of(product, high)
     }
 }
 

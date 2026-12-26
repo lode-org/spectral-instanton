@@ -2916,6 +2916,15 @@ impl From<(Point, Local)> for Start {
     }
 }
 
+/// A point in the class of a reflection, with its evaluation.
+struct Mirrored {
+    /// The coordinates that change sign.
+    mirror: Vec<bool>,
+    point: Point,
+    grid: ChirpGrid,
+    eval: ChirpEval,
+}
+
 struct CorrectParams<'t, 'r> {
     constraint: Constraint<'t>,
     target: f64,
@@ -3192,6 +3201,16 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             self.pes,
             &mut self.counter,
         )?;
+        self.local_of(point, grid, eval)
+    }
+
+    /// [`Machine::local`] of a point whose evaluation is at hand.
+    fn local_of(
+        &mut self,
+        point: &Point,
+        grid: ChirpGrid,
+        eval: ChirpEval,
+    ) -> Result<Local, SiError> {
         let symmetry = declared_symmetry(self.pes, self.system)?;
         let rigid = if let Some(symmetry) = symmetry {
             declared_orbit_basis(&point.coeff, point.k_count, self.system.masses, symmetry)?
@@ -3214,27 +3233,36 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 self.rotor.as_ref(),
             )?
         };
-        let mut rq = self.scaled(&eval.residual, point.k_count);
-        let mut rq_lam = self.scaled(&eval.residual_log_beta, point.k_count);
-        project(&mut rq, &rigid);
-        project(&mut rq_lam, &rigid);
-        keep_mirrored(&mut rq, self.linear.mirror.as_deref());
-        keep_mirrored(&mut rq_lam, self.linear.mirror.as_deref());
-        let curvature = if self.carry || self.interpolation.is_some() {
-            Some(self.carried_curvature(&eval)?)
-        } else {
-            None
-        };
-        Ok(Local {
+        let mut local = Local {
             grid,
             eval,
-            rq,
-            rq_lam,
+            rq: Vec::new(),
+            rq_lam: Vec::new(),
             rigid,
-            curvature,
+            curvature: None,
             whole: OnceCell::new(),
             symmetry,
-        })
+        };
+        self.reread(&mut local, point.k_count)?;
+        Ok(local)
+    }
+
+    /// Sets what `local` owes to the state of the search rather than to its
+    /// path: the residual within the class of paths that the search keeps to,
+    /// and the carried Hessians, which a search on the surface does not read.
+    fn reread(&mut self, local: &mut Local, k_count: usize) -> Result<(), SiError> {
+        local.rq = self.scaled(&local.eval.residual, k_count);
+        local.rq_lam = self.scaled(&local.eval.residual_log_beta, k_count);
+        for part in [&mut local.rq, &mut local.rq_lam] {
+            project(part, &local.rigid);
+            keep_mirrored(part, self.linear.mirror.as_deref());
+        }
+        if !self.carry && self.interpolation.is_none() {
+            local.curvature = None;
+        } else if local.curvature.is_none() {
+            local.curvature = Some(self.carried_curvature(&local.eval)?);
+        }
+        Ok(())
     }
 
     fn classify_fixed_index(&mut self, point: &Point, local: &Local) -> Result<(), SiError> {
@@ -4538,11 +4566,19 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         params: CorrectParams<'_, '_>,
     ) -> Result<Option<Corrected>, SiError> {
         let target = params.target;
-        let Some((mirror, start)) = self.mirrored(start)? else {
+        let Some(Mirrored {
+            mirror,
+            point,
+            grid,
+            eval,
+        }) = self.mirrored(start)?
+        else {
             return Ok(None);
         };
         self.linear.mirror = Some(mirror);
-        let outcome = self.correct_carrying(start.into(), params, f64::INFINITY);
+        let outcome = self
+            .local_of(&point, grid, eval)
+            .and_then(|local| self.correct_carrying((point, local).into(), params, f64::INFINITY));
         self.linear.mirror = None;
         let Outcome::Accepted(mut corrected) = outcome? else {
             return Ok(None);
@@ -4569,7 +4605,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// the reflected gradient at every node of the path, to the last bit. A
     /// tolerance would not do: an asymmetry of the size of the soft eigenvalue
     /// moves the kink by its own width.
-    fn mirrored(&mut self, point: &Point) -> Result<Option<(Vec<bool>, Point)>, SiError> {
+    fn mirrored(&mut self, point: &Point) -> Result<Option<Mirrored>, SiError> {
         let d = self.d();
         if system_rigid_modes(self.system)?.count() > 0
             || point.map.amplitude_mode() != AmplitudeMode::None
@@ -4627,12 +4663,29 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     g == r
                 }
             });
-        let start = Point {
+        if !covariant {
+            return Ok(None);
+        }
+        let eval = chirp::evaluated(
+            &coeff,
+            point.k_count,
+            self.system.masses,
+            &grid,
+            self.system.e_ts,
+            path,
+            here,
+        )?;
+        let point = Point {
             coeff,
             map,
             ..point.clone()
         };
-        Ok(covariant.then_some((mirror, start)))
+        Ok(Some(Mirrored {
+            mirror,
+            point,
+            grid,
+            eval,
+        }))
     }
 
     /// Carried curvature steers only arclength steps. A fixed-β solve, which
@@ -4684,7 +4737,12 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let mut previous_forcing: Option<(f64, f64)> = None;
         let mut point = start.point;
         let mut local = match start.local {
-            Some(local) => local,
+            // Its caller steers with carried Hessians, or keeps to a class of
+            // paths, where this correction does not.
+            Some(mut local) => {
+                self.reread(&mut local, point.k_count)?;
+                local
+            }
             None => self.local(&point)?,
         };
         let mut built: Option<Precond> = None;
@@ -10581,7 +10639,12 @@ fn march_to<P: Pes>(
                 // rung only starts the next step. The gradient at its nodes
                 // has its residual on the added cosines, with no further call.
                 let (fine, shift) = if terminal {
-                    let fine = machine.local(&lifted)?;
+                    let mut fine = machine.local(&lifted)?;
+                    // Carried Hessians steer the steps. The test that accepts
+                    // an orbit asks the surface.
+                    if machine.carry {
+                        fine.curvature = None;
+                    }
                     let coarse = lift(&c.local.rq, c.point.k_count, d, k_new);
                     let shift = sup_abs_diff(&fine.rq, &coarse)?;
                     (Some(fine), shift)
@@ -10673,11 +10736,11 @@ fn march_to<P: Pes>(
         // Their error shifts the jumps of the orbit against each other from
         // step to step, and no residual tells.
         if machine.interpolation.is_some() && rungs == 1 && !terminal {
-            if let Some((mirror, start)) = machine.mirrored(&next)? {
-                if start.map == next.map {
-                    next = start;
-                    keep_mirrored(&mut previous, Some(&mirror));
-                    machine.linear.mirror = Some(mirror);
+            if let Some(found) = machine.mirrored(&next)? {
+                if found.point.map == next.map {
+                    next = found.point;
+                    keep_mirrored(&mut previous, Some(&found.mirror));
+                    machine.linear.mirror = Some(found.mirror);
                 }
             }
         }
@@ -24833,17 +24896,25 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// [`CoupledWell`] with one well above the other, so that no reflection
-    /// maps an orbit onto itself. It remembers the paths it was asked for.
+    /// [`CoupledWell`] plus `tilt · x³`, which leaves the saddle in place. A
+    /// tilt lifts one well above the other, so that no reflection maps an orbit
+    /// onto itself. It remembers the paths it was asked for.
     struct Paths {
         well: CoupledWell,
+        tilt: f64,
         asked: usize,
         seen: std::collections::BTreeSet<Vec<u64>>,
     }
 
     impl Paths {
-        /// Of `x³`, which leaves the saddle in place.
-        const TILT: f64 = 1e-3;
+        fn new(tilt: f64) -> Self {
+            Self {
+                well: CoupledWell::new(1.0),
+                tilt,
+                asked: 0,
+                seen: Default::default(),
+            }
+        }
     }
 
     impl Pes for Paths {
@@ -24860,11 +24931,11 @@ pub(crate) mod tests {
             }
             let mut got = self.well.evaluate(xs, n_geom, n_dof, deriv);
             for (energy, at) in got.energy.iter_mut().zip(xs.chunks_exact(n_dof)) {
-                *energy += Self::TILT * at[0].powi(3);
+                *energy += self.tilt * at[0].powi(3);
             }
             if let Some(gradient) = &mut got.gradient {
                 for (slope, at) in gradient.chunks_exact_mut(n_dof).zip(xs.chunks_exact(n_dof)) {
-                    slope[0] += 3.0 * Self::TILT * at[0].powi(2);
+                    slope[0] += 3.0 * self.tilt * at[0].powi(2);
                 }
             }
             got
@@ -24876,8 +24947,8 @@ pub(crate) mod tests {
             v: &[f64],
         ) -> Result<crate::pes::DirectionalProduct, SiError> {
             let mut got = self.well.directional(x, v)?;
-            got.value[0] += 6.0 * Self::TILT * x[0] * v[0];
-            got.cubic[0] += 6.0 * Self::TILT * v[0].powi(2);
+            got.value[0] += 6.0 * self.tilt * x[0] * v[0];
+            got.cubic[0] += 6.0 * self.tilt * v[0].powi(2);
             Ok(got)
         }
     }
@@ -24887,7 +24958,8 @@ pub(crate) mod tests {
     /// the last orbit on twice its cosines. The steps before the last judge
     /// their basis from the gradients at hand. Interpolated Hessians, which
     /// learn from every path, take one more on each refitted grid, and so does
-    /// a search for an orbit of given energy.
+    /// a search for an orbit of given energy. A reflection of the surface, which
+    /// this one lacks, is tested on two more paths.
     #[test]
     fn the_search_asks_for_no_path_twice() -> Result<(), SiError> {
         let masses = coupled_masses();
@@ -24900,11 +24972,7 @@ pub(crate) mod tests {
             molecule: false,
             periodic: false,
         };
-        let fresh = || Paths {
-            well: CoupledWell::new(1.0),
-            asked: 0,
-            seen: Default::default(),
-        };
+        let fresh = || Paths::new(1e-3);
         let mut energy = f64::NAN;
         for curvature in [ColdCurvature::Surface, ColdCurvature::Interpolated] {
             let mut doublings = 0;
@@ -24946,6 +25014,160 @@ pub(crate) mod tests {
             jacobi_orbit(&mut well, &system, energy, 1.0e9, options)?;
             assert_eq!(well.asked, well.seen.len(), "{curvature:?}");
         }
+        Ok(())
+    }
+
+    /// The correction of `well` at 149 K that starts from the orbit at 150 K:
+    /// its coefficients, its residual and its Hessian products. `known`
+    /// evaluates the start beforehand. The search steers with carried Hessians,
+    /// or with interpolated ones among the paths that `x → −x` maps onto
+    /// themselves.
+    fn corrected_from_a_warmer_orbit(
+        well: &mut Paths,
+        carry: bool,
+        known: bool,
+    ) -> Result<(Vec<f64>, f64, u64), SiError> {
+        let masses = coupled_masses();
+        let x_ts = vec![0.0, 0.0];
+        let e_ts = CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = |kelvin: f64| 1.0 / (spectral::KB_DEFAULT * kelvin);
+        let warmer = cold_orbit(
+            &mut Paths::new(well.tilt),
+            &system,
+            beta(150.0),
+            ColdOptions::default(),
+            ColdPreconditioner::Saddle,
+        )?;
+        let point = Point {
+            lam: beta(149.0).ln(),
+            ..warmer.point.clone()
+        };
+        let step = point.lam - warmer.point.lam;
+        let mut machine = Machine {
+            system: &system,
+            saddle: &warmer.saddle,
+            preconditioner: ColdPreconditioner::Saddle,
+            rotor: None,
+            pes: well,
+            counter: CallCounter::default(),
+            omega_b: warmer.saddle.values[0].abs().sqrt(),
+            newton_steps: 0,
+            border_guess: None,
+            newton: Vec::new(),
+            last_krylov: KrylovTrace::exact_zero(),
+            last_system_norm: 0.0,
+            last_krylov_solver: None,
+            solve_guess: None,
+            linear: Linear::default(),
+            principal_axes: false,
+            carry,
+            reference: NodalCurvature::at_saddle(&warmer.saddle, &x_ts, &masses, false),
+            stale: false,
+            interpolation: (!carry).then(OrbitHessians::default),
+            shorten_overshoot: false,
+            trace: None,
+        };
+        machine.linear.mirror = (!carry).then(|| vec![true, false]);
+        let local = known.then(|| machine.local(&point)).transpose()?;
+        let mut radius = RtrRadius::new(step);
+        let outcome = machine.correct(
+            Start { point, local },
+            CorrectParams {
+                constraint: Constraint::Fixed,
+                target: 1e-8,
+                radius: &mut radius,
+                step_length: step,
+                quadratic: None,
+                carried_diagnostic: None,
+                resume: false,
+                strict: carry,
+            },
+        )?;
+        let Outcome::Accepted(found) = outcome else {
+            return Err(SiError::runtime("the correction was rejected"));
+        };
+        Ok((
+            found.point.coeff,
+            found.residual_norm,
+            machine.counter.hessian,
+        ))
+    }
+
+    /// The caller of a correction may have evaluated its start already, while
+    /// it steered with carried Hessians or kept to the paths of a reflection
+    /// that the surface does not have. The correction finds the same orbit with
+    /// the same products as from the start alone.
+    #[test]
+    fn a_correction_does_not_depend_on_who_evaluated_its_start() -> Result<(), SiError> {
+        for (carry, tilt) in [(true, 0.0), (false, 1e-3)] {
+            let alone = corrected_from_a_warmer_orbit(&mut Paths::new(tilt), carry, false)?;
+            let known = corrected_from_a_warmer_orbit(&mut Paths::new(tilt), carry, true)?;
+            assert_eq!(alone, known, "carried Hessians: {carry}");
+        }
+        Ok(())
+    }
+
+    /// The test of the reflection evaluates the path that the correction in its
+    /// class starts from.
+    #[test]
+    fn a_correction_in_a_class_of_paths_asks_for_no_path_twice() -> Result<(), SiError> {
+        let mut well = Paths::new(0.0);
+        let (coeff, ..) = corrected_from_a_warmer_orbit(&mut well, false, false)?;
+        let mut modes = coeff.chunks_exact(2).enumerate();
+        assert!(modes.all(|(k, mode)| mode[k % 2] == 0.0), "{coeff:?}");
+        assert_eq!(well.asked, well.seen.len());
+        Ok(())
+    }
+
+    /// The well has the reflection `x → −x`, so its orbit passes `x = 0` a
+    /// quarter period after the turning point. A shift of its two jumps against
+    /// each other hardly shows in a residual, and carried Hessians are far too
+    /// stiff along it.
+    #[test]
+    fn a_strict_search_with_carried_hessians_ends_on_the_orbit() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let x_ts = vec![0.0, 0.0];
+        let mut well = CoupledWell::new(1.0);
+        let e_ts = well.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (spectral::KB_DEFAULT * 50.0);
+        let options = ColdOptions {
+            curvature: ColdCurvature::Carried,
+            certify: CertifyOptions {
+                strict: true,
+                ..CertifyOptions::default()
+            },
+            ..ColdOptions::default()
+        };
+        let orbit = cold_orbit(
+            &mut well,
+            &system,
+            beta,
+            options,
+            ColdPreconditioner::Saddle,
+        )?;
+        let Point {
+            coeff,
+            k_count,
+            map,
+            ..
+        } = &orbit.point;
+        let omega = 2.0 * PI / beta;
+        let (place, ..) = orbit_motion(coeff, *k_count, 2, *map, omega, 0.25 * beta)?;
+        assert!(place[0].abs() < 1e-8, "x = {:.3e} bohr", place[0]);
         Ok(())
     }
 

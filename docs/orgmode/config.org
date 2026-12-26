@@ -238,7 +238,7 @@ A surface of the [[https://github.com/OmniPotentRPC/potlibc][potlibc]] catalogue
 | =library= | path    | none     | =libpotlibc.so=. Without it the system's loader looks for potlibc. See [[file:install.org][installation]].       |
 | =charge=  | integer | none     | The total charge of the system. Without it the charge is the one that potlibc publishes. See below.              |
 
-Needs =system.geometry= with the atoms of the surface in the order that potlibc publishes. Other atoms or another order are refused, and the message has the order to use. A surface with a pseudo-atom, or with an atom whose element potlibc does not know, is refused too. The Hessian-vector products are the exact ones of potlibc.
+When =system.geometry= is given, it holds the atoms of the surface in the order that potlibc publishes. Other atoms or another order are refused, and the message has the order to use. A surface with a pseudo-atom, or with an atom whose element potlibc does not know, is refused too. The Hessian-vector products are the exact ones of potlibc.
 
 *Charge.* A =charge= other than the published one is refused. potlibc does not know the charge of 22 surfaces, and version 0.2.2 and older publish none. The run then goes on, and =charge= in [[file:output.org][the report]] says why the charge is not known. Of these 22 only =sioh= is made of elements; the others have pseudo-atoms and are refused.
 

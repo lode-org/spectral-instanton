@@ -9618,6 +9618,21 @@ fn march<P: Pes>(
     }
 }
 
+/// Lower bound on the action's rounding in the cold bar.
+///
+/// [`finish_with_hill`] charges `√k · nodes · ε · (|S| + b_int + β|V‡|)`.
+/// The action and the kinetic integral are non-negative, so the barrier
+/// term alone is a lower bound. A final basis is never coarser than the
+/// opening one, and the bound grows with it. A target below the bound is
+/// already above every bar the solve can publish.
+fn action_rounding_floor(k_count: usize, nodes: usize, beta: f64, barrier: f64) -> Option<f64> {
+    if k_count == 0 || nodes == 0 || !(beta.is_finite() && beta > 0.0) || !barrier.is_finite() {
+        return None;
+    }
+    let floor = (k_count as f64).sqrt() * (nodes as f64) * f64::EPSILON * beta * barrier.abs();
+    (floor.is_finite() && floor >= 0.0).then_some(floor)
+}
+
 /// The target and the rules of one continuation.
 #[derive(Clone, Copy, Debug)]
 struct MarchPlan {
@@ -9742,6 +9757,24 @@ fn march_to<P: Pes>(
     let d = machine.system.masses.len();
     let lam_c = point.lam;
     let tol = accuracy.share();
+    // The fixed-β continuation is the rate's orbit. Its bar is formed only
+    // after the march, and a target below the action's rounding makes every
+    // tighter basis a longer solve of a rate that will be refused.
+    if matches!(stop, MarchStop::Fixed) {
+        let rate_beta = lam_target.exp();
+        let nodes = ChirpGrid::new(point.map, rate_beta, dealias_m(point.k_count))?.nodes();
+        if let Some(floor) =
+            action_rounding_floor(point.k_count, nodes, rate_beta, machine.system.e_ts)
+        {
+            if floor > accuracy.target {
+                return Err(SiError::runtime(format!(
+                    "the rounding of the action keeps the bar above the target {target:.6e}: \
+                     the opening basis charges at least {floor:.6e}",
+                    target = accuracy.target
+                )));
+            }
+        }
+    }
     let mut rungs = 0usize;
     let mut rejected = 0usize;
     let mut doublings = 0usize;
@@ -17311,6 +17344,28 @@ pub(crate) mod tests {
         PreconditionerRefusal, PrefactorRefusal, ShapeRefusal, SpdRefusal,
     };
     use crate::doublewell::DoubleWell;
+
+    /// The proton at 150 K, the temperature of the rate-target refusal.
+    /// The opening basis already rounds the action above `1e-13` and under
+    /// `1e-7`, so only the tighter target is refused before the march.
+    #[test]
+    fn the_opening_basis_rounds_the_proton_action_above_1e_13() {
+        let mut well = CoupledWell::new(1.0);
+        let barrier = well.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let beta = 1.0 / (crate::spectral::KB_PRE_CODATA * 150.0);
+        let k = requested_basis();
+        let map = opening_map(&ColdOptions::default()).expect("opening map");
+        let nodes = ChirpGrid::new(map, beta, dealias_m(k))
+            .expect("opening grid")
+            .nodes();
+        let floor = action_rounding_floor(k, nodes, beta, barrier).expect("floor");
+        assert!(floor > 1.0e-13, "{floor:e}");
+        assert!(floor < 1.0e-7, "{floor:e}");
+    }
+
+    fn requested_basis() -> usize {
+        crate::bound::requested_cosines(ColdOptions::default().minimum_cosines).expect("basis")
+    }
 
     #[test]
     fn coupled_well_majorant_is_finite_and_a_plain_well_refuses() {

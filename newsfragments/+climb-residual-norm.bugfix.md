@@ -1,0 +1,1 @@
+A Newton step of the temperature climb no longer ends with `the true MINRES residual ... is above ...` where one correction met its forcing term only in the norm of the preconditioner. The correction is solved again, to the forcing term that brings the residual itself inside. Whether a climb hit this depended on the last digits of the surface.

@@ -1843,8 +1843,12 @@ where
     }
 
     /// Add corrections until `||Hx - rhs||` is inside the forcing term, which
-    /// is bounded below by the product's rounding bar. A correction that does
-    /// not shrink that residual is an error.
+    /// is bounded below by the product's rounding bar. The solver of a
+    /// correction stops on the residual that its preconditioner scales, so a
+    /// correction inside `eta` there can leave `||Hx - rhs||` larger. It is
+    /// then solved again, to the forcing term that brings `||Hx - rhs||`
+    /// inside for every residual. Where that does not shrink it either, the
+    /// step is an error.
     fn drive_true_residual(
         &self,
         y: &[f64],
@@ -1853,7 +1857,9 @@ where
         eta: f64,
         mut step: Vec<f64>,
     ) -> Result<Vec<f64>, SiError> {
-        let mut previous = f64::MAX;
+        let mut forcing = eta;
+        // The step with the smallest residual so far, and that residual.
+        let (mut from, mut left, mut smallest) = (Vec::new(), Vec::new(), f64::MAX);
         loop {
             let product = self.product_at(y, beta, &step);
             if product.iter().any(|value| !value.is_finite()) {
@@ -1881,16 +1887,20 @@ where
                 });
                 return Ok(step);
             }
-            if peak >= previous {
-                return Err(SiError::runtime(format!(
-                    "the true MINRES residual {peak} is above {allow}"
-                )));
+            if peak < smallest {
+                (from, left, smallest) = (step, resid, peak);
+            } else {
+                let stiffness = free_ring_stiffness(beta, self.k, self.masses.len())?;
+                let inside = allow / (smallest * scaling_spread(&stiffness));
+                if forcing <= inside {
+                    return Err(SiError::runtime(format!(
+                        "the true MINRES residual {peak} is above {allow}"
+                    )));
+                }
+                forcing = inside;
             }
-            previous = peak;
-            let corr = self.open_direction(y, beta, &resid, eta, &[])?;
-            for (slot, component) in step.iter_mut().zip(&corr) {
-                *slot += component;
-            }
+            let corr = self.open_direction(y, beta, &left, forcing, &[])?;
+            step = from.iter().zip(&corr).map(|(a, b)| a + b).collect();
         }
     }
 
@@ -2329,6 +2339,14 @@ fn free_ring_stiffness(beta: f64, k: usize, n_dof: usize) -> Result<Vec<f64>, Si
         }
     }
     Ok(diag)
+}
+
+/// Largest factor between `||r||` and the norm that the inverse square root of
+/// the diagonal `stiffness` scales, for two residuals of the same scaled norm.
+fn scaling_spread(stiffness: &[f64]) -> f64 {
+    let smallest = stiffness.iter().copied().fold(f64::INFINITY, f64::min);
+    let largest = stiffness.iter().copied().fold(0.0, f64::max);
+    (largest / smallest).sqrt()
 }
 
 fn project_out_many(vector: &mut [f64], modes: &[Vec<f64>]) {
@@ -3165,6 +3183,52 @@ mod orbit_tests {
         climb.set_method(OrbitMethod::Krylov);
         climb.set_saddle(&[0.0]);
         climb
+    }
+
+    /// The solver of a correction stops on the residual that its
+    /// preconditioner scales. The first correction halves that one here and
+    /// leaves the residual itself more than twice as large.
+    #[test]
+    fn a_correction_that_grows_the_residual_is_solved_again() {
+        let (beta, modes, eta) = (2.0, 10, 0.5);
+        let curvature = 0.05 * (2.0 * std::f64::consts::PI / beta).powi(2);
+        let mut gate = RgpotGate::new(move |x: &[f64]| {
+            let energy = 0.5 * curvature * x.iter().map(|value| value * value).sum::<f64>();
+            Ok((energy, x.iter().map(|value| curvature * value).collect()))
+        });
+        gate.set_product(move |_x, v| Ok(v.iter().map(|value| curvature * value).collect()));
+        let mut climb = TemperatureClimb::new(
+            gate,
+            &[1.0],
+            crate::spectral::ExternalMotion::None,
+            0.0,
+            vec![0.0; modes],
+            modes,
+            &[],
+        );
+        climb.set_method(OrbitMethod::Krylov);
+        climb.set_saddle(&[0.0]);
+        let stiffness = free_ring_stiffness(beta, modes, 1).expect("ring stiffness");
+        let mut rhs = vec![0.0; modes];
+        rhs[0] = stiffness[0].sqrt();
+        rhs[modes - 1] = 0.05 * stiffness[modes - 1].sqrt();
+        let y = vec![0.0; modes];
+        let residual = |step: &[f64]| {
+            let product = climb.product_at(&y, beta, step);
+            l2(&rhs
+                .iter()
+                .zip(&product)
+                .map(|(want, got)| want - got)
+                .collect::<Vec<_>>())
+        };
+        let first = climb
+            .open_direction(&y, beta, &rhs, eta, &[])
+            .expect("one correction");
+        assert!(residual(&first) > 2.0 * l2(&rhs), "{}", residual(&first));
+        let step = climb
+            .drive_true_residual(&y, beta, &rhs, eta, vec![0.0; modes])
+            .expect("a step inside the forcing term");
+        assert!(residual(&step) <= eta * l2(&rhs), "{}", residual(&step));
     }
 
     /// A quadratic action is solved by one full step, whose norms follow from

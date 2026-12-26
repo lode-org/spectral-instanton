@@ -27,6 +27,15 @@ use super::anharmonic::Anharmonicity;
 /// Distance of the times in the differences of `L`, in units of the whole time.
 const TIME_STEP: f64 = 0.02;
 
+/// Distance of the times in the differences of the second derivative of the action, and its
+/// largest part of the time on one state.
+const ORDER_STEP: f64 = 0.01;
+const ORDER_PART: f64 = 0.1;
+
+/// Largest relative change of these differences with twice the distance. They change more
+/// where the path of a close time is another one.
+const ORDER_CHANGE: f64 = 0.2;
+
 /// Smallest distance of a time from both ends, where a path has no time on one state.
 const TIME_MARGIN: f64 = 0.02;
 
@@ -110,6 +119,38 @@ impl Problem<'_> {
             anharmonic,
             node,
         })
+    }
+
+    /// Third and fourth derivative of minus the action of a path by the imaginary time.
+    ///
+    /// They are differences of the second derivative of the relaxed path. `None` when a path
+    /// close in time has a vertex on the dividing surface or is not the same path. A change
+    /// below `tolerance` does not count, for each in its own unit.
+    pub(super) fn higher_derivatives(
+        &self,
+        own: &Contribution,
+        x_alpha: f64,
+        tolerance: [f64; 2],
+    ) -> Option<[f64; 2]> {
+        let bounds = own.branch.bounds(x_alpha);
+        let path = own.path.as_ref()?;
+        let second = |sigma: f64| -> Option<f64> {
+            let point = self.relax(&own.branch, &bounds, sigma, path.clone()).ok()?;
+            (!point.held.contains(&true)).then_some(-point.curvature)
+        };
+        let h = ORDER_STEP.min(ORDER_PART * own.sigma.min(1.0 - own.sigma));
+        let middle = second(own.sigma)?;
+        let differences = |h: f64| -> Option<[f64; 2]> {
+            let (low, high) = (second(own.sigma - h)?, second(own.sigma + h)?);
+            Some([
+                (high - low) / (2.0 * h),
+                (high + low - 2.0 * middle) / (h * h),
+            ])
+        };
+        let (near, far) = (differences(h)?, differences(2.0 * h)?);
+        let smooth = (0..2)
+            .all(|i| (near[i] - far[i]).abs() <= (ORDER_CHANGE * near[i].abs()).max(tolerance[i]));
+        smooth.then_some(near)
     }
 
     fn at_time(

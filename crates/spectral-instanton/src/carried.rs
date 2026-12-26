@@ -90,6 +90,16 @@ fn check_path(masses: &[f64], path: &[f64], gradient: &[f64]) -> Result<usize, S
     Ok(d)
 }
 
+/// The mass-weighted unit vector of each coordinate as a displacement.
+fn weighted_axes(masses: &[f64]) -> Vec<Vec<f64>> {
+    let d = masses.len();
+    let mut axes = vec![vec![0.0; d]; d];
+    for (b, axis) in axes.iter_mut().enumerate() {
+        axis[b] = masses[b].sqrt().recip();
+    }
+    axes
+}
+
 impl NodalCurvature {
     pub(crate) fn nodes(&self) -> usize {
         self.hessians.len()
@@ -128,11 +138,22 @@ impl NodalCurvature {
         let d = check_path(masses, path, gradient)?;
         let (q, f) = Self::weigh(path, gradient, masses);
         let mut hessians: Vec<Vec<f64>> = Vec::with_capacity(path.len() / d);
-        for (t, (geometry, g)) in path
-            .chunks_exact(d)
-            .zip(gradient.chunks_exact(d))
+        let at_nodes = path.chunks_exact(d).zip(gradient.chunks_exact(d));
+        let once = at_nodes
+            .clone()
             .enumerate()
-        {
+            .filter(|(t, (x, _))| !(0..*t).any(|u| path[u * d..(u + 1) * d] == **x));
+        pes.expect_products(&mut once.flat_map(|(_, (x, g))| {
+            // A node without directions is refused below.
+            let directions = if molecule {
+                let (basis, images) = invariant_directions(x, g).unwrap_or_default();
+                basis.into_iter().skip(images.len()).collect()
+            } else {
+                weighted_axes(masses)
+            };
+            directions.into_iter().map(|v| (x.to_vec(), v))
+        }));
+        for (t, (geometry, g)) in at_nodes.enumerate() {
             if let Some(u) = (0..t).find(|u| path[u * d..(u + 1) * d] == *geometry) {
                 let copy = hessians[u].clone();
                 hessians.push(copy);
@@ -147,10 +168,8 @@ impl NodalCurvature {
                     .collect()
             } else {
                 let mut w = vec![0.0; d * d];
-                for b in 0..d {
-                    let mut direction = vec![0.0; d];
-                    direction[b] = masses[b].sqrt().recip();
-                    let column = pes.product(geometry, &direction)?;
+                for (b, direction) in weighted_axes(masses).iter().enumerate() {
+                    let column = pes.product(geometry, direction)?;
                     if column.len() != d {
                         return Err(SiError::value("directional product length"));
                     }
@@ -456,6 +475,39 @@ pub(crate) fn invariant_hessian<P: Pes>(
     products: &mut u64,
 ) -> Result<Vec<f64>, SiError> {
     let d = x.len();
+    let (basis, mut images) = invariant_directions(x, gradient)?;
+    let asked = basis.iter().skip(images.len());
+    pes.expect_products(&mut asked.map(|v| (x.to_vec(), v.clone())));
+    for v in basis.iter().skip(images.len()) {
+        let image = pes.product(x, v)?;
+        if image.len() != d {
+            return Err(SiError::value("directional product length"));
+        }
+        *products = products
+            .checked_add(1)
+            .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+        images.push(image);
+    }
+    let mut hessian = vec![0.0; d * d];
+    for (q, image) in basis.iter().zip(&images) {
+        for a in 0..d {
+            for b in 0..d {
+                hessian[a * d + b] += image[a] * q[b];
+            }
+        }
+    }
+    symmetrize(&mut hessian, d);
+    Ok(hessian)
+}
+
+/// An orthonormal basis for [`invariant_hessian`], and the image of its rigid
+/// directions, which come first.
+#[allow(clippy::type_complexity)]
+fn invariant_directions(
+    x: &[f64],
+    gradient: &[f64],
+) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>), SiError> {
+    let d = x.len();
     if d % 3 != 0 || gradient.len() != d {
         return Err(SiError::value(
             "a rigid-body Hessian needs three coordinates per atom and a gradient",
@@ -508,11 +560,12 @@ pub(crate) fn invariant_hessian<P: Pes>(
     // no direction: its residual after two Gram-Schmidt passes is at the
     // rounding of the column it came from.
     let drop = rounding_gamma(4 * d)?;
-    let mut basis: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(d);
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(d);
+    let mut images: Vec<Vec<f64>> = Vec::with_capacity(d);
     for (mut v, mut image) in columns {
         let scale = dot(&v, &v).sqrt();
         for _pass in 0..2 {
-            for (q, q_image) in &basis {
+            for (q, q_image) in basis.iter().zip(&images) {
                 let c = dot(q, &v);
                 for i in 0..d {
                     v[i] -= c * q[i];
@@ -524,7 +577,8 @@ pub(crate) fn invariant_hessian<P: Pes>(
         if norm > drop * scale {
             v.iter_mut().for_each(|value| *value /= norm);
             image.iter_mut().for_each(|value| *value /= norm);
-            basis.push((v, image));
+            basis.push(v);
+            images.push(image);
         }
     }
     while basis.len() < d {
@@ -533,7 +587,7 @@ pub(crate) fn invariant_hessian<P: Pes>(
             let mut v = vec![0.0; d];
             v[axis] = 1.0;
             for _pass in 0..2 {
-                for (q, _) in &basis {
+                for q in &basis {
                     let c = dot(q, &v);
                     for i in 0..d {
                         v[i] -= c * q[i];
@@ -554,25 +608,9 @@ pub(crate) fn invariant_hessian<P: Pes>(
         }
         let norm = norm.sqrt();
         v.iter_mut().for_each(|value| *value /= norm);
-        let image = pes.product(x, &v)?;
-        if image.len() != d {
-            return Err(SiError::value("directional product length"));
-        }
-        *products = products
-            .checked_add(1)
-            .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
-        basis.push((v, image));
+        basis.push(v);
     }
-    let mut hessian = vec![0.0; d * d];
-    for (q, image) in &basis {
-        for a in 0..d {
-            for b in 0..d {
-                hessian[a * d + b] += image[a] * q[b];
-            }
-        }
-    }
-    symmetrize(&mut hessian, d);
-    Ok(hessian)
+    Ok((basis, images))
 }
 
 /// Upper bound on the largest curvature magnitude of `Bᵀ W B`, the

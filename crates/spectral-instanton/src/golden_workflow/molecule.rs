@@ -441,6 +441,7 @@ impl Molecule {
                         None,
                         None,
                         check_images,
+                        None,
                         &minimum,
                     )
                     .map(|(engine, _, _)| RefCell::new(engine))

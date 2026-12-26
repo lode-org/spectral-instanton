@@ -30,7 +30,7 @@ use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdR
 use crate::error::SiError;
 use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::orbit_hessians;
-use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
 
@@ -417,23 +417,16 @@ impl HessianFit {
     ) -> Result<(), SiError> {
         let nodes = chebyshev_lobatto(count);
         let nested = 2 * self.measured.len() == count + 1;
-        let mut kept = std::mem::take(&mut self.measured).into_iter();
-        for (j, &node) in nodes.iter().enumerate() {
-            let known = if nested && j % 2 == 0 {
-                kept.next()
-            } else {
-                None
-            };
-            self.measured.push(match known {
-                Some(hessian) => hessian,
-                None => {
-                    let x = path.position(node);
-                    let (hessian, asked) = measured_hessian(surface, &x)?;
-                    *products += asked;
-                    hessian
-                }
-            });
-        }
+        let known = |j: usize| nested && j % 2 == 0;
+        let missing = nodes.iter().enumerate().filter(|(j, _)| !known(*j));
+        let missing: Vec<Vec<f64>> = missing.map(|(_, &node)| path.position(node)).collect();
+        let kept = std::mem::take(&mut self.measured);
+        let (fresh, asked) = measured_hessians(surface, &missing)?;
+        *products += asked;
+        let (mut kept, mut fresh) = (kept.into_iter(), fresh.into_iter());
+        self.measured = (0..count)
+            .filter_map(|j| if known(j) { kept.next() } else { fresh.next() })
+            .collect();
         let measured: Vec<&[f64]> = self.measured.iter().map(Vec::as_slice).collect();
         self.table = HessianTable::new(nodes, &measured)?;
         self.at.clear();
@@ -623,6 +616,14 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
             Answer::Product(product) => product,
             _ => Err(SiError::runtime("a replayed answer has another kind")),
         }
+    }
+
+    /// Nothing while the answers come from the fit or from the record.
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        let session = &mut *self.0.borrow_mut();
+        !session.on_orbit
+            && session.next == session.record.len()
+            && session.surface.expect_products(pairs)
     }
 
     /// The orbit search only: on the orbit the products of the fit are cheaper.

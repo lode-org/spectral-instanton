@@ -443,6 +443,12 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         Ok(self.free.gradient(&product))
     }
 
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        let free = &self.free;
+        self.surface
+            .expect_products(&mut pairs.map(|(x, v)| (free.point(&x), free.direction(&v))))
+    }
+
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let Some(all) = self.surface.whole_hessian(&self.free.point(x))? else {
             return Ok(None);

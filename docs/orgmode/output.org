@@ -208,7 +208,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 
 Where the plain rate was refused every field in this object is null.
 
-With =[surrogate]= the counts are those of the true surface: =forces= are energies with gradients, and =hvps= are the products that make the whole Hessians, that of the saddle point included. The one energy at the saddle point that the command reads before the route starts is part of =forces= in the first accepted row. A Hessian costs one product for each internal coordinate: the translations and rotations follow from the gradient. A step of =surrogate_steps= has these fields:
+With =[surrogate]= the counts are those of the true surface: =forces= are energies with gradients, and =hvps= are the products that make the whole Hessians, that of the saddle point included. The energy at the saddle point that the command reads before the route starts is part of =forces= in the first accepted row: one call, or two or more of an rgpot engine. A Hessian costs one product for each internal coordinate: the translations and rotations follow from the gradient. A step of =surrogate_steps= has these fields:
 
 | Field            | Meaning                                                                                                                  |
 |------------------+--------------------------------------------------------------------------------------------------------------------------|

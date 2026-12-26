@@ -1682,9 +1682,13 @@ fn run_rows<P: Pes>(
     };
     let mut orbits = Vec::new();
     // `execute` asked for the energy at the saddle before this loop. The first
-    // accepted row counts it on the uniform route and with `[surrogate]`.
-    let mut saddle_calls =
-        u64::from(config.route == RateRoute::Uniform || config.surrogate.is_some());
+    // accepted row counts it on the uniform route and with `[surrogate]`. An
+    // rgpot engine is asked more than once for it.
+    let mut saddle_calls = if config.surrogate.is_some() {
+        previous.force_calls.unwrap_or(1)
+    } else {
+        u64::from(config.route == RateRoute::Uniform)
+    };
     for &temperature in command_temperatures(config, command) {
         let started = Instant::now();
         let effective = effective_temperature(config, temperature);

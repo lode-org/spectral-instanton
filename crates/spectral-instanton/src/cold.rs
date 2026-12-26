@@ -47035,10 +47035,12 @@ pub(crate) mod tests {
     ///
     /// These are measurements. Each sum is above the ln κ certification
     /// limit, so each is the refusal [`SiError::UncertifiedNodalModel`].
+    /// The 150 K rows were recorded with the secant bordered forcing kept
+    /// on the whole right-hand side.
     fn recorded_nodal_model_bar(update: NodalUpdate, temperature: f64) -> (f64, f64, f64) {
         match (update, temperature) {
-            (NodalUpdate::Powell, 150.0) => (8.676508e-2, 2.978904e-4, 8.706297e-2),
-            (NodalUpdate::Bofill, 150.0) => (2.670346e-3, 6.347424e-5, 2.733820e-3),
+            (NodalUpdate::Powell, 150.0) => (8.333630e-2, 2.853796e-4, 8.362168e-2),
+            (NodalUpdate::Bofill, 150.0) => (7.350812e-2, 2.377745e-4, 7.374590e-2),
             (NodalUpdate::Powell, 100.0) => (1.749700e-3, 1.938483e-4, 1.943548e-3),
             (NodalUpdate::Bofill, 100.0) => (4.993295e-4, 1.923754e-5, 5.185671e-4),
             _ => panic!("no recorded nodal model bar for {update:?} at {temperature} K"),
@@ -47263,7 +47265,7 @@ pub(crate) mod tests {
     /// uses only the model; this measures how far it is from the operator.
     ///
     /// A non-finite ratio refuses. The two suprema are summed
-    /// into one model bar. Powell at 150 K (`8.706297e-2`) and 100 K
+    /// into one model bar. Powell at 150 K (`8.362168e-2`) and 100 K
     /// (`1.943548e-3`), and the Bofill rows beside them, are above the ln κ
     /// certification limit. The test records those bars as measurements and
     /// requires [`SiError::UncertifiedNodalModel`].

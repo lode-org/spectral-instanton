@@ -90,10 +90,11 @@ A sum above `1e-4` in ln kappa is `SiError::UncertifiedNodalModel`.
 That is the model measurement.
 The Hill rate is a different bar, and a 150 K Powell rate can certify while this model bar stays above the limit.
 The fields record the block supremum, the Jacobian supremum, the upward sum, and the limit.
+The 150 K rows were recorded with the secant bordered forcing kept on the whole right-hand side.
 
 | T (K) | schedule | block | Jacobian | model bar | label |
 |---:|:---|---:|---:|---:|:---|
-| 150 | Powell | `8.676508e-2` | `2.978904e-4` | `8.706297e-2` | uncertified |
-| 150 | Bofill | `2.670346e-3` | `6.347424e-5` | `2.733820e-3` | uncertified |
+| 150 | Powell | `8.333630e-2` | `2.853796e-4` | `8.362168e-2` | uncertified |
+| 150 | Bofill | `7.350812e-2` | `2.377745e-4` | `7.374590e-2` | uncertified |
 | 100 | Powell | `1.749700e-3` | `1.938483e-4` | `1.943548e-3` | uncertified |
 | 100 | Bofill | `4.993295e-4` | `1.923754e-5` | `5.185671e-4` | uncertified |

@@ -293,12 +293,14 @@ pub(crate) fn hill_core_determinant(
 }
 
 /// The inverse of the core with its kernel removed.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct HillCoreInverse {
     d: usize,
     beta: f64,
     sectors: Vec<InverseSector>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct InverseSector {
     factor: linalg::SymFactor,
     /// Rows with the border.
@@ -331,39 +333,54 @@ impl HillCoreInverse {
         })
     }
 
-    /// The Green's function at the equal times `tau`: the row-major `d x d`
-    /// matrix `sum_jl phi_j(tau) (A^-1)_jl phi_l(tau)` over the basis
-    /// functions `phi` of the core.
-    pub(crate) fn at(&self, tau: f64) -> Result<Vec<f64>, SiError> {
+    /// The Green's function at equal times, for each `tau` of `times`: the
+    /// row-major `d x d` matrix `sum_jl phi_j(tau) (A^-1)_jl phi_l(tau)` over
+    /// the basis functions `phi` of the core. One solve serves all times.
+    pub(crate) fn greens(&mut self, times: &[f64]) -> Result<Vec<Vec<f64>>, SiError> {
         let d = self.d;
-        let mut green = vec![0.0; d * d];
-        for sector in &self.sectors {
-            let values: Vec<f64> = sector
-                .functions
+        let mut greens = vec![vec![0.0; d * d]; times.len()];
+        for sector in self.sectors.iter_mut().filter(|sector| sector.order > 0) {
+            let values: Vec<Vec<f64>> = times
                 .iter()
-                .map(|&(mode, part)| {
-                    let (sine, cosine) = sincospi_certified(2.0 * mode as f64 * tau / self.beta);
-                    match part {
-                        _ if mode == 0 => 1.0,
-                        Part::Cosine => SQRT_2 * cosine,
-                        Part::Sine => SQRT_2 * sine,
-                    }
+                .map(|tau| {
+                    let value = |&(mode, part): &(usize, Part)| {
+                        let (sine, cosine) =
+                            sincospi_certified(2.0 * mode as f64 * tau / self.beta);
+                        match part {
+                            _ if mode == 0 => 1.0,
+                            Part::Cosine => SQRT_2 * cosine,
+                            Part::Sine => SQRT_2 * sine,
+                        }
+                    };
+                    sector.functions.iter().map(value).collect()
                 })
                 .collect();
-            for column in 0..d {
-                let mut source = vec![0.0; sector.order];
-                for (rows, value) in source.chunks_exact_mut(d).zip(&values) {
-                    rows[column] = *value;
+            // A column for each coordinate at each time.
+            let block = sector.order * d;
+            let mut columns = vec![0.0; block * times.len()];
+            for (sources, values) in columns.chunks_exact_mut(block).zip(&values) {
+                for (column, source) in sources.chunks_exact_mut(sector.order).enumerate() {
+                    for (rows, value) in source.chunks_exact_mut(d).zip(values) {
+                        rows[column] = *value;
+                    }
                 }
-                let solved = linalg::solve_symmetric(&sector.factor, &source)?;
-                for (rows, value) in solved.chunks_exact(d).zip(&values) {
-                    for (row, entry) in rows.iter().enumerate() {
-                        green[row * d + column] += value * entry;
+            }
+            linalg::solve_symmetric_columns(&mut sector.factor, &mut columns)?;
+            for ((green, solved), values) in greens
+                .iter_mut()
+                .zip(columns.chunks_exact(block))
+                .zip(&values)
+            {
+                for (column, solution) in solved.chunks_exact(sector.order).enumerate() {
+                    for (rows, value) in solution.chunks_exact(d).zip(values) {
+                        for (row, entry) in rows.iter().enumerate() {
+                            green[row * d + column] += value * entry;
+                        }
                     }
                 }
             }
         }
-        Ok(green)
+        Ok(greens)
     }
 }
 
@@ -2101,6 +2118,61 @@ mod tests {
                 largest > 0.0 && largest <= bound,
                 "{nodes} nodes: {largest:e}, {bound:e}"
             );
+        }
+    }
+
+    impl HillCoreInverse {
+        /// [`HillCoreInverse::greens`] at one time.
+        fn at(&self, tau: f64) -> Result<Vec<f64>, SiError> {
+            Ok(self.clone().greens(&[tau])?.remove(0))
+        }
+    }
+
+    #[test]
+    fn one_solve_gives_the_inverse_at_every_time() {
+        // The whole matrix in one sector with a border, and two sectors.
+        for (even, kernel) in [(false, Kernel::Mixed), (true, Kernel::PhaseAndRigid)] {
+            let case = Case::random(&mut Lcg(5), &[-1.7, 0.8, 5.0], 6, 0.6, even, kernel);
+            let mut inverse = HillCoreInverse::new(&case.core()).expect("inverse");
+            let times: Vec<f64> = (0..7).map(|node| BETA * f64::from(node) / 9.0).collect();
+            let greens = inverse.greens(&times).expect("Green's functions");
+            assert_eq!(greens.len(), times.len());
+            for (tau, green) in times.iter().zip(&greens) {
+                let mut want = vec![0.0; green.len()];
+                for sector in &inverse.sectors {
+                    for column in 0..inverse.d {
+                        let values: Vec<f64> = sector
+                            .functions
+                            .iter()
+                            .map(|&(mode, part)| match part {
+                                _ if mode == 0 => 1.0,
+                                Part::Cosine => SQRT_2 * (mode as f64 * tau).cos(),
+                                Part::Sine => SQRT_2 * (mode as f64 * tau).sin(),
+                            })
+                            .collect();
+                        let mut source = vec![0.0; sector.order];
+                        for (mode, value) in values.iter().enumerate() {
+                            source[mode * inverse.d + column] = *value;
+                        }
+                        // The blocked solve has put the factor back.
+                        let solved =
+                            linalg::solve_symmetric(&sector.factor, &source).expect("one column");
+                        for (mode, value) in values.iter().enumerate() {
+                            for row in 0..inverse.d {
+                                want[row * inverse.d + column] +=
+                                    value * solved[mode * inverse.d + row];
+                            }
+                        }
+                    }
+                }
+                for (got, want) in green.iter().zip(&want) {
+                    assert!(
+                        (got - want).abs() <= 1e-12 * (1.0 + want.abs()),
+                        "{kernel:?} at {tau}: {got} against {want}"
+                    );
+                }
+            }
+            assert!(inverse.greens(&[]).expect("no times").is_empty());
         }
     }
 

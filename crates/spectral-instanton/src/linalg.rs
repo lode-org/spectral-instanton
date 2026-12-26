@@ -967,6 +967,45 @@ pub fn solve_symmetric(factor: &SymFactor, rhs: &[f64]) -> Result<Vec<f64>, SiEr
     Ok(solved)
 }
 
+/// Solve `A X = B` in place for all columns of `rhs` with a factor from
+/// [`factor_symmetric`].
+///
+/// [`solve_symmetric`] passes over the whole factor for each column. LAPACK
+/// `dsytrs2` solves for blocks of columns in level-3 BLAS. It rearranges the
+/// factor for that and puts it back.
+pub(crate) fn solve_symmetric_columns(
+    factor: &mut SymFactor,
+    rhs: &mut [f64],
+) -> Result<(), SiError> {
+    if factor.n == 0 && rhs.is_empty() {
+        return Ok(());
+    }
+    if factor.n == 0 || rhs.len() % factor.n != 0 {
+        return Err(SiError::value("symmetric solve length"));
+    }
+    let columns = rhs.len() / factor.n;
+    let mut work = vec![0.0; factor.n];
+    let mut info = 0i32;
+    unsafe {
+        lapack::dsytrs2(
+            b'L',
+            factor.n as i32,
+            columns as i32,
+            &mut factor.factor,
+            factor.n as i32,
+            &factor.ipiv,
+            rhs,
+            factor.n as i32,
+            &mut work,
+            &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dsytrs2 info {info}")));
+    }
+    Ok(())
+}
+
 /// Cholesky factor `A = L Lᵀ` of a symmetric positive definite matrix.
 #[derive(Debug, Clone)]
 pub struct SpdFactor {

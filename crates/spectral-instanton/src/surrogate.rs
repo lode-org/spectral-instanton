@@ -610,13 +610,28 @@ impl Learnt {
     }
 
     /// Learns all points again. A point cannot gain a Hessian otherwise.
+    ///
+    /// The new process has lost its length scales. It finds them with the first
+    /// [`FITTED_HESSIANS`] and keeps them for the others.
     fn learn_again(&mut self) -> Result<(), SiError> {
         self.process.clear()?;
-        for point in &self.points {
+        let mut hessians = 0;
+        let (first, later): (Vec<&Point>, Vec<&Point>) = self.points.iter().partition(|point| {
+            hessians += usize::from(point.hessian.is_some());
+            point.hessian.is_none() || hessians <= FITTED_HESSIANS
+        });
+        for point in first {
             self.process.observe(point)?;
         }
-        // The new process has lost its length scales.
-        self.fit(true)
+        self.process.fit(true)?;
+        for point in &later {
+            self.process.observe(point)?;
+        }
+        if !later.is_empty() {
+            self.process.fit(false)?;
+        }
+        self.hessians.clear();
+        Ok(())
     }
 }
 

@@ -498,7 +498,7 @@ pub fn eckart_exact_transmission(barrier: &Eckart, energy: f64) -> Result<f64, S
     // `1/P = 1 + cosh²(shape/2)/sinh²(wave/2)`. This form stays at most 1 when
     // rounded, also far above the barrier, where `P` is 1 to the last bit.
     let log_ratio = 2.0 * (log_cosh(0.5 * shape) - log_sinh_positive(0.5 * wave));
-    let probability = libm::exp(-softplus(log_ratio));
+    let probability = rgsafemath_core::exp_certified(-softplus(log_ratio));
     if !(probability >= 0.0 && probability <= 1.0) {
         return Err(SiError::runtime(
             "Eckart transmission left the probability interval",
@@ -515,7 +515,7 @@ fn midpoint_integral(
 ) -> Result<f64, SiError> {
     let integral = gauss_jacobi_quad::midpoint_integral(upper, panels, |scaled| {
         let probability = eckart_exact_transmission(barrier, scaled / beta)?;
-        Ok::<f64, SiError>(libm::exp(-scaled) * probability)
+        Ok::<f64, SiError>(rgsafemath_core::exp_certified(-scaled) * probability)
     })?;
     if !(integral > 0.0 && integral.is_finite()) {
         return Err(SiError::runtime(
@@ -553,7 +553,7 @@ pub fn exact_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<ExactQuan
             .checked_add(fine_panels as u64)
             .ok_or_else(|| SiError::runtime("Eckart energy-evaluation count overflowed"))?;
         let discretization = (fine - coarse).abs();
-        let tail = libm::exp(-upper);
+        let tail = rgsafemath_core::exp_certified(-upper);
         let charged = certified_math::charged_steps(fine_panels)
             .ok_or_else(|| SiError::runtime("Eckart quadrature roundoff count overflowed"))?;
         let accumulation = charged as f64 * f64::EPSILON;
@@ -565,13 +565,13 @@ pub fn exact_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<ExactQuan
         let roundoff = accumulation / (1.0 - accumulation) * fine;
         let relative = (discretization + tail + roundoff) / fine;
         let integral = fine + (fine - coarse) / 3.0;
-        let log_kappa = beta * barrier.barrier + libm::log(integral);
+        let log_kappa = beta * barrier.barrier + rgsafemath_core::ln_certified(integral);
         let final_steps = certified_math::charged_steps(8)
             .ok_or_else(|| SiError::runtime("Eckart final roundoff count overflowed"))?;
         let final_accumulation = final_steps as f64 * f64::EPSILON;
         let final_roundoff =
             final_accumulation / (1.0 - final_accumulation) * (1.0 + log_kappa.abs());
-        let bar = (libm::log1p(relative) + final_roundoff).next_up();
+        let bar = (rgsafemath_core::ln1p_certified(relative) + final_roundoff).next_up();
         if bar <= LN_KAPPA_TARGET {
             return Ok(ExactQuantumRate {
                 log_kappa,

@@ -65,10 +65,8 @@ fn the_shipped_model_gives_the_published_rates_beside_the_exact_ones() {
         assert!(number(row, "numerical_error") < 5e-3 && number(row, "exact_error") < 0.01);
         let error = number(row, "rate_error");
         assert!((exact / rate - 1.0).abs() < error && error < 0.15, "{row}");
-        let parts = ["theory_error", "numerical_error"].map(|key| number(row, key));
-        let sum = parts.iter().sum::<f64>()
-            + number(row, "next_order").abs()
-            + row["surface_error"].as_f64().unwrap_or(0.0);
+        let parts = ["time_error", "theory_error", "numerical_error"].map(|key| number(row, key));
+        let sum = parts.iter().sum::<f64>() + row["surface_error"].as_f64().unwrap_or(0.0);
         assert!(close(error, sum, 1e-12), "{row}");
         let shares =
             ["nuclear_share", "mixed_share", "electronic_share"].map(|key| number(row, key));

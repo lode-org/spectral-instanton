@@ -367,11 +367,12 @@ pub struct Noise {
 }
 
 /// What the surface answered at one geometry.
-struct Point {
-    x: Vec<f64>,
-    energy: f64,
-    gradient: Vec<f64>,
-    hessian: Option<Vec<f64>>,
+#[derive(Clone)]
+pub(crate) struct Point {
+    pub x: Vec<f64>,
+    pub energy: f64,
+    pub gradient: Vec<f64>,
+    pub hessian: Option<Vec<f64>>,
 }
 
 /// The process as the surface of the cold solver.
@@ -456,6 +457,31 @@ fn about_axis(hessian: &mut [f64], axis: [f64; 3]) {
     }
 }
 
+/// The gradient of a surface with noise, without what a collinear `x` forbids.
+pub(crate) fn allowed(x: &[f64], mut gradient: Vec<f64>) -> Vec<f64> {
+    if let Some(axis) = axis(x) {
+        along_axis(&mut gradient, axis);
+    }
+    gradient
+}
+
+/// The Hessian at `x`, without what a collinear `x` forbids.
+pub(crate) fn hessian_of<P: Pes>(
+    surface: &mut P,
+    x: &[f64],
+    gradient: &[f64],
+    products: &mut u64,
+) -> Result<Vec<f64>, SiError> {
+    let mut hessian = match whole_hessian(surface, x)? {
+        Some(hessian) => hessian,
+        None => invariant_hessian(surface, x, gradient, products)?,
+    };
+    if let Some(axis) = axis(x) {
+        about_axis(&mut hessian, axis);
+    }
+    Ok(hessian)
+}
+
 impl Learnt {
     fn d(&self) -> usize {
         self.roots.len()
@@ -503,10 +529,8 @@ impl Learnt {
         } else {
             None
         };
-        let (energy, mut gradient) = force(surface, x)?;
-        if let Some(axis) = axis(x) {
-            along_axis(&mut gradient, axis);
-        }
+        let (energy, gradient) = force(surface, x)?;
+        let gradient = allowed(x, gradient);
         self.forces += 1;
         let miss = miss.map(|ours| {
             ours.iter()
@@ -535,10 +559,8 @@ impl Learnt {
         let at = match self.nearest(x) {
             Some((at, distance)) if distance <= near => at,
             _ => {
-                let (energy, mut gradient) = force(surface, x)?;
-                if let Some(axis) = axis(x) {
-                    along_axis(&mut gradient, axis);
-                }
+                let (energy, gradient) = force(surface, x)?;
+                let gradient = allowed(x, gradient);
                 self.forces += 1;
                 self.points.push(Point {
                     x: x.to_vec(),
@@ -552,13 +574,7 @@ impl Learnt {
         if self.points[at].hessian.is_none() {
             surface.set_phase(Phase::Hill);
             let point = &self.points[at];
-            let mut hessian = match whole_hessian(surface, &point.x)? {
-                Some(hessian) => hessian,
-                None => invariant_hessian(surface, &point.x, &point.gradient, &mut self.products)?,
-            };
-            if let Some(axis) = axis(&point.x) {
-                about_axis(&mut hessian, axis);
-            }
+            let hessian = hessian_of(surface, &point.x, &point.gradient, &mut self.products)?;
             self.measured += 1;
             self.points[at].hessian = Some(hessian);
         }
@@ -896,6 +912,7 @@ pub fn surrogate_ln_kappa<P: Pes>(
         system,
         beta,
         options,
+        None,
         |_, _, _| Ok(()),
         |_, _| Ok(None),
     )
@@ -903,12 +920,14 @@ pub fn surrogate_ln_kappa<P: Pes>(
 
 /// [`surrogate_ln_kappa`] that hands out the orbit before each determinant.
 /// `products` returns the error of `ln κ` from the products behind the Hessians.
-/// It counts against the target and is not in the bar of the rate.
+/// It counts against the target and is not in the bar of the rate. `saddle` is
+/// what is known of the saddle already. The rate doesn't count its calls.
 pub(crate) fn surrogate_with_orbit<P: Pes>(
     surface: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     options: SurrogateOptions<'_>,
+    saddle: Option<&Point>,
     mut observe: impl FnMut(&[f64], usize, crate::chirp::ChirpMap) -> Result<(), SiError>,
     mut products: impl FnMut(&MeasuredAlong<'_>, f64) -> Result<Option<f64>, SiError>,
 ) -> Result<SurrogateRate, SiError> {
@@ -946,7 +965,12 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
         products: 0,
         measured: 0,
     };
-    learnt.buy_hessian(surface, system.x_ts, 0.0)?;
+    if let Some(saddle) = saddle.filter(|saddle| saddle.x == system.x_ts) {
+        learnt.points.push(saddle.clone());
+        learnt.measured += 1;
+    } else {
+        learnt.buy_hessian(surface, system.x_ts, 0.0)?;
+    }
     let saddle_products = learnt.products;
     // The rate counts energies from this one.
     learnt.points[0].energy = system.e_ts;

@@ -56,6 +56,8 @@ All rows are refused where there is no saddle within 0.26 angstrom of the file, 
 
 Noise in the forces ends the search before it is at the saddle. Six steps that come no closer then show how far away it can be. Twice the largest change of =ln κ= along one of them is in =stopping_bar.products=, in =uniform.bar.numerical= and in the =numerical_bar= of the harmonic rate constant. A row is refused when that is above 0.05. This is an estimate from a few samples of the noise and not a bound.
 
+With =surrogate.gradient_noise= the noise is known, and the search doesn't have to sample it. Each new set of modes then costs the whole Hessian, which shows its own noise. The search ends where no slope along a mode is above three standard deviations. Two more forces along each mode show how fast the curvatures change there. The error is what the last step would change, plus two standard deviations of what the noise adds. Forces that scatter more than declared end the search by the six steps.
+
 | Field                       | Meaning                                                             |
 |-----------------------------+---------------------------------------------------------------------|
 | =moved_angstrom=            | Largest distance of an atom from its place in the file.             |

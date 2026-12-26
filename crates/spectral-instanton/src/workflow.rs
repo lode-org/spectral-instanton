@@ -1764,6 +1764,7 @@ fn surrogate_rate<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
+    saddle: Option<&crate::surrogate::Point>,
     found_orbit: impl FnMut(&[f64], usize, crate::ChirpMap) -> Result<(), SiError>,
     products: impl FnMut(&MeasuredAlong<'_>, f64) -> Result<Option<f64>, SiError>,
 ) -> Result<crate::SurrogateRate, SiError> {
@@ -1798,6 +1799,7 @@ fn surrogate_rate<P: Pes>(
                 hessian: surrogate.gradient_noise * hvp.map_or(0.0, HvpSource::noise_of_a_product),
             },
         },
+        saddle,
         found_orbit,
         products,
     )
@@ -1938,8 +1940,10 @@ fn settle<P: Pes>(
         None => {
             let (molecule, periodic) = (system.molecule, system.periodic);
             let masses = &geometry.masses_au;
+            let noise = (config.surrogate.as_ref()).map_or(0.0, |known| known.gradient_noise);
+            let target = Target::Saddle;
             let search =
-                saddle::locate(Target::Saddle, pes, given, masses, molecule, periodic, None)?;
+                saddle::locate(target, pes, given, masses, molecule, periodic, None, noise)?;
             let point = |saddle: saddle::Found| (saddle.x.clone(), saddle);
             (search.found.map(point), search.left)
         }
@@ -1958,6 +1962,7 @@ fn settle<P: Pes>(
                 false,
                 false,
                 kept,
+                0.0,
             )?;
             let point = |saddle: saddle::Found| (free.point(&saddle.x), saddle);
             (search.found.map(point), search.left)
@@ -2039,6 +2044,11 @@ fn run_rows<P: Pes>(
     } else {
         u64::from(config.route == RateRoute::Uniform)
     };
+    // The same for the products of a file that is the saddle already.
+    let mut saddle_products = match &left.known {
+        Some((_, products)) if report.saddle.is_none() => *products,
+        _ => 0,
+    };
     for &temperature in command_temperatures(config, command) {
         let started = Instant::now();
         let effective = effective_temperature(config, temperature);
@@ -2085,6 +2095,7 @@ fn run_rows<P: Pes>(
                     pes,
                     &system,
                     beta,
+                    left.known.as_ref().map(|(saddle, _)| saddle),
                     &mut found_orbit,
                     errors,
                 )
@@ -2305,6 +2316,9 @@ fn run_rows<P: Pes>(
         // An integral above can replace a refused row, with counts of its own.
         if record.refusal.is_none() {
             record.evaluations.forces += std::mem::take(&mut saddle_calls);
+            let products = std::mem::take(&mut saddle_products);
+            record.evaluations.saddle_hvps += products;
+            record.evaluations.hvps += products;
         }
         let undecided =
             integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;

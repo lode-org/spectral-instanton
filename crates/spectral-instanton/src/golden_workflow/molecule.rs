@@ -457,6 +457,7 @@ fn relaxed_reactant(
         true,
         false,
         None,
+        0.0,
     )?;
     let forces = engine.calls() - before;
     let Some(found) = search.found else {

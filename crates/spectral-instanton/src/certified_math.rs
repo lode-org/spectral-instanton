@@ -6,11 +6,12 @@ use crate::error::SiError;
 
 /// Relative-error steps charged for one elementary evaluation.
 ///
-/// The certified routes take `exp`, `ln` and `ln1p` from `rgsafemath-core`,
-/// whose measured error stays below
+/// The certified routes take `exp`, `ln`, `ln1p`, `acos` and `atan2` from
+/// `rgsafemath-core`, whose measured error stays below
 /// [`rgsafemath_core::elem::ELEM_CERTIFIED_MAX_ULP`], and the trigonometric,
-/// hyperbolic and inverse functions from the pinned libm, whose sources
-/// document worst cases up to two ULP. The charge covers the larger bound.
+/// hyperbolic and inverse hyperbolic functions from the pinned libm, whose
+/// sources document worst cases up to two ULP. The charge covers the larger
+/// bound.
 /// One ULP is at most two binary64 epsilons on a normal binade; doubling the
 /// two-ULP bound gives eight steps.
 pub(crate) const ELEMENTARY_STEPS: usize = 8;

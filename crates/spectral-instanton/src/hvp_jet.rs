@@ -46,7 +46,7 @@ impl Tay {
     }
 
     pub fn sqrt(self) -> Result<Self, SiError> {
-        let root = libm::sqrt(self.c[0]);
+        let root = self.c[0].sqrt();
         if !root.is_finite() || root == 0.0 {
             return Err(SiError::runtime("the Taylor square root left its domain"));
         }

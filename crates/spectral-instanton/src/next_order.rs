@@ -459,7 +459,7 @@ pub(crate) fn sample_eckart(
 ) -> Result<EckartSamples, SiError> {
     let omega = (2.0 * barrier.barrier / (barrier.mass * barrier.width * barrier.width)).sqrt();
     let epsilon = reduced_energy(reduced_beta)?;
-    let turning = libm::acosh(1.0 / libm::sqrt(epsilon));
+    let turning = libm::acosh(1.0 / epsilon.sqrt());
     let table = quarter_table(turning, omega, 8192)?;
     let beta = reduced_beta * 2.0 * PI / omega;
     let mut position = vec![0.0; nodes];
@@ -469,7 +469,7 @@ pub(crate) fn sample_eckart(
         let fraction = i as f64 / nodes as f64;
         let (u, sign) = orbit_coordinate(&table, fraction);
         let gap = sech2_gap(u.abs(), turning);
-        let speed = omega * libm::sqrt(gap);
+        let speed = omega * gap.sqrt();
         position[i] = barrier.width * u;
         velocity[i] = barrier.width * sign * speed;
         let sech2 = 1.0 / libm::cosh(u).powi(2);
@@ -577,14 +577,14 @@ fn turning_integrand(z: f64, turning: f64, omega: f64) -> Result<f64, SiError> {
         if !(inside > 0.0) {
             return Err(SiError::runtime("the Eckart turning-point slope vanished"));
         }
-        2.0 * turning / libm::sqrt(inside)
+        2.0 * turning / inside.sqrt()
     } else {
         let coordinate = turning * (1.0 - z * z);
         let gap = sech2_gap(coordinate, turning);
         if !(gap > 0.0) {
             return Err(SiError::runtime("the Eckart orbit left the barrier"));
         }
-        2.0 * turning * z / libm::sqrt(gap)
+        2.0 * turning * z / gap.sqrt()
     };
     Ok(speed / omega)
 }
@@ -624,7 +624,7 @@ fn reduced_energy(reduced_beta: f64) -> Result<f64, SiError> {
 }
 
 fn quarter_integral(epsilon: f64) -> Result<f64, SiError> {
-    let turning = libm::acosh(1.0 / libm::sqrt(epsilon));
+    let turning = libm::acosh(1.0 / epsilon.sqrt());
     let panels = 4096usize;
     let dz = 1.0 / panels as f64;
     let mut sum = 0.0;
@@ -633,11 +633,11 @@ fn quarter_integral(epsilon: f64) -> Result<f64, SiError> {
         let weight = if z == 0.0 {
             let sech_t = 1.0 / libm::cosh(turning);
             let inside = 2.0 * sech_t * sech_t * libm::tanh(turning) * turning;
-            2.0 * turning / libm::sqrt(inside)
+            2.0 * turning / inside.sqrt()
         } else {
             let u = turning * (1.0 - z * z);
             let gap = sech2_gap(u, turning);
-            2.0 * turning * z / libm::sqrt(gap)
+            2.0 * turning * z / gap.sqrt()
         };
         let trap = if i == 0 || i == panels { 0.5 } else { 1.0 };
         sum += trap * weight;

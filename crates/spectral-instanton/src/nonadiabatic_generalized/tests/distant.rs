@@ -217,6 +217,75 @@ fn a_path_without_a_rate_still_has_a_value() {
     }
 }
 
+/// The rate of the first wells was 2.55 times the integral of the golden rule up to half a
+/// period, and that of the second ones 20 times. The next order of the last ones is -0.8 times
+/// the rate, so it does not refuse them.
+#[test]
+fn two_closed_wells_whose_correlation_does_not_decay_have_no_rate() {
+    let closed = |x0: f64, bias: f64| BiasedDoubleHarmonic {
+        hbar: 1.0,
+        mass: 1.0,
+        omega: 1.0,
+        x0,
+        bias,
+    };
+    for (x0, bias, beta, delta, left) in [
+        (2.51375, -0.02676, 22.7378, 0.03581, 0.9479),
+        (4.0, 0.0, 24.0, 1e-4, 0.9992),
+        (4.0, 0.0, 14.0, 1e-4, 0.8869),
+        (3.0, 0.1, 40.0, 1e-3, 0.8187),
+    ] {
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        match solve(&closed(x0, bias), beta, delta) {
+            Err(GeneralizedNaRefusal::NoDecay {
+                remaining,
+                half_period,
+            }) => {
+                assert_close(remaining, left, 2e-3, &what);
+                assert_close(half_period / PI, 1.0, 1e-12, &what);
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    // Less is left of these, and they are within 16 % of the same integral.
+    for (x0, bias, beta) in [(4.0, 0.0, 12.0), (1.6, 0.102, 7.0), (2.0, -0.4, 40.0)] {
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        let found = solve(&closed(x0, bias), beta, 1e-4).unwrap();
+        let expected = biased_golden_rule_rate_zr(&closed(x0, bias), beta, 1e-4);
+        assert_close(found.rate_zr / expected, 1.0, 0.05, &what);
+    }
+    // Wells that end behind their minima have a continuous spectrum and an exact rate.
+    assert!(solve(&double_well(12.0), 12.0, 1e-4).is_ok());
+}
+
+/// The first number is `1 - I / rate` with the golden rule `I` integrated over one period. The
+/// two terms of the next order cancel for the first wells, so it does not show their error.
+#[test]
+fn a_rate_of_two_closed_wells_has_the_part_that_comes_back() {
+    for (expected, x0, bias, beta) in [
+        (0.167, 3.0, 0.1174, 11.89),
+        (0.133, 3.0, 0.1783, 24.43),
+        (-0.079, 3.0, 0.0, 9.29),
+        (-0.163, 4.0, 0.0, 8.04),
+    ] {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0,
+            bias,
+        };
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        let found = solve(&model, beta, 1e-3).unwrap();
+        assert_close(found.return_excess.unwrap(), expected, 0.02, &what);
+        if bias == 0.1174 {
+            assert!(found.next_order.unwrap().abs() < 0.02);
+        }
+    }
+    let open = solve(&double_well(8.0), 8.0, 1e-3).unwrap();
+    assert_eq!(open.return_excess, None);
+}
+
 /// Close to the crossover the paths near the crossing have a maximum of the action, but one
 /// that is too close to the path at rest.
 #[test]
@@ -266,6 +335,90 @@ fn a_distant_surface_replaces_one_with_another_rate() {
         let expected = biased_golden_rule_rate_zr(&model, beta, 1e-3);
         assert_close(found.rate_zr / expected, 1.0, 0.01, &what);
         assert!(is_steady(&found), "{what}");
+    }
+}
+
+/// Biased wells at `x0` with `hbar = m = omega = 1`.
+fn biased_wells(x0: f64, bias: f64) -> BiasedDoubleHarmonic {
+    BiasedDoubleHarmonic {
+        hbar: 1.0,
+        mass: 1.0,
+        omega: 1.0,
+        x0,
+        bias,
+    }
+}
+
+/// One pair of nuclear flux operators near the crossing hardly falls in real time, and has no
+/// maximum in the imaginary time a little farther out. The second of these rates was refused, and the
+/// others were 1.74, 1.19, 1.37 and 1.21 times the exact ones. The last two are closer to the
+/// crossover.
+#[test]
+fn a_distant_surface_replaces_one_at_medium_coupling() {
+    for (x0, bias, beta, delta) in [
+        (
+            2.5361033918996414,
+            2.588695629831838,
+            5.903899161377109,
+            0.5201039580738158,
+        ),
+        (3.776, 12.6626, 5.0011, 0.6802),
+        (2.8064, -3.0003, 13.3571, 0.3415),
+        (3.1100, -3.8694, 4.21, 0.547),
+        (3.6642, -4.7169, 3.55, 0.777),
+    ] {
+        let model = biased_wells(x0, bias);
+        let exact = biased_decay_width_rate(&model, beta, delta).unwrap();
+        let found = solve(&model, beta, delta).unwrap();
+        let what = format!("x0 = {x0}, bias = {bias}");
+        assert!(exact.error() < 0.05, "{what}: {}", exact.error());
+        assert_close(found.rate_zr / exact.rate_zr, 1.0, 0.1, &what);
+        assert!(is_steady(&found), "{what}");
+    }
+}
+
+/// The rates were 1.21, 0.77 and 0.81 times the exact ones. The coupling is too strong for the
+/// golden rule, at a distant surface in the first case and at the one near the crossing in the
+/// others. On the mesh of the rate the exponent of the last one is below the limit.
+#[test]
+fn a_rate_that_stays_undecided_is_refused() {
+    let error = solve(&biased_wells(2.5264, -2.1271), 7.9948, 1.0408).unwrap_err();
+    assert!(
+        matches!(error, GeneralizedNaRefusal::TimeSpread { spread } if spread > LARGEST_NEAR_SPREAD),
+        "{error}"
+    );
+    for (x0, bias, beta, delta) in [
+        (2.6518, 1.4364, 2.8575, 0.7902),
+        (3.1448, 0.6414, 2.6227, 0.8353),
+    ] {
+        let error = solve(&biased_wells(x0, bias), beta, delta).unwrap_err();
+        assert!(
+            matches!(error, GeneralizedNaRefusal::StrongCoupling { hop_exponent, .. }
+                if hop_exponent > LARGEST_SUBSTITUTE_EXPONENT),
+            "x0 = {x0}: {error}"
+        );
+    }
+}
+
+/// With hardly a diabatic barrier the expansion counts too many hops. The distant surfaces have
+/// 1.52, 1.43 and 1.33 times the exact rates, and only the coupling relative to the barrier
+/// tells them from good ones.
+#[test]
+fn a_distant_surface_needs_a_barrier_at_medium_coupling() {
+    for (x0, share, beta, delta) in [
+        (1.71, -0.78, 11.0, 0.13),
+        (2.16, -0.78, 15.7, 0.141),
+        (2.69, 0.75, 6.0, 0.28),
+    ] {
+        let model = biased_wells(x0, share * 2.0 * x0 * x0);
+        let error = solve(&model, beta, delta).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                GeneralizedNaRefusal::NoMaximum { .. } | GeneralizedNaRefusal::NoRate { .. }
+            ),
+            "x0 = {x0}: {error}"
+        );
     }
 }
 

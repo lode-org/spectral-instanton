@@ -334,8 +334,80 @@ fn a_cold_biased_model_gives_its_golden_rule() {
         for key in ["exact_rate_zr", "ratio_to_exact", "exact_method"] {
             assert!(row[key].is_null(), "{key}");
         }
+        assert!(close(number(row, "ratio_to_projected"), 1.0, 0.02), "{row}");
+        assert!(number(row, "projected_error") < 0.01, "{row}");
     }
     assert!(number(&rows[2], "position_error") < 0.01);
+}
+
+/// The first rate was 1.74 times the exact one, with the status `ok`.
+#[test]
+fn biased_wells_at_medium_coupling_have_their_exact_rate_beside_them() {
+    let row = |name: &str, x0: &str, bias: &str, beta: &str, coupling: &str| {
+        let kind = format!("biased-harmonic\"\nbias = {bias}");
+        let change = [
+            ("double-harmonic\"", kind.as_str()),
+            ("x0 = 4.0", x0),
+            ("[6.0]", beta),
+            (COUPLINGS, coupling),
+        ];
+        report(&any_coupling(&well(name, &change), &[]))["results"][0].take()
+    };
+    let found = row("medium", "x0 = 2.5361", "2.5887", "[5.9039]", "[0.5201]");
+    assert_eq!(found["status"], "ok");
+    assert!(close(number(&found, "projected_rate_zr"), 6.793e-5, 0.001));
+    assert!(close(number(&found, "ratio_to_projected"), 0.93, 0.01));
+    let end = number(&found, "product_end");
+    assert!(end > 2.4 && end < 2.5361, "{end}");
+    let reason = found["exact_refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("projected_rate_zr"), "{reason}");
+
+    let refused = row("strong", "x0 = 2.6518", "1.4364", "[2.8575]", "[0.7902]");
+    assert_eq!(refused["refusal"]["kind"], "strong-coupling");
+    assert!(close(
+        number(&refused, "projected_rate_zr"),
+        2.731e-4,
+        0.002
+    ));
+}
+
+/// The row had status `ok` and a rate.
+#[test]
+fn a_correlation_function_that_does_not_decay_is_refused() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = -0.02676"),
+        ("x0 = 4.0", "x0 = 2.51375"),
+        ("[6.0]", "[22.7378]"),
+        (COUPLINGS, "[0.03581]"),
+    ];
+    let report = report(&any_coupling(&well("undamped", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "refused");
+    assert!(row["rate_zr"].is_null());
+    assert_eq!(row["refusal"]["kind"], "no-decay");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("does not decay"), "{reason}");
+    assert!(reason.contains("95 %"), "{reason}");
+    assert!(row["golden_rule_rate_zr"].is_null());
+}
+
+/// The rate is 1.20 times its integral over one period, and the only warning was that it is too
+/// small.
+#[test]
+fn a_rate_that_is_too_large_because_the_correlation_comes_back_has_a_warning() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 0.1174"),
+        ("x0 = 4.0", "x0 = 3.0"),
+        ("[6.0]", "[11.89]"),
+        (COUPLINGS, "[1e-3]"),
+    ];
+    let report = report(&any_coupling(&well("comes-back", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(number(row, "next_order").abs() < 0.02);
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("17 % of the rate"), "{warning}");
+    assert!(!warning.contains("too small"), "{warning}");
 }
 
 /// Four branches had no value on the mesh of this rate, and nothing in the row said so.
@@ -453,7 +525,7 @@ fn the_time_of_the_exact_rate_also_belongs_to_a_bond() {
 }
 
 #[test]
-fn a_model_without_an_exact_rate_takes_no_time_for_it() {
+fn an_exact_rate_without_a_time_takes_none() {
     let change = [
         ("double-harmonic\"", "biased-harmonic\"\nbias = 1.0"),
         ("[output]", "[exact]\ntime = 8.0\n[output]"),
@@ -461,5 +533,5 @@ fn a_model_without_an_exact_rate_takes_no_time_for_it() {
     let output = any_coupling(&well("biased-time", &change), &[]);
     assert_eq!(output.status.code(), Some(2));
     let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(errors.contains("no exact rate"), "{errors}");
+    assert!(errors.contains("exact.time has no use"), "{errors}");
 }

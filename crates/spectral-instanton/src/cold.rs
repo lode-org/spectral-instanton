@@ -3404,25 +3404,27 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
 
     fn precond(&mut self, local: &Local, k_count: usize) -> Result<Precond, SiError> {
         match self.preconditioner {
-            ColdPreconditioner::Saddle => {
-                let mut blocks = SaddleBlocks::new(
-                    self.saddle,
-                    &local.grid,
-                    k_count,
-                    self.d(),
-                    system_motion_for(self.pes, self.system)?,
-                )?;
-                if declared_symmetry(self.pes, self.system)?
-                    .is_some_and(|symmetry| symmetry.translations > 0)
-                {
-                    blocks.enable_translation_root(&local.grid)?;
-                }
-                Ok(Precond::Saddle(blocks))
-            }
+            ColdPreconditioner::Saddle => self.saddle_precond(local, k_count),
             ColdPreconditioner::NodalHessian => {
                 Ok(Precond::Nodal(self.assembled_root(local, k_count)?))
             }
         }
+    }
+
+    fn saddle_precond(&self, local: &Local, k_count: usize) -> Result<Precond, SiError> {
+        let mut blocks = SaddleBlocks::new(
+            self.saddle,
+            &local.grid,
+            k_count,
+            self.d(),
+            system_motion_for(self.pes, self.system)?,
+        )?;
+        if declared_symmetry(self.pes, self.system)?
+            .is_some_and(|symmetry| symmetry.translations > 0)
+        {
+            blocks.enable_translation_root(&local.grid)?;
+        }
+        Ok(Precond::Saddle(blocks))
     }
 
     /// `|A|^{-1/2}` for `A = M^{-1/2} J M^{-1/2}` with the orbit's rigid
@@ -4410,6 +4412,72 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 )
             });
         Ok(diagnostic)
+    }
+
+    /// The orbit with the cosines that its basis leaves out.
+    ///
+    /// `lifted` is the accepted orbit on twice the cosines and `fine` its
+    /// residual there. The other modes moved the residual by `shift`, which
+    /// passed the test of the basis. That test does not know what they do to
+    /// `ln κ`, for which [`cosine_tail_in_ln_kappa`] is the estimate. Up to
+    /// [`COSINE_TAIL_SHARE`] of the tolerance `tol` of `ln κ` the smaller basis
+    /// stays, because more modes cost gradients in every later stage. The bases
+    /// of a `strict` search differ by about their rounding, and it keeps its own.
+    ///
+    /// Otherwise the orbit takes one Newton correction on the doubled basis,
+    /// which holds what the smaller basis left out and what its corrector left.
+    /// One coarse solve does not pay for the Hessians of the nodes, so it has the
+    /// preconditioner of the saddle. What the correction leaves over is measured
+    /// in `finish`. So is all of it where it does not halve the residual.
+    ///
+    /// The interpolated search has no surface Jacobian for that measurement. It
+    /// takes the correction or keeps its basis.
+    fn take_tail(
+        &mut self,
+        corrected: Corrected,
+        lifted: Point,
+        fine: Local,
+        shift: f64,
+        tol: f64,
+        strict: bool,
+    ) -> Result<Corrected, SiError> {
+        let moved = cosine_tail_in_ln_kappa(shift, corrected.point.coeff.len());
+        if strict || moved <= COSINE_TAIL_SHARE * tol {
+            return Ok(corrected);
+        }
+        let k_count = lifted.k_count;
+        let pre = self.saddle_precond(&fine, k_count)?;
+        let rel = LAST_CORRECTION_FORCING;
+        self.solve_guess = None;
+        let tail = match self.simplified_fixed(&fine, &pre, &fine, k_count, rel) {
+            Ok(tail) => tail,
+            Err(LinearFailure::Unresolved(_)) => return Ok(corrected),
+            Err(LinearFailure::Failed(error)) => return Err(error),
+        };
+        let size = self.correction_norm(&tail, 0.0, k_count);
+        let step = self.scaled(&tail, k_count);
+        let point = self.moved(&lifted, &tail);
+        let local = self.local(&point)?;
+        let contraction = inf_norm(&local.rq)? / inf_norm(&fine.rq)?;
+        let (point, mut local, last) = if contraction <= HALVING {
+            let mut last = LastCorrection::untaken(step, size, contraction, rel);
+            last.left -= 1.0;
+            (point, local, last)
+        } else if self.interpolation.is_some() {
+            return Ok(corrected);
+        } else {
+            (lifted, fine, LastCorrection::untaken(step, size, 0.0, rel))
+        };
+        let residual_norm = inf_norm(&self.scaled(&local.eval.residual, k_count))?;
+        let contraction_diagnostic = Some(last.left * last.size);
+        local.correction = self.interpolation.is_none().then_some(last);
+        Ok(Corrected {
+            point,
+            local,
+            residual_norm,
+            contraction_diagnostic,
+            quadratic: corrected.quadratic,
+        })
     }
 
     /// The terminal stage of a strict fixed-β corrector whose residual meets
@@ -5589,6 +5657,23 @@ fn contraction_diagnostic(step: f64, simplified: f64) -> Result<Option<f64>, SiE
 /// Largest relative residual of the linear solve for the last correction of
 /// an orbit, by which the orbit's error is measured.
 const LAST_CORRECTION_FORCING: f64 = 0.1;
+
+/// Part of the tolerance of `ln κ` that the cosines left out of an orbit may
+/// move it by.
+const COSINE_TAIL_SHARE: f64 = 0.1;
+
+/// The size of the change of `ln κ` with the cosines left out of an orbit of
+/// `n` coefficients, where they change its residual by `shift`.
+///
+/// It is an estimate from model barriers, not a bound. With crossovers at 300 K
+/// the change was at most `1.8 √n shift` wherever it exceeded 5e-6. With
+/// crossovers from 30 to 1500 K it reached five times `√n shift`, and forty
+/// times for a few small shifts of the interpolated search. What the orbits
+/// below [`COSINE_TAIL_SHARE`] kept as an error was at most 3e-6 with the
+/// surface Jacobian and 1.1e-5 with the interpolated one, against bars of 5e-5.
+fn cosine_tail_in_ln_kappa(shift: f64, n: usize) -> f64 {
+    2.0 * (n as f64).sqrt() * shift
+}
 
 /// Excess of the raw negative tally over the border directions inside it.
 ///
@@ -8274,6 +8359,7 @@ fn correct_seeded_orbit<P: Pes>(
         let coarse = lift(&corrected.local.rq, corrected.point.k_count, d, k_new);
         let shift = sup_abs_diff(&fine.rq, &coarse)?;
         if shift <= target {
+            corrected = machine.take_tail(corrected, lifted, fine, shift, tol, strict)?;
             break;
         }
         doublings += 1;
@@ -9768,6 +9854,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         let shift = sup_abs_diff(&fine.rq, &coarse)?;
         let within_target = shift <= target;
         if asymptotic_cosine_gate(within_target, doublings, shift, target, tol)? {
+            corrected = machine.take_tail(corrected, lifted, fine, shift, tol, false)?;
             break;
         }
         doublings = doublings
@@ -10078,7 +10165,14 @@ fn cold_ln_kappa_tangent<P: Pes>(
             let coarse = lift(&corrected.local.rq, corrected.point.k_count, d, k_new);
             let shift = sup_abs_diff(&fine.rq, &coarse)?;
             if tangent_cosine_gate_accepts(shift <= target, doublings, extra_checked) {
-                break Some(corrected);
+                break Some(machine.take_tail(
+                    corrected,
+                    lifted,
+                    fine,
+                    shift,
+                    tol,
+                    options.certify.strict,
+                )?);
             }
             if shift <= target {
                 extra_checked = true;
@@ -10729,7 +10823,11 @@ fn march_to<P: Pes>(
                     false
                 };
                 if residual_rung_holds(shift, target, slope_raise) {
-                    break Some(c);
+                    break Some(if terminal {
+                        machine.take_tail(c, lifted, fine, shift, last_tol, strict)?
+                    } else {
+                        c
+                    });
                 }
                 refuse_basis_without_comparison(k_new)?;
                 point.coeff = lift(&point.coeff, point.k_count, d, k_new);
@@ -10780,7 +10878,7 @@ fn march_to<P: Pes>(
         let mut next = corrected.point;
         let mut local = corrected.local;
         let mut previous = point.coeff.clone();
-        let mut old_tangent = machine.scaled(&tangent.q, next.k_count);
+        let mut old_tangent = machine.scaled(&tangent.q, point.k_count);
         // Interpolated Hessians do not have the reflection of the surface.
         // Their error shifts the jumps of the orbit against each other from
         // step to step, and no residual tells.
@@ -25323,14 +25421,17 @@ pub(crate) mod tests {
 
     /// The search accepted the first of these orbits at a distance within its
     /// allowance that is an error of 9.99e-5 in `ln κ`, with a bar of 7.2e-5.
-    /// The others were off by 4.3e-5 and 2.7e-5. The references are quadratures
-    /// of the periodic orbit.
+    /// The next two were off by 4.3e-5 and 2.7e-5. The correction on twice the
+    /// cosines takes these errors. The last orbit has enough cosines and is off
+    /// by 1.2e-4 without its correction. The references are quadratures of the
+    /// periodic orbit.
     #[test]
     fn an_orbit_takes_the_correction_that_its_error_needs() -> Result<(), SiError> {
         for (kelvin, opacity, exact) in [
             (96.2, 3.0, 6.097_282_608),
             (89.7, 3.0, 6.692_413_125),
             (99.0, 6.0, 12.350_988_546),
+            (59.6, 2.0, 7.064_836_795),
         ] {
             let (mut pes, beta) = steep_barrier_at(kelvin, opacity);
             let system = pes.system();
@@ -25382,11 +25483,12 @@ pub(crate) mod tests {
     /// The measured error of the orbit is made of products. Where their own
     /// error is larger, it does not show that the orbit is off. With noise in
     /// the forces the orbit was moved for nothing, and the noise then refused
-    /// its second determinant.
+    /// its second determinant. This orbit is off by 1.2e-4 for its last
+    /// correction and not for its cosines.
     #[test]
     fn products_worse_than_the_orbit_do_not_move_it() -> Result<(), SiError> {
         for (apart, moves) in [(0.0, true), (1.0e-2, false)] {
-            let (barrier, beta) = steep_barrier_at(89.7, 3.0);
+            let (barrier, beta) = steep_barrier_at(59.6, 2.0);
             let system = barrier.system();
             let mut pes = TwiceMeasuredBarrier { barrier, apart };
             let orbit = cold_orbit(
@@ -25397,7 +25499,7 @@ pub(crate) mod tests {
                 ColdPreconditioner::Saddle,
             )?;
             let rate = cold_ln_kappa(&mut pes, &system, beta)?;
-            let error = (rate.log_kappa - 6.692_413_125).abs();
+            let error = (rate.log_kappa - 7.064_836_795).abs();
             assert_eq!(rate.forces > orbit.forces, moves, "{apart}");
             assert_eq!(error < 1.0e-5, moves, "{apart}: {error:e}");
             assert!(error <= rate.bar, "{apart}: {error:e}");
@@ -25405,13 +25507,13 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The orbit at 96.2 K with a last correction that stops at 0.6 of its way,
-    /// so an error of 4e-5 is left. The orbit's share is 2.5e-5 here and has to
+    /// The orbit at 59.6 K with a last correction that stops at 0.6 of its way,
+    /// so an error of 5e-5 is left. The orbit's share is 2.5e-5 here and has to
     /// grow with the error.
     #[test]
     fn an_orbit_short_of_its_correction_widens_the_bar() -> Result<(), SiError> {
-        let exact = 6.097_282_608;
-        let (mut pes, beta) = steep_barrier_at(96.2, 3.0);
+        let exact = 7.064_836_795;
+        let (mut pes, beta) = steep_barrier_at(59.6, 2.0);
         let system = pes.system();
         let mut orbit = cold_orbit(
             &mut pes,
@@ -25458,6 +25560,44 @@ pub(crate) mod tests {
             rate.orbit_bar,
             rate.det_bar
         );
+        Ok(())
+    }
+
+    /// Six cosines passed the test of the basis on these orbits. The residual
+    /// that the other modes left was inside the tolerance and moved `ln κ` by
+    /// up to 5.8e-5 with the surface Jacobian and by 5.6e-5 with the
+    /// interpolated one, against bars of 5.1e-5.
+    #[test]
+    fn an_orbit_takes_what_its_cosine_series_leaves() -> Result<(), SiError> {
+        let barrier = crate::quantum_rate::Eckart::from_opacity(2.0, 100.0)?;
+        let system = ColdSystem {
+            masses: &[barrier.mass],
+            x_ts: &[0.0],
+            e_ts: barrier.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        for curvature in [ColdCurvature::Surface, ColdCurvature::Interpolated] {
+            for kelvin in [87.7, 88.0, 88.1] {
+                let exact = crate::quantum_rate::semiclassical_eckart_rate(&barrier, kelvin)?;
+                let rate = cold_ln_kappa_with_options(
+                    &mut barrier.clone(),
+                    &system,
+                    1.0 / (spectral::KB_DEFAULT * kelvin),
+                    ColdOptions {
+                        curvature,
+                        ..ColdOptions::default()
+                    },
+                )?;
+                let error = (rate.log_kappa - exact).abs();
+                assert_eq!(rate.k_count, 12, "{curvature:?} {kelvin}");
+                assert!(
+                    error <= rate.bar && error < 5e-6,
+                    "{curvature:?} {kelvin}: {error:e} against {:e}",
+                    rate.bar
+                );
+            }
+        }
         Ok(())
     }
 

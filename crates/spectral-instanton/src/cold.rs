@@ -10613,7 +10613,12 @@ fn march_to<P: Pes>(
                 // rung only starts the next step. The gradient at its nodes
                 // has its residual on the added cosines, with no further call.
                 let (fine, shift) = if terminal {
-                    let fine = machine.local(&lifted)?;
+                    let mut fine = machine.local(&lifted)?;
+                    // Carried Hessians steer the steps. The test that accepts
+                    // an orbit asks the surface.
+                    if machine.carry {
+                        fine.curvature = None;
+                    }
                     let coarse = lift(&c.local.rq, c.point.k_count, d, k_new);
                     let shift = sup_abs_diff(&fine.rq, &coarse)?;
                     (Some(fine), shift)
@@ -25116,6 +25121,51 @@ pub(crate) mod tests {
         let mut modes = coeff.chunks_exact(2).enumerate();
         assert!(modes.all(|(k, mode)| mode[k % 2] == 0.0), "{coeff:?}");
         assert_eq!(well.asked, well.seen.len());
+        Ok(())
+    }
+
+    /// The well has the reflection `x → −x`, so its orbit passes `x = 0` a
+    /// quarter period after the turning point. A shift of its two jumps against
+    /// each other hardly shows in a residual, and carried Hessians are far too
+    /// stiff along it.
+    #[test]
+    fn a_strict_search_with_carried_hessians_ends_on_the_orbit() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let x_ts = vec![0.0, 0.0];
+        let mut well = CoupledWell::new(1.0);
+        let e_ts = well.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (spectral::KB_DEFAULT * 50.0);
+        let options = ColdOptions {
+            curvature: ColdCurvature::Carried,
+            certify: CertifyOptions {
+                strict: true,
+                ..CertifyOptions::default()
+            },
+            ..ColdOptions::default()
+        };
+        let orbit = cold_orbit(
+            &mut well,
+            &system,
+            beta,
+            options,
+            ColdPreconditioner::Saddle,
+        )?;
+        let Point {
+            coeff,
+            k_count,
+            map,
+            ..
+        } = &orbit.point;
+        let omega = 2.0 * PI / beta;
+        let (place, ..) = orbit_motion(coeff, *k_count, 2, *map, omega, 0.25 * beta)?;
+        assert!(place[0].abs() < 1e-8, "x = {:.3e} bohr", place[0]);
         Ok(())
     }
 

@@ -9,6 +9,7 @@ on:
     types: [opened, synchronize, reopened, closed]
     paths:
       - "crates/generic-pes-rate/**"
+      - "clippy.toml"
       - ".github/workflows/generic-pes-rate.yml"
 
 permissions:
@@ -84,3 +85,7 @@ jobs:
         run: cargo fmt --check
       - name: cargo clippy
         run: cargo clippy --locked --all-targets
+      # clippy.toml names the elementary functions of the platform. The tests
+      # may call them, so this step leaves the tests out.
+      - name: Elementary functions of the run time come from rgsafemath
+        run: cargo clippy --locked --lib --bins -- -D clippy::disallowed_methods

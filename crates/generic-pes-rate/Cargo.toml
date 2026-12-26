@@ -29,6 +29,10 @@ toml = { version = "1.2.1", optional = true }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["process"], optional = true }
 
+# The lint jobs deny the methods of clippy.toml outside the tests.
+[lints.clippy]
+disallowed_methods = "allow"
+
 [features]
 default = ["cli"]
 # The `generic-pes-rate` command. The library needs none of its dependencies.

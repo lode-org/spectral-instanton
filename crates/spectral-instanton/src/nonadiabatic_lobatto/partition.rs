@@ -3,8 +3,8 @@
 
 use ndarray::{concatenate, Array1, Array2, Axis};
 use rgsafemath_core::{
-    blue_norm2, repro_dot, repro_sum, exp_certified, gamma, ln1p_certified, ln_certified,
-    log_sinh_positive, ndarray_ext::gemm_dot2_nd,
+    blue_norm2, exp_certified, gamma, ln1p_certified, ln_certified, log_sinh_positive,
+    ndarray_ext::gemm_dot2_nd, repro_dot, repro_sum,
 };
 
 use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};

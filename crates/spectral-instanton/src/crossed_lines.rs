@@ -13,7 +13,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{repro_sum, exp_certified, gamma, ln_certified};
+use rgsafemath_core::{exp_certified, gamma, ln_certified, repro_sum};
 
 use crate::error::SiError;
 use crate::golden::DiabaticPair;

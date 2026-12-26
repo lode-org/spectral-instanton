@@ -135,7 +135,7 @@
 //!   doi:10.1016/0024-3795(68)90050-5 (inertia of a Schur complement).
 
 use ndarray::{concatenate, Array2, Axis};
-use rgsafemath_core::{blue_norm2, repro_sum, exp_certified, expm1_certified, gamma, ln_certified};
+use rgsafemath_core::{blue_norm2, exp_certified, expm1_certified, gamma, ln_certified, repro_sum};
 
 use crate::dtn_chain::{
     condense, frobenius, rect, resolve, row_major, row_sum, shifted, square, sweep, symmetrized,

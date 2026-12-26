@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use rgsafemath_core::{blue_norm2, repro_dot, repro_sum, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exp_certified, ln_certified, repro_dot, repro_sum};
 use serde::{Deserialize, Serialize};
 
 use super::fixed_energy::{

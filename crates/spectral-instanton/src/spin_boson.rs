@@ -16,7 +16,7 @@
 use std::f64::consts::PI;
 
 use rgsafemath_core::{
-    repro_sum, exp_certified, expm1_certified, gamma, ln_certified, sincospi_certified,
+    exp_certified, expm1_certified, gamma, ln_certified, repro_sum, sincospi_certified,
 };
 
 use crate::error::SiError;

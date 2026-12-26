@@ -29,7 +29,7 @@
 
 use maryada::{EnclosureOps, IntervalOps};
 use rgsafemath_core::{
-    repro_dot, repro_sum, exp_certified, expm1_certified, ln_certified, sincospi_certified_slice,
+    exp_certified, expm1_certified, ln_certified, repro_dot, repro_sum, sincospi_certified_slice,
     sinpi_certified_slice,
 };
 

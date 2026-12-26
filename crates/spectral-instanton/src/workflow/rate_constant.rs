@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
-use rgsafemath_core::{repro_sum, exp_certified, gamma, ln_certified};
+use rgsafemath_core::{exp_certified, gamma, ln_certified, repro_sum};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};

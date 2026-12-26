@@ -6,7 +6,7 @@
 //! determinant and its rigid motions.
 
 use ndarray::{s, Array2};
-use rgsafemath_core::{repro_sum, exp_certified, ln_certified, ndarray_ext::gemm_dot2_nd};
+use rgsafemath_core::{exp_certified, ln_certified, ndarray_ext::gemm_dot2_nd, repro_sum};
 
 use super::dense::{from_row_major, log_abs_inertia, mass_weighted, row_major, symmetrize};
 use super::mesh::{

@@ -338,6 +338,18 @@ impl Path {
     /// The inverse of [`Self::position`]. `None` for a geometry farther from
     /// the path than one cell.
     fn locate(&self, x: &[f64]) -> Option<f64> {
+        let (place, across, squared) = self.project(x)?;
+        (across <= self.cell * self.cell && squared <= 4.0 * self.cell * self.cell).then_some(place)
+    }
+
+    /// The place on the path next to `x`.
+    pub(crate) fn nearest(&self, x: &[f64]) -> Option<f64> {
+        self.project(x).map(|(place, _, _)| place)
+    }
+
+    /// The place next to `x`, with the squared distances to the path and to its
+    /// nearest cell end.
+    fn project(&self, x: &[f64]) -> Option<(f64, f64, f64)> {
         let point: Vec<f64> = x
             .iter()
             .zip(&self.roots)
@@ -365,11 +377,9 @@ impl Path {
             chord += (b - a) * (b - a);
         }
         let across = squared - along * along / chord;
-        if !(across <= self.cell * self.cell && squared <= 4.0 * self.cell * self.cell) {
-            return None;
-        }
         let place = nearest as f64 + (high - low) as f64 * along / chord;
-        Some((2.0 * place / cells as f64 - 1.0).clamp(-1.0, 1.0))
+        let place = (2.0 * place / cells as f64 - 1.0).clamp(-1.0, 1.0);
+        Some((place, across, squared))
     }
 }
 

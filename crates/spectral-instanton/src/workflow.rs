@@ -145,6 +145,9 @@ pub struct WorkflowConfig {
     /// Hessians of the surface.
     #[serde(default)]
     pub surrogate: Option<SurrogateConfig>,
+    /// Largest accepted error of `ln κ`. A temperature above it is refused.
+    #[serde(default)]
+    pub target: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -152,14 +155,10 @@ pub struct WorkflowConfig {
 pub struct SurrogateConfig {
     /// The gpridge C library, with C ABI 1.30 or newer.
     pub library: PathBuf,
-    /// Largest accepted error estimate of `ln κ`.
-    #[serde(default = "default_surrogate_target")]
-    pub target: f64,
 }
 
-fn default_surrogate_target() -> f64 {
-    1e-2
-}
+/// `target` with `[surrogate]`, where each digit costs true Hessians.
+const SURROGATE_TARGET: f64 = 1e-2;
 
 fn schema_version() -> u32 {
     1
@@ -1216,11 +1215,17 @@ fn validate_interpolation(config: &WorkflowConfig) -> Result<(), SiError> {
 /// The process is one of an isolated molecule, and its rate stands beside no
 /// other: the other rates ask the surface for far more than it saves.
 fn validate_surrogate(config: &WorkflowConfig) -> Result<(), SiError> {
-    let Some(surrogate) = &config.surrogate else {
+    if config.surrogate.is_none() {
+        if config.target.is_some() {
+            return Err(SiError::value("target needs [surrogate]"));
+        }
         return Ok(());
-    };
+    }
     let refuse = |what: &str| Err(SiError::value(format!("[surrogate] {what}")));
-    if !(surrogate.target.is_finite() && surrogate.target > 0.0) {
+    if config
+        .target
+        .is_some_and(|target| !(target.is_finite() && target > 0.0))
+    {
         return refuse("needs a positive finite target");
     }
     if !config.system.molecule || !surface_takes_bend(&config.pes) {
@@ -1528,7 +1533,7 @@ fn surrogate_rate<P: Pes>(
         crate::SurrogateOptions {
             library: &surrogate.library,
             atom_types: &atom_types,
-            target: surrogate.target,
+            target: config.target.unwrap_or(SURROGATE_TARGET),
         },
         found_orbit,
     )

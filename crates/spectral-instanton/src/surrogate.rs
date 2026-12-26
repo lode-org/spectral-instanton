@@ -13,11 +13,19 @@
 //!    them. The process has not seen those, so they test its orbit too, and the
 //!    next Hessians are measured at the same geometries.
 //!
-//! The error estimate is the change of `ln κ` with the last Hessians plus the
-//! change with the forces after them. It is an estimate and not a bound.
+//! The orbit still moves a little after the first Hessians, and the process
+//! carries them over with what it knows of the third derivatives. A wrong carry
+//! is the same for all numbers of Hessians, so no comparison between them shows
+//! it. `ln κ` is therefore formed again with the measured Hessians on the orbit
+//! as they are, and the difference counts as error.
+//!
+//! The error estimate is the sum of three changes of `ln κ`: with the last
+//! Hessians, with the forces after them, and without the carry. It is an
+//! estimate and not a bound.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::collections::btree_map::Entry;
 use std::f64::consts::PI;
 use std::path::Path as FilePath;
 
@@ -25,7 +33,7 @@ use libloading::Library;
 
 use crate::cold::{cold_ln_kappa_with_orbit, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
-use crate::interpolated::{chebyshev_lobatto, Path};
+use crate::interpolated::{chebyshev_lobatto, HessianTable, Path};
 use crate::linalg::eigh;
 use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
 
@@ -50,6 +58,11 @@ const LOST: f64 = 5e-3;
 
 /// Part of the target that the energies along the orbit may use.
 const ENERGY_SHARE: f64 = 1.0 / 3.0;
+
+/// Largest error of the last predicted gradients at a settled orbit, in hartree
+/// per bohr. An orbit that moves after its Hessians are measured costs more than
+/// the forces that settle it.
+const HELD: f64 = 1e-5;
 
 /// Points of the orbit where the standard deviation is read.
 const LOOKED_AT: usize = 65;
@@ -326,6 +339,9 @@ struct Learnt {
     nodes: Vec<f64>,
     /// Hessians of the current fit.
     hessians: HashMap<Vec<u64>, Vec<f64>>,
+    /// The orbit, and what turns the Hessians of the process on it into the
+    /// measured ones without their carry.
+    uncarried: Option<(Path, HessianTable)>,
     /// True forces, and true Hessian-vector products behind the Hessians.
     forces: u64,
     products: u64,
@@ -397,12 +413,13 @@ impl Learnt {
     }
 
     /// Measures the Hessian at `x`, or at a known force within `near` of it.
+    /// Returns the index of the point.
     fn buy_hessian<P: Pes>(
         &mut self,
         surface: &mut P,
         x: &[f64],
         near: f64,
-    ) -> Result<(), SiError> {
+    ) -> Result<usize, SiError> {
         let at = match self.nearest(x) {
             Some((at, distance)) if distance <= near => at,
             _ => {
@@ -423,7 +440,34 @@ impl Learnt {
             self.products += products;
             self.points[at].hessian = Some(hessian);
         }
-        Ok(())
+        Ok(at)
+    }
+
+    /// What the measured Hessians of `sites` differ by from those of the process
+    /// at the nearest places of the orbit.
+    fn carries(
+        &self,
+        path: &Path,
+        sites: &BTreeMap<usize, usize>,
+    ) -> Result<HessianTable, SiError> {
+        let mut places = Vec::with_capacity(sites.len());
+        let mut differences = Vec::with_capacity(sites.len());
+        for &at in sites.values() {
+            let point = &self.points[at];
+            let (Some(place), Some(measured)) = (path.nearest(&point.x), &point.hessian) else {
+                return Err(SiError::runtime("surrogate: a Hessian without a place"));
+            };
+            let want = Want {
+                hessian: true,
+                ..Want::default()
+            };
+            let x = path.position(place);
+            let ours = self.process.predict(&x, self.d(), want)?.hessian;
+            places.push(place);
+            differences.push(measured.iter().zip(&ours).map(|(a, b)| a - b).collect());
+        }
+        let differences: Vec<&[f64]> = differences.iter().map(Vec::as_slice).collect();
+        HessianTable::new(places, &differences)
     }
 
     fn hessians(&self) -> usize {
@@ -504,6 +548,14 @@ impl Pes for Learnt {
                     self.process.predict(x, x.len(), want)?.hessian
                 }
             };
+            let hessian = match &self.uncarried {
+                Some((path, carries)) => {
+                    let place = path.nearest(x).unwrap_or(0.0);
+                    let carry = carries.at(place)?;
+                    hessian.iter().zip(&carry).map(|(a, b)| a + b).collect()
+                }
+                None => hessian,
+            };
             self.hessians.insert(key.clone(), hessian);
         }
         Ok(self.hessians[&key]
@@ -544,7 +596,8 @@ pub struct SurrogateOptions<'a> {
     pub library: &'a FilePath,
     /// One label for each atom. Atoms of one element have the same.
     pub atom_types: &'a [i32],
-    /// Largest accepted error estimate of `ln κ`.
+    /// Largest accepted error of `ln κ`: the estimate of [`SurrogateStep`] plus
+    /// the bar of the solver.
     pub target: f64,
 }
 
@@ -556,6 +609,9 @@ pub struct SurrogateStep {
     pub hessian_change: f64,
     /// `|Δ ln κ|` with the forces after them.
     pub force_change: f64,
+    /// `|Δ ln κ|` without the carry of the Hessians to the final orbit. `None`
+    /// when the other two were above the target already.
+    pub carry_change: Option<f64>,
     /// Points of the orbit with a true Hessian.
     pub nodes: usize,
     /// True energies with gradients so far.
@@ -567,7 +623,7 @@ pub struct SurrogateStep {
 impl SurrogateStep {
     /// The error estimate.
     pub fn error(&self) -> f64 {
-        self.hessian_change + self.force_change
+        self.hessian_change + self.force_change + self.carry_change.unwrap_or(0.0)
     }
 }
 
@@ -622,6 +678,7 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
         phase: Phase::Saddle,
         nodes: Vec::new(),
         hessians: HashMap::new(),
+        uncarried: None,
         forces: 0,
         products: 0,
     };
@@ -659,15 +716,18 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
         warm *= COOLING;
     }
     let sigma = ENERGY_SHARE * target / beta;
-    let held = if target > 1e-3 { 1e-4 } else { 1e-5 };
-    let mut path = settle_orbit(&mut learnt, surface, system, beta, sigma, held, &mut solves)?;
+    let mut path = settle_orbit(&mut learnt, surface, system, beta, sigma, HELD, &mut solves)?;
+    let mut sites = BTreeMap::new();
     let mut steps: Vec<SurrogateStep> = Vec::new();
     let mut before: Option<f64> = None;
     let mut refusal = SiError::coarse("surrogate: no rate");
     for (level, &nodes) in HESSIANS.iter().enumerate() {
         let near = NEAR * path.length();
-        for place in chebyshev_lobatto(nodes) {
-            learnt.buy_hessian(surface, &path.position(place), near)?;
+        let stride = (HESSIANS[HESSIANS.len() - 1] - 1) / (nodes - 1);
+        for (j, place) in chebyshev_lobatto(nodes).into_iter().enumerate() {
+            if let Entry::Vacant(site) = sites.entry(j * stride) {
+                site.insert(learnt.buy_hessian(surface, &path.position(place), near)?);
+            }
         }
         learnt.learn_again()?;
         let with_hessians = match rate_of(&mut learnt, system, beta, &mut observe) {
@@ -712,17 +772,37 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
             from.zip(to)
                 .map_or(f64::INFINITY, |(from, to)| (to - from).abs())
         };
-        let step = SurrogateStep {
+        let mut step = SurrogateStep {
             ln_kappa: rate.log_kappa,
             hessian_change: change(before, with_hessians),
             force_change: change(with_hessians, Some(rate.log_kappa)),
+            carry_change: None,
             nodes,
             forces: learnt.forces,
             hessians: learnt.hessians(),
         };
+        if rate.bar + step.error() <= target {
+            let carries = learnt.carries(&path, &sites)?;
+            learnt.hessians.clear();
+            learnt.uncarried = Some((path, carries));
+            let uncarried = cold_ln_kappa_with_orbit(
+                &mut learnt,
+                system,
+                beta,
+                ColdOptions::default(),
+                |_, _, _| Ok(()),
+            );
+            learnt.hessians.clear();
+            path = match learnt.uncarried.take() {
+                Some((path, _)) => path,
+                None => return Err(SiError::runtime("surrogate: the orbit is lost")),
+            };
+            let uncarried = uncarried.ok().map(|rate| rate.log_kappa);
+            step.carry_change = Some(change(uncarried, Some(rate.log_kappa)));
+        }
         steps.push(step);
         let error = step.error();
-        if error <= target {
+        if rate.bar + error <= target {
             rate.forces = learnt.forces;
             rate.saddle_hvps = saddle_products;
             rate.orbit_hvps = 0;

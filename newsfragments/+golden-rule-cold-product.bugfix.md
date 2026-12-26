@@ -1,0 +1,1 @@
+The `golden-rule` command finds the path at a low temperature when the product of two states from a file has its minimum above that of the reactant. The energy of this path is just above the minimum of the product, and the search along straight lines went past it. The row was then refused with "no well has a path through one of the crossings at this temperature".

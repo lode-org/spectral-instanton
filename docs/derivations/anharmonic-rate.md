@@ -1,0 +1,155 @@
+# First-order anharmonic correction of the rate
+
+`rate` with `[anharmonic]` gives the first order in \(\hbar\) of every vibration
+and of the rotation in \(\ln\kappa\), beside the rate. The method is that of J. E. Lawrence,
+J. Dušek and J. O. Richardson, J. Chem. Phys. **159**, 014111 (2023),
+[`10.1063/5.0155579`](https://doi.org/10.1063/5.0155579), and of
+Dušek, Lawrence and Richardson, J. Chem. Phys. **164**, 024104 (2026),
+[`10.1063/5.0300435`](https://doi.org/10.1063/5.0300435). This page has the
+form in which it is calculated here, how it goes through the crossover
+temperature \(T_c\), and what shows that it does not hold.
+
+Mass-weighted coordinates are used, \(\hbar=1\), and \(\beta_c=1/k_BT_c\).
+
+## One path
+
+The action of a closed path of \(N\) beads is expanded about its stationary
+point. With \(G\) the inverse of its Hessian \(S''\) in the directions that no
+symmetry leaves free,
+
+\[
+\Gamma=-\tfrac18 S^{(4)}GG+\tfrac18 (S^{(3)}G)G(S^{(3)}G)
++\tfrac1{12}S^{(3)}S^{(3)}GGG
+-\tfrac12\,p\,G(S^{(3)}G)
++\tfrac12\Bigl[pGp-\sum_{ab}x_{ab}Gx_{ba}\Bigr].
+\]
+
+The last two terms come from the volume of the free directions: translation and
+rotation, and on an orbit the origin of imaginary time. \(p\) and \(x_{ab}\) are
+the first derivatives of that volume. \(\Gamma\) is extrapolated in \(1/N^2\).
+
+The correction of \(\ln\kappa\) is \(\Gamma\) of the orbit less that of the
+reactants, each a path at rest. The harmonic transition-state rate has no
+correction, because \(\kappa\) is a factor on it.
+
+Where the bend or an internal rotation is integrated, `path_of_integrated_mode`
+is what \(\Gamma\) loses when that mode is held. It is taken off, so that the
+integral and the first order count every mode once.
+
+At the barrier top the flux \(\tfrac12\omega/\sin(\tfrac12\beta\omega)\) takes the
+place of \(1/\sin(\tfrac12\beta\omega)\), and the first-order change of \(\omega\) is
+part of \(\Gamma\).
+
+## Through the crossover
+
+Neither sum can be used close to \(T_c\). The orbit exists only below it. The
+barrier top has \(\Gamma\) with a double pole at \(T_c\), and the uniform formula
+holds one shape of the orbits above \(T_c\), which is wrong at the order of the
+correction. Two forms with a switch between them differ by 0.24 in
+\(\ln\kappa\) on H + CH\(_4\).
+
+The energy of the orbits is a coordinate that is smooth on both sides. An orbit
+of energy \(V^\ddagger-\varepsilon\) has the abbreviated action
+\(W(\varepsilon)\) and the period \(W'(\varepsilon)\). With \(\rho=\beta/\beta_c\),
+
+\[
+\kappa=\beta\int_0\mathrm{d}\varepsilon\,
+e^{\beta\varepsilon-W(\varepsilon)+h(\varepsilon)+g(\varepsilon)}
++\frac{\pi\rho}{\sin\pi\rho}\,(1+\Gamma_\mathrm{top})
+-\frac{\rho}{1-\rho}\,(1+\Gamma_\mathrm{end}).
+\]
+
+\(h\) is the change of the transverse partition function along the family of
+orbits, and \(g\) the first order in \(\hbar\) at a fixed energy.
+
+*Below \(T_c\)* the integral is taken about its stationary point, which is the
+orbit of period \(\beta\). To first order it gives the plain rate times
+\(e^{C+g}\), where
+
+\[
+C=\frac{h''+h'^2}{2W''}-\frac{h'W'''}{2W''^2}-\frac{W''''}{8W''^2}
++\frac{5W'''^2}{24W''^3}.
+\]
+
+So every orbit gives \(W\), \(h\) from its plain rate, and
+\(g=\Gamma_\mathrm{orbit}-C\). Any error of \(C\) cancels to this order when the
+integral is taken again.
+
+*Above \(T_c\)* the integral is governed by its end at \(\varepsilon=0\). With
+\(a=\beta_c-\beta\) it is \(\beta/a\,(1+\Gamma_\mathrm{end})\),
+
+\[
+\Gamma_\mathrm{end}=g(0)+\frac{h'(0)}{a}-\frac{W''(0)}{a^2},
+\]
+
+which the last term takes off. What is left is the barrier top with its own first
+order.
+
+*At \(T_c\)* the poles of the last two terms cancel. This is used to read
+\(W''(0)\), \(h'(0)\) and \(g(0)\) from the poles of \(\Gamma_\mathrm{top}\), and
+they are the values at \(\varepsilon=0\) of the functions that the orbits give
+elsewhere. No limit is taken numerically.
+
+The functions are polynomials in \(z=1-\beta_c/\beta\), fitted to eight orbits
+between \(\beta/\beta_c=1.06\) and 2.7. They do not depend on the temperature of
+the row. This replaces the integral over the amplitude of the soft ring mode,
+\(\tfrac12e^{B_1}\mathrm{erfcx}(\varphi_1)\) in the uniform formula; it is not
+added to it. The path that goes round twice has its pole at \(\rho=2\). It is
+only in \(\pi\rho/\sin\pi\rho\), and from \(\rho=1.5\) on the correction is
+\(\Gamma\) of the orbit itself on the uniform rate.
+
+**Check.** \(\ln\kappa\) of asymmetric Eckart barriers less the exact value.
+\(V_1/k_BT_c\) and \(V_\infty/V_1\) name the barrier. The shape of these orbits
+changes with temperature, which the symmetric barrier does not test.
+
+| Barrier | without, \(2.5\,T_c\) to \(0.5\,T_c\) | corrected, largest error | largest step at \(\rho=1.5\) |
+|---|---|---|---|
+| 12, −1 | −0.05 to −0.14 | 0.010 | 0.008 |
+| 22, −3 | −0.02 to −0.05 | 0.003 | 0.003 |
+| 12, 0.5 | −0.10 to −0.27 | 0.027 | 0.021 |
+| 7, −1 | −0.08 to −0.23 | 0.021 | 0.018 |
+| 30, 0.3 | −0.04 to −0.09 | 0.004 | 0.003 |
+
+## When it does not hold
+
+No term of this order measures the next one. The report gives the size of the
+largest part as `next_order`, an estimate. The correction stands in fields of its
+own, and the recommended rate does not contain it. The report leaves the
+corrected \(\ln\kappa\) out where the numerical error is above 0.1, or where one of
+these sizes is above 0.5:
+
+- the part of one soft mode, also where the sum is small. Near a temperature at
+  which a mode softens two such parts can cancel;
+- the correction;
+- the push of the zero-point energy across the path on the path itself,
+  \(\tfrac12fGf\) with \(f\) the force along the path that the propagators
+  across it exert.
+
+On H + CH\(_4\) the first order of the bend can be compared with the integral
+over the bend. It misses that by 0.03 where it is −0.34, by 0.13 at −0.55 and by
+0.40 at −0.99.
+
+**These limits do not tell where the first order is enough.** On two models with
+an exact rate, both with the bend integrated, every row is below them, and the
+exact value is outside the bar in four of seven rows. This is why the correction
+is not recommended:
+
+| Model | \(T\) (K) | without the correction | with it | bar |
+|---|---|---|---|---|
+| bend and a stiff mode that changes along the path | 150 | −0.61 | −0.36 | 0.25 |
+| | 125 | −0.36 | −0.04 | 0.33 |
+| | 100 | +0.13 | +0.59 | 0.46 |
+| bend alone, two quartic terms | 150 | −0.11, −0.14 | −0.03, −0.03 | 0.08, 0.11 |
+| | 100 | −0.16, −0.19 | −0.15, −0.11 | 0.09, 0.08 |
+
+The values are \(\ln k\) less the exact one. The correction makes six of the seven
+better. The push is below 0.1 on both models and does not tell them apart. On
+H + CH\(_4\) at 100 K a path integral on the same surface is 0.97 ± 0.3 below the
+first order. There the size of the correction, 0.90, is above the limit. None of the
+second-order terms that were calculated explains these gaps.
+
+The change of the orbit with its energy is not looked at as a soft mode, and the
+others are measured with it held. Next to \(T_c\) it is the softest mode, and the
+integral above holds it and everything that couples to it. For the same reason
+the push is taken there at a fixed energy: the push to another energy is
+\(h'^2/2W''\), which the integral takes at every energy.

@@ -143,7 +143,7 @@ On a =rotation-integrated= row the =orbit= fields describe the orbit turned by h
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
 |------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =formula=  | =uniform=, =plain=, =bend-integrated= or =rotation-integrated=. |
+| =formula=  | =uniform=, =plain=, =bend-integrated= or =rotation-integrated=.                                                                                                                        |
 | =ln_kappa= | The value of that formula.                                                                                                                                                             |
 | =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. Null when the uniform rate was refused, because nothing in the report measures the error then.             |
 | =reason=   | One sentence on why this formula.                                                                                                                                                      |
@@ -173,6 +173,34 @@ Just above the temperature where the orbit splits, two counts of its negative mo
 The object is null when the crossover temperature was not found. =crossover.refusal= then says why, and the plain rate is recommended.
 
 [[file:limitations.org][Limitations]] says what this bar covers and what it does not.
+
+** =anharmonic=
+Present with the table =[anharmonic]=, null otherwise. The correction stands here only: neither =ln_kappa= of the row nor =recommended= nor a rate constant contains it.
+
+| Field | Meaning |
+|-------+---------|
+| =correction= | First-order change of =ln κ= by every mode that =integrated_mode= does not hold, less that of the reactants. |
+| =formula=, =formula_ln_kappa= | The formula that is corrected and its =ln κ=. |
+| =integrates=, =integrated_mode= | The mode that is integrated (=bend= or =internal-rotation=) and what its integral changes. Zero where =formula= is that integral. |
+| =ln_kappa= | =formula_ln_kappa + integrated_mode + correction=. Null where =warning= is present. |
+| =ln_kappa_bar= | The numerical bar of =ln_kappa=. |
+| =warning= | Which size is above its limit, see below. Null does not mean that the first order is enough. |
+| =path=, =path_of_integrated_mode=, =reactants= | First order of the orbit, the part of it that belongs to the integrated mode and is taken off, and that of each reactant. |
+| =saddle=, =crossover_shape= | Only at =β/β_c= up to 1.5: what the barrier top adds, and how much of =correction= replaces the shape of the orbits that the uniform formula continues past the crossover. |
+| =largest_mode= | Largest part of one soft mode. |
+| =bar= | See below. |
+| =refusal= | Why there is no correction. |
+
+=bar= has these parts:
+
+| Field | Meaning |
+|-------+---------|
+| =numerical= | Numerical error of the correction, the sum of =beads=, =step= and =orbits=. |
+| =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction. |
+| =resummation= | Next to the crossover, what =e^g= differs from =1 + g=. |
+| =zero_point_push= | How much of the first order is the push of the zero-point energy across the path on the path. |
+
+=warning= is set and =ln_kappa= left out where the correction, the part of one soft mode or the push is above 0.5, or the numerical error above 0.1. This limits the size and is no test of the first order. No part of the bar is a bound. On H + CH4 the bar of the corrected rate leaves out the published exact rate at 500, 300 and 250 K, see [[file:limitations.org][the limitations]].
 
 ** =stopping_bar=
 All in units of =ln κ=. Each is null where the plain rate was refused. These are errors of the calculation. The error of the approximation is usually far larger, and only =recommended.bar= and =uniform.bar= estimate it.
@@ -268,7 +296,7 @@ Each has these fields:
 
 =numerical_bar= takes =uniform.bar.numerical= for the uniform rate, =stopping_bar.total= for the plain one and the bar of the integral for an integrated one. For the reactants it adds their distance from their minima, twice the change of their energy when =separation_angstrom= is doubled, the rounding, and the error of the frequencies when the surface reports the error of its Hessian products.
 
-No bar holds the error of the surface, the anharmonicity of the reactants, of the saddle and of the modes across the path, or the coupling of rotation and vibration.
+No bar holds the error of the surface, the anharmonicity of the reactants, of the saddle and of the modes across the path, or the coupling of rotation and vibration. =[anharmonic]= gives their first order beside the rate.
 
 Above the range of the floating-point numbers =value= and =upper= are =null= in JSON and =inf= in CSV. =ln_value= holds the rate constant in both cases, and the text table prints it as =exp(ln_value ± bar)=. In range the text table prints =value (lower to upper)=.
 
@@ -331,6 +359,19 @@ k_plain_instanton, k_plain_instanton_lower, k_plain_instanton_upper,
 ln_k_plain_instanton, ln_k_plain_instanton_bar, ln_k_plain_instanton_numerical_bar,
 barrier_hartree, symmetry_factor, electronic_factor,
 rate_constant_assumed, rate_constant_left_out, rate_constant_refusal
+#+end_src
+
+With =[anharmonic]= these are the last ones:
+
+#+begin_src text
+anharmonic_correction, anharmonic_bar_numerical, anharmonic_bar_next_order,
+anharmonic_bar_orbits, anharmonic_bar_resummation, anharmonic_bar_zero_point_push,
+anharmonic_formula, anharmonic_formula_ln_kappa,
+anharmonic_integrates, anharmonic_integrated_mode, anharmonic_crossover_shape,
+anharmonic_path, anharmonic_path_of_integrated_mode, anharmonic_saddle,
+anharmonic_reactants, anharmonic_largest_mode,
+anharmonic_ln_kappa, anharmonic_ln_kappa_bar,
+anharmonic_warning, anharmonic_refusal
 #+end_src
 
 Null values are empty cells. Computed floating-point values are written in scientific notation with 18 significant digits.

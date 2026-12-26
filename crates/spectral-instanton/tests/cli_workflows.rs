@@ -719,6 +719,129 @@ fn the_uniform_route_is_opt_in_and_agrees_with_the_chirped_one() {
 }
 
 #[test]
+fn the_first_order_correction_gives_the_exact_rate_of_a_barrier_through_the_crossover() {
+    let directory = temporary_directory("spectral-instanton-anharmonic");
+    let config = directory.join("eckart.toml");
+    let text = "temperatures = [330.0, 300.0, 270.0, 240.0]\n[system]\nname = \"barrier\"\n\
+                [pes]\nkind = \"eckart\"\nopacity = 12.0\ncrossover_temperature = 300.0\n";
+    let report = |text: &str| -> serde_json::Value {
+        std::fs::write(&config, text).expect("write config");
+        let output = run("rate", &config, "json");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("valid JSON report")
+    };
+    let without = report(text);
+    let with = report(&format!("{text}[anharmonic]\n"));
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    // From exact scattering, see docs/derivations/uniform-crossover.md.
+    for (i, exact) in [1.487, 1.817, 2.280, 2.956].into_iter().enumerate() {
+        let (row, old) = (&with["results"][i], &without["results"][i]);
+        assert!(old["anharmonic"].is_null());
+        assert_eq!(row["ln_kappa"], old["ln_kappa"]);
+        assert_eq!(row["uniform"]["ln_kappa"], old["uniform"]["ln_kappa"]);
+        let (own, best) = (&row["anharmonic"], &row["recommended"]);
+        assert_eq!(best, &old["recommended"]);
+        assert!(own["warning"].is_null(), "{own}");
+        let sum = number(&own["formula_ln_kappa"]) + number(&own["correction"]);
+        assert!((sum - number(&own["ln_kappa"])).abs() < 1e-12, "{own}");
+        assert!((sum - exact).abs() < 0.012, "{sum} {exact}");
+        assert!((number(&old["recommended"]["ln_kappa"]) - exact).abs() > 0.1);
+        assert!(number(&own["bar"]["next_order"]) > 0.0);
+    }
+
+    let table = run("rate", &config, "csv");
+    let table = String::from_utf8(table.stdout).expect("CSV UTF-8");
+    let mut lines = table.lines();
+    let header = lines.next().expect("a header");
+    assert!(header.ends_with("anharmonic_ln_kappa_bar,anharmonic_warning,anharmonic_refusal"));
+    assert!(lines.all(|line| line.ends_with(",,")), "{table}");
+    let table = run("rate", &config, "text");
+    let table = String::from_utf8(table.stdout).expect("text UTF-8");
+    assert!(table.contains("First-order anharmonic correction of ln kappa, which no rate above"));
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn a_correction_above_the_size_limit_gives_no_corrected_rate() {
+    let directory = temporary_directory("spectral-instanton-anharmonic-large");
+    let config = directory.join("eckart.toml");
+    let text = "temperatures = [150.0]\n[system]\nname = \"barrier\"\n\
+                [pes]\nkind = \"eckart\"\nopacity = 4.5\ncrossover_temperature = 300.0\n";
+    let row = |text: &str| -> serde_json::Value {
+        std::fs::write(&config, text).expect("write config");
+        let output = run("rate", &config, "json");
+        let mut report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid JSON report");
+        report["results"][0].take()
+    };
+    let without = row(text);
+    let with = row(&format!("{text}[anharmonic]\n"));
+    let own = &with["anharmonic"];
+    assert!(own["ln_kappa"].is_null());
+    assert!(own["warning"]
+        .as_str()
+        .is_some_and(|text| text.contains("above the size limit")));
+    assert_eq!(with["recommended"], without["recommended"]);
+    assert!(own["bar"]["next_order"].as_f64().expect("a number") > 0.5);
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
+fn the_anharmonic_correction_is_refused_where_it_does_not_apply() {
+    let directory = temporary_directory("spectral-instanton-anharmonic-refused");
+    let config = directory.join("refused.toml");
+    let geometry = manifest().join("examples/geometries/h-ch4-cbe.xyz");
+    let methane = |molecule: bool| {
+        format!(
+            "[system]\nname = \"refused\"\ngeometry = \"{}\"\nmolecule = {molecule}\n\
+             masses_amu = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794]\n\
+             [pes]\nkind = \"cbe\"\nlibrary = \"libcbe.so\"\n[anharmonic]\n",
+            geometry.display()
+        )
+    };
+    let reactant = "[[anharmonic.reactants]]\nname = \"X\"\natoms = ";
+    let model = |kind: &str| {
+        format!("[system]\nname = \"refused\"\n[pes]\nkind = \"{kind}\"\n[anharmonic]\n")
+    };
+    for (tables, reason) in [
+        (model("proton"), "system.geometry"),
+        (
+            format!(
+                "{}{reactant}[0]\n",
+                model("eckart").replace(
+                    "[anharmonic]",
+                    "opacity = 12.0\ncrossover_temperature = 300.0\n[anharmonic]"
+                )
+            ),
+            "free particle",
+        ),
+        (methane(true), "needs the reactants"),
+        (
+            format!("{}{reactant}[5]\n", methane(true)),
+            "share out the atoms",
+        ),
+        (
+            format!(
+                "{}{reactant}[5]\n{reactant}[0, 1, 2, 3, 4]\n",
+                methane(false)
+            ),
+            "system.molecule = true",
+        ),
+    ] {
+        std::fs::write(&config, format!("temperatures = [250.0]\n{tables}")).expect("write config");
+        let output = run("rate", &config, "json");
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(reason), "{reason}: {message}");
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
 fn the_uniform_route_is_refused_where_it_does_not_apply() {
     let directory = temporary_directory("spectral-instanton-uniform-refused");
     let config = directory.join("refused.toml");
@@ -794,6 +917,42 @@ fn h_ch4_cbe_example_runs_end_to_end() {
         .expect("integrated rate");
     // Multiplied by the stiffening of the bend, which is weak at 300 K.
     assert!(integrated < ln_kappa && integrated > ln_kappa - 0.1);
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+/// First order of every mode of the path less that of the reactants at 150 K,
+/// from a second program with other coordinates and 256 beads.
+const CBE_150K_FIRST_ORDER: f64 = 0.445;
+
+#[test]
+#[cfg_attr(
+    not(feature = "cbe-surface"),
+    ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+)]
+fn h_ch4_has_the_first_order_correction_of_a_second_program() {
+    let directory = temporary_directory("spectral-instanton-cbe-anharmonic");
+    let config = directory.join("cbe.toml");
+    let text: String = h_ch4_cbe_example()
+        .lines()
+        .filter(|line| !line.starts_with("temperatures") && !line.starts_with("strictness"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let reactants = "[anharmonic]\n[[anharmonic.reactants]]\nname = \"H\"\natoms = [5]\n\
+                     [[anharmonic.reactants]]\nname = \"CH4\"\natoms = [0, 1, 2, 3, 4]\n";
+    let settings = "temperatures = [150.0]\nbend_integral = false\n";
+    std::fs::write(&config, format!("{settings}{text}{reactants}")).expect("write config");
+    let output = run("rate", &config, "json");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
+    let row = &report["results"][0];
+    let own = &row["anharmonic"];
+    let correction = own["correction"].as_f64().expect("a correction");
+    assert!((correction - CBE_150K_FIRST_ORDER).abs() < 0.004, "{own}");
+    assert!(own["integrates"].is_null());
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 

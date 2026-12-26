@@ -145,11 +145,11 @@ struct Shape {
     flat: bool,
 }
 
-fn horner(c: &[f64], x: f64) -> f64 {
+pub(crate) fn horner(c: &[f64], x: f64) -> f64 {
     c.iter().rev().fold(0.0, |sum, &ck| sum * x + ck)
 }
 
-fn derivative(c: &[f64]) -> Vec<f64> {
+pub(crate) fn derivative(c: &[f64]) -> Vec<f64> {
     c.iter()
         .enumerate()
         .skip(1)
@@ -158,7 +158,7 @@ fn derivative(c: &[f64]) -> Vec<f64> {
 }
 
 /// Least-squares polynomial of `degree` through values and slopes.
-fn fit_polynomial(
+pub(crate) fn fit_polynomial(
     degree: usize,
     values: &[(f64, f64)],
     slopes: &[(f64, f64)],

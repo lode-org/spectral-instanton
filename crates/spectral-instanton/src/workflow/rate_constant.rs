@@ -232,6 +232,12 @@ impl RateConstantConfig {
                 "rate_constant needs a free molecule, and the geometry fixes some of its atoms",
             ));
         }
+        self.check_reactants(geometry)?;
+        self.factors().map(|_| ())
+    }
+
+    /// Whether the reactants share out the atoms and can be placed.
+    pub(super) fn check_reactants(&self, geometry: &Geometry) -> Result<(), SiError> {
         if !matches!(self.reactants.len(), 1 | 2) {
             return Err(SiError::value(format!(
                 "rate_constant needs one or two reactants, not {}",
@@ -269,7 +275,7 @@ impl RateConstantConfig {
                 ));
             }
         }
-        self.factors().map(|_| ())
+        Ok(())
     }
 
     /// Symmetry numbers and electronic degeneracies, saddle first, and what
@@ -529,12 +535,7 @@ impl Reaction {
         let factors = settings.factors()?;
         let x_ts = &geometry.coordinates_bohr;
         let everything: Vec<usize> = (0..geometry.symbols.len()).collect();
-        let mut seeds = Vec::with_capacity(settings.reactants.len());
-        for reactant in &settings.reactants {
-            seeds.push(seed(reactant, geometry)?);
-        }
-        let mut full = vec![0.0; x_ts.len()];
-        let shift = place(settings, geometry, &seeds, &mut full)?;
+        let (seeds, mut full, shift) = placed(settings, geometry)?;
 
         let mut calls = Calls::default();
         let mut whole = Part::new(pes, x_ts, &everything, &mut calls);
@@ -544,15 +545,7 @@ impl Reaction {
             return Err(SiError::index(1, unstable));
         }
 
-        let mut reactants = Vec::with_capacity(seeds.len());
-        for (reactant, seed) in settings.reactants.iter().zip(&seeds) {
-            let start = take(&full, &reactant.atoms);
-            let mut part = Part::new(pes, &full, &reactant.atoms, &mut calls);
-            let body = relax(&mut part, &start, &seed.masses)
-                .map_err(|error| SiError::runtime(format!("{}: {error}", reactant.name)))?;
-            put(&mut full, &reactant.atoms, &body.x);
-            reactants.push(body);
-        }
+        let reactants = relax_apart(settings, &seeds, pes, &mut full, &mut calls)?;
         let mut whole = Part::new(pes, &full, &everything, &mut calls);
         let energy = whole.point(&full)?.0;
         let interaction = if let Some(shift) = shift {
@@ -676,6 +669,96 @@ impl Reaction {
     }
 }
 
+/// Seeds of the reactants, the geometry with all of them, and the shift that
+/// doubles the distance of two.
+#[allow(clippy::type_complexity)]
+fn placed(
+    settings: &RateConstantConfig,
+    geometry: &Geometry,
+) -> Result<(Vec<Seed>, Vec<f64>, Option<[f64; 3]>), SiError> {
+    let mut seeds = Vec::with_capacity(settings.reactants.len());
+    for reactant in &settings.reactants {
+        seeds.push(seed(reactant, geometry)?);
+    }
+    let mut full = vec![0.0; geometry.coordinates_bohr.len()];
+    let shift = place(settings, geometry, &seeds, &mut full)?;
+    Ok((seeds, full, shift))
+}
+
+/// Relax the reactants one after the other in the geometry `full`.
+fn relax_apart<P: Pes + Send>(
+    settings: &RateConstantConfig,
+    seeds: &[Seed],
+    pes: &mut P,
+    full: &mut [f64],
+    calls: &mut Calls,
+) -> Result<Vec<Body>, SiError> {
+    let mut reactants = Vec::with_capacity(seeds.len());
+    for (reactant, seed) in settings.reactants.iter().zip(seeds) {
+        let start = take(full, &reactant.atoms);
+        let mut part = Part::new(pes, full, &reactant.atoms, calls);
+        let body = relax(&mut part, &start, &seed.masses)
+            .map_err(|error| SiError::runtime(format!("{}: {error}", reactant.name)))?;
+        put(full, &reactant.atoms, &body.x);
+        reactants.push(body);
+    }
+    Ok(reactants)
+}
+
+/// The relaxed reactants, far apart in one geometry.
+pub(super) struct Fragments {
+    full: Vec<f64>,
+    bodies: Vec<Body>,
+}
+
+/// One relaxed reactant.
+pub(super) struct Fragment<'a> {
+    pub x: &'a [f64],
+    pub masses: &'a [f64],
+    pub linear: bool,
+    pub energy: f64,
+    /// Largest frequency of its vibrations.
+    pub stiffest: f64,
+}
+
+pub(super) fn relaxed_reactants<P: Pes + Send>(
+    settings: &RateConstantConfig,
+    geometry: &Geometry,
+    pes: &mut P,
+) -> Result<Fragments, SiError> {
+    pes.set_phase(Phase::Saddle);
+    let (seeds, mut full, _) = placed(settings, geometry)?;
+    let bodies = relax_apart(settings, &seeds, pes, &mut full, &mut Calls::default())?;
+    Ok(Fragments { full, bodies })
+}
+
+impl Fragments {
+    /// Run `work` on the surface of reactant `i`, which has the atoms `atoms`.
+    pub(super) fn with_part<P: Pes, T>(
+        &self,
+        i: usize,
+        atoms: &[usize],
+        pes: &mut P,
+        work: impl FnOnce(Part<'_, P>, Fragment<'_>) -> Result<T, SiError>,
+    ) -> Result<T, SiError> {
+        let body = &self.bodies[i];
+        let mut calls = Calls::default();
+        let mut part = Part::new(pes, &self.full, atoms, &mut calls);
+        let energy = part.point(&body.x)?.0;
+        let stiffest = body.curvatures.iter().fold(0.0_f64, |most, c| most.max(*c));
+        work(
+            part,
+            Fragment {
+                x: &body.x,
+                masses: &body.masses,
+                linear: body.linear,
+                energy,
+                stiffest: stiffest.sqrt(),
+            },
+        )
+    }
+}
+
 fn geometry_name(path: Option<&Path>) -> String {
     path.map_or_else(
         || "cut from the saddle and relaxed".to_string(),
@@ -690,7 +773,7 @@ struct Calls {
 }
 
 /// Some atoms of a geometry, with the others held where they are.
-struct Part<'a, P> {
+pub(super) struct Part<'a, P> {
     pes: &'a mut P,
     full: Vec<f64>,
     atoms: &'a [usize],

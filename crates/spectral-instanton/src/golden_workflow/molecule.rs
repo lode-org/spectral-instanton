@@ -13,11 +13,12 @@ use std::time::Instant;
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
+use super::correlation::{Behaviour, Correlation};
 use super::fixed_energy::{
     descends, flux, log_rate, require_bound_energy, require_level, vibrational_density, Cost,
     Density, EnergyRecord, NoResult,
 };
-use super::{instanton, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
+use super::{instanton, joined, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
 use crate::climb::relax_minimum;
 use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
@@ -31,7 +32,9 @@ use crate::nonadiabatic_lobatto::{
     ReactantWell, RigidSplit,
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
-use crate::rearrangements::{distance, equivalent_crossings, rearrangements, EquivalentCrossings};
+use crate::rearrangements::{
+    distance, equivalent_crossings, rearrangements, undecided_image, EquivalentCrossings,
+};
 use crate::spectral::ExternalMotion;
 use crate::units::KB_HARTREE;
 use crate::RgpotGate;
@@ -49,6 +52,12 @@ const START_REACH: f64 = 0.5;
 const START_SHARE: f64 = 0.1;
 /// Distance of an atom from its mirror image where a path and the image are two, in bohr.
 const TWO_PATHS: f64 = 0.2;
+/// The same distance from which the image can already be a path of its own.
+const DOUBTFUL_PATHS: f64 = 0.1;
+/// Return of the correlation function from which a rate has a warning.
+const DOUBTFUL_RETURN: f64 = 0.05;
+/// Factor between the instanton and the integral over the time from which a rate has a warning.
+const DOUBTFUL_FACTOR: f64 = 1.2;
 /// Largest distance between the crossing points of two quadratic surfaces, in bohr.
 const SAME_POINT: f64 = 1e-6;
 /// Temperatures from one path to the next one, on the way to a path that the crossing point
@@ -334,6 +343,34 @@ struct Solved {
     beta: f64,
     next_order: Option<f64>,
     path: LobattoGoldenRate,
+    check: Check,
+}
+
+/// What the quadratic surfaces and the images of a path say about its rate.
+struct Check {
+    /// `None` where the quadratic surfaces have no path.
+    quadratic: Option<QuadraticCheck>,
+    /// Distance of the path from its farthest image, in bohr.
+    image: f64,
+}
+
+struct QuadraticCheck {
+    /// `None` when a singularity separates the path from the integral over the time.
+    behaviour: Option<Behaviour>,
+    /// Logarithm of the integral over the time, as the instanton has it.
+    log_instanton: f64,
+}
+
+impl QuadraticCheck {
+    fn returned(&self) -> Option<f64> {
+        self.behaviour.and_then(|behaviour| behaviour.returned)
+    }
+
+    /// The integral over the time divided by its leading order.
+    fn log_factor(&self) -> Option<f64> {
+        let integral = self.behaviour?.log_integral?;
+        Some(integral - self.log_instanton)
+    }
 }
 
 /// The channels of a row put together.
@@ -356,6 +393,8 @@ pub(super) struct Molecule {
     /// Without engines the surfaces are quadratic around the crossing point.
     engines: Option<Engines>,
     kinds: Vec<EquivalentCrossings>,
+    /// [`undecided_image`] of the crossing point.
+    undecided_image: Option<f64>,
 }
 
 struct Engines {
@@ -541,6 +580,7 @@ impl Molecule {
         reactant.energy = 0.0;
         let kinds = equivalent_crossings(&elements, masses_amu, &minimum, &crossing)?;
         let mut molecule = Self {
+            undecided_image: undecided_image(&elements, &minimum, &crossing),
             elements,
             masses_amu: masses_amu.to_vec(),
             minimum,
@@ -654,6 +694,7 @@ impl Molecule {
                         error: path.error.total().map(|error| error + partition.rounding),
                         beta,
                         next_order: None,
+                        check: channel.check(&path, beta, coupling),
                         path,
                     })
                 };
@@ -677,7 +718,7 @@ impl Molecule {
         GoldenRecord {
             temperature_k: temperature,
             status: if found.is_some() { "ok" } else { "refused" },
-            correlation_return: None,
+            correlation_return: found.and_then(|_| largest_return(&solved)),
             ratio_to_classical: rate.zip(classical_rate).map(|(rate, other)| rate / other),
             exact_ratio_to_classical: None,
             rate_per_s: rate,
@@ -690,6 +731,7 @@ impl Molecule {
             newton_steps: found.map(|_| newton_steps),
             gradients: found.map(|_| cost.gradients),
             hessians: found.map(|_| cost.hessians),
+            warning: found.and_then(|_| self.warning(&solved)),
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
             classical_refusal: classical.as_ref().err().map(|error| Refusal {
@@ -748,6 +790,7 @@ impl Molecule {
                     error: Some(flux.at.total_error()).filter(|error| error.is_finite()),
                     beta: flux.at.beta,
                     next_order: Some(flux.at.next_order),
+                    check: channel.check(&flux.path, flux.at.beta, coupling),
                     path: flux.path,
                 })
             };
@@ -798,12 +841,13 @@ impl Molecule {
             next_order,
             reactant_next_order,
             stationary_temperature_k: single.map(Solved::temperature),
-            correlation_return: None,
+            correlation_return: found.and_then(|_| largest_return(&solved)),
             action: single.map(|solved| solved.path.orbit.action()),
             product_time_fraction: single.map(Solved::product_share),
             thermal_paths: cost.paths,
             gradients: cost.gradients,
             hessians: cost.hessians,
+            warning: found.and_then(|_| self.warning(&solved)),
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
             channels: Some(self.records(&solved, |solved| rate(solved.log))),
@@ -853,6 +897,60 @@ impl Molecule {
         })
     }
 
+    /// What makes the rate of a row less certain than its status says.
+    fn warning(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<String> {
+        let checks = || {
+            solved
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|solved| &solved.check)
+        };
+        let quadratic = || checks().filter_map(|check| check.quadratic.as_ref());
+        let mut warnings = Vec::new();
+        if let Some(share) = largest_return(solved).filter(|share| *share > DOUBTFUL_RETURN) {
+            warnings.push(format!(
+                "{:.0} % of the correlation function of the harmonic surfaces comes back, so the \
+                 rate depends on where the integral over the time ends",
+                100.0 * share.min(1.0)
+            ));
+        }
+        let furthest = |a: &f64, b: &f64| a.abs().total_cmp(&b.abs());
+        let factor = quadratic()
+            .filter_map(QuadraticCheck::log_factor)
+            .max_by(furthest)
+            .filter(|factor| factor.abs() > ln_certified(DOUBTFUL_FACTOR));
+        if let Some(factor) = factor {
+            warnings.push(format!(
+                "on the harmonic surfaces the integral over the time gives {:.2} times the rate of \
+                 the instanton",
+                exp_certified(factor)
+            ));
+        }
+        if quadratic().any(|check| check.behaviour.is_none()) {
+            warnings.push(
+                "a singularity of the correlation function of the harmonic surfaces separates the \
+                 path from the integral over the time, and the rate can be wrong by more than a \
+                 factor of 2"
+                    .to_string(),
+            );
+        }
+        let path = checks().map(|check| check.image).fold(0.0, f64::max);
+        let images = [
+            ("crossing point", self.undecided_image),
+            ("path", Some(path).filter(|image| *image > DOUBTFUL_PATHS)),
+        ];
+        for (what, image) in images {
+            if let Some(image) = image {
+                warnings.push(format!(
+                    "an image of the {what} is {image:.2} bohr away and counts as the same one: if \
+                     it is another one, the rate is up to twice as large"
+                ));
+            }
+        }
+        joined(warnings)
+    }
+
     /// `log_rate` is the logarithm of the rate for one crossing point.
     fn records(
         &self,
@@ -881,6 +979,14 @@ impl Molecule {
         };
         self.kinds.iter().enumerate().map(record).collect()
     }
+}
+
+/// Largest return of the correlation function among the channels of a row.
+fn largest_return(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<f64> {
+    let checks = solved.iter().flatten().flatten();
+    checks
+        .filter_map(|solved| solved.check.quadratic.as_ref()?.returned())
+        .max_by(f64::total_cmp)
 }
 
 fn no_exact_result() -> NoResult {
@@ -1201,9 +1307,9 @@ impl<'a> Channel<'a> {
         }
     }
 
-    /// Refuses a path that is not as symmetric as its crossing point. It has an image with
-    /// the same rate, which is not counted.
-    fn require_symmetry(&self, path: &LobattoGoldenRate) -> Result<(), SiError> {
+    /// Largest distance of an atom of the path from its place in an image of the path. The
+    /// images are those that leave the crossing point as it is.
+    fn farthest_image(&self, path: &LobattoGoldenRate) -> f64 {
         let orbit = &path.orbit;
         let points = [
             orbit.hop(),
@@ -1219,33 +1325,69 @@ impl<'a> Channel<'a> {
             elements, crossing, ..
         } = self.molecule;
         let masses = &self.kind.masses;
-        for operation in rearrangements(elements, Some(masses), crossing) {
-            let mut places = operation.places.iter().zip(masses);
-            if !places.all(|(place, mass)| masses[*place] == *mass) {
-                continue;
-            }
-            let image = distance(&operation.apply(&points, Some(masses)), &points);
-            if image > TWO_PATHS {
-                return Err(SiError::value(format!(
-                    "the path has left the symmetry of the crossing point: an atom is {image:.2} bohr \
-                     from its image. The image is a second path, and the crossing point is not the start of either"
-                )));
-            }
+        rearrangements(elements, Some(masses), crossing)
+            .iter()
+            .filter(|operation| {
+                let mut places = operation.places.iter().zip(masses);
+                places.all(|(place, mass)| masses[*place] == *mass)
+            })
+            .map(|operation| distance(&operation.apply(&points, Some(masses)), &points))
+            .fold(0.0, f64::max)
+    }
+
+    /// Refuses a path that is not as symmetric as its crossing point. It has an image with
+    /// the same rate, which is not counted.
+    fn require_symmetry(&self, path: &LobattoGoldenRate) -> Result<(), SiError> {
+        let image = self.farthest_image(path);
+        if image > TWO_PATHS {
+            return Err(SiError::value(format!(
+                "the path has left the symmetry of the crossing point: an atom is {image:.2} bohr \
+                 from its image. The image is a second path, and the crossing point is not the start of either"
+            )));
         }
         Ok(())
+    }
+
+    /// Compares the instanton with the integral over the real time on the quadratic surfaces.
+    fn check(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Check {
+        let compare = |path: &LobattoGoldenRate| -> Option<QuadraticCheck> {
+            let [reactant, product] = &self.internal;
+            let surfaces = [reactant, product].map(|surface| {
+                let Quadratic {
+                    energy,
+                    gradient,
+                    hessian,
+                } = surface;
+                (*energy, &gradient[..], &hessian[..])
+            });
+            let correlation = Correlation::new(surfaces, beta).ok()?;
+            Some(QuadraticCheck {
+                behaviour: correlation.behaviour(beta - path.orbit.tau()),
+                log_instanton: path.log_rate_times_zr - 2.0 * ln_certified(coupling.abs()),
+            })
+        };
+        let quadratic = if self.molecule.engines.is_some() {
+            let start = self.crossing_start(beta);
+            let found = self.solve_quadratic(start, beta, coupling, &quadratic_options());
+            found.ok().as_ref().and_then(compare)
+        } else {
+            compare(path)
+        };
+        Check {
+            quadratic,
+            image: self.farthest_image(path),
+        }
     }
 }
 
 impl ThermalPaths for Channel<'_> {
-    fn start_tau(&self, beta: f64) -> f64 {
-        beta * self.reactant_share()
-    }
-
     fn options(&self, beta: f64) -> LobattoGoldenOptions {
         let exact = quadratic_options();
         if self.molecule.engines.is_none() {
             return exact;
         }
+        // A finer mesh only gets shorter elements, and the error of the gradient at a node is
+        // proportional to the length of its element, so this holds on every mesh.
         let nodes = (exact.elements_reactant + exact.elements_product) as f64;
         LobattoGoldenOptions {
             free_cartesian: true,
@@ -1525,6 +1667,46 @@ mod tests {
         assert_eq!((row.status, closed.rate_per_s), ("ok", None));
         let (rate, only) = (row.rate_per_s.unwrap(), open.rate_per_s.unwrap());
         assert!((rate / only - 1.0).abs() < 1e-12, "{rate} {only}");
+    }
+
+    /// The quadratic surfaces of an engine are those of the files, so both have one return.
+    #[test]
+    fn a_rate_whose_correlation_function_comes_back_has_a_warning() {
+        let [cold, engine] =
+            [false, true].map(|engines| pyramid([LIGHT; 3], engines).thermal_row(600.0, 1e-4));
+        for row in [&cold, &engine] {
+            assert_eq!(row.status, "ok");
+            assert!(row.correlation_return.unwrap() > 0.9);
+            let warning = row.warning.as_ref().unwrap();
+            assert!(warning.contains("99 % of the correlation"), "{warning}");
+        }
+        let energy = pyramid([LIGHT; 3], false).energy_row(4.0, 1e-4);
+        assert!(energy.warning.unwrap().contains("comes back"));
+        let hot = pyramid([LIGHT; 3], false).thermal_row(8_000.0, 1e-4);
+        assert!(hot.correlation_return.unwrap() < DOUBTFUL_RETURN);
+        assert_eq!(hot.warning, None);
+    }
+
+    /// Far below the crossover the integral over the time is a quarter smaller than its leading
+    /// order.
+    #[test]
+    fn a_rate_far_from_its_integral_over_the_time_has_a_warning() {
+        let row = pyramid([LIGHT; 3], false).thermal_row(100.0, 1e-4);
+        let warning = row.warning.unwrap();
+        assert!(warning.contains("0.75 times the rate"), "{warning}");
+    }
+
+    #[test]
+    fn an_image_that_can_be_a_second_crossing_has_a_warning() {
+        let mut molecule = pyramid([LIGHT; 3], false);
+        assert_eq!(molecule.undecided_image, None);
+        molecule.undecided_image = Some(0.15);
+        let warning = molecule.thermal_row(8_000.0, 1e-4).warning.unwrap();
+        assert!(warning.contains("crossing point is 0.15 bohr"), "{warning}");
+        assert!(warning.contains("twice"), "{warning}");
+        let both = molecule.thermal_row(600.0, 1e-4).warning.unwrap();
+        assert!(both.contains("comes back"), "{both}");
+        assert!(both.contains("; an image of the crossing point"), "{both}");
     }
 
     #[test]

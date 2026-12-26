@@ -123,6 +123,44 @@ fn a_cold_bath_has_a_rate_close_to_the_exact_one() {
     assert_eq!(status, ["ok", "ok", "approximate"]);
 }
 
+/// A stiff bath in the inverted regime takes up the energy in quanta, and the instanton does not
+/// contain this. The path itself is good there.
+#[test]
+fn a_rate_far_from_the_exact_one_has_a_warning() {
+    let stiff = [
+        ("energy_kcal_mol = 40.0", "energy_kcal_mol = 25.0"),
+        ("cutoff_cm1 = 500.0", "cutoff_cm1 = 1000.0"),
+    ];
+    let warning = |row: &Value| row["warning"].as_str().map(str::to_string);
+    for (driving_force, times) in [
+        ("50.0", Some("2.32")),
+        ("35.0", None),
+        ("70.0", Some("0.77")),
+    ] {
+        let force = format!("driving_force_kcal_mol = {driving_force}");
+        let changes = [
+            stiff[0],
+            stiff[1],
+            ("driving_force_kcal_mol = 10.0", &force),
+        ];
+        let config = bath(&format!("stiff-{driving_force}"), &changes);
+        let row = &report(&golden_rule(&config, &[]))["results"][0];
+        assert_eq!(row["status"], "ok", "{row}");
+        assert!(number(row, "ln_rate_error") < 5e-3, "{row}");
+        let text = times.map(|times| {
+            format!("the instanton rate is {times} times the exact golden-rule rate of this model")
+        });
+        assert_eq!(warning(row), text);
+
+        let output = golden_rule(&config, &["--format", "csv"]);
+        let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+        let header = reader.headers().unwrap().clone();
+        let place = header.iter().position(|item| item == "warning").unwrap();
+        let cells = reader.records().next().unwrap().unwrap();
+        assert_eq!(cells[place], text.unwrap_or_default());
+    }
+}
+
 /// The temperatures are `hbar w_c / 6 k_B`, `/ 12` and `/ 24` for the shipped cutoff.
 #[test]
 fn a_bath_that_comes_back_in_full_has_no_rate() {
@@ -250,18 +288,52 @@ fn a_soft_bath_without_a_barrier_has_a_rate_close_to_the_exact_one() {
     }
 }
 
-/// Far in the inverted regime at 10 K the finest path is still too coarse.
-const REFUSED: [(&str, &str); 2] = [
-    ("modes = 12", "modes = 6"),
-    (
-        "driving_force_kcal_mol = 10.0",
-        "driving_force_kcal_mol = 100.0",
-    ),
-];
+/// The classical time on the product is longer than the shortest one of the solver, and still
+/// too short for a path.
+#[test]
+fn a_soft_bath_almost_without_a_barrier_has_a_rate_close_to_the_exact_one() {
+    for force in ["39.99996", "-39.99996"] {
+        let changes = [
+            ("cutoff_cm1 = 500.0", "cutoff_cm1 = 5.0"),
+            (
+                "driving_force_kcal_mol = 10.0",
+                &*format!("driving_force_kcal_mol = {force}"),
+            ),
+        ];
+        let name = format!("almost-no-barrier{force}");
+        let report = report(&golden_rule(&bath(&name, &changes), &[]));
+        let row = &report["results"][0];
+        assert_ne!(row["status"], "refused", "{row}");
+        let ratio = number(row, "ratio_to_classical") / number(row, "exact_ratio_to_classical");
+        assert!((ratio - 1.0).abs() < 1e-3, "{row}");
+        assert!(number(row, "ln_rate_error") < 0.02, "{row}");
+    }
+}
+
+/// Far above the reorganization energy the stiff modes of a cold bath move only close to the
+/// hop. Elements of one length did not resolve this.
+#[test]
+fn a_cold_bath_far_in_the_inverted_regime_has_a_rate_close_to_the_exact_one() {
+    for (force, temperature, largest) in [("100.0", "30.0", 0.05), ("120.0", "40.0", 0.04)] {
+        let changes = [
+            (
+                "driving_force_kcal_mol = 10.0",
+                &*format!("driving_force_kcal_mol = {force}"),
+            ),
+            ("[300.0]", &*format!("[{temperature}]")),
+        ];
+        let name = format!("cold-inverted{force}");
+        let report = report(&golden_rule(&bath(&name, &changes), &[]));
+        assert_near_the_exact_rate(&report["results"][0], largest);
+    }
+}
+
+/// At 1 K no path of this bath is found on the largest number of elements.
+const REFUSED: (&str, &str) = ("modes = 12", "modes = 6");
 
 #[test]
 fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
-    let change = [("[300.0]", "[300.0, 10.0]"), REFUSED[0], REFUSED[1]];
+    let change = [("[300.0]", "[300.0, 1.0]"), REFUSED];
     let config = bath("mixed", &change);
     let output = golden_rule(&config, &[]);
     assert_eq!(output.status.code(), Some(0));
@@ -269,7 +341,8 @@ fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
     assert_eq!(report["results"][0]["status"], "ok");
     let row = &report["results"][1];
     assert_eq!(row["status"], "refused");
-    assert!(!row["refusal"]["reason"].as_str().unwrap().is_empty());
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("at most 16"), "{reason}");
     for key in [
         "ratio_to_classical",
         "rate_per_s",
@@ -297,10 +370,7 @@ fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
 
 #[test]
 fn the_exit_status_is_three_when_every_row_is_refused() {
-    let output = golden_rule(
-        &bath("refused", &[("[300.0]", "[10.0]"), REFUSED[0], REFUSED[1]]),
-        &[],
-    );
+    let output = golden_rule(&bath("refused", &[("[300.0]", "[1.0]"), REFUSED]), &[]);
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(report(&output)["results"][0]["status"], "refused");
 }
@@ -547,6 +617,24 @@ fn the_shipped_molecule_has_the_rate_of_three_equal_crossings() {
         number(row, "ratio_to_classical"),
         1e-12,
     );
+}
+
+/// The six vibrations of the shipped molecule bring its correlation function back.
+#[test]
+fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
+    let config = molecule("returns", &[]);
+    let row = &report(&golden_rule(&config, &[]))["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(number(row, "correlation_return") > 0.9);
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("comes back"), "{warning}");
+
+    let output = golden_rule(&config, &["--format", "csv"]);
+    let mut reader = csv::Reader::from_reader(&output.stdout[..]);
+    let header = reader.headers().unwrap().clone();
+    let place = header.iter().position(|item| item == "warning").unwrap();
+    let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
+    assert_eq!(&rows[0][place], warning);
 }
 
 /// The classical limit counts the crossings, the rigid motions and the vibrations of both

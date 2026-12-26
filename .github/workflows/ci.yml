@@ -106,7 +106,7 @@ jobs:
   # tests that call the gpridge library stay ignored, because it is a separate
   # project. The check of `gjp-native` does not link, so it needs no library.
   features:
-    name: features gpridge, gjp-native and orbit-corpus
+    name: features gpridge, gjp-native, orbit-corpus and conf
     if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     defaults:
@@ -131,6 +131,10 @@ jobs:
         run: >-
           cargo test --release --locked --no-fail-fast --features con,gpridge,orbit-corpus
           --lib -- gpridge gp_local:: orbit_file::
+      - name: Test the job file of a host through rgconf
+        run: >-
+          cargo test --release --locked --no-fail-fast --features conf
+          --lib -- conf:: host
       # si-gpridge-cpmd needs gpridge, so its tests on the H + CH4 surface run here.
       - name: Test the programs and the examples with gpridge
         run: >-

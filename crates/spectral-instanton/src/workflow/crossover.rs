@@ -486,6 +486,10 @@ pub(super) fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Op
     let missing = match refusal {
         Some(reason) => format!("was refused: {reason}"),
         None if wanted => "needs the plain orbit, which was refused".to_string(),
+        None if config.surrogate.is_some() => {
+            "is not computed with [surrogate] (bend_integral = true gives it without that table)"
+                .to_string()
+        }
         None if surface_takes_bend(&config.pes) => {
             "is not computed (bend_integral = true gives it)".to_string()
         }
@@ -650,6 +654,9 @@ mod tests {
             let text = warning(off, &with(None, None)).expect("off");
             assert!(text.contains("bend_integral = true gives it"), "{text}");
         }
+        let process = "[surrogate]\nlibrary = \"libgpridge.so\"";
+        let text = warning(process, &with(None, None)).expect("off");
+        assert!(text.contains("is not computed with [surrogate]"), "{text}");
         let refused = with(Some(BendSummary::refused("no path".to_string())), None);
         let text = warning("", &refused).expect("refused");
         assert!(text.contains("was refused: no path"), "{text}");

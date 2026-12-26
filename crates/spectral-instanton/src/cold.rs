@@ -10312,7 +10312,7 @@ fn march_to<P: Pes>(
     // after the march, and a target below the action's rounding makes every
     // tighter basis a longer solve of a rate that will be refused.
     if matches!(stop, MarchStop::Fixed) {
-        let rate_beta = lam_target.exp();
+        let rate_beta = exp_certified(lam_target);
         let nodes = ChirpGrid::new(point.map, rate_beta, dealias_m(point.k_count))?.nodes();
         if let Some(floor) =
             action_rounding_floor(point.k_count, nodes, rate_beta, machine.system.e_ts)

@@ -161,14 +161,21 @@ class Table(unittest.TestCase):
         # This program is judged by the bar that it states and by its error.
         ours = "| 5380 | interpolated, target 1e-4 "
         self.assertIn(
-            f"| 150 | 1e-04 | 900 | 40 beads, two levels of the ladder {ours}{ours}|",
+            f"| 150 | 1e-04 | 900 | 40 beads, two levels, loose {ours}{ours}|",
             lines,
         )
         self.assertIn(
             "| 150 | 1e-05 |  |  | 40000 | certified | 40000 | certified |", lines
         )
-        self.assertIn("i-PI with the tolerances 1e-07, 1e-07, 0.0001:", lines)
-        self.assertIn("i-PI with the tolerances 5e-06, 5e-06, 0.001:", lines)
+        # The first level counts also when it did not converge.
+        self.assertIn(
+            "i-PI, tight: 10 beads in the first level, tolerances 1e-07, 1e-07, 0.0001",
+            lines,
+        )
+        self.assertIn(
+            "i-PI, loose: 20 beads in the first level, tolerances 5e-06, 5e-06, 0.001",
+            lines,
+        )
         self.assertIn("| 150 | 20 | 960 | 0.5 | +1.8e-02 |  |  |", lines)
         self.assertIn(
             "i-PI did not converge at 150 K with 10 beads in 200 steps and "

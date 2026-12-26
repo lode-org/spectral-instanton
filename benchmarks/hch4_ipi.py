@@ -33,14 +33,19 @@ those of a ring with as many beads as the instanton, which converges faster
 than the vibrations of a continuous path.
 
 The error of a ring of P beads falls as P^-2. `table` also removes the leading
-term with two levels, and the P^-4 term with three.
+term with two levels, and the P^-4 term with three. A small part of the error
+stays with any number of beads, because i-PI takes its final Hessians as
+differences of gradients over a step of 0.001 bohr. The value from 80, 160 and
+320 beads is off by 5.0e-6, 1.8e-5, 4.0e-5 and 9.9e-5 at 300, 250, 200 and
+150 K. With half the step (`d` in `ipi/utils/hesstools.py`) it is off by
+1.3e-6, 6.0e-6, 1.2e-5 and 3.1e-5.
 
 `table` first prints the fewest gradients for a given error. For i-PI that is
 the cheapest level of all ladders whose error against the reference is small
-enough, extrapolated or not. For spectral-instanton it is the cheapest setting
-whose own stated bar is small enough, and beside it the cheapest one by its
-error against the reference, the rule for i-PI. A user of either program does
-not know that error.
+enough, extrapolated or not. A ladder has the name of its file. For
+spectral-instanton it is the cheapest setting whose own stated bar is small
+enough, and beside it the cheapest one by its error against the reference, the
+rule for i-PI. A user of either program does not know that error.
 
 spectral-instanton solves every temperature on its own. A product of the Hessian
 with a direction counts as two gradients there, the price of a central difference.
@@ -569,8 +574,8 @@ def print_cheapest(ladders, spectral, exact):
     print("|---:|---:|---:|---|---:|---|---:|---|")
     for temperature, reference in exact.items():
         rings = [
-            (gradients, abs(error), f"{beads} beads, {used} of the ladder")
-            for levels in ladders
+            (gradients, abs(error), f"{beads} beads, {used}, {name}")
+            for name, levels in ladders
             for beads, gradients, _, errors in ipi_rows(
                 at(levels, temperature), reference
             )
@@ -616,20 +621,26 @@ def print_ladder(levels, exact):
 
 def print_table(arguments):
     spectral = read(arguments.spectral)
-    ladders = [read(path) for path in arguments.ipi]
+    ladders = [(path.stem, read(path)) for path in arguments.ipi]
     exact = {
         row["temperature_K"]: row["ln_kappa"]
         for row in spectral
         if row["setting"] == CERTIFIED
     }
     print_cheapest(ladders, spectral, exact)
-    for levels in ladders:
+    for name, levels in ladders:
         tolerances = {
             ", ".join(f"{value:g}" for value in level["tolerance"])
             for level in levels
             if level["level"] == "ring"
         }
-        print(f"i-PI with the tolerances {'; '.join(sorted(tolerances))}:\n")
+        first = 2 * min(
+            level["half_beads"] for level in levels if "half_beads" in level
+        )
+        print(
+            f"i-PI, {name}: {first} beads in the first level, "
+            f"tolerances {'; '.join(sorted(tolerances))}\n"
+        )
         print_ladder(levels, exact)
     print("| T (K) | setting | gradients | wall (s) | error | stated bar |")
     print("|---:|---|---:|---:|---:|---:|")

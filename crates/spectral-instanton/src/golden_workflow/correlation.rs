@@ -49,6 +49,9 @@ pub(super) struct Correlation {
 struct LogTrace {
     analytic: c64,
     log_determinant: c64,
+    /// Sum of the sizes of the phases of the factors of the determinant. On the real axis it
+    /// is pi for each negative one.
+    turned: f64,
 }
 
 impl LogTrace {
@@ -111,6 +114,7 @@ impl Correlation {
         let times = [c64::new(self.beta - s, -t), c64::new(s, t)];
         let mut analytic = c64::new(0.0, 0.0);
         let mut log_determinant = c64::new(0.0, 0.0);
+        let mut turned = 0.0;
         // The propagators are Gaussians in the sum and in the difference of the end points.
         let mut sums = vec![c64::new(0.0, 0.0); n * n];
         let mut differences = sums.clone();
@@ -136,6 +140,7 @@ impl Correlation {
                     log_determinant += sinh;
                 } else {
                     log_determinant += sinh + y;
+                    turned += (sinh + y).im.abs();
                 }
             }
             let pull = tanh.iter().zip(&vibrations.centre);
@@ -160,21 +165,23 @@ impl Correlation {
                 }
             }
         }
-        let (sums, squared) = eliminate(&mut sums, &mut force);
-        let (differences, _) = eliminate(&mut differences, &mut []);
+        let (sums, squared, turned_sums) = eliminate(&mut sums, &mut force);
+        let (differences, _, turned_differences) = eliminate(&mut differences, &mut []);
         LogTrace {
             analytic: analytic + squared * 0.5,
             log_determinant: log_determinant + sums + differences,
+            turned: turned + turned_sums + turned_differences,
         }
     }
 
-    /// `ln C(s)` on the real axis, or `None` where the function is not positive. A singularity
-    /// then lies between `s` and the start of the axis.
+    /// `ln C(s)` on the real axis, or `None` when a singularity lies between `s` and the start of
+    /// the axis. The fluctuations around the path between the surfaces then have a negative
+    /// eigenvalue, and so has one factor of the determinant. Two of them leave the determinant
+    /// positive.
     pub fn log_start(&self, s: f64) -> Option<f64> {
         let start = self.log(s, 0.0);
-        let turns = start.log_determinant.im / (2.0 * PI);
         let log = start.log_modulus();
-        (log.is_finite() && (turns - turns.round()).abs() < 1e-6).then_some(log)
+        (log.is_finite() && start.turned < 1e-6).then_some(log)
     }
 
     /// The function along the line of the product time `s`, or `None` as for
@@ -277,16 +284,18 @@ impl Correlation {
 }
 
 /// Logarithm of the determinant of a complex symmetric matrix, whose lower part `a` has, and
-/// `b A^-1 b`. The real part is positive definite where all vibrations are stable. The pivots
+/// `b A^-1 b`, and the sum of the sizes of the phases of the pivots. The real part is positive definite where all vibrations are stable. The pivots
 /// then have positive real parts in any order, so their logarithms have no jumps.
-fn eliminate(a: &mut [c64], b: &mut [c64]) -> (c64, c64) {
+fn eliminate(a: &mut [c64], b: &mut [c64]) -> (c64, c64, f64) {
     let zero = c64::new(0.0, 0.0);
     let n = a.len().isqrt();
-    let (mut log, mut squared) = (zero, zero);
+    let (mut log, mut squared, mut turned) = (zero, zero, 0.0);
     let mut column = vec![zero; n];
     for k in 0..n {
         let pivot = a[k * n + k];
-        log += pivot.ln();
+        let factor = pivot.ln();
+        log += factor;
+        turned += factor.im.abs();
         for i in k + 1..n {
             column[i] = a[i * n + k] / pivot;
         }
@@ -303,7 +312,7 @@ fn eliminate(a: &mut [c64], b: &mut [c64]) -> (c64, c64) {
             }
         }
     }
-    (log, squared)
+    (log, squared, turned)
 }
 
 #[cfg(test)]
@@ -380,5 +389,25 @@ mod tests {
             assert!((integral + 11.063_069).abs() < 2e-3, "{s}: {integral}");
             assert!(behaviour.returned.unwrap() < 1e-3);
         }
+    }
+
+    /// The product is unstable with the frequency 3. The fluctuations have a negative eigenvalue
+    /// from `3 s = 0.617` on and a second one from `3 s = 1.232 pi` on, where the determinant is
+    /// positive again.
+    #[test]
+    fn a_line_behind_two_sign_changes_is_behind_a_singularity() {
+        let (slope, other) = ([1.0], [-1.0]);
+        let surfaces = [
+            (0.5, &slope[..], &[1.0][..]),
+            (0.5, &other[..], &[-9.0][..]),
+        ];
+        let correlation = Correlation::new(surfaces, 4.0).unwrap();
+        let start = |angle: f64| correlation.log_start(angle * PI / 3.0);
+        assert!(start(0.19).is_some());
+        assert!(start(0.2).is_none());
+        assert!(start(1.2).is_none());
+        assert!(start(1.9).is_none());
+        let turns = correlation.log(1.9 * PI / 3.0, 0.0).turned / PI;
+        assert!((turns - 2.0).abs() < 1e-9, "{turns}");
     }
 }

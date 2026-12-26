@@ -91,19 +91,20 @@ The search for the orbit solves Newton's equations, and each step needs the Hess
 
 It is the default for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"= and =route = "chirped"=. Any other combination uses ="direct"= and refuses ="interpolated"=. =route = "uniform"= has a search of its own and refuses both values.
 
-- *The orbit is held to the same residual.* The interpolated Hessian decides only how fast the search converges. The residual of the orbit is made of true gradients, and its limit is that of ="direct"=.
+- *The orbit is held to the same residual.* The interpolated Hessian steers the search. The residual of the orbit is made of true gradients, and its limit is that of ="direct"=.
+- *The stiffness of the shift is checked on the surface.* In the cold an orbit consists of two jumps, and shifting them against each other costs almost nothing, so the residual does not show a shift. Before an orbit is accepted, one Hessian-vector product of the surface along the whole path has to confirm the stiffness that the interpolated Hessians give to the shift. If it does and the orbit is still too far away, the search takes another step. If it does not, the Hessians are measured once more on that path. If they still disagree, the stiffness is measured on the surface and the shift is corrected with it. An orbit whose shift stays open is refused, and the search is repeated with ="direct"=. The products of the check are in =evaluations.orbit_hvps=. A path that a reflection of the surface maps onto itself cannot have the shift, and the search keeps to such paths where it finds the reflection.
 - *A refused search is repeated with ="direct"=.* The row then has =evaluations.orbit_fallback= with the reason, and the calls of both searches are counted. A refusal is therefore always the one of ="direct"=, but it takes longer.
 - *The integrals keep ="direct"=.* The integral over the soft bend and the integral over an internal rotation solve orbits of their own, and those searches ask the surface for every product.
 - *The gain grows when the temperature falls.* The table counts the search on H + CH4 in gradients, with two gradients for a Hessian-vector product.
 
 | Temperature | Gradients, ="direct"= | Gradients, ="interpolated"= |
 |-------------+-----------------------+-----------------------------|
-| 300 K       | 4 349                 | 1 398                       |
-| 150 K       | 19 473                | 4 497                       |
-| 100 K       | 57 957                | 9 222                       |
-| 70 K        | 154 755               | 12 853                      |
+| 300 K       | 4 474                 | 1 666                       |
+| 150 K       | 19 473                | 4 654                       |
+| 100 K       | 57 957                | 9 307                       |
+| 70 K        | 154 755               | 17 009                      |
 
-With =determinant = "interpolated"= as well, the whole rate at 100 K takes 11 586 gradients instead of 94 077.
+With =determinant = "interpolated"= as well, the whole rate at 100 K takes 11 671 gradients instead of 94 077.
 
 ** =target=
 The largest printed error of =ln κ= that you accept, as an absolute number. A temperature whose error comes out larger is refused, with one exception below. A larger target costs less, by a little or by a lot (see the table). Half of it is the tolerance of the orbit and half that of the determinant, and =determinant = "interpolated"= adds points until =ln κ= changes by less than a tenth of it.
@@ -138,7 +139,7 @@ The target must be above zero and at most =0.1=. It cannot be combined with =str
 | 150 K       | 82 149                  | 39 045                        | 33     |
 | 100 K       | 185 273                 | 117 761                       | 65     |
 
-*Whole Hessians.* Where the =rgpot= engine reports an exact Hessian-vector product, this route builds whole Hessians from exact products along all coordinates, whatever =hvp= says about the other products. It takes one at each point of the determinant, and one at each node of the orbit where the search needs a Hessian: every node in every Newton step with =orbit = "direct"=, and with =orbit = "interpolated"= the few measured nodes, or every node in a step that asks the surface. An engine that keeps the Hessian of its last geometry, such as that of NWChem, calculates it once for each matrix. Any other engine answers one product per coordinate. They are counted in =evaluations.hessians=, and not in =hvps=, =exact_hvps= or =forces=. The saddle keeps the products that =hvp= selects. An engine without exact products forms them from differences of forces, as in the table.
+*Whole Hessians.* Where the =rgpot= engine reports an exact Hessian-vector product, this route builds whole Hessians from exact products along all coordinates, whatever =hvp= says about the other products. It takes one at each point of the determinant, and one at each node of the orbit where the search needs a Hessian: every node in every Newton step with =orbit = "direct"=, and with =orbit = "interpolated"= the few measured nodes, or every node in a step that asks the surface. The check of the shift needs no whole Hessian: it takes one product of the kind =hvp= at each node of the path. An engine that keeps the Hessian of its last geometry, such as that of NWChem, calculates it once for each matrix. Any other engine answers one product per coordinate. They are counted in =evaluations.hessians=, and not in =hvps=, =exact_hvps= or =forces=. The saddle keeps the products that =hvp= selects. An engine without exact products forms them from differences of forces, as in the table.
 
 It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"=. Any other combination is refused. See [[file:limitations.org][limitations]] for what was tested.
 

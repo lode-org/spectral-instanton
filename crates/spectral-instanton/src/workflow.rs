@@ -109,7 +109,12 @@ pub struct WorkflowConfig {
     pub schema_version: u32,
     pub system: SystemConfig,
     pub pes: PesConfig,
+    /// Kelvin. Absent takes the temperature that the job file of `host` sets.
+    #[serde(default)]
     pub temperatures: Vec<f64>,
+    /// The job file of a host program, which can give the temperature.
+    #[serde(default)]
+    pub host: Option<HostConfig>,
     /// Where the Hessians that steer the search of the orbit come from. Absent
     /// is `interpolated` where that is available and `direct` elsewhere.
     #[serde(default)]
@@ -318,6 +323,51 @@ fn default_format() -> OutputFormat {
     OutputFormat::Json
 }
 
+/// The job file of a host program, read through rgconf. Needs the feature
+/// `conf`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostConfig {
+    /// An eOn `config.ini`, or a TOML file with the canonical names of rgconf.
+    pub path: PathBuf,
+    /// Compatibility profile of the file. Absent is `eonLegacyIni` for a file
+    /// whose name ends in `.ini` and `rgconfCanonical` for any other.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// What the file sets, filled in when the configuration is read.
+    #[serde(skip)]
+    pub record: Option<HostRecord>,
+}
+
+/// What the job file of a host sets among the parameters that a run can take
+/// from it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HostRecord {
+    pub path: String,
+    /// Name of the rgconf compatibility profile that read the file.
+    pub profile: &'static str,
+    /// The more specific parameter comes first.
+    pub parameters: Vec<HostParameter>,
+}
+
+/// One parameter that the job file of a host sets.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HostParameter {
+    /// Canonical name of rgconf.
+    pub key: &'static str,
+    pub value: f64,
+    pub unit: String,
+    /// Status of the value in rgconf, `explicitlySet` for one that the file sets.
+    pub status: &'static str,
+    /// The file and the line that set the value, as `config.ini:3`.
+    pub origin: String,
+    /// The entry that set the value, as `[Main] temperature`.
+    pub via: String,
+    /// Whether the run uses the value. It does not where the configuration has
+    /// its own, or where a more specific parameter of the host is set.
+    pub applied: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Geometry {
     pub symbols: Vec<String>,
@@ -352,6 +402,9 @@ pub struct WorkflowReport {
     /// `None` when the surface is not one of potlibc.
     pub charge: Option<crate::SurfaceCharge>,
     pub provenance: Provenance,
+    /// What the job file of the host sets. Absent without a `host` table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostRecord>,
     /// The crossover and the orbits behind `uniform`. `None` when the command
     /// or the configuration does not ask for the uniform rate.
     pub crossover: Option<CrossoverSummary>,
@@ -742,6 +795,16 @@ impl WorkflowConfig {
                 config.schema_version
             )));
         }
+        // The parent of a bare file name is the empty path. A library joined to
+        // it has no slash, and the loader looks for it in the system folders.
+        let base = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Some(host) = &mut config.host {
+            resolve_path(base, &mut host.path);
+            host.record = Some(host_record(host, &mut config.temperatures)?);
+        }
         if config.temperatures.is_empty()
             || config
                 .temperatures
@@ -752,12 +815,6 @@ impl WorkflowConfig {
                 "temperatures must contain positive finite kelvin values",
             ));
         }
-        // The parent of a bare file name is the empty path. A library joined to
-        // it has no slash, and the loader looks for it in the system folders.
-        let base = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
         if let Some(geometry) = &mut config.system.geometry {
             resolve_path(base, geometry);
         }
@@ -822,6 +879,35 @@ pub(crate) fn resolve_path(base: &Path, path: &mut PathBuf) {
     }
 }
 
+/// Read the job file of the host. A configuration without temperatures takes
+/// the first temperature that the file sets.
+#[cfg(feature = "conf")]
+fn host_record(host: &HostConfig, temperatures: &mut Vec<f64>) -> Result<HostRecord, SiError> {
+    let path = host.path.display().to_string();
+    let text = fs::read_to_string(&host.path)
+        .map_err(|error| SiError::runtime(format!("read {path}: {error}")))?;
+    let mut record = crate::conf::resolve_host(&text, &path, host.profile.as_deref())
+        .map_err(|error| SiError::value(format!("host file: {error}")))?;
+    if temperatures.is_empty() {
+        let Some(first) = record.parameters.first_mut() else {
+            return Err(SiError::value(format!(
+                "the configuration has no temperatures and the host file {path} sets none"
+            )));
+        };
+        first.applied = true;
+        temperatures.push(first.value);
+    }
+    Ok(record)
+}
+
+#[cfg(not(feature = "conf"))]
+fn host_record(host: &HostConfig, _: &mut Vec<f64>) -> Result<HostRecord, SiError> {
+    Err(SiError::value(format!(
+        "the host file {} needs a build with --features conf",
+        host.path.display()
+    )))
+}
+
 pub fn execute_path(path: &Path, command: WorkflowCommand) -> Result<WorkflowReport, SiError> {
     let config = WorkflowConfig::from_path(path)?;
     execute(&config, command)
@@ -853,6 +939,7 @@ pub fn execute(
             .map(|path| path.display().to_string()),
         charge: None,
         provenance,
+        host: config.host.as_ref().and_then(|host| host.record.clone()),
         crossover: None,
         results: Vec::new(),
         rate_constant: None,
@@ -4774,6 +4861,7 @@ mod tests {
                 blas: "test".to_string(),
                 thread_policy: "serial".to_string(),
             },
+            host: None,
             crossover: None,
             results: vec![row],
             rate_constant: None,
@@ -4951,6 +5039,119 @@ mod tests {
         assert!(matches!(error, SiError::Value(_)), "{error}");
         assert_eq!(error.to_string(), "CON masses must be positive and finite");
         fs::remove_file(path).expect("remove temporary CON");
+    }
+
+    /// Writes the Eckart toy with a `[host]` table beside the job file of its
+    /// host, and returns the path of the configuration.
+    fn host_configuration(name: &str, temperatures: &str, host: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("spectral-instanton-{name}-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("temporary directory");
+        fs::write(directory.join("config.ini"), host).expect("write the host file");
+        let path = directory.join("rate.toml");
+        let text = format!(
+            "{temperatures}\n[system]\nname = \"toy\"\n\n[pes]\nkind = \"eckart\"\n\
+             opacity = 12.0\ncrossover_temperature = 300.0\n\n[host]\npath = \"config.ini\"\n"
+        );
+        fs::write(&path, text).expect("write the configuration");
+        path
+    }
+
+    fn remove_host_configuration(path: &Path) {
+        fs::remove_dir_all(path.parent().expect("directory of the configuration"))
+            .expect("remove the temporary directory");
+    }
+
+    #[cfg(feature = "conf")]
+    #[test]
+    fn a_configuration_without_temperatures_takes_the_one_of_its_host() {
+        let path = host_configuration("host-gives", "", "[Main]\ntemperature = 150\n");
+        let config = WorkflowConfig::from_path(&path).expect("configuration with a host");
+        assert_eq!(config.temperatures, [150.0]);
+        let record = config
+            .host
+            .as_ref()
+            .and_then(|host| host.record.as_ref())
+            .expect("record of the host");
+        assert_eq!(record.profile, "eonLegacyIni");
+        assert_eq!(record.parameters.len(), 1, "{record:?}");
+        let taken = &record.parameters[0];
+        assert_eq!(taken.key, "runtime.temperatureK");
+        assert!(taken.applied);
+        assert!(taken.origin.ends_with("config.ini:2"), "{}", taken.origin);
+
+        let report = execute(&config, WorkflowCommand::Rate).expect("rate of the toy");
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].temperature_k, 150.0);
+        assert_eq!(report.host.as_ref(), Some(record));
+        let json = serde_json::to_value(&report).expect("report as JSON");
+        assert_eq!(json["host"]["parameters"][0]["key"], "runtime.temperatureK");
+        assert_eq!(json["host"]["parameters"][0]["applied"], true);
+        remove_host_configuration(&path);
+    }
+
+    #[cfg(feature = "conf")]
+    #[test]
+    fn the_temperatures_of_a_configuration_win_over_its_host() {
+        let path = host_configuration(
+            "host-loses",
+            "temperatures = [100.0]",
+            "[Main]\ntemperature = 150\n",
+        );
+        let config = WorkflowConfig::from_path(&path).expect("configuration with a host");
+        assert_eq!(config.temperatures, [100.0]);
+        let record = config
+            .host
+            .as_ref()
+            .and_then(|host| host.record.as_ref())
+            .expect("record of the host");
+        assert_eq!(record.parameters[0].value, 150.0);
+        assert!(!record.parameters[0].applied);
+        remove_host_configuration(&path);
+    }
+
+    #[cfg(feature = "conf")]
+    #[test]
+    fn a_host_without_a_temperature_leaves_a_configuration_without_one() {
+        let path = host_configuration("host-empty", "", "[Main]\njob = minimization\n");
+        let error = WorkflowConfig::from_path(&path).expect_err("no temperature anywhere");
+        assert!(matches!(error, SiError::Value(_)), "{error}");
+        assert!(error.to_string().contains("sets none"), "{error}");
+        remove_host_configuration(&path);
+    }
+
+    #[cfg(not(feature = "conf"))]
+    #[test]
+    fn a_host_table_needs_the_feature_that_reads_it() {
+        let path = host_configuration(
+            "host-feature",
+            "temperatures = [100.0]",
+            "[Main]\ntemperature = 150\n",
+        );
+        let error = WorkflowConfig::from_path(&path).expect_err("no rgconf in this build");
+        assert!(matches!(error, SiError::Value(_)), "{error}");
+        assert!(error.to_string().contains("--features conf"), "{error}");
+        remove_host_configuration(&path);
+    }
+
+    #[test]
+    fn a_configuration_without_temperatures_and_without_a_host_is_refused() {
+        let path = std::env::temp_dir().join(format!(
+            "spectral-instanton-no-temperatures-{}.toml",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            "[system]\nname = \"toy\"\n\n[pes]\nkind = \"eckart\"\nopacity = 12.0\n\
+             crossover_temperature = 300.0\n",
+        )
+        .expect("write the configuration");
+        let error = WorkflowConfig::from_path(&path).expect_err("no temperatures");
+        assert_eq!(
+            error.to_string(),
+            "temperatures must contain positive finite kelvin values"
+        );
+        fs::remove_file(path).expect("remove the configuration");
     }
 
     #[test]

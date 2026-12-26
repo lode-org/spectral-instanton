@@ -25,6 +25,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =geometry=       | string or null | The resolved geometry path, or the atoms and the origin of a geometry that potlibc publishes. |
 | =charge=         | object or null | The charge of a potlibc surface, see below.                                                   |
 | =provenance=     | object         | See below.                                                                                    |
+| =host=           | object         | Only with =[host]= in the configuration: what the job file of the host sets. See below.       |
 | =crossover=      | object or null | The crossover temperature. See below.                                                         |
 | =results=        | array          | One row per temperature, in the order evaluated.                                              |
 | =rate_constant=  | object         | See below. Only with =[rate_constant]= in the configuration, for a =rate= or =scan= with at least one =ok= row.|
@@ -44,6 +45,27 @@ Null with every other kind of surface.
 | =crate_version= | The crate version.                                                                               |
 | =blas=          | The BLAS implementation found among the executable's dynamic links.                              |
 | =thread_policy= | =serial=. The calculation runs on one thread.                                                    |
+
+** =host=
+| Field        | Meaning                                                                                       |
+|--------------+-----------------------------------------------------------------------------------------------|
+| =path=       | The resolved path of the job file.                                                            |
+| =profile=    | The rgconf profile that read it.                                                              |
+| =parameters= | The temperatures that the file sets, the more specific one first. Empty where it sets none.   |
+
+Each parameter has these fields:
+
+| Field     | Meaning                                                                                                    |
+|-----------+------------------------------------------------------------------------------------------------------------|
+| =key=     | The canonical name of rgconf, =instanton.temperatureK= or =runtime.temperatureK=.                          |
+| =value=   | The value in =unit=.                                                                                       |
+| =unit=    | The unit that rgconf gives the parameter.                                                                  |
+| =status=  | The status of the value in rgconf, =explicitlySet= for a value that the file sets once.                    |
+| =origin=  | The file and the line that set the value.                                                                  |
+| =via=     | The entry that set it, as =[Main] temperature=.                                                            |
+| =applied= | Whether the run took the value. It did not where the configuration has =temperatures=, nor for the second of two. |
+
+The CSV and the text report leave this record out.
 
 ** =crossover=
 Null for the =orbit= command and with =uniform = false=.

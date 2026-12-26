@@ -48,7 +48,7 @@ The bath has the Debye spectral density
 \[
 J(\omega) = \frac{\lambda}{2} \frac{\omega \omega_c}{\omega^2 + \omega_c^2}
 \]
-with the modes $\omega_j = \omega_c \tan\frac{(j - 1/2) \pi}{2 f}$, $j = 1, \dots, f$. Each carries the same share of $\lambda$. The number of modes changes the result: with 12, 24 and 48 modes the exact ratio of the example is 36.63, 36.98 and 37.07.
+with the modes $\omega_j = \omega_c \tan\frac{(j - 1/2) \pi}{2 f}$, $j = 1, \dots, f$. Each carries the same share of $\lambda$. The number of modes changes the result: with 12, 24 and 48 modes the exact ratio of the example is 36.63, 36.98 and 37.07. The memory of a path grows with the square of the number of modes, or of the coordinates of a molecule, and it is larger at a low temperature or energy, up to the largest mesh. The example needs 41 MB at 300 K. With 50 modes it needs 0.5 GB there and 1.7 GB at 50 K, and with 100 modes 1.7 GB at 300 K and more than 6 GB at an energy of 0.01 kcal/mol.
 
 ** =[model]= with =kind = "crossing-lines"=
 | Key                                | Type   | Meaning                                                                                       |

@@ -108,7 +108,7 @@ impl ReachRecord {
         if let Some(level) = product_level_over_kt.filter(|level| *level > 0.0) {
             not_covered.push(format!(
                 "the lowest level of the product is {level:.1} k_B T above the lowest one in the \
-                 crossing, so the energies at which one path is right have no product"
+                 crossing, so the product has no states at the energies where the path crosses"
             ));
         }
         let approximate = !not_covered.is_empty();

@@ -5,7 +5,7 @@
 //! Matsubara product and completed by the sinh tail of the mean curvature,
 //! is the same ratio `hill_log_ratio` returns in hill.py.
 
-use rgmin::vecops::Acc;
+use rgmin::vecops::{dot_slice, Acc};
 use rustfft::num_complex::Complex;
 
 use crate::error::{PrefactorRefusal, SiError};
@@ -1150,56 +1150,146 @@ fn g_abs_upper(j: i64, omega: f64, nu: f64, curvature_guard: f64) -> Option<f64>
     }
 }
 
-/// Explicit absolute pair sum plus a rigorous ultraviolet tail.
+/// Largest number of factors, in doubles, that the pair sums of one tail keep between
+/// lags. Past it a pair computes its factors again at each lag.
+const PAIR_FACTORS_KEPT: usize = 1 << 22;
+
+/// Upper bounds on `|g_a(j)|` and `|g_b(j)|` of one pair of curvatures for `j >= 0`,
+/// kept while the lag changes. `g(j) = 1/(ν j² + w)` is even in `j`.
 ///
-/// Each factor uses [`g_abs_upper`].
-/// The closed cotangent sum is singular at a removable lag.
-/// This sum is the bound on that lag.
-/// A window whose tail is too large grows by the terms it lacks.
-fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
-    let n_abs = i64::from(n.unsigned_abs());
-    let reach = |w: f64| -> Option<i64> {
-        if w >= 0.0 {
-            return Some(0);
+/// Each factor is [`g_abs_upper`]. A shell whose denominator lies inside the guard is
+/// NaN, and a window that reaches it has no sum.
+struct PairFactors {
+    w_a: f64,
+    w_b: f64,
+    nu: f64,
+    curvature_guard: f64,
+    a: Vec<f64>,
+    b: Vec<f64>,
+}
+
+impl PairFactors {
+    fn new(w_a: f64, w_b: f64, nu: f64) -> Self {
+        Self {
+            w_a,
+            w_b,
+            nu,
+            curvature_guard: 8.0 * EPS * (w_a.abs() + w_b.abs()),
+            a: Vec::new(),
+            b: Vec::new(),
         }
-        let alpha = (-w / nu).sqrt();
-        if !(alpha.is_finite() && alpha < 1.0e6) {
-            return None;
-        }
-        Some(alpha.ceil() as i64)
-    };
-    let mut j_cap = n_abs
-        .saturating_add(reach(w_a)?.max(reach(w_b)?))
-        .saturating_add(8)
-        .clamp(8, 200_000);
-    let curvature_guard = 8.0 * EPS * (w_a.abs() + w_b.abs());
-    let term = |j: i64| -> Option<f64> {
-        let ga = g_abs_upper(j, w_a, nu, curvature_guard)?;
-        let gb = g_abs_upper(j - i64::from(n), w_b, nu, curvature_guard)?;
-        Some(ga * gb)
-    };
-    let mut partial = term(0)?;
-    let mut summed = 0i64;
-    loop {
-        for j in summed + 1..=j_cap {
-            partial += term(j)? + term(-j)?;
-        }
-        summed = j_cap;
-        if !partial.is_finite() {
-            return None;
-        }
-        let terms = (2 * j_cap + 1) as f64;
-        let window = partial * (1.0 + 8.0 * terms * f64::EPSILON);
-        let gap = (j_cap - n_abs) as f64;
-        let tail = absolute_pair_tail(gap, w_a, w_b, nu)?;
-        if tail <= window * 1.0e-9 + 1.0e-18 || j_cap >= 200_000 {
-            let sum = window + tail;
-            if sum.is_finite() && sum >= 0.0 {
-                return Some(sum);
+    }
+
+    fn held(&self) -> usize {
+        self.a.len() + self.b.len()
+    }
+
+    fn release(&mut self) {
+        self.a = Vec::new();
+        self.b = Vec::new();
+    }
+
+    /// `Σ_{|j| <= cap} a(|j|) b(|j - n|)` for `n <= cap`.
+    ///
+    /// The three ranges of `j` on which `|j - n|` is monotone are summed apart, the two
+    /// long ones as compensated dot products of the kept factors.
+    fn window(&mut self, n: usize, cap: usize) -> f64 {
+        let (nu, guard) = (self.nu, self.curvature_guard);
+        let fill = |factors: &mut Vec<f64>, last: usize, w: f64| {
+            for j in factors.len()..=last {
+                factors.push(g_abs_upper(j as i64, w, nu, guard).unwrap_or(f64::NAN));
             }
+        };
+        fill(&mut self.a, cap, self.w_a);
+        fill(&mut self.b, cap + n, self.w_b);
+        let (a, b) = (&self.a, &self.b);
+        let above = dot_slice(&a[n..=cap], &b[..=cap - n]);
+        let below = dot_slice(&a[1..=cap], &b[n + 1..=cap + n]);
+        let between: f64 = (0..n).map(|j| a[j] * b[n - j]).sum();
+        above + below + between
+    }
+
+    /// Explicit absolute pair sum plus a rigorous ultraviolet tail.
+    ///
+    /// The closed cotangent sum is singular at a removable lag.
+    /// This sum is the bound on that lag.
+    /// A window whose tail is too large grows by the terms it lacks.
+    fn direct(&mut self, n: i32) -> Option<f64> {
+        let (w_a, w_b, nu) = (self.w_a, self.w_b, self.nu);
+        let n_abs = i64::from(n.unsigned_abs());
+        let reach = |w: f64| -> Option<i64> {
+            if w >= 0.0 {
+                return Some(0);
+            }
+            let alpha = (-w / nu).sqrt();
+            if !(alpha.is_finite() && alpha < 1.0e6) {
+                return None;
+            }
+            Some(alpha.ceil() as i64)
+        };
+        let mut j_cap = n_abs
+            .saturating_add(reach(w_a)?.max(reach(w_b)?))
+            .saturating_add(8)
+            .clamp(8, 200_000);
+        if j_cap <= n_abs {
+            // No shell lies beyond the lag, so the tail has no bound.
             return None;
         }
-        j_cap = (j_cap.saturating_mul(2)).min(200_000);
+        loop {
+            let partial = self.window(n_abs as usize, j_cap as usize);
+            if !partial.is_finite() {
+                return None;
+            }
+            let terms = (2 * j_cap + 1) as f64;
+            let window = partial * (1.0 + 8.0 * terms * f64::EPSILON);
+            let gap = (j_cap - n_abs) as f64;
+            let tail = absolute_pair_tail(gap, w_a, w_b, nu)?;
+            if tail <= window * 1.0e-9 + 1.0e-18 || j_cap >= 200_000 {
+                let sum = window + tail;
+                if sum.is_finite() && sum >= 0.0 {
+                    return Some(sum);
+                }
+                return None;
+            }
+            j_cap = (j_cap.saturating_mul(2)).min(200_000);
+        }
+    }
+}
+
+/// [`PairFactors::direct`] of a pair whose factors are not kept.
+#[cfg(test)]
+fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
+    PairFactors::new(w_a, w_b, nu).direct(n)
+}
+
+/// The pair factors of the curvatures of one tail, by pair of modes.
+struct PairCache {
+    d: usize,
+    slots: Vec<Option<PairFactors>>,
+    held: usize,
+}
+
+impl PairCache {
+    fn new(d: usize) -> Self {
+        Self {
+            d,
+            slots: (0..d * d).map(|_| None).collect(),
+            held: 0,
+        }
+    }
+
+    /// [`absolute_pair_sum_with`] of modes `a` and `b` at `lag`.
+    fn sum(&mut self, lag: i32, a: usize, b: usize, omega: &[f64], nu: f64) -> Option<f64> {
+        let slot = self.slots[a * self.d + b]
+            .get_or_insert_with(|| PairFactors::new(omega[a], omega[b], nu));
+        let before = slot.held();
+        let sum = absolute_pair_sum_with(lag, slot);
+        self.held = self.held - before + slot.held();
+        if self.held > PAIR_FACTORS_KEPT {
+            self.held -= slot.held();
+            slot.release();
+        }
+        sum
     }
 }
 
@@ -1223,7 +1313,8 @@ fn explicit_pair_helps(w: f64, nu: f64) -> bool {
 /// A root at `1e6` or above refuses the pair sum.
 /// The bound keeps the larger of the closed sum and that window.
 /// A guard failure on that window refuses the pair sum.
-fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
+fn absolute_pair_sum_with(n: i32, factors: &mut PairFactors) -> Option<f64> {
+    let (w_a, w_b, nu) = (factors.w_a, factors.w_b, factors.nu);
     if n == 0 || !(nu.is_finite() && nu > 0.0 && w_a.is_finite() && w_b.is_finite()) {
         return None;
     }
@@ -1252,27 +1343,35 @@ fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
     if !explicit_pair_helps(w_a, nu) && !explicit_pair_helps(w_b, nu) {
         return match closed {
             Some(sum) => Some(sum),
-            None => absolute_pair_direct(n, w_a, w_b, nu),
+            None => factors.direct(n),
         };
     }
-    let explicit = absolute_pair_direct(n, w_a, w_b, nu)?;
+    let explicit = factors.direct(n)?;
     Some(match closed {
         Some(sum) => sum.max(explicit),
         None => explicit,
     })
 }
 
+/// [`absolute_pair_sum_with`] of a pair whose factors are not kept.
+#[cfg(test)]
+fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
+    absolute_pair_sum_with(n, &mut PairFactors::new(w_a, w_b, nu))
+}
+
 /// Absolute second order charge of one rotated Fourier bin.
 ///
 /// `j -> -j` maps the pair sum at `-lag` to the one at `lag`, and `j -> lag - j`
 /// exchanges its curvatures. One sum prices both signs and both orders.
-fn harmonic_abs_charge(
+/// `pairs` keeps the factors of each pair of modes from one lag to the next.
+fn harmonic_abs_charge_with(
     rotated: &[Complex<f64>],
     d: usize,
     omega: &[f64],
     bad: &[bool],
     lag: i32,
     nu: f64,
+    pairs: &mut PairCache,
 ) -> f64 {
     let mut acc = 0.0;
     for a in 0..d {
@@ -1287,7 +1386,7 @@ fn harmonic_abs_charge(
             if power == 0.0 {
                 continue;
             }
-            let Some(sum) = absolute_pair_sum(lag, omega[a], omega[b], nu) else {
+            let Some(sum) = pairs.sum(lag, a, b, omega, nu) else {
                 return f64::INFINITY;
             };
             acc += 0.5 * power * sum;
@@ -1297,6 +1396,19 @@ fn harmonic_abs_charge(
         }
     }
     acc
+}
+
+/// [`harmonic_abs_charge_with`] of one bin whose factors are not kept.
+#[cfg(test)]
+fn harmonic_abs_charge(
+    rotated: &[Complex<f64>],
+    d: usize,
+    omega: &[f64],
+    bad: &[bool],
+    lag: i32,
+    nu: f64,
+) -> f64 {
+    harmonic_abs_charge_with(rotated, d, omega, bad, lag, nu, &mut PairCache::new(d))
 }
 
 /// Add finite nonnegative computed bounds without rounding a sum down.
@@ -1342,6 +1454,7 @@ fn fourier_tail_suffix(
     let mixed = bad.iter().any(|flag| *flag);
     let nu = (2.0 * PI / beta).powi(2);
     let mut tails = vec![FourierTail::default(); n_avail + 1];
+    let mut pairs = PairCache::new(d);
     // Both callers retain at least harmonic 1. Do not evaluate its pair here.
     for n in (2..=n_avail).rev() {
         let block = blk_c(hat, n, d);
@@ -1362,7 +1475,7 @@ fn fourier_tail_suffix(
             }
             (
                 positive,
-                harmonic_abs_charge(&rotated, d, omega, &bad, n as i32, nu),
+                harmonic_abs_charge_with(&rotated, d, omega, &bad, n as i32, nu, &mut pairs),
             )
         };
         // The softest positive curvature bounds every positive-positive

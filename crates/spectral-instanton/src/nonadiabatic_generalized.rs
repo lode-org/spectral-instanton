@@ -41,8 +41,10 @@
 //! The surface has one parameter, and its positions count from the crossing of the diabatic
 //! states. The second parameter of the reference is not implemented. For a strongly biased
 //! reaction, fluctuations inside the well of the product are most of `c(0)` near the crossing,
-//! and their part of the rate is unknown. At weak coupling a distant surface then gives the
-//! golden rule, see [`lobatto_generalized_na_rate`]. Otherwise the rate is refused.
+//! and their part of the rate is unknown. At medium coupling one Gaussian does not give the
+//! integral over time near the crossing. While the paths hardly hop back, a distant surface
+//! then gives the golden rule, see [`lobatto_generalized_na_rate`]. Otherwise the rate is
+//! refused.
 //!
 //! The expansion has the potentials to second order in the fluctuations, for example in a
 //! well that is flat behind its minimum, and its imaginary time comes from the action
@@ -54,7 +56,8 @@
 //! For a one-dimensional model the module also has two exact rates, the
 //! Born--Oppenheimer instanton, and the Marcus, Eyring and golden-rule rates. The exact
 //! scattering rate has the energies above the asymptotes, and the exact rate from the
-//! flux-side correlation function has all energies.
+//! flux-side correlation function has all energies. For harmonic wells with a bias,
+//! [`biased_decay_width_rate`] has the exact rate with an open product.
 
 mod anharmonic;
 mod biased;
@@ -62,6 +65,7 @@ mod bo_instanton;
 mod boundary;
 mod branch;
 mod closed_ring;
+mod decay;
 mod expansion;
 mod exponential;
 mod flux_side;
@@ -98,9 +102,10 @@ use crate::error::SiError;
 pub use biased::{biased_golden_rule_rate_zr, BiasedDoubleHarmonic};
 pub use bo_instanton::{bo_instanton_1d, bo_instanton_1d_rate_zr};
 pub use branch::{Branch, Flux};
+pub use decay::{biased_decay_width_rate, DecayWidthRate};
 pub use flux_side::{
-    exact_two_channel_flux_side_rate, ExactFluxSideOptions, ExactFluxSideRate, LARGEST_DRIFT,
-    LARGEST_ROUNDING,
+    exact_two_channel_flux_side_rate, projected_two_channel_flux_side_rate, ExactFluxSideOptions,
+    ExactFluxSideRate, ProjectedFluxSideRate, LARGEST_DRIFT, LARGEST_ROUNDING,
 };
 pub use limits::{eyring_tst_rate_zr, golden_rule_analytic_rate_zr, marcus_rate_zr};
 pub use model::{GeneralizedNaModel, ZarotiadisDoubleHarmonic};
@@ -109,7 +114,10 @@ pub use refusal::{GeneralizedNaRefusal, NoRate, Place, Refusal};
 pub use scattering::{
     exact_two_channel_scattering_rate, two_channel_cumulative_reaction_prob, ExactScatteringOptions,
 };
-pub use surface::{FARTHER_SURFACES, LARGEST_HOP_EXPONENT, REFINEMENT_DEGREE, SURFACE_COST};
+pub use surface::{
+    FARTHER_SURFACES, LARGEST_HOP_EXPONENT, LARGEST_SUBSTITUTE_COUPLING,
+    LARGEST_SUBSTITUTE_EXPONENT, REFINEMENT_DEGREE, SURFACE_COST,
+};
 
 const PI: f64 = std::f64::consts::PI;
 
@@ -128,6 +136,14 @@ pub const DISTANT_POSITIONS: [f64; 6] = [0.5, 0.62, 0.76, 0.92, 1.25, 1.75];
 
 /// Largest number of elements per panel that the refinement of a mesh reaches.
 pub const MOST_ELEMENTS: usize = 64;
+
+/// Largest part of the correlation function of two closed wells that is left after half a
+/// period of their motion.
+///
+/// The integral over time is that of a Gaussian without an end. Against the integral of the
+/// golden rule up to half a period it is 1.20 to 1.23 times too large at this limit, 1.8 at
+/// 0.9 and 2.6 at 0.95. Below 0.7 the two are always within 15 %.
+pub const LARGEST_RETURN: f64 = 0.75;
 
 /// Largest [`GeneralizedNaRate::mesh_error`], the relative change of the rate when all
 /// elements are halved. The error of the rate on the finer mesh is about a seventh of it.
@@ -148,7 +164,7 @@ pub const LARGEST_GAP: f64 = 0.01;
 pub const LEAST_DEPTH: f64 = 1.6;
 
 /// [`GeneralizedNaRate::action_margin`] below which the search takes a distant dividing
-/// surface, if one holds. Above it, the largest surplus that was found is 28 %.
+/// surface, if one holds. Above it, the largest surplus that was found without a bias is 28 %.
 pub const NEAR_CROSSOVER: f64 = 1.8;
 
 /// [`GeneralizedNaRate::action_margin`] above which the rate near the crossing has to agree
@@ -172,6 +188,30 @@ pub const LARGEST_DISAGREEMENT: f64 = 1.1;
 /// Largest relative change of the rate at a distant surface by the orders of the coupling
 /// above the second.
 pub const LARGEST_COUPLING_CHANGE: f64 = 0.1;
+
+/// The same limit where the distant surface stands in for one near the crossing without a
+/// reliable rate, see [`LARGEST_SUBSTITUTE_EXPONENT`].
+pub const LARGEST_SUBSTITUTE_CHANGE: f64 = 0.6;
+
+/// Largest next order of the integral over real time by the different widths of the branches,
+/// relative to the rate, at a surface near the crossing.
+///
+/// A biased reaction at medium coupling has one pair of nuclear flux operators whose
+/// correlation function hardly falls in real time, and one Gaussian for all pairs then gives
+/// too much. Farther out this pair has no maximum in the imaginary time at all. For 59 biased
+/// wells above this limit the rate was 0.80 to 1.82 times the exact one, and more than 1.2
+/// times for 35 of them. Below it the rate was at most 1.26 times the exact one. It is
+/// not used below [`NEAR_CROSSOVER`] and [`LEAST_ENERGY_RATIO`], where the widths are different
+/// without a bias too.
+pub const LARGEST_NEAR_SPREAD: f64 = 0.03;
+
+/// Energy of the path above both the reactant and the product, in units of the zero-point
+/// energy, below which the rate is too small. It was 10 to 40 % too small there, and most of
+/// those below 0.7 times the exact one have a [`GeneralizedNaRate::next_order`] above 1.
+///
+/// Close to the crossover the rate becomes too large and the two errors cancel. A rate near the
+/// crossing with a margin below [`CLEAR_OF_CROSSOVER`] can therefore be right.
+pub const LEAST_ENERGY_RATIO: f64 = 2.2;
 
 /// Largest magnitude of [`GeneralizedNaRate::expansion_change`].
 pub const LARGEST_EXPANSION_CHANGE: f64 = 0.2;
@@ -221,7 +261,8 @@ pub struct GeneralizedLobattoOptions {
     pub refine_xa: bool,
     /// Evaluate one branch of every set that is equal by symmetry.
     pub use_symmetry: bool,
-    /// Largest number of Newton steps for one path.
+    /// Largest number of Newton steps for one path. At low temperature a path inside the
+    /// well of the product can lie hundreds of `hbar` below its start, and needs more than 50.
     pub max_newton_iters: usize,
     /// Tolerance of the gradient of `S / hbar`, measured in the standard deviations
     /// of the path fluctuations. This is the Newton decrement.
@@ -236,7 +277,7 @@ impl Default for GeneralizedLobattoOptions {
             xa_grid: Vec::new(),
             refine_xa: true,
             use_symmetry: true,
-            max_newton_iters: 50,
+            max_newton_iters: 500,
             grad_tol: 1e-10,
         }
     }
@@ -391,10 +432,17 @@ pub struct GeneralizedNaRate {
     /// position of the dividing surface. `None` for elements of degree 1, where the
     /// number of beads belongs to the method.
     pub mesh_error: Option<f64>,
-    /// Largest relative change of the rate to the dividing surfaces at the distances
-    /// [`FARTHER_SURFACES`] times this one. `None` when [`Self::unknown_fraction`] is small
-    /// at this position.
+    /// Relative change of the rate with the position of the dividing surface, on which the
+    /// exact rate does not depend. For a distant surface it is the largest change to the
+    /// distances [`FARTHER_SURFACES`] times this one. For a surface near the crossing it is
+    /// the change to the distant one, and `None` when that was not needed or not found.
     pub position_error: Option<f64>,
+    /// Part of the rate that its integral over one period of two closed wells does not have,
+    /// from half a period before `t = 0` to half a period after it. It is negative for a rate
+    /// that is too small. The correlation function comes back, and the rate is the integral of
+    /// a Gaussian without an end. [`Self::next_order`] can vanish where this is 0.18. `None`
+    /// when a well is open.
+    pub return_excess: Option<f64>,
     /// Positions at which the diabatic potentials were evaluated, on all meshes.
     pub pot_evals: usize,
     /// Positions at which their second derivatives were evaluated. Every step uses
@@ -437,6 +485,17 @@ pub struct GeneralizedNaRate {
 ///
 /// None of them is enough alone. Without such a position the surface near the crossing stays.
 ///
+/// The solver also looks for a distant surface when the branches near the crossing fall too
+/// differently in real time for one Gaussian ([`LARGEST_NEAR_SPREAD`]). Then, and with too many
+/// paths with an unknown rate, the choice is between the distant surface and no rate, and the
+/// limits of the first condition are [`LARGEST_SUBSTITUTE_EXPONENT`] and
+/// [`LARGEST_SUBSTITUTE_CHANGE`], with a barrier for [`LARGEST_SUBSTITUTE_COUPLING`] and an
+/// energy above [`LEAST_ENERGY_RATIO`].
+///
+/// Every branch needs a value at the surface of the rate, and at the farther ones that it is
+/// compared with. The mesh is refined when one has none, unless its path needs more than
+/// [`GeneralizedLobattoOptions::max_newton_iters`] steps.
+///
 /// The position is searched on a mesh of `elems_per_panel` elements. The rate is that of
 /// a mesh with halved elements at this position. Both are refined until the two rates
 /// differ by less than 0.5 %, which is [`GeneralizedNaRate::mesh_error`]. Halved elements
@@ -456,9 +515,16 @@ pub struct GeneralizedNaRate {
 ///   fluctuations of the path, which would change the rate by more than 20 %.
 /// - [`GeneralizedNaRefusal::ImaginaryTime`]: with its fluctuations, `c(0)` has its minimum
 ///   at another imaginary time, where the rate would be more than 20 % smaller.
+/// - [`GeneralizedNaRefusal::NoDecay`]: two closed wells whose correlation function comes back
+///   before it is gone, see [`LARGEST_RETURN`].
 /// - [`GeneralizedNaRefusal::TimeIntegral`]: the next order of the integral over time is
 ///   larger than the rate, which happens at low temperature.
+/// - [`GeneralizedNaRefusal::TimeSpread`]: the branches near the crossing fall too differently
+///   in real time for one Gaussian, and no distant surface passes the checks.
+/// - [`GeneralizedNaRefusal::StrongCoupling`]: the best surface leaves only the golden rule, and
+///   the coupling is too strong for it.
 /// - [`GeneralizedNaRefusal::NoRate`]: no branch with a rate.
+/// - [`GeneralizedNaRefusal::Unresolved`]: a branch without a value.
 /// - [`GeneralizedNaRefusal::Mesh`]: 64 elements per panel do not resolve the rate.
 pub fn lobatto_generalized_na_rate(
     model: &dyn GeneralizedNaModel,
@@ -493,14 +559,30 @@ pub fn lobatto_generalized_na_rate(
         let mesh = problem(elements);
         let Choice {
             surface,
+            distant,
             position_error,
         } = Branches::new(&mesh, symmetry, &rules).choose(&grids, opts.refine_xa)?;
         evaluations += mesh.evaluations();
         let checks = |mesh_error| Checks {
             mesh_error,
+            distant,
             position_error,
         };
+        // On the mesh of the choice, because the exponent of the hop is smaller on a finer one
+        // and has the same limit in both.
+        let doubt = |surface: &Surface| {
+            let reason = (!distant).then(|| Branches::new(&mesh, symmetry, &rules).doubt(surface));
+            reason.flatten().map_or(Ok(()), Err)
+        };
+        let unresolved = |surface: Surface| GeneralizedNaRefusal::Unresolved {
+            x_alpha: surface.x_alpha * system.length,
+            refused: surface.refused,
+        };
         if opts.degree == 1 {
+            if surface.is_unresolved() {
+                return Err(unresolved(surface));
+            }
+            doubt(&surface)?;
             return report(&mesh, &rules, surface, evaluations, checks(None));
         }
         let halved = problem(2 * elements);
@@ -511,11 +593,19 @@ pub fn lobatto_generalized_na_rate(
         } else {
             finer.rate_change(&surface)
         };
-        if change <= LARGEST_MESH_ERROR {
+        let missing = [&finer, &surface].into_iter().find(|s| s.is_unresolved());
+        if change <= LARGEST_MESH_ERROR && missing.is_none() {
+            doubt(&surface)?;
             let checks = checks(Some(change));
             return report(&halved, &rules, finer, evaluations, checks);
         }
-        if 4 * elements > MOST_ELEMENTS {
+        let finest = 4 * elements > MOST_ELEMENTS;
+        // The next mesh starts from the finer one, where a search that stopped on the first one
+        // can have a result.
+        if let Some(surface) = missing.filter(|_| finest || finer.needs_steps()) {
+            return Err(unresolved(surface.clone()));
+        }
+        if finest {
             return Err(GeneralizedNaRefusal::Mesh {
                 elements: 2 * elements,
                 change,
@@ -552,10 +642,28 @@ pub fn rpi_generalized_na_rate(
     lobatto_generalized_na_rate(model, beta, delta, &opts)
 }
 
-/// Relative changes of a rate, as in [`GeneralizedNaRate`].
+/// Relative changes of a rate, as in [`GeneralizedNaRate`], and whether its surface is distant.
 struct Checks {
     mesh_error: Option<f64>,
+    distant: bool,
     position_error: Option<f64>,
+}
+
+/// See [`GeneralizedNaRate::return_excess`].
+///
+/// The correlation function of one vibration is `exp(-decay (1 - cos s))` in the phase `s` of
+/// the vibration, with the factor `exp(i quanta (s - sin s))` for a bias of so many quanta.
+fn return_excess(decay: f64, quanta: f64) -> f64 {
+    const STEPS: usize = 400;
+    let end = PI.min(10.0 / decay.sqrt());
+    let step = end / STEPS as f64;
+    let value = |i: usize| {
+        let s = i as f64 * step;
+        (-decay * (1.0 - s.cos())).exp() * (quanta * (s - s.sin())).cos()
+    };
+    let inner: f64 = (1..STEPS).map(value).sum();
+    let period = 2.0 * step * (inner + 0.5 * (value(0) + value(STEPS)));
+    1.0 - period / (2.0 * PI / decay).sqrt()
 }
 
 /// See [`GeneralizedNaRate::next_order`].
@@ -566,12 +674,20 @@ struct Checks {
 /// where the higher derivatives are those of the path of its pair.
 fn next_order(problem: &Problem, surface: &Surface, rate: f64) -> Option<f64> {
     let (width, integral) = surface.time_width();
-    let (mut total, mut unknown) = (0.0, 0.0);
-    for own in surface
+    let with_path = surface
         .paths
         .iter()
-        .filter(|p| p.path.is_some() && p.rate.is_ok())
-    {
+        .filter(|p| p.path.is_some() && p.rate.is_ok());
+    // The integral over time can leave a pair without the branch that has its path.
+    let mut unknown = surface.sum(|p| {
+        let same_pair = |own: &Contribution| p.branch.flux == own.branch.flux;
+        match p.rate {
+            Ok(part) if !with_path.clone().any(same_pair) => (part / rate).abs(),
+            _ => 0.0,
+        }
+    });
+    let mut total = 0.0;
+    for own in with_path {
         let same_pair = |p: &Contribution| p.branch.flux == own.branch.flux;
         let share = surface.sum(|p| match p.rate {
             Ok(rate) if same_pair(p) => rate,
@@ -637,6 +753,7 @@ fn report(
     evaluations: usize,
     Checks {
         mesh_error,
+        distant,
         position_error,
     }: Checks,
 ) -> Result<GeneralizedNaRate, GeneralizedNaRefusal> {
@@ -649,7 +766,7 @@ fn report(
         });
     }
     let share = surface.hopping_share(Contribution::is_unknown);
-    if share > LARGEST_GAP && position_error.is_none() {
+    if share > LARGEST_GAP && !distant {
         let mut branches: Vec<Branch> = Vec::new();
         for path in surface.paths.iter().filter(|p| p.is_unknown()) {
             // A branch has two paths when a projection holds one of them.
@@ -666,9 +783,22 @@ fn report(
     let rate = surface.sum(|p| p.rate.unwrap_or(0.0));
     let ln_correlation = surface.ln_correlation();
     // At a distant surface, paths without a part in the rate decide the sign of `c(0)`.
-    let positive = position_error.is_some() || ln_correlation < f64::INFINITY;
+    let positive = distant || ln_correlation < f64::INFINITY;
     if !(rate > 0.0 && positive) {
         return Err(GeneralizedNaRefusal::Cancelled { x_alpha });
+    }
+    let mut excess = None;
+    if let Some(frequency) = system.closed_frequency() {
+        // One vibration gives `exp(-K (1 - cos(w t)) / w^2)` with the second derivative `K`.
+        let decay = surface.time_width().0 / frequency.powi(2);
+        excess = Some(return_excess(decay, system.bias() / frequency));
+        let remaining = (-2.0 * decay).exp();
+        if remaining > LARGEST_RETURN {
+            return Err(GeneralizedNaRefusal::NoDecay {
+                remaining,
+                half_period: PI / frequency * system.time,
+            });
+        }
     }
     let before = problem.evaluations();
     let expansion_change = expansion_change(problem, rules, &surface, rate)?;
@@ -731,6 +861,7 @@ fn report(
         elems_per_panel: mesh.elements,
         mesh_error,
         position_error,
+        return_excess: excess,
         pot_evals: evaluations,
         hess_evals: evaluations,
         quad_nodes_per_instanton: mesh.ring_nodes(),

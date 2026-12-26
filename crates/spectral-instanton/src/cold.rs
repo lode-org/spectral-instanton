@@ -10665,6 +10665,11 @@ fn march_to<P: Pes>(
             previous = chirp::reproject(&previous, next.k_count, d, &point.map, &grid)?;
             old_tangent = chirp::reproject(&old_tangent, next.k_count, d, &next.map, &grid)?;
             next.map = map;
+            // Carried Hessians learn from the gradient of every path. This one
+            // is next to the orbit, on the nodes that the next step starts from.
+            if machine.carry || machine.interpolation.is_some() {
+                machine.local(&next)?;
+            }
         }
         if terminal {
             let contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
@@ -24856,8 +24861,9 @@ pub(crate) mod tests {
 
     /// The surface is asked for each path once: the predictor of every step,
     /// the trial of every Newton step, and every orbit on twice its cosines.
-    /// A doubled basis goes on from that last evaluation, and the refitted
-    /// grid needs none.
+    /// A doubled basis goes on from that last evaluation. Only interpolated
+    /// Hessians, which learn from every path, take one more on each refitted
+    /// grid.
     #[test]
     fn the_search_asks_for_no_path_twice() -> Result<(), SiError> {
         let masses = coupled_masses();
@@ -24888,7 +24894,15 @@ pub(crate) mod tests {
                     },
                     ColdPreconditioner::Saddle,
                 )?;
-                let paths = 2 * orbit.rungs + orbit.rejected + orbit.newton_steps + orbit.doublings;
+                let refitted = match curvature {
+                    ColdCurvature::Interpolated => orbit.rungs - 1,
+                    _ => 0,
+                };
+                let paths = 2 * orbit.rungs
+                    + orbit.rejected
+                    + orbit.newton_steps
+                    + orbit.doublings
+                    + refitted;
                 assert_eq!(well.asked, paths, "{curvature:?} at {kelvin} K");
                 assert_eq!(well.seen.len(), paths, "{curvature:?} at {kelvin} K");
                 doublings += orbit.doublings;

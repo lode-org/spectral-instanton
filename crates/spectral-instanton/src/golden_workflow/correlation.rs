@@ -334,12 +334,15 @@ impl Correlation {
     /// `t`, and the determinant keeps its value.
     pub fn log_leading(&self, s: f64) -> Option<f64> {
         // A complex step has no rounding error, and a difference of two of them a small one.
-        let [tiny, step] = [1e-9, 1e-5].map(|part| part * self.beta);
+        // Close to a singularity the slope changes within a ten-thousandth of `beta`, so the
+        // error of the difference is taken out to the next order.
+        let [tiny, step] = [1e-9, 1e-6].map(|part| part * self.beta);
         let slope = |s: f64| {
             let log = self.log(s, tiny);
             (log.analytic - log.zero_point).im / tiny
         };
-        let curvature = (slope(s + step) - slope(s - step)) / (2.0 * step);
+        let [near, far] = [step, 2.0 * step].map(|h| (slope(s + h) - slope(s - h)) / (2.0 * h));
+        let curvature = (4.0 * near - far) / 3.0;
         (curvature > 0.0)
             .then(|| self.log(s, 0.0).log_modulus() + 0.5 * ln_certified(2.0 * PI / curvature))
     }

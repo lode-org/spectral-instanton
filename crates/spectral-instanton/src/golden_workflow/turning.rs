@@ -501,7 +501,7 @@ mod tests {
         let masses = masses(&[14.0, 1.0, 2.0, 1.0]);
         let frame = Frame::new(&BENT, &masses, 6).unwrap();
         let (gradient, hessian) = form(12);
-        let mut surface = Turning {
+        let surface = Turning {
             frame: &frame,
             energy: 0.2,
             gradient: &gradient,
@@ -601,7 +601,7 @@ mod tests {
         let (x, gradient, hessian) = around_the_line(axis);
         let masses = masses(&[16.0, 12.0, 1.0]);
         let frame = Frame::new(&x, &masses, 5).unwrap();
-        let mut surface = Turning {
+        let surface = Turning {
             frame: &frame,
             energy: 0.0,
             gradient: &gradient,

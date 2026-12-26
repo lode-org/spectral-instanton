@@ -31,8 +31,8 @@
 use std::f64::consts::E;
 
 use rgsafemath_core::{
-    StorageOrder, blue_norm2, exact_dot_f64, exp_certified, gamma, hypot_certified,
-    proves_positive_definite, sinpi_certified, unit_roundoff,
+    StorageOrder, blue_norm2, exp_certified, gamma, hypot_certified, proves_positive_definite,
+    repro_dot, sinpi_certified, unit_roundoff,
 };
 
 use super::PI;
@@ -79,7 +79,7 @@ impl Parity<'_> {
                 right.extend_from_slice(&x[near]);
                 left.extend([self.coupling, -energy]);
                 right.extend([x[self.size - 1 - i], x[i]]);
-                exact_dot_f64(&left, &right)
+                repro_dot(&left, &right)
             })
             .collect()
     }
@@ -109,14 +109,14 @@ impl Parity<'_> {
         let mut residuals = Vec::with_capacity(kept * n);
         for k in 0..kept {
             let rayleigh = |x: &[f64], energy: f64| {
-                energy + exact_dot_f64(x, &self.residual(x, energy)) / exact_dot_f64(x, x)
+                energy + repro_dot(x, &self.residual(x, energy)) / repro_dot(x, x)
             };
             let energy = rayleigh(&all[k], energies[k]);
             let residual = self.residual(&all[k], energy);
             let mut change = vec![0.0; n];
             for (j, other) in all.iter().enumerate() {
                 let share = if j == k {
-                    0.5 * (1.0 - exact_dot_f64(other, other))
+                    0.5 * (1.0 - repro_dot(other, other))
                 } else {
                     dot(other, &residual) / (energy - energies[j])
                 };
@@ -206,9 +206,9 @@ impl States {
                     let (mut left, mut right) = (x.clone(), x.clone());
                     left.push(-1.0);
                     right.push(1.0);
-                    exact_dot_f64(&left, &right)
+                    repro_dot(&left, &right)
                 } else {
-                    std::f64::consts::SQRT_2 * exact_dot_f64(x, y)
+                    std::f64::consts::SQRT_2 * repro_dot(x, y)
                 };
                 overlaps.push(overlap);
                 commutator.push(overlap * (self.energies[j] - self.energies[k]));
@@ -294,7 +294,7 @@ impl FluxStates {
         let mut change = Vec::with_capacity(even.vectors.len() * odd.vectors.len());
         for x in &even.vectors {
             let flux: Vec<f64> = x.iter().zip(product).map(|(v, p)| v * (p - 0.5)).collect();
-            change.extend(odd.vectors.iter().map(|y| exact_dot_f64(&flux, y)));
+            change.extend(odd.vectors.iter().map(|y| repro_dot(&flux, y)));
         }
         Ok(Self {
             even,

@@ -6,7 +6,7 @@
 //! energies in units of `hbar omega`, so `W = 2 (V - E)`.
 
 use rgsafemath_core::{
-    exact_sum_f64, exp_certified, expm1_certified, hypot_certified, sin_certified, tan_certified,
+    exp_certified, expm1_certified, hypot_certified, repro_sum, sin_certified, tan_certified,
     tanh_certified,
 };
 
@@ -347,7 +347,7 @@ pub fn exact_two_channel_scattering_rate(
             }
         }
     }
-    let integral = exact_sum_f64(&terms);
+    let integral = repro_sum(&terms);
     let tail = 2.0 * exp_certified(-beta * opts.u_max * opts.u_max) / beta;
     if !(tail <= LARGEST_TAIL * integral) {
         return Err(SiError::value(format!(

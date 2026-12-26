@@ -73,7 +73,7 @@ use std::f64::consts::PI;
 
 use ndarray::{s, Array2, ArrayView2};
 use rgsafemath_core::{
-    Neumaier, blue_norm2, exact_sum_f64, exp_certified, gamma, ln1p_certified, ln_certified,
+    Neumaier, blue_norm2, exp_certified, gamma, ln1p_certified, ln_certified, repro_sum,
     unit_roundoff,
 };
 
@@ -272,11 +272,11 @@ pub(crate) fn resolve_above(
     }
     Ok(Resolved {
         negative,
-        log_abs: exact_sum_f64(&logs),
+        log_abs: repro_sum(&logs),
         factor: Factor::Indefinite {
             block: a.clone(),
             gap,
-            inverse_trace: exact_sum_f64(&inverses),
+            inverse_trace: repro_sum(&inverses),
         },
     })
 }
@@ -742,8 +742,8 @@ impl Chain {
     pub fn log_abs_det_delta(&self, last: usize) -> (f64, f64) {
         let terms = self.log_factors(last);
         let rounding = linalg::EPS * terms.iter().map(|term| term.abs()).sum::<f64>();
-        let error = exact_sum_f64(&self.log_errors[..=last]);
-        (exact_sum_f64(&terms), error + rounding)
+        let error = repro_sum(&self.log_errors[..=last]);
+        (repro_sum(&terms), error + rounding)
     }
 
     /// The panel's part of `V_Dᵀ Δ V_N` after link `last`.

@@ -6,7 +6,7 @@
 //! determinant and its rigid motions.
 
 use ndarray::{s, Array2};
-use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified, ndarray_ext::gemm_dot2_nd};
+use rgsafemath_core::{exp_certified, ln_certified, ndarray_ext::gemm_dot2_nd, repro_sum};
 
 use super::dense::{from_row_major, log_abs_inertia, mass_weighted, row_major, symmetrize};
 use super::mesh::{
@@ -188,7 +188,7 @@ impl<R: Pes, P: Pes> RingAction<'_, R, P> {
                 "the ring polymer with {reactant} and {product} beads has {negative} negative fluctuations and a stable one has {expected}"
             )));
         }
-        Ok(0.5 * exact_sum_f64(&terms))
+        Ok(0.5 * repro_sum(&terms))
     }
 }
 
@@ -236,9 +236,9 @@ impl<R: Pes, P: Pes> DiscreteAction for RingAction<'_, R, P> {
             tau_terms.push(rate * (potential - kinetic) / step);
             tau_magnitude += (rate / step).abs() * (potential.abs() + kinetic.abs());
         }
-        gradient[n] = exact_sum_f64(&tau_terms);
+        gradient[n] = repro_sum(&tau_terms);
         ActionGradient {
-            action: exact_sum_f64(&action),
+            action: repro_sum(&action),
             gradient,
             tau_magnitude,
         }

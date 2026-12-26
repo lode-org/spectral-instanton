@@ -15,7 +15,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, hypot_certified, ln_certified};
+use rgsafemath_core::{exp_certified, hypot_certified, ln_certified, repro_sum};
 
 use crate::diabatic_states::Polynomial;
 use crate::error::SiError;
@@ -278,14 +278,14 @@ impl BoundToFree<'_> {
                 .iter()
                 .zip(functions.iter().skip(level).step_by(n))
                 .map(|(wave, function)| wave * function);
-            let overlap = exact_sum_f64(&parts.collect::<Vec<_>>());
+            let overlap = repro_sum(&parts.collect::<Vec<_>>());
             let squares: Vec<f64> = coupled.iter().map(|value| value * value).collect();
-            let noise = ROUNDING * exact_sum_f64(&squares).sqrt();
+            let noise = ROUNDING * repro_sum(&squares).sqrt();
             flux.push(weight * overlap * overlap);
             rounding.push(weight * noise * (2.0 * overlap.abs() + noise));
         }
         let [flux, rounding, partition] =
-            [flux, rounding, partition].map(|parts| exact_sum_f64(&parts));
+            [flux, rounding, partition].map(|parts| repro_sum(&parts));
         if !(flux > 0.0 && partition > 0.0) {
             return Err(SiError::runtime("the exact rate is zero to rounding"));
         }

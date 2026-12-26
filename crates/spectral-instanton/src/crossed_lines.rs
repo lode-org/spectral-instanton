@@ -13,9 +13,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{
-    cbrt_certified, cos_certified, exact_sum_f64, exp_certified, gamma, ln_certified,
-};
+use rgsafemath_core::{cbrt_certified, cos_certified, exp_certified, gamma, ln_certified, repro_sum};
 
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
@@ -69,7 +67,7 @@ fn airy(z: f64) -> Result<ScaledAiry, SiError> {
             terms.push(size * cos_certified(phase(s)));
             bounds.push(size * (1.0 + DECAYED_EXPONENT + phase(s).abs()));
         }
-        (exact_sum_f64(&terms), gamma(8) * exact_sum_f64(&bounds))
+        (repro_sum(&terms), gamma(8) * repro_sum(&bounds))
     };
     let mut steps = 32;
     let (mut value, _) = integral(steps);
@@ -190,7 +188,7 @@ impl CrossedLines {
         ];
         let size: f64 = terms.iter().map(|term| term.abs()).sum();
         Ok(ExactLog {
-            log: exact_sum_f64(&terms),
+            log: repro_sum(&terms),
             error: error + gamma(16) * size,
         })
     }
@@ -199,6 +197,7 @@ impl CrossedLines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgsafemath_core::exact_sum_f64;
     use crate::nonadiabatic_lobatto::{lobatto_golden_rule_rate, LobattoGoldenOptions, ReactantCheck};
 
     /// DLMF 9.2 at zero, and `mpmath.airyai` in 30 digits.

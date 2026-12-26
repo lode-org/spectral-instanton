@@ -497,16 +497,11 @@ pub fn lobatto_generalized_na_rate(
             finer.rate_change(&surface)
         };
         let missing = [&finer, &surface].into_iter().find(|s| s.is_unresolved());
-        // The paths with an unknown rate are few on the first of the two meshes and not on
-        // the second, so the position was chosen on a mesh that does not resolve them.
-        let misplaced = position_error.is_none()
-            && surface.hopping_share(Contribution::is_unknown) <= LARGEST_GAP
-            && finer.hopping_share(Contribution::is_unknown) > LARGEST_GAP;
-        let finest = 4 * elements > MOST_ELEMENTS;
-        if change <= LARGEST_MESH_ERROR && missing.is_none() && (finest || !misplaced) {
+        if change <= LARGEST_MESH_ERROR && missing.is_none() {
             let checks = checks(Some(change));
             return report(&halved, &rules, finer, evaluations, checks);
         }
+        let finest = 4 * elements > MOST_ELEMENTS;
         if let Some(surface) = missing.filter(|s| finest || s.needs_steps()) {
             return Err(unresolved(surface.clone()));
         }

@@ -183,7 +183,7 @@ It tries six positions from 0.5 to 1.75 times half the distance between the mini
 - The rate is the same within 1 % at 1.25, 1.5 and 2 times the distance, because the exact rate does not depend on $x_\alpha$. Two neighbouring positions do not suffice: the rate has a flat maximum near the crossing, where it is 10 % too high for a bias of 22.4 at $x_0 = 4$.
 - The paths with an unknown rate are at most 1 % of $c(0)$, or their $c(0)$ changes by a factor of 10 or more over the same distance. A part of the rate from them would show.
 
-Every branch needs a value at these positions, because one without a value would be in none of the sums. At low temperature a path inside the product well lies up to a thousand $\hbar$ below the start of the search, and each step gains about 13 of them. The searches need up to 200 Newton steps for $\beta$ up to 100. The limit is 500 steps, and the row is refused as =Unresolved= when a search does not end.
+Every branch needs a value at these positions, because one without a value would be in none of the sums. At low temperature a path inside the product well lies up to a thousand $\hbar$ below the start of the search, and each step gains about 13 of them. The searches need up to 220 Newton steps for $\beta$ up to 100. The limit is 500 steps, and the row is refused as =Unresolved= when a search does not end.
 
 Two kinds of paths have no rate but a value. They count as paths with an unknown rate, and only their $c(0)$ matters above.
 

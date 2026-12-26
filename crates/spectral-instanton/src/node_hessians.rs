@@ -11,10 +11,17 @@
 //!
 //! Nothing is interpolated: each answer is the surface's own Hessian at that
 //! geometry, up to the rounding of the sum.
+//!
+//! The noise of a stored Hessian is the same wherever it is read. Grids that
+//! share it agree with each other and not with the exact surface, so their
+//! gaps do not show it. The course of the Hessians along the orbit does, which
+//! is smooth without noise ([`noise_along`]). [`Pes::independent_product`]
+//! answers from the same Hessians with other noise of that size, and the
+//! determinant prices what this changes.
 
 use rgsafemath_core::dot2;
 
-use crate::carried::{invariant_hessian, rigid_columns, NodalCurvature};
+use crate::carried::{invariant_hessian, rigid_basis, rigid_columns, NodalCurvature};
 use crate::error::SiError;
 use crate::pes::{
     dense_hessian, whole_hessian, BernsteinOrbit, DirectionalProduct, Pes, PesDeriv, Phase,
@@ -107,33 +114,93 @@ impl Known {
     }
 }
 
-/// A surface whose products are its independent ones.
-struct Independent<'p, P>(&'p mut P);
+/// Below this part of the largest entry, what a Hessian keeps of its products
+/// is their rounding.
+const EXACT: f64 = 64.0 * f64::EPSILON;
 
-impl<P: Pes> Pes for Independent<'_, P> {
-    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
-        self.0.evaluate(xs, n_geom, n_dof, deriv)
-    }
+/// Highest order of the differences in [`noise_along`].
+const DIFFERENCES: usize = 16;
 
-    fn try_evaluate(
-        &mut self,
-        xs: &[f64],
-        n_geom: usize,
-        n_dof: usize,
-        deriv: u8,
-    ) -> Result<PesDeriv, SiError> {
-        self.0.try_evaluate(xs, n_geom, n_dof, deriv)
+/// Size `σ` of the noise in `course`, Hessians in `d` coordinates at equal steps
+/// of time from a turning point of the orbit. `None` where they are exact.
+///
+/// The orbit runs back as it came, so the course goes on to the other side of
+/// the turning point as its mirror image. The differences of order `k` of a
+/// smooth course fall with `k`. Those of independent noise have `C(2k, k)` times
+/// its variance, so every order gives an estimate and the smallest one has the
+/// least of the smooth course in it (Moré and Wild, SIAM J. Sci. Comput. 33,
+/// 1292 (2011)). Symmetric noise shows here too, and an engine may have made its
+/// Hessians symmetric.
+///
+/// `σ` is the noise of one component of a product along a unit vector. The
+/// Hessian is the symmetric part of `products` of them along orthonormal
+/// directions, and the sum of its squares then has `σ² products (d + 1)/2`.
+fn noise_along(course: &[&[f64]], d: usize, products: usize) -> Option<f64> {
+    let largest = (course.iter().copied().flatten()).fold(0.0_f64, |most, h| most.max(h.abs()));
+    let mirrored = course.iter().skip(1).rev().chain(course);
+    let mut rows: Vec<Vec<f64>> = mirrored.map(|h| h.to_vec()).collect();
+    let mut least = f64::INFINITY;
+    let mut binomial = 1.0;
+    for order in 1..=DIFFERENCES.min(course.len().saturating_sub(1)) {
+        for at in 1..rows.len() {
+            let (before, after) = rows.split_at_mut(at);
+            for (low, high) in before[at - 1].iter_mut().zip(&after[0]) {
+                *low = high - *low;
+            }
+        }
+        rows.pop();
+        binomial *= (4 * order - 2) as f64 / order as f64;
+        let squares: f64 = rows.iter().flatten().map(|value| value * value).sum();
+        least = least.min(squares / (rows.len() as f64 * binomial));
     }
+    let size = (least / (0.5 * (products * (d + 1)) as f64)).sqrt();
+    (size.is_finite() && size > EXACT * largest).then_some(size)
+}
 
-    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-        self.0
-            .independent_product(x, v)?
-            .ok_or_else(|| SiError::runtime("the surface returned no independent Hessian product"))
-    }
+/// The known Hessians with other noise, as far as they were asked for.
+#[derive(Default)]
+struct Redrawn {
+    draw: u64,
+    hessians: Vec<Option<Vec<f64>>>,
+}
 
-    fn has_directional_second_derivative(&self) -> bool {
-        false
+/// `size` with a sign that `state` gives.
+fn random_sign(state: &mut u64, size: f64) -> f64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut bits = *state;
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    if (bits ^ (bits >> 31)) & 1 == 0 {
+        size
+    } else {
+        -size
     }
+}
+
+/// `hessian` at `x` plus noise as a measurement with products of noise `size`
+/// leaves it. A `molecule` has none along its rigid motions.
+fn with_noise(
+    hessian: &[f64],
+    x: &[f64],
+    molecule: bool,
+    size: f64,
+    mut state: u64,
+) -> Result<Vec<f64>, SiError> {
+    let d = x.len();
+    let mut noise: Vec<f64> = (0..d * d).map(|_| random_sign(&mut state, size)).collect();
+    if molecule {
+        for q in rigid_basis(x, &vec![0.0; d])? {
+            for row in noise.chunks_exact_mut(d) {
+                let along = dot2(row, &q.0);
+                for (value, q) in row.iter_mut().zip(&q.0) {
+                    *value -= along * q;
+                }
+            }
+        }
+    }
+    Ok((0..d * d)
+        .map(|ab| hessian[ab] + 0.5 * (noise[ab] + noise[(ab % d) * d + ab / d]))
+        .collect())
 }
 
 pub(crate) struct NodeHessians<'p, P> {
@@ -142,9 +209,13 @@ pub(crate) struct NodeHessians<'p, P> {
     active: bool,
     generation: u64,
     known: Known,
-    /// Hessians from [`Pes::independent_product`]. A determinant that is made
-    /// from them differs from the first one as two runs with other noise do.
-    independent: Known,
+    /// Indices of the Hessians along the longest leg of a grid.
+    course: Vec<usize>,
+    /// Whether the surface makes whole Hessians.
+    whole: bool,
+    /// Noise of the products along `course`.
+    noise: Option<f64>,
+    redrawn: Redrawn,
     /// Gradients that the measurements took.
     pub(crate) gradients: u64,
     /// Products that the surface answered.
@@ -160,7 +231,10 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
             molecule,
             active,
             known: Known::default(),
-            independent: Known::default(),
+            course: Vec::new(),
+            whole: false,
+            noise: None,
+            redrawn: Redrawn::default(),
             gradients: 0,
             products: 0,
         }
@@ -168,9 +242,13 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
 
     /// Whether the products of `surface` are worth keeping. A surface that
     /// answers them without a call has nothing to save, and one with linear
-    /// products has a store in the determinant itself.
+    /// products has a store in the determinant itself. The nodes of the orbit
+    /// are measured for the search, so their Hessians have to hold for the
+    /// determinant too.
     pub(crate) fn pays(surface: &P) -> bool {
-        !surface.linear_product() && !surface.curvature_without_surface_calls()
+        !surface.linear_product()
+            && !surface.curvature_without_surface_calls()
+            && !surface.curvature_depends_on_phase()
     }
 
     /// Whether [`invariant_hessian`] is meant for a system on `surface`. That it
@@ -199,7 +277,9 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
         let generation = self.surface.generation();
         if generation != self.generation {
             self.known = Known::default();
-            self.independent = Known::default();
+            self.course = Vec::new();
+            self.noise = None;
+            self.redrawn = Redrawn::default();
             self.generation = generation;
         }
     }
@@ -213,6 +293,7 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
             let Some(hessian) = whole_hessian(&mut *self.surface, x)? else {
                 break;
             };
+            self.whole = true;
             self.known.places.extend(left.next());
             self.known.hessians.push(hessian);
         }
@@ -242,19 +323,39 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
         Ok(())
     }
 
-    /// The Hessian at `x` from independent products.
-    fn measure_again(&mut self, x: &[f64]) -> Result<Vec<f64>, SiError> {
-        let mut surface = Independent(&mut *self.surface);
-        if !self.molecule {
-            self.products += x.len() as u64;
-            return dense_hessian(&mut surface, x);
+    /// Whether the noise leaves the rigid motions out.
+    fn rigid_motions_are_exact(&self) -> bool {
+        self.molecule && !self.whole
+    }
+
+    fn measure_noise(&mut self) -> Result<(), SiError> {
+        let hessians: Vec<&[f64]> = (self.course.iter())
+            .map(|index| self.known.hessians[*index].as_slice())
+            .collect();
+        let Some(place) = self.course.first().map(|index| &self.known.places[*index]) else {
+            return Ok(());
+        };
+        let d = place.len();
+        let known = if self.rigid_motions_are_exact() {
+            rigid_basis(place, &vec![0.0; d])?.len()
+        } else {
+            0
+        };
+        self.noise = noise_along(&hessians, d, d - known);
+        Ok(())
+    }
+
+    /// Index of the Hessian at `x`, which is measured where it is not known.
+    fn index_of(&mut self, x: &[f64], v: &[f64]) -> Result<usize, SiError> {
+        if v.len() != x.len() {
+            return Err(SiError::value("directional product length"));
         }
-        self.gradients += 1;
-        let gradient = surface
-            .try_evaluate(x, 1, x.len(), 1)?
-            .gradient
-            .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
-        invariant_hessian(&mut surface, x, &gradient, &mut self.products)
+        self.forget_an_older_surface();
+        if let Some(index) = self.known.find(x) {
+            return Ok(index);
+        }
+        self.measure(vec![x.to_vec()])?;
+        Ok(self.known.places.len() - 1)
     }
 }
 
@@ -278,17 +379,7 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
             self.products += 1;
             return self.surface.product(x, v);
         }
-        if v.len() != x.len() {
-            return Err(SiError::value("directional product length"));
-        }
-        self.forget_an_older_surface();
-        let index = match self.known.find(x) {
-            Some(index) => index,
-            None => {
-                self.measure(vec![x.to_vec()])?;
-                self.known.places.len() - 1
-            }
-        };
+        let index = self.index_of(x, v)?;
         Ok(self.known.times(index, v))
     }
 
@@ -297,46 +388,65 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
             self.products += 1;
             return self.surface.independent_product(x, v);
         }
-        if v.len() != x.len() {
-            return Err(SiError::value("directional product length"));
+        let index = self.index_of(x, v)?;
+        let Some(size) = self.noise else {
+            return Ok(None);
+        };
+        self.known.last = index;
+        let exact = self.rigid_motions_are_exact();
+        let redrawn = &mut self.redrawn;
+        if redrawn.hessians.len() <= index {
+            redrawn.hessians.resize(index + 1, None);
         }
-        self.forget_an_older_surface();
-        let index = match self.independent.find(x) {
-            Some(index) => index,
-            None => {
-                if self.independent.places.is_empty() {
-                    // Most surfaces have no second way, and saying so costs them nothing.
-                    if self.surface.independent_product(x, v)?.is_none() {
-                        return Ok(None);
-                    }
-                    self.products += 1;
-                }
-                let hessian = self.measure_again(x)?;
-                self.independent.push(x.to_vec(), hessian);
-                self.independent.places.len() - 1
+        let hessian = match &mut redrawn.hessians[index] {
+            Some(hessian) => hessian,
+            unknown => {
+                let state = (redrawn.draw << 32) ^ index as u64;
+                let (place, known) = (&self.known.places[index], &self.known.hessians[index]);
+                unknown.insert(with_noise(known, place, exact, size, state)?)
             }
         };
-        Ok(Some(self.independent.times(index, v)))
+        let rows = hessian.chunks_exact(v.len());
+        Ok(Some(rows.map(|row| dot2(row, v)).collect()))
+    }
+
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        let noisy = self.active && self.noise.is_some();
+        if noisy {
+            self.redrawn = Redrawn {
+                draw,
+                hessians: Vec::new(),
+            };
+        }
+        noisy
     }
 
     fn expect_hessians(
         &mut self,
         points: &mut dyn Iterator<Item = Result<Vec<f64>, SiError>>,
+        leg: usize,
     ) -> Result<(), SiError> {
         if !self.active {
             return Ok(());
         }
         self.forget_an_older_surface();
+        let points: Vec<Vec<f64>> = points.collect::<Result<_, _>>()?;
         let mut unknown: Vec<Vec<f64>> = Vec::new();
-        for x in points {
-            let x = x?;
-            let apart = rounding_of(&x);
-            let met = unknown.iter().any(|y| same_place(y, &x, apart));
-            if !met && self.known.find(&x).is_none() {
-                unknown.push(x);
+        for x in &points {
+            let apart = rounding_of(x);
+            let met = unknown.iter().any(|y| same_place(y, x, apart));
+            if !met && self.known.find(x).is_none() {
+                unknown.push(x.clone());
             }
         }
-        self.measure(unknown)
+        self.measure(unknown)?;
+        if leg > self.course.len() {
+            self.course = (points.iter().take(leg))
+                .filter_map(|x| self.known.find(x))
+                .collect();
+            self.measure_noise()?;
+        }
+        Ok(())
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -355,6 +465,10 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.surface.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {
@@ -502,54 +616,121 @@ mod tests {
         assert_eq!((tally.products, tally.gradients), (6, 2));
     }
 
-    /// The noise of a determinant is what the second set of products changes, so
-    /// the second set is stored like the first one and never mixed with it.
+    /// The coupled well with noise in each product, the same one for a repeated
+    /// question. The last field makes it that of one symmetric matrix for each
+    /// geometry, with the squares that the Hessian has from separate products.
+    struct Rough(CoupledWell, f64, bool);
+
+    impl Pes for Rough {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            self.0.evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let mut product = self.0.product(x, v)?;
+            let key: Vec<f64> = if self.2 {
+                x.to_vec()
+            } else {
+                x.iter().chain(v).copied().collect()
+            };
+            let mut state = key.iter().fold(1_u64, |state, value| {
+                (state.rotate_left(7) ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            });
+            let mut noise = [0.0; 3].map(|_| random_sign(&mut state, self.1));
+            if self.2 {
+                noise[2] *= std::f64::consts::FRAC_1_SQRT_2;
+                product[0] += noise[0] * v[0] + noise[2] * v[1];
+                product[1] += noise[2] * v[0] + noise[1] * v[1];
+            } else {
+                product[0] += noise[0];
+                product[1] += noise[1];
+            }
+            Ok(product)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// Places at equal times from the turning point of an oscillation.
+    fn swing(i: usize) -> [f64; 2] {
+        let phase = 0.05 * i as f64;
+        [phase.cos(), 0.2 * (2.0 * phase).cos()]
+    }
+
+    fn expect_swing<P: Pes>(nodes: &mut NodeHessians<'_, P>) {
+        let mut points = (0..60).map(|i| Ok(swing(i).to_vec()));
+        nodes.expect_hessians(&mut points, 60).expect("Hessians");
+    }
+
     #[test]
-    fn independent_products_come_from_hessians_of_their_own() {
-        struct Twice(Springs, bool);
-        impl Pes for Twice {
-            fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
-                self.0.evaluate(xs, n, d, deriv)
-            }
-            fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-                self.0.product(x, v)
-            }
-            fn independent_product(
-                &mut self,
-                x: &[f64],
-                v: &[f64],
-            ) -> Result<Option<Vec<f64>>, SiError> {
-                let product = self.0.product(x, v)?;
-                let other = product.iter().map(|value| 1.5 * value).collect();
-                Ok(self.1.then_some(other))
-            }
+    fn noise_shows_along_the_path_and_is_drawn_again_without_a_call() {
+        let v = [0.4, -0.7];
+        // Symmetric Hessians come from an engine that made them so.
+        for symmetric in [false, true] {
+            let mut well = Rough(CoupledWell::new(1.0), 1e-6, symmetric);
+            let mut nodes = NodeHessians::new(&mut well, false, true);
+            expect_swing(&mut nodes);
+            let size = nodes.noise.expect("noise");
+            assert!((size / 1e-6 - 1.0).abs() < 0.3, "{symmetric}: {size:.3e}");
+            let asked = nodes.products;
+            let measured: Vec<Vec<f64>> = (0..60)
+                .map(|i| nodes.product(&swing(i), &v).expect("product"))
+                .collect();
+
+            let mut draw = |draw: u64| -> Vec<Vec<f64>> {
+                assert!(nodes.redraw_noise(draw));
+                (0..60)
+                    .map(|i| nodes.independent_product(&swing(i), &v))
+                    .map(|product| product.expect("no error").expect("a second way"))
+                    .collect()
+            };
+            let (first, other, again) = (draw(1), draw(2), draw(1));
+            assert_eq!(first, again);
+            assert_ne!(first, other);
+            // A draw changes as much as the noise of the measurement did.
+            let distance = |a: &[Vec<f64>], b: &[Vec<f64>]| -> f64 {
+                let squares = a.iter().flatten().zip(b.iter().flatten());
+                squares.map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt()
+            };
+            let mut smooth = CoupledWell::new(1.0);
+            let exact: Vec<Vec<f64>> = (0..60)
+                .map(|i| smooth.product(&swing(i), &v).expect("product"))
+                .collect();
+            let ratio = distance(&first, &measured) / distance(&measured, &exact);
+            assert!((ratio - 1.0).abs() < 0.4, "{symmetric}: {ratio}");
+            assert_eq!(nodes.products, asked);
+            let read = nodes.product(&swing(3), &v).expect("product");
+            assert_eq!(read, measured[3]);
         }
-        // A stretch of the first bond has no part of a rigid motion at rest.
-        let rest = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.2, 0.0, 0.0];
-        let v = [0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0];
-        let springs = || Springs {
-            generation: 0,
-            stiffness: 0.3,
-        };
-        for molecule in [true, false] {
-            let mut surface = Twice(springs(), true);
-            let mut nodes = NodeHessians::new(&mut surface, molecule, true);
-            let first = nodes.product(&rest, &v).expect("product");
-            let once = (nodes.products, nodes.gradients);
-            for _ in 0..2 {
-                let other = nodes.independent_product(&rest, &v).expect("product");
-                assert_ne!(other.expect("a second way"), first);
-                // One product more asks whether the surface has a second way.
-                let twice = (2 * once.0 + 1, 2 * once.1);
-                assert_eq!((nodes.products, nodes.gradients), twice);
-                assert_eq!(nodes.product(&rest, &v).expect("product"), first);
-            }
+    }
+
+    #[test]
+    fn exact_products_have_no_noise_to_draw() {
+        let mut well = CoupledWell::new(1.0);
+        let mut nodes = NodeHessians::new(&mut well, false, true);
+        expect_swing(&mut nodes);
+        for i in 0..60 {
+            let other = nodes.independent_product(&swing(i), &[1.0, 0.0]);
+            assert_eq!(other.expect("no error"), None);
         }
-        let mut surface = Twice(springs(), false);
-        let mut nodes = NodeHessians::new(&mut surface, true, true);
-        let other = nodes.independent_product(&rest, &v).expect("no error");
-        assert_eq!(other, None);
-        assert_eq!((nodes.products, nodes.gradients), (0, 0));
+        assert!(!nodes.redraw_noise(1));
+        assert_eq!(nodes.products, 120);
+    }
+
+    /// The gradient says what the Hessian does to a rigid motion, so the noise
+    /// of the other products leaves that alone.
+    #[test]
+    fn drawn_noise_leaves_the_rigid_motions_of_a_molecule_out() {
+        let noise = with_noise(&[0.0; 81], &BENT, true, 1.0, 7).expect("noise");
+        assert!(noise.iter().any(|value| value.abs() > 0.1));
+        for (motion, _) in rigid_basis(&BENT, &[0.0; 9]).expect("rigid motions") {
+            let left: f64 = (0..9)
+                .map(|a| dot2(&noise[9 * a..9 * a + 9], &motion) * motion[a])
+                .sum();
+            assert!(left.abs() < 1e-14, "{left:e}");
+        }
     }
 
     /// With noisy forces the search may keep a node at the position of an older
@@ -567,6 +748,9 @@ mod tests {
             }
             fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
                 self.0.product(x, v)
+            }
+            fn has_directional_second_derivative(&self) -> bool {
+                false
             }
         }
         let masses = coupled_masses();
@@ -662,7 +846,7 @@ mod tests {
         // The third and the last one are known by then.
         let points = [moved(0.0), moved(0.1), moved(0.0), moved(0.2), moved(0.1)];
         nodes
-            .expect_hessians(&mut points.iter().cloned().map(Ok))
+            .expect_hessians(&mut points.iter().cloned().map(Ok), points.len())
             .expect("Hessians");
         assert_eq!((nodes.products, nodes.gradients), (9, 3));
         for x in &points {

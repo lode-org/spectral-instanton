@@ -483,6 +483,10 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         self.surface.curvature_without_surface_calls()
     }
 
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.surface.curvature_depends_on_phase()
+    }
+
     fn values_without_surface_calls(&self) -> bool {
         self.surface.values_without_surface_calls()
     }

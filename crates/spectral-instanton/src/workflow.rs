@@ -5957,8 +5957,8 @@ mod tests {
     /// the row does not count as inside the target.
     #[test]
     fn noise_that_puts_the_bar_above_the_target_is_named_in_the_row() {
-        /// Hartree/bohr^2. Its bars are 3.6e-3 and 6.6e-3 with these targets.
-        const NOISE: f64 = 1.5e-6;
+        /// Hartree/bohr^2. Its bars are 2.6e-3 and 2.4e-3 with these targets.
+        const NOISE: f64 = 2.0e-5;
         let masses = crate::coupled_masses();
         let x_ts = [0.0, 0.0];
         let e_ts = crate::CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];

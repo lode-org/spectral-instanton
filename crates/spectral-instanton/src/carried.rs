@@ -517,20 +517,11 @@ pub(crate) fn rigid_columns(
     Ok(columns)
 }
 
-/// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
-/// `d − 6` directional products (`d − 5` for a collinear `x`).
-///
-/// Invariance gives `H t = 0` for every translation `t`, and differentiating
-/// `∇V(x)ᵀ L x = 0` gives `H L(x − c) = L ∇V(x)` for every rotation
-/// generator `L` and centre `c`. Only the orthogonal complement of those
-/// columns is asked of the surface. The rigid columns inherit the computed
-/// gradient's error, which the surface does not report.
-pub(crate) fn invariant_hessian<P: Pes>(
-    pes: &mut P,
+/// The rigid motions of [`rigid_columns`], orthonormal, each beside its image.
+pub(crate) fn rigid_basis(
     x: &[f64],
     gradient: &[f64],
-    products: &mut u64,
-) -> Result<Vec<f64>, SiError> {
+) -> Result<Vec<(Vec<f64>, Vec<f64>)>, SiError> {
     let d = x.len();
     let columns = rigid_columns(x, gradient)?;
     // A rotation inside the span of the others (a collinear geometry) adds
@@ -556,6 +547,25 @@ pub(crate) fn invariant_hessian<P: Pes>(
             basis.push((v, image));
         }
     }
+    Ok(basis)
+}
+
+/// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
+/// `d − 6` directional products (`d − 5` for a collinear `x`).
+///
+/// Invariance gives `H t = 0` for every translation `t`, and differentiating
+/// `∇V(x)ᵀ L x = 0` gives `H L(x − c) = L ∇V(x)` for every rotation
+/// generator `L` and centre `c`. Only the orthogonal complement of those
+/// columns is asked of the surface. The rigid columns inherit the computed
+/// gradient's error, which the surface does not report.
+pub(crate) fn invariant_hessian<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    gradient: &[f64],
+    products: &mut u64,
+) -> Result<Vec<f64>, SiError> {
+    let d = x.len();
+    let mut basis = rigid_basis(x, gradient)?;
     while basis.len() < d {
         let mut best: Option<(f64, Vec<f64>)> = None;
         for axis in 0..d {

@@ -662,6 +662,10 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         session.on_orbit || session.surface.curvature_without_surface_calls()
     }
 
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.0.borrow().surface.curvature_depends_on_phase()
+    }
+
     fn values_without_surface_calls(&self) -> bool {
         self.0.borrow().surface.values_without_surface_calls()
     }

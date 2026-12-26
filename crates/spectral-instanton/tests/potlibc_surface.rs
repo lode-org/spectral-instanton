@@ -5,7 +5,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-/// The stand-in, with and without `potlibc_get_atom`.
+/// The stand-in for potlibc 0.2.2 and for a later version.
 fn libraries() -> &'static [PathBuf; 2] {
     static BUILT: OnceLock<[PathBuf; 2]> = OnceLock::new();
     BUILT.get_or_init(|| {
@@ -16,7 +16,7 @@ fn libraries() -> &'static [PathBuf; 2] {
         }
         let source =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/potlibc_stand_in.c");
-        [("old", None), ("new", Some("-DWITH_GET_ATOM"))].map(|(name, option)| {
+        [("old", None), ("new", Some("-DLATER_VERSION"))].map(|(name, option)| {
             let library = directory.join(format!("{name}.so"));
             let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
                 .args(["-shared", "-fPIC", "-O1", "-o"])
@@ -35,6 +35,7 @@ fn libraries() -> &'static [PathBuf; 2] {
 struct Case<'a> {
     library: &'a Path,
     surface: &'a str,
+    /// Empty for one atom without `system.geometry`.
     atoms: &'a str,
     keys: &'a str,
     options: &'a str,
@@ -59,6 +60,10 @@ fn scan(case: &Case) -> Output {
     )
     .expect("write geometry");
     let masses = vec!["1.0"; atoms.len()].join(", ");
+    let geometry = match case.atoms {
+        "" => "",
+        _ => "geometry = \"saddle.xyz\"",
+    };
     let config = directory.join("config.toml");
     std::fs::write(
         &config,
@@ -68,7 +73,7 @@ fn scan(case: &Case) -> Output {
                 temperatures = [290.0, 150.0]
                 [system]
                 name = "stand-in"
-                geometry = "saddle.xyz"
+                {geometry}
                 masses_amu = [{masses}]
                 [pes]
                 kind = "potlibc"
@@ -87,9 +92,13 @@ fn scan(case: &Case) -> Output {
 }
 
 fn command(config: &Path) -> Output {
+    run("scan", config)
+}
+
+fn run(command: &str, config: &Path) -> Output {
     let plugins = libraries()[0].parent().expect("directory of the stand-in");
     Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
-        .arg("scan")
+        .arg(command)
         .arg(config)
         .env("POTLIBC_PLUGIN_DIR", plugins)
         .output()
@@ -399,13 +408,140 @@ fn atoms_order_and_charge_must_be_those_of_the_surface() {
         assert!(order.contains("the atoms O H H in this order"), "{order}");
         let atoms = refusal(library, "water", "O H", "");
         assert!(atoms.contains("has other atoms"), "{atoms}");
-        let charge = refusal(library, "water", "O H H", "charge = -1");
-        assert!(charge.contains("of charge 0"), "{charge}");
-        let ion = refusal(library, "h3plusuno", "H H H", "");
-        assert!(ion.contains("of charge 1"), "{ion}");
         let sized = refusal(library, "any-size", "Al Cu", "");
         assert!(sized.contains("for the atoms Al Al"), "{sized}");
     }
+    let [_, new] = libraries();
+    let charge = refusal(new, "water", "O H H", "charge = -1");
+    assert!(charge.contains("of charge 0"), "{charge}");
+    let ion = refusal(new, "h3plusuno", "H H H", "charge = 0");
+    assert!(ion.contains("of charge 1"), "{ion}");
+}
+
+#[test]
+fn the_report_gives_the_charge_or_why_it_is_not_known() {
+    let [old, new] = libraries();
+    let run = |library, surface, keys, options| {
+        let output = scan(&Case {
+            library,
+            surface,
+            atoms: "H",
+            keys,
+            options,
+        });
+        assert_eq!(output.status.code(), Some(0), "{surface} {keys}");
+        String::from_utf8(output.stdout).expect("UTF-8")
+    };
+    let unpublished = "this version of potlibc does not publish the charge of `barrier`";
+    let unknown = "potlibc does not know the charge of `no-charge`: the deposit states none";
+    let unchecked = format!("{unknown}; pes.charge was not checked");
+    for (library, surface, keys, value, note) in [
+        (new, "barrier", "", Some(0), None),
+        (old, "barrier", "", None, Some(unpublished)),
+        (new, "no-charge", "", None, Some(unknown)),
+        (
+            new,
+            "no-charge",
+            "charge = -1",
+            Some(-1),
+            Some(unchecked.as_str()),
+        ),
+    ] {
+        let report: serde_json::Value =
+            serde_json::from_str(&run(library, surface, keys, "")).expect("JSON");
+        let expected = serde_json::json!({ "value": value, "note": note });
+        assert_eq!(report["charge"], expected);
+    }
+    let csv = run(new, "no-charge", "[output]\nformat = \"csv\"", "");
+    let mut lines = csv.lines();
+    assert!(lines
+        .next()
+        .expect("header")
+        .ends_with(",charge,charge_note"));
+    for line in lines {
+        assert!(line.ends_with(&format!(",,{unknown}")), "{line}");
+    }
+}
+
+#[test]
+fn a_published_geometry_is_taken_only_where_it_is_stationary() {
+    let [old, new] = libraries();
+    let run = |atoms| {
+        let output = scan(&Case {
+            library: new,
+            surface: "barrier",
+            atoms,
+            keys: "",
+            options: "",
+        });
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        report
+    };
+    let (published, given) = (run(""), run("H"));
+    assert_eq!(
+        published["geometry"],
+        "potlibc for H: top of the barrier (b.f)"
+    );
+    for row in 0..2 {
+        assert_eq!(published["results"][row]["status"], "ok");
+        assert_eq!(
+            published["results"][row]["ln_kappa"],
+            given["results"][row]["ln_kappa"]
+        );
+    }
+    for (library, surface, reason) in [
+        (
+            new,
+            "stops",
+            "test input (s.f), is not stationary on this surface",
+        ),
+        (new, "no-charge", "potlibc has no geometry for it"),
+        (new, "any-size", "takes any number of atoms"),
+        (old, "barrier", "does not say what its geometries are"),
+    ] {
+        let message = refusal(library, surface, "", "");
+        assert!(message.contains(reason), "{message}");
+        assert!(message.contains("needs system.geometry"), "{message}");
+    }
+}
+
+/// The message of a command without `system.geometry` that is refused.
+fn refusal_without_geometry(command: &str, surface: &str, system: &str, output: &str) -> String {
+    let config = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("potlibc-{command}-{surface}.toml"));
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+                temperatures = [290.0]
+                [system]
+                name = "stand-in"
+                {system}
+                [pes]
+                kind = "potlibc"
+                surface = "{surface}"
+                library = "{}"
+                {output}
+            "#,
+            libraries()[1].display()
+        ),
+    )
+    .expect("write config");
+    let output = run(command, &config);
+    let message = String::from_utf8(output.stderr).expect("UTF-8");
+    assert_eq!(output.status.code(), Some(2), "{message}");
+    message
+}
+
+#[test]
+fn a_published_geometry_gets_the_checks_of_one_from_a_file() {
+    let periodic = "masses_amu = [1.0]\nperiodic = true";
+    let message = refusal_without_geometry("scan", "barrier", periodic, "");
+    assert!(message.contains("repeats along no axis"), "{message}");
+    let isotopes = "masses_amu = [1.0, 2.0]\nmolecule = true";
+    let file = "[output]\norbit_file = \"orbit.con\"";
+    let message = refusal_without_geometry("orbit", "free-pair", isotopes, file);
+    assert!(message.contains("one mass per element symbol"), "{message}");
 }
 
 #[test]

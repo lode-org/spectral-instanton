@@ -1,0 +1,89 @@
+//! The estimate of the whole error against exact rates.
+
+use super::super::*;
+use super::predissociation::{hydride, instanton, DEUTERIUM, HYDROGEN};
+
+/// Cases whose exact rate is only just inside the estimate, with the exact rate and its own
+/// error. The margin is the least in the first one of all with a `next_order` above its limit
+/// in the estimate, 0.045.
+#[test]
+fn the_whole_error_holds_the_exact_rate() {
+    let well = |x0: f64, beta: f64, delta: f64| {
+        let model = ZarotiadisDoubleHarmonic {
+            x0,
+            beta,
+            ..ZarotiadisDoubleHarmonic::paper_default()
+        };
+        lobatto_generalized_na_rate(&model, beta, delta, &GeneralizedLobattoOptions::default())
+    };
+    let biased = |x0: f64, bias: f64, beta: f64, delta: f64| {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0,
+            bias,
+        };
+        lobatto_generalized_na_rate(&model, beta, delta, &GeneralizedLobattoOptions::default())
+    };
+    let bond =
+        |isotope: f64, kelvin: f64, coupling: f64| instanton(&hydride(isotope), kelvin, coupling);
+    for (case, found, exact, exact_error) in [
+        (
+            "SH, 250 K, 10",
+            bond(HYDROGEN, 250.0, 10.0),
+            8.563_890_8e-13,
+            0.0112,
+        ),
+        (
+            "SD, 270 K, 100",
+            bond(DEUTERIUM, 270.0, 100.0),
+            2.527_555_2e-11,
+            0.0078,
+        ),
+        (
+            "wells 4, 12, 0.01",
+            well(4.0, 12.0, 0.01),
+            3.118_260_3e-20,
+            0.0003,
+        ),
+        (
+            "wells 3, 10, 1e-4",
+            well(3.0, 10.0, 1e-4),
+            8.765_514_4e-18,
+            0.0003,
+        ),
+        (
+            "wells 2, 6, 0.1",
+            well(2.0, 6.0, 0.1),
+            1.261_755_5e-6,
+            0.0078,
+        ),
+        (
+            "wells 4, 6, 0.5",
+            well(4.0, 6.0, 0.5),
+            5.513_784_4e-15,
+            0.0010,
+        ),
+        (
+            "wells 4, 8, 2",
+            well(4.0, 8.0, 2.0),
+            6.425_583_3e-14,
+            0.0102,
+        ),
+        (
+            "biased wells 2.8, 6.9, 0.65",
+            biased(2.79972, 3.85981, 6.94585, 0.646308),
+            4.37234e-05,
+            0.0052,
+        ),
+    ] {
+        let found = found.unwrap_or_else(|error| panic!("{case}: {error}"));
+        let distance = (exact / found.rate_zr - 1.0).abs();
+        let error = found.relative_error();
+        assert!(
+            distance <= error + exact_error,
+            "{case}: the exact rate is {distance:.3} from the rate, with an error of {error:.3}"
+        );
+    }
+}

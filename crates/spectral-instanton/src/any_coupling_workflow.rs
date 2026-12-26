@@ -1,7 +1,7 @@
 //! The `any-coupling` command: rates of a one-coordinate model at any coupling.
 //!
 //! Every row has the rate of [`crate::nonadiabatic_generalized`] next to the exact rate of the
-//! same model, or next to its golden rule for the biased model, which has no exact rate here.
+//! same model. For the biased model, whose wells have no end, that is the rate of an open product.
 //! The solver reports how well its equations are solved, and not how far its theory is from
 //! the exact rate, so the report always has a reference.
 
@@ -14,12 +14,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::SiError;
 use crate::nonadiabatic_generalized::{
-    biased_golden_rule_rate_zr, exact_predissociation_rate, exact_two_channel_flux_side_rate,
-    exact_two_channel_scattering_rate, golden_rule_analytic_rate_zr, lobatto_generalized_na_rate,
+    biased_decay_width_rate, biased_golden_rule_rate_zr, exact_predissociation_rate,
+    exact_two_channel_flux_side_rate, exact_two_channel_scattering_rate,
+    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate,
     projected_two_channel_flux_side_rate, BiasedDoubleHarmonic, BoundCurve, ExactFluxSideOptions,
     ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
-    GeneralizedNaRate, GeneralizedNaRefusal, Predissociation, ProjectedFluxSideRate,
-    RepulsiveCurve, ZarotiadisDoubleHarmonic, CLEAR_OF_CROSSOVER, LARGEST_DRIFT,
+    GeneralizedNaRate, GeneralizedNaRefusal, DecayWidthRate, Predissociation,
+    ProjectedFluxSideRate, RepulsiveCurve, ZarotiadisDoubleHarmonic, CLEAR_OF_CROSSOVER,
+    LARGEST_DRIFT, LEAST_ENERGY_RATIO,
 };
 use crate::workflow::{
     optional, provenance, refusal_kind, resolve_path, write_text, OutputConfig, OutputFormat,
@@ -29,8 +31,9 @@ use crate::workflow::{
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabatic surface; \
     close to the crossover temperature the rate is up to 30 % too large, and at low \
-    temperature it is up to 40 % too small, so compare it with the exact rate, or with the \
-    golden rule at weak coupling for a biased model";
+    temperature it is up to 40 % too small; rate_error estimates the whole error and is no \
+    bound, so compare the rate with the exact or the projected rate of the row, and with the \
+    golden rule where a biased model has neither";
 
 /// What the two exact rates of a report are, and which one is the reference of the solver.
 /// They differ in what the product does. An instanton rate has a reactant in thermal
@@ -41,23 +44,23 @@ const CONVENTIONS: &str = "compare an instanton rate, such as rate_zr, with proj
     forth for ever, so at strong coupling and low temperature it depends on the time at which \
     it is read. projected_rate_zr is the rate of an open product, which never returns: both \
     diabatic potentials are constant beyond product_end, the product minimum of the lower \
-    adiabatic surface, and the levels of the reactant below the asymptotes are part of the rate";
+    adiabatic surface, and the levels of the reactant below the asymptotes are part of the rate. \
+    biased-harmonic has only this one, and for a negative bias it is the rate of the reverse \
+    reaction times exp(beta bias), so product_end is on the side of the reactant";
 
 /// Relative numerical error of the scattering rate. Its largest change with twice the
 /// sectors was 2e-4, for wells at 2.3 to 6 and `beta` from 1.5 to 12 in units with
 /// `hbar = m = omega = 1`.
 const SCATTERING_ERROR: f64 = 2e-4;
 
-/// Energy of the path above both the reactant and the product, in units of the zero-point
-/// energy, below which a row has a warning. The rate was 10 to 40 % too small there, and most
-/// of those below 0.7 times the exact one have a [`GeneralizedNaRate::next_order`] above 1.
-///
-/// Close to the crossover the rate becomes too large and the two errors cancel, so a row with
-/// a margin below [`CLEAR_OF_CROSSOVER`] has no such warning.
-const LEAST_ENERGY_RATIO: f64 = 2.2;
-
 /// Magnitude of [`GeneralizedNaRate::next_order`] above which a row has a warning.
 const LARGE_NEXT_ORDER: f64 = 0.2;
+
+/// Relative change of the rate to another dividing surface above which a row has a warning.
+const LARGE_SURFACE_CHANGE: f64 = 0.1;
+
+/// [`GeneralizedNaRate::return_excess`] above which a row has a warning.
+const LARGE_RETURN_EXCESS: f64 = 0.05;
 
 fn schema_version() -> u32 {
     1
@@ -328,7 +331,7 @@ impl AnyCouplingConfig {
             && matches!(config.model, OneCoordinateModel::BiasedHarmonic { .. })
         {
             return Err(SiError::value(
-                "exact.time has no use with the model biased-harmonic, which has no exact rate",
+                "exact.time has no use with the model biased-harmonic, whose exact rate has no time",
             ));
         }
         if config.solver.newton_steps == Some(0) {
@@ -371,9 +374,18 @@ pub struct AnyCouplingRecord {
     pub rate_zr: Option<f64>,
     pub exact_rate_zr: Option<f64>,
     pub ratio_to_exact: Option<f64>,
-    /// Relative change of the rate at the last refinement of the mesh. The distance of the
-    /// theory from the exact rate is not part of it.
-    pub mesh_error: Option<f64>,
+    /// Estimated relative error of `rate_zr` against the exact rate: the sum of
+    /// `surface_error`, the size of `next_order` up to 0.2 or that of `return_excess` when it is
+    /// larger, `theory_error` and `numerical_error`. It is no bound.
+    pub rate_error: Option<f64>,
+    /// Part of the error from the choice of the dividing surface. Absent without another
+    /// surface to compare with.
+    pub surface_error: Option<f64>,
+    /// Part of the error from the expansion around the paths.
+    pub theory_error: Option<f64>,
+    /// Only the numerical part of the error: the relative change of the rate at the last
+    /// refinement of the mesh.
+    pub numerical_error: Option<f64>,
     /// Largest relative change of the rate when a distant surface moves further out. Absent
     /// for a surface near the crossing.
     pub position_error: Option<f64>,
@@ -385,7 +397,7 @@ pub struct AnyCouplingRecord {
     /// Which of the two exact rates `exact_rate_zr` is.
     pub exact_method: Option<&'static str>,
     /// Exact rate of the model with an open product, in rows where the levels below the
-    /// asymptotes can matter.
+    /// asymptotes can matter, and in all rows of the biased model.
     pub projected_rate_zr: Option<f64>,
     /// `rate_zr` over `projected_rate_zr`.
     pub ratio_to_projected: Option<f64>,
@@ -416,6 +428,9 @@ pub struct AnyCouplingRecord {
     pub product_energy_ratio: Option<f64>,
     /// Next order of the integral over time, relative to the rate. It is not in `rate_zr`.
     pub next_order: Option<f64>,
+    /// Part of the rate that its integral over one period of two closed wells does not have.
+    /// Absent when a well is open.
+    pub return_excess: Option<f64>,
     /// Why the rate may be wrong although it is not refused.
     pub warning: Option<String>,
     pub elements_per_panel: Option<usize>,
@@ -444,7 +459,10 @@ fn solver_refusal(refused: &GeneralizedNaRefusal) -> Refusal {
         GeneralizedNaRefusal::NoMaximum { .. } => "no-maximum",
         GeneralizedNaRefusal::Anharmonic { .. } => "anharmonic",
         GeneralizedNaRefusal::ImaginaryTime { .. } => "imaginary-time",
+        GeneralizedNaRefusal::NoDecay { .. } => "no-decay",
         GeneralizedNaRefusal::TimeIntegral { .. } => "time-integral",
+        GeneralizedNaRefusal::TimeSpread { .. } => "time-spread",
+        GeneralizedNaRefusal::StrongCoupling { .. } => "strong-coupling",
         GeneralizedNaRefusal::Cancelled { .. } => "cancelled",
         GeneralizedNaRefusal::Mesh { .. } => "mesh",
         GeneralizedNaRefusal::Unresolved { .. } => "unresolved",
@@ -461,6 +479,33 @@ struct Exact {
     method: &'static str,
     rate_zr: f64,
     error: f64,
+}
+
+/// Exact rate of the model with an open product.
+struct Projected {
+    rate_zr: f64,
+    error: f64,
+    product_end: f64,
+}
+
+impl From<ProjectedFluxSideRate> for Projected {
+    fn from(found: ProjectedFluxSideRate) -> Self {
+        Self {
+            rate_zr: found.rate_zr,
+            error: found.error(),
+            product_end: found.freeze,
+        }
+    }
+}
+
+impl From<DecayWidthRate> for Projected {
+    fn from(found: DecayWidthRate) -> Self {
+        Self {
+            rate_zr: found.rate_zr,
+            error: found.error(),
+            product_end: found.end,
+        }
+    }
 }
 
 /// `beta` times the depth of the lower adiabatic surface below the asymptotes.
@@ -561,7 +606,7 @@ struct References {
     scattering: Option<Result<f64, SiError>>,
     flux_side: Result<ExactFluxSideRate, SiError>,
     golden_rule: Option<f64>,
-    projected: Option<Result<ProjectedFluxSideRate, SiError>>,
+    projected: Option<Result<Projected, SiError>>,
 }
 
 impl References {
@@ -582,7 +627,8 @@ impl References {
                 let settled = matches!(chosen, Ok(Ok(_)));
                 Self {
                     projected: (!settled || scattering_error(depth) > LARGEST_DRIFT)
-                        .then(|| projected_two_channel_flux_side_rate(model, delta, &opts)),
+                        .then(|| projected_two_channel_flux_side_rate(model, delta, &opts))
+                        .map(|found| found.map(Projected::from)),
                     exact_refusal: match &chosen {
                         Ok(Ok(_)) => None,
                         Ok(Err(error)) => Some(refusal(error)),
@@ -595,15 +641,19 @@ impl References {
                 }
             }
             Model::Biased(model) => {
-                let no_rate =
-                    SiError::value("the model biased-harmonic has no exact rate at any coupling");
+                let no_rate = SiError::value(
+                    "the wells of biased-harmonic have no end, so its exact rate is that of an \
+                     open product, projected_rate_zr",
+                );
                 Self {
                     exact: None,
                     exact_refusal: Some(refusal(&no_rate)),
                     scattering: None,
                     flux_side: Err(no_rate),
                     golden_rule: Some(biased_golden_rule_rate_zr(model, beta, delta)),
-                    projected: None,
+                    projected: Some(
+                        biased_decay_width_rate(model, beta, delta).map(Projected::from),
+                    ),
                 }
             }
             Model::Bond(model) => {
@@ -631,9 +681,18 @@ impl References {
 }
 
 fn warning(rate: &GeneralizedNaRate) -> Option<String> {
+    let excess = rate.return_excess.filter(|&x| x > LARGE_RETURN_EXCESS);
     let energies = rate.energy_ratio.zip(rate.product_energy_ratio);
+    let change = rate
+        .surface_change
+        .filter(|change| change.abs() > LARGE_SURFACE_CHANGE);
+    let too_large = change.is_some_and(|change| change < 0.0);
+    // This says that the rate is too small.
     let low = |&(reactant, product): &(f64, f64)| {
-        reactant.max(product) < LEAST_ENERGY_RATIO && rate.action_margin >= CLEAR_OF_CROSSOVER
+        reactant.max(product) < LEAST_ENERGY_RATIO
+            && rate.action_margin >= CLEAR_OF_CROSSOVER
+            && !too_large
+            && excess.is_none()
     };
     let low_energy = energies.filter(low).map(|(reactant, product)| {
         format!(
@@ -649,7 +708,26 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
             100.0 * size
         )
     });
-    let warnings: Vec<_> = low_energy.into_iter().chain(large_order).collect();
+    let surface = change.map(|change| {
+        format!(
+            "the rate depends on the choice of the dividing surface: another one that holds \
+             too gives a rate that is {:.0} % {}, so this rate may be too {}",
+            100.0 * change.abs(),
+            if too_large { "smaller" } else { "larger" },
+            if too_large { "large" } else { "small" },
+        )
+    });
+    let comes_back = excess.map(|excess| {
+        format!(
+            "about {:.0} % of the rate is not in its integral over one period of the two closed \
+             wells, so it is too large, and the golden rule with it",
+            100.0 * excess
+        )
+    });
+    let warnings: Vec<_> = [surface, comes_back, low_energy, large_order]
+        .into_iter()
+        .flatten()
+        .collect();
     (!warnings.is_empty()).then(|| warnings.join("; "))
 }
 
@@ -682,6 +760,8 @@ fn row(
     let scattering = scattering.as_ref().map(Result::as_ref);
     let projected_rate = projected.as_ref().and_then(|rate| rate.as_ref().ok());
     let solved = found.as_ref().ok();
+    // Its formula has the same Gaussian without an end.
+    let undamped = matches!(found, Err(GeneralizedNaRefusal::NoDecay { .. }));
     AnyCouplingRecord {
         beta,
         coupling: delta,
@@ -691,7 +771,10 @@ fn row(
         ratio_to_exact: solved
             .zip(exact)
             .map(|(rate, exact)| rate.rate_zr / exact.rate_zr),
-        mesh_error: solved.and_then(|rate| rate.mesh_error),
+        rate_error: solved.map(GeneralizedNaRate::relative_error),
+        surface_error: solved.and_then(GeneralizedNaRate::surface_error),
+        theory_error: solved.map(|rate| rate.theory_error),
+        numerical_error: solved.and_then(|rate| rate.mesh_error),
         position_error: solved.and_then(|rate| rate.position_error),
         unresolved_branches: unresolved_branches(&found),
         exact_error: exact.map(|exact| exact.error),
@@ -700,13 +783,13 @@ fn row(
         ratio_to_projected: solved
             .zip(projected_rate)
             .map(|(rate, projected)| rate.rate_zr / projected.rate_zr),
-        projected_error: projected_rate.map(|rate| rate.error()),
-        product_end: projected_rate.map(|rate| rate.freeze),
+        projected_error: projected_rate.map(|rate| rate.error),
+        product_end: projected_rate.map(|rate| rate.product_end),
         scattering_rate_zr: scattering.and_then(Result::ok).copied(),
         flux_side_rate_zr: flux_side.as_ref().ok().map(|rate| rate.rate_zr),
         flux_side_plateau_error: flux_side.as_ref().ok().map(|rate| rate.plateau_error),
         flux_side_rounding_error: flux_side.as_ref().ok().map(|rate| rate.rounding_error),
-        golden_rule_rate_zr: golden_rule,
+        golden_rule_rate_zr: golden_rule.filter(|_| !undamped),
         surface_position: solved.map(|rate| rate.x_alpha_star),
         nuclear_share: solved.map(|rate| rate.frac_nn),
         mixed_share: solved.map(|rate| rate.frac_ne_en),
@@ -718,6 +801,7 @@ fn row(
         energy_ratio: solved.and_then(|rate| rate.energy_ratio),
         product_energy_ratio: solved.and_then(|rate| rate.product_energy_ratio),
         next_order: solved.and_then(|rate| rate.next_order),
+        return_excess: solved.and_then(|rate| rate.return_excess),
         warning: solved.and_then(warning),
         elements_per_panel: solved.map(|rate| rate.elems_per_panel),
         potential_evaluations: solved.map(|rate| rate.pot_evals),
@@ -756,7 +840,7 @@ pub fn execute(config: &AnyCouplingConfig) -> Result<AnyCouplingReport, SiError>
     })
 }
 
-const CSV_COLUMNS: [&str; 42] = [
+const CSV_COLUMNS: [&str; 46] = [
     "system",
     "command",
     "model",
@@ -766,7 +850,10 @@ const CSV_COLUMNS: [&str; 42] = [
     "rate_zr",
     "exact_rate_zr",
     "ratio_to_exact",
-    "mesh_error",
+    "rate_error",
+    "surface_error",
+    "theory_error",
+    "numerical_error",
     "position_error",
     "unresolved_branches",
     "exact_error",
@@ -789,6 +876,7 @@ const CSV_COLUMNS: [&str; 42] = [
     "energy_ratio",
     "product_energy_ratio",
     "next_order",
+    "return_excess",
     "warning",
     "elements_per_panel",
     "potential_evaluations",
@@ -819,7 +907,10 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             optional(row.rate_zr),
             optional(row.exact_rate_zr),
             optional(row.ratio_to_exact),
-            optional(row.mesh_error),
+            optional(row.rate_error),
+            optional(row.surface_error),
+            optional(row.theory_error),
+            optional(row.numerical_error),
             optional(row.position_error),
             count(row.unresolved_branches),
             optional(row.exact_error),
@@ -842,6 +933,7 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             optional(row.energy_ratio),
             optional(row.product_energy_ratio),
             optional(row.next_order),
+            optional(row.return_excess),
             row.warning.clone().unwrap_or_default(),
             count(row.elements_per_panel),
             count(row.potential_evaluations),

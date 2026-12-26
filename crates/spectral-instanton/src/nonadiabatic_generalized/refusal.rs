@@ -36,8 +36,20 @@ pub enum GeneralizedNaRefusal {
         path: f64,
         minimum: f64,
     },
+    /// Both wells are closed, and the correlation function still has the fraction `remaining`
+    /// of its size when they have moved for half a period `half_period`. It then comes back
+    /// before it is gone, so its integral over time has no value and there is no rate.
+    NoDecay { remaining: f64, half_period: f64 },
     /// The next order of the integral over time is `next_order` times the rate.
     TimeIntegral { next_order: f64 },
+    /// The correlation functions of the branches fall so differently in real time that one
+    /// Gaussian does not give the integral of their sum. The next order is `spread` times the
+    /// rate from these differences alone, and no distant surface holds.
+    TimeSpread { spread: f64 },
+    /// Only paths of the golden rule have a rate, and the coupling is too strong for it: this
+    /// is the Landau--Zener exponent of the hop and the relative change of the rate by the
+    /// higher orders of the coupling.
+    StrongCoupling { hop_exponent: f64, change: f64 },
     /// These branches have no value at the position `x_alpha` of the dividing surface, so
     /// their part of the rate is unknown.
     Unresolved {
@@ -98,10 +110,37 @@ impl fmt::Display for GeneralizedNaRefusal {
                  {:+.0} %",
                 100.0 * change
             ),
+            Self::NoDecay {
+                remaining,
+                half_period,
+            } => write!(
+                f,
+                "the correlation function does not decay: it still has {:.0} % of its size after \
+                 half a period of the wells, at t = {half_period:.6e}, and then comes back, so a \
+                 rate is not defined",
+                100.0 * remaining
+            ),
             Self::TimeIntegral { next_order } => write!(
                 f,
                 "the next order of the integral over time is {next_order:+.1} times the rate, so \
                  the expansion around the path does not give the rate"
+            ),
+            Self::TimeSpread { spread } => write!(
+                f,
+                "the correlation functions of the paths near the crossing fall too differently in \
+                 real time for one Gaussian, with a next order of {:.1} % of the rate, and no \
+                 distant surface holds in its place",
+                100.0 * spread
+            ),
+            Self::StrongCoupling {
+                hop_exponent,
+                change,
+            } => write!(
+                f,
+                "the surface leaves only the golden rule, and the coupling is too strong for it: \
+                 the Landau-Zener exponent of the hop is {hop_exponent:.2}, and the higher orders \
+                 of the coupling change the rate by {:.0} %",
+                100.0 * change
             ),
             Self::Cancelled { x_alpha } => write!(
                 f,

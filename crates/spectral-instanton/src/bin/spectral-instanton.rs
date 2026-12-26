@@ -49,8 +49,11 @@ enum Command {
     /// The rate is up to 30 % too large just below the temperature at which it is refused as
     /// too close to the crossover. It is up to 40 % too small at low temperature, and a row
     /// has a warning when the path has little energy above both the reactant and the product, or
-    /// when this next order is above 20 % of the rate. The reported mesh error does not show
-    /// this, so compare the rate with the exact one in the same row, where there is one.
+    /// when this next order is above 20 % of the rate. It also has one when another dividing
+    /// surface gives a rate that differs by more than 10 %. The rate of two closed wells of nearly
+    /// the same energy can be up to 23 % too large in the cold, with a warning too. The field
+    /// rate_error estimates the whole error, with numerical_error as the part from the mesh. It
+    /// is no bound, so compare the rate with the exact one in the same row, where there is one.
     AnyCoupling(Arguments),
 }
 

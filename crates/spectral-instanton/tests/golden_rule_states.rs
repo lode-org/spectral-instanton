@@ -60,7 +60,7 @@ struct Model {
     reactant: Vec<Value>,
     product: Vec<Value>,
     coupling: Vec<Value>,
-    minimum: Value,
+    minima: Value,
     crossings: Value,
 }
 
@@ -72,7 +72,7 @@ impl Model {
             reactant: vec![term(0.17, "x", 2), term(-0.17, "x", 3), term(0.1, "x", 4)],
             product: vec![constant(0.0575), term(-0.06, "x", 1)],
             coupling: vec![constant(2e-4), term(2e-4, "x", 1)],
-            minimum: json!([0.1]),
+            minima: json!([[0.1]]),
             crossings: json!([[0.45]]),
         }
     }
@@ -82,7 +82,7 @@ impl Model {
             "coordinates": self.coordinates,
             "states": [
                 {"name": "b", "energy_hartree": self.product},
-                {"name": "a", "energy_hartree": self.reactant, "minima_bohr": [self.minimum]},
+                {"name": "a", "energy_hartree": self.reactant, "minima_bohr": self.minima},
             ],
             "couplings": [{
                 "between": ["b", "a"],
@@ -128,6 +128,236 @@ fn the_shipped_states_have_a_rate_close_to_the_exact_one() {
     }
 }
 
+/// Model A of Ye et al. (2025) with a product of its own.
+fn beside_barrier(product: Vec<Value>) -> Model {
+    Model {
+        coordinates: json!(["x"]),
+        reactant: vec![
+            constant(0.05),
+            term(0.005, "x", 1),
+            term(-0.02, "x", 2),
+            term(0.0025, "x", 4),
+        ],
+        product,
+        coupling: vec![constant(4e-4)],
+        minima: json!([[-2.0], [2.0]]),
+        crossings: json!([[0.4]]),
+    }
+}
+
+const BARRIER_MASS: f64 = 1.007_192_7;
+
+fn temperature(beta: f64) -> f64 {
+    315_775.024_804 / beta
+}
+
+fn log10_ratio_to_exact(row: &Value) -> f64 {
+    (number(row, "rate_per_s") / number(row, "exact_rate_per_s")).log10()
+}
+
+/// The numbers are exact golden-rule rates of the model of the paper, from a separate calculation.
+#[test]
+fn the_shipped_crossing_next_to_a_barrier_has_a_rate_close_to_the_exact_one() {
+    let path = Path::new(SHIPPED).with_file_name("golden-rule-beside-barrier.toml");
+    let output = golden_rule(&path, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    let other = report["states"]["other_wells"].as_array().unwrap();
+    assert_eq!(other.len(), 1);
+    // The well next to the crossing is the higher one.
+    assert!(number(&other[0], "height_kcal_mol") > 5.0);
+    for (row, (reference, side)) in (report["results"].as_array().unwrap())
+        .iter()
+        .zip([(-2.77, 1.0), (-11.87, -1.0)])
+    {
+        let got = number(row, "rate_per_s").log10();
+        assert!((got - reference).abs() < 0.05, "{row}");
+        assert!(log10_ratio_to_exact(row).abs() < 0.03, "{row}");
+        assert!(row["product_time_fraction"].is_null());
+        let paths = row["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 2, "{row}");
+        let largest = (paths.iter())
+            .max_by(|a, b| number(a, "rate_per_s").total_cmp(&number(b, "rate_per_s")))
+            .unwrap();
+        let minimum = largest["minimum_bohr"][0].as_f64().unwrap();
+        assert!(minimum * side > 0.0, "{row}");
+    }
+}
+
+/// The product of model B falls towards the barrier.
+#[test]
+fn both_products_next_to_a_barrier_agree_with_the_exact_rate() {
+    let away = vec![constant(0.08), term(-0.08, "x", 1)];
+    let towards = vec![constant(0.02), term(0.08, "x", 1)];
+    for (name, product, betas) in [
+        ("barrier-a", away, [300.0, 800.0]),
+        ("barrier-b", towards, [600.0, 2500.0]),
+    ] {
+        let model = beside_barrier(product);
+        let report = model.run(name, &[BARRIER_MASS], &betas.map(temperature));
+        for row in report["results"].as_array().unwrap() {
+            assert_eq!(row["status"], "ok", "{row}");
+            assert!(log10_ratio_to_exact(row).abs() < 0.03, "{row}");
+        }
+    }
+}
+
+#[test]
+fn a_well_without_a_path_adds_nothing_unless_it_is_the_only_one() {
+    let mut model = beside_barrier(vec![constant(0.08), term(-0.08, "x", 1)]);
+    let both = model.run("barrier-no-path", &[BARRIER_MASS], &[temperature(800.0)]);
+    let row = &both["results"][0];
+    let paths = row["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 2, "{row}");
+    assert_eq!(paths[0]["refusal"]["kind"], "no-path");
+    assert_eq!(row["rate_per_s"], paths[1]["rate_per_s"]);
+    model.minima = json!([[-2.0]]);
+    let config = states(
+        "barrier-far-well",
+        &model.file(),
+        &[BARRIER_MASS],
+        &[temperature(800.0)],
+    );
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let row = &report(&output)["results"][0];
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("no well has a path"), "{reason}");
+}
+
+/// The wall of the product bends the hop as the barrier does. The leading rate is 4.6 times
+/// too small for the first product.
+#[test]
+fn an_inverted_crossing_with_a_steep_wall_stays_refused() {
+    let from = |x0: f64, parts: [f64; 4]| {
+        // `parts` are the coefficients in powers of `x - x0`.
+        let [a, b, c, d] = parts;
+        vec![
+            constant(a - b * x0 + c * x0 * x0 - d * x0.powi(3)),
+            term(b - 2.0 * c * x0 + 3.0 * d * x0 * x0, "x", 1),
+            term(c - 3.0 * d * x0, "x", 2),
+            term(d, "x", 3),
+        ]
+    };
+    let barrier = beside_barrier(from(
+        0.387_632_103_539_7,
+        [0.048_989_431_7, -0.08, 0.08, -0.05],
+    ));
+    let mut well = beside_barrier(vec![constant(-0.02), term(0.02, "x", 1), term(0.6, "x", 3)]);
+    well.reactant = vec![term(0.05, "x", 2)];
+    well.minima = json!([[0.0]]);
+    well.crossings = json!([[0.3]]);
+    for (name, model, beta) in [
+        ("wall-barrier", barrier, 450.0),
+        ("wall-well", well, 1000.0),
+    ] {
+        let report = model.run(name, &[BARRIER_MASS], &[temperature(beta)]);
+        let row = &report["results"][0];
+        assert_eq!(row["status"], "refused", "{row}");
+        assert_eq!(row["refusal"]["kind"], "numerical-refusal", "{row}");
+    }
+}
+
+/// Two wells with a path of the higher one that disappears near `beta = 680`.
+fn merging_wells() -> Model {
+    let mut model = beside_barrier(vec![constant(0.08), term(-0.08, "x", 1)]);
+    model.reactant[1] = term(0.013, "x", 1);
+    model
+}
+
+fn sum_of_paths(row: &Value) -> f64 {
+    let paths = row["paths"].as_array().unwrap().iter();
+    paths.filter_map(|path| path["rate_per_s"].as_f64()).sum()
+}
+
+fn warns_of_merging_paths(row: &Value) -> bool {
+    (row["warning"].as_str()).is_some_and(|warning| warning.contains("paths merge"))
+}
+
+/// The sums over the paths are 2.17 and 0.54 times the exact rate on the two sides.
+#[test]
+fn paths_that_merge_next_to_a_barrier_have_a_warning_and_the_rate_of_the_integral() {
+    let betas = [650.0, 760.0, 300.0, 1500.0].map(temperature);
+    let report = merging_wells().run("barrier-merging", &[BARRIER_MASS], &betas);
+    let rows = report["results"].as_array().unwrap();
+    for (row, leading) in rows.iter().zip([2.17, 0.54]) {
+        assert_eq!(row["status"], "approximate", "{row}");
+        assert!(warns_of_merging_paths(row), "{row}");
+        let exact = number(row, "exact_rate_per_s");
+        let paths = sum_of_paths(row);
+        assert!((paths / exact - leading).abs() < 0.01, "{row}");
+        assert!(
+            (number(row, "rate_per_s") / exact - 1.0).abs() < 0.05,
+            "{row}"
+        );
+        let ratio = number(row, "integral_over_leading");
+        assert!((number(row, "rate_per_s") / paths / ratio - 1.0).abs() < 1e-9);
+    }
+    for row in &rows[2..] {
+        assert_eq!(row["status"], "ok", "{row}");
+        assert!(!warns_of_merging_paths(row), "{row}");
+        assert!((number(row, "rate_per_s") / sum_of_paths(row) - 1.0).abs() < 1e-9);
+    }
+}
+
+/// The lines are then not the paths, so the rate stays that of the paths.
+#[test]
+fn paths_that_merge_in_two_coordinates_have_a_warning_only() {
+    let mut model = merging_wells();
+    model.coordinates = json!(["x", "y"]);
+    model.reactant.push(term(0.1, "y", 2));
+    model.product.push(term(0.1, "y", 2));
+    model.minima = json!([[-2.0, 0.0], [2.0, 0.0]]);
+    model.crossings = json!([[0.35, 0.0]]);
+    let betas = [650.0, 1500.0].map(temperature);
+    let report = model.run("barrier-merging-two", &[BARRIER_MASS, 2.0], &betas);
+    let [merging, far] = [0, 1].map(|row| &report["results"][row]);
+    assert_eq!(merging["status"], "approximate", "{merging}");
+    assert!(warns_of_merging_paths(merging), "{merging}");
+    assert!(number(merging, "integral_over_leading") < 0.6);
+    assert_eq!(far["status"], "ok", "{far}");
+    assert!(far["warning"].is_null(), "{far}");
+    for row in [merging, far] {
+        assert!((number(row, "rate_per_s") / sum_of_paths(row) - 1.0).abs() < 1e-9);
+    }
+}
+
+/// For a light particle the rate of the integral is also 1.18 times the exact one.
+#[test]
+fn paths_that_merge_and_a_rate_far_from_the_exact_one_are_both_in_the_warning() {
+    let report = merging_wells().run("barrier-merging-light", &[0.2], &[temperature(335.0)]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(warns_of_merging_paths(row), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    let exact = "; the instanton rate is 1.18 times the exact golden-rule rate of this model";
+    assert!(warning.ends_with(exact), "{warning}");
+}
+
+/// The start of the search is then no longer the exact path.
+#[test]
+fn a_crossing_next_to_a_barrier_has_a_rate_in_two_coordinates() {
+    let product = || vec![constant(0.08), term(-0.08, "x", 1)];
+    let own = beside_barrier(product()).run("barrier-one", &[BARRIER_MASS], &[temperature(1000.0)]);
+    let mut two = beside_barrier(product());
+    two.coordinates = json!(["x", "y"]);
+    two.reactant.push(term(0.1, "y", 2));
+    two.product.push(term(0.1, "y", 2));
+    two.minima = json!([[-2.0, 0.1], [2.0, -0.1]]);
+    two.crossings = json!([[0.4, 0.05]]);
+    let masses = [BARRIER_MASS, 2.0];
+    let same = two.run("barrier-two", &masses, &[temperature(1000.0)]);
+    let [own, same] = [&own, &same].map(|report| number(&report["results"][0], "ln_rate"));
+    assert!((own - same).abs() < 1e-9, "{own} {same}");
+    two.reactant
+        .push(json!({"coefficient": 0.02, "powers": {"x": 1, "y": 1}}));
+    two.minima = json!([[-2.0, 0.2], [2.0, -0.2]]);
+    let coupled = two.run("barrier-coupled", &masses, &[temperature(1000.0)]);
+    let row = &coupled["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert!(row["paths"].as_array().unwrap().len() == 2, "{row}");
+}
+
 /// Another vibration that is the same in both states takes no part.
 #[test]
 fn a_second_coordinate_that_does_not_change_leaves_the_rate() {
@@ -137,7 +367,7 @@ fn a_second_coordinate_that_does_not_change_leaves_the_rate() {
     two.coordinates = json!(["x", "y"]);
     two.reactant.push(term(0.1, "y", 2));
     two.product.push(term(0.1, "y", 2));
-    two.minimum = json!([0.0, 0.1]);
+    two.minima = json!([[0.0, 0.1]]);
     two.crossings = json!([[0.5, 0.05]]);
     let both = two.run("two-coordinates", &[12.0, 1.0], &[600.0, 300.0]);
     assert_eq!(both["modes"], 2);
@@ -203,7 +433,7 @@ fn a_coupling_that_vanishes_at_the_crossing_is_refused() {
     model.reactant = vec![term(0.1, "x", 2), term(0.1, "y", 2)];
     model.product = vec![constant(0.06), term(-0.04, "x", 1), term(0.1, "y", 2)];
     model.coupling = vec![term(1e-3, "y", 1)];
-    model.minimum = json!([0.0, 0.0]);
+    model.minima = json!([[0.0, 0.0]]);
     model.crossings = json!([[0.6, 0.1]]);
     let config = states("vanishing", &model.file(), &[12.0, 1.0], &[600.0]);
     let output = golden_rule(&config, &[]);
@@ -265,6 +495,11 @@ fn a_file_that_cannot_be_used_exits_two_and_says_why() {
             "wide-minimum",
             change("/states/1/minima_bohr", json!([[0.0, 0.0]])),
             "1 finite coordinates",
+        ),
+        (
+            "one-minimum-twice",
+            change("/states/1/minima_bohr", json!([[0.0], [0.05]])),
+            "lead to the one minimum",
         ),
         (
             "no-crossing",

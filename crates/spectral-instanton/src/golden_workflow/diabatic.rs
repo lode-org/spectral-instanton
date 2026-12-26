@@ -1,24 +1,27 @@
 //! Rows of the `golden-rule` command for diabatic states in coordinates of their own.
 //!
-//! [`crate::diabatic_states`] reads them. The rate is the sum over the crossings.
+//! [`crate::diabatic_states`] reads them. The rate is the sum over the paths from each well of
+//! the reactant through each crossing, and the wells are in equilibrium with each other.
 
-use std::ops::Deref;
+use std::ops::{Deref, RangeInclusive};
 use std::time::Instant;
 
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 use serde::Serialize;
 
 use super::bound_to_free::{BoundToFree, ExactRate};
-use super::{far_from_exact, instanton, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
+use super::line_integral::{beside_barrier, integral_over_leading};
+use super::line_paths::{CrossingLines, LinePath};
+use super::{far_from_exact, instanton, joined, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
 use crate::dft::AU_TIME_S;
 use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig};
-use crate::error::SiError;
+use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::{
-    lobatto_golden_rule_rate, mass_weighted, na_tst_and_wc_rate, per_root_mass, reactant_partition,
-    row_major, CrossingPoint, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
-    NaTstWcRate, ReactantCheck, ReactantWell,
+    lobatto_golden_rule_guided_rate, lobatto_golden_rule_rate, mass_weighted, na_tst_and_wc_rate,
+    per_root_mass, reactant_partition, row_major, CrossingPoint, LobattoGoldenOptions,
+    LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate, ReactantCheck, ReactantWell,
 };
 use crate::rearrangements::distance;
 use crate::units::KB_HARTREE;
@@ -33,6 +36,23 @@ const INVERTED_SHARE: f64 = 2.0;
 /// hop. The rate has the square of the value and misses about the square of this change.
 const COUPLING_CHANGE: f64 = 0.5;
 
+/// Range of the thermal integral over the energy, divided by its value by steepest descent, that
+/// needs no warning.
+///
+/// For model A of Ye et al. (2025), four other tilts of its wells and two of model B the instanton
+/// rates within 10 % of the exact ones had 0.92 to 1.19. Those that had less than 0.9 were 1.10 to
+/// 2.2 times the exact rate, and those that had more than 1.2 were 0.54 to 0.77 times it.
+const STEEPEST_DESCENT: RangeInclusive<f64> = 0.9..=1.2;
+
+/// The warning where the integral over the energy cannot be compared.
+const UNCHECKED: &str = "the crossing is next to a barrier of the reactant, and the straight \
+    lines to the wells have no path at this temperature that could tell whether steepest \
+    descent holds";
+
+/// Difference of two paths that are one: of the time over `beta hbar`, the action over `hbar`
+/// and the turning points in bohr.
+const SAME_PATH: f64 = 1e-6;
+
 /// What the file of the states was read as.
 #[derive(Clone, Debug, Serialize)]
 pub struct StatesSummary {
@@ -43,7 +63,18 @@ pub struct StatesSummary {
     /// The minimum of the reactant.
     pub minimum_bohr: Vec<f64>,
     pub reactant_frequencies_cm1: Vec<f64>,
+    /// The other wells of the reactant.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_wells: Vec<WellSummary>,
     pub crossings: Vec<CrossingSummary>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WellSummary {
+    pub minimum_bohr: Vec<f64>,
+    /// Energy above the first minimum.
+    pub height_kcal_mol: f64,
+    pub frequencies_cm1: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -54,9 +85,10 @@ pub struct CrossingSummary {
     pub coupling_cm1: f64,
 }
 
-/// The path through one crossing in a row.
+/// A path from one well of the reactant through one crossing.
 #[derive(Clone, Debug, Serialize)]
 pub struct PathRecord {
+    pub minimum_bohr: Vec<f64>,
     pub crossing_bohr: Vec<f64>,
     /// Where the path changes the state.
     pub hop_bohr: Option<Vec<f64>>,
@@ -75,14 +107,28 @@ pub struct PathRecord {
 /// The model of a file with the vibrations of its reactant.
 pub(super) struct Diabatic {
     model: DiabaticStates,
-    /// Frequencies of the reactant in atomic units.
-    frequencies: Vec<f64>,
+    /// Frequencies of each well of the reactant in atomic units.
+    frequencies: Vec<Vec<f64>>,
 }
 
 fn refusal(error: &SiError) -> Refusal {
     Refusal {
         kind: refusal_kind(error).to_string(),
         reason: error.to_string(),
+    }
+}
+
+/// The path from one well through one crossing, by their places in the lists.
+struct Found {
+    well: usize,
+    crossing: usize,
+    /// `None` when the well has no path at this temperature.
+    rate: Option<Result<LobattoGoldenRate, SiError>>,
+}
+
+impl Found {
+    fn solved(&self) -> Option<&LobattoGoldenRate> {
+        self.rate.as_ref()?.as_ref().ok()
     }
 }
 
@@ -101,11 +147,44 @@ impl Diabatic {
             frequencies: Vec::new(),
         };
         // The frequencies do not depend on the temperature.
-        let hessian = read.states[0].hessian(&read.minimum);
-        let (partition, _) =
-            reactant_partition(&read.well(&hessian), &read.masses, 1.0, 1.0, false)?;
-        read.frequencies = partition.frequencies;
+        for well in 0..=read.other_minima.len() {
+            read.frequencies.push(read.partition(well, 1.0)?.1);
+        }
         Ok(read)
+    }
+
+    /// The first minimum of the reactant and then the others.
+    fn minima(&self) -> impl Iterator<Item = &Vec<f64>> {
+        std::iter::once(&self.minimum).chain(&self.other_minima)
+    }
+
+    fn minimum(&self, well: usize) -> &[f64] {
+        match well {
+            0 => &self.minimum,
+            _ => &self.other_minima[well - 1],
+        }
+    }
+
+    /// `ln Z` of a well and its frequencies.
+    fn partition(&self, well: usize, beta: f64) -> Result<(f64, Vec<f64>), SiError> {
+        let coordinates = self.minimum(well);
+        let well = ReactantWell {
+            coordinates,
+            energy: self.states[0].energy(coordinates),
+            hessian: &self.states[0].hessian(coordinates),
+            spin_degeneracy: 1.0,
+        };
+        let (partition, _) = reactant_partition(&well, &self.masses, beta, 1.0, false)?;
+        Ok((partition.log, partition.frequencies))
+    }
+
+    /// `ln Z` of the first well and of all wells.
+    fn log_partitions(&self, beta: f64) -> Result<[f64; 2], SiError> {
+        let logs: Result<Vec<f64>, SiError> = (0..=self.other_minima.len())
+            .map(|well| Ok(self.partition(well, beta)?.0))
+            .collect();
+        let logs = logs?;
+        Ok([logs[0], log_sum(&logs)])
     }
 
     fn well<'a>(&'a self, hessian: &'a [f64]) -> ReactantWell<'a> {
@@ -128,13 +207,22 @@ impl Diabatic {
             height_kcal_mol: self.states[0].energy(x) / KCAL_MOL,
             coupling_cm1: self.coupling.energy(x) / INVERSE_CM,
         };
+        let frequencies =
+            |own: &[f64]| -> Vec<f64> { own.iter().map(|w| w / INVERSE_CM).collect() };
         StatesSummary {
             coordinates: self.coordinates.clone(),
             masses_amu: self.masses_amu.clone(),
             reactant,
             product,
             minimum_bohr: self.minimum.clone(),
-            reactant_frequencies_cm1: self.frequencies.iter().map(|w| w / INVERSE_CM).collect(),
+            reactant_frequencies_cm1: frequencies(&self.frequencies[0]),
+            other_wells: (self.other_minima.iter().zip(&self.frequencies[1..]))
+                .map(|(x, own)| WellSummary {
+                    minimum_bohr: x.clone(),
+                    height_kcal_mol: self.states[0].energy(x) / KCAL_MOL,
+                    frequencies_cm1: frequencies(own),
+                })
+                .collect(),
             crossings: self.crossings.iter().map(crossing).collect(),
         }
     }
@@ -164,12 +252,25 @@ impl Diabatic {
         na_tst_and_wc_rate(&point, &self.well(&hessian), &self.masses, beta, 1.0, false)
     }
 
+    fn pair(
+        &self,
+        beta: f64,
+        coupling: f64,
+    ) -> Result<DiabaticPair<Polynomial, Polynomial>, SiError> {
+        let [reactant, product] = self.states.clone();
+        let field = self.coupling.clone();
+        Ok(
+            DiabaticPair::new(reactant, product, coupling, 1.0, self.masses.clone(), beta)?
+                .with_coupling_field(move |hop| Ok(field.energy(hop))),
+        )
+    }
+
     /// Refuses a coupling that changes too much around the hop, where it is taken. It can be
     /// zero there, as in the plane of a molecule.
-    fn require_even_coupling(&self, hop: &[f64], beta: f64) -> Result<(), SiError> {
+    fn require_even_coupling(&self, well: usize, hop: &[f64], beta: f64) -> Result<(), SiError> {
         let slope = per_root_mass(&self.coupling.gradient(hop), &self.masses);
         let d = slope.len();
-        let hessian = self.states[0].hessian(&self.minimum);
+        let hessian = self.states[0].hessian(self.minimum(well));
         let hessian = row_major(&mass_weighted(&hessian, &self.masses)?);
         let (curvatures, modes) = linalg::eigh(&hessian, d)?;
         let parts = curvatures.iter().enumerate().map(|(k, curvature)| {
@@ -193,55 +294,185 @@ impl Diabatic {
     }
 
     fn exact(&self, beta: f64) -> Result<ExactRate, SiError> {
-        let ([mass], [minimum]) = (self.masses.as_slice(), self.minimum.as_slice()) else {
+        let [mass] = self.masses.as_slice() else {
             return Err(SiError::value(
                 "the exact golden-rule rate is known for one coordinate only",
             ));
         };
+        let minima: Vec<f64> = self.minima().map(|x| x[0]).collect();
         let heights = self.crossings.iter().map(|x| self.states[0].energy(x));
         BoundToFree {
             reactant: &self.states[0],
             product: &self.states[1],
             coupling: &self.coupling,
             mass: *mass,
-            minimum: *minimum,
+            minima: [
+                minima.iter().copied().fold(f64::INFINITY, f64::min),
+                minima.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            ],
             crossing: heights.fold(f64::NEG_INFINITY, f64::max),
         }
         .log_rate(beta)
+    }
+
+    /// The straight lines from one crossing to every well.
+    fn lines(&self, crossing: usize) -> Vec<CrossingLines<'_>> {
+        let point = &self.crossings[crossing];
+        let away = |x: &Vec<f64>| {
+            let parts = x.iter().zip(point).zip(&self.masses);
+            blue_norm2(
+                &parts
+                    .map(|((a, b), m)| (a - b) * m.sqrt())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let range = self.minima().map(away).fold(0.0, f64::max);
+        self.minima()
+            .map(|well| CrossingLines::new(&self.states, &self.masses, point, well, range))
+            .collect()
+    }
+
+    /// The thermal integral over the energy, divided by its value by steepest descent, for the
+    /// crossings that are next to a barrier, and `None` without one. `parts` are the shares of
+    /// the crossings in the rate.
+    fn integral_over_leading(
+        &self,
+        lines: &[Vec<CrossingLines<'_>>],
+        parts: &[f64],
+        beta: f64,
+    ) -> Result<Option<f64>, String> {
+        if !lines.iter().any(|wells| beside_barrier(wells)) {
+            return Ok(None);
+        }
+        let mut ratio = 0.0;
+        for (wells, part) in lines.iter().zip(parts) {
+            let own = if beside_barrier(wells) {
+                integral_over_leading(wells, beta).ok_or(UNCHECKED)?
+            } else {
+                1.0
+            };
+            ratio += part * own;
+        }
+        Ok(Some(ratio))
+    }
+
+    /// The paths from every well through one crossing.
+    ///
+    /// They start from the paths along straight lines. A reactant with one well also has the
+    /// search along the split of the period, which needs no straight line.
+    fn paths_through(&self, crossing: usize, lines: &[CrossingLines<'_>], beta: f64) -> Vec<Found> {
+        let point = &self.crossings[crossing];
+        let mut found: Vec<Found> = Vec::new();
+        for (well, (minimum, lines)) in self.minima().zip(lines).enumerate() {
+            let starts = lines.paths(beta);
+            let mut rates: Vec<Result<LobattoGoldenRate, SiError>> = starts
+                .iter()
+                .map(|start| {
+                    let near = NearLine {
+                        model: self,
+                        point,
+                        minimum,
+                        start,
+                    };
+                    instanton(&near, beta, 1.0)
+                })
+                .collect();
+            // The lines are the exact paths of one coordinate.
+            if self.masses.len() > 1
+                && self.other_minima.is_empty()
+                && rates.len() < 2
+                && !rates.iter().any(Result::is_ok)
+            {
+                let searched = instanton(&Crossing::new(self, point), beta, 1.0);
+                if searched.is_ok() || rates.is_empty() {
+                    rates = vec![searched];
+                }
+            }
+            let missing = rates.is_empty().then_some(None);
+            let rates = rates.into_iter().map(Some).chain(missing);
+            for rate in rates {
+                // The coupling is that of the hop.
+                let rate = rate.map(|rate| {
+                    let rate = rate?;
+                    self.require_even_coupling(well, rate.orbit.hop(), beta)?;
+                    Ok(rate)
+                });
+                let one = Found {
+                    well,
+                    crossing,
+                    rate,
+                };
+                let same = |other: &Found| match (one.solved(), other.solved()) {
+                    (Some(a), Some(b)) => {
+                        (a.orbit.tau() - b.orbit.tau()).abs() < SAME_PATH * beta
+                            && (a.orbit.action() - b.orbit.action()).abs() < SAME_PATH
+                            && distance(a.orbit.turning_reactant(), b.orbit.turning_reactant())
+                                < SAME_PATH
+                    }
+                    _ => false,
+                };
+                if !found.iter().any(same) {
+                    found.push(one);
+                }
+            }
+        }
+        found
     }
 
     pub fn thermal_row(&self, temperature: f64) -> GoldenRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
         let per_second = ln_certified(AU_TIME_S);
-        let hessian = self.states[0].hessian(&self.minimum);
-        let partition = reactant_partition(&self.well(&hessian), &self.masses, beta, 1.0, false);
-        let paths: Vec<Result<LobattoGoldenRate, SiError>> = self
-            .crossings
-            .iter()
-            .map(|crossing| {
-                // The coupling is that of the hop.
-                let path = instanton(&Crossing::new(self, crossing), beta, 1.0)?;
-                self.require_even_coupling(path.orbit.hop(), beta)?;
-                Ok(path)
-            })
+        let partitions = self.log_partitions(beta);
+        let crossings = 0..self.crossings.len();
+        let lines: Vec<_> = crossings.map(|crossing| self.lines(crossing)).collect();
+        let paths: Vec<Found> = (lines.iter().enumerate())
+            .flat_map(|(crossing, lines)| self.paths_through(crossing, lines, beta))
             .collect();
-        let total = partition.and_then(|(partition, _)| Total::of(&paths, &partition.log));
+        let total = match &partitions {
+            Ok([_, all]) => Total::of(&paths, self.crossings.len(), *all),
+            Err(error) => Err(error.clone()),
+        };
         let classical: Result<Vec<f64>, SiError> = self
             .crossings
             .iter()
             .map(|crossing| Ok(self.classical(crossing, beta)?.na_tst_rate))
             .collect();
-        let classical = classical.map(|rates| exact_sum_f64(&rates) * exp_certified(-per_second));
+        // Those rates are for the first well alone.
+        let classical = classical.and_then(|rates| {
+            let [first, all] = partitions.clone()?;
+            Ok(exact_sum_f64(&rates) * exp_certified(first - all - per_second))
+        });
         let exact = self.exact(beta);
 
         let found = total.as_ref().ok();
-        let solved: Vec<&LobattoGoldenRate> = paths.iter().flatten().collect();
-        let single = match paths.as_slice() {
-            [Ok(only)] => found.map(|_| only),
+        let ratio = found.map(|total| self.integral_over_leading(&lines, &total.parts, beta));
+        // With one coordinate the lines are the paths, so the integral is the better rate.
+        let exact_lines = self.masses.len() == 1;
+        let (warning, ratio) = match ratio {
+            Some(Ok(ratio)) => {
+                let fails = ratio.filter(|ratio| !STEEPEST_DESCENT.contains(ratio));
+                (fails.map(|own| merging_paths(own, exact_lines)), ratio)
+            }
+            Some(Err(unchecked)) => (Some(unchecked), None),
+            None => (None, None),
+        };
+        let correction = match ratio {
+            Some(ratio) if exact_lines && warning.is_some() => ln_certified(ratio),
+            _ => 0.0,
+        };
+        let solved: Vec<&LobattoGoldenRate> = paths.iter().filter_map(Found::solved).collect();
+        let single = match solved.as_slice() {
+            [only] => found.map(|_| *only),
             _ => None,
         };
-        let rate = found.map(|total| exp_certified(total.log - per_second));
+        let log_rate = found.map(|total| total.log + correction - per_second);
+        let rate = log_rate.map(exp_certified);
+        let far = log_rate
+            .zip(exact.as_ref().ok())
+            .and_then(|(found, exact)| {
+                far_from_exact("the instanton rate", found + per_second - exact.log_rate)
+            });
         let exact_rate = exact.as_ref().ok();
         let exact_rate = exact_rate.map(|rate| exp_certified(rate.log_rate - per_second));
         let classical_rate = classical.as_ref().ok().copied();
@@ -251,14 +482,19 @@ impl Diabatic {
         };
         GoldenRecord {
             temperature_k: temperature,
-            status: if found.is_some() { "ok" } else { "refused" },
+            status: match (found, &warning) {
+                (None, _) => "refused",
+                (Some(_), None) => "ok",
+                (Some(_), Some(_)) => "approximate",
+            },
+            integral_over_leading: ratio,
             correlation_return: None,
             ratio_to_classical: over_classical(rate),
             exact_ratio_to_classical: over_classical(exact_rate),
             rate_per_s: rate,
             exact_rate_per_s: exact_rate,
             classical_rate_per_s: classical_rate,
-            ln_rate: found.map(|total| total.log - per_second),
+            ln_rate: log_rate,
             ln_rate_error: found.and_then(|total| total.error),
             noise_bar: None,
             action: single.map(|path| path.orbit.action()),
@@ -266,10 +502,7 @@ impl Diabatic {
             newton_steps: count(|path| path.orbit.iterations()),
             gradients: count(|path| path.calls.gradients),
             hessians: count(|path| path.calls.hessians),
-            warning: found
-                .zip(exact.as_ref().ok())
-                .map(|(total, exact)| total.log - exact.log_rate)
-                .and_then(|log_ratio| far_from_exact("the instanton rate", log_ratio)),
+            warning: joined(warning.into_iter().chain(far)),
             refusal: total.as_ref().err().map(refusal),
             exact_refusal: exact.as_ref().err().map(|error| Refusal {
                 kind: "no-exact-result".to_string(),
@@ -282,18 +515,14 @@ impl Diabatic {
         }
     }
 
-    fn records(
-        &self,
-        paths: &[Result<LobattoGoldenRate, SiError>],
-        total: Option<&Total>,
-        beta: f64,
-    ) -> Vec<PathRecord> {
+    fn records(&self, paths: &[Found], total: Option<&Total>, beta: f64) -> Vec<PathRecord> {
         let log_partition = total.map(|total| total.log_partition);
-        let record = |(crossing, path): (&Vec<f64>, &Result<LobattoGoldenRate, SiError>)| {
-            let found = path.as_ref().ok();
+        let record = |path: &Found| {
+            let found = path.solved();
             let orbit = found.map(|path| &path.orbit);
             PathRecord {
-                crossing_bohr: crossing.clone(),
+                minimum_bohr: self.minimum(path.well).to_vec(),
+                crossing_bohr: self.crossings[path.crossing].clone(),
                 hop_bohr: orbit.map(|orbit| orbit.hop().to_vec()),
                 turning_reactant_bohr: orbit.map(|orbit| orbit.turning_reactant().to_vec()),
                 turning_product_bohr: orbit.map(|orbit| orbit.turning_product().to_vec()),
@@ -304,11 +533,41 @@ impl Diabatic {
                 ln_error: found.and_then(|path| path.error.total()),
                 action: orbit.map(|orbit| orbit.action()),
                 product_time_fraction: orbit.map(|orbit| 1.0 - orbit.tau() / beta),
-                refusal: path.as_ref().err().map(refusal),
+                refusal: match &path.rate {
+                    Some(rate) => rate.as_ref().err().map(refusal),
+                    None => Some(Refusal {
+                        kind: "no-path".to_string(),
+                        reason: "this well has no path through the crossing at this temperature"
+                            .to_string(),
+                    }),
+                },
             }
         };
-        self.crossings.iter().zip(paths).map(record).collect()
+        paths.iter().map(record).collect()
     }
+}
+
+/// The warning for paths that steepest descent does not hold for. `corrected` tells that the rate
+/// is that of the integral.
+fn merging_paths(ratio: f64, corrected: bool) -> String {
+    let rate = if corrected {
+        "the rate is that of the integral"
+    } else {
+        "the rate is still that of the paths, because the lines are not the paths in several \
+         coordinates"
+    };
+    format!(
+        "next to the barrier of the reactant paths merge and disappear close to this temperature, \
+         and their rate by steepest descent is not reliable: the integral over the energy along \
+         straight lines to the wells is {ratio:.2} times it, and {rate}"
+    )
+}
+
+/// `ln sum exp`.
+pub(super) fn log_sum(logs: &[f64]) -> f64 {
+    let largest = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let shares = logs.iter().map(|log| exp_certified(log - largest));
+    largest + ln_certified(exact_sum_f64(&shares.collect::<Vec<_>>()))
 }
 
 /// `ln k` of all paths together.
@@ -316,31 +575,100 @@ struct Total {
     log: f64,
     error: Option<f64>,
     log_partition: f64,
+    /// Share of each crossing.
+    parts: Vec<f64>,
 }
 
 impl Total {
-    /// Sum over the paths, or the first refusal.
-    fn of(
-        paths: &[Result<LobattoGoldenRate, SiError>],
-        log_partition: &f64,
-    ) -> Result<Self, SiError> {
+    /// Sum over the paths, or the first refusal. Every crossing needs a path.
+    fn of(paths: &[Found], crossings: usize, log_partition: f64) -> Result<Self, SiError> {
         let mut parts = Vec::with_capacity(paths.len());
-        for path in paths {
-            let path = path.as_ref().map_err(SiError::clone)?;
+        let mut through = Vec::with_capacity(paths.len());
+        for own in paths {
+            let Some(rate) = &own.rate else { continue };
+            let path = rate.as_ref().map_err(SiError::clone)?;
             parts.push((path.log_rate_times_zr, path.error.total()));
+            through.push(own.crossing);
         }
-        let largest = parts.iter().fold(f64::MIN, |most, (log, _)| most.max(*log));
+        for crossing in 0..crossings {
+            let mut own = paths.iter().filter(|path| path.crossing == crossing);
+            if !own.any(|path| path.rate.is_some()) {
+                return Err(SiError::value(
+                    "no well has a path through one of the crossings at this temperature",
+                ));
+            }
+        }
+        let log = log_sum(&parts.iter().map(|(log, _)| *log).collect::<Vec<_>>());
         let shares: Vec<f64> = parts
             .iter()
-            .map(|(log, _)| exp_certified(log - largest))
+            .map(|(own, _)| exp_certified(own - log))
             .collect();
-        let sum = exact_sum_f64(&shares);
+        let mut of_crossing = vec![0.0; crossings];
+        for (crossing, share) in through.into_iter().zip(&shares) {
+            of_crossing[crossing] += share;
+        }
         let errors: Option<Vec<f64>> = parts.iter().map(|(_, error)| *error).collect();
         Ok(Self {
-            log: largest + ln_certified(sum) - log_partition,
-            error: errors.map(|errors| exact_dot_f64(&shares, &errors) / sum),
-            log_partition: *log_partition,
+            log: log - log_partition,
+            error: errors.map(|errors| exact_dot_f64(&shares, &errors)),
+            log_partition,
+            parts: of_crossing,
         })
+    }
+}
+
+/// The path next to one along straight lines.
+struct NearLine<'a> {
+    model: &'a Diabatic,
+    point: &'a [f64],
+    minimum: &'a [f64],
+    start: &'a LinePath<'a>,
+}
+
+impl ThermalPaths for NearLine<'_> {
+    fn options(&self, beta: f64) -> LobattoGoldenOptions {
+        path_options((0.0..=beta).contains(&self.start.tau))
+    }
+
+    fn path(
+        &self,
+        beta: f64,
+        coupling: f64,
+        options: &LobattoGoldenOptions,
+    ) -> Result<LobattoGoldenRate, SiError> {
+        let mut pair = self.model.pair(beta, coupling)?;
+        let seed = LobattoGoldenSeed {
+            hop: self.point.to_vec(),
+            tau: self.start.tau,
+            reactant: self.minimum.to_vec(),
+            reactant_energy_override: Some(self.model.states[0].energy(self.minimum)),
+            turning_reactant: None,
+            turning_product: None,
+        };
+        let guide = |alpha: usize, part: f64| self.start.at(alpha, part, beta);
+        let rate = lobatto_golden_rule_guided_rate(&mut pair, &seed, &guide, options);
+        match rate {
+            // Next to a barrier the hop of an inverted path can be unstable with the time held.
+            Err(SiError::Golden(GoldenRefusal::OrbitIndex { odd: 0, .. })) if !options.hop_held => {
+                let held = LobattoGoldenOptions {
+                    hop_held: true,
+                    ..options.clone()
+                };
+                lobatto_golden_rule_guided_rate(&mut pair, &seed, &guide, &held).or(rate)
+            }
+            rate => rate,
+        }
+    }
+}
+
+/// `normal` is a positive time on both states.
+fn path_options(normal: bool) -> LobattoGoldenOptions {
+    LobattoGoldenOptions {
+        reactant_check: ReactantCheck::NoReactant,
+        // The states can be straight or curve down together along the normal of the seam. A
+        // path of the inverted regime has a value in this form only next to a barrier.
+        hop_held: normal,
+        ..LobattoGoldenOptions::default()
     }
 }
 
@@ -428,13 +756,7 @@ impl<'a> Crossing<'a> {
 
 impl ThermalPaths for Crossing<'_> {
     fn options(&self, _beta: f64) -> LobattoGoldenOptions {
-        LobattoGoldenOptions {
-            reactant_check: ReactantCheck::NoReactant,
-            // The states can be straight or curve down together along the normal of the seam.
-            // A path of the inverted regime has no value in this form.
-            hop_held: (0.0..=1.0).contains(&self.share),
-            ..LobattoGoldenOptions::default()
-        }
+        path_options((0.0..=1.0).contains(&self.share))
     }
 
     fn path(
@@ -443,12 +765,7 @@ impl ThermalPaths for Crossing<'_> {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
-        let model = self.model;
-        let [reactant, product] = model.states.clone();
-        let masses = model.masses.clone();
-        let field = model.coupling.clone();
-        let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?
-            .with_coupling_field(move |hop| Ok(field.energy(hop)));
+        let mut pair = self.model.pair(beta, coupling)?;
         lobatto_golden_rule_rate(&mut pair, &self.seed(beta), options)
     }
 }

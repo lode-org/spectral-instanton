@@ -17,7 +17,7 @@
 //! nearly opposite operators on the two panels. The rounding error of `S_+` and `S_-` is
 //! therefore the one that the sweeps carry along, and not that of their own size.
 
-use ndarray::Array2;
+use ndarray::{Array1, Array2};
 use rgsafemath_core::{exact_sum_f64, gamma, log_sinh_positive};
 
 use super::dense::{mass_weighted, row_major, symmetrize};
@@ -112,6 +112,35 @@ fn sweep_panel(elements: &[Element], duration: f64) -> Result<Panel, SiError> {
         even: bubbles + state.negative.neumann,
         odd: bubbles + state.negative.dirichlet,
     })
+}
+
+/// Largest part of the panel of negative duration in an unstable direction of the hop.
+///
+/// For the well of four orders in `testdata/model_beside_barrier.json` and cubic products, the
+/// leading rate is within 17% of the exact one up to a part of 0.37, as for a straight product.
+/// It is 2.2 times too small at 0.56 and 4.6 times at 0.94.
+const LARGEST_BACKWARD: f64 = 0.25;
+
+/// Whether the hop of an inverted path is unstable because of a barrier. The surface of the
+/// panel of positive duration then curves down along enough of the path. A steep wall under
+/// the other panel does the same, behind a branch point of the flux correlation function, and
+/// the leading rate is wrong there.
+fn unstable_by_barrier(
+    [forward, backward]: [&Panel; 2],
+    reduce: impl Fn(&Array2<f64>) -> Array2<f64>,
+) -> Result<bool, SiError> {
+    let wall = reduce(&backward.neumann);
+    let d = wall.nrows();
+    let (values, vectors) = linalg::eigh(&row_major(&(reduce(&forward.neumann) + &wall)), d)?;
+    let mut unstable = forward.even > 0;
+    for (k, value) in values.iter().enumerate().filter(|(_, value)| **value < 0.0) {
+        let direction: Array1<f64> = vectors.iter().skip(k).step_by(d).copied().collect();
+        if direction.dot(&wall.dot(&direction)) < LARGEST_BACKWARD * value {
+            return Ok(false);
+        }
+        unstable = true;
+    }
+    Ok(unstable && backward.even == 0)
 }
 
 /// Sum of the boundary operators of both panels for one condition at the turning points.
@@ -266,9 +295,10 @@ type PanelHessians<'a> = dyn FnMut(usize, &[(usize, f64)]) -> Result<Vec<Vec<f64
 /// along it. `time` is its second derivative by `tau`, which has to be known before when
 /// the hop is held.
 ///
-/// Refused with [`GoldenRefusal::OrbitIndex`] unless every fluctuation is
-/// stable. Together with a maximum of the action in `tau` this is sufficient for
-/// the leading golden-rule instanton, but not necessary. Refused with
+/// Refused with [`GoldenRefusal::OrbitIndex`] unless every fluctuation is stable and the
+/// action is a maximum in `tau`, or one even fluctuation is unstable and the action is a
+/// minimum in `tau` at the held hop. In the inverted regime the second kind is refused with
+/// [`GoldenRefusal::NonMaximumCurvature`] unless a barrier makes the hop unstable. Refused with
 /// [`DtnRefusal::InertiaUnresolved`] when the rounding error of `S_+` or `S_-` can
 /// change the sign of an eigenvalue.
 pub(super) fn sweep_path(
@@ -308,10 +338,23 @@ pub(super) fn sweep_path(
         panels.push(sweep_panel(&chain, durations[alpha])?);
     }
 
+    let hop = RigidSplit::new(hop, masses, free)?;
+    // Over the path and `tau` together the action has one unstable direction.
+    let minimum = time.value > 0.0;
+    let normal = durations[0] * durations[1] > 0.0;
+    if minimum && !normal {
+        let forward = usize::from(durations[0] < 0.0);
+        let order = [&panels[forward], &panels[1 - forward]];
+        if !unstable_by_barrier(order, |a| hop.reduce(a))? {
+            let curvature = time.value;
+            return Err(SiError::golden(GoldenRefusal::NonMaximumCurvature {
+                curvature,
+            }));
+        }
+    }
     if let Some(coupled) = time.on_hop(masses) {
         panels[0].neumann += &coupled;
     }
-    let hop = RigidSplit::new(hop, masses, free)?;
     let plus = Matching::new(
         [0, 1].map(|alpha| (&panels[alpha].neumann, &panels[alpha].majorant.neumann)),
         |a| hop.reduce(a),
@@ -324,13 +367,19 @@ pub(super) fn sweep_path(
     )?;
     let even = panels[0].even + panels[1].even + plus.negative;
     // For durations of opposite sign a stable `S_-` is negative definite.
-    let unstable_minus = if durations[0] * durations[1] > 0.0 {
+    let unstable_minus = if normal {
         minus.negative
     } else {
         d - minus.negative
     };
     let odd = panels[0].odd + panels[1].odd + unstable_minus;
-    if even + odd > 0 {
+    if minimum && even + odd == 0 {
+        let curvature = time.value;
+        return Err(SiError::golden(GoldenRefusal::NonMaximumCurvature {
+            curvature,
+        }));
+    }
+    if odd > 0 || even != usize::from(minimum) {
         return Err(SiError::golden(GoldenRefusal::OrbitIndex { even, odd }));
     }
     let [(first, first_error), (second, second_error)] =

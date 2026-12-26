@@ -13,6 +13,8 @@ mod correlation;
 mod diabatic;
 mod fixed_energy;
 mod input_range;
+mod line_integral;
+mod line_paths;
 mod molecule;
 mod noise;
 
@@ -38,7 +40,7 @@ use crate::workflow::{
 
 use diabatic::Diabatic;
 pub use crate::diabatic_states::StatesConfig;
-pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
+pub use diabatic::{CrossingSummary, PathRecord, StatesSummary, WellSummary};
 pub use fixed_energy::EnergyRecord;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
 use molecule::Molecule;
@@ -392,9 +394,13 @@ impl GoldenReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct GoldenRecord {
     pub temperature_k: f64,
-    /// `ok`, `approximate` for a rate that depends on where the time integral ends, or
-    /// `refused`.
+    /// `ok`, `approximate` for a rate that depends on where the time integral ends or that
+    /// steepest descent does not hold for, or `refused`.
     pub status: &'static str,
+    /// Ratio of the thermal integral over the energy to its value by steepest descent, along
+    /// straight lines, for a crossing next to a barrier of the reactant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integral_over_leading: Option<f64>,
     /// [`SpinBoson::correlation_return`]. For a molecule it is that of the quadratic surfaces of
     /// its crossing point.
     pub correlation_return: Option<f64>,
@@ -420,7 +426,8 @@ pub struct GoldenRecord {
     pub gradients: Option<usize>,
     pub hessians: Option<usize>,
     /// Why the rate is less certain than its status says, from [`joined`]: that it is far from
-    /// the exact rate and by which factor, or what the harmonic surfaces of a molecule show.
+    /// the exact rate and by which factor, what the harmonic surfaces of a molecule show,
+    /// or that steepest descent does not hold for paths next to a barrier.
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
@@ -575,6 +582,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
             Some(_) if returned.is_some_and(|share| share < APPROXIMATE_RETURN) => "ok",
             Some(_) => "approximate",
         },
+        integral_over_leading: None,
         correlation_return: returned,
         ratio_to_classical: log_rate.map(ratio),
         exact_ratio_to_classical: exact_log_rate.map(ratio),

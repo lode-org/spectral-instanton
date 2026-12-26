@@ -1,0 +1,29 @@
+{
+  "coordinates": ["x"],
+  "states": [
+    {
+      "name": "two wells",
+      "energy_hartree": [
+        {"coefficient": 0.05},
+        {"coefficient": 0.005, "powers": {"x": 1}},
+        {"coefficient": -0.02, "powers": {"x": 2}},
+        {"coefficient": 0.0025, "powers": {"x": 4}}
+      ],
+      "minima_bohr": [[-2.0], [2.0]]
+    },
+    {
+      "name": "repulsive",
+      "energy_hartree": [
+        {"coefficient": 0.08},
+        {"coefficient": -0.08, "powers": {"x": 1}}
+      ]
+    }
+  ],
+  "couplings": [
+    {
+      "between": ["two wells", "repulsive"],
+      "energy_hartree": [{"coefficient": 4e-4}],
+      "crossings_bohr": [[0.4]]
+    }
+  ]
+}

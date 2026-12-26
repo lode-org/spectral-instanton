@@ -251,12 +251,29 @@ the pole.
 =\frac{\beta_c(V^\ddagger-E)}{\Delta S}-\frac{1+\rho}{\rho\,\delta}.
 \]
 
-Four orbits at \(\delta=0.06,0.12,0.22,0.36\) fix polynomials for \(\ln A\) and
-\(h\). Closer to the crossover the bifurcating eigenvalue is too small for the
-index test of the solver. From \(\delta=0.06\) on, a temperature uses the orbit
-of its own plain rate, and the model enters only terms that fall like
-\(e^{-\Delta S}\) against it. Above the crossover there is no orbit. \(\ln A\)
-is continued with its slope at \(\delta=0\), and \(h\) with its value.
+Four orbits at \(\delta=0.22,0.36,0.6,1.0\) fix polynomials for \(\ln A\) and
+\(h\). From \(\delta=0.22\) on, a temperature uses the orbit of its own plain
+rate, and the model enters only terms that fall like \(e^{-\Delta S}\) against
+it. Above the crossover there is no orbit. \(\ln A\) is continued with its slope
+at \(\delta=0\), and \(h\) with its value.
+
+Orbits closer to the crossover are not used first. Their action gap is below one, so
+they see only the tip of the barrier, while the particle is spread over more
+than that. On \(e^{-x^2-0.45x^4}\) with \(\gamma=12\) the \(A\) of the orbit at
+\(\delta=0.09\), continued with its slope, gives a \(\ln\kappa\) that is 0.45 too
+low. The four orbits give one that is 0.28 too low, and the formula without its
+first correction in \(\hbar\) accounts for that. Where the four give no rate, one
+orbit from \(\delta=0.06\) on still does, with a larger bar. Closer in, the
+bifurcating eigenvalue is too small for the index test of the solver.
+
+A mode across the path that changes fast along the orbit is the opposite case: its
+share at the crossover does not follow from orbits as far away as \(\delta=1\).
+For collinear D + D\(_2\) the four orbits leave \(\ln\kappa\) open by 0.3 to 0.6
+above the crossover. Where the four orbits, and the one of the temperature itself,
+give no rate, orbits at \(\delta=0.06,0.12,0.22,0.36\) are therefore tried last,
+with the same limit on what they may leave open. For D + D\(_2\) at twice the
+crossover temperature they give \(0.63\pm0.53\), where exact scattering gives 0.38.
+Barriers that narrow fast stay refused.
 
 **Repetitions.** The \(n\)-fold orbit has the action \(n\,\Delta S(\beta/n)\).
 Its prefactor takes the ratio \(R\) of the transverse partition functions of
@@ -280,12 +297,18 @@ W_2=\frac{\oint V_{ss}\,\mathrm{d}\tau-\beta_c V^{\ddagger}_{ss}}{24\,(E-V^\ddag
 \]
 
 with the mass-weighted curvature \(V_{ss}\) along the path. It is exact for the
-symmetric Eckart barrier. For a Gaussian barrier the true error is up to 1.5
-times as large, so the bar carries \(2|W_2|\). Above the crossover it is scaled
-with \(\rho\). The bar adds the change when \(\ln A\) is continued without its
-slope, the largest change when one orbit is left out, and the numerical bar of
-the orbits. Where a model changes \(\ln\kappa\) by more than 0.3 the rate is
-refused. The anharmonicity of the modes across the path is not in the bar.
+symmetric Eckart barrier. The correction itself is the derivative
+\(\tfrac1{24}\,\mathrm{d}/\mathrm{d}E\oint V_{ss}\,\mathrm{d}\tau\) at the energy
+of the orbit, and \(W_2\) is its mean from there to the top. For a barrier that
+narrows faster than its parabola the derivative grows with the depth, and
+\(2|W_2|\) is too small. The bar of one orbit is therefore the sum of the two
+sizes. The derivative comes from a parabola through \(\oint V_{ss}\,\mathrm{d}\tau\)
+at the orbit, at the top, and halfway up along the path of the orbit, which needs
+no further call to the surface. The bar of the four orbits carries \(2|W_2|\),
+scaled with \(\rho\) above the crossover. The bar adds the change when
+\(\ln A\) is continued without its slope, three times for one orbit alone, the
+largest change when one orbit is left out, and the numerical bar of the orbits.
+Where a model changes \(\ln\kappa\) by more than 0.3 the rate is refused. The anharmonicity of the modes across the path is not in the bar.
 
 **Checks.** \(\ln\kappa\) of the symmetric Eckart barrier with
 \(\gamma=12\) and a crossover at 300 K:
@@ -297,6 +320,17 @@ refused. The anharmonicity of the modes across the path is not in the bar.
 | 270 | 2.280 | 2.102 | 0.41 | 2.589 |
 | 240 | 2.956 | 2.768 | 0.41 | 2.996 |
 
-H + CH4 has its crossover at 340.7 K. At 300 K the uniform rate is 1.651 with a
+H + CH4 has its crossover at 340.7 K. At 300 K the uniform rate is 1.693 with a
 bar of 0.38, the plain one is 2.273, and MCTDH on the same surface gives 1.486.
-At 250 K the three are 2.736 with a bar of 0.31, 2.933 and 2.623.
+At 250 K the three are 2.736 with a bar of 0.28, 2.933 and 2.623.
+
+On \(e^{-x^2-0.45x^4}\), smooth and narrower than its parabola, with
+\(\gamma=12\):
+
+| \(\beta/\beta_c\) | exact | uniform | bar |
+|---|---|---|---|
+| 1.12 | 3.142 | 2.842 | 0.41 |
+| 1.22 | 3.904 | 3.551 | 0.41 |
+| 1.30 | 4.570 | 4.189 | 0.51 |
+| 1.40 | 5.461 | 5.055 | 0.57 |
+| 1.60 | 7.385 | 6.938 | 0.67 |

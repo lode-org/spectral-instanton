@@ -490,11 +490,16 @@ pub struct BendSummary {
     pub refusal: Option<String>,
 }
 
-/// How far the bend would move the plain rate, from a small part of the integral.
+/// How far the bend would move the rate: the plain one, from a small part of the
+/// integral, and at and above the crossover the uniform one, from the potential
+/// of the bend at the saddle.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct BendEstimate {
-    /// Estimate of `ln κ` integrated over the bend less the plain one.
+    /// Estimate of `ln κ` integrated over the bend less the one without it.
     pub shift: Option<f64>,
+    /// Error of the integral at the saddle. `None` below the crossover, where
+    /// nothing measures the estimate.
+    pub bar: Option<f64>,
     pub evaluations: UniformCalls,
     /// Why there is no estimate. The bend then counts as soft.
     pub refusal: Option<String>,
@@ -770,15 +775,17 @@ pub struct TotalEvaluations {
 }
 
 impl TotalEvaluations {
-    /// The calls of `row` on a surface of `coordinates` coordinates.
-    fn of_row(row: &RateRecord, coordinates: usize) -> Option<Self> {
+    /// The calls of `row` on a surface of `coordinates` coordinates. `surface` has
+    /// all calls so far. A row without a plain rate does not say how its products
+    /// were made.
+    fn of_row(row: &RateRecord, coordinates: usize, surface: &SurfaceSnapshot) -> Option<Self> {
         if row_is_refused(row.status, row.refusal.is_some()) {
             return None;
         }
         let plain = &row.evaluations;
         // An engine counts the forces of its differenced products in `forces`.
-        let engine = plain.solver_force_requests.is_some();
-        let exact = plain.exact_hvps.is_some_and(|exact| exact > 0);
+        let engine = surface.force_calls.is_some();
+        let exact = surface.exact_hvps.is_some_and(|exact| exact > 0);
         let bend = row.bend.as_ref().map(|bend| &bend.evaluations);
         let turn = (row.internal_rotation.as_ref()).map(|turn| &turn.evaluations);
         let integrals = bend.into_iter().chain(turn);
@@ -1072,7 +1079,8 @@ fn run_surface(
                 &mut |_| SurfaceSnapshot::default(),
             );
             for row in &mut report.results {
-                row.total_evaluations = TotalEvaluations::of_row(row, 1);
+                row.total_evaluations =
+                    TotalEvaluations::of_row(row, 1, &SurfaceSnapshot::default());
             }
         }
         PesConfig::Proton => {
@@ -2087,6 +2095,7 @@ fn run_rows<P: Pes>(
             });
             row.bend_estimate = Some(BendEstimate {
                 shift: shift.as_ref().ok().copied(),
+                bar: None,
                 evaluations,
                 refusal: shift.err().map(|error| error.to_string()),
             });
@@ -2107,9 +2116,24 @@ fn run_rows<P: Pes>(
                 );
             }
             row.wall_seconds += started.elapsed().as_secs_f64();
+        } else if crossover::needs_bend_at_rest(config, row) {
+            let started = Instant::now();
+            let kelvin = effective_temperature(config, row.temperature_k);
+            let beta = 1.0 / (KB_DEFAULT * kelvin);
+            let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                crate::bend::shift_at_rest(pes, &system, beta)
+            });
+            row.bend_estimate = Some(BendEstimate {
+                shift: shift.as_ref().ok().map(|(shift, _)| *shift),
+                bar: shift.as_ref().ok().map(|(_, error)| *error),
+                evaluations,
+                refusal: shift.err().map(|error| error.to_string()),
+            });
+            row.wall_seconds += started.elapsed().as_secs_f64();
         }
         crossover::settle(config, row);
-        row.total_evaluations = TotalEvaluations::of_row(row, geometry.coordinates_bohr.len());
+        let coordinates = geometry.coordinates_bohr.len();
+        row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
     }
 }
 
@@ -4527,6 +4551,33 @@ mod tests {
             SiError::runtime("other"),
             Instant::now()
         )));
+    }
+
+    #[test]
+    fn a_differenced_product_is_counted_once_without_a_plain_rate() {
+        let mut row = gaussian_row(8.0);
+        row.evaluations = Evaluations::default();
+        row.bend_estimate = Some(BendEstimate {
+            evaluations: UniformCalls {
+                forces: 300,
+                hvps: 100,
+                hessians: None,
+            },
+            ..BendEstimate::default()
+        });
+        for (force_calls, exact_hvps, equivalents) in [
+            (None, None, 500),
+            (Some(300), Some(0), 300),
+            (Some(300), Some(100), 500),
+        ] {
+            let surface = SurfaceSnapshot {
+                force_calls,
+                exact_hvps,
+                ..SurfaceSnapshot::default()
+            };
+            let total = TotalEvaluations::of_row(&row, 18, &surface).expect("a rate");
+            assert_eq!(total.gradient_equivalents, Some(equivalents));
+        }
     }
 
     #[test]

@@ -590,8 +590,7 @@ mod tests {
         }
     }
 
-    /// The plain rate is recommended at 160 K and the uniform one at 200 K. The
-    /// bend is soft at both temperatures.
+    /// The integral corrects the plain rate at 160 K and the uniform one at 200 K.
     #[test]
     fn the_bend_is_integrated_where_the_recommended_rate_uses_it() {
         let temperatures = [160.0, 200.0, 300.0];
@@ -603,18 +602,39 @@ mod tests {
         };
         for (row, full) in used.results.iter().zip(&full.results) {
             assert_eq!(value(row), value(full), "{} K", row.temperature_k);
-            assert!(full.bend_estimate.is_none());
+            // An orbit that is integrated in any case needs no estimate.
+            assert_eq!(full.bend_estimate.is_some(), row.temperature_k > 250.0);
         }
         let [soft, uniform, hot] = &used.results[..] else {
             panic!("three rows");
         };
         assert_eq!(value(soft).0, Formula::BendIntegrated);
         assert!(soft.bend.is_some() && soft.warning.is_none());
-        assert_eq!(value(uniform).0, Formula::Uniform);
-        assert!(uniform.bend.is_none());
-        let warning = uniform.warning.as_ref().expect("a soft bend");
+        assert_eq!(value(uniform).0, Formula::UniformBendIntegrated);
+        assert!(uniform.warning.is_none());
+        let own = uniform.uniform.as_ref().and_then(|rate| rate.ln_kappa);
+        let bend = &uniform.bend.as_ref().expect("bend").integrated;
+        let moved = own.zip(bend.ln_kappa).zip(uniform.ln_kappa);
+        let moved = moved.map(|((own, integrated), plain)| own + (integrated - plain));
+        assert_eq!(Some(value(uniform).1), moved);
+
+        // Without the integral the row says that it is missing.
+        let (off, _) = soft_bend_report(&temperatures[1..2], "bend_integral = false");
+        assert_eq!(value(&off.results[0]).0, Formula::Uniform);
+        let warning = off.results[0].warning.as_ref().expect("no integral");
         assert!(warning.contains("bend_integral = true"), "{warning}");
-        assert!(hot.bend_estimate.is_none() && hot.warning.is_none());
+        // Above the crossover the saddle takes the place of the orbit. A separate
+        // program gave -0.5782 for the shift.
+        assert_eq!(value(hot).0, Formula::UniformBendIntegrated);
+        assert!(hot.warning.is_none());
+        let bend = hot.bend_estimate.as_ref().expect("an estimate");
+        let (shift, error) = bend.shift.zip(bend.bar).expect("a shift");
+        assert!(
+            (shift + 0.5782).abs() < 5.0e-4 && error < 1.0e-3,
+            "{shift} {error}"
+        );
+        let own = hot.uniform.as_ref().and_then(|rate| rate.ln_kappa);
+        assert_eq!(Some(value(hot).1), own.map(|own| own + shift));
 
         let shared = used.crossover.expect("crossover").evaluations;
         let totals = used.results.iter().filter_map(|row| row.total_evaluations);

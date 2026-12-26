@@ -1,8 +1,9 @@
 //! The rate that holds through the crossover, against exact scattering.
 
 use spectral_instanton::{
-    cold_ln_kappa, converged_1d_scattering, exact_eckart_rate, ColdOptions, ColdSystem,
-    CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes, PesDeriv, SiError, KB_DEFAULT,
+    cold_ln_kappa, converged_1d_scattering, exact_eckart_rate, ColdCurvature, ColdOptions,
+    ColdSystem, CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes, PesDeriv, SiError,
+    KB_DEFAULT,
 };
 
 const PI: f64 = std::f64::consts::PI;
@@ -105,6 +106,15 @@ fn narrow(x: f64) -> [f64; 3] {
     [g, -slope * g, (slope * slope - 2.0 - 24.0 * x * x) * g]
 }
 
+/// A Gaussian that falls faster from `|x| = 0.1` on. The third derivative
+/// jumps at both places, so the curvature along an orbit has two corners.
+fn seamed(x: f64) -> [f64; 3] {
+    let past = (x.abs() - 0.1).max(0.0);
+    let slope = 2.0 * x + 3.0 * past * past * x.signum();
+    let g = (-x * x - past.powi(3)).exp();
+    [g, -slope * g, (slope * slope - 2.0 - 6.0 * past) * g]
+}
+
 /// Eckart barrier whose right asymptote lies 0.5 above the left one.
 fn uphill(x: f64) -> [f64; 3] {
     let t = x.tanh();
@@ -115,6 +125,57 @@ fn uphill(x: f64) -> [f64; 3] {
         s * pull,
         s * (-2.0 * s - 2.0 * t * pull),
     ]
+}
+
+/// Eckart barrier along `x` with a mode of frequency `far - drop sech²x` across
+/// it. Both coordinates have the mass `mass`.
+struct Stiffer {
+    mass: f64,
+    far: f64,
+    drop: f64,
+}
+
+impl Pes for Stiffer {
+    fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
+        let mut energy = vec![];
+        let mut gradient = vec![];
+        let mut hessian = vec![];
+        for x in points.chunks_exact(width).take(count) {
+            let y = x[1];
+            let t = x[0].tanh();
+            let top = 1.0 - t * t;
+            let slope = -2.0 * t * top;
+            let bend = top * (6.0 * t * t - 2.0);
+            let frequency = self.far - self.drop * top;
+            let coupling = self.mass * frequency * self.drop;
+            energy.push(top + 0.5 * self.mass * (frequency * y).powi(2));
+            gradient.push(slope * (1.0 - coupling * y * y));
+            gradient.push(self.mass * frequency * frequency * y);
+            let mixed = -2.0 * coupling * slope * y;
+            hessian.push(
+                bend * (1.0 - coupling * y * y) + self.mass * (self.drop * slope * y).powi(2),
+            );
+            hessian.extend([mixed, mixed]);
+            hessian.push(self.mass * frequency * frequency);
+        }
+        PesDeriv {
+            energy,
+            gradient: (order >= 1).then_some(gradient),
+            hessian: (order >= 2).then_some(hessian),
+        }
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let hessian = self.evaluate(x, 1, 2, 2).hessian.expect("hessian");
+        Ok(hessian
+            .chunks_exact(2)
+            .map(|row| row[0] * v[0] + row[1] * v[1])
+            .collect())
+    }
 }
 
 struct Case {
@@ -218,9 +279,11 @@ fn the_bar_covers_the_exact_eckart_rate_on_both_sides_of_the_crossover() {
         for ratio in [1.2, 2.0, 3.0] {
             let beta = ratio * beta_c;
             let plain = cold_ln_kappa(&mut eckart, &system, beta).expect("plain");
-            let uniform = OwnOrbit::new(&mut eckart, &system, beta, beta_c, &plain)
-                .and_then(|orbit| orbit.uniform())
-                .expect("uniform");
+            let orbit = OwnOrbit::new(&mut eckart, &system, beta, beta_c, &plain).expect("orbit");
+            // The correction of this barrier does not depend on the energy.
+            let step = orbit.next_order_here - orbit.next_order;
+            assert!(step.abs() < 0.02 * orbit.next_order.abs(), "{step}");
+            let uniform = orbit.uniform().expect("uniform");
             let exact = exact_eckart_rate(&exact_from, 300.0 / ratio)
                 .expect("exact rate")
                 .log_kappa;
@@ -249,6 +312,37 @@ fn the_bar_covers_barriers_that_are_not_symmetric_eckart() {
             let rate = family.uniform(ratio * case.beta_c).expect("uniform");
             let place = format!("{name}, β/βc {ratio}");
             assert_covers(&rate, case.exact(asymptote, ratio), &place);
+        }
+    }
+}
+
+/// `exp(-x² - 0.45x⁴)`, smooth and narrower than its parabola.
+fn narrowing(x: f64) -> [f64; 3] {
+    let slope = 2.0 * x + 1.8 * x.powi(3);
+    let g = (-x * x - 0.45 * x.powi(4)).exp();
+    [g, -slope * g, (slope * slope - 2.0 - 5.4 * x * x) * g]
+}
+
+#[test]
+fn the_bar_covers_a_smooth_barrier_that_narrows() {
+    for opacity in [12.0, 24.0] {
+        let mut case = Case::new(narrowing, 0.0, 0.0, opacity);
+        let family = case.family().expect("family");
+        for ratio in [1.0, 1.02, 1.06, 1.12, 1.2] {
+            let rate = family.uniform(ratio * case.beta_c).expect("uniform");
+            let place = format!("opacity {opacity}, β/βc {ratio}");
+            assert_covers(&rate, case.exact(0.0, ratio), &place);
+        }
+        for ratio in [1.09, 1.12, 1.22, 1.4, 1.6, 2.0] {
+            let beta = ratio * case.beta_c;
+            let mut barrier = Barrier::line(narrowing);
+            let plain = cold_ln_kappa(&mut barrier, &case.system(), beta).expect("plain");
+            let orbit = OwnOrbit::new(&mut barrier, &case.system(), beta, case.beta_c, &plain)
+                .expect("orbit");
+            assert!(orbit.next_order_here.abs() > 1.2 * orbit.next_order.abs());
+            let place = format!("opacity {opacity}, β/βc {ratio}, own orbit");
+            let rate = orbit.uniform().expect("uniform");
+            assert_covers(&rate, case.exact(0.0, ratio), &place);
         }
     }
 }
@@ -307,4 +401,94 @@ fn a_barrier_that_narrows_too_fast_is_refused_above_the_crossover() {
         Err(error) => error,
     };
     assert!(!refusal.to_string().is_empty());
+}
+
+/// Orbits closer to the crossover give the same rate as the usual ones where
+/// both fix it, and refuse a barrier that narrows too fast as those do. The mode
+/// is stiffer along the orbit, and its zero-point energy lowers the barrier.
+#[test]
+fn closer_orbits_agree_with_the_usual_ones_and_refuse_the_same_barrier() {
+    let beta_c = 12.0;
+    let mass = 2.0 * (beta_c / (2.0 * PI)).powi(2);
+    let mut surface = Stiffer {
+        mass,
+        far: 30.0 / beta_c,
+        drop: 2.0 / beta_c,
+    };
+    let lower = Eckart {
+        barrier: 1.0 - 0.5 * surface.drop,
+        width: 1.0,
+        mass,
+    };
+    let masses = [mass; 2];
+    let system = ColdSystem {
+        masses: &masses,
+        x_ts: &[0.0; 2],
+        e_ts: 1.0,
+        molecule: false,
+        periodic: false,
+    };
+    let usual =
+        CrossoverFamily::new(&mut surface, &system, beta_c, ColdOptions::default).expect("orbits");
+    let closer = CrossoverFamily::closer(
+        &mut surface,
+        &system,
+        beta_c,
+        ColdOptions::default,
+        &usual.orbits,
+    )
+    .expect("closer orbits");
+    assert_eq!(closer.orbits[2..], usual.orbits[..2]);
+    for ratio in [0.5, 0.7, 0.9, 1.1] {
+        let exact = exact_eckart_rate(&lower, 1.0 / (KB_DEFAULT * ratio * beta_c))
+            .expect("exact rate")
+            .log_kappa;
+        let [near, far] = [&closer, &usual].map(|family| {
+            let rate = family.uniform(ratio * beta_c).expect("uniform");
+            assert_covers(&rate, exact, &format!("β/βc {ratio}"));
+            rate.ln_kappa
+        });
+        assert!((near - far).abs() < 1.0e-3, "{near} and {far}");
+    }
+
+    let mut case = Case::new(narrow, 0.0, 0.0, 12.0);
+    let mut barrier = Barrier {
+        profile: case.barrier.profile,
+        direction: case.barrier.direction.clone(),
+        side: case.barrier.side,
+    };
+    let known = case
+        .family()
+        .map(|family| family.orbits)
+        .unwrap_or_default();
+    let refusal = CrossoverFamily::closer(
+        &mut barrier,
+        &case.system(),
+        case.beta_c,
+        ColdOptions::default,
+        &known,
+    )
+    .and_then(|family| family.uniform(0.7 * case.beta_c));
+    assert!(refusal.is_err());
+}
+
+#[test]
+fn an_orbit_whose_determinant_stalls_is_not_solved_again() {
+    let case = Case::new(seamed, 0.0, 0.0, 12.0);
+    let solves = std::cell::Cell::new(0);
+    let refusal = CrossoverFamily::new(
+        &mut Barrier::line(seamed),
+        &case.system(),
+        case.beta_c,
+        || {
+            solves.set(solves.get() + 1);
+            ColdOptions {
+                curvature: ColdCurvature::Surface,
+                ..ColdOptions::default()
+            }
+        },
+    )
+    .expect_err("the curvature has corners between the time steps");
+    assert!(refusal.to_string().contains("stalled"), "{refusal}");
+    assert_eq!(solves.get(), 4, "{refusal}");
 }

@@ -24,7 +24,7 @@ use crate::chirp::ChirpMap;
 use crate::cold::{
     cold_ln_kappa_with_options, system_motion, ColdMap, ColdOptions, ColdRate, ColdSystem,
 };
-use crate::error::SiError;
+use crate::error::{SectorRefusal, SiError};
 use crate::goswami_factor::orbit_moments;
 use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
@@ -34,9 +34,19 @@ use crate::CertifyOptions;
 use rgsafemath_core::exact_sum_f64;
 
 /// Distances `β/β_c - 1` of the orbits behind the values next to the
-/// crossover. Closer in, the bifurcating eigenvalue is too small for the
-/// index test of the solver.
-const FAMILY: [f64; 4] = [0.06, 0.12, 0.22, 0.36];
+/// crossover. Orbits closer in have an action gap below one: they see only the
+/// tip of the barrier, and the particle is spread over more than that. On a
+/// barrier that is not close to a parabola there, the rate does not follow
+/// them.
+const FAMILY: [f64; 4] = [0.22, 0.36, 0.6, 1.0];
+/// Distances of the orbits that are tried where [`FAMILY`] does not fix the
+/// rate. A mode across the path that stiffens fast along the orbit does that:
+/// its share at the crossover does not follow from orbits so far away.
+const CLOSER_FAMILY: [f64; 4] = [0.06, 0.12, 0.22, 0.36];
+/// Smallest `β/β_c` at which one orbit alone gives a rate, where the family
+/// gives none. Closer in, the bifurcating eigenvalue is too small for the index
+/// test of the solver.
+const NEAREST_ORBIT: f64 = 1.06;
 /// Fewest orbits that still show how the fit changes when one is dropped.
 const LEAST_ORBITS: usize = 3;
 /// Action gap past which every correction to the plain rate is below
@@ -44,10 +54,15 @@ const LEAST_ORBITS: usize = 3;
 const DEEP_GAP: f64 = 45.0;
 /// Quadrature nodes for the curvature along the orbit.
 const CURVATURE_NODES: usize = 32;
-/// Multiple of the first correction in `ħ` that the bar carries. The
-/// correction alone is exact for the symmetric Eckart barrier and up to 1.5
+/// Multiple of the first correction in `ħ` that the bar of a family carries.
+/// The correction alone is exact for the symmetric Eckart barrier and up to 1.5
 /// times too small for a Gaussian one, where its energy dependence adds to it.
 const NEXT_ORDER_MARGIN: f64 = 2.0;
+/// Multiple of the change of one orbit's rate with its model. That model has
+/// the slope of `ln A` at the orbit and no curvature. Close to the crossover,
+/// on a barrier that narrows fast, twice the change still falls short of exact
+/// scattering.
+const ALONE_MARGIN: f64 = 3.0;
 /// Largest change of `ln κ` with the model behind the orbits that is still a
 /// value and not a guess.
 const MODEL_LIMIT: f64 = 0.3;
@@ -67,17 +82,25 @@ pub struct OwnOrbit {
     /// `d ln A / dρ`.
     slope: f64,
     h: f64,
-    /// First correction in `ħ` along the orbit to `-ln κ`.
+    /// First correction in `ħ` along the orbit to `-ln κ`, with the mean
+    /// slope of `∮V_ss dτ` between the orbit and the top of the barrier.
     pub next_order: f64,
+    /// The same with the slope at the energy of the orbit. The two agree for
+    /// the symmetric Eckart barrier. On one that narrows fast the correction
+    /// grows with the depth, and this is the larger.
+    pub next_order_here: f64,
 }
 
 /// Parts of the error estimate of `ln κ`. None is a bound.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CrossoverBar {
-    /// Twice the first correction in `ħ` along the path, which the formula
-    /// leaves out. The anharmonicity of the other modes is not in it.
+    /// The first correction in `ħ` along the path, which the formula leaves
+    /// out: twice its mean over the energies up to the top of the barrier, or
+    /// for one orbit alone that mean and the value at the energy of the orbit.
+    /// The anharmonicity of the other modes is not in it.
     pub next_order: f64,
-    /// Change when `A` and `h` are continued by their other model.
+    /// Change when `A` and `h` are continued by their other model, three times
+    /// for one orbit alone.
     pub continuation: f64,
     /// Largest change when one orbit is dropped from the fit.
     pub orbits: f64,
@@ -95,8 +118,9 @@ impl CrossoverBar {
         ])
     }
 
-    fn checked(self) -> Result<Self, SiError> {
-        let model = self.continuation.max(self.orbits);
+    /// `self`, unless a `change` with the model is too large for a value.
+    fn checked(self, change: f64) -> Result<Self, SiError> {
+        let model = change.max(self.orbits);
         if model <= MODEL_LIMIT && self.total().is_finite() {
             return Ok(self);
         }
@@ -377,17 +401,29 @@ impl OwnOrbit {
         )?;
         let mut products = 0;
         pes.set_phase(Phase::Orbit);
-        let curvature = orbit_moments(
+        let path = (rate.coeff.as_slice(), rate.k_count, map);
+        let moments = orbit_moments(
             pes,
             system.masses,
-            (&rate.coeff, rate.k_count, map),
+            path,
             beta,
             system.e_ts,
             CURVATURE_NODES,
             &mut products,
-        )?
-        .h;
+        )?;
         let at_saddle = -4.0 * PI * PI / beta_c;
+        let mean = (at_saddle - moments.h) / depth;
+        // The parabola through the orbit, the path halfway up and the top.
+        let halfway = crate::goswami_factor::raised_curvature(
+            &moments,
+            system.masses,
+            path,
+            beta,
+            0.5 * depth,
+        )?;
+        let here = halfway.map_or(mean, |halfway| {
+            (4.0 * halfway - 3.0 * moments.h - at_saddle) / depth
+        });
         let own = Self {
             ratio,
             ln_kappa: rate.log_kappa,
@@ -396,12 +432,17 @@ impl OwnOrbit {
             ln_a,
             slope: beta_c * depth / action_gap - (1.0 + ratio) / (ratio * delta),
             h: (rate.log_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
-            next_order: (at_saddle - curvature) / (24.0 * depth),
+            next_order: mean / 24.0,
+            next_order_here: here / 24.0,
         };
-        if [own.ln_a, own.slope, own.h, own.next_order]
-            .iter()
-            .all(|value| value.is_finite())
-        {
+        let read = [
+            own.ln_a,
+            own.slope,
+            own.h,
+            own.next_order,
+            own.next_order_here,
+        ];
+        if read.iter().all(|value| value.is_finite()) {
             Ok(own)
         } else {
             Err(SiError::runtime(
@@ -414,7 +455,7 @@ impl OwnOrbit {
     /// fall like `e^{-ΔS}` against the plain rate are read off a model.
     pub fn uniform(&self) -> Result<CrossoverRate, SiError> {
         let shape = Shape::alone(self);
-        let (ln_kappa, continuation) = if self.action_gap > DEEP_GAP {
+        let (ln_kappa, change) = if self.action_gap > DEEP_GAP {
             (self.ln_kappa, 0.0)
         } else {
             let value = shape.uniform(self.ratio)?;
@@ -427,22 +468,36 @@ impl OwnOrbit {
         Ok(CrossoverRate {
             ln_kappa,
             bar: CrossoverBar {
-                next_order: NEXT_ORDER_MARGIN * self.next_order.abs(),
-                continuation,
+                next_order: self.next_order.abs() + self.next_order_here.abs(),
+                continuation: ALONE_MARGIN * change,
                 orbits: 0.0,
                 numerical: self.bar,
             }
-            .checked()?,
+            .checked(change)?,
             neighbours_plain: None,
         })
     }
 }
 
+/// Whether the determinant has no series in the time step. That lies in the
+/// curvature along the orbit, and a tighter orbit has the same curvature. Its
+/// basis grows without a limit where the surface is rough.
+fn stalls_on_the_curvature(error: &SiError) -> bool {
+    matches!(
+        error,
+        SiError::Sector(SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. })
+    )
+}
+
 impl CrossoverFamily {
     /// `β/β_c` from which the orbit of the temperature itself is used.
     pub const OWN_ORBIT_FROM: f64 = 1.0 + FAMILY[0];
+    /// `β/β_c` from which that orbit is used where the family gives no rate.
+    pub const OWN_ORBIT_CAN: f64 = NEAREST_ORBIT;
     /// Largest `β/β_c` a family can answer for.
     pub const COLDEST: f64 = 1.0 + FAMILY[FAMILY.len() - 1];
+    /// The same for the family of [`CrossoverFamily::closer`].
+    pub const COLDEST_CLOSER: f64 = 1.0 + CLOSER_FAMILY[CLOSER_FAMILY.len() - 1];
 
     pub fn new<P: Pes>(
         pes: &mut P,
@@ -450,15 +505,47 @@ impl CrossoverFamily {
         beta_c: f64,
         options: impl Fn() -> ColdOptions<'static>,
     ) -> Result<Self, SiError> {
+        Self::at(pes, system, beta_c, options, &FAMILY, &[])
+    }
+
+    /// A family closer to the crossover, for a rate that the one of [`new`]
+    /// refuses. `known` holds the orbits of that one, which are not solved again.
+    ///
+    /// [`new`]: CrossoverFamily::new
+    pub fn closer<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta_c: f64,
+        options: impl Fn() -> ColdOptions<'static>,
+        known: &[OwnOrbit],
+    ) -> Result<Self, SiError> {
+        Self::at(pes, system, beta_c, options, &CLOSER_FAMILY, known)
+    }
+
+    fn at<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta_c: f64,
+        options: impl Fn() -> ColdOptions<'static>,
+        family: &[f64],
+        known: &[OwnOrbit],
+    ) -> Result<Self, SiError> {
         let mut orbits = vec![];
         let mut refused = vec![];
-        for delta in FAMILY {
+        for delta in family {
+            if let Some(orbit) = known.iter().find(|orbit| orbit.ratio == 1.0 + delta) {
+                orbits.push(*orbit);
+                continue;
+            }
             let beta = beta_c * (1.0 + delta);
             let mut solve = |options: ColdOptions<'_>| {
                 let rate = cold_ln_kappa_with_options(pes, system, beta, options)?;
                 OwnOrbit::new(pes, system, beta, beta_c, &rate)
             };
-            let orbit = solve(options()).or_else(|_| {
+            let orbit = solve(options()).or_else(|error| {
+                if stalls_on_the_curvature(&error) {
+                    return Err(error);
+                }
                 solve(ColdOptions {
                     certify: CertifyOptions {
                         strict: true,
@@ -480,7 +567,7 @@ impl CrossoverFamily {
             return Err(SiError::runtime(format!(
                 "only {} of {} orbits below the crossover were found: {}",
                 orbits.len(),
-                FAMILY.len(),
+                family.len(),
                 reasons.join("; ")
             )));
         }
@@ -544,6 +631,7 @@ impl CrossoverFamily {
         let delta = ratio - 1.0;
         let ln_kappa = self.fit.uniform(ratio)?;
         let change = |shape: &Shape| shape.uniform(ratio).map(|other| (other - ln_kappa).abs());
+        let continuation = change(&self.fit.flat())?;
         let mut orbits = 0.0_f64;
         for shape in &self.dropped {
             orbits = orbits.max(change(shape)?);
@@ -555,11 +643,11 @@ impl CrossoverFamily {
             ln_kappa,
             bar: CrossoverBar {
                 next_order: NEXT_ORDER_MARGIN * next_order,
-                continuation: change(&self.fit.flat())?,
+                continuation,
                 orbits,
                 numerical: self.orbits.iter().map(|o| o.bar).fold(0.0, f64::max),
             }
-            .checked()?,
+            .checked(continuation)?,
             neighbours_plain: (delta > 0.0).then(|| self.fit.plain(ratio)),
         })
     }

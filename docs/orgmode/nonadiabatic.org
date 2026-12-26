@@ -255,10 +255,10 @@ The averages are over the Gaussian fluctuations, and they include the imaginary 
 | Morse, depth 20, $x_0 = 2.5$                | $\beta = 9$  |     0.04 |  0.04 |
 | Morse, depth 8, $x_0 = 2$                   | $\beta = 8$  |     0.12 |  0.09 |
 | $\frac{1}{2} y^2 + 0.1\, y^4$, $x_0 = 2$    | $\beta = 8$  |    -0.04 | -0.12 |
-| SH                                          | 150 K        |    -0.64 | -0.63 |
-| SH                                          | 200 K        |     0.06 |  0.01 |
+| SH                                          | 150 K        |    -0.69 | -0.70 |
+| SH                                          | 200 K        |     0.00 | -0.05 |
 
-The estimate is good while it is small, and too rough to correct the rate when it is large. The rate therefore stays as it is. It is refused when the estimate is above 20 % and the value of $c(0)$ at its minimum changes by as much. For SH at 150 K the action is stationary at 0.32 of the imaginary time, but $c(0)$ is smallest at 0.60, and the rate was 3 times the exact one.
+The estimate is good while it is small, and too rough to correct the rate when it is large. The rate therefore stays as it is. It is refused when the estimate is above 20 % and the value of $c(0)$ at its minimum changes by as much. For SH at 150 K the action is stationary at 0.34 of the imaginary time, but $c(0)$ is smallest at 0.61, and the rate would be 3.3 times the exact one.
 
 The estimate is unknown in three cases:
 

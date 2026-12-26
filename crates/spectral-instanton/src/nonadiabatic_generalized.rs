@@ -252,7 +252,7 @@ const NEXT_ORDER_TOLERANCE: f64 = 0.02;
 /// This and [`CROSSOVER_ERROR`] are from 697 rates of double wells at 1.6 to 5 with `beta`
 /// from 1.5, without the wells at 2, 3 and 4. [`GeneralizedNaRate::relative_error`] holds the
 /// exact rate for 98 % of them. It also holds it for all 186 rates of the wells left out, and
-/// for 278 of 281 rates of the SH and SD bonds.
+/// for 678 of 683 rates of the SH and SD bonds.
 const LOW_ENERGY_ERROR: f64 = 0.2;
 
 /// Error close to the crossover times the square of [`GeneralizedNaRate::action_margin`].

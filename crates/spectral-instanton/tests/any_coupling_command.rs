@@ -494,7 +494,8 @@ fn a_bias_belongs_to_the_biased_model_only() {
     }
 }
 
-/// These rates were 1.45 and 3 times the exact ones.
+/// At 275 K the rate comes from a distant surface. The path of SH at 150 K has the wrong
+/// imaginary time, and its rate would be 3.3 times the exact one.
 #[test]
 fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
     let bond = include_str!("../examples/config/any-coupling-predissociation.toml");
@@ -522,15 +523,14 @@ fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
     );
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.05), "{row}");
     assert!(row["scattering_rate_zr"].is_null());
-    // The rate near the crossing is 36 % larger there, and its next order shows that this is wrong.
     assert!(row["warning"].is_null(), "{row}");
     let row = &deuteride["results"][1];
     assert!(close(number(row, "energy_ratio"), 1.4, 0.05), "{row}");
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("next order"), "{warning}");
 
-    // The surface changes between these temperatures, 243 and 244 K, and the rate steps.
-    let step = run("sd-step", "[1299.485699, 1294.159938]", None);
+    // The surface changes between these temperatures, 248 and 249 K, and the rate steps.
+    let step = run("sd-step", "[1273.286390, 1268.172790]", None);
     let [near, distant] = [0, 1].map(|i| &step["results"][i]);
     assert!(number(near, "ratio_to_exact") > 1.1, "{near}");
     let warning = near["warning"].as_str().unwrap();
@@ -544,8 +544,8 @@ fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
         assert!(number(row, "rate_error") > 0.1, "{row}");
     }
 
-    let hydride = run("sh", "[2105.166832, 986.796953]", Some("1781.011519"));
-    // At 320 K the path has little energy too, but the rate is 9 % too large.
+    let hydride = run("sh", "[2105.166832, 971.615461]", Some("1781.011519"));
+    // At 325 K the path has little energy too, but the rate is 9 % too large.
     let row = &hydride["results"][1];
     assert!(number(row, "ratio_to_exact") > 1.05 && number(row, "energy_ratio") < 1.8);
     let warning = row["warning"].as_str().unwrap();

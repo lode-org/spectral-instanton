@@ -37,7 +37,7 @@ pub use crate::diabatic_states::StatesConfig;
 pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
 pub use fixed_energy::EnergyRecord;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
-pub use reach::{Departure, ReachRecord};
+pub use reach::{CouplingChange, Departure, ReachRecord};
 use molecule::Molecule;
 
 /// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.

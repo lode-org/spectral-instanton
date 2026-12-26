@@ -263,10 +263,10 @@ impl Pes for EngineSide<'_> {
 }
 
 /// One state to second order at one geometry, in Cartesian coordinates.
-struct State {
-    energy: f64,
-    gradient: Vec<f64>,
-    hessian: Vec<f64>,
+pub(super) struct State {
+    pub energy: f64,
+    pub gradient: Vec<f64>,
+    pub hessian: Vec<f64>,
 }
 
 impl State {
@@ -702,26 +702,25 @@ impl Molecule {
     fn reach(&self, beta: f64) -> Option<ReachRecord> {
         let engines = self.engines.as_ref()?;
         let coupling = engines.coupling.as_ref()?;
-        let energy = |state: usize, x: &[f64]| Ok(engines.states[state].borrow_mut().one(x)?.0);
         let look = || {
             let masses = coordinate_masses(&self.masses_amu);
-            let [reactant, product] = &self.crossed;
-            let gradients = reactant.gradient.iter().zip(&product.gradient);
-            let normal: Vec<f64> = gradients.map(|(r, p)| p - r).collect();
-            let over = |a: &[f64], b: &[f64]| {
-                exact_dot_f64(&per_root_mass(a, &masses), &per_root_mass(b, &masses))
+            let around = |count: usize| {
+                move |x: &[f64]| {
+                    let states = engines.states[..count].iter();
+                    states.map(|engine| State::of_engine(engine, x)).collect()
+                }
             };
-            // The part of the product in the surface that has its minimum at the crossing.
-            let share = -over(&reactant.gradient, &normal) / over(&normal, &normal);
-            let both = |r: f64, p: f64| (1.0 - share) * r + share * p;
-            let hessians = reactant.hessian.iter().zip(&product.hessian);
-            let hessian: Vec<f64> = hessians.map(|(r, p)| both(*r, *p)).collect();
-            let well = Vibrations::new(&self.minimum, &self.reactant.hessian, None, &masses)?;
-            let seam = Vibrations::new(&self.crossing, &hessian, Some(&normal), &masses)?;
+            let (reactant, both) = (around(1), around(2));
+            let at = |x: &[f64]| coupling.energy(Part::Coupling, x);
+            let well = Vibrations::new(&self.minimum, &masses, &reactant)?;
+            let seam = Vibrations::new(&self.crossing, &masses, &both)?;
+            let kinds = self.channels()?;
+            let [_, product] = kinds[0].lowest_levels(&mut Cost::default());
+            let above = |level: f64| beta * (level - (seam.lowest_level() - engines.zero));
             Ok(ReachRecord::new(
-                well.departure(beta, |x| energy(0, x))?,
-                seam.departure(beta, |x| Ok(both(energy(0, x)?, energy(1, x)?)))?,
-                seam.coupling_change(beta, |x| coupling.energy(Part::Coupling, x))?,
+                well.look(beta, None)?.0,
+                seam.look(beta, Some(&at))?,
+                product.map(above),
             ))
         };
         Some(look().unwrap_or_else(|error: SiError| ReachRecord::unknown(&error)))
@@ -779,7 +778,7 @@ impl Molecule {
             temperature_k: temperature,
             status: match found {
                 None => "refused",
-                Some(_) if reach.as_ref().is_some_and(ReachRecord::approximate) => "approximate",
+                Some(_) if reach.as_ref().is_some_and(|reach| reach.approximate) => "approximate",
                 Some(_) => "ok",
             },
             correlation_return: None,

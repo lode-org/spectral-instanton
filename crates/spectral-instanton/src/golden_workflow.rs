@@ -16,6 +16,7 @@ mod correlation;
 mod crossing_point;
 mod diabatic;
 mod fixed_energy;
+mod harmonic_orders;
 mod input_range;
 mod line_integral;
 mod line_paths;

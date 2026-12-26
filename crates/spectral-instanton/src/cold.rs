@@ -6868,6 +6868,13 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
         self.inner.expect_products(pairs)
     }
 
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        self.inner.expect_independent_products(pairs)
+    }
+
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.inner.whole_hessian(x)
     }

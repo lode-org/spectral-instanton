@@ -634,6 +634,16 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
             && session.surface.expect_products(pairs)
     }
 
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        let session = &mut *self.0.borrow_mut();
+        !session.on_orbit
+            && session.next == session.record.len()
+            && session.surface.expect_independent_products(pairs)
+    }
+
     /// The orbit search only: on the orbit the products of the fit are cheaper.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let session = &mut *self.0.borrow_mut();

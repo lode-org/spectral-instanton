@@ -172,5 +172,5 @@ jobs:
       - name: Elementary functions of the run time come from rgsafemath
         run: >-
           cargo clippy --locked --lib --bins
-          --features capnp-wire,con,conf,gpridge,orbit-corpus,rgpot,thimble
+          --features capnp-wire,con,conf,gpridge,orbit-corpus,pyo3,rgpot,thimble
           -- -D clippy::disallowed_methods

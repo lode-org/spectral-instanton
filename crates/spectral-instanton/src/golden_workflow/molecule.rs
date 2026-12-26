@@ -2092,8 +2092,7 @@ mod tests {
             assert_eq!(fallen.is_ok(), falls_on_a_path, "{curvature}");
             let (correlation, time) = channel.correlation(beta).unwrap();
             let off = correlation.log_leading(time).unwrap() - expected.log_rate_times_zr;
-            // The time ends close to a singularity, which costs the curvature some digits.
-            assert!(off.abs() < 1e-4, "{curvature}: {off}");
+            assert!(off.abs() < 1e-8, "{curvature}: {off}");
             let off = (time - beta + expected.orbit.tau()) / beta;
             assert!(off.abs() < 1e-6, "{curvature}: {off}");
         }

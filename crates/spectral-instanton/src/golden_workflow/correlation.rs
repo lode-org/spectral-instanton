@@ -123,9 +123,6 @@ pub(super) struct Correlation {
 #[derive(Clone, Copy)]
 struct LogTrace {
     analytic: c64,
-    /// The part of `analytic` that belongs to the determinant. The rest is minus the action of
-    /// the path with these times.
-    zero_point: c64,
     log_determinant: c64,
     /// Sum of the sizes of the phases of the factors of the determinant. On the real axis it
     /// is pi for each negative one.
@@ -206,7 +203,6 @@ impl Correlation {
         let n = self.states[0].slopes.len();
         let times = [c64::new(self.beta - s, -t), c64::new(s, t)];
         let mut analytic = c64::new(0.0, 0.0);
-        let mut zero_point = c64::new(0.0, 0.0);
         let mut log_determinant = c64::new(0.0, 0.0);
         let mut turned = 0.0;
         // The propagators are Gaussians in the sum and in the difference of the end points.
@@ -226,7 +222,7 @@ impl Correlation {
                 pull.push(mode.pull * -*slope);
                 if frequency.im == 0.0 {
                     // Its phase can make many turns from one time to the next.
-                    zero_point -= mode.turn * 0.5;
+                    analytic -= mode.turn * 0.5;
                     log_determinant += mode.sinh;
                 } else {
                     log_determinant += mode.sinh + mode.turn;
@@ -256,8 +252,7 @@ impl Correlation {
         let (sums, squared, turned_sums) = eliminate(&mut sums, &mut force);
         let (differences, _, turned_differences) = eliminate(&mut differences, &mut []);
         LogTrace {
-            analytic: analytic + squared * 0.5 + zero_point,
-            zero_point,
+            analytic: analytic + squared * 0.5,
             log_determinant: log_determinant + sums + differences,
             turned: turned + turned_sums + turned_differences,
         }
@@ -333,18 +328,77 @@ impl Correlation {
     /// The action has a maximum there along the real axis, so `exp(-action)` is a Gaussian in
     /// `t`, and the determinant keeps its value.
     pub fn log_leading(&self, s: f64) -> Option<f64> {
-        // A complex step has no rounding error, and a difference of two of them a small one.
-        // Close to a singularity the slope changes within a ten-thousandth of `beta`, so the
-        // error of the difference is taken out to the next order.
-        let [tiny, step] = [1e-9, 1e-6].map(|part| part * self.beta);
-        let slope = |s: f64| {
-            let log = self.log(s, tiny);
-            (log.analytic - log.zero_point).im / tiny
-        };
-        let [near, far] = [step, 2.0 * step].map(|h| (slope(s + h) - slope(s - h)) / (2.0 * h));
-        let curvature = (4.0 * near - far) / 3.0;
+        let curvature = self.action_curvature(s)?;
         (curvature > 0.0)
             .then(|| self.log(s, 0.0).log_modulus() + 0.5 * ln_certified(2.0 * PI / curvature))
+    }
+
+    /// Minus the second derivative of the action in the time `s` on the product.
+    ///
+    /// Differences of the action are too noisy for a rate at an energy, and wrong next to a
+    /// singularity. With `x` for the hop in the units of [`Self::log`], minus the action has
+    /// the part `F S^-1 F / 2 = F x / 2`, and `x' = S^-1 (F' - S' x)`.
+    fn action_curvature(&self, s: f64) -> Option<f64> {
+        let n = self.states[0].slopes.len();
+        // Directions of the vibrations of a state in those of the reactant.
+        let direction = |state: usize, i: usize, k: usize| match state {
+            0 => f64::from(u8::from(i == k)),
+            _ => self.turn[i * n + k],
+        };
+        let times = [self.beta - s, s];
+        // `tanh(w t / 2) / w` of each vibration. The derivatives of all other functions follow
+        // from it and from `w^2`.
+        let pulls = [0, 1].map(|state| -> Vec<f64> {
+            let frequencies = self.states[state].frequencies.iter();
+            let time = c64::new(times[state], 0.0);
+            frequencies
+                .map(|w| Propagator::new(*w, time).pull.re)
+                .collect()
+        });
+        let squares = [0, 1].map(|state| -> Vec<f64> {
+            let frequencies = self.states[state].frequencies.iter();
+            frequencies.map(|w| (*w * *w).re).collect()
+        });
+        let mut stiffness = vec![0.0; n * n];
+        let mut force = vec![0.0; n];
+        for state in [0, 1] {
+            for k in 0..n {
+                let pull = pulls[state][k];
+                for i in 0..n {
+                    let along = direction(state, i, k);
+                    force[i] -= SQRT_2 * along * self.states[state].slopes[k] * pull;
+                    for j in 0..n {
+                        stiffness[i * n + j] +=
+                            along * squares[state][k] * pull * direction(state, j, k);
+                    }
+                }
+            }
+        }
+        let hop = linalg::solve(&stiffness, n, &force).ok()?;
+        let mut terms = Vec::with_capacity(4 * n + 1);
+        let mut change = vec![0.0; n];
+        for (state, sign) in [(0, -1.0), (1, 1.0)] {
+            for k in 0..n {
+                let (square, slope) = (squares[state][k], self.states[state].slopes[k]);
+                let pull = pulls[state][k];
+                let first = 0.5 * (1.0 - square * pull * pull);
+                let second = -square * pull * first;
+                let place = exact_sum_f64(
+                    &(0..n)
+                        .map(|i| direction(state, i, k) * hop[i])
+                        .collect::<Vec<_>>(),
+                );
+                terms.push(slope * slope * pull * first);
+                terms.push(-second * place * (SQRT_2 * slope + 0.5 * square * place));
+                let part = -sign * first * (SQRT_2 * slope + square * place);
+                for (i, change) in change.iter_mut().enumerate() {
+                    *change += direction(state, i, k) * part;
+                }
+            }
+        }
+        let answer = linalg::solve(&stiffness, n, &change).ok()?;
+        terms.push(exact_dot_f64(&change, &answer));
+        Some(exact_sum_f64(&terms)).filter(|curvature| curvature.is_finite())
     }
 
     /// Logarithm of the integral of `C(s + i t)` over `t`, to the end of the first decay.

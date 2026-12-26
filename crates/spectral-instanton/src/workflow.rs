@@ -22,7 +22,7 @@ use crate::{
     Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError, AMU,
     KB_DEFAULT,
 };
-use crate::forcegate::{LARGEST_ENERGY_JUMP, WRONG_STATE};
+use crate::forcegate::{LARGEST_ENERGY_JUMP, SMALLEST_GRADIENT_JUMP, WRONG_STATE};
 use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile};
 
 pub(crate) const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
@@ -34,8 +34,6 @@ const OTHER_PRODUCT_STEPS: [f64; 3] = [0.9, 1.1, 0.5];
 /// Largest change of a central difference when its step doubles, by the largest curvature met
 /// so far. AM1 of hydroxymethylene stays below 0.004, and a wrong state gives about 1.
 const LARGEST_STEP_CHANGE: f64 = 0.05;
-/// Hartree/bohr. What an electronic-structure code leaves in a gradient is smaller.
-const SMALLEST_GRADIENT_JUMP: f64 = 1.0e-4;
 
 mod crossover;
 mod rate_constant;

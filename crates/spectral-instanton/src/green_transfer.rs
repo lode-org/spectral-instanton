@@ -58,7 +58,7 @@
 
 use crate::SiError;
 use crate::linalg::dot;
-use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder, ln_certified};
+use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder, blue_norm2, ln_certified};
 
 /// One node of the chain: diagonal block, coupling to the next node, and
 /// the symmetric site vertices `S⁽³⁾` (`d³`) and `S⁽⁴⁾` (`d⁴`), row-major.
@@ -309,9 +309,11 @@ impl GreenTransfer {
             }
             let norms: Vec<f64> = (0..rank)
                 .map(|c| {
-                    u.iter()
+                    let column: Vec<f64> = u
+                        .iter()
                         .flat_map(|row| (0..d).map(move |a| row[a * rank + c]))
-                        .fold(0_f64, |acc, x| acc.hypot(x))
+                        .collect();
+                    blue_norm2(&column)
                 })
                 .collect();
             if norms.iter().any(|x| !x.is_finite() || *x == 0.) {

@@ -73,7 +73,7 @@ use checkpoint::{crc32, version_crc};
 pub use checkpoint::{read_cold_ladder_checkpoint, write_cold_ladder_checkpoint, ColdCheckpoint};
 pub use jacobi::{cold_ln_kappa_jacobi, jacobi_orbit, JacobiOrbit, JacobiRate, PeriodTransfer};
 use onset::Onset;
-use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, sinpi_certified};
+use rgsafemath_core::{blue_norm2, exp_certified, expm1_certified, ln_certified, sinpi_certified};
 
 /// The physical system: masses, the saddle, and the external frame.
 ///
@@ -2266,7 +2266,7 @@ fn rigid_shifted_root(
     for r in 0..n {
         project(&mut a[r * n..(r + 1) * n], rigid);
     }
-    let shift = a.iter().fold(0.0_f64, |sum, v| sum.hypot(*v));
+    let shift = blue_norm2(&a);
     for q in rigid {
         for r in 0..n {
             for c in 0..n {

@@ -103,7 +103,7 @@ use crate::pes::Pes;
 use crate::two_word::{logarithm, quotient};
 use std::collections::{HashMap, VecDeque};
 use twofloat::TwoFloat;
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exp_certified, ln_certified};
 
 /// Time-reversible symplectic integrators for the variational Jacobi flow
 /// `Y'' = Ŵ(τ) Y` on each sector leg.
@@ -1434,10 +1434,12 @@ fn vector_gap(left: &[f64], right: &[f64]) -> Result<f64, SiError> {
     if left.len() != right.len() {
         return Err(SiError::value("directional product length"));
     }
-    let mut gap = 0.0_f64;
-    for (left, right) in left.iter().zip(right) {
-        gap = gap.hypot(*left - *right);
-    }
+    let difference: Vec<f64> = left
+        .iter()
+        .zip(right)
+        .map(|(left, right)| left - right)
+        .collect();
+    let gap = blue_norm2(&difference);
     // A NaN gap is returned to the linearity probe. `partial_cmp` is `None`
     // there, and that arm refuses the columns. An overflowed gap is not a
     // finite defect the probe can price.
@@ -1453,15 +1455,7 @@ fn vector_gap(left: &[f64], right: &[f64]) -> Result<f64, SiError> {
 }
 
 fn vector_norm(values: &[f64]) -> Result<f64, SiError> {
-    let mut norm = 0.0_f64;
-    for value in values {
-        if !value.is_finite() {
-            return Err(SiError::NonFinite {
-                quantity: std::borrow::Cow::Borrowed("projected curvature column"),
-            });
-        }
-        norm = norm.hypot(*value);
-    }
+    let norm = blue_norm2(values);
     if !norm.is_finite() {
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("projected curvature column"),
@@ -1491,16 +1485,14 @@ fn column_allowance(
         .saturating_mul(cartesian)
         .saturating_add(cartesian);
     let product = crate::pes::gamma_n(terms)?;
-    let mut abs_row = 0.0_f64;
-    for i in 0..dim {
-        let mut row = 0.0_f64;
-        for (column, coeff) in columns.iter().zip(y) {
-            row += coeff.abs() * column[i].abs();
+    let mut magnitudes = vec![0.0; dim];
+    for (column, coeff) in columns.iter().zip(y) {
+        for (sum, value) in magnitudes.iter_mut().zip(column) {
+            *sum += coeff.abs() * value.abs();
         }
-        abs_row = abs_row.hypot(row);
     }
     let mixed_norm = vector_norm(mixed)?;
-    let allowance = dot * abs_row + (2.0 * product) * mixed_norm;
+    let allowance = dot * blue_norm2(&magnitudes) + (2.0 * product) * mixed_norm;
     if allowance.is_finite() {
         Ok(allowance)
     } else {

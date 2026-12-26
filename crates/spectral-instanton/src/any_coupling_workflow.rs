@@ -384,6 +384,7 @@ fn solver_refusal(refused: &GeneralizedNaRefusal) -> Refusal {
         GeneralizedNaRefusal::Anharmonic { .. } => "anharmonic",
         GeneralizedNaRefusal::ImaginaryTime { .. } => "imaginary-time",
         GeneralizedNaRefusal::TimeIntegral { .. } => "time-integral",
+        GeneralizedNaRefusal::NoDecay { .. } => "no-decay",
         GeneralizedNaRefusal::Cancelled { .. } => "cancelled",
         GeneralizedNaRefusal::Mesh { .. } => "mesh",
     };
@@ -596,6 +597,8 @@ fn row(
     } = References::new(model, beta, delta);
     let scattering = scattering.as_ref().map(Result::as_ref);
     let solved = found.as_ref().ok();
+    // Its formula has the same Gaussian without an end.
+    let undamped = matches!(found, Err(GeneralizedNaRefusal::NoDecay { .. }));
     AnyCouplingRecord {
         beta,
         coupling: delta,
@@ -613,7 +616,7 @@ fn row(
         flux_side_rate_zr: flux_side.as_ref().ok().map(|rate| rate.rate_zr),
         flux_side_plateau_error: flux_side.as_ref().ok().map(|rate| rate.plateau_error),
         flux_side_rounding_error: flux_side.as_ref().ok().map(|rate| rate.rounding_error),
-        golden_rule_rate_zr: golden_rule,
+        golden_rule_rate_zr: golden_rule.filter(|_| !undamped),
         surface_position: solved.map(|rate| rate.x_alpha_star),
         nuclear_share: solved.map(|rate| rate.frac_nn),
         mixed_share: solved.map(|rate| rate.frac_ne_en),

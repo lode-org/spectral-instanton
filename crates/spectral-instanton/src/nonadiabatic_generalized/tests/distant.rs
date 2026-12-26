@@ -114,6 +114,45 @@ fn a_path_inside_one_well_has_no_part_in_the_rate() {
     assert!(found.position_error.is_some());
 }
 
+/// The rate of the first wells was 2.55 times the integral of the golden rule up to half a
+/// period, and that of the second ones 20 times.
+#[test]
+fn two_closed_wells_whose_correlation_does_not_decay_have_no_rate() {
+    let closed = |x0: f64, bias: f64| BiasedDoubleHarmonic {
+        hbar: 1.0,
+        mass: 1.0,
+        omega: 1.0,
+        x0,
+        bias,
+    };
+    for (x0, bias, beta, delta, left) in [
+        (2.51375, -0.02676, 22.7378, 0.03581, 0.9479),
+        (4.0, 0.0, 24.0, 1e-4, 0.9992),
+        (4.0, 0.0, 14.0, 1e-4, 0.8869),
+    ] {
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        match solve(&closed(x0, bias), beta, delta) {
+            Err(GeneralizedNaRefusal::NoDecay {
+                remaining,
+                half_period,
+            }) => {
+                assert_close(remaining, left, 2e-3, &what);
+                assert_close(half_period / PI, 1.0, 1e-12, &what);
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    // Less is left of these, and they are within 16 % of the same integral.
+    for (x0, bias, beta) in [(4.0, 0.0, 12.0), (1.6, 0.102, 7.0), (2.0, -0.4, 40.0)] {
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        let found = solve(&closed(x0, bias), beta, 1e-4).unwrap();
+        let expected = biased_golden_rule_rate_zr(&closed(x0, bias), beta, 1e-4);
+        assert_close(found.rate_zr / expected, 1.0, 0.05, &what);
+    }
+    // Wells that end behind their minima have a continuous spectrum and an exact rate.
+    assert!(solve(&double_well(14.0), 14.0, 1e-4).is_ok());
+}
+
 /// Close to the crossover the paths near the crossing have a maximum of the action, but one
 /// that is too close to the path at rest.
 #[test]

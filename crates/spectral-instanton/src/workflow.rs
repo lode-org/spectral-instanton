@@ -11,7 +11,10 @@ use std::time::Instant;
 use readcon_core::helpers::symbol_to_atomic_number;
 use readcon_core::iterators::ConFrameIterator;
 use readcon_core::types::lengths_and_angles;
-use rgpot_core::engine::{EngineCaps, EngineError, EnginePotential, EngineRequest, JetBatchRequest};
+use rgpot_core::engine::{
+    EngineCaps, EngineError, EnginePotential, EngineRequest, JetBatchRequest,
+    ENGINE_ERR_UNSUPPORTED,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::bend::NEAR_SPLIT;
@@ -2981,7 +2984,14 @@ impl EngineSurface {
             }
             match together(self, now) {
                 Ok(more) => answers.extend(more),
-                Err(EngineError::Unsupported { .. }) => {
+                // rgpot-core gives the code of the engine for a batch of forces.
+                Err(
+                    EngineError::Unsupported { .. }
+                    | EngineError::Recoverable {
+                        code: ENGINE_ERR_UNSUPPORTED,
+                        ..
+                    },
+                ) => {
                     *limit(self) = 1;
                     answers.extend(self.in_batches(now, limit, together, one)?);
                 }

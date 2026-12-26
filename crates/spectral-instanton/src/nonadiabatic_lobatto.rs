@@ -76,7 +76,7 @@ pub(crate) use dense::{mass_weighted, row_major};
 pub(crate) use mesh::PanelSamples;
 pub(crate) use partition::{
     height_of_minimum, log_rigid_factor, minimum_offset, per_root_mass, reactant_partition,
-    rigid_share, RIGID_FORCE, RigidSplit,
+    largest_component, rigid_part, RIGID_FORCE, RigidSplit,
 };
 pub use mesh::SurfaceCalls;
 pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantCheck, ReactantWell};

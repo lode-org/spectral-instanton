@@ -833,6 +833,42 @@ fn a_molecule_with_a_net_force_has_a_warning_that_states_its_size() {
     assert!(text.contains("a net torque of 5.4e-2 hartree"), "{text}");
 }
 
+/// The product has the larger torque, and the minimum has the larger rigid part of the gradient,
+/// which is what the limit is for.
+#[test]
+fn the_warning_of_a_net_force_names_the_gradient_that_is_furthest_above_the_limit() {
+    let minimum = pushed("minimum", "furthest-minimum", 0, 0.01);
+    let product = pushed("product", "furthest-product", 4, 0.006);
+    let changes = [
+        ("../../testdata/model_pyramid_minimum.json", &minimum[..]),
+        ("../../testdata/model_pyramid_product.json", &product[..]),
+    ];
+    let report = report(&golden_rule(&molecule("furthest", &changes), &[]));
+    let text = report["results"][0]["warning"].as_str().unwrap();
+    let named = "the reactant at its minimum has a net force of 1.0e-2 hartree/bohr";
+    assert!(text.contains(named), "{text}");
+}
+
+/// The rigid part of this gradient is below the limit with the masses in the order of the
+/// configuration, and above it with those of the crossing where the light atom is elsewhere.
+#[test]
+fn the_warning_of_a_net_force_takes_the_masses_of_every_crossing() {
+    let reactant = pushed("reactant", "isotope-reactant", 3, 0.0021);
+    let shipped = "../../testdata/model_pyramid_reactant.json";
+    let config = molecule("isotope-push", &[(LIGHT, MIXED), (shipped, &reactant)]);
+    let report = report(&golden_rule(&config, &[]));
+    let text = report["results"][0]["warning"].as_str().unwrap();
+    assert!(text.contains("a net force of 2.1e-3"), "{text}");
+}
+
+/// A shipped file with one component of its gradient changed.
+fn pushed(state: &str, name: &str, component: usize, push: f64) -> String {
+    changed_point(state, name, |point| {
+        let value = &mut point["gradient_hartree_bohr"][component];
+        *value = json!(value.as_f64().unwrap() + push);
+    })
+}
+
 /// A copy of a shipped file with a change, and its path.
 fn changed_point(state: &str, name: &str, change: impl Fn(&mut Value)) -> String {
     let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");

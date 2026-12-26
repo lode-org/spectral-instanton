@@ -1191,9 +1191,9 @@ pub(crate) fn estimated_shift<P: Pes>(
     let mut ratio = 0.0;
     for (u, weight) in LAGUERRE {
         held = ray.follow(held, (2.0 * u / curvature).sqrt())?;
-        ratio += weight * (ray.log_weight(&held)? + u).exp();
+        ratio += weight * exp_certified(ray.log_weight(&held)? + u);
     }
-    let shift = ratio.ln();
+    let shift = ln_certified(ratio);
     if !shift.is_finite() {
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("estimate of the bend integral"),

@@ -238,7 +238,7 @@ fn oscillator_rule(modes: usize, damping: f64) -> Result<(Vec<f64>, Vec<f64>), S
     let square: Vec<f64> = (0..DENSITY_POINTS)
         .map(|k| {
             let place = 2.0 * k as f64 / (DENSITY_POINTS - 1) as f64 - 1.0;
-            (2.0 * DENSITY_RANGE * place).exp()
+            exp_certified(2.0 * DENSITY_RANGE * place)
         })
         .collect();
     // The share of `lambda` in a step of the logarithm of the frequency.

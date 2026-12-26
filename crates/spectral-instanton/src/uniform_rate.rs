@@ -31,7 +31,7 @@ use crate::soft_mode::ln_erfcx;
 use crate::spectral::PI;
 use crate::uniform_crossover::{erfcx_gap, regular_csc, UniformRefusal};
 use crate::CertifyOptions;
-use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, repro_sum};
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, repro_sum, sinpi_certified};
 
 /// Distances `β/β_c - 1` of the orbits behind the values next to the
 /// crossover. Closer in, the bifurcating eigenvalue is too small for the
@@ -536,14 +536,14 @@ impl CrossoverFamily {
         let delta = if delta.abs() < 1e-7 { -1e-7 } else { delta };
         let ratio = 1.0 + delta;
         let ([ln_a, ..], _) = self.fit.at(delta);
-        let phi = -delta * (0.5 * ln_a).exp() / ratio.sqrt();
-        let pair = PI * ratio / (PI * ratio).sin() * PI.sqrt() * phi;
+        let phi = -delta * exp_certified(0.5 * ln_a) / ratio.sqrt();
+        let pair = PI * ratio / sinpi_certified(ratio) * PI.sqrt() * phi;
         if !(pair > 0.0 && pair.is_finite()) {
             return Err(SiError::runtime(
                 "the unstable mode of the barrier has no thermal integral at this temperature",
             ));
         }
-        Ok(pair.ln() + ln_erfcx(phi)?)
+        Ok(ln_certified(pair) + ln_erfcx(phi)?)
     }
 
     /// The uniform rate at any temperature, from the fit alone.

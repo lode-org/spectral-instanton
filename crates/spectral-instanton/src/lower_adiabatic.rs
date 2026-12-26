@@ -14,7 +14,7 @@
 //!
 //! The classical rate also says how much a coupling can speed up the reaction.
 
-use rgsafemath_core::{blue_norm2, exp_certified, ln_certified, repro_dot, repro_sum};
+use rgsafemath_core::{blue_norm2, exp_certified, ln_certified, repro_dot, repro_sum, sinpi_certified};
 
 use crate::cold::{cold_ln_kappa_with_options, ColdOptions, ColdSystem};
 use crate::error::SiError;
@@ -264,7 +264,7 @@ fn width_squared(curvature: f64, beta: f64) -> f64 {
 }
 
 fn sum_of_exps(exponents: &[f64], largest: f64) -> f64 {
-    let parts = exponents.iter().map(|value| (value - largest).exp());
+    let parts = exponents.iter().map(|value| exp_certified(value - largest));
     repro_sum(&parts.collect::<Vec<_>>())
 }
 
@@ -672,7 +672,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
 
 /// `ln` of the transmission of a parabolic barrier.
 fn parabolic_ln_kappa(ratio: f64) -> f64 {
-    ln_certified(PI * ratio / (PI * ratio).sin())
+    ln_certified(PI * ratio / sinpi_certified(ratio))
 }
 
 #[cfg(test)]

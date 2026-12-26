@@ -5986,8 +5986,8 @@ where
                     let level = &levels[at];
                     let [dirichlet, neumann, kink] = level.conditions;
                     return Ok(SectorDet {
-                        raw: -0.5 * (d as f64 * 4.0_f64.ln() + level.extrapolant)
-                            + problem.removed as f64 * problem.beta.ln(),
+                        raw: -0.5 * (d as f64 * ln_certified(4.0) + level.extrapolant)
+                            + problem.removed as f64 * ln_certified(problem.beta),
                         bar: summed_sector_bar(bar, level.column_bar)?,
                         continuum_estimate: truncation,
                         noise: bar,

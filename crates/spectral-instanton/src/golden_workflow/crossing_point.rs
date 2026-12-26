@@ -333,7 +333,7 @@ fn against_the_count(
     let Some((rate, exact)) = instanton.zip(counted) else {
         return ("refused", None);
     };
-    let warning = far_from_exact("the instanton rate", (rate / exact).ln());
+    let warning = far_from_exact("the instanton rate", ln_certified(rate / exact));
     let close = descends && warning.is_none();
     (if close { "ok" } else { "approximate" }, warning)
 }

@@ -93,7 +93,8 @@ pub fn morse_certificate<P: Pes>(
     let (samples, n, det) = shooting::fluctuation_samples_and_det(
         coeff, k_count, beta, times, geom, masses, pes, n_remove, map,
     )?;
-    let mono = shooting::jacobi_monodromy(&samples, n)?;
+    let nulls = shooting::NullEnds::of_orbit(coeff, k_count, beta, masses, n_remove, map)?;
+    let mono = shooting::jacobi_monodromy_of_orbit(&samples, n, &nulls)?;
     let sturm = shooting::sturm_oscillations(&samples, n, beta)
         .map_err(shooting::ConjugateError::into_si)?;
     let negative = mono.unstable;

@@ -14,7 +14,6 @@ use readcon_core::types::lengths_and_angles;
 use rgpot_core::engine::{EngineCaps, EngineError, EnginePotential, EngineRequest, JetBatchRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::forcegate::Pairs;
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::pes::unit_directions;
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
@@ -2938,7 +2937,7 @@ impl EngineSurface {
     /// The answers to `all`, at most `limit` in one call of `together`. A batch
     /// that fails is halved, so that one too large for the memory of the device
     /// gets through, and a geometry that the engine refuses is found and
-    /// reported by `one`.
+    /// reported by `one`. The largest part that got through is the new limit.
     fn in_batches<Q, A>(
         &mut self,
         all: &[Q],
@@ -2963,9 +2962,15 @@ impl EngineSurface {
                 }
                 Err(_) => {
                     let (first, second) = now.split_at(now.len().div_ceil(2));
-                    answers.extend(self.in_batches(first, limit, together, one)?);
-                    answers.extend(self.in_batches(second, limit, together, one)?);
-                    *limit(self) = first.len().min(*limit(self));
+                    let mut largest = 1;
+                    for half in [first, second] {
+                        // Only single geometries got through so far: one of
+                        // them may be at fault, and not the size.
+                        *limit(self) = if largest > 1 { largest } else { half.len() };
+                        answers.extend(self.in_batches(half, limit, together, one)?);
+                        largest = largest.max(*limit(self));
+                    }
+                    *limit(self) = largest;
                 }
             }
         }
@@ -3173,7 +3178,7 @@ impl EngineSurface {
 
     /// Work out the products that [`Self::product`] is asked for next, all at
     /// once. A failure is met again when the product is asked for.
-    fn expect(&mut self, source: HvpSource, pairs: Pairs) -> bool {
+    fn expect(&mut self, source: HvpSource, pairs: crate::forcegate::Pairs) -> bool {
         let batch = if source.step_bohr.is_some() {
             self.batch
         } else {
@@ -4233,6 +4238,26 @@ mod tests {
             engine.use_batches(most);
             engine.many(&points).expect("forces");
             assert_eq!((engine.rounds, engine.calls), (calls, 6));
+        }
+    }
+
+    #[test]
+    fn a_geometry_that_fails_only_in_a_batch_is_asked_for_alone() {
+        for bad in 0..4 {
+            let mut points: Vec<_> = rows_of_the_quartic(4)
+                .into_iter()
+                .map(|row| row.0)
+                .collect();
+            points[bad][0] = -20.0;
+            let mut engine = quartic::batched(true);
+            engine.use_batches(4);
+            let together = engine.many(&points).expect("forces");
+            let mut single = quartic::surface(true);
+            for (point, answer) in points.iter().zip(&together) {
+                assert_eq!(answer, &single.one(point).expect("force"));
+            }
+            // The call of four, both halves, and the half with it one by one.
+            assert_eq!((engine.rounds, engine.batch), (5, 2), "{bad}");
         }
     }
 

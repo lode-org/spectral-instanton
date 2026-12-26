@@ -100,3 +100,17 @@ The =#SBATCH= lines and =snellius.env= suit Snellius. For another site, copy =sn
 | =SI_TARGET_CPU= | Value for =-C target-cpu=; empty keeps the baseline |
 
 Give the partition, cores, memory and wall time of the site on the =sbatch= command line. They override the =#SBATCH= lines.
+
+* Check another repository of the stack
+=stage.sbatch= and =ci.sbatch= work on any repository whose workflow runs cargo steps. A settings file names the repository and its manifests after it has read the site file:
+
+#+begin_src sh
+source "$(dirname "${BASH_SOURCE[0]}")/snellius.env"
+SI_REMOTE="https://github.com/lode-org/rginstanton.git"
+SI_MANIFESTS="Cargo.toml"
+SI_REVISION="develop"
+SI_WORKFLOW="ci.yml"
+SI_CI_ARGS=""
+#+end_src
+
+Pass the file to both jobs as their first argument. The mirror of each repository has its own directory under the work directory, and both share the cargo home.

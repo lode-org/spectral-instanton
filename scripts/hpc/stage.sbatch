@@ -28,6 +28,8 @@ si_make_workdir
 
 si_update_mirror
 read -r -a revisions <<< "${SI_REVISION} ${SI_BASE_REVISION:-} ${SI_PROBE_REVISIONS:-}"
+default_manifests="crates/spectral-instanton/Cargo.toml crates/generic-pes-rate/Cargo.toml"
+read -r -a manifests <<< "${SI_MANIFESTS:-${default_manifests}}"
 count=0
 for revision in "${revisions[@]}"; do
   count=$((count + 1))
@@ -35,8 +37,8 @@ for revision in "${revisions[@]}"; do
   if [[ ${count} -eq 1 ]]; then
     si_provenance
   fi
-  for crate in spectral-instanton generic-pes-rate; do
-    cargo fetch --locked --manifest-path "${SI_WORK_DIR}/src-${count}/crates/${crate}/Cargo.toml"
+  for manifest in "${manifests[@]}"; do
+    cargo fetch --locked --manifest-path "${SI_WORK_DIR}/src-${count}/${manifest}"
   done
   echo "staged_commit : ${revision} ${SI_SHA}"
 done

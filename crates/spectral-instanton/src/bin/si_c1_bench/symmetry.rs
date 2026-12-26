@@ -3,9 +3,8 @@
 //! A path through a crossing point with a mirror plane keeps the plane or has a mirror
 //! image. The image is another path with the same rate.
 
-/// Largest distance of an atom from the place that a symmetry of a structure gives it, in
-/// bohr. Optimized structures are this far from exact.
-const SAME_PLACE: f64 = 0.1;
+use spectral_instanton::rearrangements::{distance, rearrangements};
+
 /// Distance of an atom from its image where a path and the image are two, in bohr. A path
 /// that keeps the symmetry stays closer, because its gradients are not exact.
 const TWO_PATHS: f64 = 0.2;
@@ -30,20 +29,14 @@ impl Symmetry {
     /// mass for each coordinate.
     pub fn of_molecule(elements: &[String], masses: &[f64], x: &[f64]) -> Self {
         let masses: Vec<f64> = masses.iter().step_by(3).copied().collect();
-        let mut operations = Vec::new();
-        for places in renumberings(elements, x) {
-            let identity = places
-                .iter()
-                .enumerate()
-                .all(|(atom, place)| atom == *place);
-            for reflected in [false, true] {
-                let operation = rearrangement(places.clone(), reflected, masses.clone());
-                if (reflected || !identity) && distance(&operation(x), x) < SAME_PLACE {
-                    operations.push(operation);
-                }
-            }
-        }
-        Self(operations)
+        let operations = rearrangements(elements, Some(&masses), x)
+            .into_iter()
+            .filter(|found| !found.is_identity())
+            .map(|found| {
+                let masses = masses.clone();
+                Box::new(move |path: &[f64]| found.apply(path, Some(&masses))) as Operation
+            });
+        Self(operations.collect())
     }
 
     pub fn images(&self, path: &[f64]) -> Images {
@@ -77,60 +70,6 @@ impl Symmetry {
         mean.iter_mut().for_each(|value| *value /= count);
         mean
     }
-}
-
-/// Largest distance between an atom of `a` and the same atom of `b`.
-fn distance(a: &[f64], b: &[f64]) -> f64 {
-    let square =
-        |(p, q): (&[f64], &[f64])| -> f64 { p.iter().zip(q).map(|(x, y)| (x - y) * (x - y)).sum() };
-    let largest = a.chunks(3).zip(b.chunks(3)).map(square).fold(0.0, f64::max);
-    largest.sqrt()
-}
-
-/// Atoms in another order with the same elements and nearly the same distances. Each list
-/// has the atom whose place an atom takes.
-fn renumberings(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
-    let between = |i: usize, j: usize| distance(&x[3 * i..3 * i + 3], &x[3 * j..3 * j + 3]);
-    let mut found = vec![Vec::new()];
-    for atom in 0..elements.len() {
-        let fits = |places: &[usize], place: usize| {
-            elements[place] == elements[atom]
-                && !places.contains(&place)
-                && places.iter().enumerate().all(|(other, &taken)| {
-                    (between(place, taken) - between(atom, other)).abs() < 2.0 * SAME_PLACE
-                })
-        };
-        let longer = |places: &Vec<usize>| -> Vec<Vec<usize>> {
-            (0..elements.len())
-                .filter(|&place| fits(places, place))
-                .map(|place| [&places[..], &[place]].concat())
-                .collect()
-        };
-        found = found.iter().flat_map(longer).collect();
-    }
-    found
-}
-
-/// Puts every atom on the place of another one, in the mirror image when `reflected`.
-fn rearrangement(places: Vec<usize>, reflected: bool, masses: Vec<f64>) -> Operation {
-    let side = if reflected { -1.0 } else { 1.0 };
-    Box::new(move |path| {
-        let mut moved = Vec::with_capacity(path.len());
-        for x in path.chunks_exact(3 * places.len()) {
-            for place in &places {
-                let atom = &x[3 * place..3 * place + 3];
-                moved.extend([side * atom[0], atom[1], atom[2]]);
-            }
-        }
-        let geometries = path.len() / (3 * places.len());
-        rgmin::align_rigid(
-            &mut moved,
-            path,
-            Some(&masses.repeat(geometries)),
-            [false; 3],
-        );
-        moved
-    })
 }
 
 #[cfg(test)]

@@ -136,10 +136,11 @@ The family is built as follows:
 - **Refusals.** The family refuses non-monotone energy curves. It also
   refuses nodes that do not tunnel, that is, \(E\ge0\), \(b_{\rm int}\le0\)
   or \(F\le0\).
-- **Near-crossover window.** Within about 2% of \(\beta_c\), the cold solver
-  can return an index-two orbit, or silently return a collapsed orbit.
-  Index refusals in the window next to \(\beta_c\) are skipped and listed in
-  `skipped`. Any refusal elsewhere is an error.
+- **Near-crossover window.** Next to \(\beta_c\) the cold solver starts from
+  the amplitude that the quartic expansion at the saddle predicts, and it
+  refuses an orbit that it cannot tell from the saddle. Index refusals in the
+  window next to \(\beta_c\) are skipped and listed in `skipped`. Any refusal
+  elsewhere is an error.
 - **Above the barrier.** \(W_0\) is continued by its cubic Taylor polynomial
   at the top, using \(b_1=b/E_\lambda\) and
   \(b_2=b(E_\lambda-E_{\lambda\lambda})/E_\lambda^3\). \(W_2\) is continued
@@ -329,7 +330,8 @@ at 300 K against the referee 2.273406079.
 | 250 | 1.363 | −0.0036 | \(5.7\times10^{-4}\) |
 | 200 | 1.704 | +0.130 | \(1.9\times10^{-3}\) |
 
-The family skipped two nodes within 2% of \(\beta_c\). The top value is
+When this table was made, the family skipped two nodes within 2% of
+\(\beta_c\). The top value is
 \(W_2=-0.233\). The 300 K row lies in the crossover window, where the
 one-dimensional tests favour DK strongly. Its \(-0.30\) is the same sign and
 size as the Eckart and Gaussian \(\ln G\) at \(\rho=1.2\).

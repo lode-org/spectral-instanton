@@ -710,25 +710,25 @@ pub fn gram_matrices(k_count: usize, grid: &PulseGrid) -> Result<(Vec<f64>, Vec<
     let n = checked_product(k_count, k_count, "pulse Gram")?;
     let mut kin = zeroed(n, "pulse Gram")?;
     let mut pot = zeroed(n, "pulse Gram")?;
-    for t in 0..grid.nodes() {
-        let w = 2.0 * grid.weights[t];
-        let p = grid.phi[t];
-        for k in 0..k_count {
-            let sk = k as f64 * (k as f64 * p).sin();
-            let ck = (k as f64 * p).cos();
-            for l in 0..k_count {
-                let sl = l as f64 * (l as f64 * p).sin();
-                let cl = (l as f64 * p).cos();
-                kin[k * k_count + l] += w * sk * sl * grid.rate[t];
-                if !is_positive_finite(grid.rate[t]) {
-                    return Err(SiError::runtime(
-                        "the pulse grid phase rate is not positive and finite",
-                    ));
-                }
-                pot[k * k_count + l] += w * ck * cl / grid.rate[t];
+    chirp::sum_gram_nodes(
+        &mut kin,
+        &mut pot,
+        k_count,
+        grid.nodes(),
+        |t, slopes, values| {
+            if !is_positive_finite(grid.rate[t]) {
+                return Err(SiError::runtime(
+                    "the pulse grid phase rate is not positive and finite",
+                ));
             }
-        }
-    }
+            let p = grid.phi[t];
+            for k in 0..k_count {
+                slopes[k] = k as f64 * (k as f64 * p).sin();
+                values[k] = (k as f64 * p).cos();
+            }
+            Ok((2.0 * grid.weights[t], grid.rate[t]))
+        },
+    )?;
     require_finite(&kin, "the pulse kinetic Gram matrix")?;
     require_finite(&pot, "the pulse potential Gram matrix")?;
     Ok((kin, pot))

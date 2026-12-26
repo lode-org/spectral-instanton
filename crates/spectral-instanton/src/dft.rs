@@ -24,7 +24,7 @@ use crate::galerkin::reorthogonalize;
 use crate::gpridge::{GpAtomsSpec, GpCurvaturePes};
 #[cfg(feature = "gpridge")]
 use crate::hill::action_tolerance;
-use crate::hill::{hill_log_ratio_bordered, HillOrbit, HillRatio};
+use crate::hill::{hill_log_ratio_on_orbit, logdet_tolerance, translation_level, HillOrbit, HillRatio};
 use crate::outward::add_up;
 #[cfg(feature = "gpridge")]
 use crate::index::vibrational_spectrum;
@@ -1839,10 +1839,19 @@ pub fn verified_hill_ratio<P: Pes>(
     let mut nq = min_nq;
     let mut total_hvps = 0u64;
 
-    let eval_one = |pes: &mut P,
-                    counter: &mut CallCounter,
-                    total_hvps: &mut u64,
-                    grid_nq: usize|
+    let hill_orbit = HillOrbit {
+        coeff,
+        k_count,
+        masses,
+        beta,
+        n_remove,
+    };
+    let eta = logdet_tolerance();
+    let mut forces_checked = false;
+    let mut eval_one = |pes: &mut P,
+                        counter: &mut CallCounter,
+                        total_hvps: &mut u64,
+                        grid_nq: usize|
      -> Result<(HillRatio, Vec<f64>), SiError> {
         let (w, _) = fluctuation_samples(coeff, k_count, beta, masses, pes, counter, grid_nq)?;
         let products = ((grid_nq / 2 + 1) as u64)
@@ -1851,9 +1860,16 @@ pub fn verified_hill_ratio<P: Pes>(
         *total_hvps = total_hvps
             .checked_add(products)
             .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
-        let ratio = hill_log_ratio_bordered(
-            &w, grid_nq, d, beta, coeff, k_count, masses, n_remove, None, true,
+        let leak = translation_level(
+            pes,
+            &hill_orbit,
+            &w,
+            grid_nq,
+            eta,
+            counter,
+            &mut forces_checked,
         )?;
+        let ratio = hill_log_ratio_on_orbit(&hill_orbit, &w, grid_nq, None, true, eta, leak)?;
         validate_hill_ratio_fields(&ratio)?;
         if ratio.n_negative_kept != 1 {
             return Err(SiError::index(1, ratio.n_negative_kept));
@@ -1893,13 +1909,7 @@ pub fn verified_hill_ratio<P: Pes>(
                 }
                 if grid_gap <= tol {
                     let response = orbit_response(
-                        &HillOrbit {
-                            coeff,
-                            k_count,
-                            masses,
-                            beta,
-                            n_remove,
-                        },
+                        &hill_orbit,
                         orbit.correction,
                         &HillSamples {
                             w: &w,

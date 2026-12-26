@@ -33,7 +33,9 @@
 //! Reference: G. Dusson, I. M. Sigal and B. Stamm, Math. Comp. 92, 217
 //! (2023), arXiv:2008.10871.
 
+use crate::outward::{div_up, mul_up, neg_ln_one_minus_up, sqrt_up};
 use crate::{linalg, SiError};
+use rgsafemath_core::expm1_certified;
 
 /// The approximate elimination and its bounds.
 #[derive(Debug, Clone)]
@@ -423,8 +425,10 @@ pub fn signed_factor_coupling(
         }
     }
     let t_norm = 1.0 / gap.sqrt();
-    let f_norm_bound = schur_error / gap;
-    let factor_error_bound = t_norm * ((1.0 - f_norm_bound).powf(-0.5) - 1.0);
+    let f_norm_bound = div_up(schur_error, gap);
+    // (1 − ρ)^{-1/2} − 1 = expm1(−½ ln(1 − ρ)) keeps the digits of a small ρ.
+    let growth = expm1_certified(0.5 * neg_ln_one_minus_up(f_norm_bound)).next_up();
+    let factor_error_bound = mul_up(sqrt_up(div_up(1.0, gap)), growth);
     Ok(SignedFactorCoupling {
         r,
         signs,
@@ -635,6 +639,22 @@ mod tests {
             prev_err = hf.feshbach.schur_error;
             // High-low coupling shifts ln|det S| relative to bare retained block A.
             assert!(hf.schur_coupling_log_det_shift.abs() > 1e-6);
+        }
+    }
+
+    #[test]
+    fn the_factor_error_bound_is_not_below_its_exact_value() {
+        // The smallest binary64 at or above `(1 - x)^(-1/2) - 1`, from mpmath.
+        for (ratio, exact) in [
+            (1.0e-17, 5.000_000_000_000_001e-18),
+            (1.017e-6, 5.085_003_878_587_037e-7),
+            (0.05, 0.025_978_352_085_154_1),
+        ] {
+            let bound = signed_factor_coupling(&[1.0], 1, ratio)
+                .unwrap()
+                .factor_error_bound;
+            assert!(bound >= exact, "{ratio:e}: {bound:e} is below {exact:e}");
+            assert!(bound <= exact * (1.0 + 2e-15), "{ratio:e}: {bound:e}");
         }
     }
 

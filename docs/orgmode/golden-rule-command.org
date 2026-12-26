@@ -1,0 +1,333 @@
+#+TITLE: Golden-rule command
+#+OPTIONS: toc:nil num:nil
+
+=spectral-instanton golden-rule <config.toml>= computes the rate of electron transfer between two states with the instanton of [[file:nonadiabatic.org][the two-panel solver]]. The same report has the exact golden-rule rate of the model and the classical rate of Marcus theory. With energies in place of temperatures in the file it gives [[*Rates at a fixed energy][rates at a fixed energy]]. A [[*A molecule from files][molecule from files]] has no exact rate, and its classical rate is that of nonadiabatic transition-state theory.
+
+* Weak coupling only
+All three rates are of second order in the electronic coupling $\Delta$. They hold when the coupling is so weak that a passage of the crossing point seldom changes the state. At a stronger coupling they are wrong, and the command gives them all the same: it does not check how strong the coupling is. The number of the exact rate is exact within the golden rule, so it does not show this either.
+
+The ratio to the classical rate does not depend on $\Delta$, because every rate is proportional to $\Delta^2$.
+
+* Example
+The configuration =crates/spectral-instanton/examples/config/golden-rule-bath.toml= is the bath of Richardson, J. Chem. Phys. 143, 134116 (2015), doi:10.1063/1.4932362, at 300 K:
+
+#+begin_src toml
+schema_version = 1
+temperatures = [300.0]
+
+[system]
+name = "electron transfer in a 12-mode Debye bath"
+
+[model]
+kind = "spin-boson"
+modes = 12
+reorganization_energy_kcal_mol = 40.0
+driving_force_kcal_mol = 10.0
+cutoff_cm1 = 500.0
+coupling_cm1 = 10.0
+
+[output]
+format = "json"
+#+end_src
+
+The instanton gives 36.3 times the classical rate and the exact golden rule 36.6 times, as in the paper. The paper leaves the coupling open; 10 cm⁻¹ is an arbitrary choice.
+
+* Configuration
+Unknown keys are an error. =temperatures=, =schema_version= and =[output]= are those of the [[file:config.org][other commands]]. =energies_kcal_mol= takes the place of =temperatures= for rates at a fixed energy, and a file has one of the two. =[system]= has the key =name= and no other. =β= uses the Boltzmann constant of CODATA 2018.
+
+** =[model]= with =kind = "spin-boson"=
+| Key                              | Type    | Meaning                                                                                           |
+|----------------------------------+---------+---------------------------------------------------------------------------------------------------|
+| =modes=                          | integer | Number $f$ of bath modes, at least one.                                                           |
+| =reorganization_energy_kcal_mol= | number  | Reorganization energy $\lambda$, positive.                                                        |
+| =driving_force_kcal_mol=         | number  | Driving force $\epsilon$. The product well is lower than the reactant well by it.                 |
+| =cutoff_cm1=                     | number  | Characteristic frequency $\omega_c$ of the bath as a wavenumber, positive.                        |
+| =coupling_cm1=                   | number  | Electronic coupling $\Delta$ as a wavenumber, not zero. It is the same at every geometry.         |
+
+The bath has the Debye spectral density
+\[
+J(\omega) = \frac{\lambda}{2} \frac{\omega \omega_c}{\omega^2 + \omega_c^2}
+\]
+with the modes $\omega_j = \omega_c \tan\frac{(j - 1/2) \pi}{2 f}$, $j = 1, \dots, f$. Each carries the same share of $\lambda$. The number of modes changes the result: with 12, 24 and 48 modes the exact ratio of the example is 36.63, 36.98 and 37.07.
+
+** =[model]= with =kind = "crossing-lines"=
+| Key                                | Type   | Meaning                                                                                       |
+|------------------------------------+--------+-----------------------------------------------------------------------------------------------|
+| =mass_amu=                         | number | Mass $m$ of the one coordinate $x$, positive.                                                 |
+| =reactant_slope_kcal_mol_angstrom= | number | Slope $F_0$ of the reactant, $V_0 = F_0 x$.                                                   |
+| =product_slope_kcal_mol_angstrom=  | number | Slope $F_1$ of the product, of the other sign.                                                |
+| =coupling_cm1=                     | number | Coupling $\Delta$ as a wavenumber, not zero.                                                  |
+| =attempt_frequency_cm1=            | number | Optional. Vibration $\omega_0$ of the reactant as a wavenumber. It turns the probability into a rate. |
+
+This is every diabatic crossing seen from close by, and the exact result is known. The lines have no bound reactant, so the model has rates at fixed energies only.
+
+** =[model]= with =kind = "molecule"=
+| Key            | Type            | Meaning                                                                                   |
+|----------------+-----------------+-------------------------------------------------------------------------------------------|
+| =masses_amu=   | list of numbers | Mass of each atom, in the order of the atoms in the files. They decide the isotopes.       |
+| =coupling_cm1= | number          | Coupling $\Delta$ as a wavenumber, not zero. It is the same at every geometry.              |
+| =surfaces=     | table           | The two states, see [[*A molecule from files][below]].                                                              |
+
+* Report
+The report has =schema_version=, =command=, =validity=, =system=, =model=, =modes=, =provenance= as for the [[file:output.org][other commands]], and =results= with one row for each temperature. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused.
+
+| Field                             | Meaning                                                                                          |
+|-----------------------------------+--------------------------------------------------------------------------------------------------|
+| =temperature_k=                   | The temperature.                                                                                 |
+| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, or =refused= without an instanton rate. |
+| =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
+| =ratio_to_classical=              | Instanton rate over the classical rate.                                                          |
+| =exact_ratio_to_classical=        | Exact golden-rule rate over the classical rate.                                                  |
+| =rate_per_s=, =exact_rate_per_s=  | Both rates in s⁻¹.                                                                               |
+| =classical_rate_per_s=            | Marcus theory, $\frac{\Delta^2}{\hbar} \sqrt{\pi \beta / \lambda}\, e^{-\beta (\lambda - \epsilon)^2 / 4 \lambda}$, in s⁻¹. |
+| =ln_rate=                         | Logarithm of =rate_per_s=.                                                                       |
+| =ln_rate_error=                   | Estimated numerical error of =ln_rate=.                                                          |
+| =action=                          | $S / \hbar$ of the path.                                                                         |
+| =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
+| =newton_steps=                    | Newton iterations for the path.                                                                  |
+| =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian.                                          |
+| =refusal=                         | Null, or the kind and the reason of a missing instanton rate.                                    |
+| =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
+| =wall_seconds=                    | Wall time of the row.                                                                            |
+
+CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=. =git_sha= is last, and there is no wall time.
+
+=ln_rate_error= says how well the instanton equations are solved. It does not contain the error of the instanton itself, which is the distance to the exact rate: 0.9 % in the example.
+
+* The exact rate
+The rate is $\Delta^2$ times the integral of the flux correlation function over real time. It is taken along the line of the stationary imaginary time, where the integrand has no phase to first order. The integral ends at the first decay, where the integrand is below $10^{-12}$, as for the continuous bath. When this takes longer than half a period of the slowest mode, =exact_refusal= says so.
+
+* Baths without a rate
+A rate needs a correlation function that decays and stays away, so that its time integral has a limit. The modes of a finite bath are not damped, and the function comes back. In a large bath this takes very long. A single mode brings it back in full after every period, and the integral grows without end. The instanton does not see this. It only knows the first decay, and its number has no meaning then.
+
+=correlation_return= measures this for the model, the temperature and the driving force of the row. It is the integral of the modulus of the function over a period of the slowest mode around one of the first twelve returns, divided by the integral around the start. The largest one counts.
+
+| =correlation_return= | =status=      | Meaning                                                                                                  |
+|----------------------+---------------+----------------------------------------------------------------------------------------------------------|
+| below 0.01           | =ok=          | The rate changes by less than 1 % when the integral runs on over one return.                             |
+| 0.01 to 0.9          | =approximate= | The rates are those of the first decay. A longer integral can change them by about this part.            |
+| 0.9 and above        | =refused=     | The bath has no rate. =refusal= and =exact_refusal= have the kind =no-rate=, and both rates are missing. |
+
+Some values for the energies of the example:
+
+| Modes | 300 K                | 120 K                | 50 K  |
+|-------+----------------------+----------------------+-------|
+| 1     | 1.00                 | 1.00                 | 1.00  |
+| 2     | 0.99                 | 1.00                 | 1.00  |
+| 3     | 0.80                 | 0.93                 | 0.96  |
+| 4     | 0.31                 | 0.70                 | 0.85  |
+| 6     | $9 \times 10^{-4}$   | 0.11                 | 0.30  |
+| 12    | $1 \times 10^{-9}$   | $4 \times 10^{-4}$   | 0.013 |
+
+The driving force counts too. Without one the cold example only feels its slowest mode, and it has no rate at 25 K and below.
+
+The classical rate is that of a continuous bath with the same reorganization energy, so it stays in a refused row. An approximate rate of a small bath is also not yet that of the continuous one: at 300 K the exact rate of four modes is 11 % below the one of 96 modes.
+
+* Low temperatures and small barriers
+The path starts from the crossing point and the time of classical theory. A search along the time on the reactant then brings it close to the instanton, see [[file:nonadiabatic.org][The start]]. The example has a rate from 300 K down to 20 K, approximate at 50 K and below, and at 300 K for a driving force below, at and above the reorganization energy:
+
+| Temperature | Driving force, kcal/mol | Instanton over exact rate |
+|-------------+-------------------------+---------------------------|
+| 300 K | 10 | 0.991 |
+| 120 K | 10 | 0.994 |
+| 100 K | 10 | 0.995 |
+| 50 K | 10 | 1.000 |
+| 20 K | 10 | 1.002 |
+| 300 K | 40 | 0.957 |
+| 300 K | 50 | 1.095 |
+| 300 K | 60 | 1.033 |
+| 300 K | 100 | 1.040 |
+
+The distance to the exact rate is the error of the instanton itself. It is largest just above the reorganization energy, where the barrier is small and the correlation function is no Gaussian.
+
+At low temperature the path stays at the minimum for most of the time and leaves it within a small part. The command first uses two elements on each surface. When =ln_rate_error= is above 0.005 or the path is refused, it repeats the calculation with four and with eight elements on the surface with more time, or on both when the smaller part is above a quarter, and reports the first result below 0.005 or else the one with the smallest error. =newton_steps=, =gradients= and =hessians= are those of the reported path.
+
+At 40 K and 120 kcal/mol eight elements give 1.029 times the exact rate with an =ln_rate_error= of 0.019. The converged instanton is 3.9 % above the exact rate there.
+
+A row is still refused when eight elements are too coarse. This happens for a driving force far above the reorganization energy at low temperature, such as 100 kcal/mol at 30 K. The row keeps the exact and the classical rate, and =refusal= has the reason.
+
+* Rates at a fixed energy
+The configuration =crates/spectral-instanton/examples/config/golden-rule-lines.toml= is a light particle at the crossing of two lines, at three energies below the crossing:
+
+#+begin_src toml
+schema_version = 1
+energies_kcal_mol = [-2.0, -5.0, -10.0]
+
+[system]
+name = "light particle at the crossing of two lines"
+
+[model]
+kind = "crossing-lines"
+mass_amu = 1.0
+reactant_slope_kcal_mol_angstrom = 40.0
+product_slope_kcal_mol_angstrom = -60.0
+coupling_cm1 = 10.0
+attempt_frequency_cm1 = 3000.0
+
+[output]
+format = "json"
+#+end_src
+
+=energy_reference= in the report names the point that the energies count from: the crossing for =crossing-lines=, and the lowest vibrational level of the reactant for =spin-boson=.
+
+** Method
+The rate at a temperature is an average over the energy,
+\[
+k(\beta) Z(\beta) = \frac{1}{2 \pi \hbar} \int N(E)\, e^{-\beta E}\, dE ,
+\qquad
+k(E) = \frac{N(E)}{2 \pi \hbar\, \rho(E)} ,
+\]
+with the cumulative reaction probability $N(E)$ and the density of states $\rho(E)$ of the reactant. Steepest descent in $\beta$ turns this around:
+\[
+\frac{N(E)}{2 \pi \hbar} = \frac{e^{W(\beta) + c}}{\sqrt{2 \pi W''(\beta)}} ,
+\qquad
+W(\beta) = \ln \left[ k(\beta) Z(\beta) \right] + \beta E ,
+\qquad
+c = \frac{W''''}{8\, W''^2} - \frac{5\, W'''^2}{24\, W''^3} ,
+\]
+at the minimum of $W$. The thermal instanton gives $k Z$, and its prefactor is a part of $W$. The energy so decides the last free time of the path. The command solves the instanton at about ten temperatures around the minimum on one mesh and interpolates $\ln(k Z)$ in $\ln \beta$. $\rho(E)$ of the bath comes from its partition function in the same way, so it is a smooth function. For a molecule of five atoms at 2 to 6 kcal/mol $\rho$ is within 1 % of the exact smooth density, and without $c$ it would be 5 to 15 % too large. With =attempt_frequency_cm1= the reactant of the two lines has $\rho = 1 / \hbar \omega_0$, and the rate is $N \omega_0 / 2 \pi$, as for predissociation.
+
+A positive $c$ is printed and left out of the result. This happens for two lines near their crossing. The orders after $c$ are as large there and have the opposite sign.
+
+The time of the hop is not treated to this order: $k Z$ is the leading instanton at each temperature. For harmonic surfaces of a molecule of five atoms this makes $N$ about 1 to 2 % too small. It is not in =ln_error=.
+
+The exact result for two lines is, with $F^2 = |F_0 F_1|$ and $\delta F = |F_0 - F_1|$,
+\[
+N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
+\mathrm{Ai}^2\!\left( -E \left[ \frac{2 m\, \delta F^2}{\hbar^2 F^4} \right]^{1/3} \right) .
+\]
+
+** Rows
+| Field                                                      | Meaning                                                                                          |
+|------------------------------------------------------------+--------------------------------------------------------------------------------------------------|
+| =energy_kcal_mol=                                          | The energy.                                                                                      |
+| =status=                                                   | =ok=, =approximate= or =refused=, see below.                                                     |
+| =cumulative_probability=, =exact_cumulative_probability=   | $N(E)$ of the instanton and the exact one. It is a sum over all states of the reactant, so it can be above one for a bath. |
+| =rate_per_s=, =exact_rate_per_s=                           | $k(E)$ in s⁻¹. Null for two lines without =attempt_frequency_cm1=.                               |
+| =reactant_states_per_kcal_mol=                             | $\rho(E)$.                                                                                       |
+| =ln_cumulative_probability=                                | Logarithm of =cumulative_probability=.                                                           |
+| =ln_error=                                                 | Estimated numerical error of $\ln N$ and $\ln \rho$. The distance to the exact result is not in it. |
+| =next_order=, =reactant_next_order=                        | $c$ for $N$ and for $\rho$. A negative one is contained in them.                                  |
+| =stationary_temperature_k=                                 | Temperature of the minimum of $W$.                                                               |
+| =correlation_return=                                       | As above, for the bath at this temperature.                                                      |
+| =action=, =product_time_fraction=                          | Those of the thermal path at this temperature.                                                   |
+| =thermal_paths=, =gradients=, =hessians=                   | Instantons and evaluations of the surfaces for the whole row.                                    |
+| =refusal=, =exact_refusal=, =wall_seconds=                 | As above.                                                                                        |
+
+A row is =approximate= when one of the next orders is above 0.05 or below −0.2, or when =correlation_return= is above 0.01. For two lines the energy counts in units of $[\hbar^2 F^4 / 2 m\, \delta F^2]^{1/3}$, 3.0 kcal/mol in the example:
+
+| Units below the crossing | Instanton over exact rate | =status=      |
+|--------------------------+---------------------------+---------------|
+| 0                        | 0.967                     | =approximate= |
+| 0.25                     | 0.998                     | =approximate= |
+| 0.5                      | 1.010                     | =ok=          |
+| 1                        | 1.008                     | =ok=          |
+| 2                        | 1.000                     | =ok=          |
+| 4                        | 1.000                     | =ok=          |
+
+Rows are refused in these cases:
+- Two lines above the crossing, with the kind =above-crossing=. Two paths in real time interfere there and $N(E)$ oscillates, which one instanton does not contain. The exact result stays in the row.
+- The bath or a molecule at or below the lowest level of the reactant or of the product, with the kind =no-rate=. The reason has the level. For a molecule it is that of the harmonic vibrations around the minimum of each surface, and a product without a minimum has none.
+- The bath with a =correlation_return= of 0.9 and above, with the kind =no-rate=.
+
+The bath has no exact result at a fixed energy. Its levels are separate, so =exact_refusal= has the kind =no-exact-result=.
+
+* A molecule from files
+The molecule is free to move and turn. It starts at a minimum of the reactant and changes the state at a crossing of the two surfaces. The configuration =crates/spectral-instanton/examples/config/golden-rule-molecule.toml= is a model of a pyramid that loses one of three hydrogen atoms. It needs no engine:
+
+#+begin_src toml
+schema_version = 1
+temperatures = [600.0]
+
+[system]
+name = "model of a pyramid that loses one of three hydrogen atoms"
+
+[model]
+kind = "molecule"
+masses_amu = [14.003074, 1.00782503, 1.00782503, 1.00782503]
+coupling_cm1 = 10.0
+
+[model.surfaces]
+kind = "quadratic"
+minimum = "../../testdata/model_pyramid_minimum.json"
+reactant = "../../testdata/model_pyramid_reactant.json"
+product = "../../testdata/model_pyramid_product.json"
+#+end_src
+
+Relative paths start at the directory of the configuration. The structures have to be a minimum of the reactant and the lowest point of the crossing. The command does not search for them. It refuses a reactant with a force that moves its minimum too far, and it gives no classical rate at a crossing point that is not the lowest one.
+
+The rate has no degeneracy of the electronic states in it. For a triplet that goes to a singlet, =coupling_cm1= is the root of the mean square over the three components: each one is a third of the reactant and has a rate of its own.
+
+** Surfaces from rgpot
+With =kind = "rgpot"= each state is an engine of [[https://github.com/OmniPotentRPC/rgpot][rgpot]] with settings of its own, and the settings have the charge and the spin. The files =golden-rule-ch3o.toml= and =golden-rule-chd2o.toml= beside the first example are the methoxy cation, which goes from the triplet to the singlet and loses hydrogen:
+
+#+begin_src toml
+[model.surfaces]
+kind = "rgpot"
+minimum = "../../testdata/ch3o_am1_minimum.xyz"
+crossing = "../../testdata/ch3o_am1_crossing.xyz"
+reactant = { engine = "../../../../build/libmopac_engine.so", config = "../../../../build/ch3o_am1_triplet.bin" }
+product = { engine = "../../../../build/libmopac_engine.so", config = "../../../../build/ch3o_am1_singlet.bin" }
+#+end_src
+
+| Key                   | Meaning                                                                                                     |
+|-----------------------+-------------------------------------------------------------------------------------------------------------|
+| =minimum=             | XYZ file of the minimum of the reactant in ångström.                                                        |
+| =crossing=            | XYZ file of the lowest crossing, with the same atoms in the same order.                                     |
+| =reactant=, =product= | =engine= is the shared library. =config= has its settings as an encoded =BuiltinParams= message of rgpot. |
+
+An engine does not read the text of its settings. =capnp= encodes it with the schema of the same rgpot:
+
+#+begin_src sh
+for state in triplet singlet; do
+  capnp encode rgpot/CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
+    < crates/spectral-instanton/testdata/ch3o_am1_$state.capnp \
+    > build/ch3o_am1_$state.bin
+done
+#+end_src
+
+The =mopac= settings need an rgpot whose MOPAC engine reads them. In rgpot 3.9.0 that engine knows the neutral singlet only and refuses them.
+
+The path uses differences of gradients as Hessians. Errors of the gradients that change from one geometry to the next are amplified there, so the self-consistent field has to be tight. With =tolerance = 1e-3= in the settings above the thermal rates change by less than 0.1 %. A rate at a fixed energy needs higher derivatives by the temperature and is less certain, so take =tolerance = 1e-6= for it. The calls take about as long. For the methoxy cation =ln_error= is then 0.004 at 2.0 kcal/mol, 0.03 at 2.93, 0.008 at 4.01 and 0.004 at 6.0. With =1e-5= it is up to 0.1.
+
+A self-consistent field can settle on another electronic state at some geometries. MOPAC does so for the singlet of this molecule in about 1 of 7000 calls with =tolerance = 1e-5=, at an energy 4.5 eV too high, and rounding decides which call it is. No such call was seen with =1e-6=. One gradient of another state makes a column of a Hessian differ from its row. The command takes such a column again with another step, up to three times. A Hessian that stays asymmetric by more than 5 % of its largest entry is refused: the state then changes close to the path, or the forces are not the derivatives of the energy. Another tolerance or another start of the self-consistent field can help.
+
+A rate at one temperature takes about 9000 gradients for each crossing point of this molecule with five atoms, and a rate at one energy ten to twenty times as many.
+
+** Quadratic surfaces
+With =kind = "quadratic"= a state is its energy, gradient and Hessian at the crossing point, from any method. The keys =minimum=, =reactant= and =product= name JSON files with these fields. The first one is the reactant at its minimum, the other two are the states at the crossing point.
+
+| Field                    | Meaning                                                       |
+|--------------------------+---------------------------------------------------------------|
+| =elements=               | Symbols of the atoms.                                         |
+| =coordinates_bohr=       | Three numbers for each atom.                                  |
+| =energy_hartree=         | Energy, on one scale in all three files.                      |
+| =gradient_hartree_bohr=  | Three numbers for each atom.                                  |
+| =hessian_hartree_bohr2=  | All second derivatives in Cartesian coordinates, row by row.  |
+
+The optional key =crossing_height_kcal_mol= replaces the energies: it is the height of the crossing point above the minimum, for example from a better method. The surfaces are quadratic in the mass-weighted coordinates without the rigid motions at the crossing point. The path has to stay where this holds.
+
+When the reactant file has a small force left, the energies count from the minimum of its quadratic surface, up to 1 kcal/mol below the structure.
+
+** Equivalent crossings
+A minimum often reaches several crossings that are the same but for the numbers of the atoms or a reflection. The command finds them from the two structures: every rearrangement of atoms of one element that leaves the minimum as it is takes the crossing point to one of them. The rate is the sum over all. The methoxy cation has three, one for each hydrogen atom that stays.
+
+Isotopes make some of them different. =channels= in a row has one entry for each kind:
+
+| Field                      | Meaning                                                                    |
+|----------------------------+----------------------------------------------------------------------------|
+| =masses_amu=               | Masses at the crossing point, in the order of the atoms in its file.       |
+| =equivalent_crossings=     | Number of crossings of this kind.                                          |
+| =rate_per_s=               | Rate through all of them.                                                  |
+| =ln_error=                 | As =ln_rate_error= or =ln_error=, for this kind.                           |
+| =action=, =product_time_fraction=, =stationary_temperature_k= | Those of its path. The last one is for a fixed energy. |
+| =refusal=                  | Null, or why this kind has no rate. The row is then refused too.           |
+
+A row with more than one kind has no =action= and no =product_time_fraction= of its own. CSV has the sum only.
+
+A path that leaves the symmetry of its crossing point is refused, because its mirror image is a second path that the count does not contain.
+
+** Fields of a molecule
+=molecule= in the report has the elements, the masses, the wavenumbers of the reactant, the height of the crossing point and the difference of the two energies there. =modes= is the number of vibrations.
+
+=classical_rate_per_s= is nonadiabatic transition-state theory: classical motion through the lowest crossing with quantum vibrations of the reactant and in the crossing. =classical_refusal= says why it is missing. =exact_rate_per_s= is always null.

@@ -1200,7 +1200,7 @@ fn above_connection(sign: f64, bare: f64, phi: f64) -> Result<f64, UniformRefusa
 /// that result is a typed non-finite refusal whenever the first asymptotic
 /// term `-lead/(2φ²)` is a nonzero finite value. The depth grows until two
 /// successive even convergents agree to rounding.
-fn erfcx_gap(phi: f64) -> Result<f64, UniformRefusal> {
+pub(crate) fn erfcx_gap(phi: f64) -> Result<f64, UniformRefusal> {
     if !phi.is_finite() || !gt(phi, 0.0) {
         return Err(UniformRefusal::NonFinite {
             what: "erfcx argument",
@@ -1278,9 +1278,9 @@ fn continued_fraction_gap(phi: f64, depth: u32) -> Result<f64, UniformRefusal> {
     Ok(gap)
 }
 
-struct Estimate {
-    value: f64,
-    remainder: f64,
+pub(crate) struct Estimate {
+    pub value: f64,
+    pub remainder: f64,
 }
 
 struct Poly(Vec<f64>);
@@ -1445,7 +1445,8 @@ fn nearest_orbit(z: f64) -> u32 {
     }
 }
 
-fn regular_csc(delta: f64) -> Result<Estimate, UniformRefusal> {
+/// `π/sin(πδ) - 1/δ`, regular at `δ = 0`.
+pub(crate) fn regular_csc(delta: f64) -> Result<Estimate, UniformRefusal> {
     if delta == 0.0 {
         return Ok(Estimate {
             value: 0.0,

@@ -1,0 +1,72 @@
+name: Nightly
+
+# GitHub reads `schedule` and `workflow_dispatch` from the default branch only,
+# so a change to this file takes effect when it reaches main. The scheduled run
+# tests develop, because main moves only with a release. A run started by hand
+# tests the branch that is picked there.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The calculation is serial; keep a threaded BLAS on one thread.
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+
+jobs:
+  # The surface job of ci.yml picks its tests by name, to stay short. The step
+  # "Test everything" names no test, no file and no target, so a new test on the
+  # surface runs here without an entry. Keep it free of filters. `con` and
+  # `gpridge` are on because cargo leaves out, without a word, a program or a
+  # test file whose `required-features` are off.
+  surface:
+    name: every test on the H + CH4 surface
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: crates/spectral-instanton
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
+      - name: Install LAPACK, BLAS, CMake, Python and gfortran
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y liblapack-dev libopenblas-dev cmake python3 gfortran
+      # tests/golden_rule.rs checks a rate against an mpmath script.
+      - name: Install the Python reference-check packages
+        run: sudo apt-get install -y python3-mpmath python3-numpy python3-scipy
+      - name: Install Rust 1.89.0
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          rustup override set 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/spectral-instanton
+      - name: Test everything with the surface
+        run: >-
+          cargo test --release --locked --no-fail-fast
+          --features con,gpridge,cbe-surface
+      # A plain `#[ignore]` keeps these two out of the step above and of the
+      # surface job, which shares the filter `cbe::`. The check of the count
+      # fails the step when a rename leaves fewer than two.
+      - name: Run the cold solves at 50 and 40 K
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cargo test --release --locked --features con,gpridge,cbe-surface --lib -- \
+            --ignored --exact \
+            cbe::tests::shared_50_kelvin_orbit_load_bears_the_public_index_gates \
+            cbe::tests::cbe_ln_kappa_refuses_the_40_kelvin_collinear_orbit \
+            | tee "$RUNNER_TEMP/cold-solves.log"
+          grep -q "test result: ok. 2 passed" "$RUNNER_TEMP/cold-solves.log"

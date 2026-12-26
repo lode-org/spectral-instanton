@@ -323,6 +323,7 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
         tolerance: options.newton_tolerance,
         max_iterations: options.max_iterations,
         min_split: options.min_split,
+        whole_steps: false,
         trace: None,
     };
     let path = find_stationary_path(&mut action, &mut z, None, &newton)?;
@@ -341,7 +342,7 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
     let mut calls = action.calls;
 
     let reactant = reactant_factor(pair, seed, options, &mut calls)?;
-    if rigid.map_or(0, |basis| basis.ncols()) != reactant.modes {
+    if !reactant.has_rigid_modes(rigid.map_or(0, |basis| basis.ncols())) {
         return Err(SiError::value(
             "the hop and the reactant minimum have different rigid motions",
         ));

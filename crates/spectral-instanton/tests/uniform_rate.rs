@@ -1,0 +1,310 @@
+//! The rate that holds through the crossover, against exact scattering.
+
+use spectral_instanton::{
+    cold_ln_kappa, converged_1d_scattering, exact_eckart_rate, ColdOptions, ColdSystem,
+    CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes, PesDeriv, SiError, KB_DEFAULT,
+};
+
+const PI: f64 = std::f64::consts::PI;
+
+/// `V`, `V'` and `V''` of a barrier along one line.
+type Profile = fn(f64) -> [f64; 3];
+
+/// A barrier along `direction`, with a harmonic mode of stiffness `side`
+/// across it in the plane.
+struct Barrier {
+    profile: Profile,
+    direction: Vec<f64>,
+    side: f64,
+}
+
+impl Barrier {
+    fn line(profile: Profile) -> Self {
+        Self {
+            profile,
+            direction: vec![1.0],
+            side: 0.0,
+        }
+    }
+
+    fn split(&self, x: &[f64]) -> (f64, Option<([f64; 2], f64)>) {
+        let along = x.iter().zip(&self.direction).map(|(a, b)| a * b).sum();
+        let across = (x.len() == 2).then(|| {
+            let normal = [-self.direction[1], self.direction[0]];
+            (normal, normal[0] * x[0] + normal[1] * x[1])
+        });
+        (along, across)
+    }
+
+    fn at(&self, x: &[f64]) -> (f64, Vec<f64>) {
+        let (along, across) = self.split(x);
+        let [mut energy, slope, _] = (self.profile)(along);
+        let mut gradient: Vec<f64> = self.direction.iter().map(|d| d * slope).collect();
+        if let Some((normal, y)) = across {
+            energy += 0.5 * self.side * y * y;
+            for (g, n) in gradient.iter_mut().zip(normal) {
+                *g += self.side * y * n;
+            }
+        }
+        (energy, gradient)
+    }
+
+    fn hessian_times(&self, x: &[f64], v: &[f64]) -> Vec<f64> {
+        let (along, across) = self.split(x);
+        let bend = (self.profile)(along)[2] * self.split(v).0;
+        let mut product: Vec<f64> = self.direction.iter().map(|d| d * bend).collect();
+        if let Some((normal, _)) = across {
+            let y = normal[0] * v[0] + normal[1] * v[1];
+            for (p, n) in product.iter_mut().zip(normal) {
+                *p += self.side * y * n;
+            }
+        }
+        product
+    }
+}
+
+impl Pes for Barrier {
+    fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
+        let mut energy = vec![];
+        let mut gradient = vec![];
+        let mut hessian = vec![];
+        for x in points.chunks_exact(width).take(count) {
+            let (value, slope) = self.at(x);
+            energy.push(value);
+            gradient.extend(slope);
+            for i in 0..width {
+                let unit: Vec<f64> = (0..width).map(|j| f64::from(u8::from(i == j))).collect();
+                hessian.extend(self.hessian_times(x, &unit));
+            }
+        }
+        PesDeriv {
+            energy,
+            gradient: (order >= 1).then_some(gradient),
+            hessian: (order >= 2).then_some(hessian),
+        }
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        Ok(self.hessian_times(x, v))
+    }
+}
+
+fn gaussian(x: f64) -> [f64; 3] {
+    let g = (-x * x).exp();
+    [g, -2.0 * x * g, (4.0 * x * x - 2.0) * g]
+}
+
+/// `exp(-x² - 2x⁴)`, which narrows much faster than its parabola.
+fn narrow(x: f64) -> [f64; 3] {
+    let slope = 2.0 * x + 8.0 * x.powi(3);
+    let g = (-x * x - 2.0 * x.powi(4)).exp();
+    [g, -slope * g, (slope * slope - 2.0 - 24.0 * x * x) * g]
+}
+
+/// Eckart barrier whose right asymptote lies 0.5 above the left one.
+fn uphill(x: f64) -> [f64; 3] {
+    let t = x.tanh();
+    let s = 1.0 - t * t;
+    let pull = 0.25 - 2.0 * t;
+    [
+        1.25 + 0.25 * t - t * t,
+        s * pull,
+        s * (-2.0 * s - 2.0 * t * pull),
+    ]
+}
+
+struct Case {
+    barrier: Barrier,
+    masses: Vec<f64>,
+    top: Vec<f64>,
+    height: f64,
+    beta_c: f64,
+}
+
+impl Case {
+    /// `opacity` is the height over the higher asymptote times `β_c`.
+    fn new(profile: Profile, top: f64, asymptote: f64, opacity: f64) -> Self {
+        let [height, _, curvature] = profile(top);
+        let beta_c = opacity / (height - asymptote);
+        Self {
+            barrier: Barrier::line(profile),
+            masses: vec![-curvature * (beta_c / (2.0 * PI)).powi(2)],
+            top: vec![top],
+            height,
+            beta_c,
+        }
+    }
+
+    fn system(&self) -> ColdSystem<'_> {
+        ColdSystem {
+            masses: &self.masses,
+            x_ts: &self.top,
+            e_ts: self.height,
+            molecule: false,
+            periodic: false,
+        }
+    }
+
+    fn family(&mut self) -> Result<CrossoverFamily, SiError> {
+        let mut barrier = Barrier {
+            profile: self.barrier.profile,
+            direction: self.barrier.direction.clone(),
+            side: self.barrier.side,
+        };
+        CrossoverFamily::new(
+            &mut barrier,
+            &self.system(),
+            self.beta_c,
+            ColdOptions::default,
+        )
+    }
+
+    fn exact(&self, asymptote: f64, ratio: f64) -> f64 {
+        converged_1d_scattering(
+            &|x| (self.barrier.profile)(x)[0],
+            self.masses[0],
+            ratio * self.beta_c,
+            0.0,
+            asymptote,
+            self.height,
+            12.0,
+        )
+        .expect("exact rate")
+        .ln_kappa
+    }
+}
+
+fn assert_covers(rate: &CrossoverRate, exact: f64, place: &str) {
+    let error = (rate.ln_kappa - exact).abs();
+    assert!(
+        error <= rate.bar.total(),
+        "{place}: {} against {exact}, bar {}",
+        rate.ln_kappa,
+        rate.bar.total()
+    );
+}
+
+#[test]
+fn the_bar_covers_the_exact_eckart_rate_on_both_sides_of_the_crossover() {
+    let beta_c = 1.0 / (KB_DEFAULT * 300.0);
+    for opacity in [6.0, 12.0, 24.0] {
+        let mut eckart = Eckart::from_opacity(opacity, 300.0).expect("barrier");
+        let exact_from = eckart.clone();
+        let masses = [eckart.mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0],
+            e_ts: eckart.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let family = CrossoverFamily::new(&mut eckart, &system, beta_c, ColdOptions::default)
+            .expect("family");
+        for ratio in [0.55, 0.7, 0.909, 0.997, 1.0, 1.003, 1.03, 1.06, 1.2] {
+            let exact = exact_eckart_rate(&exact_from, 300.0 / ratio)
+                .expect("exact rate")
+                .log_kappa;
+            let place = format!("opacity {opacity}, β/βc {ratio}");
+            assert_covers(
+                &family.uniform(ratio * beta_c).expect("uniform"),
+                exact,
+                &place,
+            );
+        }
+        for ratio in [1.2, 2.0, 3.0] {
+            let beta = ratio * beta_c;
+            let plain = cold_ln_kappa(&mut eckart, &system, beta).expect("plain");
+            let uniform = OwnOrbit::new(&mut eckart, &system, beta, beta_c, &plain)
+                .and_then(|orbit| orbit.uniform())
+                .expect("uniform");
+            let exact = exact_eckart_rate(&exact_from, 300.0 / ratio)
+                .expect("exact rate")
+                .log_kappa;
+            let place = format!("opacity {opacity}, β/βc {ratio}, own orbit");
+            assert_covers(&uniform, exact, &place);
+            if ratio >= 2.0 {
+                assert!((uniform.ln_kappa - plain.log_kappa).abs() < 0.1 * uniform.bar.total());
+            } else {
+                let from_family = family.uniform(beta).expect("uniform").ln_kappa;
+                assert!((uniform.ln_kappa - from_family).abs() < 1e-3);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_bar_covers_barriers_that_are_not_symmetric_eckart() {
+    let cases: [(&str, Profile, f64, f64); 2] = [
+        ("Gaussian", gaussian, 0.0, 0.0),
+        ("uphill Eckart", uphill, 0.125_f64.atanh(), 0.5),
+    ];
+    for (name, profile, top, asymptote) in cases {
+        let mut case = Case::new(profile, top, asymptote, 12.0);
+        let family = case.family().expect("family");
+        for ratio in [0.7, 0.9, 1.0, 1.1, 1.3] {
+            let rate = family.uniform(ratio * case.beta_c).expect("uniform");
+            let place = format!("{name}, β/βc {ratio}");
+            assert_covers(&rate, case.exact(asymptote, ratio), &place);
+        }
+    }
+}
+
+#[test]
+fn the_rate_has_no_step_at_the_crossover() {
+    let mut case = Case::new(uphill, 0.125_f64.atanh(), 0.5, 12.0);
+    let family = case.family().expect("family");
+    let at = |ratio: f64| {
+        family
+            .uniform(ratio * case.beta_c)
+            .expect("uniform")
+            .ln_kappa
+    };
+    let center = at(1.0);
+    for step in [1e-3, 1e-6, 1e-9, 1e-12] {
+        assert!(
+            (at(1.0 + step) - center).abs() < 5.0 * step + 1e-9,
+            "{step}"
+        );
+        assert!(
+            (at(1.0 - step) - center).abs() < 5.0 * step + 1e-9,
+            "{step}"
+        );
+    }
+}
+
+#[test]
+fn an_uncoupled_mode_does_not_change_the_rate() {
+    let mut line = Case::new(uphill, 0.125_f64.atanh(), 0.5, 12.0);
+    let mut plane = Case::new(uphill, 0.125_f64.atanh(), 0.5, 12.0);
+    let along = 0.125_f64.atanh();
+    plane.barrier.direction = vec![0.6, 0.8];
+    plane.barrier.side = 3.0;
+    plane.top = vec![0.6 * along, 0.8 * along];
+    plane.masses = vec![line.masses[0]; 2];
+    let one = line.family().expect("line");
+    let two = plane.family().expect("plane");
+    for ratio in [0.6, 1.0, 1.2] {
+        let beta = ratio * line.beta_c;
+        let (one, two) = (
+            one.uniform(beta).expect("line").ln_kappa,
+            two.uniform(beta).expect("plane").ln_kappa,
+        );
+        assert!((one - two).abs() < 1e-3, "{ratio}: {one} against {two}");
+    }
+}
+
+#[test]
+fn a_barrier_that_narrows_too_fast_is_refused_above_the_crossover() {
+    let mut case = Case::new(narrow, 0.0, 0.0, 12.0);
+    let refusal = match case.family() {
+        Ok(family) => family
+            .uniform(0.7 * case.beta_c)
+            .expect_err("no value is supported here"),
+        Err(error) => error,
+    };
+    assert!(!refusal.to_string().is_empty());
+}

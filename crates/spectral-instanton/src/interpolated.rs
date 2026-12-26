@@ -1,0 +1,938 @@
+//! The cold rate with its fluctuation Hessians interpolated along the orbit.
+//!
+//! The Morse index, the turning-point modes and the sector determinant of
+//! [`cold_ln_kappa_with_options`](crate::cold_ln_kappa_with_options) ask the
+//! surface for a Hessian-vector product at every time step and direction. The
+//! Hessian depends on the time only through the place on the path, and it is
+//! smooth in the mass-weighted length of the path. This route measures it at
+//! nested Chebyshev–Lobatto points of that length, interpolates it with the
+//! barycentric formula (Berrut and Trefethen, SIAM Review 46, 2004,
+//! doi:10.1137/S0036144502417715), and doubles the points until `ln κ` settles.
+//!
+//! The change of `ln κ` at the last doubling joins the bar. It is an estimate
+//! and not a bound: a feature of the curvature that is narrower than the
+//! spacing of the points is not seen.
+//!
+//! The orbit search is the one of the caller's [`ColdCurvature`]. Its surface
+//! answers are kept and replayed when the determinant is formed again on more
+//! points, so the search is paid once.
+
+use std::cell::RefCell;
+use std::f64::consts::PI;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use rgsafemath_core::{blue_norm2, dot2, Neumaier};
+use serde::{Deserialize, Serialize};
+
+use crate::bound::publish_cold_split;
+use crate::chirp::ChirpMap;
+use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
+use crate::error::SiError;
+use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+use crate::orbit_hessians;
+use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::quad::{barycentric_weights, lagrange_cardinals};
+use crate::rigid::RigidSymmetry;
+
+/// Nested point counts. The even points of a level are the level before.
+const LEVELS: [usize; 6] = [9, 17, 33, 65, 129, 257];
+
+/// Largest accepted change of `ln κ` at a doubling, a tenth of the largest bar.
+const SETTLED: f64 = 0.1 * LN_KAPPA_CERTIFICATION_BAR;
+
+/// A refusal on fewer points may come from the interpolation. From this level
+/// on it is returned when the level before refused as well.
+const TRUSTED_REFUSAL: usize = 65;
+
+/// Samples of the path that measure its length.
+const LENGTH_SAMPLES: usize = 20_000;
+
+/// Cells of equal length that locate a geometry on the path.
+const PATH_CELLS: usize = 4_000;
+
+/// How the cold rate gets the Hessians of its fluctuation determinant.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeterminantRoute {
+    /// The surface answers every Hessian-vector product.
+    #[default]
+    Direct,
+    /// [`cold_ln_kappa_interpolated`].
+    Interpolated,
+}
+
+/// The rate of [`cold_ln_kappa_interpolated`].
+#[derive(Clone, Debug)]
+pub struct InterpolatedRate {
+    /// `det_bar` and `bar` contain [`Self::change`]. `det_hvps` counts the
+    /// products that the surface answered after the orbit was found. A
+    /// [`Pes::whole_hessian`] is not among them.
+    pub rate: ColdRate,
+    /// Points on the path where the Hessian was measured.
+    pub nodes: usize,
+    /// `|Δ ln κ|` between the last two sets of points.
+    pub change: f64,
+}
+
+/// [`cold_ln_kappa_with_options`](crate::cold_ln_kappa_with_options) with the
+/// Hessians of the determinant interpolated along the orbit.
+///
+/// The surface has to give the same answer to the same question, because the
+/// answers of the orbit search are used again. The strict route, the Jacobi
+/// flow, carried curvature and the Dirichlet-to-Neumann determinant are
+/// refused: they need the surface's own curvature or were not tested here. The
+/// route is refused with [`SiError::Coarse`] when `ln κ` still changes at 257
+/// points.
+pub fn cold_ln_kappa_interpolated<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: ColdOptions<'_>,
+) -> Result<InterpolatedRate, SiError> {
+    interpolated_with_orbit(pes, system, beta, options, |_, _, _| Ok(()))
+}
+
+/// [`cold_ln_kappa_interpolated`] that hands out the orbit before each
+/// determinant, so also when its Morse index is refused.
+pub(crate) fn interpolated_with_orbit<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    mut options: ColdOptions<'_>,
+    mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<InterpolatedRate, SiError> {
+    if options.certify.strict
+        || options.certify.jacobi_flow
+        || options.curvature == ColdCurvature::Carried
+        || options.fluctuation != ColdFluctuation::Shooting
+    {
+        return Err(SiError::value(
+            "the interpolated determinant needs the shooting route with surface curvature and \
+             without strict certification or the Jacobi flow",
+        ));
+    }
+    if options.curvature != ColdCurvature::Interpolated {
+        return converged(pes, system, beta, &mut options, &mut observe);
+    }
+    let (mut found, abandoned) =
+        orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
+            converged(pes, system, beta, options, &mut observe)
+        })?;
+    if abandoned.is_some() {
+        found.rate.carried_fallback = abandoned;
+    }
+    Ok(found)
+}
+
+fn converged<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &mut ColdOptions<'_>,
+    mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<InterpolatedRate, SiError> {
+    let session = RefCell::new(Session::new(pes, system.masses));
+    let mut previous: Option<f64> = None;
+    let mut refusal: Option<SiError> = None;
+    let mut searched = options.curvature;
+    for (level, &nodes) in LEVELS.iter().enumerate() {
+        session.borrow_mut().rewind();
+        let mut pass = options.reborrow(level == 0);
+        let attempt = orbit_rate(
+            &mut Interpolating(&session),
+            system,
+            beta,
+            &mut pass,
+            |coeff, k_count, map| {
+                observe(coeff, k_count, map)?;
+                session.borrow_mut().measure(coeff, k_count, map, nodes)
+            },
+        );
+        searched = pass.curvature;
+        match attempt {
+            Ok(rate) => {
+                let change = previous.map(|value| (rate.log_kappa - value).abs());
+                if let Some(change) = change.filter(|change| *change <= SETTLED) {
+                    let products = session.borrow().determinant_products;
+                    return settled(rate, nodes, change, products);
+                }
+                previous = Some(rate.log_kappa);
+                refusal = None;
+            }
+            Err(error) => {
+                let final_refusal = {
+                    let session = session.borrow();
+                    session.path.is_none() || session.surface_refused
+                } || (nodes >= TRUSTED_REFUSAL && refusal.is_some());
+                if final_refusal {
+                    options.curvature = searched;
+                    return Err(error);
+                }
+                previous = None;
+                refusal = Some(error);
+            }
+        }
+    }
+    options.curvature = searched;
+    Err(refusal.unwrap_or_else(|| {
+        SiError::coarse(format!(
+            "ln kappa still changes with the Hessians interpolated between {} points of the \
+             orbit; use the direct determinant",
+            LEVELS[LEVELS.len() - 1]
+        ))
+    }))
+}
+
+fn settled(
+    mut rate: ColdRate,
+    nodes: usize,
+    change: f64,
+    products: u64,
+) -> Result<InterpolatedRate, SiError> {
+    let split = publish_cold_split(
+        rate.det_bar + change,
+        rate.orbit_bar,
+        rate.roundoff_bar,
+        rate.symmetry_bar,
+    );
+    if !split.total.is_finite() || split.total > LN_KAPPA_CERTIFICATION_BAR {
+        return Err(SiError::runtime(format!(
+            "cold ln kappa bar {:.6e} exceeds certification bar {LN_KAPPA_CERTIFICATION_BAR:.6e}",
+            split.total
+        )));
+    }
+    rate.bar = split.total;
+    rate.det_bar = split.det_bar;
+    rate.orbit_bar = split.orbit_bar;
+    rate.roundoff_bar = split.roundoff_bar;
+    rate.symmetry_bar = split.symmetry_bar;
+    rate.det_hvps = products;
+    rate.hvps = rate.saddle_hvps + rate.orbit_hvps + products;
+    rate.index_products = 0;
+    Ok(InterpolatedRate {
+        rate,
+        nodes,
+        change,
+    })
+}
+
+/// The length of the polygon through `positions` up to each of them.
+pub(crate) fn lengths_along(positions: impl IntoIterator<Item = Vec<f64>>) -> Vec<f64> {
+    let mut length = Neumaier::new();
+    let mut lengths = Vec::new();
+    let mut last: Option<Vec<f64>> = None;
+    for next in positions {
+        if let Some(last) = &last {
+            let step: Vec<f64> = next.iter().zip(last).map(|(a, b)| a - b).collect();
+            length.add(blue_norm2(&step));
+        }
+        lengths.push(length.total());
+        last = Some(next);
+    }
+    lengths
+}
+
+/// `count` Chebyshev–Lobatto points from 1 to -1.
+pub(crate) fn chebyshev_lobatto(count: usize) -> Vec<f64> {
+    (0..count)
+        .map(|j| (PI * j as f64 / (count - 1) as f64).cos())
+        .collect()
+}
+
+/// Equal cells of mass-weighted length along the orbit from one turning point
+/// to the other.
+struct Path {
+    roots: Vec<f64>,
+    /// Mass-weighted positions of the cell ends, `(cells + 1) × d`.
+    ends: Vec<f64>,
+    cell: f64,
+}
+
+impl Path {
+    fn new(
+        roots: &[f64],
+        coeff: &[f64],
+        k_count: usize,
+        map: ChirpMap,
+        samples: usize,
+        cells: usize,
+    ) -> Result<Self, SiError> {
+        let d = roots.len();
+        let position = |phi: f64| -> Vec<f64> {
+            let mut out = vec![0.0; d];
+            for k in 0..k_count {
+                let sample = map.basis(k, phi, 0);
+                for a in 0..d {
+                    out[a] += coeff[k * d + a] * sample;
+                }
+            }
+            out.iter().zip(roots).map(|(x, root)| x * root).collect()
+        };
+        let phase = |sample: f64| PI * sample / samples as f64;
+        let lengths = lengths_along((0..=samples).map(|sample| position(phase(sample as f64))));
+        let total = lengths[samples];
+        if !(total.is_finite() && total > 0.0) {
+            return Err(SiError::runtime(
+                "the orbit has no finite positive length to interpolate along",
+            ));
+        }
+        let mut ends = Vec::with_capacity((cells + 1) * d);
+        let mut below = 0;
+        for end in 0..=cells {
+            let target = total * end as f64 / cells as f64;
+            while below + 2 < lengths.len() && lengths[below + 1] < target {
+                below += 1;
+            }
+            let step = lengths[below + 1] - lengths[below];
+            let part = if step > 0.0 {
+                ((target - lengths[below]) / step).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ends.extend(position(phase(below as f64 + part)));
+        }
+        Ok(Self {
+            roots: roots.to_vec(),
+            ends,
+            cell: total / cells as f64,
+        })
+    }
+
+    fn cells(&self) -> usize {
+        self.ends.len() / self.roots.len() - 1
+    }
+
+    fn end(&self, index: usize) -> &[f64] {
+        let d = self.roots.len();
+        &self.ends[index * d..(index + 1) * d]
+    }
+
+    /// The geometry at `u`, which runs over the length of the path as `[-1, 1]`.
+    fn position(&self, u: f64) -> Vec<f64> {
+        let cells = self.cells();
+        let along = (0.5 * (u + 1.0) * cells as f64).clamp(0.0, cells as f64);
+        let cell = (along as usize).min(cells - 1);
+        let part = along - cell as f64;
+        self.end(cell)
+            .iter()
+            .zip(self.end(cell + 1))
+            .zip(&self.roots)
+            .map(|((a, b), root)| (a + part * (b - a)) / root)
+            .collect()
+    }
+
+    /// The inverse of [`Self::position`]. `None` for a geometry farther from
+    /// the path than one cell.
+    fn locate(&self, x: &[f64]) -> Option<f64> {
+        let point: Vec<f64> = x
+            .iter()
+            .zip(&self.roots)
+            .map(|(x, root)| x * root)
+            .collect();
+        let gap = |index: usize| -> f64 {
+            self.end(index)
+                .iter()
+                .zip(&point)
+                .map(|(end, at)| (at - end) * (at - end))
+                .sum()
+        };
+        let cells = self.cells();
+        let (nearest, squared) = (0..=cells)
+            .map(|index| (index, gap(index)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let (low, high) = (nearest.saturating_sub(1), (nearest + 1).min(cells));
+        let (mut along, mut chord) = (0.0, 0.0);
+        for ((at, end), (a, b)) in point
+            .iter()
+            .zip(self.end(nearest))
+            .zip(self.end(low).iter().zip(self.end(high)))
+        {
+            along += (at - end) * (b - a);
+            chord += (b - a) * (b - a);
+        }
+        let across = squared - along * along / chord;
+        if !(across <= self.cell * self.cell && squared <= 4.0 * self.cell * self.cell) {
+            return None;
+        }
+        let place = nearest as f64 + (high - low) as f64 * along / chord;
+        Some((2.0 * place / cells as f64 - 1.0).clamp(-1.0, 1.0))
+    }
+}
+
+/// Hessians measured at points of `[-1, 1]`, interpolated between them with the
+/// barycentric formula.
+#[derive(Default)]
+pub(crate) struct HessianTable {
+    nodes: Vec<f64>,
+    weights: Vec<f64>,
+    /// The values of one matrix entry at all nodes side by side.
+    entries: Vec<f64>,
+}
+
+impl HessianTable {
+    pub(crate) fn new(nodes: Vec<f64>, measured: &[&[f64]]) -> Result<Self, SiError> {
+        let size = measured.first().map_or(0, |hessian| hessian.len());
+        if nodes.len() != measured.len() || measured.iter().any(|h| h.len() != size) {
+            return Err(SiError::value(
+                "the interpolated Hessians do not match their points",
+            ));
+        }
+        Ok(Self {
+            weights: barycentric_weights(&nodes)?,
+            nodes,
+            entries: (0..size)
+                .flat_map(|entry| measured.iter().map(move |hessian| hessian[entry]))
+                .collect(),
+        })
+    }
+
+    pub(crate) fn at(&self, place: f64) -> Result<Vec<f64>, SiError> {
+        let cardinals = lagrange_cardinals(&self.nodes, &self.weights, place)?;
+        Ok(self
+            .entries
+            .chunks_exact(cardinals.len())
+            .map(|entry| dot2(entry, &cardinals))
+            .collect())
+    }
+}
+
+/// Cartesian Hessians at Chebyshev–Lobatto points of the path length.
+#[derive(Default)]
+struct HessianFit {
+    /// One symmetric `d × d` Hessian for each point.
+    measured: Vec<Vec<f64>>,
+    table: HessianTable,
+    /// The geometry whose Hessian is in `hessian`.
+    at: Vec<f64>,
+    hessian: Vec<f64>,
+}
+
+impl HessianFit {
+    fn refine<P: Pes>(
+        &mut self,
+        surface: &mut P,
+        path: &Path,
+        count: usize,
+        products: &mut u64,
+    ) -> Result<(), SiError> {
+        let nodes = chebyshev_lobatto(count);
+        let nested = 2 * self.measured.len() == count + 1;
+        let mut kept = std::mem::take(&mut self.measured).into_iter();
+        for (j, &node) in nodes.iter().enumerate() {
+            let known = if nested && j % 2 == 0 {
+                kept.next()
+            } else {
+                None
+            };
+            self.measured.push(match known {
+                Some(hessian) => hessian,
+                None => {
+                    let x = path.position(node);
+                    let (hessian, asked) = measured_hessian(surface, &x)?;
+                    *products += asked;
+                    hessian
+                }
+            });
+        }
+        let measured: Vec<&[f64]> = self.measured.iter().map(Vec::as_slice).collect();
+        self.table = HessianTable::new(nodes, &measured)?;
+        self.at.clear();
+        Ok(())
+    }
+
+    /// `H(x) v`, or `None` for a geometry off the path.
+    fn product(&mut self, path: &Path, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        if self.at != x {
+            let Some(place) = path.locate(x) else {
+                return Ok(None);
+            };
+            self.hessian = self.table.at(place)?;
+            self.at = x.to_vec();
+        }
+        Ok(Some(
+            self.hessian
+                .chunks_exact(v.len())
+                .map(|row| dot2(row, v))
+                .collect(),
+        ))
+    }
+}
+
+/// One surface answer.
+#[derive(Clone)]
+enum Answer {
+    Hessian(Result<Option<Vec<f64>>, SiError>),
+    Values(Result<PesDeriv, SiError>),
+    Product(Result<Vec<f64>, SiError>),
+    Directional(Result<DirectionalProduct, SiError>),
+}
+
+/// The surface, its recorded answers and the Hessians along the orbit.
+struct Session<'p, P> {
+    surface: &'p mut P,
+    roots: Vec<f64>,
+    /// Every answer of a pass in its order, with the hash of its question.
+    record: Vec<(u64, Answer)>,
+    next: usize,
+    /// Set by the first pass that converges an orbit.
+    path: Option<Path>,
+    fit: HessianFit,
+    /// The orbit of this pass is found and its determinant is next.
+    on_orbit: bool,
+    determinant_products: u64,
+    /// The surface refused a question about the determinant.
+    surface_refused: bool,
+}
+
+impl<'p, P: Pes> Session<'p, P> {
+    fn new(surface: &'p mut P, masses: &[f64]) -> Self {
+        Self {
+            surface,
+            roots: masses.iter().map(|mass| mass.sqrt()).collect(),
+            record: Vec::new(),
+            next: 0,
+            path: None,
+            fit: HessianFit::default(),
+            on_orbit: false,
+            determinant_products: 0,
+            surface_refused: false,
+        }
+    }
+
+    fn rewind(&mut self) {
+        self.next = 0;
+        self.on_orbit = false;
+    }
+
+    fn measure(
+        &mut self,
+        coeff: &[f64],
+        k_count: usize,
+        map: ChirpMap,
+        nodes: usize,
+    ) -> Result<(), SiError> {
+        if self.path.is_none() {
+            self.path = Some(Path::new(
+                &self.roots,
+                coeff,
+                k_count,
+                map,
+                LENGTH_SAMPLES,
+                PATH_CELLS,
+            )?);
+        }
+        if let Some(path) = &self.path {
+            self.surface.set_phase(Phase::Hill);
+            self.fit
+                .refine(
+                    &mut *self.surface,
+                    path,
+                    nodes,
+                    &mut self.determinant_products,
+                )
+                .inspect_err(|_| self.surface_refused = true)?;
+        }
+        self.on_orbit = true;
+        Ok(())
+    }
+
+    /// The recorded answer to the same question at the same place of the pass,
+    /// or a new one from the surface. A pass that leaves the record drops the
+    /// rest of it.
+    fn answer(&mut self, question: u64, ask: impl FnOnce(&mut P) -> Answer) -> Answer {
+        if let Some((known, answer)) = self.record.get(self.next) {
+            if *known == question {
+                self.next += 1;
+                return answer.clone();
+            }
+        }
+        let answer = ask(&mut *self.surface);
+        if self.on_orbit {
+            self.determinant_products += u64::from(matches!(
+                answer,
+                Answer::Product(_) | Answer::Directional(_)
+            ));
+            self.surface_refused |= matches!(
+                answer,
+                Answer::Values(Err(_)) | Answer::Product(Err(_)) | Answer::Directional(Err(_))
+            );
+        }
+        self.record.truncate(self.next);
+        self.record.push((question, answer.clone()));
+        self.next += 1;
+        answer
+    }
+}
+
+fn question(kind: u8, shape: [usize; 2], arrays: [&[f64]; 2]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (kind, shape).hash(&mut hasher);
+    for value in arrays.into_iter().flatten() {
+        value.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// The surface that the cold solver sees: the recorded one, with the products
+/// on the orbit answered from the fit once the orbit is found.
+struct Interpolating<'s, 'p, P>(&'s RefCell<Session<'p, P>>);
+
+impl<P: Pes> Pes for Interpolating<'_, '_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        let asked = question(deriv, [n_geom, n_dof], [xs, &[]]);
+        let answer = self.0.borrow_mut().answer(asked, |surface| {
+            Answer::Values(Ok(surface.evaluate(xs, n_geom, n_dof, deriv)))
+        });
+        match answer {
+            Answer::Values(Ok(values)) => values,
+            _ => PesDeriv {
+                energy: vec![f64::NAN; n_geom],
+                gradient: None,
+                hessian: None,
+            },
+        }
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        let asked = question(0x10 | deriv, [n_geom, n_dof], [xs, &[]]);
+        let answer = self.0.borrow_mut().answer(asked, |surface| {
+            Answer::Values(surface.try_evaluate(xs, n_geom, n_dof, deriv))
+        });
+        match answer {
+            Answer::Values(values) => values,
+            _ => Err(SiError::runtime("a replayed answer has another kind")),
+        }
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let session = &mut *self.0.borrow_mut();
+        if let (true, Some(path)) = (session.on_orbit, &session.path) {
+            if let Some(product) = session.fit.product(path, x, v)? {
+                return Ok(product);
+            }
+        }
+        match session.answer(question(0x20, [x.len(), v.len()], [x, v]), |surface| {
+            Answer::Product(surface.product(x, v))
+        }) {
+            Answer::Product(product) => product,
+            _ => Err(SiError::runtime("a replayed answer has another kind")),
+        }
+    }
+
+    /// The orbit search only: on the orbit the products of the fit are cheaper.
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        let session = &mut *self.0.borrow_mut();
+        if session.on_orbit {
+            return Ok(None);
+        }
+        match session.answer(question(0x22, [x.len(), 0], [x, &[]]), |surface| {
+            Answer::Hessian(surface.whole_hessian(x))
+        }) {
+            Answer::Hessian(hessian) => hessian,
+            _ => Err(SiError::runtime("a replayed answer has another kind")),
+        }
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        let asked = question(0x21, [x.len(), v.len()], [x, v]);
+        match self.0.borrow_mut().answer(asked, |surface| {
+            Answer::Directional(surface.directional(x, v))
+        }) {
+            Answer::Directional(product) => product,
+            _ => Err(SiError::runtime("a replayed answer has another kind")),
+        }
+    }
+
+    /// The fit has no jet, so the determinant reads [`Self::product`].
+    fn has_directional_second_derivative(&self) -> bool {
+        let session = self.0.borrow();
+        !session.on_orbit && session.surface.has_directional_second_derivative()
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        self.0.borrow().surface.curvature_without_surface_calls()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        self.0.borrow().surface.values_without_surface_calls()
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.0.borrow_mut().surface.set_phase(phase);
+    }
+
+    fn generation(&self) -> u64 {
+        self.0.borrow().surface.generation()
+    }
+
+    fn linear_product(&self) -> bool {
+        let session = self.0.borrow();
+        !session.on_orbit && session.surface.linear_product()
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        self.0.borrow().surface.spatial_dimension()
+    }
+
+    fn periodic(&self) -> bool {
+        self.0.borrow().surface.periodic()
+    }
+
+    fn rigid_symmetry(&self, x: &[f64], masses: &[f64]) -> Result<RigidSymmetry, SiError> {
+        self.0.borrow().surface.rigid_symmetry(x, masses)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cold::{cold_ln_kappa_with_options, CertifyOptions};
+    use crate::{coupled_masses, dense_hessian, CoupledWell, KB_DEFAULT};
+
+    /// [`CoupledWell`] with a count of every call.
+    struct Counted {
+        well: CoupledWell,
+        gradients: u64,
+        products: u64,
+        /// Products from this one on are refused.
+        limit: u64,
+        /// Whether the surface makes whole Hessians, and how many it made.
+        whole: bool,
+        hessians: u64,
+    }
+
+    impl Counted {
+        fn new() -> Self {
+            Self {
+                well: CoupledWell::new(1.0),
+                gradients: 0,
+                products: 0,
+                limit: u64::MAX,
+                whole: false,
+                hessians: 0,
+            }
+        }
+    }
+
+    impl Pes for Counted {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            if deriv > 0 {
+                self.gradients += n_geom as u64;
+            }
+            self.well.evaluate(xs, n_geom, n_dof, deriv)
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            self.products += 1;
+            if self.products > self.limit {
+                return Err(SiError::runtime("the surface is gone"));
+            }
+            self.well.directional(x, v)
+        }
+
+        fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+            if !self.whole {
+                return Ok(None);
+            }
+            self.hessians += 1;
+            dense_hessian(&mut self.well, x).map(Some)
+        }
+
+        fn set_phase(&mut self, phase: Phase) {
+            self.well.set_phase(phase);
+        }
+    }
+
+    fn proton<R>(run: impl FnOnce(&ColdSystem<'_>, f64) -> R) -> R {
+        let masses = coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let e_ts = CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        run(&system, 1.0 / (KB_DEFAULT * 150.0))
+    }
+
+    #[test]
+    fn the_proton_rate_agrees_with_the_direct_determinant() {
+        proton(|system, beta| {
+            let mut surface = Counted::new();
+            let direct =
+                cold_ln_kappa_with_options(&mut surface, system, beta, ColdOptions::default())
+                    .expect("direct rate");
+            let (gradients, products) = (surface.gradients, surface.products);
+
+            let mut surface = Counted::new();
+            let found =
+                cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default())
+                    .expect("interpolated rate");
+            let rate = &found.rate;
+            let miss = (rate.log_kappa - direct.log_kappa).abs();
+            assert!(
+                miss <= rate.bar,
+                "{miss:.3e} beside the bar {:.3e}",
+                rate.bar
+            );
+            assert_eq!(rate.action.to_bits(), direct.action.to_bits());
+            assert_eq!(rate.orbit_hvps, direct.orbit_hvps);
+            assert_eq!(rate.index_one_count, 1);
+            assert_eq!(
+                rate.bar,
+                ((rate.det_bar + rate.orbit_bar) + rate.roundoff_bar) + rate.symmetry_bar
+            );
+            assert!(rate.det_bar >= found.change);
+
+            assert_eq!(surface.gradients, gradients);
+            assert_eq!(surface.products, rate.hvps);
+            assert_eq!(rate.det_hvps, 2 * found.nodes as u64);
+            assert_eq!(
+                rate.hvps,
+                rate.saddle_hvps + rate.orbit_hvps + rate.det_hvps
+            );
+            assert!(surface.products < products);
+        });
+    }
+
+    #[test]
+    fn whole_hessians_replace_the_products_and_keep_the_rate() {
+        proton(|system, beta| {
+            let run = |whole| {
+                let mut surface = Counted {
+                    whole,
+                    ..Counted::new()
+                };
+                let found =
+                    cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default())
+                        .expect("interpolated rate");
+                (surface, found)
+            };
+            let (products, expected) = run(false);
+            let (surface, found) = run(true);
+            let miss = (found.rate.log_kappa - expected.rate.log_kappa).abs();
+            assert!(miss < 1e-10, "{miss:.3e}");
+            assert_eq!(found.nodes, expected.nodes);
+            assert_eq!(products.hessians, 0);
+            assert_eq!(surface.products, found.rate.hvps);
+            assert_eq!(found.rate.det_hvps, 0);
+            // The orbit search asks for products at its saddle only.
+            assert_eq!(found.rate.orbit_hvps, 0);
+            assert!(surface.hessians > found.nodes as u64);
+            assert!(10 * surface.products < products.products);
+        });
+    }
+
+    #[test]
+    fn a_surface_refusal_ends_the_run() {
+        proton(|system, beta| {
+            let mut surface = Counted::new();
+            let found =
+                cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default())
+                    .expect("interpolated rate");
+            for allowed in [1, found.rate.hvps - 1] {
+                let mut surface = Counted::new();
+                surface.limit = allowed;
+                let error =
+                    cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default())
+                        .expect_err("a refused product");
+                assert!(error.to_string().contains("the surface is gone"), "{error}");
+                assert_eq!(surface.products, allowed + 1);
+            }
+        });
+    }
+
+    #[test]
+    fn strict_certification_is_refused_before_a_surface_call() {
+        proton(|system, beta| {
+            let mut surface = Counted::new();
+            let options = ColdOptions {
+                certify: CertifyOptions {
+                    strict: true,
+                    jacobi_flow: false,
+                },
+                ..ColdOptions::default()
+            };
+            let refused = cold_ln_kappa_interpolated(&mut surface, system, beta, options);
+            assert!(matches!(refused, Err(SiError::Value(_))));
+            assert_eq!(surface.gradients + surface.products, 0);
+        });
+    }
+
+    #[test]
+    fn a_bar_above_the_limit_is_refused() {
+        proton(|system, beta| {
+            let rate = cold_ln_kappa_interpolated(
+                &mut Counted::new(),
+                system,
+                beta,
+                ColdOptions::default(),
+            )
+            .expect("interpolated rate")
+            .rate;
+            let room = LN_KAPPA_CERTIFICATION_BAR - rate.bar;
+            assert!(settled(rate.clone(), 9, 0.5 * room, 0).is_ok());
+            assert!(settled(rate.clone(), 9, 2.0 * room, 0).is_err());
+            assert!(settled(rate, 9, f64::NAN, 0).is_err());
+        });
+    }
+
+    #[test]
+    fn a_place_on_the_path_is_found_again() {
+        // x = cos φ, y = cos 2φ: a parabola from (1, 1) over (0, −1) to (−1, 1).
+        let coeff = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+        let map = ChirpMap::plain(0.5 * PI).expect("map");
+        let path = Path::new(&[2.0, 1.0], &coeff, 3, map, 2_000, 400).expect("path");
+        for u in [-1.0, -0.999, -0.3, 0.0, 0.41, 0.9, 1.0] {
+            let x = path.position(u);
+            assert!((x[1] - (2.0 * x[0] * x[0] - 1.0)).abs() < 1e-4, "{x:?}");
+            let place = path.locate(&x).expect("on the path");
+            assert!((place - u).abs() < 1e-5, "{u}: {place}");
+        }
+        assert_eq!(path.locate(&[0.0, 0.0]), None);
+        assert_eq!(path.locate(&[f64::NAN, 0.0]), None);
+        assert!(Path::new(&[1.0, 1.0], &coeff[..2], 1, map, 100, 10).is_err());
+    }
+
+    /// The filter `hill` of the job with the H + CH4 surface selects this test.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn h_ch4_hill_hessians_interpolate_along_the_path() {
+        let _serial = crate::cbe::cbe_test_guard();
+        let saddle = include_bytes!("../testdata/cbe_saddle_x.f64");
+        let x_ts: Vec<f64> = saddle
+            .chunks_exact(8)
+            .map(|bytes| f64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+            .collect();
+        let masses = crate::cbe::masses();
+        let mut pes = crate::CbePes::open_located().expect("the H + CH4 surface");
+        let e_ts = pes.evaluate(&x_ts, 1, x_ts.len(), 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        for (temperature, referee) in [(300.0, 2.273_406_079_128_106_8), (150.0, 11.45022621209)] {
+            let beta = 1.0 / (KB_DEFAULT * crate::spectral::pre_codata_kelvin(temperature));
+            let found = cold_ln_kappa_interpolated(&mut pes, &system, beta, ColdOptions::default())
+                .expect("interpolated rate");
+            let miss = (found.rate.log_kappa - referee).abs();
+            assert!(miss <= found.rate.bar, "{temperature} K: {miss:.3e}");
+            assert!(found.nodes <= 65, "{temperature} K: {}", found.nodes);
+            assert_eq!(found.rate.det_hvps, 18 * found.nodes as u64);
+        }
+    }
+}

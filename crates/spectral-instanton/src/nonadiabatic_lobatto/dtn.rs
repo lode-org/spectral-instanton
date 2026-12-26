@@ -21,7 +21,7 @@ use ndarray::Array2;
 use rgsafemath_core::{exact_sum_f64, gamma, log_sinh_positive};
 
 use super::dense::{mass_weighted, row_major, symmetrize};
-use super::mesh::{OrbitSamples, PanelMesh, SurfaceCalls};
+use super::mesh::{OrbitSamples, PanelMesh, SurfaceCalls, TimeCurvature};
 use super::partition::RigidSplit;
 use super::path_curvature::{nodal_hessians, Curvature};
 use super::LobattoGoldenOptions;
@@ -29,6 +29,7 @@ use crate::dtn_chain::{condense, resolve, row_sum, shifted, sweep, Element, Ends
 use crate::error::{DtnRefusal, DtnStage, GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
+use crate::outward::neg_ln_one_minus_up;
 use crate::pes::Pes;
 
 const LN_2: f64 = std::f64::consts::LN_2;
@@ -45,7 +46,8 @@ pub struct DtnTwoPanelResult {
     pub rounding: f64,
     /// `ln|det(-Delta)|` of the reactant and the product panel.
     pub log_det_neg_delta: [f64; 2],
-    /// `ln det' S_+` without the rigid motions.
+    /// `ln det' S_+` without the rigid motions. With
+    /// [`LobattoGoldenOptions::hop_held`] `S_+` has the coupling of the hop to `tau` in it.
     pub log_det_s_plus: f64,
     /// `ln|det S_-|`.
     pub log_det_s_minus: f64,
@@ -146,7 +148,7 @@ impl Matching {
         if change < 1.0 {
             Ok(Self {
                 log_det: block.log_abs,
-                rounding: -(-change).ln_1p(),
+                rounding: neg_ln_one_minus_up(change),
                 negative: block.negative,
             })
         } else {
@@ -256,7 +258,8 @@ type PanelHessians<'a> = dyn FnMut(usize, &[(usize, f64)]) -> Result<Vec<Vec<f64
 /// Determinant of the fluctuations about a path at fixed `tau`.
 ///
 /// The path is given by its `hop`, the signed half `durations` and the Hessians
-/// along it.
+/// along it. `time` is its second derivative by `tau`, which has to be known before when
+/// the hop is held.
 ///
 /// Refused with [`GoldenRefusal::OrbitIndex`] unless every fluctuation is
 /// stable. Together with a maximum of the action in `tau` this is sufficient for
@@ -269,6 +272,7 @@ pub(super) fn sweep_path(
     durations: [f64; 2],
     masses: &[f64],
     free: bool,
+    time: &TimeCurvature,
     hessians: &mut PanelHessians<'_>,
 ) -> Result<DtnTwoPanelResult, SiError> {
     let d = masses.len();
@@ -292,6 +296,9 @@ pub(super) fn sweep_path(
         panels.push(sweep_panel(&chain, durations[alpha])?);
     }
 
+    if let Some(coupled) = time.on_hop(masses) {
+        panels[0].neumann += &coupled;
+    }
     let hop = RigidSplit::new(hop, masses, free)?;
     let plus = Matching::new(
         [0, 1].map(|alpha| (&panels[alpha].neumann, &panels[alpha].majorant.neumann)),
@@ -356,6 +363,7 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
     samples: &OrbitSamples,
     sweep: &SweepMesh,
     free: bool,
+    time: &TimeCurvature,
     curvature: Curvature<'_>,
     orbit_hessians: &[Vec<Vec<f64>>; 2],
     calls: &mut SurfaceCalls,
@@ -363,12 +371,20 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
     let masses = pair.masses.clone();
     let durations = mesh.half_durations(z, pair.period);
     let hop = &z[..mesh.layout.dim];
-    sweep_path(sweep, hop, durations, &masses, free, &mut |alpha, nodes| {
-        if nodes == mesh.nodes(alpha) {
-            return Ok(orbit_hessians[alpha].clone());
-        }
-        nodal_hessians(pair, mesh, z, samples, alpha, nodes, curvature, free, calls)
-    })
+    sweep_path(
+        sweep,
+        hop,
+        durations,
+        &masses,
+        free,
+        time,
+        &mut |alpha, nodes| {
+            if nodes == mesh.nodes(alpha) {
+                return Ok(orbit_hessians[alpha].clone());
+            }
+            nodal_hessians(pair, mesh, z, samples, alpha, nodes, curvature, free, calls)
+        },
+    )
 }
 
 /// Compare the sum of logarithms with the plain binary64 product of the same
@@ -551,7 +567,15 @@ mod tests {
         let mesh = SweepMesh::new([2, 2], durations, &masses, &along, 8, &options)?;
         let mut hessians =
             |_: usize, nodes: &[(usize, f64)]| Ok(vec![hessian.clone(); nodes.len()]);
-        let got = sweep_path(&mesh, &[0.0; 2], durations, &masses, false, &mut hessians)?;
+        let got = sweep_path(
+            &mesh,
+            &[0.0; 2],
+            durations,
+            &masses,
+            false,
+            &(-1.0).into(),
+            &mut hessians,
+        )?;
         let exact: f64 = omega
             .iter()
             .map(|w| -LN_2 - log_sinh_positive(w * (durations[0] + durations[1])))

@@ -591,6 +591,29 @@ pub(super) fn total_time_curvature(
     hessian: &Array2<f64>,
     rigid: Option<&Array2<f64>>,
 ) -> Result<f64, SiError> {
+    Ok(time_relaxation(hessian, rigid)?.0)
+}
+
+/// First and second derivative by `tau` of the action with the path relaxed, from its
+/// `gradient` close to the relaxed path. What is left of the gradient by the coordinates
+/// enters to first order.
+pub(super) fn total_time_derivatives(
+    gradient: &[f64],
+    hessian: &Array2<f64>,
+    rigid: Option<&Array2<f64>>,
+) -> Result<[f64; 2], SiError> {
+    let (curvature, relaxation) = time_relaxation(hessian, rigid)?;
+    let n = relaxation.len();
+    let slope = gradient[n] - exact_dot_f64(&gradient[..n], &relaxation);
+    Ok([slope, curvature])
+}
+
+/// [`total_time_curvature`], and the change `H_cc^-1 h_ct` of the relaxed coordinates with
+/// a shorter `tau`.
+fn time_relaxation(
+    hessian: &Array2<f64>,
+    rigid: Option<&Array2<f64>>,
+) -> Result<(f64, Vec<f64>), SiError> {
     let n = hessian.nrows() - 1;
     let size = n + rigid.map_or(0, Array2::ncols);
     let block = hessian.slice(s![..n, ..n]);
@@ -605,10 +628,11 @@ pub(super) fn total_time_curvature(
     let coupling = hessian.slice(s![..n, n]).to_vec();
     let mut load = coupling.clone();
     load.resize(size, 0.0);
-    let relaxation = linalg::solve(&row_major(&system), size, &load)?;
-    let curvature = hessian[[n, n]] - exact_dot_f64(&coupling, &relaxation[..n]);
+    let mut relaxation = linalg::solve(&row_major(&system), size, &load)?;
+    relaxation.truncate(n);
+    let curvature = hessian[[n, n]] - exact_dot_f64(&coupling, &relaxation);
     if curvature.is_finite() && curvature < 0.0 {
-        Ok(curvature)
+        Ok((curvature, relaxation))
     } else {
         Err(SiError::golden(GoldenRefusal::NonMaximumCurvature {
             curvature,
@@ -616,8 +640,78 @@ pub(super) fn total_time_curvature(
     }
 }
 
-/// [`total_time_curvature`] of a sampled path. `curvatures[alpha][point]` is the
-/// Cartesian Hessian at a sampled point.
+/// Second derivative of the action by `tau`, and what it leaves for the determinant.
+///
+/// With the block `A` of the hop and `c`, `s` for its coupling to `tau` and for `tau`
+/// itself, both with the rest of the path relaxed,
+/// ```text
+/// det [A c; c^T s] = det(A) (s - c^T A^-1 c) = s det(A - c c^T / s).
+/// ```
+/// The first form has the hop relaxed and the second one has it held. `A` is singular
+/// when both surfaces are flat or straight along one direction, such as two lines that
+/// cross, and only the second form exists there.
+#[derive(Debug, Clone)]
+pub(crate) struct TimeCurvature {
+    /// `S''` with the hop relaxed, or `s`.
+    pub value: f64,
+    /// `c` by the Cartesian coordinates of the hop, when the hop is held.
+    pub hop_coupling: Option<Vec<f64>>,
+}
+
+impl From<f64> for TimeCurvature {
+    fn from(value: f64) -> Self {
+        Self {
+            value,
+            hop_coupling: None,
+        }
+    }
+}
+
+impl TimeCurvature {
+    /// The hop held, from the second derivatives of the action.
+    fn with_hop_held(hessian: &Array2<f64>, d: usize) -> Result<Self, SiError> {
+        let n = hessian.nrows() - 1;
+        let rest = hessian.slice(s![d..n, d..n]).to_owned();
+        let load = hessian.slice(s![d..n, n]).to_vec();
+        let relaxation = linalg::solve(&row_major(&rest), n - d, &load)?;
+        let value = hessian[[n, n]] - exact_dot_f64(&load, &relaxation);
+        let hop_coupling = (0..d)
+            .map(|a| {
+                let row = hessian.slice(s![a, d..n]).to_vec();
+                hessian[[a, n]] - exact_dot_f64(&row, &relaxation)
+            })
+            .collect();
+        if value.is_finite() && value < 0.0 {
+            Ok(Self {
+                value,
+                hop_coupling: Some(hop_coupling),
+            })
+        } else {
+            Err(SiError::golden(GoldenRefusal::NonMaximumCurvature {
+                curvature: value,
+            }))
+        }
+    }
+
+    /// `-M^-1/2 c c^T M^-1/2 / 2 s`, what a held hop adds to `S_+`. The boundary
+    /// operators belong to half of the action.
+    pub fn on_hop(&self, masses: &[f64]) -> Option<Array2<f64>> {
+        let coupling = self.hop_coupling.as_ref()?;
+        let weighted: Vec<f64> = coupling
+            .iter()
+            .zip(masses)
+            .map(|(c, m)| c / m.sqrt())
+            .collect();
+        let d = masses.len();
+        Some(Array2::from_shape_fn((d, d), |(a, b)| {
+            -weighted[a] * weighted[b] / (2.0 * self.value)
+        }))
+    }
+}
+
+/// [`TimeCurvature`] of a sampled path. `curvatures[alpha][point]` is the Cartesian
+/// Hessian at a sampled point.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn path_time_curvature(
     masses: &[f64],
     period: f64,
@@ -626,10 +720,14 @@ pub(super) fn path_time_curvature(
     samples: &OrbitSamples,
     curvatures: &[Vec<Vec<f64>>; 2],
     free: bool,
-) -> Result<f64, SiError> {
-    let rigid = free.then(|| mesh.rigid_basis(z, masses)).transpose()?;
+    hop_held: bool,
+) -> Result<TimeCurvature, SiError> {
     let hessian = assemble_hessian(masses, period, mesh, z, samples, curvatures);
-    total_time_curvature(&hessian, rigid.as_ref())
+    if hop_held {
+        return TimeCurvature::with_hop_held(&hessian, mesh.layout.dim);
+    }
+    let rigid = free.then(|| mesh.rigid_basis(z, masses)).transpose()?;
+    Ok(total_time_curvature(&hessian, rigid.as_ref())?.into())
 }
 
 /// Full-period action of a two-panel Lobatto path.

@@ -24,6 +24,8 @@
 //! part of `beta hbar`, stands for the instanton. Its action misses the maximum by at most
 //! `2 S'' (w beta hbar)^2`, while the rounding error of the prefactor grows as `1 / w`. The
 //! distance is therefore not `min_split` but the one where the action misses by [`REST`].
+//! The search can come from a path up to half as far again from the stop. That one is kept
+//! when the closer one does not relax, and its action misses by at most 1.6 times as much.
 //!
 //! In the inverted regime a stiff mode grows as `exp(omega |T|)` with the negative
 //! duration `T` and a start that is too long is lost in its rounding error. The search
@@ -276,8 +278,15 @@ pub(super) fn search_split<A: DiscreteAction>(
         let step = -slope / relaxed.curvature;
         if let Some(rest) = stops.rest(x, x + step, relaxed.curvature) {
             z[last] = rest * period;
-            let relaxed = relaxed_slope(action, z, options, &mut iterations)??;
-            let resolution = 2.0 * shorter(rest) * relaxed.curvature.abs();
+            let (at, relaxed) = match relaxed_slope(action, z, options, &mut iterations)? {
+                Ok(there) => (rest, there),
+                Err(_) if shorter(x) > shorter(rest) => {
+                    z.copy_from_slice(&kept.1);
+                    (x, relaxed)
+                }
+                Err(refusal) => return Err(refusal),
+            };
+            let resolution = 2.0 * shorter(at) * relaxed.curvature.abs();
             return Ok(SplitSearch {
                 at_stop: Some(relaxed.tolerance.max(resolution)),
                 iterations,

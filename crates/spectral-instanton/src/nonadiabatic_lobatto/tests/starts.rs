@@ -270,3 +270,15 @@ fn a_split_without_a_path_sends_the_search_back_and_never_onto_a_stop() {
     assert!(!found);
     assert!(splits.iter().all(|x| *x < 1.0 + 1.3e-4), "{splits:?}");
 }
+
+#[test]
+fn a_path_beside_a_stop_is_kept_when_the_closer_one_fails() {
+    // The maximum is too close to the stop. The path that stands for it would be at 1e-4,
+    // closer than the one that the search starts from.
+    for side in [1.0, -1.0] {
+        let at = |distance: f64| if side > 0.0 { distance } else { 1.0 - distance };
+        let (splits, found) = tried(at(1.3e-4), at(0.5e-4), |x| x.min(1.0 - x) < 1.2e-4);
+        assert!(found, "{splits:?}");
+        assert!(splits.iter().any(|x| x.min(1.0 - x) < 1.1e-4), "{splits:?}");
+    }
+}

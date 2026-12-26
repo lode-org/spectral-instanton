@@ -321,9 +321,9 @@ fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
         ("negative-temperature", "[300.0]", "[-300.0]"),
         ("schema", "schema_version = 1", "schema_version = 2"),
         (
-            "both-scales",
+            "momenta-of-a-bath",
             "temperatures = [300.0]",
-            "temperatures = [300.0]\nenergies_kcal_mol = [5.0]",
+            "energies_kcal_mol = [5.0]\nangular_momenta = [1]",
         ),
         ("no-scale", "temperatures = [300.0]", ""),
         (
@@ -637,6 +637,49 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
 }
 
 #[test]
+fn energies_and_temperatures_together_give_rows_and_averages() {
+    let change = [(
+        "temperatures = [600.0]",
+        "temperatures = [600.0]\nenergies_kcal_mol = [8.0]\nangular_momenta = [0, 10]",
+    )];
+    let config = molecule("both-scales", &change);
+    let both = report(&golden_rule(&config, &[]));
+    let rows = both["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["angular_momentum"], 10);
+    assert!(number(&rows[1], "rate_per_s") < number(&rows[0], "rate_per_s"));
+    let alone = report(&golden_rule(&molecule("one-scale", &[]), &[]));
+    assert!(alone.get("averages").is_none());
+    assert_close(
+        "average",
+        number(&both["averages"][0], "rate_per_s"),
+        number(&alone["results"][0], "rate_per_s"),
+        1e-12,
+    );
+    let output = golden_rule(&config, &["--format", "csv"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("two tables"));
+}
+
+/// A rotating body takes a part of the energy, and at the crossing point it has about as many
+/// states as at the minimum.
+#[test]
+fn a_fixed_energy_can_contain_the_rotation() {
+    let energy = ("temperatures = [600.0]", "energies_kcal_mol = [8.0]");
+    let turning = (
+        "coupling_cm1 = 10.0",
+        "coupling_cm1 = 10.0\nrotation = true",
+    );
+    let still = report(&golden_rule(&molecule("still", &[energy]), &[]));
+    let turning = report(&golden_rule(&molecule("turning", &[energy, turning]), &[]));
+    let [still, turning] = [&still, &turning].map(|report| &report["results"][0]);
+    assert!(number(turning, "rate_per_s") < number(still, "rate_per_s"));
+    let states = "reactant_states_per_kcal_mol";
+    assert!(number(turning, states) > 100.0 * number(still, states));
+    assert!(turning.get("angular_momentum").is_none());
+}
+
+#[test]
 fn the_height_of_the_crossing_can_come_from_another_method() {
     let height = "kind = \"quadratic\"\ncrossing_height_kcal_mol = 9.0";
     let config = molecule("height", &[("kind = \"quadratic\"", height)]);
@@ -681,4 +724,135 @@ fn the_methoxy_examples_differ_in_their_masses_only() {
     ];
     assert_ne!(light, mixed);
     assert_eq!(light.replace(LIGHT, MIXED), mixed);
+}
+
+const CROSSING: &str = include_str!("../examples/config/golden-rule-crossing-point.toml");
+
+fn crossing(name: &str, changes: &[(&str, &str)]) -> PathBuf {
+    changed(CROSSING, &format!("crossing-{name}"), changes)
+}
+
+/// The third example of NAST 2.0, doi:10.1021/acsomega.6c07270, prints 5.21e6 with weak coupling
+/// and 1.06e1 with Landau-Zener at 295 K. It takes the value of Landau and Zener at the end of a
+/// step of 1 cm^-1, where it falls steeply.
+#[test]
+fn the_shipped_crossing_point_has_the_published_average() {
+    let output = golden_rule(&crossing("published", &[]), &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    let level = number(&report["crossing_point"], "lowest_level_kcal_mol");
+    assert_close("level", level, 4498.0 / 349.7551, 1e-3);
+    let average = &report["averages"][0];
+    let weak = number(average, "weak_coupling_rate_per_s");
+    assert_close("weak coupling", weak, 5.21e6, 0.01);
+    let landau_zener = number(average, "landau_zener_rate_per_s");
+    assert_close("Landau-Zener", landau_zener, 10.6, 0.1);
+    assert_eq!(average["instanton_refusal"]["kind"], "below-lowest-level");
+    assert!(average["refusal"].is_null());
+
+    // NAST at 2 and 4 kcal/mol, where the reactant has no combination of two vibrations.
+    let rows = report["results"].as_array().unwrap();
+    for (row, published) in rows.iter().zip([1.32e7, 1.98e7]) {
+        assert_close(
+            "k(E)",
+            number(row, "weak_coupling_rate_per_s"),
+            published,
+            0.01,
+        );
+        assert_eq!(number(row, "landau_zener_rate_per_s"), 0.0);
+    }
+    let hot = rows.last().unwrap();
+    assert_eq!(hot["instanton_status"], "ok");
+    let rate = number(hot, "weak_coupling_rate_per_s");
+    assert_close("instanton", number(hot, "instanton_rate_per_s"), rate, 0.05);
+}
+
+#[test]
+fn symmetry_numbers_multiply_every_rate_of_a_crossing_point() {
+    let one_energy = (
+        "[2.0, 4.0, 6.0, 10.0, 14.0, 20.0, 40.0]",
+        "[20.0]\nangular_momenta = [0, 20]",
+    );
+    let symmetry = (
+        "coupling_cm1 = 45.7",
+        "coupling_cm1 = 45.7\nreactant_symmetry_number = 6\ncrossing_symmetry_number = 4\ncrossing_optical_isomers = 2",
+    );
+    let single = report(&golden_rule(&crossing("single", &[one_energy]), &[]));
+    let three = report(&golden_rule(
+        &crossing("three", &[one_energy, symmetry]),
+        &[],
+    ));
+    assert_eq!(number(&three["crossing_point"], "path_degeneracy"), 3.0);
+    let row = |report: &Value, index: usize| report["results"][index].clone();
+    for key in [
+        "weak_coupling_rate_per_s",
+        "landau_zener_rate_per_s",
+        "instanton_rate_per_s",
+    ] {
+        for index in [0, 1] {
+            let [one, all] = [&single, &three].map(|report| number(&row(report, index), key));
+            assert_close(key, all, 3.0 * one, 1e-12);
+        }
+        assert!(number(&row(&single, 1), key) < number(&row(&single, 0), key));
+    }
+    assert_eq!(row(&single, 1)["angular_momentum"], 20);
+    let [one, all] =
+        [&single, &three].map(|report| number(&report["averages"][0], "weak_coupling_rate_per_s"));
+    assert_close("average", all, 3.0 * one, 1e-12);
+}
+
+#[test]
+fn a_crossing_point_has_one_table_in_csv() {
+    for (name, removed, column) in [
+        (
+            "csv-energies",
+            "temperatures = [295.0]\n",
+            "landau_zener_rate_per_s",
+        ),
+        (
+            "csv-temperatures",
+            "energies_kcal_mol = [2.0, 4.0, 6.0, 10.0, 14.0, 20.0, 40.0]\n",
+            "temperature_k",
+        ),
+    ] {
+        let config = crossing(name, &[(removed, "")]);
+        let output = golden_rule(&config, &["--format", "csv"]);
+        assert_eq!(output.status.code(), Some(0), "{name}");
+        let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+        let header = reader.headers().unwrap().clone();
+        assert!(header.iter().any(|item| item == column), "{name}");
+        assert_eq!(&header[header.len() - 1], "git_sha");
+        assert!(reader.records().all(|record| record.is_ok()));
+    }
+}
+
+#[test]
+fn a_crossing_point_that_cannot_be_used_exits_two() {
+    for (name, old, new) in [
+        ("no-mass", "= 1.3188641", "= 0.0"),
+        ("no-slope", "= 0.08190326591", "= -0.08"),
+        ("many-vibrations", "2855.30, ", ""),
+        ("no-vibration", "670.56", "0.0"),
+        (
+            "one-body",
+            "reactant_moments_amu_bohr2 = [12.15054, 59.52699, 59.53090]\n",
+            "",
+        ),
+        ("linear", "[12.08498,", "[0.0,"),
+        (
+            "no-symmetry",
+            "coupling_cm1 = 45.7",
+            "coupling_cm1 = 45.7\ncrossing_symmetry_number = 0",
+        ),
+        (
+            "no-momentum",
+            "temperatures =",
+            "angular_momenta = []\ntemperatures =",
+        ),
+    ] {
+        let output = golden_rule(&crossing(name, &[(old, new)]), &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(!output.stderr.is_empty(), "{name}");
+    }
 }

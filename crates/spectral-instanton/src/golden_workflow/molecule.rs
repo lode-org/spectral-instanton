@@ -68,6 +68,8 @@ const SAME_POINT: f64 = 1e-6;
 /// does not lead to.
 const COOLING: f64 = 1.25;
 const COOLING_STEPS: i32 = 6;
+/// Largest difference of the Hessians of one state from two sources, by the largest entry.
+const SAME_CURVATURE: f64 = 1e-3;
 /// Largest energy of the reactant geometry above the harmonic minimum of a quadratic surface.
 const LARGEST_DEPTH: f64 = 1.0 * KCAL_MOL;
 /// Largest difference of the two energies at a crossing point over `k_B T` in a classical rate.
@@ -436,6 +438,23 @@ impl State {
         })
     }
 
+    /// Whether the two surfaces differ by a constant only, to second order.
+    ///
+    /// A path between them has no time of its own and no width in it, so a rate of it is
+    /// rounding error.
+    fn is_parallel_to(&self, other: &Self) -> bool {
+        let apart = |a: &[f64], b: &[f64]| -> f64 {
+            let gaps = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+            gaps.fold(0.0, f64::max)
+        };
+        let largest = self
+            .hessian
+            .iter()
+            .fold(0.0_f64, |most, h| most.max(h.abs()));
+        apart(&self.gradient, &other.gradient) <= GRADIENT_ERROR
+            && apart(&self.hessian, &other.hessian) <= SAME_CURVATURE * largest
+    }
+
     fn of_point(point: SurfacePoint) -> Self {
         Self {
             energy: point.energy_hartree,
@@ -785,6 +804,12 @@ impl Molecule {
         }
         if masses_amu.len() != elements.len() {
             return Err(mass_count());
+        }
+        if crossed[0].is_parallel_to(&crossed[1]) {
+            return Err(SiError::value(
+                "the reactant and the product have the same gradient and the same Hessian at the \
+                 crossing point, so they are one state or do not cross",
+            ));
         }
         for state in &mut crossed {
             state.energy -= reactant.energy;

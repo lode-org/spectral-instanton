@@ -205,6 +205,14 @@ mod tests {
                 12.0,
             ))
         }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.product(x, v).map(Some)
+        }
     }
 
     #[test]
@@ -229,12 +237,16 @@ mod tests {
         let product = pes.directional(&point, &direction).expect("native product");
         assert_eq!(product.value, [2.0, -6.0, 12.0]);
         assert_eq!(product.roundoff(), 36.0 * f64::EPSILON);
+        let independent = pes.independent_product(&point, &direction).unwrap();
+        assert_eq!(independent, Some(vec![2.0, -6.0, 12.0]));
 
         pes.set_phase(Phase::Orbit);
         assert_eq!(
             pes.directional(&point, &direction).unwrap().value,
             direction
         );
+        let independent = pes.independent_product(&point, &direction).unwrap();
+        assert_eq!(independent, None);
     }
 
     #[test]

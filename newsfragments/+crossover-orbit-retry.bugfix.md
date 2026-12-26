@@ -1,0 +1,1 @@
+`rate` with `orbit = "direct"` no longer runs without an end at and above the crossover temperature on a surface whose curvature has a corner, such as BKMP2 for H + H2. An orbit whose determinant stalls was solved a second time to a tighter tolerance, which cannot help and needs an ever larger basis there. It is now left out at once, with its reason.

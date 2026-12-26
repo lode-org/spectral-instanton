@@ -4362,6 +4362,108 @@ mod tests {
         }
     }
 
+    /// The orbits at 70 and 90 K are accepted after the check of the shift has
+    /// measured their distance again, at 70 K after another step as well. At
+    /// 84 K the numerical libraries decide whether it needs new Hessians.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn stale_hessians_do_not_end_the_interpolated_search() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, energy) = physical_cbe();
+        let system = crate::ColdSystem {
+            masses: &masses(),
+            x_ts: &saddle,
+            e_ts: energy,
+            molecule: true,
+            periodic: false,
+        };
+        for (kelvin, direct) in [
+            (70.0, 54.749076857),
+            (84.0, 39.782767531),
+            (90.0, 35.010175889),
+        ] {
+            let beta = 1.0 / (KB_DEFAULT * spectral::pre_codata_kelvin(kelvin));
+            let options = crate::ColdOptions {
+                curvature: crate::ColdCurvature::Interpolated,
+                ..crate::ColdOptions::default()
+            };
+            let rate = crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options)
+                .expect("cold rate");
+            let miss = (rate.log_kappa - direct).abs();
+            assert!(miss <= rate.bar, "{kelvin} K: {miss:.3e}");
+            assert!(rate.carried_fallback.is_none(), "{kelvin} K");
+        }
+    }
+
+    /// H + CH4 as an engine that makes whole Hessians.
+    struct WholeCbe {
+        surface: CbePes,
+        hessians: u64,
+    }
+
+    impl Pes for WholeCbe {
+        fn spatial_dimension(&self) -> Option<usize> {
+            self.surface.spatial_dimension()
+        }
+
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            self.surface.evaluate(xs, n_geom, n_dof, deriv)
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            self.surface.directional(x, v)
+        }
+
+        fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+            self.hessians += 1;
+            crate::dense_hessian(&mut self.surface, x).map(Some)
+        }
+    }
+
+    /// The Hessians of the last step are stale here, and those at the accepted
+    /// orbit are not.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn whole_hessians_keep_the_orbit_of_the_interpolated_search() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (surface, saddle, energy) = physical_cbe();
+        let system = crate::ColdSystem {
+            masses: &masses(),
+            x_ts: &saddle,
+            e_ts: energy,
+            molecule: true,
+            periodic: false,
+        };
+        let mut surface = WholeCbe {
+            surface,
+            hessians: 0,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 100.0);
+        let mut run = |curvature| {
+            surface.hessians = 0;
+            let options = crate::ColdOptions {
+                curvature,
+                ..crate::ColdOptions::default()
+            };
+            let rate = crate::cold_ln_kappa_with_options(&mut surface, &system, beta, options)
+                .expect("cold rate");
+            (rate, surface.hessians)
+        };
+        let (direct, all) = run(crate::ColdCurvature::Surface);
+        let (found, few) = run(crate::ColdCurvature::Interpolated);
+        let miss = (found.log_kappa - direct.log_kappa).abs();
+        assert!(miss <= found.bar, "{miss:.3e}");
+        assert!(found.carried_fallback.is_none());
+        assert!(found.orbit_hvps > 0);
+        assert!(4 * few < all, "{few} beside {all}");
+    }
+
     /// Call profile of the uniform route on H + CH4 under each cost switch.
     /// Run with `--ignored --nocapture`; it asserts nothing.
     #[test]

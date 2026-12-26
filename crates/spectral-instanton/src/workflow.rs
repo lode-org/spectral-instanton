@@ -3894,8 +3894,6 @@ fn atomic_units(energy: f64, forces: Vec<f64>) -> (f64, Vec<f64>) {
     (energy * EV_TO_HARTREE, gradient)
 }
 
-/// Error of second order removed from two central differences, the second of
-/// twice the step.
 fn length(values: &[f64]) -> f64 {
     values.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
@@ -3923,6 +3921,8 @@ fn energies_fit(differences: &[(Vec<f64>, f64)]) -> bool {
         .any(|(_, jump)| *jump > LARGEST_ENERGY_JUMP)
 }
 
+/// Error of second order removed from two central differences, the second of
+/// twice the step.
 fn fourth_order(narrow: &[f64], wide: &[f64]) -> Vec<f64> {
     narrow
         .iter()
@@ -5333,7 +5333,7 @@ mod tests {
     #[test]
     fn half_a_step_shows_the_error_of_a_product() {
         let x = [0.7, -0.4, 1.1];
-        let v = [0.0, 0.0, 1.0];
+        let v = [0.0, 0.0, 2.0];
         let exact = quartic::product(x.map(|value| value / ANGSTROM_TO_BOHR), v)[2] * EV_TO_HARTREE
             / ANGSTROM_TO_BOHR.powi(2);
         let mut engine = quartic::surface(false);

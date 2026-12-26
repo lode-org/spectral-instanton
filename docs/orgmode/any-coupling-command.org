@@ -37,16 +37,16 @@ The exact rates of this bath are those of J. E. Lawrence, T. Fletcher, L. P. Lin
 | Coupling over $k_B T$ | Golden rule | Lower surface | Joined rate      | Exact |
 |-----------------------+-------------+---------------+------------------+-------|
 |                   0.1 |       -8.00 |         -4.69 | -8.00 $\pm$ 0.01 | -8.00 |
-|                     1 |       -6.00 |         -4.67 | -5.99 $\pm$ 0.10 | -5.98 |
-|                  2.51 |       -5.20 |         -4.49 | -5.11 $\pm$ 0.20 | -5.10 |
-|                  3.16 |       -5.00 |         -4.37 | -4.85 $\pm$ 0.24 | -4.84 |
+|                     1 |       -6.00 |         -4.67 | -5.99 $\pm$ 0.16 | -5.98 |
+|                  2.51 |       -5.20 |         -4.49 | -5.11 $\pm$ 0.22 | -5.10 |
+|                  3.16 |       -5.00 |         -4.37 | -4.85 $\pm$ 0.25 | -4.84 |
 
 ** The formula
 The rate is that of the same paper:
 \[
 k(\Delta) = \frac{k_\mathrm{GR}(\Delta)\, k_\mathrm{BO}(\Delta)}{k_\mathrm{GR}(\Delta) + k_\mathrm{BO}(0)} .
 \]
-$k_\mathrm{GR}$ is the golden-rule rate, which grows with $\Delta^2$. For the bath it is the exact one, and for other states the instanton. $k_\mathrm{BO}$ is the rate on the lower adiabatic surface
+$k_\mathrm{GR}$ is the golden-rule rate, which grows with $\Delta^2$. For the bath it is the exact one. [[*Golden rule of states from a file][For other states]] it is exact when they are quadratic, and else the instanton. $k_\mathrm{BO}$ is the rate on the lower adiabatic surface
 \[
 U = \frac{V_0 + V_1}{2} - \sqrt{\frac{(V_0 - V_1)^2}{4} + \Delta^2} .
 \]
@@ -56,6 +56,27 @@ The paper takes $k_\mathrm{BO}$ from ring-polymer dynamics. Here it is an instan
 - $k_\mathrm{BO}(0)$ belongs to a barrier with a cusp. Its orbit is that of the golden rule, and $k_\mathrm{BO}(0) = k_\mathrm{GR}(\Delta)\, \hbar |\dot G| / 2 \pi \Delta^2$ with the gap $G = V_1 - V_0$ along the path at the hop.
 - When this orbit is close to the top of the cusp, a strong friction makes that rate up to three times too large. It is then mixed with the classical rate through the best plane that divides reactant and product. The weight of the classical rate is $e^{-2 g}$, where $g$ is how much the action of the orbit is below that of the path at rest on the cusp, in units of $\hbar$. The factor 2 was chosen to fit published rates of ring-polymer dynamics at $k_\mathrm{BO}(0)$ and has no derivation.
 - The classical rate also limits how much a coupling can speed up the reaction.
+
+** Golden rule of states from a file
+The instanton takes the integral of the correlation function over the time for a Gaussian. In a narrow and cold well this leaves out 0.03 to 0.5 in $\log_{10} k$. For two quadratic states with a constant coupling the function is known in closed form, and =golden_rule_method= is =time-integral=: the integral up to half a period of the slowest vibration, faded out over the second half of this time where the function has not decayed. This is the integral that the [[file:golden-rule-command.org][golden-rule command]] compares the instanton of a molecule with.
+
+=correlation_return= is the part of the function that comes back in one of the next twelve periods. The vibrations of a file are not damped, so some of it always does:
+
+- *Up to 5 %* the integral is the golden rule, and the error is 2 % and twice the return.
+- *Above 5 %* no exact number exists. =warning= says so, and the rate depends on where the integral ends. The error is 10 % and the whole distance to the instanton. One to three vibrations did so in each of 340 random wells.
+
+For states with higher powers the rate stays the instanton. Its error is 10 % and twice what the instanton leaves out for the quadratic surfaces at the hop. These surfaces have the size of that part, but not its value.
+
+Two sets of wells drawn after the program was finished are the test. They have half distances of 1.5 to 4 widths, a $\beta \hbar \omega$ of 2 to 10, different frequencies on both sides and coupled vibrations:
+
+| Quadratic wells | Rates | Instanton outside its bar | Now outside | Half of the bars below |
+|-----------------+-------+---------------------------+-------------+------------------------|
+| 4 to 10 vibrations, up to 5 % comes back | 118 | 9 | 0 | 0.024 |
+| 1 to 3 vibrations, more comes back | 162 | 35 | 0 | 0.046 |
+
+The bar of the instanton was 0.04, and its largest distance was 0.17 in the first set and 0.26 in the second. The integral of the second set depends on its end: with a sharp end at half a period, 7 of the 162 rates are outside.
+
+In 56 wells with powers up to the fourth in one coordinate, the exact levels give the function. Where it falls below a tenth within half a period, 1 of 43 rates is outside its error bar. *Where it does not, 3 of 13 are outside, by up to 0.54 with a bar of 0.14.* Such rows have the warning, and their rate is no more than a guide.
 
 ** Fast modes
 The lower adiabatic surface holds for modes that are slower than the electron. A faster one follows each state for itself, and only makes the coupling smaller by the overlap of its two wells. A Debye bath, or one with a strong friction, has a tail of such modes. With them in the surface the rate is too large: for a Debye bath with a reorganization energy of 40 $k_B T$ and a frequency of 1 $k_B T / \hbar$ it was 3.6 times too large at a coupling of 3.16 $k_B T$, and it grew with the number of modes.
@@ -77,12 +98,12 @@ Both rates of the lower surface are multiplied by the ratio of the golden rules 
 =log10_error= is an estimate of the whole error, and no bound. =errors= has its parts, which add up in squares:
 
 - =formula=: 30 % where the lower surface matters.
-- =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates.
+- =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates. That of the limit counts with =adiabatic_weight= when the rate on the lower surface is =from-limit=. A rate from its own orbit has the larger one of this weight and what is left to one: the two orbits have some of their errors in common, and it is not known how much.
 - =reactant=: the anharmonicity of the reactant.
 - =growth=: the formula lets the golden rule grow with the coupling as much as the lower surface. This is the change of the rate when it does not.
 - =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the second set did not change it.
 
-The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.18, which is a factor of 1.5, and the largest one is 0.29. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
+The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.182, which is a factor of 1.5, and the largest one is 0.29. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
 
 | $\beta \epsilon$ | $\beta \hbar \Omega$ | $\gamma / \Omega$ | Error bars   | Largest distance |
 |------------------+-----------------------+-------------------+--------------+------------------|
@@ -99,12 +120,12 @@ A double well in one coordinate showed that the action of the golden-rule orbit 
 
 | Coupling over $\hbar \omega$ | Joined rate        | Exact  |
 |------------------------------+--------------------+--------|
-|                    $10^{-4}$ | -19.65 $\pm$ 0.04  | -19.63 |
-|                         0.25 | -12.84 $\pm$ 0.05  | -12.83 |
-|                          0.5 | -12.21 $\pm$ 0.09  | -12.20 |
-|                            1 | -11.50 $\pm$ 0.21  | -11.51 |
-|                            3 | -9.62 $\pm$ 0.23   | -9.62  |
-|                            5 | -7.54 $\pm$ 0.18   | -7.53  |
+|                    $10^{-4}$ | -19.63 $\pm$ 0.05  | -19.63 |
+|                         0.25 | -12.82 $\pm$ 0.14  | -12.83 |
+|                          0.5 | -12.19 $\pm$ 0.09  | -12.20 |
+|                            1 | -11.48 $\pm$ 0.23  | -11.51 |
+|                            3 | -9.62 $\pm$ 0.22   | -9.62  |
+|                            5 | -7.54 $\pm$ 0.17   | -7.53  |
 
 ** Test with other baths
 Two more sets of baths have exact rates from the hierarchical equations of motion. They change by less than 0.01 in $\log_{10}$ with a deeper hierarchy. All couplings are between 0.1 and 5.6 $k_B T$.
@@ -115,11 +136,11 @@ The second set is the test of the result. It has 13 baths at five couplings each
 
 | Baths | Density | Rates | Error bars | Largest distance | Factor |
 |-------+---------+-------+------------+------------------+--------|
-| S1 to S5 | Debye | 19 | 0.02 to 0.41 | 0.28 | 1.9 |
+| S1 to S5 | Debye | 19 | 0.02 to 0.43 | 0.28 | 1.9 |
 | T1 to T5 | damped oscillator, friction 3 to 7 times the frequency | 21 | 0.03 to 0.33 | 0.23 | 1.7 |
-| U1 to U3 | damped oscillator, friction 0.7 to 0.8 times the frequency | 15 | 0.02 to 0.25 | 0.08 | 1.2 |
+| U1 to U3 | damped oscillator, friction 0.7 to 0.8 times the frequency | 15 | 0.02 to 0.26 | 0.08 | 1.2 |
 
-Half of these bars are below 0.19, and the largest distance is 0.87 of its bar.
+Half of these bars are below 0.20, and the largest distance is 0.87 of its bar.
 
 *The rate is mostly too large.* This is so for 50 of the 55 rates, by up to 1.9 times. In the first set it is up to 2.1 times. The five rates that are too small are off by 1.2 times at most. The error bar is the same on both sides, so above the rate it is wider than it has to be.
 
@@ -142,6 +163,31 @@ These are the baths, in units of $k_B T$ and $\hbar$. The couplings are $10^{-0.
 | U1   |                  33.6 |           6.4 |      3.61 |      2.7 |
 | U2   |                  35.7 |           1.8 |       4.3 |      2.9 |
 | U3   |                    35 |           5.9 |      4.96 |      3.8 |
+
+** The mean-field rate
+The report also has the rate of a second theory, the mean-field ring-polymer instanton of Zarotiadis and Richardson, "Nonadiabatic ImF instanton rate theory", [[https://arxiv.org/abs/2506.20852][arXiv:2506.20852]]. It has one formula for all couplings and joins nothing. The electronic states are traced out over the $N$ beads of a ring, and the paths that never hop are left out:
+\[
+e^{-S_\mathrm{el}} = \mathrm{tr} \prod_{i=1}^{N} e^{-\beta_N V(x_i)} - \sum_{n=0,1} \prod_{i=1}^{N} e^{-\beta_N V_n(x_i)} , \qquad \beta_N = \frac{\beta}{N} , \qquad k = \frac{2}{\beta \hbar} \frac{\mathrm{Im}\, Z}{Z_R} .
+\]
+$V(x)$ is the matrix of both states with their coupling, and $\mathrm{Im}\, Z$ is that of the saddle point of the ring. There are two values, which differ in the reactant alone:
+
+- =log10_mean_field= is the published form. $Z_R$ is that of the reactant without the coupling.
+- =log10_mean_field_coupled_reactant= has $Z_R$ of the reactant on the lower adiabatic surface, whose minimum is deeper. This is not in the paper.
+
+For the bath above the paper has the rates of the published form:
+
+| Coupling over $k_B T$ | Published form | Same in the paper | Coupled reactant | Joined rate | Exact |
+|-----------------------+----------------+-------------------+------------------+-------------+-------|
+|                   0.1 |          -8.06 |             -8.05 |            -8.06 |       -8.00 | -8.00 |
+|                     1 |          -6.03 |             -6.02 |            -6.03 |       -5.99 | -5.98 |
+|                  2.51 |          -5.06 |             -5.06 |            -5.11 |       -5.11 | -5.10 |
+|                  3.16 |          -4.75 |             -4.74 |            -4.82 |       -4.85 | -4.84 |
+
+The reactant matters more for a strong coupling and close wells. For the double well above the value with the coupled reactant is within 0.05 of the exact one at every coupling below the crossover, for $\beta \hbar \omega$ of 3 and 6. The published form is up to three decades too large there: it is -3.35 at a coupling of 6, where the exact value is -6.39.
+
+The theory has a rate only below its own crossover temperature, where the ring is not a point. =mean_field_crossover_ratio= is above one there. Above it the two values are null and =mean_field_refusal= has the reason, while the joined rate stays. The bath above is past it at a coupling of 5.
+
+=mean_field_error= is the error by the number of beads alone. It says nothing about the theory, and this rate has no estimate of its whole error. The number of beads is doubled until $\ln k$ changes by at most 0.03, and the rest is extrapolated.
 
 ** Refused rows
 A row has no rate when one of the limits is missing or the error is too large. =refusal_reason= has the reason with its numbers, and what gives a rate instead:
@@ -166,17 +212,24 @@ The exit status and the first fields are those of the other models below, and =s
 | =coupling_cm1=, =coupling_over_kt=           | The coupling where the golden-rule path changes the state.                                     |
 | =rate_per_s=                                 | Joined rate in s⁻¹.                                                                            |
 | =log10_reduced_rate=, =log10_error=          | $\log_{10}(k \beta \hbar)$ and its estimated error.                                            |
-| =log10_golden_rule=, =golden_rule_method=    | The same for $k_\mathrm{GR}$, which is =exact= or from the =instanton=.                        |
+| =log10_golden_rule=, =golden_rule_method=    | The same for $k_\mathrm{GR}$, which is =exact=, from the =time-integral= or from the =instanton=. |
+| =correlation_return=                         | The part of the correlation function of the harmonic surfaces that comes back, for states from a file. |
 | =log10_lower_surface=                        | The same for $k_\mathrm{BO}(\Delta)$.                                                          |
 | =lower_surface_method=                       | =uniform-instanton=, =instanton= for the orbit alone, =barrier-top= for the integral over the unstable mode, or =from-limit= for $k_\mathrm{BO}(0)$ and its change with the coupling. |
 | =log10_lower_surface_limit=                  | The same for $k_\mathrm{BO}(0)$.                                                               |
 | =adiabatic_weight=                           | $k_\mathrm{GR} / (k_\mathrm{GR} + k_\mathrm{BO}(0))$, zero for the golden rule and one for the adiabatic limit. |
+| =log10_mean_field=                           | $\log_{10}(k \beta \hbar)$ of the mean-field theory in its published form, with the reactant without the coupling. |
+| =log10_mean_field_coupled_reactant=          | The same with the reactant on the lower adiabatic surface. Null when that surface has no such minimum. |
+| =mean_field_error=                           | Error of both by the number of beads, without that of the theory.                              |
+| =mean_field_crossover_ratio=                 | Crossover temperature of the mean-field theory over the temperature.                           |
+| =mean_field_refusal=                         | Null or the reason of a missing mean-field rate. It does not refuse the row.                   |
 | =errors=                                     | Parts of =log10_error=: =formula=, =golden_rule=, =lower_surface=, =lower_surface_limit=, =reactant=, =growth= and =fast_modes=. |
 | =barrier_kcal_mol=                           | Barrier on the lower adiabatic surface.                                                        |
 | =crossover_ratio=                            | Crossover temperature of this barrier over the temperature.                                    |
 | =fast_modes_from_cm1=                        | The line $\omega_c$ between slow and fast modes.                                               |
 | =fast_mode_share=                            | Share of the reorganization energy that is fast.                                               |
 | =fast_mode_factor=                           | $\Delta' / \Delta$.                                                                            |
+| =warning=                                    | Null, or why the golden rule is less certain than =status= says.                               |
 | =refusal=, =wall_seconds=                    | Null or the reason of a missing rate, and the wall time.                                       |
 
 CSV has one line for each row, after =system=, =command=, =model= and =modes=. The parts of the error are the columns that begin with =error_=. A row takes a few seconds, and up to two minutes with a very strong friction. The three lines between fast and slow modes run in parallel, on =RAYON_NUM_THREADS= threads.

@@ -12,9 +12,12 @@
 
 pub mod any_coupling;
 mod bound_to_free;
+mod correlation;
 mod crossing_point;
 mod diabatic;
 mod fixed_energy;
+mod harmonic_orders;
+mod input_range;
 mod molecule;
 
 use std::fs;
@@ -43,6 +46,7 @@ use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
 use diabatic::Diabatic;
 pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
 pub use fixed_energy::EnergyRecord;
+use fixed_energy::FixedEnergy;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
 use molecule::Molecule;
 
@@ -234,6 +238,17 @@ trait ThermalPaths {
     fn log_internal_flux(&self, path: &LobattoGoldenRate, _beta: f64) -> f64 {
         path.log_rate_times_zr
     }
+
+    /// Logarithm of the integral over the time of the hop, divided by its leading order that a
+    /// path has. `None` where it is not known.
+    fn log_time_factor(
+        &self,
+        _path: &LobattoGoldenRate,
+        _beta: f64,
+        _coupling: f64,
+    ) -> Option<f64> {
+        None
+    }
 }
 
 impl ThermalPaths for SpinBoson {
@@ -245,6 +260,11 @@ impl ThermalPaths for SpinBoson {
     ) -> Result<LobattoGoldenRate, SiError> {
         let mut pair = self.pair(beta, coupling)?;
         lobatto_golden_rule_rate(&mut pair, &self.crossing_seed(beta), options)
+    }
+
+    fn log_time_factor(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Option<f64> {
+        let exact = FixedEnergy::exact_thermal_flux(self, beta, coupling)?;
+        Some(exact - self.log_internal_flux(path, beta))
     }
 }
 
@@ -264,6 +284,11 @@ impl ThermalPaths for Lines {
     ) -> Result<LobattoGoldenRate, SiError> {
         let mut pair = self.lines.pair(beta, coupling)?;
         lobatto_golden_rule_rate(&mut pair, &self.lines.crossing_seed(beta), options)
+    }
+
+    /// The path of two lines has the whole integral.
+    fn log_time_factor(&self, _: &LobattoGoldenRate, _: f64, _: f64) -> Option<f64> {
+        Some(0.0)
     }
 }
 
@@ -404,13 +429,7 @@ impl ModelConfig {
                 (Model::CrossedLines(Lines { lines, attempt }), coupling_cm1)
             }
         };
-        let coupling = coupling_cm1 * INVERSE_CM;
-        if !coupling.is_finite() || coupling == 0.0 {
-            return Err(SiError::value(
-                "model.coupling_cm1 has to be finite and not zero",
-            ));
-        }
-        Ok((model, coupling))
+        Ok((model, coupling_cm1 * INVERSE_CM))
     }
 }
 
@@ -433,6 +452,7 @@ impl GoldenConfig {
             )));
         }
         config.scales()?;
+        input_range::require(&config)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
             // The files are read once, for the report.
@@ -585,7 +605,8 @@ pub struct GoldenRecord {
     /// `ok`, `approximate` for a rate that depends on where the time integral ends, or
     /// `refused`.
     pub status: &'static str,
-    /// [`SpinBoson::correlation_return`].
+    /// [`SpinBoson::correlation_return`]. For a molecule it is that of the quadratic surfaces of
+    /// its crossing point.
     pub correlation_return: Option<f64>,
     pub ratio_to_classical: Option<f64>,
     pub exact_ratio_to_classical: Option<f64>,
@@ -605,8 +626,8 @@ pub struct GoldenRecord {
     pub newton_steps: Option<usize>,
     pub gradients: Option<usize>,
     pub hessians: Option<usize>,
-    /// That the instanton is far from the exact rate, and by which factor. Without an exact
-    /// rate there is no such check.
+    /// Why the rate is less certain than its status says, from [`joined`]: that it is far from
+    /// the exact rate and by which factor, or what the harmonic surfaces of a molecule show.
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
@@ -713,6 +734,12 @@ fn instanton(
         |elements| path_on(model, beta, coupling, elements, options.clone()),
         |rate| rate.error.total().unwrap_or(f64::INFINITY),
     )
+}
+
+/// The warning of a row with all its reasons.
+fn joined(reasons: impl IntoIterator<Item = String>) -> Option<String> {
+    let reasons: Vec<String> = reasons.into_iter().collect();
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 /// The warning of `rate` when it is more than a factor of [`FAR_FROM_EXACT`] from the exact
@@ -843,7 +870,9 @@ fn energy_rows(
 
 pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     let scales = config.scales()?;
+    input_range::require(config)?;
     let (model, coupling) = config.model.build()?;
+    input_range::require_warm(scales.temperatures.unwrap_or_default(), &model)?;
     let at_energies = scales
         .energies
         .map(|energies| energy_rows(&model, config.at_energies(energies), coupling))

@@ -9,6 +9,7 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, l
 use serde::Serialize;
 
 use super::bound_to_free::{BoundToFree, ExactRate};
+use super::harmonic_orders::{harmonic_orders, HarmonicOrders};
 use super::{far_from_exact, instanton, refused, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
 use crate::dft::AU_TIME_S;
 use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig};
@@ -132,6 +133,15 @@ impl Diabatic {
         }
     }
 
+    /// Hessians of both states at every crossing, with the masses of the coordinates.
+    pub fn crossing_hessians(&self) -> Vec<(Vec<f64>, Vec<f64>)> {
+        let points = self.crossings.iter();
+        let hessians = points.flat_map(|x| self.states.each_ref().map(|state| state.hessian(x)));
+        hessians
+            .map(|hessian| (hessian, self.masses.clone()))
+            .collect()
+    }
+
     /// Nonadiabatic transition-state theory for one crossing.
     fn classical(&self, crossing: &[f64], beta: f64) -> Result<NaTstWcRate, SiError> {
         let [reactant, product] = &self.states;
@@ -192,6 +202,32 @@ impl Diabatic {
             crossing: heights.fold(f64::NEG_INFINITY, f64::max),
         }
         .log_rate(beta)
+    }
+
+    /// Whether both states are quadratic and the coupling is one number, so that the
+    /// correlation function of the harmonic surfaces is the exact one.
+    pub(super) fn is_harmonic(&self) -> bool {
+        self.states.iter().all(|state| state.degree() <= 2) && self.coupling.degree() == 0
+    }
+
+    /// What the instanton leaves out for the quadratic surfaces of the states at `point`, with
+    /// the path at the product time `time`.
+    pub(super) fn harmonic_orders(
+        &self,
+        beta: f64,
+        time: f64,
+        point: &[f64],
+    ) -> Result<Option<HarmonicOrders>, SiError> {
+        let locals = self.states.each_ref().map(|state| state.local(point));
+        let slopes = locals
+            .each_ref()
+            .map(|local| per_root_mass(&local.gradient, &self.masses));
+        let [reactant, product] = locals
+            .each_ref()
+            .map(|local| mass_weighted(&local.hessian, &self.masses));
+        let hessians = [row_major(&reactant?), row_major(&product?)];
+        let surface = |k: usize| (locals[k].energy, &slopes[k][..], &hessians[k][..]);
+        harmonic_orders([surface(0), surface(1)], beta, time)
     }
 
     /// `ln` of the harmonic partition function of the reactant from its minimum.

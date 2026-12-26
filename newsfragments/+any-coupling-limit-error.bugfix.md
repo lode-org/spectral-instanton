@@ -1,0 +1,1 @@
+The error of `any-coupling` with many coordinates counts the error of the limit at a vanishing coupling with the weight that this limit has in the rate. Where an orbit of its own gives the rate on the lower surface at a weak coupling, the error bar was too narrow.

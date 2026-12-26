@@ -36,6 +36,20 @@ Where the bend or an internal rotation is integrated, `path_of_integrated_mode`
 is what \(\Gamma\) loses when that mode is held. It is taken off, so that the
 integral and the first order count every mode once.
 
+At and above \(T_c\) the bend is integrated at the saddle, classically and without
+the change of the barrier frequency with the bend. Its first order is then that of
+this integral alone. With \(u\) the harmonic action of the bend, the action
+\(u+au^2+cu^{3/2}\) and the prefactor \(e^{bu}\) give \(b-2a+3c^2\) as the mean over
+the directions. The quantum part of the bend and its coupling to the barrier are not
+in the integral and stay in \(\Gamma_\mathrm{top}\).
+
+**Check.** Three models with a bend and an exact rate from coupled channels, from 0.99
+to 1.32 \(T_c\). The integral of the bend is −0.01 to −0.06. \(\ln\kappa\) less the
+exact value is −0.05 to −0.14 without the correction and at most 0.02 with it, in all
+15 rows. On six models with a very soft bend the integral through the crossover changes
+by 0.26 or more when one orbit is left out, and the report withholds the corrected
+\(\ln\kappa\). The part of the bend alone is above the limit there as well.
+
 At the barrier top the flux \(\tfrac12\omega/\sin(\tfrac12\beta\omega)\) takes the
 place of \(1/\sin(\tfrac12\beta\omega)\), and the first-order change of \(\omega\) is
 part of \(\Gamma\).
@@ -140,13 +154,33 @@ is not recommended:
 | | 125 | −0.36 | −0.04 | 0.33 |
 | | 100 | +0.13 | +0.59 | 0.46 |
 | bend alone, two quartic terms | 150 | −0.11, −0.14 | −0.03, −0.03 | 0.08, 0.11 |
-| | 100 | −0.16, −0.19 | −0.15, −0.11 | 0.09, 0.08 |
+| | 100 | −0.18, −0.22 | −0.17, −0.14 | 0.09, 0.08 |
 
 The values are \(\ln k\) less the exact one. The correction makes six of the seven
 better. The push is below 0.1 on both models and does not tell them apart. On
 H + CH\(_4\) at 100 K a path integral on the same surface is 0.97 ± 0.3 below the
 first order. There the size of the correction, 0.90, is above the limit. None of the
 second-order terms that were calculated explains these gaps.
+
+**A real surface.** Collinear D + D\(_2\) on the CCI surface has an exact quantum
+rate that uses no orbit: scattering in hyperspherical coordinates, then the
+Boltzmann integral. The crossover is at 243.2 K. \(\ln\kappa\) less the exact value:
+
+| \(T\) (K) | without the correction | with it | bar |
+|---|---|---|---|
+| 500 | +0.250 | −0.008 | 0.32 |
+| 256 | +0.093 | −0.006 | 0.26 |
+| 228 | +0.144 | −0.011 | 0.26 |
+| 200 | +0.162 | +0.008 | 0.36 |
+| 185 | +0.070 | +0.038 | 0.49 |
+| 170 | −0.097 | +0.085 | 0.49 |
+| 120 | −0.733 | −0.434 | 0.50 |
+| 100 | −0.500 | −0.254 | 0.37 |
+
+At 21 of 33 temperatures no part is above the limits, and the exact value is inside
+the bar at all 21. It is no test of a bend or a rotation, which a reaction on a
+line does not have. From 164 to 125 K a part is above the limit: the part of the
+mode that softens there is up to 1.2.
 
 The change of the orbit with its energy is not looked at as a soft mode, and the
 others are measured with it held. Next to \(T_c\) it is the softest mode, and the

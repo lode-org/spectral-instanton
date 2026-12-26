@@ -806,7 +806,7 @@ pub struct Evaluations {
     pub gpridge: Option<GpridgeStats>,
 }
 
-/// Every surface call of a row.
+/// Every surface call of a row, without those of `[anharmonic]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct TotalEvaluations {
     pub forces: u64,
@@ -2091,7 +2091,10 @@ fn run_rows<P: Pes>(
         previous = current;
         // The rate over the bend of a row that has a rate is integrated below, once
         // it is known whether the recommended one needs it.
-        let needed = config.bend_integral == Some(true) || record.refusal.is_some();
+        // The correction needs the integral while the orbit is at hand.
+        let needed = config.bend_integral == Some(true)
+            || config.anharmonic.is_some()
+            || record.refusal.is_some();
         if !failed && integrates_bend(config) && takes_integral(&record) && needed {
             previous = integrate_bend(
                 pes,
@@ -2220,8 +2223,7 @@ fn run_rows<P: Pes>(
                 if let (Some(summary), Some(reason)) =
                     (&mut record.anharmonic, previous.failure.clone())
                 {
-                    summary.path = None;
-                    summary.refusal = Some(reason);
+                    *summary = AnharmonicSummary::refused(reason);
                 }
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }
@@ -2239,14 +2241,6 @@ fn run_rows<P: Pes>(
         orbits,
         report,
         &mut monitor,
-    );
-    anharmonic::near_crossover(
-        config,
-        pes,
-        &system,
-        || cold_options(config),
-        report,
-        |pes| monitor(pes).failure,
     );
     for (row, orbit) in report.results.iter_mut().zip(straight) {
         if let Some(orbit) = orbit {
@@ -2296,6 +2290,14 @@ fn run_rows<P: Pes>(
         let coordinates = geometry.coordinates_bohr.len();
         row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
     }
+    anharmonic::near_crossover(
+        config,
+        pes,
+        &system,
+        || cold_options(config),
+        report,
+        |pes| monitor(pes).failure,
+    );
 }
 
 /// Integrate the rate of `record` over the soft bend, and return the calls of the

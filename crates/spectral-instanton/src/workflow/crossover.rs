@@ -252,7 +252,7 @@ fn is_asked(config: &WorkflowConfig) -> bool {
 /// The formula of a row whose `ln_kappa` is integrated over a soft mode. The
 /// uniform one is Gaussian in every mode across the path and does not hold
 /// there.
-fn integrated_formula(row: &RateRecord) -> Option<Formula> {
+pub(super) fn integrated_formula(row: &RateRecord) -> Option<Formula> {
     match row.formula? {
         RateFormula::Gaussian => None,
         RateFormula::BendIntegrated => Some(Formula::BendIntegrated),
@@ -563,7 +563,7 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
 }
 
 /// How far the integral over the soft mode of the row moves its plain rate.
-fn soft_shift(row: &RateRecord) -> Option<f64> {
+pub(super) fn soft_shift(row: &RateRecord) -> Option<f64> {
     let (_, integrated, _) = over_soft_mode(row)?;
     Some(integrated - row.ln_kappa?)
 }
@@ -619,7 +619,7 @@ fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
     }
 }
 
-fn plain_is_wrong(row: &RateRecord) -> bool {
+pub(super) fn plain_is_wrong(row: &RateRecord) -> bool {
     (row.uniform.as_ref()).is_some_and(|uniform| uniform.plain_is_wrong)
 }
 
@@ -632,7 +632,7 @@ fn is_at_rest(row: &RateRecord) -> bool {
 
 /// How far the integral over the bend at the saddle moves the uniform rate, and
 /// its error, where the path rests there.
-fn shift_at_rest(row: &RateRecord) -> Option<(f64, f64)> {
+pub(super) fn shift_at_rest(row: &RateRecord) -> Option<(f64, f64)> {
     let bend = row.bend_estimate.as_ref().filter(|_| is_at_rest(row))?;
     Some((bend.shift?, bend.bar?))
 }

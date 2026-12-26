@@ -74,12 +74,6 @@ impl RigidSplit {
         })
     }
 
-    /// `-(r/2) ln(beta hbar) + 1/2 ln det G`, what the rigid motions give to a partition
-    /// function.
-    pub fn log_factor(&self, period: f64) -> f64 {
-        log_rigid_factor(self.modes, self.log_det, period)
-    }
-
     /// The block of `a` between internal directions.
     pub fn reduce(&self, a: &Array2<f64>) -> Array2<f64> {
         if self.modes == 0 {
@@ -90,7 +84,7 @@ impl RigidSplit {
     }
 }
 
-/// [`RigidSplit::log_factor`] from its parts.
+/// `-(r/2) ln(beta hbar) + 1/2 ln det G`, what the rigid motions give to a partition function.
 pub(crate) fn log_rigid_factor(modes: usize, log_det: f64, period: f64) -> f64 {
     0.5 * log_det - 0.5 * modes as f64 * ln_certified(period)
 }

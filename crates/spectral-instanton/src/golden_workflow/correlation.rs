@@ -143,6 +143,15 @@ pub(super) struct Behaviour {
     pub returned: Option<f64>,
     /// See [`Correlation::log_integral`].
     pub log_integral: Option<f64>,
+    /// See [`Correlation::log_leading`].
+    pub log_leading: Option<f64>,
+}
+
+impl Behaviour {
+    /// Logarithm of the integral over its leading order.
+    pub fn log_factor(self) -> Option<f64> {
+        Some(self.log_integral? - self.log_leading?)
+    }
 }
 
 /// The start of a line `s + i t`.
@@ -289,6 +298,7 @@ impl Correlation {
         Some(Behaviour {
             returned: self.returned(&|t| self.modulus(s, start, t), start.half, start.width),
             log_integral: self.log_integral(s),
+            log_leading: self.log_leading(s),
         })
     }
 
@@ -310,6 +320,85 @@ impl Correlation {
             .map(|pair| 0.5 * (pair[0] + pair[1]))
             .fold(0.0, f64::max);
         Some(largest / weights[0]).filter(|share| share.is_finite())
+    }
+
+    /// Leading order of [`Self::log_integral`], which is what the instanton between the surfaces
+    /// gives. `s` has to be the time that makes the action stationary.
+    ///
+    /// The action has a maximum there along the real axis, so `exp(-action)` is a Gaussian in
+    /// `t`, and the determinant keeps its value.
+    pub fn log_leading(&self, s: f64) -> Option<f64> {
+        let curvature = self.action_curvature(s)?;
+        (curvature > 0.0)
+            .then(|| self.log(s, 0.0).log_modulus() + 0.5 * ln_certified(2.0 * PI / curvature))
+    }
+
+    /// Minus the second derivative of the action in the time `s` on the product.
+    ///
+    /// Differences of the action are too noisy for a rate at an energy, and wrong next to a
+    /// singularity. With `x` for the hop in the units of [`Self::log`], minus the action has
+    /// the part `F S^-1 F / 2 = F x / 2`, and `x' = S^-1 (F' - S' x)`.
+    fn action_curvature(&self, s: f64) -> Option<f64> {
+        let n = self.states[0].slopes.len();
+        // Directions of the vibrations of a state in those of the reactant.
+        let direction = |state: usize, i: usize, k: usize| match state {
+            0 => f64::from(u8::from(i == k)),
+            _ => self.turn[i * n + k],
+        };
+        let times = [self.beta - s, s];
+        // `tanh(w t / 2) / w` of each vibration. The derivatives of all other functions follow
+        // from it and from `w^2`.
+        let pulls = [0, 1].map(|state| -> Vec<f64> {
+            let frequencies = self.states[state].frequencies.iter();
+            let time = c64::new(times[state], 0.0);
+            frequencies
+                .map(|w| Propagator::new(*w, time).pull.re)
+                .collect()
+        });
+        let squares = [0, 1].map(|state| -> Vec<f64> {
+            let frequencies = self.states[state].frequencies.iter();
+            frequencies.map(|w| (*w * *w).re).collect()
+        });
+        let mut stiffness = vec![0.0; n * n];
+        let mut force = vec![0.0; n];
+        for state in [0, 1] {
+            for k in 0..n {
+                let pull = pulls[state][k];
+                for i in 0..n {
+                    let along = direction(state, i, k);
+                    force[i] -= SQRT_2 * along * self.states[state].slopes[k] * pull;
+                    for j in 0..n {
+                        stiffness[i * n + j] +=
+                            along * squares[state][k] * pull * direction(state, j, k);
+                    }
+                }
+            }
+        }
+        let hop = linalg::solve(&stiffness, n, &force).ok()?;
+        let mut terms = Vec::with_capacity(4 * n + 1);
+        let mut change = vec![0.0; n];
+        for (state, sign) in [(0, -1.0), (1, 1.0)] {
+            for k in 0..n {
+                let (square, slope) = (squares[state][k], self.states[state].slopes[k]);
+                let pull = pulls[state][k];
+                let first = 0.5 * (1.0 - square * pull * pull);
+                let second = -square * pull * first;
+                let place = exact_sum_f64(
+                    &(0..n)
+                        .map(|i| direction(state, i, k) * hop[i])
+                        .collect::<Vec<_>>(),
+                );
+                terms.push(slope * slope * pull * first);
+                terms.push(-second * place * (SQRT_2 * slope + 0.5 * square * place));
+                let part = -sign * first * (SQRT_2 * slope + square * place);
+                for (i, change) in change.iter_mut().enumerate() {
+                    *change += direction(state, i, k) * part;
+                }
+            }
+        }
+        let answer = linalg::solve(&stiffness, n, &change).ok()?;
+        terms.push(exact_dot_f64(&change, &answer));
+        Some(exact_sum_f64(&terms)).filter(|curvature| curvature.is_finite())
     }
 
     /// Logarithm of the integral of `C(s + i t)` over `t`, to the end of the first decay.

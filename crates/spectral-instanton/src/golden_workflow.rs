@@ -18,6 +18,7 @@ mod diabatic;
 mod fixed_energy;
 mod input_range;
 mod molecule;
+mod turning;
 
 use std::fs;
 use std::path::Path;
@@ -685,7 +686,7 @@ fn path_on(
     (found, finer)
 }
 
-/// Result on the first mesh with an error of at most `enough`, or else the one with the
+/// Result on the first mesh with an error of at most [`FINE_ENOUGH`], or else the one with the
 /// smallest error. The first mesh is `coarsest`, and each other one is that which `solve`
 /// returns for the mesh before it, with at most the given number of Newton steps. The refinement
 /// ends at [`MOST_ELEMENTS`], or when it no longer helps because the error is one of rounding. A
@@ -694,7 +695,6 @@ fn path_on(
 /// has.
 pub(super) fn on_a_fine_mesh<T>(
     coarsest: ElementLengths,
-    enough: f64,
     mut solve: impl FnMut(&ElementLengths, usize) -> (Result<T, SiError>, ElementLengths),
     error: impl Fn(&T) -> f64,
 ) -> Result<T, SiError> {
@@ -703,7 +703,7 @@ pub(super) fn on_a_fine_mesh<T>(
     let mut failures = 0;
     loop {
         let before = best.as_ref().map_or(f64::INFINITY, &error);
-        if before <= enough {
+        if before <= FINE_ENOUGH {
             return best;
         }
         if finer.count() > MOST_ELEMENTS {
@@ -739,20 +739,9 @@ fn instanton(
     beta: f64,
     coupling: f64,
 ) -> Result<LobattoGoldenRate, SiError> {
-    instanton_within(FINE_ENOUGH, model, beta, coupling)
-}
-
-/// The same with an error of at most `enough`, where a mesh allows it.
-fn instanton_within(
-    enough: f64,
-    model: &impl ThermalPaths,
-    beta: f64,
-    coupling: f64,
-) -> Result<LobattoGoldenRate, SiError> {
     let options = model.options(beta);
     on_a_fine_mesh(
         ElementLengths::of(&options),
-        enough,
         |elements, steps| {
             let options = LobattoGoldenOptions {
                 max_iterations: options.max_iterations.min(steps),
@@ -1086,7 +1075,7 @@ mod tests {
             solved.push(steps > FEW_STEPS);
             (found, elements.finer(None))
         };
-        let found = on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |error| *error);
+        let found = on_a_fine_mesh(coarsest, solve, |error| *error);
         (found.ok(), solved)
     }
 

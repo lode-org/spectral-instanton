@@ -4472,6 +4472,7 @@ mod tests {
                 exact_hvps: Some(2),
                 hessians: Some(5),
                 interpolation_nodes: None,
+                surrogate_steps: Vec::new(),
                 orbit_fallback: None,
                 gpridge: Some(gp_stats([3, 4, 5, 5, 6, 7, 8])),
             },

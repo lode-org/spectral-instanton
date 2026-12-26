@@ -51,6 +51,7 @@ name = "cli"
 path = "tests/cli.rs"
 required-features = ["cli"]
 
-# rgsafemath 0.14 is not on crates.io. This revision has its kernels.
+# No release of rgsafemath has the kernels of an angle in radians, of the
+# hyperbolic functions and of powers. This revision has them.
 [patch.crates-io]
-rgsafemath-core = { git = "https://github.com/OmniPotentRPC/rgsafemath", rev = "9fba15bb9b6aa1743163639f8e42b48f1a2290b5" }
+rgsafemath-core = { git = "https://github.com/OmniPotentRPC/rgsafemath", rev = "2a0a630ea4f8d5a05de57316cf5f840d583269ab" }

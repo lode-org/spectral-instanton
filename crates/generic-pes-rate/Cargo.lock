@@ -1086,7 +1086,7 @@ dependencies = [
 [[package]]
 name = "rgsafemath-core"
 version = "0.14.0"
-source = "git+https://github.com/OmniPotentRPC/rgsafemath?rev=9fba15bb9b6aa1743163639f8e42b48f1a2290b5#9fba15bb9b6aa1743163639f8e42b48f1a2290b5"
+source = "git+https://github.com/OmniPotentRPC/rgsafemath?rev=2a0a630ea4f8d5a05de57316cf5f840d583269ab#2a0a630ea4f8d5a05de57316cf5f840d583269ab"
 
 [[package]]
 name = "rustfft"

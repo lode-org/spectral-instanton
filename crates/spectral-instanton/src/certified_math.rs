@@ -7,13 +7,11 @@ use crate::error::SiError;
 /// Relative-error steps charged for one elementary evaluation, each a unit
 /// roundoff.
 ///
-/// The certified routes take `exp`, `ln`, `ln1p`, `acos` and `atan2` from
-/// `rgsafemath-core`. The measured error of the first three stays below
-/// [`rgsafemath_core::elem::ELEM_CERTIFIED_MAX_ULP`]. The other two also round
-/// the argument of an arctangent, and stay below six steps. The trigonometric,
-/// hyperbolic and inverse hyperbolic functions come from the pinned libm,
-/// whose sources document worst cases up to two ULP, which is four steps.
-/// Eight steps cover them all.
+/// The certified routes take every elementary function from `rgsafemath-core`.
+/// The measured error of a certified kernel stays below
+/// [`rgsafemath_core::elem::ELEM_CERTIFIED_MAX_ULP`]. `acos` and `atan2` also
+/// round the argument of an arctangent, and stay below six steps. Eight steps
+/// cover them all.
 pub(crate) const ELEMENTARY_STEPS: usize = 8;
 
 pub(crate) fn charged_steps(steps: usize) -> Option<usize> {

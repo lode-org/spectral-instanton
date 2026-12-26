@@ -327,6 +327,7 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
         if generation != self.generation {
             self.known = Known::default();
             self.course = Vec::new();
+            self.whole = false;
             self.noise = None;
             self.redrawn = Redrawn::default();
             self.generation = generation;
@@ -1048,6 +1049,11 @@ mod tests {
             assert!((2.0 * a - b).abs() < 1e-9, "{a} {b}");
         }
         assert_eq!(nodes.products, 6);
+        // The one before may have had whole Hessians.
+        nodes.whole = true;
+        nodes.surface.generation = 2;
+        nodes.product(&BENT, &v).expect("product");
+        assert!(nodes.rigid_motions_are_exact());
     }
 
     #[test]

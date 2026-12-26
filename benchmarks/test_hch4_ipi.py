@@ -1,6 +1,7 @@
-"""The table of the H + CH4 comparison from stored runs.
+"""The H + CH4 comparison without i-PI and spectral-instanton.
 
-i-PI and spectral-instanton stay unlaunched.
+The tables come from stored rows. A small program takes the place of i-PI where
+its output files matter.
 """
 
 import contextlib
@@ -34,18 +35,67 @@ def _error(beads, second, fourth=0.0):
 
 class Extrapolation(unittest.TestCase):
     def test_two_levels_remove_the_leading_term(self):
-        two, three = harness.extrapolated([_error(p, 7.0) for p in (20, 40)])
+        two, three = harness.extrapolated((20, 40), [_error(p, 7.0) for p in (20, 40)])
         self.assertAlmostEqual(two, EXACT, delta=1e-13)
         self.assertIsNone(three)
 
     def test_three_levels_remove_the_next_term(self):
-        values = [_error(p, 7.0, -900.0) for p in (20, 40, 80)]
-        two, three = harness.extrapolated(values)
+        beads = (20, 40, 80)
+        two, three = harness.extrapolated(
+            beads, [_error(p, 7.0, -900.0) for p in beads]
+        )
         self.assertGreater(abs(two - EXACT), 1e-6)
         self.assertAlmostEqual(three, EXACT, delta=1e-13)
 
+    def test_the_levels_need_not_double(self):
+        # The second ladder lacks a level that did not converge.
+        for beads in ((40, 60, 80), (20, 80, 160)):
+            _, three = harness.extrapolated(
+                beads, [_error(p, 7.0, -900.0) for p in beads]
+            )
+            self.assertAlmostEqual(three, EXACT, delta=1e-13)
+
     def test_one_level_has_nothing_to_extrapolate(self):
-        self.assertEqual(harness.extrapolated([EXACT]), (None, None))
+        self.assertEqual(harness.extrapolated((20,), [EXACT]), (None, None))
+
+
+class Run(unittest.TestCase):
+    """`Driver.run` with a program that opens the socket and says what i-PI says."""
+
+    SERVER = """
+import re
+import time
+from pathlib import Path
+
+settings = Path("input.xml").read_text()
+socket = Path("/tmp/ipi_" + re.search("<address>(.*)</address>", settings)[1])
+socket.touch()
+while not Path("log.driver").read_text():
+    time.sleep(0.005)
+print("Instanton optimization STEP 0")
+if "<energy> 1.0 </energy>" in settings:
+    Path("inst.instanton_FINAL_7.xyz").touch()
+print("@Exit step: Energy difference: 0.1")
+socket.unlink()
+"""
+
+    def test_an_old_result_does_not_pass_for_convergence(self):
+        fields = {"beads": 4, "ensemble": "", "force": 1.0, "position": 1.0}
+        fields |= {"start": "", "hessian": ""}
+        with tempfile.TemporaryDirectory() as folder:
+            root, work = Path(folder, "i-pi"), Path(folder, "work")
+            for place in (root / "bin", root / "drivers/f90", work):
+                place.mkdir(parents=True)
+            (root / "bin/i-pi").write_text(self.SERVER)
+            client = root / "drivers/f90/driver.x"
+            client.write_text("#!/bin/sh\necho GETFORCE\n")
+            client.chmod(0o755)
+            driver = harness.Driver(root)
+            cost = driver.run(work, True, energy=1.0, **fields)
+            self.assertEqual((cost["steps"], cost["gradients"]), (1, 1))
+            with self.assertRaises(harness.NotConverged) as stop:
+                driver.run(work, True, energy=0.0, **fields)
+            self.assertEqual(stop.exception.cost["gradients"], 1)
 
 
 class Table(unittest.TestCase):
@@ -108,13 +158,15 @@ class Table(unittest.TestCase):
                     )
                 )
         lines = printed.getvalue().splitlines()
-        # i-PI is judged by its error, this program by the bar that it states.
+        # This program is judged by the bar that it states and by its error.
+        ours = "| 5380 | interpolated, target 1e-4 "
         self.assertIn(
-            "| 150 | 1e-04 | 900 | 40 beads, two levels of the ladder "
-            "| 5380 | interpolated, target 1e-4 |",
+            f"| 150 | 1e-04 | 900 | 40 beads, two levels of the ladder {ours}{ours}|",
             lines,
         )
-        self.assertIn("| 150 | 1e-05 |  |  | 40000 | certified |", lines)
+        self.assertIn(
+            "| 150 | 1e-05 |  |  | 40000 | certified | 40000 | certified |", lines
+        )
         self.assertIn("i-PI with the tolerances 1e-07, 1e-07, 0.0001:", lines)
         self.assertIn("i-PI with the tolerances 5e-06, 5e-06, 0.001:", lines)
         self.assertIn("| 150 | 20 | 960 | 0.5 | +1.8e-02 |  |  |", lines)

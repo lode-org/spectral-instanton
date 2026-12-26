@@ -5,10 +5,14 @@
     hch4_ipi.py spectral PROGRAM LIBCBE WORK spectral.jsonl
     hch4_ipi.py table spectral.jsonl ipi.jsonl [ipi.jsonl ...]
 
-Both programs take the same surface, the same masses and the Boltzmann
-constant of i-PI. The value is ln kappa, the instanton rate over the rate of
-harmonic transition-state theory with quantum vibrations. A certified run of
-spectral-instanton is the reference of both.
+Both programs take the surface from one Fortran source, the same masses and the
+Boltzmann constant of i-PI. The value is ln kappa, the instanton rate over the
+rate of harmonic transition-state theory with quantum vibrations. A certified
+run of spectral-instanton is the reference of both. The driver of i-PI takes its
+forces as differences of the energy, and spectral-instanton takes the gradient
+of the source, whose rounded unit constant makes it smaller by a factor of
+1 - 2.1e-6. So the reference is good to about 4e-6 for i-PI at 150 K, and to
+less than 2e-6 from 200 K on.
 
 `ipi` starts from the example that i-PI ships for this reaction. Every level
 doubles the beads and starts from the path and the Hessian of the level below,
@@ -18,7 +22,8 @@ the driver answered. `table` adds the levels with fewer beads to the cost of a
 level. The first level of a temperature starts from the last level of the
 temperature before, and that is not added. A level that reaches the step limit
 of its input is recorded as failed, and the next one starts from the same path.
-`table` names it and does not add its gradients.
+`table` names it and does not add its gradients. The saddle and its Hessian have
+a row of their own and are not added either.
 
 i-PI's `instanton_postproc.py` prints three decimals, so ln kappa comes from
 the RESTART file with the expressions of that script. The full ring is split
@@ -43,13 +48,13 @@ with a direction counts as two gradients there, the price of a central differenc
 
 import argparse
 import json
+import math
 import os
 import resource
 import statistics
 import subprocess
 import sys
 import time
-from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -133,7 +138,9 @@ class Driver:
         """One run in `work`. `count` lets the driver log its requests."""
         self.runs += 1
         address = f"h2h_{os.getpid()}_{self.runs}"
-        for leftover in work.glob("hessian_*.tmp"):
+        # i-PI goes on from old parts of a Hessian. It writes a FINAL geometry
+        # only when it converges, so one of an earlier run must not be left.
+        for leftover in (*work.glob("hessian_*.tmp"), *work.glob("*FINAL*")):
             leftover.unlink()
         (work / "input.xml").write_text(
             INPUT.format(address=address, cell=CELL, **fields)
@@ -501,30 +508,38 @@ def read(path):
         return [json.loads(line) for line in lines]
 
 
-def extrapolated(values):
+def extrapolated(beads, values):
     """The value from the last two levels and from the last three, or None.
 
-    Every level doubles the beads. Two levels remove the P^-2 term, three the
-    P^-4 term too.
+    The polynomial in P^-2 through the levels gives the value of infinitely many
+    beads. Two levels remove the P^-2 term of the error, three the P^-4 term too.
     """
-    pairs = [fine + (fine - coarse) / 3.0 for coarse, fine in pairwise(values)]
-    two = pairs[-1] if pairs else None
-    three = pairs[-1] + (pairs[-1] - pairs[-2]) / 15.0 if len(pairs) > 1 else None
-    return two, three
+
+    def limit(count):
+        if len(values) < count:
+            return None
+        places = [float(number) ** -2 for number in beads[-count:]]
+        return sum(
+            value * math.prod(other / (other - own) for other in places if other != own)
+            for own, value in zip(places, values[-count:], strict=True)
+        )
+
+    return limit(2), limit(3)
 
 
 def ipi_rows(levels, exact):
     """Cost and errors of every level of one temperature, from the fewest beads."""
-    gradients, wall, values = 0, 0.0, []
+    gradients, wall, beads, values = 0, 0.0, [], []
     for level in sorted(levels, key=lambda level: level["half_beads"]):
         gradients += level["gradients"]
         wall += level["wall_s"]
+        beads.append(2 * level["half_beads"])
         values.append(level["ln_kappa"])
         errors = [
             None if value is None else value - exact
-            for value in (values[-1], *extrapolated(values))
+            for value in (values[-1], *extrapolated(beads, values))
         ]
-        yield 2 * level["half_beads"], gradients, wall, errors
+        yield beads[-1], gradients, wall, errors
 
 
 def at(levels, temperature):

@@ -160,5 +160,5 @@ rule hch4_ipi_cost:
         python3 hch4_ipi.py ipi "$IPI_ROOT" results/hch4/ipi {output.ipi}
         python3 hch4_ipi.py spectral "$target/release/spectral-instanton" \
             results/hch4/libcbe.so results/hch4/spectral {output.spectral}
-        python3 hch4_ipi.py table {output.ipi} {output.spectral} > {output.table}
+        python3 hch4_ipi.py table {output.spectral} {output.ipi} > {output.table}
         """

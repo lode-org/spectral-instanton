@@ -257,7 +257,7 @@ mod net_saddle;
 mod odd_wkb;
 mod orbit;
 mod orbit_file;
-pub use orbit_file::{write_orbit_file, OrbitFile};
+pub use orbit_file::{write_orbit_corpus, write_orbit_file, CorpusTrajectory, OrbitFile, RowOrbit};
 mod orbit_response;
 mod pbc;
 mod pes;

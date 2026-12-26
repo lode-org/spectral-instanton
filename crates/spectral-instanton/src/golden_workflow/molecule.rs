@@ -18,7 +18,7 @@ use super::fixed_energy::{
     descends, flux, log_rate, require_bound_energy, require_level, vibrational_density, Cost,
     Density, EnergyRecord, NoResult,
 };
-use super::{instanton, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
+use super::{instanton, joined, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
 use crate::climb::relax_minimum;
 use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
@@ -724,8 +724,8 @@ impl Molecule {
             newton_steps: found.map(|_| newton_steps),
             gradients: found.map(|_| cost.gradients),
             hessians: found.map(|_| cost.hessians),
-            refusal: total.as_ref().err().cloned(),
             warning: found.and_then(|_| self.warning(&solved)),
+            refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
             classical_refusal: classical.as_ref().err().map(|error| Refusal {
                 kind: refusal_kind(error).to_string(),
@@ -840,8 +840,8 @@ impl Molecule {
             thermal_paths: cost.paths,
             gradients: cost.gradients,
             hessians: cost.hessians,
-            refusal: total.as_ref().err().cloned(),
             warning: found.and_then(|_| self.warning(&solved)),
+            refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
             channels: Some(self.records(&solved, |solved| rate(solved.log))),
             wall_seconds: started.elapsed().as_secs_f64(),
@@ -941,7 +941,7 @@ impl Molecule {
                 ));
             }
         }
-        (!warnings.is_empty()).then(|| warnings.join("; "))
+        joined(warnings)
     }
 
     /// `log_rate` is the logarithm of the rate for one crossing point.
@@ -1374,15 +1374,13 @@ impl<'a> Channel<'a> {
 }
 
 impl ThermalPaths for Channel<'_> {
-    fn start_tau(&self, beta: f64) -> f64 {
-        beta * self.reactant_share()
-    }
-
     fn options(&self, beta: f64) -> LobattoGoldenOptions {
         let exact = quadratic_options();
         if self.molecule.engines.is_none() {
             return exact;
         }
+        // A finer mesh only gets shorter elements, and the error of the gradient at a node is
+        // proportional to the length of its element, so this holds on every mesh.
         let nodes = (exact.elements_reactant + exact.elements_product) as f64;
         LobattoGoldenOptions {
             free_cartesian: true,
@@ -1699,6 +1697,9 @@ mod tests {
         let warning = molecule.thermal_row(8_000.0, 1e-4).warning.unwrap();
         assert!(warning.contains("crossing point is 0.15 bohr"), "{warning}");
         assert!(warning.contains("twice"), "{warning}");
+        let both = molecule.thermal_row(600.0, 1e-4).warning.unwrap();
+        assert!(both.contains("comes back"), "{both}");
+        assert!(both.contains("; an image of the crossing point"), "{both}");
     }
 
     #[test]

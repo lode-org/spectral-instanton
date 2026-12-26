@@ -9,7 +9,7 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, l
 use serde::Serialize;
 
 use super::bound_to_free::{BoundToFree, ExactRate};
-use super::{instanton, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
+use super::{far_from_exact, instanton, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
 use crate::dft::AU_TIME_S;
 use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig};
 use crate::error::SiError;
@@ -256,7 +256,10 @@ impl Diabatic {
             newton_steps: count(|path| path.orbit.iterations()),
             gradients: count(|path| path.calls.gradients),
             hessians: count(|path| path.calls.hessians),
-            warning: None,
+            warning: found
+                .zip(exact.as_ref().ok())
+                .map(|(total, exact)| total.log - exact.log_rate)
+                .and_then(|log_ratio| far_from_exact("the instanton rate", log_ratio)),
             refusal: total.as_ref().err().map(refusal),
             exact_refusal: exact.as_ref().err().map(|error| Refusal {
                 kind: "no-exact-result".to_string(),
@@ -414,10 +417,6 @@ impl<'a> Crossing<'a> {
 }
 
 impl ThermalPaths for Crossing<'_> {
-    fn start_tau(&self, beta: f64) -> f64 {
-        self.share * beta
-    }
-
     fn options(&self, _beta: f64) -> LobattoGoldenOptions {
         LobattoGoldenOptions {
             reactant_check: ReactantCheck::NoReactant,

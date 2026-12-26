@@ -1,0 +1,665 @@
+//! The stationary point behind the geometry of a file.
+//!
+//! `ln κ` compares the orbit with the saddle, and the orbit does not know the
+//! geometry of the file. A distance `d` between that geometry and the saddle
+//! changes the vibrations in first order and the energy in second order, so a
+//! file with three decimals is off by far more than any error bar of the rate.
+//! A linear molecule off its axis by the last decimal also gets a third
+//! rotation. A golden-rule rate needs the minimum of the reactant in the same
+//! way.
+
+use serde::Serialize;
+
+use crate::cbe::{saddle_modes, SaddleModes};
+use crate::spectral::{self, ExternalMotion};
+use crate::units::BOHR_TO_ANGSTROM;
+use crate::{Pes, Phase, SiError};
+
+/// Largest component of the gradient, in hartree per bohr, of a geometry that
+/// is taken as it is.
+const STATIONARY_GRADIENT: f64 = 3.0e-11;
+/// Newton step of an atom, in bohr, that is the last one.
+const FOUND: f64 = 1.0e-9;
+/// Distance in bohr that an atom may move with the same modes.
+const SAME_MODES: f64 = 1.0e-2;
+/// Longest step of an atom in bohr. The harmonic surface holds no further.
+const LONGEST_STEP: f64 = 0.1;
+/// Distance in bohr from the file at which an atom belongs to another structure.
+const FARTHEST: f64 = 0.5;
+/// Steps in a row that come no closer before the noise of the forces has the
+/// last word.
+const STALLS: usize = 6;
+/// The error of `ln κ` by the largest change that one of these steps makes. Few
+/// steps show the noise, and all of them can be small by chance.
+const NOISE_FACTOR: f64 = 2.0;
+/// Largest error of `ln κ` from a saddle that noisy forces leave uncertain.
+const LARGEST_LEFT: f64 = 0.05;
+/// Largest component of the gradient, in hartree per bohr, with which a
+/// curvature that is not that of a saddle is left to the solver to refuse.
+const NEARLY_STATIONARY: f64 = 1.0e-4;
+const STEPS: usize = 100;
+/// A molecule with a smaller ratio of the principal moments is linear, and
+/// its atoms are put on the axis. The optimizer leaves them this close to it.
+const LINEAR_MOMENT_RATIO: f64 = 1.0e-6;
+
+/// What a search looks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Target {
+    Saddle,
+    Minimum,
+}
+
+impl Target {
+    /// Number of its unstable modes.
+    fn unstable(self) -> usize {
+        usize::from(self == Self::Saddle)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Saddle => "saddle",
+            Self::Minimum => "minimum",
+        }
+    }
+
+    /// The key of the configuration that names the file.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Saddle => "system.geometry",
+            Self::Minimum => "model.surfaces.minimum",
+        }
+    }
+}
+
+/// The stationary point that the rates refer to, where it is not the geometry of the file.
+#[derive(Clone, Debug, Serialize)]
+pub struct StationaryPoint {
+    /// Largest distance of an atom from its place in the file.
+    pub moved_angstrom: f64,
+    /// Its energy minus that of the file.
+    pub energy_change_hartree: f64,
+    /// Largest component of the gradient at the geometry of the file, with an
+    /// almost linear molecule put on its axis.
+    pub gradient_hartree_per_bohr: f64,
+    pub coordinates_angstrom: Vec<[f64; 3]>,
+    /// Surface calls of the search, which the rows do not count. The products
+    /// that an engine makes from forces are in both, as in a row.
+    pub forces: u64,
+    pub hvps: u64,
+}
+
+pub(crate) struct Found {
+    pub x: Vec<f64>,
+    pub energy: f64,
+    gradient: f64,
+    forces: u64,
+    hvps: u64,
+}
+
+impl Found {
+    pub fn shift(&self, coordinates: &[f64], from: &[f64], energy: f64) -> StationaryPoint {
+        StationaryPoint {
+            moved_angstrom: farthest(coordinates, from) * BOHR_TO_ANGSTROM,
+            energy_change_hartree: self.energy - energy,
+            gradient_hartree_per_bohr: self.gradient,
+            coordinates_angstrom: coordinates
+                .chunks_exact(3)
+                .map(|atom| [0, 1, 2].map(|i| atom[i] * BOHR_TO_ANGSTROM))
+                .collect(),
+            forces: self.forces,
+            hvps: self.hvps,
+        }
+    }
+}
+
+/// What a search leaves of the distance to the stationary point where the noise of the
+/// forces ends it. Nothing on a smooth surface.
+#[derive(Default)]
+pub(crate) struct Left(Option<Remainder>);
+
+struct Remainder {
+    target: Target,
+    /// Mass-weighted curvatures at the stationary point.
+    here: Vec<f64>,
+    /// The same a longer way along each step that came no closer, and the
+    /// length of the step by that way.
+    beyond: Vec<(Vec<f64>, f64)>,
+    /// Largest distance in energy from the stationary point, in hartree.
+    offset: f64,
+}
+
+impl Left {
+    /// Error of the logarithm of the rate at `beta`: the changes of the energy
+    /// and of the vibrations of the stationary point along the steps that are
+    /// left.
+    pub fn error(&self, beta: f64) -> Result<f64, SiError> {
+        let Some(left) = &self.0 else {
+            return Ok(0.0);
+        };
+        let sum = |curvatures: &[f64]| -> Result<f64, SiError> {
+            curvatures.iter().try_fold(0.0, |sum, curvature| {
+                let half = 0.5 * beta * curvature.abs().sqrt();
+                let term = if *curvature > 0.0 {
+                    spectral::log_two_sinh(half)?
+                } else {
+                    half
+                };
+                Ok(sum + term)
+            })
+        };
+        let here = sum(&left.here)?;
+        let mut vibrations = 0.0_f64;
+        for (there, share) in &left.beyond {
+            vibrations = vibrations.max((sum(there)? - here).abs() * share);
+        }
+        let error = NOISE_FACTOR * (vibrations + beta * left.offset);
+        if error <= LARGEST_LEFT {
+            return Ok(error);
+        }
+        Err(SiError::runtime(format!(
+            "the forces of this surface are too noisy to find the {}: the logarithm of the rate \
+             stays uncertain by {error:.2}, and at most {LARGEST_LEFT} is accepted. Tighter \
+             convergence of the engine can help",
+            left.target.name()
+        )))
+    }
+}
+
+/// The stationary point next to the geometry of a file, where it is another
+/// geometry.
+pub(crate) struct Search {
+    pub found: Option<Found>,
+    pub left: Left,
+}
+
+impl Search {
+    /// The geometry of the file as it stands.
+    fn as_given() -> Self {
+        Self {
+            found: None,
+            left: Left::default(),
+        }
+    }
+}
+
+/// Slope along each mode in mass-weighted coordinates.
+fn slopes(modes: &SaddleModes, gradient: &[f64], masses: &[f64]) -> Vec<f64> {
+    (modes.vectors.iter())
+        .map(|mode| {
+            (mode.iter().zip(gradient).zip(masses))
+                .map(|((component, slope), mass)| component * slope / mass.sqrt())
+                .sum()
+        })
+        .collect()
+}
+
+/// `½ gᵀ|H|⁻¹g`, the distance in energy from the stationary point of the
+/// harmonic surface.
+fn offset(modes: &SaddleModes, slopes: &[f64]) -> f64 {
+    (slopes.iter().zip(&modes.values))
+        .filter(|(slope, _)| **slope != 0.0)
+        .map(|(slope, curvature)| 0.5 * slope * slope / curvature.abs())
+        .sum()
+}
+
+/// The Newton step to the stationary point of the harmonic surface, and the
+/// distance in energy `½ gᵀ|H|⁻¹g` from it.
+pub(super) fn newton_step(
+    modes: &SaddleModes,
+    gradient: &[f64],
+    masses: &[f64],
+) -> (Vec<f64>, f64) {
+    let slopes = slopes(modes, gradient, masses);
+    let mut step = vec![0.0; masses.len()];
+    for ((slope, curvature), mode) in slopes.iter().zip(&modes.values).zip(&modes.vectors) {
+        for ((moved, component), mass) in step.iter_mut().zip(mode).zip(masses) {
+            *moved -= component * slope / (curvature * mass.sqrt());
+        }
+    }
+    (step, offset(modes, &slopes))
+}
+
+/// A step of the search.
+struct Step {
+    moved: Vec<f64>,
+    offset: f64,
+    /// It is the step of Newton's method at full length.
+    newton: bool,
+}
+
+/// [`newton_step`] down along all modes, or up along one of them for a saddle,
+/// so that it leads there also from where the curvature is another one. No atom
+/// moves further than [`LONGEST_STEP`].
+fn step_to(target: Target, modes: &SaddleModes, gradient: &[f64], masses: &[f64]) -> Step {
+    let values = &modes.values;
+    let slopes = slopes(modes, gradient, masses);
+    // Of several unstable modes the one with the largest force leads along the
+    // reaction. The bends across a line of atoms can be unstable too, and
+    // their force is zero by symmetry.
+    let up = (0..values.len())
+        .filter(|k| values[*k] < 0.0)
+        .max_by(|a, b| slopes[*a].abs().total_cmp(&slopes[*b].abs()))
+        .or_else(|| (0..values.len()).min_by(|a, b| values[*a].total_cmp(&values[*b])))
+        .filter(|_| target == Target::Saddle);
+    let mut moved = vec![0.0; masses.len()];
+    let mut newton = unstable(modes) == target.unstable();
+    // A soft mode far from its minimum must not use up the length of the others.
+    let mut shorten = |step: &mut [f64]| {
+        let length = longest(step);
+        if length > LONGEST_STEP {
+            newton = false;
+            step.iter_mut()
+                .for_each(|value| *value *= LONGEST_STEP / length);
+        }
+    };
+    for (k, mode) in modes.vectors.iter().enumerate() {
+        if slopes[k] == 0.0 {
+            continue;
+        }
+        let size = values[k].abs();
+        let along = slopes[k] / if Some(k) == up { size } else { -size };
+        let mut part: Vec<f64> = (mode.iter().zip(masses))
+            .map(|(component, mass)| along * component / mass.sqrt())
+            .collect();
+        shorten(&mut part);
+        for (moved, part) in moved.iter_mut().zip(part) {
+            *moved += part;
+        }
+    }
+    shorten(&mut moved);
+    Step {
+        moved,
+        offset: offset(modes, &slopes),
+        newton,
+    }
+}
+
+/// Put the atoms of an almost linear molecule on its axis, so that its bend
+/// is not taken for a rotation about that axis.
+pub(super) fn straighten(x: &mut [f64], masses: &[f64]) -> Result<(), SiError> {
+    let inertia = spectral::principal_inertia(x, masses)?;
+    let smallest = (0..3)
+        .min_by(|a, b| inertia.moments[*a].total_cmp(&inertia.moments[*b]))
+        .unwrap_or(0);
+    let largest = inertia.moments.iter().copied().fold(0.0, f64::max);
+    if x.len() < 9 || inertia.moments[smallest] > LINEAR_MOMENT_RATIO * largest {
+        return Ok(());
+    }
+    let axis = inertia.axes[smallest];
+    let total: f64 = masses.iter().step_by(3).sum();
+    let mut origin = [0.0; 3];
+    for (i, (value, mass)) in x.iter().zip(masses).enumerate() {
+        origin[i % 3] += value * mass / total;
+    }
+    for block in x.chunks_mut(3) {
+        let along: f64 = (0..3).map(|i| (block[i] - origin[i]) * axis[i]).sum();
+        for i in 0..3 {
+            block[i] = origin[i] + along * axis[i];
+        }
+    }
+    Ok(())
+}
+
+/// Largest distance of an atom between two geometries.
+fn farthest(x: &[f64], y: &[f64]) -> f64 {
+    let moved: Vec<f64> = x.iter().zip(y).map(|(x, y)| x - y).collect();
+    longest(&moved)
+}
+
+fn longest(step: &[f64]) -> f64 {
+    let length = |atom: &[f64]| atom.iter().map(|value| value * value).sum::<f64>().sqrt();
+    step.chunks(3).map(length).fold(0.0, f64::max)
+}
+
+fn unstable(modes: &SaddleModes) -> usize {
+    modes.values.iter().filter(|value| **value < 0.0).count()
+}
+
+/// The last steps of a search that come no closer.
+#[derive(Default)]
+struct Stall {
+    /// The modes were made again for it.
+    fresh: bool,
+    steps: Vec<Vec<f64>>,
+    offset: f64,
+}
+
+/// The stationary point next to `start`. That is `start` itself where it is
+/// stationary, or where its curvature is that of another one and the solver
+/// says so.
+pub(crate) fn locate<P: Pes>(
+    target: Target,
+    pes: &mut P,
+    start: &[f64],
+    masses: &[f64],
+    molecule: bool,
+    periodic: bool,
+) -> Result<Search, SiError> {
+    pes.set_phase(Phase::Saddle);
+    let motion = |x: &mut [f64]| -> Result<ExternalMotion, SiError> {
+        if !molecule || periodic {
+            return Ok(spectral::external_motion(molecule, periodic, false));
+        }
+        straighten(x, masses)?;
+        let linear = spectral::molecule_is_linear(x, masses)?;
+        Ok(ExternalMotion::Molecule { linear })
+    };
+    let mut x = start.to_vec();
+    let mut frame = motion(&mut x)?;
+    let mut forces = 1;
+    let (mut energy, mut gradient) = pes.settled(&x)?;
+    let given = gradient.iter().fold(0.0_f64, |a, g| a.max(g.abs()));
+    if given <= STATIONARY_GRADIENT && x == start {
+        return Ok(Search::as_given());
+    }
+    let (key, name) = (target.key(), target.name());
+    let missed = |why: String| {
+        SiError::value(format!(
+            "{key} is no {name} of this surface: the largest component of its gradient is \
+             {given:.1e} hartree/bohr. {why}. Optimise the {name} on this surface first"
+        ))
+    };
+    let accepted = FARTHEST * BOHR_TO_ANGSTROM;
+    let mut modes = saddle_modes(pes, &x, masses, frame)?;
+    let mut hvps = modes.products;
+    if unstable(&modes) != target.unstable() && given <= NEARLY_STATIONARY {
+        return Ok(Search::as_given());
+    }
+    if target == Target::Saddle && unstable(&modes) == 0 {
+        return Err(missed("It curves up in every direction there".into()));
+    }
+    let mut of_modes = x.clone();
+    let mut best = (f64::INFINITY, x.clone(), energy);
+    let mut stall = Stall::default();
+    let mut again = false;
+    let mut converged = false;
+    for _ in 0..STEPS {
+        if again || farthest(&x, &of_modes) > SAME_MODES {
+            again = false;
+            frame = motion(&mut x)?;
+            modes = saddle_modes(pes, &x, masses, frame)?;
+            hvps += modes.products;
+            of_modes.clone_from(&x);
+        }
+        let Step {
+            moved: step,
+            offset,
+            newton,
+        } = step_to(target, &modes, &gradient, masses);
+        let length = longest(&step);
+        if !length.is_finite() {
+            return Err(missed("The search for one met a flat direction".into()));
+        }
+        if !newton && length <= FOUND {
+            return Err(missed(format!(
+                "The search for one ended where the surface curves down in {} directions",
+                unstable(&modes)
+            )));
+        }
+        if newton {
+            if offset < 0.5 * best.0 {
+                best = (offset, x.clone(), energy);
+                stall = Stall::default();
+            } else if !stall.fresh && x != of_modes {
+                // The modes of another geometry can be the reason.
+                again = true;
+                stall.fresh = true;
+                continue;
+            } else {
+                stall.steps.push(step.clone());
+                stall.offset = stall.offset.max(offset);
+                if stall.steps.len() == STALLS {
+                    break;
+                }
+            }
+            if length <= FOUND {
+                // This step changes no digit of the energy.
+                converged = true;
+            }
+        }
+        for (value, moved) in x.iter_mut().zip(&step) {
+            *value += moved;
+        }
+        if converged {
+            best = (offset, x.clone(), energy);
+            break;
+        }
+        if farthest(&x, start) > 2.0 * FARTHEST {
+            return Err(missed(format!(
+                "The search for one went {:.2} angstrom away from it",
+                2.0 * accepted
+            )));
+        }
+        forces += 1;
+        (energy, gradient) = pes.settled(&x)?;
+    }
+    let stalled = stall.steps.len() == STALLS;
+    if !converged && !stalled {
+        return Err(missed(format!(
+            "The search for one had no end after {STEPS} steps"
+        )));
+    }
+    let (_, mut x, energy) = best;
+    let distance = farthest(&x, start);
+    if distance > FARTHEST {
+        return Err(missed(format!(
+            "The search for one ended {:.2} angstrom away from it, and at most {accepted:.2} is \
+             accepted",
+            distance * BOHR_TO_ANGSTROM
+        )));
+    }
+    let mut left = Left::default();
+    if stalled {
+        let mut curvatures = |x: &[f64]| -> Result<Vec<f64>, SiError> {
+            let modes = saddle_modes(pes, x, masses, frame)?;
+            hvps += modes.products;
+            Ok(modes.values)
+        };
+        let here = curvatures(&x)?;
+        let mut beyond = Vec::with_capacity(STALLS);
+        for step in &stall.steps {
+            let share = longest(step) / SAME_MODES;
+            let there: Vec<f64> = (x.iter().zip(step))
+                .map(|(x, step)| x + step / share)
+                .collect();
+            beyond.push((curvatures(&there)?, share));
+        }
+        left = Left(Some(Remainder {
+            target,
+            here,
+            beyond,
+            offset: stall.offset,
+        }));
+    }
+    motion(&mut x)?;
+    let found = (x != start).then_some(Found {
+        x,
+        energy,
+        gradient: given,
+        forces,
+        hvps,
+    });
+    Ok(Search { found, left })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cbe::AMU;
+    use crate::{PesDeriv, KB_DEFAULT};
+
+    /// Barrier of an atom along x with a stiff and a soft mode across it. The
+    /// soft one gets stiffer along x, and every gradient has an error of up to
+    /// `noise` that jumps with the geometry.
+    struct Rough {
+        noise: f64,
+    }
+
+    const HEIGHT: f64 = 0.015;
+    const WIDTH: f64 = 0.7;
+    const ACROSS: [f64; 2] = [0.2, 0.05];
+    const STIFFER: f64 = 0.04;
+
+    impl Rough {
+        fn curvatures(x: &[f64]) -> [f64; 4] {
+            let t = (x[0] / WIDTH).tanh();
+            let top = HEIGHT * (1.0 - t * t);
+            [
+                2.0 * top * (3.0 * t * t - 1.0) / (WIDTH * WIDTH),
+                ACROSS[0],
+                ACROSS[1] + STIFFER * x[0],
+                STIFFER * x[2],
+            ]
+        }
+
+        fn error(&self, x: &[f64], component: u64) -> f64 {
+            let mut bits = x.iter().fold(component, |hash, x| {
+                (hash ^ x.to_bits())
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .rotate_left(29)
+            });
+            bits ^= bits >> 31;
+            bits = bits.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            self.noise * (2.0 * (bits >> 11) as f64 / (1_u64 << 53) as f64 - 1.0)
+        }
+    }
+
+    impl Pes for Rough {
+        fn evaluate(&mut self, x: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            let t = (x[0] / WIDTH).tanh();
+            let top = HEIGHT * (1.0 - t * t);
+            let soft = ACROSS[1] + STIFFER * x[0];
+            let mut gradient = vec![
+                -2.0 * top * t / WIDTH + 0.5 * STIFFER * x[2] * x[2],
+                ACROSS[0] * x[1],
+                soft * x[2],
+            ];
+            for (i, value) in gradient.iter_mut().enumerate() {
+                *value += self.error(x, i as u64);
+            }
+            PesDeriv {
+                energy: vec![top + 0.5 * (ACROSS[0] * x[1] * x[1] + soft * x[2] * x[2])],
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let [xx, yy, zz, xz] = Self::curvatures(x);
+            Ok(vec![
+                xx * v[0] + xz * v[2],
+                yy * v[1],
+                zz * v[2] + xz * v[0],
+            ])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    fn search(noise: f64, start: [f64; 3]) -> Result<Search, SiError> {
+        let masses = [AMU; 3];
+        let surface = &mut Rough { noise };
+        locate(Target::Saddle, surface, &start, &masses, false, false)
+    }
+
+    /// Points in all directions at up to `farthest` bohr.
+    fn starts(farthest: f64) -> impl Iterator<Item = [f64; 3]> {
+        (0..200).map(move |i| {
+            let i = f64::from(i);
+            let cosine = 1.0 - 2.0 * (i * 0.618_034).fract();
+            let sine = (1.0 - cosine * cosine).sqrt();
+            let turn = i * 2.4;
+            let far = farthest * (i * 0.754_878).fract();
+            [
+                far * cosine,
+                far * sine * turn.cos(),
+                far * sine * turn.sin(),
+            ]
+        })
+    }
+
+    #[test]
+    fn a_file_within_the_stated_distance_leads_to_the_saddle() {
+        for start in starts(FARTHEST) {
+            let along = Rough::curvatures(&start)[0];
+            match search(0.0, start) {
+                Ok(found) => {
+                    let x = found.found.map_or(start.to_vec(), |saddle| saddle.x);
+                    assert!(longest(&x) < 1.0e-9, "{start:?} {x:?}");
+                    assert_eq!(found.left.error(1.0e3).expect("error"), 0.0);
+                }
+                Err(error) => {
+                    let reason = error.to_string();
+                    assert!(along > -1.0e-3, "{start:?} {reason}");
+                    assert!(reason.contains("curves up in every direction"), "{reason}");
+                }
+            }
+        }
+    }
+
+    /// Two bends across a line of atoms can be the softest modes, without a
+    /// force.
+    #[test]
+    fn the_search_goes_up_along_the_unstable_mode_with_a_force() {
+        let unit = |k: usize| (0..3).map(|i| f64::from(u8::from(i == k))).collect();
+        let modes = SaddleModes {
+            mode: unit(0),
+            values: vec![-0.3, -0.2, 0.5],
+            vectors: vec![unit(0), unit(1), unit(2)],
+            products: 0,
+            enclosure: None,
+        };
+        let step = step_to(Target::Saddle, &modes, &[0.0, 0.01, 0.02], &[1.0; 3]);
+        assert!(!step.newton);
+        let expected = [0.0, 0.05, -0.04];
+        for (moved, expected) in step.moved.iter().zip(expected) {
+            assert!((moved - expected).abs() < 1.0e-15, "{:?}", step.moved);
+        }
+        let far = step_to(Target::Saddle, &modes, &[0.0, 0.01, 4.0], &[1.0; 3]).moved;
+        assert!((longest(&far) - LONGEST_STEP).abs() < 1.0e-15);
+        assert!(
+            far[1] > 0.04,
+            "the long step along the other mode is cut alone"
+        );
+    }
+
+    #[test]
+    fn a_refusal_says_where_the_search_ended() {
+        let start = [0.3, 0.45, 0.0];
+        let reason = search(0.0, start).err().expect("too far").to_string();
+        assert!(reason.contains("ended 0.29 angstrom away"), "{reason}");
+        assert!(reason.contains("at most 0.26"), "{reason}");
+    }
+
+    /// `ln κ` changes with the saddle by the energy and the vibrations there.
+    #[test]
+    fn the_error_holds_the_distance_that_noise_leaves() {
+        let beta = 1.0 / (KB_DEFAULT * 200.0);
+        let reference = |x: &[f64]| {
+            let [xx, yy, zz, _] = Rough::curvatures(x).map(|c| 0.5 * beta * (c.abs() / AMU).sqrt());
+            let energy = Rough { noise: 0.0 }.evaluate(x, 1, 3, 0).energy[0];
+            xx + (2.0 * yy.sinh()).ln() + (2.0 * zz.sinh()).ln() + beta * (energy - HEIGHT).abs()
+        };
+        for noise in [1.0e-7, 1.0e-6, 1.0e-5] {
+            let mut largest = 0.0_f64;
+            let mut outside = 0;
+            for start in starts(0.1) {
+                let found = search(noise, start).expect("saddle");
+                let x = found.found.map_or(start.to_vec(), |saddle| saddle.x);
+                let missed = (reference(&x) - reference(&[0.0; 3])).abs();
+                let error = found.left.error(beta).expect("error");
+                assert!(missed <= 2.0 * error, "{noise} {start:?}: {missed} {error}");
+                outside += usize::from(missed > error);
+                largest = largest.max(error);
+            }
+            // The error is estimated from a few samples of the noise.
+            assert!(outside <= 2, "{noise}: {outside} of 200");
+            assert!(largest < 3.0e3 * noise, "{noise}: {largest}");
+        }
+        let found = search(1.0e-3, [0.02, 0.0, 0.01]).expect("a stationary region");
+        let reason = found.left.error(beta).expect_err("too noisy").to_string();
+        assert!(reason.contains("too noisy"), "{reason}");
+    }
+}

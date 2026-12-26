@@ -3,15 +3,12 @@
 //!
 //! The orbit is an unchirped cosine series and the determinant that of its Hill
 //! matrix ([`crate::uniform_ln_kappa_refined_with`]). The Hessians of the
-//! matrix are interpolated between nested grids. Its target of `ln κ` is
-//! [`TARGET`], that of the chirped route, and not the tighter one of the
-//! library.
+//! matrix are interpolated between nested grids. It is solved to half of the
+//! target in the configuration, as the chirped route is, and not to the tighter
+//! [`crate::ln_kappa_target`] of the library.
 
 use super::*;
 use crate::ChirpMap;
-
-/// Target of `ln κ`. The library solves to [`crate::ln_kappa_target`].
-const TARGET: f64 = 5e-5;
 
 /// How the orbit is laid out in imaginary time.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -56,13 +53,14 @@ pub(super) fn validate(config: &WorkflowConfig) -> Result<(), SiError> {
     Ok(())
 }
 
-/// The row of one temperature. `kelvin` is the temperature whose `β` is
+/// The row of one temperature, solved to `target`. `kelvin` is the temperature whose `β` is
 /// solved, `nominal` the one that the row reports. `found_orbit` gets each
 /// solved orbit, and that of the rate last. `keep_orbit` gets the orbit of an
 /// accepted rate and returns the gradients that it took.
 pub(super) fn record<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
+    target: f64,
     nominal: f64,
     kelvin: f64,
     started: Instant,
@@ -71,16 +69,15 @@ pub(super) fn record<P: Pes>(
 ) -> Result<(RateRecord, u64), SiError> {
     let hill = crate::HillOptions::default()
         .with_interpolation(true)
-        .with_ln_kappa_target(Some(TARGET))?;
+        .with_ln_kappa_target(Some(0.5 * target))?;
     let plain = ChirpMap::plain(0.5 * std::f64::consts::PI)?;
     let rate =
         crate::cbe::uniform_ln_kappa_watched(pes, system, kelvin, &hill, |coeff, k_count| {
             found_orbit(coeff, k_count, plain)
         })?;
-    let largest = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
-    if rate.bar.is_nan() || rate.bar > largest {
+    if rate.bar.is_nan() || rate.bar > target {
         return Err(SiError::runtime(format!(
-            "uniform ln kappa bar {:.6e} exceeds certification bar {largest:.6e}",
+            "uniform ln kappa bar {:.6e} exceeds certification bar {target:.6e}",
             rate.bar
         )));
     }
@@ -204,6 +201,7 @@ mod tests {
         record(
             &mut well,
             &system,
+            crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             50.0,
             crate::spectral::pre_codata_kelvin(50.0),
             Instant::now(),
@@ -362,7 +360,8 @@ mod tests {
             );
             assert!(calls.solver_force_requests.is_none());
         }
-        assert_eq!(sum(&rows, |calls| calls.forces), geometries);
+        // No row counts the gradient that shows the geometry to be stationary.
+        assert_eq!(sum(&rows, |calls| calls.forces), geometries - 1);
         assert_eq!(sum(&rows, |calls| calls.hvps), products);
     }
 
@@ -390,11 +389,11 @@ mod tests {
     fn a_monitored_surface_separates_the_gradients_that_the_solver_asked_for() {
         let (rows, [geometries, gradients, _]) = rows(true);
         assert!(gradients < geometries);
-        assert_eq!(sum(&rows, |calls| calls.forces), geometries);
+        assert_eq!(sum(&rows, |calls| calls.forces), geometries - 1);
         let requests = sum(&rows, |calls| {
             calls.solver_force_requests.expect("requests")
         });
-        assert_eq!(requests, gradients);
+        assert_eq!(requests, gradients - 1);
     }
 
     /// A free nonlinear molecule whose light atom goes from one heavy atom to
@@ -509,34 +508,158 @@ mod tests {
     /// The rows of the soft bend, and the energies and forces that the surface
     /// received.
     fn soft_bend_rows(temperatures: &[f64], bend_integral: bool) -> (Vec<RateRecord>, u64) {
-        let mut config: WorkflowConfig = toml::from_str(&format!(
+        let settings = format!("route = \"uniform\"\nbend_integral = {bend_integral}");
+        let (report, [geometries, _]) = soft_bend_report(temperatures, &settings);
+        (report.results, geometries)
+    }
+
+    /// The report on the soft bend with `settings`, and the geometries and
+    /// products that the surface received.
+    fn soft_bend_report(temperatures: &[f64], settings: &str) -> (WorkflowReport, [u64; 2]) {
+        soft_bend_report_from(&SoftBend::geometry(), temperatures, settings)
+    }
+
+    /// The same with `geometry` as the content of the file.
+    fn soft_bend_report_from(
+        geometry: &Geometry,
+        temperatures: &[f64],
+        settings: &str,
+    ) -> (WorkflowReport, [u64; 2]) {
+        let mut report = execute(&proton("uniform"), WorkflowCommand::Rate).expect("report");
+        report.results.clear();
+        let config: WorkflowConfig = toml::from_str(&format!(
             r#"
                 temperatures = {temperatures:?}
-                route = "uniform"
+                {settings}
                 [system]
                 name = "soft bend"
+                molecule = true
                 [pes]
-                kind = "proton"
+                kind = "cbe"
+                library = "not opened"
             "#
         ))
         .expect("config");
-        let mut report = execute(&config, WorkflowCommand::Rate).expect("report");
-        report.results.clear();
-        config.system.molecule = true;
-        config.bend_integral = Some(bend_integral);
-        let geometry = SoftBend::geometry();
         let mut surface = SoftBend;
         let mut pes = CallTally::new(&mut surface);
         let saddle = pes.evaluate(&geometry.coordinates_bohr, 1, 18, 0).energy[0];
         run_generic(
             &config,
             WorkflowCommand::Rate,
-            &geometry,
+            geometry,
             saddle,
             &mut pes,
             &mut report,
         );
-        (report.results, pes.geometries)
+        (report, [pes.geometries, pes.products])
+    }
+
+    /// The bend is integrated next to the orbit with `bend_integral = true`, and
+    /// after the uniform rates of all rows without it.
+    #[test]
+    fn both_bend_integrals_start_from_the_saddle_of_the_surface() {
+        let exact = SoftBend::geometry();
+        let mut file = exact.clone();
+        for x in &mut file.coordinates_bohr {
+            *x = (*x / ANGSTROM_TO_BOHR * 1.0e3).round() / 1.0e3 * ANGSTROM_TO_BOHR;
+        }
+        let run = |geometry: &Geometry, settings: &str| {
+            let (report, _) = soft_bend_report_from(geometry, &[160.0], settings);
+            let row = &report.results[0];
+            let best = row.recommended.as_ref().expect("rate");
+            assert_eq!(best.formula, Formula::BendIntegrated);
+            let bend = row.bend.as_ref().expect("bend");
+            let values = [
+                bend.integrated.ln_kappa.expect("integrated"),
+                bend.gaussian.ln_kappa.expect("gaussian"),
+                best.ln_kappa,
+            ];
+            (values, report.saddle.is_some())
+        };
+        for settings in ["", "bend_integral = true"] {
+            let (expected, moved) = run(&exact, settings);
+            assert!(!moved);
+            let (found, moved) = run(&file, settings);
+            assert!(moved, "three decimals miss the saddle");
+            for (found, expected) in found.iter().zip(expected) {
+                assert!(
+                    (found - expected).abs() < 1.0e-6,
+                    "{settings}: {found} {expected}"
+                );
+            }
+        }
+    }
+
+    /// The plain rate is recommended at 160 K and the uniform one at 200 K. The
+    /// bend is soft at both temperatures.
+    #[test]
+    fn the_bend_is_integrated_where_the_recommended_rate_uses_it() {
+        let temperatures = [160.0, 200.0, 300.0];
+        let (full, _) = soft_bend_report(&temperatures, "bend_integral = true");
+        let (used, received) = soft_bend_report(&temperatures, "");
+        let value = |row: &RateRecord| {
+            let best = row.recommended.clone().expect("rate");
+            (best.formula, best.ln_kappa, best.bar)
+        };
+        for (row, full) in used.results.iter().zip(&full.results) {
+            assert_eq!(value(row), value(full), "{} K", row.temperature_k);
+            assert!(full.bend_estimate.is_none());
+        }
+        let [soft, uniform, hot] = &used.results[..] else {
+            panic!("three rows");
+        };
+        assert_eq!(value(soft).0, Formula::BendIntegrated);
+        assert!(soft.bend.is_some() && soft.warning.is_none());
+        assert_eq!(value(uniform).0, Formula::Uniform);
+        assert!(uniform.bend.is_none());
+        let warning = uniform.warning.as_ref().expect("a soft bend");
+        assert!(warning.contains("bend_integral = true"), "{warning}");
+        assert!(hot.bend_estimate.is_none() && hot.warning.is_none());
+
+        let shared = used.crossover.expect("crossover").evaluations;
+        let totals = used.results.iter().filter_map(|row| row.total_evaluations);
+        let [mut forces, mut hvps] = [shared.forces, shared.hvps];
+        for total in totals {
+            assert_eq!(
+                total.gradient_equivalents,
+                Some(total.forces + 2 * total.hvps)
+            );
+            forces += total.forces;
+            hvps += total.hvps;
+        }
+        // No row counts the energy at the saddle, the gradient that shows that
+        // geometry to be stationary, nor the two Hessians of the refusal at 300 K.
+        assert_eq!([forces + 2, hvps + 24], received);
+    }
+
+    #[test]
+    fn the_estimate_gives_up_on_a_bend_about_to_split() {
+        let mut found = None;
+        let geometry = SoftBend::geometry();
+        let system = ColdSystem {
+            masses: &geometry.masses_au,
+            x_ts: &geometry.coordinates_bohr,
+            e_ts: SoftBend::at(&geometry.coordinates_bohr).0,
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 200.0);
+        crate::cold::cold_ln_kappa_with_orbit(
+            &mut SoftBend,
+            &system,
+            beta,
+            ColdOptions::default(),
+            |coeff, k_count, map| {
+                found = Some(Orbit::new(coeff, k_count, map));
+                Ok(())
+            },
+        )
+        .expect("a rate");
+        let orbit = found.expect("an orbit");
+        let estimate = |beta| crate::bend::estimated_shift(&mut SoftBend, &system, beta, &orbit);
+        assert!(estimate(beta).expect("an estimate") < -0.3);
+        // The ring of a colder orbit is unstable or lost.
+        assert!(estimate(beta * 200.0 / 120.0).is_err());
     }
 
     #[test]
@@ -549,8 +672,8 @@ mod tests {
         let (rows, received) = soft_bend_rows(&[120.0], true);
         assert_eq!(rows[0].formula, Some(RateFormula::BendIntegrated));
         let bend = rows[0].bend.as_ref().expect("bend");
-        // `attempt` has the energy at the saddle and the calls of the straight
-        // orbit, which no row counts.
+        // `attempt` has the energy at the saddle, the search for the saddle and
+        // the calls of the straight orbit. No row counts the last two.
         assert_eq!(
             rows[0].evaluations.forces + bend.evaluations.forces,
             received - (attempt - 1)

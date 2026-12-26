@@ -9,7 +9,7 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, l
 use serde::Serialize;
 
 use super::bound_to_free::{BoundToFree, ExactRate};
-use super::{far_from_exact, instanton, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
+use super::{far_from_exact, instanton, refused, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
 use crate::dft::AU_TIME_S;
 use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig};
 use crate::error::SiError;
@@ -22,7 +22,7 @@ use crate::nonadiabatic_lobatto::{
 };
 use crate::rearrangements::distance;
 use crate::units::KB_HARTREE;
-use crate::workflow::{refusal_kind, Refusal};
+use crate::workflow::Refusal;
 
 /// Smallest part of the thermal time on either state at the start.
 const START_SHARE: f64 = 0.1;
@@ -76,14 +76,7 @@ pub struct PathRecord {
 pub(super) struct Diabatic {
     model: DiabaticStates,
     /// Frequencies of the reactant in atomic units.
-    frequencies: Vec<f64>,
-}
-
-fn refusal(error: &SiError) -> Refusal {
-    Refusal {
-        kind: refusal_kind(error).to_string(),
-        reason: error.to_string(),
-    }
+    pub(super) frequencies: Vec<f64>,
 }
 
 impl Deref for Diabatic {
@@ -166,7 +159,7 @@ impl Diabatic {
 
     /// Refuses a coupling that changes too much around the hop, where it is taken. It can be
     /// zero there, as in the plane of a molecule.
-    fn require_even_coupling(&self, hop: &[f64], beta: f64) -> Result<(), SiError> {
+    pub(super) fn require_even_coupling(&self, hop: &[f64], beta: f64) -> Result<(), SiError> {
         let slope = per_root_mass(&self.coupling.gradient(hop), &self.masses);
         let d = slope.len();
         let hessian = self.states[0].hessian(&self.minimum);
@@ -192,7 +185,7 @@ impl Diabatic {
         )))
     }
 
-    fn exact(&self, beta: f64) -> Result<ExactRate, SiError> {
+    pub(super) fn exact(&self, beta: f64) -> Result<ExactRate, SiError> {
         let ([mass], [minimum]) = (self.masses.as_slice(), self.minimum.as_slice()) else {
             return Err(SiError::value(
                 "the exact golden-rule rate is known for one coordinate only",
@@ -210,12 +203,19 @@ impl Diabatic {
         .log_rate(beta)
     }
 
+    /// `ln` of the harmonic partition function of the reactant from its minimum.
+    pub(super) fn log_partition(&self, beta: f64) -> Result<f64, SiError> {
+        let hessian = self.states[0].hessian(&self.minimum);
+        let (partition, _) =
+            reactant_partition(&self.well(&hessian), &self.masses, beta, 1.0, false)?;
+        Ok(partition.log)
+    }
+
     pub fn thermal_row(&self, temperature: f64) -> GoldenRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
         let per_second = ln_certified(AU_TIME_S);
-        let hessian = self.states[0].hessian(&self.minimum);
-        let partition = reactant_partition(&self.well(&hessian), &self.masses, beta, 1.0, false);
+        let partition = self.log_partition(beta);
         let paths: Vec<Result<LobattoGoldenRate, SiError>> = self
             .crossings
             .iter()
@@ -226,7 +226,7 @@ impl Diabatic {
                 Ok(path)
             })
             .collect();
-        let total = partition.and_then(|(partition, _)| Total::of(&paths, &partition.log));
+        let total = partition.and_then(|log_partition| Total::of(&paths, log_partition));
         let classical: Result<Vec<f64>, SiError> = self
             .crossings
             .iter()
@@ -269,12 +269,12 @@ impl Diabatic {
                 .zip(exact.as_ref().ok())
                 .map(|(total, exact)| total.log - exact.log_rate)
                 .and_then(|log_ratio| far_from_exact("the instanton rate", log_ratio)),
-            refusal: total.as_ref().err().map(refusal),
+            refusal: total.as_ref().err().map(refused),
             exact_refusal: exact.as_ref().err().map(|error| Refusal {
                 kind: "no-exact-result".to_string(),
                 reason: error.to_string(),
             }),
-            classical_refusal: classical.as_ref().err().map(refusal),
+            classical_refusal: classical.as_ref().err().map(refused),
             channels: None,
             paths: Some(self.records(&paths, found, beta)),
             wall_seconds: started.elapsed().as_secs_f64(),
@@ -303,7 +303,7 @@ impl Diabatic {
                 ln_error: found.and_then(|path| path.error.total()),
                 action: orbit.map(|orbit| orbit.action()),
                 product_time_fraction: orbit.map(|orbit| 1.0 - orbit.tau() / beta),
-                refusal: path.as_ref().err().map(refusal),
+                refusal: path.as_ref().err().map(refused),
             }
         };
         self.crossings.iter().zip(paths).map(record).collect()
@@ -321,7 +321,7 @@ impl Total {
     /// Sum over the paths, or the first refusal.
     fn of(
         paths: &[Result<LobattoGoldenRate, SiError>],
-        log_partition: &f64,
+        log_partition: f64,
     ) -> Result<Self, SiError> {
         let mut parts = Vec::with_capacity(paths.len());
         for path in paths {
@@ -338,13 +338,13 @@ impl Total {
         Ok(Self {
             log: largest + ln_certified(sum) - log_partition,
             error: errors.map(|errors| exact_dot_f64(&shares, &errors) / sum),
-            log_partition: *log_partition,
+            log_partition,
         })
     }
 }
 
 /// Paths through one crossing.
-struct Crossing<'a> {
+pub(super) struct Crossing<'a> {
     model: &'a Diabatic,
     point: &'a [f64],
     /// Share of the thermal time on the reactant for two lines along the normal of the seam.
@@ -352,7 +352,7 @@ struct Crossing<'a> {
 }
 
 impl<'a> Crossing<'a> {
-    fn new(model: &'a Diabatic, point: &'a [f64]) -> Self {
+    pub(super) fn new(model: &'a Diabatic, point: &'a [f64]) -> Self {
         let slopes = model.states.each_ref().map(|state| {
             let gradient = state.gradient(point);
             let parts = gradient.iter().zip(&model.masses);

@@ -79,7 +79,7 @@ pub(crate) use guided::lobatto_golden_rule_guided_rate;
 pub(crate) use mesh::PanelSamples;
 pub(crate) use partition::{
     height_of_minimum, log_rigid_factor, minimum_offset, per_root_mass, reactant_partition,
-    RigidSplit,
+    largest_component, rigid_part, RIGID_FORCE, RigidSplit,
 };
 pub use mesh::SurfaceCalls;
 pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantCheck, ReactantWell};

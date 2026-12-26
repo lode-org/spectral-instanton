@@ -45,7 +45,7 @@ pub struct GpTraining {
     pub fixed_refits: bool,
 }
 
-use crate::pes::{symmetric_mean, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{symmetric_hessian, symmetric_mean, DirectionalProduct, Pes, PesDeriv, Phase};
 
 #[path = "gpridge_directional.rs"]
 mod gpridge_directional;
@@ -904,6 +904,8 @@ impl<O: Pes> GpCurvaturePes<O> {
                 "saddle: n_dof must be 3 n_atoms, g_ts n_dof and h_ts n_dof^2",
             ));
         }
+        symmetric_hessian(h_ts, n_dof)
+            .map_err(|error| SiError::value(format!("saddle_hessian: {error}")))?;
         let capi = Capi::open(capi)?;
         let atoms = build_atoms_handle(&capi, n_dof / 3, None)?;
         let init = GpInitSpec {
@@ -3207,6 +3209,21 @@ mod tests {
                 .sum();
             assert_eq!(g[a], expected);
         }
+    }
+
+    /// The check comes before the library is opened.
+    #[test]
+    fn a_saddle_hessian_with_one_triangle_is_refused() {
+        let mut h = saddle_hessian(6);
+        h[1] = 0.5;
+        let x_ts = dimer(1.2, 0.02);
+        let none = Path::new("no-such-library");
+        let refused = GpCurvaturePes::new(Rest, none, &x_ts, 0.0, &h, HillPolicy::Gp, |_| {});
+        let error = refused.err().expect("one triangle").to_string();
+        assert!(
+            error.contains("saddle_hessian: the Hessian has one triangle only"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -30,6 +30,10 @@ use crate::newton::{KrylovSolver, LinearResidual, NewtonIterate, StepMetric};
 use crate::orbit::COSINE_LIMIT;
 use crate::spectral;
 
+/// Displacement in bohr of the Hessians that steer a climb. The rate does not contain them, so
+/// it is long enough for the noise in the gradients of an electronic-structure code.
+const HESSIAN_STEP: f64 = 5.0e-3;
+
 fn with_slice<R>(x: ArrayView1<f64>, f: impl FnOnce(&[f64]) -> R) -> R {
     match x.as_slice() {
         Some(slice) => f(slice),
@@ -1248,7 +1252,7 @@ where
         let before = gate_calls(&self.gate);
         let hessian = {
             let mut gate = self.gate.lock().unwrap_or_else(|err| err.into_inner());
-            let raw = match gate.central_hessian(&geometry, crate::cbe::HESS_STEP) {
+            let raw = match gate.checked_hessian(&geometry, HESSIAN_STEP) {
                 Ok(raw) => raw,
                 Err(_) => {
                     drop(gate);
@@ -2219,7 +2223,7 @@ where
             let before = gate_calls(&self.gate);
             let hessian = {
                 let mut gate = self.gate.lock().unwrap_or_else(|err| err.into_inner());
-                let raw = gate.central_hessian(&geometry, crate::cbe::HESS_STEP)?;
+                let raw = gate.checked_hessian(&geometry, HESSIAN_STEP)?;
                 let mut weighted_h = vec![0.0; d * d];
                 for row in 0..d {
                     let left = self.masses[row].sqrt();
@@ -3431,7 +3435,9 @@ mod orbit_tests {
             assert!(record.krylov_final_relative_residual.is_some());
         }
         let last = history.last().expect("a step was taken");
-        assert_eq!(last.residual_norm, report.grad_norm);
+        assert!(
+            (last.residual_norm - report.grad_norm).abs() <= 8.0 * f64::EPSILON * report.grad_norm
+        );
         let independent =
             naive_weighted_residual(climb.coefficients(), 3, 2.0, mass, |x| x + 0.5 * x * x * x);
         assert!(

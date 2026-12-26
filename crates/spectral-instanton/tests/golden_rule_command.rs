@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const BATH: &str = include_str!("../examples/config/golden-rule-bath.toml");
 const LINES: &str = include_str!("../examples/config/golden-rule-lines.toml");
@@ -771,6 +771,116 @@ fn the_height_of_the_crossing_can_come_from_another_method() {
 }
 
 #[test]
+fn a_crossing_that_is_not_above_the_minimum_is_an_error_that_names_the_key() {
+    for height in ["0.0", "-5.0", "nan", "inf", "1e300"] {
+        let lines = format!("kind = \"quadratic\"\ncrossing_height_kcal_mol = {height}");
+        let config = molecule("low", &[("kind = \"quadratic\"", &lines)]);
+        let output = golden_rule(&config, &[]);
+        assert_eq!(output.status.code(), Some(2), "{height}");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let value = height.to_lowercase().replace("nan", "NaN");
+        let named = format!("model.surfaces.crossing_height_kcal_mol is {value} kcal/mol");
+        assert!(errors.contains(&named), "{errors}");
+    }
+    let high = changed_point("minimum", "high", |point| {
+        let energy = point["energy_hartree"].as_f64().unwrap();
+        point["energy_hartree"] = json!(energy + 0.05);
+    });
+    let config = molecule(
+        "high",
+        &[("../../testdata/model_pyramid_minimum.json", &high)],
+    );
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("is -19.18 kcal/mol above"));
+}
+
+/// The rate leaves out what moves or turns the whole molecule.
+#[test]
+fn a_molecule_with_a_net_force_has_a_warning_that_states_its_size() {
+    let warning = |state: &str, name: &str, push: [f64; 12]| {
+        let file = changed_point(state, name, |point| {
+            for (value, push) in point["gradient_hartree_bohr"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(push)
+            {
+                *value = json!(value.as_f64().unwrap() + push);
+            }
+        });
+        let shipped = format!("../../testdata/model_pyramid_{state}.json");
+        let report = report(&golden_rule(&molecule(name, &[(&shipped, &file)]), &[]));
+        let row = &report["results"][0];
+        assert_eq!(row["status"], "ok", "{row}");
+        row["warning"].as_str().unwrap().to_string()
+    };
+    let force = |size: f64| std::array::from_fn(|i| if i % 3 == 0 { 0.25 * size } else { 0.0 });
+    for (state, place) in [
+        ("minimum", "the reactant at its minimum"),
+        ("reactant", "the reactant at the crossing point"),
+        ("product", "the product at the crossing point"),
+    ] {
+        let text = warning(state, &format!("pushed-{state}"), force(0.01));
+        let named = format!("{place} has a net force of 1.0e-2 hartree/bohr");
+        assert!(text.contains(&named), "{text}");
+        let text = warning(state, &format!("touched-{state}"), force(1e-4));
+        assert!(!text.contains("net force"), "{text}");
+    }
+    let mut turn = [0.0; 12];
+    (turn[4], turn[7]) = (0.02, -0.02);
+    let text = warning("product", "turned", turn);
+    assert!(text.contains("a net torque of 5.4e-2 hartree"), "{text}");
+}
+
+/// The product has the larger torque, and the minimum has the larger rigid part of the gradient,
+/// which is what the limit is for.
+#[test]
+fn the_warning_of_a_net_force_names_the_gradient_that_is_furthest_above_the_limit() {
+    let minimum = pushed("minimum", "furthest-minimum", 0, 0.01);
+    let product = pushed("product", "furthest-product", 4, 0.006);
+    let changes = [
+        ("../../testdata/model_pyramid_minimum.json", &minimum[..]),
+        ("../../testdata/model_pyramid_product.json", &product[..]),
+    ];
+    let report = report(&golden_rule(&molecule("furthest", &changes), &[]));
+    let text = report["results"][0]["warning"].as_str().unwrap();
+    let named = "the reactant at its minimum has a net force of 1.0e-2 hartree/bohr";
+    assert!(text.contains(named), "{text}");
+}
+
+/// The rigid part of this gradient is below the limit with the masses in the order of the
+/// configuration, and above it with those of the crossing where the light atom is elsewhere.
+#[test]
+fn the_warning_of_a_net_force_takes_the_masses_of_every_crossing() {
+    let reactant = pushed("reactant", "isotope-reactant", 3, 0.0021);
+    let shipped = "../../testdata/model_pyramid_reactant.json";
+    let config = molecule("isotope-push", &[(LIGHT, MIXED), (shipped, &reactant)]);
+    let report = report(&golden_rule(&config, &[]));
+    let text = report["results"][0]["warning"].as_str().unwrap();
+    assert!(text.contains("a net force of 2.1e-3"), "{text}");
+}
+
+/// A shipped file with one component of its gradient changed.
+fn pushed(state: &str, name: &str, component: usize, push: f64) -> String {
+    changed_point(state, name, |point| {
+        let value = &mut point["gradient_hartree_bohr"][component];
+        *value = json!(value.as_f64().unwrap() + push);
+    })
+}
+
+/// A copy of a shipped file with a change, and its path.
+fn changed_point(state: &str, name: &str, change: impl Fn(&mut Value)) -> String {
+    let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");
+    let text = std::fs::read_to_string(format!("{files}model_pyramid_{state}.json")).unwrap();
+    let mut point = serde_json::from_str(&text).unwrap();
+    change(&mut point);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-rule-{name}.json"));
+    std::fs::write(&path, point.to_string()).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+#[test]
 fn a_molecule_that_cannot_be_used_exits_two() {
     let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");
     let short = Path::new(env!("CARGO_TARGET_TMPDIR")).join("golden-rule-short.json");
@@ -806,4 +916,58 @@ fn the_methoxy_examples_differ_in_their_masses_only() {
     ];
     assert_ne!(light, mixed);
     assert_eq!(light.replace(LIGHT, MIXED), mixed);
+}
+
+/// The shipped file of one state with its Hessian changed.
+fn with_hessian(state: &str, name: &str, change: impl Fn(usize, usize, f64) -> f64) -> PathBuf {
+    let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");
+    let text = std::fs::read_to_string(format!("{files}model_pyramid_{state}.json")).unwrap();
+    let mut point: Value = serde_json::from_str(&text).unwrap();
+    let entries = point["hessian_hartree_bohr2"].as_array_mut().unwrap();
+    let d = entries.len().isqrt();
+    for (i, entry) in entries.iter_mut().enumerate() {
+        *entry = change(i / d, i % d, entry.as_f64().unwrap()).into();
+    }
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-rule-{name}.json"));
+    std::fs::write(&path, point.to_string()).unwrap();
+    path
+}
+
+/// The energy has the symmetric part of the matrix only, so one triangle is another surface.
+#[test]
+fn a_hessian_with_one_triangle_exits_two() {
+    let upper = |row, column, h| if row <= column { h } else { 0.0 };
+    let lower = |row, column, h| if row >= column { h } else { 0.0 };
+    for state in ["minimum", "reactant", "product"] {
+        let files = [
+            with_hessian(state, &format!("{state}-upper"), upper),
+            with_hessian(state, &format!("{state}-lower"), lower),
+        ];
+        for file in files {
+            let shipped = format!("../../testdata/model_pyramid_{state}.json");
+            let name = file.file_stem().unwrap().to_str().unwrap();
+            let config = molecule(name, &[(&shipped, file.to_str().unwrap())]);
+            let output = golden_rule(&config, &[]);
+            assert_eq!(output.status.code(), Some(2), "{name}");
+            assert!(output.stdout.is_empty(), "{name}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("one triangle only"), "{name}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_small_asymmetry_of_a_hessian_does_not_change_the_rate() {
+    let rate = |changes: &[(&str, &str)], name| {
+        let output = golden_rule(&molecule(name, changes), &[]);
+        number(&report(&output)["results"][0], "ln_rate")
+    };
+    let noisy = |row: usize, column: usize, h| h + 1e-3 * f64::from(row.cmp(&column) as i8);
+    let file = with_hessian("reactant", "reactant-noisy", noisy);
+    let shipped = "../../testdata/model_pyramid_reactant.json";
+    let (exact, noisy) = (
+        rate(&[], "symmetric"),
+        rate(&[(shipped, file.to_str().unwrap())], "noisy"),
+    );
+    assert!((noisy - exact).abs() < 1e-9, "{noisy} and {exact}");
 }

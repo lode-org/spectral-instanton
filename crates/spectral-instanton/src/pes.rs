@@ -3,6 +3,7 @@ use std::fmt;
 use maryada::IntervalOps;
 
 use crate::error::{MissingBound, ShapeContext, ShapeRefusal, SiError, Uncertified};
+use crate::forcegate::LARGEST_ASYMMETRY;
 
 /// Chirped cosine orbit on a Bernstein ellipse, as binary64 coefficients.
 ///
@@ -783,6 +784,43 @@ pub(crate) fn symmetric_mean(a: f64, b: f64) -> Result<f64, SiError> {
     }
 }
 
+/// The symmetric part of a `d` by `d` Hessian that came from a file or a caller.
+///
+/// An energy has the symmetric part only, so a matrix with one triangle left at zero loses half
+/// of every coupling. That is an error at any size of the couplings. So is a larger asymmetry
+/// than differences of gradients leave.
+pub(crate) fn symmetric_hessian(hessian: &[f64], d: usize) -> Result<Vec<f64>, SiError> {
+    let largest = hessian.iter().fold(0.0_f64, |most, h| most.max(h.abs()));
+    let mut mean = hessian.to_vec();
+    let (mut apart, mut zero_above, mut zero_below) = (0.0_f64, true, true);
+    for row in 0..d {
+        for column in 0..row {
+            let (below, above) = (hessian[row * d + column], hessian[column * d + row]);
+            zero_below &= below == 0.0;
+            zero_above &= above == 0.0;
+            apart = apart.max((below - above).abs());
+            mean[row * d + column] = symmetric_mean(below, above)?;
+            mean[column * d + row] = mean[row * d + column];
+        }
+    }
+    if zero_above != zero_below {
+        let side = if zero_above { "above" } else { "below" };
+        return Err(SiError::value(format!(
+            "the Hessian has one triangle only: every entry {side} its diagonal is zero. It needs \
+             both triangles"
+        )));
+    }
+    if apart > LARGEST_ASYMMETRY * largest {
+        return Err(SiError::value(format!(
+            "the Hessian differs from its transpose by {:.0} % of its largest entry, and at most \
+             {:.0} % is accepted",
+            100.0 * apart / largest,
+            100.0 * LARGEST_ASYMMETRY
+        )));
+    }
+    Ok(mean)
+}
+
 /// The symmetric dense Hessian at `x`, row-major `x.len()` squared, from
 /// `x.len()` products `H(x) e_j` of the surface itself.
 ///
@@ -1057,6 +1095,38 @@ mod tests {
             gradient: None,
             hessian: None,
         }
+    }
+
+    /// One triangle is an error also where its entries are below the limit of the asymmetry.
+    #[test]
+    fn a_hessian_with_one_triangle_is_refused_at_any_size_of_its_entries() {
+        for coupling in [0.5, 0.01] {
+            let full = [1.0, coupling, coupling, 2.0];
+            assert_eq!(symmetric_hessian(&full, 2).unwrap(), full);
+            for (one, side) in [
+                ([1.0, coupling, 0.0, 2.0], "below"),
+                ([1.0, 0.0, coupling, 2.0], "above"),
+            ] {
+                let error = symmetric_hessian(&one, 2).unwrap_err().to_string();
+                assert!(error.contains("one triangle only"), "{error}");
+                assert!(error.contains(side), "{error}");
+            }
+        }
+        assert_eq!(
+            symmetric_hessian(&[1.0, 0.0, 0.0, 2.0], 2).unwrap(),
+            [1.0, 0.0, 0.0, 2.0]
+        );
+        assert_eq!(
+            symmetric_hessian(&[1.0, 0.5, 0.52, 2.0], 2).unwrap(),
+            [1.0, 0.51, 0.51, 2.0]
+        );
+        let error = symmetric_hessian(&[1.0, 0.5, 0.7, 2.0], 2)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("differs from its transpose by 10 %"),
+            "{error}"
+        );
     }
 
     #[test]

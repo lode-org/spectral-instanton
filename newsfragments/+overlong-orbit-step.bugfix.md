@@ -1,0 +1,1 @@
+The default orbit search shortens a continuation step that is so long that the path or its energy overflows. It used to end there, and the search was repeated with `orbit = "direct"`. Rounding decides at which temperatures this happens. Where it did for the `proton` model at 15 K, the search now takes 965 Hessian-vector products instead of 140 446.

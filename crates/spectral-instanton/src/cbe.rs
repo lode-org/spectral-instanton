@@ -4362,8 +4362,9 @@ mod tests {
         }
     }
 
-    /// The orbits here are accepted after the check of the shift has measured
-    /// their distance again, at 70 K after another step as well.
+    /// The orbits at 70 and 90 K are accepted after the check of the shift has
+    /// measured their distance again, at 70 K after another step as well. At
+    /// 84 K the numerical libraries decide whether it needs new Hessians.
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
@@ -4379,7 +4380,11 @@ mod tests {
             molecule: true,
             periodic: false,
         };
-        for (kelvin, direct) in [(70.0, 54.749076857), (90.0, 35.010175889)] {
+        for (kelvin, direct) in [
+            (70.0, 54.749076857),
+            (84.0, 39.782767531),
+            (90.0, 35.010175889),
+        ] {
             let beta = 1.0 / (KB_DEFAULT * spectral::pre_codata_kelvin(kelvin));
             let options = crate::ColdOptions {
                 curvature: crate::ColdCurvature::Interpolated,

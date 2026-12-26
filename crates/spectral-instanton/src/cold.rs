@@ -3388,6 +3388,20 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         Ok((found?, u))
     }
 
+    /// Measures the interpolated Hessians on the path of `local`. Those that
+    /// were carried there can be many steps old. `false` keeps them, where a
+    /// measurement does not pay for itself.
+    fn measure_again(&mut self, local: &mut Local) -> Result<bool, SiError> {
+        let carried = local.curvature.clone();
+        self.stale = true;
+        self.refresh(local)?;
+        let measured = local.curvature.is_some();
+        if !measured {
+            local.curvature = carried;
+        }
+        Ok(measured)
+    }
+
     /// Whether the interpolated Hessians report a shift along `u` well enough,
     /// and the distance from the orbit that they then tell.
     ///
@@ -3396,10 +3410,10 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// eigenvalue of the shift.
     ///
     /// Those at `before` measured the distance of `left`. When they are further
-    /// off, those at `local` measure it again. The eigenvalue of the shift also
-    /// follows the residual that is left, so what it changed by in the last
-    /// step, times the share of that step that is left, then has to be within a
-    /// factor of two as well.
+    /// off, or the last step did not halve the residual, those at `local`
+    /// measure it again. The eigenvalue of the shift also follows the residual
+    /// that is left, so what it changed by in the last step, times the share of
+    /// that step that is left, then has to be within a factor of two as well.
     fn shift_seen(
         &mut self,
         before: &Local,
@@ -3409,9 +3423,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         left: &Remaining,
     ) -> Result<ShiftSeen, LinearFailure> {
         let k_count = u.len() / self.d();
-        if !(inf_norm(&local.rq)? <= HALVING * inf_norm(&before.rq)?) {
-            return Ok(ShiftSeen::Unresolved);
-        }
+        let contracts = inf_norm(&local.rq)? <= HALVING * inf_norm(&before.rq)?;
         let surface = self.surface_product(local, k_count, u)?;
         let error = self.missed(local, pre, k_count, u, &surface)?;
         if !(error <= HALVING) {
@@ -3420,7 +3432,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let earlier = before.curvature.as_ref().or(before.measured());
         let image = self.product(before, earlier, k_count, u)?;
         let change = self.missed(local, pre, k_count, u, &image)?;
-        if change <= HALVING && left.distance <= left.target {
+        if contracts && change <= HALVING && left.distance <= left.target {
             return Ok(ShiftSeen::Settled(left.distance));
         }
         let rhs: Vec<f64> = local.rq.iter().map(|v| -v).collect();
@@ -3505,36 +3517,47 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let Some(mut u) = self.shift_direction(&point, &local, pre)? else {
             return Ok(Some((point, local, left.distance)));
         };
-        let mut seen = self.shift_seen(before, &local, pre, &u, &left)?;
+        let mut left = left;
+        let mut last = None;
+        let mut measured = false;
         let mut step_before = f64::INFINITY;
         loop {
-            let correction = match seen {
+            let from = last.as_ref().unwrap_or(before);
+            let correction = match self.shift_seen(from, &local, pre, &u, &left)? {
                 ShiftSeen::Settled(distance) => return Ok(Some((point, local, distance))),
                 ShiftSeen::Off(correction) => correction,
-                ShiftSeen::Unresolved => break,
+                ShiftSeen::Unresolved => {
+                    if measured || !self.measure_again(&mut local)? {
+                        break;
+                    }
+                    measured = true;
+                    let Some(direction) = self.shift_direction(&point, &local, pre)? else {
+                        return Ok(None);
+                    };
+                    u = direction;
+                    continue;
+                }
             };
             let step = self.correction_norm(&correction, 0.0, k_count);
             if !(step <= HALVING * step_before) {
                 break;
             }
             step_before = step;
-            let last = local;
             point = self.moved(&point, &correction);
-            local = self.local(&point)?;
+            last = Some(std::mem::replace(&mut local, self.local(&point)?));
             self.newton_steps += 1;
             let Some(direction) = self.shift_direction(&point, &local, pre)? else {
                 return Ok(None);
             };
             u = direction;
-            let left = Remaining {
+            left = Remaining {
                 step,
                 distance: f64::INFINITY,
                 target,
             };
-            seen = self.shift_seen(&last, &local, pre, &u, &left)?;
         }
         let (mut size_before, mut drop_before) = (f64::INFINITY, f64::INFINITY);
-        let mut eigenvalue_before = None;
+        let (mut eigenvalue_before, mut change_before) = (None, f64::INFINITY);
         loop {
             let rhs: Vec<f64> = local.rq.iter().map(|v| -v).collect();
             let mode = self.shift_mode(&mut local, pre, k_count, u)?;
@@ -3555,9 +3578,10 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 continue;
             }
             drop_before = f64::INFINITY;
-            let agreed = eigenvalue_before.is_some_and(|before: f64| {
-                (eigenvalue - before).abs() <= HALVING * eigenvalue.abs()
+            let change = eigenvalue_before.map_or(f64::INFINITY, |before: f64| {
+                ((eigenvalue - before) / eigenvalue).abs()
             });
+            let agreed = change <= HALVING;
             eigenvalue_before = Some(*eigenvalue);
             let shift = (dot(&mode.u, &rhs) - dot(response, &rhs)) / eigenvalue;
             let (mut correction, along) =
@@ -3569,10 +3593,21 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             if size <= target && agreed && inf_norm(&local.rq)? <= target {
                 return Ok(Some((point, local, size)));
             }
-            if !(size <= HALVING * size_before) {
+            // A size from an eigenvalue that is still changing does not compare
+            // with the next one, so until two agree the change has to shrink.
+            let shrinks = if agreed {
+                size <= HALVING * size_before
+            } else {
+                size.is_finite() && change <= HALVING * change_before
+            };
+            if !shrinks {
                 return Ok(None);
             }
-            size_before = size;
+            if agreed {
+                size_before = size;
+            } else {
+                (size_before, change_before) = (f64::INFINITY, change);
+            }
             point = self.moved(&point, &correction);
             local = self.local(&point)?;
             self.newton_steps += 1;
@@ -4704,11 +4739,23 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 .curvature
                 .as_ref()
                 .is_some_and(NodalCurvature::is_model);
+            // Close to a singular Jacobian a step can be hundreds of trust radii
+            // long, and the path or its energy then overflows. That is an
+            // increase of the residual like any other, and a shorter step
+            // answers it. A failure of the surface itself comes back there.
+            let overlong = self.interpolation.is_some()
+                && matches!(constraint, Constraint::Arclength { .. })
+                && excursion.is_none()
+                && dz > radius.radius;
             let mut trial_local = match self.local(&trial) {
                 Ok(trial_local) => trial_local,
                 Err(_) if carried => {
                     self.stale = true;
                     continue;
+                }
+                Err(_) if overlong => {
+                    radius.update(-f64::MAX, 1.0, step_length);
+                    return Ok(Outcome::Rejected);
                 }
                 Err(error) => return Err(error),
             };
@@ -4768,6 +4815,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 if carried && self.interpolation.is_some() {
                     self.stale = true;
                     continue;
+                }
+                let overflows = actual == f64::NEG_INFINITY;
+                if overlong && overflows && trust_scores_are_usable(0.0, certified).is_ok() {
+                    radius.update(-f64::MAX, certified, step_length);
+                    return Ok(Outcome::Rejected);
                 }
                 return Err(error);
             }
@@ -35075,7 +35127,7 @@ pub(crate) mod tests {
     /// the step is rejected on what it did to the residual.
     #[test]
     fn a_long_constraint_row_leaves_a_descent_model() -> Result<(), SiError> {
-        let (outcome, before, after) = constraint_step(2.0)?;
+        let (outcome, before, after) = constraint_step(2.0, None)?;
         assert!(matches!(outcome, Ok(Outcome::Rejected)));
         assert!(after < before, "{after:e} {before:e}");
         Ok(())
@@ -35085,7 +35137,7 @@ pub(crate) mod tests {
     /// stay where it started: shrinking is not a response.
     #[test]
     fn a_non_finite_trust_decrease_is_refused_without_shrinking() -> Result<(), SiError> {
-        let (outcome, before, after) = constraint_step(50.0)?;
+        let (outcome, before, after) = constraint_step(50.0, None)?;
         assert_eq!(after.to_bits(), before.to_bits());
         match outcome {
             Err(SiError::Continuation(message))
@@ -35102,9 +35154,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// The search on interpolated Hessians shortens such a step. It is longer
+    /// than the trust radius, and rounding decides whether one comes up.
+    #[test]
+    fn the_interpolated_search_shortens_a_step_that_overflows() -> Result<(), SiError> {
+        for step in [50.0, 1e3, 1e200] {
+            let (outcome, before, after) = constraint_step(step, Some(OrbitHessians::default()))?;
+            assert!(matches!(outcome, Ok(Outcome::Rejected)), "{step:e}");
+            assert!(after < before, "{step:e}: {after:e} {before:e}");
+        }
+        Ok(())
+    }
+
     /// Corrects towards a constraint `step` away from a point on the branch.
     /// Returns the outcome and the trust radius before and after it.
-    fn constraint_step(step: f64) -> Result<(Result<Outcome, SiError>, f64, f64), SiError> {
+    fn constraint_step(
+        step: f64,
+        interpolation: Option<OrbitHessians>,
+    ) -> Result<(Result<Outcome, SiError>, f64, f64), SiError> {
         let NullBranch {
             masses,
             x_ts,
@@ -35148,7 +35215,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
-            interpolation: None,
+            interpolation,
             shorten_overshoot: false,
             trace: None,
         };

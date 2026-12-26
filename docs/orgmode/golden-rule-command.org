@@ -279,6 +279,7 @@ Rows are refused in these cases:
 - Two lines above the crossing, with the kind =above-crossing=. Two paths in real time interfere there and $N(E)$ oscillates, which one instanton does not contain. The exact result stays in the row.
 - The bath or a molecule at or below the lowest level of the reactant or of the product, with the kind =no-rate=. The reason has the level. For a molecule it is that of the harmonic vibrations around the minimum of each surface, and a product without a minimum has none.
 - The bath with a =correlation_return= of 0.9 and above, with the kind =no-rate=.
+- Two lines, or a bath with one vibration, with a golden-rule probability above 1, with the kind =strong-coupling=. The coupling is too strong for second order. With more coordinates $N(E)$ is a sum over open states and can be above 1.
 
 The bath has no exact result at a fixed energy. Its levels are separate, so =exact_refusal= has the kind =no-exact-result=.
 
@@ -341,7 +342,7 @@ k(E) = \frac{\sigma_R\, m}{\sigma_X} \frac{N(E)}{2 \pi \hbar\, \rho(E)} .
 \]
 Energies count from the lowest vibrational level of the reactant. $E_n$ is the energy of a state above the lowest level of the crossing point, so $E - E_n$ is the energy in the coordinate that crosses. It is never below the lowest level of the reactant.
 
-- $P$ of =weak_coupling_rate_per_s= is the Airy function of the golden rule for two lines, as above. It contains tunnelling.
+- $P$ of =weak_coupling_rate_per_s= is the Airy function of the golden rule for two lines, as above. It contains tunnelling, and it swings with the energy, see [[*The swing above the crossing][below]].
 - $P = 1 - \exp(-4 \pi \Delta^2 / \hbar\, \delta F v)$ of =landau_zener_rate_per_s= is that of Landau and Zener for two passages with the velocity $v$ at the crossing. It is zero below the crossing, and it is the only number of the command that is not of second order in $\Delta$.
 - The harmonic vibrations are counted in steps of 1 cm⁻¹ with all their combinations, by the method of Beyer and Swinehart. The rotation is that of a rigid classical body. With an angular momentum, or without moments of inertia, the levels lie apart, and $\rho$ is the smooth one of steepest descent.
 - =instanton_rate_per_s= is the thermal instanton of the same two lines with the same vibrations and rotation, brought to the energy by steepest descent. Its path has no lower end, as the lines have none.
@@ -361,6 +362,13 @@ from the partition functions and not from the rows, so they do not depend on the
 | 14               | 3.12 × 10⁸         | 1.95 × 10⁸        | 2.98 × 10⁸                  |
 | 20               | 1.52 × 10⁹         | 1.33 × 10⁹        | 1.49 × 10⁹                  |
 | 40               | 8.82 × 10⁹         | 8.63 × 10⁹        | 8.83 × 10⁹                  |
+
+** The swing above the crossing
+Above the crossing the system passes it on the way in and on the way out, and the two passages interfere. For one state of the crossing point, =weak_coupling_rate_per_s= therefore swings between 0 and 2 times =landau_zener_rate_per_s= with the energy, around a mean of 1 at a small coupling. A value of 1.8 times or almost zero is no error. The mean and the instanton do not have the swing, and =warning= then names a large factor. Many open states of the crossing point average it out, as in the example.
+
+The swing is fast for shallow slopes and heavy atoms. With $\mu$ = 56 u, $F$ = 0.002 and $\delta F$ = 0.05 hartree/bohr one period is 0.002 kcal/mol at 20 kcal/mol above the crossing. No experiment has such a sharp energy, so compare an experiment with an average of the rates over a small range of energies that has several periods. =landau_zener_rate_per_s= is close to this average well above the crossing.
+
+No probability is above 1. When that of the golden rule is, for one state of the crossing point, the coupling is too strong for second order. The row then has no weak-coupling rate and no instanton, and =instanton_refusal= has the kind =strong-coupling= with the probability. =landau_zener_rate_per_s= stays, because it holds at any coupling. At a temperature this is decided by the mean probability at the energies that carry the rate. $N(E)$ is a sum over states and can be above 1.
 
 ** The mass belongs to the slopes
 The slopes have to be derivatives by the coordinate that has the mass $\mu$. The rates depend on $\delta F^2 / \mu$ and $F^2 / \mu$ only. With the Cartesian gradients $g_0$ and $g_1$ and the mass $m_i$ of each coordinate, $\delta F^2 / \mu$ is $\sum_i (g_0 - g_1)_i^2 / m_i$. Two pairs of a slope and a mass have this value:
@@ -388,7 +396,7 @@ The masses are the same when all atoms that move have the same mass. Otherwise t
 | =warning=                                          | Null, or how many times the weak-coupling rate the instanton rate is, when they differ by more than a factor of 1.1. The weak-coupling rate is the exact one here. |
 | =next_order=, =reactant_next_order=, =stationary_temperature_k= | As above, for the instanton.                                     |
 | =instanton_path_energy_kcal_mol=                   | Energy of the instanton in the coordinate that crosses, from the lowest level of the reactant. |
-| =instanton_refusal=                                | Null, or why there is no instanton.                                           |
+| =instanton_refusal=                                | Null, or why there is no instanton. With the kind =strong-coupling= the weak-coupling rate is missing too. |
 | =refusal=                                          | Null, or why the row has no rate at all. The exit status is 3 when every row has one. |
 
 An instanton with a path energy at or below zero is refused with the kind =below-lowest-level=: the straight lines go on below the reactant, and a molecule does not. The counted rates stay in the row. They end at the lowest level by a cut and not by a turning point, so take [[*Quadratic surfaces][quadratic surfaces]] or engines when much of the rate comes from there.

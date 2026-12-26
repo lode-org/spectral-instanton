@@ -18,7 +18,8 @@ use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified}
 use serde::Serialize;
 
 use super::fixed_energy::{
-    descends, log_rate, require_bound_energy, require_rotation, thermal_density, Density, NoResult,
+    descends, log_rate, require_bound_energy, require_rotation, require_weak_coupling,
+    thermal_density, Density, NoResult,
 };
 use super::{far_from_exact, INVERSE_CM, KCAL_MOL};
 use crate::crossed_lines::LinearCrossing;
@@ -304,6 +305,8 @@ pub struct CrossingThermalRecord {
 struct Counted {
     weak_coupling: f64,
     landau_zener: f64,
+    /// Largest probability of the golden rule for one state of the crossing point.
+    largest: f64,
     density: Density,
 }
 
@@ -448,7 +451,8 @@ impl StatisticalCrossing {
     ) -> Result<Counted, SiError> {
         let width = energy / intervals as f64;
         let states = self.crossing.states(rotation, width, intervals)?.states;
-        let sum = |passage: Passage| -> Result<f64, SiError> {
+        let sum = |passage: Passage| -> Result<[f64; 2], SiError> {
+            let mut largest = 0.0_f64;
             let mut terms = Vec::with_capacity(states.len());
             for (j, count) in states.iter().enumerate() {
                 if *count > 0.0 {
@@ -461,10 +465,11 @@ impl StatisticalCrossing {
                             coupling,
                         )?,
                     };
+                    largest = largest.max(probability);
                     terms.push(count * probability);
                 }
             }
-            Ok(exact_sum_f64(&terms))
+            Ok([exact_sum_f64(&terms), largest])
         };
         // The levels of the vibrations and of one angular momentum lie apart. Their density is
         // that of steepest descent, which is smooth.
@@ -478,9 +483,12 @@ impl StatisticalCrossing {
         } else {
             self.smooth_density(rotation, energy)?.0
         };
+        let [weak_coupling, largest] = sum(Passage::WeakCoupling)?;
+        let [landau_zener, _] = sum(Passage::LandauZener)?;
         Ok(Counted {
-            weak_coupling: sum(Passage::WeakCoupling)?,
-            landau_zener: sum(Passage::LandauZener)?,
+            weak_coupling,
+            landau_zener,
+            largest,
             density,
         })
     }
@@ -556,26 +564,25 @@ impl StatisticalCrossing {
             self.counted(rotation, energy, coupling, intervals)
                 .map_err(NoResult::from)
         });
-        let instanton = counted
-            .as_ref()
-            .ok()
-            .map(|_| self.instanton(rotation, energy, coupling));
+        let instanton = counted.as_ref().ok().map(|counted| {
+            require_weak_coupling(counted.largest)?;
+            self.instanton(rotation, energy, coupling)
+        });
         let found = instanton.as_ref().and_then(|found| found.as_ref().ok());
         let sums = counted.as_ref().ok();
+        let weak = sums.filter(|counted| require_weak_coupling(counted.largest).is_ok());
         let rate = |log_probability: f64, density: &Density| {
             self.degeneracy * exp_certified(log_rate(log_probability, density))
         };
-        let of_count = |sum: fn(&Counted) -> f64| {
-            sums.map(|counted| {
-                let probability = sum(counted);
-                if probability > 0.0 {
-                    rate(ln_certified(probability), &counted.density)
-                } else {
-                    0.0
-                }
-            })
+        let of_count = |probability: f64, density: &Density| {
+            if probability > 0.0 {
+                rate(ln_certified(probability), density)
+            } else {
+                0.0
+            }
         };
-        let weak_coupling_rate = of_count(|counted| counted.weak_coupling);
+        let weak_coupling_rate =
+            weak.map(|counted| of_count(counted.weak_coupling, &counted.density));
         let instanton_rate = found.map(|found| rate(found.log_probability, &found.density));
         let descends = found.is_some_and(|found| {
             descends(Some(found.next_order)) && descends(found.density.next_order)
@@ -586,9 +593,10 @@ impl StatisticalCrossing {
             energy_kcal_mol,
             angular_momentum: momentum,
             weak_coupling_rate_per_s: weak_coupling_rate,
-            landau_zener_rate_per_s: of_count(|counted| counted.landau_zener),
+            landau_zener_rate_per_s: sums
+                .map(|counted| of_count(counted.landau_zener, &counted.density)),
             instanton_rate_per_s: instanton_rate,
-            weak_coupling_cumulative_probability: sums.map(|counted| counted.weak_coupling),
+            weak_coupling_cumulative_probability: weak.map(|counted| counted.weak_coupling),
             landau_zener_cumulative_probability: sums.map(|counted| counted.landau_zener),
             instanton_cumulative_probability: found
                 .map(|found| exp_certified(found.log_probability)),
@@ -619,13 +627,14 @@ impl StatisticalCrossing {
     }
 
     /// Logarithm of `int P(E) exp(-beta E) dE` over the energies in the coordinate of the
-    /// crossing from the lowest level of the reactant.
+    /// crossing from the lowest level of the reactant, and the mean of `P` with this integrand
+    /// as its weight.
     fn log_thermal_probability(
         &self,
         passage: Passage,
         beta: f64,
         coupling: f64,
-    ) -> Result<f64, SiError> {
+    ) -> Result<[f64; 2], SiError> {
         // The probability of Landau and Zener starts at the crossing, and at a weak coupling it
         // falls from there as the inverse root of the energy. The root is the variable.
         let start = match passage {
@@ -634,28 +643,31 @@ impl StatisticalCrossing {
         };
         let length = self.level.max(0.0) - start + DECAYED / beta;
         let rule = gauss_legendre_rule(POINTS)?;
-        let integral = |parts: usize| -> Result<f64, SiError> {
+        let integral = |parts: usize| -> Result<[f64; 2], SiError> {
             let half = 0.5 / parts as f64;
             let mut terms = Vec::with_capacity(parts * POINTS);
+            let mut squares = Vec::with_capacity(parts * POINTS);
             for part in 0..parts {
                 for (node, weight) in rule.nodes.iter().zip(&rule.weights) {
                     let root = half * ((2 * part + 1) as f64 + node);
                     let above = length * root * root;
                     let size = 2.0 * length * root * half * weight * exp_certified(-beta * above);
-                    terms.push(size * self.probability(passage, start + above, coupling)?);
+                    let probability = self.probability(passage, start + above, coupling)?;
+                    terms.push(size * probability);
+                    squares.push(size * probability * probability);
                 }
             }
-            Ok(exact_sum_f64(&terms))
+            Ok([terms, squares].map(|own| exact_sum_f64(&own)))
         };
         let mut parts = 4;
-        let mut value = integral(parts)?;
+        let [mut value, _] = integral(parts)?;
         for _ in 0..MAX_HALVINGS {
             parts *= 2;
-            let finer = integral(parts)?;
+            let [finer, square] = integral(parts)?;
             let change = (finer - value).abs();
             value = finer;
             if value > 0.0 && change <= CONVERGED * value {
-                return Ok(ln_certified(value) - beta * start);
+                return Ok([ln_certified(value) - beta * start, square / value]);
             }
         }
         Err(SiError::coarse("the thermal average did not converge"))
@@ -672,30 +684,35 @@ impl StatisticalCrossing {
                 + ln_certified(self.degeneracy)
                 - ln_certified(AU_TIME_S))
         };
-        let average = |passage: Passage| -> Result<f64, SiError> {
-            let flux = self.log_thermal_probability(passage, beta, coupling)?;
-            Ok(exp_certified(
-                flux - ln_certified(2.0 * std::f64::consts::PI) + states()?,
-            ))
+        let average = |passage: Passage| -> Result<[f64; 2], SiError> {
+            let [flux, mean] = self.log_thermal_probability(passage, beta, coupling)?;
+            let rate = exp_certified(flux - ln_certified(2.0 * std::f64::consts::PI) + states()?);
+            Ok([rate, mean])
         };
         let averages = average(Passage::WeakCoupling)
             .and_then(|weak| Ok([weak, average(Passage::LandauZener)?]));
+        let weak = averages
+            .as_ref()
+            .ok()
+            .map(|[[rate, mean], _]| require_weak_coupling(*mean).map(|()| *rate));
         let instanton = || -> Result<[f64; 2], NoResult> {
+            if let Some(Err(too_strong)) = &weak {
+                return Err(too_strong.clone());
+            }
             let energy = self.require_path_energy(beta)?;
             let flux = self.lines.log_thermal_flux(beta, coupling) - beta * self.level;
             Ok([exp_certified(flux + states()?), energy / KCAL_MOL])
         };
         let instanton = instanton();
         let found = instanton.as_ref().ok();
-        let average = averages.as_ref().ok();
-        let weak_coupling_rate = average.map(|[weak, _]| *weak);
+        let weak_coupling_rate = weak.as_ref().and_then(|weak| weak.as_ref().ok().copied());
         let instanton_rate = found.map(|[rate, _]| *rate);
         let (instanton_status, warning) =
             against_the_count(instanton_rate, weak_coupling_rate, true);
         CrossingThermalRecord {
             temperature_k: temperature,
             weak_coupling_rate_per_s: weak_coupling_rate,
-            landau_zener_rate_per_s: average.map(|[_, landau_zener]| *landau_zener),
+            landau_zener_rate_per_s: averages.as_ref().ok().map(|[_, [rate, _]]| *rate),
             instanton_rate_per_s: instanton_rate,
             instanton_status,
             instanton_path_energy_kcal_mol: found.map(|[_, energy]| *energy),
@@ -912,6 +929,96 @@ mod tests {
             let ratio = sum / sums[2] / per_second / expected.unwrap();
             assert!((ratio - 1.0).abs() < 0.01, "{ratio}");
         }
+    }
+
+    /// Heavy atoms on shallow slopes, with one state at the crossing point.
+    fn shallow() -> StatisticalCrossing {
+        StatisticalCrossing::new(&CrossingData {
+            reduced_mass_amu: Some(56.0),
+            slopes: Slopes::Lengths {
+                mean: 0.002,
+                difference: 0.05,
+            },
+            height_kcal_mol: 5.0,
+            frequencies: [&[300.0], &[]],
+            moments: [None, None],
+            symmetry: [1, 1, 1],
+        })
+        .unwrap()
+    }
+
+    /// Against `mpmath.airyai` in 40 digits, at 250 to 1800 energy units above the crossing.
+    #[test]
+    fn far_above_the_crossing_the_golden_rule_swings_around_landau_and_zener() {
+        let model = shallow();
+        let coupling = INVERSE_CM;
+        let probabilities = |energy: f64| {
+            let row = model.energy_row(energy, None, coupling);
+            [
+                row.weak_coupling_cumulative_probability.unwrap(),
+                row.landau_zener_cumulative_probability.unwrap(),
+            ]
+        };
+        for (energy, expected) in [
+            (10.0, 1.450_129_294e-5),
+            (15.0, 5.345_850_924e-6),
+            (25.0, 1.188_398_853e-5),
+            (40.0, 9.232_110_211e-6),
+        ] {
+            let [golden, landau_zener] = probabilities(energy);
+            assert!(
+                (golden / expected - 1.0).abs() < 1e-8,
+                "{energy}: {golden:e}"
+            );
+            assert!(golden < 2.0 * landau_zener, "{energy}: {golden:e}");
+        }
+        // The 7000th zero of the Airy function, and a quarter of a period of it further on.
+        let zero = 1_028.527_182_637_553_3_f64;
+        let energy = |above: f64| (model.level + above * model.lines.energy_unit()) / KCAL_MOL;
+        let quarter = 0.5 * std::f64::consts::PI / zero.sqrt();
+        let [low, high] = [zero, zero + quarter].map(|above| {
+            let [golden, landau_zener] = probabilities(energy(above));
+            golden / landau_zener
+        });
+        assert!(low < 1e-12, "{low:e}");
+        assert!((high - 2.0).abs() < 1e-3, "{high}");
+        // Ten periods.
+        let points = 400;
+        let ratios: Vec<f64> = (0..points)
+            .map(|j| {
+                let above = zero + 20.0 * quarter * (j as f64 + 0.5) / points as f64;
+                let [golden, landau_zener] = probabilities(energy(above));
+                golden / landau_zener
+            })
+            .collect();
+        let mean = exact_sum_f64(&ratios) / points as f64;
+        assert!((mean - 1.0).abs() < 1e-2, "{mean}");
+    }
+
+    /// The probability of Landau and Zener holds at any coupling and stays.
+    #[test]
+    fn a_golden_rule_probability_above_one_is_refused() {
+        let model = shallow();
+        let strong = 2000.0 * INVERSE_CM;
+        let row = model.energy_row(25.0, None, strong);
+        assert!(row.weak_coupling_rate_per_s.is_none());
+        assert!(row.weak_coupling_cumulative_probability.is_none());
+        assert!(row.instanton_rate_per_s.is_none() && row.refusal.is_none());
+        let landau_zener = row.landau_zener_cumulative_probability.unwrap();
+        assert!(landau_zener > 0.5 && landau_zener <= 1.0, "{landau_zener}");
+        let refusal = row.instanton_refusal.unwrap();
+        assert_eq!(refusal.kind, "strong-coupling");
+        assert!(refusal.reason.contains("above 1"), "{}", refusal.reason);
+
+        let model = methoxy(true);
+        assert!(model
+            .thermal_row(1500.0, COUPLING)
+            .weak_coupling_rate_per_s
+            .is_some());
+        let row = model.thermal_row(1500.0, 40.0 * COUPLING);
+        assert!(row.weak_coupling_rate_per_s.is_none() && row.instanton_rate_per_s.is_none());
+        assert!(row.landau_zener_rate_per_s.unwrap() > 0.0 && row.refusal.is_none());
+        assert_eq!(row.instanton_refusal.unwrap().kind, "strong-coupling");
     }
 
     /// The path of the lines is a good one where the energy is close to the crossing.

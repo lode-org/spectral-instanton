@@ -467,6 +467,25 @@ fn two_lines_say_where_the_method_ends() {
     assert_eq!(output.status.code(), Some(3));
 }
 
+/// No probability is above 1, so one of the golden rule that is has no place in the report.
+#[test]
+fn two_lines_with_a_strong_coupling_are_refused() {
+    let changes = [
+        (DEPTHS, "[-0.5, 3.0]"),
+        ("coupling_cm1 = 10.0", "coupling_cm1 = 3000.0"),
+    ];
+    let output = golden_rule(&lines("strong", &changes), &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let rows = &report(&output)["results"];
+    assert_eq!(rows[0]["refusal"]["kind"], "strong-coupling");
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["exact_refusal"]["kind"], "strong-coupling", "{row}");
+        for key in ["cumulative_probability", "exact_cumulative_probability"] {
+            assert!(row[key].is_null(), "{row}");
+        }
+    }
+}
+
 #[test]
 fn two_lines_without_a_vibration_have_a_probability_and_no_rate() {
     let change = [("attempt_frequency_cm1 = 3000.0\n", "")];

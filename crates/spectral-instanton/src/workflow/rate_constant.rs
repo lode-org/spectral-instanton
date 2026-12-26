@@ -17,7 +17,7 @@ use rgsafemath_core::{exact_sum_f64, gamma};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
-use super::saddle::{newton_step, straighten};
+use super::saddle::{newton_step, straighten, Left};
 use super::{
     effective_temperature, read_con, read_xyz, resolve_path, Geometry, WorkflowCommand,
     WorkflowConfig, WorkflowReport,
@@ -363,11 +363,13 @@ fn all_or_none(key: &str, values: &[(&str, Option<f64>)]) -> Result<bool, SiErro
 ///
 /// `failure` names a failed surface call, which some surfaces answer with
 /// zeros.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn attach<P: Pes + Send>(
     config: &WorkflowConfig,
     command: WorkflowCommand,
     geometry: &Geometry,
     saddle_energy: f64,
+    left: &Left,
     pes: &mut P,
     report: &mut WorkflowReport,
     failure: impl FnOnce(&mut P) -> Option<String>,
@@ -400,7 +402,7 @@ pub(super) fn attach<P: Pes + Send>(
                 }
                 let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
                 let kappas = [crossover::recommended(row), crossover::plain(row)];
-                reaction.rate_constants(unit, beta, kappas).map(Some)
+                (reaction.rate_constants(unit, beta, left.error(beta)?, kappas)).map(Some)
             })
             .collect::<Result<Vec<_>, SiError>>()?;
         Ok((reaction.summary, rows))
@@ -613,11 +615,13 @@ impl Reaction {
         })
     }
 
-    /// `kappas` are the recommended and the plain one.
+    /// `left` is the error from the distance to the saddle that noisy forces
+    /// leave, and `kappas` are the recommended and the plain one.
     fn rate_constants(
         &self,
         unit: &'static str,
         beta: f64,
+        left: f64,
         kappas: [Option<Estimate>; 2],
     ) -> Result<RowRateConstants, SiError> {
         let mut terms = vec![
@@ -658,7 +662,7 @@ impl Reaction {
         ]);
         // The energy, the vibrations and the rotation of the saddle cancel
         // between κ and the harmonic rate, so their errors are in the latter only.
-        let saddle = beta * self.saddle.offset + self.saddle.vibration_bar(beta)?;
+        let saddle = beta * self.saddle.offset + self.saddle.vibration_bar(beta)? + left;
         let tst_bar = add_up(reactants, saddle);
         let [recommended, plain_instanton] = kappas.map(|kappa| {
             kappa

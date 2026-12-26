@@ -16,7 +16,9 @@ interpolated with i-PI's own normal-mode scaling. A level is one ordinary run
 with the Fortran driver on a unix socket. Its gradients are the requests that
 the driver answered. `table` adds the levels with fewer beads to the cost of a
 level. The first level of a temperature starts from the last level of the
-temperature before, and that is not added.
+temperature before, and that is not added. A level that reaches the step limit
+of its input is recorded as failed, and the next one starts from the same path.
+`table` names it and does not add its gradients.
 
 i-PI's `instanton_postproc.py` prints three decimals, so ln kappa comes from
 the RESTART file with the expressions of that script. The full ring is split
@@ -105,6 +107,14 @@ def write_path(path, names, frames):
                 )
 
 
+class NotConverged(Exception):
+    """i-PI ended without an instanton. `cost` says after how much work."""
+
+    def __init__(self, cost):
+        super().__init__(f"i-PI did not converge: {cost}")
+        self.cost = cost
+
+
 class Driver:
     """Runs i-PI and its Fortran driver, and says what a run cost."""
 
@@ -157,10 +167,8 @@ class Driver:
             client.wait()
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         log = (work / "log.i-pi").read_text()
-        if "@Exit step" not in log or not any(
-            "FINAL" in file.name for file in work.iterdir()
-        ):
-            raise RuntimeError(f"i-PI did not converge (exit {status}): {work}")
+        if status != 0 or "@Exit step" not in log:
+            raise RuntimeError(f"i-PI failed (exit {status}): {work}\n{log[-2000:]}")
         cost = {
             "steps": log.count("Instanton optimization STEP"),
             "wall_s": wall,
@@ -171,6 +179,9 @@ class Driver:
         }
         if count:
             cost["gradients"] = (work / "log.driver").read_text().count("GETFORCE")
+        if not any("FINAL" in file.name for file in work.iterdir()):
+            tests = [line.strip() for line in log.splitlines() if "@Exit step" in line]
+            raise NotConverged(cost | {"last_tests": tests[-3:]})
         return cost
 
 
@@ -365,7 +376,12 @@ def run_ipi(arguments):
                 start=start,
                 hessian=stored,
             )
-            cost = driver.run(place, True, **fields)
+            level_of = {"temperature_K": temperature, "half_beads": half}
+            try:
+                cost = driver.run(place, True, **fields)
+            except NotConverged as stop:
+                record({"level": "failed", **level_of, **stop.cost})
+                continue
             # The driver of the timed runs writes no log.
             timed = [
                 driver.run(place, False, **fields) for _ in range(arguments.repeats)
@@ -376,8 +392,7 @@ def run_ipi(arguments):
             record(
                 {
                     "level": "ring",
-                    "temperature_K": temperature,
-                    "half_beads": half,
+                    **level_of,
                     "tolerance": arguments.tolerance,
                     **cost,
                     **ln_kappa(state, saddle, temperature),
@@ -503,25 +518,36 @@ def ipi_rows(levels, exact):
         yield 2 * level["half_beads"], gradients, wall, errors
 
 
+def shown(value):
+    return "" if value is None else f"{value:+.1e}"
+
+
 def print_table(arguments):
     spectral = read(arguments.spectral)
-    rings = [level for level in read(arguments.ipi) if level["level"] == "ring"]
+    levels = read(arguments.ipi)
+    rings = [level for level in levels if level["level"] == "ring"]
     exact = {
         row["temperature_K"]: row["ln_kappa"]
         for row in spectral
         if row["setting"] == CERTIFIED
     }
-    shown = lambda value: "" if value is None else f"{value:+.1e}"
     print(
         "| T (K) | beads | gradients | wall (s) | error | from two levels | from three |"
     )
     print("|---:|---:|---:|---:|---:|---:|---:|")
     for temperature, reference in exact.items():
-        levels = [level for level in rings if level["temperature_K"] == temperature]
-        for beads, gradients, wall, errors in ipi_rows(levels, reference):
+        ladder = [level for level in rings if level["temperature_K"] == temperature]
+        for beads, gradients, wall, errors in ipi_rows(ladder, reference):
             cells = " | ".join(shown(error) for error in errors)
             print(f"| {temperature:g} | {beads} | {gradients} | {wall:.1f} | {cells} |")
     print()
+    for level in levels:
+        if level["level"] == "failed":
+            print(
+                f"i-PI did not converge at {level['temperature_K']:g} K with "
+                f"{2 * level['half_beads']} beads in {level['steps']} steps and "
+                f"{level['gradients']} gradients, which are not added.\n"
+            )
     print("| T (K) | setting | gradients | wall (s) | error | stated bar |")
     print("|---:|---|---:|---:|---:|---:|")
     for row in spectral:

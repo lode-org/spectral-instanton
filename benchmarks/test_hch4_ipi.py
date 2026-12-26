@@ -72,9 +72,16 @@ class Table(unittest.TestCase):
                 ("interpolated, target 1e-4", -2e-5, 6e-5, 5380),
             )
         ]
+        failed = {
+            "level": "failed",
+            "temperature_K": 150.0,
+            "half_beads": 5,
+            "steps": 200,
+            "gradients": 1000,
+        }
         with tempfile.TemporaryDirectory() as folder:
             files = {
-                "ipi": [{"level": "saddle"}, _ring(10, _error(20, 7.0), 960)],
+                "ipi": [{"level": "saddle"}, failed, _ring(10, _error(20, 7.0), 960)],
                 "spectral": spectral,
             }
             for name, rows in files.items():
@@ -89,6 +96,11 @@ class Table(unittest.TestCase):
                 )
         lines = printed.getvalue().splitlines()
         self.assertIn("| 150 | 20 | 960 | 0.5 | +1.8e-02 |  |  |", lines)
+        self.assertIn(
+            "i-PI did not converge at 150 K with 10 beads in 200 steps and "
+            "1000 gradients, which are not added.",
+            lines,
+        )
         self.assertIn(
             "| 150 | interpolated, target 1e-4 | 5380 | 0.25 | -2.0e-05 | 6.0e-05 |",
             lines,

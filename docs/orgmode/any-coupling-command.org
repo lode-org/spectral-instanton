@@ -38,13 +38,13 @@ The exact rates of this bath are those of J. E. Lawrence, T. Fletcher, L. P. Lin
 |-----------------------+-------------+---------------+------------------+-------|
 |                   0.1 |       -8.00 |         -4.69 | -8.00 $\pm$ 0.01 | -8.00 |
 |                     1 |       -6.00 |         -4.67 | -5.99 $\pm$ 0.10 | -5.98 |
-|                  2.51 |       -5.20 |         -4.49 | -5.11 $\pm$ 0.20 | -5.10 |
-|                  3.16 |       -5.00 |         -4.37 | -4.85 $\pm$ 0.24 | -4.84 |
+|                  2.51 |       -5.20 |         -4.49 | -5.12 $\pm$ 0.20 | -5.10 |
+|                  3.16 |       -5.00 |         -4.37 | -4.86 $\pm$ 0.24 | -4.84 |
 
 ** The formula
-The rate is that of the same paper:
+The rate is that of the same paper with a factor $f$, which is 1 there:
 \[
-k(\Delta) = \frac{k_\mathrm{GR}(\Delta)\, k_\mathrm{BO}(\Delta)}{k_\mathrm{GR}(\Delta) + k_\mathrm{BO}(0)} .
+k(\Delta) = \frac{k_\mathrm{GR}(\Delta)\, k_\mathrm{BO}(\Delta)}{k_\mathrm{GR}(\Delta) + k_\mathrm{BO}(0)}\, f(\Delta) .
 \]
 $k_\mathrm{GR}$ is the golden-rule rate, which grows with $\Delta^2$. For the bath it is the exact one, and for other states the instanton. $k_\mathrm{BO}$ is the rate on the lower adiabatic surface
 \[
@@ -56,6 +56,15 @@ The paper takes $k_\mathrm{BO}$ from ring-polymer dynamics. Here it is an instan
 - $k_\mathrm{BO}(0)$ belongs to a barrier with a cusp. Its orbit is that of the golden rule, and $k_\mathrm{BO}(0) = k_\mathrm{GR}(\Delta)\, \hbar |\dot G| / 2 \pi \Delta^2$ with the gap $G = V_1 - V_0$ along the path at the hop.
 - When this orbit is close to the top of the cusp, a strong friction makes that rate up to three times too large. It is then mixed with the classical rate through the best plane that divides reactant and product. The weight of the classical rate is $e^{-2 g}$, where $g$ is how much the action of the orbit is below that of the path at rest on the cusp, in units of $\hbar$. The factor 2 was chosen to fit published rates of ring-polymer dynamics at $k_\mathrm{BO}(0)$ and has no derivation.
 - The classical rate also limits how much a coupling can speed up the reaction.
+
+** Particles that cross by heat
+At a weak coupling the paper multiplies the golden rule by $k_\mathrm{BO}(\Delta) / k_\mathrm{BO}(0)$, the growth of the rate on the lower surface. For particles that cross by heat this growth is about $e^{\beta\Delta}$, because the coupling lowers their barrier by $\Delta$. It is linear in the coupling, while the exact rate has even powers of $\Delta$ alone. So the rate was too large at couplings around $k_B T$.
+
+At a weak coupling such a particle is on the upper surface as often as on the lower one, and there its barrier is higher by $\Delta$. The mean of both is $\cosh\beta\Delta$, which has no linear term. The factor puts this mean into the share of the golden rule:
+\[
+f = w + (1 - w)\, \frac{1 + e^{-2 v}}{2} , \qquad w = \frac{k_\mathrm{GR}(\Delta)}{k_\mathrm{GR}(\Delta) + k_\mathrm{BO}(0)} .
+\]
+$v$ is the growth of $\ln k$ of the particles that cross by heat, times their weight $e^{-2g}$ from above. At a strong coupling $w$ is 1, and the rate stays on the lower surface. Particles that tunnel far below the crossing have no $v$, and their rate is that of the paper. The factor has no fitted number of its own.
 
 ** Fast modes
 The lower adiabatic surface holds for modes that are slower than the electron. A faster one follows each state for itself, and only makes the coupling smaller by the overlap of its two wells. A Debye bath, or one with a strong friction, has a tail of such modes. With them in the surface the rate is too large: for a Debye bath with a reorganization energy of 40 $k_B T$ and a frequency of 1 $k_B T / \hbar$ it was 3.6 times too large at a coupling of 3.16 $k_B T$, and it grew with the number of modes.
@@ -79,21 +88,21 @@ Both rates of the lower surface are multiplied by the ratio of the golden rules 
 - =formula=: 30 % where the lower surface matters.
 - =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates.
 - =reactant=: the anharmonicity of the reactant.
-- =growth=: the formula lets the golden rule grow with the coupling as much as the lower surface. This is the change of the rate when it does not.
-- =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the second set did not change it.
+- =growth=: the formula lets the golden rule grow with the coupling, by the growth of the lower surface times $f$. This is the change of the rate when it does not grow.
+- =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the later sets did not change it.
 
-The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.18, which is a factor of 1.5, and the largest one is 0.29. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
+The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.17, which is a factor of 1.5, and the largest one is 0.28. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
 
 | $\beta \epsilon$ | $\beta \hbar \Omega$ | $\gamma / \Omega$ | Error bars   | Largest distance |
 |------------------+-----------------------+-------------------+--------------+------------------|
-|                0 |                     4 |                 1 | 0.01 to 0.29 |             0.02 |
-|                0 |                   0.5 |                 1 | 0.04 to 0.20 |             0.05 |
-|                0 |                     4 |                32 | 0.02 to 0.27 |             0.08 |
-|                0 |                   0.5 |                32 | 0.09 to 0.27 |             0.17 |
-|               15 |                     4 |                 1 | 0.01 to 0.27 |             0.04 |
-|               15 |                   0.5 |                 1 | 0.04 to 0.20 |             0.05 |
-|               15 |                     4 |                32 | 0.02 to 0.26 |             0.11 |
-|               15 |                   0.5 |                32 | 0.10 to 0.25 |             0.16 |
+|                0 |                     4 |                 1 | 0.01 to 0.28 |             0.03 |
+|                0 |                   0.5 |                 1 | 0.02 to 0.20 |             0.05 |
+|                0 |                     4 |                32 | 0.01 to 0.27 |             0.07 |
+|                0 |                   0.5 |                32 | 0.09 to 0.27 |             0.18 |
+|               15 |                     4 |                 1 | 0.01 to 0.26 |             0.05 |
+|               15 |                   0.5 |                 1 | 0.02 to 0.20 |             0.05 |
+|               15 |                     4 |                32 | 0.01 to 0.26 |             0.10 |
+|               15 |                   0.5 |                32 | 0.10 to 0.25 |             0.17 |
 
 A double well in one coordinate showed that the action of the golden-rule orbit has to change with the coupling, which counts below a coupling of 1 here. That term follows from the potentials and has no fitted number. These are two harmonic wells at $\pm 4$ in units of their width, from a file of diabatic states, at $\beta \hbar \omega = 6$:
 
@@ -115,15 +124,15 @@ The second set is the test of the result. It has 13 baths at five couplings each
 
 | Baths | Density | Rates | Error bars | Largest distance | Factor |
 |-------+---------+-------+------------+------------------+--------|
-| S1 to S5 | Debye | 19 | 0.02 to 0.41 | 0.28 | 1.9 |
-| T1 to T5 | damped oscillator, friction 3 to 7 times the frequency | 21 | 0.03 to 0.33 | 0.23 | 1.7 |
-| U1 to U3 | damped oscillator, friction 0.7 to 0.8 times the frequency | 15 | 0.02 to 0.25 | 0.08 | 1.2 |
+| S1 to S5 | Debye | 19 | 0.02 to 0.34 | 0.23 | 1.7 |
+| T1 to T5 | damped oscillator, friction 3 to 7 times the frequency | 21 | 0.02 to 0.31 | 0.20 | 1.6 |
+| U1 to U3 | damped oscillator, friction 0.7 to 0.8 times the frequency | 15 | 0.02 to 0.23 | 0.06 | 1.1 |
 
-Half of these bars are below 0.19, and the largest distance is 0.87 of its bar.
+Half of these bars are below 0.16, and the largest distance is 0.80 of its bar.
 
-*The rate is mostly too large.* This is so for 50 of the 55 rates, by up to 1.9 times. In the first set it is up to 2.1 times. The five rates that are too small are off by 1.2 times at most. The error bar is the same on both sides, so above the rate it is wider than it has to be.
+*At a strong coupling the rate is too large in these baths.* From 1.6 $k_B T$ on this is so for 16 of 18 rates, by up to 1.7 times, which is 0.23 in $\log_{10}$. In the first set it is up to 1.9 times. The reason is most likely that a particle in such a bath crosses the barrier more than once, which the rate on the lower surface leaves out. Below 1.6 $k_B T$ there is no such trend. The error bar is the same on both sides, so above the rate it is wider than it has to be.
 
-*The golden rule alone is often closer in this set, but its largest error is larger.* It is nearer to the exact rate in 39 of the 55 rows, because many of these baths follow it up to the strongest coupling. Its largest distance is 0.65, a factor of 4.4, against 0.28 for the joined rate. For the eight baths of the paper the joined rate is nearer in 122 of 164 rows, and the largest distances are 1.38 and 0.17.
+*At a weak coupling the golden rule alone is as good or better.* Below 0.3 $k_B T$ both are within 0.02 of the exact rate. From there to 1.6 $k_B T$ the golden rule is nearer in 13 of 24 rows, and from 1.6 $k_B T$ on in 6 of 18. Its largest distance is 0.65, a factor of 4.4, against 0.23 for the joined rate. For the eight baths of the paper the joined rate is nearer in 132 of 164 rows, and the largest distances are 1.38 and 0.18.
 
 These are the baths, in units of $k_B T$ and $\hbar$. The couplings are $10^{-0.75}$, $10^{-0.25}$, $10^{0.125}$, $10^{0.375}$ and $10^{0.625}$.
 
@@ -174,6 +183,7 @@ The exit status and the first fields are those of the other models below, and =s
 | =errors=                                     | Parts of =log10_error=: =formula=, =golden_rule=, =lower_surface=, =lower_surface_limit=, =reactant=, =growth= and =fast_modes=. |
 | =barrier_kcal_mol=                           | Barrier on the lower adiabatic surface.                                                        |
 | =crossover_ratio=                            | Crossover temperature of this barrier over the temperature.                                    |
+| =log10_thermal_growth=                       | $v / \ln 10$, the growth of the rate of the particles that cross by heat times their weight.    |
 | =fast_modes_from_cm1=                        | The line $\omega_c$ between slow and fast modes.                                               |
 | =fast_mode_share=                            | Share of the reorganization energy that is fast.                                               |
 | =fast_mode_factor=                           | $\Delta' / \Delta$.                                                                            |

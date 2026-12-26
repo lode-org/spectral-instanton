@@ -215,24 +215,56 @@ fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, f64)> {
     Some((formula, ln_kappa?, bar?))
 }
 
-/// `ln κ` of the row to use, with the bar of the calculation. The error of the
-/// approximation is not in this bar.
-pub(super) fn best(row: &RateRecord) -> Option<(f64, Option<f64>)> {
+/// One `ln κ` of a row with its two errors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Estimate {
+    pub ln_kappa: f64,
+    /// Estimated error of the approximation and of the calculation. `None`
+    /// where nothing measures the approximation.
+    pub bar: Option<f64>,
+    /// Error of the calculation alone.
+    pub numerical: Option<f64>,
+}
+
+/// `ln κ` of the row to use. Without a recommendation it is the returned one.
+pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
     if row_is_refused(row.status, row.refusal.is_some()) {
         return None;
     }
     let formula = row.recommended.as_ref().map(|best| best.formula);
-    match (formula, &row.uniform, over_soft_mode(row)) {
-        (Some(Formula::Uniform), Some(uniform), _) => {
-            let bar = &uniform.bar;
-            let parts = [bar.continuation, bar.orbits, bar.numerical];
-            Some((uniform.ln_kappa?, parts.into_iter().sum()))
-        }
+    let (ln_kappa, numerical) = match (formula, &row.uniform, over_soft_mode(row)) {
+        (Some(Formula::Uniform), Some(uniform), _) => (uniform.ln_kappa?, uniform.bar.numerical),
         (Some(formula), _, Some((integrated, ln_kappa, bar))) if formula == integrated => {
-            Some((ln_kappa, Some(bar)))
+            (ln_kappa, Some(bar))
         }
-        _ => row.ln_kappa.map(|value| (value, row.stopping_bar.total)),
+        _ => (row.ln_kappa?, row.stopping_bar.total),
+    };
+    Some(Estimate {
+        ln_kappa,
+        bar: row.recommended.as_ref().and_then(|best| best.bar),
+        numerical,
+    })
+}
+
+/// [`best`] where the row recommends it, or where an integrated rate is the
+/// only one that holds.
+pub(super) fn recommended(row: &RateRecord) -> Option<Estimate> {
+    best(row).filter(|_| row.recommended.is_some() || integrated_formula(row).is_some())
+}
+
+/// The rate of the single orbit, whatever the row recommends. Its error is its
+/// distance from the recommended rate and the error of that one.
+pub(super) fn plain(row: &RateRecord) -> Option<Estimate> {
+    if row_is_refused(row.status, row.refusal.is_some()) || integrated_formula(row).is_some() {
+        return None;
     }
+    let ln_kappa = row.ln_kappa?;
+    let best = row.recommended.as_ref();
+    Some(Estimate {
+        ln_kappa,
+        bar: best.and_then(|best| Some((ln_kappa - best.ln_kappa).abs() + best.bar?)),
+        numerical: row.stopping_bar.total,
+    })
 }
 
 /// Put the uniform rate and the recommendation in every row. The plain rows
@@ -453,7 +485,9 @@ pub(super) fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Op
         Some(reason) => format!("was refused: {reason}"),
         None if wanted => "needs the plain orbit, which was refused".to_string(),
         None if surface_takes_bend(&config.pes) => {
-            "is not computed (bend_integral = true gives it)".to_string()
+            "is not computed (bend_integral = true gives it for a free nonlinear molecule whose \
+             straight orbit has a threefold axis)"
+                .to_string()
         }
         None => "is not available on this surface".to_string(),
     };
@@ -470,9 +504,9 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
         return row.ln_kappa.map(|ln_kappa| Recommendation {
             formula,
             ln_kappa,
-            bar: row.stopping_bar.total,
+            bar: None,
             reason: "the plain orbit is unstable against a soft mode, so only the rate integrated \
-                     over that mode is left. The bar is that of the integral"
+                     over that mode is left. Nothing here measures the rest of its error"
                 .to_string(),
         });
     }
@@ -614,7 +648,10 @@ mod tests {
         let warning = |settings: &str, row: &RateRecord| soft_mode_warning(&config(settings), row);
         for off in ["bend_integral = false", "route = \"uniform\""] {
             let text = warning(off, &with(None, None)).expect("off");
-            assert!(text.contains("bend_integral = true gives it"), "{text}");
+            assert!(
+                text.contains("bend_integral = true gives it for a free nonlinear molecule"),
+                "{text}"
+            );
         }
         let refused = with(Some(BendSummary::refused("no path".to_string())), None);
         let text = warning("", &refused).expect("refused");
@@ -676,10 +713,43 @@ mod tests {
     fn a_bend_integrated_row_is_recommended_under_its_own_name() {
         let mut row = row(88.0, 88.0);
         row.formula = Some(RateFormula::BendIntegrated);
-        row.stopping_bar.total = Some(0.02);
+        row.stopping_bar.total = Some(0.01);
         let best = plain_alone(&row, "unused").expect("rate");
         assert_eq!(best.formula, Formula::BendIntegrated);
-        assert_eq!((best.ln_kappa, best.bar), (88.0, Some(0.02)));
+        assert_eq!((best.ln_kappa, best.bar), (88.0, None));
+        assert!(best.reason.contains("Nothing here measures"));
+        for recommendation in [Some(best), None] {
+            row.recommended = recommendation;
+            let integral = Estimate {
+                ln_kappa: 88.0,
+                bar: None,
+                numerical: Some(0.01),
+            };
+            assert_eq!(recommended(&row), Some(integral));
+            assert_eq!(plain(&row), None);
+        }
+    }
+
+    #[test]
+    fn the_plain_rate_carries_its_distance_from_the_recommended_one() {
+        let mut row = row(2.0, 2.0);
+        row.stopping_bar.total = Some(1.0e-5);
+        let bar = |row: &RateRecord| {
+            let plain = plain(row).expect("a plain rate");
+            assert_eq!((plain.ln_kappa, plain.numerical), (2.0, Some(1.0e-5)));
+            plain.bar
+        };
+        assert_eq!(bar(&row), None);
+        assert_eq!(recommended(&row), None);
+        row.recommended = Some(best(Formula::Uniform, 1.5));
+        assert!((bar(&row).expect("bar") - 0.6).abs() < 1.0e-15);
+        row.recommended = Some(best(Formula::Plain, 2.0));
+        assert_eq!(bar(&row), Some(0.1));
+        assert_eq!(recommended(&row), plain(&row));
+        row.recommended.as_mut().expect("plain").bar = None;
+        assert_eq!(bar(&row), None);
+        row.ln_kappa = None;
+        assert_eq!(plain(&row), None);
     }
 
     #[test]
@@ -694,9 +764,14 @@ mod tests {
         row.recommended = Some(or_integrated(&row, best(Formula::Plain, 80.0)));
         let formula = row.recommended.as_ref().map(|best| best.formula);
         assert_eq!(formula, Some(Formula::RotationIntegrated));
-        assert_eq!(super::best(&row), Some((78.0, Some(0.02))));
+        let read = super::best(&row).expect("a rate");
+        assert_eq!((read.ln_kappa, read.numerical), (78.0, Some(0.02)));
+        assert!((read.bar.expect("bar") - 0.12).abs() < 1.0e-15);
+        let left = plain(&row).and_then(|plain| plain.bar).expect("bar");
+        assert!((left - 2.12).abs() < 1.0e-12);
 
         row.recommended = Some(best(Formula::Plain, 80.0));
-        assert_eq!(super::best(&row), Some((80.0, Some(1.0e-5))));
+        let read = super::best(&row).expect("a rate");
+        assert_eq!((read.ln_kappa, read.numerical), (80.0, Some(1.0e-5)));
     }
 }

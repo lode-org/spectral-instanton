@@ -1,9 +1,9 @@
 //! Absolute rate constants beside `ln κ`.
 //!
 //! `k_TST = (σ g‡/g_r) (2πβ)⁻¹ q‡/q_r e^{−β ΔV}` with harmonic vibrations and
-//! rigid classical rotors, and `k = κ k_TST` with the `ln_kappa` that the row
-//! returns, whichever formula is behind it. Two reactants give cm³/s and one
-//! gives 1/s.
+//! rigid classical rotors, and `k = κ k_TST`, once with the recommended `κ` of
+//! the row and once with the plain one of the single orbit. Two reactants give
+//! cm³/s and one gives 1/s.
 //!
 //! The reactants live on the surface of the saddle, with the same atoms. Two
 //! reactants are evaluated in one geometry, far apart, so a surface with a
@@ -16,6 +16,7 @@ use maryada::{EnclosureOps, Interval, IntervalOps};
 use rgsafemath_core::{exact_sum_f64, gamma};
 use serde::{Deserialize, Serialize};
 
+use super::crossover::{self, Estimate};
 use super::saddle::{newton_step, straighten};
 use super::{
     effective_temperature, read_con, read_xyz, resolve_path, Geometry, WorkflowCommand,
@@ -48,9 +49,10 @@ const LARGEST_OFFSET: f64 = 1.0e-10;
 const NEWTON_STEPS: usize = 12;
 
 const LEFT_OUT: [&str; 3] = [
-    "anharmonicity: the vibrations of the reactants and the saddle are harmonic",
+    "anharmonicity: the vibrations of the reactants, of the saddle and across the path are \
+     harmonic, unless the formula of the row integrates over one, and no error bar covers this",
     "rotation-vibration coupling: every species rotates as a rigid classical body",
-    "the errors of the surface and of the instanton approximation: the error bars are numerical",
+    "the error of the surface: no error bar covers it",
 ];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -126,34 +128,59 @@ const UNREPORTED_PRODUCTS: &str =
 pub struct RowRateConstants {
     pub unit: &'static str,
     pub harmonic_tst: RateConstant,
-    pub instanton: RateConstant,
+    /// From the recommended `ln κ` of the row. `None` where the configuration
+    /// asks for no recommendation, unless the row has an integrated rate only.
+    pub recommended: Option<RateConstant>,
+    /// From the plain `ln κ` of the single orbit, also where another formula is
+    /// recommended. `None` where the row has none.
+    pub plain_instanton: Option<RateConstant>,
 }
 
-/// `lower` and `upper` are `value e^{∓bar}`, rounded outward. A value below
-/// the range of the binary64 numbers is zero, one above it is infinite, and
-/// `ln_value` still holds it.
+/// A value below the range of the binary64 numbers is zero, one above it is
+/// infinite, and `ln_value` still holds it.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct RateConstant {
     pub value: f64,
-    pub lower: f64,
-    pub upper: f64,
     pub ln_value: f64,
-    pub bar: f64,
+    /// Estimated error of `ln_value`, of the approximation as well as of the
+    /// calculation. `None` where nothing measures the approximation, as for
+    /// the harmonic rate.
+    pub bar: Option<f64>,
+    /// `value e^{∓bar}`, rounded outward.
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+    /// Error of the calculation alone.
+    pub numerical_bar: f64,
 }
 
 impl RateConstant {
-    fn new(ln_value: f64, bar: f64) -> Result<Self, SiError> {
-        if !ln_value.is_finite() || !bar.is_finite() || bar < 0.0 {
+    fn new(ln_value: f64, bar: Option<f64>, numerical_bar: f64) -> Result<Self, SiError> {
+        let valid = |bar: f64| bar.is_finite() && bar >= 0.0;
+        if !ln_value.is_finite() || !valid(numerical_bar) || !bar.is_none_or(valid) {
             return Err(SiError::runtime("a rate constant was not finite"));
         }
-        let range = Interval::new(sub_down(ln_value, bar), add_up(ln_value, bar)).exp();
+        let range =
+            bar.map(|bar| Interval::new(sub_down(ln_value, bar), add_up(ln_value, bar)).exp());
         Ok(Self {
             value: ln_value.exp(),
-            lower: range.inf(),
-            upper: range.sup(),
             ln_value,
             bar,
+            lower: range.map(|range| range.inf()),
+            upper: range.map(|range| range.sup()),
+            numerical_bar,
         })
+    }
+
+    /// `κ k_TST`, with the numerical error of the reactants in both bars.
+    fn from_kappa(ln_tst: f64, reactants: f64, kappa: Estimate) -> Result<Self, SiError> {
+        let numerical = kappa
+            .numerical
+            .ok_or_else(|| SiError::runtime("a row returned ln kappa without an error bar"))?;
+        Self::new(
+            ln_tst + kappa.ln_kappa,
+            kappa.bar.map(|bar| add_up(reactants, bar)),
+            add_up(reactants, numerical),
+        )
     }
 }
 
@@ -349,7 +376,7 @@ pub(super) fn attach<P: Pes + Send>(
         return;
     };
     if command == WorkflowCommand::Orbit
-        || !(report.results.iter()).any(|row| super::crossover::best(row).is_some())
+        || !(report.results.iter()).any(|row| crossover::best(row).is_some())
     {
         return;
     }
@@ -368,14 +395,12 @@ pub(super) fn attach<P: Pes + Send>(
             .results
             .iter()
             .map(|row| {
-                let Some((ln_kappa, bar)) = super::crossover::best(row) else {
+                if crossover::best(row).is_none() {
                     return Ok(None);
-                };
-                let bar = bar.ok_or_else(|| {
-                    SiError::runtime("a row returned ln kappa without an error bar")
-                })?;
+                }
                 let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
-                reaction.rate_constants(unit, beta, ln_kappa, bar).map(Some)
+                let kappas = [crossover::recommended(row), crossover::plain(row)];
+                reaction.rate_constants(unit, beta, kappas).map(Some)
             })
             .collect::<Result<Vec<_>, SiError>>()?;
         Ok((reaction.summary, rows))
@@ -588,12 +613,12 @@ impl Reaction {
         })
     }
 
+    /// `kappas` are the recommended and the plain one.
     fn rate_constants(
         &self,
         unit: &'static str,
         beta: f64,
-        ln_kappa: f64,
-        kappa_bar: f64,
+        kappas: [Option<Estimate>; 2],
     ) -> Result<RowRateConstants, SiError> {
         let mut terms = vec![
             self.summary.symmetry_factor.ln(),
@@ -635,10 +660,16 @@ impl Reaction {
         // between κ and the harmonic rate, so their errors are in the latter only.
         let saddle = beta * self.saddle.offset + self.saddle.vibration_bar(beta)?;
         let tst_bar = add_up(reactants, saddle);
+        let [recommended, plain_instanton] = kappas.map(|kappa| {
+            kappa
+                .map(|kappa| RateConstant::from_kappa(ln_tst, reactants, kappa))
+                .transpose()
+        });
         Ok(RowRateConstants {
             unit,
-            harmonic_tst: RateConstant::new(ln_tst, tst_bar)?,
-            instanton: RateConstant::new(ln_tst + ln_kappa, add_up(reactants, kappa_bar))?,
+            harmonic_tst: RateConstant::new(ln_tst, None, tst_bar)?,
+            recommended: recommended?,
+            plain_instanton: plain_instanton?,
         })
     }
 }
@@ -946,11 +977,19 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         "k_tst_upper",
         "ln_k_tst",
         "ln_k_tst_bar",
-        "k_instanton",
-        "k_instanton_lower",
-        "k_instanton_upper",
-        "ln_k_instanton",
-        "ln_k_instanton_bar",
+        "ln_k_tst_numerical_bar",
+        "k_recommended",
+        "k_recommended_lower",
+        "k_recommended_upper",
+        "ln_k_recommended",
+        "ln_k_recommended_bar",
+        "ln_k_recommended_numerical_bar",
+        "k_plain_instanton",
+        "k_plain_instanton_lower",
+        "k_plain_instanton_upper",
+        "ln_k_plain_instanton",
+        "ln_k_plain_instanton_bar",
+        "ln_k_plain_instanton_numerical_bar",
         "barrier_hartree",
         "symmetry_factor",
         "electronic_factor",
@@ -964,15 +1003,17 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         let number = |value: Option<f64>| super::optional(value);
         record.push_field(constants.unit);
         for of in [
-            |row: &RowRateConstants| row.harmonic_tst,
-            |row: &RowRateConstants| row.instanton,
+            |row: &RowRateConstants| Some(row.harmonic_tst),
+            |row: &RowRateConstants| row.recommended,
+            |row: &RowRateConstants| row.plain_instanton,
         ] {
-            let k = row.rate_constant.as_ref().map(of);
+            let k = row.rate_constant.as_ref().and_then(of);
             record.push_field(&number(k.map(|k| k.value)));
-            record.push_field(&number(k.map(|k| k.lower)));
-            record.push_field(&number(k.map(|k| k.upper)));
+            record.push_field(&number(k.and_then(|k| k.lower)));
+            record.push_field(&number(k.and_then(|k| k.upper)));
             record.push_field(&number(k.map(|k| k.ln_value)));
-            record.push_field(&number(k.map(|k| k.bar)));
+            record.push_field(&number(k.and_then(|k| k.bar)));
+            record.push_field(&number(k.map(|k| k.numerical_bar)));
         }
         let reaction = constants.reaction.as_ref();
         record.push_field(&number(reaction.map(|r| r.barrier_hartree)));

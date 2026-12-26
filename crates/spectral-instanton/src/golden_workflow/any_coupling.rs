@@ -112,7 +112,13 @@ struct KindOfModel {
     kind: Option<String>,
 }
 
-const KINDS: [&str; 4] = ["spin-boson", "crossing-lines", "molecule", "diabatic"];
+const KINDS: [&str; 5] = [
+    "spin-boson",
+    "crossing-lines",
+    "molecule",
+    "diabatic",
+    "crossing-point",
+];
 
 impl JoinedConfig {
     /// Whether the file has a model of the `golden-rule` command.

@@ -22,7 +22,7 @@ It does not include:
 - The error stayed inside the bar on symmetric Eckart barriers with opacities from 4 to 24, on two asymmetric ones, on a Lorentzian and on a Gaussian barrier.
 - On two barriers that narrow faster than their parabola, $e^{-x^2-0.45x^4}$ and $e^{-x^2-2x^4}$, it left the bar at a few temperatures, by 0.05 or less. Above the crossover these barriers are mostly refused, because the orbits below it do not fix the rate there.
 - The bar has no part for the anharmonicity of the modes across the path. On H + CH4 the exact rate lies 0.17 below the uniform one at 300 K and 0.11 below it at 250 K, inside the bars of 0.38 and 0.31. The correction along the path has the other sign, so the anharmonicity of the other modes is the larger effect there. The two partly cancel, so take the bar and not this agreement as the accuracy: about 40 to 50 % at 300 K.
-- The bar has no part for a soft bend or a soft internal rotation either. Without a rate integrated over it, switched off or refused, =warning= says so. The warning does not mean that the mode is soft, and it names no rotation that you did not name.
+- The bar has no part for a soft bend or a soft internal rotation either. Without a rate integrated over it, switched off or refused, =warning= says so. That does not mean that the mode is soft, unless the warning says it is. It names no rotation that you did not name.
 - At 500 K, above the crossover, the published exact rate of H + CH4 (1.80e-16 cm³/s) lies *outside* the bar: the uniform rate is 2.70e-16, 0.41 above it in =ln κ=, and the bar is 0.27. Ring-polymer dynamics is 43 % too high there as well.
 - The error of the harmonic reactant partition function is not in =ln κ= and not in this bar.
 - The bar of =rate_constant.plain_instanton= is this bar plus the distance of the plain rate from the recommended one. On H + CH4 the plain rate constant is 2.2 times the exact one at 300 K and 1.4 times at 250 K, inside its bar both times.
@@ -32,7 +32,10 @@ It does not include:
 * What an absolute rate constant leaves out
 The rate constants of =[rate_constant]= take the vibrations of the reactants and of the saddle as harmonic, and every species as a rigid classical rotor. They have no anharmonicity and no rotation-vibration coupling. A classical rotor is a poor model of H_2 at low temperature. The symmetry numbers and electronic degeneracies are inputs, and no check finds a wrong one.
 
-The saddle geometry is taken as given: how far it is from the stationary point of the surface changes both rate constants, and only the second-order part of this is in the bar of the harmonic one.
+How far the saddle is from the stationary point of the surface changes the harmonic rate constant. The search described in [[file:output.org][=saddle=]] leaves nothing of it without noise in the forces, and puts an estimate of the rest into the bar with it.
+
+* The saddle of a gpridge run is taken as given
+Every other surface is searched for the saddle next to =system.geometry= before the first row. The gpridge surrogate is an expansion about the geometry of the file with its Hessian. A geometry off the saddle changes =ln κ= there, and no bar shows it: the vibrations change in first order of the distance and the energy in second order.
 
 * A determinant on a single mesh carries no certificate
 The refined determinant routes accept a value only after it has been recomputed on finer meshes and the change between successive refinements has fallen under the bar. That needs at least three meshes.

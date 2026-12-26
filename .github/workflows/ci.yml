@@ -64,8 +64,6 @@ jobs:
         run: cargo build --release --locked --all-targets
       - name: Test with default features
         run: cargo test --release --locked --no-fail-fast
-      - name: Test the scripts that compare with i-PI
-        run: python3 -m unittest discover --start-directory ../../benchmarks
 
   # The tests above ignore every case that needs the H + CH4 surface. This job
   # builds the surface from its Fortran sources and runs the orbits, the

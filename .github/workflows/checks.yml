@@ -49,3 +49,17 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
       - name: Build the documentation
         run: uv run --script docs/build.py --output target/site
+
+  # The runs themselves need i-PI's Fortran driver and take hours. The tests
+  # read stored rows and compare constants with i-PI's own.
+  benchmarks:
+    name: test the scripts that compare with i-PI
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+      - name: Test the scripts
+        run: >-
+          uv run --no-project --python 3.11 --with ipi==3.3.1 --with numpy==1.26.4 --with scipy==1.11.4
+          python -m unittest discover --start-directory benchmarks

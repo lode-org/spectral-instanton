@@ -942,7 +942,6 @@ impl Molecule {
         let masses = coordinate_masses(&self.masses_amu);
         let prepared = self.minimum_error(beta).and_then(|left| {
             let (partition, _) = reactant_partition(&self.well(), &masses, beta, 1.0, true)?;
-            // `log_rigid` has the rotation at a temperature.
             Ok((self.channels(Rotation::Without)?, partition, left))
         });
         let (solved, classical) = match &prepared {
@@ -956,10 +955,7 @@ impl Molecule {
                     cost.hessians += path.calls.hessians;
                     newton_steps += path.orbit.iterations();
                     Ok(Solved {
-                        log: channel.log_internal_flux(&path, beta)
-                            + channel.log_rigid(&path, beta)
-                            - partition.log
-                            - per_second,
+                        log: path.log_rate_times_zr - partition.log - per_second,
                         error: (path.error.total()).map(|error| error + partition.rounding + left),
                         beta,
                         next_order: None,
@@ -1811,8 +1807,9 @@ impl<'a> Channel<'a> {
                 found.map_err(|error| {
                     if self.frame.was_lost() {
                         SiError::runtime(format!(
-                            "{error}. On the way the atoms came close to a line, where the quadratic \
-                             surfaces of a bent molecule cannot be turned onto the crossing point"
+                            "{error}. The search for the path came to atoms close to a line, where the \
+                             quadratic surfaces of a bent molecule cannot be turned onto the \
+                             crossing point"
                         ))
                     } else {
                         error
@@ -1835,18 +1832,19 @@ impl<'a> Channel<'a> {
         Ok(found)
     }
 
-    /// `ln` of the factor of the rigid motions that a partition function has for the hop.
+    /// `ln` of the factor of the rigid motions that the flux of a path has. The molecule turns
+    /// as the whole path, whose two ends can differ by a rotation.
     fn log_rigid(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {
-        log_rigid_factor(path.dtn.rigid_modes, path.dtn.log_det_g_rigid_hop, beta)
+        log_rigid_factor(path.dtn.rigid_modes, path.dtn.log_det_g_rigid_path, beta)
     }
 
     /// `ln` of the part of the rotation that the energy contains, for a molecule that turns as
-    /// the hop. Not a number where the hop is no molecule.
+    /// the whole path. Not a number where the path is no molecule.
     fn log_rotation(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {
         if self.rotation == Rotation::Without {
             return 0.0;
         }
-        Rotor::of_atoms(path.orbit.hop(), &self.masses)
+        Rotor::of_inertia(&path.dtn.inertia_path)
             .and_then(|rotor| rotor.log_partition(self.rotation))
             .map_or(f64::NAN, |turning| turning(beta))
     }
@@ -2406,6 +2404,32 @@ mod tests {
         }
     }
 
+    /// The moments are the second derivatives of the action of a separate closed path by the
+    /// turn between its two ends, in the units of the masses and in bohr. Those of the hop are
+    /// up to 8 % larger.
+    #[test]
+    fn a_path_turns_with_the_moment_of_inertia_of_all_of_it() {
+        let molecule = pyramid([LIGHT; 3], false);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let beta = 1.0 / (KB_HARTREE * 295.0);
+        let path = instanton(channel, beta, 1e-4).unwrap();
+        let moments = linalg::eigvalsh_values(&path.dtn.inertia_path, 3).unwrap();
+        for (moment, expected) in moments.iter().zip([6.4781, 6.5282, 9.5911]) {
+            let moment = moment / AMU_TO_AU;
+            assert!((moment - expected).abs() < 2e-3, "{moment} {expected}");
+        }
+        let off = path.dtn.log_det_g_rigid_path - path.dtn.log_det_g_rigid_hop;
+        assert!((0.5 * off + 0.085).abs() < 1e-3, "{off}");
+        // The mass of the path is that of the hop, so only the turns differ.
+        let turning = |rotor: Rotor| rotor.log_partition(Rotation::Whole).unwrap()(beta);
+        let whole = turning(Rotor::of_inertia(&path.dtn.inertia_path).unwrap());
+        let hop = turning(Rotor::of_atoms(path.orbit.hop(), &channel.masses).unwrap());
+        assert!(
+            (0.5 * off - (whole - hop)).abs() < 1e-9,
+            "{off} {whole} {hop}"
+        );
+    }
+
     /// Two elements on each surface do not resolve the path of the quadratic surfaces in the
     /// cold, where the factor no longer changes.
     #[test]
@@ -2629,11 +2653,11 @@ mod tests {
             let error = row.ln_error.unwrap();
             assert!(distance.abs() < error, "{level}: {distance} {error}");
             assert!(level == 1 || error < 0.08, "{level}: {error}");
-            // The rest is mostly the rotor: the row takes that of the hop out of the path, where
-            // the bond is longer than on most of the way.
+            // The moment of inertia is that of the whole path. With that of the hop, where the
+            // bond is longest, 0.006 to 0.033 are left.
             if (2..5).contains(&level) {
                 let left = distance - row.time_integral_factor.unwrap().ln();
-                assert!((-0.035..0.0).contains(&left), "{level}: {left}");
+                assert!(left.abs() < 4e-3, "{level}: {left}");
             }
         }
     }

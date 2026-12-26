@@ -10,8 +10,10 @@
 
 pub mod any_coupling;
 mod bound_to_free;
+mod correlation;
 mod diabatic;
 mod fixed_energy;
+mod harmonic_orders;
 mod molecule;
 
 use std::fs;

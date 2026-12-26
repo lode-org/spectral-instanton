@@ -26,6 +26,7 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
 use super::diabatic::{Crossing, Diabatic, StatesSummary};
+use super::harmonic_orders::HarmonicOrders;
 use super::{
     instanton, refused, schema_version, GoldenSystem, Model, ModelConfig, ThermalPaths, INVERSE_CM,
     KCAL_MOL,
@@ -59,6 +60,17 @@ const LARGEST_THEORY_ERROR: f64 = 0.3;
 const FULL_ERROR_FROM: f64 = 0.25;
 /// Relative error of a golden-rule rate that is an instanton without an exact rate beside it.
 const GOLDEN_ERROR: f64 = 0.1;
+/// Relative error of the integral over the time, without what comes back.
+const INTEGRAL_ERROR: f64 = 0.02;
+/// Relative change of this integral by what comes back, over the return. The largest one was 2
+/// between the integral that ends with half a period and one over twelve periods with a slow
+/// damping, for 57 wells with 4 to 10 coordinates.
+const RETURN_ERROR: f64 = 2.0;
+/// Error of an instanton over what it leaves out on the harmonic surfaces, for states that are
+/// not quadratic. The harmonic surfaces have the size of this part, not its value.
+const ANHARMONIC_ORDERS: f64 = 2.0;
+/// Return of the correlation function from which a row has a warning.
+const DOUBTFUL_RETURN: f64 = 0.05;
 /// Other places of the line between fast and slow modes, over its own. Between them is a
 /// factor of two. The change of the rate is a part of its error. At half of its place nearly
 /// every mode of a damped bath is fast, and rows are lost where the golden rule holds.
@@ -191,8 +203,11 @@ pub struct JoinedRecord {
     pub log10_error: Option<f64>,
     /// `log10(k beta hbar)` of the golden rule.
     pub log10_golden_rule: Option<f64>,
-    /// `exact` or `instanton`.
+    /// `exact`, `time-integral` or `instanton`.
     pub golden_rule_method: Option<&'static str>,
+    /// The part of the correlation function of two diabatic states that comes back, for their
+    /// harmonic surfaces.
+    pub correlation_return: Option<f64>,
     /// `log10(k beta hbar)` on the lower adiabatic surface.
     pub log10_lower_surface: Option<f64>,
     pub lower_surface_method: Option<&'static str>,
@@ -212,6 +227,8 @@ pub struct JoinedRecord {
     pub fast_mode_share: Option<f64>,
     /// Their factor of the coupling.
     pub fast_mode_factor: Option<f64>,
+    /// Why the golden rule of the row is less certain than its status says.
+    pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
 }
@@ -345,6 +362,60 @@ struct Golden {
     /// `ln k` of the instanton, from which the limit of the lower surface follows.
     instanton: f64,
     path: LobattoGoldenRate,
+    /// See [`JoinedRecord::correlation_return`].
+    returned: Option<f64>,
+    warning: Option<String>,
+}
+
+impl Golden {
+    /// This instanton with the orders after the leading one. They come from the harmonic
+    /// surfaces, so they are exact for quadratic states. For other ones they only widen the
+    /// error.
+    fn with_orders(self, orders: Option<HarmonicOrders>, quadratic: bool) -> Self {
+        let Some(HarmonicOrders { beyond, returned }) = orders else {
+            let warning = "the golden rule is not checked against the integral over the time, \
+                           because the harmonic surfaces have none for this path";
+            return Self {
+                warning: Some(warning.to_string()),
+                ..self
+            };
+        };
+        let warning = match returned {
+            Some(share) if share <= DOUBTFUL_RETURN => None,
+            Some(share) => Some(format!(
+                "{:.0} % of the correlation function of the harmonic surfaces comes back, so the \
+                 rate depends on where the integral over the time ends",
+                100.0 * share.min(1.0)
+            )),
+            None => Some(
+                "the return of the correlation function of the harmonic surfaces is not known, so \
+                 the golden rule is only partly checked against the integral over the time"
+                    .to_string(),
+            ),
+        };
+        let numerical = self.path.error.total().unwrap_or(GOLDEN_ERROR);
+        let with_warning = Self {
+            returned,
+            warning,
+            ..self
+        };
+        if !quadratic {
+            return Self {
+                error: blue_norm2(&[numerical, GOLDEN_ERROR, ANHARMONIC_ORDERS * beyond]),
+                ..with_warning
+            };
+        }
+        let end = match returned {
+            Some(share) if share <= DOUBTFUL_RETURN => RETURN_ERROR * share,
+            _ => blue_norm2(&[GOLDEN_ERROR, beyond]),
+        };
+        Self {
+            log_rate: with_warning.log_rate + beyond,
+            error: blue_norm2(&[numerical, INTEGRAL_ERROR, end]),
+            method: "time-integral",
+            ..with_warning
+        }
+    }
 }
 
 /// A model at one temperature with what its rows for all couplings have in common.
@@ -372,6 +443,8 @@ fn golden_of(
             method: "exact",
             instanton,
             path,
+            returned: None,
+            warning: None,
         },
         None => Golden {
             log_rate: instanton,
@@ -379,6 +452,8 @@ fn golden_of(
             method: "instanton",
             instanton,
             path,
+            returned: None,
+            warning: None,
         },
     })
 }
@@ -421,8 +496,12 @@ impl<'a> Reaction<'a, Diabatic> {
             let path = instanton(&Crossing::new(states, crossing), beta, 1.0)?;
             states.require_even_coupling(path.orbit.hop(), beta)?;
             let log_rate = path.log_rate_times_zr - states.log_partition(beta)?;
-            let exact = states.exact(beta).ok();
-            golden_of(path, log_rate, exact.map(|rate| (rate.log_rate, 0.0)))
+            if let Ok(exact) = states.exact(beta) {
+                return golden_of(path, log_rate, Some((exact.log_rate, 0.0)));
+            }
+            let time = beta - path.orbit.tau();
+            let orders = states.harmonic_orders(beta, time, path.orbit.hop())?;
+            Ok(golden_of(path, log_rate, None)?.with_orders(orders, states.is_harmonic()))
         };
         Ok(Self {
             states,
@@ -571,6 +650,8 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         row.coupling_over_kt = Some(beta * coupling);
         row.log10_golden_rule = Some(reduced(ln_golden));
         row.golden_rule_method = Some(golden.method);
+        row.correlation_return = golden.returned;
+        row.warning = golden.warning.clone();
 
         let modes = Modes::at(self.states, &self.crossing)?;
         let coupling = factor * self.unit * self.states.coupling(&self.crossing).energy.abs();
@@ -706,7 +787,7 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     })
 }
 
-const CSV_COLUMNS: [&str; 33] = [
+const CSV_COLUMNS: [&str; 35] = [
     "system",
     "command",
     "model",
@@ -721,6 +802,7 @@ const CSV_COLUMNS: [&str; 33] = [
     "log10_error",
     "log10_golden_rule",
     "golden_rule_method",
+    "correlation_return",
     "log10_lower_surface",
     "lower_surface_method",
     "log10_lower_surface_limit",
@@ -737,6 +819,7 @@ const CSV_COLUMNS: [&str; 33] = [
     "fast_modes_from_cm1",
     "fast_mode_share",
     "fast_mode_factor",
+    "warning",
     "refusal_kind",
     "refusal_reason",
     "git_sha",
@@ -764,6 +847,7 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             optional(row.log10_error),
             optional(row.log10_golden_rule),
             row.golden_rule_method.unwrap_or_default().to_string(),
+            optional(row.correlation_return),
             optional(row.log10_lower_surface),
             row.lower_surface_method.unwrap_or_default().to_string(),
             optional(row.log10_lower_surface_limit),
@@ -780,6 +864,7 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             optional(row.fast_modes_from_cm1),
             optional(row.fast_mode_share),
             optional(row.fast_mode_factor),
+            row.warning.clone().unwrap_or_default(),
             refusal.map(|item| item.kind.clone()).unwrap_or_default(),
             refusal.map(|item| item.reason.clone()).unwrap_or_default(),
             report.provenance.git_sha.clone(),

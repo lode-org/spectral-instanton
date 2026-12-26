@@ -46,7 +46,7 @@ The rate is that of the same paper:
 \[
 k(\Delta) = \frac{k_\mathrm{GR}(\Delta)\, k_\mathrm{BO}(\Delta)}{k_\mathrm{GR}(\Delta) + k_\mathrm{BO}(0)} .
 \]
-$k_\mathrm{GR}$ is the golden-rule rate, which grows with $\Delta^2$. For the bath it is the exact one, and for other states the instanton. $k_\mathrm{BO}$ is the rate on the lower adiabatic surface
+$k_\mathrm{GR}$ is the golden-rule rate, which grows with $\Delta^2$. For the bath it is the exact one. [[*Golden rule of states from a file][For other states]] it is exact when they are quadratic, and else the instanton. $k_\mathrm{BO}$ is the rate on the lower adiabatic surface
 \[
 U = \frac{V_0 + V_1}{2} - \sqrt{\frac{(V_0 - V_1)^2}{4} + \Delta^2} .
 \]
@@ -56,6 +56,16 @@ The paper takes $k_\mathrm{BO}$ from ring-polymer dynamics. Here it is an instan
 - $k_\mathrm{BO}(0)$ belongs to a barrier with a cusp. Its orbit is that of the golden rule, and $k_\mathrm{BO}(0) = k_\mathrm{GR}(\Delta)\, \hbar |\dot G| / 2 \pi \Delta^2$ with the gap $G = V_1 - V_0$ along the path at the hop.
 - When this orbit is close to the top of the cusp, a strong friction makes that rate up to three times too large. It is then mixed with the classical rate through the best plane that divides reactant and product. The weight of the classical rate is $e^{-2 g}$, where $g$ is how much the action of the orbit is below that of the path at rest on the cusp, in units of $\hbar$. The factor 2 was chosen to fit published rates of ring-polymer dynamics at $k_\mathrm{BO}(0)$ and has no derivation.
 - The classical rate also limits how much a coupling can speed up the reaction.
+
+** Golden rule of states from a file
+The instanton takes the integral of the correlation function over the time for a Gaussian. In a narrow and cold well this leaves out 0.03 to 0.5 in $\log_{10} k$. For two quadratic states with a constant coupling the function is known in closed form, and =golden_rule_method= is =time-integral=: the integral up to half a period of the slowest vibration, faded out over the second half of this time where the function has not decayed. This is the integral that the [[file:golden-rule-command.org][golden-rule command]] compares the instanton of a molecule with.
+
+=correlation_return= is the part of the function that comes back in one of the next twelve periods. The vibrations of a file are not damped, so some of it always does:
+
+- *Up to 5 %* the integral is the golden rule, and the error is 2 % and twice the return.
+- *Above 5 %* no exact number exists. =warning= says so, and the rate depends on where the integral ends. The error is 10 % and the whole distance to the instanton. One or two vibrations always come back like this.
+
+For states with higher powers the rate stays the instanton. Its error is 10 % and twice what the instanton leaves out for the quadratic surfaces at the hop. These surfaces have the size of that part, but not its value.
 
 ** Fast modes
 The lower adiabatic surface holds for modes that are slower than the electron. A faster one follows each state for itself, and only makes the coupling smaller by the overlap of its two wells. A Debye bath, or one with a strong friction, has a tail of such modes. With them in the surface the rate is too large: for a Debye bath with a reorganization energy of 40 $k_B T$ and a frequency of 1 $k_B T / \hbar$ it was 3.6 times too large at a coupling of 3.16 $k_B T$, and it grew with the number of modes.
@@ -166,7 +176,8 @@ The exit status and the first fields are those of the other models below, and =s
 | =coupling_cm1=, =coupling_over_kt=           | The coupling where the golden-rule path changes the state.                                     |
 | =rate_per_s=                                 | Joined rate in s⁻¹.                                                                            |
 | =log10_reduced_rate=, =log10_error=          | $\log_{10}(k \beta \hbar)$ and its estimated error.                                            |
-| =log10_golden_rule=, =golden_rule_method=    | The same for $k_\mathrm{GR}$, which is =exact= or from the =instanton=.                        |
+| =log10_golden_rule=, =golden_rule_method=    | The same for $k_\mathrm{GR}$, which is =exact=, from the =time-integral= or from the =instanton=. |
+| =correlation_return=                         | The part of the correlation function of the harmonic surfaces that comes back, for states from a file. |
 | =log10_lower_surface=                        | The same for $k_\mathrm{BO}(\Delta)$.                                                          |
 | =lower_surface_method=                       | =uniform-instanton=, =instanton= for the orbit alone, =barrier-top= for the integral over the unstable mode, or =from-limit= for $k_\mathrm{BO}(0)$ and its change with the coupling. |
 | =log10_lower_surface_limit=                  | The same for $k_\mathrm{BO}(0)$.                                                               |
@@ -177,6 +188,7 @@ The exit status and the first fields are those of the other models below, and =s
 | =fast_modes_from_cm1=                        | The line $\omega_c$ between slow and fast modes.                                               |
 | =fast_mode_share=                            | Share of the reorganization energy that is fast.                                               |
 | =fast_mode_factor=                           | $\Delta' / \Delta$.                                                                            |
+| =warning=                                    | Null, or why the golden rule is less certain than =status= says.                               |
 | =refusal=, =wall_seconds=                    | Null or the reason of a missing rate, and the wall time.                                       |
 
 CSV has one line for each row, after =system=, =command=, =model= and =modes=. The parts of the error are the columns that begin with =error_=. A row takes a few seconds, and up to two minutes with a very strong friction. The three lines between fast and slow modes run in parallel, on =RAYON_NUM_THREADS= threads.

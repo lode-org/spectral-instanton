@@ -26,6 +26,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =geometry=       | string or null | The resolved geometry path, or the atoms and the origin of a geometry that potlibc publishes. |
 | =saddle=         | object         | Only where the saddle is not the geometry of the file. See below.                             |
 | =charge=         | object or null | The charge of a potlibc surface, see below.                                                   |
+| =saddle=         | object         | Only where the saddle is not the geometry of the file. See below.                             |
 | =provenance=     | object         | See below.                                                                                    |
 | =crossover=      | object or null | The crossover temperature. See below.                                                         |
 | =results=        | array          | One row per temperature, in the order evaluated.                                              |
@@ -180,7 +181,7 @@ At and above the crossover the path rests at the saddle. The estimate is then th
 |------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =formula=  | =uniform=, =plain=, =bend-integrated=, =rotation-integrated=, =uniform-bend-integrated= or =uniform-rotation-integrated=. |
 | =ln_kappa= | The value of that formula.                                                                                                                                                             |
-| =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. Null when the uniform rate was refused, because nothing in the report measures the error then.             |
+| =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. Null when the uniform rate was refused, because nothing in the report measures the plain one then.         |
 | =reason=   | Why this formula. Where the plain rate is recommended without the integral over the bend, also by how much that would change it.                                                      |
 
 The uniform rate is recommended at and above the crossover, where the plain one was refused or disagrees with the orbits next to it, and wherever the two differ by more than a tenth of the bar. Colder than that they are the same rate, and the plain one is recommended. Its =bar= is then the bar of the uniform rate plus the difference.
@@ -371,9 +372,8 @@ recommended, recommended_ln_kappa, recommended_bar, recommended_reason,
 uniform_ln_kappa, uniform_bar, uniform_bar_next_order,
 uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
-warning, bend_estimate_shift, bend_estimate_refusal, total_forces,
-total_hvps, total_hessians, total_gradient_equivalents, charge,
-charge_note
+bend_estimate_shift, bend_estimate_refusal, total_forces,
+total_hvps, total_hessians, total_gradient_equivalents, warning, charge, charge_note
 #+end_src
 
 With =[rate_constant]= these follow:

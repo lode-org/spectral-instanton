@@ -646,8 +646,8 @@ mod tests {
             forces += total.forces;
             hvps += total.hvps;
         }
-        // No row counts the energy at the saddle and the gradient that shows it
-        // to be stationary, nor the two Hessians of the refusal at 300 K.
+        // No row counts the energy at the saddle, the gradient that shows that
+        // geometry to be stationary, nor the two Hessians of the refusal at 300 K.
         assert_eq!([forces + 2, hvps + 24], received);
     }
 

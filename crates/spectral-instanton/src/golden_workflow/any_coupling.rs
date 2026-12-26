@@ -716,12 +716,20 @@ fn join(ln_golden: f64, golden_error: f64, lower: LowerRate) -> Joined {
     let golden_weight = 1.0 / (1.0 + exp_certified(ln_golden - lower.limit));
     let weight = 1.0 / (1.0 + exp_certified(lower.limit - ln_golden));
     let formula = ln_certified(1.0 + LARGEST_THEORY_ERROR);
+    // The logarithm of the rate changes with that of the limit by minus `golden_weight`, and by
+    // `weight` when the rate on the lower surface moves with the limit. A rate from its own orbit
+    // moves with it only by the errors that both orbits have in common, whose part is not known.
+    let limit_weight = if lower.follows_limit {
+        weight
+    } else {
+        weight.max(golden_weight)
+    };
     let without_growth = exp_certified(lower.limit - lower.ln_rate);
     let errors = JoinedErrors {
         formula: formula * (weight / FULL_ERROR_FROM).min(1.0),
         golden_rule: golden_weight * golden_error,
         lower_surface: lower.error,
-        lower_surface_limit: weight * lower.limit_error,
+        lower_surface_limit: limit_weight * lower.limit_error,
         reactant: lower.reactant,
         growth: ln_certified(weight + golden_weight * without_growth).abs(),
         fast_modes: 0.0,
@@ -890,4 +898,40 @@ pub fn write_or_print(
         OutputFormat::Csv | OutputFormat::Text => render_csv(report)?,
     };
     write_text(&text, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower_adiabatic::Method;
+
+    fn part_of_the_limit(ln_golden: f64, follows_limit: bool) -> f64 {
+        let lower = LowerRate {
+            ln_rate: 0.5,
+            error: 0.0,
+            reactant: 0.0,
+            method: if follows_limit {
+                Method::Limit
+            } else {
+                Method::Uniform
+            },
+            limit: 0.0,
+            limit_error: 0.3,
+            follows_limit,
+            crossover_ratio: 0.5,
+            barrier: 5.0,
+        };
+        join(ln_golden, 0.0, lower).errors.lower_surface_limit
+    }
+
+    #[test]
+    fn the_error_of_the_limit_has_the_weight_that_the_limit_has_in_the_rate() {
+        for ln_golden in [-3.0_f64, 0.0, 3.0] {
+            let weight = 1.0 / (1.0 + (-ln_golden).exp());
+            let found = [true, false].map(|follows| part_of_the_limit(ln_golden, follows));
+            assert!((found[0] - 0.3 * weight).abs() < 1e-15, "{found:?}");
+            let largest = weight.max(1.0 - weight);
+            assert!((found[1] - 0.3 * largest).abs() < 1e-15, "{found:?}");
+        }
+    }
 }

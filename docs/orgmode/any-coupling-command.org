@@ -87,7 +87,7 @@ Both rates of the lower surface are multiplied by the ratio of the golden rules 
 =log10_error= is an estimate of the whole error, and no bound. =errors= has its parts, which add up in squares:
 
 - =formula=: 30 % where the lower surface matters.
-- =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates.
+- =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates. That of the limit counts with =adiabatic_weight= when the rate on the lower surface is =from-limit=. A rate from its own orbit has the larger one of this weight and what is left to one: the two orbits have some of their errors in common, and it is not known how much.
 - =reactant=: the anharmonicity of the reactant.
 - =growth=: the formula lets the golden rule grow with the coupling as much as the lower surface. This is the change of the rate when it does not.
 - =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the second set did not change it.

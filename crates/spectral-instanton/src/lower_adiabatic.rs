@@ -198,6 +198,8 @@ pub(crate) struct LowerRate {
     /// `ln k` at a vanishing coupling and its estimated error.
     pub limit: f64,
     pub limit_error: f64,
+    /// Whether `ln_rate` is the limit and a change from it, so that it moves with the limit.
+    pub follows_limit: bool,
     /// `beta / beta_c`.
     pub crossover_ratio: f64,
     /// Barrier over `k_B T`, without zero-point energies.
@@ -589,6 +591,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             method: Method::Limit,
             limit,
             limit_error,
+            follows_limit: true,
             crossover_ratio: ratio,
             barrier,
         };
@@ -600,6 +603,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         if let Some((ln_kappa, order, method)) = transmission {
             let value = transition + ln_kappa;
             if value < highest {
+                found.follows_limit = value < lowest;
                 let value = value.max(lowest);
                 let anharmonic = saddle.anharmonic.abs().min(LARGEST_ANHARMONIC);
                 let farthest = (value - lowest).max(highest - value);

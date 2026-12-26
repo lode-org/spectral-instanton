@@ -6,7 +6,7 @@
 
 use crate::logdet::{factor_cyclic, logdet_cyclic_strict, note_multiply_adds};
 use crate::GenericPesError;
-use rgsafemath_core::ln_certified;
+use rgsafemath_core::{cospi_certified, ln_certified, sinpi_certified};
 
 pub struct BlockScore {
     pub log_abs_kept: f64,
@@ -284,8 +284,12 @@ fn next_mode(
     let mut v = vec![0.0; mode.len()];
     for (i, slot) in v.iter_mut().enumerate() {
         let bead = i / n;
-        let ang = 2.0 * std::f64::consts::PI * bead as f64 / diag.len() as f64;
-        *slot = (2.0 * ang).cos() + 0.3 * (3.0 * ang).sin() + 0.15 * ang.sin() + 0.25;
+        // Half-turns from the first bead to this one.
+        let turn = 2.0 * bead as f64 / diag.len() as f64;
+        *slot = cospi_certified(2.0 * turn)
+            + 0.3 * sinpi_certified(3.0 * turn)
+            + 0.15 * sinpi_certified(turn)
+            + 0.25;
     }
     v = normalize(&project_out(&v, mode));
     let mut value = rayleigh_matvec(diag, n, spring, &v);
@@ -367,13 +371,14 @@ fn matvec_cyclic(diag: &[Vec<f64>], n: usize, spring: f64, v: &[f64]) -> Vec<f64
     y
 }
 
+/// `Σ ln λ_j` over the non-zero eigenvalues `λ_j = 4 k sin²(π j / N)` of a ring
+/// of `N` beads on springs `k`. As `Π_(j=1)^(N-1) 2 sin(π j / N) = N`, the sum
+/// is `(N - 1) ln k + 2 ln N`.
 pub fn spring_ring_kept_log(spring: f64, beads: usize) -> f64 {
-    let mut log = 0.0;
-    for j in 1..beads {
-        let s = (std::f64::consts::PI * j as f64 / beads as f64).sin();
-        log += ln_certified(4.0 * spring * s * s);
+    if beads < 2 {
+        return 0.0;
     }
-    log
+    (beads - 1) as f64 * ln_certified(spring) + 2.0 * ln_certified(beads as f64)
 }
 
 fn reduce_translations(

@@ -62,7 +62,14 @@ fn the_shipped_model_gives_the_published_rates_beside_the_exact_ones() {
         assert!(close(rate, published, 0.05), "{rate:e}");
         assert!(close(rate, exact, 0.1), "{rate:e}, exact {exact:e}");
         assert!(close(number(row, "ratio_to_exact"), rate / exact, 1e-12));
-        assert!(number(row, "mesh_error") < 5e-3 && number(row, "exact_error") < 0.01);
+        assert!(number(row, "numerical_error") < 5e-3 && number(row, "exact_error") < 0.01);
+        let error = number(row, "rate_error");
+        assert!((exact / rate - 1.0).abs() < error && error < 0.15, "{row}");
+        let parts = ["theory_error", "numerical_error"].map(|key| number(row, key));
+        let sum = parts.iter().sum::<f64>()
+            + number(row, "next_order").abs()
+            + row["surface_error"].as_f64().unwrap_or(0.0);
+        assert!(close(error, sum, 1e-12), "{row}");
         let shares =
             ["nuclear_share", "mixed_share", "electronic_share"].map(|key| number(row, key));
         assert!(close(shares.iter().sum(), 1.0, 1e-9), "{shares:?}");
@@ -209,7 +216,7 @@ fn a_refused_row_has_no_rate_and_keeps_the_exact_one() {
     let row = &report["results"][1];
     assert_eq!(row["status"], "refused");
     assert_eq!(row["refusal"]["kind"], "no-maximum");
-    for key in ["rate_zr", "ratio_to_exact", "mesh_error", "nuclear_share"] {
+    for key in ["rate_zr", "ratio_to_exact", "rate_error", "nuclear_share"] {
         assert!(row[key].is_null(), "{key}");
     }
     assert!(number(row, "exact_rate_zr") > 0.0);
@@ -405,6 +412,9 @@ fn a_rate_that_is_too_large_because_the_correlation_comes_back_has_a_warning() {
     let row = &report["results"][0];
     assert_eq!(row["status"], "ok");
     assert!(number(row, "next_order").abs() < 0.02);
+    let excess = number(row, "return_excess");
+    assert!(close(excess, 0.17, 0.05), "{row}");
+    assert!(number(row, "rate_error") > excess, "{row}");
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("17 % of the rate"), "{warning}");
     assert!(!warning.contains("too small"), "{warning}");
@@ -477,11 +487,29 @@ fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
         (&"ok".into(), &"flux-side".into())
     );
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.05), "{row}");
-    assert!(row["warning"].is_null() && row["scattering_rate_zr"].is_null());
+    assert!(row["scattering_rate_zr"].is_null());
+    // The rate near the crossing is larger there, and which one is right is not known.
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("may be too small"), "{warning}");
     let row = &deuteride["results"][1];
     assert!(close(number(row, "energy_ratio"), 1.4, 0.05), "{row}");
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("next order"), "{warning}");
+
+    // The surface changes between these temperatures, 243 and 244 K, and the rate steps.
+    let step = run("sd-step", "[1299.485699, 1294.159938]", None);
+    let [near, distant] = [0, 1].map(|i| &step["results"][i]);
+    assert!(number(near, "ratio_to_exact") > 1.1, "{near}");
+    let warning = near["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("choice of the dividing surface") && warning.contains("too large"),
+        "{warning}"
+    );
+    assert!(!warning.contains("too small"), "{warning}");
+    assert!(close(number(distant, "ratio_to_exact"), 1.0, 0.02));
+    for row in [near, distant] {
+        assert!(number(row, "rate_error") > 0.1, "{row}");
+    }
 
     let hydride = run("sh", "[2105.166832, 986.796953]", Some("1781.011519"));
     // At 320 K the path has little energy too, but the rate is 9 % too large.

@@ -37,6 +37,11 @@ const RESOLVED_MINIMUM: f64 = 1e-9;
 /// of the position, so the farthest of these surfaces has to be well beyond.
 pub const FARTHER_SURFACES: [f64; 3] = [1.25, 1.5, 2.0];
 
+/// Action margin below which the rate near the crossing is compared with a distant one
+/// although it is not replaced. The rate steps by up to a factor of 2 at [`NEAR_CROSSOVER`],
+/// and the step has to be in the error on both of its sides.
+const CROSSOVER_BAND: f64 = 3.0;
+
 /// Smallest change of `ln c(0)` of the paths with an unknown rate between a distant surface
 /// and the farthest one that it is compared with, a factor of 10.
 const LEAST_SHIFT: f64 = std::f64::consts::LN_10;
@@ -107,6 +112,9 @@ pub(super) struct Choice {
     /// Largest relative change of the rate to the [`FARTHER_SURFACES`] of a distant surface,
     /// and the change to the distant surface for one near the crossing.
     pub(super) position_error: Option<f64>,
+    /// Relative change of the rate to the other surface, near the crossing or distant, when
+    /// that one holds too.
+    pub(super) surface_change: Option<f64>,
 }
 
 /// Contribution of one stationary path of a branch in reduced units.
@@ -569,29 +577,46 @@ impl<'a> Branches<'a> {
     /// time is too large, or when the rate differs from that of the distant one by more than
     /// [`LARGEST_DISAGREEMENT`] far from the crossover.
     pub(super) fn choose(&self, grids: &Grids, refine: bool) -> Result<Choice, SiError> {
-        let surface = self.best(&grids.near, refine)?;
-        let gap = surface.hopping_share(Contribution::is_unknown) > LARGEST_GAP;
-        let margin = surface.action_margin();
-        let spread = self.spread(&surface);
+        let near = self.best(&grids.near, refine)?;
+        let gap = near.hopping_share(Contribution::is_unknown) > LARGEST_GAP;
+        let margin = near.action_margin();
+        let spread = self.spread(&near);
         let unreliable = gap || margin < NEAR_CROSSOVER || spread > LARGEST_NEAR_SPREAD;
         let compared = margin > FAR_FROM_CROSSOVER || spread > NOTICEABLE_SPREAD;
-        let distant = (unreliable || compared)
+        let distant = (unreliable || compared || margin < CROSSOVER_BAND)
             .then(|| self.distant(&grids.distant, gap || spread > NOTICEABLE_SPREAD))
             .flatten();
-        let mut position_error = None;
+        let mut change = None;
         if let Some(distant) = distant {
-            let rates = surface.ln_rate().zip(distant.surface.ln_rate());
-            let limit = LARGEST_DISAGREEMENT.ln();
-            if unreliable || rates.is_none_or(|(near, far)| (near - far).abs() > limit) {
-                return Ok(distant);
+            let rates = near.ln_rate().zip(distant.surface.ln_rate());
+            let differ = |(near, far): (f64, f64)| (near - far).abs() > LARGEST_DISAGREEMENT.ln();
+            if unreliable || (compared && rates.is_none_or(differ)) {
+                let holds = !gap && !compared && !near.is_unresolved();
+                let rates = rates.filter(|_| holds);
+                return Ok(Choice {
+                    surface_change: rates.map(|(near, far)| (near - far).exp_m1()),
+                    ..distant
+                });
             }
-            position_error = Some(surface.rate_change(&distant.surface));
+            if !distant.surface.is_unresolved() {
+                change = rates.map(|(near, far)| (far - near).exp_m1());
+            }
         }
         Ok(Choice {
-            surface,
+            surface: near,
             distant: false,
-            position_error,
+            position_error: change.map(f64::abs),
+            surface_change: change,
         })
+    }
+
+    /// Estimated part of the rate that hops back, relative to it, at a surface that has only
+    /// the golden rule: no pair of nuclear flux operators matters there.
+    pub(super) fn hops_back(&self, surface: &Surface) -> f64 {
+        if surface.action_margin() < f64::INFINITY {
+            return 0.0;
+        }
+        0.5 * self.hop_exponent(surface)
     }
 
     /// First surface of `grid` with the golden rule, from which on the rate stays the same.
@@ -634,6 +659,7 @@ impl<'a> Branches<'a> {
                     surface,
                     distant: true,
                     position_error,
+                    surface_change: None,
                 });
                 return None;
             }
@@ -642,6 +668,7 @@ impl<'a> Branches<'a> {
                 surface,
                 distant: true,
                 position_error,
+                surface_change: None,
             })
         });
         found.or(unresolved)

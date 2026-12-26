@@ -16,7 +16,8 @@ use crate::error::{Gamma2Refusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
 use crate::pes::Pes;
-use crate::ward::ward_rigid_basis;
+use crate::rigid::cartesian_rigid_symmetry;
+use crate::ward::{ward_project_hessian, ward_rigid_basis};
 
 const PI: f64 = std::f64::consts::PI;
 const LN_2: f64 = std::f64::consts::LN_2;
@@ -247,6 +248,30 @@ pub(crate) fn reactant_partition(
     Ok((partition, split.modes))
 }
 
+/// The Hessian of a free molecule with every curvature raised by the noise that the Hessian
+/// shows itself.
+///
+/// The gradient fixes the rigid rows and columns, so what is wrong in them is the noise of
+/// the elements.
+pub(crate) fn raised_by_noise(
+    x: &[f64],
+    gradient: &[f64],
+    hessian: &[f64],
+    masses: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = masses.len();
+    let exact = ward_project_hessian(x, gradient, masses, hessian)?;
+    let wrong: Vec<f64> = hessian.iter().zip(&exact).map(|(a, b)| a - b).collect();
+    let internal = d - 3 - cartesian_rigid_symmetry(x, masses, 3)?.rotations;
+    let noise = blue_norm2(&wrong) / ((d * d - internal * internal) as f64).sqrt();
+    let mut raised = hessian.to_vec();
+    raised
+        .iter_mut()
+        .step_by(d + 1)
+        .for_each(|value| *value += noise);
+    Ok(raised)
+}
+
 /// `M^-1/2 g`, the gradient by mass-weighted coordinates.
 pub(crate) fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
     gradient
@@ -388,6 +413,8 @@ pub(super) struct ReactantFactor {
     pub modes: Option<usize>,
     /// Energy of the geometry above the minimum over `k_B T`, where it is checked.
     pub offset: Option<f64>,
+    /// Change of `ln Z_R` by the noise of the Hessian of a free molecule.
+    pub noise: f64,
 }
 
 impl ReactantFactor {
@@ -411,6 +438,7 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
             rounding: 0.0,
             modes: None,
             offset: Some(0.0),
+            noise: 0.0,
         });
     }
     let d = pair.masses.len();
@@ -456,6 +484,19 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
     };
     let (partition, modes) = reactant_partition(&well, &pair.masses, pair.period, pair.hbar, free)?;
     let beta = pair.period / pair.hbar;
+    let noise = match &gradient {
+        Some(gradient) if free => {
+            let raised = raised_by_noise(x, gradient, &hessian, &pair.masses)?;
+            let raised = ReactantWell {
+                hessian: &raised,
+                ..well
+            };
+            let (other, _) =
+                reactant_partition(&raised, &pair.masses, pair.period, pair.hbar, free)?;
+            (other.log - partition.log).abs()
+        }
+        _ => 0.0,
+    };
     let offset = gradient
         .map(|gradient| minimum_offset(x, &gradient, &hessian, &pair.masses, beta, free))
         .transpose()?;
@@ -464,6 +505,7 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
         rounding: partition.rounding,
         modes: Some(modes),
         offset,
+        noise,
     })
 }
 

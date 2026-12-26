@@ -1,5 +1,6 @@
 //! Rows of the `golden-rule` command at a fixed energy.
 
+use std::cell::Cell;
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -132,17 +133,24 @@ pub(super) struct Cost {
 
 /// `N(E) / (2 pi hbar)`, and the thermal path at its stationary temperature.
 pub(super) struct Flux {
+    /// Its errors leave out those of the Hessians, which finer elements do not make smaller.
     pub at: AtEnergy,
     pub path: LobattoGoldenRate,
     /// Logarithm of [`EnergyRecord::time_integral_factor`].
     pub log_time_factor: Option<f64>,
+    /// Largest error of `ln k` from the Hessians between the points where they are known.
+    of_hessians: f64,
 }
 
 impl Flux {
     /// Estimated distance of the logarithm from the exact one.
     pub fn error(&self) -> Option<f64> {
-        let error = self.at.total_error() + self.at.remainder + self.log_time_factor?.abs();
+        let error = self.total_error() + self.at.remainder + self.log_time_factor?.abs();
         Some(error).filter(|error| error.is_finite())
+    }
+
+    pub fn total_error(&self) -> f64 {
+        self.at.total_error() + self.of_hessians
     }
 }
 
@@ -358,6 +366,7 @@ pub(super) fn flux(
     let solve = |elements: &ElementLengths| {
         let mut finer = elements.finer(None);
         let mut paths: Vec<(f64, LobattoGoldenRate)> = Vec::new();
+        let of_hessians = Cell::new(0.0_f64);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
             let options = LobattoGoldenOptions {
                 reactant_check: ReactantCheck::NoReactant,
@@ -366,6 +375,8 @@ pub(super) fn flux(
             let found;
             (found, finer) = path_on(model, beta, coupling, elements, options);
             let found = found?;
+            let of_this = found.error.hessians.unwrap_or(f64::INFINITY);
+            of_hessians.set(of_hessians.get().max(of_this));
             cost.paths += 1;
             cost.gradients += found.calls.gradients;
             cost.hessians += found.calls.hessians;
@@ -375,16 +386,18 @@ pub(super) fn flux(
             let found = path(beta)?;
             let sample = ThermalLog {
                 log: model.log_internal_flux(&found, beta),
-                error: found.error.total().unwrap_or(f64::INFINITY),
+                error: found.error.of_elements().unwrap_or(f64::INFINITY),
             };
             paths.push((beta, found));
             Ok(sample)
         })
         .and_then(|at| {
+            let path = path(at.beta)?;
             Ok(Flux {
                 at,
-                path: path(at.beta)?,
+                path,
                 log_time_factor: log_time_factor(model, &at, &paths, coupling),
+                of_hessians: of_hessians.get(),
             })
         });
         if let Ok(flux) = &found {

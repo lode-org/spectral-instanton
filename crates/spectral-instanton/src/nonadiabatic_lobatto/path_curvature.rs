@@ -16,12 +16,16 @@
 //! converges geometrically in the order (Trefethen, Approximation Theory and
 //! Approximation Practice, SIAM 2019, Theorem 8.2,
 //! doi:10.1137/1.9781611975949). Once it does, the change of `ln k` between two
-//! orders is an estimate of the error of the lower one. It is not a bound: a
+//! orders is an estimate of the error of the lower one, see
+//! [`OrbitCurvature::errors`] for changes that cancel. It is not a bound: a
 //! change of the curvature that is narrower than the distance of the points is
 //! not seen.
 
+use rgsafemath_core::blue_norm2;
+
 use super::dense::combination;
 use super::mesh::{surface, surface_hessians, weighted_square, OrbitSamples, PanelMesh, SurfaceCalls};
+use super::partition::raised_by_noise;
 use super::{
     positive, reactant_factor, set_phase, LobattoGoldenOptions, LobattoGoldenOrbit,
     LobattoGoldenRate, LobattoGoldenSeed, PathFactor,
@@ -105,6 +109,64 @@ pub struct OrbitCurvature {
 }
 
 impl OrbitCurvature {
+    /// These Hessians with one of the last refinement replaced by the value that those of
+    /// half the order have there.
+    fn with_predicted(&self, alpha: usize, t: usize) -> Result<Self, SiError> {
+        let fractions = self.fractions();
+        let coarse: Vec<f64> = fractions.iter().copied().step_by(2).collect();
+        let cardinals = lagrange_cardinals(&coarse, &barycentric_weights(&coarse)?, fractions[t])?;
+        let samples = &self.panels[alpha];
+        let mut predicted = self.clone();
+        predicted.panels[alpha][t].hessian = combination(
+            samples.iter().step_by(2).map(|sample| &sample.hessian[..]),
+            &cardinals,
+            samples[t].hessian.len(),
+        );
+        Ok(predicted)
+    }
+
+    /// These Hessians with one of them [`raised_by_noise`].
+    fn with_noise(&self, alpha: usize, t: usize) -> Result<Self, SiError> {
+        let (sample, point) = (&self.panels[alpha][t], &self.points[alpha][t]);
+        let raised = raised_by_noise(point, &sample.gradient, &sample.hessian, &self.masses)?;
+        let mut noisy = self.clone();
+        noisy.panels[alpha][t].hessian = raised;
+        Ok(noisy)
+    }
+
+    /// What the interpolation and the noise of these Hessians change in `log_rate`, the
+    /// value of `rate` for them.
+    ///
+    /// Each is the root of the sum of the squares of what single Hessians change: those of
+    /// the last refinement when they are replaced by the interpolation without them, and all
+    /// of them when they are changed by their own noise. The sum of the former is the change
+    /// of `ln k` in the refinement. Changes of both signs cancel in it, so it can be small
+    /// by chance. Both are infinite when a changed path is refused.
+    fn errors(
+        &self,
+        log_rate: f64,
+        free: bool,
+        rate: &mut dyn FnMut(&Self) -> Result<f64, SiError>,
+    ) -> Result<[f64; 2], SiError> {
+        let mut effect = |changed: Self| match rate(&changed) {
+            Ok(other) => Ok(log_rate - other),
+            Err(SiError::Golden(_)) => Ok(f64::INFINITY),
+            Err(error) => Err(error),
+        };
+        let (mut spread, mut noise) = (Vec::new(), Vec::new());
+        for alpha in 0..2 {
+            for t in 0..=self.order() {
+                if t % 2 == 1 {
+                    spread.push(effect(self.with_predicted(alpha, t)?)?);
+                }
+                if free {
+                    noise.push(effect(self.with_noise(alpha, t)?)?);
+                }
+            }
+        }
+        Ok([blue_norm2(&spread), blue_norm2(&noise)])
+    }
+
     /// Polynomial degree of the interpolation on each panel.
     pub fn order(&self) -> usize {
         self.panels[0].len() - 1
@@ -113,6 +175,11 @@ impl OrbitCurvature {
     /// Number of Hessians behind it.
     pub fn hessians(&self) -> usize {
         self.panels[0].len() + self.panels[1].len()
+    }
+
+    /// Fractions of the length of a panel where its samples are.
+    pub(super) fn fractions(&self) -> Vec<f64> {
+        chebyshev_fractions(self.order())
     }
 
     /// Samples of one panel from the hop to the turning point.
@@ -172,7 +239,8 @@ pub struct PathCurvatureOptions {
     /// Largest order, a power of two and at least four. Order `m` uses
     /// `2 (m + 1)` Hessians. No order below four counts as converged.
     pub max_order: usize,
-    /// Accepted change of `ln k` between two orders.
+    /// Accepted error of `ln k` from the interpolation. A larger one is accepted when the
+    /// noise of the Hessians of a free molecule has more effect.
     pub tolerance: f64,
     /// Accepted [`CurvatureLevel::gradient_gap`] as a fraction of the largest
     /// component of the gradient along the path.
@@ -214,7 +282,7 @@ pub struct CurvatureLevel {
 #[derive(Debug, Clone)]
 pub struct PathCurvatureRate {
     pub rate: LobattoGoldenRate,
-    /// All orders. The last two agree within the tolerance.
+    /// All orders. The last one is accepted.
     pub levels: Vec<CurvatureLevel>,
     /// Hessians of the last order.
     pub curvature: OrbitCurvature,
@@ -232,7 +300,7 @@ fn chebyshev_fractions(order: usize) -> Vec<f64> {
 }
 
 /// Mass-weighted arc length of one panel from the hop.
-struct PanelLength<'a> {
+pub(super) struct PanelLength<'a> {
     mesh: &'a PanelMesh,
     z: &'a [f64],
     masses: &'a [f64],
@@ -243,7 +311,7 @@ struct PanelLength<'a> {
 }
 
 impl<'a> PanelLength<'a> {
-    fn new(
+    pub(super) fn new(
         mesh: &'a PanelMesh,
         z: &'a [f64],
         masses: &'a [f64],
@@ -283,7 +351,7 @@ impl<'a> PanelLength<'a> {
         Ok(half * sum)
     }
 
-    fn fraction(&self, element: usize, xi: f64) -> Result<f64, SiError> {
+    pub(super) fn fraction(&self, element: usize, xi: f64) -> Result<f64, SiError> {
         if self.total() == 0.0 {
             return Ok(0.0);
         }
@@ -570,7 +638,8 @@ pub(super) fn sample_path_curvature<R: Pes, P: Pes>(
 /// `hessians` evaluates the two surfaces at the requested points, with the
 /// surfaces of `pair` in [`Phase::Saddle`]. The order starts at one, with the hop
 /// and the turning point of each panel, and doubles until it is at least four and
-/// `ln k` changes by at most `refinement.tolerance`. The surfaces of `pair` are
+/// the error of the interpolation is at most `refinement.tolerance`, or below the effect
+/// of the noise of the Hessians. The surfaces of `pair` are
 /// asked for the ends of the path and once for the reactant minimum, before the
 /// first Hessian along the path, but not for one of its Hessians.
 ///
@@ -647,21 +716,29 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
             .map(|factor| factor.rate(pair, orbit, reactant, spent))
             .transpose()?;
         level.log_rate = rate.as_ref().map(|rate| rate.log_rate);
-        let change = levels
-            .last()
-            .and_then(|coarser| coarser.log_rate)
-            .zip(level.log_rate)
-            .map(|(a, b)| (a - b).abs())
-            .filter(|&change| order >= FIRST_ACCEPTED_ORDER && change <= refinement.tolerance);
+        let coarser = levels.last().and_then(|coarser| coarser.log_rate);
         levels.push(level);
-        if let (Some(factor), Some(mut rate), Some(change)) = (factor, rate, change) {
-            factor.estimate(pair, options, &mut rate)?;
-            rate.error.hessians = Some(change);
-            return Ok(PathCurvatureRate {
-                rate,
-                levels,
-                curvature,
-            });
+        if let (Some(factor), Some(mut rate), Some(coarser)) = (factor, rate, coarser) {
+            let mut without = |curvature: &OrbitCurvature| -> Result<f64, SiError> {
+                let path = Curvature::Path(curvature);
+                let factor = PathFactor::new(pair, orbit, options, path, &mut calls)?;
+                Ok(factor.rate(pair, orbit, reactant, spent)?.log_rate)
+            };
+            let free = options.free_cartesian;
+            if order >= FIRST_ACCEPTED_ORDER {
+                let change = (rate.log_rate - coarser).abs();
+                let [spread, noise] = curvature.errors(rate.log_rate, free, &mut without)?;
+                let interpolation = change.max(spread);
+                if interpolation <= refinement.tolerance.max(noise) && noise.is_finite() {
+                    factor.estimate(pair, options, &mut rate)?;
+                    rate.error.hessians = Some(blue_norm2(&[interpolation, noise, reactant.noise]));
+                    return Ok(PathCurvatureRate {
+                        rate,
+                        levels,
+                        curvature,
+                    });
+                }
+            }
         }
         if last {
             return Err(SiError::path_curvature(

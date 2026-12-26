@@ -1,1 +1,1 @@
-The H + CH4 surface computes the Hessian of a geometry in one evaluation. The 18 directions share the energies, the divisions and the elementary functions of the potential, and the products keep every bit. On one core a Hessian takes 0.17 ms, where 18 single products took 2.8 ms.
+The H + CH4 surface computes the Hessian of a geometry in one evaluation. The 18 directions share the energies, the divisions, and the elementary functions of the potential. Every product keeps its bits. On one core a Hessian takes 0.17 ms. The 18 single products took 2.8 ms.

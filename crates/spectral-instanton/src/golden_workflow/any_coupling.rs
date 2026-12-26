@@ -10,25 +10,35 @@
 //! [`crate::lower_adiabatic`]. `k_BO(0)` is its limit for a vanishing coupling. The path is then
 //! that of the golden rule, and the fluctuations at the cusp of the surface give
 //! `k_BO(0) = k_GR(D) hbar |dG/dtau| / (2 pi D^2)` with the gap `G = V1 - V0` along the path at
-//! the hop. It is corrected for an orbit close to the cusp. The docs page
+//! the hop. It is corrected for an orbit close to the cusp.
+//!
+//! Both rates of the lower surface are those of the slow modes, see [`crate::fast_modes`],
+//! times the ratio of the golden rules of all and of the slow modes. The docs page
 //! `any-coupling-command` has the comparison with exact rates.
 
-use std::f64::consts::LN_10;
+use std::f64::consts::{FRAC_1_SQRT_2, LN_10, SQRT_2};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+use rayon::prelude::*;
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
 use super::diabatic::{Crossing, Diabatic, StatesSummary};
 use super::{
-    instanton, refused, schema_version, GoldenSystem, Model, ModelConfig, INVERSE_CM, KCAL_MOL,
+    instanton, refused, schema_version, GoldenSystem, Model, ModelConfig, ThermalPaths, INVERSE_CM,
+    KCAL_MOL,
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
+use crate::fast_modes::{Modes, Slow};
+use crate::golden::DiabaticPair;
 use crate::lower_adiabatic::{CuspOrbit, Local, LowerRate, LowerSurface, TwoStates};
-use crate::nonadiabatic_lobatto::LobattoGoldenRate;
+use crate::nonadiabatic_lobatto::{
+    lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
+    ReactantCheck,
+};
 use crate::spectral::PI;
 use crate::spin_boson::{HarmonicWell, SpinBoson};
 use crate::units::KB_HARTREE;
@@ -38,8 +48,9 @@ use crate::workflow::{
 
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "a barrier left on the lower adiabatic surface and no inverted regime; \
-    the formula that joins the two limits was up to 30 % wrong for the baths where the exact \
-    rate is known, and the error of each row is an estimate that has this in it";
+    the formula that joins the two limits was up to 30 % wrong for the baths of its paper, and \
+    with modes faster than the electron the rate was up to 2.1 times the exact one; the error of \
+    each row is an estimate that has this in it";
 
 /// Largest error of the formula itself against exact rates in the paper.
 const LARGEST_THEORY_ERROR: f64 = 0.3;
@@ -48,6 +59,12 @@ const LARGEST_THEORY_ERROR: f64 = 0.3;
 const FULL_ERROR_FROM: f64 = 0.25;
 /// Relative error of a golden-rule rate that is an instanton without an exact rate beside it.
 const GOLDEN_ERROR: f64 = 0.1;
+/// Other places of the line between fast and slow modes, over its own. Between them is a
+/// factor of two. The change of the rate is a part of its error. At half of its place nearly
+/// every mode of a damped bath is fast, and rows are lost where the golden rule holds.
+const MOVED_LINES: [f64; 2] = [FRAC_1_SQRT_2, SQRT_2];
+/// Largest error of a rate, in its log10. It is a factor of three.
+const LARGEST_ERROR: f64 = 0.5;
 
 fn one() -> Vec<f64> {
     vec![1.0]
@@ -195,6 +212,12 @@ pub struct JoinedRecord {
     pub barrier_kcal_mol: Option<f64>,
     /// Crossover temperature of that barrier over the temperature.
     pub crossover_ratio: Option<f64>,
+    /// Frequency above which the modes only make the coupling smaller.
+    pub fast_modes_from_cm1: Option<f64>,
+    /// Their share of the reorganization energy.
+    pub fast_mode_share: Option<f64>,
+    /// Their factor of the coupling.
+    pub fast_mode_factor: Option<f64>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
 }
@@ -208,6 +231,11 @@ pub struct JoinedErrors {
     pub lower_surface_limit: f64,
     /// Anharmonicity of the reactant on the lower surface.
     pub reactant: f64,
+    /// The formula lets the golden rule grow with the coupling as much as the lower surface.
+    /// This is the change of the rate when the golden rule does not.
+    pub growth: f64,
+    /// Change of the rate with the line between fast and slow modes.
+    pub fast_modes: f64,
 }
 
 impl JoinedErrors {
@@ -218,7 +246,36 @@ impl JoinedErrors {
             self.lower_surface,
             self.lower_surface_limit,
             self.reactant,
+            self.growth,
+            self.fast_modes,
         ])
+    }
+
+    fn largest(&self) -> &'static str {
+        let parts = [
+            (self.formula, "the formula that joins the two limits"),
+            (self.golden_rule, "the golden rule"),
+            (self.lower_surface, "the rate on the lower surface"),
+            (
+                self.lower_surface_limit,
+                "the rate on the lower surface for a vanishing coupling",
+            ),
+            (self.reactant, "the anharmonicity of the reactant"),
+            (
+                self.growth,
+                "the growth of the golden rule with the coupling",
+            ),
+            (
+                self.fast_modes,
+                "the choice of the line between fast and slow modes",
+            ),
+        ];
+        let first = parts[0];
+        let largest = parts[1..].iter().fold(
+            first,
+            |most, part| if part.0 > most.0 { *part } else { most },
+        );
+        largest.1
     }
 
     fn scaled(self, factor: f64) -> Self {
@@ -228,6 +285,8 @@ impl JoinedErrors {
             lower_surface: factor * self.lower_surface,
             lower_surface_limit: factor * self.lower_surface_limit,
             reactant: factor * self.reactant,
+            growth: factor * self.growth,
+            fast_modes: factor * self.fast_modes,
         }
     }
 }
@@ -383,24 +442,111 @@ impl<'a> Reaction<'a, Diabatic> {
     }
 }
 
-impl<S: TwoStates> Reaction<'_, S> {
-    /// `ln` of `hbar |dG/dtau| / (2 pi D^2)` for the coupling of the model.
-    fn ln_limit_over_golden(&self, path: &LobattoGoldenRate) -> Result<f64, SiError> {
-        let hop = path.orbit.hop();
-        let [a, b] = [0, 1].map(|which| self.states.state(which, hop).gradient);
-        let gap: Vec<f64> = b.iter().zip(&a).map(|(b, a)| b - a).collect();
-        let speeds = path.orbit.hop_velocities()?;
-        let speeds = speeds.map(|velocity| exact_dot_f64(&gap, &velocity).abs());
-        let speed = (speeds[0] * speeds[1]).sqrt();
-        let tau = path.orbit.tau();
-        if !(tau > 0.0 && tau < self.beta && speed > 0.0 && speed.is_finite()) {
-            return Err(SiError::value(
-                "the reaction is in the inverted regime: the golden-rule path has no real hop \
+/// `ln` of `hbar |dG/dtau| / (2 pi D^2)` for the coupling of `states` times `factor`.
+fn ln_limit_over_golden<S: TwoStates>(
+    states: &S,
+    factor: f64,
+    path: &LobattoGoldenRate,
+    beta: f64,
+) -> Result<f64, SiError> {
+    let hop = path.orbit.hop();
+    let [a, b] = [0, 1].map(|which| states.state(which, hop).gradient);
+    let gap: Vec<f64> = b.iter().zip(&a).map(|(b, a)| b - a).collect();
+    let speeds = path.orbit.hop_velocities()?;
+    let speeds = speeds.map(|velocity| exact_dot_f64(&gap, &velocity).abs());
+    let speed = (speeds[0] * speeds[1]).sqrt();
+    let tau = path.orbit.tau();
+    if !(tau > 0.0 && tau < beta && speed > 0.0 && speed.is_finite()) {
+        return Err(SiError::value(
+            "the reaction is in the inverted regime: the golden-rule path has no real hop \
                  over the lower adiabatic surface, so there is no adiabatic limit to join",
-            ));
+        ));
+    }
+    let coupling = factor * states.coupling(hop).energy.abs();
+    Ok(ln_certified(speed) - ln_certified(2.0 * PI) - 2.0 * ln_certified(coupling))
+}
+
+/// The slow states with their golden-rule path.
+impl<S: TwoStates> ThermalPaths for Slow<'_, S> {
+    fn options(&self, _beta: f64) -> LobattoGoldenOptions {
+        LobattoGoldenOptions {
+            reactant_check: ReactantCheck::NoReactant,
+            hop_held: true,
+            ..LobattoGoldenOptions::default()
         }
-        let coupling = self.unit * self.states.coupling(hop).energy.abs();
-        Ok(ln_certified(speed) - ln_certified(2.0 * PI) - 2.0 * ln_certified(coupling))
+    }
+
+    fn path(
+        &self,
+        beta: f64,
+        coupling: f64,
+        options: &LobattoGoldenOptions,
+    ) -> Result<LobattoGoldenRate, SiError> {
+        let [reactant, product] = [0, 1].map(|which| self.surface(which));
+        let masses = self.masses().to_vec();
+        let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
+        let seed = LobattoGoldenSeed {
+            hop: self.crossing.clone(),
+            tau: self.share * beta,
+            reactant: self.minimum.clone(),
+            reactant_energy_override: Some(0.0),
+            turning_reactant: None,
+            turning_product: None,
+        };
+        lobatto_golden_rule_rate(&mut pair, &seed, options)
+    }
+}
+
+/// The joined rate with its parts, all in atomic units.
+struct Joined {
+    ln_rate: f64,
+    weight: f64,
+    errors: JoinedErrors,
+    lower: LowerRate,
+}
+
+impl<S: TwoStates + Sync> Reaction<'_, S> {
+    /// The joined rate where the modes above `line` only make the coupling smaller.
+    fn joined(&self, modes: &Modes, line: f64, factor: f64) -> Result<Joined, SiError> {
+        let beta = self.beta;
+        let golden = self.golden.as_ref().map_err(SiError::clone)?;
+        let ln_golden = golden.log_rate + 2.0 * ln_certified(factor);
+        let ends = [&self.minimum[..], &self.crossing[..]];
+        let factor = factor * self.unit;
+        let Some(slow) = modes.slow(self.states, ends, line, beta)? else {
+            let path = &golden.path;
+            let cusp = CuspOrbit {
+                ln_rate: golden.instanton
+                    + ln_limit_over_golden(self.states, self.unit, path, beta)?,
+                action: path.orbit.action(),
+                sides: [0, 1].map(|state| path.orbit.path(state)),
+            };
+            let states = self.states;
+            let mut surface = LowerSurface { states, factor };
+            let lower = surface.rate(ends[0], ends[1], &self.frequencies, beta, &cusp)?;
+            return Ok(join(ln_golden, golden.error, lower));
+        };
+        let path = instanton(&slow, beta, 1.0)?;
+        let numerical = path.error.total().unwrap_or(GOLDEN_ERROR);
+        let ln_slow = path.log_rate_times_zr - slow.log_partition(beta)?
+            + slow.log_square(path.orbit.hop(), factor);
+        let cusp = CuspOrbit {
+            ln_rate: ln_slow + ln_limit_over_golden(&slow, factor, &path, beta)?,
+            action: path.orbit.action(),
+            sides: [0, 1].map(|state| path.orbit.path(state)),
+        };
+        let states = &slow;
+        let (minimum, crossing) = (&slow.minimum, &slow.crossing);
+        let mut lower = LowerSurface { states, factor }.rate(
+            minimum,
+            crossing,
+            &slow.frequencies,
+            beta,
+            &cusp,
+        )?;
+        lower.ln_rate += ln_golden - ln_slow;
+        lower.limit += ln_golden - ln_slow;
+        Ok(join(ln_golden, golden.error.hypot(numerical), lower))
     }
 
     fn row(&self, temperature: f64, factor: f64) -> JoinedRecord {
@@ -432,54 +578,88 @@ impl<S: TwoStates> Reaction<'_, S> {
         row.log10_golden_rule = Some(reduced(ln_golden));
         row.golden_rule_method = Some(golden.method);
 
-        let cusp = CuspOrbit {
-            ln_rate: golden.instanton + self.ln_limit_over_golden(&golden.path)?,
-            action: golden.path.orbit.action(),
-            sides: [0, 1].map(|state| golden.path.orbit.path(state)),
-        };
-        let mut surface = LowerSurface {
-            states: self.states,
-            factor: factor * self.unit,
-        };
-        let lower = surface.rate(
-            &self.minimum,
-            &self.crossing,
-            &self.frequencies,
-            beta,
-            &cusp,
-        )?;
+        let modes = Modes::at(self.states, &self.crossing)?;
+        let coupling = factor * self.unit * self.states.coupling(&self.crossing).energy.abs();
+        let line = modes.line(coupling, beta)?;
+        row.fast_modes_from_cm1 = Some(line / INVERSE_CM);
+        row.fast_mode_share = Some(modes.fast(line));
+        row.fast_mode_factor = Some(modes.dressing(line, beta));
+
+        let mut lines = vec![line];
+        let highest = modes.highest_frequency();
+        let moved = MOVED_LINES.map(|shift| shift * line);
+        // A line above all modes is as good as any other one there.
+        lines.extend(moved.iter().filter(|moved| line.min(**moved) < highest));
+        let mut found: Vec<Result<Joined, SiError>> = lines
+            .par_iter()
+            .map(|line| self.joined(&modes, *line, factor))
+            .collect();
+        let moved = found.split_off(1);
+        let own = found.remove(0)?;
+        let Joined {
+            ln_rate,
+            weight,
+            mut errors,
+            lower,
+        } = own;
         row.log10_lower_surface_limit = Some(reduced(lower.limit));
         row.log10_lower_surface = Some(reduced(lower.ln_rate));
         row.lower_surface_method = Some(lower.method.name());
         row.barrier_kcal_mol = Some(lower.barrier / beta / KCAL_MOL);
         row.crossover_ratio = Some(lower.crossover_ratio);
-
-        let (ln_rate, weight, errors) = join(ln_golden, golden.error, &lower);
         row.adiabatic_weight = Some(weight);
+        for (joined, moved) in moved.into_iter().zip(&lines[1..]) {
+            let joined = joined.map_err(|error| {
+                SiError::value(format!(
+                    "the line between fast and slow modes decides whether there is a rate. It is \
+                     at {:.0} cm^-1, and with a line at {:.0} cm^-1 {error}",
+                    line / INVERSE_CM,
+                    moved / INVERSE_CM
+                ))
+            })?;
+            errors.fast_modes = errors.fast_modes.max((joined.ln_rate - ln_rate).abs());
+        }
+        let error = errors.total() / LN_10;
+        if error > LARGEST_ERROR {
+            return Err(SiError::value(format!(
+                "the estimated error of the log10 of the rate is {error:.2}, and above \
+                 {LARGEST_ERROR} the rate would say too little. Its largest part is {}. A smaller \
+                 coupling usually has a smaller error, and an exact method for the bath has none of \
+                 these. The golden rule of the row is no substitute",
+                errors.largest()
+            )));
+        }
         row.rate_per_s = Some(exp_certified(ln_rate - ln_certified(AU_TIME_S)));
         row.log10_reduced_rate = Some(reduced(ln_rate));
-        row.log10_error = Some(errors.total() / LN_10);
+        row.log10_error = Some(error);
         row.errors = Some(errors.scaled(1.0 / LN_10));
         Ok(())
     }
 }
 
-/// `ln k`, the weight of the adiabatic limit, and the parts of the error of `ln k`.
-fn join(ln_golden: f64, golden_error: f64, lower: &LowerRate) -> (f64, f64, JoinedErrors) {
+fn join(ln_golden: f64, golden_error: f64, lower: LowerRate) -> Joined {
     let golden_weight = 1.0 / (1.0 + exp_certified(ln_golden - lower.limit));
     let weight = 1.0 / (1.0 + exp_certified(lower.limit - ln_golden));
     let formula = ln_certified(1.0 + LARGEST_THEORY_ERROR);
+    let without_growth = exp_certified(lower.limit - lower.ln_rate);
     let errors = JoinedErrors {
         formula: formula * (weight / FULL_ERROR_FROM).min(1.0),
         golden_rule: golden_weight * golden_error,
         lower_surface: lower.error,
         lower_surface_limit: weight * lower.limit_error,
         reactant: lower.reactant,
+        growth: ln_certified(weight + golden_weight * without_growth).abs(),
+        fast_modes: 0.0,
     };
-    (lower.ln_rate + ln_certified(weight), weight, errors)
+    Joined {
+        ln_rate: lower.ln_rate + ln_certified(weight),
+        weight,
+        errors,
+        lower,
+    }
 }
 
-fn rows<S: TwoStates>(
+fn rows<S: TwoStates + Sync>(
     reaction: &Reaction<'_, S>,
     config: &JoinedConfig,
     temperature: f64,
@@ -532,7 +712,7 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     })
 }
 
-const CSV_COLUMNS: [&str; 28] = [
+const CSV_COLUMNS: [&str; 33] = [
     "system",
     "command",
     "model",
@@ -556,8 +736,13 @@ const CSV_COLUMNS: [&str; 28] = [
     "error_lower_surface",
     "error_lower_surface_limit",
     "error_reactant",
+    "error_growth",
+    "error_fast_modes",
     "barrier_kcal_mol",
     "crossover_ratio",
+    "fast_modes_from_cm1",
+    "fast_mode_share",
+    "fast_mode_factor",
     "refusal_kind",
     "refusal_reason",
     "git_sha",
@@ -594,8 +779,13 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             part(|errors| errors.lower_surface),
             part(|errors| errors.lower_surface_limit),
             part(|errors| errors.reactant),
+            part(|errors| errors.growth),
+            part(|errors| errors.fast_modes),
             optional(row.barrier_kcal_mol),
             optional(row.crossover_ratio),
+            optional(row.fast_modes_from_cm1),
+            optional(row.fast_mode_share),
+            optional(row.fast_mode_factor),
             refusal.map(|item| item.kind.clone()).unwrap_or_default(),
             refusal.map(|item| item.reason.clone()).unwrap_or_default(),
             report.provenance.git_sha.clone(),

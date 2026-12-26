@@ -84,7 +84,8 @@ type Values = Vec<(f64, Vec<f64>)>;
 type Batch = Box<dyn FnMut(&[Vec<f64>]) -> Result<Values, SiError> + Send>;
 /// Geometries and the directions along which their Hessians are asked for.
 pub(crate) type Pairs<'a> = &'a mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>;
-type Expected = Box<dyn FnMut(Pairs) -> bool + Send>;
+/// The first argument is true for independent products.
+type Expected = Box<dyn FnMut(bool, Pairs) -> bool + Send>;
 
 struct Hook<F> {
     eval: F,
@@ -202,10 +203,11 @@ where
         self.batch = Some(Box::new(batch));
     }
 
-    /// Receives [`Pes::expect_products`].
+    /// Receives [`Pes::expect_products`] with `false` and
+    /// [`Pes::expect_independent_products`] with `true`.
     pub(crate) fn set_expected<E>(&mut self, expected: E)
     where
-        E: FnMut(Pairs) -> bool + Send + 'static,
+        E: FnMut(bool, Pairs) -> bool + Send + 'static,
     {
         self.expected = Some(Box::new(expected));
     }
@@ -439,7 +441,13 @@ where
     fn expect_products(&mut self, pairs: Pairs) -> bool {
         self.expected
             .as_mut()
-            .is_some_and(|expected| expected(pairs))
+            .is_some_and(|expected| expected(false, pairs))
+    }
+
+    fn expect_independent_products(&mut self, pairs: Pairs) -> bool {
+        self.expected
+            .as_mut()
+            .is_some_and(|expected| expected(true, pairs))
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

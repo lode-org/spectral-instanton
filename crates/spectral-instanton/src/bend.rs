@@ -237,6 +237,13 @@ impl<P: Pes> Pes for Counted<'_, P> {
         self.pes.expect_products(pairs)
     }
 
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        self.pes.expect_independent_products(pairs)
+    }
+
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let product = self.pes.independent_product(x, v);
         if !matches!(product, Ok(None)) {

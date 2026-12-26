@@ -106,7 +106,7 @@ const NOTICEABLE_SURPLUS: f64 = 0.2;
 const SAME_WIDTH: f64 = 1e-6;
 
 /// Factor from the coupling to one where the rate is of second order in it.
-const WEAKER: f64 = 1e-3;
+pub(super) const WEAKER: f64 = 1e-3;
 
 /// Positions of the dividing surface that the solver tries, in increasing order.
 pub(super) struct Grids {

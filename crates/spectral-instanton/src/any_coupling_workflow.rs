@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::SiError;
 use crate::nonadiabatic_generalized::{
-    biased_decay_width_rate, biased_golden_rule_rate_zr, exact_predissociation_rate,
-    exact_two_channel_flux_side_rate, exact_two_channel_scattering_rate,
-    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate,
+    any_coupling_na_rate, biased_decay_width_rate, biased_golden_rule_rate_zr,
+    exact_predissociation_rate, exact_two_channel_flux_side_rate,
+    exact_two_channel_scattering_rate, golden_rule_analytic_rate_zr,
     projected_two_channel_flux_side_rate, BiasedDoubleHarmonic, BoundCurve, ExactFluxSideOptions,
     ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
     GeneralizedNaRate, GeneralizedNaRefusal, DecayWidthRate, Predissociation,
@@ -58,6 +58,9 @@ const LARGE_NEXT_ORDER: f64 = 0.2;
 
 /// Relative change of the rate to another dividing surface above which a row has a warning.
 const LARGE_SURFACE_CHANGE: f64 = 0.1;
+
+/// [`GeneralizedNaRate::growth_error`] above which a row has a warning.
+const LARGE_GROWTH_ERROR: f64 = 0.2;
 
 /// [`GeneralizedNaRate::return_excess`] above which a row has a warning.
 const LARGE_RETURN_EXCESS: f64 = 0.05;
@@ -372,6 +375,10 @@ pub struct AnyCouplingRecord {
     pub coupling: f64,
     pub status: &'static str,
     pub rate_zr: Option<f64>,
+    /// Growth of the rate beyond the second order in the coupling, when `rate_zr` is the golden
+    /// rule times this. The fields about the surface and its path are those of the golden rule
+    /// then. Absent for the rate of a surface at the coupling of the row.
+    pub growth: Option<f64>,
     /// Relative change that is already in `rate_zr`, from the sum over the paths towards the
     /// golden rule with its next order. Absent unless the coupling is weak and no path with two
     /// nuclear flux operators matters.
@@ -382,7 +389,9 @@ pub struct AnyCouplingRecord {
     /// `surface_error`, `time_error`, `theory_error` and `numerical_error`. It is no bound.
     pub rate_error: Option<f64>,
     /// Part of the error from the choice of the dividing surface, and where `correction` is not
-    /// zero the difference that this leaves. Absent without another surface to compare with.
+    /// zero the difference that this leaves. Close to the limits of the growth it is at
+    /// least the difference to the rate without it, or with it. Absent without another surface to
+    /// compare with.
     pub surface_error: Option<f64>,
     /// Part of the error from the integral over time: the size of `next_order` up to 0.2, or
     /// that of `return_excess` when it is larger. Where `correction` is not zero it is half of
@@ -732,6 +741,32 @@ fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String>
             if too_large { "large" } else { "small" },
         )
     });
+    let other = rate
+        .other_change
+        .filter(|change| change.abs() > LARGE_SURFACE_CHANGE);
+    let other = other.map(|change| {
+        let way = if rate.growth.is_some() {
+            "a dividing surface at this coupling"
+        } else {
+            "the golden rule times its growth with the coupling"
+        };
+        format!(
+            "{way} gives a rate that is {:.0} % {}, and the row is close to where the two change \
+             places",
+            100.0 * change.abs(),
+            if change < 0.0 { "smaller" } else { "larger" },
+        )
+    });
+    let growth = rate
+        .growth_error
+        .filter(|&error| error > LARGE_GROWTH_ERROR);
+    let growth = growth.map(|error| {
+        format!(
+            "the coupling leaves only a low barrier or makes the rate many times larger, and its \
+             growth with the coupling is uncertain by about {:.0} %",
+            100.0 * error
+        )
+    });
     // The golden rule has the same error where the two agree. Elsewhere it can be too small.
     let same = |excess: f64| {
         golden_rule.is_some_and(|golden| (golden / rate.rate_zr - 1.0).abs() < 0.5 * excess)
@@ -746,7 +781,7 @@ fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String>
             if same(excess) { ", and the golden rule with it" } else { "" }
         )
         });
-    let warnings: Vec<_> = [surface, comes_back, low_energy, large_order]
+    let warnings: Vec<_> = [other, growth, surface, comes_back, low_energy, large_order]
         .into_iter()
         .flatten()
         .collect();
@@ -770,7 +805,7 @@ fn row(
     exact_config: &ExactConfig,
 ) -> AnyCouplingRecord {
     let started = Instant::now();
-    let found = lobatto_generalized_na_rate(model.states(), beta, delta, options);
+    let found = any_coupling_na_rate(model.states(), beta, delta, options);
     let References {
         exact,
         exact_refusal,
@@ -789,6 +824,7 @@ fn row(
         coupling: delta,
         status: if solved.is_some() { "ok" } else { "refused" },
         rate_zr: solved.map(|rate| rate.rate_zr),
+        growth: solved.and_then(|rate| rate.growth),
         correction: solved.and_then(|rate| rate.correction),
         exact_rate_zr: exact.map(|exact| exact.rate_zr),
         ratio_to_exact: solved
@@ -864,7 +900,7 @@ pub fn execute(config: &AnyCouplingConfig) -> Result<AnyCouplingReport, SiError>
     })
 }
 
-const CSV_COLUMNS: [&str; 48] = [
+const CSV_COLUMNS: [&str; 49] = [
     "system",
     "command",
     "model",
@@ -872,6 +908,7 @@ const CSV_COLUMNS: [&str; 48] = [
     "coupling",
     "status",
     "rate_zr",
+    "growth",
     "correction",
     "exact_rate_zr",
     "ratio_to_exact",
@@ -931,6 +968,7 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             row.coupling.to_string(),
             row.status.to_string(),
             optional(row.rate_zr),
+            optional(row.growth),
             optional(row.correction),
             optional(row.exact_rate_zr),
             optional(row.ratio_to_exact),

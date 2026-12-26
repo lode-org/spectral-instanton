@@ -124,6 +124,7 @@ The module =nonadiabatic_generalized= gives the rate between two coupled diabati
 
 | Function                                                               | Result                                                       |
 |------------------------------------------------------------------------+--------------------------------------------------------------|
+| =any_coupling_na_rate=                                                 | The best of the rates here: the golden rule times its growth, or the next one |
 | =lobatto_generalized_na_rate=                                          | The rate from four panels of Gauss--Lobatto elements         |
 | =rpi_generalized_na_rate=                                              | The same rate from a ring polymer                            |
 | =bo_instanton_1d=                                                      | The instanton rate on the lower adiabatic surface            |
@@ -133,7 +134,25 @@ The module =nonadiabatic_generalized= gives the rate between two coupled diabati
 | =biased_golden_rule_rate_zr=                                           | The golden rule of two harmonic wells with a bias            |
 | =biased_decay_width_rate=                                              | The exact rate of these wells with an open product           |
 
-The command [[file:any-coupling-command.org][=spectral-instanton any-coupling=]] runs the first function for the model of the reference, for a bond that breaks at a crossing and for two harmonic wells with a bias, with the exact rate beside it.
+The command [[file:any-coupling-command.org][=spectral-instanton any-coupling=]] runs =any_coupling_na_rate= for the model of the reference, for a bond that breaks at a crossing and for two harmonic wells with a bias, with the exact rate beside it.
+
+** The growth of the golden rule with the coupling
+At medium coupling the rate of one dividing surface can be 20 % and more away from the exact one: the surface near the crossing has a flat action over a high barrier, and a distant one has the golden rule and about two thirds of the term with the next power of the coupling. At a thousandth of the coupling the solver has a good golden rule, and =any_coupling_na_rate= multiplies it by the growth
+\[
+\frac{I(\Delta, B)}{I(0, B_0)}, \qquad
+I(\Delta, B) = \frac{B(d)\, e^{-W(E)/\hbar - \beta E}}{\sqrt{2\pi\hbar^2 w}}, \qquad
+d = \frac{\Delta^2}{\hbar v\, |F_0 - F_1|}, \qquad
+v = \sqrt{\frac{2 (V_\times - E)}{m}} .
+\]
+$W$ is the action of the closed orbit with the energy $E$ on the lower adiabatic surface. $E$ is the energy with the largest numerator, $-w$ is the second derivative of its logarithm there, $V_\times$ is the energy of the crossing and $F_0$ and $F_1$ are the slopes there. For $\Delta = 0$ the surface is the lower one of the two diabatic states. The factor of the hop is
+\[
+B(d) = \frac{2\pi\, d^{2d - 1} e^{-2d}}{\Gamma(d)^2}
+\]
+(Zhu and Nakamura, J. Chem. Phys. 101, 10630 (1994), doi:10.1063/1.467877), with the limits $B_0 = 2 \pi d$ of the golden rule and 1 of the adiabatic rate. No number in this is fitted. An error of the reactant or of the integral over the energy is in both rates and cancels.
+
+The formula has tunnelling only. Let $u$ be the part of the integral above the top of the lower surface plus $e^{-W/\hbar}$. The growth counts up to $u = 0.35$, and where the path of the golden rule has an energy of at least 2.2 times the zero-point energy above the reactant or the product. With less energy the golden rule itself is up to 30 % too small. Otherwise, and where the growth changes the rate by less than 0.1 %, the rate is that of =lobatto_generalized_na_rate=. The error of the growth is $u / 2$ and 2 % of its logarithm. These two numbers come from exact rates.
+
+Both rates are evaluated for $u$ from 0.2 to 0.5, for an energy ratio from 1.8 to 2.6 and for a growth of 0.03 to 0.3 %. Their difference is =other_change=, a part of the error on both sides. So the step from one rate to the other is never larger than the error of either.
 
 ** The rate
 The flux through the dividing surface has two parts. Positions count from the crossing of the diabatic potentials. The nuclear part is the flux of state 0 at $x = x_\alpha$ and of state 1 at $x = -x_\alpha$. The electronic part is the transition between the states inside $[-x_\alpha, x_\alpha]$. Two flux operators divide the ring of the imaginary time $\beta\hbar$ into $\tau$ on the reactant side and $\beta\hbar - \tau$ on the product side. A projection in the middle of each part keeps the path on its side of the surface. The action of the ring is
@@ -212,11 +231,14 @@ k_2(x_f)\, (1 + d)\, (1 + \min(k, p)) .
 \]
 Here $d$ is =next_order= at $x_f$, at most 0.2 in size, or minus =return_excess= there when both wells are closed, and $p$ is the Landau--Zener exponent of the hop. For $x_0 = 3.700$, a bias of 14.83, $\beta = 4.991$ and $\Delta = 0.0223$ the surface is at half of $x_0$, and $k_2$ is 2.3 % larger there than at the farthest one. The rate of this surface is 1.027 times the exact one, and that at the farthest one 1.004 times. For $x_0 = 2.115$, a bias of -7.27, $\beta = 4.660$ and $\Delta = 0.0771$ the expansion has a $k$ of 0.036, where $p$ is 0.020 and the exact rate changes by 0.003.
 
-The rate moves towards this value by the part of the difference that is larger than $0.2\, e^{-E/\hbar\omega} + |c| + \max(p, |k|)/2 + |d|/2$, with the terms of =theory_error=. So a difference that is not known well enough changes nothing. =correction= is the change that was made, and =correction_left= is the difference that is still there. With =xa_grid= there is no correction.
+The rate moves towards this value by the part of the difference that is larger than $0.2\, e^{-E/\hbar\omega} + |c| + \max(p, |k|)/2 + |d|/2$, with the terms of =theory_error=. The first term is $0.35\, e^{-E/\hbar\omega}$ in the error itself, for cold bonds. So a difference that is not known well enough changes nothing. =correction= is the change that was made, and =correction_left= is the difference that is still there. With =xa_grid= there is no correction.
 
 ** What the result contains
 | Field                | Meaning                                                                                                      |
 |----------------------+--------------------------------------------------------------------------------------------------------------|
+| =growth=             | Factor on the golden rule from =any_coupling_na_rate=, see above; none for the rate of a surface at the coupling itself |
+| =growth_error=       | Estimated relative error of the growth, a part of =theory_error=                                             |
+| =other_change=       | Relative change to the rate without the growth, or with it, close to the limits of the growth                |
 | =correction=         | Relative change that is already in the rate, see above; none where it does not apply                         |
 | =correction_left=    | Difference to the better value that is still in the rate, relative to it                                     |
 | =residual=           | Largest distance of a path from its stationary point, in standard deviations of its fluctuations             |
@@ -318,7 +340,7 @@ It is an estimate from the decay at $t = 0$ and the bias, and the coupling is no
 At a coupling of 0.25 or more the golden rule is no good reference. Neither the sign nor the size is confirmed there.
 
 ** Accuracy and limits
-The table has the ratio to the exact rate with all energies for the model of the reference with $\beta = 6$.
+This section is about =lobatto_generalized_na_rate=, which is the rate where the golden rule has no growth. The table has its ratio to the exact rate with all energies for the model of the reference with $\beta = 6$.
 
 | $\Delta$  | $x_\alpha$ | rate / exact | =action_margin= |
 |-----------+------------+--------------+-----------------|
@@ -339,7 +361,7 @@ At low temperature the rate is too small, by up to 40 %. The integral over the t
 
 The two exact rates differ at strong coupling. =exact_two_channel_scattering_rate= has only the energies above the asymptotes. The coupling lowers the adiabatic surface behind the wells, and there are bound states below the asymptotes. =exact_two_channel_flux_side_rate= has them too. It is the plateau of the flux-side correlation function (Miller, Schwartz and Tromp, J. Chem. Phys. 79, 4889 (1983), doi:10.1063/1.445581) between hard walls. The energies below the asymptotes are 2 % of the exact rate at $\Delta = 3$, 10 % at 5 and 17 % at 6, and hardly any at $\beta = 3$. The result has the largest change over the plateau, from 0.8 to 2.2 times the time of the rate, as =plateau_error=. This is 0.1 % at weak coupling, 0.3 % at $\Delta = 3$ and 14 % at 6, where the bound states tunnel back and forth. At lower temperatures they are most of the value, and it grows without a plateau. A rate that changes by more than 25 % is refused, see [[file:any-coupling-command.org][where the flux-side value does not settle]]. =projected_two_channel_flux_side_rate= has a plateau there too. It holds the potentials constant beyond the product minimum of the lower adiabatic surface, so that nothing comes back. The correlation function is quadratic in the small flux through the barrier, so its rounding error does not fall with the rate. The result has a certified bound of it as =rounding_error=, and a rate with a bound above 1 % is refused. At $x_0 = 4$ and $\beta = 6$ this happens below a coupling of about $10^{-3}$, where the rate is $10^{-20}$. The scattering rate has no such limit and is the exact reference there.
 
-The surface has one parameter and is symmetric about the crossing of the diabatic states. The reference describes a second parameter, which the module does not have. A biased reaction is therefore often refused at strong coupling. Of the 572 biased wells with couplings of 0.1 to 1.5, 112 are refused, 88 of them as =NoMaximum=.
+The surface has one parameter and is symmetric about the crossing of the diabatic states. The reference describes a second parameter, which the module does not have. A biased reaction therefore often has no rate from a surface at strong coupling. Of 572 biased wells with couplings of 0.1 to 1.5 =lobatto_generalized_na_rate= refuses 112, 88 of them as =NoMaximum=. =any_coupling_na_rate= gives a rate to many of these. It has one for 583 of 800 random wells with a high barrier, and =lobatto_generalized_na_rate= for 406.
 
 * Quadrature backends
 =quad= has Gauss--Legendre (=gauss_legendre_rule=), Gauss--Lobatto--Legendre (=gauss_lobatto_rule=) and Gauss--Jacobi (=gauss_jacobi_rule=) rules from =gauss-jacobi-quad=. Every node and weight is rounded once from a double-double value, for any order and any exponents above -1. A default build uses the rules that =gauss-jacobi-quad= has in Rust. =--features gjp-native= takes the same rules from its Fortran library, which [[file:install.org][the installation page]] says how to link.

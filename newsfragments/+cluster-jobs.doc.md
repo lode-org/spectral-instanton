@@ -1,0 +1,1 @@
+A new page, "Checks and timings on a Slurm cluster", describes the jobs under `scripts/hpc/`: staging a revision, running the cargo steps of the CI workflow, running named tests at each revision of a list, and timing two revisions in alternating pairs.

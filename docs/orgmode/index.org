@@ -48,6 +48,7 @@ Start with [[file:install.org][installation]], then the
    any-coupling-command
    python
    environment
+   cluster-jobs
 
 .. toctree::
    :maxdepth: 2

@@ -1,0 +1,102 @@
+#+TITLE: Checks and timings on a Slurm cluster
+#+OPTIONS: toc:nil num:nil
+
+The crate takes about nine minutes to build on eight cores, and its tests about as long again. =scripts/hpc/= has Slurm jobs that build, test and time one revision on a compute node. The login node stages the sources and submits.
+
+* What the jobs do
+| File | Job |
+|------+-----|
+| =stage.sbatch= | Fetches the sources and the crates that the revisions lock, on a node with network access |
+| =ci.sbatch= | Runs the cargo steps of a CI workflow on one revision |
+| =tests-at.sbatch= | Runs named tests at each revision of a list, and keeps the report of one program run at each |
+| =bench.sbatch= | Times two revisions against each other in alternating pairs |
+
+=lib.sh= has the steps the jobs share. =ci-steps.py= reads the steps from the workflow file. =bench-summary.py= reduces the timings to one table.
+
+Every job but =stage.sbatch= runs offline. It checks the revision out into the scratch directory of the job and builds there. It copies its results to =results/<job id>/= under the work directory and removes the build.
+
+* Set up a run
+Copy the directory to the cluster and give it a settings file and a place for the logs:
+
+#+begin_src sh
+cp -r scripts/hpc ~/jobs/spectral-instanton
+cd ~/jobs/spectral-instanton
+mkdir -p logs
+cp job.env.example job.env
+#+end_src
+
+=job.env= names the revision and reads the site file =snellius.env=. Set =SI_REVISION= to a branch, a tag or a commit. A job reads =job.env= from the directory it is submitted from, or the file named as its first argument.
+
+* Run the steps of the CI workflow
+#+begin_src sh
+stage=$(sbatch --parsable stage.sbatch)
+sbatch --dependency=afterok:${stage} ci.sbatch
+#+end_src
+
+=ci.sbatch= reads =.github/workflows/ci.yml= of the revision it tests, so it runs what the CI of that revision runs. Steps that install software are left out, because the module stack provides it. =SI_CI_ARGS= selects among the steps: =--job test --matrix crate=spectral-instanton= runs the default build and test of one crate, and =--skip-job deny= leaves out =cargo-deny= where the cluster has none.
+
+A step that fails does not stop the later ones. The job exits with an error when any step failed.
+
+| File in =results/<job id>/= | Content |
+|-----------------------------+---------|
+| =steps.tsv= | Number, exit status and seconds of every step, with its job and name |
+| =NN.log= | What step =NN= printed |
+| =tests.summary= | The result lines, the failed tests and the panics of all steps |
+| =provenance.txt= | Commit, host, modules, compiler and BLAS |
+
+The build step compiles the library and its test target at the same time. Together they need about 9 GiB at eight parallel jobs, so give the job 16 GiB.
+
+* Run named tests at more than one revision
+A test that fails on one machine and passes on another may depend on the machine and not on the change. =tests-at.sbatch= runs the same tests at each revision on one node.
+
+#+begin_src sh
+SI_PROBE_REVISIONS="v0.16.0 develop"
+SI_PROBE_TESTS="cold::tests::default_proton_rates_are_the_strict_ones_below_50_k"
+SI_PROBE_FEATURES=""
+SI_PROBE_RUN="rate examples/config/proton.toml --format json"
+#+end_src
+
+With these lines in =job.env=, stage and submit as above with =tests-at.sbatch= in place of =ci.sbatch=. =stage.sbatch= fetches every revision the settings name. =revisions.tsv= in the results lists the exit status of the tests and of the program at each revision. =N-<commit>.log= has what the tests printed and =N-<commit>.report= the report of the program.
+
+* Time two revisions
+=bench.sbatch= builds =si_h2h_host= at =SI_BASE_REVISION= (arm A) and at =SI_REVISION= (arm B) with the same flags. It pins each run to one core. After one warm-up run of each arm, the arms run in alternating order: =A B= in odd pairs and =B A= in even ones. Equal revisions measure the noise of the node.
+
+#+begin_src sh
+stage=$(sbatch --parsable stage.sbatch)
+sbatch --dependency=afterok:${stage} bench.sbatch
+#+end_src
+
+=summary.txt= has one row for each case:
+
+| Column | Meaning |
+|--------+---------|
+| =pairs= | Pairs of runs |
+| =median A=, =median B= | Median wall time of each arm in seconds |
+| =A_over_B= | Ratio of the medians; above one, arm B is faster |
+| paired ratio | Median over the pairs of the ratio within a pair |
+| =B_wins= | Pairs in which arm B was faster |
+| sign test | Two-sided p-value of that count under a fair coin |
+| =same_work= | =yes= when both arms made the same number of force and Hessian-product calls |
+| =ln_kappa= shift | Largest difference of =ln κ= between the arms |
+
+Read a ratio where =same_work= is =yes=. Elsewhere the arms did different calculations. =runs.jsonl= keeps every run, and =arms.txt= the commits and the checksums of both programs. A value in =SI_PROFILE= adds a =perf= profile of each arm on each case, as =profile-<arm>-<route>-<temperature>.txt=.
+
+=SI_BENCH_CASES= sets the cases. Each line has one route of =si_h2h_host= and one temperature in kelvin. Empty, it runs the four cases of the recorded head-to-head:
+
+- =cbe= at 300 K and at 150 K, on the H + CH4 surface;
+- =coupled-cold= at 150 K and at 100 K.
+
+* Use another cluster
+The =#SBATCH= lines and =snellius.env= suit Snellius. For another site, copy =snellius.env=, change it, and name the copy in =job.env=:
+
+| Variable | Meaning |
+|----------+---------|
+| =SI_WORK_ROOT= | Directory for the mirror of the repository, the cargo home and the results |
+| =SI_REMOTE= | Repository to fetch from |
+| =SI_MODULE_INIT= | Script that sets up the module command, where a login shell has none |
+| =SI_MODULE_STACK= | Module that selects the software stack, loaded alone before the others |
+| =SI_MODULES= | Modules for the toolchain, Rust, CMake and Python |
+| =SI_CA_BUNDLE= | Certificate bundle for cargo and git |
+| =SI_TARGET_CPU= | Value for =-C target-cpu=; empty keeps the baseline |
+
+Give the partition, cores, memory and wall time of the site on the =sbatch= command line. They override the =#SBATCH= lines.

@@ -23,7 +23,7 @@ asymptote = -0.0025697731
 height = 0.0210783815
 position = 3.17473989
 steepness = 1.7251177075
-quadratic = 0.0364037077
+quadratic = -0.0364037077 # Wheeler prints exp(-(b1 y + b2 y^2)), so this is -b2
 
 [output]
 format = "json"

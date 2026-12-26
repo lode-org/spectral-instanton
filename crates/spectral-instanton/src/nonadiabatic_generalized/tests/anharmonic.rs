@@ -162,8 +162,8 @@ fn a_change_of_the_width_does_not_hide_a_cold_flat_well() {
     }
 }
 
-/// The rate was 3 times the exact one. The minimum of the exact correlation function is at
-/// 0.6 of the imaginary time, and the rate from there is 0.37 times that of the path.
+/// The rate was 3.3 times the exact one. The minimum of the exact correlation function is at
+/// 0.61 of the imaginary time, and the rate from there is 0.30 times that of the path.
 #[test]
 fn a_path_at_the_wrong_imaginary_time_is_refused() {
     let coupling = 5.0 * WAVENUMBER;
@@ -183,9 +183,9 @@ fn a_path_at_the_wrong_imaginary_time_is_refused() {
         else {
             panic!("{error}");
         };
-        assert!((change + 0.63).abs() < 0.03, "{change}");
-        assert!((path - 0.32).abs() < 0.02, "{path}");
-        assert!((minimum - 0.60).abs() < 0.03, "{minimum}");
+        assert!((change + 0.69).abs() < 0.03, "{change}");
+        assert!((path - 0.34).abs() < 0.02, "{path}");
+        assert!((minimum - 0.61).abs() < 0.03, "{minimum}");
     }
 
     let deuterium = hydride(2.01410178);

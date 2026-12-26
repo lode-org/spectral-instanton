@@ -62,9 +62,12 @@ A test that fails on one machine and passes on another may depend on the machine
 #+begin_src sh
 SI_PROBE_REVISIONS="v0.16.0 develop"
 SI_PROBE_TESTS="cold::tests::default_proton_rates_are_the_strict_ones_below_50_k"
+SI_PROBE_TARGETS="--lib"
 SI_PROBE_FEATURES=""
 SI_PROBE_RUN="rate examples/config/proton.toml --format json"
 #+end_src
+
+A name selects every test whose path contains it, so a module such as =cold::tests= is a name too. The tests of an integration target need =--test NAME= in =SI_PROBE_TARGETS=. A diagnostic that is in no revision goes into the program =SI_PROBE_PREPARE=, which runs in the crate directory of each revision before its build.
 
 With these lines in =job.env=, stage and submit as above with =tests-at.sbatch= in place of =ci.sbatch=. =stage.sbatch= fetches every revision the settings name. =revisions.tsv= in the results lists the exit status of the tests and of the program at each revision. =N-<commit>.log= has what the tests printed and =N-<commit>.report= the report of the program.
 

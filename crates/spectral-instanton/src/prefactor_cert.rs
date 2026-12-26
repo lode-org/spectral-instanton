@@ -36,6 +36,7 @@ use crate::pes::Pes;
 use crate::sector_det::SectorProblem;
 use crate::shooting::constant_curvature_step;
 use crate::spectral;
+use crate::two_word::Product;
 use rgsafemath_core::{exp_certified, ln_certified, pow_certified, sinpi_certified};
 
 fn prefactor_invalid(detail: &'static str) -> SiError {
@@ -1430,14 +1431,14 @@ fn apply_transfer(t: &[f64], frame: &mut [Vec<f64>], dim: usize) {
 /// Two-pass Modified Gram--Schmidt QR on a `(2*dim x dim)` frame.
 ///
 /// Overwrites `frame` with orthonormal columns `Q` and returns
-/// `(R_upper_triangular_row_major, ln |det R|)` such that `frame_old = Q * R`.
+/// `(R_upper_triangular_row_major, det R)` such that `frame_old = Q * R`.
 fn qr_orthonormalize_with_r(
     frame: &mut [Vec<f64>],
     dim: usize,
-) -> Result<(Vec<f64>, TwoFloat), SiError> {
+) -> Result<(Vec<f64>, Product), SiError> {
     let m = 2 * dim;
     let mut r = vec![0.0; dim * dim];
-    let mut log_det = TwoFloat::from(0.0);
+    let mut det = Product::one();
     for j in 0..dim {
         for _pass in 0..2 {
             for i in 0..j {
@@ -1460,13 +1461,13 @@ fn qr_orthonormalize_with_r(
             return Err(prefactor_numerical("propagated Lagrangian frame collapsed"));
         }
         r[j * dim + j] = norm;
-        log_det += TwoFloat::from(norm).ln();
+        det *= TwoFloat::from(norm);
         let inv = norm.recip();
         for a in 0..m {
             frame[j][a] *= inv;
         }
     }
-    Ok((r, log_det))
+    Ok((r, det))
 }
 
 struct LegPropagation {
@@ -1474,8 +1475,8 @@ struct LegPropagation {
     q_n: Vec<Vec<f64>>,
     r_d: Vec<Vec<f64>>,
     r_n: Vec<Vec<f64>>,
-    ln_d: TwoFloat,
-    ln_n: TwoFloat,
+    det_d: Product,
+    det_n: Product,
     hvps: u64,
 }
 
@@ -1504,8 +1505,8 @@ where
     }
     let mut r_d: Vec<Vec<f64>> = Vec::new();
     let mut r_n: Vec<Vec<f64>> = Vec::new();
-    let mut ln_d = TwoFloat::from(0.0);
-    let mut ln_n = TwoFloat::from(0.0);
+    let mut det_d = Product::one();
+    let mut det_n = Product::one();
     let mut hvps = 0u64;
 
     let root3 = 3.0_f64.sqrt();
@@ -1585,14 +1586,14 @@ where
             let transfer = constant_curvature_transfer(&values, &vectors, dim, dt)?;
             for _ in 0..sub_steps {
                 apply_transfer(&transfer, &mut q_d, dim);
-                let (rd, ld) = qr_orthonormalize_with_r(&mut q_d, dim)?;
+                let (rd, det) = qr_orthonormalize_with_r(&mut q_d, dim)?;
                 r_d.push(rd);
-                ln_d += ld;
+                det_d *= det;
 
                 apply_transfer(&transfer, &mut q_n, dim);
-                let (rn, ln) = qr_orthonormalize_with_r(&mut q_n, dim)?;
+                let (rn, det) = qr_orthonormalize_with_r(&mut q_n, dim)?;
                 r_n.push(rn);
-                ln_n += ln;
+                det_n *= det;
             }
         }
     }
@@ -1601,8 +1602,8 @@ where
         q_n,
         r_d,
         r_n,
-        ln_d,
-        ln_n,
+        det_d,
+        det_n,
         hvps,
     })
 }
@@ -2267,7 +2268,7 @@ where
     );
     let dirichlet_determinant_sign = dense_det_sign(&a_d, kept_d)?;
     let ln_sigma_d = log_abs_det_dense(&a_d, kept_d)?;
-    let ln_d = f64::from(fwd.ln_d + bwd.ln_d)
+    let ln_d = f64::from(fwd.det_d.ln() + bwd.det_d.ln())
         + ln_sigma_d
         + problem.dirichlet.log_ratio(dim)?
         + problem.free as f64 * ln_certified(half);
@@ -2538,7 +2539,7 @@ where
         )
     };
 
-    let ln_n = f64::from(fwd.ln_n + bwd.ln_n)
+    let ln_n = f64::from(fwd.det_n.ln() + bwd.det_n.ln())
         + ln_sigma_n
         + problem.neumann.log_ratio(dim)?
         + problem.free as f64 * ln_certified(half);

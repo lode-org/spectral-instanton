@@ -8,9 +8,9 @@
 #SBATCH --constraint=scratch-node
 #SBATCH --output=logs/%x-%j.out
 #
-# Run named tests of the library at several revisions on one node, offline,
-# and keep what each run printed. The same tests on the same machine at
-# every revision tell a change of the code from a difference of the machine.
+# Run named tests at several revisions on one node, offline, and keep what
+# each run printed. The same tests on the same machine at every revision tell
+# a change of the code from a difference of the machine.
 # The settings can also name one run of the spectral-instanton program, whose
 # report is kept for each revision. stage.sbatch must have fetched the
 # revisions first.
@@ -54,6 +54,7 @@ features=()
 if [[ -n "${SI_PROBE_FEATURES:-}" ]]; then
   features=(--features "${SI_PROBE_FEATURES}")
 fi
+read -r -a targets <<< "${SI_PROBE_TARGETS:---lib}"
 read -r -a run_args <<< "${SI_PROBE_RUN:-}"
 
 printf 'number\trevision\tcommit\texit\tseconds\trun_exit\n' > "${SI_OUT}/revisions.tsv"
@@ -71,8 +72,11 @@ for revision in "${revisions[@]}"; do
   status=0
   (
     cd "${SI_WORK_DIR}/src-${number}/crates/spectral-instanton"
-    cargo test --release --locked --no-fail-fast "${features[@]}" --lib -- \
-      --exact "${tests[@]}" --nocapture --test-threads 1
+    if [[ -n "${SI_PROBE_PREPARE:-}" ]]; then
+      "${SI_PROBE_PREPARE}"
+    fi
+    cargo test --release --locked --no-fail-fast "${features[@]}" "${targets[@]}" -- \
+      "${tests[@]}" --nocapture --test-threads 1
   ) > "${log}" 2>&1 || status=$?
   run_status="-"
   if [[ ${#run_args[@]} -gt 0 ]]; then

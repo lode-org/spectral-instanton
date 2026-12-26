@@ -232,7 +232,13 @@ fn run(
         // A link to a file that did not exist before the report was written shows only now.
         different_files()?;
         spectral_instanton::write_orbit_file(&config, command, &report)?;
-        spectral_instanton::write_orbit_corpus(&config, &report)?;
+        let stored = spectral_instanton::write_orbit_corpus(&config, &report)?;
+        let rated = report.results.iter().filter(|row| row.refusal.is_none());
+        for kelvin in rated.map(|row| row.temperature_k) {
+            if orbit_corpus.is_some() && stored.iter().all(|orbit| orbit.temperature_k != kelvin) {
+                eprintln!("spectral-instanton: the rate at {kelvin} K has no orbit for the corpus");
+            }
+        }
     }
     Ok(accepted)
 }

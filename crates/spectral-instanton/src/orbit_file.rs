@@ -448,8 +448,8 @@ impl WorkflowConfig {
     }
 }
 
-/// Refuse, before the solve, a request for an orbit file or a corpus of orbits that could
-/// not be written.
+/// Refuse, before the solve, a request for an orbit file or a corpus of orbits that this
+/// system or this build cannot write.
 pub(crate) fn check_request(
     config: &WorkflowConfig,
     command: WorkflowCommand,
@@ -527,6 +527,17 @@ pub fn write_orbit_file(
         .write(path)
 }
 
+#[cfg(feature = "orbit-corpus")]
+fn corpus_error(path: &Path, error: readcon_db::Error) -> SiError {
+    SiError::runtime(format!("corpus of orbits {}: {error}", path.display()))
+}
+
+/// Open the corpus at `path`, or create it.
+#[cfg(feature = "orbit-corpus")]
+pub(crate) fn open_corpus(path: &Path) -> Result<readcon_db::ConCorpus, SiError> {
+    readcon_db::ConCorpus::open(path).map_err(|error| corpus_error(path, error))
+}
+
 /// Append each orbit to the corpus at `path` as one trajectory, numbered after the last
 /// trajectory there. `orbits` gives the temperature in kelvin, the orbit and the report
 /// of each.
@@ -536,22 +547,23 @@ fn append_orbits(
     source: &str,
     orbits: &[(f64, &OrbitFile, Value)],
 ) -> Result<Vec<CorpusTrajectory>, SiError> {
-    let failed = |error: readcon_db::Error| {
-        SiError::runtime(format!("corpus of orbits {}: {error}", path.display()))
+    let failed = |error| corpus_error(path, error);
+    let corpus = open_corpus(path)?;
+    let last = || {
+        let keys = corpus.list_frame_keys().map_err(failed)?;
+        Ok::<_, SiError>(keys.iter().map(|key| key.traj_id).max().unwrap_or(0))
     };
-    let corpus = readcon_db::ConCorpus::open(path).map_err(failed)?;
-    let mut trajectory = corpus
-        .list_frame_keys()
-        .map_err(failed)?
-        .iter()
-        .map(|key| key.traj_id)
-        .max()
-        .map_or(1, |last| last + 1);
+    let mut trajectory = last()?;
     let mut written = Vec::with_capacity(orbits.len());
     for (temperature_k, orbit, report) in orbits {
-        let frames = corpus
-            .append_trajectory_frames(trajectory, orbit.frames(), source)
-            .map_err(failed)?;
+        trajectory += 1;
+        let frames = loop {
+            match corpus.append_trajectory_frames(trajectory, orbit.frames(), source) {
+                // Another run can append between the look at the corpus and this one.
+                Err(readcon_db::Error::TrajExists(..)) => trajectory = last()?.max(trajectory) + 1,
+                appended => break appended.map_err(failed)?,
+            }
+        };
         corpus
             .set_trajectory_metadata(trajectory, json!({ "spectral_rate_report": report }))
             .map_err(failed)?;
@@ -560,7 +572,6 @@ fn append_orbits(
             temperature_k: *temperature_k,
             frames,
         });
-        trajectory += 1;
     }
     corpus.close();
     Ok(written)
@@ -571,7 +582,8 @@ fn append_orbits(
 /// Each rated row whose orbit the run kept becomes one trajectory, numbered after the
 /// last trajectory of the corpus. The metadata of the trajectory is the object
 /// `{"spectral_rate_report": ...}` with a copy of the report that has this row alone in
-/// `results`. A configuration that names no corpus appends nothing.
+/// `results`. A row whose rate comes from the uniform formula alone has no orbit. A
+/// configuration that names no corpus appends nothing.
 #[cfg(feature = "orbit-corpus")]
 pub fn write_orbit_corpus(
     config: &WorkflowConfig,
@@ -734,6 +746,18 @@ mod tests {
         );
         assert_eq!(second[0].trajectory, 3);
         assert_eq!(second[0].temperature_k, 250.0);
+
+        // The numbers 4 and 5 are taken, and no frame says so.
+        let corpus = ConCorpus::open(&directory).unwrap();
+        for taken in [4, 5] {
+            corpus.append_trajectory_frames(taken, &[], "test").unwrap();
+        }
+        corpus.close();
+        let third = append_orbits(&directory, "test", &rows).unwrap();
+        assert_eq!(
+            third.iter().map(|t| t.trajectory).collect::<Vec<_>>(),
+            [6, 7]
+        );
 
         let corpus = ConCorpus::open_readonly(&directory).unwrap();
         for (written, (kelvin, orbit, report)) in first.iter().zip(&rows) {

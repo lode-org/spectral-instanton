@@ -724,9 +724,9 @@ impl UnindexedCoupledSolve {
 /// slowly, and its determinant answers a missing cosine at first order. The
 /// action answers at second order and cannot show it. The orbit is therefore
 /// judged by its residual in as many further cosines, up to the orbit limit.
-/// Where that is above the target of the determinant, those cosines take the
-/// step of their kinetic term, the ones that matter join the orbit, and it is
-/// solved again.
+/// Where that is above [`orbit::TAIL_RESIDUAL_FRACTION`] of the bar, those
+/// cosines take the step of their kinetic term, the ones that matter join the
+/// orbit, and it is solved again.
 fn solve_coupled_unindexed_with_surface(
     beta: f64,
     well: &CoupledWell,
@@ -738,7 +738,7 @@ fn solve_coupled_unindexed_with_surface(
     pes.set_phase(crate::Phase::Orbit);
     let mut counter = crate::counter::CallCounter::default();
     let tol = crate::hill::action_tolerance();
-    let target = DETERMINANT_RESIDUAL_FRACTION * tol;
+    let target = orbit::TAIL_RESIDUAL_FRACTION * tol;
     let mut newton = Vec::new();
     loop {
         // An orbit is judged with at least one cosine more than it has.
@@ -764,6 +764,7 @@ fn solve_coupled_unindexed_with_surface(
             break;
         }
         orbit::step_stiff_cosines(&mut wide, &residual, k_count, beta, &masses);
+        keep_orbit_parity(&mut wide);
         let enough = orbit::fewest_cosines(&wide, &masses, beta, target);
         eprintln!(
             "orbit profile: residual {missing:.1e} beyond {k_count} cosines, {enough} bring it below {target:.1e}"
@@ -1428,10 +1429,23 @@ fn apply_block_scale(
     out
 }
 
+/// Drop the coefficients that the symmetry of the well forbids.
+///
+/// The well is even in `x`. Half a period on, the orbit therefore has `x`
+/// reversed and `y` unchanged, so `x` holds odd cosines only and `y` even ones.
+/// The two kinks approach each other against a curvature that vanishes as
+/// `exp(-ωβ/2)`, and that motion has the opposite parity. Left in, it turns the
+/// rounding of a linear solve into a step of any length.
+fn keep_orbit_parity(coeff: &mut [f64]) {
+    for (mode, pair) in coeff.chunks_exact_mut(2).enumerate() {
+        pair[mode % 2] = 0.0;
+    }
+}
+
 /// The cosine equations of the coupled well as [`chord_newton`] sees them.
 ///
-/// A Jacobian is the Hessian at every node. MINRES applies it without the
-/// surface, and the driver keeps it while the steps contract.
+/// A Jacobian is the Hessian at every node, measured again for each step.
+/// MINRES applies it without the surface.
 struct CoupledNewton<'a> {
     k_count: usize,
     beta: f64,
@@ -1473,7 +1487,10 @@ impl<'a> ChordProblem for CoupledNewton<'a> {
             false,
             m,
         )?;
-        galerkin::projected_residual(&at.residual, k_count, masses.len(), &[], 0, masses)
+        let (mut residual, largest) =
+            galerkin::projected_residual(&at.residual, k_count, masses.len(), &[], 0, masses)?;
+        keep_orbit_parity(&mut residual);
+        Ok((residual, largest))
     }
 
     fn residual_norm(&self, at: &Self::Evaluation) -> f64 {
@@ -1513,7 +1530,7 @@ impl<'a> ChordProblem for CoupledNewton<'a> {
             &rhs,
             self.tol,
             |z| {
-                Ok(match &factor.coarse {
+                let mut scaled = match &factor.coarse {
                     Some((vectors, inv_sqrt)) => {
                         apply_block_scale(z, stiff, vectors, inv_sqrt, n_c)
                     }
@@ -1522,7 +1539,9 @@ impl<'a> ChordProblem for CoupledNewton<'a> {
                         .zip(stiff)
                         .map(|(value, pivot)| value / pivot.sqrt())
                         .collect(),
-                })
+                };
+                keep_orbit_parity(&mut scaled);
+                Ok(scaled)
             },
         )?;
         self.linear = run.trace;
@@ -1666,7 +1685,8 @@ fn project_coupled(beta: f64, well: &CoupledWell) -> Result<(Vec<f64>, usize), S
                 if k_count < 2 {
                     return Err(SiError::runtime("the coupled profile lost its kink"));
                 }
-                let responded = transverse_response(&trimmed, beta, well, coupled_masses()[0])?;
+                let mut responded = transverse_response(&trimmed, beta, well, coupled_masses()[0])?;
+                keep_orbit_parity(&mut responded);
                 let trimmed = trim_coupled(&responded);
                 let k_count = trimmed.len() / 2;
                 if k_count < 2 {

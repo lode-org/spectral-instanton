@@ -1046,6 +1046,11 @@ pub fn execute(
     }
     let geometry = read_geometry(&config.system)?;
     check_geometry(config, command, geometry.as_ref())?;
+    // A path that takes no corpus ends the run here and not after the last rate.
+    #[cfg(feature = "orbit-corpus")]
+    if let Some(path) = config.orbit_corpus() {
+        orbit_file::open_corpus(path)?.close();
+    }
     let provenance = provenance();
     let mut report = WorkflowReport {
         schema_version: 1,

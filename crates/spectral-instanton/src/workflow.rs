@@ -1,5 +1,6 @@
 //! Configuration-driven command surface shared by the CLI and Python module.
 
+use std::collections::hash_map::{Entry, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::bend::NEAR_SPLIT;
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
-use crate::step_error::{ln_kappa_step_error, saddle_step_error, step_error_products, Orbit};
+use crate::step_error::{
+    ln_kappa_step_error, measured_step_error, saddle_step_error, step_error_products,
+    MeasuredAlong, Orbit,
+};
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, BendRate, BendSettings, CbePes, CertifyOptions, ColdCurvature,
@@ -1028,6 +1032,9 @@ pub fn execute(
             if config.determinant == crate::DeterminantRoute::Interpolated {
                 use_whole_hessians(&mut pes, &stats)?;
             }
+            if config.surrogate.is_some() {
+                lock_engine(&stats)?.known = Some(HashMap::new());
+            }
             let energy = pes.settled(&geometry.coordinates_bohr)?.0;
             check_translation(&config.system, geometry, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
@@ -1506,6 +1513,7 @@ fn run_generic<P: Pes + Send>(
 }
 
 /// The rate from the process of `[surrogate]`.
+#[allow(clippy::too_many_arguments)]
 fn surrogate_rate<P: Pes>(
     config: &WorkflowConfig,
     geometry: &Geometry,
@@ -1514,6 +1522,7 @@ fn surrogate_rate<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     found_orbit: impl FnMut(&[f64], usize, crate::ChirpMap) -> Result<(), SiError>,
+    products: impl FnMut(&MeasuredAlong<'_>) -> Result<Option<f64>, SiError>,
 ) -> Result<crate::SurrogateRate, SiError> {
     let Some(surrogate) = config.surrogate.as_ref().filter(|_| free.is_none()) else {
         return Err(SiError::value(
@@ -1542,6 +1551,7 @@ fn surrogate_rate<P: Pes>(
             target: config.surrogate_target(),
         },
         found_orbit,
+        products,
     )
 }
 
@@ -1700,10 +1710,7 @@ fn run_rows<P: Pes>(
             Ok::<_, SiError>(Some(file))
         };
         let mut surrogate_steps = Vec::new();
-        let surrogate_target = match config.surrogate {
-            Some(_) => config.surrogate_target(),
-            None => f64::INFINITY,
-        };
+        let mut products = None;
         let mut keep_orbit = |pes: &mut P, rate: &mut ColdRate| -> Result<(), SiError> {
             solved = Some(rate.clone());
             report.orbit_file = sample_orbit(pes, rate)?;
@@ -1711,15 +1718,28 @@ fn run_rows<P: Pes>(
         };
         let result = match (config.route, config.determinant) {
             _ if config.surrogate.is_some() => {
-                surrogate_rate(config, geometry, free, pes, &system, beta, &mut found_orbit)
-                    .and_then(|mut found| {
-                        keep_orbit(pes, &mut found.rate)?;
-                        if let Some(last) = found.steps.last() {
-                            interpolation = Some((last.nodes, last.error()));
-                        }
-                        surrogate_steps = found.steps;
-                        Ok(record_from_cold(temperature, found.rate, started))
-                    })
+                let errors = |along: &MeasuredAlong<'_>| {
+                    step_error(&system, beta, Differenced::Measured(along), 0, None)
+                };
+                surrogate_rate(
+                    config,
+                    geometry,
+                    free,
+                    pes,
+                    &system,
+                    beta,
+                    &mut found_orbit,
+                    errors,
+                )
+                .and_then(|mut found| {
+                    keep_orbit(pes, &mut found.rate)?;
+                    if let Some(last) = found.steps.last() {
+                        products = last.product_error;
+                        interpolation = Some((last.nodes, last.error()));
+                    }
+                    surrogate_steps = found.steps;
+                    Ok(record_from_cold(temperature, found.rate, started))
+                })
             }
             (RateRoute::Uniform, _) => {
                 let keep = |pes: &mut P, orbit: &CosineOrbit<'_>| {
@@ -1767,9 +1787,8 @@ fn run_rows<P: Pes>(
             }
         };
         let mut current = monitor(pes);
-        let mut products = None;
         let result = match (result, &orbit) {
-            (Ok(row), Some(orbit)) if current.failure.is_none() => {
+            (Ok(row), Some(orbit)) if current.failure.is_none() && config.surrogate.is_none() => {
                 let calls = calls_between(&previous, &current);
                 // The interpolated determinant takes whole Hessians where the
                 // surface makes them. The integrals below never do.
@@ -1792,17 +1811,7 @@ fn run_rows<P: Pes>(
             (Ok(mut row), None) => {
                 row.stopping_bar.add_products(products);
                 row.orbit.turning_points = turning(orbit.as_ref());
-                match row.stopping_bar.total.filter(|&bar| bar > surrogate_target) {
-                    Some(bar) => refused(
-                        temperature,
-                        SiError::coarse(format!(
-                            "the error of ln kappa is {bar:.1e} with that of the differenced \
-                             products, and the target is {surrogate_target:.1e}"
-                        )),
-                        started,
-                    ),
-                    None => row,
-                }
+                row
             }
             (Err(error), None) => {
                 let skips_bend = !integrates_bend(config)
@@ -2980,6 +2989,9 @@ pub(crate) struct EngineSurface {
     hessians: u64,
     /// Length of the largest product along a unit vector that was in order, in atomic units.
     largest_curvature: f64,
+    /// Every answer by its geometry, for a run where one costs more than the
+    /// memory. `None` asks the engine each time.
+    known: Option<HashMap<Vec<u64>, (f64, Vec<f64>)>>,
 }
 
 impl EngineSurface {
@@ -3012,6 +3024,7 @@ impl EngineSurface {
                 exact_products: 0,
                 hessians: 0,
                 largest_curvature: 0.0,
+                known: None,
             })
         };
         if let Some(angles) = skew_angles(&geometry.cell_angstrom) {
@@ -3098,6 +3111,21 @@ impl EngineSurface {
     }
 
     fn one(&mut self, coordinates: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        let Some(mut known) = self.known.take() else {
+            return self.ask(coordinates);
+        };
+        let key = coordinates.iter().map(|value| value.to_bits()).collect();
+        let answer = match known.entry(key) {
+            Entry::Occupied(answer) => Ok(answer.get().clone()),
+            Entry::Vacant(free) => self
+                .ask(coordinates)
+                .map(|answer| free.insert(answer).clone()),
+        };
+        self.known = Some(known);
+        answer
+    }
+
+    fn ask(&mut self, coordinates: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         self.calls += 1;
         let positions = angstrom(coordinates);
         let result = self
@@ -3341,6 +3369,8 @@ enum Differenced<'a> {
     Along(&'a Orbit),
     /// At the saddle only. The determinant had whole Hessians.
     Saddle,
+    /// At the saddle and in Hessians at a few places of the orbit.
+    Measured(&'a MeasuredAlong<'a>),
 }
 
 /// Error of `ln κ` from the step of differenced products. Zero with exact
@@ -3371,8 +3401,32 @@ fn engine_step_error(
             engine.step_pair(&free.point(x), &free.direction(v), source.method, step)?;
         Ok((free.gradient(&run), free.gradient(&half)))
     };
-    let Differenced::Along(orbit) = products else {
-        return saddle_step_error(system, beta, order, pair);
+    let orbit = match products {
+        Differenced::Along(orbit) => orbit,
+        Differenced::Saddle => return saddle_step_error(system, beta, order, pair),
+        Differenced::Measured(along) => {
+            // The engine still knows every force behind these Hessians. Those
+            // of a four-call product hold the two-call one of twice the step.
+            // Its error is larger than that of the product and is seen for
+            // free. Noise shows in it too: what the estimate misses of it has
+            // three eighths of the size of the noise in the product.
+            let everywhere = source.method == HvpMethod::FourCall;
+            return measured_step_error(system, beta, along, everywhere, |x, v| {
+                let mut engine = lock_engine(handle)?;
+                let run = engine.difference_product(x, v, source.method, step)?;
+                let (other, scale) = if everywhere {
+                    (2.0 * step, 1.0)
+                } else {
+                    (0.5 * step, 4.0 / 3.0)
+                };
+                let other = engine.difference_product(x, v, HvpMethod::TwoCall, other)?;
+                Ok(run
+                    .iter()
+                    .zip(&other)
+                    .map(|(a, b)| scale * (a - b))
+                    .collect())
+            });
+        }
     };
     let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
     let points = STEP_ERROR_POINTS
@@ -4075,6 +4129,7 @@ mod tests {
                 exact_products: 0,
                 hessians: 0,
                 largest_curvature: 0.0,
+                known: None,
             }
         }
     }
@@ -4214,6 +4269,22 @@ mod tests {
             );
             quartic::OTHER_STATE.set(0);
         }
+    }
+
+    #[test]
+    fn a_known_force_is_not_asked_again() {
+        let mut engine = quartic::surface(false);
+        engine.known = Some(HashMap::new());
+        let (x, v) = ([0.7, -0.4, 1.1], [0.0, 0.0, 1.0]);
+        let mut calls = |method, step| {
+            engine
+                .difference_product(&x, &v, method, step)
+                .expect("product");
+            engine.calls
+        };
+        assert_eq!(calls(HvpMethod::FourCall, 1.0e-2), 4);
+        assert_eq!(calls(HvpMethod::TwoCall, 2.0e-2), 4);
+        assert_eq!(calls(HvpMethod::TwoCall, 5.0e-3), 6);
     }
 
     #[test]

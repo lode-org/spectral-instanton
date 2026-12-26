@@ -29,6 +29,7 @@ use std::f64::consts::{PI, SQRT_2};
 use crate::chirp::ChirpMap;
 use crate::cold::system_motion;
 use crate::error::SiError;
+use crate::interpolated::{HessianTable, Path};
 use crate::spectral::ExternalMotion;
 use crate::{linalg, ColdSystem};
 
@@ -72,6 +73,13 @@ impl Orbit {
         x
     }
 
+    /// `count` geometries at equal steps of the mapped angle.
+    fn places(&self, count: usize) -> Vec<Vec<f64>> {
+        (0..count)
+            .map(|i| self.at_mapped(PI * (i as f64 + 0.5) / count as f64))
+            .collect()
+    }
+
     /// Cartesian coordinates at the angle `2 π τ / β`.
     pub fn at(&self, theta: f64) -> Result<Vec<f64>, SiError> {
         Ok(self.at_mapped(self.map.forward(theta)?))
@@ -104,9 +112,7 @@ pub(crate) fn ln_kappa_step_error(
     let extrapolate = extrapolation(order);
     let motion = system_motion(system)?;
     let at_saddle = saddle_step_error(system, beta, order, &mut pair)?;
-    let places: Vec<Vec<f64>> = (0..points)
-        .map(|i| orbit.at_mapped(PI * (i as f64 + 0.5) / points as f64))
-        .collect();
+    let places = orbit.places(points);
     let along: Vec<Measured> = places
         .iter()
         .map(|x| measure(system.masses, x, order, &mut pair))
@@ -132,6 +138,106 @@ pub(crate) fn ln_kappa_step_error(
     }
     let size = |groups: &[f64]| groups.iter().map(|g| g.abs()).sum::<f64>();
     finite(size(&axes) + size(&soft) + at_saddle)
+}
+
+/// Points of the orbit where [`measured_step_error`] reads the Hessian.
+const READ_AT: usize = 32;
+
+/// Hessians that a rate measured along the orbit as differences of forces.
+pub(crate) struct MeasuredAlong<'a> {
+    pub orbit: &'a Orbit,
+    pub path: &'a Path,
+    /// Geometries of the measured Hessians in the order of the path.
+    pub sites: Vec<&'a [f64]>,
+    pub saddle: &'a [f64],
+    pub saddle_hessian: &'a [f64],
+    /// Cartesian Hessians at [`MeasuredAlong::places`].
+    pub hessians: Vec<Vec<f64>>,
+}
+
+impl MeasuredAlong<'_> {
+    pub fn places(orbit: &Orbit) -> Vec<Vec<f64>> {
+        orbit.places(READ_AT)
+    }
+}
+
+/// Error of `ln κ` when its determinant reads whole Hessians that were made of
+/// products along the coordinate axes at a few places of the orbit.
+///
+/// No other direction of a product occurs, so the error is a matrix at each
+/// place, and nothing is measured along soft modes. `error(x, v)` returns that
+/// of `H v`. It is asked at the saddle and at all sites with `everywhere`, and
+/// otherwise at the saddle and at both ends of the orbit, where the saddle also
+/// stands for the middle of the path.
+pub(crate) fn measured_step_error(
+    system: &ColdSystem<'_>,
+    beta: f64,
+    along: &MeasuredAlong<'_>,
+    everywhere: bool,
+    mut error: impl FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<f64, SiError> {
+    let d = system.masses.len();
+    let motion = system_motion(system)?;
+    let weighted = |cartesian: &[f64]| -> Vec<f64> {
+        let mut out = vec![0.0; d * d];
+        for a in 0..d {
+            for b in 0..d {
+                out[a * d + b] = 0.5 * (cartesian[a * d + b] + cartesian[b * d + a])
+                    / (system.masses[a].sqrt() * system.masses[b].sqrt());
+            }
+        }
+        out
+    };
+    let mut errors_at = |x: &[f64]| -> Result<Vec<f64>, SiError> {
+        let mut rows = Vec::with_capacity(d * d);
+        for a in 0..d {
+            let mut v = vec![0.0; d];
+            v[a] = 1.0;
+            rows.extend(error(x, &v)?);
+        }
+        Ok(weighted(&rows))
+    };
+    let at_saddle = errors_at(along.saddle)?;
+    let mut sites = along.sites.clone();
+    if !everywhere {
+        sites = match (along.sites.first(), along.sites.last()) {
+            (Some(first), Some(last)) => vec![first, last],
+            _ => Vec::new(),
+        };
+    }
+    let mut known = Vec::with_capacity(sites.len() + 1);
+    for x in sites {
+        known.push((place(along.path, x)?, errors_at(x)?));
+    }
+    if !everywhere {
+        known.push((place(along.path, along.saddle)?, at_saddle.clone()));
+    }
+    let table = HessianTable::new(
+        known.iter().map(|(place, _)| *place).collect(),
+        &known.iter().map(|(_, e)| e.as_slice()).collect::<Vec<_>>(),
+    )?;
+    let along_orbit: Vec<Measured> = MeasuredAlong::places(along.orbit)
+        .iter()
+        .zip(&along.hessians)
+        .map(|(x, hessian)| {
+            Ok(Measured {
+                hessian: weighted(hessian),
+                error: table.at(place(along.path, x)?)?,
+            })
+        })
+        .collect::<Result<_, SiError>>()?;
+    let response = Response::new(system, beta, along.orbit, motion, &along_orbit)?;
+    let mut groups = [0.0; GROUPS];
+    for (i, (green, measured)) in response.green.iter().zip(&along_orbit).enumerate() {
+        groups[i * GROUPS / READ_AT] += 0.5 * dot(green, &measured.error);
+    }
+    let vibrations = saddle_response(system, beta, motion, &weighted(&along.saddle_hessian))?;
+    finite(groups.iter().map(|g| g.abs()).sum::<f64>() + dot(&vibrations, &at_saddle).abs())
+}
+
+fn place(path: &Path, x: &[f64]) -> Result<f64, SiError> {
+    path.nearest(x)
+        .ok_or_else(|| SiError::runtime("step error of the products: the orbit has no length"))
 }
 
 /// The part of [`ln_kappa_step_error`] from the vibrations of the saddle, which
@@ -567,6 +673,50 @@ mod tests {
             "{error:.6e} {expected:.6e}"
         );
         assert!((estimate(-miss).0 / error - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn whole_hessians_show_the_error_of_the_vibration_with_few_products() {
+        let first = 2.0 * PI / BETA;
+        let (barrier, vibration) = (-1.1 * first * first, 0.3 * first * first);
+        let system = ColdSystem {
+            masses: &[1.0, 1.0],
+            x_ts: &[0.0, 0.0],
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut coeff = vec![0.0; 2 * 24];
+        coeff[2] = 0.1;
+        let map = ChirpMap::plain(0.5 * PI).expect("map");
+        let orbit = Orbit::new(&coeff, 24, map);
+        let path = Path::of_orbit(&[1.0, 1.0], &coeff, 24, map).expect("path");
+        let sites: Vec<Vec<f64>> = [-1.0, -0.4, 0.4, 1.0].map(|u| path.position(u)).to_vec();
+        let hessian = vec![barrier, 0.0, 0.0, vibration];
+        let along = MeasuredAlong {
+            orbit: &orbit,
+            path: &path,
+            sites: sites.iter().map(Vec::as_slice).collect(),
+            saddle: &[0.0, 0.0],
+            saddle_hessian: &hessian,
+            hessians: vec![hessian.clone(); READ_AT],
+        };
+        let miss = 1e-6;
+        let omega = vibration.sqrt();
+        let ring = BETA / (4.0 * omega * (0.5 * BETA * omega).tanh()) * miss;
+        for (everywhere, products) in [(true, 10), (false, 6)] {
+            let mut asked = 0;
+            let error = measured_step_error(&system, BETA, &along, everywhere, |_, v| {
+                asked += 1;
+                Ok(vec![0.0, miss * v[1]])
+            })
+            .expect("estimate");
+            assert_eq!(asked, products);
+            assert!(
+                (error / (2.0 * ring) - 1.0).abs() < 0.01,
+                "{error:.6e} {ring:.6e}"
+            );
+        }
     }
 
     #[test]

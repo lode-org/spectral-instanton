@@ -35,6 +35,7 @@ use crate::cold::{cold_ln_kappa_with_orbit, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
 use crate::interpolated::{chebyshev_lobatto, HessianTable, Path};
 use crate::linalg::eigh;
+use crate::step_error::{MeasuredAlong, Orbit};
 use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
 
 /// Nested counts of Hessians along the orbit.
@@ -470,6 +471,34 @@ impl Learnt {
         HessianTable::new(places, &differences)
     }
 
+    fn measured_along<'a>(
+        &'a self,
+        orbit: &'a Orbit,
+        path: &'a Path,
+        sites: &BTreeMap<usize, usize>,
+    ) -> Result<MeasuredAlong<'a>, SiError> {
+        let want = Want {
+            hessian: true,
+            ..Want::default()
+        };
+        let places = MeasuredAlong::places(orbit).concat();
+        let hessians = self.process.predict(&places, self.d(), want)?.hessian;
+        Ok(MeasuredAlong {
+            orbit,
+            path,
+            sites: sites
+                .values()
+                .map(|&at| self.points[at].x.as_slice())
+                .collect(),
+            saddle: &self.points[0].x,
+            saddle_hessian: self.points[0].hessian.as_deref().unwrap_or_default(),
+            hessians: hessians
+                .chunks_exact(self.d() * self.d())
+                .map(<[f64]>::to_vec)
+                .collect(),
+        })
+    }
+
     fn hessians(&self) -> usize {
         self.points
             .iter()
@@ -612,6 +641,9 @@ pub struct SurrogateStep {
     /// `|Δ ln κ|` without the carry of the Hessians to the final orbit. `None`
     /// when the other two were above the target already.
     pub carry_change: Option<f64>,
+    /// Error from products that are differences of forces. Not in
+    /// [`SurrogateStep::error`]. `None` when it was not asked for.
+    pub product_error: Option<f64>,
     /// Points of the orbit with a true Hessian.
     pub nodes: usize,
     /// True energies with gradients so far.
@@ -648,16 +680,26 @@ pub fn surrogate_ln_kappa<P: Pes>(
     beta: f64,
     options: SurrogateOptions<'_>,
 ) -> Result<SurrogateRate, SiError> {
-    surrogate_with_orbit(surface, system, beta, options, |_, _, _| Ok(()))
+    surrogate_with_orbit(
+        surface,
+        system,
+        beta,
+        options,
+        |_, _, _| Ok(()),
+        |_| Ok(None),
+    )
 }
 
 /// [`surrogate_ln_kappa`] that hands out the orbit before each determinant.
+/// `products` returns the error of `ln κ` from the products behind the Hessians.
+/// It counts against the target and is not in the bar of the rate.
 pub(crate) fn surrogate_with_orbit<P: Pes>(
     surface: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     options: SurrogateOptions<'_>,
     mut observe: impl FnMut(&[f64], usize, crate::chirp::ChirpMap) -> Result<(), SiError>,
+    mut products: impl FnMut(&MeasuredAlong<'_>) -> Result<Option<f64>, SiError>,
 ) -> Result<SurrogateRate, SiError> {
     let d = system.x_ts.len();
     let target = options.target;
@@ -731,7 +773,7 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
         }
         learnt.learn_again()?;
         let with_hessians = match rate_of(&mut learnt, system, beta, &mut observe) {
-            Ok((rate, found)) => {
+            Ok((rate, found, _)) => {
                 path = found;
                 Some(rate.log_kappa)
             }
@@ -756,10 +798,10 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
             }
         }
         learnt.fit(learnt.hessians() <= FITTED_HESSIANS)?;
-        let mut rate = match rate_of(&mut learnt, system, beta, &mut observe) {
-            Ok((rate, found)) => {
+        let (mut rate, orbit) = match rate_of(&mut learnt, system, beta, &mut observe) {
+            Ok((rate, found, orbit)) => {
                 path = found;
-                rate
+                (rate, orbit)
             }
             Err(Failed::Refused(error)) => {
                 refusal = error;
@@ -777,6 +819,7 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
             hessian_change: change(before, with_hessians),
             force_change: change(with_hessians, Some(rate.log_kappa)),
             carry_change: None,
+            product_error: None,
             nodes,
             forces: learnt.forces,
             hessians: learnt.hessians(),
@@ -800,9 +843,21 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
             let uncarried = uncarried.ok().map(|rate| rate.log_kappa);
             step.carry_change = Some(change(uncarried, Some(rate.log_kappa)));
         }
-        steps.push(step);
         let error = step.error();
-        if rate.bar + error <= target {
+        let settled = rate.bar + error <= target;
+        if settled {
+            step.product_error = products(&learnt.measured_along(&orbit, &path, &sites)?)?;
+        }
+        steps.push(step);
+        let product_error = step.product_error.unwrap_or(0.0);
+        if product_error > target {
+            return Err(SiError::coarse(format!(
+                "surrogate: the step of the differenced products changes ln kappa by about \
+                 {product_error:.1e}, and the target is {target:.1e}; another hvp_step_bohr may \
+                 err less"
+            )));
+        }
+        if settled && rate.bar + error + product_error <= target {
             rate.forces = learnt.forces;
             rate.saddle_hvps = saddle_products;
             rate.orbit_hvps = 0;
@@ -814,8 +869,9 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
             return Ok(SurrogateRate { rate, steps });
         }
         refusal = SiError::coarse(format!(
-            "surrogate: the error estimate of ln kappa is {error:.1e} with {nodes} Hessians on the \
-             orbit, and the target is {target:.1e}"
+            "surrogate: the error estimate of ln kappa is {:.1e} with {nodes} Hessians on the \
+             orbit, and the target is {target:.1e}",
+            error + product_error
         ));
         before = Some(rate.log_kappa);
     }
@@ -838,13 +894,13 @@ impl From<SiError> for Failed {
     }
 }
 
-/// The rate of the process and the path of its orbit.
+/// The rate of the process, and its orbit as a path and as a series.
 fn rate_of(
     learnt: &mut Learnt,
     system: &ColdSystem<'_>,
     beta: f64,
     observe: &mut impl FnMut(&[f64], usize, crate::chirp::ChirpMap) -> Result<(), SiError>,
-) -> Result<(ColdRate, Path), Failed> {
+) -> Result<(ColdRate, Path, Orbit), Failed> {
     let roots = learnt.roots.clone();
     let mut path = None;
     let rate = cold_ln_kappa_with_orbit(
@@ -853,12 +909,16 @@ fn rate_of(
         beta,
         ColdOptions::default(),
         |coeff, k_count, map| {
-            path = Some(Path::of_orbit(&roots, coeff, k_count, map)?);
+            path = Some((
+                Path::of_orbit(&roots, coeff, k_count, map)?,
+                Orbit::new(coeff, k_count, map),
+            ));
             observe(coeff, k_count, map)
         },
     )?;
-    let path = path.ok_or_else(|| SiError::runtime("surrogate: the solver found no orbit"))?;
-    Ok((rate, path))
+    let (path, orbit) =
+        path.ok_or_else(|| SiError::runtime("surrogate: the solver found no orbit"))?;
+    Ok((rate, path, orbit))
 }
 
 /// Solves the orbit on the process and buys forces until the process is sure of

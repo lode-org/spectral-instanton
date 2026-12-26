@@ -5768,7 +5768,8 @@ const NOISE_DRAWS: u64 = 8;
 /// variable with eight degrees of freedom is above it once in 250 times.
 const NOISE_ROOM: f64 = 4.0;
 
-/// A first draw below this part of the bar needs no others.
+/// Two first draws below this part of the bar need no others. One alone can be
+/// small by chance.
 const NEGLIGIBLE_NOISE: f64 = 5.0e-4;
 
 /// Grids, in panels of the newest level, whose Hessians are measured as well
@@ -5968,10 +5969,10 @@ where
             self.independent = false;
             self.drop_columns(self.generation);
             let change: f64 = changes?.iter().zip(&weights).map(|(c, w)| c * w).sum();
-            if draw == 1 && change.abs() <= NEGLIGIBLE_NOISE * bar {
+            squares += change * change;
+            if draw == 2 && squares.sqrt() <= NEGLIGIBLE_NOISE * bar {
                 return Ok(0.0);
             }
-            squares += change * change;
         }
         // `ln κ` has half of `ln D_B + ln D_C`.
         let noise = 0.5 * NOISE_ROOM * (squares / NOISE_DRAWS as f64).sqrt();

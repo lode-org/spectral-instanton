@@ -238,8 +238,11 @@ impl<P: Pes> Pes for Counted<'_, P> {
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
-        self.hvps += 1;
-        self.pes.independent_product(x, v)
+        let product = self.pes.independent_product(x, v);
+        if !matches!(product, Ok(None)) {
+            self.hvps += 1;
+        }
+        product
     }
 
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {

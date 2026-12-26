@@ -166,7 +166,7 @@ fn finite(error: f64) -> Result<f64, SiError> {
 }
 
 /// Takes the change between a step and half of it to the error of the step.
-fn extrapolation(order: i32) -> f64 {
+pub(crate) fn extrapolation(order: i32) -> f64 {
     1.0 / (1.0 - 0.5_f64.powi(order))
 }
 

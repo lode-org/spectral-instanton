@@ -6,9 +6,13 @@
 //! rate of [`crate::nonadiabatic_lobatto`] next to the exact golden-rule rate of the
 //! same model. At a temperature both are also given over the classical rate of Marcus
 //! theory, or of nonadiabatic transition-state theory for a molecule. At a fixed energy the rate comes from thermal instantons through
-//! [`crate::laplace_inversion`].
+//! [`crate::laplace_inversion`]. A crossing point that is known by its frequencies has the
+//! rates of its counted states, with the golden rule and with Landau-Zener, next to the
+//! instanton.
 
+pub mod any_coupling;
 mod bound_to_free;
+mod crossing_point;
 mod diabatic;
 mod fixed_energy;
 mod molecule;
@@ -33,8 +37,10 @@ use crate::workflow::{
     Provenance, Refusal,
 };
 
-use diabatic::Diabatic;
 pub use crate::diabatic_states::StatesConfig;
+pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
+use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
+use diabatic::Diabatic;
 pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
 pub use fixed_energy::EnergyRecord;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
@@ -61,12 +67,15 @@ pub struct GoldenConfig {
     pub schema_version: u32,
     pub system: GoldenSystem,
     pub model: ModelConfig,
-    /// Temperatures of the rows. Either these or `energies_kcal_mol`.
+    /// Temperatures of the rows, or of the averages where there are energies too.
     #[serde(default)]
     pub temperatures: Option<Vec<f64>>,
     /// Fixed energies of the rows, from the point that the report names.
     #[serde(default)]
     pub energies_kcal_mol: Option<Vec<f64>>,
+    /// Angular momenta that each energy has a row for.
+    #[serde(default)]
+    pub angular_momenta: Option<Vec<u32>>,
     #[serde(default)]
     pub output: Option<OutputConfig>,
 }
@@ -80,12 +89,18 @@ pub struct GoldenSystem {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ModelConfig {
-    /// Two harmonic states in a bath with the Debye spectral density.
+    /// Two harmonic states in a bath with the Debye spectral density, from `cutoff_cm1`, or
+    /// with that of a damped oscillator, from its frequency and its friction.
     SpinBoson {
         modes: usize,
         reorganization_energy_kcal_mol: f64,
         driving_force_kcal_mol: f64,
-        cutoff_cm1: f64,
+        #[serde(default)]
+        cutoff_cm1: Option<f64>,
+        #[serde(default)]
+        oscillator_cm1: Option<f64>,
+        #[serde(default)]
+        friction_cm1: Option<f64>,
         coupling_cm1: f64,
     },
     /// Two straight lines in one coordinate that cross.
@@ -104,6 +119,9 @@ pub enum ModelConfig {
         /// Masses in the order of the atoms in the files of the surfaces.
         masses_amu: Vec<f64>,
         coupling_cm1: f64,
+        /// Whether a fixed energy contains the rotation. A rate at a temperature always does.
+        #[serde(default)]
+        rotation: bool,
         surfaces: SurfacesConfig,
     },
     /// Diabatic states in coordinates of their own, with a coupling that can depend on them.
@@ -112,6 +130,46 @@ pub enum ModelConfig {
         masses_amu: Vec<f64>,
         states: StatesConfig,
     },
+    /// A crossing point with its vibrations, its rotation and two straight lines through it.
+    CrossingPoint {
+        /// Mass of the coordinate that crosses. The gradients give it when it is missing.
+        #[serde(default)]
+        reduced_mass_amu: Option<f64>,
+        /// `sqrt(|F_0 F_1|)` of the slopes along the coordinate of the crossing. The two
+        /// lengths take the place of the gradients.
+        #[serde(default)]
+        mean_gradient_hartree_bohr: Option<f64>,
+        /// `|F_0 - F_1|`.
+        #[serde(default)]
+        gradient_difference_hartree_bohr: Option<f64>,
+        /// Masses in the order of the atoms in the gradients.
+        #[serde(default)]
+        masses_amu: Option<Vec<f64>>,
+        #[serde(default)]
+        reactant_gradient_hartree_bohr: Option<Vec<[f64; 3]>>,
+        #[serde(default)]
+        product_gradient_hartree_bohr: Option<Vec<[f64; 3]>>,
+        coupling_cm1: f64,
+        /// Energy of the crossing point above the reactant minimum without vibrations.
+        crossing_height_kcal_mol: f64,
+        reactant_frequencies_cm1: Vec<f64>,
+        /// Without the coordinate of the crossing.
+        crossing_frequencies_cm1: Vec<f64>,
+        #[serde(default)]
+        reactant_moments_amu_bohr2: Option<[f64; 3]>,
+        #[serde(default)]
+        crossing_moments_amu_bohr2: Option<[f64; 3]>,
+        #[serde(default = "one")]
+        reactant_symmetry_number: u32,
+        #[serde(default = "one")]
+        crossing_symmetry_number: u32,
+        #[serde(default = "one")]
+        crossing_optical_isomers: u32,
+    },
+}
+
+fn one() -> u32 {
+    1
 }
 
 /// A model in atomic units.
@@ -120,6 +178,7 @@ enum Model {
     CrossedLines(Lines),
     Molecule(Box<Molecule>),
     Diabatic(Box<Diabatic>),
+    CrossingPoint(Box<StatisticalCrossing>),
 }
 
 struct Lines {
@@ -135,17 +194,25 @@ impl Model {
             Self::CrossedLines(_) => 1,
             Self::Molecule(molecule) => molecule.modes(),
             Self::Diabatic(model) => model.modes(),
+            Self::CrossingPoint(crossing) => crossing.modes(),
         }
     }
 
     /// What the energies of the configuration count from.
     fn energy_reference(&self) -> &'static str {
         match self {
-            Self::SpinBoson(_) | Self::Molecule(_) | Self::Diabatic(_) => {
+            Self::SpinBoson(_) | Self::Molecule(_) | Self::Diabatic(_) | Self::CrossingPoint(_) => {
                 "lowest vibrational level of the reactant"
             }
             Self::CrossedLines(_) => "crossing of the two lines",
         }
+    }
+}
+
+fn refused(error: &SiError) -> Refusal {
+    Refusal {
+        kind: refusal_kind(error).to_string(),
+        reason: error.to_string(),
     }
 }
 
@@ -207,6 +274,7 @@ impl ModelConfig {
             Self::CrossingLines { .. } => "crossing-lines",
             Self::Molecule { .. } => "molecule",
             Self::Diabatic { .. } => "diabatic",
+            Self::CrossingPoint { .. } => "crossing-point",
         }
     }
 
@@ -224,24 +292,94 @@ impl ModelConfig {
             Self::Molecule {
                 ref masses_amu,
                 coupling_cm1,
+                rotation,
                 ref surfaces,
             } => {
-                let molecule = Molecule::read(masses_amu, surfaces)?;
+                let molecule = Molecule::read(masses_amu, surfaces)?.rotating(rotation);
                 (Model::Molecule(Box::new(molecule)), coupling_cm1)
+            }
+            Self::CrossingPoint {
+                reduced_mass_amu,
+                mean_gradient_hartree_bohr,
+                gradient_difference_hartree_bohr,
+                ref masses_amu,
+                ref reactant_gradient_hartree_bohr,
+                ref product_gradient_hartree_bohr,
+                coupling_cm1,
+                crossing_height_kcal_mol,
+                ref reactant_frequencies_cm1,
+                ref crossing_frequencies_cm1,
+                reactant_moments_amu_bohr2,
+                crossing_moments_amu_bohr2,
+                reactant_symmetry_number,
+                crossing_symmetry_number,
+                crossing_optical_isomers,
+            } => {
+                let lengths = (mean_gradient_hartree_bohr, gradient_difference_hartree_bohr);
+                let gradients = (
+                    masses_amu,
+                    reactant_gradient_hartree_bohr,
+                    product_gradient_hartree_bohr,
+                );
+                let slopes = match (lengths, gradients) {
+                    ((Some(mean), Some(difference)), (None, None, None)) => {
+                        Slopes::Lengths { mean, difference }
+                    }
+                    ((None, None), (Some(masses_amu), Some(reactant), Some(product))) => {
+                        Slopes::Gradients {
+                            masses_amu,
+                            states: [reactant, product],
+                        }
+                    }
+                    _ => {
+                        return Err(SiError::value(
+                            "the slopes of a crossing point are either masses_amu, \
+                             reactant_gradient_hartree_bohr and product_gradient_hartree_bohr, or \
+                             mean_gradient_hartree_bohr and gradient_difference_hartree_bohr",
+                        ));
+                    }
+                };
+                let crossing = StatisticalCrossing::new(&CrossingData {
+                    reduced_mass_amu,
+                    slopes,
+                    height_kcal_mol: crossing_height_kcal_mol,
+                    frequencies: [reactant_frequencies_cm1, crossing_frequencies_cm1],
+                    moments: [reactant_moments_amu_bohr2, crossing_moments_amu_bohr2],
+                    symmetry: [
+                        reactant_symmetry_number,
+                        crossing_symmetry_number,
+                        crossing_optical_isomers,
+                    ],
+                })?;
+                (Model::CrossingPoint(Box::new(crossing)), coupling_cm1)
             }
             Self::SpinBoson {
                 modes,
                 reorganization_energy_kcal_mol,
                 driving_force_kcal_mol,
                 cutoff_cm1,
+                oscillator_cm1,
+                friction_cm1,
                 coupling_cm1,
             } => {
-                let bath = SpinBoson::debye(
-                    modes,
-                    reorganization_energy_kcal_mol * KCAL_MOL,
-                    cutoff_cm1 * INVERSE_CM,
-                    driving_force_kcal_mol * KCAL_MOL,
-                )?;
+                let reorganization = reorganization_energy_kcal_mol * KCAL_MOL;
+                let driving_force = driving_force_kcal_mol * KCAL_MOL;
+                let bath = match (cutoff_cm1, oscillator_cm1, friction_cm1) {
+                    (Some(cutoff), None, None) => {
+                        SpinBoson::debye(modes, reorganization, cutoff * INVERSE_CM, driving_force)
+                    }
+                    (None, Some(frequency), Some(friction)) => SpinBoson::brownian_oscillator(
+                        modes,
+                        reorganization,
+                        frequency * INVERSE_CM,
+                        friction * INVERSE_CM,
+                        driving_force,
+                    ),
+                    _ => Err(SiError::value(
+                        "a spin-boson model needs either cutoff_cm1, or oscillator_cm1 with \
+                         friction_cm1",
+                    )),
+                }?;
                 (Model::SpinBoson(bath), coupling_cm1)
             }
             Self::CrossingLines {
@@ -276,10 +414,10 @@ impl ModelConfig {
     }
 }
 
-/// What the rows of a report are for.
-enum Rows<'a> {
-    Temperatures(&'a [f64]),
-    Energies(&'a [f64]),
+/// What the rows of a report are for. At least one of the two is there.
+struct Scales<'a> {
+    temperatures: Option<&'a [f64]>,
+    energies: Option<&'a [f64]>,
 }
 
 impl GoldenConfig {
@@ -294,7 +432,7 @@ impl GoldenConfig {
                 config.schema_version
             )));
         }
-        config.rows()?;
+        config.scales()?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
             // The files are read once, for the report.
@@ -316,37 +454,70 @@ impl GoldenConfig {
         Ok(config)
     }
 
-    fn rows(&self) -> Result<Rows<'_>, SiError> {
-        match (&self.temperatures, &self.energies_kcal_mol) {
-            (Some(temperatures), None) => {
-                let positive = |value: &f64| value.is_finite() && *value > 0.0;
-                if temperatures.is_empty() || !temperatures.iter().all(positive) {
-                    return Err(SiError::value(
-                        "temperatures must contain positive finite kelvin values",
-                    ));
-                }
-                if matches!(self.model, ModelConfig::CrossingLines { .. }) {
-                    return Err(SiError::value(
-                        "crossing-lines has no bound reactant and so no rate at a temperature; give energies_kcal_mol",
-                    ));
-                }
-                Ok(Rows::Temperatures(temperatures))
+    fn scales(&self) -> Result<Scales<'_>, SiError> {
+        let scales = Scales {
+            temperatures: self.temperatures.as_deref(),
+            energies: self.energies_kcal_mol.as_deref(),
+        };
+        if let Some(temperatures) = scales.temperatures {
+            let positive = |value: &f64| value.is_finite() && *value > 0.0;
+            if temperatures.is_empty() || !temperatures.iter().all(positive) {
+                return Err(SiError::value(
+                    "temperatures must contain positive finite kelvin values",
+                ));
             }
-            (None, Some(energies)) => {
-                if energies.is_empty() || !energies.iter().all(|value| value.is_finite()) {
-                    return Err(SiError::value(
-                        "energies_kcal_mol must contain finite values",
-                    ));
-                }
-                if matches!(self.model, ModelConfig::Diabatic { .. }) {
-                    return Err(SiError::value(DIABATIC_ENERGIES));
-                }
-                Ok(Rows::Energies(energies))
+            if matches!(self.model, ModelConfig::CrossingLines { .. }) {
+                return Err(SiError::value(
+                    "crossing-lines has no bound reactant and so no rate at a temperature; give energies_kcal_mol",
+                ));
             }
-            _ => Err(SiError::value(
-                "the configuration needs either temperatures or energies_kcal_mol",
-            )),
         }
+        if let Some(energies) = scales.energies {
+            if energies.is_empty() || !energies.iter().all(|value| value.is_finite()) {
+                return Err(SiError::value(
+                    "energies_kcal_mol must contain finite values",
+                ));
+            }
+            if matches!(self.model, ModelConfig::Diabatic { .. }) {
+                return Err(SiError::value(DIABATIC_ENERGIES));
+            }
+        }
+        if scales.temperatures.is_none() && scales.energies.is_none() {
+            return Err(SiError::value(
+                "the configuration needs temperatures, energies_kcal_mol or both",
+            ));
+        }
+        if let Some(momenta) = &self.angular_momenta {
+            let rotates = match &self.model {
+                ModelConfig::Molecule { .. } => true,
+                ModelConfig::CrossingPoint {
+                    reactant_moments_amu_bohr2,
+                    ..
+                } => reactant_moments_amu_bohr2.is_some(),
+                _ => false,
+            };
+            if momenta.is_empty() || scales.energies.is_none() || !rotates {
+                return Err(SiError::value(
+                    "angular_momenta needs at least one value, energies_kcal_mol, and a molecule or a \
+                     crossing-point with moments of inertia",
+                ));
+            }
+        }
+        Ok(scales)
+    }
+
+    /// The configured energies, each with every configured angular momentum.
+    fn at_energies<'a>(
+        &'a self,
+        energies: &'a [f64],
+    ) -> impl Iterator<Item = (f64, Option<u32>)> + 'a {
+        let momenta: Vec<Option<u32>> = match &self.angular_momenta {
+            Some(momenta) => momenta.iter().copied().map(Some).collect(),
+            None => vec![None],
+        };
+        energies
+            .iter()
+            .flat_map(move |energy| momenta.clone().into_iter().map(move |j| (*energy, j)))
     }
 }
 
@@ -368,7 +539,13 @@ pub struct GoldenReport {
     /// What the file of the diabatic states contains.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub states: Option<StatesSummary>,
+    /// What the data of a crossing point amount to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crossing_point: Option<CrossingPointSummary>,
     pub results: GoldenResults,
+    /// Thermal rates next to rows at fixed energies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub averages: Option<GoldenResults>,
 }
 
 /// The rows of a report. JSON has them as one list.
@@ -377,15 +554,26 @@ pub struct GoldenReport {
 pub enum GoldenResults {
     Temperatures(Vec<GoldenRecord>),
     Energies(Vec<EnergyRecord>),
+    CrossingTemperatures(Vec<CrossingThermalRecord>),
+    CrossingEnergies(Vec<CrossingEnergyRecord>),
+}
+
+impl GoldenResults {
+    fn every_row_refused(&self) -> bool {
+        match self {
+            Self::Temperatures(rows) => rows.iter().all(|row| row.refusal.is_some()),
+            Self::Energies(rows) => rows.iter().all(|row| row.refusal.is_some()),
+            Self::CrossingTemperatures(rows) => rows.iter().all(|row| row.refusal.is_some()),
+            Self::CrossingEnergies(rows) => rows.iter().all(|row| row.refusal.is_some()),
+        }
+    }
 }
 
 impl GoldenReport {
-    /// Whether no row has an instanton rate.
+    /// Whether no row has a rate. Except for a crossing point, that is the instanton rate.
     pub fn every_row_refused(&self) -> bool {
-        match &self.results {
-            GoldenResults::Temperatures(rows) => rows.iter().all(|row| row.refusal.is_some()),
-            GoldenResults::Energies(rows) => rows.iter().all(|row| row.refusal.is_some()),
-        }
+        let averages = self.averages.as_ref();
+        self.results.every_row_refused() && averages.is_none_or(GoldenResults::every_row_refused)
     }
 }
 
@@ -592,41 +780,83 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
     }
 }
 
-pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
-    let (model, coupling) = config.model.build()?;
-    let (energy_reference, results) = match (config.rows()?, &model) {
-        (Rows::Temperatures(temperatures), Model::SpinBoson(bath)) => {
-            let rows = temperatures
-                .iter()
-                .map(|kelvin| row(bath, *kelvin, coupling));
-            (None, GoldenResults::Temperatures(rows.collect()))
+fn thermal_rows(
+    model: &Model,
+    temperatures: &[f64],
+    coupling: f64,
+) -> Result<GoldenResults, SiError> {
+    let kelvin = temperatures.iter().copied();
+    Ok(match model {
+        Model::SpinBoson(bath) => {
+            GoldenResults::Temperatures(kelvin.map(|at| row(bath, at, coupling)).collect())
         }
-        (Rows::Temperatures(temperatures), Model::Molecule(molecule)) => {
-            let rows = temperatures
-                .iter()
-                .map(|kelvin| molecule.thermal_row(*kelvin, coupling));
-            (None, GoldenResults::Temperatures(rows.collect()))
+        Model::Molecule(molecule) => GoldenResults::Temperatures(
+            kelvin
+                .map(|at| molecule.thermal_row(at, coupling))
+                .collect(),
+        ),
+        Model::CrossingPoint(crossing) => GoldenResults::CrossingTemperatures(
+            kelvin
+                .map(|at| crossing.thermal_row(at, coupling))
+                .collect(),
+        ),
+        Model::Diabatic(model) => {
+            GoldenResults::Temperatures(kelvin.map(|at| model.thermal_row(at)).collect())
         }
-        (Rows::Temperatures(temperatures), Model::Diabatic(model)) => {
-            let rows = temperatures.iter().map(|kelvin| model.thermal_row(*kelvin));
-            (None, GoldenResults::Temperatures(rows.collect()))
-        }
-        (Rows::Temperatures(_), Model::CrossedLines(_)) => {
+        Model::CrossedLines(_) => {
             return Err(SiError::value(
                 "crossing-lines has no rate at a temperature",
             ));
         }
-        (Rows::Energies(energies), _) => {
-            let row = |energy: &f64| match &model {
-                Model::SpinBoson(bath) => Ok(fixed_energy::row(bath, *energy, coupling)),
-                Model::CrossedLines(lines) => Ok(fixed_energy::row(lines, *energy, coupling)),
-                Model::Molecule(molecule) => Ok(molecule.energy_row(*energy, coupling)),
-                Model::Diabatic(_) => Err(SiError::value(DIABATIC_ENERGIES)),
-            };
-            let rows = energies.iter().map(row).collect::<Result<_, _>>()?;
-            let reference = Some(model.energy_reference());
-            (reference, GoldenResults::Energies(rows))
-        }
+    })
+}
+
+fn energy_rows(
+    model: &Model,
+    energies: impl Iterator<Item = (f64, Option<u32>)>,
+    coupling: f64,
+) -> Result<GoldenResults, SiError> {
+    Ok(match model {
+        Model::CrossingPoint(crossing) => GoldenResults::CrossingEnergies(
+            energies
+                .map(|(energy, momentum)| crossing.energy_row(energy, momentum, coupling))
+                .collect(),
+        ),
+        Model::SpinBoson(bath) => GoldenResults::Energies(
+            energies
+                .map(|(energy, _)| fixed_energy::row(bath, energy, coupling))
+                .collect(),
+        ),
+        Model::CrossedLines(lines) => GoldenResults::Energies(
+            energies
+                .map(|(energy, _)| fixed_energy::row(lines, energy, coupling))
+                .collect(),
+        ),
+        Model::Molecule(molecule) => GoldenResults::Energies(
+            energies
+                .map(|(energy, momentum)| molecule.energy_row(energy, momentum, coupling))
+                .collect(),
+        ),
+        Model::Diabatic(_) => return Err(SiError::value(DIABATIC_ENERGIES)),
+    })
+}
+
+pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
+    let scales = config.scales()?;
+    let (model, coupling) = config.model.build()?;
+    let at_energies = scales
+        .energies
+        .map(|energies| energy_rows(&model, config.at_energies(energies), coupling))
+        .transpose()?;
+    let thermal = scales
+        .temperatures
+        .map(|temperatures| thermal_rows(&model, temperatures, coupling))
+        .transpose()?;
+    let energy_reference = at_energies.as_ref().map(|_| model.energy_reference());
+    let (results, averages) = match (at_energies, thermal) {
+        (Some(rows), averages) => (rows, averages),
+        (None, Some(rows)) => (rows, None),
+        (None, None) => return Err(SiError::value("the configuration has no rows")),
     };
     Ok(GoldenReport {
         schema_version: 1,
@@ -645,7 +875,12 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
             Model::Diabatic(model) => Some(model.summary()),
             _ => None,
         },
+        crossing_point: match &model {
+            Model::CrossingPoint(crossing) => Some(crossing.summary()),
+            _ => None,
+        },
         results,
+        averages,
     })
 }
 
@@ -705,16 +940,35 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
 
 fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
     let failed = |error: csv::Error| SiError::runtime(format!("serialize CSV: {error}"));
-    let (columns, rows): (&[&str], Vec<Vec<String>>) = match &report.results {
-        GoldenResults::Temperatures(rows) => (&CSV_COLUMNS, rows.iter().map(csv_cells).collect()),
+    let (mut columns, mut rows): (Vec<&str>, Vec<Vec<String>>) = match &report.results {
+        GoldenResults::Temperatures(rows) => {
+            (CSV_COLUMNS.into(), rows.iter().map(csv_cells).collect())
+        }
         GoldenResults::Energies(rows) => (
-            &fixed_energy::CSV_COLUMNS,
+            fixed_energy::CSV_COLUMNS.into(),
             rows.iter().map(fixed_energy::csv_cells).collect(),
         ),
+        GoldenResults::CrossingTemperatures(rows) => (
+            crossing_point::THERMAL_COLUMNS.into(),
+            rows.iter().map(crossing_point::thermal_cells).collect(),
+        ),
+        GoldenResults::CrossingEnergies(rows) => (
+            crossing_point::ENERGY_COLUMNS.into(),
+            rows.iter().map(crossing_point::energy_cells).collect(),
+        ),
     };
+    if let GoldenResults::Energies(records) = &report.results {
+        if records.iter().any(|row| row.angular_momentum.is_some()) {
+            columns.push("angular_momentum");
+            for (cells, record) in rows.iter_mut().zip(records) {
+                let momentum = record.angular_momentum.map(|j| j.to_string());
+                cells.push(momentum.unwrap_or_default());
+            }
+        }
+    }
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer
-        .write_record(REPORT_COLUMNS.iter().chain(columns).chain([&LAST_COLUMN]))
+        .write_record(REPORT_COLUMNS.iter().chain(&columns).chain([&LAST_COLUMN]))
         .map_err(failed)?;
     for cells in rows {
         let mut line = vec![
@@ -731,6 +985,19 @@ fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
         .into_inner()
         .map_err(|error| SiError::runtime(format!("finish CSV: {error}")))?;
     String::from_utf8(bytes).map_err(|error| SiError::runtime(format!("CSV UTF-8: {error}")))
+}
+
+impl GoldenConfig {
+    /// Refuses CSV for energies and temperatures together, which are two tables.
+    pub fn require_format(&self, format: OutputFormat) -> Result<(), SiError> {
+        let both = self.temperatures.is_some() && self.energies_kcal_mol.is_some();
+        if both && matches!(format, OutputFormat::Csv) {
+            return Err(SiError::value(
+                "energies and temperatures together are two tables; use json, or csv with one of them",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Write the report to `path`, or to standard output without one.

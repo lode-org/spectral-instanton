@@ -430,6 +430,8 @@ struct Body {
     masses: Vec<f64>,
     /// Mass-weighted curvatures of the vibrations. Empty for an atom.
     curvatures: Vec<f64>,
+    /// Mass-weighted direction of each vibration.
+    modes: Vec<Vec<f64>>,
     linear: bool,
     /// `½ gᵀ|H|⁻¹g`, the harmonic distance in energy from the stationary point.
     offset: f64,
@@ -445,6 +447,19 @@ impl Body {
 
     fn mass(&self) -> f64 {
         self.masses.iter().step_by(3).sum()
+    }
+
+    fn radius(&self) -> f64 {
+        radius(&self.x, centre(&self.x, &self.masses))
+    }
+
+    /// `½ gᵀ|H|⁻¹g` for another gradient at the same geometry.
+    fn strain(&self, gradient: &[f64]) -> f64 {
+        (self.curvatures.iter().zip(&self.modes))
+            .map(|(curvature, mode)| (slope(mode, gradient, &self.masses), curvature))
+            .filter(|(slope, _)| *slope != 0.0)
+            .map(|(slope, curvature)| 0.5 * slope * slope / curvature.abs())
+            .sum()
     }
 
     /// Change of `Σ ln 2 sinh(βω/2)` within `curvature_error`.
@@ -512,7 +527,7 @@ struct Reaction {
     summary: ReactionSummary,
     saddle: Body,
     reactants: Vec<Body>,
-    /// Change of the energy of two reactants when their distance is doubled.
+    /// Bound of the energy that two reactants still have between them.
     interaction: f64,
     /// Magnitude of the energies whose difference is the barrier.
     energy_scale: f64,
@@ -565,7 +580,20 @@ impl Reaction {
                 .map(|(i, value)| value + shift[i % 3])
                 .collect();
             put(&mut apart, atoms, &moved);
-            (whole.point(&apart)?.0 - energy).abs()
+            let distance = shift.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let sizes = reactants.iter().map(Body::radius).sum::<f64>();
+            // Doubling the distance R takes away the share R / (R + r) of an
+            // energy that falls off as 1/r, and more of one that falls off
+            // faster. Two charges are at most the sizes of the molecules
+            // farther apart than their centres.
+            let (far, gradient) = whole.point(&apart)?;
+            // A reactant also gives back the energy that the other one strains
+            // it by. Its forces at 2R are what the other one no longer pulls
+            // with, at least half of the pull at R, for the sizes stay below R.
+            let strain: f64 = (settings.reactants.iter().zip(&reactants))
+                .map(|(reactant, body)| body.strain(&take(&gradient, &reactant.atoms)))
+                .sum();
+            (far - energy).abs() * (2.0 + sizes / distance) + 4.0 * strain
         } else {
             0.0
         };
@@ -646,8 +674,6 @@ impl Reaction {
         let magnitude: f64 = terms.iter().map(|term| term.abs()).sum();
         // The terms take far fewer than 64 rounded operations each.
         let rounding = gamma(64) * magnitude + gamma(4) * beta * self.energy_scale;
-        // Twice the change on doubling the distance covers what remains
-        // beyond it for any interaction that falls off as 1/R or faster.
         let mut vibrations = 0.0;
         for body in &self.reactants {
             vibrations += body.vibration_bar(beta)?;
@@ -655,7 +681,7 @@ impl Reaction {
         let reactants = exact_sum_f64(&[
             rounding,
             vibrations,
-            2.0 * beta * self.interaction,
+            beta * self.interaction,
             beta * self.reactants.iter().map(|body| body.offset).sum::<f64>(),
         ]);
         // The energy, the vibrations and the rotation of the saddle cancel
@@ -805,6 +831,14 @@ fn centre(x: &[f64], masses: &[f64]) -> [f64; 3] {
     centre
 }
 
+/// Distance of the farthest atom from `centre`.
+fn radius(x: &[f64], centre: [f64; 3]) -> f64 {
+    x.chunks(3)
+        .map(|atom| (0..3).map(|k| (atom[k] - centre[k]).powi(2)).sum::<f64>())
+        .fold(0.0, f64::max)
+        .sqrt()
+}
+
 fn seed(reactant: &ReactantConfig, saddle: &Geometry) -> Result<Seed, SiError> {
     let masses = take(&saddle.masses_au, &reactant.atoms);
     let mut x = match &reactant.geometry {
@@ -835,12 +869,9 @@ fn seed(reactant: &ReactantConfig, saddle: &Geometry) -> Result<Seed, SiError> {
         }
     };
     let origin = centre(&x, &masses);
-    let mut radius = 0.0_f64;
-    for block in x.chunks_mut(3) {
-        for (value, shift) in block.iter_mut().zip(origin) {
-            *value -= shift;
-        }
-        radius = radius.max(block.iter().map(|value| value * value).sum::<f64>().sqrt());
+    let radius = radius(&x, origin);
+    for (i, value) in x.iter_mut().enumerate() {
+        *value -= origin[i % 3];
     }
     Ok(Seed { x, masses, radius })
 }
@@ -899,29 +930,66 @@ fn harmonic<P: Pes>(
     let modes = saddle_modes(part, x, masses, ExternalMotion::Molecule { linear })?;
     let gradient = part.point(x)?.1;
     let mut step = vec![0.0; x.len()];
-    let mut offset = 0.0;
     for (curvature, mode) in modes.values.iter().zip(&modes.vectors) {
-        let slope: f64 = (mode.iter().zip(&gradient).zip(masses))
-            .map(|((component, slope), mass)| component * slope / mass.sqrt())
-            .sum();
-        if slope != 0.0 {
-            offset += 0.5 * slope * slope / curvature.abs();
-        }
+        let slope = slope(mode, &gradient, masses);
         for ((moved, component), mass) in step.iter_mut().zip(mode).zip(masses) {
             *moved -= component * slope / (curvature * mass.sqrt());
         }
     }
-    Ok((
-        Body {
-            x: x.to_vec(),
-            masses: masses.to_vec(),
-            curvatures: modes.values,
-            linear,
-            offset,
-            curvature_error: modes.enclosure,
-        },
-        step,
-    ))
+    let mut body = Body {
+        x: x.to_vec(),
+        masses: masses.to_vec(),
+        curvatures: modes.values,
+        modes: modes.vectors,
+        linear,
+        offset: 0.0,
+        curvature_error: modes.enclosure,
+    };
+    body.offset = body.strain(&gradient);
+    Ok((body, step))
+}
+
+/// Slope along a mass-weighted direction.
+fn slope(mode: &[f64], gradient: &[f64], masses: &[f64]) -> f64 {
+    (mode.iter().zip(gradient).zip(masses))
+        .map(|((component, slope), mass)| component * slope / mass.sqrt())
+        .sum()
+}
+
+/// A reactant whose centre of mass stays at one place, because the other one
+/// may still push it away or pull it in from where the energy is taken.
+struct Held<'a, 'b, P> {
+    part: &'a mut Part<'b, P>,
+    masses: &'a [f64],
+    at: [f64; 3],
+}
+
+impl<P: Pes> Held<'_, '_, P> {
+    fn moved_back(&self, x: &[f64]) -> Vec<f64> {
+        let now = centre(x, self.masses);
+        x.iter()
+            .enumerate()
+            .map(|(i, value)| value - now[i % 3] + self.at[i % 3])
+            .collect()
+    }
+}
+
+impl<P: Pes> Pes for Held<'_, '_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        let held: Vec<f64> = xs.chunks(n_dof).flat_map(|x| self.moved_back(x)).collect();
+        let mut point = self.part.evaluate(&held, n_geom, n_dof, deriv);
+        let total: f64 = self.masses.iter().step_by(3).sum();
+        for row in point.gradient.iter_mut().flat_map(|g| g.chunks_mut(n_dof)) {
+            let mut force = [0.0; 3];
+            for (i, slope) in row.iter().enumerate() {
+                force[i % 3] += slope;
+            }
+            for (i, (slope, mass)) in row.iter_mut().zip(self.masses).enumerate() {
+                *slope -= mass / total * force[i % 3];
+            }
+        }
+        point
+    }
 }
 
 /// The minimum of one reactant: L-BFGS from the seed, then Newton's method.
@@ -935,14 +1003,19 @@ fn relax<P: Pes + Send>(
             x: seed.to_vec(),
             masses: masses.to_vec(),
             curvatures: Vec::new(),
+            modes: Vec::new(),
             linear: false,
             offset: 0.0,
             curvature_error: Some(0.0),
         });
     }
-    let mut x = canonical_minimum(part, seed, LBFGS_GRADIENT)?
-        .coords
-        .to_vec();
+    let mut held = Held {
+        part,
+        masses,
+        at: centre(seed, masses),
+    };
+    let found = canonical_minimum(&mut held, seed, LBFGS_GRADIENT)?;
+    let mut x = held.moved_back(&found.coords.to_vec());
     let mut best: Option<Body> = None;
     for _ in 0..NEWTON_STEPS {
         straighten(&mut x, masses)?;

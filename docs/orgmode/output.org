@@ -266,7 +266,7 @@ Each has these fields:
 
 =bar= of =recommended= is =recommended.bar= of the row plus the numerical errors of the reactants. =bar= of =plain_instanton= also has the distance between the two rates, so it grows towards the crossover, where the plain formula breaks down. Both are null where =recommended.bar= is, because nothing in the report measures the approximation then, and always for =harmonic_tst=.
 
-=numerical_bar= takes =uniform.bar.numerical= for the uniform rate, =stopping_bar.total= for the plain one and the bar of the integral for an integrated one. For the reactants it adds their distance from their minima, twice the change of their energy when =separation_angstrom= is doubled, the rounding, and the error of the frequencies when the surface reports the error of its Hessian products.
+=numerical_bar= takes =uniform.bar.numerical= for the uniform rate, =stopping_bar.total= for the plain one and the bar of the integral for an integrated one. For the reactants it adds their distance from their minima, a bound of the energy that two of them still have between them (from its change when their distance is doubled; it holds for charged reactants and for anything that falls off faster), the rounding, and the error of the frequencies when the surface reports the error of its Hessian products.
 
 No bar holds the error of the surface, the anharmonicity of the reactants, of the saddle and of the modes across the path, or the coupling of rotation and vibration.
 

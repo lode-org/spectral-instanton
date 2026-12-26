@@ -30,6 +30,7 @@ use crate::error::SiError;
 use crate::harmonics;
 use crate::linalg;
 use crate::pes::{DirectionalProduct, Pes, Phase};
+use crate::two_word::{complement, determinant, extrapolate, orthonormalise, precise, quotient};
 use twofloat::TwoFloat;
 use rgsafemath_core::{exp_certified, expm1_certified, ln1p_certified, ln_certified};
 
@@ -290,61 +291,6 @@ where
     Ok(x)
 }
 
-fn precise(value: TwoFloat) -> f64 {
-    value.hi() + value.lo()
-}
-
-fn orthonormalise_precise(
-    top: &mut [Vec<TwoFloat>],
-    bottom: &mut [Vec<TwoFloat>],
-) -> Result<TwoFloat, SiError> {
-    let n = top.len();
-    let mut log_det = TwoFloat::from(0.0);
-    for j in 0..n {
-        for _pass in 0..2 {
-            for i in 0..j {
-                let mut dot = TwoFloat::from(0.0);
-                for a in 0..top[j].len() {
-                    dot = dot + top[i][a] * top[j][a] + bottom[i][a] * bottom[j][a];
-                }
-                for a in 0..top[j].len() {
-                    let (ti, bi) = (top[i][a], bottom[i][a]);
-                    top[j][a] = top[j][a] - dot * ti;
-                    bottom[j][a] = bottom[j][a] - dot * bi;
-                }
-            }
-        }
-        let mut norm2 = TwoFloat::from(0.0);
-        for a in 0..top[j].len() {
-            norm2 = norm2 + top[j][a] * top[j][a] + bottom[j][a] * bottom[j][a];
-        }
-        let norm = norm2.sqrt();
-        let norm_f64 = precise(norm);
-        if !(norm_f64 > 0.0) || !norm_f64.is_finite() {
-            return Err(SiError::runtime(
-                "a propagated fluctuation column collapsed",
-            ));
-        }
-        let ln_norm = norm.ln();
-        if !precise(ln_norm).is_finite() {
-            return Err(SiError::NonFinite {
-                quantity: std::borrow::Cow::Borrowed("frame log determinant"),
-            });
-        }
-        log_det = log_det + ln_norm;
-        for a in 0..top[j].len() {
-            top[j][a] = top[j][a] / norm;
-            bottom[j][a] = bottom[j][a] / norm;
-        }
-    }
-    if !precise(log_det).is_finite() {
-        return Err(SiError::NonFinite {
-            quantity: std::borrow::Cow::Borrowed("frame log determinant"),
-        });
-    }
-    Ok(log_det)
-}
-
 struct PreciseBlock {
     prev: Vec<Vec<TwoFloat>>,
     cur: Vec<Vec<TwoFloat>>,
@@ -433,7 +379,7 @@ where
             let mut high = vec![0.0; d];
             let mut low = vec![0.0; d];
             for a in 0..d {
-                let projected = y[a] / TwoFloat::from(self.masses[a].sqrt());
+                let projected = quotient(y[a], TwoFloat::from(self.masses[a].sqrt()));
                 high[a] = precise(projected);
                 low[a] = precise(projected - TwoFloat::from(high[a]));
             }
@@ -449,7 +395,10 @@ where
                 .zip(hv_high.iter().zip(&hv_low))
                 .zip(self.masses)
             {
-                *dst = (TwoFloat::from(hh) + TwoFloat::from(hl)) / TwoFloat::from(m.sqrt());
+                *dst = quotient(
+                    TwoFloat::from(hh) + TwoFloat::from(hl),
+                    TwoFloat::from(m.sqrt()),
+                );
             }
             out.push(w);
         }
@@ -508,7 +457,7 @@ where
                 }
             }
         }
-        let mut log_det = orthonormalise_precise(&mut block.prev, &mut block.cur)?;
+        let mut det = orthonormalise(&mut block.prev, &mut block.cur, |_| Ok(()))?;
         let mut sturm_crossings = 0usize;
         if track_sturm && !dirichlet {
             sturm_crossings += count_frame_crossings(&block.prev, &block.cur, cols)?;
@@ -552,7 +501,7 @@ where
             if n < steps {
                 block.prev = std::mem::take(&mut block.cur);
                 block.cur = std::mem::take(&mut next);
-                log_det = log_det + orthonormalise_precise(&mut block.prev, &mut block.cur)?;
+                det *= orthonormalise(&mut block.prev, &mut block.cur, |_| Ok(()))?;
             }
         }
         let mut y = block.cur;
@@ -568,12 +517,12 @@ where
                 next_col
                     .iter()
                     .zip(prev_col)
-                    .map(|(&ni, &pi)| (ni - pi) / two_h)
+                    .map(|(&ni, &pi)| quotient(ni - pi, two_h))
                     .collect()
             })
             .collect();
-        log_det = log_det + orthonormalise_precise(&mut y, &mut p)?;
-        Ok((y, p, log_det, sturm_crossings))
+        det *= orthonormalise(&mut y, &mut p, |_| Ok(()))?;
+        Ok((y, p, det.ln(), sturm_crossings))
     }
 }
 
@@ -658,90 +607,19 @@ fn count_frame_crossings(
     Ok(neg)
 }
 
+/// [`extrapolate`], refused where a value of the table is not finite.
 fn neville_step(
     table: &mut Vec<TwoFloat>,
     h2: &[TwoFloat],
     value: TwoFloat,
 ) -> Result<Option<TwoFloat>, SiError> {
-    if !precise(value).is_finite() {
+    let previous = extrapolate(table, h2, value);
+    if !table.iter().all(|value| precise(*value).is_finite()) {
         return Err(SiError::NonFinite {
-            quantity: std::borrow::Cow::Borrowed("neville sample"),
+            quantity: std::borrow::Cow::Borrowed("neville extrapolant"),
         });
     }
-    let previous = table.first().copied();
-    table.push(value);
-    let top = table.len() - 1;
-    for i in (0..top).rev() {
-        let denom = h2[i] - h2[top];
-        let denom_f = precise(denom);
-        if denom_f == 0.0 || !denom_f.is_finite() {
-            return Err(SiError::runtime("neville nodes are not separated"));
-        }
-        table[i] = table[i + 1] + (table[i + 1] - table[i]) * h2[top] / denom;
-        if !precise(table[i]).is_finite() {
-            return Err(SiError::NonFinite {
-                quantity: std::borrow::Cow::Borrowed("neville extrapolant"),
-            });
-        }
-    }
     Ok(previous)
-}
-
-fn complement_precise(q: &[Vec<TwoFloat>], dim: usize) -> Result<Vec<TwoFloat>, SiError> {
-    let kept = dim
-        .checked_sub(q.len())
-        .ok_or_else(|| SiError::value("more zero modes than propagated directions"))?;
-    let mut basis = q.to_vec();
-    let mut columns = Vec::with_capacity(kept);
-    while columns.len() < kept {
-        let mut best: Option<(f64, TwoFloat, Vec<TwoFloat>)> = None;
-        for axis in 0..dim {
-            let mut candidate = vec![TwoFloat::from(0.0); dim];
-            candidate[axis] = TwoFloat::from(1.0);
-            for _pass in 0..2 {
-                for vector in &basis {
-                    let projection = vector
-                        .iter()
-                        .zip(&candidate)
-                        .fold(TwoFloat::from(0.0), |sum, (a, b)| sum + *a * *b);
-                    for i in 0..dim {
-                        candidate[i] = candidate[i] - projection * vector[i];
-                    }
-                }
-            }
-            let norm2 = candidate
-                .iter()
-                .fold(TwoFloat::from(0.0), |sum, value| sum + *value * *value);
-            let norm2_f64 = precise(norm2);
-            let improves = match &best {
-                Some((old, _, _)) => norm2_f64 > *old,
-                None => true,
-            };
-            if improves {
-                best = Some((norm2_f64, norm2, candidate));
-            }
-        }
-        let (norm2_f64, norm2, mut column) =
-            best.ok_or_else(|| SiError::runtime("the complement has no coordinate candidate"))?;
-        if !(norm2_f64 > 0.0) || !norm2_f64.is_finite() {
-            return Err(SiError::runtime(
-                "the complement lost its independent direction",
-            ));
-        }
-        let norm = norm2.sqrt();
-        for value in &mut column {
-            *value = *value / norm;
-        }
-        basis.push(column.clone());
-        columns.push(column);
-    }
-    let mut out = vec![TwoFloat::from(0.0); dim * kept];
-    for (j, column) in columns.iter().enumerate() {
-        for i in 0..dim {
-            out[i * kept + j] = column[i];
-        }
-    }
-    Ok(out)
 }
 
 fn tf(x: f64) -> TwoFloat {
@@ -785,7 +663,7 @@ fn unit_acceleration<P: Pes>(
                 quantity: std::borrow::Cow::Borrowed("turning-point gradient"),
             });
         }
-        let val = tf(grad[i]) / tf(masses[i].sqrt());
+        let val = quotient(tf(grad[i]), tf(masses[i].sqrt()));
         let mag = precise(val.abs());
         if !mag.is_finite() {
             return Err(SiError::NonFinite {
@@ -809,63 +687,18 @@ fn unit_acceleration<P: Pes>(
         ));
     }
     for val in &mut a {
-        *val /= norm;
+        *val = quotient(*val, norm);
     }
     Ok((a, norm_f))
 }
 
 /// Signed `(ln|det A|, sign(det A), cond(A))` in `TwoFloat` via partial-pivoted elimination.
 fn lu_logabs_signed_precise(a: &[TwoFloat], n: usize) -> Result<(TwoFloat, i8, f64), SiError> {
-    if n == 0 {
-        return Ok((tf(0.0), 1, 1.0));
-    }
-    if n == 1 {
-        let mag = a[0].abs();
-        let mag_f = precise(mag);
-        if mag_f <= 0.0 || !mag_f.is_finite() {
-            return Err(SiError::runtime(
-                "the transverse Wronskian vanished (conjugate/bifurcation point)",
-            ));
-        }
-        let sgn = if precise(a[0]) >= 0.0 { 1 } else { -1 };
-        return Ok((mag.ln(), sgn, 1.0));
-    }
-    let mut m = a.to_vec();
-    let mut sgn: i8 = 1;
-    let mut logabs = tf(0.0);
-    for col in 0..n {
-        let mut piv = col;
-        let mut best = precise(m[col * n + col].abs());
-        for row in (col + 1)..n {
-            let v = precise(m[row * n + col].abs());
-            if v > best {
-                best = v;
-                piv = row;
-            }
-        }
-        if best <= 0.0 || !best.is_finite() {
-            return Err(SiError::runtime(
-                "the transverse Wronskian is singular (bifurcation point)",
-            ));
-        }
-        if piv != col {
-            for c in 0..n {
-                m.swap(col * n + c, piv * n + c);
-            }
-            sgn = -sgn;
-        }
-        let diag = m[col * n + col];
-        if precise(diag) < 0.0 {
-            sgn = -sgn;
-        }
-        logabs += diag.abs().ln();
-        for row in (col + 1)..n {
-            let factor = m[row * n + col] / diag;
-            for c in col..n {
-                let v = m[col * n + c];
-                m[row * n + c] -= factor * v;
-            }
-        }
+    let det = determinant(a.to_vec(), n).ok_or_else(|| {
+        SiError::runtime("the transverse Wronskian is singular (conjugate or bifurcation point)")
+    })?;
+    if n < 2 {
+        return Ok((det.ln(), det.sign(), 1.0));
     }
     let a_f64: Vec<f64> = a.iter().copied().map(precise).collect();
     let (_, sv) = linalg::svd_thin(&a_f64, n, n)?;
@@ -887,7 +720,7 @@ fn lu_logabs_signed_precise(a: &[TwoFloat], n: usize) -> Result<(TwoFloat, i8, f
             quantity: std::borrow::Cow::Borrowed("wronskian condition"),
         });
     }
-    Ok((logabs, sgn, cond))
+    Ok((det.ln(), det.sign(), cond))
 }
 
 fn basis_columns(basis: &[TwoFloat], d: usize, cols: usize, sign: f64) -> Vec<Vec<TwoFloat>> {
@@ -938,7 +771,7 @@ where
         ));
     }
     for c in &mut v {
-        *c /= norm;
+        *c = quotient(*c, norm);
     }
     Ok(v)
 }
@@ -1137,7 +970,7 @@ where
     }
     let (ln_omega, sgn, cond) = lu_logabs_signed_precise(&omega, cols)?;
     let t_star = unit_velocity_at(prop.orbit_at, prop.masses, tau_star, 0.25 * h)?;
-    let e_star = complement_precise(&[t_star], d)?;
+    let e_star = complement(&[t_star], d)?;
     let iface_neg = schur_interface_negative_modes(&e_star, d, cols, &yf, &pf, &yb, &pb)?;
     Ok((
         ln_f + ln_b + ln_omega,
@@ -1834,8 +1667,8 @@ where
     pes.set_phase(Phase::Orbit);
     let (u0, _) = unit_acceleration(pes, problem.x_zero, problem.masses)?;
     let (u1, _) = unit_acceleration(pes, problem.x_half, problem.masses)?;
-    let e0 = complement_precise(&[u0], d)?;
-    let e1 = complement_precise(&[u1], d)?;
+    let e0 = complement(&[u0], d)?;
+    let e1 = complement(&[u1], d)?;
     pes.set_phase(Phase::Hill);
 
     let half = 0.5 * problem.beta;

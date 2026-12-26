@@ -74,14 +74,77 @@ pub(crate) fn rigid_motions_are_free<P: Pes>(
     Ok(misfit.sqrt() <= RIGID_MISFIT * stiffest * length.sqrt())
 }
 
+/// Hessians by the geometry that they were measured at.
+#[derive(Default)]
+struct Known {
+    places: Vec<Vec<f64>>,
+    hessians: Vec<Vec<f64>>,
+    last: usize,
+}
+
+impl Known {
+    fn find(&self, x: &[f64]) -> Option<usize> {
+        let apart = rounding_of(x);
+        // Products come column by column, and the next time follows the last.
+        [self.last, self.last + 1]
+            .into_iter()
+            .chain(0..self.places.len())
+            .find(|index| {
+                (self.places.get(*index)).is_some_and(|place| same_place(place, x, apart))
+            })
+    }
+
+    fn push(&mut self, place: Vec<f64>, hessian: Vec<f64>) {
+        self.places.push(place);
+        self.hessians.push(hessian);
+    }
+
+    /// `H v` with the Hessian of `index`.
+    fn times(&mut self, index: usize, v: &[f64]) -> Vec<f64> {
+        self.last = index;
+        let rows = self.hessians[index].chunks_exact(v.len());
+        rows.map(|row| dot2(row, v)).collect()
+    }
+}
+
+/// A surface whose products are its independent ones.
+struct Independent<'p, P>(&'p mut P);
+
+impl<P: Pes> Pes for Independent<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.0.evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        self.0.try_evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.0
+            .independent_product(x, v)?
+            .ok_or_else(|| SiError::runtime("the surface returned no independent Hessian product"))
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+}
+
 pub(crate) struct NodeHessians<'p, P> {
     surface: &'p mut P,
     molecule: bool,
     active: bool,
     generation: u64,
-    places: Vec<Vec<f64>>,
-    hessians: Vec<Vec<f64>>,
-    last: usize,
+    known: Known,
+    /// Hessians from [`Pes::independent_product`]. A determinant that is made
+    /// from them differs from the first one as two runs with other noise do.
+    independent: Known,
     /// Gradients that the measurements took.
     pub(crate) gradients: u64,
     /// Products that the surface answered.
@@ -96,9 +159,8 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
             surface,
             molecule,
             active,
-            places: Vec::new(),
-            hessians: Vec::new(),
-            last: 0,
+            known: Known::default(),
+            independent: Known::default(),
             gradients: 0,
             products: 0,
         }
@@ -124,45 +186,20 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
             return;
         }
         for (place, weighted) in path.chunks_exact(d).zip(&measured.hessians) {
-            self.places.push(place.to_vec());
-            self.hessians.push(
-                weighted
-                    .iter()
-                    .enumerate()
-                    .map(|(ab, value)| value * (masses[ab / d] * masses[ab % d]).sqrt())
-                    .collect(),
-            );
+            let hessian = weighted
+                .iter()
+                .enumerate()
+                .map(|(ab, value)| value * (masses[ab / d] * masses[ab % d]).sqrt())
+                .collect();
+            self.known.push(place.to_vec(), hessian);
         }
-    }
-
-    fn find(&self, x: &[f64]) -> Option<usize> {
-        let apart = rounding_of(x);
-        // Products come column by column, and the next time follows the last.
-        [self.last, self.last + 1]
-            .into_iter()
-            .chain(0..self.places.len())
-            .find(|index| {
-                (self.places.get(*index)).is_some_and(|place| same_place(place, x, apart))
-            })
-    }
-
-    fn at(&mut self, x: &[f64]) -> Result<&[f64], SiError> {
-        self.forget_an_older_surface();
-        self.last = match self.find(x) {
-            Some(known) => known,
-            None => {
-                self.measure(vec![x.to_vec()])?;
-                self.places.len() - 1
-            }
-        };
-        Ok(&self.hessians[self.last])
     }
 
     fn forget_an_older_surface(&mut self) {
         let generation = self.surface.generation();
         if generation != self.generation {
-            self.places.clear();
-            self.hessians.clear();
+            self.known = Known::default();
+            self.independent = Known::default();
             self.generation = generation;
         }
     }
@@ -176,8 +213,8 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
             let Some(hessian) = whole_hessian(&mut *self.surface, x)? else {
                 break;
             };
-            self.places.extend(left.next());
-            self.hessians.push(hessian);
+            self.known.places.extend(left.next());
+            self.known.hessians.push(hessian);
         }
         let left: Vec<Vec<f64>> = left.collect();
         let Some(d) = left.first().map(Vec::len) else {
@@ -186,8 +223,8 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
         if !self.molecule {
             for x in left {
                 self.products += d as u64;
-                self.hessians.push(dense_hessian(&mut *self.surface, &x)?);
-                self.places.push(x);
+                let hessian = dense_hessian(&mut *self.surface, &x)?;
+                self.known.push(x, hessian);
             }
             return Ok(());
         }
@@ -199,15 +236,25 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
             .filter(|gradients| gradients.len() == left.len() * d)
             .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
         for (x, gradient) in left.into_iter().zip(gradients.chunks_exact(d)) {
-            self.hessians.push(invariant_hessian(
-                &mut *self.surface,
-                &x,
-                gradient,
-                &mut self.products,
-            )?);
-            self.places.push(x);
+            let hessian = invariant_hessian(&mut *self.surface, &x, gradient, &mut self.products)?;
+            self.known.push(x, hessian);
         }
         Ok(())
+    }
+
+    /// The Hessian at `x` from independent products.
+    fn measure_again(&mut self, x: &[f64]) -> Result<Vec<f64>, SiError> {
+        let mut surface = Independent(&mut *self.surface);
+        if !self.molecule {
+            self.products += x.len() as u64;
+            return dense_hessian(&mut surface, x);
+        }
+        self.gradients += 1;
+        let gradient = surface
+            .try_evaluate(x, 1, x.len(), 1)?
+            .gradient
+            .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
+        invariant_hessian(&mut surface, x, &gradient, &mut self.products)
     }
 }
 
@@ -234,11 +281,42 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
         if v.len() != x.len() {
             return Err(SiError::value("directional product length"));
         }
-        let hessian = self.at(x)?;
-        Ok(hessian
-            .chunks_exact(v.len())
-            .map(|row| dot2(row, v))
-            .collect())
+        self.forget_an_older_surface();
+        let index = match self.known.find(x) {
+            Some(index) => index,
+            None => {
+                self.measure(vec![x.to_vec()])?;
+                self.known.places.len() - 1
+            }
+        };
+        Ok(self.known.times(index, v))
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        if !self.active {
+            self.products += 1;
+            return self.surface.independent_product(x, v);
+        }
+        if v.len() != x.len() {
+            return Err(SiError::value("directional product length"));
+        }
+        self.forget_an_older_surface();
+        let index = match self.independent.find(x) {
+            Some(index) => index,
+            None => {
+                if self.independent.places.is_empty() {
+                    // Most surfaces have no second way, and saying so costs them nothing.
+                    if self.surface.independent_product(x, v)?.is_none() {
+                        return Ok(None);
+                    }
+                    self.products += 1;
+                }
+                let hessian = self.measure_again(x)?;
+                self.independent.push(x.to_vec(), hessian);
+                self.independent.places.len() - 1
+            }
+        };
+        Ok(Some(self.independent.times(index, v)))
     }
 
     fn expect_hessians(
@@ -254,7 +332,7 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
             let x = x?;
             let apart = rounding_of(&x);
             let met = unknown.iter().any(|y| same_place(y, &x, apart));
-            if !met && self.find(&x).is_none() {
+            if !met && self.known.find(&x).is_none() {
                 unknown.push(x);
             }
         }
@@ -422,6 +500,56 @@ mod tests {
         nodes.product(&elsewhere, &v).expect("product");
         assert_eq!((nodes.products, nodes.gradients), (6, 2));
         assert_eq!((tally.products, tally.gradients), (6, 2));
+    }
+
+    /// The noise of a determinant is what the second set of products changes, so
+    /// the second set is stored like the first one and never mixed with it.
+    #[test]
+    fn independent_products_come_from_hessians_of_their_own() {
+        struct Twice(Springs, bool);
+        impl Pes for Twice {
+            fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+                self.0.evaluate(xs, n, d, deriv)
+            }
+            fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+                self.0.product(x, v)
+            }
+            fn independent_product(
+                &mut self,
+                x: &[f64],
+                v: &[f64],
+            ) -> Result<Option<Vec<f64>>, SiError> {
+                let product = self.0.product(x, v)?;
+                let other = product.iter().map(|value| 1.5 * value).collect();
+                Ok(self.1.then_some(other))
+            }
+        }
+        // A stretch of the first bond has no part of a rigid motion at rest.
+        let rest = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.2, 0.0, 0.0];
+        let v = [0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0];
+        let springs = || Springs {
+            generation: 0,
+            stiffness: 0.3,
+        };
+        for molecule in [true, false] {
+            let mut surface = Twice(springs(), true);
+            let mut nodes = NodeHessians::new(&mut surface, molecule, true);
+            let first = nodes.product(&rest, &v).expect("product");
+            let once = (nodes.products, nodes.gradients);
+            for _ in 0..2 {
+                let other = nodes.independent_product(&rest, &v).expect("product");
+                assert_ne!(other.expect("a second way"), first);
+                // One product more asks whether the surface has a second way.
+                let twice = (2 * once.0 + 1, 2 * once.1);
+                assert_eq!((nodes.products, nodes.gradients), twice);
+                assert_eq!(nodes.product(&rest, &v).expect("product"), first);
+            }
+        }
+        let mut surface = Twice(springs(), false);
+        let mut nodes = NodeHessians::new(&mut surface, true, true);
+        let other = nodes.independent_product(&rest, &v).expect("no error");
+        assert_eq!(other, None);
+        assert_eq!((nodes.products, nodes.gradients), (0, 0));
     }
 
     #[test]

@@ -249,6 +249,27 @@ impl<'a> Reduced<'a> {
         })
     }
 
+    /// Frequency of the wells when both are closed, the larger one of the two.
+    ///
+    /// A well is closed when its potential is above the crossing at the distance between the
+    /// wells behind its minimum. The motion in an open one does not come back.
+    pub(super) fn closed_frequency(&self) -> Option<f64> {
+        let [reactant, product] = self.wells;
+        let value = |x: f64, state: usize| self.states(x)[state][0];
+        let top = value(0.0, 0);
+        if value(reactant - self.span, 0) <= top || value(product + self.span, 1) <= top {
+            return None;
+        }
+        let stiffness = self.states(reactant)[0][2].max(self.states(product)[1][2]);
+        (stiffness > 0.0).then(|| stiffness.sqrt())
+    }
+
+    /// Energy of the reactant minimum above the product minimum.
+    pub(super) fn bias(&self) -> f64 {
+        let [reactant, product] = self.wells;
+        self.states(reactant)[0][0] - self.states(product)[1][0]
+    }
+
     /// Smallest value of the product potential within twice the distance between the guesses
     /// for the wells, in steps of a twentieth. A repulsive potential has no minimum.
     pub(super) fn lowest_product(&self) -> f64 {

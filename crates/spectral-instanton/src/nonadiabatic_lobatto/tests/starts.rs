@@ -4,7 +4,7 @@ use super::*;
 
 /// `modes` equal shares of the energy `lambda` between the wells, with frequencies from
 /// `0.07` to `15` in units of a middle one, as in a discretized Debye bath.
-fn bath(modes: usize, lambda: f64, bias: f64, beta: f64) -> Wells {
+pub(super) fn bath(modes: usize, lambda: f64, bias: f64, beta: f64) -> Wells {
     let omega: Vec<f64> = (0..modes)
         .map(|j| ((j as f64 + 0.5) * PI / (2 * modes) as f64).tan())
         .collect();
@@ -23,7 +23,7 @@ fn bath(modes: usize, lambda: f64, bias: f64, beta: f64) -> Wells {
 }
 
 /// The lowest crossing point, and its time with the free energies of classical theory.
-fn classical_seed(wells: &Wells, lambda: f64) -> LobattoGoldenSeed {
+pub(super) fn classical_seed(wells: &Wells, lambda: f64) -> LobattoGoldenSeed {
     let split = 0.5 - 0.5 * wells.epsilon / lambda;
     LobattoGoldenSeed {
         hop: wells.centre[1]
@@ -294,9 +294,9 @@ impl DiscreteAction for Broken {
         }
     }
 
-    fn hessian(&mut self, z: &[f64], (): &()) -> Result<Array2<f64>, SiError> {
+    fn hessian(&mut self, z: &[f64], (): &()) -> Result<PathHessian, SiError> {
         let stiffness = if (self.fails)(z[1]) { 0.0 } else { 1.0 };
-        Ok(Array2::from_diag(&arr1(&[stiffness, -1.0])))
+        Ok(Array2::from_diag(&arr1(&[stiffness, -1.0])).into())
     }
 
     fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {

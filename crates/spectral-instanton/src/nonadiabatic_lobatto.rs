@@ -48,6 +48,7 @@ mod mesh;
 mod newton;
 mod partition;
 mod path_curvature;
+mod path_hessian;
 mod refine;
 mod ring;
 mod start;

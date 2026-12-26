@@ -17,15 +17,18 @@
 //! nearly opposite operators on the two panels. The rounding error of `S_+` and `S_-` is
 //! therefore the one that the sweeps carry along, and not that of their own size.
 
-use ndarray::Array2;
+use std::collections::BTreeMap;
+
+use ndarray::{Array1, Array2};
 use rgsafemath_core::{exact_sum_f64, gamma, log_sinh_positive};
 
 use super::dense::{mass_weighted, row_major, symmetrize};
 use super::mesh::{OrbitSamples, PanelMesh, Shares, SurfaceCalls, TimeCurvature};
 use super::partition::RigidSplit;
 use super::path_curvature::{nodal_hessians, Curvature};
+use super::path_hessian::{all_diagonal, bytes, only_diagonal, LARGEST_ARRAY, LARGEST_PANEL};
 use super::LobattoGoldenOptions;
-use crate::dtn_chain::{condense, resolve, row_sum, shifted, sweep, Element, Ends, LobattoRef};
+use crate::dtn_chain::{condense, resolve, row_sum, shifted, ChainEnd, Element, Ends, LobattoRef};
 use crate::error::{DtnRefusal, DtnStage, GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
@@ -55,7 +58,8 @@ pub struct DtnTwoPanelResult {
     pub log_det_g_rigid_hop: f64,
     /// Number `r` of rigid motions.
     pub rigid_modes: usize,
-    /// Elements of each panel after the split for the stiffest mode.
+    /// Elements of each panel after the split for the stiffest mode. Many uncoupled
+    /// coordinates are swept one by one, and a softer one has fewer elements there.
     pub elements: [usize; 2],
     /// Degree of these elements.
     pub degree: usize,
@@ -88,30 +92,77 @@ struct Panel {
     odd: usize,
 }
 
-/// Sweeps the elements of one panel, given from the hop to the turning point.
+/// Sweep of one panel from its turning point, element by element.
 ///
 /// The operator of a panel is odd in its duration. The elements therefore have
-/// positive lengths for either sign of `duration`: the kinetic term is positive,
+/// positive lengths for either sign of the duration: the kinetic term is positive,
 /// a negative pivot is an unstable fluctuation, and only the boundary operators
 /// of a panel of negative duration are negated.
+#[derive(Default)]
+struct PanelSweep {
+    end: Option<ChainEnd>,
+    bubbles: usize,
+}
+
+impl PanelSweep {
+    /// Adds the next element towards the hop.
+    fn push(&mut self, element: &Element) -> Result<(), SiError> {
+        self.bubbles += element.bubble_negative;
+        self.end = Some(ChainEnd::after(self.end.take(), &element.link(false))?);
+        Ok(())
+    }
+
+    fn finish(self, duration: f64) -> Result<Panel, SiError> {
+        let end = self
+            .end
+            .ok_or_else(|| SiError::value("a panel needs at least one element"))?;
+        let log_det_neg_delta = end.log_abs_det_delta();
+        let state = end.state;
+        Ok(Panel {
+            dirichlet: &state.lambda * duration.signum(),
+            neumann: (&state.lambda + &state.delta.value()) * duration.signum(),
+            majorant: state.majorant,
+            log_det_neg_delta,
+            even: self.bubbles + state.negative.neumann,
+            odd: self.bubbles + state.negative.dirichlet,
+        })
+    }
+}
+
+/// Sweeps the elements of one panel, given from the hop to the turning point.
 fn sweep_panel(elements: &[Element], duration: f64) -> Result<Panel, SiError> {
-    let links: Vec<_> = elements
-        .iter()
-        .rev()
-        .map(|element| element.link(false))
-        .collect();
-    let chain = sweep(&links)?;
-    let last = links.len() - 1;
-    let state = &chain.states[last];
-    let bubbles: usize = elements.iter().map(|element| element.bubble_negative).sum();
-    Ok(Panel {
-        dirichlet: &state.lambda * duration.signum(),
-        neumann: (&state.lambda + &state.delta.value()) * duration.signum(),
-        majorant: state.majorant.clone(),
-        log_det_neg_delta: chain.log_abs_det_delta(last),
-        even: bubbles + state.negative.neumann,
-        odd: bubbles + state.negative.dirichlet,
-    })
+    let mut sweep = PanelSweep::default();
+    for element in elements.iter().rev() {
+        sweep.push(element)?;
+    }
+    sweep.finish(duration)
+}
+
+impl Panel {
+    /// The panel of all coordinates from those of each one, when they are not coupled.
+    fn of_coordinates(panels: &[Self]) -> Self {
+        let diagonal = |entry: fn(&Self) -> &Array2<f64>| {
+            let entries: Array1<f64> = panels.iter().map(|panel| entry(panel)[[0, 0]]).collect();
+            Array2::from_diag(&entries)
+        };
+        let logs =
+            |entry: fn(&Self) -> f64| exact_sum_f64(&panels.iter().map(entry).collect::<Vec<_>>());
+        let size: f64 = panels.iter().map(|p| p.log_det_neg_delta.0.abs()).sum();
+        Self {
+            dirichlet: diagonal(|panel| &panel.dirichlet),
+            neumann: diagonal(|panel| &panel.neumann),
+            majorant: Ends {
+                dirichlet: diagonal(|panel| &panel.majorant.dirichlet),
+                neumann: diagonal(|panel| &panel.majorant.neumann),
+            },
+            log_det_neg_delta: (
+                logs(|panel| panel.log_det_neg_delta.0),
+                logs(|panel| panel.log_det_neg_delta.1) + linalg::EPS * size,
+            ),
+            even: panels.iter().map(|panel| panel.even).sum(),
+            odd: panels.iter().map(|panel| panel.odd).sum(),
+        }
+    }
 }
 
 /// Sum of the boundary operators of both panels for one condition at the turning points.
@@ -217,6 +268,9 @@ pub(super) struct SweepMesh {
     pub shares: [Shares; 2],
     /// Equal parts of each of them.
     pub parts: [Vec<usize>; 2],
+    /// The parts that each coordinate needs of its own, when the coordinates are not
+    /// coupled and can be swept one by one.
+    pub by_coordinate: Option<Vec<[Vec<usize>; 2]>>,
     pub degree: usize,
     /// Quadrature nodes of an element beyond `degree + 1`.
     pub extra_nodes: usize,
@@ -236,29 +290,208 @@ impl SweepMesh {
         options: &LobattoGoldenOptions,
     ) -> Result<Self, SiError> {
         let degree = options.dtn_degree.unwrap_or(path_degree.max(8));
-        let largest_phase = options.dtn_max_phase.min(resolved_phase(degree));
-        let mut parts = [Vec::new(), Vec::new()];
-        for alpha in 0..2 {
-            let stiffest = stiffest_frequency(&hessians[alpha], masses)?;
-            parts[alpha] = shares[alpha]
-                .iter()
-                .map(|share| {
-                    let phase = durations[alpha].abs() * share * stiffest;
-                    (phase / largest_phase).ceil().max(1.0) as usize
-                })
-                .collect();
-        }
-        Ok(Self {
+        let mut mesh = Self {
             shares: shares.clone(),
-            parts,
+            parts: [Vec::new(), Vec::new()],
+            by_coordinate: None,
             degree,
             extra_nodes: options.extra_quad_nodes.max(3),
-        })
+        };
+        for alpha in 0..2 {
+            let stiffest = stiffest_frequency(&hessians[alpha], masses)?;
+            mesh.parts[alpha] = mesh.resolved_parts(alpha, durations[alpha], stiffest, options);
+        }
+        let elements = mesh
+            .parts
+            .iter()
+            .map(|parts| parts.iter().sum::<usize>())
+            .max();
+        let nodes = elements.unwrap_or(0) * (degree + 1 + mesh.extra_nodes);
+        let d = masses.len();
+        if nodes as f64 * bytes(d) > LARGEST_ARRAY && all_diagonal(hessians, d) {
+            mesh.separate(durations, masses, hessians, options);
+        }
+        Ok(mesh)
+    }
+
+    /// The mesh for the determinant of the rate itself. Its coordinates are swept one by one
+    /// only on a panel above [`LARGEST_PANEL`], because the rounding is another one.
+    fn of_the_rate(&self) -> Self {
+        let elements = |alpha: usize| self.parts[alpha].iter().sum::<usize>();
+        let nodes = elements(0).max(elements(1)) * (self.degree + 1 + self.extra_nodes);
+        let mut mesh = self.clone();
+        mesh.by_coordinate = mesh
+            .by_coordinate
+            .filter(|parts| nodes as f64 * bytes(parts.len()) > LARGEST_PANEL);
+        mesh
+    }
+
+    /// Equal parts of the elements of a panel that resolve the `frequency`.
+    fn resolved_parts(
+        &self,
+        alpha: usize,
+        duration: f64,
+        frequency: f64,
+        options: &LobattoGoldenOptions,
+    ) -> Vec<usize> {
+        let largest_phase = options.dtn_max_phase.min(resolved_phase(self.degree));
+        self.shares[alpha]
+            .iter()
+            .map(|share| {
+                let phase = duration.abs() * share * frequency;
+                (phase / largest_phase).ceil().max(1.0) as usize
+            })
+            .collect()
+    }
+
+    /// Sweeps the coordinates one by one, each with the elements for its own stiffest
+    /// frequency. All `hessians` have to be diagonal.
+    pub fn separate(
+        &mut self,
+        durations: [f64; 2],
+        masses: &[f64],
+        hessians: &[Vec<Vec<f64>>; 2],
+        options: &LobattoGoldenOptions,
+    ) {
+        let d = masses.len();
+        let parts = |coordinate: usize| {
+            [0, 1].map(|alpha| {
+                let stiffest = hessians[alpha]
+                    .iter()
+                    .map(|hessian| hessian[coordinate * (d + 1)].abs() / masses[coordinate])
+                    .fold(0.0, f64::max)
+                    .sqrt();
+                self.resolved_parts(alpha, durations[alpha], stiffest, options)
+            })
+        };
+        self.by_coordinate = Some((0..d).map(parts).collect());
     }
 }
 
+/// Bytes of the Hessians that a sweep holds at the same time.
+const LARGEST_BATCH: f64 = 1.6e7;
+
+/// What a sweep needs of a row-major Hessian.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SurfacePart {
+    Whole,
+    /// The diagonal of a Hessian without other entries.
+    Diagonal,
+}
+
 /// Cartesian Hessians of a panel at points `(element, xi)` of the elements of a path.
-type PanelHessians<'a> = dyn FnMut(usize, &[(usize, f64)]) -> Result<Vec<Vec<f64>>, SiError> + 'a;
+type PanelHessians<'a> =
+    dyn FnMut(usize, &[(usize, f64)], SurfacePart) -> Result<Vec<Vec<f64>>, SiError> + 'a;
+
+/// The Hessians at the nodes of an element, its length and its parts for each coordinate.
+type Condensed<'a> = (&'a [Vec<f64>], f64, Vec<Element>);
+
+/// Sweeps the elements of the panel `alpha`, those of the path in equal `parts`. The result
+/// is one panel of all coordinates, or one for each of the `separate` ones.
+///
+/// The Hessians and the elements are made in batches from the turning point to the hop, so
+/// their memory does not grow with the number of elements.
+#[allow(clippy::too_many_arguments)]
+fn sweep_elements(
+    element: &LobattoRef,
+    shares: &Shares,
+    parts: &[usize],
+    alpha: usize,
+    duration: f64,
+    masses: &[f64],
+    separate: Option<&[usize]>,
+    hessians: &mut PanelHessians<'_>,
+) -> Result<Vec<Panel>, SiError> {
+    let (d, order) = (masses.len(), element.nodes.len());
+    let lengths: Vec<f64> = shares
+        .iter()
+        .zip(parts)
+        .flat_map(|(share, &split)| {
+            std::iter::repeat_n(duration.abs() * share / split as f64, split)
+        })
+        .collect();
+    let nodes = split_nodes(parts, &element.nodes);
+    let batch = ((LARGEST_BATCH / bytes(d)) as usize / order).max(1);
+    let part = separate.map_or(SurfacePart::Whole, |_| SurfacePart::Diagonal);
+    let condensed = |block: &[Vec<f64>], length: f64| -> Result<Vec<Element>, SiError> {
+        let Some(coordinates) = separate else {
+            let weighted = block
+                .iter()
+                .map(|hessian| mass_weighted(hessian, masses))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(vec![condense(element, length, d, &weighted)?]);
+        };
+        coordinates
+            .iter()
+            .map(|&a| {
+                let weighted: Vec<_> = block
+                    .iter()
+                    .map(|diagonal| Array2::from_elem((1, 1), diagonal[a] / masses[a]))
+                    .collect();
+                condense(element, length, 1, &weighted)
+            })
+            .collect()
+    };
+    let mut sweeps: Vec<PanelSweep> = Vec::new();
+    sweeps.resize_with(separate.map_or(1, <[usize]>::len), Default::default);
+    let mut last = lengths.len();
+    while last > 0 {
+        let first = last.saturating_sub(batch);
+        let hessians = hessians(alpha, &nodes[first * order..last * order], part)?;
+        let mut before = None::<Condensed<'_>>;
+        let elements = hessians
+            .chunks_exact(order)
+            .zip(&lengths[first..last])
+            .map(|(block, &length)| {
+                let elements = match before.take() {
+                    // A harmonic surface has the same Hessian everywhere.
+                    Some((same, long, elements)) if long == length && same == block => elements,
+                    _ => condensed(block, length)?,
+                };
+                before = Some((block, length, elements.clone()));
+                Ok(elements)
+            })
+            .collect::<Result<Vec<_>, SiError>>()?;
+        for elements in elements.iter().rev() {
+            for (sweep, element) in sweeps.iter_mut().zip(elements) {
+                sweep.push(element)?;
+            }
+        }
+        last = first;
+    }
+    sweeps
+        .into_iter()
+        .map(|sweep| sweep.finish(duration))
+        .collect()
+}
+
+/// [`sweep_elements`] of each coordinate with its own parts. Coordinates with the same ones
+/// share the Hessians.
+fn sweep_coordinates(
+    element: &LobattoRef,
+    shares: &Shares,
+    by_coordinate: &[[Vec<usize>; 2]],
+    alpha: usize,
+    duration: f64,
+    masses: &[f64],
+    hessians: &mut PanelHessians<'_>,
+) -> Result<Panel, SiError> {
+    let mut groups: BTreeMap<&[usize], Vec<usize>> = BTreeMap::new();
+    for (a, parts) in by_coordinate.iter().enumerate() {
+        groups.entry(&parts[alpha]).or_default().push(a);
+    }
+    let mut panels = Vec::with_capacity(masses.len());
+    for (parts, group) in groups {
+        let own = Some(&group[..]);
+        let swept = sweep_elements(
+            element, shares, parts, alpha, duration, masses, own, hessians,
+        )?;
+        panels.extend(group.into_iter().zip(swept));
+    }
+    panels.sort_by_key(|(coordinate, _)| *coordinate);
+    let panels: Vec<_> = panels.into_iter().map(|(_, panel)| panel).collect();
+    Ok(Panel::of_coordinates(&panels))
+}
 
 /// Determinant of the fluctuations about a path at fixed `tau`.
 ///
@@ -282,30 +515,19 @@ pub(super) fn sweep_path(
 ) -> Result<DtnTwoPanelResult, SiError> {
     let d = masses.len();
     let element = LobattoRef::new(mesh.degree, mesh.extra_nodes)?;
-    let mut elements = [0; 2];
+    let elements = [0, 1].map(|alpha| mesh.parts[alpha].iter().sum());
     let mut panels = Vec::with_capacity(2);
-    for alpha in 0..2 {
-        let parts = &mesh.parts[alpha];
-        let lengths: Vec<f64> = mesh.shares[alpha]
-            .iter()
-            .zip(parts)
-            .flat_map(|(share, &split)| {
-                std::iter::repeat_n(durations[alpha].abs() * share / split as f64, split)
-            })
-            .collect();
-        elements[alpha] = lengths.len();
-        let chain = hessians(alpha, &split_nodes(parts, &element.nodes))?
-            .chunks_exact(element.nodes.len())
-            .zip(lengths)
-            .map(|(block, length)| {
-                let weighted = block
-                    .iter()
-                    .map(|hessian| mass_weighted(hessian, masses))
-                    .collect::<Result<Vec<_>, _>>()?;
-                condense(&element, length, d, &weighted)
-            })
-            .collect::<Result<Vec<_>, SiError>>()?;
-        panels.push(sweep_panel(&chain, durations[alpha])?);
+    for (alpha, duration) in durations.into_iter().enumerate() {
+        let (shares, parts) = (&mesh.shares[alpha], &mesh.parts[alpha]);
+        if let Some(own) = &mesh.by_coordinate {
+            panels.push(sweep_coordinates(
+                &element, shares, own, alpha, duration, masses, hessians,
+            )?);
+        } else {
+            panels.extend(sweep_elements(
+                &element, shares, parts, alpha, duration, masses, None, hessians,
+            )?);
+        }
     }
 
     if let Some(coupled) = time.on_hop(masses) {
@@ -384,17 +606,28 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
     let durations = mesh.half_durations(z, pair.period);
     let hop = &z[..mesh.layout.dim];
     sweep_path(
-        sweep,
+        &sweep.of_the_rate(),
         hop,
         durations,
         &masses,
         free,
         time,
-        &mut |alpha, nodes| {
-            if nodes == mesh.nodes(alpha) {
-                return Ok(orbit_hessians[alpha].clone());
+        &mut |alpha, nodes, part| {
+            let own = mesh.nodes(alpha);
+            let known = own.windows(nodes.len()).position(|own| own == nodes);
+            let hessians = match known {
+                Some(first) => orbit_hessians[alpha][first..first + nodes.len()].to_vec(),
+                None => {
+                    nodal_hessians(pair, mesh, z, samples, alpha, nodes, curvature, free, calls)?
+                }
+            };
+            match part {
+                SurfacePart::Whole => Ok(hessians),
+                SurfacePart::Diagonal => hessians
+                    .iter()
+                    .map(|hessian| only_diagonal(hessian, masses.len()))
+                    .collect(),
             }
-            nodal_hessians(pair, mesh, z, samples, alpha, nodes, curvature, free, calls)
         },
     )
 }
@@ -462,6 +695,7 @@ mod tests {
     use std::f64::consts::PI;
 
     use super::*;
+    use crate::dtn_chain::sweep;
     use crate::nonadiabatic_lobatto::mesh::equal_shares;
 
     /// Elements of one coordinate from the hop to the turning point, with the
@@ -534,6 +768,56 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_in_batches_has_the_bits_of_a_stored_one() -> Result<(), SiError> {
+        // One batch has 80 elements of this size. The Hessian is the same in the middle.
+        let (d, count, masses) = (64, 100, vec![1.0; 64]);
+        let hessian = |(element, xi): (usize, f64)| -> Vec<f64> {
+            let away = (element as f64 + 0.5 * xi - 70.0).abs().max(20.0);
+            let entry = |a: usize, b: usize| (away * 0.01).cos() / (1.0 + a.abs_diff(b) as f64);
+            (0..d * d).map(|k| entry(k / d, k % d)).collect()
+        };
+        let element = LobattoRef::new(2, 3)?;
+        let nodes = split_nodes(&vec![1; count], &element.nodes);
+        let length = 3.0 / count as f64;
+        let links = nodes
+            .chunks_exact(element.nodes.len())
+            .map(|nodes| {
+                let weighted: Result<Vec<_>, _> = nodes
+                    .iter()
+                    .map(|&node| mass_weighted(&hessian(node), &masses))
+                    .collect();
+                Ok(condense(&element, length, d, &weighted?)?.link(false))
+            })
+            .rev()
+            .collect::<Result<Vec<_>, SiError>>()?;
+        let chain = sweep(&links)?;
+        let mut batches = Vec::new();
+        let swept = sweep_elements(
+            &element,
+            &vec![1.0 / count as f64; count],
+            &vec![1; count],
+            0,
+            3.0,
+            &masses,
+            None,
+            &mut |_, nodes, _| {
+                batches.push(nodes.len() / element.nodes.len());
+                Ok(nodes.iter().map(|&node| hessian(node)).collect())
+            },
+        )?;
+        assert_eq!((batches.len(), batches.iter().sum()), (2, count));
+        let [panel] = &swept[..] else {
+            panic!("one panel of all coordinates")
+        };
+        let state = &chain.states[count - 1];
+        assert_eq!(panel.dirichlet, state.lambda);
+        assert_eq!(panel.neumann, &state.lambda + &state.delta.value());
+        assert_eq!(panel.majorant.neumann, state.majorant.neumann);
+        assert_eq!(panel.log_det_neg_delta, chain.log_abs_det_delta(count - 1));
+        Ok(())
+    }
+
+    #[test]
     fn the_last_element_of_a_panel_is_at_the_turning_point() -> Result<(), SiError> {
         // `t exp(c t^2)` and `exp(c t^2)` solve the equation for the curvatures
         // `6c + 4c^2 t^2` and `2c + 4c^2 t^2`.
@@ -585,8 +869,9 @@ mod tests {
             8,
             &options,
         )?;
-        let mut hessians =
-            |_: usize, nodes: &[(usize, f64)]| Ok(vec![hessian.clone(); nodes.len()]);
+        let mut hessians = |_: usize, nodes: &[(usize, f64)], _: SurfacePart| {
+            Ok(vec![hessian.clone(); nodes.len()])
+        };
         let got = sweep_path(
             &mesh,
             &[0.0; 2],

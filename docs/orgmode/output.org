@@ -285,7 +285,7 @@ Where the plain rate was refused each of these fields is null.
 ** =refusal= and =plain_refusal=
 | Field    | Meaning                                                                                                                                                      |
 |----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =numerical-refusal=. |
+| =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =insufficient-memory=, =numerical-refusal=. |
 | =reason= | The message of the underlying error.                                                                                                                         |
 
 * Rate constants

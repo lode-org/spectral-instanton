@@ -248,6 +248,7 @@ mod hill_band;
 mod prefactor_cert;
 mod inertia;
 mod linalg;
+mod memory;
 pub use linalg::solve as dense_solve;
 mod log_domain;
 mod two_word;

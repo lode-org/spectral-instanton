@@ -1,0 +1,1 @@
+The `golden-rule` command needs much less memory for a bath of many modes: 55 MB in place of 1.7 GB for 100 modes at 300 K. A run at a fixed energy of 0.01 kcal/mol with 100 modes grew past 6 GB and now stays below 0.2 GB. The rates are the same. A path that needs more memory than the computer has free is refused with the kind `insufficient-memory` and the size.

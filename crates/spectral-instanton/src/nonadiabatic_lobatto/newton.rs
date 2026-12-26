@@ -14,8 +14,9 @@
 use ndarray::{s, Array2, Axis};
 use rgsafemath_core::blue_norm2;
 
-use super::dense::{row_major, symmetrize};
+use super::dense::symmetrize_in_place;
 use super::mesh::split_allowed;
+use super::path_hessian::{PathHessian, SeparateSpectrum};
 use crate::error::{GoldenRefusal, SiError};
 use crate::linalg;
 
@@ -47,7 +48,7 @@ pub(super) trait DiscreteAction {
     fn hbar(&self) -> f64;
     fn sample(&mut self, z: &[f64]) -> Result<Self::Samples, SiError>;
     fn gradient(&self, z: &[f64], samples: &Self::Samples) -> ActionGradient;
-    fn hessian(&mut self, z: &[f64], samples: &Self::Samples) -> Result<Array2<f64>, SiError>;
+    fn hessian(&mut self, z: &[f64], samples: &Self::Samples) -> Result<PathHessian, SiError>;
     /// Orthonormal rigid motions of the path of a free molecule.
     fn rigid_basis(&self, z: &[f64]) -> Result<Option<Array2<f64>>, SiError>;
 }
@@ -143,43 +144,42 @@ impl Units {
     }
 
     /// `P D H D P / hbar` with the projector `P` off the rigid motions.
-    fn hessian(self, hessian: &Array2<f64>, gauge: Option<&Array2<f64>>) -> Array2<f64> {
-        let n = hessian.nrows() - 1;
-        let mut scaled = hessian / self.hbar;
+    fn hessian(self, hessian: PathHessian, gauge: Option<&Array2<f64>>) -> PathHessian {
+        let mut scaled = match hessian {
+            PathHessian::Whole(whole) => whole,
+            PathHessian::Separate(separate) => {
+                return PathHessian::Separate(separate.scaled(self.period, self.hbar));
+            }
+        };
+        let n = scaled.nrows() - 1;
+        scaled /= self.hbar;
         scaled.row_mut(n).map_inplace(|value| *value *= self.period);
         scaled
             .column_mut(n)
             .map_inplace(|value| *value *= self.period);
-        let Some(basis) = gauge else {
-            return symmetrize(&scaled);
-        };
-        let image = scaled.slice(s![.., ..n]).dot(basis);
-        let block = basis.t().dot(&image.slice(s![..n, ..]));
-        let mut half = image;
-        let mut top = half.slice_mut(s![..n, ..]);
-        top -= &(basis.dot(&block) * 0.5);
-        let correction = half.dot(&basis.t());
-        let mut columns = scaled.slice_mut(s![.., ..n]);
-        columns -= &correction;
-        let mut rows = scaled.slice_mut(s![..n, ..]);
-        rows -= &correction.t();
-        symmetrize(&scaled)
+        if let Some(basis) = gauge {
+            let image = scaled.slice(s![.., ..n]).dot(basis);
+            let block = basis.t().dot(&image.slice(s![..n, ..]));
+            let mut half = image;
+            let mut top = half.slice_mut(s![..n, ..]);
+            top -= &(basis.dot(&block) * 0.5);
+            let correction = half.dot(&basis.t());
+            let mut columns = scaled.slice_mut(s![.., ..n]);
+            columns -= &correction;
+            let mut rows = scaled.slice_mut(s![..n, ..]);
+            rows -= &correction.t();
+        }
+        symmetrize_in_place(&mut scaled);
+        PathHessian::Whole(scaled)
     }
 
     /// Rounding error of the scaled gradient at `z`. The rounding of `tau` belongs to it,
     /// because the duration of the product panel is the rest of the period.
-    fn rounding(self, hessian: &Array2<f64>, z: &[f64], state: &ActionGradient) -> f64 {
+    fn rounding(self, hessian: &PathHessian, z: &[f64], state: &ActionGradient) -> f64 {
         let n = z.len() - 1;
-        let magnitude = |row: usize| -> f64 {
-            hessian
-                .row(row)
-                .iter()
-                .zip(z)
-                .map(|(h, value)| (h * value).abs())
-                .sum()
-        };
-        let coordinates = (0..n).map(magnitude).fold(0.0, f64::max);
-        let split = self.period * (state.tau_magnitude + magnitude(n));
+        let magnitudes = hessian.magnitudes(z);
+        let coordinates = magnitudes[..n].iter().copied().fold(0.0, f64::max);
+        let split = self.period * (state.tau_magnitude + magnitudes[n]);
         8.0 * f64::EPSILON * coordinates.max(split) / self.hbar
     }
 }
@@ -211,68 +211,145 @@ struct TrustStep {
     predicted: f64,
 }
 
-/// The minimizer of the linear model of `|g|` inside the trust radius,
-/// `d = -sum_k lambda_k c_k / (lambda_k^2 + mu) v_k`.
-fn trust_step(modes: &[Mode], vectors: &[f64], n: usize, radius: f64) -> TrustStep {
-    let largest = modes
-        .iter()
-        .fold(0.0_f64, |m, mode| m.max(mode.value.abs()));
-    let component =
-        |mode: &Mode, damping: f64| mode.value * mode.gradient / (mode.value.powi(2) + damping);
-    let length = |damping: f64| -> f64 {
-        blue_norm2(
-            &modes
-                .iter()
-                .map(|mode| component(mode, damping))
-                .collect::<Vec<_>>(),
-        )
-    };
-    let regular = modes.iter().all(|mode| mode.value.abs() > 1e-12 * largest);
-    let damping = if regular && length(0.0) <= radius {
-        0.0
-    } else {
-        // |d(mu)| <= |lambda c| / mu brackets the root from above.
-        let slope = blue_norm2(
-            &modes
-                .iter()
-                .map(|mode| mode.value * mode.gradient)
-                .collect::<Vec<_>>(),
-        );
-        let mut high = slope / radius;
-        let mut low = (1e-24 * largest * largest).min(1e-12 * high);
-        while low > f64::MIN_POSITIVE && length(low) < radius {
-            low *= 0.01;
-        }
-        low = low.max(f64::MIN_POSITIVE);
-        for _ in 0..64 {
-            let middle = low.sqrt() * high.sqrt();
-            if !(middle > low && middle < high) {
-                break;
-            }
-            if length(middle) > radius {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        high
-    };
-    let mut values = vec![0.0; n];
-    let mut predicted = 0.0;
-    for mode in modes {
-        let along = component(mode, damping);
-        for (row, value) in values.iter_mut().enumerate() {
-            *value -= along * vectors[row * n + mode.column];
-        }
-        let square = mode.value.powi(2);
-        predicted += 0.5 * mode.gradient.powi(2) * square * (square + 2.0 * damping)
-            / (square + damping).powi(2);
+/// The damping that makes a step of the `length` as long as the trust radius, and zero for a
+/// `regular` matrix with a shorter Newton step. `largest` is its largest eigenvalue, and
+/// `slope` the length of its product with the gradient.
+fn trust_damping(
+    radius: f64,
+    largest: f64,
+    slope: f64,
+    regular: bool,
+    length: impl Fn(f64) -> f64,
+) -> f64 {
+    if regular && length(0.0) <= radius {
+        return 0.0;
     }
-    TrustStep {
-        values,
-        length: length(damping),
-        damping,
-        predicted,
+    // |d(mu)| <= |lambda c| / mu brackets the root from above.
+    let mut high = slope / radius;
+    let mut low = (1e-24 * largest * largest).min(1e-12 * high);
+    while low > f64::MIN_POSITIVE && length(low) < radius {
+        low *= 0.01;
+    }
+    low = low.max(f64::MIN_POSITIVE);
+    for _ in 0..64 {
+        let middle = low.sqrt() * high.sqrt();
+        if !(middle > low && middle < high) {
+            break;
+        }
+        if length(middle) > radius {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    high
+}
+
+/// Eigenvectors of the scaled Hessian, and the scaled gradient along them.
+enum Spectrum {
+    Whole {
+        modes: Vec<Mode>,
+        /// Row-major eigenvectors, one per column.
+        vectors: Vec<f64>,
+        /// Number of variables.
+        n: usize,
+    },
+    Separate(SeparateSpectrum),
+}
+
+impl Spectrum {
+    fn new(
+        hessian: PathHessian,
+        gradient: &[f64],
+        gauge: Option<&Array2<f64>>,
+    ) -> Result<Self, SiError> {
+        match hessian {
+            PathHessian::Whole(whole) => {
+                let (values, vectors) = linalg::eigh_of(whole)?;
+                Ok(Self::Whole {
+                    modes: internal_modes(&values, &vectors, gradient, gauge),
+                    vectors,
+                    n: gradient.len(),
+                })
+            }
+            PathHessian::Separate(separate) => {
+                SeparateSpectrum::new(&separate, gradient).map(Self::Separate)
+            }
+        }
+    }
+
+    /// Length of the product of the Hessian with the gradient.
+    fn slope(&self) -> f64 {
+        match self {
+            Self::Whole { modes, .. } => blue_norm2(
+                &modes
+                    .iter()
+                    .map(|mode| mode.value * mode.gradient)
+                    .collect::<Vec<_>>(),
+            ),
+            Self::Separate(separate) => separate.slope(),
+        }
+    }
+
+    fn largest(&self) -> f64 {
+        match self {
+            Self::Whole { modes, .. } => modes
+                .iter()
+                .fold(0.0_f64, |m, mode| m.max(mode.value.abs())),
+            Self::Separate(separate) => separate.largest(),
+        }
+    }
+
+    /// The minimizer of the linear model of `|g|` inside the trust radius,
+    /// `d = -sum_k lambda_k c_k / (lambda_k^2 + mu) v_k`.
+    fn step(&self, radius: f64) -> TrustStep {
+        let (largest, slope) = (self.largest(), self.slope());
+        match self {
+            Self::Whole { modes, vectors, n } => {
+                let component = |mode: &Mode, damping: f64| {
+                    mode.value * mode.gradient / (mode.value.powi(2) + damping)
+                };
+                let length = |damping: f64| -> f64 {
+                    blue_norm2(
+                        &modes
+                            .iter()
+                            .map(|mode| component(mode, damping))
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                let regular = modes.iter().all(|mode| mode.value.abs() > 1e-12 * largest);
+                let damping = trust_damping(radius, largest, slope, regular, length);
+                let mut values = vec![0.0; *n];
+                let mut predicted = 0.0;
+                for mode in modes {
+                    let along = component(mode, damping);
+                    for (row, value) in values.iter_mut().enumerate() {
+                        *value -= along * vectors[row * n + mode.column];
+                    }
+                    let square = mode.value.powi(2);
+                    predicted += 0.5 * mode.gradient.powi(2) * square * (square + 2.0 * damping)
+                        / (square + damping).powi(2);
+                }
+                TrustStep {
+                    values,
+                    length: length(damping),
+                    damping,
+                    predicted,
+                }
+            }
+            Self::Separate(separate) => {
+                let length = |damping: f64| blue_norm2(&separate.response(damping).step);
+                let regular = separate.is_regular();
+                let damping = trust_damping(radius, largest, slope, regular, length);
+                let response = separate.response(damping);
+                TrustStep {
+                    values: separate.in_path_order(&response.step),
+                    length: blue_norm2(&response.step),
+                    damping,
+                    predicted: separate.predicted(&response),
+                }
+            }
+        }
     }
 }
 
@@ -329,19 +406,28 @@ pub(super) fn lowest_fluctuation<A: DiscreteAction>(
         hbar: action.hbar(),
     };
     let gauge = action.rigid_basis(z)?;
-    let matrix = units.hessian(&action.hessian(z, samples)?, gauge.as_ref());
-    let at_fixed_tau = matrix.slice(s![..n, ..n]).to_owned();
-    let (values, vectors) = linalg::eigh(&row_major(&at_fixed_tau), n)?;
-    let lowest = internal_modes(&values, &vectors, &vec![0.0; n], gauge.as_ref())
-        .into_iter()
-        .min_by(|a, b| a.value.total_cmp(&b.value))
-        .ok_or_else(|| SiError::value("the path has no internal coordinate"))?;
-    let mut direction: Vec<f64> = (0..n).map(|row| vectors[row * n + lowest.column]).collect();
+    let matrix = units.hessian(action.hessian(z, samples)?, gauge.as_ref());
+    let (curvature, mut direction) = match matrix {
+        PathHessian::Whole(whole) => {
+            let at_fixed_tau = whole.slice(s![..n, ..n]).to_owned();
+            drop(whole);
+            let (values, vectors) = linalg::eigh_of(at_fixed_tau)?;
+            let lowest = internal_modes(&values, &vectors, &vec![0.0; n], gauge.as_ref())
+                .into_iter()
+                .min_by(|a, b| a.value.total_cmp(&b.value))
+                .ok_or_else(|| SiError::value("the path has no internal coordinate"))?;
+            let along = (0..n).map(|row| vectors[row * n + lowest.column]).collect();
+            (lowest.value, along)
+        }
+        PathHessian::Separate(separate) => {
+            SeparateSpectrum::new(&separate, &vec![0.0; n + 1])?.lowest()
+        }
+    };
     let largest = direction.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     direction.iter_mut().for_each(|value| *value /= largest);
     Ok(Fluctuation {
         direction,
-        curvature: lowest.value / (largest * largest),
+        curvature: curvature / (largest * largest),
     })
 }
 
@@ -408,19 +494,13 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
         if at_rounding {
             continue;
         }
-        let matrix = units.hessian(&hessian, gauge.as_ref());
-        let (values, vectors) = linalg::eigh(&row_major(&matrix), n)?;
-        let modes = internal_modes(&values, &vectors, &scaled.values, gauge.as_ref());
+        let spectrum = Spectrum::new(
+            units.hessian(hessian, gauge.as_ref()),
+            &scaled.values,
+            gauge.as_ref(),
+        )?;
         let merit = blue_norm2(&scaled.values);
-        let slope = blue_norm2(
-            &modes
-                .iter()
-                .map(|mode| mode.value * mode.gradient)
-                .collect::<Vec<_>>(),
-        );
-        let largest = modes
-            .iter()
-            .fold(0.0_f64, |m, mode| m.max(mode.value.abs()));
+        let (slope, largest) = (spectrum.slope(), spectrum.largest());
         let descends = slope > f64::EPSILON * largest * merit;
         if !descends {
             break; // a minimum of |g| that is not a stationary path
@@ -431,7 +511,7 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
             if radius < SMALLEST_RADIUS {
                 break;
             }
-            let step = trust_step(&modes, &vectors, n, radius);
+            let step = spectrum.step(radius);
             let mut change = step.values;
             remove_rigid(gauge.as_ref(), &mut change[..n - 1]);
             let split_change = change[n - 1];

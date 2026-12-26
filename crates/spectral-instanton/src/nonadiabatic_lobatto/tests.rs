@@ -7,6 +7,7 @@ use rgsafemath_core::exact_dot_f64;
 
 use super::mesh::{surface, surface_hessians, weighted_square};
 use super::newton::{ActionGradient, DiscreteAction};
+use super::path_hessian::PathHessian;
 use super::*;
 use crate::error::{Gamma2Refusal, PathCurvatureRefusal};
 use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis};
@@ -14,6 +15,7 @@ use crate::pes::{CallbackPes, DirectionalProduct, PesDeriv};
 
 mod broken;
 mod error_bars;
+mod many_modes;
 mod starts;
 
 /// Energy, gradient and row-major Hessian at one point.
@@ -1115,8 +1117,8 @@ impl DiscreteAction for TooStiff {
         }
     }
 
-    fn hessian(&mut self, _: &[f64], (): &()) -> Result<Array2<f64>, SiError> {
-        Ok(Array2::from_diag(&arr1(&[2.2, -1.0])))
+    fn hessian(&mut self, _: &[f64], (): &()) -> Result<PathHessian, SiError> {
+        Ok(Array2::from_diag(&arr1(&[2.2, -1.0])).into())
     }
 
     fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {

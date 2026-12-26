@@ -457,7 +457,12 @@ pub enum ColdCurvature {
     /// The Jacobian of every Newton solve reads nodal Hessians that are
     /// measured at a few nodes and interpolated along the path. They only
     /// steer Newton: every test reads the true residual, and the orbit is
-    /// converged a hundred times below its target. The index and the
+    /// converged a hundred times below its target. The residual says little
+    /// about how far the jumps of a cold orbit are shifted against each other,
+    /// so one Hessian product of the surface along that shift checks its
+    /// stiffness before an orbit is accepted, unless a reflection of the path
+    /// excludes the shift. An orbit whose shift stays open is refused. The
+    /// product is in the counts of the orbit. The index and the
     /// determinant call the surface as [`Self::Surface`] does. An error while
     /// the orbit is built falls back as on [`Self::Carried`].
     /// [`cold_ln_kappa_with_options`] and
@@ -2373,6 +2378,54 @@ fn project(v: &mut [f64], basis: &[Vec<f64>]) {
     }
 }
 
+/// `P D^{-1} J D^{-1} P v`, with `D` the square roots of the masses and `P` the
+/// projection off the rigid basis and into the class of `mirror`.
+#[allow(clippy::too_many_arguments)]
+fn scaled_product<P: Pes>(
+    pes: &mut P,
+    counter: &mut CallCounter,
+    masses: &[f64],
+    local: &Local,
+    curvature: Option<&NodalCurvature>,
+    mirror: Option<&[bool]>,
+    k_count: usize,
+    v: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = masses.len();
+    let mut q = v.to_vec();
+    project(&mut q, &local.rigid);
+    keep_mirrored(&mut q, mirror);
+    for k in 0..k_count {
+        for a in 0..d {
+            q[k * d + a] /= masses[a].sqrt();
+        }
+    }
+    let mut out = match curvature {
+        None => chirp::jacobian_matvec(
+            &local.eval.path,
+            k_count,
+            masses,
+            &local.grid,
+            &q,
+            pes,
+            counter,
+        )?,
+        Some(curvature) => {
+            chirp::jacobian_matvec_nodal(k_count, masses, &local.grid, &q, |t, v| {
+                Ok(curvature.product(t, v, masses))
+            })?
+        }
+    };
+    for k in 0..k_count {
+        for a in 0..d {
+            out[k * d + a] /= masses[a].sqrt();
+        }
+    }
+    project(&mut out, &local.rigid);
+    keep_mirrored(&mut out, mirror);
+    Ok(out)
+}
+
 /// The part of the coefficients `v` in the class of [`Linear::mirror`].
 ///
 /// Half a period reversed, `τ → β/2 − τ`, is `φ → π − φ` on a chirp centred at
@@ -2514,6 +2567,46 @@ impl Local {
         };
         Ok(whole.as_ref())
     }
+
+    /// The whole Hessians of the surface that an earlier product left here.
+    fn measured(&self) -> Option<&NodalCurvature> {
+        self.whole.get()?.as_ref()
+    }
+}
+
+/// Error of the measured eigenvalue of the shift, relative to it, at which the
+/// product of the surface is taken once more along the improved direction.
+const SHIFT_EIGENVALUE_ERROR: f64 = 0.25;
+
+/// The shift of the jumps of an orbit, split off its Jacobian.
+struct ShiftMode {
+    /// Unit vector along the shift.
+    u: Vec<f64>,
+    /// `K^{-1} Q J u`, with `Q` the projection off `u` and `K` the model's
+    /// Jacobian on that complement.
+    response: Vec<f64>,
+    /// `u·J u − u·J Q K^{-1} Q J u`.
+    eigenvalue: f64,
+    /// Size of the second term.
+    drop: f64,
+}
+
+/// How far a fixed-β search still is from its orbit.
+struct Remaining {
+    /// Size of the last step.
+    step: f64,
+    /// Distance left, measured with the Jacobian that made this step.
+    distance: f64,
+    target: f64,
+}
+
+/// What the interpolated Hessians tell of the shift at a point.
+enum ShiftSeen {
+    /// The point is this far from the orbit, which is inside the target.
+    Settled(f64),
+    /// They resolve the shift, and the orbit is this correction away.
+    Off(Vec<f64>),
+    Unresolved,
 }
 
 struct Machine<'s, 'l, 't, P> {
@@ -3361,6 +3454,306 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         )
     }
 
+    /// The direction in which the jumps of the orbit shift against each other,
+    /// as the interpolated Hessians have it.
+    ///
+    /// It is the softest direction of the Jacobian and the next eigenvalue is
+    /// far away, so one inverse iteration from the velocity of the path gives
+    /// it. `None` when the class of [`Linear::mirror`] has no such direction.
+    fn shift_direction(
+        &mut self,
+        point: &Point,
+        local: &Local,
+        pre: &Precond,
+    ) -> Result<Option<Vec<f64>>, LinearFailure> {
+        let (k_count, d) = (point.k_count, self.d());
+        let mut velocity = chirp::grid_series(&point.coeff, k_count, d, &local.grid, 1)?;
+        for (at, value) in velocity.iter_mut().enumerate() {
+            *value *= local.grid.rate[at / d] * self.system.masses[at % d];
+        }
+        let moment = chirp::potential_projection(&velocity, k_count, d, &local.grid)?;
+        let mut moment = self.scaled(&moment, k_count);
+        project(&mut moment, &local.rigid);
+        let whole = norm(&moment);
+        keep_mirrored(&mut moment, self.linear.mirror.as_deref());
+        if !(norm(&moment) > f64::EPSILON.sqrt() * whole) {
+            return Ok(None);
+        }
+        self.try_solve(local, pre, k_count, &moment, f64::EPSILON.sqrt())
+            .map(Some)
+    }
+
+    /// Splits the shift along `u` off the Jacobian at `local`.
+    ///
+    /// The error of the interpolated Hessians can exceed the eigenvalue of the
+    /// shift, which falls as `e^{−ωβ/2}`. The surface therefore answers the
+    /// product `J u`, and the Hessians solve only the complement of `u`.
+    fn shift_mode(
+        &mut self,
+        local: &mut Local,
+        pre: &Precond,
+        k_count: usize,
+        mut u: Vec<f64>,
+    ) -> Result<ShiftMode, LinearFailure> {
+        let size = norm(&u);
+        u.iter_mut().for_each(|value| *value /= size);
+        let mut coupling = self.surface_product(local, k_count, &u)?;
+        let stiffness = dot(&u, &coupling);
+        project(&mut coupling, std::slice::from_ref(&u));
+        let (response, u) = self.solve_beside(local, pre, k_count, &coupling, u)?;
+        let drop = dot(&coupling, &response);
+        Ok(ShiftMode {
+            eigenvalue: stiffness - drop,
+            drop: drop.abs(),
+            u,
+            response,
+        })
+    }
+
+    /// `rhs` solved on the complement of the unit vector `u`, which is
+    /// returned as well.
+    fn solve_beside(
+        &mut self,
+        local: &mut Local,
+        pre: &Precond,
+        k_count: usize,
+        rhs: &[f64],
+        u: Vec<f64>,
+    ) -> Result<(Vec<f64>, Vec<f64>), LinearFailure> {
+        let mut rhs = rhs.to_vec();
+        project(&mut rhs, std::slice::from_ref(&u));
+        local.rigid.push(u);
+        let found = self.try_solve(local, pre, k_count, &rhs, f64::EPSILON.sqrt());
+        let u = local.rigid.pop().unwrap_or_default();
+        Ok((found?, u))
+    }
+
+    /// Measures the interpolated Hessians on the path of `local`. Those that
+    /// were carried there can be many steps old. `false` keeps them, where a
+    /// measurement does not pay for itself.
+    fn measure_again(&mut self, local: &mut Local) -> Result<bool, SiError> {
+        let carried = local.curvature.clone();
+        self.stale = true;
+        self.refresh(local)?;
+        let measured = local.curvature.is_some();
+        if !measured {
+            local.curvature = carried;
+        }
+        Ok(measured)
+    }
+
+    /// Whether the interpolated Hessians report a shift along `u` well enough,
+    /// and the distance from the orbit that they then tell.
+    ///
+    /// Those at `local` have to be within a factor of two of the surface, which
+    /// is asked for the one product `J u`. Their error can exceed the
+    /// eigenvalue of the shift.
+    ///
+    /// Those at `before` measured the distance of `left`. When they are further
+    /// off, or the last step did not halve the residual, those at `local`
+    /// measure it again. The eigenvalue of the shift also follows the residual
+    /// that is left, so what it changed by in the last step, times the share of
+    /// that step that is left, then has to be within a factor of two as well.
+    fn shift_seen(
+        &mut self,
+        before: &Local,
+        local: &Local,
+        pre: &Precond,
+        u: &[f64],
+        left: &Remaining,
+    ) -> Result<ShiftSeen, LinearFailure> {
+        let k_count = u.len() / self.d();
+        let contracts = inf_norm(&local.rq)? <= HALVING * inf_norm(&before.rq)?;
+        let surface = self.surface_product(local, k_count, u)?;
+        let error = self.missed(local, pre, k_count, u, &surface)?;
+        if !(error <= HALVING) {
+            return Ok(ShiftSeen::Unresolved);
+        }
+        let earlier = before.curvature.as_ref().or(before.measured());
+        let image = self.product(before, earlier, k_count, u)?;
+        let change = self.missed(local, pre, k_count, u, &image)?;
+        if contracts && change <= HALVING && left.distance <= left.target {
+            return Ok(ShiftSeen::Settled(left.distance));
+        }
+        let rhs: Vec<f64> = local.rq.iter().map(|v| -v).collect();
+        let correction = self.try_solve(local, pre, k_count, &rhs, f64::EPSILON.sqrt())?;
+        let distance = self.correction_norm(&correction, 0.0, k_count) / (1.0 - error);
+        let kept = change <= HALVING || change * distance <= HALVING * left.step;
+        Ok(if kept && distance <= left.target {
+            ShiftSeen::Settled(distance)
+        } else {
+            ShiftSeen::Off(correction)
+        })
+    }
+
+    /// `‖u − J^{-1} image‖ / ‖u‖` with the model's Jacobian at `local`.
+    fn missed(
+        &mut self,
+        local: &Local,
+        pre: &Precond,
+        k_count: usize,
+        u: &[f64],
+        image: &[f64],
+    ) -> Result<f64, LinearFailure> {
+        let seen = self.try_solve(local, pre, k_count, image, f64::EPSILON.sqrt())?;
+        let missed: Vec<f64> = u.iter().zip(&seen).map(|(u, v)| u - v).collect();
+        Ok(norm(&missed) / norm(u))
+    }
+
+    /// `v` times the mass-weighted Jacobian of the surface at `local`.
+    ///
+    /// Without Hessians of the surface at hand it takes one product at each
+    /// node, also from a surface that makes whole Hessians: those would cost
+    /// more than the few that the search measures.
+    fn surface_product(
+        &mut self,
+        local: &Local,
+        k_count: usize,
+        v: &[f64],
+    ) -> Result<Vec<f64>, SiError> {
+        let measured = local.curvature.as_ref().filter(|model| !model.is_model());
+        self.product(local, measured.or(local.measured()), k_count, v)
+    }
+
+    fn product(
+        &mut self,
+        local: &Local,
+        curvature: Option<&NodalCurvature>,
+        k_count: usize,
+        v: &[f64],
+    ) -> Result<Vec<f64>, SiError> {
+        scaled_product(
+            &mut *self.pes,
+            &mut self.counter,
+            self.system.masses,
+            local,
+            curvature,
+            self.linear.mirror.as_deref(),
+            k_count,
+            v,
+        )
+    }
+
+    /// Corrects a fixed-β orbit found on interpolated Hessians until its
+    /// distance from the orbit of the surface, the shift of the jumps
+    /// included, is inside `target`.
+    ///
+    /// A correction with the Hessians alone reports a fraction of the shift
+    /// where they make it too stiff. Here the surface gives the eigenvalue of
+    /// the shift, and two points in a row have to agree on it: it moves with
+    /// the residual that is left, and an eigenvalue below that error says
+    /// nothing about the distance. The distance returned is the correction at
+    /// the point returned. `None` refuses the orbit.
+    fn settle_shift(
+        &mut self,
+        before: &Local,
+        mut point: Point,
+        mut local: Local,
+        pre: &Precond,
+        left: Remaining,
+    ) -> Result<Option<(Point, Local, f64)>, LinearFailure> {
+        let target = left.target;
+        let k_count = point.k_count;
+        let Some(mut u) = self.shift_direction(&point, &local, pre)? else {
+            return Ok(Some((point, local, left.distance)));
+        };
+        let mut left = left;
+        let mut last = None;
+        let mut measured = false;
+        let mut step_before = f64::INFINITY;
+        loop {
+            let from = last.as_ref().unwrap_or(before);
+            let correction = match self.shift_seen(from, &local, pre, &u, &left)? {
+                ShiftSeen::Settled(distance) => return Ok(Some((point, local, distance))),
+                ShiftSeen::Off(correction) => correction,
+                ShiftSeen::Unresolved => {
+                    if measured || !self.measure_again(&mut local)? {
+                        break;
+                    }
+                    measured = true;
+                    let Some(direction) = self.shift_direction(&point, &local, pre)? else {
+                        return Ok(None);
+                    };
+                    u = direction;
+                    continue;
+                }
+            };
+            let step = self.correction_norm(&correction, 0.0, k_count);
+            if !(step <= HALVING * step_before) {
+                break;
+            }
+            step_before = step;
+            point = self.moved(&point, &correction);
+            last = Some(std::mem::replace(&mut local, self.local(&point)?));
+            self.newton_steps += 1;
+            let Some(direction) = self.shift_direction(&point, &local, pre)? else {
+                return Ok(None);
+            };
+            u = direction;
+            left = Remaining {
+                step,
+                distance: f64::INFINITY,
+                target,
+            };
+        }
+        let (mut size_before, mut drop_before) = (f64::INFINITY, f64::INFINITY);
+        let (mut eigenvalue_before, mut change_before) = (None, f64::INFINITY);
+        loop {
+            let rhs: Vec<f64> = local.rq.iter().map(|v| -v).collect();
+            let mode = self.shift_mode(&mut local, pre, k_count, u)?;
+            let ShiftMode {
+                response,
+                eigenvalue,
+                drop,
+                ..
+            } = &mode;
+            u = mode.u.iter().zip(response).map(|(u, r)| u - r).collect();
+            // `J u` leaves an error of about `drop ‖response‖` in the
+            // eigenvalue, from the error of the Hessians beside `u`.
+            if !(drop * norm(response) <= SHIFT_EIGENVALUE_ERROR * eigenvalue.abs()) {
+                if !(*drop <= HALVING * drop_before) {
+                    return Ok(None);
+                }
+                drop_before = *drop;
+                continue;
+            }
+            drop_before = f64::INFINITY;
+            let change = eigenvalue_before.map_or(f64::INFINITY, |before: f64| {
+                ((eigenvalue - before) / eigenvalue).abs()
+            });
+            let agreed = change <= HALVING;
+            eigenvalue_before = Some(*eigenvalue);
+            let shift = (dot(&mode.u, &rhs) - dot(response, &rhs)) / eigenvalue;
+            let (mut correction, along) =
+                self.solve_beside(&mut local, pre, k_count, &rhs, mode.u)?;
+            for ((slot, along), back) in correction.iter_mut().zip(&along).zip(&mode.response) {
+                *slot += shift * (along - back);
+            }
+            let size = self.correction_norm(&correction, 0.0, k_count);
+            if size <= target && agreed && inf_norm(&local.rq)? <= target {
+                return Ok(Some((point, local, size)));
+            }
+            // A size from an eigenvalue that is still changing does not compare
+            // with the next one, so until two agree the change has to shrink.
+            let shrinks = if agreed {
+                size <= HALVING * size_before
+            } else {
+                size.is_finite() && change <= HALVING * change_before
+            };
+            if !shrinks {
+                return Ok(None);
+            }
+            if agreed {
+                size_before = size;
+            } else {
+                (size_before, change_before) = (f64::INFINITY, change);
+            }
+            point = self.moved(&point, &correction);
+            local = self.local(&point)?;
+            self.newton_steps += 1;
+        }
+    }
+
     /// `J⁻¹ rhs` in mass-weighted coefficients to relative accuracy `rel`
     /// in the preconditioned norm.
     fn solve(
@@ -3385,45 +3778,23 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         rhs: &[f64],
         rel: f64,
     ) -> Result<Vec<f64>, LinearFailure> {
-        let d = self.d();
         let masses = self.system.masses;
         let recycled = self.solve_guess.take();
         let mirror = self.linear.mirror.as_deref();
         let pes = &mut *self.pes;
         let counter = &mut self.counter;
-        let mut matvec = |v: &[f64]| -> Result<Vec<f64>, SiError> {
-            let mut q = v.to_vec();
-            project(&mut q, &local.rigid);
-            keep_mirrored(&mut q, mirror);
-            for k in 0..k_count {
-                for a in 0..d {
-                    q[k * d + a] /= masses[a].sqrt();
-                }
-            }
-            let mut out = match local.nodal(&mut *pes, masses)? {
-                None => chirp::jacobian_matvec(
-                    &local.eval.path,
-                    k_count,
-                    masses,
-                    &local.grid,
-                    &q,
-                    pes,
-                    counter,
-                )?,
-                Some(curvature) => {
-                    chirp::jacobian_matvec_nodal(k_count, masses, &local.grid, &q, |t, v| {
-                        Ok(curvature.product(t, v, masses))
-                    })?
-                }
-            };
-            for k in 0..k_count {
-                for a in 0..d {
-                    out[k * d + a] /= masses[a].sqrt();
-                }
-            }
-            project(&mut out, &local.rigid);
-            keep_mirrored(&mut out, mirror);
-            Ok(out)
+        let mut matvec = |v: &[f64]| {
+            let curvature = local.nodal(&mut *pes, masses)?;
+            scaled_product(
+                &mut *pes,
+                &mut *counter,
+                masses,
+                local,
+                curvature,
+                mirror,
+                k_count,
+                v,
+            )
         };
         let mut initial = vec![0.0; rhs.len()];
         let mut residual = rhs.to_vec();
@@ -3599,6 +3970,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             let system = self.system;
             let pes = &mut *self.pes;
             let counter = &mut self.counter;
+            let mirror = self.linear.mirror.as_deref();
             let mut product = |y: &[f64]| {
                 let mut top = preconditioned_product(
                     system,
@@ -3609,6 +3981,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     k_count,
                     &y[..n],
                 )?;
+                keep_mirrored(&mut top, mirror);
                 hvps.set(counter.hessian);
                 for i in 0..n {
                     top[i] += column * y[n] * s_lam[i];
@@ -3817,6 +4190,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         self.border_guess = Some(y.clone());
         let mut dq = pre.apply(&y[..n]);
         project(&mut dq, &local.rigid);
+        keep_mirrored(&mut dq, self.linear.mirror.as_deref());
         Ok((dq, column * y[n], rel * scale))
     }
 
@@ -3841,6 +4215,19 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
 
     fn correction_norm(&self, dq: &[f64], dlam: f64, k_count: usize) -> f64 {
         (self.metric_dot(dq, dq, k_count) + dlam * dlam).sqrt()
+    }
+
+    /// On the carried route, a predictor that already meets the residual
+    /// target and whose first surface Newton step is rejected marks a branch
+    /// point where the exact Jacobian is unusable at any step length: a
+    /// shorter step only moves the predictor onto the same point.
+    fn refuse_branch_point(&self, first: bool, residual: f64, target: f64) -> Result<(), SiError> {
+        if self.carry && first && residual <= target {
+            return Err(SiError::runtime(
+                "the carried continuation reached a branch point whose surface Newton step is rejected from a converged predictor",
+            ));
+        }
+        Ok(())
     }
 
     /// Simplified Newton correction `-J(z)^{-1} R(z+δz)` at fixed `λ`.
@@ -4188,6 +4575,35 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let (target, step_length, quadratic) =
             (params.target, params.step_length, params.quadratic);
         let mut radius = *params.radius;
+        // The class that the continuation keeps to is taken up again after this
+        // point, which has to meet its target with the whole residual.
+        let mirror = if fixed && self.interpolation.is_some() {
+            self.linear.mirror.take()
+        } else {
+            None
+        };
+        if mirror.is_some() {
+            let mirrored = self.correct_mirrored(
+                &start,
+                CorrectParams {
+                    constraint: Constraint::Fixed,
+                    target,
+                    radius: &mut radius,
+                    step_length,
+                    quadratic,
+                    carried_diagnostic: None,
+                    resume: false,
+                    strict: params.strict,
+                },
+            );
+            if let Ok(Some(corrected)) = mirrored {
+                *params.radius = radius;
+                self.carry = carry;
+                self.linear.mirror = mirror;
+                return Ok(Outcome::Accepted(corrected));
+            }
+            radius = *params.radius;
+        }
         let again = (fixed && params.strict && !params.resume).then(|| start.clone());
         let mut outcome = self.correct_carrying(start, params, settled);
         if let (Err(_), Some(start)) = (&outcome, again) {
@@ -4209,6 +4625,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             }
         }
         self.carry = carry;
+        if mirror.is_some() {
+            self.linear.mirror = mirror;
+        }
         outcome
     }
 
@@ -4524,23 +4943,42 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             if let Some(away) = &mut excursion {
                 away.step = dz;
             }
-            let mut dc = self.scaled(&dq, point.k_count);
-            let mut trial = point.clone();
-            for i in 0..dc.len() {
-                trial.coeff[i] += dc[i];
-            }
-            trial.lam += dlam;
             // A step on carried curvature that fails a test is a fault of the
             // model: it is retaken from the same point on surface Hessians.
             let carried = local
                 .curvature
                 .as_ref()
                 .is_some_and(NodalCurvature::is_model);
+            if !fixed && correction_leaves_step(dz, step_length) {
+                if carried {
+                    self.stale = true;
+                    continue;
+                }
+                self.refuse_branch_point(first, g, target)?;
+                radius.update(f64::NEG_INFINITY, 0.5 * n0 * n0, step_length);
+                return Ok(Outcome::Rejected);
+            }
+            // A correction within that limit can still be longer than the trust
+            // radius, and the path or its energy then overflows. That is an
+            // increase of the residual like any other, and a shorter step
+            // answers it. A failure of the surface itself comes back there.
+            let overlong =
+                !fixed && self.interpolation.is_some() && excursion.is_none() && dz > radius.radius;
+            let mut dc = self.scaled(&dq, point.k_count);
+            let mut trial = point.clone();
+            for i in 0..dc.len() {
+                trial.coeff[i] += dc[i];
+            }
+            trial.lam += dlam;
             let mut trial_local = match self.local(&trial) {
                 Ok(trial_local) => trial_local,
                 Err(_) if carried => {
                     self.stale = true;
                     continue;
+                }
+                Err(_) if overlong => {
+                    radius.update(-f64::MAX, 1.0, step_length);
+                    return Ok(Outcome::Rejected);
                 }
                 Err(error) => return Err(error),
             };
@@ -4600,6 +5038,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 if carried && self.interpolation.is_some() {
                     self.stale = true;
                     continue;
+                }
+                let overflows = actual == f64::NEG_INFINITY;
+                if overlong && overflows && trust_scores_are_usable(0.0, certified).is_ok() {
+                    radius.update(-f64::MAX, certified, step_length);
+                    return Ok(Outcome::Rejected);
                 }
                 return Err(error);
             }
@@ -4737,16 +5180,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     self.stale = true;
                     continue;
                 }
-                // On the carried route, a predictor that already meets the
-                // residual target and whose first surface Newton step is
-                // rejected marks a branch point where the exact Jacobian is
-                // unusable at any step length: a shorter step only moves the
-                // predictor onto the same point.
-                if self.carry && first && g <= target {
-                    return Err(SiError::runtime(
-                        "the carried continuation reached a branch point whose surface Newton step is rejected from a converged predictor",
-                    ));
-                }
+                self.refuse_branch_point(first, g, target)?;
                 return Ok(Outcome::Rejected);
             }
             previous_forcing = Some((g, rel));
@@ -4793,6 +5227,30 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                             dz,
                             rel,
                         )?;
+                    }
+                    if let (true, Some(distance), Some(_)) =
+                        (settled, diagnostic, &self.interpolation)
+                    {
+                        let krylov = self.last_krylov;
+                        let left = Remaining {
+                            step: dz,
+                            distance,
+                            target,
+                        };
+                        let found = self.settle_shift(&local, trial, trial_local, pre, left);
+                        self.last_krylov = krylov;
+                        match found {
+                            Ok(Some((orbit, orbit_local, distance))) => {
+                                (trial, trial_local) = (orbit, orbit_local);
+                                diagnostic = Some(distance);
+                            }
+                            Ok(None) | Err(LinearFailure::Unresolved(_)) => {
+                                return Err(SiError::runtime(
+                                    "the interpolated Hessians do not settle the shift of the jumps",
+                                ))
+                            }
+                            Err(LinearFailure::Failed(error)) => return Err(error),
+                        }
                     }
                 } else {
                     if carried && self.interpolation.is_none() {
@@ -4889,6 +5347,25 @@ fn trust_scores_are_usable(actual: f64, model: f64) -> Result<(), SiError> {
     Err(SiError::continuation(format!(
         "the trust-region model does not predict a descent: actual {actual:.6e}, model {model:.6e}"
     )))
+}
+
+/// Largest Newton correction of an arclength step, in steps.
+const CORRECTION_STEPS: f64 = 10.0;
+
+/// Whether the Newton correction `dz` of an arclength step `h` leads away from
+/// the branch, so that the step has to be shorter.
+///
+/// The correction is perpendicular to the tangent, and at ten steps the chord
+/// stands at 84° to it. Where the branch turns in β inside the step, the
+/// predictor lies beyond every orbit and the Jacobian there is almost
+/// singular. The correction then has no scale: one of 2300 steps changed
+/// `ln β` by 917, and `β` overflowed before the merit could reject it.
+///
+/// A step below one unit of the path metric, a factor `e` in `β`, is measured
+/// against that unit. A very short step is corrected by the error of the last
+/// orbit, which does not shrink with it.
+fn correction_leaves_step(dz: f64, h: f64) -> bool {
+    dz > CORRECTION_STEPS * h.max(1.0)
 }
 
 /// A rejection stalls when the stored radius did not strictly shrink.
@@ -9612,7 +10089,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
             resume = true;
             target = tol / (start.coeff.len() as f64).sqrt();
             let lifted_residual = inf_norm(&fine.rq)?;
-            if fine_residual_in_bar(lifted_residual, target) {
+            if fine_residual_in_bar(lifted_residual, target) && machine.interpolation.is_none() {
                 match fine_basis_contraction(
                     machine.contraction_at(&start, &fine, None, target, options.certify.strict)?,
                     target,
@@ -10268,7 +10745,7 @@ fn march_to<P: Pes>(
                 if terminal {
                     target = (last_tol / (start.coeff.len() as f64).sqrt()).min(residual_cap);
                     let lifted_residual = inf_norm(&fine.rq)?;
-                    if lifted_residual <= target && !strict {
+                    if lifted_residual <= target && !strict && machine.interpolation.is_none() {
                         match machine.contraction_at(&start, &fine, quadratic, target, strict)? {
                             Some(value) if value <= target => {
                                 carried_diagnostic = Some(value);
@@ -10304,6 +10781,18 @@ fn march_to<P: Pes>(
         let mut local = corrected.local;
         let mut previous = point.coeff.clone();
         let mut old_tangent = machine.scaled(&tangent.q, next.k_count);
+        // Interpolated Hessians do not have the reflection of the surface.
+        // Their error shifts the jumps of the orbit against each other from
+        // step to step, and no residual tells.
+        if machine.interpolation.is_some() && rungs == 1 && !terminal {
+            if let Some((mirror, start)) = machine.mirrored(&next)? {
+                if start.map == next.map {
+                    next = start;
+                    keep_mirrored(&mut previous, Some(&mirror));
+                    machine.linear.mirror = Some(mirror);
+                }
+            }
+        }
         if !terminal {
             // Refit the chirp to this orbit and carry the orbit, the
             // previous branch point and the old tangent over without
@@ -24910,6 +25399,35 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// At these ratios one step ended so close to a point where the Jacobian
+    /// is singular that its first Newton correction changed `ln β` by several
+    /// hundred. `β` overflowed, and the call failed in place of taking a
+    /// shorter step. The references are quadratures of the periodic orbit.
+    #[test]
+    fn a_step_beside_a_singular_jacobian_is_retaken() -> Result<(), SiError> {
+        for (kelvin, exact) in [
+            (123.45, 4.346_577_098),
+            (123.5, 4.344_163_215),
+            (123.55, 4.341_751_601),
+            (123.6, 4.339_342_252),
+        ] {
+            let rate = SteepGaussian::log_kappa(2.0, 3.0, 300.0 / kelvin)?;
+            let error = (rate.log_kappa - exact).abs();
+            assert!(error < 1e-4, "{kelvin}: {} against {exact}", rate.log_kappa);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_correction_far_beyond_the_step_leaves_it() {
+        assert!(!correction_leaves_step(2.6 * 4.0, 4.0));
+        assert!(correction_leaves_step(41.0, 4.0));
+        // The error of the last orbit is no reason to shorten a short step.
+        assert!(!correction_leaves_step(1e-3, 1e-6));
+        assert!(correction_leaves_step(917.0, 0.44));
+        assert!(correction_leaves_step(f64::INFINITY, 1.0));
+    }
+
     fn cartesian_masses(atom_masses: &[f64]) -> Vec<f64> {
         atom_masses
             .iter()
@@ -35461,7 +35979,7 @@ pub(crate) mod tests {
     /// the step is rejected on what it did to the residual.
     #[test]
     fn a_long_constraint_row_leaves_a_descent_model() -> Result<(), SiError> {
-        let (outcome, before, after) = constraint_step(2.0)?;
+        let (outcome, before, after) = constraint_step(2.0, None)?;
         assert!(matches!(outcome, Ok(Outcome::Rejected)));
         assert!(after < before, "{after:e} {before:e}");
         Ok(())
@@ -35471,7 +35989,7 @@ pub(crate) mod tests {
     /// stay where it started: shrinking is not a response.
     #[test]
     fn a_non_finite_trust_decrease_is_refused_without_shrinking() -> Result<(), SiError> {
-        let (outcome, before, after) = constraint_step(50.0)?;
+        let (outcome, before, after) = constraint_step(50.0, None)?;
         assert_eq!(after.to_bits(), before.to_bits());
         match outcome {
             Err(SiError::Continuation(message))
@@ -35488,9 +36006,33 @@ pub(crate) mod tests {
         }
     }
 
+    /// The search on interpolated Hessians shortens such a step. It is longer
+    /// than the trust radius, and rounding decides whether one comes up.
+    #[test]
+    fn the_interpolated_search_shortens_a_step_that_overflows() -> Result<(), SiError> {
+        for (step, refusal) in [
+            (50.0, "the trust-region model does not predict a descent"),
+            (100.0, "chirp-grid beta=inf"),
+        ] {
+            let (direct, ..) = constraint_step(step, None)?;
+            let error = direct.err().map(|error| error.to_string());
+            assert!(
+                error.as_ref().is_some_and(|error| error.contains(refusal)),
+                "{step:e}: {error:?}"
+            );
+            let (outcome, before, after) = constraint_step(step, Some(OrbitHessians::default()))?;
+            assert!(matches!(outcome, Ok(Outcome::Rejected)), "{step:e}");
+            assert!(after < before, "{step:e}: {after:e} {before:e}");
+        }
+        Ok(())
+    }
+
     /// Corrects towards a constraint `step` away from a point on the branch.
     /// Returns the outcome and the trust radius before and after it.
-    fn constraint_step(step: f64) -> Result<(Result<Outcome, SiError>, f64, f64), SiError> {
+    fn constraint_step(
+        step: f64,
+        interpolation: Option<OrbitHessians>,
+    ) -> Result<(Result<Outcome, SiError>, f64, f64), SiError> {
         let NullBranch {
             masses,
             x_ts,
@@ -35534,7 +36076,7 @@ pub(crate) mod tests {
             carry: false,
             reference: None,
             stale: false,
-            interpolation: None,
+            interpolation,
             shorten_overshoot: false,
             trace: None,
         };

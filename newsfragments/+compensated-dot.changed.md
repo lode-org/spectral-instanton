@@ -1,0 +1,1 @@
+The dot products and Euclidean norms of the orbit, climb, cold-orbit, bend and determinant solvers are compensated sums from `rgmin::vecops`. Each is the plain sum evaluated as if in twice the working precision, and the same bits come out on every CPU. Results that depend on these sums can change in their last digits.

@@ -4,20 +4,27 @@
 
 use crate::error::{SiError, SpdRefusal};
 use crate::outward::{div_up, neg_ln_one_minus_up};
+use rgmin::vecops;
 
 pub const EPS: f64 = f64::EPSILON;
 
 /// Dot product of two vectors. A longer vector is cut to the length of the
 /// shorter one.
+///
+/// The sum is compensated. [`rgmin::vecops::dot_slice`] splits each product
+/// exactly with a fused multiply-add and collects the rounding errors of the
+/// additions in a second word, so the result is the plain sum evaluated as if
+/// in twice the working precision. The same bits come out on every CPU.
 #[inline]
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    let n = a.len().min(b.len());
+    vecops::dot_slice(&a[..n], &b[..n])
 }
 
-/// Euclidean norm of a vector.
+/// Euclidean norm of a vector, the square root of the compensated [`dot`].
 #[inline]
 pub fn norm2(a: &[f64]) -> f64 {
-    dot(a, a).sqrt()
+    vecops::nrm2_slice(a)
 }
 
 pub fn to_col(a: &[f64], nrows: usize, ncols: usize) -> Vec<f64> {

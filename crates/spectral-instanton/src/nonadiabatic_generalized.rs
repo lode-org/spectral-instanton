@@ -151,6 +151,24 @@ pub const LEAST_DEPTH: f64 = 1.6;
 /// surface, if one holds. Above it, the largest surplus that was found is 28 %.
 pub const NEAR_CROSSOVER: f64 = 1.8;
 
+/// [`GeneralizedNaRate::action_margin`] above which the rate near the crossing has to agree
+/// with that of a distant surface, if one holds.
+///
+/// Closer to the crossover a disagreement does not show which of the two rates is better. For
+/// 341 rows of double wells and bonds with an exact rate and a margin below 5, the one near
+/// the crossing was closer in 189. For biased wells the rates disagree from a margin of 13 on,
+/// and the distant one was always closer.
+pub const FAR_FROM_CROSSOVER: f64 = 5.0;
+
+/// Largest factor between the rates of the two surfaces above [`FAR_FROM_CROSSOVER`].
+///
+/// The exact rate does not depend on the surface. Near the crossing the correlation function
+/// of a branch can fall much more slowly in real time than a Gaussian, and nothing else at
+/// that surface shows this. For biased wells the rate was up to 2.3 times the golden rule.
+/// The limit is about the error of the theory. Below it the surface with the smallest `c(0)`
+/// stays, as in the reference.
+pub const LARGEST_DISAGREEMENT: f64 = 1.1;
+
 /// Largest relative change of the rate at a distant surface by the orders of the coupling
 /// above the second.
 pub const LARGEST_COUPLING_CHANGE: f64 = 0.1;
@@ -380,8 +398,9 @@ pub struct GeneralizedNaRate {
 /// The solver looks for a distant surface when paths with an unknown rate are more than 1 %
 /// of this `c(0)`, and close to the crossover, where [`GeneralizedNaRate::action_margin`] is
 /// less than [`NEAR_CROSSOVER`] and the maximum of a pair of nuclear flux operators in `tau`
-/// is flat. It tries [`DISTANT_POSITIONS`], or the given grid, and takes the first position
-/// with all of these:
+/// is flat. It also does above [`FAR_FROM_CROSSOVER`], and takes the distant surface there
+/// when the two rates differ by more than a factor of [`LARGEST_DISAGREEMENT`]. It tries
+/// [`DISTANT_POSITIONS`], or the given grid, for the first position with all of these:
 ///
 /// - The rate is that of the golden rule. The paths hardly hop back
 ///   ([`LARGEST_HOP_EXPONENT`]), and the rate follows the square of the coupling, from a

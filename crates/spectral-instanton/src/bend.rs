@@ -1636,7 +1636,7 @@ mod tests {
         let straight = Straight::solve(&mut pes, &system, beta).expect("straight orbit");
         assert_eq!(straight.index(), 3);
         let mut ring = Ring::new(&mut pes, &system, beta, 128);
-        let (y, bend, plane) = straight_ring(&mut ring, &straight).expect("ring");
+        let (y, bend, plane) = straight_ring(&mut ring, &straight.orbit).expect("ring");
         assert!((bend + 3.45e-7).abs() < 0.05e-7, "{bend}");
         // Refused when a negative mode is left outside the plane and the orbit.
         ring.frame(y, plane).expect("frame");

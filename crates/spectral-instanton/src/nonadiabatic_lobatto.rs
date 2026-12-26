@@ -342,7 +342,7 @@ impl LobattoGoldenOrbit {
     pub fn hop_velocities(&self) -> Result<[Vec<f64>; 2], SiError> {
         let shapes = lobatto_shapes_at(self.mesh.element.degree, -1.0)?;
         Ok([0, 1].map(|alpha| {
-            let (length, _) = self.mesh.element_length(&self.dofs, self.period, alpha);
+            let (length, _) = self.mesh.element_length(&self.dofs, self.period, alpha, 0);
             let slopes = self.mesh.combine(&self.dofs, alpha, 0, &shapes.derivatives);
             slopes.iter().map(|slope| 2.0 * slope / length).collect()
         }))

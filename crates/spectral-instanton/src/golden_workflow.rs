@@ -603,7 +603,7 @@ const MOST_ELEMENTS: usize = 16;
 /// The path on `elements`, and the elements that would resolve it better. A path that is
 /// too coarse for an estimate of its error is a refusal, but tells where to refine.
 pub(super) fn path_on(
-    model: &impl ThermalPaths,
+    model: &(impl ThermalPaths + ?Sized),
     beta: f64,
     coupling: f64,
     elements: &ElementLengths,

@@ -554,7 +554,9 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Option<String
         Some(reason) => format!("was refused: {reason}"),
         None if wanted => "needs the plain orbit, which was refused".to_string(),
         None if surface_takes_bend(&config.pes) => {
-            "is not computed (bend_integral = true gives it)".to_string()
+            "is not computed (bend_integral = true gives it for a free nonlinear molecule whose \
+             straight orbit has a threefold axis)"
+                .to_string()
         }
         None => "is not available on this surface".to_string(),
     };
@@ -803,7 +805,10 @@ mod tests {
         let warning = |settings: &str, row: &RateRecord| soft_mode_warning(&config(settings), row);
         for off in ["bend_integral = false", "route = \"uniform\""] {
             let text = warning(off, &with(None, None)).expect("off");
-            assert!(text.contains("bend_integral = true gives it"), "{text}");
+            assert!(
+                text.contains("bend_integral = true gives it for a free nonlinear molecule"),
+                "{text}"
+            );
         }
         let refused = with(Some(BendSummary::refused("no path".to_string())), None);
         let text = warning("", &refused).expect("refused");

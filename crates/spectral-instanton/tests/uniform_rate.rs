@@ -347,6 +347,46 @@ fn the_bar_covers_a_smooth_barrier_that_narrows() {
     }
 }
 
+/// `exp(-x² - c|x|³)` with `c = TENTHS / 10`. Its third derivative jumps at the
+/// top, as that of a surface with an odd power of an antisymmetric coordinate.
+fn ridge<const TENTHS: i32>(x: f64) -> [f64; 3] {
+    let cubic = f64::from(TENTHS) / 10.0;
+    let slope = 2.0 * x + 3.0 * cubic * x * x.abs();
+    let g = (-x * x - cubic * x.abs().powi(3)).exp();
+    [
+        g,
+        -slope * g,
+        (slope * slope - 2.0 - 6.0 * cubic * x.abs()) * g,
+    ]
+}
+
+#[test]
+fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
+    for profile in [ridge::<1> as Profile, ridge::<6>, ridge::<10>] {
+        let case = Case::new(profile, 0.0, 0.0, 12.0);
+        for ratio in [1.22, 1.3, 1.4, 1.6, 2.0, 3.0] {
+            let beta = ratio * case.beta_c;
+            let mut barrier = Barrier::line(profile);
+            let plain = cold_ln_kappa(&mut barrier, &case.system(), beta).expect("plain");
+            assert!(plain.bar < 1e-4, "{ratio}: {}", plain.bar);
+            let rate = OwnOrbit::new(&mut barrier, &case.system(), beta, case.beta_c, &plain)
+                .and_then(|orbit| orbit.uniform())
+                .expect("uniform");
+            assert_covers(&rate, case.exact(0.0, ratio), &format!("β/βc {ratio}"));
+        }
+    }
+}
+
+#[test]
+fn a_third_derivative_that_jumps_at_the_top_leaves_a_rate_on_both_sides() {
+    let mut case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);
+    let family = case.family().expect("family");
+    for ratio in [0.3, 0.5, 0.7, 0.9, 1.0, 1.1, 1.2] {
+        let rate = family.uniform(ratio * case.beta_c).expect("uniform");
+        assert_covers(&rate, case.exact(0.0, ratio), &format!("β/βc {ratio}"));
+    }
+}
+
 #[test]
 fn the_rate_has_no_step_at_the_crossover() {
     let mut case = Case::new(uphill, 0.125_f64.atanh(), 0.5, 12.0);

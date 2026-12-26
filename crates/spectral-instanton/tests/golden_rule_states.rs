@@ -577,3 +577,32 @@ fn a_temperature_too_low_for_the_product_is_an_error_that_names_it() {
     let hot = model.run("stiff-product-hot", &[12.0], &[300.0]);
     assert_eq!(hot["results"][0]["status"], "ok", "{hot}");
 }
+
+/// The second well needs 0.12 K. For the first well and the crossing 0.08 K is enough.
+#[test]
+fn a_temperature_too_low_for_another_well_is_an_error_that_names_it() {
+    let model = Model {
+        coordinates: json!(["x"]),
+        reactant: vec![
+            constant(0.0683),
+            term(0.024, "x", 1),
+            term(-0.0352, "x", 2),
+            term(-0.038 / 3.0, "x", 3),
+            term(0.0044, "x", 4),
+            term(0.0016, "x", 5),
+        ],
+        product: vec![constant(0.116), term(-0.08, "x", 1)],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[-2.0], [2.0]]),
+        crossings: json!([[0.6]]),
+    };
+    let output = golden_rule(
+        &states("stiff-well", &model.file(), &[BARRIER_MASS], &[0.1]),
+        &[],
+    );
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{errors}");
+    assert!(errors.contains("temperatures has 1e-1 K"), "{errors}");
+    let warm = model.run("stiff-well-warm", &[BARRIER_MASS], &[0.13]);
+    assert_ne!(warm["results"][0]["status"], "refused", "{warm}");
+}

@@ -79,8 +79,8 @@ fn stiffest_wavenumber(hessian: &[f64], masses: &[f64]) -> Result<f64, SiError> 
     Ok(largest.sqrt() / INVERSE_CM)
 }
 
-/// Refuses a temperature that is too low for the vibrations of the reactant at its minimum or
-/// of either surface at a crossing point.
+/// Refuses a temperature that is too low for the vibrations of the reactant in any of its
+/// wells or of either surface at a crossing point.
 pub(super) fn require_warm(temperatures: &[f64], model: &Model) -> Result<(), SiError> {
     let (mut wavenumbers, crossings): (Vec<f64>, _) = match model {
         Model::SpinBoson(bath) => {
@@ -91,10 +91,13 @@ pub(super) fn require_warm(temperatures: &[f64], model: &Model) -> Result<(), Si
             molecule.summary().reactant_frequencies_cm1,
             molecule.crossing_hessians(),
         ),
-        Model::Diabatic(model) => (
-            model.summary().reactant_frequencies_cm1,
-            model.crossing_hessians(),
-        ),
+        Model::Diabatic(model) => {
+            let summary = model.summary();
+            let others = summary.other_wells.into_iter();
+            let wavenumbers = std::iter::once(summary.reactant_frequencies_cm1)
+                .chain(others.map(|well| well.frequencies_cm1));
+            (wavenumbers.flatten().collect(), model.crossing_hessians())
+        }
         Model::CrossedLines(_) => return Ok(()),
     };
     for (hessian, masses) in &crossings {

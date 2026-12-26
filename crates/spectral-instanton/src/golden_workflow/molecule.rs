@@ -1278,7 +1278,7 @@ impl Molecule {
                 well.look(beta, None, 0)?.0,
                 seam.look(beta, Some(&at), covered)?,
                 bend,
-                product.map(above),
+                product.map(|(_, level)| above(level)),
             ))
         };
         Some(look().unwrap_or_else(|error: SiError| ReachRecord::unknown(&error)))

@@ -34,7 +34,8 @@ use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::fast_modes::{Modes, Slow};
 use crate::golden::DiabaticPair;
-use crate::lower_adiabatic::{CuspOrbit, Local, LowerRate, LowerSurface, TwoStates};
+use crate::lower_adiabatic::{CuspOrbit, Local, LowerRate, LowerSurface, Side, TwoStates};
+use crate::mean_field::{MeanField, MeanFieldRate, Start};
 use crate::nonadiabatic_lobatto::{
     lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
     ReactantCheck,
@@ -206,6 +207,18 @@ pub struct JoinedRecord {
     pub barrier_kcal_mol: Option<f64>,
     /// Crossover temperature of that barrier over the temperature.
     pub crossover_ratio: Option<f64>,
+    /// `log10(k beta hbar)` of the mean-field theory, see [`crate::mean_field`]. The reactant
+    /// has no coupling, as in the paper.
+    pub log10_mean_field: Option<f64>,
+    /// The same with the reactant of the lower adiabatic surface.
+    pub log10_mean_field_coupled_reactant: Option<f64>,
+    /// Error of `log10_mean_field` by the number of beads, without that of the theory.
+    pub mean_field_error: Option<f64>,
+    /// Crossover temperature of the mean-field theory over the temperature. It has a rate from
+    /// one on.
+    pub mean_field_crossover_ratio: Option<f64>,
+    /// Why there is no mean-field rate.
+    pub mean_field_refusal: Option<String>,
     /// Frequency above which the modes only make the coupling smaller.
     pub fast_modes_from_cm1: Option<f64>,
     /// Their share of the reorganization energy.
@@ -572,6 +585,24 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         row.log10_golden_rule = Some(reduced(ln_golden));
         row.golden_rule_method = Some(golden.method);
 
+        let sides = [0, 1].map(|state| golden.path.orbit.path(state));
+        match self.mean_field(row, factor, hop, &sides) {
+            Ok(rate) => {
+                row.log10_mean_field = Some(reduced(rate.ln_rate));
+                row.mean_field_error = Some(rate.error / LN_10);
+                let whole = LowerSurface {
+                    states: self.states,
+                    factor: factor * self.unit,
+                };
+                // The reactant can be lost on the lower surface, and then this value is null.
+                row.log10_mean_field_coupled_reactant = whole
+                    .deeper(&self.minimum, &self.frequencies, beta)
+                    .ok()
+                    .map(|deeper| reduced(rate.ln_rate - deeper));
+            }
+            Err(error) => row.mean_field_refusal = Some(refused(&error).reason),
+        }
+
         let modes = Modes::at(self.states, &self.crossing)?;
         let coupling = factor * self.unit * self.states.coupling(&self.crossing).energy.abs();
         let line = modes.line(coupling, beta)?;
@@ -628,6 +659,29 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         row.log10_error = Some(error);
         row.errors = Some(errors.scaled(1.0 / LN_10));
         Ok(())
+    }
+}
+
+impl<S: TwoStates> Reaction<'_, S> {
+    fn mean_field(
+        &self,
+        row: &mut JoinedRecord,
+        factor: f64,
+        hop: &[f64],
+        sides: &[Side; 2],
+    ) -> Result<MeanFieldRate, SiError> {
+        let theory = MeanField {
+            states: self.states,
+            factor: factor * self.unit,
+        };
+        let ratio = theory.crossover_ratio(&self.crossing, self.beta)?;
+        row.mean_field_crossover_ratio = Some(ratio);
+        if !(ratio > 1.0) {
+            return Err(SiError::value(
+                "the temperature is above the crossover of the mean-field theory",
+            ));
+        }
+        theory.rate(&Start { hop, sides }, &self.frequencies, self.beta)
     }
 }
 
@@ -706,7 +760,7 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     })
 }
 
-const CSV_COLUMNS: [&str; 33] = [
+const CSV_COLUMNS: [&str; 38] = [
     "system",
     "command",
     "model",
@@ -734,6 +788,11 @@ const CSV_COLUMNS: [&str; 33] = [
     "error_fast_modes",
     "barrier_kcal_mol",
     "crossover_ratio",
+    "log10_mean_field",
+    "log10_mean_field_coupled_reactant",
+    "mean_field_error",
+    "mean_field_crossover_ratio",
+    "mean_field_refusal",
     "fast_modes_from_cm1",
     "fast_mode_share",
     "fast_mode_factor",
@@ -777,6 +836,11 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             part(|errors| errors.fast_modes),
             optional(row.barrier_kcal_mol),
             optional(row.crossover_ratio),
+            optional(row.log10_mean_field),
+            optional(row.log10_mean_field_coupled_reactant),
+            optional(row.mean_field_error),
+            optional(row.mean_field_crossover_ratio),
+            row.mean_field_refusal.clone().unwrap_or_default(),
             optional(row.fast_modes_from_cm1),
             optional(row.fast_mode_share),
             optional(row.fast_mode_factor),

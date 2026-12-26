@@ -143,6 +143,31 @@ These are the baths, in units of $k_B T$ and $\hbar$. The couplings are $10^{-0.
 | U2   |                  35.7 |           1.8 |       4.3 |      2.9 |
 | U3   |                    35 |           5.9 |      4.96 |      3.8 |
 
+** The mean-field rate
+The report also has the rate of a second theory, the mean-field ring-polymer instanton of Zarotiadis and Richardson, "Nonadiabatic ImF instanton rate theory", [[https://arxiv.org/abs/2506.20852][arXiv:2506.20852]]. It has one formula for all couplings and joins nothing. The electronic states are traced out over the $N$ beads of a ring, and the paths that never hop are left out:
+\[
+e^{-S_\mathrm{el}} = \mathrm{tr} \prod_{i=1}^{N} e^{-\beta_N V(x_i)} - \sum_{n=0,1} \prod_{i=1}^{N} e^{-\beta_N V_n(x_i)} , \qquad \beta_N = \frac{\beta}{N} , \qquad k = \frac{2}{\beta \hbar} \frac{\mathrm{Im}\, Z}{Z_R} .
+\]
+$V(x)$ is the matrix of both states with their coupling, and $\mathrm{Im}\, Z$ is that of the saddle point of the ring. There are two values, which differ in the reactant alone:
+
+- =log10_mean_field= is the published form. $Z_R$ is that of the reactant without the coupling.
+- =log10_mean_field_coupled_reactant= has $Z_R$ of the reactant on the lower adiabatic surface, whose minimum is deeper. This is not in the paper.
+
+For the bath above the paper has the rates of the published form:
+
+| Coupling over $k_B T$ | Published form | Same in the paper | Coupled reactant | Joined rate | Exact |
+|-----------------------+----------------+-------------------+------------------+-------------+-------|
+|                   0.1 |          -8.06 |             -8.05 |            -8.06 |       -8.00 | -8.00 |
+|                     1 |          -6.03 |             -6.02 |            -6.03 |       -5.99 | -5.98 |
+|                  2.51 |          -5.06 |             -5.06 |            -5.11 |       -5.11 | -5.10 |
+|                  3.16 |          -4.75 |             -4.74 |            -4.82 |       -4.85 | -4.84 |
+
+The reactant matters more for a strong coupling and close wells. For the double well above the value with the coupled reactant is within 0.05 of the exact one at every coupling below the crossover, for $\beta \hbar \omega$ of 3 and 6. The published form is up to three decades too large there: it is -3.35 at a coupling of 6, where the exact value is -6.39.
+
+The theory has a rate only below its own crossover temperature, where the ring is not a point. =mean_field_crossover_ratio= is above one there. Above it the two values are null and =mean_field_refusal= has the reason, while the joined rate stays. The bath above is past it at a coupling of 5.
+
+=mean_field_error= is the error by the number of beads alone. It says nothing about the theory, and this rate has no estimate of its whole error. The number of beads is doubled until $\ln k$ changes by at most 0.03, and the rest is extrapolated.
+
 ** Refused rows
 A row has no rate when one of the limits is missing or the error is too large. =refusal_reason= has the reason with its numbers, and what gives a rate instead:
 
@@ -171,6 +196,11 @@ The exit status and the first fields are those of the other models below, and =s
 | =lower_surface_method=                       | =uniform-instanton=, =instanton= for the orbit alone, =barrier-top= for the integral over the unstable mode, or =from-limit= for $k_\mathrm{BO}(0)$ and its change with the coupling. |
 | =log10_lower_surface_limit=                  | The same for $k_\mathrm{BO}(0)$.                                                               |
 | =adiabatic_weight=                           | $k_\mathrm{GR} / (k_\mathrm{GR} + k_\mathrm{BO}(0))$, zero for the golden rule and one for the adiabatic limit. |
+| =log10_mean_field=                           | $\log_{10}(k \beta \hbar)$ of the mean-field theory in its published form, with the reactant without the coupling. |
+| =log10_mean_field_coupled_reactant=          | The same with the reactant on the lower adiabatic surface. Null when that surface has no such minimum. |
+| =mean_field_error=                           | Error of both by the number of beads, without that of the theory.                              |
+| =mean_field_crossover_ratio=                 | Crossover temperature of the mean-field theory over the temperature.                           |
+| =mean_field_refusal=                         | Null or the reason of a missing mean-field rate. It does not refuse the row.                   |
 | =errors=                                     | Parts of =log10_error=: =formula=, =golden_rule=, =lower_surface=, =lower_surface_limit=, =reactant=, =growth= and =fast_modes=. |
 | =barrier_kcal_mol=                           | Barrier on the lower adiabatic surface.                                                        |
 | =crossover_ratio=                            | Crossover temperature of this barrier over the temperature.                                    |

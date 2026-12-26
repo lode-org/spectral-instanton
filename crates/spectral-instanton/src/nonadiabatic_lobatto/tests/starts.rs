@@ -134,7 +134,29 @@ fn short_elements_at_the_hop_resolve_a_cold_bath() {
         Err(SiError::Golden(GoldenRefusal::CoarsePath { .. }))
     ));
 
-    let finer = ElementLengths::coarsest().finer(Some(&coarse.orbit));
+    let on_samples = |keep_coarse: bool| {
+        let options = LobattoGoldenOptions {
+            keep_coarse,
+            ..LobattoGoldenOptions::default()
+        };
+        lobatto_golden_rule_path_rate(
+            &mut wells.pair(),
+            &coarse.orbit,
+            &seed,
+            &options,
+            &PathCurvatureOptions::default(),
+            &mut true_hessians,
+        )
+    };
+    let sampled = on_samples(true).unwrap().rate;
+    assert_eq!(sampled.error.total(), Some(f64::INFINITY));
+    assert_close("ln k", sampled.log_rate, coarse.log_rate, 1e-6);
+    assert!(matches!(
+        on_samples(false),
+        Err(SiError::Golden(GoldenRefusal::CoarsePath { .. }))
+    ));
+
+    let finer = ElementLengths::of(&LobattoGoldenOptions::default()).finer(Some(&coarse.orbit));
     assert!(finer.count() <= 8, "{finer:?}");
     let rate = solve(Some(finer.shares()), false).unwrap();
     let error = rate.error.total().unwrap();

@@ -13,7 +13,7 @@
 //! halved.
 
 use super::mesh::{weighted_square, Shares};
-use super::LobattoGoldenOrbit;
+use super::{LobattoGoldenOptions, LobattoGoldenOrbit};
 
 /// Share of the highest degrees, relative to the largest one, from which an element is
 /// split.
@@ -26,12 +26,12 @@ const AT_HOP: [f64; 3] = [1.0 / 9.0, 2.0 / 9.0, 6.0 / 9.0];
 pub(crate) struct ElementLengths([Shares; 2]);
 
 impl ElementLengths {
-    /// Two elements of one length on each panel.
-    pub fn coarsest() -> Self {
-        Self([vec![0.5; 2], vec![0.5; 2]])
+    /// The elements of `options`.
+    pub fn of(options: &LobattoGoldenOptions) -> Self {
+        Self(options.shares())
     }
 
-    /// Value of [`LobattoGoldenOptions::element_shares`](super::LobattoGoldenOptions).
+    /// Value of [`LobattoGoldenOptions::element_shares`].
     pub fn shares(&self) -> [Shares; 2] {
         self.0.clone()
     }
@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn without_a_path_the_elements_at_the_hop_are_split() {
-        let finer = ElementLengths::coarsest().finer(None);
+        let finer = ElementLengths::of(&LobattoGoldenOptions::default()).finer(None);
         assert_eq!(finer.count(), 8);
         for panel in finer.shares() {
             assert_eq!(panel, split(&[0.5, 0.5], &[true, false]));

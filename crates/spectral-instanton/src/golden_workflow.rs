@@ -206,10 +206,7 @@ fn refused(error: &SiError) -> Refusal {
 
 /// Two surfaces with a thermal instanton between them.
 trait ThermalPaths {
-    /// Time that the reactant has in the start of the path.
-    fn start_tau(&self, beta: f64) -> f64;
-
-    /// Options of the coarsest path.
+    /// Options of the path. The numbers of elements are those of the coarsest one.
     fn options(&self, _beta: f64) -> LobattoGoldenOptions {
         LobattoGoldenOptions::default()
     }
@@ -228,10 +225,6 @@ trait ThermalPaths {
 }
 
 impl ThermalPaths for SpinBoson {
-    fn start_tau(&self, beta: f64) -> f64 {
-        self.crossing_seed(beta).tau
-    }
-
     fn path(
         &self,
         beta: f64,
@@ -244,10 +237,6 @@ impl ThermalPaths for SpinBoson {
 }
 
 impl ThermalPaths for Lines {
-    fn start_tau(&self, beta: f64) -> f64 {
-        self.lines.crossing_seed(beta).tau
-    }
-
     fn options(&self, _beta: f64) -> LobattoGoldenOptions {
         LobattoGoldenOptions {
             hop_held: true,
@@ -629,15 +618,16 @@ pub(super) fn path_on(
 }
 
 /// Result on the first mesh with an error below [`FINE_ENOUGH`], or else the one with the
-/// smallest error. Each mesh is that which `solve` returns for the mesh before it. The
-/// refinement ends at [`MOST_ELEMENTS`], or when it no longer helps because the error is
-/// one of rounding. Without any result the refusal is that of the finest mesh, and says how
-/// many elements that has.
+/// smallest error. The first mesh is `coarsest`, and each other one is that which `solve`
+/// returns for the mesh before it. The refinement ends at [`MOST_ELEMENTS`], or when it no
+/// longer helps because the error is one of rounding. Without any result the refusal is that
+/// of the finest mesh, and says how many elements that has.
 pub(super) fn on_a_fine_mesh<T>(
+    coarsest: ElementLengths,
     mut solve: impl FnMut(&ElementLengths) -> (Result<T, SiError>, ElementLengths),
     error: impl Fn(&T) -> f64,
 ) -> Result<T, SiError> {
-    let mut elements = ElementLengths::coarsest();
+    let mut elements = coarsest;
     let (mut best, mut finer) = solve(&elements);
     loop {
         let before = best.as_ref().map_or(f64::INFINITY, &error);
@@ -674,8 +664,10 @@ fn instanton(
     beta: f64,
     coupling: f64,
 ) -> Result<LobattoGoldenRate, SiError> {
+    let options = model.options(beta);
     on_a_fine_mesh(
-        |elements| path_on(model, beta, coupling, elements, model.options(beta)),
+        ElementLengths::of(&options),
+        |elements| path_on(model, beta, coupling, elements, options.clone()),
         |rate| rate.error.total().unwrap_or(f64::INFINITY),
     )
 }

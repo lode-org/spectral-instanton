@@ -893,11 +893,7 @@ fn prefactor<R: Pes, P: Pes>(
     calls: SurfaceCalls,
 ) -> Result<LobattoGoldenRate, SiError> {
     let (factor, mut rate) = path_rate(pair, orbit, seed, options, curvature, calls)?;
-    match factor.estimate(pair, options.free_cartesian, &mut rate) {
-        Err(SiError::Golden(refusal))
-            if options.keep_coarse && matches!(refusal, GoldenRefusal::CoarsePath { .. }) => {}
-        estimated => estimated?,
-    }
+    factor.estimate(pair, options, &mut rate)?;
     Ok(rate)
 }
 
@@ -1016,9 +1012,22 @@ impl PathFactor {
         })
     }
 
-    /// Errors of the path and of the determinant of `rate`, or the refusal of a path
-    /// that is too coarse.
+    /// Errors of the path and of the determinant of `rate`. A path that is too coarse for
+    /// them is refused, or keeps its infinite error with
+    /// [`LobattoGoldenOptions::keep_coarse`].
     fn estimate<R: Pes, P: Pes>(
+        &self,
+        pair: &mut DiabaticPair<R, P>,
+        options: &LobattoGoldenOptions,
+        rate: &mut LobattoGoldenRate,
+    ) -> Result<(), SiError> {
+        match self.errors(pair, options.free_cartesian, rate) {
+            Err(SiError::Golden(GoldenRefusal::CoarsePath { .. })) if options.keep_coarse => Ok(()),
+            estimated => estimated,
+        }
+    }
+
+    fn errors<R: Pes, P: Pes>(
         &self,
         pair: &mut DiabaticPair<R, P>,
         free: bool,

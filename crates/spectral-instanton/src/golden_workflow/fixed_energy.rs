@@ -10,7 +10,9 @@ use super::{on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths, KCAL_MO
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::laplace_inversion::{inverse_laplace_at, AtEnergy, ThermalLog};
-use crate::nonadiabatic_lobatto::{LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck};
+use crate::nonadiabatic_lobatto::{
+    ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck,
+};
 use crate::spin_boson::{log_vibrational_partition, SpinBoson, APPROXIMATE_RETURN};
 use crate::state_count::{Rotation, Rotor};
 use crate::units::KB_HARTREE;
@@ -305,8 +307,9 @@ pub(super) fn flux(
     coupling: f64,
     cost: &mut Cost,
 ) -> Result<Flux, SiError> {
+    let coarsest = ElementLengths::of(&model.options(start));
     let mut start = start;
-    let solve = |elements: &crate::nonadiabatic_lobatto::ElementLengths| {
+    let solve = |elements: &ElementLengths| {
         let mut finer = elements.finer(None);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
             let options = LobattoGoldenOptions {
@@ -339,7 +342,7 @@ pub(super) fn flux(
         }
         (found, finer)
     };
-    on_a_fine_mesh(solve, |flux| flux.at.error)
+    on_a_fine_mesh(coarsest, solve, |flux| flux.at.error)
 }
 
 /// `ln k` in inverse seconds from `ln N` and the density of states: `k = N / (2 pi hbar rho)`.

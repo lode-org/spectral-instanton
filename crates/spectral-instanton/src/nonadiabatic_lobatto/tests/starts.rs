@@ -354,3 +354,15 @@ fn a_path_beside_a_stop_is_kept_when_the_closer_one_fails() {
         assert!(splits.iter().any(|x| x.min(1.0 - x) < 1.1e-4), "{splits:?}");
     }
 }
+
+#[test]
+fn a_start_too_close_to_a_stop_is_moved_out() {
+    // The start is farther from the stop than the smallest split, and no path relaxes there.
+    for side in [1.0, -1.0] {
+        let at = |distance: f64| if side > 0.0 { distance } else { 1.0 - distance };
+        for start in [1.2e-4, 5e-4, 3e-3] {
+            let (splits, found) = tried(at(start), at(0.3), |x| x.min(1.0 - x) < 5e-3);
+            assert!(found, "{start:e}: {splits:?}");
+        }
+    }
+}

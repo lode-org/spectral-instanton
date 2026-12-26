@@ -1520,8 +1520,8 @@ fn nodal_hessians<P: Pes>(
     let unit = vec![1.0; d];
     let mut hessians = Vec::with_capacity(x.len() * d);
     for geometry in x.chunks_exact(d) {
-        hessians.extend(hessian_columns(pes, geometry, &unit)?);
         counter.add_products(d);
+        hessians.extend(hessian_columns(pes, geometry, &unit)?);
     }
     Ok(hessians)
 }

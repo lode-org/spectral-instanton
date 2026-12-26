@@ -92,7 +92,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | Field                             | Meaning                                                                                          |
 |-----------------------------------+--------------------------------------------------------------------------------------------------|
 | =temperature_k=                   | The temperature.                                                                                 |
-| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends or when [[*Paths that merge][paths merge]], or =refused= without an instanton rate. |
+| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends or when [[*Paths that merge][paths merge]] or a [[*A branch point in the inverted regime][branch point]] is not under control, or =refused= without an instanton rate. |
 | =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
 | =ratio_to_classical=              | Instanton rate over the classical rate.                                                          |
 | =exact_ratio_to_classical=        | Exact golden-rule rate over the classical rate.                                                  |
@@ -104,7 +104,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
 | =newton_steps=                    | Newton iterations for the path.                                                                  |
 | =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian.                                          |
-| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], that [[*Paths that merge][paths merge]], or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
+| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], that [[*Paths that merge][paths merge]], that a [[*A branch point in the inverted regime][branch point]] may be near, or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
 | =refusal=                         | Null, or the kind and the reason of a missing instanton rate.                                    |
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
@@ -492,6 +492,38 @@ With several coordinates =rate_per_s= stays the instanton rate, because the line
 
 The integral has an error of its own of up to 18 %, so a factor inside these bounds is no proof of a good rate. For wells like those of model A the instanton rate was then 0.74 to 1.13 times the exact one.
 
+** A branch point in the inverted regime
+In the inverted regime the path has a negative time on one state. The flux correlation function at that time is $c = \Theta^{-1/2} e^{-S/\hbar}$, where $\Theta$ is the determinant of the hop. When a mode is much stiffer on the state with the negative time, $\Theta$ falls to zero at some time, and $c$ has a branch point there. The formula of the instanton has $\Theta$ at the time where $S$ is stationary. It is infinite when this time is that of the branch point, and it does not hold behind it. This case was found for singlet oxygen by Ansari, Heller, Trenins and Richardson, Nat. Commun. 15, 4335 (2024), doi:10.1038/s41467-024-48463-2.
+
+The configuration =crates/spectral-instanton/examples/config/golden-rule-branch-point.toml= is their model with two harmonic modes. The second one has 240 cm^{-1} on the reactant. At 300 K the rates are, relative to the exact ones:
+
+| Second mode of the product, cm^{-1} | Instanton | =rate_per_s= |
+|-------------------------------------+-----------+--------------|
+|                                 300 |      1.01 |         1.01 |
+|                                 380 |      1.28 |         1.02 |
+|                                 393 |      24.9 |         1.03 |
+|                                 400 |      none |         1.00 |
+|                                 480 |      none |         0.93 |
+|                                 600 |      none |         0.96 |
+
+- *Far from it.* The command compares the slope of $\Theta$ with its size. When a straight line for $\Theta$ would change the rate by less than 3 %, the rate is that of the instanton.
+- *Near it.* On the real axis $c$ has a minimum in front of the branch point. The integral over real time goes through this minimum, and the rate is steepest descent of the whole $c$ there with the next order. This needs no form of $\Theta$ and $S$, and it is one formula on both sides of the branch point and for more than one.
+- *Paths that merge.* On an anharmonic wall $\Theta$ can also be zero because two paths merge. The correlation function then has no branch point, and this integral no meaning. A path in front of it keeps the instanton rate with a =warning=, and one behind it is refused.
+- *Next to a barrier.* There $\Theta$ changes along the path too, and the [[*Paths that merge][integral over the energy]] has this part. The command compares the path with the one along straight lines, and only what the other coordinates add counts. Such a path keeps the instanton rate, with a =warning= when a branch point is near or the comparison fails.
+- *How good it is.* For 100 random pairs of harmonic wells in two and three coordinates, 33 had a branch point that counts. The rates of 28 of them were within 10 % of the exact ones. The others were 0.65 to 1.43 times the exact rate, because the correlation function has more than its first decay.
+
+=branch_point= in a path has these fields:
+
+| Field                   | Meaning                                                                                         |
+|-------------------------+-------------------------------------------------------------------------------------------------|
+| =passed=                | Whether the path is behind the branch point.                                                    |
+| =rate_over_leading=     | The rate divided by that of the instanton. Null when =passed= is true.                          |
+| =next_order=            | The next order of the integral, which is in the rate. A row has a =warning= above 0.2 in size and no such rate above 0.5. |
+| =hop_bohr=              | Where the path at the minimum of $c$ changes the state.                                         |
+| =product_time_fraction= | Its share of $\beta\hbar$ on the product.                                                       |
+
+The other fields of the path are those of the stationary one.
+
 ** The exact rate
 With one coordinate, a reactant that is bound on both sides and a product that is open on one side the row has the exact rate
 \[
@@ -519,6 +551,7 @@ The hydrogen atom is in its lowest level at 300 K. The well is far from harmonic
 | =hop_bohr=                                              | Where the path changes the state.                              |
 | =turning_reactant_bohr=, =turning_product_bohr=         | Where it turns on either state.                                |
 | =rate_per_s=, =ln_error=, =action=, =product_time_fraction= | Those of this path.                                        |
+| =branch_point=                                          | Only next to a [[*A branch point in the inverted regime][branch point]], see there. |
 | =refusal=                                               | Null, or why this path has no rate. The row is then refused too, except for the kind =no-path=. |
 
 A row with more than one path has no =action= and no =product_time_fraction= of its own. CSV has the sum only.

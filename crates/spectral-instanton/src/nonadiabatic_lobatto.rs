@@ -41,6 +41,7 @@
 //! error, see [`LogRateError`].
 
 mod adapt;
+mod branch_point;
 mod broken;
 mod dense;
 mod dtn;
@@ -71,6 +72,8 @@ use refine::Tube;
 use start::{search_split, SplitSearch};
 
 pub(crate) use adapt::ElementLengths;
+pub(crate) use branch_point::{counts, fall_of_theta};
+pub use branch_point::BranchCrossing;
 pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub(crate) use dense::{mass_weighted, row_major};
@@ -139,6 +142,10 @@ pub struct LobattoGoldenOptions {
     /// is not fixed by `tau` alone, so the hop cannot be relaxed. In the inverted regime
     /// only a path next to a barrier has a rate in this form.
     pub hop_held: bool,
+    /// Take the branch points of the flux correlation function into the rate of an inverted
+    /// path, see [`LobattoGoldenRate::branch`]. It has no effect together with
+    /// [`Self::hop_held`], and with Hessians that are not those of the surfaces.
+    pub branch_points: bool,
     /// Give a path whose elements are too coarse for an estimate of its error, with an
     /// infinite error in place of [`GoldenRefusal::CoarsePath`].
     pub keep_coarse: bool,
@@ -162,6 +169,7 @@ impl Default for LobattoGoldenOptions {
             dtn_max_phase: 2.5,
             dtn_degree: None,
             hop_held: false,
+            branch_points: false,
             keep_coarse: false,
         }
     }
@@ -548,6 +556,20 @@ impl LogRateError {
     }
 }
 
+/// What a branch point of the flux correlation function does to the rate of an inverted path.
+///
+/// Ansari, Heller, Trenins and Richardson, Nat. Commun. 15, 4335 (2024),
+/// doi:10.1038/s41467-024-48463-2.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum BranchPart {
+    /// The rate is that of the integral over real time in front of the branch point.
+    Close(BranchCrossing),
+    /// The rate is that of the leading formula. A branch point may be close, but the integral
+    /// in front of it was not found.
+    Unknown,
+}
+
 /// Golden-rule rate of a stationary path.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -569,11 +591,24 @@ pub struct LobattoGoldenRate {
     /// Estimated error of `ln k`.
     pub error: LogRateError,
     pub dtn: DtnTwoPanelResult,
+    /// The part of a branch point in the rate, with [`LobattoGoldenOptions::branch_points`].
+    /// `None` when none is near.
+    pub branch: Option<BranchPart>,
     /// Source of the Hessians along the path on the reactant and on the product.
     pub hessian_source: [HessianSource; 2],
     /// Evaluations for the path, the determinant and the reactant. Hessians that the
     /// caller brings along with [`Curvature::Path`] are not among them.
     pub calls: SurfaceCalls,
+}
+
+impl LobattoGoldenRate {
+    /// Where the integral of a rate next to a branch point crosses the real axis.
+    pub fn branch_crossing(&self) -> Option<&BranchCrossing> {
+        match self.branch.as_ref()? {
+            BranchPart::Close(crossing) => Some(crossing),
+            BranchPart::Unknown => None,
+        }
+    }
 }
 
 fn trace_label(variable: &str, label: &'static str) -> Option<&'static str> {
@@ -851,7 +886,8 @@ fn surrogate_orbit_from<R: Pes, P: Pes>(
 /// barrier next to the crossing (Ye et al., J. Chem. Theory Comput. (2025),
 /// doi:10.1021/acs.jctc.5c01040). In the inverted regime a barrier has such paths too, and
 /// so has a crossing on the inner side of a steep wall, behind a branch point of the flux
-/// correlation function. The second kind is refused because its rate can be far too small.
+/// correlation function. The second kind is refused because its rate can be far too small,
+/// unless [`LobattoGoldenOptions::branch_points`] takes the branch point into account.
 ///
 /// Refused with [`GoldenRefusal::CoarsePath`] when the elements are too coarse for an
 /// error of the path in [`LogRateError`]: on finer elements no path is found, `S''`
@@ -884,9 +920,15 @@ fn prefactor<R: Pes, P: Pes>(
     curvature: Curvature<'_>,
     calls: SurfaceCalls,
 ) -> Result<LobattoGoldenRate, SiError> {
-    let (factor, mut rate) = path_rate(pair, orbit, seed, options, curvature, calls)?;
-    factor.estimate(pair, options, &mut rate)?;
-    Ok(rate)
+    let leading =
+        path_rate(pair, orbit, seed, options, curvature, calls).and_then(|(factor, mut rate)| {
+            factor.estimate(pair, options, &mut rate)?;
+            Ok(rate)
+        });
+    if options.branch_points && !options.hop_held && matches!(curvature, Curvature::Surface) {
+        return branch_point::with_branch_points(pair, orbit, seed, options, leading);
+    }
+    leading
 }
 
 /// Rate without the errors of its path and its determinant, and the factor that
@@ -999,6 +1041,7 @@ impl PathFactor {
             log_partition: reactant.log_partition,
             error,
             dtn: self.dtn.clone(),
+            branch: None,
             hessian_source: self.hessian_source,
             calls,
         })

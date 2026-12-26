@@ -258,6 +258,115 @@ fn an_inverted_crossing_with_a_steep_wall_stays_refused() {
     }
 }
 
+const WAVENUMBER: f64 = 4.556_335e-6;
+
+/// The model of Ansari et al., Nat. Commun. 15, 4335 (2024). Its first mode has 1000 cm^-1 and
+/// carries the reaction. The others have 240 cm^-1 on the reactant and `spectators` on the
+/// product.
+fn spectators(name: &str, spectators: &[f64]) -> Value {
+    const MASS: f64 = 8.0;
+    let half = |wavenumber: f64| 0.5 * MASS * 1822.888_486 * (wavenumber * WAVENUMBER).powi(2);
+    let (stiff, shift, energy) = (half(1000.0), -0.08 * 1.889_726_1, 0.0345);
+    let names = &["x", "y", "z"][..=spectators.len()];
+    let mut reactant = vec![term(stiff, "x", 2)];
+    let mut product = vec![
+        constant(stiff * shift * shift - energy),
+        term(-2.0 * stiff * shift, "x", 1),
+        term(stiff, "x", 2),
+    ];
+    for (name, wavenumber) in names[1..].iter().zip(spectators) {
+        reactant.push(term(half(240.0), name, 2));
+        product.push(term(half(*wavenumber), name, 2));
+    }
+    let mut crossing = vec![0.0; names.len()];
+    crossing[0] = (shift * shift - energy / stiff) / (2.0 * shift);
+    let model = Model {
+        coordinates: json!(names),
+        reactant,
+        product,
+        coupling: vec![constant(1e-5)],
+        minima: json!([vec![0.0; names.len()]]),
+        crossings: json!([crossing]),
+    };
+    let report = model.run(name, &vec![MASS; names.len()], &[300.0]);
+    report["results"][0].clone()
+}
+
+/// The exact rates are integrals of the correlation function of the harmonic modes over real
+/// time.
+#[test]
+fn a_rate_next_to_a_branch_point_is_close_to_the_exact_one() {
+    for (name, modes, exact, passed) in [
+        ("branch-near", &[380.0][..], 5.0069e4, false),
+        ("branch-at", &[393.0][..], 6.1837e4, false),
+        ("branch-just-passed", &[394.0][..], 6.2952e4, true),
+        ("branch-passed", &[600.0][..], 7.16e6, true),
+        ("branch-two", &[480.0, 420.0][..], 1.066e6, true),
+    ] {
+        let row = spectators(name, modes);
+        assert_eq!(row["status"], "ok", "{row}");
+        assert!(row["warning"].is_null(), "{row}");
+        assert!(number(&row, "ln_rate_error") < 1e-2, "{row}");
+        assert!(
+            (number(&row, "rate_per_s") / exact - 1.0).abs() < 0.1,
+            "{row}"
+        );
+        let branch = &row["paths"][0]["branch_point"];
+        assert_eq!(branch["passed"], passed, "{row}");
+        assert_eq!(branch["rate_over_leading"].is_null(), passed, "{row}");
+    }
+}
+
+#[test]
+fn a_rate_far_from_a_branch_point_is_the_leading_one() {
+    let row = spectators("branch-far", &[300.0]);
+    assert_eq!(row["status"], "ok", "{row}");
+    assert!(row["paths"][0].get("branch_point").is_none(), "{row}");
+    // The rate of version 0.16.0, which has no branch points.
+    assert!((number(&row, "rate_per_s") / 26_047.662_099_283_23 - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn the_shipped_model_behind_a_branch_point_has_a_rate_close_to_the_exact_one() {
+    let path = Path::new(SHIPPED).with_file_name("golden-rule-branch-point.toml");
+    let output = golden_rule(&path, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let row = &report(&output)["results"][0];
+    assert!(
+        (number(row, "rate_per_s") / 5.53e5 - 1.0).abs() < 0.1,
+        "{row}"
+    );
+}
+
+/// The soft mode moves the hop along the path. The action then has a pole at the branch point,
+/// and `Theta` as a straight line gives 0.43 times the exact rate.
+#[test]
+fn a_branch_point_with_a_tilted_soft_mode_has_a_rate_close_to_the_exact_one() {
+    let mixed = json!({"coefficient": 0.070_511_483_1, "powers": {"x": 1, "y": 1}});
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![term(0.173_221_567, "x", 2), term(0.016_239_777_3, "y", 2)],
+        product: vec![
+            constant(-0.056_297_310_5),
+            term(0.163_843_553, "x", 1),
+            term(0.289_306_197, "x", 2),
+            mixed,
+            term(-0.017_892_811_6, "y", 1),
+            term(0.136_713_477, "y", 2),
+        ],
+        coupling: vec![constant(1e-5)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[0.047_266_7, -0.575_587_7]]),
+    };
+    let report = model.run("branch-tilted", &[8.0, 8.0], &[300.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert!(
+        (number(row, "rate_per_s") / 1.254_6e7 - 1.0).abs() < 0.05,
+        "{row}"
+    );
+}
+
 /// Two wells with a path of the higher one that disappears near `beta = 680`.
 fn merging_wells() -> Model {
     let mut model = beside_barrier(vec![constant(0.08), term(-0.08, "x", 1)]);
@@ -356,6 +465,29 @@ fn a_crossing_next_to_a_barrier_has_a_rate_in_two_coordinates() {
     let row = &coupled["results"][0];
     assert_eq!(row["status"], "ok", "{row}");
     assert!(row["paths"].as_array().unwrap().len() == 2, "{row}");
+}
+
+/// Next to a barrier `Theta` changes along the path too, and that is no branch point. A second
+/// coordinate that is much stiffer on the product has one.
+#[test]
+fn a_branch_point_next_to_a_barrier_has_a_warning() {
+    for (product, near) in [(0.02, false), (0.05, true)] {
+        let mut model = beside_barrier(vec![constant(0.08), term(-0.08, "x", 1)]);
+        model.coordinates = json!(["x", "y"]);
+        model.reactant.push(term(0.02, "y", 2));
+        model.product.push(term(product, "y", 2));
+        model.minima = json!([[-2.0, 0.0], [2.0, 0.0]]);
+        model.crossings = json!([[0.4, 0.0]]);
+        let report = model.run(
+            &format!("barrier-branch-{near}"),
+            &[BARRIER_MASS, 2.0],
+            &[temperature(1000.0)],
+        );
+        let row = &report["results"][0];
+        let warning = row["warning"].as_str().unwrap_or_default();
+        assert_eq!(warning.contains("branch point"), near, "{row}");
+        assert_eq!(row["status"] == "ok", !near, "{row}");
+    }
 }
 
 /// Another vibration that is the same in both states takes no part.

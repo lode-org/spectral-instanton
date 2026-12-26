@@ -39,7 +39,7 @@ use crate::workflow::{
 
 use diabatic::Diabatic;
 pub use crate::diabatic_states::StatesConfig;
-pub use diabatic::{CrossingSummary, PathRecord, StatesSummary, WellSummary};
+pub use diabatic::{BranchRecord, CrossingSummary, PathRecord, StatesSummary, WellSummary};
 pub use fixed_energy::EnergyRecord;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
 use molecule::Molecule;

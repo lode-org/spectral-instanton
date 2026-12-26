@@ -457,20 +457,14 @@ pub(crate) fn bofill(h: &mut [f64], s: &[f64], y: &[f64], from_norm: f64, to_nor
     Secant::Updated
 }
 
-/// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
-/// `d − 6` directional products (`d − 5` for a collinear `x`).
-///
-/// Invariance gives `H t = 0` for every translation `t`, and differentiating
-/// `∇V(x)ᵀ L x = 0` gives `H L(x − c) = L ∇V(x)` for every rotation
-/// generator `L` and centre `c`. Only the orthogonal complement of those
-/// columns is asked of the surface. The rigid columns inherit the computed
-/// gradient's error, which the surface does not report.
-pub(crate) fn invariant_hessian<P: Pes>(
-    pes: &mut P,
+/// The three translations and the three rotations about the centre of `x`, each
+/// with the image that the Hessian of a surface invariant under them has, see
+/// [`invariant_hessian`].
+#[allow(clippy::type_complexity)]
+pub(crate) fn rigid_columns(
     x: &[f64],
     gradient: &[f64],
-    products: &mut u64,
-) -> Result<Vec<f64>, SiError> {
+) -> Result<Vec<(Vec<f64>, Vec<f64>)>, SiError> {
     let d = x.len();
     if d % 3 != 0 || gradient.len() != d {
         return Err(SiError::value(
@@ -491,7 +485,7 @@ pub(crate) fn invariant_hessian<P: Pes>(
             _ => [-v[1], v[0], 0.0],
         }
     };
-    let mut columns: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(d);
+    let mut columns: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(6);
     for axis in 0..3 {
         let mut t = vec![0.0; d];
         for a in 0..nat {
@@ -520,6 +514,25 @@ pub(crate) fn invariant_hessian<P: Pes>(
         }
         columns.push((r, image));
     }
+    Ok(columns)
+}
+
+/// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
+/// `d − 6` directional products (`d − 5` for a collinear `x`).
+///
+/// Invariance gives `H t = 0` for every translation `t`, and differentiating
+/// `∇V(x)ᵀ L x = 0` gives `H L(x − c) = L ∇V(x)` for every rotation
+/// generator `L` and centre `c`. Only the orthogonal complement of those
+/// columns is asked of the surface. The rigid columns inherit the computed
+/// gradient's error, which the surface does not report.
+pub(crate) fn invariant_hessian<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    gradient: &[f64],
+    products: &mut u64,
+) -> Result<Vec<f64>, SiError> {
+    let d = x.len();
+    let columns = rigid_columns(x, gradient)?;
     // A rotation inside the span of the others (a collinear geometry) adds
     // no direction: its residual after two Gram-Schmidt passes is at the
     // rounding of the column it came from.
@@ -586,6 +599,11 @@ pub(crate) fn invariant_hessian<P: Pes>(
                 hessian[a * d + b] += image[a] * q[b];
             }
         }
+    }
+    if hessian.iter().any(|entry| !entry.is_finite()) {
+        return Err(SiError::runtime(
+            "a product or the gradient behind a Hessian is not finite",
+        ));
     }
     symmetrize(&mut hessian, d);
     Ok(hessian)

@@ -6880,6 +6880,11 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
         self.inner.try_evaluate(xs, n_geom, n_dof, deriv)
     }
 
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.counter.add(1, 1);
+        self.inner.settled(x)
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.counter.hessian += 1;
         self.inner.product(x, v)

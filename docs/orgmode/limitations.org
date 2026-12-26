@@ -122,6 +122,7 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - A mode is slow or fast by its frequency alone. For a Debye bath and for one with a strong friction the rate is then mostly too large, by up to 1.9 times in the independent test and 2.1 times in the set before it, at a coupling of 1 to 5 $k_B T$. The error bar holds this, but it is the same on both sides. One that is wider below the rate would say more. A fast bath with a driving force and a low barrier has no rate.
 - The weight that mixes the orbit at a vanishing coupling with a classical rate was chosen to fit published rates of baths. A reaction with other surfaces can need another one.
 - The surfaces are taken as harmonic for the classical rate. The other parts use them as they are, but the vibrations of the reactant are harmonic in both limits.
+- The mean-field rate has no estimate of the error of its theory. In its published form it divides by the reactant without the coupling and is too large at a strong coupling, by up to three decades for a double well. It has no value above its own crossover temperature.
 - One crossing is allowed. The rate has the coupling at the hop in the golden rule and at the crossing in the classical rate.
 
 * The soft-doublet factor is local

@@ -346,6 +346,43 @@ fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
 
 const DEPTHS: &str = "[-2.0, -5.0, -10.0]";
 
+/// Each of these gave a rate of zero or infinity, or ran out of memory.
+#[test]
+fn an_extreme_value_is_an_error_that_names_it() {
+    let assert_named = |config: PathBuf, key: &str, value: &str| {
+        let output = golden_rule(&config, &[]);
+        assert_eq!(output.status.code(), Some(2), "{key} {value}");
+        assert!(output.stdout.is_empty(), "{key} {value}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(key) && error.contains(value), "{error}");
+    };
+    for (key, old, values) in [
+        ("coupling_cm1", "10.0", vec!["1e300", "-1e300", "1e-200"]),
+        ("driving_force_kcal_mol", "10.0", vec!["1e300", "-1e300"]),
+        ("reorganization_energy_kcal_mol", "40.0", vec!["1e300"]),
+        ("cutoff_cm1", "500.0", vec!["1e300"]),
+        ("temperatures", "[300.0]", vec!["[300.0, 1e-3]", "[1e30]"]),
+    ] {
+        for value in values {
+            let name = format!("extreme-{key}-{value}");
+            let change = (format!("{key} = {old}"), format!("{key} = {value}"));
+            let config = bath(&name, &[(&change.0, &change.1)]);
+            let named = value.rsplit(' ').next().unwrap();
+            assert_named(config, key, named.trim_matches(['[', ']']));
+        }
+    }
+    for value in ["1e300", "1e-200"] {
+        let change = format!("coupling_cm1 = {value}");
+        let config = lines(
+            &format!("extreme-{value}"),
+            &[("coupling_cm1 = 10.0", &change)],
+        );
+        assert_named(config, "coupling_cm1", value);
+    }
+    let cold = molecule("extreme-cold", &[("[600.0]", "[1e-3]")]);
+    assert_named(cold, "temperatures", "1e-3");
+}
+
 #[test]
 fn two_lines_have_the_rate_of_the_airy_function_below_the_crossing() {
     let deep = [(DEPTHS, "[-1.0, -2.0, -5.0, -10.0, -40.0, -200.0]")];

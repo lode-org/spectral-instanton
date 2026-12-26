@@ -28,6 +28,7 @@ use crate::error::{SectorRefusal, SiError};
 use crate::goswami_factor::orbit_moments;
 use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
+use crate::step_error::Orbit;
 use crate::spectral::PI;
 use crate::uniform_crossover::{erfcx_gap, regular_csc, UniformRefusal};
 use crate::CertifyOptions;
@@ -375,6 +376,8 @@ impl OwnOrbit {
             rate.amplitude_mode,
             rate.amplitude,
         )?;
+        let orbit = Orbit::new(&rate.coeff, rate.k_count, map);
+        pes.check_orbit(&|angle| orbit.at_mapped(angle))?;
         let mut products = 0;
         pes.set_phase(Phase::Orbit);
         let curvature = orbit_moments(

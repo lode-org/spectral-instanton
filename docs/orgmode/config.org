@@ -215,12 +215,12 @@ Almost all the work of a rate is Hessian-vector products. Without =hvp= and =hvp
 | ="two-call"=  |                     2 |                3e-4 | Falls with the square of the step.                                                       |
 | ="exact"=     |                     0 |                none | That of the engine's own product. An engine that reports none is refused at once.        |
 
-*The stopping bar contains an estimate of what the step does to* =ln_kappa=. It is =stopping_bar.products=, and it is zero with exact products. A few more products are made at up to 64 points of the orbit, with the step and with half of it, and their differences are weighted by how strongly =ln κ= depends on them. This adds at most 3 % to the force calls, or three points where 3 % does not pay for them. Where the determinant had whole Hessians, only the products at the saddle can err, and only they are measured. On H + CH4, on a surface that is smooth to rounding, =ln_kappa= is off from its value with exact products by:
+*The stopping bar contains an estimate of what the step does to* =ln_kappa=. It is =stopping_bar.products=, and it is zero with exact products. A few more products are made at up to 64 points of the orbit, with the step and with half of it, and their differences are weighted by how strongly =ln κ= depends on them. This adds at most 3 % to the force calls, or three points where 3 % does not pay for them. Those points can miss how the errors add up in the determinant. Its first one or two grids are therefore propagated again with half the step, and the vibrations of the saddle are taken again. The larger of the two estimates counts. The second one added 6 % to the force calls in the median of 3469 models, and up to 19 % where the determinant needs few grids. Where the determinant had whole Hessians, only the products at the saddle can err, and only they are measured. On H + CH4, on a surface that is smooth to rounding, =ln_kappa= is off from its value with exact products by:
 
 | Products        | Quantity |  300 K |  150 K |  100 K |
 |-----------------+----------+--------+--------+--------|
 | four-call, 5e-3 | error    | 1.3e-8 | 8.2e-9 | 8.4e-8 |
-|                 | estimate | 6.9e-8 | 4.6e-7 | 2.0e-6 |
+|                 | estimate | 1.5e-7 | 4.6e-7 | 2.0e-6 |
 | two-call, 3e-4  | error    | 6.2e-7 | 1.4e-6 | 8.0e-6 |
 |                 | estimate | 5.3e-6 | 2.1e-5 | 6.7e-5 |
 | two-call, 1e-3  | error    | 3.6e-6 | 2.1e-5 | 9.8e-5 |
@@ -233,11 +233,11 @@ The difference formula errs most where a mode is soft. For the bent orbit of the
 | Step (bohr) |   5e-3 |   2e-3 |   1e-3 |
 |-------------+--------+--------+--------|
 | error       | 2.9e-4 | 5.4e-6 | 3.3e-7 |
-| estimate    | 3.4e-3 | 8.7e-5 | 5.4e-6 |
+| estimate    | 4.8e-3 | 1.0e-4 | 7.7e-6 |
 
 The other parts of that bar are 6.2e-5. Exact products or a shorter step narrow it. The rate integrated over the bend has a bar of about 0.02 there and gains little. With ="two-call"= at its default step that run is refused. At 40 K the four-call products need the shorter step too: at 5e-3 the row is refused, because the bend is lost. At 2e-3 the row is accepted, and its Gaussian =ln κ= is off by 9.3e-6 with an estimate of 6.8e-5. The integrated one is then 121.21 with a bar of 0.10, against 121.165 with a bar of 0.015 for exact products. Both effects come from a jump in the forces of that surface, which a shorter step does not remove (see [[file:limitations.org][limitations]]). Use exact products for the integral there.
 
-The estimate is a cautious one and not a bound. It adds sizes where errors can cancel, and it sees the orbit only at its points. Noise in the forces makes it larger, but it is then one sample of that noise. In 415 accepted runs at 300, 150 and 100 K with independent random noise on the forces of the products, it was smaller than the error once, by 8 %, and the total bar covered the error every time. Noise that is the same in every call, or that follows the geometry, was not tested. The more noise, the more often the determinant refuses the row.
+The estimate is a cautious one and not a bound. It adds sizes where errors can cancel, and it sees the orbit only at its points. Noise in the forces makes it larger, but it is then one sample of that noise. In 415 accepted runs at 300, 150 and 100 K with independent random noise on the forces of the products, it was smaller than the error once, by 8 %, and the total bar covered the error every time. In 6413 =certified= runs on separable models with a known =ln κ=, with products of both kinds and without noise, the total bar covered the error in all but one. That one is missed with exact products too. Noise that is the same in every call, or that follows the geometry, was not tested. The more noise, the more often the determinant refuses the row.
 
 Noise in the forces enters a product divided by the step. The forces of an electronic-structure code are converged to a threshold and carry such noise, so ="two-call"= needs a larger step there than its default. Vary =hvp_step_bohr= on one temperature before relying on it. It has no meaning with ="exact"= and is refused.
 
@@ -247,12 +247,14 @@ More noise than that is refused with =product_noise=, and the message names two 
 
 *Another electronic state.* A self-consistent field can settle on an excited state at some geometries, and rounding decides at which. AM1 did so for the singlet of HCOH in about 1 of 9000 calls through mopacc 0.2.2, at an energy 5.3 eV too high. Without a check one such gradient at the saddle moved $\ln \kappa$ of a test surface from 3.1 to 15.1, and one on the path with =route = "uniform"= from 3.1 to 1.5. A run therefore compares the calls that it makes anyway:
 
-- ="four-call"=: the differences with the short and with the long step may differ by 5 % of the largest curvature met so far. Smooth surfaces stay far below that.
+- ="four-call"=: the differences with the short and with the long step may differ by 5 % of the largest curvature met so far. Smooth surfaces stay far below that, unless a barrier is hardly wider than the displacements.
 - ="two-call"=: the change of the energy between the two points may differ by 10^{-4} hartree from the integral of the two gradients.
 - The energy of the saddle has to fit that of a second geometry close by in the same way, and so has every point of the search for [[file:output.org][the saddle]].
 - Neighbours on the path are compared like that too, with a limit of 0.01 hartree or, when that is more, 20 % of the range of the energies on the path, because they are further apart.
 
 A product that fails is taken again with 0.9, 1.1 and 0.5 times the step, and an energy that fails with the atoms moved by some 10^{-9} bohr, which changes the rounding only. On a path the energy and the gradient of a geometry both have to repeat. When the state keeps changing, the row is refused and the reason says so. A path with few points can exceed the limit too. Its energies then stay the same, and it is not refused. The check costs one more force call for the saddle and for each point of the search, and those that are taken again.
+
+*A step that is too long.* The differences also disagree where a smooth surface bends within the displacements, as on a barrier of heavy atoms that is 0.015 bohr wide. When a product fails with all four steps, the run therefore takes energies and gradients at even distances on the line through the displacements, 25 or more of them. Their fifth differences vanish on a smooth surface as the distance shrinks, and those of a jump stay. If there is a jump, the row is refused as above. If there is none, the step was too long. Without =hvp_step_bohr= the row then starts again with 1/4 of the default step of ="four-call"=, and with 1/16 when that is too long as well. The rest of the run keeps the shorter step, and =hvp_step_bohr= in the =evaluations= of each row names it. Shorter displacements do not reach as far, so the whole orbit of such a row is searched for a jump in the same way. If there is one, the run goes back to the default step and the row is refused. A step that you set is never changed: the row is refused, and the reason asks for a shorter one.
 
 It does not see everything. An ="exact"= product is one answer of the engine and is not compared with anything. A state that is closer than the limit on the path, or one that the engine gives for a whole stretch of the path, passes.
 

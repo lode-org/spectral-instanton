@@ -57,6 +57,8 @@ pub(crate) const WRONG_STATE: &str = "Either the self-consistent field settles o
 /// Steps of [`RgpotGate::checked_hessian`] after the first one, by that one.
 const OTHER_STEPS: [f64; 3] = [0.9, 1.1, 0.8];
 
+type OrbitCheck = Box<dyn FnMut(&dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> + Send>;
+
 fn geometry_key(x: &[f64]) -> Vec<u64> {
     x.iter().map(|x| x.to_bits()).collect()
 }
@@ -97,6 +99,7 @@ pub struct RgpotGate<F> {
     pot: PotentialImpl,
     product: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     independent: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
+    orbit_check: Option<OrbitCheck>,
     hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     product_calls: u64,
     failed: Option<SiError>,
@@ -128,6 +131,7 @@ where
             pot,
             product: None,
             independent: None,
+            orbit_check: None,
             hessian: None,
             product_calls: 0,
             failed: None,
@@ -172,6 +176,14 @@ where
         H: FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send + 'static,
     {
         self.independent = Some(Box::new(product));
+    }
+
+    /// Closure for [`Pes::check_orbit`]. A later call replaces the one stored here.
+    pub(crate) fn set_orbit_check<H>(&mut self, check: H)
+    where
+        H: FnMut(&dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> + Send + 'static,
+    {
+        self.orbit_check = Some(Box::new(check));
     }
 
     /// Exact energy Hessian. A later call replaces the one stored here.
@@ -376,6 +388,10 @@ where
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.hvp(x, v)
+    }
+
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.orbit_check.as_mut().map_or(Ok(()), |check| check(at))
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

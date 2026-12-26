@@ -138,3 +138,17 @@ si_step() {
     SI_STEPS_FAILED=$((${SI_STEPS_FAILED:-0} + 1))
   fi
 }
+
+# Close a run of steps: add their table to provenance.txt in SI_OUT, write
+# the checksums of the results, and fail when a step failed.
+si_steps_report() {
+  {
+    echo "=== steps: number, exit status, seconds, job, name ==="
+    cat "${SI_OUT}/steps.tsv"
+    echo "steps_failed  : ${SI_STEPS_FAILED:-0} of ${SI_STEP_COUNT:-0}"
+    echo "utc_end       : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } | tee -a "${SI_OUT}/provenance.txt"
+  (cd "${SI_OUT}" && sha256sum -- *.log *.txt *.tsv steps.sh > SHA256SUMS)
+  echo "results       : ${SI_OUT}"
+  [[ ${SI_STEPS_FAILED:-0} -eq 0 ]]
+}

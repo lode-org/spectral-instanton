@@ -96,6 +96,7 @@ pub struct RgpotGate<F> {
     hook: Box<Hook<F>>,
     pot: PotentialImpl,
     product: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
+    independent: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     product_calls: u64,
     failed: Option<SiError>,
@@ -126,6 +127,7 @@ where
             hook,
             pot,
             product: None,
+            independent: None,
             hessian: None,
             product_calls: 0,
             failed: None,
@@ -161,6 +163,15 @@ where
         H: FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send + 'static,
     {
         self.product = Some(Box::new(product));
+    }
+
+    /// Curvature closure for [`Pes::independent_product`]. A later call
+    /// replaces the one stored here.
+    pub fn set_independent_product<H>(&mut self, product: H)
+    where
+        H: FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send + 'static,
+    {
+        self.independent = Some(Box::new(product));
     }
 
     /// Exact energy Hessian. A later call replaces the one stored here.
@@ -365,6 +376,21 @@ where
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.hvp(x, v)
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        if x.len() != v.len() {
+            return Err(SiError::value("Hessian action length"));
+        }
+        let Some(product) = self.independent.as_mut() else {
+            return Ok(None);
+        };
+        self.product_calls += 1;
+        let out = product(x, v)?;
+        if out.len() != x.len() {
+            return Err(SiError::value("Hessian action length"));
+        }
+        Ok(Some(out))
     }
 
     /// The matrix from [`Self::set_hessian`].

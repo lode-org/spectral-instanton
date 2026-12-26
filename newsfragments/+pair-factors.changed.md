@@ -1,0 +1,1 @@
+The explicit pair sums in the Fourier tail of the Hill determinant compute the factors `1/(ν j² + w)` of a pair of modes once and reuse them for every lag, and sum their products with the compensated dot product of `rgmin::vecops`. The bound they give is the same up to rounding. On H + CH4 at 300 K this sum took 13 percent of the run time.

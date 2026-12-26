@@ -20,7 +20,7 @@
 use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
-use crate::pes::Pes;
+use crate::pes::{Pes, PesDeriv};
 use crate::spectral::PI;
 
 pub use gauss_jacobi_quad::MapPoint;
@@ -573,11 +573,25 @@ pub fn evaluate<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
 ) -> Result<ChirpEval, SiError> {
+    let nodes = grid.nodes();
+    let path = on_grid(coeff, k_count, masses.len(), grid, 0)?;
+    let got = pes.evaluate(&path, nodes, masses.len(), 1);
+    counter.add(nodes, 1);
+    evaluated(coeff, k_count, masses, grid, e_ts, path, got)
+}
+
+/// [`evaluate`] of a `path` for which the surface has answered `got`.
+pub(crate) fn evaluated(
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    grid: &ChirpGrid,
+    e_ts: f64,
+    path: Vec<f64>,
+    got: PesDeriv,
+) -> Result<ChirpEval, SiError> {
     let d = masses.len();
     let nodes = grid.nodes();
-    let path = on_grid(coeff, k_count, d, grid, 0)?;
-    let got = pes.evaluate(&path, nodes, d, 1);
-    counter.add(nodes, 1);
     let gradient = got
         .gradient
         .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;

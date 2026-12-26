@@ -35,6 +35,8 @@ const LARGEST_ASYMMETRY: f64 = 0.05;
 /// integral of the gradients that counts as noise. AM1 of hydroxymethylene stays below 3e-6,
 /// and another electronic state is 0.2 away.
 pub(crate) const LARGEST_ENERGY_JUMP: f64 = 1.0e-4;
+/// Hartree/bohr. What an electronic-structure code leaves in a gradient is smaller.
+pub(crate) const SMALLEST_GRADIENT_JUMP: f64 = 1.0e-4;
 
 /// The same between two neighbours on a path, in hartree. They can be far apart, so it is
 /// larger. A pair above it is only taken again.
@@ -276,12 +278,15 @@ where
     fn settle_path(&mut self, xs: &[f64], points: &mut [(f64, Vec<f64>)]) -> Result<(), SiError> {
         let n_dof = xs.len() / points.len().max(1);
         let geometry = |i: usize| &xs[i * n_dof..(i + 1) * n_dof];
-        let (low, high) = points
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), point| {
-                (low.min(point.0), high.max(point.0))
-            });
-        let largest = LARGEST_PATH_JUMP.max(LARGEST_PATH_SHARE * (high - low));
+        let limit = |points: &[(f64, Vec<f64>)]| {
+            let (low, high) = points
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), point| {
+                    (low.min(point.0), high.max(point.0))
+                });
+            LARGEST_PATH_JUMP.max(LARGEST_PATH_SHARE * (high - low))
+        };
+        let mut largest = limit(points);
         let mut settled = vec![false; points.len()];
         let mut left = 0;
         while left + 1 < points.len() {
@@ -308,20 +313,26 @@ where
                 calls.push(self.one(&moved)?);
             }
             let agree = |point: &(f64, Vec<f64>)| {
-                let same = |other: &&(f64, _)| (other.0 - point.0).abs() <= LARGEST_ENERGY_JUMP;
+                let same = |other: &&(f64, Vec<f64>)| {
+                    let mut slopes = other.1.iter().zip(&point.1);
+                    (other.0 - point.0).abs() <= LARGEST_ENERGY_JUMP
+                        && slopes.all(|(a, b)| (a - b).abs() <= SMALLEST_GRADIENT_JUMP)
+                };
                 calls.iter().filter(same).count() >= 3
             };
             let Some(value) = calls.iter().find(|point| agree(point)) else {
                 return Err(SiError::runtime(format!(
-                    "the energy of the engine at one geometry on the path changes from call to call. {WRONG_STATE}"
+                    "the energy or the gradient of the engine at one geometry on the path changes from call to call. {WRONG_STATE}"
                 )));
             };
-            if value.0 != points[at].0 {
+            if *value != points[at] {
                 self.hook
                     .cache
                     .insert(geometry_key(geometry(at)), value.clone());
                 points[at] = value.clone();
-                left = left.saturating_sub(1);
+                // The wrong energy may have hidden smaller ones behind a larger limit.
+                largest = limit(points);
+                left = 0;
             }
         }
         Ok(())
@@ -348,6 +359,10 @@ impl<F> Pes for RgpotGate<F>
 where
     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>,
 {
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        RgpotGate::settled(self, x)
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.hvp(x, v)
     }
@@ -691,6 +706,40 @@ mod tests {
         changing.evaluate(&[0.0, 0.1], 2, 1, 1);
         let error = changing.take_failure().unwrap().to_string();
         assert!(error.contains("electronic state"), "{error}");
+    }
+
+    /// Shifts of the energy and of the gradient at some calls of a path.
+    #[test]
+    fn a_wrong_answer_on_a_path_does_not_hide_another() {
+        let surface = |x: f64| (0.1 * x.cos(), -0.1 * x.sin());
+        let path: Vec<f64> = (0..6).map(|i| 0.3 * f64::from(i)).collect();
+        let cases: [&[(usize, f64, f64)]; 3] = [
+            // The range of the energies with the large shift allows the small one.
+            &[(1, 0.05, 0.0), (4, 0.9, 0.0)],
+            &[(0, 0.05, 0.0), (5, 0.9, 0.0)],
+            // The right energy with a wrong gradient.
+            &[(3, 0.0, 0.2)],
+        ];
+        for wrong in cases {
+            let mut call = 0;
+            let mut gate = RgpotGate::new(|x: &[f64]| {
+                let (energy, slope) = surface(x[0]);
+                let (up, turn) = wrong
+                    .iter()
+                    .find(|shift| shift.0 == call)
+                    .map_or((0.0, 0.0), |shift| (shift.1, shift.2));
+                call += 1;
+                Ok((energy + up, vec![slope + turn]))
+            });
+            let got = gate.evaluate(&path, 6, 1, 1);
+            assert!(gate.take_failure().is_none(), "{wrong:?}");
+            let gradient = got.gradient.unwrap();
+            for (i, &x) in path.iter().enumerate() {
+                let (energy, slope) = surface(x);
+                assert!((got.energy[i] - energy).abs() < 1e-8, "{wrong:?} {i}");
+                assert!((gradient[i] - slope).abs() < 1e-8, "{wrong:?} {i}");
+            }
+        }
     }
 
     #[test]

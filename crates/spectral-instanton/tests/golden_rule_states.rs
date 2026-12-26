@@ -307,14 +307,26 @@ fn a_file_that_cannot_be_used_exits_two_and_says_why() {
         errors.contains("mass for each of the 1 coordinates"),
         "{errors}"
     );
-    let energies = std::fs::read_to_string(SHIPPED)
-        .unwrap()
-        .replace("temperatures = [600.0, 300.0]", "energies_kcal_mol = [5.0]");
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("golden-states-energies.toml");
-    std::fs::write(&path, energies).unwrap();
-    let output = golden_rule(&path, &[]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("temperatures only"));
+    let shipped = std::fs::read_to_string(SHIPPED).unwrap().replace(
+        "../../testdata/",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/"),
+    );
+    // Temperatures beside the energies do not make them possible.
+    for (name, scales) in [
+        ("energies", "energies_kcal_mol = [5.0]"),
+        ("both", "temperatures = [600.0]\nenergies_kcal_mol = [5.0]"),
+    ] {
+        let config = shipped.replace("temperatures = [600.0, 300.0]", scales);
+        assert_ne!(config, shipped);
+        let path =
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-states-{name}.toml"));
+        std::fs::write(&path, config).unwrap();
+        let output = golden_rule(&path, &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("temperatures only"), "{name}: {message}");
+    }
 }
 
 /// The product is 300 times as stiff as the reactant, whose vibration alone would allow the

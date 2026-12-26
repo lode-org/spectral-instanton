@@ -1,0 +1,21 @@
+schema_version = 1
+temperatures = [300.0]
+# In units of k_B T, because the coupling of the model is k_B T.
+coupling_factors = [0.1, 1.0, 2.51, 3.16]
+
+[system]
+name = "electron transfer in a bath of 14 modes, from weak to strong coupling"
+
+# J. E. Lawrence, T. Fletcher, L. P. Lindoy and D. E. Manolopoulos, J. Chem. Phys. 151,
+# 114119 (2019): beta Lambda = 60, beta hbar Omega = 4 and gamma = Omega.
+[model]
+kind = "spin-boson"
+modes = 14
+reorganization_energy_kcal_mol = 35.769677
+driving_force_kcal_mol = 0.0
+oscillator_cm1 = 834.04176
+friction_cm1 = 834.04176
+coupling_cm1 = 208.51044
+
+[output]
+format = "json"

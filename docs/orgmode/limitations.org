@@ -32,7 +32,10 @@ It does not include:
 * What an absolute rate constant leaves out
 The rate constants of =[rate_constant]= take the vibrations of the reactants and of the saddle as harmonic, and every species as a rigid classical rotor. They have no anharmonicity and no rotation-vibration coupling. A classical rotor is a poor model of H_2 at low temperature. The symmetry numbers and electronic degeneracies are inputs, and no check finds a wrong one.
 
-The saddle geometry is taken as given: how far it is from the stationary point of the surface changes both rate constants, and only the second-order part of this is in the bar of the harmonic one.
+How far the saddle is from the stationary point of the surface changes the harmonic rate constant. The search described in [[file:output.org][=saddle=]] leaves nothing of it without noise in the forces, and puts an estimate of the rest into the bar with it.
+
+* The saddle of a gpridge run is taken as given
+Every other surface is searched for the saddle next to =system.geometry= before the first row. The gpridge surrogate is an expansion about the geometry of the file with its Hessian. A geometry off the saddle changes =ln κ= there, and no bar shows it: the vibrations change in first order of the distance and the energy in second order.
 
 * A determinant on a single mesh carries no certificate
 The refined determinant routes accept a value only after it has been recomputed on finer meshes and the change between successive refinements has fallen under the bar. That needs at least three meshes.
@@ -116,6 +119,12 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - The error of Hessians from a fit is not known. =LogRateError::hessians= and =total= are =None= with them.
 - The golden-rule instanton is a Gaussian integral over real time. In the inverted regime of a bath with stiff modes it can be several times the exact rate, with a small error of the path. The command =golden-rule= warns where it has an exact rate to compare with. A molecule has none.
 - The solver covers the leading golden-rule instanton. It refuses a path with an unstable fluctuation at fixed $\tau$ and a path that is not a maximum in $\tau$. Branch points in the inverted regime and crossings close to a barrier of one surface belong to these cases. In the inverted regime this also refuses some crossings on the inner side of a steep wall where the leading rate would be right, because the index does not tell them from those where it is wrong. Close to a branch point the formula of the leading rate can diverge, and a path that is accepted there gets no warning.
+
+* The rate at any coupling in many coordinates
+- The error of a row is an estimate. The formula that joins the two limits has no theory of its error, and the 30 % for it are the largest error against exact rates of the paper. Two exact rates of 164 are outside their error bars, see the [[file:any-coupling-command.org][page of the command]].
+- The weight that mixes the orbit at a vanishing coupling with a classical rate was chosen to fit published rates of baths. A reaction with other surfaces can need another one.
+- The surfaces are taken as harmonic for the classical rate. The other parts use them as they are, but the vibrations of the reactant are harmonic in both limits.
+- One crossing is allowed. The rate has the coupling at the hop in the golden rule and at the crossing in the classical rate.
 
 * The soft-doublet factor is local
 =si-cbe-doublet= and =C3vDoubletJet= correct the Gaussian factor of one finite ring for one soft pair.

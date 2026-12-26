@@ -275,6 +275,46 @@ with the same limit on what they may leave open. For D + D\(_2\) at twice the
 crossover temperature they give \(0.63\pm0.53\), where exact scattering gives 0.38.
 Barriers that narrow fast stay refused.
 
+**A mode that is stiffer along the orbit.** Its frequency is higher away from the
+saddle, so \(h<0\), and the factor \(e^{n\delta_n h}\) of the \(n\)-fold orbit,
+\(\delta_n=\rho/n-1\), grows above the crossover. It grows most in the term with
+\(n=2\), which should fade there. With \(h=-8.6\) at twice the crossover temperature,
+that term adds 7.8 to a \(\kappa\) of 1.35. The factor stands in front of a
+Gaussian integral over the depth \(u\) of the energy below the top. Left under it,
+with \(s=\mathrm{d}\ln A/\mathrm{d}\rho\) at \(\delta_n\) and
+\(r_n^2=n^2A(\delta_n)/\rho\), the term is
+
+\[
+I_n=\int_0^\infty
+\exp\!\left[\delta_n u-\frac{u^2-2f_nu}{4r_n^2}\right]\mathrm{d}u
+=\sqrt\pi\,r_n\,\operatorname{erfcx}\!\left(-r_n\delta_n-\frac{f_n}{2r_n}\right),
+\qquad f_n=nh-(n-1)s ,
+\]
+
+and for \(\rho<3/2\)
+
+\[
+\kappa=I_1-1-\rho\,g(\delta)-\left[I_2-\frac1{1-\rho/2}\right].
+\]
+
+The factor now shifts the energy that counts most, where before it multiplied the
+integral. The two agree to first order in \(h\), and what the formula has beyond that
+is of a higher order in \(\hbar\) than the rest of it. For \(h<0\) this form stays
+bounded. It lacks the first correction in \(\hbar\) too, and was between 0.17 too low
+and 0.15 too high in 60 models with one such mode.
+
+The formula stays where the two differ by no more than its own bar. From one to two
+bars the rate goes over to the integral, whose bar also holds the change when the
+modes across the path are classical (\(h/\rho\) for \(h\)) and what is left of the
+distance between the two. Where no choice of orbits gives a rate, the integral is
+tried last. The slope of \(\ln A\) has to pass the same limit as before there, so
+barriers that narrow fast stay refused.
+
+At the saddle the modes take the share \(-h/A\) of the barrier away, and
+\(-h/(\rho A)\) once they are classical. From a share of about one on the saddle may no
+longer limit the rate, and the bar failed in tests. The integral alone is therefore
+refused above a share of 0.75.
+
 **Repetitions.** The \(n\)-fold orbit has the action \(n\,\Delta S(\beta/n)\).
 Its prefactor takes the ratio \(R\) of the transverse partition functions of
 orbit and saddle to the power \(n\), and the single orbit already holds one
@@ -323,6 +363,19 @@ Where a model changes \(\ln\kappa\) by more than 0.3 the rate is refused. The an
 H + CH4 has its crossover at 340.7 K. At 300 K the uniform rate is 1.693 with a
 bar of 0.38, the plain one is 2.273, and MCTDH on the same surface gives 1.486.
 At 250 K the three are 2.736 with a bar of 0.28, 2.933 and 2.623.
+
+On an Eckart barrier with \(\gamma=12\) and a mode of frequency
+\((17.6-8.6\operatorname{sech}^2x)/\beta_c\) across it, against two-dimensional
+scattering:
+
+| \(T/T_c\) | exact | formula | uniform | bar |
+|---|---|---|---|---|
+| 3 | 0.130 | 2.125 | refused | |
+| 2 | 0.298 | 2.109 | 0.234 | 0.32 |
+| 1.5 | 0.509 | 2.022 | 0.434 | 0.37 |
+| 1.25 | 0.715 | 1.944 | 0.638 | 0.40 |
+| 1 | 1.096 | 1.862 | 1.020 | 0.41 |
+| 0.91 | 1.320 | 1.854 | 1.584 | 0.75 |
 
 On \(e^{-x^2-0.45x^4}\), smooth and narrower than its parabola, with
 \(\gamma=12\):

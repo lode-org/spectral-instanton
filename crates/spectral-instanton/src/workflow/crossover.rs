@@ -415,13 +415,17 @@ pub(super) fn add_uniform<P: Pes>(
             // The errors of the products and of the saddle, together where the
             // row has an orbit.
             let products = row.stopping_bar.products;
-            let of_family = |family: &CrossoverFamily, products: Option<f64>| {
-                let mut rate = family.uniform(beta)?;
+            let of_family = |family: &CrossoverFamily, bounded: bool| {
+                let mut rate = if bounded {
+                    family.bounded(beta)?
+                } else {
+                    family.uniform(beta)?
+                };
                 rate.bar.numerical += products.map_or_else(|| left.error(beta), Ok)?;
                 Ok::<_, SiError>(rate)
             };
             let mut rate = match &family {
-                Some(Ok(family)) => of_family(family, products).map_err(|error| error.to_string()),
+                Some(Ok(family)) => of_family(family, false).map_err(|error| error.to_string()),
                 Some(Err(reason)) => Err(reason.clone()),
                 None => Err(format!(
                     "there is no plain orbit at this temperature, and T/Tc = {:.3} is too far \
@@ -461,9 +465,17 @@ pub(super) fn add_uniform<P: Pes>(
                     }
                     closer
                 });
-                if let Some(Ok(closer)) = closer.as_ref().map(|family| of_family(family, products))
-                {
-                    rate = Ok(closer);
+                let usual = family.as_ref().and_then(|family| family.as_ref().ok());
+                let tries = [
+                    (closer.as_ref(), false),
+                    (closer.as_ref(), true),
+                    (usual, true),
+                ];
+                let read = tries
+                    .into_iter()
+                    .find_map(|(family, bounded)| of_family(family?, bounded).ok());
+                if let Some(read) = read {
+                    rate = Ok(read);
                 }
             }
             rate

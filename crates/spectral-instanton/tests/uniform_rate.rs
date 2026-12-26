@@ -135,6 +135,40 @@ struct Stiffer {
     drop: f64,
 }
 
+impl Stiffer {
+    /// Opacity `beta_c`, and the frequencies in units of `1/β_c`.
+    fn new(beta_c: f64, far: f64, drop: f64) -> Self {
+        Self {
+            mass: 2.0 * (beta_c / (2.0 * PI)).powi(2),
+            far: far / beta_c,
+            drop: drop / beta_c,
+        }
+    }
+
+    /// The usual orbits and the closer ones.
+    fn families(mut self, beta_c: f64) -> [CrossoverFamily; 2] {
+        let masses = [self.mass; 2];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0; 2],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let usual =
+            CrossoverFamily::new(&mut self, &system, beta_c, ColdOptions::default).expect("orbits");
+        let closer = CrossoverFamily::closer(
+            &mut self,
+            &system,
+            beta_c,
+            ColdOptions::default,
+            &usual.orbits,
+        )
+        .expect("closer orbits");
+        [usual, closer]
+    }
+}
+
 impl Pes for Stiffer {
     fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
         let mut energy = vec![];
@@ -409,35 +443,13 @@ fn a_barrier_that_narrows_too_fast_is_refused_above_the_crossover() {
 #[test]
 fn closer_orbits_agree_with_the_usual_ones_and_refuse_the_same_barrier() {
     let beta_c = 12.0;
-    let mass = 2.0 * (beta_c / (2.0 * PI)).powi(2);
-    let mut surface = Stiffer {
-        mass,
-        far: 30.0 / beta_c,
-        drop: 2.0 / beta_c,
-    };
+    let surface = Stiffer::new(beta_c, 30.0, 2.0);
     let lower = Eckart {
         barrier: 1.0 - 0.5 * surface.drop,
         width: 1.0,
-        mass,
+        mass: surface.mass,
     };
-    let masses = [mass; 2];
-    let system = ColdSystem {
-        masses: &masses,
-        x_ts: &[0.0; 2],
-        e_ts: 1.0,
-        molecule: false,
-        periodic: false,
-    };
-    let usual =
-        CrossoverFamily::new(&mut surface, &system, beta_c, ColdOptions::default).expect("orbits");
-    let closer = CrossoverFamily::closer(
-        &mut surface,
-        &system,
-        beta_c,
-        ColdOptions::default,
-        &usual.orbits,
-    )
-    .expect("closer orbits");
+    let [usual, closer] = surface.families(beta_c);
     assert_eq!(closer.orbits[2..], usual.orbits[..2]);
     for ratio in [0.5, 0.7, 0.9, 1.1] {
         let exact = exact_eckart_rate(&lower, 1.0 / (KB_DEFAULT * ratio * beta_c))
@@ -470,6 +482,83 @@ fn closer_orbits_agree_with_the_usual_ones_and_refuse_the_same_barrier() {
     )
     .and_then(|family| family.uniform(0.7 * case.beta_c));
     assert!(refusal.is_err());
+}
+
+/// Exact `ln κ` of [`Stiffer`] from two-dimensional scattering, as `(β_c, far β_c,
+/// drop β_c)` with the values at `β/β_c` = 0.5, 0.7, 0.9, 1 and 1.1.
+const STIFFER: [([f64; 3], [f64; 5]); 5] = [
+    ([12.0, 17.6, 8.6], [0.298, 0.557, 0.894, 1.096, 1.320]),
+    ([12.0, 30.0, 8.6], [0.310, 0.568, 0.908, 1.111, 1.337]),
+    ([20.0, 30.0, 8.6], [0.359, 0.700, 1.188, 1.502, 1.871]),
+    ([12.0, 30.0, 5.4], [0.365, 0.680, 1.104, 1.360, 1.649]),
+    ([12.0, 30.0, 2.0], [0.425, 0.803, 1.322, 1.642, 2.007]),
+];
+
+#[test]
+fn the_bar_covers_a_mode_that_is_much_stiffer_along_the_orbit() {
+    for ([beta_c, far, drop], exact) in STIFFER {
+        let [usual, _] = Stiffer::new(beta_c, far, drop).families(beta_c);
+        for (ratio, exact) in [0.5, 0.7, 0.9, 1.0, 1.1].into_iter().zip(exact) {
+            let rate = usual.uniform(ratio * beta_c).expect("uniform");
+            let place = format!("opacity {beta_c}, far {far}, drop {drop}, β/βc {ratio}");
+            assert_covers(&rate, exact, &place);
+            assert!(rate.bar.total() < 0.9, "{place}: {:?}", rate.bar);
+        }
+    }
+}
+
+#[test]
+fn a_mode_that_takes_most_of_the_barrier_away_is_refused_by_name() {
+    let beta_c = 12.0;
+    for family in Stiffer::new(beta_c, 17.6, 8.6).families(beta_c) {
+        for refusal in [
+            family.uniform(beta_c / 3.0).expect_err("uniform"),
+            family.bounded(beta_c / 3.0).expect_err("bounded"),
+        ] {
+            assert!(
+                refusal.to_string().contains("stiffer along the orbits"),
+                "{refusal}"
+            );
+        }
+    }
+}
+
+/// The integral over the energies takes over gradually.
+#[test]
+fn the_rate_of_a_stiffening_mode_has_no_step_in_the_temperature() {
+    let beta_c = 12.0;
+    let [usual, _] = Stiffer::new(beta_c, 17.6, 7.0).families(beta_c);
+    let mut last: Option<f64> = None;
+    for step in 0..400 {
+        let ratio = 0.5 + 0.0025 * f64::from(step);
+        let next = usual.uniform(ratio * beta_c).ok().map(|rate| rate.ln_kappa);
+        if let (Some(last), Some(next)) = (last, next) {
+            assert!((next - last).abs() < 0.03, "{ratio}: {last} to {next}");
+        }
+        last = next;
+    }
+}
+
+#[test]
+fn the_integral_over_the_energies_covers_a_narrow_barrier_or_refuses_it() {
+    for opacity in [12.0, 24.0] {
+        for profile in [narrowing as Profile, gaussian] {
+            let mut case = Case::new(profile, 0.0, 0.0, opacity);
+            let family = case.family().expect("orbits");
+            for ratio in [0.3, 0.5, 0.7, 0.9, 1.0, 1.1, 1.3] {
+                let place = format!("opacity {opacity}, β/βc {ratio}");
+                match family.bounded(ratio * case.beta_c) {
+                    Ok(rate) => assert_covers(&rate, case.exact(0.0, ratio), &place),
+                    Err(refusal) => assert!(ratio < 0.8, "{place}: {refusal}"),
+                }
+            }
+        }
+        let mut case = Case::new(narrow, 0.0, 0.0, opacity);
+        let family = case.family().expect("orbits");
+        for ratio in [0.3, 0.7, 1.0, 1.3] {
+            assert!(family.bounded(ratio * case.beta_c).is_err(), "{ratio}");
+        }
+    }
 }
 
 #[test]

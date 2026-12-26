@@ -112,6 +112,12 @@ added to it. The path that goes round twice has its pole at \(\rho=2\). It is
 only in \(\pi\rho/\sin\pi\rho\), and from \(\rho=1.5\) on the correction is
 \(\Gamma\) of the orbit itself on the uniform rate.
 
+*The push of the zero-point energy counts once.* \(\Gamma\) contains the push of the
+orbit to another energy, \(h'^2/2W''\). The uniform rate can hold the same term as
+\(s=\tilde h^2/4A\) ([derivation](uniform-crossover.md)), where a mode across the path
+stiffens along the orbit. What it has of \(s\) is taken off before the correction is
+formed, at every temperature, so that the correction and its size do not depend on it.
+
 **Check.** \(\ln\kappa\) of asymmetric Eckart barriers less the exact value.
 \(V_1/k_BT_c\) and \(V_\infty/V_1\) name the barrier. The shape of these orbits
 changes with temperature, which the symmetric barrier does not test.

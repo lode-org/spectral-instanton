@@ -57,7 +57,7 @@ const START_SHARE: f64 = 0.1;
 const TWO_PATHS: f64 = 0.2;
 /// The same distance from which the image can already be a path of its own.
 const DOUBTFUL_PATHS: f64 = 0.1;
-/// The warning of a rate without an error because of the noise of an engine.
+/// The warning of a rate whose error the noise of an engine leaves unknown.
 const UNKNOWN_ERROR: &str = "the noise of the forces of the engine is large enough to remove a \
                              soft vibration, so no error of the rate can be given and the rate is \
                              not confirmed";
@@ -496,7 +496,7 @@ struct Solved {
     log: f64,
     /// With the noise.
     error: Option<f64>,
-    /// Not finite where the noise leaves no error, see [`deviation_of`].
+    /// Not finite where the noise leaves no error, see [`Molecule::deviation_by_minimum`].
     noise: Option<f64>,
     beta: f64,
     next_order: Option<f64>,
@@ -536,7 +536,7 @@ struct Total {
     log: f64,
     error: Option<f64>,
     noise: Option<f64>,
-    /// The noise leaves no error of one of them.
+    /// One of them has no error because of the noise, or because it was not measured.
     unknown_error: bool,
 }
 
@@ -566,7 +566,9 @@ struct Engines {
     /// to it.
     minimum: Option<StationaryPoint>,
     left: saddle::Left,
-    noise: Option<EngineNoise>,
+    /// `None` for an engine that knows no second way to a product, and the refusal of a call
+    /// that only the measurement needs.
+    noise: Result<Option<EngineNoise>, SiError>,
     /// Minimum of the product below the crossing point, once it was looked for.
     product: OnceCell<Option<Well>>,
 }
@@ -578,7 +580,7 @@ impl Engines {
             zero,
             minimum: None,
             left: saddle::Left::default(),
-            noise: None,
+            noise: Ok(None),
             product: OnceCell::new(),
         }
     }
@@ -619,19 +621,6 @@ struct EngineNoise {
 }
 
 impl EngineNoise {
-    /// `None` also where a call fails that only the measurement needs. The rates are then as
-    /// without it.
-    fn known(
-        engines: &[RefCell<EngineGate>; 2],
-        minimum: &[f64],
-        crossing: &[f64],
-    ) -> Option<Self> {
-        Self::measure(engines, minimum, crossing).unwrap_or_else(|error| {
-            eprintln!("golden-rule: the noise of the forces was not measured: {error}");
-            None
-        })
-    }
-
     fn measure(
         [reactant, product]: &[RefCell<EngineGate>; 2],
         minimum: &[f64],
@@ -740,7 +729,7 @@ impl Molecule {
                 let at_crossing = |engine| State::of_engine(engine, &crossing.coordinates_bohr);
                 let crossed = [at_crossing(&states[0])?, at_crossing(&states[1])?];
                 let zero = well.energy;
-                let noise = EngineNoise::known(&states, &bottom, &crossing.coordinates_bohr);
+                let noise = EngineNoise::measure(&states, &bottom, &crossing.coordinates_bohr);
                 let engines = Engines {
                     minimum: moved,
                     left,
@@ -895,15 +884,22 @@ impl Molecule {
         engines.left.error(beta)
     }
 
+    /// Why the noise of the engines is not known.
+    fn unmeasured_noise(&self) -> Option<&SiError> {
+        self.engines.as_ref()?.noise.as_ref().err()
+    }
+
     /// Standard deviation of a number that `of` takes from the Hessian of the minimum. `None`
-    /// without the noise of an engine, and infinite where a Hessian with noise has no such
-    /// number.
+    /// without the noise of an engine, and infinite where the noise was not measured or where a
+    /// Hessian with noise has no such number.
     fn deviation_by_minimum(
         &self,
         of: impl Fn(&ReactantWell<'_>) -> Result<f64, SiError>,
     ) -> Result<Option<f64>, SiError> {
-        let Some(noise) = self.engines.as_ref().and_then(|it| it.noise.as_ref()) else {
-            return Ok(None);
+        let noise = match self.engines.as_ref().map(|engines| &engines.noise) {
+            None | Some(Ok(None)) => return Ok(None),
+            Some(Err(_)) => return Ok(Some(f64::INFINITY)),
+            Some(Ok(Some(noise))) => noise,
         };
         let hessian = &self.reactant.hessian;
         let (scale, mut signs) = (noise.minimum.first_order(hessian), Signs::new(2));
@@ -938,9 +934,13 @@ impl Molecule {
         Ok(probability.zip(rate).map(|(a, b)| a.max(b)))
     }
 
-    /// Standard deviation of `ln(k Z)` by the noise of the Hessians along `path`.
+    /// Standard deviation of `ln(k Z)` by the noise of the Hessians along `path`, infinite and
+    /// `None` as for [`Self::deviation_by_minimum`].
     fn deviation_by_path(&self, path: &LobattoGoldenRate) -> Option<f64> {
-        let noise = self.engines.as_ref()?.noise.as_ref()?;
+        let Ok(noise) = &self.engines.as_ref()?.noise else {
+            return Some(f64::INFINITY);
+        };
+        let noise = noise.as_ref()?;
         let scale = [0, 1]
             .map(|state| noise.path[state].first_order(&self.crossed[state].hessian))
             .into_iter()
@@ -1282,7 +1282,13 @@ impl Molecule {
         let quadratic = || checks().filter_map(|check| check.quadratic.as_ref());
         let mut warnings = Vec::new();
         if total.unknown_error {
-            warnings.push(UNKNOWN_ERROR.to_string());
+            warnings.push(match self.unmeasured_noise() {
+                Some(error) => format!(
+                    "the noise of the forces of the engine could not be measured, so no error of \
+                     the rate can be given and the rate is not confirmed: {error}"
+                ),
+                None => UNKNOWN_ERROR.to_string(),
+            });
         }
         if let Some(share) = largest_return(solved).filter(|share| *share > DOUBTFUL_RETURN) {
             warnings.push(format!(
@@ -2183,23 +2189,42 @@ mod tests {
 
     /// Only the measurement of the noise asks for these products.
     #[test]
-    fn a_product_that_fails_leaves_the_rate_without_its_noise() {
+    fn a_failed_measurement_of_the_noise_leaves_the_rate_unconfirmed() {
         let mut molecule = pyramid([LIGHT; 3], true);
         let expected = molecule.thermal_row(2_000.0, 1e-4);
-        assert!(expected.noise_bar.is_none());
+        let at_energy = molecule.energy_row(9.0, 1e-4);
+        assert!(expected.noise_bar.is_none() && expected.ln_rate_error.is_some());
+        assert_eq!(expected.status, "ok");
         let engines = molecule.engines.as_mut().unwrap();
         for state in &mut engines.states {
             let fail = |_: &[f64], _: &[f64]| Err(SiError::runtime("the engine gave no forces"));
             state.get_mut().set_independent_product(fail);
         }
         let points = ["minimum", "reactant"].map(|state| shipped(state).coordinates_bohr);
-        assert!(EngineNoise::measure(&engines.states, &points[0], &points[1]).is_err());
-        engines.noise = EngineNoise::known(&engines.states, &points[0], &points[1]);
+        engines.noise = EngineNoise::measure(&engines.states, &points[0], &points[1]);
+        assert!(engines.noise.is_err());
+        let says_why = |text: &str| {
+            text.contains("could not be measured, so no error")
+                && text.contains("the engine gave no forces")
+        };
+
         let row = molecule.thermal_row(2_000.0, 1e-4);
+        assert_eq!((row.status, row.ln_rate), ("approximate", expected.ln_rate));
+        assert_eq!((row.ln_rate_error, row.noise_bar), (None, None));
+        assert_eq!(row.ratio_to_classical, None);
+        assert!(says_why(&serde_json::to_string(&row).unwrap()));
+        assert!(csv_cells(&row).iter().any(|cell| says_why(cell)));
+
+        let row = molecule.energy_row(9.0, 1e-4);
         assert_eq!(
-            (row.ln_rate, row.ln_rate_error, row.noise_bar),
-            (expected.ln_rate, expected.ln_rate_error, None)
+            (row.status, row.rate_per_s),
+            ("approximate", at_energy.rate_per_s)
         );
+        assert_eq!((row.ln_error, row.noise_bar), (None, None));
+        assert!(says_why(&serde_json::to_string(&row).unwrap()));
+        assert!(fixed_energy::csv_cells(&row)
+            .iter()
+            .any(|cell| says_why(cell)));
     }
 
     /// A minimum along a soft mode can be gone with the noise. The rate is then as without it, and
@@ -2221,10 +2246,10 @@ mod tests {
             let noise = |size: f64| HessianNoise {
                 columns: vec![vec![size; 12]; 8],
             };
-            molecule.engines.as_mut().unwrap().noise = Some(EngineNoise {
+            molecule.engines.as_mut().unwrap().noise = Ok(Some(EngineNoise {
                 minimum: noise(size),
                 path: [noise(0.0), noise(0.0)],
-            });
+            }));
         };
         set_noise(&mut molecule, 1e-9);
         let small = molecule.deviation_by_minimum(lost).unwrap();

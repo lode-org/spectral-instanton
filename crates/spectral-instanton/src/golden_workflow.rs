@@ -395,7 +395,7 @@ impl GoldenReport {
 pub struct GoldenRecord {
     pub temperature_k: f64,
     /// `ok`, `approximate` for a rate that depends on where the time integral ends, that
-    /// steepest descent does not hold for or whose error the noise of an engine leaves unknown,
+    /// steepest descent does not hold for or whose error is unknown for the noise of an engine,
     /// or `refused`.
     pub status: &'static str,
     /// Ratio of the thermal integral over the energy to its value by steepest descent, along

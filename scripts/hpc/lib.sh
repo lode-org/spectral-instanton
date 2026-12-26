@@ -94,7 +94,9 @@ si_link_blas() {
   if [[ -n "${SI_TARGET_CPU:-}" ]]; then
     RUSTFLAGS="${RUSTFLAGS} -C target-cpu=${SI_TARGET_CPU}"
   fi
-  export RUSTFLAGS
+  # rustdoc links the documentation tests and does not read RUSTFLAGS.
+  RUSTDOCFLAGS="${RUSTFLAGS}"
+  export RUSTFLAGS RUSTDOCFLAGS
 }
 
 # Print where and with what a job runs. The environment is not dumped: it can

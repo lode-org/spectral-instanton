@@ -191,7 +191,7 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
             })
         };
         let kappas = [kappa(1.5, Some(0.3)), kappa(2.0, None)];
-        let k = reaction.rate_constants("cm3/s", beta, kappas).unwrap();
+        let k = reaction.rate_constants("cm3/s", beta, 0.0, kappas).unwrap();
         let tst = k.harmonic_tst;
         close(tst.ln_value, reference, tst.numerical_bar);
         assert_eq!((tst.bar, tst.lower, tst.upper), (None, None, None));
@@ -260,7 +260,9 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
     let reaction = Reaction::solve(&settings, &geometry, energy, &mut pes).unwrap();
     for (temperature, reference) in FOUR_ATOMS {
         let beta = 1.0 / (KB_DEFAULT * temperature);
-        let k = reaction.rate_constants("1/s", beta, [None; 2]).unwrap();
+        let k = reaction
+            .rate_constants("1/s", beta, 0.0, [None; 2])
+            .unwrap();
         let tst = k.harmonic_tst;
         close(tst.ln_value, reference, tst.numerical_bar);
         assert!(k.recommended.is_none() && k.plain_instanton.is_none());
@@ -328,10 +330,11 @@ fn run_at(
         &mut report,
         |_| {
             calls += 1;
-            // One call before the rows, and two for each: after its rate and
-            // after the estimate of the step error.
+            // Two calls around the search for the saddle, one before the rows,
+            // and two for each: after its rate and after the estimate of the
+            // step error.
             SurfaceSnapshot {
-                failure: (fail && calls > 5).then(|| "the engine stopped".to_string()),
+                failure: (fail && calls > 7).then(|| "the engine stopped".to_string()),
                 ..SurfaceSnapshot::default()
             }
         },

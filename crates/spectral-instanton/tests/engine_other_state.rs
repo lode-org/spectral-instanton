@@ -30,9 +30,23 @@ fn engine() -> &'static Path {
 
 /// The row of a rate at 250 K. `wrong` says which calls come from the other state.
 fn row(name: &str, wrong: &str, route: &str, keys: &str) -> serde_json::Value {
+    let report = report(name, [0.0; 3], wrong, route, keys);
+    report["results"][0].clone()
+}
+
+/// The report of a rate at 250 K from a file with the atom at `place_of_atom`, in angstrom.
+/// The saddle is at the origin.
+fn report(
+    name: &str,
+    place_of_atom: [f64; 3],
+    wrong: &str,
+    route: &str,
+    keys: &str,
+) -> serde_json::Value {
     let place = directory().join(name);
     std::fs::create_dir_all(&place).expect("create the directory of the case");
-    std::fs::write(place.join("saddle.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("geometry");
+    let [x, y, z] = place_of_atom;
+    std::fs::write(place.join("saddle.xyz"), format!("1\n\nH {x} {y} {z}\n")).expect("geometry");
     std::fs::write(place.join("calls.txt"), wrong).expect("calls");
     let config = place.join("config.toml");
     std::fs::write(
@@ -61,9 +75,8 @@ fn row(name: &str, wrong: &str, route: &str, keys: &str) -> serde_json::Value {
         .arg(&config)
         .output()
         .expect("run spectral-instanton");
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)));
-    report["results"][0].clone()
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)))
 }
 
 fn number(row: &serde_json::Value, field: &str) -> f64 {
@@ -91,6 +104,34 @@ fn a_gradient_of_another_state_does_not_reach_the_rate() {
                 (found - expected).abs() < 1e-5,
                 "{name} {at}: {found} {expected}"
             );
+        }
+    }
+}
+
+/// One wrong call at every position of the search for the saddle.
+#[test]
+fn a_gradient_of_another_state_does_not_move_the_saddle() {
+    let at_the_saddle = number(&row("at-the-saddle", "", "chirped", ""), "ln_kappa");
+    for (name, away) in [
+        ("near", [0.003, 0.001, -0.002]),
+        ("off", [0.04, 0.02, -0.02]),
+        ("far", [0.13, 0.05, -0.05]),
+    ] {
+        let distance = away.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let clean = report(&format!("{name}-clean"), away, "", "chirped", "");
+        // The energy at the file and the check of the translation come before the search.
+        let calls = number(&clean["saddle"], "forces") as i64 + 5;
+        assert!(calls > 10, "{clean}");
+        for at in std::iter::once(-1).chain(0..calls) {
+            let wrong = format!("{at} 0");
+            let report = report(&format!("{name}-{at}"), away, &wrong, "chirped", "");
+            let found = number(&report["results"][0], "ln_kappa");
+            assert!(
+                (found - at_the_saddle).abs() < 1e-5,
+                "{name} {at}: {found} {at_the_saddle}"
+            );
+            let moved = number(&report["saddle"], "moved_angstrom");
+            assert!((moved - distance).abs() < 1e-6, "{name} {at}: {moved}");
         }
     }
 }

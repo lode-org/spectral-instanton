@@ -32,7 +32,7 @@ It does not include:
 * What an absolute rate constant leaves out
 The rate constants of =[rate_constant]= take the vibrations of the reactants and of the saddle as harmonic, and every species as a rigid classical rotor. They have no anharmonicity and no rotation-vibration coupling. A classical rotor is a poor model of H_2 at low temperature. The symmetry numbers and electronic degeneracies are inputs, and no check finds a wrong one.
 
-How far the saddle is from the stationary point of the surface changes both rate constants, and only the second-order part of this is in the bar of the harmonic one. Without noise in the forces the search described in [[file:output.org][=saddle=]] leaves nothing of it.
+How far the saddle is from the stationary point of the surface changes the harmonic rate constant. The search described in [[file:output.org][=saddle=]] leaves nothing of it without noise in the forces, and puts an estimate of the rest into the bar with it.
 
 * The saddle of a gpridge run is taken as given
 Every other surface is searched for the saddle next to =system.geometry= before the first row. The gpridge surrogate is an expansion about the geometry of the file with its Hessian. A geometry off the saddle changes =ln κ= there, and no bar shows it: the vibrations change in first order of the distance and the energy in second order.

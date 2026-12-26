@@ -139,6 +139,32 @@ fn a_distant_surface_replaces_one_with_a_low_action_margin() {
     assert_close(found.rate_zr / exact, 1.0, 0.02, "rate");
 }
 
+/// The correlation function of a branch near the crossing falls more slowly than a Gaussian.
+/// The rate there is 1.4 to 1.8 times the golden rule.
+#[test]
+fn a_distant_surface_replaces_one_with_another_rate() {
+    for (x0, bias, beta) in [
+        (2.5, 2.5, 60.0),
+        (5.0, 21.0, 24.0),
+        (5.0, -20.0, 24.0),
+        (4.0, 11.0, 24.0),
+        (2.0, 1.0, 40.0),
+    ] {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0,
+            bias,
+        };
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        let found = solve(&model, beta, 1e-3).unwrap();
+        let expected = biased_golden_rule_rate_zr(&model, beta, 1e-3);
+        assert_close(found.rate_zr / expected, 1.0, 0.01, &what);
+        assert!(found.position_error.is_some(), "{what}");
+    }
+}
+
 /// The rate at a distant surface is also constant here, at 0.39 and 0.07 times the exact
 /// one, because it misses that the reaction paths hop back.
 #[test]

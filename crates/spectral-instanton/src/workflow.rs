@@ -356,6 +356,8 @@ pub struct WorkflowReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hvp: Option<HvpSource>,
     pub geometry: Option<String>,
+    /// `None` when the surface is not one of potlibc.
+    pub charge: Option<crate::SurfaceCharge>,
     pub provenance: Provenance,
     /// The crossover and the orbits behind `uniform`. `None` when the command
     /// or the configuration does not ask for the uniform rate.
@@ -841,13 +843,7 @@ pub fn execute(
         validate_config(config, None)?;
     }
     let geometry = read_geometry(&config.system)?;
-    if let Some(geometry) = geometry
-        .as_ref()
-        .filter(|_| config.orbit_file(command).is_some())
-    {
-        orbit_file::check_masses(&orbit_atoms(config, geometry))?;
-    }
-    validate_config(config, geometry.as_ref())?;
+    check_geometry(config, command, geometry.as_ref())?;
     let provenance = provenance();
     let mut report = WorkflowReport {
         schema_version: 1,
@@ -862,6 +858,7 @@ pub fn execute(
             .geometry
             .as_ref()
             .map(|path| path.display().to_string()),
+        charge: None,
         provenance,
         crossover: None,
         results: Vec::new(),
@@ -1037,10 +1034,36 @@ pub fn execute(
             );
         }
         PesConfig::Potlibc(potlibc) => {
+            let opened = crate::potlibc::open_surface(
+                potlibc,
+                geometry.as_ref().map(|geometry| crate::potlibc::Atoms {
+                    symbols: &geometry.symbols,
+                    coordinates_bohr: &geometry.coordinates_bohr,
+                }),
+            )?;
+            let geometry = match opened.reference {
+                Some(reference) => {
+                    report.geometry = Some(reference.origin);
+                    Some(Geometry {
+                        masses_au: masses_au(
+                            config.system.masses_amu.as_deref(),
+                            reference.symbols.len(),
+                            "potlibc",
+                        )?,
+                        symbols: reference.symbols,
+                        fixed: vec![false; reference.coordinates_bohr.len()],
+                        coordinates_bohr: reference.coordinates_bohr,
+                        cell_angstrom: [0.0; 9],
+                        periodic_axes: [false; 3],
+                    })
+                }
+                None => geometry,
+            };
+            check_geometry(config, command, geometry.as_ref())?;
             let geometry = require_geometry(geometry.as_ref(), "potlibc")?;
-            let x = &geometry.coordinates_bohr;
-            let (mut pes, surface) = crate::potlibc::potlibc_gate(potlibc, &geometry.symbols, x)?;
-            let energy = pes.one(x)?.0;
+            report.charge = Some(opened.charge);
+            let (mut pes, surface) = (opened.gate, opened.handle);
+            let energy = pes.one(&geometry.coordinates_bohr)?.0;
             check_translation(&config.system, geometry, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
@@ -1186,6 +1209,19 @@ fn validate_interpolation(config: &WorkflowConfig) -> Result<(), SiError> {
     Ok(())
 }
 
+/// Everything that is refused before a surface is asked for a rate. potlibc can
+/// give the geometry after this has run without one, and it then runs again.
+fn check_geometry(
+    config: &WorkflowConfig,
+    command: WorkflowCommand,
+    geometry: Option<&Geometry>,
+) -> Result<(), SiError> {
+    if let Some(geometry) = geometry.filter(|_| config.orbit_file(command).is_some()) {
+        orbit_file::check_masses(&orbit_atoms(config, geometry))?;
+    }
+    validate_config(config, geometry)
+}
+
 fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Result<(), SiError> {
     if let Some(settings) = &config.rate_constant {
         settings.validate(config, geometry)?;
@@ -1224,6 +1260,9 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
                 "analytic toy systems must omit system.geometry and system.masses_amu and set system.molecule = false and system.periodic = false",
             ));
         }
+        return Ok(());
+    }
+    if geometry.is_none() && matches!(config.pes, PesConfig::Potlibc(_)) {
         return Ok(());
     }
     let geometry = require_geometry(geometry, config.pes.kind())?;
@@ -2302,79 +2341,84 @@ fn publish_cell(refused: bool, text: String) -> String {
 fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer
-        .write_record(crossover::header([
-            "system",
-            "command",
-            "strictness",
-            "kb_convention",
-            "temperature_k",
-            "status",
-            "ln_kappa",
-            "bar_total",
-            "bar_continuum_estimate",
-            "bar_determinant",
-            "bar_orbit",
-            "bar_roundoff",
-            "bar_symmetry",
-            "forces",
-            "solver_force_requests",
-            "hvps",
-            "saddle_hvps",
-            "orbit_hvps",
-            "determinant_hvps",
-            "action",
-            "log_determinant",
-            "phase",
-            "rotation",
-            "stable_modes",
-            "cosines",
-            "gp_true_energy_calls",
-            "gp_true_gradient_calls",
-            "gp_true_hessian_calls",
-            "gp_hessians",
-            "gp_predictions",
-            "gp_fits",
-            "gp_observations",
-            "refusal_kind",
-            "refusal_reason",
-            "git_sha",
-            "blas",
-            "formula",
-            "bend_integrated_ln_kappa",
-            "bend_integrated_bar",
-            "bend_bar_gaussian",
-            "bend_bar_beads",
-            "bend_bar_radial",
-            "bend_bar_angular",
-            "bend_bar_cut",
-            "bend_bar_coordinate",
-            "gaussian_orbit",
-            "gaussian_ln_kappa",
-            "gaussian_bar",
-            "gaussian_morse_index",
-            "straight_orbit_morse_index",
-            "soft_eigenvalue",
-            "bend_refusal",
-            "exact_hvps",
-            "internal_rotation_ln_kappa",
-            "internal_rotation_bar",
-            "internal_rotation_bar_gaussian",
-            "internal_rotation_bar_beads",
-            "internal_rotation_bar_angle",
-            "internal_rotation_bar_coordinate",
-            "internal_rotation_bar_winding",
-            "internal_rotation_gaussian_orbit",
-            "internal_rotation_gaussian_ln_kappa",
-            "internal_rotation_gaussian_bar",
-            "internal_rotation_saddle_orbit_morse_index",
-            "internal_rotation_symmetry_number",
-            "internal_rotation_action_range",
-            "internal_rotation_exchange",
-            "internal_rotation_refusal",
-            "bar_products",
-            "hessians",
-        ]))
+        .write_record(
+            crossover::header([
+                "system",
+                "command",
+                "strictness",
+                "kb_convention",
+                "temperature_k",
+                "status",
+                "ln_kappa",
+                "bar_total",
+                "bar_continuum_estimate",
+                "bar_determinant",
+                "bar_orbit",
+                "bar_roundoff",
+                "bar_symmetry",
+                "forces",
+                "solver_force_requests",
+                "hvps",
+                "saddle_hvps",
+                "orbit_hvps",
+                "determinant_hvps",
+                "action",
+                "log_determinant",
+                "phase",
+                "rotation",
+                "stable_modes",
+                "cosines",
+                "gp_true_energy_calls",
+                "gp_true_gradient_calls",
+                "gp_true_hessian_calls",
+                "gp_hessians",
+                "gp_predictions",
+                "gp_fits",
+                "gp_observations",
+                "refusal_kind",
+                "refusal_reason",
+                "git_sha",
+                "blas",
+                "formula",
+                "bend_integrated_ln_kappa",
+                "bend_integrated_bar",
+                "bend_bar_gaussian",
+                "bend_bar_beads",
+                "bend_bar_radial",
+                "bend_bar_angular",
+                "bend_bar_cut",
+                "bend_bar_coordinate",
+                "gaussian_orbit",
+                "gaussian_ln_kappa",
+                "gaussian_bar",
+                "gaussian_morse_index",
+                "straight_orbit_morse_index",
+                "soft_eigenvalue",
+                "bend_refusal",
+                "exact_hvps",
+                "internal_rotation_ln_kappa",
+                "internal_rotation_bar",
+                "internal_rotation_bar_gaussian",
+                "internal_rotation_bar_beads",
+                "internal_rotation_bar_angle",
+                "internal_rotation_bar_coordinate",
+                "internal_rotation_bar_winding",
+                "internal_rotation_gaussian_orbit",
+                "internal_rotation_gaussian_ln_kappa",
+                "internal_rotation_gaussian_bar",
+                "internal_rotation_saddle_orbit_morse_index",
+                "internal_rotation_symmetry_number",
+                "internal_rotation_action_range",
+                "internal_rotation_exchange",
+                "internal_rotation_refusal",
+                "bar_products",
+                "hessians",
+            ])
+            .into_iter()
+            .chain(["charge", "charge_note"]),
+        )
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
+    let charge = report.charge.as_ref();
     for row in &report.results {
         let refusal = row.refusal.as_ref();
         let refused = row_is_refused(row.status, refusal.is_some() || row.plain_refusal.is_some());
@@ -2388,143 +2432,155 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
         };
         let number = |value: Option<f64>| publish_cell(refused, optional(value));
         writer
-            .write_record(with_uniform([
-                report.system.clone(),
-                format!("{:?}", report.command).to_lowercase(),
-                format!("{:?}", report.strictness).to_lowercase(),
-                match report.kb_convention {
-                    KbConvention::Codata2018 => "codata2018".to_string(),
-                    KbConvention::PreCodata => "pre_codata".to_string(),
-                },
-                row.temperature_k.to_string(),
-                row.status.to_string(),
-                publish_cell(refused, optional(row.ln_kappa)),
-                publish_cell(refused, optional(row.stopping_bar.total)),
-                publish_cell(refused, optional(row.stopping_bar.continuum_estimate)),
-                publish_cell(refused, optional(row.stopping_bar.determinant)),
-                publish_cell(refused, optional(row.stopping_bar.orbit)),
-                publish_cell(refused, optional(row.stopping_bar.roundoff)),
-                publish_cell(refused, optional(row.stopping_bar.symmetry)),
-                publish_cell(refused, row.evaluations.forces.to_string()),
-                publish_cell(
-                    refused,
-                    row.evaluations
-                        .solver_force_requests
+            .write_record(
+                with_uniform([
+                    report.system.clone(),
+                    format!("{:?}", report.command).to_lowercase(),
+                    format!("{:?}", report.strictness).to_lowercase(),
+                    match report.kb_convention {
+                        KbConvention::Codata2018 => "codata2018".to_string(),
+                        KbConvention::PreCodata => "pre_codata".to_string(),
+                    },
+                    row.temperature_k.to_string(),
+                    row.status.to_string(),
+                    publish_cell(refused, optional(row.ln_kappa)),
+                    publish_cell(refused, optional(row.stopping_bar.total)),
+                    publish_cell(refused, optional(row.stopping_bar.continuum_estimate)),
+                    publish_cell(refused, optional(row.stopping_bar.determinant)),
+                    publish_cell(refused, optional(row.stopping_bar.orbit)),
+                    publish_cell(refused, optional(row.stopping_bar.roundoff)),
+                    publish_cell(refused, optional(row.stopping_bar.symmetry)),
+                    publish_cell(refused, row.evaluations.forces.to_string()),
+                    publish_cell(
+                        refused,
+                        row.evaluations
+                            .solver_force_requests
+                            .map(|value| value.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    publish_cell(refused, row.evaluations.hvps.to_string()),
+                    publish_cell(refused, row.evaluations.saddle_hvps.to_string()),
+                    publish_cell(refused, row.evaluations.orbit_hvps.to_string()),
+                    publish_cell(refused, row.evaluations.determinant_hvps.to_string()),
+                    publish_cell(refused, optional(row.components.action)),
+                    publish_cell(refused, optional(row.components.log_determinant)),
+                    publish_cell(refused, optional(row.components.phase)),
+                    publish_cell(refused, optional(row.components.rotation)),
+                    publish_cell(refused, optional(row.components.stable_modes)),
+                    publish_cell(
+                        refused,
+                        row.orbit
+                            .cosines
+                            .map(|value| value.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    publish_cell(
+                        refused,
+                        gp.map(|stats| stats.true_energy_calls.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    publish_cell(
+                        refused,
+                        gp.map(|stats| stats.true_gradient_calls.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    publish_cell(
+                        refused,
+                        gp.map(|stats| stats.true_hessian_calls.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    publish_cell(
+                        refused,
+                        gp.map(|stats| stats.gp_hessians.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    publish_cell(
+                        refused,
+                        gp.map(|stats| stats.gp_predictions.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    publish_cell(
+                        refused,
+                        gp.map(|stats| stats.fits.to_string()).unwrap_or_default(),
+                    ),
+                    publish_cell(
+                        refused,
+                        gp.map(|stats| stats.observations.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    refusal.map(|item| item.kind.clone()).unwrap_or_default(),
+                    refusal.map(|item| item.reason.clone()).unwrap_or_default(),
+                    report.provenance.git_sha.clone(),
+                    report.provenance.blas.clone(),
+                    publish_cell(
+                        refused,
+                        row.formula
+                            .map(|f| f.name().to_string())
+                            .unwrap_or_default(),
+                    ),
+                    number(integrated.ln_kappa),
+                    number(integrated.bar.total),
+                    number(integrated.bar.gaussian),
+                    number(integrated.bar.beads),
+                    number(integrated.bar.radial),
+                    number(integrated.bar.angular),
+                    number(integrated.bar.cut),
+                    number(integrated.bar.coordinate),
+                    publish_cell(
+                        refused,
+                        gaussian.orbit.map(str::to_string).unwrap_or_default(),
+                    ),
+                    number(gaussian.ln_kappa),
+                    number(gaussian.bar),
+                    count(gaussian.morse_index),
+                    count(bend.straight_orbit_morse_index),
+                    number(bend.soft_eigenvalue),
+                    publish_cell(refused, bend.refusal.clone().unwrap_or_default()),
+                    publish_cell(
+                        refused,
+                        row.evaluations
+                            .exact_hvps
+                            .map(|value| value.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    number(turn.integrated.ln_kappa),
+                    number(turn.integrated.bar.total),
+                    number(turn.integrated.bar.gaussian),
+                    number(turn.integrated.bar.beads),
+                    number(turn.integrated.bar.angle),
+                    number(turn.integrated.bar.coordinate),
+                    number(turn.integrated.bar.winding),
+                    publish_cell(
+                        refused,
+                        turn.gaussian.orbit.map(str::to_string).unwrap_or_default(),
+                    ),
+                    number(turn.gaussian.ln_kappa),
+                    number(turn.gaussian.bar),
+                    count(turn.saddle_orbit_morse_index),
+                    count(turn.symmetry_number),
+                    number(turn.action_range),
+                    number(turn.exchange),
+                    publish_cell(refused, turn.refusal.clone().unwrap_or_default()),
+                    number(row.stopping_bar.products),
+                    publish_cell(
+                        refused,
+                        row.evaluations
+                            .hessians
+                            .map(|value| value.to_string())
+                            .unwrap_or_default(),
+                    ),
+                ])
+                .into_iter()
+                .chain([
+                    charge
+                        .and_then(|charge| charge.value)
                         .map(|value| value.to_string())
                         .unwrap_or_default(),
-                ),
-                publish_cell(refused, row.evaluations.hvps.to_string()),
-                publish_cell(refused, row.evaluations.saddle_hvps.to_string()),
-                publish_cell(refused, row.evaluations.orbit_hvps.to_string()),
-                publish_cell(refused, row.evaluations.determinant_hvps.to_string()),
-                publish_cell(refused, optional(row.components.action)),
-                publish_cell(refused, optional(row.components.log_determinant)),
-                publish_cell(refused, optional(row.components.phase)),
-                publish_cell(refused, optional(row.components.rotation)),
-                publish_cell(refused, optional(row.components.stable_modes)),
-                publish_cell(
-                    refused,
-                    row.orbit
-                        .cosines
-                        .map(|value| value.to_string())
+                    charge
+                        .and_then(|charge| charge.note.clone())
                         .unwrap_or_default(),
-                ),
-                publish_cell(
-                    refused,
-                    gp.map(|stats| stats.true_energy_calls.to_string())
-                        .unwrap_or_default(),
-                ),
-                publish_cell(
-                    refused,
-                    gp.map(|stats| stats.true_gradient_calls.to_string())
-                        .unwrap_or_default(),
-                ),
-                publish_cell(
-                    refused,
-                    gp.map(|stats| stats.true_hessian_calls.to_string())
-                        .unwrap_or_default(),
-                ),
-                publish_cell(
-                    refused,
-                    gp.map(|stats| stats.gp_hessians.to_string())
-                        .unwrap_or_default(),
-                ),
-                publish_cell(
-                    refused,
-                    gp.map(|stats| stats.gp_predictions.to_string())
-                        .unwrap_or_default(),
-                ),
-                publish_cell(
-                    refused,
-                    gp.map(|stats| stats.fits.to_string()).unwrap_or_default(),
-                ),
-                publish_cell(
-                    refused,
-                    gp.map(|stats| stats.observations.to_string())
-                        .unwrap_or_default(),
-                ),
-                refusal.map(|item| item.kind.clone()).unwrap_or_default(),
-                refusal.map(|item| item.reason.clone()).unwrap_or_default(),
-                report.provenance.git_sha.clone(),
-                report.provenance.blas.clone(),
-                publish_cell(
-                    refused,
-                    row.formula
-                        .map(|f| f.name().to_string())
-                        .unwrap_or_default(),
-                ),
-                number(integrated.ln_kappa),
-                number(integrated.bar.total),
-                number(integrated.bar.gaussian),
-                number(integrated.bar.beads),
-                number(integrated.bar.radial),
-                number(integrated.bar.angular),
-                number(integrated.bar.cut),
-                number(integrated.bar.coordinate),
-                publish_cell(
-                    refused,
-                    gaussian.orbit.map(str::to_string).unwrap_or_default(),
-                ),
-                number(gaussian.ln_kappa),
-                number(gaussian.bar),
-                count(gaussian.morse_index),
-                count(bend.straight_orbit_morse_index),
-                number(bend.soft_eigenvalue),
-                publish_cell(refused, bend.refusal.clone().unwrap_or_default()),
-                publish_cell(
-                    refused,
-                    row.evaluations
-                        .exact_hvps
-                        .map(|value| value.to_string())
-                        .unwrap_or_default(),
-                ),
-                number(turn.integrated.ln_kappa),
-                number(turn.integrated.bar.total),
-                number(turn.integrated.bar.gaussian),
-                number(turn.integrated.bar.beads),
-                number(turn.integrated.bar.angle),
-                number(turn.integrated.bar.coordinate),
-                number(turn.integrated.bar.winding),
-                publish_cell(
-                    refused,
-                    turn.gaussian.orbit.map(str::to_string).unwrap_or_default(),
-                ),
-                number(turn.gaussian.ln_kappa),
-                number(turn.gaussian.bar),
-                count(turn.saddle_orbit_morse_index),
-                count(turn.symmetry_number),
-                number(turn.action_range),
-                number(turn.exchange),
-                publish_cell(refused, turn.refusal.clone().unwrap_or_default()),
-                number(row.stopping_bar.products),
-                publish_cell(
-                    refused,
-                    row.evaluations
-                        .hessians
-                        .map(|value| value.to_string())
-                        .unwrap_or_default(),
-                ),
-            ]))
+                ]),
+            )
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
     }
     let bytes = writer
@@ -2583,6 +2639,31 @@ fn read_geometry(config: &SystemConfig) -> Result<Option<Geometry>, SiError> {
         ))),
     }?;
     Ok(Some(geometry))
+}
+
+/// `system.masses_amu` for each coordinate of `count` atoms.
+fn masses_au(masses: Option<&[f64]>, count: usize, source: &str) -> Result<Vec<f64>, SiError> {
+    let masses =
+        masses.ok_or_else(|| SiError::value(format!("{source} geometry requires masses_amu")))?;
+    if masses.len() != count {
+        return Err(SiError::value(format!(
+            "masses_amu must contain one value per {source} atom"
+        )));
+    }
+    if masses.iter().any(|mass| !mass.is_finite() || *mass <= 0.0) {
+        return Err(SiError::value(
+            "masses_amu values must be positive and finite",
+        ));
+    }
+    let mut masses_au = Vec::with_capacity(3 * count);
+    for mass in masses {
+        let mass = finite_after_conversion(
+            mass * AMU,
+            "masses_amu values must be finite after conversion to atomic units",
+        )?;
+        masses_au.extend_from_slice(&[mass, mass, mass]);
+    }
+    Ok(masses_au)
 }
 
 fn finite_after_conversion(value: f64, message: &'static str) -> Result<f64, SiError> {
@@ -2737,20 +2818,9 @@ pub(crate) fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, 
         ));
     }
     let _comment = lines.next();
-    let masses = masses.ok_or_else(|| SiError::value("XYZ geometry requires masses_amu"))?;
-    if masses.len() != count {
-        return Err(SiError::value(
-            "masses_amu must contain one value per XYZ atom",
-        ));
-    }
-    if masses.iter().any(|mass| !mass.is_finite() || *mass <= 0.0) {
-        return Err(SiError::value(
-            "masses_amu values must be positive and finite",
-        ));
-    }
+    let masses_au = masses_au(masses, count, "XYZ")?;
     let mut symbols = Vec::with_capacity(count);
     let mut coordinates_bohr = Vec::with_capacity(3 * count);
-    let mut masses_au = Vec::with_capacity(3 * count);
     for (atom, line) in lines.take(count).enumerate() {
         let fields: Vec<_> = line.split_whitespace().collect();
         if fields.len() < 4 {
@@ -2772,11 +2842,6 @@ pub(crate) fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, 
                 "XYZ coordinates must be finite after conversion to bohr",
             )?);
         }
-        let mass = finite_after_conversion(
-            masses[atom] * AMU,
-            "masses_amu values must be finite after conversion to atomic units",
-        )?;
-        masses_au.extend_from_slice(&[mass, mass, mass]);
     }
     if symbols.len() != count {
         return Err(SiError::value("XYZ has fewer atoms than its header"));
@@ -4887,11 +4952,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,warning"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,warning,charge,charge_note"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,,,,,,,,,,,,,,,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,,,,,,,,,,,,,,,,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -4910,6 +4975,24 @@ mod tests {
         assert_eq!(got["evaluations"]["solver_force_requests"], 4);
         assert_eq!(got["evaluations"]["gpridge"]["observations"], 8);
         assert!(got["refusal"].is_null());
+    }
+
+    #[test]
+    fn the_text_explains_its_errors_beside_any_rate_also_with_a_warning() {
+        let explained = |rows: Vec<RateRecord>| {
+            let mut report = report_of(rows[0].clone());
+            report.results = rows;
+            let text = render(&report, OutputFormat::Text).expect("text");
+            text.contains("the estimated error of the formula")
+        };
+        let mut warned = measurement_row("ok", None);
+        warned.warning = Some("a soft bend would not show".to_string());
+        let lost = measurement_row("refused", None);
+        assert!(explained(vec![measurement_row("ok", None)]));
+        assert!(explained(vec![warned.clone()]));
+        assert!(explained(vec![warned.clone(), warned.clone()]));
+        assert!(explained(vec![warned, lost.clone()]));
+        assert!(!explained(vec![lost]));
     }
 
     #[test]
@@ -4981,22 +5064,25 @@ mod tests {
         let mut report = execute(&config, WorkflowCommand::Rate).unwrap();
         let hot = &report.results[0];
         let uniform = hot.uniform.as_ref().unwrap();
-        let (value, bar) = crossover::best(hot).expect("a rate above the crossover");
-        assert_eq!(Some(value), uniform.ln_kappa);
-        let left = uniform.bar.total.unwrap() - uniform.bar.next_order.unwrap();
-        assert!((bar.unwrap() - left).abs() < 1e-12);
+        let best = crossover::best(hot).expect("a rate above the crossover");
+        assert_eq!(Some(best.ln_kappa), uniform.ln_kappa);
+        assert_eq!(best.bar, uniform.bar.total);
+        assert_eq!(best.numerical, uniform.bar.numerical);
         let cold = &report.results[1];
-        assert_eq!(
-            crossover::best(cold),
-            cold.ln_kappa.map(|value| (value, cold.stopping_bar.total))
-        );
+        let best = crossover::best(cold).expect("a plain rate");
+        assert_eq!(Some(best.ln_kappa), cold.ln_kappa);
+        assert_eq!(best.numerical, cold.stopping_bar.total);
+        assert_eq!(best.bar, cold.recommended.as_ref().unwrap().bar);
+        assert!(best.bar > best.numerical);
         let text = render(&report, OutputFormat::Text).unwrap();
         assert!(!text.contains("refused"), "{text}");
         assert!(
             text.contains("uniform") && text.contains("gaussian"),
             "{text}"
         );
-        assert!(text.contains("error of the formula"), "{text}");
+        let bar = hot.recommended.as_ref().unwrap().bar.unwrap();
+        assert!(text.contains(&format!(" ± {bar:.2}")), "{text}");
+        assert!(text.contains("numerical error"), "{text}");
 
         // The uniform formula is Gaussian in every mode, so an integrated rate
         // is recommended under its own name.
@@ -5024,10 +5110,7 @@ mod tests {
         let row = &report.results[1];
         assert!(row.uniform.as_ref().unwrap().refusal.is_some());
         let best = row.recommended.as_ref().unwrap();
-        assert_eq!(
-            (best.formula, best.bar),
-            (Formula::BendIntegrated, row.stopping_bar.total)
-        );
+        assert_eq!((best.formula, best.bar), (Formula::BendIntegrated, None));
         assert_eq!(Some(best.ln_kappa), row.ln_kappa);
     }
 
@@ -5247,6 +5330,7 @@ mod tests {
             pes: "toy".to_string(),
             hvp: None,
             geometry: None,
+            charge: None,
             provenance: Provenance {
                 git_sha: "0".to_string(),
                 crate_version: "0".to_string(),

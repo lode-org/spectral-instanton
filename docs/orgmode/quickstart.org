@@ -42,6 +42,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
 
 #+begin_src json
 {
+  "charge": null,
   "command": "rate",
   "crossover": {
     "evaluations": {
@@ -258,11 +259,13 @@ cargo run --release --bin spectral-instanton -- \
 #+end_src
 
 #+begin_src text
-T (K)   ln kappa            harmonic TST k (cm³/s)   instanton k (cm³/s)
-300     2.273406 ± 5.2e-5   1.8985e-20 ± 1.5e-28     1.8439e-19 ± 9.7e-24
-250     2.933131 ± 5.1e-5   2.2486e-22 ± 2.0e-30     4.2244e-21 ± 2.1e-25
-200     5.244089 ± 5.1e-5   2.9840e-25 ± 3.3e-33     5.6531e-23 ± 2.9e-27
+T (K)   ln kappa          numerical error   recommended k (cm³/s)               plain instanton k (cm³/s)           harmonic TST k (cm³/s)   formula
+300     1.650938 ± 0.38   5.2e-5            9.8947e-20 (6.75e-20 to 1.45e-19)   1.8439e-19 (6.75e-20 to 5.04e-19)   1.8985e-20               uniform
+250     2.735543 ± 0.31   5.1e-5            3.4670e-21 (2.55e-21 to 4.71e-21)   4.2244e-21 (2.55e-21 to 7.00e-21)   2.2486e-22               uniform
+200     5.244089 ± 0.31   5.1e-5            5.6531e-23 (4.15e-23 to 7.70e-23)   5.6531e-23 (4.15e-23 to 7.70e-23)   2.9840e-25               gaussian
 #+end_src
+
+Both rate constants come with the range that the estimated error of their formula allows. The recommended one is the one to use. The plain instanton one is the one to compare with published instanton rates. It breaks down towards the crossover temperature, here 341 K.
 
 The report also lists the barrier, the frequencies, the symmetry numbers and degeneracies it used, and what the rate constants leave out. The table =[rate_constant]= of the configuration names the atoms of each reactant.
 

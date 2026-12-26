@@ -3,8 +3,20 @@
 
 use std::fmt::Write;
 
-use super::rate_constant::{RateConstant, SpeciesSummary};
+use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::{crossover, Formula, RateFormula, RateRecord, WorkflowReport};
+
+const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
+                      calculation, not a bound. Where they are missing, nothing here estimates \
+                      the error of the formula.";
+
+type Constant = fn(&RowRateConstants) -> Option<&RateConstant>;
+
+const CONSTANTS: [(&str, Constant); 3] = [
+    ("recommended", |k| k.recommended.as_ref()),
+    ("plain instanton", |k| k.plain_instanton.as_ref()),
+    ("harmonic TST", |k| Some(&k.harmonic_tst)),
+];
 
 pub(super) fn render(report: &WorkflowReport) -> String {
     let mut out = String::new();
@@ -21,10 +33,19 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         "cm3/s" => "cm³/s",
         unit => unit,
     });
-    let mut table = vec![vec!["T (K)".to_string(), "ln kappa".to_string()]];
-    if constants.is_some() {
-        table[0].push(format!("harmonic TST k ({unit})"));
-        table[0].push(format!("instanton k ({unit})"));
+    let mut table = vec![["T (K)", "ln kappa", "numerical error"]
+        .map(str::to_string)
+        .to_vec()];
+    let columns: Vec<_> = CONSTANTS
+        .into_iter()
+        .filter(|(_, of)| {
+            (report.results.iter())
+                .filter_map(|row| row.rate_constant.as_ref())
+                .any(|k| of(k).is_some())
+        })
+        .collect();
+    for (name, _) in &columns {
+        table[0].push(format!("{name} k ({unit})"));
     }
     // The rates of two formulas do not belong on one curve.
     let formulas = (report.results.iter())
@@ -33,20 +54,18 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     if formulas {
         table[0].push("formula".to_string());
     }
-    let estimates = report.results.iter().any(|row| estimate(row).is_some());
-    if estimates {
-        table[0].push("error of the formula".to_string());
-    }
     let mut notes = Vec::new();
     for row in &report.results {
         let mut cells = vec![row.temperature_k.to_string()];
         match crossover::best(row) {
-            Some((ln_kappa, bar)) => {
-                let bar = bar.unwrap_or(f64::NAN);
-                cells.push(format!("{ln_kappa:.6} ± {bar:.1e}"));
+            Some(best) => {
+                let error = best.bar.map(|bar| format!(" ± {bar:.2}"));
+                cells.push(format!("{:.6}{}", best.ln_kappa, error.unwrap_or_default()));
+                let numerical = best.numerical.map(|bar| format!("{bar:.1e}"));
+                cells.push(numerical.unwrap_or("-".to_string()));
             }
             None => {
-                cells.push("refused".to_string());
+                cells.extend(["refused", "-"].map(str::to_string));
                 let reason = row.refusal.as_ref().map_or("", |item| &item.reason);
                 notes.push(format!("{} K refused: {reason}", row.temperature_k));
             }
@@ -54,16 +73,12 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         if let Some(warning) = &row.warning {
             notes.push(format!("{} K warning: {warning}", row.temperature_k));
         }
-        if constants.is_some() {
-            let k = row.rate_constant.as_ref();
-            cells.push(k.map_or("-".to_string(), |k| constant(&k.harmonic_tst)));
-            cells.push(k.map_or("-".to_string(), |k| constant(&k.instanton)));
+        for (_, of) in &columns {
+            let k = row.rate_constant.as_ref().and_then(of);
+            cells.push(k.map_or("-".to_string(), constant));
         }
         if formulas {
             cells.push(formula(row).unwrap_or("-").to_string());
-        }
-        if estimates {
-            cells.push(estimate(row).map_or("-".to_string(), |bar| format!("{bar:.2}")));
         }
         table.push(cells);
     }
@@ -84,6 +99,13 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     }
     for note in &notes {
         line(&mut out, note);
+    }
+    if report
+        .results
+        .iter()
+        .any(|row| crossover::best(row).is_some())
+    {
+        line(&mut out, ERRORS);
     }
 
     let Some(constants) = constants else {
@@ -134,16 +156,18 @@ fn formula(row: &RateRecord) -> Option<&'static str> {
     }
 }
 
-/// Estimated error of the approximation behind the rate in the table.
-fn estimate(row: &RateRecord) -> Option<f64> {
-    row.recommended.as_ref()?.bar
-}
-
+/// A bar of `ln k` is not small, so the range is given and not a `±`.
 fn constant(k: &RateConstant) -> String {
-    if k.value < f64::MIN_POSITIVE || !k.upper.is_finite() {
-        return format!("exp({:.4} ± {:.1e})", k.ln_value, k.bar);
+    let range = k.lower.zip(k.upper);
+    if k.value < f64::MIN_POSITIVE
+        || !k.value.is_finite()
+        || range.is_some_and(|(_, upper)| !upper.is_finite())
+    {
+        let bar = k.bar.map(|bar| format!(" ± {bar:.2}"));
+        return format!("exp({:.4}{})", k.ln_value, bar.unwrap_or_default());
     }
-    format!("{:.4e} ± {:.1e}", k.value, k.value * k.bar.exp_m1())
+    let range = range.map(|(lower, upper)| format!(" ({lower:.2e} to {upper:.2e})"));
+    format!("{:.4e}{}", k.value, range.unwrap_or_default())
 }
 
 fn species(species: &SpeciesSummary) -> String {

@@ -375,6 +375,28 @@ fn the_exit_status_is_three_when_every_row_is_refused() {
     assert_eq!(report(&output)["results"][0]["status"], "refused");
 }
 
+/// The limit of the address space stands in for a computer with too little memory.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_bath_that_needs_too_much_memory_is_refused_with_the_size() {
+    let config = bath("memory", &[("modes = 12", "modes = 3000")]);
+    let output = Command::new("sh")
+        .args(["-c", "ulimit -v 2000000 && exec \"$0\" golden-rule \"$1\""])
+        .arg(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg(&config)
+        .output()
+        .expect("run spectral-instanton");
+    assert_eq!(output.status.code(), Some(3));
+    let row = &report(&output)["results"][0];
+    assert_eq!(row["ln_rate"], Value::Null);
+    assert_eq!(row["refusal"]["kind"], "insufficient-memory");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("a path in 3000 coordinates") && reason.contains(" GB of memory, and "),
+        "{reason}"
+    );
+}
+
 #[test]
 fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
     for (name, old, new) in [

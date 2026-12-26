@@ -16070,6 +16070,16 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
             out.f64(*residual);
             put_usize(out, *steps)?;
         }
+        SiError::Memory {
+            what,
+            needed,
+            available,
+        } => {
+            out.u8(79);
+            put_text(out, what)?;
+            put_usize(out, *needed)?;
+            put_usize(out, *available)?;
+        }
         SiError::PathCurvature(refusal) => {
             out.u8(77);
             write_path_curvature(out, refusal)?;
@@ -17068,6 +17078,11 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
         }
         77 => Ok(SiError::path_curvature(read_path_curvature(inp)?)),
         78 => Ok(SiError::orbit_search(inp.f64()?, get_usize(inp)?)),
+        79 => Ok(SiError::Memory {
+            what: get_label(inp)?,
+            needed: get_usize(inp)?,
+            available: get_usize(inp)?,
+        }),
         12 => Ok(SiError::uncertified(read_uncertified(inp)?)),
         _ => Err(SiError::runtime("cold checkpoint error tag is unknown")),
     }
@@ -17820,6 +17835,7 @@ pub(crate) mod tests {
             SiError::SpectralExclusion(_)
             | SiError::UntrainedCurvature { .. }
             | SiError::BudgetExhausted { .. }
+            | SiError::Memory { .. }
             | SiError::ValidationRefused { .. }
             | SiError::SurfaceInUse { .. }
             | SiError::NoDirectional
@@ -18389,6 +18405,11 @@ pub(crate) mod tests {
                 what: std::borrow::Cow::Borrowed("rounds"),
                 spent: 4,
                 limit: 4,
+            },
+            SiError::Memory {
+                what: std::borrow::Cow::Borrowed("a path"),
+                needed: 6,
+                available: 5,
             },
             SiError::ValidationRefused {
                 passes: 2,

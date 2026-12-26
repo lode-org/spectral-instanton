@@ -22,6 +22,7 @@
 
 use super::dense::combination;
 use super::mesh::{surface, surface_hessians, weighted_square, OrbitSamples, PanelMesh, SurfaceCalls};
+use super::path_hessian::require_hessians;
 use super::{
     positive, reactant_factor, set_phase, LobattoGoldenOptions, LobattoGoldenOrbit,
     LobattoGoldenRate, LobattoGoldenSeed, PathFactor,
@@ -470,6 +471,8 @@ pub(super) fn orbit_hessians<R: Pes, P: Pes>(
     complete: bool,
     calls: &mut SurfaceCalls,
 ) -> Result<[Vec<Vec<f64>>; 2], SiError> {
+    let points = [0, 1].map(|alpha| mesh.nodes(alpha).len());
+    require_hessians(mesh.layout.dim, points.iter().sum())?;
     let mut panel = |alpha: usize| {
         let nodes = mesh.nodes(alpha);
         nodal_hessians(

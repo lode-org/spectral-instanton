@@ -49,6 +49,7 @@ use super::mesh::total_time_derivatives;
 use super::newton::{
     find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions, LARGEST_TOLERANCE,
 };
+use super::path_hessian::PathHessian;
 use crate::error::{GoldenRefusal, SiError};
 
 /// Largest step of `tau / (beta hbar)`.
@@ -91,13 +92,9 @@ impl<A: DiscreteAction> DiscreteAction for FixedSplit<'_, A> {
         state
     }
 
-    fn hessian(&mut self, z: &[f64], samples: &A::Samples) -> Result<Array2<f64>, SiError> {
+    fn hessian(&mut self, z: &[f64], samples: &A::Samples) -> Result<PathHessian, SiError> {
         let mut hessian = self.0.hessian(z, samples)?;
-        let last = hessian.nrows() - 1;
-        let own = hessian[[0, 0]].abs() / self.0.period().powi(2);
-        hessian.row_mut(last).fill(0.0);
-        hessian.column_mut(last).fill(0.0);
-        hessian[[last, last]] = own;
+        hessian.hold_time(self.0.period());
         Ok(hessian)
     }
 

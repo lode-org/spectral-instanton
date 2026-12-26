@@ -1210,6 +1210,13 @@ pub enum SiError {
         spent: u64,
         limit: u64,
     },
+    /// `what` needs more memory than the system has left. Both sizes are in bytes, and
+    /// nothing of it was allocated.
+    Memory {
+        what: Cow<'static, str>,
+        needed: usize,
+        available: usize,
+    },
     /// The true engine, started at the orbit a surrogate settled on, did not
     /// agree with the surrogate's rate to within `bar` in `passes` validation
     /// passes. `validated` is the last pass's rate, `None` if it refused.
@@ -2465,6 +2472,16 @@ impl fmt::Display for SiError {
             SiError::BudgetExhausted { what, spent, limit } => {
                 write!(f, "budget_exhausted:{what}:spent={spent}:limit={limit}")
             }
+            SiError::Memory {
+                what,
+                needed,
+                available,
+            } => write!(
+                f,
+                "{what} needs {:.1} GB of memory, and {:.1} GB are free",
+                *needed as f64 / 1e9,
+                *available as f64 / 1e9
+            ),
             SiError::ValidationRefused {
                 passes,
                 hybrid,

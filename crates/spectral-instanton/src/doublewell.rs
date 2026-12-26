@@ -1444,8 +1444,8 @@ fn keep_orbit_parity(coeff: &mut [f64]) {
 
 /// The cosine equations of the coupled well as [`chord_newton`] sees them.
 ///
-/// A Jacobian is the Hessian at every node. MINRES applies it without the
-/// surface, and the driver keeps it while the steps contract.
+/// A Jacobian is the Hessian at every node, measured again for each step.
+/// MINRES applies it without the surface.
 struct CoupledNewton<'a> {
     k_count: usize,
     beta: f64,

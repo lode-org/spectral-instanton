@@ -29,6 +29,10 @@ pub(super) struct HarmonicOrders {
 fn lowest(f: impl Fn(f64) -> Option<f64>, beta: f64, mut time: f64) -> Option<[f64; 3]> {
     for _ in 0..MOST_NEWTON_STEPS {
         let to_end = time.min(beta - time);
+        // The path of the inverted regime has its time outside.
+        if to_end <= 0.0 {
+            return None;
+        }
         let step = DIFFERENCE * to_end;
         let [before, value, after] = [f(time - step)?, f(time)?, f(time + step)?];
         let curvature = (before + after - 2.0 * value) / (step * step);
@@ -115,6 +119,10 @@ mod tests {
             assert!((found.beyond - beyond).abs() < 1e-4, "{found:?}");
             let own = found.returned.unwrap();
             assert!((own / returned - 1.0).abs() < 0.01, "{found:?}");
+            for outside in [-3.0, -0.5, -0.1, 0.0, 1.0, 1.1, 1.5, 4.0] {
+                let found = harmonic_orders(surfaces, beta, outside * beta).unwrap();
+                assert!(found.is_none(), "{outside}: {found:?}");
+            }
         }
     }
 }

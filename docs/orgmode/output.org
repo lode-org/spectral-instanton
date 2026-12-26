@@ -127,7 +127,7 @@ Null on a refused row and where the bend is not integrated. Without =bend_integr
 | =straight_orbit_morse_index=        | 1 where the straight orbit is stable against the bend and 3 where it is not.                                                                             |
 | =soft_eigenvalue=                   | The eigenvalue of the bend on the straight orbit, in atomic units of a squared frequency. It is zero at a split.                                         |
 | =beads=                             | The two ring sizes of the integral.                                                                                                                      |
-| =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out. |
+| =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out and =total_evaluations= has them. |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                  |
 
 *When the bend is integrated.* An estimate decides it where the configuration does not, see =bend_estimate= below. A row whose straight orbit has index 3 has no other rate, and the bend is always integrated there.
@@ -155,7 +155,7 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 | =action_range=                      | The largest less the smallest action over the period, in units of =ħ=. A value well below 1 means an almost free rotation.                                            |
 | =exchange=                          | The weight of the paths that exchange identical nuclei by one period of a free turn. They are left out, *also of the bar*. See [[file:limitations.org][limitations]]. |
 | =angles=, =beads=                   | The number of angles in one period and the two ring sizes.                                                                                                            |
-| =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out. |
+| =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out and =total_evaluations= has them. |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                               |
 
 On a =rotation-integrated= row the =orbit= fields describe the orbit turned by half a period, =stopping_bar= has only its =total= and =products=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.

@@ -57,6 +57,10 @@ const START_SHARE: f64 = 0.1;
 const TWO_PATHS: f64 = 0.2;
 /// The same distance from which the image can already be a path of its own.
 const DOUBTFUL_PATHS: f64 = 0.1;
+/// The warning of a rate without an error because of the noise of an engine.
+const UNKNOWN_ERROR: &str = "the noise of the forces of the engine is large enough to remove a \
+                             soft vibration, so no error of the rate can be given and the rate is \
+                             not confirmed";
 /// Return of the correlation function from which a rate has a warning.
 const DOUBTFUL_RETURN: f64 = 0.05;
 /// Factor between the instanton and the integral over the time from which a rate has a warning.
@@ -485,6 +489,7 @@ struct Solved {
     log: f64,
     /// With the noise.
     error: Option<f64>,
+    /// Not finite where the noise leaves no error, see [`deviation_of`].
     noise: Option<f64>,
     beta: f64,
     next_order: Option<f64>,
@@ -524,6 +529,8 @@ struct Total {
     log: f64,
     error: Option<f64>,
     noise: Option<f64>,
+    /// The noise leaves no error of one of them.
+    unknown_error: bool,
 }
 
 /// A molecule with the energies of both states from the minimum of the reactant.
@@ -1001,7 +1008,7 @@ impl Molecule {
                         error: (path.error.total())
                             .map(|error| error + errors)
                             .filter(|error| error.is_finite()),
-                        noise: noise.filter(|noise| noise.is_finite()),
+                        noise,
                         beta,
                         next_order: None,
                         check: channel.check(&path, beta, coupling),
@@ -1027,10 +1034,17 @@ impl Molecule {
         let classical_rate = classical.as_ref().ok().copied();
         GoldenRecord {
             temperature_k: temperature,
-            status: if found.is_some() { "ok" } else { "refused" },
+            status: match found {
+                None => "refused",
+                Some(total) if total.unknown_error => "approximate",
+                Some(_) => "ok",
+            },
             integral_over_leading: None,
             correlation_return: found.and_then(|_| largest_return(&solved)),
-            ratio_to_classical: rate.zip(classical_rate).map(|(rate, other)| rate / other),
+            ratio_to_classical: rate
+                .zip(classical_rate)
+                .filter(|_| found.is_some_and(|total| !total.unknown_error))
+                .map(|(rate, other)| rate / other),
             exact_ratio_to_classical: None,
             rate_per_s: rate,
             exact_rate_per_s: None,
@@ -1043,7 +1057,7 @@ impl Molecule {
             newton_steps: found.map(|_| newton_steps),
             gradients: found.map(|_| cost.gradients),
             hessians: found.map(|_| cost.hessians),
-            warning: found.and_then(|_| self.warning(&solved)),
+            warning: found.and_then(|total| self.warning(&solved, total)),
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
             classical_refusal: classical.as_ref().err().map(|error| Refusal {
@@ -1108,7 +1122,7 @@ impl Molecule {
                 Ok(Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
                     error: Some(error).filter(|error| error.is_finite()),
-                    noise: noise.filter(|noise| noise.is_finite()),
+                    noise,
                     beta: flux.at.beta,
                     next_order: Some(flux.at.next_order),
                     check: channel.check(&flux.path, flux.at.beta, coupling),
@@ -1138,8 +1152,9 @@ impl Molecule {
             energy_kcal_mol,
             status: match found {
                 None => "refused",
-                Some(_)
-                    if descends(reactant_next_order)
+                Some(total)
+                    if !total.unknown_error
+                        && descends(reactant_next_order)
                         && orders().all(|next| descends(Some(next))) =>
                 {
                     "ok"
@@ -1169,7 +1184,7 @@ impl Molecule {
             thermal_paths: cost.paths,
             gradients: cost.gradients,
             hessians: cost.hessians,
-            warning: found.and_then(|_| self.warning(&solved)),
+            warning: found.and_then(|total| self.warning(&solved, total)),
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
             channels: Some(self.records(&solved, |solved| rate(solved.log))),
@@ -1217,15 +1232,25 @@ impl Molecule {
         let sum = exact_sum_f64(&shares);
         let mean =
             |errors: Option<Vec<f64>>| errors.map(|errors| exact_dot_f64(&shares, &errors) / sum);
+        let unknown = |noise: &f64| !noise.is_finite();
+        let unknown_error = parts
+            .iter()
+            .any(|(.., noise)| noise.as_ref().is_some_and(unknown));
+        let known = |noise: Option<f64>| noise.filter(|noise| !unknown(noise));
         Ok(Total {
             log: largest + ln_certified(sum),
             error: mean(parts.iter().map(|(_, error, _)| *error).collect()),
-            noise: mean(parts.iter().map(|(.., noise)| *noise).collect()),
+            noise: mean(parts.iter().map(|(.., noise)| known(*noise)).collect()),
+            unknown_error,
         })
     }
 
     /// What makes the rate of a row less certain than its status says.
-    fn warning(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<String> {
+    fn warning(
+        &self,
+        solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
+        total: &Total,
+    ) -> Option<String> {
         let checks = || {
             solved
                 .iter()
@@ -1235,6 +1260,9 @@ impl Molecule {
         };
         let quadratic = || checks().filter_map(|check| check.quadratic.as_ref());
         let mut warnings = Vec::new();
+        if total.unknown_error {
+            warnings.push(UNKNOWN_ERROR.to_string());
+        }
         if let Some(share) = largest_return(solved).filter(|share| *share > DOUBTFUL_RETURN) {
             warnings.push(format!(
                 "{:.0} % of the correlation function of the harmonic surfaces comes back, so the \
@@ -1784,7 +1812,7 @@ impl ThermalPaths for Channel<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{input_range::require_warm, Model};
+    use super::super::{csv_cells, fixed_energy, input_range::require_warm, Model};
     use super::*;
     use crate::workflow::EngineEval;
 
@@ -2099,9 +2127,10 @@ mod tests {
         );
     }
 
-    /// A minimum along a soft mode can be gone with the noise. The rate is then as without it.
+    /// A minimum along a soft mode can be gone with the noise. The rate is then as without it, and
+    /// the row says in words that it has no error.
     #[test]
-    fn noise_that_leaves_no_minimum_leaves_the_rate_without_an_error() {
+    fn noise_that_leaves_no_minimum_leaves_the_rate_unconfirmed() {
         let mut molecule = pyramid([LIGHT; 3], true);
         let expected = molecule.thermal_row(2_000.0, 1e-4);
         assert!(expected.ln_rate_error.is_some());
@@ -2131,8 +2160,23 @@ mod tests {
 
         set_noise(&mut molecule, f64::NAN);
         let row = molecule.thermal_row(2_000.0, 1e-4);
-        assert_eq!((row.status, row.ln_rate), ("ok", expected.ln_rate));
+        assert_eq!((row.status, row.ln_rate), ("approximate", expected.ln_rate));
         assert_eq!((row.ln_rate_error, row.noise_bar), (None, None));
+        assert!(expected.ratio_to_classical.is_some());
+        assert_eq!(row.ratio_to_classical, None);
+        let says_why = |text: &str| text.contains("remove a soft vibration, so no error");
+        assert!(says_why(&serde_json::to_string(&row).unwrap()));
+        assert!(csv_cells(&row).iter().any(|cell| says_why(cell)));
+        assert!(!csv_cells(&expected).iter().any(|cell| says_why(cell)));
+
+        let row = molecule.energy_row(9.0, 1e-4);
+        assert_eq!((row.status, row.refusal.is_none()), ("approximate", true));
+        assert!(row.rate_per_s.is_some());
+        assert_eq!((row.ln_error, row.noise_bar), (None, None));
+        assert!(says_why(&serde_json::to_string(&row).unwrap()));
+        assert!(fixed_energy::csv_cells(&row)
+            .iter()
+            .any(|cell| says_why(cell)));
     }
 
     /// Without a minimum of the product no energy is too low for it.

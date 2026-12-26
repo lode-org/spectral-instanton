@@ -92,9 +92,9 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | Field                             | Meaning                                                                                          |
 |-----------------------------------+--------------------------------------------------------------------------------------------------|
 | =temperature_k=                   | The temperature.                                                                                 |
-| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends or when [[*Paths that merge][paths merge]], or =refused= without an instanton rate. |
+| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends when [[*Paths that merge][paths merge]] or when [[*Noise of the forces][noise of the forces]] leaves no error, or =refused= without an instanton rate. |
 | =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
-| =ratio_to_classical=              | Instanton rate over the classical rate.                                                          |
+| =ratio_to_classical=              | Instanton rate over the classical rate. Null for a rate without an error because of [[*Noise of the forces][noise]]. |
 | =exact_ratio_to_classical=        | Exact golden-rule rate over the classical rate.                                                  |
 | =rate_per_s=, =exact_rate_per_s=  | Both rates in s⁻¹.                                                                               |
 | =classical_rate_per_s=            | Marcus theory, $\frac{\Delta^2}{\hbar} \sqrt{\pi \beta / \lambda}\, e^{-\beta (\lambda - \epsilon)^2 / 4 \lambda}$, in s⁻¹. |
@@ -105,7 +105,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
 | =newton_steps=                    | Newton iterations for the path.                                                                  |
 | =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian.                                          |
-| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], that [[*Paths that merge][paths merge]], or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
+| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], that [[*Paths that merge][paths merge]], that [[*Noise of the forces][noise of the forces]] leaves no error, or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
 | =refusal=                         | Null, or the kind and the reason of a missing instanton rate.                                    |
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
@@ -254,7 +254,7 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =warning=                                                  | As above. The bath and the molecule are checked at =stationary_temperature_k=.                    |
 | =refusal=, =exact_refusal=, =wall_seconds=                 | As above.                                                                                        |
 
-A row is =approximate= when one of the next orders is above 0.05 or below −0.2, or when =correlation_return= of the bath is above 0.01. For two lines the energy counts in units of $[\hbar^2 F^4 / 2 m\, \delta F^2]^{1/3}$, 3.0 kcal/mol in the example:
+A row is =approximate= when one of the next orders is above 0.05 or below −0.2, when =correlation_return= of the bath is above 0.01, or when [[*Noise of the forces][noise of the forces]] leaves no error. For two lines the energy counts in units of $[\hbar^2 F^4 / 2 m\, \delta F^2]^{1/3}$, 3.0 kcal/mol in the example:
 
 | Units below the crossing | Instanton over exact rate | =status=      |
 |--------------------------+---------------------------+---------------|
@@ -349,7 +349,7 @@ An engine that ends its self-consistent field early gives forces with an error t
 
 The command measures this noise once for each file. It takes products of the Hessian along eight directions twice, with the step and with half of it, at the minimum on the reactant and at the crossing on both states. This is the measurement of the [[file:config.org][=rate= command]], and it costs 192 gradients for a molecule of any size. The rate is then put together 32 times with noise of this size on every Hessian, without another call. =noise_bar= is three times the standard deviation of $\ln k$, and a part of =ln_rate_error= and =ln_error=. An engine without noise leaves only rounding in it, below 1e-7 for OH.
 
-A rate at a fixed energy has the fourth derivative of $\ln(k Z)$ by the temperature in its next order $c$. That enlarges the noise: for OH at 5 kcal/mol the same forces scatter $\ln N$ by about 0.1. The noise is taken as that at the two structures. Noise in the energies and the error of the step itself are not measured. When a call of the measurement fails, the row has no =noise_bar= and the reason is on the error output. Noise that can turn a soft vibration into an imaginary one leaves the error unknown: =ln_rate_error= or =ln_error= is then null too, beside the rate.
+A rate at a fixed energy has the fourth derivative of $\ln(k Z)$ by the temperature in its next order $c$. That enlarges the noise: for OH at 5 kcal/mol the same forces scatter $\ln N$ by about 0.1. The noise is taken as that at the two structures. Noise in the energies and the error of the step itself are not measured. When a call of the measurement fails, the row has no =noise_bar= and the reason is on the error output. Noise that is large enough to remove a soft vibration leaves the error unknown. The row then keeps its rate, but it is =approximate=, =warning= says so, and =ln_rate_error= or =ln_error= and =ratio_to_classical= are null. Such a rate is not confirmed: make the self-consistent field tighter.
 
 ** Quadratic surfaces
 With =kind = "quadratic"= a state is its energy, gradient and Hessian at the crossing point, from any method. The keys =minimum=, =reactant= and =product= name JSON files with these fields. The first one is the reactant at its minimum, the other two are the states at the crossing point.

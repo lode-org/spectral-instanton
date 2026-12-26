@@ -87,6 +87,13 @@ fn airy(z: f64) -> Result<ScaledAiry, SiError> {
     Err(SiError::coarse("the integral of Ai did not converge"))
 }
 
+/// `ln Ai^2(z)`, and NaN where the integral does not converge.
+pub(crate) fn ln_airy_square(z: f64) -> f64 {
+    airy(z).map_or(f64::NAN, |airy| {
+        2.0 * (airy.log_scale + ln_certified(airy.value.abs()))
+    })
+}
+
 /// A potential that is a straight line through the origin.
 #[derive(Clone, Copy, Debug)]
 pub struct Line {

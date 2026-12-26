@@ -408,8 +408,8 @@ anharmonicity of the modes across the path the bar has only \(s\).
 | 240 | 2.956 | 2.768 | 0.41 | 2.996 |
 
 H + CH4 has its crossover at 340.7 K. At 300 K the uniform rate is 1.693 with a
-bar of 0.38, the plain one is 2.273, and MCTDH on the same surface gives 1.486.
-At 250 K the three are 2.736 with a bar of 0.28, 2.933 and 2.623.
+bar of 0.40, the plain one is 2.273, and MCTDH on the same surface gives 1.486.
+At 250 K the three are 2.736 with a bar of 0.31, 2.933 and 2.623.
 
 On an Eckart barrier with \(\gamma=12\) and a mode of frequency
 \((17.6-8.6\operatorname{sech}^2x)/\beta_c\) across it, against two-dimensional
@@ -422,7 +422,7 @@ scattering:
 | 1.5 | 0.509 | 2.022 | 0.434 | 0.37 |
 | 1.25 | 0.715 | 1.944 | 0.638 | 0.40 |
 | 1 | 1.096 | 1.862 | 1.020 | 0.41 |
-| 0.91 | 1.320 | 1.854 | 1.584 | 0.75 |
+| 0.91 | 1.320 | 1.854 | 1.584 | 0.99 |
 
 The same with \(\gamma=30\) and a mode of frequency
 \((30-14\operatorname{sech}^2x)/\beta_c\), below the crossover:
@@ -451,8 +451,8 @@ in cm³/s:
 
 | \(T\) (K) | exact | uniform | bar on \(\ln\kappa\) |
 |---|---|---|---|
-| 200 | 2.01e-18 | 2.11e-18 | 0.29 |
-| 250 | 3.67e-17 | 3.37e-17 | 0.62 |
+| 200 | 2.01e-18 | 2.11e-18 | 0.35 |
+| 250 | 3.67e-17 | 3.37e-17 | 0.66 |
 | 300 | 3.24e-16 | 2.60e-16 | 0.99 |
 | 400 | 6.30e-15 | 5.55e-15 | 0.79 |
 | 600 | 1.57e-13 | 1.32e-13 | 0.59 |

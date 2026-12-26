@@ -349,22 +349,9 @@ pub(super) fn add_uniform<P: Pes>(
                 "the plain orbit is unstable against the integrated mode at this temperature"
                     .to_string(),
             )
-        } else if ratio >= CrossoverFamily::OWN_ORBIT_FROM && row.ln_kappa.is_some() {
-            let products = row.stopping_bar.products.unwrap_or(0.0);
-            let (rate, spent) = counted(pes, monitor, |pes| {
-                let orbit = match orbit {
-                    Some(mut orbit) => {
-                        orbit.bar += products;
-                        orbit
-                    }
-                    None => cold_ln_kappa_with_options(pes, system, beta, options())?,
-                };
-                OwnOrbit::new(pes, system, beta, beta_c, &orbit)?.uniform()
-            });
-            calls = spent;
-            rate.map_err(|error| error.to_string())
         } else {
-            match &family {
+            let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
+            let mut rate = match &family {
                 Some(Ok(family)) => family.uniform(beta).map_err(|error| error.to_string()),
                 Some(Err(reason)) => Err(reason.clone()),
                 None => Err(format!(
@@ -372,7 +359,23 @@ pub(super) fn add_uniform<P: Pes>(
                      below the crossover to take it from its neighbours",
                     1.0 / ratio
                 )),
+            };
+            if has_orbit && (ratio >= CrossoverFamily::OWN_ORBIT_FROM || rate.is_err()) {
+                let products = row.stopping_bar.products.unwrap_or(0.0);
+                let (alone, spent) = counted(pes, monitor, |pes| {
+                    let orbit = match orbit {
+                        Some(mut orbit) => {
+                            orbit.bar += products;
+                            orbit
+                        }
+                        None => cold_ln_kappa_with_options(pes, system, beta, options())?,
+                    };
+                    OwnOrbit::new(pes, system, beta, beta_c, &orbit)?.uniform()
+                });
+                calls = spent;
+                rate = alone.map_err(|error| error.to_string());
             }
+            rate
         };
         apply(row, rate, ratio, calls);
     }
@@ -545,8 +548,8 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
     if let Some(expected) = rate.neighbours_plain {
         if !((plain - expected).abs() <= NEIGHBOUR_TOLERANCE) {
             return uniform(format!(
-                "the plain rate is wrong here: the orbits next to it give ln kappa = \
-                 {expected:.3} for it"
+                "the plain rate does not follow the orbits farther below the crossover \
+                 temperature, which give ln kappa = {expected:.3} for it"
             ));
         }
     }

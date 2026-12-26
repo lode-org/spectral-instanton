@@ -100,7 +100,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "plain_refusal": null,
       "recommended": {
-        "bar": 0.4134683012818469,
+        "bar": 0.41172116716466695,
         "formula": "plain",
         "ln_kappa": 8.161391858098671,
         "reason": "far below the crossover temperature the two are the same rate: they differ by 2.2e-3, less than a tenth of the bar"
@@ -120,10 +120,10 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "uniform": {
         "bar": {
           "continuation": 0.0,
-          "next_order": 0.41123351679940234,
+          "next_order": 0.40948638268222237,
           "numerical": 8.018946192597123e-8,
           "orbits": 0.0,
-          "total": 0.41123359698886425
+          "total": 0.4094864628716843
         },
         "evaluations": {
           "forces": 1425,
@@ -171,7 +171,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "plain_refusal": null,
       "recommended": {
-        "bar": 0.4112468547017719,
+        "bar": 0.4150903149390597,
         "formula": "plain",
         "ln_kappa": 17.958659304044595,
         "reason": "far below the crossover temperature the two are the same rate: they differ by 1.2e-5, less than a tenth of the bar"
@@ -191,10 +191,10 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "uniform": {
         "bar": {
           "continuation": 0.0,
-          "next_order": 0.4112346638035841,
+          "next_order": 0.41507812404087185,
           "numerical": 5.80285597359804e-8,
           "orbits": 0.0,
-          "total": 0.4112347218321438
+          "total": 0.4150781820694316
         },
         "evaluations": {
           "forces": 2463,

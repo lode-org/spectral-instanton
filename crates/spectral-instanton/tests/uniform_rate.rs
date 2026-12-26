@@ -218,9 +218,11 @@ fn the_bar_covers_the_exact_eckart_rate_on_both_sides_of_the_crossover() {
         for ratio in [1.2, 2.0, 3.0] {
             let beta = ratio * beta_c;
             let plain = cold_ln_kappa(&mut eckart, &system, beta).expect("plain");
-            let uniform = OwnOrbit::new(&mut eckart, &system, beta, beta_c, &plain)
-                .and_then(|orbit| orbit.uniform())
-                .expect("uniform");
+            let orbit = OwnOrbit::new(&mut eckart, &system, beta, beta_c, &plain).expect("orbit");
+            // The correction of this barrier does not depend on the energy.
+            let step = orbit.next_order_here - orbit.next_order;
+            assert!(step.abs() < 0.02 * orbit.next_order.abs(), "{step}");
+            let uniform = orbit.uniform().expect("uniform");
             let exact = exact_eckart_rate(&exact_from, 300.0 / ratio)
                 .expect("exact rate")
                 .log_kappa;
@@ -249,6 +251,37 @@ fn the_bar_covers_barriers_that_are_not_symmetric_eckart() {
             let rate = family.uniform(ratio * case.beta_c).expect("uniform");
             let place = format!("{name}, β/βc {ratio}");
             assert_covers(&rate, case.exact(asymptote, ratio), &place);
+        }
+    }
+}
+
+/// `exp(-x² - 0.45x⁴)`, smooth and narrower than its parabola.
+fn narrowing(x: f64) -> [f64; 3] {
+    let slope = 2.0 * x + 1.8 * x.powi(3);
+    let g = (-x * x - 0.45 * x.powi(4)).exp();
+    [g, -slope * g, (slope * slope - 2.0 - 5.4 * x * x) * g]
+}
+
+#[test]
+fn the_bar_covers_a_smooth_barrier_that_narrows() {
+    for opacity in [12.0, 24.0] {
+        let mut case = Case::new(narrowing, 0.0, 0.0, opacity);
+        let family = case.family().expect("family");
+        for ratio in [1.0, 1.02, 1.06, 1.12, 1.2] {
+            let rate = family.uniform(ratio * case.beta_c).expect("uniform");
+            let place = format!("opacity {opacity}, β/βc {ratio}");
+            assert_covers(&rate, case.exact(0.0, ratio), &place);
+        }
+        for ratio in [1.09, 1.12, 1.22, 1.4, 1.6, 2.0] {
+            let beta = ratio * case.beta_c;
+            let mut barrier = Barrier::line(narrowing);
+            let plain = cold_ln_kappa(&mut barrier, &case.system(), beta).expect("plain");
+            let orbit = OwnOrbit::new(&mut barrier, &case.system(), beta, case.beta_c, &plain)
+                .expect("orbit");
+            assert!(orbit.next_order_here.abs() > 1.2 * orbit.next_order.abs());
+            let place = format!("opacity {opacity}, β/βc {ratio}, own orbit");
+            let rate = orbit.uniform().expect("uniform");
+            assert_covers(&rate, case.exact(0.0, ratio), &place);
         }
     }
 }

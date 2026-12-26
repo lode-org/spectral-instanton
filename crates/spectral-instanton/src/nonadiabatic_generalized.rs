@@ -566,12 +566,20 @@ struct Checks {
 /// where the higher derivatives are those of the path of its pair.
 fn next_order(problem: &Problem, surface: &Surface, rate: f64) -> Option<f64> {
     let (width, integral) = surface.time_width();
-    let (mut total, mut unknown) = (0.0, 0.0);
-    for own in surface
+    let with_path = surface
         .paths
         .iter()
-        .filter(|p| p.path.is_some() && p.rate.is_ok())
-    {
+        .filter(|p| p.path.is_some() && p.rate.is_ok());
+    // The integral over time can leave a pair without the branch that has its path.
+    let mut unknown = surface.sum(|p| {
+        let same_pair = |own: &Contribution| p.branch.flux == own.branch.flux;
+        match p.rate {
+            Ok(part) if !with_path.clone().any(same_pair) => (part / rate).abs(),
+            _ => 0.0,
+        }
+    });
+    let mut total = 0.0;
+    for own in with_path {
         let same_pair = |p: &Contribution| p.branch.flux == own.branch.flux;
         let share = surface.sum(|p| match p.rate {
             Ok(rate) if same_pair(p) => rate,

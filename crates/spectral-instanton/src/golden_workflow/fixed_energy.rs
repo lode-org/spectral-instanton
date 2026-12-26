@@ -7,13 +7,14 @@ use rgsafemath_core::{exp_certified, ln_certified};
 use serde::Serialize;
 
 use super::{
-    better, instanton_options, long_panels, ChannelRecord, Lines, ThermalPaths, ELEMENTS,
-    FINE_ENOUGH, KCAL_MOL,
+    far_from_exact, joined, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths, KCAL_MOL,
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::laplace_inversion::{inverse_laplace_at, AtEnergy, ThermalLog};
-use crate::nonadiabatic_lobatto::{LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck};
+use crate::nonadiabatic_lobatto::{
+    ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck,
+};
 use crate::spin_boson::{log_vibrational_partition, SpinBoson, APPROXIMATE_RETURN};
 use crate::units::KB_HARTREE;
 use crate::workflow::{optional, refusal_kind, Refusal};
@@ -58,6 +59,10 @@ pub struct EnergyRecord {
     pub thermal_paths: usize,
     pub gradients: usize,
     pub hessians: usize,
+    /// Why the rate is less certain than its status says, as at a temperature. The exact rate is
+    /// that at the energy, or for a bath the one at the stationary temperature. A molecule is
+    /// checked at that temperature.
+    pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
     /// The crossing points of a molecule.
@@ -184,6 +189,12 @@ pub(super) trait FixedEnergy: ThermalPaths {
 
     /// Logarithm of the exact `N(E)`.
     fn exact(&self, energy: f64, coupling: f64) -> Result<f64, NoResult>;
+
+    /// Logarithm of the exact `k Z` at `beta` on the energy scale of the surfaces, for a model
+    /// without an exact `N(E)`.
+    fn exact_thermal_flux(&self, _beta: f64, _coupling: f64) -> Option<f64> {
+        None
+    }
 }
 
 impl FixedEnergy for SpinBoson {
@@ -225,6 +236,12 @@ impl FixedEnergy for SpinBoson {
             "a finite bath has separate levels, so its exact rate at one energy is no smooth function",
         ))
     }
+
+    fn exact_thermal_flux(&self, beta: f64, coupling: f64) -> Option<f64> {
+        let rate = self.exact_rate(beta, coupling).ok()?;
+        let partition = self.log_reactant_partition(beta) - beta * self.zero_point_energy();
+        Some(rate.log_rate + partition)
+    }
 }
 
 impl FixedEnergy for Lines {
@@ -264,14 +281,9 @@ impl FixedEnergy for Lines {
     }
 }
 
-/// Error over that of the coarser mesh from which on a finer mesh does not help.
-const HELPFUL: f64 = 0.7;
-
 /// `N(E)` at an energy on the scale of the surfaces, from paths on a mesh that is the same at
-/// all temperatures, since a mesh that changes would leave a step in `ln(k Z)`. The first mesh
-/// with an error below [`FINE_ENOUGH`] counts, or else the one with the smallest error. A mesh
-/// that hardly makes the error smaller is the last one, because the error is then that of the
-/// interpolation in the temperature.
+/// all temperatures, since a mesh that changes would leave a step in `ln(k Z)`. The next mesh
+/// is finer where the last path needs it.
 pub(super) fn flux(
     model: &(impl ThermalPaths + ?Sized),
     surface_energy: f64,
@@ -279,22 +291,24 @@ pub(super) fn flux(
     coupling: f64,
     cost: &mut Cost,
 ) -> Result<Flux, SiError> {
-    let mut beta = start;
-    let mut tau = model.start_tau(beta);
-    let mut best: Option<Result<Flux, SiError>> = None;
-    for elements in ELEMENTS {
-        let options = LobattoGoldenOptions {
-            reactant_check: ReactantCheck::NoReactant,
-            ..instanton_options(model.options(beta), elements, long_panels(tau, beta))
-        };
+    let coarsest = ElementLengths::of(&model.options(start));
+    let mut start = start;
+    let solve = |elements: &ElementLengths| {
+        let mut finer = elements.finer(None);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
-            let found = model.path(beta, coupling, &options)?;
+            let options = LobattoGoldenOptions {
+                reactant_check: ReactantCheck::NoReactant,
+                ..model.options(beta)
+            };
+            let found;
+            (found, finer) = path_on(model, beta, coupling, elements, options);
+            let found = found?;
             cost.paths += 1;
             cost.gradients += found.calls.gradients;
             cost.hessians += found.calls.hessians;
             Ok(found)
         };
-        let found = inverse_laplace_at(surface_energy, beta, &mut |beta| {
+        let found = inverse_laplace_at(surface_energy, start, &mut |beta| {
             let found = path(beta)?;
             Ok(ThermalLog {
                 log: model.log_internal_flux(&found, beta),
@@ -308,25 +322,11 @@ pub(super) fn flux(
             })
         });
         if let Ok(flux) = &found {
-            let error = flux.at.error;
-            if error <= FINE_ENOUGH {
-                return found;
-            }
-            let before = best.as_ref().and_then(|best| best.as_ref().ok());
-            if before.is_some_and(|before| error > HELPFUL * before.at.error) {
-                return if better(&best, &found, |flux| flux.at.error) {
-                    found
-                } else {
-                    best.unwrap_or(found)
-                };
-            }
-            (beta, tau) = (flux.at.beta, flux.path.orbit.tau());
+            start = flux.at.beta;
         }
-        if better(&best, &found, |flux| flux.at.error) {
-            best = Some(found);
-        }
-    }
-    best.unwrap_or_else(|| Err(SiError::value("the instanton path has no elements")))
+        (found, finer)
+    };
+    on_a_fine_mesh(coarsest, solve, |flux| flux.at.error)
 }
 
 /// `ln k` in inverse seconds from `ln N` and the density of states: `k = N / (2 pi hbar rho)`.
@@ -370,6 +370,16 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     let rate =
         |log_probability: f64, density: &Density| exp_certified(log_rate(log_probability, density));
     let log_probability = flux.map(|flux| flux.at.log + ln_certified(2.0 * PI));
+    let at_energy = log_probability.zip(exact.as_ref().ok());
+    let at_energy =
+        at_energy.and_then(|(found, exact)| far_from_exact("the instanton rate", found - exact));
+    let thermal = flux.and_then(|flux| {
+        let exact = model.exact_thermal_flux(flux.at.beta, coupling)?;
+        let kelvin = 1.0 / (KB_HARTREE * flux.at.beta);
+        let rate = format!("the rate at {kelvin:.0} K that this one comes from");
+        let found = model.log_internal_flux(&flux.path, flux.at.beta);
+        far_from_exact(&rate, found - exact)
+    });
     let next_order = flux.map(|flux| flux.at.next_order);
     let reactant_next_order = density.and_then(|density| density.next_order);
     let damped = returned.is_none_or(|share| share < APPROXIMATE_RETURN);
@@ -404,6 +414,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         thermal_paths: cost.paths,
         gradients: cost.gradients,
         hessians: cost.hessians,
+        warning: joined(at_energy.into_iter().chain(thermal)),
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
         channels: None,
@@ -411,7 +422,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     }
 }
 
-pub(super) const CSV_COLUMNS: [&str; 21] = [
+pub(super) const CSV_COLUMNS: [&str; 22] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -433,6 +444,7 @@ pub(super) const CSV_COLUMNS: [&str; 21] = [
     "refusal_kind",
     "refusal_reason",
     "exact_refusal_reason",
+    "warning",
 ];
 
 pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
@@ -460,6 +472,7 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         refusal.map(|item| item.kind.clone()).unwrap_or_default(),
         refusal.map(|item| item.reason.clone()).unwrap_or_default(),
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
+        row.warning.clone().unwrap_or_default(),
     ];
     cells.into()
 }
@@ -467,6 +480,7 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::golden_workflow::FINE_ENOUGH;
 
     #[test]
     fn a_bath_has_no_rate_below_the_lowest_level_of_the_product() {
@@ -564,5 +578,20 @@ mod tests {
             assert!(row.ln_error.unwrap() < FINE_ENOUGH);
             assert!(row.exact_refusal.is_some());
         }
+    }
+
+    /// `N(E)` is 1.68 times that of the exact thermal rates, and the thermal rate at the
+    /// stationary temperature is 1.70 times the exact one.
+    #[test]
+    fn a_bath_far_from_its_exact_thermal_rate_has_a_warning() {
+        let cutoff = 1000.0 * crate::golden_workflow::INVERSE_CM;
+        let warning = |driving_force: f64| {
+            let force = driving_force * KCAL_MOL;
+            let bath = SpinBoson::debye(12, 25.0 * KCAL_MOL, cutoff, force).unwrap();
+            row(&bath, 10.0, 5e-5).warning
+        };
+        assert_eq!(warning(35.0), None);
+        let expected = "the rate at 955 K that this one comes from is 1.70 times the exact golden-rule rate of this model";
+        assert_eq!(warning(50.0).as_deref(), Some(expected));
     }
 }

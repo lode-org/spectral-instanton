@@ -92,9 +92,13 @@ fn scan(case: &Case) -> Output {
 }
 
 fn command(config: &Path) -> Output {
+    run("scan", config)
+}
+
+fn run(command: &str, config: &Path) -> Output {
     let plugins = libraries()[0].parent().expect("directory of the stand-in");
     Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
-        .arg("scan")
+        .arg(command)
         .arg(config)
         .env("POTLIBC_PLUGIN_DIR", plugins)
         .output()
@@ -501,9 +505,10 @@ fn a_published_geometry_is_taken_only_where_it_is_stationary() {
     }
 }
 
-#[test]
-fn a_published_geometry_does_not_make_the_system_periodic() {
-    let config = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-periodic.toml");
+/// The message of a command without `system.geometry` that is refused.
+fn refusal_without_geometry(command: &str, surface: &str, system: &str, output: &str) -> String {
+    let config = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("potlibc-{command}-{surface}.toml"));
     std::fs::write(
         &config,
         format!(
@@ -511,21 +516,32 @@ fn a_published_geometry_does_not_make_the_system_periodic() {
                 temperatures = [290.0]
                 [system]
                 name = "stand-in"
-                masses_amu = [1.0]
-                periodic = true
+                {system}
                 [pes]
                 kind = "potlibc"
-                surface = "barrier"
+                surface = "{surface}"
                 library = "{}"
+                {output}
             "#,
             libraries()[1].display()
         ),
     )
     .expect("write config");
-    let output = command(&config);
+    let output = run(command, &config);
     let message = String::from_utf8(output.stderr).expect("UTF-8");
     assert_eq!(output.status.code(), Some(2), "{message}");
+    message
+}
+
+#[test]
+fn a_published_geometry_gets_the_checks_of_one_from_a_file() {
+    let periodic = "masses_amu = [1.0]\nperiodic = true";
+    let message = refusal_without_geometry("scan", "barrier", periodic, "");
     assert!(message.contains("repeats along no axis"), "{message}");
+    let isotopes = "masses_amu = [1.0, 2.0]\nmolecule = true";
+    let file = "[output]\norbit_file = \"orbit.con\"";
+    let message = refusal_without_geometry("orbit", "free-pair", isotopes, file);
+    assert!(message.contains("one mass per element symbol"), "{message}");
 }
 
 #[test]

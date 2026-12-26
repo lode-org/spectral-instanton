@@ -227,7 +227,7 @@ Needs =system.geometry= with the atoms of the surface in the order that potlibc 
 
 *Charge.* A =charge= other than the published one is refused. potlibc does not know the charge of 22 surfaces, and version 0.2.2 and older publish none. The run then goes on, and =charge= in [[file:output.org][the report]] says why the charge is not known. Of these 22 only =sioh= is made of elements; the others have pseudo-atoms and are refused.
 
-*Published geometry.* Without =system.geometry= the calculation takes the geometry that potlibc publishes, if no force component on it exceeds $1.5 \times 10^{-5}$ hartree/bohr. Many of these geometries are test inputs or saddle points of another surface, and are refused with the force on them. =system.masses_amu= is still needed, in the published order of the atoms. =geometry= in the report has this order and the place of the geometry in the deposit.
+*Published geometry.* Without =system.geometry= the calculation takes the geometry that potlibc publishes, if no force component on it exceeds $1.5 \times 10^{-5}$ hartree/bohr. Many of these geometries are test inputs or saddle points of another surface, and are refused with the force on them. =system.masses_amu= is still needed, in the published order of the atoms. =geometry= in the report has this order and the place of the geometry in the deposit. =[rate_constant]= needs =system.geometry=.
 
 The surface runs in a process of its own. When it stops that process, returns a number that is not finite, or returns zero for the force and for the curvature, the temperature gets a refusal and no rate. See [[file:limitations.org][limitations]] for what these checks do not see.
 

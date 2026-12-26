@@ -152,10 +152,13 @@ int potlibc_get_reference_geometry(const surface *s, potlibc_reference_geometry 
 {
     static const double top[3] = {0.0, 0.0, 0.0};
     static const double side[3] = {0.1, 0.0, 0.0};
+    static const double pair[6] = {0.0};
     if (is(s, "barrier")) {
         *geometry = (potlibc_reference_geometry){1, top, "top of the barrier", "b.f"};
     } else if (is(s, "stops")) {
         *geometry = (potlibc_reference_geometry){2, side, "test input", "s.f"};
+    } else if (is(s, "free-pair")) {
+        *geometry = (potlibc_reference_geometry){1, pair, "spring at rest", "p.f"};
     } else {
         *geometry = (potlibc_reference_geometry){0, NULL, "", ""};
     }

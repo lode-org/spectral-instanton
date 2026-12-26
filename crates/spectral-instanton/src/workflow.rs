@@ -813,13 +813,7 @@ pub fn execute(
         validate_config(config, None)?;
     }
     let geometry = read_geometry(&config.system)?;
-    if let Some(geometry) = geometry
-        .as_ref()
-        .filter(|_| config.orbit_file(command).is_some())
-    {
-        orbit_file::check_masses(&orbit_atoms(config, geometry))?;
-    }
-    validate_config(config, geometry.as_ref())?;
+    check_geometry(config, command, geometry.as_ref())?;
     let provenance = provenance();
     let mut report = WorkflowReport {
         schema_version: 1,
@@ -1032,7 +1026,7 @@ pub fn execute(
                 }
                 None => geometry,
             };
-            validate_config(config, geometry.as_ref())?;
+            check_geometry(config, command, geometry.as_ref())?;
             let geometry = require_geometry(geometry.as_ref(), "potlibc")?;
             report.charge = Some(opened.charge);
             let (mut pes, surface) = (opened.gate, opened.handle);
@@ -1179,6 +1173,19 @@ fn validate_interpolation(config: &WorkflowConfig) -> Result<(), SiError> {
         }
     }
     Ok(())
+}
+
+/// Everything that is refused before a surface is asked for a rate. potlibc can
+/// give the geometry after this has run without one, and it then runs again.
+fn check_geometry(
+    config: &WorkflowConfig,
+    command: WorkflowCommand,
+    geometry: Option<&Geometry>,
+) -> Result<(), SiError> {
+    if let Some(geometry) = geometry.filter(|_| config.orbit_file(command).is_some()) {
+        orbit_file::check_masses(&orbit_atoms(config, geometry))?;
+    }
+    validate_config(config, geometry)
 }
 
 fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Result<(), SiError> {

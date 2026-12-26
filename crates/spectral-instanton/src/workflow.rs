@@ -3157,16 +3157,16 @@ impl EngineSurface {
         Ok(hessian)
     }
 
-    /// Central differences of the gradient of every pair along its direction,
-    /// one for each of `widths`. A pair whose differences do not `fit` met a
-    /// gradient of another electronic state and is taken again with other
-    /// steps. `fit` also gets the length of the direction and the factor of
-    /// the widths.
+    /// Central differences of the gradient of every pair along the unit vector
+    /// of its direction, one for each of `widths`, and how far the change of
+    /// the energy over each is from the integral of the two gradients. A pair
+    /// whose differences do not `fit` met a gradient of another electronic
+    /// state and is taken again with other steps.
     fn central_differences(
         &mut self,
         pairs: &[Row],
         widths: &[f64],
-        fit: impl Fn(&mut Self, &[(Vec<f64>, f64)], f64, f64) -> bool,
+        fit: impl Fn(&mut Self, &[(Vec<f64>, f64)], f64) -> bool,
     ) -> Result<Vec<Vec<Vec<f64>>>, SiError> {
         let mut found = vec![Vec::new(); pairs.len()];
         let mut left = Vec::with_capacity(pairs.len());
@@ -3176,35 +3176,34 @@ impl EngineSurface {
                 found[at] = vec![vec![0.0; x.len()]; widths.len()];
                 continue;
             }
-            left.push((at, norm));
+            left.push((at, v.iter().map(|value| value / norm).collect::<Vec<_>>()));
         }
         for factor in [1.0].into_iter().chain(OTHER_PRODUCT_STEPS) {
             let mut points = Vec::with_capacity(2 * widths.len() * left.len());
-            for (at, norm) in &left {
-                let (x, v) = &pairs[*at];
+            for (at, unit) in &left {
                 for width in widths {
                     for sign in [1.0, -1.0] {
                         let step = sign * (factor * width);
-                        let moved = x.iter().zip(v);
-                        points.push(moved.map(|(x, along)| x + step * along / norm).collect());
+                        let moved = pairs[*at].0.iter().zip(unit);
+                        points.push(moved.map(|(x, along)| x + step * along).collect());
                     }
                 }
             }
             let answers = self.many(&points)?;
             let mut again = Vec::new();
-            for ((at, norm), sides) in left.into_iter().zip(answers.chunks_exact(2 * widths.len()))
+            for ((at, unit), sides) in left.into_iter().zip(answers.chunks_exact(2 * widths.len()))
             {
                 let differences: Vec<_> = sides
                     .chunks_exact(2)
                     .zip(widths)
                     .map(|(sides, width)| {
-                        central_difference(&sides[0], &sides[1], &pairs[at].1, norm, factor * width)
+                        central_difference(&sides[0], &sides[1], &unit, factor * width)
                     })
                     .collect();
-                if fit(self, &differences, norm, factor) {
+                if fit(self, &differences, factor) {
                     found[at] = differences.into_iter().map(|(along, _)| along).collect();
                 } else {
-                    again.push((at, norm));
+                    again.push((at, unit));
                 }
             }
             left = again;
@@ -3220,11 +3219,10 @@ impl EngineSurface {
 
     /// Whether the central differences with `step` and with twice of it belong to one smooth
     /// surface. A gradient of another state is in one of them only, or enters both with
-    /// different weights. `norm` is the length of the direction.
-    fn steps_agree(&mut self, narrow: &[f64], wide: &[f64], norm: f64, step: f64) -> bool {
+    /// different weights.
+    fn steps_agree(&mut self, narrow: &[f64], wide: &[f64], step: f64) -> bool {
         let change: Vec<f64> = narrow.iter().zip(wide).map(|(a, b)| a - b).collect();
-        let larger = length(narrow).max(length(wide)) / norm;
-        let change = length(&change) / norm;
+        let (change, larger) = (length(&change), length(narrow).max(length(wide)));
         // Numbers that are not finite pass, and the caller refuses them.
         let apart = change > LARGEST_STEP_CHANGE * larger.max(self.largest_curvature)
             && 2.0 * step * change > SMALLEST_GRADIENT_JUMP;
@@ -3241,18 +3239,24 @@ impl EngineSurface {
         method: HvpMethod,
         step: f64,
     ) -> Result<Vec<Vec<f64>>, SiError> {
-        if method == HvpMethod::TwoCall {
-            let all = self.central_differences(pairs, &[step], |_, d, _, _| energies_fit(d))?;
-            return Ok(all.into_iter().flatten().collect());
-        }
-        let widths = [step, 2.0 * step];
-        let all = self.central_differences(pairs, &widths, |engine, d, norm, factor| {
-            engine.steps_agree(&d[0].0, &d[1].0, norm, factor * step)
-        })?;
-        Ok(all.iter().map(|d| fourth_order(&d[0], &d[1])).collect())
+        let along: Vec<Vec<f64>> = if method == HvpMethod::TwoCall {
+            let all = self.central_differences(pairs, &[step], |_, d, _| energies_fit(d))?;
+            all.into_iter().flatten().collect()
+        } else {
+            let widths = [step, 2.0 * step];
+            let all = self.central_differences(pairs, &widths, |engine, d, factor| {
+                engine.steps_agree(&d[0].0, &d[1].0, factor * step)
+            })?;
+            all.iter().map(|d| fourth_order(&d[0], &d[1])).collect()
+        };
+        let products = along.into_iter().zip(pairs);
+        Ok(products
+            .map(|(along, (_, v))| along.into_iter().map(|value| value * length(v)).collect())
+            .collect())
     }
 
-    /// Products of each pair with the step and with half of it.
+    /// Products of each pair, along a unit vector, with the step and with half
+    /// of it.
     fn step_pairs(
         &mut self,
         pairs: &[Row],
@@ -3261,7 +3265,7 @@ impl EngineSurface {
     ) -> Result<Vec<Row>, SiError> {
         let widths = [0.5 * step, step, 2.0 * step];
         let used = if method == HvpMethod::TwoCall { 2 } else { 3 };
-        let all = self.central_differences(pairs, &widths[..used], |_, d, _, _| energies_fit(d))?;
+        let all = self.central_differences(pairs, &widths[..used], |_, d, _| energies_fit(d))?;
         let orders = |d: Vec<Vec<f64>>| match &d[..] {
             [half, run, wide] => (fourth_order(run, wide), fourth_order(half, run)),
             _ => (d[1].clone(), d[0].clone()),
@@ -3385,22 +3389,19 @@ fn length(values: &[f64]) -> f64 {
     values.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
 
-/// Central difference of the gradient along `v`, whose length is `norm`,
-/// between two geometries that are `step` from the middle, and how far the
-/// change of the energy is from the integral of the two gradients.
+/// Central difference of the gradient along `unit` between two geometries that
+/// are `step` from the middle, and how far the change of the energy is from
+/// the integral of the two gradients.
 fn central_difference(
     plus: &(f64, Vec<f64>),
     minus: &(f64, Vec<f64>),
-    v: &[f64],
-    norm: f64,
+    unit: &[f64],
     step: f64,
 ) -> (Vec<f64>, f64) {
     let pairs = || plus.1.iter().zip(&minus.1);
-    let slopes: f64 = pairs().zip(v).map(|((a, b), v)| (a + b) * v).sum();
-    let difference = pairs()
-        .map(|(a, b)| (a - b) * norm / (2.0 * step))
-        .collect();
-    (difference, (plus.0 - minus.0 - step * slopes / norm).abs())
+    let slopes: f64 = pairs().zip(unit).map(|((a, b), unit)| (a + b) * unit).sum();
+    let difference = pairs().map(|(a, b)| (a - b) / (2.0 * step)).collect();
+    (difference, (plus.0 - minus.0 - step * slopes).abs())
 }
 
 /// Whether no difference has a jump of the energy between its two sides. One

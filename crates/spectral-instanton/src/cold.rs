@@ -53,7 +53,7 @@ use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
 };
 use crate::nonadiabatic_lobatto::CurvatureLevel;
-use crate::pes::{Pes, Phase};
+use crate::pes::{unit_directions, Pes, Phase};
 use crate::sector_det::{self, SectorModes, SectorProblem};
 use crate::sector_dtn::{self, DtnDet, DtnModes, DtnProblem};
 use crate::spectral::{self, PI};
@@ -379,7 +379,9 @@ pub struct ColdOptions<'trace> {
     /// None mode leaves `a` unread in the basis. A nonzero `a` still selects
     /// ladder version 10.
     pub amplitude_coefficient: f64,
-    /// Largest bar of `ln κ`: a rate with a larger one is refused. Half of it is
+    /// Largest bar of `ln κ`: a rate with a larger one is refused. Only the
+    /// noise of the products in the determinant may put it above, by up to
+    /// 0.01. Half of it is
     /// the allowance of the orbit and the other half that of the determinant,
     /// except with [`CertifyOptions::strict`], which has tighter ones of its
     /// own. A rate that is refused with a larger target than the default is
@@ -721,6 +723,11 @@ pub struct ColdRate {
     /// `None` on the Dirichlet-to-Neumann route, which itemises its estimate
     /// in `dtn`, and on a rate read from a checkpoint older than the field.
     pub continuum_estimate: Option<f64>,
+    /// Size of the change of `ln κ` when its products come from
+    /// [`Pes::independent_product`], with a margin for what a part of them
+    /// leaves open. It is no part of `bar`. `None` where it was not measured,
+    /// and on a rate read from a checkpoint.
+    pub product_change: Option<f64>,
     /// Allocated orbit tolerance, not a bound derived from `d(ln κ)/dz`.
     pub orbit_bar: f64,
     /// Nominal floating-point and eigenvalue roundoff terms for the orbit solve.
@@ -2034,6 +2041,37 @@ fn node_hessian<P: Pes>(
     molecule: bool,
 ) -> Result<(Vec<f64>, u64), SiError> {
     let d = x.len();
+    let (basis, mut images) = node_directions(x, gradient, molecule)?;
+    let asked = basis.len() - images.len();
+    let pairs = basis.iter().skip(images.len());
+    pes.expect_products(&mut pairs.map(|q| (x.to_vec(), q.clone())));
+    for q in basis.iter().skip(images.len()) {
+        let product = pes.product(x, q)?;
+        if product.len() != d {
+            return Err(SiError::value("directional product length"));
+        }
+        images.push(product);
+    }
+    let mut h = vec![0.0; d * d];
+    for (q, image) in basis.iter().zip(&images) {
+        for a in 0..d {
+            for b in 0..d {
+                h[a * d + b] += image[a] * q[b];
+            }
+        }
+    }
+    Ok((h, asked as u64))
+}
+
+/// An orthonormal basis for [`node_hessian`], and the image of its rigid
+/// directions, which come first.
+#[allow(clippy::type_complexity)]
+fn node_directions(
+    x: &[f64],
+    gradient: &[f64],
+    molecule: bool,
+) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>), SiError> {
+    let d = x.len();
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(d);
     let mut images: Vec<Vec<f64>> = Vec::with_capacity(d);
     if molecule {
@@ -2089,9 +2127,7 @@ fn node_hessian<P: Pes>(
             images.clear();
         }
     }
-    let rigid = basis.len();
-    let mut asked = 0u64;
-    for _ in rigid..d {
+    for _ in basis.len()..d {
         let mut best: Option<(usize, f64)> = None;
         let mut candidate = vec![0.0; d];
         for j in 0..d {
@@ -2124,23 +2160,9 @@ fn node_hessian<P: Pes>(
         }
         let norm = dot(&q, &q).sqrt();
         q.iter_mut().for_each(|v| *v /= norm);
-        let product = pes.product(x, &q)?;
-        if product.len() != d {
-            return Err(SiError::value("directional product length"));
-        }
-        asked += 1;
         basis.push(q);
-        images.push(product);
     }
-    let mut h = vec![0.0; d * d];
-    for (q, image) in basis.iter().zip(&images) {
-        for a in 0..d {
-            for b in 0..d {
-                h[a * d + b] += image[a] * q[b];
-            }
-        }
-    }
-    Ok((h, asked))
+    Ok((basis, images))
 }
 
 /// The order `k_count · d` of the dense assembled operator, if the
@@ -2191,6 +2213,13 @@ fn assemble_scaled_jacobian<P: Pes>(
     let (path, gradient) = (&eval.path, &eval.gradient);
     let nodes = grid.nodes();
     let mut hessians = vec![0.0; nodes * d * d];
+    let at_nodes = path.chunks_exact(d).zip(gradient.chunks_exact(d));
+    pes.expect_products(&mut at_nodes.flat_map(|(x, g)| {
+        // A node without directions is refused below.
+        let (basis, images) = node_directions(x, g, molecule).unwrap_or_default();
+        let asked = basis.into_iter().skip(images.len());
+        asked.map(|q| (x.to_vec(), q)).collect::<Vec<_>>()
+    }));
     for t in 0..nodes {
         let (h, asked) = node_hessian(
             pes,
@@ -4989,6 +5018,9 @@ fn action_jacobian_with_curvatures<P: Pes>(
     let mut jac = vec![0.0; n * n];
     let mut curvatures = Vec::with_capacity(nodes);
     let mut products = 0u64;
+    if nodal.is_none() {
+        pes.expect_products(&mut path.chunks_exact(d).flat_map(unit_directions));
+    }
     for t in 0..nodes {
         let rate = grid.rate[t];
         if !rate.is_finite() || rate <= 0.0 {
@@ -6281,6 +6313,25 @@ pub(crate) struct CountedPes<'p, P: Pes> {
     pub(crate) counter: CallCounter,
 }
 
+/// A surface whose products are those of [`Pes::independent_product`].
+struct IndependentPes<'p, P: Pes>(&'p mut P);
+
+impl<P: Pes> Pes for IndependentPes<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> crate::PesDeriv {
+        self.0.evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.0
+            .independent_product(x, v)?
+            .ok_or(SiError::NoDirectional)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+}
+
 impl<'p, P: Pes> CountedPes<'p, P> {
     pub(crate) fn new(inner: &'p mut P) -> Self {
         Self {
@@ -6316,6 +6367,18 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.counter.hessian += 1;
         self.inner.product(x, v)
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        self.inner.expect_products(pairs)
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        let product = self.inner.independent_product(x, v);
+        if !matches!(product, Ok(None)) {
+            self.counter.hessian += 1;
+        }
+        product
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -7872,16 +7935,7 @@ fn tail_frequency_from_displacement<P: Pes>(
             "the vibrational complement of the reactant is empty",
         ));
     }
-    let mut columns = Vec::with_capacity(vib);
-    for column in 0..vib {
-        let mut direction = vec![0.0; d];
-        for row in 0..d {
-            direction[row] = basis[row * vib + column];
-        }
-        columns.push(vibrational_hessian(
-            pes, position, masses, &eckart, rank, &direction,
-        )?);
-    }
+    let columns = vibrational_columns(pes, position, masses, (&eckart, rank), &basis)?;
     let mut hessian = vec![0.0; vib * vib];
     for column in 0..vib {
         for row in 0..=column {
@@ -8111,6 +8165,34 @@ fn project_eckart(weighted: &mut [f64], eckart: &[f64], rank: usize) -> Result<(
     Ok(())
 }
 
+/// [`vibrational_hessian`] of every column of `basis`.
+fn vibrational_columns<P: Pes>(
+    pes: &mut P,
+    position: &[f64],
+    masses: &[f64],
+    (eckart, rank): (&[f64], usize),
+    basis: &[f64],
+) -> Result<Vec<Vec<f64>>, SiError> {
+    let vib = basis.len() / position.len();
+    let direction = |column: usize| -> Vec<f64> {
+        let rows = basis.chunks_exact(vib);
+        rows.map(|row| row[column]).collect()
+    };
+    pes.expect_products(&mut (0..vib).map(|column| {
+        let physical = displacement(&direction(column), masses);
+        (position.to_vec(), physical)
+    }));
+    (0..vib)
+        .map(|column| vibrational_hessian(pes, position, masses, eckart, rank, &direction(column)))
+        .collect()
+}
+
+/// `direction` of [`vibrational_hessian`] as a displacement.
+fn displacement(direction: &[f64], masses: &[f64]) -> Vec<f64> {
+    let weighted = direction.iter().zip(masses);
+    weighted.map(|(v, mass)| v / mass.sqrt()).collect()
+}
+
 fn vibrational_hessian<P: Pes>(
     pes: &mut P,
     position: &[f64],
@@ -8120,15 +8202,11 @@ fn vibrational_hessian<P: Pes>(
     direction: &[f64],
 ) -> Result<Vec<f64>, SiError> {
     let d = position.len();
-    let mut physical = Vec::with_capacity(d);
-    for (component, mass) in direction.iter().zip(masses) {
-        let value = component / mass.sqrt();
-        if !value.is_finite() {
-            return Err(SiError::NonFinite {
-                quantity: std::borrow::Cow::Borrowed("mass-weighted reactant direction"),
-            });
-        }
-        physical.push(value);
+    let physical = displacement(direction, masses);
+    if physical.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("mass-weighted reactant direction"),
+        });
     }
     let image = pes.product(position, &physical)?;
     if image.len() != d {
@@ -8321,16 +8399,7 @@ fn reactant_newton_step<P: Pes>(
     }
     let basis = vibrational_complement(&eckart, rank, d)?;
     let vib = basis.len() / d;
-    let mut columns = Vec::with_capacity(vib);
-    for column in 0..vib {
-        let mut direction = vec![0.0; d];
-        for row in 0..d {
-            direction[row] = basis[row * vib + column];
-        }
-        columns.push(vibrational_hessian(
-            pes, position, masses, &eckart, rank, &direction,
-        )?);
-    }
+    let columns = vibrational_columns(pes, position, masses, (&eckart, rank), &basis)?;
     let mut hessian = vec![0.0; vib * vib];
     for column in 0..vib {
         for row in 0..=column {
@@ -11076,23 +11145,33 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
         // reflection cannot reach determinant shooting if one product fails.
         let mut left_operator = vec![0.0; dim * dim];
         let mut reflected_operator = vec![0.0; dim * dim];
-        for column in 0..dim {
-            let left_direction: Vec<f64> = (0..d)
+        let left_direction = |column: usize| -> Vec<f64> {
+            (0..d)
                 .map(|row| basis[row * dim + column] / system.masses[row].sqrt())
-                .collect();
-            let reflected_direction: Vec<f64> = (0..d)
+                .collect()
+        };
+        let reflected_direction = |column: usize| -> Vec<f64> {
+            (0..d)
                 .map(|row| {
                     (0..dim)
                         .map(|inner| basis[row * dim + inner] * matrix[inner * dim + column])
                         .sum::<f64>()
                         / system.masses[row].sqrt()
                 })
-                .collect();
-            let left_product = pes.product(&left, &left_direction)?;
+                .collect()
+        };
+        pes.expect_products(&mut (0..dim).flat_map(|column| {
+            [
+                (left.clone(), left_direction(column)),
+                (reflected.clone(), reflected_direction(column)),
+            ]
+        }));
+        for column in 0..dim {
+            let left_product = pes.product(&left, &left_direction(column))?;
             verification_products = verification_products
                 .checked_add(1)
                 .ok_or_else(|| SiError::runtime("symmetry HVP count overflowed"))?;
-            let reflected_product = pes.product(&reflected, &reflected_direction)?;
+            let reflected_product = pes.product(&reflected, &reflected_direction(column))?;
             verification_products = verification_products
                 .checked_add(1)
                 .ok_or_else(|| SiError::runtime("symmetry HVP count overflowed"))?;
@@ -11318,6 +11397,10 @@ fn better_determinant(
     expanded: Result<sector_det::SectorDet, SiError>,
 ) -> Result<sector_det::SectorDet, SiError> {
     let (removed, expanded) = match (removed, expanded) {
+        // It names the setting that helps, which the rounding of `removed` does not.
+        (Err(_), Err(noise @ SiError::Sector(SectorRefusal::ProductNoise { .. }))) => {
+            return Err(noise);
+        }
         (removed, Err(_)) => return removed,
         (Err(_), expanded) => return expanded,
         (Ok(removed), Ok(expanded)) => (removed, expanded),
@@ -11334,6 +11417,21 @@ fn better_determinant(
     } else {
         removed
     })
+}
+
+/// Vibrations at `x` with the rigid motions of the declared symmetry, or else
+/// of the system, taken out.
+fn modes_of<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    masses: &[f64],
+    declared: Option<crate::rigid::RigidSymmetry>,
+    system: &ColdSystem<'_>,
+) -> Result<SaddleModes, SiError> {
+    match declared {
+        Some(symmetry) => crate::cbe::saddle_modes_for_symmetry(pes, x, masses, symmetry),
+        None => saddle_modes(pes, x, masses, system_motion(system)?),
+    }
 }
 
 fn finish_with_hill<P: Pes>(
@@ -11718,11 +11816,7 @@ fn finish_with_hill<P: Pes>(
         (None, _) => {
             let turn_phis: &[f64] = if quarter { &[0.0] } else { &[0.0, PI] };
             for &phi in turn_phis {
-                let turn = if let Some(symmetry) = declared {
-                    crate::cbe::saddle_modes_for_symmetry(pes, &series(phi, 0), masses, symmetry)?
-                } else {
-                    saddle_modes(pes, &series(phi, 0), masses, system_motion(system)?)?
-                };
+                let turn = modes_of(pes, &series(phi, 0), masses, declared, system)?;
                 turning_hvps += turn.products;
                 let turn_highest = finite_max_abs(&turn.values)
                     .ok_or_else(|| SiError::runtime("a turning-point curvature was not finite"))?;
@@ -11738,6 +11832,7 @@ fn finish_with_hill<P: Pes>(
         ));
     }
     let omega_max = onset::grid_frequency(&saddle.values, beta, highest.sqrt());
+    let mut product_change = None;
     let mut coarse = (omega_max * half).ceil() as usize;
     if (quarter || sector_options.integrator != sector_det::SymplecticIntegrator::StormerTwoStep)
         && coarse % 2 == 1
@@ -11896,6 +11991,7 @@ fn finish_with_hill<P: Pes>(
         det_raw,
         det_bar,
         continuum_estimate,
+        noise_bar,
         det_products,
         det_levels,
         det_panels,
@@ -11931,18 +12027,23 @@ fn finish_with_hill<P: Pes>(
                         ),
                     };
                     let removed = ratio(sector_options);
+                    // Both forms are of one matrix, so noise of the products is
+                    // the same in them. The expanded one lowers only rounding.
                     let limited = match &removed {
-                        Ok(det) => det.bar > tol,
+                        Ok(det) => det.bar > tol && det.noise == 0.0,
+                        Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => false,
                         Err(_) => true,
                     };
-                    if limited && !sector_options.fairgrieve_jepson {
+                    let det = if limited && !sector_options.fairgrieve_jepson {
                         let expanded = ratio(sector_options.with_fairgrieve_jepson(true));
                         let mut det = better_determinant(removed, expanded)?;
                         det.products = counted.counter.hessian;
                         det
                     } else {
                         removed?
-                    }
+                    };
+                    product_change = det.product_change;
+                    det
                 }
                 ColdDeterminant::ChirpLogDomain => {
                     sector_det::sector_ratio_logdomain(&problem, pes, tol, grid)?
@@ -11952,6 +12053,7 @@ fn finish_with_hill<P: Pes>(
                 det.raw,
                 det.bar,
                 Some(det.continuum_estimate),
+                det.noise,
                 det.products,
                 det.levels,
                 det.coarse_steps,
@@ -12014,6 +12116,7 @@ fn finish_with_hill<P: Pes>(
                 det.raw,
                 det.estimate,
                 None,
+                0.0,
                 det.products,
                 det.levels,
                 det.elements,
@@ -12029,8 +12132,34 @@ fn finish_with_hill<P: Pes>(
             )
         }
     };
+    let mut saddle_again = 0;
+    let product_change = match product_change {
+        None => None,
+        Some(determinant) => {
+            pes.set_phase(Phase::Saddle);
+            let again = modes_of(
+                &mut IndependentPes(pes),
+                system.x_ts,
+                masses,
+                declared,
+                system,
+            );
+            pes.set_phase(Phase::Hill);
+            let saddle = match again {
+                Ok(again) => {
+                    saddle_again = again.products;
+                    saddle_log_2sinh(&again.values, beta)? - log_2sinh
+                }
+                // The saddle had its products from elsewhere.
+                Err(SiError::NoDirectional) => 0.0,
+                Err(error) => return Err(error),
+            };
+            Some(determinant.size(saddle))
+        }
+    };
     let det_hvps = det_products
         .checked_add(turning_hvps)
+        .and_then(|sum| sum.checked_add(saddle_again))
         .and_then(|sum| sum.checked_add(index_hvps))
         .and_then(|sum| {
             sum.checked_add(reflection.as_ref().map_or(0, |verified| verified.products))
@@ -12081,8 +12210,9 @@ fn finish_with_hill<P: Pes>(
         saddle_roundoff,
     ]);
     let exceeds_share = strict && orbit_bar.max(det_bar) > 0.5 * limit;
+    // The noise of the products has a limit of its own.
     let refuse_total = |total: f64| -> Result<(), SiError> {
-        if !total.is_finite() || exceeds_share || total > limit {
+        if !total.is_finite() || exceeds_share || total - noise_bar > limit {
             Err(SiError::runtime(format!(
                 "cold ln kappa bar {total:.6e} exceeds certification bar {limit:.6e}"
             )))
@@ -12108,7 +12238,7 @@ fn finish_with_hill<P: Pes>(
         }
         Err(error) => return Err(error),
     };
-    let bar = match summed_certification_bar(split.total, spectrum_bar, limit) {
+    let bar = match summed_certification_bar(split.total, spectrum_bar, noise_bar, limit) {
         Ok(bar) => bar,
         Err(error) if priced_raised => {
             let heuristic = crate::bound::publish_cold_split(
@@ -12117,7 +12247,7 @@ fn finish_with_hill<P: Pes>(
                 heuristic_roundoff,
                 symmetry_bar,
             );
-            match summed_certification_bar(heuristic.total, spectrum_bar, limit) {
+            match summed_certification_bar(heuristic.total, spectrum_bar, noise_bar, limit) {
                 Ok(_) => return Err(SiError::numeric(NumericRefusal::UncertifiedRate)),
                 Err(_) => return Err(error),
             }
@@ -12146,6 +12276,7 @@ fn finish_with_hill<P: Pes>(
         bar,
         det_bar: split.det_bar,
         continuum_estimate,
+        product_change,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
@@ -12356,19 +12487,25 @@ fn molecular_log_rot(
     rotational_piece(&avg, average_bar, transition, nonlinear_transition_log)
 }
 
-/// Add the saddle spectrum bar and refuse a total above the certification
-/// line.
+/// Add the saddle spectrum bar and refuse a total above `limit`. `noise_bar`,
+/// the part that the noise of the products sets, has a limit of its own and
+/// does not count.
 ///
 /// A zero spectrum keeps the validated bits. A positive spectrum is widened,
 /// and an inexact sum rounds outward.
-fn summed_certification_bar(validated: f64, spectrum_bar: f64, limit: f64) -> Result<f64, SiError> {
+fn summed_certification_bar(
+    validated: f64,
+    spectrum_bar: f64,
+    noise_bar: f64,
+    limit: f64,
+) -> Result<f64, SiError> {
     if !(spectrum_bar.is_finite() && spectrum_bar >= 0.0) {
         return Err(SiError::runtime(
             "the saddle spectrum bar is not a finite non-negative number",
         ));
     }
     let bar = crate::bound::add_bar(validated, crate::bound::widen_bar(spectrum_bar));
-    if bar > limit {
+    if bar - noise_bar > limit {
         return Err(SiError::runtime(format!(
             "cold ln kappa bar {bar:.6e} exceeds certification bar {limit:.6e}"
         )));
@@ -13411,6 +13548,7 @@ fn read_rate(
         bar,
         det_bar,
         continuum_estimate: None,
+        product_change: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -15834,6 +15972,12 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
                     out.opt_f64(*roundoff);
                     out.f64(*tol);
                 }
+                SectorRefusal::ProductNoise { level, bar, limit } => {
+                    out.u8(6);
+                    put_usize(out, *level)?;
+                    out.f64(*bar);
+                    out.f64(*limit);
+                }
             }
         }
         SiError::UnresolvedKinkSign { value, radius } => {
@@ -16925,6 +17069,11 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
                 roundoff: inp.opt_f64()?,
                 tol: inp.f64()?,
             })),
+            6 => Ok(SiError::sector(SectorRefusal::ProductNoise {
+                level: get_usize(inp)?,
+                bar: inp.f64()?,
+                limit: inp.f64()?,
+            })),
             _ => Err(SiError::runtime("cold checkpoint sector tag is unknown")),
         },
         40 => Ok(SiError::UnresolvedKinkSign {
@@ -17984,6 +18133,7 @@ pub(crate) mod tests {
             SectorRefusal::NonFiniteGap { .. }
             | SectorRefusal::UnboundedGap { .. }
             | SectorRefusal::Stalled { .. }
+            | SectorRefusal::ProductNoise { .. }
             | SectorRefusal::Uncertified { .. } => {}
         }
     }
@@ -18643,6 +18793,11 @@ pub(crate) mod tests {
                 roundoff: None,
                 tol: 5.0e-5,
             }),
+            SiError::sector(SectorRefusal::ProductNoise {
+                level: 4,
+                bar: 2.5e-2,
+                limit: 1.0e-2,
+            }),
             SiError::UnresolvedKinkSign {
                 value: 1.5,
                 radius: 1.0e-8,
@@ -19229,6 +19384,7 @@ pub(crate) mod tests {
             bar: 1e-6,
             det_bar: 1e-8,
             continuum_estimate: None,
+            product_change: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
@@ -22728,6 +22884,7 @@ pub(crate) mod tests {
             bar: 0.0,
             det_bar: 0.0,
             continuum_estimate: None,
+            product_change: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -25593,6 +25750,7 @@ pub(crate) mod tests {
                 bar,
                 det_bar,
                 continuum_estimate,
+                product_change,
                 orbit_bar,
                 roundoff_bar,
                 symmetry_bar,
@@ -25665,6 +25823,7 @@ pub(crate) mod tests {
             ] {
                 assert_finite(value, field);
             }
+            assert_eq!(*product_change, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
             assert!(continuum > 0.0 && continuum <= *det_bar);
             if let Some((gap, radius)) = index_margin {
@@ -28084,8 +28243,7 @@ pub(crate) mod tests {
             validate_cold_bar(just_below, 0.0, 0.0, 0.0, false).expect("sum under 1e-4");
         assert!(under_sum < line);
 
-        let over_total =
-            summed_certification_bar(at_sum, 1.0e-10, crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        let over_total = summed_certification_bar(at_sum, 1.0e-10, 0.0, line);
         assert!(
             matches!(
                 &over_total,
@@ -28093,13 +28251,10 @@ pub(crate) mod tests {
             ),
             "summed_certification_bar {over_total:?}"
         );
-        let at_total =
-            summed_certification_bar(at_sum, 0.0, crate::hill::LN_KAPPA_CERTIFICATION_BAR)
-                .expect("total at 1e-4");
+        let at_total = summed_certification_bar(at_sum, 0.0, 0.0, line).expect("total at 1e-4");
         assert_eq!(at_total, line);
-        let under_total =
-            summed_certification_bar(under_sum, 0.0, crate::hill::LN_KAPPA_CERTIFICATION_BAR)
-                .expect("spectrum bar inside the line");
+        let under_total = summed_certification_bar(under_sum, 0.0, 0.0, line)
+            .expect("spectrum bar inside the line");
         assert!(under_total < line);
     }
 
@@ -28325,6 +28480,10 @@ pub(crate) mod tests {
     /// The default route meets the same soft eigenvalue: the removed kink lost
     /// it at 48 K and 44 K, and the assembled second variation gave index zero
     /// at 41 K and left it open at 30 K and 10 K.
+    ///
+    /// The kink-removed determinant loses digits here, and how many depends on
+    /// the machine: at 44 K a C maths library without FMA instructions moves the
+    /// rate by 7e-6. The bar covers that, so it is the limit.
     #[test]
     fn default_proton_rates_are_the_strict_ones_below_50_k() {
         for (temp, strict) in [
@@ -28342,12 +28501,126 @@ pub(crate) mod tests {
             .unwrap_or_else(|error| panic!("default proton {temp} K: {error}"));
             assert_eq!(rate.index_one_count, 1);
             assert!(
-                (rate.log_kappa - strict).abs() <= 1.0e-6 && rate.bar <= 1.0e-4,
+                (rate.log_kappa - strict).abs() <= rate.bar && rate.bar <= 1.0e-4,
                 "proton {temp} K: {} bar {:.2e}",
                 rate.log_kappa,
                 rate.bar
             );
         }
+    }
+
+    /// The well of the proton with a second way to its products.
+    struct TwiceMeasured {
+        well: CoupledWell,
+        /// Relative difference of the two ways.
+        apart: f64,
+    }
+
+    impl Pes for TwiceMeasured {
+        fn evaluate(&mut self, xs: &[f64], n: usize, dof: usize, deriv: u8) -> PesDeriv {
+            self.well.evaluate(xs, n, dof, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.well.product(x, v)
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            self.well.directional(x, v)
+        }
+
+        fn enclosed_product(
+            &mut self,
+            x: &[maryada::Interval],
+            v: &[maryada::Interval],
+        ) -> Result<crate::pes::EnclosedProduct, SiError> {
+            self.well.enclosed_product(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            let product = self.well.product(x, v)?;
+            Ok(Some(
+                product
+                    .iter()
+                    .map(|value| value * (1.0 + self.apart))
+                    .collect(),
+            ))
+        }
+    }
+
+    /// At 30 K rounding ends the table of the removed kink. That is no noise of
+    /// the products, and the expanded form still gives the rate.
+    #[test]
+    fn rounding_of_a_deep_rate_does_not_pass_for_noise_of_the_products() {
+        let masses = coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let mut pes = TwiceMeasured {
+            well: CoupledWell::new(1.0),
+            apart: 1.0e-9,
+        };
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let kelvin = spectral::pre_codata_kelvin(30.0);
+        let (options, saddle) = (ColdOptions::default(), ColdPreconditioner::Saddle);
+        let beta = 1.0 / (spectral::KB_DEFAULT * kelvin);
+        let twice = cold_ln_kappa_with_preconditioner(&mut pes, &system, beta, options, saddle)
+            .expect("30 K with a second way to the products");
+        let once = try_proton_rate_with(kelvin, ColdOptions::default(), saddle).expect("30 K");
+        assert_eq!(twice.log_kappa.to_bits(), once.log_kappa.to_bits());
+        assert_eq!(twice.bar.to_bits(), once.bar.to_bits());
+    }
+
+    /// The change that the rate reports is that of its determinant and of its
+    /// saddle together. They have opposite signs, and either one alone is much
+    /// larger.
+    #[test]
+    fn a_rate_knows_what_its_second_products_change() -> Result<(), SiError> {
+        let (masses, x_ts) = (coupled_masses(), [0.0, 0.0]);
+        let apart = 1.0e-4;
+        let mut pes = TwiceMeasured {
+            well: CoupledWell::new(1.0),
+            apart,
+        };
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let strict = || {
+            let mut options = ColdOptions::default();
+            options.certify.strict = true;
+            options
+        };
+        let beta = beta_at_pre_codata(200.0);
+        let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
+        let second =
+            cold_ln_kappa_with_options(&mut IndependentPes(&mut pes), &system, beta, strict())?;
+        assert_eq!(second.product_change, None);
+        let change = (second.log_kappa - rate.log_kappa).abs();
+        let found = rate.product_change.expect("a second way");
+        assert!(
+            change > 10.0 * rate.bar && change <= found && found < 3.0 * change,
+            "{change:.3e} {found:.3e} {:.3e}",
+            rate.bar
+        );
+        Ok(())
     }
 
     /// The reflection is used only where the surface has it to the last bit.
@@ -28396,11 +28669,13 @@ pub(crate) mod tests {
             raw,
             bar,
             continuum_estimate: 0.0,
+            noise: 0.0,
             products: 3,
             levels: 2,
             coarse_steps: 8,
             dirichlet_cond: None,
             neumann_cond: None,
+            product_change: None,
             kink_schur_abs: None,
         };
         let refused = || Err(SiError::runtime("refused"));
@@ -28411,6 +28686,15 @@ pub(crate) mod tests {
             .expect("the bars overlap");
         assert_eq!(kept.bar, 1.0e-9);
         assert!(better_determinant(Ok(det(1.0, 1.0e-9)), Ok(det(1.1, 1.0e-9))).is_err());
+        let noise = SiError::sector(SectorRefusal::ProductNoise {
+            level: 4,
+            bar: 2.5e-2,
+            limit: 1.0e-2,
+        });
+        assert!(matches!(
+            better_determinant(refused(), Err(noise)),
+            Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))
+        ));
         assert_eq!(
             better_determinant(refused(), Ok(det(2.0, 0.0)))
                 .map(|d| d.raw)
@@ -29190,6 +29474,7 @@ pub(crate) mod tests {
             bar: 0.0,
             det_bar: 0.0,
             continuum_estimate: None,
+            product_change: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -41558,7 +41843,8 @@ pub(crate) mod tests {
         }
         let class = |width: f64| -> Result<std::cmp::Ordering, SiError> {
             let total = priced_split_total(inputs, width)?;
-            let bar = summed_certification_bar(total, 0.0, crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+            let bar =
+                summed_certification_bar(total, 0.0, 0.0, crate::hill::LN_KAPPA_CERTIFICATION_BAR);
             Ok(match bar {
                 Ok(bar) if bar.to_bits() == limit.to_bits() => std::cmp::Ordering::Equal,
                 Ok(bar) if bar < limit => std::cmp::Ordering::Less,

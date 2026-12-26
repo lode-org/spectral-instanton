@@ -10444,8 +10444,8 @@ fn march_to<P: Pes>(
         }
         .min(residual_cap);
         // Doubling the cosines must not move the residual by more than the
-        // rung tolerance; that covers truncation and quadrature together.
-        // When it does, the corrector resumes from the lifted orbit.
+        // rung tolerance. When it does, the corrector resumes from the lifted
+        // orbit.
         let mut start = Start::from(pred);
         let mut resume = false;
         let mut carried_diagnostic: Option<f64> = None;
@@ -10550,9 +10550,26 @@ fn march_to<P: Pes>(
                     map: c.point.map,
                     beta_exact: None,
                 };
-                let fine = machine.local(&lifted)?;
-                let coarse = lift(&c.local.rq, c.point.k_count, d, k_new);
-                let shift = sup_abs_diff(&fine.rq, &coarse)?;
+                // The terminal rung evaluates the lifted orbit, which covers
+                // truncation and quadrature together. The orbit of an earlier
+                // rung only starts the next step. The gradient at its nodes
+                // has its residual on the added cosines, with no further call.
+                let (fine, shift) = if terminal {
+                    let fine = machine.local(&lifted)?;
+                    let coarse = lift(&c.local.rq, c.point.k_count, d, k_new);
+                    let shift = sup_abs_diff(&fine.rq, &coarse)?;
+                    (Some(fine), shift)
+                } else {
+                    let doubled = chirp::residual_on_doubled_basis(
+                        &c.point.coeff,
+                        c.point.k_count,
+                        machine.system.masses,
+                        &c.local.grid,
+                        &c.local.eval.gradient,
+                    )?;
+                    let added = c.point.coeff.len();
+                    (None, inf_norm(&machine.scaled(&doubled, k_new)[added..])?)
+                };
                 // A slope proposal may raise a rung the residual test has
                 // already passed. It never lowers one, and it is not itself
                 // a truncation bound. One native doubling is scored by the
@@ -10583,11 +10600,11 @@ fn march_to<P: Pes>(
                 // the fine Jacobian. It is never reused.
                 carried_diagnostic = None;
                 resume = true;
-                if terminal {
+                if let Some(fine) = &fine {
                     target = (last_tol / (lifted.coeff.len() as f64).sqrt()).min(residual_cap);
                     let lifted_residual = inf_norm(&fine.rq)?;
                     if lifted_residual <= target && !strict && machine.interpolation.is_none() {
-                        match machine.contraction_at(&lifted, &fine, quadratic, target, strict)? {
+                        match machine.contraction_at(&lifted, fine, quadratic, target, strict)? {
                             Some(value) if value <= target => {
                                 carried_diagnostic = Some(value);
                             }
@@ -10604,7 +10621,10 @@ fn march_to<P: Pes>(
                         resume = false;
                     }
                 }
-                start = Start::from((lifted, fine));
+                start = Start {
+                    point: lifted,
+                    local: fine,
+                };
             };
         let Some(corrected) = corrected else {
             rejected += 1;
@@ -24860,10 +24880,10 @@ pub(crate) mod tests {
     }
 
     /// The surface is asked for each path once: the predictor of every step,
-    /// the trial of every Newton step, and every orbit on twice its cosines.
-    /// A doubled basis goes on from that last evaluation. Only interpolated
-    /// Hessians, which learn from every path, take one more on each refitted
-    /// grid.
+    /// the trial of every Newton step, the orbit of every doubled basis, and
+    /// the last orbit on twice its cosines. The steps before the last judge
+    /// their basis from the gradients at hand. Only interpolated Hessians, which
+    /// learn from every path, take one more on each refitted grid.
     #[test]
     fn the_search_asks_for_no_path_twice() -> Result<(), SiError> {
         let masses = coupled_masses();
@@ -24898,11 +24918,12 @@ pub(crate) mod tests {
                     ColdCurvature::Interpolated => orbit.rungs - 1,
                     _ => 0,
                 };
-                let paths = 2 * orbit.rungs
+                let paths = orbit.rungs
                     + orbit.rejected
                     + orbit.newton_steps
                     + orbit.doublings
-                    + refitted;
+                    + refitted
+                    + 1;
                 assert_eq!(well.asked, paths, "{curvature:?} at {kelvin} K");
                 assert_eq!(well.seen.len(), paths, "{curvature:?} at {kelvin} K");
                 doublings += orbit.doublings;

@@ -9,7 +9,8 @@
 #
 # Fetch the sources and the crates that a revision locks, on a node with
 # network access. The other jobs then run offline. The base revision of a
-# benchmark is fetched as well when the run settings name one.
+# benchmark and the revisions of tests-at.sbatch are fetched as well when the
+# run settings name them.
 #
 #   sbatch stage.sbatch [RUN_ENV [REVISION]]
 #
@@ -26,8 +27,9 @@ si_cargo_env
 si_make_workdir
 
 si_update_mirror
+read -r -a revisions <<< "${SI_REVISION} ${SI_BASE_REVISION:-} ${SI_PROBE_REVISIONS:-}"
 count=0
-for revision in "${SI_REVISION}" ${SI_BASE_REVISION:+"${SI_BASE_REVISION}"}; do
+for revision in "${revisions[@]}"; do
   count=$((count + 1))
   si_checkout "${SI_WORK_DIR}/src-${count}" "${revision}"
   if [[ ${count} -eq 1 ]]; then

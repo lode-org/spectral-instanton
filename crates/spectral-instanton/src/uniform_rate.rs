@@ -28,7 +28,7 @@ use crate::chirp::ChirpMap;
 use crate::cold::{
     cold_ln_kappa_with_options, system_motion, ColdMap, ColdOptions, ColdRate, ColdSystem,
 };
-use crate::error::{SectorRefusal, SiError};
+use crate::error::SiError;
 use crate::goswami_factor::orbit_moments;
 use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
@@ -537,16 +537,6 @@ impl OwnOrbit {
     }
 }
 
-/// Whether the determinant has no series in the time step. That lies in the
-/// curvature along the orbit, and a tighter orbit has the same curvature. Its
-/// basis grows without a limit where the surface is rough.
-fn stalls_on_the_curvature(error: &SiError) -> bool {
-    matches!(
-        error,
-        SiError::Sector(SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. })
-    )
-}
-
 impl CrossoverFamily {
     /// `β/β_c` from which the orbit that runs three times counts.
     const REPEATED_FROM: f64 = 1.5;
@@ -603,7 +593,9 @@ impl CrossoverFamily {
                 OwnOrbit::new(pes, system, beta, beta_c, &rate)
             };
             let orbit = solve(options()).or_else(|error| {
-                if stalls_on_the_curvature(&error) {
+                // The basis of a tighter orbit grows without a limit where the
+                // surface is rough.
+                if error.stays_on_a_tighter_orbit() {
                     return Err(error);
                 }
                 solve(ColdOptions {

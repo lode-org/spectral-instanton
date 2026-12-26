@@ -1,8 +1,9 @@
 //! One rounding boundary for every chirp term that enters `ln kappa`.
 //!
-//! A value is a dyadic interval. Products, sums, and quotients keep a
-//! rigorous absolute width, including cancellation, underflow, and
-//! subnormal inputs. The widths meet the cold bar in one place. A
+//! A value is the sum of two binary64 numbers with a bound on its absolute
+//! error. Products, sums, and quotients keep that bound rigorous, including
+//! cancellation, underflow, and subnormal inputs. The widths meet the cold
+//! bar in one place. A
 //! non-finite width refuses with [`NumericRefusal::UncertifiedRate`]. A cold
 //! bar above [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`] returns that
 //! variant when the priced width is the piece over the limit, and
@@ -15,8 +16,21 @@ use crate::error::{NumericRefusal, SiError};
 #[cfg(test)]
 use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::orbit::COSINE_LIMIT;
+use crate::outward::{EXACT_PRODUCT, add_up, sub_down};
+use rgsafemath_core::eft::{two_prod_fma, two_sum};
 
+#[cfg(test)]
 const NON_FINITE: &str = "a chirp action term";
+
+/// Unit roundoff of binary64: a rounded result `x` is at most `UNIT * |x|` off.
+const UNIT: f64 = f64::EPSILON / 2.0;
+
+/// Eight times the largest error of one operation that underflows.
+const UNDERFLOW: f64 = f64::from_bits(4);
+
+/// Factor for a computed error sum that keeps it at or above the exact sum. It
+/// covers sixteen roundings, and no sum here has more than eight.
+const WIDEN: f64 = 1.0 + 16.0 * UNIT;
 
 /// Refuse a cosine count that would pass [`COSINE_LIMIT`] before any
 /// allocation that uses it.
@@ -43,174 +57,93 @@ pub fn requested_cosines(minimum: usize) -> Result<usize, SiError> {
     Ok(k)
 }
 
-/// Exact dyadic interval: every real in `[lo, hi] * 2^exp`.
+/// A real number at most `error` away from `hi + lo`.
+///
+/// The two parts carry about 106 bits. [`two_sum`] and [`two_prod_fma`] return
+/// the rounding errors of their steps, and each operation adds what it drops
+/// to `error`, so an operation without rounding adds nothing. A result that
+/// overflows is not finite, and [`Span::bounds`] refuses it.
 #[derive(Clone, Copy, Debug)]
 struct Span {
-    lo: i128,
-    hi: i128,
-    exp: i32,
+    hi: f64,
+    lo: f64,
+    error: f64,
 }
 
 impl Span {
-    fn zero() -> Self {
+    const ZERO: Self = Self::point(0.0);
+
+    const fn point(value: f64) -> Self {
         Self {
-            lo: 0,
-            hi: 0,
-            exp: 0,
+            hi: value,
+            lo: 0.0,
+            error: 0.0,
         }
     }
 
-    fn point(sig: i128, exp: i32) -> Self {
+    fn is_exact_zero(self) -> bool {
+        self.hi == 0.0 && self.lo == 0.0 && self.error == 0.0
+    }
+
+    fn plus(self, rhs: Self) -> Self {
+        let (high, high_rest) = two_sum(self.hi, rhs.hi);
+        let (low, low_rest) = two_sum(self.lo, rhs.lo);
+        let (middle, first) = two_sum(high_rest, low);
+        let (high, rest) = two_sum(high, middle);
+        let (low, second) = two_sum(low_rest, rest);
+        let (hi, lo) = two_sum(high, low);
+        // `hi + lo + first + second` is the sum of the four parts.
         Self {
-            lo: sig,
-            hi: sig,
-            exp,
-        }
-    }
-
-    fn from_f64(value: f64) -> Result<Self, SiError> {
-        if !value.is_finite() {
-            return Err(SiError::NonFinite {
-                quantity: NON_FINITE.into(),
-            });
-        }
-        if value == 0.0 {
-            return Ok(Self::zero());
-        }
-        let bits = value.to_bits();
-        let negative = bits >> 63 == 1;
-        let field = ((bits >> 52) & 0x7ff) as i32;
-        let frac = (bits & ((1u64 << 52) - 1)) as i128;
-        let (mut sig, exp) = if field == 0 {
-            (frac, -1074)
-        } else {
-            (frac | (1i128 << 52), field - 1023 - 52)
-        };
-        if negative {
-            sig = -sig;
-        }
-        Ok(Self::point(sig, exp))
-    }
-
-    fn add(self, rhs: Self) -> Result<Self, SiError> {
-        if self.lo == 0 && self.hi == 0 {
-            return Ok(rhs);
-        }
-        if rhs.lo == 0 && rhs.hi == 0 {
-            return Ok(self);
-        }
-        let fine = self.exp.min(rhs.exp);
-        if let Some(sum) = self.added_at(rhs, fine) {
-            return Ok(sum);
-        }
-        let mut exp = self.exp.max(rhs.exp);
-        for _ in 0..256 {
-            if let Some(sum) = self.added_at(rhs, exp) {
-                return Ok(sum);
-            }
-            exp = exp.checked_add(1).ok_or_else(uncertified)?;
-        }
-        Err(uncertified())
-    }
-
-    fn added_at(self, rhs: Self, exp: i32) -> Option<Self> {
-        let left = self.at_exp(exp).ok()?;
-        let right = rhs.at_exp(exp).ok()?;
-        let lo = left.lo.checked_add(right.lo)?;
-        let hi = left.hi.checked_add(right.hi)?;
-        if lo > hi {
-            return None;
-        }
-        Some(Self { lo, hi, exp })
-    }
-
-    fn neg(self) -> Result<Self, SiError> {
-        let lo = self.hi.checked_neg().ok_or_else(uncertified)?;
-        let hi = self.lo.checked_neg().ok_or_else(uncertified)?;
-        Ok(Self {
-            lo,
             hi,
-            exp: self.exp,
-        })
+            lo,
+            error: (self.error + rhs.error + first.abs() + second.abs()) * WIDEN,
+        }
     }
 
-    fn sub(self, rhs: Self) -> Result<Self, SiError> {
-        self.add(rhs.neg()?)
+    fn times(self, factor: f64) -> Self {
+        let (high, rest) = two_prod_fma(self.hi, factor);
+        let cross = self.lo * factor;
+        let low = rest + cross;
+        let (hi, lo) = two_sum(high, low);
+        let exact = factor == 0.0
+            || self.is_exact_zero()
+            || (self.lo == 0.0 && self.error == 0.0 && high.abs() >= EXACT_PRODUCT);
+        let rounding = if exact {
+            0.0
+        } else {
+            UNIT * (cross.abs() + low.abs()) + UNDERFLOW
+        };
+        Self {
+            hi,
+            lo,
+            error: (self.error * factor.abs() + rounding) * WIDEN,
+        }
     }
 
-    fn mul(self, rhs: Self) -> Result<Self, SiError> {
-        let exp = self.exp.checked_add(rhs.exp).ok_or_else(uncertified)?;
-        let mut acc = None;
-        for a in [self.lo, self.hi] {
-            for b in [rhs.lo, rhs.hi] {
-                let (lo, hi, extra) = mul_out(a, b)?;
-                let piece = Self {
-                    lo,
-                    hi,
-                    exp: exp.checked_add(extra).ok_or_else(uncertified)?,
-                };
-                acc = Some(match acc {
-                    None => piece,
-                    Some(have) => union(have, piece)?,
-                });
-            }
+    /// Quotient by a divisor that is not zero.
+    fn over(self, divisor: f64) -> Self {
+        let high = self.hi / divisor;
+        let (product, product_rest) = two_prod_fma(high, divisor);
+        // The remainder `self - high * divisor`, whose quotient corrects `high`.
+        let (rest, first) = two_sum(self.hi, -product);
+        let (rest, second) = two_sum(rest, -product_rest);
+        let (rest, third) = two_sum(rest, self.lo);
+        let low = rest / divisor;
+        let (hi, lo) = two_sum(high, low);
+        let underflow = if self.is_exact_zero() { 0.0 } else { UNDERFLOW };
+        let missed = self.error + first.abs() + second.abs() + third.abs() + underflow;
+        Self {
+            hi,
+            lo,
+            error: (missed / divisor.abs() + UNIT * low.abs() + underflow) * WIDEN,
         }
-        acc.ok_or_else(uncertified)
     }
 
-    fn div(self, rhs: Self) -> Result<Self, SiError> {
-        if rhs.lo <= 0 && rhs.hi >= 0 {
-            return Err(uncertified());
-        }
-        let mut lo = i128::MAX;
-        let mut hi = i128::MIN;
-        let mut exp = i32::MIN;
-        let mut first = true;
-        for a in [self.lo, self.hi] {
-            for b in [rhs.lo, rhs.hi] {
-                let quot = div_out(a, self.exp, b, rhs.exp)?;
-                if first {
-                    lo = quot.lo;
-                    hi = quot.hi;
-                    exp = quot.exp;
-                    first = false;
-                    continue;
-                }
-                let aligned = quot.at_exp(exp.max(quot.exp))?;
-                let have = Self { lo, hi, exp }.at_exp(exp.max(quot.exp))?;
-                exp = exp.max(quot.exp);
-                lo = have.lo.min(aligned.lo);
-                hi = have.hi.max(aligned.hi);
-            }
-        }
-        if first || lo > hi {
-            return Err(uncertified());
-        }
-        Ok(Self { lo, hi, exp })
-    }
-
-    fn at_exp(self, exp: i32) -> Result<Self, SiError> {
-        if exp == self.exp {
-            return Ok(self);
-        }
-        if exp < self.exp {
-            let shift = (self.exp - exp) as u32;
-            let lo = shl_exact(self.lo, shift)?;
-            let hi = shl_exact(self.hi, shift)?;
-            return Ok(Self { lo, hi, exp });
-        }
-        let shift = (exp - self.exp) as u32;
-        Ok(Self {
-            lo: shr_floor(self.lo, shift),
-            hi: shr_ceil(self.hi, shift),
-            exp,
-        })
-    }
-
+    /// Binary64 numbers at or below and at or above the real number.
     fn bounds(self) -> Result<(f64, f64), SiError> {
-        let lo = endpoint_f64(self.lo, self.exp, false)?;
-        let hi = endpoint_f64(self.hi, self.exp, true)?;
-        if lo > hi {
+        let lo = sub_down(self.hi, add_up(-self.lo, self.error));
+        let hi = add_up(self.hi, add_up(self.lo, self.error));
+        if !lo.is_finite() || !hi.is_finite() {
             return Err(uncertified());
         }
         Ok((lo, hi))
@@ -272,13 +205,8 @@ pub fn node_action_terms(
             });
         }
     }
-    let real = node_span(
-        Span::from_f64(density)?,
-        Span::from_f64(potential)?,
-        Span::from_f64(weight)?,
-        Span::from_f64(rate)?,
-        Span::from_f64(extra)?,
-    )?;
+    let real = node_span(Span::point(density), Span::point(potential), weight, rate)
+        .plus(Span::point(extra));
     let (lo, hi) = real.bounds()?;
     Ok(Priced {
         legacy: legacy_node(density, potential, weight, rate, extra),
@@ -292,27 +220,20 @@ fn legacy_node(density: f64, potential: f64, weight: f64, rate: f64, extra: f64)
     weight * (0.5 * density * rate + potential / rate) + extra
 }
 
-fn node_span(
-    density: Span,
-    potential: Span,
-    weight: Span,
-    rate: Span,
-    extra: Span,
-) -> Result<Span, SiError> {
-    let half = Span::from_f64(0.5)?;
-    let kinetic = half.mul(density)?.mul(rate)?;
-    let potential_term = potential.div(rate)?;
-    weight.mul(kinetic.add(potential_term)?)?.add(extra)
+/// `weight * (0.5 * density * rate + potential / rate)`.
+fn node_span(density: Span, potential: Span, weight: f64, rate: f64) -> Span {
+    // The half comes last, where it cannot underflow before a large rate.
+    let kinetic = density.times(rate).times(0.5);
+    kinetic.plus(potential.over(rate)).times(weight)
 }
 
 /// Left fold of `terms`, with an enclosure of the real sum.
 #[cfg(test)]
 pub fn density_sum(terms: &[f64]) -> Result<Priced, SiError> {
-    let mut wide = Span::zero();
+    let mut wide = Span::ZERO;
     let mut legacy = 0.0;
     for term in terms {
-        let exact = Span::from_f64(*term)?;
-        wide = wide.add(exact)?;
+        wide = wide.plus(Span::point(*term));
         legacy += *term;
     }
     let (lo, hi) = wide.bounds()?;
@@ -347,13 +268,13 @@ pub fn action_of_density(
             },
         );
     }
-    let real = node_span(
-        span_from_bounds(density.lo, density.hi)?,
-        Span::from_f64(potential)?,
-        Span::from_f64(weight)?,
-        Span::from_f64(rate)?,
-        Span::from_f64(extra)?,
-    )?;
+    let (sum, rest) = two_sum(density.lo, density.hi);
+    let centre = Span {
+        hi: 0.5 * sum,
+        lo: 0.5 * rest,
+        error: 0.5 * add_up(density.hi, -density.lo),
+    };
+    let real = node_span(centre, Span::point(potential), weight, rate).plus(Span::point(extra));
     let (lo, hi) = real.bounds()?;
     Ok(Priced {
         legacy: legacy_node(density.legacy, potential, weight, rate, extra),
@@ -362,139 +283,63 @@ pub fn action_of_density(
     })
 }
 
-/// Kinetic density `mass * x * x`, summed on the left.
+/// The chirped action on a grid of nodes, with an enclosure of its real value.
 #[derive(Clone, Copy, Debug)]
-pub struct Density {
-    wide: Span,
-    failed: bool,
+pub struct ActionSum {
+    /// `Σ_t 2 w_t [½ ρ_t r_t + (V_t − V‡) / r_t]` with `ρ_t = Σ_a m_a x_ta²`.
+    pub action: f64,
+    /// `Σ_t 2 w_t ρ_t r_t`.
+    pub b_int: f64,
+    real: Span,
 }
 
-impl Density {
-    pub fn zero() -> Self {
-        Self {
-            wide: Span::zero(),
-            failed: false,
-        }
-    }
-
-    pub fn include(&mut self, mass: f64, sample: f64) -> Result<(), SiError> {
-        let term = match (|| {
-            Span::from_f64(mass)?
-                .mul(Span::from_f64(sample)?)?
-                .mul(Span::from_f64(sample)?)
-        })() {
-            Ok(term) => term,
-            Err(error) => {
-                self.failed = true;
-                return Err(error);
-            }
-        };
-        match self.wide.add(term) {
-            Ok(sum) => {
-                self.wide = sum;
-                Ok(())
-            }
-            Err(error) => {
-                self.failed = true;
-                Err(error)
-            }
-        }
-    }
-}
-
-/// Running enclosure of the chirped action.
-#[derive(Clone, Debug)]
-pub struct ActionBound {
-    total: Span,
-    failed: bool,
-}
-
-impl ActionBound {
-    pub fn new() -> Self {
-        Self {
-            total: Span::zero(),
-            failed: false,
-        }
-    }
-
-    /// `weight * (0.5 * density * rate + (energy - barrier) / rate)`.
+impl ActionSum {
+    /// Sum over the nodes `t`. `derivative` is `x` with the coordinates of a
+    /// node next to each other, `energy` is `V`, `barrier` is `V‡` and `rate`
+    /// is `r`.
     ///
-    /// `energy` and `barrier` enter as exact floating-point values. Their
-    /// difference is formed in the dyadic enclosure.
-    pub fn include_node(
-        &mut self,
-        density: &Density,
-        energy: f64,
+    /// The enclosure takes every argument as an exact number.
+    pub fn new(
+        masses: &[f64],
+        derivative: &[f64],
+        energy: &[f64],
         barrier: f64,
-        weight: f64,
-        rate: f64,
-    ) -> Result<(), SiError> {
-        if density.failed {
-            self.failed = true;
-            return Ok(());
-        }
-        let potential = match (|| -> Result<Span, SiError> {
-            Span::from_f64(energy)?.sub(Span::from_f64(barrier)?)
-        })() {
-            Ok(span) => span,
-            Err(_) => {
-                self.failed = true;
-                return Ok(());
-            }
+        weights: &[f64],
+        rate: &[f64],
+    ) -> Self {
+        let mut sum = Self {
+            action: 0.0,
+            b_int: 0.0,
+            real: Span::ZERO,
         };
-        let term = match node_span(
-            density.wide,
-            potential,
-            match Span::from_f64(weight) {
-                Ok(span) => span,
-                Err(_) => {
-                    self.failed = true;
-                    return Ok(());
-                }
-            },
-            match Span::from_f64(rate) {
-                Ok(span) => span,
-                Err(_) => {
-                    self.failed = true;
-                    return Ok(());
-                }
-            },
-            Span::zero(),
-        ) {
-            Ok(term) => term,
-            Err(_) => {
-                self.failed = true;
-                return Ok(());
+        let d = masses.len();
+        for t in 0..energy.len() {
+            let (energy, weight, rate) = (energy[t], 2.0 * weights[t], rate[t]);
+            let mut density = 0.0;
+            let mut real_density = Span::ZERO;
+            for (&mass, &x) in masses.iter().zip(&derivative[t * d..(t + 1) * d]) {
+                density += mass * x * x;
+                real_density = real_density.plus(Span::point(mass).times(x).times(x));
             }
-        };
-        match self.total.add(term) {
-            Ok(sum) => self.total = sum,
-            Err(_) => self.failed = true,
+            sum.b_int += weight * density * rate;
+            sum.action += weight * (0.5 * density * rate + (energy - barrier) / rate);
+            let potential = Span::point(energy).plus(Span::point(-barrier));
+            sum.real = sum
+                .real
+                .plus(node_span(real_density, potential, weight, rate));
         }
-        Ok(())
+        sum
     }
 
-    /// Absolute error of reporting `legacy` as the action.
-    pub fn error(&self, legacy: f64) -> Result<f64, SiError> {
-        if self.failed || !legacy.is_finite() {
-            return Err(uncertified());
+    /// Absolute error of reporting [`Self::action`].
+    pub fn width(&self) -> Result<f64, SiError> {
+        let (lo, hi) = self.real.bounds()?;
+        Priced {
+            legacy: self.action,
+            lo: lo.min(self.action),
+            hi: hi.max(self.action),
         }
-        let (lo, hi) = self.total.bounds()?;
-        let mut lo = lo;
-        let mut hi = hi;
-        if legacy < lo {
-            lo = legacy;
-        }
-        if legacy > hi {
-            hi = legacy;
-        }
-        Priced { legacy, lo, hi }.legacy_error()
-    }
-}
-
-impl Default for ActionBound {
-    fn default() -> Self {
-        Self::new()
+        .legacy_error()
     }
 }
 
@@ -558,11 +403,11 @@ pub(crate) fn add_bar(left: f64, right: f64) -> f64 {
     if !sum.is_finite() {
         return sum;
     }
-    let up = crate::outward::add_up(left, right);
+    let up = add_up(left, right);
     if up > 0.0 {
         return up;
     }
-    let down = crate::outward::sub_down(left, -right);
+    let down = sub_down(left, -right);
     if down < 0.0 {
         down
     } else {
@@ -729,308 +574,6 @@ pub(crate) fn abs_diff(left: f64, right: f64) -> Result<f64, SiError> {
     }
 }
 
-#[cfg(test)]
-fn span_from_bounds(lo: f64, hi: f64) -> Result<Span, SiError> {
-    let left = Span::from_f64(lo)?;
-    let right = Span::from_f64(hi)?;
-    if lo == hi {
-        return Ok(left);
-    }
-    let exp = left.exp.max(right.exp);
-    let left = left.at_exp(exp)?;
-    let right = right.at_exp(exp)?;
-    Ok(Span {
-        lo: left.lo.min(right.lo),
-        hi: left.hi.max(right.hi),
-        exp,
-    })
-}
-
-fn union(left: Span, right: Span) -> Result<Span, SiError> {
-    let exp = left.exp.max(right.exp);
-    let left = left.at_exp(exp)?;
-    let right = right.at_exp(exp)?;
-    let lo = left.lo.min(right.lo);
-    let hi = left.hi.max(right.hi);
-    if lo > hi {
-        return Err(uncertified());
-    }
-    Ok(Span { lo, hi, exp })
-}
-
-fn mul_out(left: i128, right: i128) -> Result<(i128, i128, i32), SiError> {
-    if left == 0 || right == 0 {
-        return Ok((0, 0, 0));
-    }
-    if let Some(prod) = left.checked_mul(right) {
-        return Ok((prod, prod, 0));
-    }
-    let negative = (left < 0) ^ (right < 0);
-    let (hi, lo) = mul_u128(left.unsigned_abs(), right.unsigned_abs());
-    let bits = if hi == 0 {
-        128 - lo.leading_zeros()
-    } else {
-        256 - hi.leading_zeros()
-    };
-    let keep = 120u32;
-    let shift = bits.saturating_sub(keep);
-    let (mag, rem) = shr_u256(hi, lo, shift);
-    let mag = i128::try_from(mag).map_err(|_| uncertified())?;
-    let hi_mag = if rem {
-        mag.checked_add(1).ok_or_else(uncertified)?
-    } else {
-        mag
-    };
-    let (lo, hi) = if negative {
-        (-hi_mag, -mag)
-    } else {
-        (mag, hi_mag)
-    };
-    Ok((lo, hi, i32::try_from(shift).map_err(|_| uncertified())?))
-}
-
-fn div_out(num: i128, num_exp: i32, den: i128, den_exp: i32) -> Result<Span, SiError> {
-    if den == 0 || num_exp.checked_sub(den_exp).is_none() {
-        return Err(uncertified());
-    }
-    if num == 0 {
-        return Ok(Span::zero());
-    }
-    let negative = (num < 0) ^ (den < 0);
-    let num = num.unsigned_abs();
-    let den = den.unsigned_abs();
-    let num_bits = 128 - num.leading_zeros();
-    let den_bits = 128 - den.leading_zeros();
-    let want = 100i32;
-    let room = 256 - num_bits as i32;
-    let mut boost = want + den_bits as i32 - num_bits as i32;
-    if boost > room {
-        boost = room;
-    }
-    let (quot, rem, exp_fix) = if boost >= 0 {
-        let (quot, rem) = div_shifted(num, boost as u32, den)?;
-        (quot, rem, -boost)
-    } else {
-        let drop = (-boost) as u32;
-        let (shifted, lost) = shr_u128_sticky(num, drop);
-        let quot = shifted / den;
-        let rem = shifted % den != 0 || lost;
-        (quot, rem, -boost)
-    };
-    let mut lo = i128::try_from(quot).map_err(|_| uncertified())?;
-    let mut hi = lo;
-    if rem {
-        hi = lo.checked_add(1).ok_or_else(uncertified)?;
-    }
-    if negative {
-        let flipped = -hi;
-        hi = -lo;
-        lo = flipped;
-    }
-    Ok(Span {
-        lo,
-        hi,
-        exp: num_exp
-            .checked_sub(den_exp)
-            .and_then(|exp| exp.checked_add(exp_fix))
-            .ok_or_else(uncertified)?,
-    })
-}
-
-fn div_shifted(num: u128, shift: u32, den: u128) -> Result<(u128, bool), SiError> {
-    if shift == 0 {
-        return Ok((num / den, num % den != 0));
-    }
-    let num_bits = 128 - num.leading_zeros();
-    if num_bits + shift > 256 {
-        return Err(uncertified());
-    }
-    let (hi, lo) = if shift >= 128 {
-        (num << (shift - 128), 0u128)
-    } else {
-        (num >> (128 - shift), num << shift)
-    };
-    let (quot_hi, quot_lo, rem) = div_u256(hi, lo, den)?;
-    if quot_hi != 0 {
-        return Err(uncertified());
-    }
-    Ok((quot_lo, rem != 0))
-}
-
-fn div_u256(hi: u128, lo: u128, den: u128) -> Result<(u128, u128, u128), SiError> {
-    if den == 0 || hi >= den {
-        return Err(uncertified());
-    }
-    let mut rem = 0u128;
-    let mut quot_hi = 0u128;
-    let mut quot_lo = 0u128;
-    for index in (0..256).rev() {
-        let bit = if index >= 128 {
-            (hi >> (index - 128)) & 1
-        } else {
-            (lo >> index) & 1
-        };
-        let top = rem >> 127 == 1;
-        rem = rem << 1 | bit;
-        if top || rem >= den {
-            rem -= den;
-            if index >= 128 {
-                quot_hi |= 1 << (index - 128);
-            } else {
-                quot_lo |= 1 << index;
-            }
-        }
-    }
-    Ok((quot_hi, quot_lo, rem))
-}
-
-fn mul_u128(left: u128, right: u128) -> (u128, u128) {
-    let a0 = left & 0xffff_ffff_ffff_ffff;
-    let a1 = left >> 64;
-    let b0 = right & 0xffff_ffff_ffff_ffff;
-    let b1 = right >> 64;
-    let p00 = a0 * b0;
-    let p01 = a0 * b1;
-    let p10 = a1 * b0;
-    let p11 = a1 * b1;
-    let mid = (p00 >> 64) + (p01 & 0xffff_ffff_ffff_ffff) + (p10 & 0xffff_ffff_ffff_ffff);
-    let lo = (p00 & 0xffff_ffff_ffff_ffff) | (mid << 64);
-    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
-    (hi, lo)
-}
-
-fn shr_u256(hi: u128, lo: u128, shift: u32) -> (u128, bool) {
-    if shift == 0 {
-        return (lo, hi != 0);
-    }
-    if shift >= 256 {
-        return (0, hi != 0 || lo != 0);
-    }
-    if shift >= 128 {
-        let mag = hi >> (shift - 128);
-        let rem = (hi & ((1u128 << (shift - 128)) - 1)) != 0 || lo != 0;
-        return (mag, rem);
-    }
-    let mag = (hi << (128 - shift)) | (lo >> shift);
-    let rem = lo & ((1u128 << shift) - 1) != 0;
-    (mag, rem)
-}
-
-fn shr_u128_sticky(value: u128, shift: u32) -> (u128, bool) {
-    if shift == 0 {
-        return (value, false);
-    }
-    if shift >= 128 {
-        return (0, value != 0);
-    }
-    let rem = value & ((1u128 << shift) - 1) != 0;
-    (value >> shift, rem)
-}
-
-fn shr_floor(sig: i128, shift: u32) -> i128 {
-    if shift == 0 || sig == 0 {
-        return sig;
-    }
-    if shift >= 127 {
-        return if sig > 0 { 0 } else { -1 };
-    }
-    let unit = 1i128 << shift;
-    let quot = sig / unit;
-    if sig < 0 && sig % unit != 0 {
-        quot - 1
-    } else {
-        quot
-    }
-}
-
-fn shr_ceil(sig: i128, shift: u32) -> i128 {
-    if shift == 0 || sig == 0 {
-        return sig;
-    }
-    if shift >= 127 {
-        return if sig < 0 { 0 } else { 1 };
-    }
-    let unit = 1i128 << shift;
-    let quot = sig / unit;
-    if sig > 0 && sig % unit != 0 {
-        quot + 1
-    } else {
-        quot
-    }
-}
-
-fn shl_exact(sig: i128, shift: u32) -> Result<i128, SiError> {
-    if shift == 0 {
-        return Ok(sig);
-    }
-    if shift >= 127 {
-        return Err(uncertified());
-    }
-    // `checked_shl` only rejects a shift past the width. A bit that moves
-    // past bit 127 is a different value, so the alignment has to refuse it.
-    let shifted = sig.checked_shl(shift).ok_or_else(uncertified)?;
-    if shifted >> shift != sig {
-        return Err(uncertified());
-    }
-    Ok(shifted)
-}
-
-fn endpoint_f64(sig: i128, exp: i32, toward_pos_inf: bool) -> Result<f64, SiError> {
-    if sig == 0 {
-        return Ok(0.0);
-    }
-    let negative = sig < 0;
-    let round_mag_up = if negative {
-        !toward_pos_inf
-    } else {
-        toward_pos_inf
-    };
-    let mag = magnitude_f64(sig.unsigned_abs(), exp, round_mag_up)?;
-    if !mag.is_finite() {
-        return Err(uncertified());
-    }
-    Ok(if negative { -mag } else { mag })
-}
-
-fn magnitude_f64(mag: u128, exp: i32, round_up: bool) -> Result<f64, SiError> {
-    if mag == 0 {
-        return Ok(0.0);
-    }
-    let bits = 128 - mag.leading_zeros();
-    let exp_unbiased = exp + bits as i32 - 1;
-    if exp_unbiased > 1023 {
-        return Err(uncertified());
-    }
-    if exp_unbiased < -1022 {
-        return subnormal_f64(mag, exp, round_up);
-    }
-    let shift = bits as i32 - 53;
-    let (mant, rem) = if shift > 0 {
-        let mask = (1u128 << shift) - 1;
-        (mag >> shift, mag & mask != 0)
-    } else {
-        (mag << (-shift) as u32, false)
-    };
-    let mut mant = mant;
-    let mut exp_unbiased = exp_unbiased;
-    if rem && round_up {
-        mant += 1;
-        if mant == 1u128 << 53 {
-            mant >>= 1;
-            exp_unbiased += 1;
-        }
-    }
-    if exp_unbiased > 1023 {
-        return Err(uncertified());
-    }
-    if exp_unbiased < -1022 {
-        return subnormal_f64(mag, exp, round_up);
-    }
-    let frac = (mant as u64) & ((1u64 << 52) - 1);
-    let field = (exp_unbiased + 1023) as u64;
-    Ok(f64::from_bits((field << 52) | frac))
-}
-
 /// Refuse to certify `priced` when reporting its legacy value would pass
 /// the certification bar or the enclosure is not finite.
 #[cfg(test)]
@@ -1040,38 +583,6 @@ pub fn certify_legacy(priced: Priced) -> Result<(), SiError> {
         return Err(uncertified());
     }
     Ok(())
-}
-
-fn subnormal_f64(mag: u128, exp: i32, round_up: bool) -> Result<f64, SiError> {
-    let shift = exp + 1074;
-    let (sig, rem) = if shift >= 0 {
-        if shift >= 128 {
-            return Err(uncertified());
-        }
-        (mag << shift as u32, false)
-    } else {
-        let drop = (-shift) as u32;
-        if drop >= 128 {
-            return Ok(if round_up && mag != 0 {
-                f64::from_bits(1)
-            } else {
-                0.0
-            });
-        }
-        let mask = (1u128 << drop) - 1;
-        (mag >> drop, mag & mask != 0)
-    };
-    let mut sig = sig;
-    if rem && round_up {
-        sig += 1;
-    }
-    if sig == 0 {
-        return Ok(0.0);
-    }
-    if sig >= 1u128 << 52 {
-        return magnitude_f64(sig, -1074, false);
-    }
-    Ok(f64::from_bits(sig as u64))
 }
 
 #[cfg(test)]
@@ -1276,6 +787,37 @@ mod tests {
             summed.to_bits(),
             ((split.det_bar + split.orbit_bar) + split.roundoff_bar).to_bits()
         );
+    }
+
+    #[test]
+    fn the_action_sum_has_the_tightest_bounds_around_the_rational_value() {
+        let barrier = 0.0123456;
+        let steps = || (0..9).map(f64::from);
+        let mut derivative = Vec::new();
+        for k in steps() {
+            let sign = if k % 2.0 == 1.0 { -1.0 } else { 1.0 };
+            derivative.extend([0.0, 1.0].map(|a| sign * (0.1 + 0.07 * a) / (1.0 + k)));
+        }
+        let energy: Vec<f64> = steps().map(|k| barrier - 0.01 * k / 3.0).collect();
+        let weights: Vec<f64> = steps().map(|k| 0.3 / (k + 2.0)).collect();
+        let rate: Vec<f64> = steps().map(|k| 0.002 * (k + 1.0)).collect();
+        let masses = [1836.152, 21874.66];
+        let sum = ActionSum::new(&masses, &derivative, &energy, barrier, &weights, &rate);
+        // The binary64 neighbours of the sum in rational arithmetic.
+        let (lo, hi) = (-0.677677089208254, -0.6776770892082539);
+        assert_eq!(sum.real.bounds().expect("a finite action"), (lo, hi));
+        assert_eq!(sum.action, hi);
+        assert_eq!(sum.width().expect("a finite width"), hi - lo);
+
+        let still = ActionSum::new(&masses, &[0.0; 18], &[barrier; 9], barrier, &weights, &rate);
+        assert_eq!(still.real.bounds().expect("no action"), (0.0, 0.0));
+        assert_eq!(still.width().expect("no width"), 0.0);
+
+        let overflow = ActionSum::new(&masses, &[1e200; 18], &energy, barrier, &weights, &rate);
+        assert!(matches!(
+            overflow.width(),
+            Err(SiError::Numeric(NumericRefusal::UncertifiedRate))
+        ));
     }
 
     #[test]

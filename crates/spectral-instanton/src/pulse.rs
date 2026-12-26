@@ -52,6 +52,7 @@
 //! cubic-phase dispersion `V_η(v) = (1 - η)v + ηv³` and an analytic Mobius
 //! asymmetry `α ∈ (-1, 1)` in half-angle form.
 
+use crate::bound::ActionSum;
 use crate::chirp::{self, ChirpGrid, ChirpMap};
 use gauss_jacobi_quad::MapPoint;
 use crate::counter::CallCounter;
@@ -623,28 +624,12 @@ pub fn evaluate<P: Pes>(
     let pot = potential_projection(&gradient, k_count, d, grid)?;
     let kin = kinetic_gradient(coeff, k_count, masses, grid)?;
     let xphi = chirp::phi_derivative(coeff, k_count, d, grid.m)?;
-    let mut action = 0.0;
-    let mut b_int = 0.0;
-    let mut priced = crate::bound::ActionBound::new();
-    for t in 0..nodes {
-        let mut density = 0.0;
-        let mut wide_density = crate::bound::Density::zero();
-        for a in 0..d {
-            let sample = xphi[t * d + a];
-            density += masses[a] * sample * sample;
-            let _ = wide_density.include(masses[a], sample);
-        }
-        let w = 2.0 * grid.weights[t];
-        b_int += w * density * grid.rate[t];
-        action += w * (0.5 * density * grid.rate[t] + (got.energy[t] - e_ts) / grid.rate[t]);
-        let _ = priced.include_node(&wide_density, got.energy[t], e_ts, w, grid.rate[t]);
-    }
-    if !action.is_finite() || !b_int.is_finite() {
+    let sum = ActionSum::new(masses, &xphi, &got.energy, e_ts, &grid.weights, &grid.rate);
+    if !sum.action.is_finite() || !sum.b_int.is_finite() {
         return Err(SiError::runtime("the pulse-shaped action is not finite"));
     }
-    // The pulse sum uses the chirp action enclosure. A non-finite action
-    // refuses here, so the returned width stays finite.
-    let action_width = priced.error(action)?;
+    // A non-finite action refuses here, so the returned width stays finite.
+    let action_width = sum.width()?;
     let mut residual = pot.clone();
     let mut residual_log_beta = pot;
     for i in 0..residual.len() {
@@ -656,8 +641,8 @@ pub fn evaluate<P: Pes>(
     Ok(chirp::ChirpEval {
         residual,
         residual_log_beta,
-        action,
-        b_int,
+        action: sum.action,
+        b_int: sum.b_int,
         path,
         gradient,
         action_width,

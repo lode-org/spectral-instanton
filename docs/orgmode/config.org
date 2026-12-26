@@ -117,7 +117,7 @@ The largest printed error of =ln κ= that you accept, as an absolute number. A t
 | 150 K       | 26 932             | 23 868             | 5 380                    | 4 044                    |
 | 100 K       | 44 847             | 38 351             | 11 091                   | 6 899                    |
 
-The target must be above zero and at most =0.1=. It cannot be combined with =strictness = "certified"=, which has tighter tolerances of its own.
+The target must be above zero and at most =0.1=. It cannot be combined with =strictness = "certified"=, which has tighter tolerances of its own. A temperature is refused before the orbit search when the rounding of the action on the first basis is already above the target.
 
 ** =determinant=
 ="direct"= asks the surface for a Hessian-vector product at every time step of the determinant.

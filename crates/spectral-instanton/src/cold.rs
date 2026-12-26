@@ -17360,7 +17360,7 @@ pub(crate) mod tests {
 
     /// The proton at 150 K, the temperature of the rate-target refusal.
     /// The opening basis already rounds the action above `1e-13` and under
-    /// `1e-7`, so only the tighter target is refused before the march.
+    /// `1e-11`, so only the tighter target is refused before the march.
     #[test]
     fn the_opening_basis_rounds_the_proton_action_above_1e_13() {
         let mut well = CoupledWell::new(1.0);
@@ -17373,7 +17373,7 @@ pub(crate) mod tests {
             .nodes();
         let floor = action_rounding_floor(k, nodes, beta, barrier).expect("floor");
         assert!(floor > 1.0e-13, "{floor:e}");
-        assert!(floor < 1.0e-7, "{floor:e}");
+        assert!(floor < 1.0e-11, "{floor:e}");
     }
 
     fn requested_basis() -> usize {

@@ -17,7 +17,7 @@ use super::fixed_energy::{
     descends, flux, log_rate, require_bound_energy, require_level, vibrational_density, Cost,
     Density, EnergyRecord, NoResult,
 };
-use super::noise::{deviation, noise_bar, HessianNoise, Signs, DRAWS};
+use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::{instanton, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
 use crate::climb::relax_minimum;
 use crate::crossed_lines::CrossedLines;
@@ -683,7 +683,8 @@ impl Molecule {
     }
 
     /// Standard deviation of a number that `of` takes from the Hessian of the minimum. `None`
-    /// without the noise of an engine.
+    /// without the noise of an engine, and infinite where a Hessian with noise has no such
+    /// number.
     fn deviation_by_minimum(
         &self,
         of: impl Fn(&ReactantWell<'_>) -> Result<f64, SiError>,
@@ -704,8 +705,8 @@ impl Molecule {
                 };
                 Ok(of(&well)? - exact)
             })
-            .collect::<Result<Vec<_>, SiError>>()?;
-        Ok(Some(deviation(&changes, scale)))
+            .collect();
+        Ok(Some(deviation_of(changes, scale)))
     }
 
     /// Standard deviation of the logarithm of `N(E)` or of the rate, the larger one, by the
@@ -725,18 +726,16 @@ impl Molecule {
     }
 
     /// Standard deviation of `ln(k Z)` by the noise of the Hessians along `path`.
-    fn deviation_by_path(&self, path: &LobattoGoldenRate) -> Result<Option<f64>, SiError> {
-        let Some(noise) = self.engines.as_ref().and_then(|it| it.noise.as_ref()) else {
-            return Ok(None);
-        };
+    fn deviation_by_path(&self, path: &LobattoGoldenRate) -> Option<f64> {
+        let noise = self.engines.as_ref()?.noise.as_ref()?;
         let scale = [0, 1]
             .map(|state| noise.path[state].first_order(&self.crossed[state].hessian))
             .into_iter()
             .fold(1.0, f64::min);
         let mut signs = Signs::new(3);
         let mut draw = |state: usize| noise.path[state].draw(&mut signs, scale);
-        let changes = path.changes_by_hessian_noise(DRAWS, &mut draw)?;
-        Ok(Some(deviation(&changes, scale)))
+        let changes = path.changes_by_hessian_noise(DRAWS, &mut draw);
+        Some(deviation_of(changes, scale))
     }
 
     fn channels(&self) -> Result<Vec<Channel<'_>>, SiError> {
@@ -793,7 +792,7 @@ impl Molecule {
                     cost.gradients += path.calls.gradients;
                     cost.hessians += path.calls.hessians;
                     newton_steps += path.orbit.iterations();
-                    let along = self.deviation_by_path(&path)?;
+                    let along = self.deviation_by_path(&path);
                     let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);
                     Ok(Solved {
@@ -801,8 +800,10 @@ impl Molecule {
                             + channel.log_rigid(&path, beta)
                             - partition.log
                             - per_second,
-                        error: (path.error.total()).map(|error| error + errors),
-                        noise,
+                        error: (path.error.total())
+                            .map(|error| error + errors)
+                            .filter(|error| error.is_finite()),
+                        noise: noise.filter(|noise| noise.is_finite()),
                         beta,
                         next_order: None,
                         path,
@@ -898,7 +899,7 @@ impl Molecule {
                 // The vibrations of the minimum are in the density of states too, with at most the
                 // weight that they have here.
                 let left = 2.0 * self.minimum_error(flux.at.beta)?;
-                let along = self.deviation_by_path(&flux.path)?;
+                let along = self.deviation_by_path(&flux.path);
                 let noise = along.zip(self.deviation_at_energy(above, flux.at.beta)?);
                 let noise =
                     noise.map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
@@ -1662,6 +1663,42 @@ mod tests {
             (row.ln_rate, row.ln_rate_error, row.noise_bar),
             (expected.ln_rate, expected.ln_rate_error, None)
         );
+    }
+
+    /// A minimum along a soft mode can be gone with the noise. The rate is then as without it.
+    #[test]
+    fn noise_that_leaves_no_minimum_leaves_the_rate_without_an_error() {
+        let mut molecule = pyramid([LIGHT; 3], true);
+        let expected = molecule.thermal_row(2_000.0, 1e-4);
+        assert!(expected.ln_rate_error.is_some());
+        let entry = molecule.reactant.hessian[0];
+        let lost = |well: &ReactantWell<'_>| {
+            let lower = entry - well.hessian[0];
+            if lower > 1e-6 {
+                return Err(SiError::value("this is no minimum"));
+            }
+            Ok(lower)
+        };
+        let set_noise = |molecule: &mut Molecule, size: f64| {
+            let noise = |size: f64| HessianNoise {
+                columns: vec![vec![size; 12]; 8],
+            };
+            molecule.engines.as_mut().unwrap().noise = Some(EngineNoise {
+                minimum: noise(size),
+                path: [noise(0.0), noise(0.0)],
+            });
+        };
+        set_noise(&mut molecule, 1e-9);
+        let small = molecule.deviation_by_minimum(lost).unwrap();
+        assert!(small.unwrap().is_finite());
+        set_noise(&mut molecule, 1e-5);
+        let large = molecule.deviation_by_minimum(lost).unwrap();
+        assert_eq!(large, Some(f64::INFINITY));
+
+        set_noise(&mut molecule, f64::NAN);
+        let row = molecule.thermal_row(2_000.0, 1e-4);
+        assert_eq!((row.status, row.ln_rate), ("ok", expected.ln_rate));
+        assert_eq!((row.ln_rate_error, row.noise_bar), (None, None));
     }
 
     /// Without a minimum of the product no energy is too low for it.

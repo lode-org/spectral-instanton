@@ -58,7 +58,7 @@ impl Signs {
 #[derive(Clone, Debug)]
 pub(super) struct HessianNoise {
     /// Samples of the noise in a column.
-    columns: Vec<Vec<f64>>,
+    pub(super) columns: Vec<Vec<f64>>,
 }
 
 impl HessianNoise {
@@ -114,8 +114,20 @@ impl HessianNoise {
 }
 
 /// Root of the mean square of changes that belong to noise times `scale`.
-pub(super) fn deviation(changes: &[f64], scale: f64) -> f64 {
+fn deviation(changes: &[f64], scale: f64) -> f64 {
     blue_norm2(changes) / (changes.len() as f64).sqrt() / scale
+}
+
+/// Standard deviation from changes that belong to noise times `scale`. It is infinite where
+/// the noise leaves no rate, as when it can take away the minimum along a soft mode.
+pub(super) fn deviation_of(changes: Result<Vec<f64>, SiError>, scale: f64) -> f64 {
+    match changes {
+        Ok(changes) => deviation(&changes, scale),
+        Err(error) => {
+            eprintln!("golden-rule: the noise of the forces leaves the error unknown: {error}");
+            f64::INFINITY
+        }
+    }
 }
 
 /// Error of a logarithm from independent standard deviations.

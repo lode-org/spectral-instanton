@@ -2755,8 +2755,8 @@ fn finite_after_conversion(value: f64, message: &'static str) -> Result<f64, SiE
 fn read_con(path: &Path) -> Result<Geometry, SiError> {
     let text = fs::read_to_string(path)
         .map_err(|error| SiError::runtime(format!("read {}: {error}", path.display())))?;
-    let frame = ConFrameIterator::new(&text)
-        .next()
+    let mut frames = ConFrameIterator::new(&text);
+    let frame = (frames.next())
         .ok_or_else(|| SiError::value(format!("{}: no CON frame", path.display())))?
         .map_err(|error| {
             let mut message = format!("{}: {error}", path.display());
@@ -2769,6 +2769,9 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
         return Err(SiError::value(
             "CON geometry must contain at least one atom",
         ));
+    }
+    if frames.next().is_some() {
+        return Err(more_than_one_geometry(path, frame.atom_data.len(), ""));
     }
     let mut coordinates_bohr = Vec::with_capacity(frame.atom_data.len() * 3);
     let mut symbols = Vec::with_capacity(frame.atom_data.len());
@@ -2880,6 +2883,18 @@ fn reads_only_the_diagonal(
     Ok(false)
 }
 
+/// A count that misses atoms and the first of several geometries look the same
+/// from here, and either could be another system than the one that was meant.
+/// `first` says where the first geometry is.
+fn more_than_one_geometry(path: &Path, atoms: usize, first: &str) -> SiError {
+    SiError::value(format!(
+        "{} goes on after atom {atoms}, the last one that its header counts: the count is wrong, \
+         or the file has more than one geometry. To use one frame of a trajectory, copy it to a \
+         file of its own{first}",
+        path.display()
+    ))
+}
+
 pub(crate) fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
     let text = fs::read_to_string(path)
         .map_err(|error| SiError::runtime(format!("read {}: {error}", path.display())))?;
@@ -2899,7 +2914,7 @@ pub(crate) fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, 
     let masses_au = masses_au(masses, count, "XYZ")?;
     let mut symbols = Vec::with_capacity(count);
     let mut coordinates_bohr = Vec::with_capacity(3 * count);
-    for (atom, line) in lines.take(count).enumerate() {
+    for (atom, line) in lines.by_ref().take(count).enumerate() {
         let fields: Vec<_> = line.split_whitespace().collect();
         if fields.len() < 4 {
             return Err(SiError::value(format!(
@@ -2923,6 +2938,10 @@ pub(crate) fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, 
     }
     if symbols.len() != count {
         return Err(SiError::value("XYZ has fewer atoms than its header"));
+    }
+    if lines.any(|line| !line.trim().is_empty()) {
+        let first = format!(". The first one is the first {} lines", count + 2);
+        return Err(more_than_one_geometry(path, count, &first));
     }
     let fixed = vec![false; coordinates_bohr.len()];
     Ok(Geometry {
@@ -5032,6 +5051,49 @@ mod tests {
         assert!(matches!(error, SiError::Value(_)), "{error}");
         assert_eq!(error.to_string(), "CON masses must be positive and finite");
         fs::remove_file(path).expect("remove temporary CON");
+    }
+
+    #[test]
+    fn a_file_that_goes_on_after_its_atoms_is_refused() {
+        let path = |suffix: &str| {
+            std::env::temp_dir().join(format!(
+                "spectral-instanton-longer-{}.{suffix}",
+                std::process::id()
+            ))
+        };
+        let xyz = path("xyz");
+        let read = |text: &str| {
+            fs::write(&xyz, text).expect("write XYZ");
+            read_xyz(&xyz, Some(&[1.0]))
+        };
+        assert!(read("1\n\nH 0 0 0\n \n\n").is_ok());
+        for more in ["H 0 0 1\n", "1\n\nH 0 0 1\n", "\nH 0 0 1\n"] {
+            let error = read(&format!("1\n\nH 0 0 0\n{more}")).expect_err("more atoms");
+            assert!(matches!(error, SiError::Value(_)), "{error}");
+            for part in [
+                "after atom 1,",
+                "of its own. The first one is the first 3 lines",
+            ] {
+                assert!(error.to_string().contains(part), "{error}");
+            }
+        }
+        fs::remove_file(&xyz).expect("remove temporary XYZ");
+
+        let source = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/malonaldehyde_saddle.con"),
+        )
+        .expect("read CON fixture");
+        let con = path("con");
+        let read = |text: &str| {
+            fs::write(&con, text).expect("write CON");
+            read_con(&con)
+        };
+        assert!(read(&format!("{source}\n \n")).is_ok());
+        for more in [source.as_str(), "0.0 0.0 0.0 0 9\n"] {
+            let error = read(&format!("{source}{more}")).expect_err("more atoms");
+            assert!(error.to_string().contains("after atom 9,"), "{error}");
+        }
+        fs::remove_file(&con).expect("remove temporary CON");
     }
 
     #[test]

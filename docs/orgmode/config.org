@@ -159,7 +159,7 @@ A coordinate that a =.con= file marks as fixed keeps its value from the file. It
 
 The tests take five gradients for each such motion and five more.
 
-An =.xyz= file is an atom count, a comment line, then one =symbol x y z= line per atom. For a =.con= file the cell comes from its box lengths and angles, or from =lattice_vectors= in its metadata when they are there. The run is refused when the angles make no cell, and when an rgpot engine cannot take a cell that is not rectangular (see [[file:limitations.org][limitations]]). The message names the angles.
+An =.xyz= file is an atom count, a comment line, then one =symbol x y z= line per atom. A file of either kind has one geometry: the run is refused when anything but blank lines follows the atoms that the header counts, such as a second frame. To use one frame of a trajectory, copy it to a file of its own. For six atoms =head -n 8 path.xyz > first.xyz= takes the first one. For a =.con= file the cell comes from its box lengths and angles, or from =lattice_vectors= in its metadata when they are there. The run is refused when the angles make no cell, and when an rgpot engine cannot take a cell that is not rectangular (see [[file:limitations.org][limitations]]). The message names the angles.
 
 The =pbc= metadata of a =.con= file says along which axes the cell repeats. The rgpot engine interface has no place for it, so an rgpot engine would repeat the atoms along an open axis too. A file with an open axis of non-zero length is refused with a message that names the axis. When the empty space along that axis is long enough for the images not to matter, mark it as periodic.
 

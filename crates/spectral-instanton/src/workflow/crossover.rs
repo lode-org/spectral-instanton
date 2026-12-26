@@ -48,6 +48,31 @@ pub struct CrossoverSummary {
     pub refusal: Option<String>,
 }
 
+impl CrossoverSummary {
+    fn count(&mut self, calls: UniformCalls) {
+        self.evaluations.forces += calls.forces;
+        self.evaluations.hvps += calls.hvps;
+        let hessians = self.evaluations.hessians.zip(calls.hessians);
+        self.evaluations.hessians = hessians.map(|(before, more)| before + more);
+    }
+
+    /// Lists the orbits of `family` that are not listed yet.
+    fn list(&mut self, family: &CrossoverFamily) {
+        let orbits = family.orbits.iter().map(|orbit| orbit.ratio);
+        self.orbits_at.extend(orbits);
+        self.orbits_at.sort_by(f64::total_cmp);
+        self.orbits_at.dedup();
+        for (at, reason) in &family.refused {
+            if self.failed_orbits.iter().all(|failed| failed.at != *at) {
+                self.failed_orbits.push(FailedOrbit {
+                    at: *at,
+                    reason: reason.clone(),
+                });
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FailedOrbit {
     pub at: f64,
@@ -71,7 +96,8 @@ pub struct UniformSummary {
     /// Surface calls of this row beyond `evaluations` and `crossover`.
     pub evaluations: UniformCalls,
     pub refusal: Option<String>,
-    /// The orbits next to the crossover contradict the plain rate of this row.
+    /// The plain rate of this row does not follow the orbits farther below the
+    /// crossover.
     #[serde(skip)]
     pub plain_is_wrong: bool,
 }
@@ -362,27 +388,15 @@ pub(super) fn add_uniform<P: Pes>(
             let (family, calls) = counted(pes, monitor, |pes| {
                 CrossoverFamily::new(pes, system, beta_c, &options)
             });
-            summary.evaluations.forces += calls.forces;
-            summary.evaluations.hvps += calls.hvps;
-            let hessians = summary.evaluations.hessians.zip(calls.hessians);
-            summary.evaluations.hessians = hessians.map(|(before, more)| before + more);
+            summary.count(calls);
             family.map_err(|error| error.to_string())
         });
     match &family {
-        Some(Ok(family)) => {
-            summary.orbits_at = family.orbits.iter().map(|orbit| orbit.ratio).collect();
-            summary.failed_orbits = family
-                .refused
-                .iter()
-                .map(|(at, reason)| FailedOrbit {
-                    at: *at,
-                    reason: reason.clone(),
-                })
-                .collect();
-        }
+        Some(Ok(family)) => summary.list(family),
         Some(Err(reason)) => summary.refusal = Some(reason.clone()),
         None => {}
     }
+    let mut closer: Option<Option<CrossoverFamily>> = None;
     for (row, orbit) in report.results.iter_mut().zip(orbits) {
         let beta = beta_of(row);
         let ratio = beta / beta_c;
@@ -396,36 +410,63 @@ pub(super) fn add_uniform<P: Pes>(
                 "the plain orbit is unstable against the integrated mode at this temperature"
                     .to_string(),
             )
-        } else if ratio >= CrossoverFamily::OWN_ORBIT_FROM && row.ln_kappa.is_some() {
-            let products = row.stopping_bar.products.unwrap_or(0.0);
-            let (rate, spent) = counted(pes, monitor, |pes| {
-                let orbit = match orbit {
-                    Some(mut orbit) => {
-                        orbit.bar += products;
-                        orbit
-                    }
-                    None => cold_ln_kappa_with_options(pes, system, beta, options())?,
-                };
-                OwnOrbit::new(pes, system, beta, beta_c, &orbit)?.uniform()
-            });
-            calls = spent;
-            rate.map_err(|error| error.to_string())
         } else {
-            match &family {
-                Some(Ok(family)) => family
-                    .uniform(beta)
-                    .and_then(|mut rate| {
-                        rate.bar.numerical += left.error(beta)?;
-                        Ok(rate)
-                    })
-                    .map_err(|error| error.to_string()),
+            let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
+            // The errors of the products and of the saddle, together where the
+            // row has an orbit.
+            let products = row.stopping_bar.products;
+            let of_family = |family: &CrossoverFamily, products: Option<f64>| {
+                let mut rate = family.uniform(beta)?;
+                rate.bar.numerical += products.map_or_else(|| left.error(beta), Ok)?;
+                Ok::<_, SiError>(rate)
+            };
+            let mut rate = match &family {
+                Some(Ok(family)) => of_family(family, products).map_err(|error| error.to_string()),
                 Some(Err(reason)) => Err(reason.clone()),
                 None => Err(format!(
                     "there is no plain orbit at this temperature, and T/Tc = {:.3} is too far \
                      below the crossover to take it from its neighbours",
                     1.0 / ratio
                 )),
+            };
+            if has_orbit && (ratio >= CrossoverFamily::OWN_ORBIT_FROM || rate.is_err()) {
+                let products = products.unwrap_or(0.0);
+                let (alone, spent) = counted(pes, monitor, |pes| {
+                    let orbit = match orbit {
+                        Some(mut orbit) => {
+                            orbit.bar += products;
+                            orbit
+                        }
+                        None => cold_ln_kappa_with_options(pes, system, beta, options())?,
+                    };
+                    OwnOrbit::new(pes, system, beta, beta_c, &orbit)?.uniform()
+                });
+                calls = spent;
+                rate = alone.map_err(|error| error.to_string());
             }
+            if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER {
+                let closer = closer.get_or_insert_with(|| {
+                    let known = match &family {
+                        Some(Ok(family)) => &family.orbits[..],
+                        _ => &[],
+                    };
+                    let (closer, calls) = counted(pes, monitor, |pes| {
+                        CrossoverFamily::closer(pes, system, beta_c, &options, known)
+                    });
+                    summary.count(calls);
+                    let closer = closer.ok();
+                    if let Some(closer) = &closer {
+                        summary.list(closer);
+                        summary.refusal = None;
+                    }
+                    closer
+                });
+                if let Some(Ok(closer)) = closer.as_ref().map(|family| of_family(family, products))
+                {
+                    rate = Ok(closer);
+                }
+            }
+            rate
         };
         apply(row, rate, ratio, calls);
     }
@@ -661,8 +702,9 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Option<String
         return (shift.abs() > left.bar.unwrap_or(NEIGHBOUR_TOLERANCE)).then(|| {
             format!(
                 "a mode across the orbit is soft here: the integral over it moves the plain rate \
-                 by {shift:.2}. That is not in this rate or its bar, because the orbits next to \
-                 this temperature contradict the plain rate that the integral starts from"
+                 by {shift:.2}. That is not in this rate or its bar, because the plain rate that \
+                 the integral starts from does not follow the orbits farther below the crossover \
+                 temperature"
             )
         });
     }
@@ -760,8 +802,8 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
     })
 }
 
-/// The plain rate that the orbits next to the row give, where it contradicts its
-/// own.
+/// The plain rate that the orbits farther below the crossover give for the row,
+/// where its own does not follow them.
 fn contradicted(row: &RateRecord, rate: &CrossoverRate) -> Option<f64> {
     let gap = (row.ln_kappa? - rate.neighbours_plain?).abs();
     let agrees = gap <= NEIGHBOUR_TOLERANCE;
@@ -792,8 +834,8 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
     let gap = (plain - rate.ln_kappa).abs();
     if let Some(expected) = contradicted(row, rate) {
         return uniform(format!(
-            "the plain rate is wrong here: the orbits next to it give ln kappa = {expected:.3} \
-             for it"
+            "the plain rate does not follow the orbits farther below the crossover temperature, \
+             which give ln kappa = {expected:.3} for it"
         ));
     }
     if gap > bar {

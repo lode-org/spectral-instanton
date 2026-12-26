@@ -12,6 +12,7 @@ use readcon_core::types::lengths_and_angles;
 use rgpot_core::engine::{EngineCaps, EnginePotential, EngineRequest};
 use serde::{Deserialize, Serialize};
 
+use crate::bend::NEAR_SPLIT;
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
 use crate::step_error::{ln_kappa_step_error, saddle_step_error, step_error_products, Orbit};
@@ -363,6 +364,8 @@ pub struct RateRecord {
     pub status: &'static str,
     /// The value to use, and why.
     pub recommended: Option<Recommendation>,
+    /// What can make the rate wrong by more than its bar.
+    pub warning: Option<String>,
     /// The plain rate of the single orbit at this temperature.
     /// Formula behind `ln_kappa`. `None` on a refused row.
     pub formula: Option<RateFormula>,
@@ -855,6 +858,7 @@ pub fn execute(
                         temperature_k: temperature,
                         status: "ok",
                         recommended: None,
+                        warning: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
                         stopping_bar: StoppingBar {
@@ -1798,6 +1802,9 @@ fn run_rows<P: Pes>(
         report,
         &mut monitor,
     );
+    for row in &mut report.results {
+        row.warning = crossover::soft_mode_warning(config, row);
+    }
 }
 
 /// Where the atoms of the orbit turn round, in Angstrom.
@@ -1947,10 +1954,10 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
             };
         }
         (Some(_), GaussianOrbit::Bent) => {
-            bend = BendSummary::refused(
-                "the temperature is too close to the split: two counts of the negative modes of \
-                 the straight orbit disagree",
-            );
+            bend = BendSummary::refused(format!(
+                "{NEAR_SPLIT} the split: two counts of the negative modes of the straight orbit \
+                 disagree"
+            ));
         }
         (None, GaussianOrbit::Straight) => return,
     }
@@ -2075,6 +2082,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         temperature_k: temperature,
         status: "ok",
         recommended: None,
+        warning: None,
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
@@ -2127,6 +2135,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         temperature_k: temperature,
         status: "refused",
         recommended: None,
+        warning: None,
         formula: None,
         ln_kappa: None,
         stopping_bar: StoppingBar::default(),
@@ -4070,6 +4079,7 @@ mod tests {
             internal_rotation: None,
             refusal: None,
             recommended: None,
+            warning: None,
             uniform: None,
             plain_refusal: None,
             wall_seconds: 0.0,
@@ -4187,11 +4197,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,warning"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,,,,,,,,,,,,,,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,,,,,,,,,,,,,,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -4210,6 +4220,24 @@ mod tests {
         assert_eq!(got["evaluations"]["solver_force_requests"], 4);
         assert_eq!(got["evaluations"]["gpridge"]["observations"], 8);
         assert!(got["refusal"].is_null());
+    }
+
+    #[test]
+    fn the_text_explains_its_errors_beside_any_rate_also_with_a_warning() {
+        let explained = |rows: Vec<RateRecord>| {
+            let mut report = report_of(rows[0].clone());
+            report.results = rows;
+            let text = render(&report, OutputFormat::Text).expect("text");
+            text.contains("the estimated error of the formula")
+        };
+        let mut warned = measurement_row("ok", None);
+        warned.warning = Some("a soft bend would not show".to_string());
+        let lost = measurement_row("refused", None);
+        assert!(explained(vec![measurement_row("ok", None)]));
+        assert!(explained(vec![warned.clone()]));
+        assert!(explained(vec![warned.clone(), warned.clone()]));
+        assert!(explained(vec![warned, lost.clone()]));
+        assert!(!explained(vec![lost]));
     }
 
     #[test]
@@ -4390,6 +4418,7 @@ mod tests {
             internal_rotation: Some(RotationSummary::default()),
             refusal,
             recommended: None,
+            warning: None,
             uniform: None,
             plain_refusal: None,
             wall_seconds: 0.0,

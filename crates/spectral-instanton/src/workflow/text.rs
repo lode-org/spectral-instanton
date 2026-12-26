@@ -54,7 +54,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     if formulas {
         table[0].push("formula".to_string());
     }
-    let mut refusals = Vec::new();
+    let mut notes = Vec::new();
     for row in &report.results {
         let mut cells = vec![row.temperature_k.to_string()];
         match crossover::best(row) {
@@ -67,8 +67,11 @@ pub(super) fn render(report: &WorkflowReport) -> String {
             None => {
                 cells.extend(["refused", "-"].map(str::to_string));
                 let reason = row.refusal.as_ref().map_or("", |item| &item.reason);
-                refusals.push(format!("{} K refused: {reason}", row.temperature_k));
+                notes.push(format!("{} K refused: {reason}", row.temperature_k));
             }
+        }
+        if let Some(warning) = &row.warning {
+            notes.push(format!("{} K warning: {warning}", row.temperature_k));
         }
         for (_, of) in &columns {
             let k = row.rate_constant.as_ref().and_then(of);
@@ -94,10 +97,14 @@ pub(super) fn render(report: &WorkflowReport) -> String {
             .collect();
         line(&mut out, padded.join("   ").trim_end());
     }
-    for refusal in &refusals {
-        line(&mut out, refusal);
+    for note in &notes {
+        line(&mut out, note);
     }
-    if refusals.len() < report.results.len() {
+    if report
+        .results
+        .iter()
+        .any(|row| crossover::best(row).is_some())
+    {
         line(&mut out, ERRORS);
     }
 

@@ -5,9 +5,10 @@ use std::time::Instant;
 use serde::Serialize;
 
 use super::{
-    effective_temperature, optional, row_is_refused, RateFormula, RateRecord, RateRoute, Refusal,
-    SurfaceSnapshot, WorkflowCommand, WorkflowConfig, WorkflowReport,
+    effective_temperature, integrates_bend, optional, row_is_refused, RateFormula, RateRecord,
+    RateRoute, Refusal, SurfaceSnapshot, WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
+use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
 use crate::uniform_rate::crossover_beta_of;
 use crate::{
@@ -103,7 +104,7 @@ pub struct Recommendation {
     pub reason: String,
 }
 
-const CSV_COLUMNS: [&str; 14] = [
+const CSV_COLUMNS: [&str; 15] = [
     "recommended",
     "recommended_ln_kappa",
     "recommended_bar",
@@ -118,6 +119,7 @@ const CSV_COLUMNS: [&str; 14] = [
     "temperature_ratio",
     "plain_refusal_kind",
     "plain_refusal_reason",
+    "warning",
 ];
 
 /// The CSV header with the columns of this module after the `plain` ones.
@@ -147,6 +149,7 @@ pub(super) fn cells(row: &RateRecord, plain: impl IntoIterator<Item = String>) -
         optional(uniform.map(|u| u.temperature_ratio)),
         refusal.map(|r| r.kind.clone()).unwrap_or_default(),
         refusal.map(|r| r.reason.clone()).unwrap_or_default(),
+        row.warning.clone().unwrap_or_default(),
     ];
     plain.into_iter().chain(own).collect()
 }
@@ -439,6 +442,50 @@ fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
     }
 }
 
+/// What can make the rate of the row wrong by more than its bar. The plain and
+/// the uniform rate diverge at a soft mode across the orbit, and without a rate
+/// integrated over that mode nothing shows whether they do. At and above the
+/// crossover there is no orbit with such a mode.
+pub(super) fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Option<String> {
+    let colder = |uniform: &UniformSummary| uniform.temperature_ratio < 1.0;
+    let below = row.ln_kappa.is_some() || row.uniform.as_ref().is_some_and(colder);
+    if !below || !config.system.molecule || over_soft_mode(row).is_some() {
+        return None;
+    }
+    best(row)?;
+    let (mode, wanted, refusal) = if config.internal_rotation.is_some() {
+        let turn = row.internal_rotation.as_ref();
+        let refusal = turn.and_then(|turn| turn.refusal.as_ref());
+        ("internal rotation", true, refusal)
+    } else {
+        let bend = row.bend.as_ref();
+        let refusal = bend.and_then(|bend| bend.refusal.as_ref());
+        ("bend of the orbit", integrates_bend(config), refusal)
+    };
+    if let Some(reason) = refusal.filter(|reason| reason.contains(NEAR_SPLIT)) {
+        let colder = if config.internal_rotation.is_some() && config.route == RateRoute::Uniform {
+            ". Below that temperature use route = \"chirped\", which integrates over the rotation there"
+        } else {
+            ""
+        };
+        return Some(format!(
+            "this rate is too high: it diverges where the orbit splits, and this temperature is \
+             close to that. The rate integrated over the {mode} was refused: {reason}. The bar \
+             does not contain this error. Use a temperature further away{colder}"
+        ));
+    }
+    let missing = match refusal {
+        Some(reason) => format!("was refused: {reason}"),
+        None if wanted => "needs the plain orbit, which was refused".to_string(),
+        None => "is switched off (bend_integral = false)".to_string(),
+    };
+    Some(format!(
+        "a soft {mode} would not show: the rate integrated over it {missing}. Where it is soft \
+         this rate is too high, without limit towards the temperature where the orbit splits, and \
+         the bar does not contain that"
+    ))
+}
+
 /// The rate of a row whose uniform rate was refused for `reason`.
 fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
     if let Some(formula) = integrated_formula(row) {
@@ -561,6 +608,78 @@ mod tests {
         // The integral corrects the bend, not the crossover.
         let hot = or_integrated(&row(2.0, 1.0), best(Formula::Uniform, 1.5));
         assert_eq!((hot.formula, hot.ln_kappa), (Formula::Uniform, 1.5));
+    }
+
+    #[test]
+    fn a_missing_integral_is_named_beside_the_rate() {
+        let config = |settings: &str| -> WorkflowConfig {
+            toml::from_str(&format!(
+                r#"
+                    temperatures = [60.0]
+                    {settings}
+                    [system]
+                    name = "bend"
+                    molecule = true
+                    [pes]
+                    kind = "cbe"
+                    library = "libcbe.so"
+                "#
+            ))
+            .expect("config")
+        };
+        let with = |bend: Option<BendSummary>, turn: Option<RotationSummary>| {
+            let mut row = row(80.0, 78.0);
+            row.bend = bend;
+            row.internal_rotation = turn;
+            row
+        };
+        let warning = |settings: &str, row: &RateRecord| soft_mode_warning(&config(settings), row);
+        let off = "bend_integral = false";
+        assert!(warning(off, &with(None, None)).expect("off").contains(off));
+        let refused = with(Some(BendSummary::refused("no path".to_string())), None);
+        let text = warning("", &refused).expect("refused");
+        assert!(text.contains("was refused: no path"), "{text}");
+        assert!(warning("", &row(80.0, 78.0)).is_none());
+
+        // No plain orbit: the uniform rate tells the side of the crossover.
+        let mut lost = with(None, None);
+        lost.ln_kappa = None;
+        let ratio = |temperature_ratio| UniformSummary {
+            ln_kappa: Some(1.0),
+            temperature_ratio,
+            ..UniformSummary::default()
+        };
+        lost.recommended = Some(best(Formula::Uniform, 1.0));
+        lost.uniform = Some(ratio(0.9));
+        let text = warning("", &lost).expect("no orbit");
+        assert!(text.contains("needs the plain orbit"), "{text}");
+        lost.uniform = Some(ratio(1.1));
+        assert!(warning("", &lost).is_none());
+
+        let turn = |route: &str| {
+            format!(
+                "route = \"{route}\"\nbend_integral = false\n[internal_rotation]\n\
+                 axis = [0, 1]\nrotor = [2]\nframe = [3]\n"
+            )
+        };
+        let refused = with(None, Some(RotationSummary::refused("no turn")));
+        let text = warning(&turn("uniform"), &refused).expect("refused");
+        assert!(text.contains("soft internal rotation"), "{text}");
+        assert!(!text.contains("chirped"), "{text}");
+        let split = format!("{NEAR_SPLIT} the split");
+        let split = with(None, Some(RotationSummary::refused(split)));
+        let text = warning(&turn("uniform"), &split).expect("near the split");
+        assert!(text.contains("diverges"), "{text}");
+        assert!(text.contains("use route = \"chirped\""), "{text}");
+        let text = warning(&turn("chirped"), &split).expect("near the split");
+        assert!(
+            text.contains("diverges") && !text.contains("chirped"),
+            "{text}"
+        );
+        let mut integrated = RotationSummary::default();
+        integrated.integrated.ln_kappa = Some(78.0);
+        integrated.integrated.bar.total = Some(0.02);
+        assert!(warning(&turn("uniform"), &with(None, Some(integrated))).is_none());
     }
 
     #[test]

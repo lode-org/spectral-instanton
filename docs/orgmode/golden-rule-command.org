@@ -506,7 +506,9 @@ All rows of the example are =approximate=, and the rate is much too high. The co
 =not_covered= names two causes:
 
 - The bend in the crossing is no harmonic vibration. Its wavenumber of 53 cm⁻¹ gives it more room than the molecule has: the energy stays flat up to a bend of about 70° and is then a wall. A classical integral over the bend, with the coupling that grows along it, makes the rate smaller by a factor of 3 at 300 K and 4 at 2000 K.
-- The product has a well of its own just below the crossing, and its lowest level is 1.9 kcal/mol above the lowest one in the crossing. This is the likely reason for the rest, a factor of 7 at 300 K and of 2 at 1000 K that is gone at 2000 K.
+- The product has a well of its own just below the crossing, and the molecule vibrates in it. The path has the first pass from one surface to the other and not the later ones, in which the vibration comes back to the crossing. Here they cancel most of the first pass. In energies: at 300 K the rate goes through the lowest level of the two stretches of the product, and the coupling between this level and the reactant is close to a zero. For a molecule that does not rotate, the first pass alone is above the sum over the states by a factor of 4.5 at 300 K, 3.4 at 500 K, 1.7 at 1000 K and 1.2 at 2000 K. That is most of what the bend leaves.
+
+The energy of the lowest product level is in the rate already, so a rate without the energies below it would not be better. Such an error can also go the other way. In the two stretches alone at 300 K, with the well of the product up to 8 kcal/mol deeper, the first pass is between 100 times above the sum and half of it.
 
 The harmonic partition function of the reactant is wrong too, which the ratios do not show. A classical integral over the well gives 0.74 of it at 300 K, so the instanton is about 15 times above the rate there. The well is only 1.3 kcal/mol deep. At 1000 K and above this is less than $k_B T$, and a rate out of the well has little meaning.
 

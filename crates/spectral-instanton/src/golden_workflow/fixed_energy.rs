@@ -6,11 +6,13 @@ use std::time::Instant;
 use rgsafemath_core::{exp_certified, ln_certified};
 use serde::Serialize;
 
-use super::{better, instanton_options, long_panels, Model, ELEMENTS, FINE_ENOUGH, KCAL_MOL};
+use super::{on_a_fine_mesh, path_on, Model, KCAL_MOL};
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::laplace_inversion::{inverse_laplace_at, AtEnergy, ThermalLog};
-use crate::nonadiabatic_lobatto::{LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck};
+use crate::nonadiabatic_lobatto::{
+    ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck,
+};
 use crate::spin_boson::{SpinBoson, APPROXIMATE_RETURN};
 use crate::units::KB_HARTREE;
 use crate::workflow::{optional, refusal_kind, Refusal};
@@ -177,25 +179,26 @@ impl Model {
     }
 
     /// `N(E)` from paths on a mesh that is the same at all temperatures, since a mesh that
-    /// changes would leave a step in `ln(k Z)`. The first mesh with an error below
-    /// [`FINE_ENOUGH`] counts, or else the one with the smallest error.
+    /// changes would leave a step in `ln(k Z)`. The next mesh is finer where the last path
+    /// needs it.
     fn flux(&self, energy: f64, coupling: f64, cost: &mut Cost) -> Result<Flux, SiError> {
-        let mut beta = self.start(energy)?;
-        let mut tau = self.seed(beta).tau;
-        let mut best: Option<Result<Flux, SiError>> = None;
-        for elements in ELEMENTS {
-            let options = LobattoGoldenOptions {
-                reactant_check: ReactantCheck::NoReactant,
-                ..instanton_options(self, elements, long_panels(tau, beta))
-            };
+        let mut start = self.start(energy)?;
+        let options = LobattoGoldenOptions {
+            reactant_check: ReactantCheck::NoReactant,
+            ..LobattoGoldenOptions::default()
+        };
+        let solve = |elements: &ElementLengths| {
+            let mut finer = elements.finer(None);
             let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
-                let found = self.path(beta, coupling, &options)?;
+                let found;
+                (found, finer) = path_on(self, beta, coupling, elements, options.clone());
+                let found = found?;
                 cost.paths += 1;
                 cost.gradients += found.calls.gradients;
                 cost.hessians += found.calls.hessians;
                 Ok(found)
             };
-            let found = inverse_laplace_at(self.surface_energy(energy), beta, &mut |beta| {
+            let found = inverse_laplace_at(self.surface_energy(energy), start, &mut |beta| {
                 let found = path(beta)?;
                 Ok(ThermalLog {
                     log: found.log_rate,
@@ -209,16 +212,11 @@ impl Model {
                 })
             });
             if let Ok(flux) = &found {
-                if flux.at.error <= FINE_ENOUGH {
-                    return found;
-                }
-                (beta, tau) = (flux.at.beta, flux.path.orbit.tau());
+                start = flux.at.beta;
             }
-            if better(&best, &found, |flux| flux.at.error) {
-                best = Some(found);
-            }
-        }
-        best.unwrap_or_else(|| Err(SiError::value("the instanton path has no elements")))
+            (found, finer)
+        };
+        on_a_fine_mesh(solve, |flux| flux.at.error)
     }
 
     fn exact(&self, energy: f64, coupling: f64) -> Result<f64, NoResult> {
@@ -361,6 +359,7 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::golden_workflow::FINE_ENOUGH;
 
     /// The exact thermal rate of the bath has the same descent as the instanton, so only the
     /// error of the thermal instanton is between the two.

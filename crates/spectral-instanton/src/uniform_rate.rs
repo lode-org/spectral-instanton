@@ -24,7 +24,7 @@ use crate::chirp::ChirpMap;
 use crate::cold::{
     cold_ln_kappa_with_options, system_motion, ColdMap, ColdOptions, ColdRate, ColdSystem,
 };
-use crate::error::SiError;
+use crate::error::{SectorRefusal, SiError};
 use crate::goswami_factor::orbit_moments;
 use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
@@ -438,6 +438,16 @@ impl OwnOrbit {
     }
 }
 
+/// Whether the determinant has no series in the time step. That lies in the
+/// curvature along the orbit, and a tighter orbit has the same curvature. Its
+/// basis grows without a limit where the surface is rough.
+fn stalls_on_the_curvature(error: &SiError) -> bool {
+    matches!(
+        error,
+        SiError::Sector(SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. })
+    )
+}
+
 impl CrossoverFamily {
     /// `β/β_c` from which the orbit of the temperature itself is used.
     pub const OWN_ORBIT_FROM: f64 = 1.0 + FAMILY[0];
@@ -458,7 +468,10 @@ impl CrossoverFamily {
                 let rate = cold_ln_kappa_with_options(pes, system, beta, options)?;
                 OwnOrbit::new(pes, system, beta, beta_c, &rate)
             };
-            let orbit = solve(options()).or_else(|_| {
+            let orbit = solve(options()).or_else(|error| {
+                if stalls_on_the_curvature(&error) {
+                    return Err(error);
+                }
                 solve(ColdOptions {
                     certify: CertifyOptions {
                         strict: true,

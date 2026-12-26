@@ -4,7 +4,7 @@
 use std::fmt::Write;
 
 use super::rate_constant::{RateConstant, SpeciesSummary};
-use super::{crossover, Formula, RateFormula, RateRecord, WorkflowReport};
+use super::{above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport};
 
 pub(super) fn render(report: &WorkflowReport) -> String {
     let mut out = String::new();
@@ -37,18 +37,25 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     if estimates {
         table[0].push("error of the formula".to_string());
     }
-    let mut refusals = Vec::new();
+    let mut notes = Vec::new();
     for row in &report.results {
         let mut cells = vec![row.temperature_k.to_string()];
         match crossover::best(row) {
             Some((ln_kappa, bar)) => {
+                let above = bar.and_then(|bar| missed_target(row, report.target, bar));
                 let bar = bar.unwrap_or(f64::NAN);
-                cells.push(format!("{ln_kappa:.6} ± {bar:.1e}"));
+                let mark = if above.is_some() {
+                    " (above the target)"
+                } else {
+                    ""
+                };
+                cells.push(format!("{ln_kappa:.6} ± {bar:.1e}{mark}"));
+                notes.extend(above.map(|text| format!("{} K: {text}", row.temperature_k)));
             }
             None => {
                 cells.push("refused".to_string());
                 let reason = row.refusal.as_ref().map_or("", |item| &item.reason);
-                refusals.push(format!("{} K refused: {reason}", row.temperature_k));
+                notes.push(format!("{} K refused: {reason}", row.temperature_k));
             }
         }
         if constants.is_some() {
@@ -79,8 +86,8 @@ pub(super) fn render(report: &WorkflowReport) -> String {
             .collect();
         line(&mut out, padded.join("   ").trim_end());
     }
-    for refusal in &refusals {
-        line(&mut out, refusal);
+    for note in &notes {
+        line(&mut out, note);
     }
 
     let Some(constants) = constants else {
@@ -129,6 +136,17 @@ fn formula(row: &RateRecord) -> Option<&'static str> {
         Some(best) if best.formula != Formula::Plain => Some(best.formula.name()),
         _ => row.formula.map(RateFormula::name),
     }
+}
+
+/// Why `bar`, that of the rate in the table, is above the target.
+fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
+    let formula = match row.recommended.as_ref().map(|best| best.formula) {
+        Some(Formula::Uniform) => None,
+        Some(Formula::BendIntegrated) => Some(RateFormula::BendIntegrated),
+        Some(Formula::RotationIntegrated) => Some(RateFormula::RotationIntegrated),
+        Some(Formula::Plain) | None => row.formula,
+    };
+    above_target(target, bar, formula, row.stopping_bar.products)
 }
 
 /// Estimated error of the approximation behind the rate in the table.

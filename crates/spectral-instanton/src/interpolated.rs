@@ -28,7 +28,6 @@ use crate::bound::publish_cold_split;
 use crate::chirp::ChirpMap;
 use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
-use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::orbit_hessians;
 use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
@@ -37,8 +36,9 @@ use crate::rigid::RigidSymmetry;
 /// Nested point counts. The even points of a level are the level before.
 const LEVELS: [usize; 6] = [9, 17, 33, 65, 129, 257];
 
-/// Largest accepted change of `ln κ` at a doubling, a tenth of the largest bar.
-const SETTLED: f64 = 0.1 * LN_KAPPA_CERTIFICATION_BAR;
+/// Largest accepted change of `ln κ` at a doubling, as a part of the largest
+/// bar.
+const SETTLED: f64 = 0.1;
 
 /// A refusal on fewer points may come from the interpolation. From this level
 /// on it is returned when the level before refused as well.
@@ -135,6 +135,7 @@ fn converged<P: Pes>(
     let mut previous: Option<f64> = None;
     let mut refusal: Option<SiError> = None;
     let mut searched = options.curvature;
+    let limit = options.ln_kappa_target;
     for (level, &nodes) in LEVELS.iter().enumerate() {
         session.borrow_mut().rewind();
         let mut pass = options.reborrow(level == 0);
@@ -152,9 +153,9 @@ fn converged<P: Pes>(
         match attempt {
             Ok(rate) => {
                 let change = previous.map(|value| (rate.log_kappa - value).abs());
-                if let Some(change) = change.filter(|change| *change <= SETTLED) {
+                if let Some(change) = change.filter(|change| *change <= SETTLED * limit) {
                     let products = session.borrow().determinant_products;
-                    return settled(rate, nodes, change, products);
+                    return settled(rate, nodes, change, products, limit);
                 }
                 previous = Some(rate.log_kappa);
                 refusal = None;
@@ -188,6 +189,7 @@ fn settled(
     nodes: usize,
     change: f64,
     products: u64,
+    limit: f64,
 ) -> Result<InterpolatedRate, SiError> {
     let split = publish_cold_split(
         rate.det_bar + change,
@@ -195,9 +197,9 @@ fn settled(
         rate.roundoff_bar,
         rate.symmetry_bar,
     );
-    if !split.total.is_finite() || split.total > LN_KAPPA_CERTIFICATION_BAR {
+    if !split.total.is_finite() || split.total > limit {
         return Err(SiError::runtime(format!(
-            "cold ln kappa bar {:.6e} exceeds certification bar {LN_KAPPA_CERTIFICATION_BAR:.6e}",
+            "cold ln kappa bar {:.6e} exceeds certification bar {limit:.6e}",
             split.total
         )));
     }
@@ -693,6 +695,7 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
 mod tests {
     use super::*;
     use crate::cold::{cold_ln_kappa_with_options, CertifyOptions};
+    use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
     use crate::{coupled_masses, dense_hessian, CoupledWell, KB_DEFAULT};
 
     /// [`CoupledWell`] with a count of every call.
@@ -879,9 +882,9 @@ mod tests {
             .expect("interpolated rate")
             .rate;
             let room = LN_KAPPA_CERTIFICATION_BAR - rate.bar;
-            assert!(settled(rate.clone(), 9, 0.5 * room, 0).is_ok());
-            assert!(settled(rate.clone(), 9, 2.0 * room, 0).is_err());
-            assert!(settled(rate, 9, f64::NAN, 0).is_err());
+            assert!(settled(rate.clone(), 9, 0.5 * room, 0, LN_KAPPA_CERTIFICATION_BAR).is_ok());
+            assert!(settled(rate.clone(), 9, 2.0 * room, 0, LN_KAPPA_CERTIFICATION_BAR).is_err());
+            assert!(settled(rate, 9, f64::NAN, 0, LN_KAPPA_CERTIFICATION_BAR).is_err());
         });
     }
 

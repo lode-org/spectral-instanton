@@ -533,7 +533,9 @@ pub fn lobatto_generalized_na_rate(
             return report(&halved, &rules, finer, evaluations, checks);
         }
         let finest = 4 * elements > MOST_ELEMENTS;
-        if let Some(surface) = missing.filter(|s| finest || s.needs_steps()) {
+        // The next mesh starts from the finer one, where a search that stopped on the first one
+        // can have a result.
+        if let Some(surface) = missing.filter(|_| finest || finer.needs_steps()) {
             return Err(unresolved(surface.clone()));
         }
         if finest {

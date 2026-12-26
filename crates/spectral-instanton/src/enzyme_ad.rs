@@ -61,11 +61,11 @@ use maryada::{EnclosureOps, Interval, IntervalOps};
 use ndarray::Array2;
 use rayon::prelude::*;
 
-use crate::chirped_hill::{symmetric_eigh, ChirpedHillConfig, HillSector, SaddleError};
+use crate::chirped_hill::{symmetric_eigh, ChirpedHillConfig, SaddleError};
 use crate::error::SiError;
 use crate::hpc::{block_range, HpcThreadPool, MpiComm};
 use crate::pes::{DirectionalProduct, EnclosedProduct, Pes, PesDeriv, TaylorRefusal};
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, sincospi_certified};
 
 thread_local! {
     static AD_OPS: Cell<u64> = const { Cell::new(0) };
@@ -1023,62 +1023,16 @@ pub fn chirped_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
     }
 
     let m_nodes = 2 * n_modes + 1;
-    let h = 1.0 / (2 * n_modes) as f64;
-    let pi = std::f64::consts::PI;
-    let sqrt2 = std::f64::consts::SQRT_2;
     let sqrt_m: Vec<f64> = masses.iter().map(|m| m.sqrt()).collect();
     let inv_sqrt_m: Vec<f64> = sqrt_m.iter().map(|&sm| 1.0 / sm).collect();
+    let (basis, jac_nodes) = config.lobatto();
 
-    let mut u_nodes = Vec::with_capacity(m_nodes);
-    let mut weights = Vec::with_capacity(m_nodes);
-    let mut jac_nodes = Vec::with_capacity(m_nodes);
-    for m in 0..m_nodes {
-        let u = m as f64 * h;
-        let w = if m == 0 || m + 1 == m_nodes {
-            0.5 * h
-        } else {
-            h
-        };
-        u_nodes.push(u);
-        weights.push(w);
-        jac_nodes.push(config.schedule.jacobian(u));
-    }
-
-    let mut phi = Array2::<f64>::zeros((n_modes, m_nodes));
-    let mut dphi = Array2::<f64>::zeros((n_modes, m_nodes));
-    for k in 0..n_modes {
-        for m in 0..m_nodes {
-            let u = u_nodes[m];
-            match config.sector {
-                HillSector::EvenNeumann => {
-                    if k == 0 {
-                        phi[(k, m)] = 1.0;
-                        dphi[(k, m)] = 0.0;
-                    } else {
-                        let kf = k as f64;
-                        phi[(k, m)] = sqrt2 * (kf * pi * u).cos();
-                        dphi[(k, m)] = -sqrt2 * kf * pi * (kf * pi * u).sin();
-                    }
-                }
-                HillSector::OddDirichlet => {
-                    let kf = (k + 1) as f64;
-                    phi[(k, m)] = sqrt2 * (kf * pi * u).sin();
-                    dphi[(k, m)] = sqrt2 * kf * pi * (kf * pi * u).cos();
-                }
-            }
-        }
-    }
-
-    // Reconstruct path Q(u_m) and mass-weighted perturbation direction dq_cart(u_m) = M^{-1/2} δQ(u_m)
-    let mut q_nodes = vec![0.0; m_nodes * dof];
-    let mut dq_cart_nodes = vec![0.0; m_nodes * dof];
-    for m in 0..m_nodes {
-        for n in 0..n_modes {
-            let p = phi[(n, m)];
-            for alpha in 0..dof {
-                q_nodes[m * dof + alpha] += c_modes[n * dof + alpha] * p;
-                dq_cart_nodes[m * dof + alpha] += delta_c[n * dof + alpha] * p * inv_sqrt_m[alpha];
-            }
+    // Path Q(u_m) and mass-weighted perturbation direction dq_cart(u_m) = M^{-1/2} δQ(u_m)
+    let q_nodes = basis.path(c_modes, dof);
+    let mut dq_cart_nodes = basis.path(delta_c, dof);
+    for direction in dq_cart_nodes.chunks_exact_mut(dof) {
+        for (component, scale) in direction.iter_mut().zip(&inv_sqrt_m) {
+            *component *= scale;
         }
     }
 
@@ -1111,17 +1065,7 @@ pub fn chirped_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
     comm.allreduce_sum_f64_in_place(&mut hvp_weighted)?;
 
     // Assemble kinetic 1D stiffness K_{1D}
-    let mut k_1d = Array2::<f64>::zeros((n_modes, n_modes));
-    for k in 0..n_modes {
-        for l in k..n_modes {
-            let mut k_sum = 0.0;
-            for m in 0..m_nodes {
-                k_sum += weights[m] * (dphi[(k, m)] * dphi[(l, m)]) / jac_nodes[m];
-            }
-            k_1d[(k, l)] = k_sum;
-            k_1d[(l, k)] = k_sum;
-        }
-    }
+    let k_1d = basis.stiffness(&jac_nodes);
 
     // Project (A δc)_{k,α} = Σ_l K_{1D}[k,l] δc_{l,α} + Σ_m w_m J(u_m) φ_k(u_m) (M^{-1/2} H(Q_m) M^{-1/2} δQ_m)_α
     let mut out = vec![0.0; total_dim];
@@ -1132,7 +1076,10 @@ pub fn chirped_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
                 acc += k_1d[(k, l)] * delta_c[l * dof + alpha];
             }
             for m in 0..m_nodes {
-                acc += weights[m] * jac_nodes[m] * phi[(k, m)] * hvp_weighted[m * dof + alpha];
+                acc += basis.weights[m]
+                    * jac_nodes[m]
+                    * basis.values[(k, m)]
+                    * hvp_weighted[m * dof + alpha];
             }
             out[k * dof + alpha] = acc;
         }
@@ -1161,50 +1108,8 @@ pub fn chirped_whitened_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
         ));
     }
 
-    let m_nodes = 2 * n_modes + 1;
-    let h = 1.0 / (2 * n_modes) as f64;
-    let pi = std::f64::consts::PI;
-    let sqrt2 = std::f64::consts::SQRT_2;
-    let mut g_1d = Array2::<f64>::zeros((n_modes, n_modes));
-    for m in 0..m_nodes {
-        let u = m as f64 * h;
-        let w = if m == 0 || m + 1 == m_nodes {
-            0.5 * h
-        } else {
-            h
-        };
-        let jac = config.schedule.jacobian(u);
-        for k in 0..n_modes {
-            let pk = match config.sector {
-                HillSector::EvenNeumann => {
-                    if k == 0 {
-                        1.0
-                    } else {
-                        sqrt2 * ((k as f64) * pi * u).cos()
-                    }
-                }
-                HillSector::OddDirichlet => sqrt2 * (((k + 1) as f64) * pi * u).sin(),
-            };
-            for l in k..n_modes {
-                let pl = match config.sector {
-                    HillSector::EvenNeumann => {
-                        if l == 0 {
-                            1.0
-                        } else {
-                            sqrt2 * ((l as f64) * pi * u).cos()
-                        }
-                    }
-                    HillSector::OddDirichlet => sqrt2 * (((l + 1) as f64) * pi * u).sin(),
-                };
-                g_1d[(k, l)] += w * jac * pk * pl;
-            }
-        }
-    }
-    for k in 0..n_modes {
-        for l in (k + 1)..n_modes {
-            g_1d[(l, k)] = g_1d[(k, l)];
-        }
-    }
+    let (basis, jac_nodes) = config.lobatto();
+    let g_1d = basis.metric(&jac_nodes);
     let (g_evals, g_evecs) =
         symmetric_eigh(g_1d.view()).map_err(|e| SiError::runtime(e.to_string()))?;
     let mut g_inv_sqrt = Array2::<f64>::zeros((n_modes, n_modes));
@@ -1291,11 +1196,11 @@ pub fn chirped_anharmonic_action_jet_ad<P: Pes>(
             "chirped_anharmonic_action_jet_ad: dimension mismatch",
         ));
     }
-    let m_nodes = 2 * n_modes + 1;
-    let h = 1.0 / (2 * n_modes) as f64;
-    let pi = std::f64::consts::PI;
-    let sqrt2 = std::f64::consts::SQRT_2;
     let inv_sqrt_m: Vec<f64> = masses.iter().map(|&m| 1.0 / m.sqrt()).collect();
+    let (basis, jac_nodes) = config.lobatto();
+    let path = basis.path(c_modes, dof);
+    let psi = basis.path(psi_modes, dof);
+    let psi_slope = basis.velocity(psi_modes, dof);
 
     let mut j2_kin = 0.0;
     let mut j2_pot = 0.0;
@@ -1303,50 +1208,20 @@ pub fn chirped_anharmonic_action_jet_ad<P: Pes>(
     let mut j4_quartic = 0.0;
     let mut max_node_roundoff = 0.0_f64;
 
-    for m in 0..m_nodes {
-        let u = m as f64 * h;
-        let w = if m == 0 || m + 1 == m_nodes {
-            0.5 * h
-        } else {
-            h
-        };
-        let jac = config.schedule.jacobian(u);
-        let mut q_m = vec![0.0; dof];
-        let mut psi_cart = vec![0.0; dof];
-        let mut dpsi_mass = vec![0.0; dof];
-
-        for k in 0..n_modes {
-            let (pk, dpk) = match config.sector {
-                HillSector::EvenNeumann => {
-                    if k == 0 {
-                        (1.0, 0.0)
-                    } else {
-                        let kf = k as f64;
-                        (
-                            sqrt2 * (kf * pi * u).cos(),
-                            -sqrt2 * kf * pi * (kf * pi * u).sin(),
-                        )
-                    }
-                }
-                HillSector::OddDirichlet => {
-                    let kf = (k + 1) as f64;
-                    (
-                        sqrt2 * (kf * pi * u).sin(),
-                        sqrt2 * kf * pi * (kf * pi * u).cos(),
-                    )
-                }
-            };
-            for alpha in 0..dof {
-                q_m[alpha] += c_modes[k * dof + alpha] * pk;
-                psi_cart[alpha] += psi_modes[k * dof + alpha] * pk * inv_sqrt_m[alpha];
-                dpsi_mass[alpha] += psi_modes[k * dof + alpha] * dpk;
-            }
-        }
+    for (m, (&w, &jac)) in basis.weights.iter().zip(&jac_nodes).enumerate() {
+        let node = m * dof..(m + 1) * dof;
+        let q_m = &path[node.clone()];
+        let dpsi_mass = &psi_slope[node.clone()];
+        let psi_cart: Vec<f64> = psi[node]
+            .iter()
+            .zip(&inv_sqrt_m)
+            .map(|(p, s)| p * s)
+            .collect();
 
         let dpsi_norm_sq: f64 = dpsi_mass.iter().map(|v| v * v).sum();
         j2_kin += w * dpsi_norm_sq / jac;
 
-        let dir = pes.directional(&q_m, &psi_cart)?;
+        let dir = pes.directional(q_m, &psi_cart)?;
         max_node_roundoff = max_node_roundoff.max(dir.roundoff());
         let mut dot2 = 0.0;
         let mut dot3 = 0.0;
@@ -1408,10 +1283,9 @@ pub fn goswami_schedule_ad_sensitivities(
     let eval_with =
         |a: TaylorJet<2>, d1: TaylorJet<2>, d2: TaylorJet<2>| -> (TaylorJet<2>, TaylorJet<2>) {
             let pi = std::f64::consts::PI;
-            let s1 = TaylorJet::<2>::constant((pi * u).sin());
-            let c1 = TaylorJet::<2>::constant((pi * u).cos());
-            let s2 = TaylorJet::<2>::constant((2.0 * pi * u).sin());
-            let c2 = TaylorJet::<2>::constant((2.0 * pi * u).cos());
+            let (s1, c1) = sincospi_certified(u);
+            let (s2, c2) = sincospi_certified(2.0 * u);
+            let [s1, c1, s2, c2] = [s1, c1, s2, c2].map(TaylorJet::<2>::constant);
             let u_jet = TaylorJet::<2>::constant(u);
             let one = TaylorJet::<2>::constant(1.0);
             let inv_pi = TaylorJet::<2>::constant(1.0 / pi);
@@ -1511,70 +1385,13 @@ fn assemble_unweighted_chirped_system<P: Pes>(
             "assemble_unweighted_chirped_system: invalid dimensions",
         ));
     }
-    let m_nodes = 2 * n_modes + 1;
-    let h = 1.0 / (2 * n_modes) as f64;
-    let pi = std::f64::consts::PI;
-    let sqrt2 = std::f64::consts::SQRT_2;
-
-    let mut u_nodes = Vec::with_capacity(m_nodes);
-    let mut weights = Vec::with_capacity(m_nodes);
-    let mut jac_nodes = Vec::with_capacity(m_nodes);
-    for m in 0..m_nodes {
-        let u = m as f64 * h;
-        let w = if m == 0 || m + 1 == m_nodes {
-            0.5 * h
-        } else {
-            h
-        };
-        let jac = config.schedule.jacobian(u);
-        u_nodes.push(u);
-        weights.push(w);
-        jac_nodes.push(jac);
-    }
-
-    let mut phi = Array2::<f64>::zeros((n_modes, m_nodes));
-    let mut dphi = Array2::<f64>::zeros((n_modes, m_nodes));
-    for k in 0..n_modes {
-        for m in 0..m_nodes {
-            let u = u_nodes[m];
-            match config.sector {
-                HillSector::EvenNeumann => {
-                    if k == 0 {
-                        phi[(k, m)] = 1.0;
-                        dphi[(k, m)] = 0.0;
-                    } else {
-                        let kf = k as f64;
-                        phi[(k, m)] = sqrt2 * (kf * pi * u).cos();
-                        dphi[(k, m)] = -sqrt2 * kf * pi * (kf * pi * u).sin();
-                    }
-                }
-                HillSector::OddDirichlet => {
-                    let kf = (k + 1) as f64;
-                    phi[(k, m)] = sqrt2 * (kf * pi * u).sin();
-                    dphi[(k, m)] = sqrt2 * kf * pi * (kf * pi * u).cos();
-                }
-            }
-        }
-    }
-
     // 1D kinetic matrix K_{nk} = sum_m (w_m / J(u_m)) dphi_n(u_m) dphi_k(u_m)
     // and 1D Gram matrix G_{1D, nk} = sum_m w_m J(u_m) phi_n(u_m) phi_k(u_m)
-    let mut k_1d = Array2::<f64>::zeros((n_modes, n_modes));
-    let mut g_1d = Array2::<f64>::zeros((n_modes, n_modes));
-    for r in 0..n_modes {
-        for c in r..n_modes {
-            let mut ks = 0.0;
-            let mut gs = 0.0;
-            for m in 0..m_nodes {
-                ks += (weights[m] / jac_nodes[m]) * dphi[(r, m)] * dphi[(c, m)];
-                gs += weights[m] * jac_nodes[m] * phi[(r, m)] * phi[(c, m)];
-            }
-            k_1d[(r, c)] = ks;
-            k_1d[(c, r)] = ks;
-            g_1d[(r, c)] = gs;
-            g_1d[(c, r)] = gs;
-        }
-    }
+    let (basis, jac_nodes) = config.lobatto();
+    let k_1d = basis.stiffness(&jac_nodes);
+    let g_1d = basis.metric(&jac_nodes);
+    let path = basis.path(c_modes, d);
+    let velocity = basis.velocity(c_modes, d);
 
     let mut half_action = 0.0;
     let mut residual = vec![0.0; total_dim];
@@ -1589,20 +1406,9 @@ fn assemble_unweighted_chirped_system<P: Pes>(
         }
     }
 
-    for m in 0..m_nodes {
-        let mut x_m = vec![0.0; d];
-        let mut dx_m = vec![0.0; d];
-        for k in 0..n_modes {
-            let pk = phi[(k, m)];
-            let dpk = dphi[(k, m)];
-            for a in 0..d {
-                let cka = c_modes[k * d + a];
-                x_m[a] += cka * pk;
-                dx_m[a] += cka * dpk;
-            }
-        }
-        let wm = weights[m];
-        let jm = jac_nodes[m];
+    for (m, (&wm, &jm)) in basis.weights.iter().zip(&jac_nodes).enumerate() {
+        let x_m = &path[m * d..(m + 1) * d];
+        let dx_m = &velocity[m * d..(m + 1) * d];
         let w_over_j = wm / jm;
         let w_times_j = wm * jm;
 
@@ -1610,7 +1416,7 @@ fn assemble_unweighted_chirped_system<P: Pes>(
         for a in 0..d {
             kin_m += 0.5 * masses[a] * dx_m[a] * dx_m[a] / jm;
         }
-        let ev = pes.evaluate(&x_m, 1, d, 2);
+        let ev = pes.evaluate(x_m, 1, d, 2);
         let v_m = ev.energy[0];
         let g_m = ev.gradient.ok_or_else(|| {
             SiError::value("missing gradient in assemble_unweighted_chirped_system")
@@ -1622,8 +1428,8 @@ fn assemble_unweighted_chirped_system<P: Pes>(
         half_action += wm * (kin_m + jm * v_m);
 
         for n in 0..n_modes {
-            let pn = phi[(n, m)];
-            let dpn = dphi[(n, m)];
+            let pn = basis.values[(n, m)];
+            let dpn = basis.slopes[(n, m)];
             for a in 0..d {
                 residual[n * d + a] +=
                     w_over_j * masses[a] * dx_m[a] * dpn + w_times_j * g_m[a] * pn;
@@ -1631,9 +1437,9 @@ fn assemble_unweighted_chirped_system<P: Pes>(
         }
 
         for r in 0..n_modes {
-            let pr = phi[(r, m)];
+            let pr = basis.values[(r, m)];
             for c in r..n_modes {
-                let w_rc = w_times_j * pr * phi[(c, m)];
+                let w_rc = w_times_j * pr * basis.values[(c, m)];
                 for a in 0..d {
                     for b in 0..d {
                         let v_ab = w_rc * hess_m[a * d + b];
@@ -1846,43 +1652,14 @@ pub fn chirped_instanton_implicit_mass_sensitivities<P: Pes>(
 
     // 5. Gradient of log|det H_S| with respect to c via 3rd-order AD directional contractions:
     //    (grad_c L)_{n, b} = sum_m w_m J(u_m) phi_n(u_m) sum_r (1 / evals[r]) D^3 V(x(u_m))[psi^{(r)}(u_m), psi^{(r)}(u_m)]_b
-    let m_nodes = 2 * n_modes + 1;
-    let h = 1.0 / (2 * n_modes) as f64;
-    let pi = std::f64::consts::PI;
-    let sqrt2 = std::f64::consts::SQRT_2;
+    let (basis, jac_nodes) = config.lobatto();
+    let path = basis.path(c_star, d);
 
     let mut grad_c_log_det = vec![0.0; total_dim];
-    for m in 0..m_nodes {
-        let u = m as f64 * h;
-        let wm = if m == 0 || m + 1 == m_nodes {
-            0.5 * h
-        } else {
-            h
-        };
-        let jm = config.schedule.jacobian(u);
+    for (m, (&wm, &jm)) in basis.weights.iter().zip(&jac_nodes).enumerate() {
         let w_times_j = wm * jm;
-
-        let mut phi_m = vec![0.0; n_modes];
-        for k in 0..n_modes {
-            phi_m[k] = match config.sector {
-                HillSector::EvenNeumann => {
-                    if k == 0 {
-                        1.0
-                    } else {
-                        sqrt2 * ((k as f64) * pi * u).cos()
-                    }
-                }
-                HillSector::OddDirichlet => sqrt2 * (((k + 1) as f64) * pi * u).sin(),
-            };
-        }
-
-        let mut x_m = vec![0.0; d];
-        for k in 0..n_modes {
-            let pk = phi_m[k];
-            for a in 0..d {
-                x_m[a] += c_star[k * d + a] * pk;
-            }
-        }
+        let phi_m = basis.values.column(m);
+        let x_m = &path[m * d..(m + 1) * d];
 
         let mut node_d3_sum = vec![0.0; d];
         for r in 0..total_dim {
@@ -1893,7 +1670,7 @@ pub fn chirped_instanton_implicit_mass_sensitivities<P: Pes>(
                     psi_r_m[a] += evecs[(k * d + a, r)] * pk;
                 }
             }
-            let d3 = pes.directional(&x_m, &psi_r_m)?;
+            let d3 = pes.directional(x_m, &psi_r_m)?;
             let inv_lam = 1.0 / evals[r];
             for a in 0..d {
                 node_d3_sum[a] += inv_lam * d3.cubic[a];
@@ -1952,7 +1729,7 @@ pub fn chirped_instanton_implicit_mass_sensitivities<P: Pes>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chirped_hill::{chirped_cosine_hill, ChirpSchedule};
+    use crate::chirped_hill::{chirped_cosine_hill, ChirpSchedule, HillSector};
 
     /// Multidimensional coupled quartic bounce + harmonic bath implementing
     /// [`DifferentiableTaylorField`] for arbitrary $D \ge 1$.

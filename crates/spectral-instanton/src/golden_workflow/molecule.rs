@@ -27,9 +27,9 @@ use crate::golden::DiabaticPair;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::{
     height_of_minimum, lobatto_golden_rule_rate, log_rigid_factor, mass_weighted, minimum_offset,
-    na_tst_and_wc_rate, per_root_mass, reactant_partition, row_major, CrossingPoint,
+    na_tst_and_wc_rate, per_root_mass, reactant_partition, rigid_share, row_major, CrossingPoint,
     LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate, ReactantCheck,
-    ReactantWell, RigidSplit,
+    ReactantWell, RigidSplit, RIGID_FORCE,
 };
 use crate::pes::{Pes, PesDeriv};
 use crate::rearrangements::{
@@ -531,9 +531,15 @@ impl Molecule {
                     )));
                 }
                 minimum.energy_hartree -= depth;
+                let in_files = (reactant.energy_hartree - minimum.energy_hartree) / KCAL_MOL;
                 if let Some(height) = crossing_height_kcal_mol {
                     let energy = minimum.energy_hartree + height * KCAL_MOL;
                     (reactant.energy_hartree, product.energy_hartree) = (energy, energy);
+                } else if in_files <= 0.0 {
+                    return Err(SiError::value(format!(
+                        "the crossing point is {in_files:.2} kcal/mol above the minimum of the \
+                         reactant in the files of the surfaces, and it has to be above it"
+                    )));
                 }
                 Self::new(
                     masses_amu,
@@ -941,6 +947,7 @@ impl Molecule {
                     .to_string(),
             );
         }
+        warnings.extend(self.rigid_warning());
         let path = checks().map(|check| check.image).fold(0.0, f64::max);
         let images = [
             ("crossing point", self.undecided_image),
@@ -955,6 +962,62 @@ impl Molecule {
             }
         }
         joined(warnings)
+    }
+
+    /// The rate takes the rigid motions out of the gradients. Without a word a net force would
+    /// then hide that the gradients are wrong or those of a molecule that something holds.
+    fn rigid_warning(&self) -> Option<String> {
+        let points = [
+            ("the reactant at its minimum", &self.minimum, &self.reactant),
+            (
+                "the reactant at the crossing point",
+                &self.crossing,
+                &self.crossed[0],
+            ),
+            (
+                "the product at the crossing point",
+                &self.crossing,
+                &self.crossed[1],
+            ),
+        ];
+        let masses = coordinate_masses(&self.masses_amu);
+        let surfaces = points.map(|(_, x, state)| (&x[..], &state.gradient[..]));
+        if rigid_share(&surfaces, &masses).ok()? <= RIGID_FORCE {
+            return None;
+        }
+        let pulls = points.map(|(what, x, state)| {
+            let [force, torque] = self.net_pull(x, &state.gradient);
+            (what, force, torque)
+        });
+        let (what, force, torque) = pulls
+            .into_iter()
+            .max_by(|a, b| a.1.max(a.2).total_cmp(&b.1.max(b.2)))?;
+        Some(format!(
+            "the gradient of {what} has a net force of {force:.1e} hartree/bohr and a net torque of \
+             {torque:.1e} hartree, and a free molecule has none: the rate leaves them out, and it is \
+             wrong if the rest of the gradient is"
+        ))
+    }
+
+    /// Sizes of the net force and of the net torque around the centre of mass.
+    fn net_pull(&self, x: &[f64], gradient: &[f64]) -> [f64; 2] {
+        let total = exact_sum_f64(&self.masses_amu);
+        let along = |values: &[f64], axis: usize| -> Vec<f64> {
+            values.iter().skip(axis).step_by(3).copied().collect()
+        };
+        let arms = [0, 1, 2].map(|axis| {
+            let places = along(x, axis);
+            let centre = exact_dot_f64(&places, &self.masses_amu) / total;
+            places
+                .iter()
+                .map(|place| place - centre)
+                .collect::<Vec<_>>()
+        });
+        let pulls = [0, 1, 2].map(|axis| along(gradient, axis));
+        let force = [0, 1, 2].map(|axis| exact_sum_f64(&pulls[axis]));
+        let torque = [(1, 2), (2, 0), (0, 1)]
+            .map(|(a, b)| exact_dot_f64(&arms[a], &pulls[b]) - exact_dot_f64(&arms[b], &pulls[a]));
+        [blue_norm2(&force), blue_norm2(&torque)]
     }
 
     /// `log_rate` is the logarithm of the rate for one crossing point.

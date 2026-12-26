@@ -38,7 +38,7 @@ const CROSSING_OFFSET: f64 = 0.05;
 /// The integration grid of an electronic-structure method leaves a net torque. At four
 /// crossing points with 13 and 22 atoms and B3LYP the rigid part is 0.00007 to 0.0013 of
 /// the largest component.
-const RIGID_FORCE: f64 = 0.01;
+pub(crate) const RIGID_FORCE: f64 = 0.01;
 
 /// Rigid and internal directions of one geometry in mass-weighted coordinates.
 pub(crate) struct RigidSplit {
@@ -257,13 +257,13 @@ pub(crate) fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
 }
 
 /// Largest component of the rigid part of the gradients of a free molecule over the
-/// largest component of the gradients, or the refusal of one above [`RIGID_FORCE`].
+/// largest component of the gradients.
 ///
-/// `surfaces` has the points and the gradients of both surfaces, one row per point. With
+/// `surfaces` has the points and the gradients of each surface, one row per point. With
 /// the orthonormal rigid motions `U` of a point in mass-weighted coordinates, the rigid
 /// part of its gradient is `M^1/2 U U^T M^-1/2 g`. It is what the net force and the net
 /// torque leave.
-pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Result<f64, SiError> {
+pub(crate) fn rigid_share(surfaces: &[(&[f64], &[f64])], masses: &[f64]) -> Result<f64, SiError> {
     let d = masses.len();
     let (mut rigid, mut largest) = (0.0_f64, 0.0_f64);
     for (points, gradients) in surfaces {
@@ -281,7 +281,12 @@ pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Re
             }
         }
     }
-    let fraction = if rigid > 0.0 { rigid / largest } else { 0.0 };
+    Ok(if rigid > 0.0 { rigid / largest } else { 0.0 })
+}
+
+/// [`rigid_share`] of both surfaces, or the refusal of one above [`RIGID_FORCE`].
+pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Result<f64, SiError> {
+    let fraction = rigid_share(&surfaces, masses)?;
     if fraction <= RIGID_FORCE {
         return Ok(fraction);
     }

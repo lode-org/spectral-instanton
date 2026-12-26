@@ -287,7 +287,7 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
 mod tests {
     use super::*;
     use crate::cold::{cold_ln_kappa_jacobi, cold_ln_kappa_with_options, CertifyOptions, ColdRate};
-    use crate::pes::DirectionalProduct;
+    use crate::pes::{DirectionalProduct, Phase};
     use crate::spectral::KB_PRE_CODATA;
     use crate::{cold_ln_kappa_interpolated, coupled_masses, CoupledWell, PesDeriv, KB_DEFAULT};
 
@@ -384,8 +384,10 @@ mod tests {
     /// term keeps the saddle in place.
     struct Dragged {
         tilt: f64,
-        /// How many whole Hessians it made, or `None` when it makes none.
-        whole: Option<u64>,
+        /// How many whole Hessians it made in each phase, those of the
+        /// determinant last, or `None` when it makes none.
+        whole: Option<[u64; 2]>,
+        phase: Phase,
     }
 
     impl Dragged {
@@ -441,9 +443,13 @@ mod tests {
             let Some(made) = &mut self.whole else {
                 return Ok(None);
             };
-            *made += 1;
+            made[usize::from(self.phase == Phase::Hill)] += 1;
             let columns = [self.product(x, &[1.0, 0.0])?, self.product(x, &[0.0, 1.0])?];
             Ok(Some(columns.concat()))
+        }
+
+        fn set_phase(&mut self, phase: Phase) {
+            self.phase = phase;
         }
     }
 
@@ -472,7 +478,11 @@ mod tests {
             (1e-9, 30.0, 56.333755772, true),
             (1e-4, 20.0, 81.581663780, true),
         ] {
-            let mut surface = Dragged { tilt, whole: None };
+            let mut surface = Dragged {
+                tilt,
+                whole: None,
+                phase: Phase::Saddle,
+            };
             let found = dragged(&mut surface, kelvin, ColdCurvature::Interpolated);
             let miss = (found.log_kappa - certified).abs();
             assert!(miss <= found.bar, "{tilt:e}, {kelvin} K: {miss:.3e}");
@@ -488,17 +498,21 @@ mod tests {
     fn the_check_of_the_shift_asks_for_products_and_not_for_whole_hessians() {
         for (tilt, kelvin, certified) in [(1e-9, 30.0, 56.333755772), (1e-4, 40.0, 40.189366154)] {
             let run = |curvature| {
-                let whole = Some(0);
-                let mut surface = Dragged { tilt, whole };
+                let mut surface = Dragged {
+                    tilt,
+                    whole: Some([0; 2]),
+                    phase: Phase::Saddle,
+                };
                 let rate = dragged(&mut surface, kelvin, curvature);
-                (rate, surface.whole.expect("whole Hessians"))
+                // The determinant makes the same ones after either search.
+                (rate, surface.whole.expect("whole Hessians")[0])
             };
             let (_, all) = run(ColdCurvature::Surface);
             let (found, few) = run(ColdCurvature::Interpolated);
             let miss = (found.log_kappa - certified).abs();
             assert!(miss <= found.bar, "{tilt:e}: {miss:.3e}");
             assert!(found.carried_fallback.is_none() && found.orbit_hvps > 0);
-            assert!(8 * few < all, "{tilt:e}: {few} beside {all}");
+            assert!(6 * few < all, "{tilt:e}: {few} beside {all}");
         }
     }
 

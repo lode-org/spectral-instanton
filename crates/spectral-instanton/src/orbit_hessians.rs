@@ -238,15 +238,21 @@ fn follow_the_gradient(curvature: &mut NodalCurvature) -> Result<(), SiError> {
 /// Whether a refused rate can be tried again with safer options.
 pub(crate) fn can_retry(options: &ColdOptions<'_>) -> bool {
     options.curvature == ColdCurvature::Interpolated
-        || (!options.certify.strict && options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR)
+        || (!options.certify.strict && has_loose_target(options))
+}
+
+/// An infinite target is an invalid option, and its refusal has to stand.
+fn has_loose_target(options: &ColdOptions<'_>) -> bool {
+    options.ln_kappa_target.is_finite() && options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR
 }
 
 /// Runs a rate, and again when it is refused: with the default target in place
 /// of a larger one, and then on [`ColdCurvature::Surface`] in place of
 /// [`ColdCurvature::Interpolated`].
 ///
-/// A refusal is then always the one of the surface route with the default
-/// target. Strict certification does not accept the interpolated curvature, and
+/// A refusal is then the one of the surface route with the default target, or of
+/// [`ColdCurvature::Carried`] with that target, whose refusals at the final
+/// orbit stand. Strict certification does not accept the interpolated curvature, and
 /// that refusal stands. `run` leaves [`ColdCurvature::Surface`] in the options
 /// when it took that route already. The second value is the first refusal and
 /// what all abandoned runs cost.
@@ -265,9 +271,9 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
         if options.certify.strict {
             return Err(error);
         }
-        if options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR {
+        if has_loose_target(options) {
             options.ln_kappa_target = LN_KAPPA_CERTIFICATION_BAR;
-        } else if options.curvature != ColdCurvature::Surface {
+        } else if options.curvature == ColdCurvature::Interpolated {
             options.curvature = ColdCurvature::Surface;
         } else {
             return Err(error);
@@ -532,6 +538,49 @@ mod tests {
         let abandoned = abandoned.expect("two abandoned runs");
         assert_eq!(abandoned.forces, 2);
         assert!(abandoned.reason.contains("Morse index 2"));
+    }
+
+    #[test]
+    fn a_refused_loose_run_on_carried_hessians_does_not_move_to_the_surface() {
+        let mut well = CoupledWell::new(1.0);
+        let mut runs = Vec::new();
+        let mut options = ColdOptions {
+            ln_kappa_target: 1e-2,
+            ..on(ColdCurvature::Carried)
+        };
+        let refused = or_on_the_surface(&mut well, &mut options, |_, options| {
+            runs.push((options.curvature, options.ln_kappa_target));
+            Err::<(), _>(SiError::index(1, 3))
+        });
+        assert!(refused.is_err());
+        assert_eq!(
+            runs,
+            [
+                (ColdCurvature::Carried, 1e-2),
+                (ColdCurvature::Carried, 1e-4)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_infinite_target_is_refused_on_every_curvature() {
+        for curvature in [
+            ColdCurvature::Surface,
+            ColdCurvature::Carried,
+            ColdCurvature::Interpolated,
+        ] {
+            proton(150.0, |system, beta| {
+                let options = ColdOptions {
+                    ln_kappa_target: f64::INFINITY,
+                    ..on(curvature)
+                };
+                let mut well = CoupledWell::new(1.0);
+                assert!(matches!(
+                    cold_ln_kappa_with_options(&mut well, system, beta, options),
+                    Err(SiError::Value(_))
+                ));
+            });
+        }
     }
 
     /// Next to the crossover a loose search often ends on the saddle.

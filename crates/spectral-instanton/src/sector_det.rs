@@ -5766,19 +5766,33 @@ impl DiagonalGaps {
     /// The error of the determinant's logarithm is `|E_k| + F` and that of the
     /// ratio half of it, so the larger of the two is a bar.
     ///
-    /// A certified gap brings its own `q`. Two gaps in a row inside `2F` show
-    /// nothing but `ρ`, and further levels only sample it again: `q` is then
-    /// the largest of the last [`CERTIFYING_RATIOS`] contractions that started
-    /// above `2F`. A table that got there in fewer steps is charged no less
-    /// than `((k − 1)/k)²`, the contraction of the second-order rule without
-    /// any extrapolation, and is not decided before it has shown as many steps
-    /// as any other certificate needs.
-    fn beside_rounding(&mut self, step: DiagonalStep, gap: f64, roundoff: f64) -> FloorStep {
+    /// A certified gap brings its own `q`, and is charged at least what
+    /// [`DiagonalGaps::trend_of_earlier`] predicts. Where that is more than
+    /// `tol`, the table goes on while it has levels to spare. The last level is
+    /// charged just below `tol` then, which leaves the sum of the bars room for
+    /// its rounding. Two gaps in a row inside `2F` show nothing but `ρ`, and
+    /// further levels only sample it again: `q` is then the largest of the last
+    /// [`CERTIFYING_RATIOS`] contractions that started above `2F`. A table that
+    /// got there in fewer steps is charged no less than `((k − 1)/k)²`, the
+    /// contraction of the second-order rule without any extrapolation, and is
+    /// not decided before it has shown as many steps as any other certificate
+    /// needs.
+    fn beside_rounding(
+        &mut self,
+        step: DiagonalStep,
+        gap: f64,
+        roundoff: f64,
+        tol: f64,
+    ) -> FloorStep {
         let noise = 2.0 * roundoff;
         let left = |q: f64| (gap + noise) * q / (1.0 - q);
         if let DiagonalStep::Certify { bar, .. } = step {
             let tail = certified_contraction_ratio(&self.previous, gap).map_or(f64::INFINITY, left);
-            let truncation = bar.max(tail);
+            let trend = self.trend_of_earlier();
+            if trend > tol && self.spare_levels > 0 {
+                return FloorStep::Above;
+            }
+            let truncation = bar.max(tail).max(trend.min(0.9999 * tol));
             return FloorStep::Certify {
                 bar: truncation.max(roundoff),
                 truncation,
@@ -5826,6 +5840,21 @@ impl DiagonalGaps {
             self.last = gap;
         }
         self.confirming = false;
+    }
+
+    /// What the gaps before the newest one predict for the error that the
+    /// newest extrapolant has left.
+    ///
+    /// The truncation passes through zero where it changes sign. A gap that is
+    /// small there falls faster than any before it, passes for a fast
+    /// contraction, and says less than the error. So the two gaps before it
+    /// are carried on to it as well, at the slower one of their contractions.
+    fn trend_of_earlier(&self) -> f64 {
+        let [.., c, b, a] = self.previous[..] else {
+            return 0.0;
+        };
+        let q = (a / b).max(b / c);
+        (a * q.powi(2)).max(b * q.powi(3))
     }
 
     /// The gap before `gap`, when it was small by chance and not because the
@@ -7179,7 +7208,9 @@ where
                     DiagonalStep::Certify { .. }
                     | DiagonalStep::Unbounded { .. }
                     | DiagonalStep::Stall => {
-                        match roundoff.map(|roundoff| gaps.beside_rounding(step, gap, roundoff)) {
+                        match roundoff
+                            .map(|roundoff| gaps.beside_rounding(step, gap, roundoff, tol))
+                        {
                             Some(FloorStep::Refine) => continue,
                             Some(FloorStep::Certify { bar, truncation }) => Some((bar, truncation)),
                             Some(FloorStep::Above) | None => {
@@ -8133,7 +8164,7 @@ mod tests {
             if matches!(step, DiagonalStep::Continue) {
                 continue;
             }
-            match watch.beside_rounding(step, gap, roundoff) {
+            match watch.beside_rounding(step, gap, roundoff, tol) {
                 FloorStep::Refine => {}
                 FloorStep::Certify { bar, truncation } => {
                     assert_eq!(bar, truncation.max(roundoff));
@@ -8156,7 +8187,7 @@ mod tests {
             if matches!(step, DiagonalStep::Continue) {
                 return None;
             }
-            match watch.beside_rounding(step, gap, 5e-8) {
+            match watch.beside_rounding(step, gap, 5e-8, 5e-8) {
                 FloorStep::Refine => None,
                 FloorStep::Certify { bar, .. } => Some(bar),
                 FloorStep::Above => {
@@ -8210,7 +8241,7 @@ mod tests {
             if matches!(step, DiagonalStep::Continue) {
                 continue;
             }
-            match watch.beside_rounding(step, gap, roundoff) {
+            match watch.beside_rounding(step, gap, roundoff, tol) {
                 FloorStep::Refine => {}
                 FloorStep::Certify { bar, .. } => return Some((i + 2, bar)),
                 FloorStep::Above => {
@@ -8296,13 +8327,13 @@ mod tests {
 
     /// `ln|λ + c h² + d h⁴|` is what a mode of eigenvalue `λ` adds to the
     /// table. For small `λ` the grid changes its sign at some level and the
-    /// coarse levels do not converge. The bar of a rise covers the error in
-    /// every such table, and no table is certified outside the tolerance.
+    /// coarse levels do not converge. The error is small by chance at some
+    /// levels, and the bar covers it in every table that is certified.
     #[test]
-    fn the_bar_of_a_rise_covers_the_error_next_to_an_instability() {
+    fn the_bar_covers_the_error_next_to_an_instability() {
         let tol = 5e-5;
         let (mut certified, mut refused, mut dips) = (0, 0, 0);
-        for seed in 0..40_000 {
+        for seed in 0..200_000 {
             let part = |k: f64| (k * (f64::from(seed) + 1.0)).fract();
             let sign = if seed % 2 == 0 { 1.0 } else { -1.0 };
             let lambda = sign * 10.0_f64.powf(1.0 - 4.0 * part(0.754_877_666));
@@ -8325,7 +8356,7 @@ mod tests {
                 let roundoff = extrapolation_roundoff_floor(&h2, 1.0, table[0]);
                 match watch.observe(gap, tol, level) {
                     DiagonalStep::Continue => {}
-                    step => match watch.beside_rounding(step, gap, roundoff) {
+                    step => match watch.beside_rounding(step, gap, roundoff, tol) {
                         FloorStep::Refine => {}
                         FloorStep::Certify { bar, .. } => break Some(bar),
                         FloorStep::Above => {
@@ -8345,12 +8376,11 @@ mod tests {
                 continue;
             };
             let error = 0.5 * (table[0] - value(0.0)).abs();
-            let limit = if rose { bar } else { tol };
-            assert!(error <= limit, "{lambda} {c} {d}: {error:e} {limit:e}");
+            assert!(error <= bar, "{lambda} {c} {d}: {error:e} {bar:e}");
             certified += 1;
             dips += u32::from(rose);
         }
-        assert!(certified > 10_000 && refused > 5_000 && dips > 100);
+        assert!(certified > 100_000 && refused > 25_000 && dips > 500);
     }
 
     #[test]

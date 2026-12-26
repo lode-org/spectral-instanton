@@ -6,14 +6,13 @@ use std::time::Instant;
 use rgsafemath_core::{exp_certified, ln_certified};
 use serde::Serialize;
 
-use super::{
-    better, instanton_options, long_panels, ChannelRecord, Lines, ThermalPaths, ELEMENTS,
-    FINE_ENOUGH, KCAL_MOL,
-};
+use super::{on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths, KCAL_MOL};
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::laplace_inversion::{inverse_laplace_at, AtEnergy, ThermalLog};
-use crate::nonadiabatic_lobatto::{LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck};
+use crate::nonadiabatic_lobatto::{
+    ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck,
+};
 use crate::spin_boson::{log_vibrational_partition, SpinBoson, APPROXIMATE_RETURN};
 use crate::units::KB_HARTREE;
 use crate::workflow::{optional, refusal_kind, Refusal};
@@ -264,14 +263,9 @@ impl FixedEnergy for Lines {
     }
 }
 
-/// Error over that of the coarser mesh from which on a finer mesh does not help.
-const HELPFUL: f64 = 0.7;
-
 /// `N(E)` at an energy on the scale of the surfaces, from paths on a mesh that is the same at
-/// all temperatures, since a mesh that changes would leave a step in `ln(k Z)`. The first mesh
-/// with an error below [`FINE_ENOUGH`] counts, or else the one with the smallest error. A mesh
-/// that hardly makes the error smaller is the last one, because the error is then that of the
-/// interpolation in the temperature.
+/// all temperatures, since a mesh that changes would leave a step in `ln(k Z)`. The next mesh
+/// is finer where the last path needs it.
 pub(super) fn flux(
     model: &(impl ThermalPaths + ?Sized),
     surface_energy: f64,
@@ -279,22 +273,24 @@ pub(super) fn flux(
     coupling: f64,
     cost: &mut Cost,
 ) -> Result<Flux, SiError> {
-    let mut beta = start;
-    let mut tau = model.start_tau(beta);
-    let mut best: Option<Result<Flux, SiError>> = None;
-    for elements in ELEMENTS {
-        let options = LobattoGoldenOptions {
-            reactant_check: ReactantCheck::NoReactant,
-            ..instanton_options(model.options(beta), elements, long_panels(tau, beta))
-        };
+    let coarsest = ElementLengths::of(&model.options(start));
+    let mut start = start;
+    let solve = |elements: &ElementLengths| {
+        let mut finer = elements.finer(None);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
-            let found = model.path(beta, coupling, &options)?;
+            let options = LobattoGoldenOptions {
+                reactant_check: ReactantCheck::NoReactant,
+                ..model.options(beta)
+            };
+            let found;
+            (found, finer) = path_on(model, beta, coupling, elements, options);
+            let found = found?;
             cost.paths += 1;
             cost.gradients += found.calls.gradients;
             cost.hessians += found.calls.hessians;
             Ok(found)
         };
-        let found = inverse_laplace_at(surface_energy, beta, &mut |beta| {
+        let found = inverse_laplace_at(surface_energy, start, &mut |beta| {
             let found = path(beta)?;
             Ok(ThermalLog {
                 log: model.log_internal_flux(&found, beta),
@@ -308,25 +304,11 @@ pub(super) fn flux(
             })
         });
         if let Ok(flux) = &found {
-            let error = flux.at.error;
-            if error <= FINE_ENOUGH {
-                return found;
-            }
-            let before = best.as_ref().and_then(|best| best.as_ref().ok());
-            if before.is_some_and(|before| error > HELPFUL * before.at.error) {
-                return if better(&best, &found, |flux| flux.at.error) {
-                    found
-                } else {
-                    best.unwrap_or(found)
-                };
-            }
-            (beta, tau) = (flux.at.beta, flux.path.orbit.tau());
+            start = flux.at.beta;
         }
-        if better(&best, &found, |flux| flux.at.error) {
-            best = Some(found);
-        }
-    }
-    best.unwrap_or_else(|| Err(SiError::value("the instanton path has no elements")))
+        (found, finer)
+    };
+    on_a_fine_mesh(coarsest, solve, |flux| flux.at.error)
 }
 
 /// `ln k` in inverse seconds from `ln N` and the density of states: `k = N / (2 pi hbar rho)`.
@@ -467,6 +449,7 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::golden_workflow::FINE_ENOUGH;
 
     #[test]
     fn a_bath_has_no_rate_below_the_lowest_level_of_the_product() {

@@ -1,0 +1,1 @@
+The `golden-rule` command gives a rate for a cold bath with a driving force far above the reorganization energy, such as 100 kcal/mol at 30 K for the example bath. It splits the elements of the path that do not resolve it, in place of taking four and then eight elements of one length. `LobattoGoldenOptions` has the two new fields `element_shares` and `keep_coarse`.

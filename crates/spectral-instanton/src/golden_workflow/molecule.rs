@@ -1230,15 +1230,13 @@ impl<'a> Channel<'a> {
 }
 
 impl ThermalPaths for Channel<'_> {
-    fn start_tau(&self, beta: f64) -> f64 {
-        beta * self.reactant_share()
-    }
-
     fn options(&self, beta: f64) -> LobattoGoldenOptions {
         let exact = quadratic_options();
         if self.molecule.engines.is_none() {
             return exact;
         }
+        // A finer mesh only gets shorter elements, and the error of the gradient at a node is
+        // proportional to the length of its element, so this holds on every mesh.
         let nodes = (exact.elements_reactant + exact.elements_product) as f64;
         LobattoGoldenOptions {
             free_cartesian: true,

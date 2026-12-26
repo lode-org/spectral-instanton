@@ -413,10 +413,6 @@ impl<'a> Crossing<'a> {
 }
 
 impl ThermalPaths for Crossing<'_> {
-    fn start_tau(&self, beta: f64) -> f64 {
-        self.share * beta
-    }
-
     fn options(&self, _beta: f64) -> LobattoGoldenOptions {
         LobattoGoldenOptions {
             reactant_check: ReactantCheck::NoReactant,

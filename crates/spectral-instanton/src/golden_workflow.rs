@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S, BOHR_PER_ANGSTROM};
 use crate::error::SiError;
-use crate::nonadiabatic_lobatto::{lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenRate};
+use crate::nonadiabatic_lobatto::{
+    lobatto_golden_rule_rate, ElementLengths, LobattoGoldenOptions, LobattoGoldenRate,
+};
 use crate::spin_boson::{SpinBoson, APPROXIMATE_RETURN};
 use crate::units::KB_HARTREE;
 use crate::workflow::{
@@ -149,10 +151,7 @@ impl Model {
 
 /// Two surfaces with a thermal instanton between them.
 trait ThermalPaths {
-    /// Time that the reactant has in the start of the path.
-    fn start_tau(&self, beta: f64) -> f64;
-
-    /// Options of the coarsest path.
+    /// Options of the path. The numbers of elements are those of the coarsest one.
     fn options(&self, _beta: f64) -> LobattoGoldenOptions {
         LobattoGoldenOptions::default()
     }
@@ -171,10 +170,6 @@ trait ThermalPaths {
 }
 
 impl ThermalPaths for SpinBoson {
-    fn start_tau(&self, beta: f64) -> f64 {
-        self.crossing_seed(beta).tau
-    }
-
     fn path(
         &self,
         beta: f64,
@@ -187,10 +182,6 @@ impl ThermalPaths for SpinBoson {
 }
 
 impl ThermalPaths for Lines {
-    fn start_tau(&self, beta: f64) -> f64 {
-        self.lines.crossing_seed(beta).tau
-    }
-
     fn options(&self, _beta: f64) -> LobattoGoldenOptions {
         LobattoGoldenOptions {
             hop_held: true,
@@ -443,69 +434,92 @@ pub struct GoldenRecord {
 /// Error of `ln k` that needs no finer path. The instanton itself is not better than one
 /// per cent.
 const FINE_ENOUGH: f64 = 5e-3;
-/// Elements of a long panel, from the first path to the finest.
-const ELEMENTS: [usize; 3] = [2, 4, 8];
-/// Part of the thermal time from which a panel is long. Both are for a small driving force.
-const LONG_PANEL: f64 = 0.25;
+/// Error over that of the coarser mesh from which on a finer mesh does not help.
+const HELPFUL: f64 = 0.7;
+/// Largest number of elements of a path.
+const MOST_ELEMENTS: usize = 16;
 
-/// Which of the two panels are long.
-fn long_panels(tau: f64, beta: f64) -> [bool; 2] {
-    [tau, beta - tau].map(|time| time >= LONG_PANEL * beta)
+/// The path on `elements`, and the elements that would resolve it better. A path that is
+/// too coarse for an estimate of its error is a refusal, but tells where to refine.
+fn path_on(
+    model: &(impl ThermalPaths + ?Sized),
+    beta: f64,
+    coupling: f64,
+    elements: &ElementLengths,
+    options: LobattoGoldenOptions,
+) -> (Result<LobattoGoldenRate, SiError>, ElementLengths) {
+    let options = LobattoGoldenOptions {
+        element_shares: Some(elements.shares()),
+        keep_coarse: true,
+        ..options
+    };
+    let found = model.path(beta, coupling, &options);
+    let finer = elements.finer(found.as_ref().ok().map(|rate| &rate.orbit));
+    let found = found.and_then(|rate| {
+        if rate.error.path.is_finite() {
+            Ok(rate)
+        } else {
+            Err(SiError::runtime(
+                "the path is too coarse for an estimate of its error",
+            ))
+        }
+    });
+    (found, finer)
 }
 
-/// Options for a path with `elements` on each long panel.
-fn instanton_options(
-    coarse: LobattoGoldenOptions,
-    elements: usize,
-    long: [bool; 2],
-) -> LobattoGoldenOptions {
-    let on = |long: bool, few: usize| if long { elements } else { few };
-    LobattoGoldenOptions {
-        elements_reactant: on(long[0], coarse.elements_reactant),
-        elements_product: on(long[1], coarse.elements_product),
-        ..coarse
-    }
-}
-
-/// Whether `found` replaces `best`: a result with a smaller error, or the latest refusal
-/// where there is no result.
-fn better<T>(
-    best: &Option<Result<T, SiError>>,
-    found: &Result<T, SiError>,
+/// Result on the first mesh with an error below [`FINE_ENOUGH`], or else the one with the
+/// smallest error. The first mesh is `coarsest`, and each other one is that which `solve`
+/// returns for the mesh before it. The refinement ends at [`MOST_ELEMENTS`], or when it no
+/// longer helps because the error is one of rounding. Without any result the refusal is that
+/// of the finest mesh, and says how many elements that has.
+fn on_a_fine_mesh<T>(
+    coarsest: ElementLengths,
+    mut solve: impl FnMut(&ElementLengths) -> (Result<T, SiError>, ElementLengths),
     error: impl Fn(&T) -> f64,
-) -> bool {
-    match (best, found) {
-        (Some(Ok(best)), Ok(found)) => error(found) < error(best),
-        (Some(Ok(_)), Err(_)) => false,
-        _ => true,
+) -> Result<T, SiError> {
+    let mut elements = coarsest;
+    let (mut best, mut finer) = solve(&elements);
+    loop {
+        let before = best.as_ref().map_or(f64::INFINITY, &error);
+        if before <= FINE_ENOUGH {
+            return best;
+        }
+        if finer.count() > MOST_ELEMENTS {
+            return best.map_err(|error| match refusal_kind(&error) {
+                "numerical-refusal" => SiError::runtime(format!(
+                    "no rate on {} elements, and the command uses at most {MOST_ELEMENTS}: {error}",
+                    elements.count()
+                )),
+                _ => error,
+            });
+        }
+        elements = finer;
+        let found;
+        (found, finer) = solve(&elements);
+        let after = found.as_ref().map_or(f64::INFINITY, &error);
+        if best.is_err() || after < before {
+            best = found;
+        }
+        if before.is_finite() && after > HELPFUL * before {
+            return best;
+        }
     }
 }
 
-/// Rate of the coarsest path with an error below [`FINE_ENOUGH`], or else the one with the
-/// smallest error. The stiff modes decay within a small part of a long panel at low
-/// temperature, and a coarse path does not resolve this.
+/// The thermal instanton on elements that are fine enough for it. The stiff modes decay
+/// within a small part of a long panel at low temperature, and a coarse path does not
+/// resolve this.
 fn instanton(
     model: &impl ThermalPaths,
     beta: f64,
     coupling: f64,
 ) -> Result<LobattoGoldenRate, SiError> {
-    let error = |rate: &LobattoGoldenRate| rate.error.total().unwrap_or(f64::INFINITY);
-    let mut best: Option<Result<LobattoGoldenRate, SiError>> = None;
-    let mut tau = model.start_tau(beta);
-    for elements in ELEMENTS {
-        let options = instanton_options(model.options(beta), elements, long_panels(tau, beta));
-        let found = model.path(beta, coupling, &options);
-        if found.as_ref().is_ok_and(|rate| error(rate) <= FINE_ENOUGH) {
-            return found;
-        }
-        if let Ok(rate) = &found {
-            tau = rate.orbit.tau();
-        }
-        if better(&best, &found, error) {
-            best = Some(found);
-        }
-    }
-    best.unwrap_or_else(|| Err(SiError::value("the instanton path has no elements")))
+    let options = model.options(beta);
+    on_a_fine_mesh(
+        ElementLengths::of(&options),
+        |elements| path_on(model, beta, coupling, elements, options.clone()),
+        |rate| rate.error.total().unwrap_or(f64::INFINITY),
+    )
 }
 
 fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {

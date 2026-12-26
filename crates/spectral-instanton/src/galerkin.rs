@@ -1894,8 +1894,8 @@ fn bordered_matrix<P: Pes>(
     let mut columns = Vec::with_capacity(nodes * d * d);
     let unit = vec![1.0; d];
     for t in 0..nodes {
-        columns.extend(hessian_columns(pes, &x[t * d..(t + 1) * d], &unit)?);
         counter.add_products(d);
+        columns.extend(hessian_columns(pes, &x[t * d..(t + 1) * d], &unit)?);
     }
     let measured = MeasuredHessians {
         m,

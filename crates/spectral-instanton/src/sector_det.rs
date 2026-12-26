@@ -6435,9 +6435,10 @@ where
         )));
     }
     let mut prop = open_propagator(problem, pes, options, None)?;
-    let odd = sector_log_det(&mut prop, panels, star, None);
+    let mesh = LegMesh::uniform(0.5 * problem.beta, panels, star);
+    let odd = sector_log_det(&mut prop, mesh, None);
     let both = odd.and_then(|odd| {
-        let even = sector_log_det(&mut prop, panels, star, odd.state.as_ref())?;
+        let even = sector_log_det(&mut prop, mesh, odd.state.as_ref())?;
         Ok(odd.value + even.value)
     });
     *products += prop.products;

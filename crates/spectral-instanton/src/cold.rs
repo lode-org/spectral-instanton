@@ -12836,59 +12836,61 @@ fn finish_with_hill<P: Pes>(
         removed,
         precise: strict,
     };
-    let panel_determinant =
-        |pes: &mut P, coeff: &[f64], dirichlet: &SectorModes, neumann: &SectorModes| {
-            if dirichlet.count + neumann.count >= dim {
-                return Err(SiError::dtn(DtnRefusal::ZeroModesFillSector));
-            }
-            let kinematics = |tau: f64| orbit_motion(coeff, k_count, d, map, omega, tau);
-            let alignment = |tau: f64| -> Result<f64, SiError> {
-                let (_, vel, acc) = kinematics(tau)?;
-                Ok(dot(&to_basis(&vel), &to_basis(&acc)))
-            };
-            let centred = centred_kink(&alignment, tau_kink, half / coarse as f64, half)?;
-            let (dirichlet_count, neumann_count) = (dirichlet.count, neumann.count);
-            let modes_at = |tau: f64| -> Result<DtnModes, SiError> {
-                let (x, vel, _) = kinematics(tau)?;
-                let kink = to_basis(&vel);
-                let mut neumann = vec![0.0; dim * neumann_count];
-                for (axis, direction) in rotation_axes.iter().copied().enumerate() {
-                    let column = to_basis(&rotation(&x, direction));
-                    for i in 0..dim {
-                        neumann[i * neumann_count + axis] = column[i];
-                    }
-                }
-                Ok(DtnModes {
-                    dirichlet: kink,
-                    neumann,
-                })
-            };
-            let panels = DtnProblem {
-                beta,
-                masses,
-                basis: &basis,
-                dim,
-                free,
-                orbit_at: |tau: f64| {
-                    Ok(cosine_series(
-                        coeff,
-                        k_count,
-                        d,
-                        map,
-                        map.forward(omega * tau)?,
-                        0,
-                    ))
-                },
-                modes_at,
-                dirichlet_count,
-                neumann_count,
-                dirichlet_norm: dirichlet.norm.clone(),
-                neumann_norm: neumann.norm.clone(),
-                tau_star: centred,
-                omega_max,
-            };
-            sector_dtn::dtn_ratio(&panels, pes, tol)
+    let panel_determinant = |pes: &mut NodeHessians<'_, P>,
+                             coeff: &[f64],
+                             dirichlet: &SectorModes,
+                             neumann: &SectorModes| {
+        if dirichlet.count + neumann.count >= dim {
+            return Err(SiError::dtn(DtnRefusal::ZeroModesFillSector));
+        }
+        let kinematics = |tau: f64| orbit_motion(coeff, k_count, d, map, omega, tau);
+        let alignment = |tau: f64| -> Result<f64, SiError> {
+            let (_, vel, acc) = kinematics(tau)?;
+            Ok(dot(&to_basis(&vel), &to_basis(&acc)))
         };
+        let centred = centred_kink(&alignment, tau_kink, half / coarse as f64, half)?;
+        let (dirichlet_count, neumann_count) = (dirichlet.count, neumann.count);
+        let modes_at = |tau: f64| -> Result<DtnModes, SiError> {
+            let (x, vel, _) = kinematics(tau)?;
+            let kink = to_basis(&vel);
+            let mut neumann = vec![0.0; dim * neumann_count];
+            for (axis, direction) in rotation_axes.iter().copied().enumerate() {
+                let column = to_basis(&rotation(&x, direction));
+                for i in 0..dim {
+                    neumann[i * neumann_count + axis] = column[i];
+                }
+            }
+            Ok(DtnModes {
+                dirichlet: kink,
+                neumann,
+            })
+        };
+        let panels = DtnProblem {
+            beta,
+            masses,
+            basis: &basis,
+            dim,
+            free,
+            orbit_at: |tau: f64| {
+                Ok(cosine_series(
+                    coeff,
+                    k_count,
+                    d,
+                    map,
+                    map.forward(omega * tau)?,
+                    0,
+                ))
+            },
+            modes_at,
+            dirichlet_count,
+            neumann_count,
+            dirichlet_norm: dirichlet.norm.clone(),
+            neumann_norm: neumann.norm.clone(),
+            tau_star: centred,
+            omega_max,
+        };
+        sector_dtn::dtn_ratio(&panels, pes, tol)
+    };
     let (
         det_raw,
         det_bar,

@@ -14,7 +14,7 @@ The crate takes about nine minutes to build on eight cores, and its tests about 
 
 =lib.sh= has the steps the jobs share. =ci-steps.py= reads the steps from the workflow file. =bench-summary.py= reduces the timings to one table.
 
-=stage.sbatch= and =deny.sbatch= use the network. Every other job runs offline. It checks the revision out into the scratch directory of the job and builds there. It copies its results to =results/<job id>/= under the work directory and removes the build. Jobs that fetch at the same time wait for one another at the mirror of the repository.
+=stage.sbatch= and =deny.sbatch= use the network, and every other job runs offline. A job checks the revision out into its scratch directory and builds there. It copies its results to =results/<job id>/= under the work directory and removes the build. Jobs that fetch at the same time wait for one another at the mirror of the repository.
 
 * Set up a run
 Copy the directory to the cluster and give it a settings file and a place for the logs:
@@ -34,13 +34,13 @@ stage=$(sbatch --parsable stage.sbatch)
 sbatch --dependency=afterok:${stage} ci.sbatch
 #+end_src
 
-=ci.sbatch= reads =.github/workflows/ci.yml= of the revision it tests, so it runs what the CI of that revision runs. Steps that install software are left out, because the module stack provides it. =SI_CI_ARGS= selects among the steps: =--job test --matrix crate=spectral-instanton= runs the default build and test of one crate, and =--skip-job deny= leaves the dependency check to =deny.sbatch=.
+=ci.sbatch= reads the workflow files that =SI_WORKFLOW= names from the revision it tests, so it runs what the CI of that revision runs. Steps that install software are left out, because the module stack provides it. =SI_CI_ARGS= selects among the steps: =--job surface= runs the tests on the H + CH4 surface, and =--skip-job certify= leaves out the job of =certify-mpfr.yml=, which builds two arithmetic libraries from source. A job name selects the job of that name in every workflow that has one.
 
 A step that fails does not stop the later ones. The job exits with an error when any step failed.
 
 | File in =results/<job id>/= | Content |
 |-----------------------------+---------|
-| =steps.tsv= | Number, exit status and seconds of every step, with its job and name |
+| =steps.tsv= | Number, exit status and seconds of every step, with its workflow, job and name |
 | =NN.log= | What step =NN= printed |
 | =tests.summary= | The result lines, the failed tests and the panics of all steps |
 | =provenance.txt= | Commit, host, modules, compiler and BLAS |
@@ -52,7 +52,7 @@ The build step compiles the library and its test target at the same time. Togeth
 sbatch deny.sbatch
 #+end_src
 
-=cargo-deny= reads the advisory database from the network, so this check has a job of its own on the partition of =stage.sbatch=. The job downloads the release of =cargo-deny= that the workflow of the revision installs, compares its checksum, and keeps it in =tools/= under the work directory. It then runs the cargo steps of the workflow job =SI_DENY_JOB=, which is =deny= unless the settings say otherwise. Its results have the layout of =ci.sbatch=.
+=cargo-deny= reads the advisory database from the network, so this check has a job of its own on the partition of =stage.sbatch=. The job downloads the release of =cargo-deny= that the workflow installs at the revision, compares its checksum, and keeps it in =tools/= under the work directory. It then runs the cargo steps of the job =SI_DENY_JOB= of the workflow =SI_DENY_WORKFLOW=, which are =deny= and =checks.yml= unless the settings say otherwise. Its results have the layout of =ci.sbatch=.
 
 Run it after a change to =Cargo.toml=, =Cargo.lock= or =deny.toml=.
 

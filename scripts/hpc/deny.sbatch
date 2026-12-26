@@ -13,10 +13,10 @@
 #
 #   sbatch deny.sbatch [RUN_ENV [REVISION]]
 #
-# The workflow of the revision owns the release of cargo-deny and the
-# commands. The job keeps the release that the workflow downloads under
-# SI_WORK_ROOT/tools and runs the cargo steps of the workflow job
-# SI_DENY_JOB.
+# The workflow SI_DENY_WORKFLOW of the revision owns the release of
+# cargo-deny and the commands. The job keeps the release that the workflow
+# downloads under SI_WORK_ROOT/tools and runs the cargo steps of the workflow
+# job SI_DENY_JOB.
 set -euo pipefail
 
 # shellcheck source=scripts/hpc/lib.sh
@@ -34,7 +34,7 @@ SI_OUT="${SI_WORK_ROOT}/results/${SLURM_JOB_ID:-local}"
 mkdir -p "${SI_OUT}"
 si_provenance | tee "${SI_OUT}/provenance.txt"
 
-workflow="${SI_SRC}/.github/workflows/${SI_WORKFLOW:-ci.yml}"
+workflow="${SI_SRC}/.github/workflows/${SI_DENY_WORKFLOW:-checks.yml}"
 release='https://github\.com/EmbarkStudios/cargo-deny/releases/download/[^[:space:]]+\.tar\.gz'
 url="$(grep -m 1 -oE "${release}" "${workflow}" || true)"
 if [[ -z "${url}" ]]; then

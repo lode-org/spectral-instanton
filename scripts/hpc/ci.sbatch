@@ -48,8 +48,9 @@ mkdir -p "${SI_OUT}"
 si_provenance | tee "${SI_OUT}/provenance.txt"
 
 read -r -a step_args <<< "${SI_CI_ARGS:-}"
+read -r -a workflows <<< "${SI_WORKFLOW:-ci.yml}"
 python3 "${SLURM_SUBMIT_DIR:-.}/ci-steps.py" "${step_args[@]}" \
-  "${SI_SRC}/.github/workflows/${SI_WORKFLOW:-ci.yml}" > "${SI_OUT}/steps.sh"
+  "${workflows[@]/#/${SI_SRC}/.github/workflows/}" > "${SI_OUT}/steps.sh"
 # shellcheck source=/dev/null
 source "${SI_OUT}/steps.sh"
 

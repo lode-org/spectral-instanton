@@ -272,6 +272,7 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
         pes: "test".to_string(),
         hvp: None,
         geometry: None,
+        saddle: None,
         provenance: super::super::Provenance {
             git_sha: String::new(),
             crate_version: String::new(),
@@ -596,6 +597,51 @@ fn a_box_that_the_surface_does_not_see_is_no_obstacle() {
         library: PathBuf::from("libcbe.so"),
     };
     assert_eq!(refusal(&config), None);
+}
+
+/// The decimals of a file, and a molecule that lies along no axis.
+#[test]
+fn a_rounded_geometry_has_the_rate_of_the_saddle() {
+    let mut config = leps_config("", ATOM_AND_DIATOMIC);
+    config.rate_constant = None;
+    let on_the_axis = run_at(&config, WorkflowCommand::Rate, false, leps_geometry());
+    let along = [0.36, -0.48, 0.8];
+    let mut turned = leps_geometry();
+    for atom in turned.coordinates_bohr.chunks_mut(3) {
+        let z = atom[2];
+        atom.copy_from_slice(&along.map(|cosine| 0.3 + cosine * z));
+    }
+    for decimals in [10, 6, 3] {
+        let mut geometry = turned.clone();
+        let unit = 10.0_f64.powi(-decimals);
+        for value in &mut geometry.coordinates_bohr {
+            *value = (*value * BOHR_TO_ANGSTROM / unit).round() * unit / BOHR_TO_ANGSTROM;
+        }
+        let report = run_at(&config, WorkflowCommand::Rate, false, geometry);
+        let saddle = report.saddle.expect("the file misses the saddle");
+        assert!(saddle.moved_angstrom < unit, "{}", saddle.moved_angstrom);
+        for (row, exact) in report.results.iter().zip(&on_the_axis.results) {
+            let refusal = &row.refusal;
+            let ln_kappa = row.ln_kappa.unwrap_or_else(|| panic!("{refusal:?}"));
+            close(ln_kappa, exact.ln_kappa.unwrap(), 1.0e-6);
+        }
+    }
+}
+
+#[test]
+fn a_geometry_far_from_the_saddle_is_refused() {
+    let mut config = leps_config("", ATOM_AND_DIATOMIC);
+    config.rate_constant = None;
+    let mut geometry = leps_geometry();
+    // The symmetric stretch of 0.45 angstrom, still with one unstable mode.
+    geometry.coordinates_bohr[2] -= 0.85;
+    geometry.coordinates_bohr[8] += 0.85;
+    let report = run_at(&config, WorkflowCommand::Rate, false, geometry);
+    for row in &report.results {
+        let refusal = row.refusal.as_ref().expect("no saddle");
+        assert_eq!(refusal.kind, "invalid-input");
+        assert!(refusal.reason.contains("Optimise"), "{}", refusal.reason);
+    }
 }
 
 #[test]

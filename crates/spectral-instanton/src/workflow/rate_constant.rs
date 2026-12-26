@@ -16,6 +16,7 @@ use maryada::{EnclosureOps, Interval, IntervalOps};
 use rgsafemath_core::{exact_sum_f64, gamma};
 use serde::{Deserialize, Serialize};
 
+use super::saddle::{newton_step, straighten};
 use super::{
     effective_temperature, read_con, read_xyz, resolve_path, Geometry, WorkflowCommand,
     WorkflowConfig, WorkflowReport,
@@ -45,9 +46,6 @@ const MINIMUM_OFFSET: f64 = 1.0e-20;
 /// descent between the two.
 const LARGEST_OFFSET: f64 = 1.0e-10;
 const NEWTON_STEPS: usize = 12;
-/// A reactant with a smaller ratio of the principal moments is linear, and
-/// its atoms are put on the axis. The optimizer leaves them this close to it.
-const LINEAR_MOMENT_RATIO: f64 = 1.0e-6;
 
 const LEFT_OUT: [&str; 3] = [
     "anharmonicity: the vibrations of the reactants and the saddle are harmonic",
@@ -867,19 +865,7 @@ fn harmonic<P: Pes>(
     let linear = spectral::molecule_is_linear(x, masses)?;
     let modes = saddle_modes(part, x, masses, ExternalMotion::Molecule { linear })?;
     let gradient = part.point(x)?.1;
-    let mut step = vec![0.0; x.len()];
-    let mut offset = 0.0;
-    for (curvature, mode) in modes.values.iter().zip(&modes.vectors) {
-        let slope: f64 = (mode.iter().zip(&gradient).zip(masses))
-            .map(|((component, slope), mass)| component * slope / mass.sqrt())
-            .sum();
-        if slope != 0.0 {
-            offset += 0.5 * slope * slope / curvature.abs();
-        }
-        for ((moved, component), mass) in step.iter_mut().zip(mode).zip(masses) {
-            *moved -= component * slope / (curvature * mass.sqrt());
-        }
-    }
+    let (step, offset) = newton_step(&modes, &gradient, masses);
     Ok((
         Body {
             x: x.to_vec(),
@@ -942,28 +928,6 @@ fn relax<P: Pes + Send>(
     }
     best.filter(|body| body.offset <= LARGEST_OFFSET)
         .ok_or_else(|| SiError::runtime("the geometry did not converge to a minimum"))
-}
-
-/// Put the atoms of an almost linear molecule on its axis, so that its bend
-/// is not taken for a rotation about that axis.
-fn straighten(x: &mut [f64], masses: &[f64]) -> Result<(), SiError> {
-    let inertia = spectral::principal_inertia(x, masses)?;
-    let smallest = (0..3)
-        .min_by(|a, b| inertia.moments[*a].total_cmp(&inertia.moments[*b]))
-        .unwrap_or(0);
-    let largest = inertia.moments.iter().copied().fold(0.0, f64::max);
-    if x.len() < 9 || inertia.moments[smallest] > LINEAR_MOMENT_RATIO * largest {
-        return Ok(());
-    }
-    let axis = inertia.axes[smallest];
-    let origin = centre(x, masses);
-    for block in x.chunks_mut(3) {
-        let along: f64 = (0..3).map(|i| (block[i] - origin[i]) * axis[i]).sum();
-        for i in 0..3 {
-            block[i] = origin[i] + along * axis[i];
-        }
-    }
-    Ok(())
 }
 
 /// Append the rate constants to the CSV form of the report.

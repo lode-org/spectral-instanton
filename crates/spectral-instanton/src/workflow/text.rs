@@ -83,6 +83,17 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         line(&mut out, refusal);
     }
 
+    if let Some(saddle) = &report.saddle {
+        line(&mut out, "");
+        line(
+            &mut out,
+            &format!(
+                "The saddle is {:.1e} angstrom from the geometry of the file",
+                saddle.moved_angstrom
+            ),
+        );
+    }
+
     let Some(constants) = constants else {
         return out;
     };

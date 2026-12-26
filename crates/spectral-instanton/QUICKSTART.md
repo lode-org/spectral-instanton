@@ -152,6 +152,7 @@ standard error. The first command prints this report on standard output
         "refusal": null,
         "temperature_ratio": 0.5
       },
+      "warning": null,
       "wall_seconds": 0.014531945
     },
     {
@@ -221,6 +222,7 @@ standard error. The first command prints this report on standard output
         "refusal": null,
         "temperature_ratio": 0.3333333333333333
       },
+      "warning": null,
       "wall_seconds": 0.067373959
     }
   ],

@@ -217,12 +217,38 @@ fn a_double_well_from_a_file_has_its_exact_rates_at_all_couplings() {
     }
     assert_eq!(rows.len(), exact.len());
     for (row, exact) in rows.iter().zip(exact) {
+        assert!(number(row, "mean_field_crossover_ratio") > 1.0);
+        let distance = number(row, "log10_mean_field_coupled_reactant") - exact;
+        assert!(distance.abs() < 0.05, "{exact}: {row}");
+    }
+    for (row, exact) in rows.iter().zip(exact) {
         assert_eq!(row["status"], "ok", "{row}");
         let error = number(row, "log10_error");
         let distance = (number(row, "log10_reduced_rate") - exact).abs();
         assert!(distance < error && error < 0.3, "{exact}: {row}");
         assert!(distance < 0.03, "{exact}: {row}");
     }
+}
+
+/// The rates of the first four couplings are those of the paper, arXiv:2506.20852.
+#[test]
+fn the_mean_field_rate_is_the_published_one_and_ends_at_its_crossover() {
+    let factors = (FACTORS, "coupling_factors = [0.1, 1.0, 2.51, 3.16, 5.0]");
+    let report = report(&any_coupling(&bath("mean-field", &[factors]), &[]));
+    let rows = report["results"].as_array().unwrap();
+    for (row, published) in rows.iter().zip([-8.05, -6.02, -5.06, -4.74]) {
+        let distance = number(row, "log10_mean_field") - published;
+        assert!(distance.abs() < 0.0101, "{published}: {row}");
+        assert!(number(row, "mean_field_error") < 0.002);
+        assert!(number(row, "mean_field_crossover_ratio") > 1.0);
+        assert!(row["mean_field_refusal"].is_null());
+    }
+    let above = &rows[4];
+    assert_eq!(above["status"], "ok");
+    assert!(above["log10_mean_field"].is_null());
+    assert!(number(above, "mean_field_crossover_ratio") < 1.0);
+    let reason = above["mean_field_refusal"].as_str().unwrap();
+    assert!(reason.contains("above the crossover"), "{reason}");
 }
 
 #[test]
@@ -233,7 +259,12 @@ fn the_sign_of_the_coupling_does_not_matter() {
         .map(|config| report(&any_coupling(&config, &[])));
     for row in 0..2 {
         let [plus, minus] = [&plus, &minus].map(|report| &report["results"][row]);
-        for key in ["log10_reduced_rate", "log10_error", "coupling_cm1"] {
+        for key in [
+            "log10_reduced_rate",
+            "log10_error",
+            "coupling_cm1",
+            "log10_mean_field",
+        ] {
             assert_eq!(number(plus, key), number(minus, key), "{key}");
         }
     }

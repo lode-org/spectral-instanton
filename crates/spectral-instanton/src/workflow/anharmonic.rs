@@ -176,7 +176,7 @@ impl AnharmonicSummary {
             .sum()
     }
 
-    fn refused(reason: impl Into<String>) -> Self {
+    pub(super) fn refused(reason: impl Into<String>) -> Self {
         Self {
             refusal: Some(reason.into()),
             ..Self::default()
@@ -804,6 +804,9 @@ pub(super) fn finish(
     let next = correction - leading;
     let mode = summary.largest_mode.unwrap_or(0.0);
     let push = summary.bar.zero_point_push.unwrap_or(0.0);
+    // The shared orbits are summed with every mode, and a mode that is large there
+    // spoils that integral also where its own integral is known.
+    let integrated_through = parts.crossing.is_some() && summary.integrates.is_some();
     let next_order = [correction, next, mode, resummation, push]
         .into_iter()
         .fold(0.0_f64, |most, part| most.max(part.abs()));
@@ -811,7 +814,12 @@ pub(super) fn finish(
     summary.bar.numerical = Some(numerical);
     summary.bar.next_order = Some(next_order);
     summary.bar.resummation = Some(resummation);
-    summary.warning = if mode.abs() > LARGEST_PART {
+    summary.warning = if mode.abs() > LARGEST_PART && integrated_through {
+        Some(format!(
+            "next to the crossover the integral over the energy takes the integrated mode to first \
+             order too, and there it gives {mode:+.2}, above the size limit {LARGEST_PART}"
+        ))
+    } else if mode.abs() > LARGEST_PART {
         Some(format!(
             "one soft mode of the path gives {mode:+.2} of the correction, above the size limit \
              {LARGEST_PART}. Integrate that mode, with bend_integral where it is a degenerate bend"
@@ -983,7 +991,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workflow::{execute, run_generic};
+    use crate::workflow::{execute, run_generic_monitored, SurfaceSnapshot};
     use crate::AsymmetricEckart;
     use std::f64::consts::PI;
 
@@ -1044,6 +1052,14 @@ mod tests {
         }
 
         fn rows(&mut self, ratios: &[f64]) -> Vec<RateRecord> {
+            self.monitored(ratios, |_| SurfaceSnapshot::default())
+        }
+
+        fn monitored(
+            &mut self,
+            ratios: &[f64],
+            monitor: impl FnMut(&mut AsymmetricEckart) -> SurfaceSnapshot,
+        ) -> Vec<RateRecord> {
             let temperatures: Vec<f64> = ratios.iter().map(|ratio| CROSSOVER / ratio).collect();
             let config: WorkflowConfig = toml::from_str(&format!(
                 "schema_version = 1\ntemperatures = {temperatures:?}\nuniform = true\n\
@@ -1070,13 +1086,15 @@ mod tests {
                 periodic_axes: [false; 3],
                 fixed: vec![false],
             };
-            run_generic(
+            run_generic_monitored(
                 &config,
                 WorkflowCommand::Rate,
                 &line,
                 self.top.1,
                 &mut self.surface,
                 &mut report,
+                monitor,
+                |_, _, _, _, _| Ok(Some(0.0)),
             );
             for row in &mut report.results {
                 finish(row, 1.0 / (KB_DEFAULT * row.temperature_k), &mut |_| {
@@ -1120,5 +1138,33 @@ mod tests {
                 last = Some(error);
             }
         }
+    }
+
+    /// A surface can fail after any of its calls, also between the orbit of a row
+    /// and the sums about it.
+    #[test]
+    fn a_surface_that_failed_leaves_a_reason_and_no_correction() {
+        let mut barrier = Asymmetric::new(12.0, -1.0);
+        let mut run = |good: usize| {
+            let mut looks = 0;
+            let rows = barrier.monitored(&[1.2, 1.65], |_| {
+                looks += 1;
+                SurfaceSnapshot {
+                    failure: (looks > good).then(|| "the engine stopped".to_string()),
+                    ..SurfaceSnapshot::default()
+                }
+            });
+            (rows, looks)
+        };
+        let (_, looks) = run(usize::MAX);
+        let mut refused = 0;
+        for good in 0..looks {
+            for own in run(good).0.into_iter().filter_map(|row| row.anharmonic) {
+                assert_ne!(own.refusal.is_some(), own.correction.is_some(), "{own:?}");
+                assert_eq!(own.refusal.is_some(), own.ln_kappa.is_none(), "{own:?}");
+                refused += usize::from(own.refusal.is_some());
+            }
+        }
+        assert!(refused > 1, "{refused} of {looks}");
     }
 }

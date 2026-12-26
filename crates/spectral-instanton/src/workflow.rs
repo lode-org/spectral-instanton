@@ -2129,8 +2129,7 @@ fn run_rows<P: Pes>(
                 if let (Some(summary), Some(reason)) =
                     (&mut record.anharmonic, previous.failure.clone())
                 {
-                    summary.path = None;
-                    summary.refusal = Some(reason);
+                    *summary = AnharmonicSummary::refused(reason);
                 }
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }

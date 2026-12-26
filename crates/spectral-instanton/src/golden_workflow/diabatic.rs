@@ -516,6 +516,7 @@ impl Diabatic {
             classical_refusal: classical.as_ref().err().map(refused),
             channels: None,
             paths: Some(self.records(&paths, found, beta)),
+            reach: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
     }

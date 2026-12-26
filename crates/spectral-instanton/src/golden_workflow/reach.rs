@@ -1,0 +1,501 @@
+//! How far the harmonic vibrations, the one coupling and the one path of a rate hold.
+//!
+//! The rate has harmonic vibrations around the minimum and in the crossing, and the coupling
+//! at the hop. Both are right when neither the energy nor the coupling departs from this
+//! within the thermal width of each vibration. That is looked up on the surfaces themselves.
+//! One path also needs a product that has states at the energies of the crossing.
+
+use ndarray::Array2;
+use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64};
+use serde::Serialize;
+
+use super::molecule::State;
+use super::INVERSE_CM;
+use crate::error::SiError;
+use crate::linalg;
+use crate::nonadiabatic_lobatto::{mass_weighted, per_root_mass, row_major, RigidSplit};
+
+/// Largest departure of an energy from the harmonic one over `k_B T`, and largest relative
+/// change of the square of the coupling, that a rate has without a remark.
+const LARGEST_DEPARTURE: f64 = 0.25;
+
+/// Steps along a valley to the thermal width of a vibration.
+const VALLEY_STEPS: usize = 12;
+/// Newton corrections back to the floor of the valley after each step.
+const CORRECTIONS: usize = 3;
+/// Largest last correction in units of the step.
+const VALLEY_TOLERANCE: f64 = 0.05;
+/// A vibration takes along those with a curvature above this many times its own.
+const STIFFER: f64 = 4.0;
+
+const OTHER_PLACES: &str = "the rate through other minima of the reactant and other crossings \
+                            than those of the configuration";
+
+/// The vibration that is least harmonic.
+#[derive(Clone, Debug, Serialize)]
+pub struct Departure {
+    pub wavenumber_cm1: f64,
+    /// Mean energy at both ends of the thermal width along the floor of its valley, minus the
+    /// harmonic one, over `k_B T`. Null when the valley ends before.
+    pub excess_over_kt: Option<f64>,
+}
+
+/// The vibration that changes the coupling most.
+#[derive(Clone, Debug, Serialize)]
+pub struct CouplingChange {
+    pub wavenumber_cm1: f64,
+    /// Root of the mean square of the coupling at both ends of the thermal width, over the
+    /// coupling at the crossing point.
+    pub ratio: f64,
+}
+
+/// What the rate of a row leaves out.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReachRecord {
+    pub reactant: Option<Departure>,
+    pub crossing: Option<Departure>,
+    pub coupling: Option<CouplingChange>,
+    /// Lowest vibrational level of the product minus the one in the crossing, over `k_B T`.
+    /// Null when the product has no minimum below the crossing point.
+    pub product_level_over_kt: Option<f64>,
+    /// Why the rate is approximate, and what no number here covers.
+    pub not_covered: Vec<String>,
+    #[serde(skip)]
+    pub(super) approximate: bool,
+}
+
+/// Whether a rate needs a remark on `value`. One that is not a number does.
+fn far(value: f64) -> bool {
+    !(value.abs() <= LARGEST_DEPARTURE)
+}
+
+impl Departure {
+    fn remark(&self, place: &str) -> Option<String> {
+        let is = match self.excess_over_kt {
+            None => "its valley ends within its thermal width".to_string(),
+            Some(excess) if far(excess) => format!(
+                "at its thermal width the energy is {:.1} k_B T {} the harmonic one",
+                excess.abs(),
+                if excess < 0.0 { "below" } else { "above" }
+            ),
+            Some(_) => return None,
+        };
+        let wavenumber = self.wavenumber_cm1;
+        Some(format!(
+            "the vibration of {wavenumber:.0} cm^-1 {place} is not harmonic: {is}"
+        ))
+    }
+}
+
+impl ReachRecord {
+    pub(super) fn new(
+        reactant: Option<Departure>,
+        (crossing, coupling): (Option<Departure>, Option<CouplingChange>),
+        product_level_over_kt: Option<f64>,
+    ) -> Self {
+        let mut not_covered = Vec::new();
+        let around = "around the minimum of the reactant";
+        for (place, departure) in [(around, &reactant), ("in the crossing", &crossing)] {
+            not_covered.extend(departure.as_ref().and_then(|found| found.remark(place)));
+        }
+        if let Some(change) = coupling.as_ref().filter(|c| far(c.ratio.powi(2) - 1.0)) {
+            not_covered.push(format!(
+                "the rate has the coupling at the hop only: at the thermal width of the vibration \
+                 of {:.0} cm^-1 in the crossing the coupling is {:.2} times as large",
+                change.wavenumber_cm1, change.ratio
+            ));
+        }
+        if let Some(level) = product_level_over_kt.filter(|level| *level > 0.0) {
+            not_covered.push(format!(
+                "the lowest level of the product is {level:.1} k_B T above the lowest one in the \
+                 crossing, so the rate goes through single levels of the product, which a path \
+                 does not resolve"
+            ));
+        }
+        let approximate = !not_covered.is_empty();
+        not_covered.push(OTHER_PLACES.to_string());
+        Self {
+            reactant,
+            crossing,
+            coupling,
+            product_level_over_kt,
+            not_covered,
+            approximate,
+        }
+    }
+
+    /// The surfaces gave no answer within the thermal widths.
+    pub(super) fn unknown(error: &SiError) -> Self {
+        let mut record = Self::new(None, (None, None), None);
+        let what = format!("whether the vibrations are harmonic is not known: {error}");
+        record.not_covered.insert(0, what);
+        record.approximate = true;
+        record
+    }
+}
+
+/// The states whose lowest point the vibrations belong to: one around a minimum, and two around
+/// the lowest point of their crossing.
+type Surfaces<'a> = dyn Fn(&[f64]) -> Result<Vec<State>, SiError> + 'a;
+
+/// Vibrations around one geometry of a free molecule.
+pub(super) struct Vibrations<'a> {
+    center: Vec<f64>,
+    masses: &'a [f64],
+    surfaces: &'a Surfaces<'a>,
+    rest: f64,
+    /// Frequency in atomic units, and the direction in the mass-weighted coordinates.
+    modes: Vec<(f64, Vec<f64>)>,
+}
+
+/// One geometry in its internal directions, with the mass 1.
+struct Local {
+    split: RigidSplit,
+    energy: f64,
+    gradient: Vec<f64>,
+    hessian: Array2<f64>,
+    /// Slope and value of the difference of two states.
+    gap: Option<(Vec<f64>, f64)>,
+}
+
+impl Local {
+    /// Of two states it has the mean that is lowest at the lowest point of the crossing.
+    fn new(x: &[f64], masses: &[f64], surfaces: &Surfaces) -> Result<Self, SiError> {
+        let split = RigidSplit::new(x, masses, true)?;
+        let states = surfaces(x)?;
+        let slopes: Vec<Vec<f64>> = states
+            .iter()
+            .map(|state| inside(&split, &per_root_mass(&state.gradient, masses)))
+            .collect();
+        let mut hessian = split.reduce(&mass_weighted(&states[0].hessian, masses)?);
+        let mut gradient = slopes[0].clone();
+        let mut gap = None;
+        if let ([_, slope], [first, second]) = (slopes.as_slice(), states.as_slice()) {
+            let normal: Vec<f64> = slope.iter().zip(&gradient).map(|(p, r)| p - r).collect();
+            let share = -exact_dot_f64(&gradient, &normal) / exact_dot_f64(&normal, &normal);
+            let other = split.reduce(&mass_weighted(&second.hessian, masses)?);
+            hessian = &hessian * (1.0 - share) + &other * share;
+            add(&mut gradient, share, &normal);
+            gap = Some((normal, second.energy - first.energy));
+        }
+        Ok(Self {
+            split,
+            energy: states[0].energy,
+            gradient,
+            hessian,
+            gap,
+        })
+    }
+
+    /// The step to the lowest point in the plane across `along`, and on the crossing. The atoms
+    /// move only where the curvature is above `softest`.
+    fn correction(&self, along: &[f64], softest: f64) -> Result<Vec<f64>, SiError> {
+        let n = self.gradient.len();
+        let mut across: Array2<f64> = Array2::eye(n);
+        let mut leave_out = |direction: &[f64]| {
+            let size = blue_norm2(direction);
+            for ((i, j), value) in across.indexed_iter_mut() {
+                *value -= direction[i] / size * direction[j] / size;
+            }
+        };
+        let along = inside(&self.split, along);
+        leave_out(&along);
+        let mut step = vec![0.0; n];
+        if let Some((slope, value)) = &self.gap {
+            let mut normal = slope.clone();
+            let share = exact_dot_f64(slope, &along) / exact_dot_f64(&along, &along);
+            add(&mut normal, -share, &along);
+            add(&mut step, -value / exact_dot_f64(&normal, slope), &normal);
+            leave_out(&normal);
+        }
+        let matrix = across.dot(&self.hessian).dot(&across);
+        let (curvatures, modes) = linalg::eigh(&row_major(&matrix), n)?;
+        for (k, curvature) in curvatures.iter().enumerate() {
+            if *curvature > softest {
+                let mode: Vec<f64> = modes.iter().skip(k).step_by(n).copied().collect();
+                let length = exact_dot_f64(&mode, &self.gradient) / curvature;
+                add(&mut step, -length, &mode);
+            }
+        }
+        let rows = self.split.internal.rows().into_iter();
+        Ok(rows
+            .map(|row| exact_dot_f64(&row.to_vec(), &step))
+            .collect())
+    }
+}
+
+/// The internal components of a direction in the mass-weighted coordinates.
+fn inside(split: &RigidSplit, direction: &[f64]) -> Vec<f64> {
+    let columns = split.internal.columns().into_iter();
+    columns
+        .map(|column| exact_dot_f64(&column.to_vec(), direction))
+        .collect()
+}
+
+fn add(to: &mut [f64], factor: f64, step: &[f64]) {
+    to.iter_mut()
+        .zip(step)
+        .for_each(|(value, step)| *value += factor * step);
+}
+
+impl<'a> Vibrations<'a> {
+    pub fn new(
+        center: &[f64],
+        masses: &'a [f64],
+        surfaces: &'a Surfaces<'a>,
+    ) -> Result<Self, SiError> {
+        let Local {
+            split,
+            energy,
+            hessian: mut matrix,
+            gap,
+            ..
+        } = Local::new(center, masses, surfaces)?;
+        let n = matrix.nrows();
+        let normal = gap.map(|(mut normal, _)| {
+            let size = blue_norm2(&normal);
+            normal.iter_mut().for_each(|value| *value /= size);
+            normal
+        });
+        if let Some(unit) = &normal {
+            let rows = matrix.rows().into_iter();
+            let along: Vec<f64> = rows.map(|row| exact_dot_f64(&row.to_vec(), unit)).collect();
+            let both = exact_dot_f64(&along, unit);
+            for ((i, j), value) in matrix.indexed_iter_mut() {
+                *value += both * unit[i] * unit[j] - along[i] * unit[j] - unit[i] * along[j];
+            }
+        }
+        let (curvatures, vectors) = linalg::eigh(&row_major(&matrix), n)?;
+        let mut modes = Vec::with_capacity(n);
+        for (k, curvature) in curvatures.iter().enumerate() {
+            let mode: Vec<f64> = vectors.iter().skip(k).step_by(n).copied().collect();
+            // The vibrations are at right angles to the normal.
+            let is_normal = |unit: &Vec<f64>| exact_dot_f64(unit, &mode).powi(2) > 0.5;
+            if normal.as_ref().is_some_and(is_normal) {
+                continue;
+            }
+            if !(*curvature > 0.0) {
+                return Err(SiError::value("the energy curves down along a vibration"));
+            }
+            let rows = split.internal.rows().into_iter();
+            let direction = rows.map(|row| exact_dot_f64(&row.to_vec(), &mode));
+            modes.push((curvature.sqrt(), direction.collect()));
+        }
+        Ok(Self {
+            center: center.to_vec(),
+            masses,
+            surfaces,
+            rest: energy,
+            modes,
+        })
+    }
+
+    /// The geometry and the energy after the way `length` in the mass-weighted coordinates,
+    /// along the floor of the valley that a vibration starts in. A bend so turns the atoms and
+    /// does not stretch their bonds, which a straight step does. None when the valley ends.
+    fn along_valley(
+        &self,
+        frequency: f64,
+        direction: &[f64],
+        length: f64,
+    ) -> Result<Option<(Vec<f64>, f64)>, SiError> {
+        let step = length / VALLEY_STEPS as f64;
+        let softest = STIFFER * frequency.powi(2);
+        let mut along = direction.to_vec();
+        let mut x = self.center.clone();
+        let mut energy = self.rest;
+        for _ in 0..VALLEY_STEPS {
+            let mut change: Vec<f64> = along.iter().map(|part| step * part).collect();
+            let mut left = f64::INFINITY;
+            let moved = |change: &[f64]| -> Vec<f64> {
+                let steps = x.iter().zip(change).zip(self.masses);
+                steps.map(|((x, c), mass)| x + c / mass.sqrt()).collect()
+            };
+            for _ in 0..CORRECTIONS {
+                let local = Local::new(&moved(&change), self.masses, self.surfaces)?;
+                let next = local.correction(&along, softest)?;
+                left = blue_norm2(&next);
+                add(&mut change, 1.0, &next);
+            }
+            if !(left <= VALLEY_TOLERANCE * step) {
+                return Ok(None);
+            }
+            x = moved(&change);
+            energy = (self.surfaces)(&x)?[0].energy;
+            let size = blue_norm2(&change);
+            along = change.iter().map(|part| part / size).collect();
+        }
+        Ok(Some((x, energy)))
+    }
+
+    /// The vibration whose energy departs most from the harmonic one, and the one that changes
+    /// `coupling` most.
+    pub fn look(
+        &self,
+        beta: f64,
+        coupling: Option<&dyn Fn(&[f64]) -> Result<f64, SiError>>,
+    ) -> Result<(Option<Departure>, Option<CouplingChange>), SiError> {
+        let mut worst: Option<Departure> = None;
+        let mut most: Option<CouplingChange> = None;
+        for (frequency, direction) in &self.modes {
+            let wavenumber_cm1 = frequency / INVERSE_CM;
+            let square = mean_square(*frequency, beta);
+            let back: Vec<f64> = direction.iter().map(|part| -part).collect();
+            let mut ends = Vec::with_capacity(2);
+            for way in [direction, &back] {
+                ends.extend(self.along_valley(*frequency, way, square.sqrt())?);
+            }
+            let excess = match ends.as_slice() {
+                [(_, one), (_, two)] => {
+                    let harmonic = 0.5 * frequency.powi(2) * square;
+                    Some(beta * exact_sum_f64(&[0.5 * one, 0.5 * two, -self.rest, -harmonic]))
+                }
+                _ => None,
+            };
+            let size = |excess: Option<f64>| excess.map_or(f64::INFINITY, f64::abs);
+            if worst
+                .as_ref()
+                .is_none_or(|worst| size(worst.excess_over_kt) < size(excess))
+            {
+                worst = Some(Departure {
+                    wavenumber_cm1,
+                    excess_over_kt: excess,
+                });
+            }
+            let (Some(coupling), [(first, _), (second, _)]) = (coupling, ends.as_slice()) else {
+                continue;
+            };
+            let sides = [coupling(first)?, coupling(second)?];
+            let ratio = (blue_norm2(&sides) / 2.0_f64.sqrt() / coupling(&self.center)?).abs();
+            let change = |ratio: f64| (ratio.powi(2) - 1.0).abs();
+            if most
+                .as_ref()
+                .is_none_or(|m| change(m.ratio) < change(ratio))
+            {
+                most = Some(CouplingChange {
+                    wavenumber_cm1,
+                    ratio,
+                });
+            }
+        }
+        Ok((worst, most))
+    }
+
+    /// Energy of the lowest level: that at the center with half a quantum of each vibration.
+    pub fn lowest_level(&self) -> f64 {
+        let halves = self.modes.iter().map(|(frequency, _)| 0.5 * frequency);
+        exact_sum_f64(&std::iter::once(self.rest).chain(halves).collect::<Vec<_>>())
+    }
+}
+
+/// Mean square of a harmonic vibration with the mass 1.
+fn mean_square(frequency: f64, beta: f64) -> f64 {
+    0.5 / (frequency * (0.5 * beta * frequency).tanh())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An energy with its derivatives as differences.
+    fn state(energy: &dyn Fn(&[f64]) -> f64, x: &[f64]) -> State {
+        let step = 1e-3;
+        let d = x.len();
+        let at = |moves: &[(usize, f64)]| {
+            let mut y = x.to_vec();
+            moves.iter().for_each(|(i, by)| y[*i] += by * step);
+            energy(&y)
+        };
+        let slope = |i| (at(&[(i, 1.0)]) - at(&[(i, -1.0)])) / (2.0 * step);
+        let second = |i, j| {
+            let sides = [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)];
+            let sum: f64 = sides
+                .map(|(a, b)| a * b * at(&[(i, a), (j, b)]))
+                .iter()
+                .sum();
+            sum / (4.0 * step * step)
+        };
+        State {
+            energy: energy(x),
+            gradient: (0..d).map(slope).collect(),
+            hessian: (0..d * d).map(|k| second(k / d, k % d)).collect(),
+        }
+    }
+
+    fn stretch(x: &[f64]) -> f64 {
+        x[5] - x[2] - 2.5
+    }
+
+    const PAIR: [f64; 6] = [2000.0, 2000.0, 2000.0, 3000.0, 3000.0, 3000.0];
+    const APART: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 2.5];
+
+    #[test]
+    fn a_harmonic_vibration_has_no_excess_and_a_quartic_one_has_its_own() {
+        let (stiffness, beta) = (0.3, 1000.0);
+        let square = mean_square((stiffness / 1200.0_f64).sqrt(), beta) / 1200.0;
+        for quartic in [0.0, 2.0] {
+            let energy =
+                |x: &[f64]| 0.5 * stiffness * stretch(x).powi(2) + quartic * stretch(x).powi(4);
+            let surfaces = |x: &[f64]| Ok(vec![state(&energy, x)]);
+            let vibrations = Vibrations::new(&APART, &PAIR, &surfaces).unwrap();
+            let coupling = |x: &[f64]| Ok(1.0 + 3.0 * stretch(x));
+            let (found, change) = vibrations.look(beta, Some(&coupling)).unwrap();
+            let found = found.unwrap().excess_over_kt.unwrap();
+            let expected = beta * quartic * square.powi(2);
+            assert!((found - expected).abs() < 1e-3, "{found} {expected}");
+            let ratio = change.unwrap().ratio;
+            assert!((ratio.powi(2) - 1.0 - 9.0 * square).abs() < 1e-5, "{ratio}");
+        }
+    }
+
+    #[test]
+    fn the_direction_across_the_crossing_is_no_vibration_of_it() {
+        let reactant = |x: &[f64]| 0.15 * (stretch(x) + 0.5).powi(2);
+        let product = |x: &[f64]| 0.15 * (stretch(x) - 0.5).powi(2);
+        let surfaces = |x: &[f64]| Ok(vec![state(&reactant, x), state(&product, x)]);
+        let vibrations = Vibrations::new(&APART, &PAIR, &surfaces).unwrap();
+        let found = vibrations.look(1000.0, None).unwrap();
+        assert!(found.0.is_none());
+        assert!((vibrations.lowest_level() - 0.0375).abs() < 1e-9);
+        let level = |over_kt: f64| ReachRecord::new(None, (None, None), Some(over_kt));
+        assert!(!ReachRecord::new(None, found, None).approximate);
+        assert!(!level(-1.0).approximate && level(1.0).approximate);
+    }
+
+    /// Three atoms in a row with stiff bonds and an energy that is the square of the angle.
+    #[test]
+    fn a_wide_bend_turns_the_atoms_and_does_not_stretch_the_bonds() {
+        let masses = [2e5, 2e5, 2e5, 2e5, 2e5, 2e5, 1800.0, 1800.0, 1800.0];
+        let row = [0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 5.0];
+        let (stiffness, beta) = (1.5e-3, 1000.0);
+        let bend = |x: &[f64]| {
+            let bond = |i: usize| [0, 1, 2].map(|k| x[i + 3 + k] - x[i + k]);
+            let (a, b) = (bond(0), bond(3));
+            let lengths = [blue_norm2(&a), blue_norm2(&b)];
+            let across = [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ];
+            (lengths, blue_norm2(&across).atan2(exact_dot_f64(&a, &b)))
+        };
+        let energy = |x: &[f64]| {
+            let ([a, b], angle) = bend(x);
+            0.2 * ((a - 3.0).powi(2) + (b - 2.0).powi(2)) + 0.5 * stiffness * angle.powi(2)
+        };
+        let surfaces = |x: &[f64]| Ok(vec![state(&energy, x)]);
+        let vibrations = Vibrations::new(&row, &masses, &surfaces).unwrap();
+        let (frequency, direction) = &vibrations.modes[0];
+        let width = mean_square(*frequency, beta).sqrt();
+        let (end, _) = vibrations
+            .along_valley(*frequency, direction, width)
+            .unwrap()
+            .unwrap();
+        let ([a, b], angle) = bend(&end);
+        assert!((0.7..1.0).contains(&angle), "{angle}");
+        assert!((a - 3.0).abs() < 0.01 && (b - 2.0).abs() < 0.01, "{a} {b}");
+        let (found, _) = vibrations.look(beta, None).unwrap();
+        let found = found.unwrap();
+        assert!(!far(found.excess_over_kt.unwrap()), "{found:?}");
+    }
+}

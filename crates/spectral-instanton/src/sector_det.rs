@@ -6198,13 +6198,40 @@ const CURVATURE_DEFECT_MARGIN: f64 = 4.0;
 /// with the finest sum `S_k` for the integral, times
 /// [`CURVATURE_DEFECT_MARGIN`]. The gaps do not show this error before they
 /// have reached it.
-fn curvature_defect(nodes: &[f64], sums: &[Vec<f64>], response: &Response) -> Result<f64, SiError> {
+///
+/// On a grid that is `divided` the sums also keep a series in `h²`: the part
+/// of the end terms that the derivatives at the ends do not describe. The
+/// table extrapolates it to zero, but the sum above multiplies it by
+/// `Σ|ℓ_j(0)|`. There the distances are added with the signs of the weights,
+/// which cancels every such series, and those of the finer half of the levels
+/// once more, in case the shifts by a jump cancel, too. In first order this is
+/// at least the error from one jump or cusp, wherever it is.
+fn curvature_defect(
+    nodes: &[f64],
+    sums: &[Vec<f64>],
+    divided: bool,
+    response: &Response,
+) -> Result<f64, SiError> {
     let Some(finest) = sums.last() else {
         return Ok(0.0);
     };
     let mut total = 0.0;
-    for (weight, sum) in extrapolation_weights(nodes).zip(sums) {
-        total += weight.abs() * response.of(&difference(sum, finest))?;
+    let mut signed = vec![0.0; finest.len()];
+    for (index, (weight, sum)) in extrapolation_weights(nodes).zip(sums).enumerate() {
+        let distance = difference(sum, finest);
+        if !divided {
+            total += weight.abs() * response.of(&distance)?;
+            continue;
+        }
+        for (sum, value) in signed.iter_mut().zip(&distance) {
+            *sum += weight * value;
+        }
+        if index + 1 >= sums.len() / 2 {
+            total += response.of(&distance)?;
+        }
+    }
+    if divided {
+        total += response.of(&signed)?;
     }
     Ok(CURVATURE_DEFECT_MARGIN * total)
 }
@@ -7014,7 +7041,14 @@ where
         let response = Response::to(&sums, problem.dim, half)?;
         let defects = match &response {
             Some(response) => (1..=levels.len())
-                .map(|count| curvature_defect(&table.nodes[..count], &sums[..count], response))
+                .map(|count| {
+                    curvature_defect(
+                        &table.nodes[..count],
+                        &sums[..count],
+                        table.divided,
+                        response,
+                    )
+                })
                 .collect::<Result<_, SiError>>()?,
             None if sums.is_empty() => vec![0.0; levels.len()],
             None => return Ok(None),
@@ -7494,7 +7528,7 @@ where
                     )?;
                     let defect = match Response::to(&periodic, problem.dim, half)? {
                         Some(response) => {
-                            curvature_defect(&nodes, &periodic, &response)?
+                            curvature_defect(&nodes, &periodic, divided, &response)?
                                 + jumps.iter().map(|jump| jump.error).sum::<f64>()
                         }
                         None if sums.is_empty() => 0.0,
@@ -8039,6 +8073,30 @@ mod tests {
             }
         }
         step
+    }
+
+    #[test]
+    fn a_jump_left_in_a_divided_grid_is_charged_at_least_its_error() -> Result<(), SiError> {
+        let response = Response {
+            frame: Array2::from_elem((1, 1), 1.0),
+        };
+        for levels in 4..=13 {
+            let nodes: Vec<f64> = (1..=levels).map(|k| f64::from(k).powi(-2)).collect();
+            for place in 1..2000 {
+                let at = f64::from(place) / 667.0;
+                // What a unit step at `at` coarse panels does to the sums.
+                let shift = |k: i32| (0.5 - (at * f64::from(k)).fract()) / f64::from(k);
+                let sums: Vec<Vec<f64>> = (1..=levels).map(|k| vec![shift(k)]).collect();
+                let extrapolated: f64 = extrapolation_weights(&nodes)
+                    .zip(&sums)
+                    .map(|(weight, sum)| weight * sum[0])
+                    .sum();
+                let defect = curvature_defect(&nodes, &sums, true, &response)?;
+                let error = CURVATURE_DEFECT_MARGIN * response.of(&[extrapolated])?;
+                assert!(defect >= error, "{levels} {at}: {defect} {error}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

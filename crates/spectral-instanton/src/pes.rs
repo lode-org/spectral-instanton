@@ -161,6 +161,14 @@ pub trait Pes {
         Ok(self.directional(x, v)?.value)
     }
 
+    /// `H(x) v` from other evaluations than those of [`Self::product`], so that
+    /// the two differ by the errors of both. `None` where products have no
+    /// error besides rounding, or where the surface knows no second way.
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        let _ = (x, v);
+        Ok(None)
+    }
+
     /// The whole Hessian at `x`, row-major, from a surface that makes one for
     /// less than its products along every coordinate. `None` from any other.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -438,6 +446,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.product(x, v)
     }
 
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.surface.independent_product(x, v)
+    }
+
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.surface.whole_hessian(x)
     }
@@ -575,6 +587,11 @@ impl<P: Pes> Pes for CallTally<'_, P> {
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.products += 1;
         self.surface.product(x, v)
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.products += 1;
+        self.surface.independent_product(x, v)
     }
 
     fn products(

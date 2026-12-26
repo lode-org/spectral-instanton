@@ -6259,6 +6259,11 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
         self.inner.product(x, v)
     }
 
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.counter.hessian += 1;
+        self.inner.independent_product(x, v)
+    }
+
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.inner.whole_hessian(x)
     }
@@ -11825,6 +11830,7 @@ fn finish_with_hill<P: Pes>(
         det_raw,
         det_bar,
         continuum_estimate,
+        noise_bar,
         det_products,
         det_levels,
         det_panels,
@@ -11860,8 +11866,10 @@ fn finish_with_hill<P: Pes>(
                         ),
                     };
                     let removed = ratio(sector_options);
+                    // Noise of the products is the same in both forms.
                     let limited = match &removed {
-                        Ok(det) => det.bar > tol,
+                        Ok(det) => det.bar > tol && det.noise == 0.0,
+                        Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => false,
                         Err(_) => true,
                     };
                     if limited && !sector_options.fairgrieve_jepson {
@@ -11881,6 +11889,7 @@ fn finish_with_hill<P: Pes>(
                 det.raw,
                 det.bar,
                 Some(det.continuum_estimate),
+                det.noise,
                 det.products,
                 det.levels,
                 det.coarse_steps,
@@ -11943,6 +11952,7 @@ fn finish_with_hill<P: Pes>(
                 det.raw,
                 det.estimate,
                 None,
+                0.0,
                 det.products,
                 det.levels,
                 det.elements,
@@ -12011,8 +12021,9 @@ fn finish_with_hill<P: Pes>(
     ]);
     let exceeds_share = strict && (orbit_bar > cold_budget_half() || det_bar > cold_budget_half());
     let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+    // The noise of the products has a limit of its own.
     let refuse_total = |total: f64| -> Result<(), SiError> {
-        if !total.is_finite() || exceeds_share || total > limit {
+        if !total.is_finite() || exceeds_share || total - noise_bar > limit {
             Err(SiError::runtime(format!(
                 "cold ln kappa bar {total:.6e} exceeds certification bar {limit:.6e}"
             )))
@@ -12038,7 +12049,7 @@ fn finish_with_hill<P: Pes>(
         }
         Err(error) => return Err(error),
     };
-    let bar = match summed_certification_bar(split.total, spectrum_bar) {
+    let bar = match summed_certification_bar(split.total, spectrum_bar, noise_bar) {
         Ok(bar) => bar,
         Err(error) if priced_raised => {
             let heuristic = crate::bound::publish_cold_split(
@@ -12047,7 +12058,7 @@ fn finish_with_hill<P: Pes>(
                 heuristic_roundoff,
                 symmetry_bar,
             );
-            match summed_certification_bar(heuristic.total, spectrum_bar) {
+            match summed_certification_bar(heuristic.total, spectrum_bar, noise_bar) {
                 Ok(_) => return Err(SiError::numeric(NumericRefusal::UncertifiedRate)),
                 Err(_) => return Err(error),
             }
@@ -12287,18 +12298,23 @@ fn molecular_log_rot(
 }
 
 /// Add the saddle spectrum bar and refuse a total above the certification
-/// line.
+/// line. `noise_bar`, the part that the noise of the products sets, has a limit
+/// of its own and does not count.
 ///
 /// A zero spectrum keeps the validated bits. A positive spectrum is widened,
 /// and an inexact sum rounds outward.
-fn summed_certification_bar(validated: f64, spectrum_bar: f64) -> Result<f64, SiError> {
+fn summed_certification_bar(
+    validated: f64,
+    spectrum_bar: f64,
+    noise_bar: f64,
+) -> Result<f64, SiError> {
     if !(spectrum_bar.is_finite() && spectrum_bar >= 0.0) {
         return Err(SiError::runtime(
             "the saddle spectrum bar is not a finite non-negative number",
         ));
     }
     let bar = crate::bound::add_bar(validated, crate::bound::widen_bar(spectrum_bar));
-    if bar > crate::hill::LN_KAPPA_CERTIFICATION_BAR {
+    if bar - noise_bar > crate::hill::LN_KAPPA_CERTIFICATION_BAR {
         return Err(SiError::runtime(format!(
             "cold ln kappa bar {bar:.6e} exceeds certification bar {:.6e}",
             crate::hill::LN_KAPPA_CERTIFICATION_BAR
@@ -15763,6 +15779,12 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
                     out.opt_f64(*roundoff);
                     out.f64(*tol);
                 }
+                SectorRefusal::ProductNoise { level, bar, limit } => {
+                    out.u8(6);
+                    put_usize(out, *level)?;
+                    out.f64(*bar);
+                    out.f64(*limit);
+                }
             }
         }
         SiError::UnresolvedKinkSign { value, radius } => {
@@ -16854,6 +16876,11 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
                 roundoff: inp.opt_f64()?,
                 tol: inp.f64()?,
             })),
+            6 => Ok(SiError::sector(SectorRefusal::ProductNoise {
+                level: get_usize(inp)?,
+                bar: inp.f64()?,
+                limit: inp.f64()?,
+            })),
             _ => Err(SiError::runtime("cold checkpoint sector tag is unknown")),
         },
         40 => Ok(SiError::UnresolvedKinkSign {
@@ -17890,6 +17917,7 @@ pub(crate) mod tests {
             SectorRefusal::NonFiniteGap { .. }
             | SectorRefusal::UnboundedGap { .. }
             | SectorRefusal::Stalled { .. }
+            | SectorRefusal::ProductNoise { .. }
             | SectorRefusal::Uncertified { .. } => {}
         }
     }
@@ -18548,6 +18576,11 @@ pub(crate) mod tests {
                 previous: 1.0e-3,
                 roundoff: None,
                 tol: 5.0e-5,
+            }),
+            SiError::sector(SectorRefusal::ProductNoise {
+                level: 4,
+                bar: 2.5e-2,
+                limit: 1.0e-2,
             }),
             SiError::UnresolvedKinkSign {
                 value: 1.5,
@@ -27983,7 +28016,7 @@ pub(crate) mod tests {
             validate_cold_bar(just_below, 0.0, 0.0, 0.0, false).expect("sum under 1e-4");
         assert!(under_sum < line);
 
-        let over_total = summed_certification_bar(at_sum, 1.0e-10);
+        let over_total = summed_certification_bar(at_sum, 1.0e-10, 0.0);
         assert!(
             matches!(
                 &over_total,
@@ -27991,10 +28024,10 @@ pub(crate) mod tests {
             ),
             "summed_certification_bar {over_total:?}"
         );
-        let at_total = summed_certification_bar(at_sum, 0.0).expect("total at 1e-4");
+        let at_total = summed_certification_bar(at_sum, 0.0, 0.0).expect("total at 1e-4");
         assert_eq!(at_total, line);
         let under_total =
-            summed_certification_bar(under_sum, 0.0).expect("spectrum bar inside the line");
+            summed_certification_bar(under_sum, 0.0, 0.0).expect("spectrum bar inside the line");
         assert!(under_total < line);
     }
 
@@ -28287,6 +28320,7 @@ pub(crate) mod tests {
             raw,
             bar,
             continuum_estimate: 0.0,
+            noise: 0.0,
             products: 3,
             levels: 2,
             coarse_steps: 8,
@@ -41437,7 +41471,7 @@ pub(crate) mod tests {
         }
         let class = |width: f64| -> Result<std::cmp::Ordering, SiError> {
             let total = priced_split_total(inputs, width)?;
-            let bar = summed_certification_bar(total, 0.0);
+            let bar = summed_certification_bar(total, 0.0, 0.0);
             Ok(match bar {
                 Ok(bar) if bar.to_bits() == limit.to_bits() => std::cmp::Ordering::Equal,
                 Ok(bar) if bar < limit => std::cmp::Ordering::Less,

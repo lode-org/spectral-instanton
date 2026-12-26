@@ -3181,6 +3181,16 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
     let mut gate = RgpotGate::new(callback);
     let curvature = Arc::clone(&handle);
     gate.set_product(move |x, v| lock_engine(&curvature)?.product(source, x, v));
+    if let Some(step) = source.step_bohr {
+        // Half the step moves every point of the difference and doubles the
+        // noise of the forces in the product.
+        let halved = HvpSource {
+            step_bohr: Some(0.5 * step),
+            ..source
+        };
+        let again = Arc::clone(&handle);
+        gate.set_independent_product(move |x, v| lock_engine(&again)?.product(halved, x, v));
+    }
     (gate, handle)
 }
 

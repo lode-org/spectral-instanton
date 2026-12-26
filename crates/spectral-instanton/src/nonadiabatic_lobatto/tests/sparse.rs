@@ -219,6 +219,70 @@ fn a_nearly_free_split_does_not_change_the_rate() {
     assert!(last < 1e-4 * first, "{curvatures:?}");
 }
 
+/// A surface that fails once, in the first gradient after `hessians` Hessians.
+struct FailsOnce<P> {
+    surface: P,
+    hessians: usize,
+    failed: bool,
+}
+
+impl<P: Pes> Pes for FailsOnce<P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.surface.evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        if deriv >= 2 {
+            self.hessians = self.hessians.saturating_sub(n_geom);
+        } else if self.hessians == 0 && !self.failed {
+            self.failed = true;
+            return Err(SiError::runtime("no gradient"));
+        }
+        self.surface.try_evaluate(xs, n_geom, n_dof, deriv)
+    }
+}
+
+/// The first path is too coarse for its estimate, and the search from it fails.
+#[test]
+fn a_path_that_cannot_be_finished_has_hessians_at_every_node() {
+    let beta = 20.0;
+    let options = LobattoGoldenOptions {
+        elements_reactant: 8,
+        elements_product: 8,
+        newton_tolerance: 1e-3,
+        ..Default::default()
+    };
+    let seed = LobattoGoldenSeed {
+        hop: vec![0.05, 0.1],
+        tau: 0.3 * beta,
+        reactant: vec![-1.0, 0.0],
+        reactant_energy_override: None,
+        turning_reactant: None,
+        turning_product: None,
+    };
+    let mut pair = mirrored_wells(0.0, beta);
+    let full = lobatto_golden_rule_rate(&mut pair, &seed, &options).unwrap();
+    // One Hessian at the hop, and five and three along the first path.
+    let reactant = FailsOnce {
+        surface: pair.reactant,
+        hessians: 9,
+        failed: false,
+    };
+    let masses = vec![1.0; 2];
+    let mut pair = DiabaticPair::new(reactant, pair.product, 0.01, 1.0, masses, beta).unwrap();
+    let mut nearby = at_the_hop(&mut pair, &seed, 1.0);
+    let rate = sparse(&mut pair, &seed, &options, &mut nearby);
+    assert!(pair.reactant.failed);
+    assert_eq!(rate.hessian_source, [HessianSource::Surface; 2]);
+    assert_close("ln k", rate.log_rate, full.log_rate, 1e-9);
+}
+
 #[test]
 fn hessians_that_do_not_converge_are_taken_at_every_node() {
     let ridge = |fraction: f64| 4.0 + 60.0 * (-((fraction - 0.5) / 0.03).powi(2)).exp();

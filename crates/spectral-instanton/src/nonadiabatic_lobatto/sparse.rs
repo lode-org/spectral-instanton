@@ -457,8 +457,9 @@ impl Sparse<'_> {
             .finished(pair, orbit, nearby, calls)
             .and_then(|orbit| self.rate(pair, &orbit, nearby, calls));
         match (&first, &second) {
+            // A refused first path sends the caller to the Hessians at every node.
+            (_, Err(_)) => first,
             (Ok(first_rate), Ok(rate)) if error(rate) >= error(first_rate) => first,
-            (Ok(_), Err(_)) => first,
             _ => second,
         }
     }

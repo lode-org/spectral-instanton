@@ -1,0 +1,1 @@
+The search for the cold orbit now measures the noise in the forces on its path and no longer assumes one millionth of the largest force. With a loosely converged SCF the noise is larger, and the interpolated Hessians still followed it: H + H2 at 400 K with NWChem at `thresh 1e-5` took 1 300 to 6 300 force calls. It now takes about 800. The measurement needs no further calls.

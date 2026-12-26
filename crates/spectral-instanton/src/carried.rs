@@ -11,6 +11,7 @@
 //! surface's reported roundoff.
 
 use crate::cbe::{rounding_gamma, SaddleModes};
+use crate::chirp::cosine_coefficients;
 use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::linalg;
@@ -343,10 +344,11 @@ impl NodalCurvature {
         }
         let (mut q, mut f) = Self::weigh(path, gradient, masses);
         let nodes = path.len() / d;
-        let noise = GRADIENT_NOISE
-            * f.chunks_exact(d)
-                .map(|at| dot(at, at).sqrt())
-                .fold(0.0, f64::max);
+        let steepest = f
+            .chunks_exact(d)
+            .map(|at| dot(at, at).sqrt())
+            .fold(0.0, f64::max);
+        let noise = (GRADIENT_NOISE * steepest).max(NOISE_MARGIN * path_noise(&f, d)?);
         let mut hessians = Vec::with_capacity(nodes);
         let mut sources = Vec::with_capacity(nodes);
         let mut moved = false;
@@ -412,9 +414,35 @@ impl NodalCurvature {
     }
 }
 
-/// Noise of a surface's gradient, by the largest one on the path. The SCF of an
-/// electronic-structure code leaves about this much.
+/// Noise of a surface's gradient, by the largest one on the path, where
+/// [`path_noise`] finds less. The SCF of an electronic-structure code leaves
+/// about this much.
 const GRADIENT_NOISE: f64 = 1.0e-6;
+
+/// The largest error of a gradient difference by the noise of [`path_noise`],
+/// which is the size of a typical error. SCF cycles end at different depths, so
+/// some geometries are far noisier than others.
+const NOISE_MARGIN: f64 = 10.0;
+
+/// Typical noise of the gradients `f` at the nodes of a path, as a norm.
+///
+/// Along an orbit the gradient is a smooth function, and its cosine
+/// coefficients fall to rounding. Noise is as large in the last ones as in the
+/// first, and an orbit has twice the nodes that its own series needs. The last
+/// quarter is read in two halves and the smaller one counts, because a series
+/// that still falls there is not noise. An error that is smooth along the path
+/// does not show.
+fn path_noise(f: &[f64], d: usize) -> Result<f64, SiError> {
+    let panels = (f.len() / d).saturating_sub(1);
+    if panels < 6 {
+        return Ok(0.0);
+    }
+    let coeff = cosine_coefficients(f, panels, d, panels)?;
+    let quarter = (panels / 4).max(2);
+    let (early, late) = coeff[(panels - quarter) * d..].split_at(quarter.div_ceil(2) * d);
+    let level = |part: &[f64]| (dot(part, part) * d as f64 / part.len() as f64).sqrt();
+    Ok(level(early).min(level(late)) * (0.5 * panels as f64).sqrt())
+}
 
 /// The part of a Hessian that `noise / |s|` may reach before a secant is refused.
 const NOISE_IN_HESSIAN: f64 = 0.1;
@@ -737,6 +765,105 @@ mod tests {
         assert_eq!(kept.provenance, Provenance::Carried);
         // What the noise cannot explain is curvature.
         assert_ne!(carried(1e-4).hessians, vec![h.clone()]);
+    }
+
+    /// Gradients of size 1 at the nodes of a smooth path, with `error` on top.
+    fn gradients_on_a_path(panels: usize, error: impl Fn(usize) -> f64) -> Vec<f64> {
+        (0..=panels)
+            .flat_map(|t| {
+                let c = (std::f64::consts::PI * t as f64 / panels as f64).cos();
+                let e = error(t);
+                [(1.5 * c).sin() + e, (-c * c).exp() - e]
+            })
+            .collect()
+    }
+
+    /// Errors of size 1 that differ from node to node without a pattern.
+    fn jumps(t: usize) -> f64 {
+        let at = (t * t * 7 + t * 13) % 31;
+        (at as f64 - 15.0) / 9.0
+    }
+
+    #[test]
+    fn the_gradients_of_a_path_show_their_own_noise() {
+        let noise = |panels, error: &dyn Fn(usize) -> f64| {
+            path_noise(&gradients_on_a_path(panels, error), 2).unwrap()
+        };
+        for panels in [48, 96] {
+            assert!(noise(panels, &|_| 0.0) < 1e-13);
+            for size in [1e-8, 1e-5] {
+                let mean = (0..=panels)
+                    .map(|t| 2.0 * (size * jumps(t)).powi(2))
+                    .sum::<f64>()
+                    / (panels + 1) as f64;
+                let measured = noise(panels, &|t| size * jumps(t)) / mean.sqrt();
+                assert!(
+                    (0.4..=2.0).contains(&measured),
+                    "{panels} {size}: {measured}"
+                );
+            }
+            // An error without jumps looks like the surface.
+            let smooth = |t: usize| {
+                let c = (std::f64::consts::PI * t as f64 / panels as f64).cos();
+                1e-5 * (4.0 * c).sin()
+            };
+            assert!(noise(panels, &smooth) < 1e-10);
+        }
+        // A series that still falls at its end is not noise of the size of its
+        // terms: the last ones bound it.
+        let steep = |panels: usize| {
+            let f: Vec<f64> = (0..=panels)
+                .map(|t| {
+                    let c = (std::f64::consts::PI * t as f64 / panels as f64).cos();
+                    1.0 / (1.0 + 4.0 * c * c)
+                })
+                .collect();
+            path_noise(&f, 1).unwrap()
+        };
+        assert!(steep(24) < 1e-4, "{}", steep(24));
+        assert_eq!(path_noise(&[1.0; 6], 1).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn a_noisy_path_needs_a_longer_move_for_a_secant() {
+        let panels = 48;
+        let masses = vec![1.0, 1.0];
+        let path = |shift: f64| -> Vec<f64> {
+            (0..=panels)
+                .flat_map(|t| {
+                    let c = (std::f64::consts::PI * t as f64 / panels as f64).cos();
+                    [c + shift, 0.0]
+                })
+                .collect()
+        };
+        // On this surface the gradient is the position, so the Hessian is 1.
+        let gradient = |shift: f64, size: f64, from: usize| -> Vec<f64> {
+            path(shift)
+                .iter()
+                .enumerate()
+                .map(|(at, x)| x + size * jumps(at / 2 + from))
+                .collect()
+        };
+        let h = vec![1.0, 0.0, 0.0, 1.0];
+        let updated = |shift: f64, size: f64| {
+            let (q, f) = NodalCurvature::weigh(&path(0.0), &gradient(0.0, size, 0), &masses);
+            let from = NodalCurvature {
+                d: 2,
+                q,
+                f,
+                hessians: vec![h.clone(); panels + 1],
+                provenance: Provenance::Surface,
+            };
+            let to =
+                NodalCurvature::carried(&from, &path(shift), &gradient(shift, size, 5), &masses)
+                    .unwrap()
+                    .unwrap();
+            to.hessians.iter().filter(|now| **now != h).count()
+        };
+        // Errors of 1e-5 on a move of 1e-5 are ten times the fixed limit.
+        assert_eq!(updated(1e-5, 1e-5), 0);
+        // The same errors do not hide a move of 0.01.
+        assert!(updated(1e-2, 1e-5) > panels / 2);
     }
 
     #[test]

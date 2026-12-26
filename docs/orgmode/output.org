@@ -233,7 +233,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =warning= | Which size is above its limit, see below. Null does not mean that the first order is enough. |
 | =path=, =path_of_integrated_mode=, =reactants= | First order of the orbit, the first order of what is integrated, which is taken off, and that of each reactant. |
 | =saddle=, =crossover_shape= | Only at =β/β_c= up to 1.5: what the barrier top adds, and how much of =correction= replaces the shape of the orbits that the uniform formula continues past the crossover. |
-| =largest_mode= | Largest part of one soft mode. |
+| =largest_mode= | Largest part of one soft mode. Next to the crossover it includes an integrated mode, which the orbits of that integral take to first order. |
 | =bar= | See below. |
 | =refusal= | Why there is no correction. |
 
@@ -284,7 +284,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 Where the plain rate was refused every field in this object is null.
 
 ** =total_evaluations=
-The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate= and =internal_rotation=. It leaves out =crossover.evaluations=, which the rows share, and the calls of a search that ended in a refusal. Null on a refused row.
+The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate= and =internal_rotation=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
 
 | Field                    | Meaning                                                                                                                                       |
 |--------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|

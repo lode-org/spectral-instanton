@@ -38,12 +38,27 @@ It does not include:
 
 | T (K) | uniform  | with bend and first order | bar in =ln k= | MCTDH    | RPMD     |
 |-------+----------+---------------------------+---------------+----------+----------|
-|   500 | 2.70e-16 | 2.90e-16                  | 0.09          | 1.80e-16 | 2.57e-16 |
-|   300 | 9.89e-20 | 1.24e-19                  | 0.32          | 8.4e-20  | 1.14e-19 |
+|   500 | 2.70e-16 | 2.94e-16                  | 0.17          | 1.80e-16 | 2.57e-16 |
+|   300 | 9.89e-20 | 1.24e-19                  | 0.31          | 8.4e-20  | 1.14e-19 |
 |   250 | 3.47e-21 | 4.69e-21                  | 0.40          | 3.1e-21  | -        |
-|   200 | 5.53e-23 | 7.39e-23                  | 0.38          | -        | 6.15e-23 |
+|   200 | 5.53e-23 | 7.39e-23                  | 0.37          | -        | 6.15e-23 |
 
-  The correction moves the rate *away* from MCTDH, by 0.07 at 500 K and by 0.23 and 0.30 at 300 and 250 K. The bar leaves out the MCTDH rate at all three, by 0.39, 0.07 and 0.01, and the RPMD one at 500 K by 0.04. The uniform rate without the correction is closer to MCTDH because errors cancel in it.
+  The correction moves the rate *away* from MCTDH, by 0.08 at 500 K and by 0.23 and 0.30 at 300 and 250 K. The bar leaves out the MCTDH rate at all three, by 0.32, 0.08 and 0.01. It holds all three RPMD rates. The uniform rate without the correction is closer to MCTDH because errors cancel in it.
+- D + D2 on the CCI surface of potlibc, collinear, less the exact quantum rate on the same surface. Values are $\ln\kappa$, and the bar is =next_order= and =numerical= together:
+
+| T (K) | exact | without the correction | with it | bar  |
+|-------+-------+------------------------+---------+------|
+|   500 | 0.381 | +0.25                  | -0.01   | 0.32 |
+|   320 | 0.770 | +0.15                  | -0.00   | 0.28 |
+|   256 | 1.111 | +0.09                  | -0.01   | 0.26 |
+|   228 | 1.361 | +0.14                  | -0.01   | 0.26 |
+|   200 | 1.734 | +0.16                  | +0.01   | 0.36 |
+|   185 | 2.019 | +0.07                  | +0.04   | 0.49 |
+|   170 | 2.402 | -0.10                  | +0.09   | 0.49 |
+|   120 | 5.455 | -0.73                  | -0.43   | 0.50 |
+|   100 | 8.691 | -0.50                  | -0.25   | 0.37 |
+
+  From 500 to 210 K the corrected rate is within 0.011 of the exact one, and at none of the 21 temperatures with a corrected rate is the exact one outside the bar. From 164 to 125 K a part is above the size limit, and the output has a warning in place of the rate. The sum would be off by up to 0.22 from 164 to 135 K and by 1.1 at 130 K, where the uniform rate itself is off by 1.5. This reaction on a line has no bend and no rotation, so it does not test the soft modes on which the models above fail.
 - It has no recrossing. The published RPMD transmission coefficients are 0.67 at 500 K, 0.66 at 300 K and 0.61 at 200 K, for a dividing surface of their own.
 - On cooling it fails before the terms look large. At 100 K the first order of the modes other than the bend is +0.90, and a path integral on the same surface lies 0.97 ± 0.3 below it, near the rate without it. At 150 K the two agree. Such rows are above the size limit of 0.5.
 - At 1.5 times the inverse crossover temperature one form follows the other. The step there was up to 0.02 on Eckart barriers and 0.09 on H + CH4.

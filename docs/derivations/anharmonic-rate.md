@@ -43,6 +43,13 @@ this integral alone. With \(u\) the harmonic action of the bend, the action
 the directions. The quantum part of the bend and its coupling to the barrier are not
 in the integral and stay in \(\Gamma_\mathrm{top}\).
 
+**Check.** Three models with a bend and an exact rate from coupled channels, from 0.99
+to 1.32 \(T_c\). The integral of the bend is −0.01 to −0.06. \(\ln\kappa\) less the
+exact value is −0.05 to −0.14 without the correction and at most 0.02 with it, in all
+15 rows. On six models with a very soft bend the integral through the crossover changes
+by 0.26 or more when one orbit is left out, and the report withholds the corrected
+\(\ln\kappa\). The part of the bend alone is above the limit there as well.
+
 At the barrier top the flux \(\tfrac12\omega/\sin(\tfrac12\beta\omega)\) takes the
 place of \(1/\sin(\tfrac12\beta\omega)\), and the first-order change of \(\omega\) is
 part of \(\Gamma\).
@@ -154,6 +161,26 @@ better. The push is below 0.1 on both models and does not tell them apart. On
 H + CH\(_4\) at 100 K a path integral on the same surface is 0.97 ± 0.3 below the
 first order. There the size of the correction, 0.90, is above the limit. None of the
 second-order terms that were calculated explains these gaps.
+
+**A real surface.** Collinear D + D\(_2\) on the CCI surface has an exact quantum
+rate that uses no orbit: scattering in hyperspherical coordinates, then the
+Boltzmann integral. The crossover is at 243.2 K. \(\ln\kappa\) less the exact value:
+
+| \(T\) (K) | without the correction | with it | bar |
+|---|---|---|---|
+| 500 | +0.250 | −0.008 | 0.32 |
+| 256 | +0.093 | −0.006 | 0.26 |
+| 228 | +0.144 | −0.011 | 0.26 |
+| 200 | +0.162 | +0.008 | 0.36 |
+| 185 | +0.070 | +0.038 | 0.49 |
+| 170 | −0.097 | +0.085 | 0.49 |
+| 120 | −0.733 | −0.434 | 0.50 |
+| 100 | −0.500 | −0.254 | 0.37 |
+
+At 21 of 33 temperatures no part is above the limits, and the exact value is inside
+the bar at all 21. It is no test of a bend or a rotation, which a reaction on a
+line does not have. From 164 to 125 K a part is above the limit: the part of the
+mode that softens there is up to 1.2.
 
 The change of the orbit with its energy is not looked at as a soft mode, and the
 others are measured with it held. Next to \(T_c\) it is the softest mode, and the

@@ -571,3 +571,72 @@ fn an_unknown_name_lists_the_closest_ones() {
     let library = refusal(Path::new("/no/libpotlibc.so"), "water", "O H H", "");
     assert!(library.contains("set pes.library"), "{library}");
 }
+
+/// Exact ln κ of collinear D + D2 on CCI from quantum scattering in
+/// hyperspherical coordinates, which uses no orbit.
+#[test]
+#[ignore = "needs potlibc with its cci plugin: set POTLIBC_LIBRARY and POTLIBC_PLUGIN_DIR"]
+fn the_first_order_correction_holds_the_exact_rate_of_collinear_d_and_d2() {
+    let exact = [
+        (500.0, 0.381),
+        (256.0, 1.111),
+        (228.0, 1.361),
+        (100.0, 8.691),
+    ];
+    let library = std::env::var("POTLIBC_LIBRARY").expect("POTLIBC_LIBRARY");
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-collinear");
+    std::fs::create_dir_all(&directory).expect("create the directory of the case");
+    // The flag 6 holds y and z of an atom.
+    std::fs::write(
+        directory.join("saddle.con"),
+        "D + D2 saddle\n{\"con_spec_version\":2}\n80.0 80.0 80.0\n90.0 90.0 90.0\n\
+         0 0\n0 0 1\n1\n3\n2.01410177812\nH\nCoordinates of Component 1\n\
+         39.0701337878803 40.0 40.0 6 0\n40.0 40.0 40.0 6 1\n40.9298662121197 40.0 40.0 6 2\n",
+    )
+    .expect("write geometry");
+    let config = directory.join("config.toml");
+    let temperatures = exact.map(|(temperature, _)| temperature);
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+                temperatures = {temperatures:?}
+                [system]
+                name = "collinear D + D2"
+                geometry = "saddle.con"
+                molecule = true
+                [pes]
+                kind = "potlibc"
+                surface = "cci"
+                library = "{library}"
+                [[anharmonic.reactants]]
+                name = "D"
+                atoms = [2]
+                [[anharmonic.reactants]]
+                name = "D2"
+                atoms = [0, 1]
+                [output]
+                format = "json"
+            "#
+        ),
+    )
+    .expect("write config");
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg("rate")
+        .arg(&config)
+        .output()
+        .expect("run spectral-instanton");
+    let rows = rows(&output);
+    assert_eq!(rows.len(), exact.len());
+    for (row, (temperature, exact)) in rows.iter().zip(exact) {
+        assert_eq!(row["temperature_k"], temperature);
+        let part = &row["anharmonic"];
+        let bar = part["bar"]["next_order"].as_f64().expect("next order")
+            + part["bar"]["numerical"].as_f64().expect("numerical error");
+        let error = (part["ln_kappa"].as_f64().expect("corrected rate") - exact).abs();
+        assert!(error < bar, "{temperature} K: {error} outside {bar}");
+        if temperature > 210.0 {
+            assert!(error < 0.012, "{temperature} K: {error}");
+        }
+    }
+}

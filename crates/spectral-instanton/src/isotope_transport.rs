@@ -36,9 +36,10 @@
 //!   doi:10.1063/1.4772676.
 
 use crate::error::SiError;
+use crate::harmonics;
 use crate::soft_mode::erfcx;
 use std::f64::consts::PI;
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{cospi_certified, exp_certified, ln_certified};
 
 /// Exact equal-action quartic ray map and triangular spherical volume Jacobian.
 ///
@@ -217,7 +218,7 @@ impl Lcg {
     fn next_normal(&mut self) -> f64 {
         let u1 = self.next_u01();
         let u2 = self.next_u01();
-        (-2.0 * ln_certified(u1)).sqrt() * (2.0 * PI * u2).cos()
+        (-2.0 * ln_certified(u1)).sqrt() * cospi_certified(2.0 * u2)
     }
 }
 
@@ -257,12 +258,16 @@ pub fn high_dim_fourier_transport_benchmark(
     let mut cos_tab = vec![0.0; n_grid * k_pairs];
     let mut sin_tab = vec![0.0; n_grid * k_pairs];
     for g in 0..n_grid {
-        let theta = 2.0 * PI * g as f64 / n_grid as f64;
-        for k in 0..k_pairs {
-            let ang = (k + 1) as f64 * theta;
-            cos_tab[g * k_pairs + k] = std::f64::consts::SQRT_2 * ang.cos();
-            sin_tab[g * k_pairs + k] = std::f64::consts::SQRT_2 * ang.sin();
-        }
+        harmonics::for_each(
+            2.0 * g as f64 / n_grid as f64,
+            k_pairs + 1,
+            |k, sine, cosine| {
+                if k > 0 {
+                    cos_tab[g * k_pairs + k - 1] = std::f64::consts::SQRT_2 * cosine;
+                    sin_tab[g * k_pairs + k - 1] = std::f64::consts::SQRT_2 * sine;
+                }
+            },
+        );
     }
 
     let quartic_action = |a_c: &[f64], b_c: &[f64]| -> f64 {

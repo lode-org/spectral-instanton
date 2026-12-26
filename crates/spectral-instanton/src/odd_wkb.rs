@@ -62,7 +62,9 @@
 use std::fmt;
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
-use rgsafemath_core::{exp_certified, ln_certified, log_add_exp_certified, log_sinh_positive};
+use rgsafemath_core::{
+    exp_certified, ln_certified, log_add_exp_certified, log_sinh_positive, sincospi_certified,
+};
 use rustfft::num_complex::Complex;
 
 use crate::error::SiError;
@@ -531,8 +533,9 @@ fn contour_nodes(shape: &Shape, level: u32) -> Result<Vec<Node>, OddRefusal> {
                 let h = PI / arc as f64;
                 for p in 0..arc {
                     for (x, w, _) in rule.iter() {
-                        let angle = from + h * (p as f64 + 0.5 * (x + 1.0));
-                        let e = C::new(angle.cos(), angle.sin());
+                        let (sine, cosine) =
+                            sincospi_certified(from + (p as f64 + 0.5 * (x + 1.0)) / arc as f64);
+                        let e = C::new(cosine, sine);
                         nodes.push(Node {
                             z: C::new(centre, 0.0) + e * b,
                             dz: C::new(0.0, 1.0) * e * (b * 0.5 * h * w),
@@ -541,17 +544,17 @@ fn contour_nodes(shape: &Shape, level: u32) -> Result<Vec<Node>, OddRefusal> {
                 }
             };
             segment(&mut nodes, -b);
-            arcs(&mut nodes, s2, -0.5 * PI);
+            arcs(&mut nodes, s2, -0.5);
             segment(&mut nodes, b);
-            arcs(&mut nodes, s1, 0.5 * PI);
+            arcs(&mut nodes, s1, 0.5);
             Ok(nodes)
         }
         Shape::Circle { centre, r, nodes } => {
             let n = scaled_count(nodes, level)?;
             Ok((0..n)
                 .map(|k| {
-                    let angle = 2.0 * PI * k as f64 / n as f64;
-                    let e = C::new(angle.cos(), angle.sin());
+                    let (sine, cosine) = sincospi_certified(2.0 * k as f64 / n as f64);
+                    let e = C::new(cosine, sine);
                     Node {
                         z: C::new(centre, 0.0) + e * r,
                         dz: C::new(0.0, 1.0) * e * (r * 2.0 * PI / n as f64),

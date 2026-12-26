@@ -545,7 +545,12 @@ pub enum HillSector {
 impl HillSector {
     /// Calls `visit(k, φ_k(u), φ_k'(u))` for the first `n_modes` functions of
     /// the sector, counted from 0.
-    fn for_each_mode(self, u: f64, n_modes: usize, mut visit: impl FnMut(usize, f64, f64)) {
+    pub(crate) fn for_each_mode(
+        self,
+        u: f64,
+        n_modes: usize,
+        mut visit: impl FnMut(usize, f64, f64),
+    ) {
         let slope = |order: usize| SQRT_2 * order as f64 * PI;
         match self {
             Self::EvenNeumann => harmonics::for_each(u, n_modes, |order, sine, cosine| {

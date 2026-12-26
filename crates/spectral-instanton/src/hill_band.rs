@@ -122,7 +122,7 @@ use rustfft::num_complex::Complex;
 use crate::error::SiError;
 use crate::linalg;
 use crate::outward::{add_up, mul_up, sqrt_up};
-use rgsafemath_core::ln_certified;
+use rgsafemath_core::{ln_certified, sincospi_certified};
 
 /// Largest imaginary part, relative to the largest real one, of an even
 /// Hessian. The imaginary parts are its odd part in time. What is dropped of
@@ -341,11 +341,11 @@ impl HillCoreInverse {
                 .functions
                 .iter()
                 .map(|&(mode, part)| {
-                    let phase = 2.0 * PI * mode as f64 * tau / self.beta;
+                    let (sine, cosine) = sincospi_certified(2.0 * mode as f64 * tau / self.beta);
                     match part {
                         _ if mode == 0 => 1.0,
-                        Part::Cosine => SQRT_2 * phase.cos(),
-                        Part::Sine => SQRT_2 * phase.sin(),
+                        Part::Cosine => SQRT_2 * cosine,
+                        Part::Sine => SQRT_2 * sine,
                     }
                 })
                 .collect();

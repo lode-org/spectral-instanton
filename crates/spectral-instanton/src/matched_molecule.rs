@@ -36,7 +36,7 @@ use crate::pes::Pes;
 use crate::qnf::{saddle_thermal_form, NormalForm, ThermalForm};
 use crate::SiError;
 use std::f64::consts::PI;
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, sinpi_certified};
 
 /// The saddle normal form of a surface, with the gaps of its derivative
 /// tensors between the step and the doubled step.
@@ -543,7 +543,7 @@ pub fn matched_leading(
     let regular = if x.abs() < 1e-2 {
         (PI / c) * (x / 6.0 + 7.0 * x.powi(3) / 360.0 + 31.0 * x.powi(5) / 15120.0)
     } else {
-        (PI / c) * (1.0 / x.sin() - 1.0 / x)
+        (PI / c) * (1.0 / sinpi_certified(u / c) - 1.0 / x)
     };
     let boundary = tau * regular;
     let total = primitive_value + boundary;

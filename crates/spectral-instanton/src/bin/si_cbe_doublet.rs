@@ -34,7 +34,7 @@ use spectral_instanton::{
     KB_DEFAULT,
 };
 use std::f64::consts::PI;
-use rgsafemath_core::{atan2_certified, exp_certified, ln_certified};
+use rgsafemath_core::{atan2_certified, exp_certified, ln_certified, sinpi_certified};
 
 const ATOMS: usize = 6;
 const GAUGE: usize = 7;
@@ -139,8 +139,8 @@ impl Ring {
                 let mut weight = 0.0;
                 for k in 1..n / 2 {
                     let w = 2.0 * PI * k as f64 / period;
-                    weight -=
-                        2.0 * w * (2.0 * PI * k as f64 * (i as f64 - j as f64) / n as f64).sin();
+                    let turns = k as f64 * (i as f64 - j as f64) / n as f64;
+                    weight -= 2.0 * w * sinpi_certified(2.0 * turns);
                 }
                 weight /= n as f64;
                 // d/dτ q_i = Σ_j D_ij q_j, D_ij = −(2/N) Σ_k ω_k sin(2πk(i−j)/N).

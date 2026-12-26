@@ -39,8 +39,7 @@ use spectral_instanton::variational_schur::{
     build_variational_schur_basis, hutchpp_positive_trace_split, open_channel_unitarity_bound,
 };
 use spectral_instanton::{dense_solve, eigvalsh_values, InvertedBarrier, SiError};
-use std::f64::consts::PI;
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{cospi_certified, exp_certified, ln_certified, sinpi_certified};
 
 struct Lcg(u64);
 impl Lcg {
@@ -156,11 +155,12 @@ fn run_feshbach_record() -> Value {
     let beta = 9.0_f64;
     let mut w_samples = vec![0.0; nq * d * d];
     for t in 0..nq {
-        let theta = 2.0 * PI * (t as f64) / (nq as f64);
-        let sech2 = 1.0 / (1.8 * theta.sin()).cosh().powi(2);
-        let w00 = 0.35 - 1.6 * sech2 + 0.12 * (2.0 * theta).cos();
-        let w11 = 2.4 + 0.45 * (2.0 * theta).cos() + 0.15 * (4.0 * theta).cos();
-        let w01 = 0.35 * theta.cos() + 0.18 * (3.0 * theta).cos();
+        let x = 2.0 * t as f64 / nq as f64;
+        let [cos1, cos2, cos3, cos4] = [1.0, 2.0, 3.0, 4.0].map(|k| cospi_certified(k * x));
+        let sech2 = 1.0 / (1.8 * sinpi_certified(x)).cosh().powi(2);
+        let w00 = 0.35 - 1.6 * sech2 + 0.12 * cos2;
+        let w11 = 2.4 + 0.45 * cos2 + 0.15 * cos4;
+        let w01 = 0.35 * cos1 + 0.18 * cos3;
         let base = t * d * d;
         w_samples[base] = w00;
         w_samples[base + 1] = w01;
@@ -548,12 +548,11 @@ fn run_moment_tomography_record() -> Value {
     let n_ang = 256usize;
     let mut orbits = Vec::new();
     for k in 0..=24 {
-        let big_t = (std::f64::consts::FRAC_PI_2 * k as f64 / 24.0).sin();
+        let big_t = sinpi_certified(k as f64 / 48.0);
         let (mut tau, mut j1, mut h) = (0.0, 0.0, 0.0);
         let dphi = std::f64::consts::FRAC_PI_2 / n_ang as f64;
         for m in 0..n_ang {
-            let ang = (m as f64 + 0.5) * dphi;
-            let tt = big_t * ang.sin();
+            let tt = big_t * sinpi_certified((m as f64 + 0.5) / (2 * n_ang) as f64);
             let (p, p1, p2) = xp(tt);
             let (mm, m1, m2) = xm(tt);
             tau += dphi * (p1 - m1);

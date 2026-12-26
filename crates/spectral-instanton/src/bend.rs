@@ -62,7 +62,10 @@ use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::gauss_jacobi_rule;
 use crate::step_error::Orbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
-use rgsafemath_core::{acos_certified, atan2_certified, exp_certified, ln_certified};
+use rgsafemath_core::{
+    acos_certified, atan2_certified, cospi_certified, exp_certified, ln_certified,
+    sincospi_certified,
+};
 
 /// Start of every refusal of an integral over a soft mode next to the
 /// temperature where the orbit splits. The Gaussian rate diverges there.
@@ -1261,8 +1264,9 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
             held = ray.follow(held, 0.15 * end.radius * f64::from(i))?;
         }
         let (action, _) = ring.gradient(held.ring())?;
-        harmonic[0] += (action - frame.centre.action) * angle.cos();
-        harmonic[1] += (action - frame.centre.action) * angle.sin();
+        let (sine, cosine) = sincospi_certified(2.0 * f64::from(third) / 3.0);
+        harmonic[0] += (action - frame.centre.action) * cosine;
+        harmonic[1] += (action - frame.centre.action) * sine;
     }
     let offset = atan2_certified(harmonic[1], harmonic[0]);
     // The integrand falls fastest and slowest where `cos 3φ` is 1 and -1.
@@ -1304,7 +1308,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         .chunks_exact(2 * ring.d)
         .enumerate()
         .flat_map(|(j, bead)| {
-            let scale = 1.0 + 0.5 * (PI * (j as f64 + 0.5) / n as f64).cos();
+            let scale = 1.0 + 0.5 * cospi_certified((j as f64 + 0.5) / n as f64);
             bead.iter().map(move |v| scale * v)
         })
         .collect();

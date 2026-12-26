@@ -22,7 +22,7 @@ use spectral_instanton::{
     DunhamFactor, DunhamFamily, Eckart, Pes, PesDeriv, SiError, KB_DEFAULT,
 };
 use std::f64::consts::PI;
-use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, sinpi_certified};
 
 const RHOS_ECKART: [f64; 11] = [0.6, 0.8, 0.9, 1.0, 1.1, 1.2, 4.0 / 3.0, 1.5, 2.0, 3.0, 6.0];
 const RHOS_BARRIER: [f64; 10] = [0.6, 0.8, 0.9, 1.0, 1.1, 1.2, 4.0 / 3.0, 1.5, 2.0, 3.0];
@@ -193,8 +193,7 @@ fn pct(gap: f64) -> f64 {
 
 fn bell_ln_kappa(rho: f64) -> Option<f64> {
     if rho > 0.0 && rho < 0.9999 {
-        let th = PI * rho;
-        Some(ln_certified(th / th.sin()))
+        Some(ln_certified(PI * rho / sinpi_certified(rho)))
     } else {
         None
     }

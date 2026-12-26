@@ -42,7 +42,8 @@ use rgmin::continuation::{
     continue_natural, Advance, ContinuationError, Leg, NaturalBranch, NaturalOptions,
 };
 use rgsafemath_core::{
-    acos_certified, atan2_certified, exp_certified, ln_certified, log_sum_exp_certified,
+    acos_certified, atan2_certified, cospi_certified, exp_certified, ln_certified,
+    log_sum_exp_certified,
 };
 
 use crate::bend::{beside, cosines_of, gram, orthonormal, Ring, NEAR_SPLIT, RIGID};
@@ -494,7 +495,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
         let share = (0..ring.n)
             .map(|j| {
                 let lean = if tilt {
-                    0.5 * (PI * (j as f64 + 0.5) / n).cos()
+                    0.5 * cospi_certified((j as f64 + 0.5) / n)
                 } else {
                     0.0
                 };

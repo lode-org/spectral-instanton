@@ -24,11 +24,12 @@
 
 use crate::counter::CallCounter;
 use crate::error::SiError;
+use crate::harmonics;
 use crate::linalg::eigh;
 use crate::pes::Pes;
 use crate::spectral::fluctuation_samples;
 use rgmin::laplace_quad::psis_smooth_log_weights;
-use rgsafemath_core::{exp_certified, ln_certified, log_sum_exp_certified};
+use rgsafemath_core::{cospi_certified, exp_certified, ln_certified, log_sum_exp_certified};
 use std::f64::consts::PI;
 
 /// Result of [`anharmonic_fluctuation_factor`].
@@ -87,7 +88,7 @@ impl Xoshiro {
         ((self.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     }
     fn normal(&mut self) -> f64 {
-        (-2.0 * ln_certified(self.uniform())).sqrt() * (2.0 * PI * self.uniform()).cos()
+        (-2.0 * ln_certified(self.uniform())).sqrt() * cospi_certified(2.0 * self.uniform())
     }
 }
 
@@ -151,11 +152,11 @@ impl Fluctuations {
         let kernel: Vec<f64> = (0..nq)
             .map(|s| {
                 let mut sum = 0.0;
-                for k in 1..=nq / 2 {
+                harmonics::for_each_cosine(2.0 * s as f64 / nq as f64, nq / 2 + 1, |k, cosine| {
                     let nu = omega * k as f64;
                     let weight = if k == nq / 2 { 1.0 } else { 2.0 };
-                    sum += weight * nu * nu * (2.0 * PI * (k * s) as f64 / nq as f64).cos();
-                }
+                    sum += weight * nu * nu * cosine;
+                });
                 sum / nq as f64
             })
             .collect();
@@ -181,15 +182,14 @@ impl Fluctuations {
             let mut tangent = vec![0.0; n];
             for i in 0..nq {
                 let (mut velocity, mut acceleration) = (vec![0.0; d], vec![0.0; d]);
-                for k in 1..k_count {
+                harmonics::for_each(2.0 * i as f64 / nq as f64, k_count, |k, s, c| {
                     let nu = omega * k as f64;
-                    let (s, c) = (nu * dt * i as f64).sin_cos();
                     for p in 0..d {
                         let amp = coeff[k * d + p] * root[p];
                         velocity[p] -= nu * amp * s;
                         acceleration[p] -= nu * nu * amp * c;
                     }
-                }
+                });
                 // At a turning point the tangent is the acceleration.
                 let turning = i == 0 || 2 * i == nq;
                 let along = if turning { &acceleration } else { &velocity };

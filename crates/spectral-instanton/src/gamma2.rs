@@ -19,7 +19,10 @@ use crate::linalg;
 use crate::log_domain::{log_cosh, softplus};
 use crate::pes::Pes;
 use crate::spectral::{cosine_at, cosine_path, PI as SPECTRAL_PI};
-use rgsafemath_core::{exp_certified, expm1_certified, ln1p_certified, ln_certified, log_sinh_positive};
+use rgsafemath_core::{
+    cospi_certified, exp_certified, expm1_certified, ln1p_certified, ln_certified,
+    log_sinh_positive, sincospi_certified,
+};
 use twofloat::TwoFloat;
 
 const PI: f64 = SPECTRAL_PI;
@@ -2754,8 +2757,8 @@ fn static_scalar_diagrams<P: Pes>(
     for separation in 0..beads {
         let mut sum = TwoFloat::from(0.0);
         for (mode, inverse) in inverse_eigenvalues.iter().enumerate() {
-            let angle = 2.0 * PI * (mode * separation) as f64 / beads as f64;
-            sum += TwoFloat::from(angle.cos()) * *inverse;
+            let cosine = cospi_certified(2.0 * (mode * separation) as f64 / beads as f64);
+            sum += TwoFloat::from(cosine) * *inverse;
         }
         green.push(sum / TwoFloat::from(beads as f64));
     }
@@ -3759,9 +3762,9 @@ fn fourier_modes(beads: usize, k_max: usize) -> Vec<Vec<f64>> {
         let mut vc = vec![0.0; beads];
         let mut vs = vec![0.0; beads];
         for bead in 0..beads {
-            let angle = 2.0 * PI * (k * bead) as f64 / beads as f64;
-            vc[bead] = scale * angle.cos();
-            vs[bead] = scale * angle.sin();
+            let (sine, cosine) = sincospi_certified(2.0 * (k * bead) as f64 / beads as f64);
+            vc[bead] = scale * cosine;
+            vs[bead] = scale * sine;
         }
         modes.push(vc);
         modes.push(vs);

@@ -73,7 +73,7 @@ use checkpoint::{crc32, version_crc};
 pub use checkpoint::{read_cold_ladder_checkpoint, write_cold_ladder_checkpoint, ColdCheckpoint};
 pub use jacobi::{cold_ln_kappa_jacobi, jacobi_orbit, JacobiOrbit, JacobiRate, PeriodTransfer};
 use onset::Onset;
-use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, sinpi_certified};
 
 /// The physical system: masses, the saddle, and the external frame.
 ///
@@ -10022,7 +10022,7 @@ pub(super) fn opening_map(options: &ColdOptions) -> Result<ChirpMap, SiError> {
     ChirpMap::from_parts(
         options.map == ColdMap::Plain,
         0.5 * PI,
-        (2.0 * PI / 3.0).sin(),
+        sinpi_certified(2.0 / 3.0),
         options.amplitude,
         options.amplitude_coefficient,
     )

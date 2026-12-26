@@ -36,6 +36,7 @@
 //! `has_directional_second_derivative` does not prove analytic fourth
 //! derivatives, and a finite-difference or HVP-only surface is refused.
 
+use crate::chirped_hill::HillSector;
 use crate::linalg::{self, dot, norm2};
 use crate::pes::{Pes, Phase};
 use rgsafemath_core::ln1p_certified;
@@ -763,7 +764,6 @@ impl PinnedBasis {
         let mut weights = Vec::new();
         let mut endpoint_maps: [Mat; 4] = std::array::from_fn(|_| zeros(d, n));
         let mut jacobian_end = [0.0; 4];
-        let root2 = std::f64::consts::SQRT_2;
         for leg in 0..2 {
             let nj = jacobians[leg].len();
             let ns = modes[leg];
@@ -777,7 +777,7 @@ impl PinnedBasis {
                 if jac <= 0.0 {
                     return Err(NloRefusal::Shape("nonpositive chirp Jacobian"));
                 }
-                let u = i as f64 * step;
+                let u = i as f64 / (nj - 1) as f64;
                 let end_node = i == 0 || i + 1 == nj;
                 let w = if end_node { 0.5 * step } else { step };
                 let mut b = zeros(d, n);
@@ -787,17 +787,14 @@ impl PinnedBasis {
                     b[a][(1 - leg) * d + a] = u;
                     db[a][leg * d + a] = -1.0;
                     db[a][(1 - leg) * d + a] = 1.0;
-                    for k in 0..ns {
-                        let freq = (k + 1) as f64 * std::f64::consts::PI;
-                        let col = (first_mode + k) * d + a;
-                        b[a][col] = if end_node {
-                            0.0
-                        } else {
-                            root2 * (freq * u).sin()
-                        };
-                        db[a][col] = root2 * freq * (freq * u).cos();
-                    }
                 }
+                HillSector::OddDirichlet.for_each_mode(u, ns, |k, value, slope| {
+                    for a in 0..d {
+                        let col = (first_mode + k) * d + a;
+                        b[a][col] = value;
+                        db[a][col] = slope;
+                    }
+                });
                 for row in &db {
                     for p in 0..n {
                         if row[p] == 0.0 {

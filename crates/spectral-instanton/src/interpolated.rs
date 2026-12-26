@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::f64::consts::PI;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use rgsafemath_core::{blue_norm2, dot2, Neumaier};
+use rgsafemath_core::{blue_norm2, cospi_certified, dot2, Neumaier};
 use serde::{Deserialize, Serialize};
 
 use crate::bound::publish_cold_split;
@@ -237,7 +237,7 @@ pub(crate) fn lengths_along(positions: impl IntoIterator<Item = Vec<f64>>) -> Ve
 /// `count` Chebyshev–Lobatto points from 1 to -1.
 pub(crate) fn chebyshev_lobatto(count: usize) -> Vec<f64> {
     (0..count)
-        .map(|j| (PI * j as f64 / (count - 1) as f64).cos())
+        .map(|j| cospi_certified(j as f64 / (count - 1) as f64))
         .collect()
 }
 

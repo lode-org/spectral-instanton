@@ -17,6 +17,7 @@ use std::f64::consts::PI;
 
 use rgsafemath_core::{
     blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, expm1_certified, gamma, ln_certified,
+    sincospi_certified,
 };
 
 use crate::error::SiError;
@@ -329,7 +330,10 @@ impl SpinBoson {
         }
         let f = modes as f64;
         let omega: Vec<f64> = (0..modes)
-            .map(|j| cutoff * ((j as f64 + 0.5) * PI / (2.0 * f)).tan())
+            .map(|j| {
+                let (sine, cosine) = sincospi_certified((j as f64 + 0.5) / (2.0 * f));
+                cutoff * (sine / cosine)
+            })
             .collect();
         let share = reorganization_energy / f;
         Ok(Self {

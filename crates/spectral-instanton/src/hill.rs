@@ -14,7 +14,9 @@ use crate::hill_band::{
     FREQUENCY, UNIT,
 };
 use crate::linalg::{self, EPS};
-use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified};
+use rgsafemath_core::{
+    exp_certified, ln1p_certified, ln_certified, sincospi_certified, sinpi_certified,
+};
 
 fn prefactor_invalid(detail: &'static str) -> SiError {
     SiError::prefactor(PrefactorRefusal::InvalidInput { detail })
@@ -395,12 +397,11 @@ fn curvature_weight(u: f64) -> Option<f64> {
         }
     } else {
         let s = (-u).sqrt();
-        let y = PI * s;
-        let sine = y.sin();
+        let (sine, cosine) = sincospi_certified(s);
         if sine.abs() <= 1.0e-10 {
             return None;
         }
-        let weight = -PI * y.cos() / sine / s;
+        let weight = -PI * cosine / sine / s;
         if weight.is_finite() {
             Some(weight)
         } else {
@@ -449,12 +450,11 @@ fn equal_square(u: f64) -> Option<f64> {
         }
     } else {
         let t = (-u).sqrt();
-        let y = PI * t;
-        let sine = y.sin();
+        let (sine, cosine) = sincospi_certified(t);
         if sine.abs() <= 1.0e-10 {
             return None;
         }
-        let cot = y.cos() / sine;
+        let cot = cosine / sine;
         PI * cot / (2.0 * t.powi(3)) + PI * PI / (sine * sine * 2.0 * t * t)
     };
     if sum.is_finite() {
@@ -490,16 +490,6 @@ fn pair_omitting_zero(n2: f64, other: f64) -> Option<f64> {
     }
 }
 
-fn sincospi(x: f64) -> (f64, f64) {
-    let k = x.round();
-    let (s, c) = (PI * (x - k)).sin_cos();
-    if k % 2.0 == 0.0 {
-        (s, c)
-    } else {
-        (-s, -c)
-    }
-}
-
 /// Nonzero-lag negative-negative dimensionless pair sum
 /// `Σ_j 1 / ((j² + u) ((j - n)² + v))` for `u = -a² < 0`, `v = -b² < 0`, `n ≠ 0`.
 ///
@@ -515,16 +505,19 @@ fn dimensionless_pair_neg_neg(n: i32, u: f64, v: f64) -> Option<f64> {
     let nf = ni as f64;
     let a = (-u.min(v)).sqrt();
     let b = (-u.max(v)).sqrt();
-    let (sa, ca) = sincospi(a);
-    let (sb, cb) = sincospi(b);
+    let (sa, ca) = sincospi_certified(a);
+    let (sb, cb) = sincospi_certified(b);
     if sa.abs() <= 1.0e-10 || sb.abs() <= 1.0e-10 {
         return None;
     }
     let pair = |x: f64, sin_px: f64| {
         let d = x - nf;
         let ratio = if d.abs() <= 0.5 {
-            let t = PI * d;
-            let sinc = if t == 0.0 { 1.0 } else { t.sin() / t };
+            let sinc = if d == 0.0 {
+                1.0
+            } else {
+                sinpi_certified(d) / (PI * d)
+            };
             if ni % 2 == 0 {
                 PI * sinc
             } else {

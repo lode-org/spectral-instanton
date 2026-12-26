@@ -28,7 +28,10 @@
 //! the mode ladder. The derivation is in `docs/golden-rule.md`.
 
 use maryada::{EnclosureOps, IntervalOps};
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{
+    exact_dot_f64, exact_sum_f64, exp_certified, expm1_certified, ln_certified,
+    sincospi_certified_slice, sinpi_certified_slice,
+};
 
 use crate::error::{Gamma2Refusal, GoldenRefusal, SiError};
 use crate::nonadiabatic_lobatto::{
@@ -1906,6 +1909,12 @@ struct SegmentSpec<'a> {
     quad: &'a Quad,
 }
 
+/// The angles `(k + ½) φ` in half-turns of the basis `sin((k + ½) π φ)` of a
+/// segment.
+fn half_odd_orders(modes: usize, phi: f64) -> Vec<f64> {
+    (0..modes).map(|mode| (mode as f64 + 0.5) * phi).collect()
+}
+
 fn add_segment<P: Pes>(
     pes: &mut P,
     spec: &SegmentSpec<'_>,
@@ -1939,13 +1948,12 @@ fn add_segment<P: Pes>(
         let (_, ds_dphi) = forward(map, quad.phi[node])?;
         ds[node] = ds_dphi;
         let row_start = node * modes;
-        for mode in 0..modes {
-            let angle = (mode as f64 + 0.5) * PI * quad.phi[node];
-            psi[row_start + mode] = angle.sin();
-            dpsi[row_start + mode] = (mode as f64 + 0.5) * PI * angle.cos();
+        let psi_row = &mut psi[row_start..row_start + modes];
+        let dpsi_row = &mut dpsi[row_start..row_start + modes];
+        sincospi_certified_slice(&half_odd_orders(modes, quad.phi[node]), psi_row, dpsi_row);
+        for (mode, slope) in dpsi_row.iter_mut().enumerate() {
+            *slope *= (mode as f64 + 0.5) * PI;
         }
-        let psi_row = &psi[row_start..row_start + modes];
-        let dpsi_row = &dpsi[row_start..row_start + modes];
         for axis in 0..dim {
             xs[node * dim + axis] = hop[axis] + exact_dot_f64(&coeff_by_axis[axis], psi_row);
             slopes[node * dim + axis] = exact_dot_f64(&coeff_by_axis[axis], dpsi_row);
@@ -2375,9 +2383,8 @@ fn bounce_point(
         Ok(phi) => phi,
         Err(_) => return vec![f64::NAN; dim],
     };
-    let basis: Vec<f64> = (0..modes)
-        .map(|mode| ((mode as f64 + 0.5) * PI * phi).sin())
-        .collect();
+    let mut basis = vec![0.0; modes];
+    sinpi_certified_slice(&half_odd_orders(modes, phi), &mut basis);
     let mut x = hop.to_vec();
     let mut axis_coeff = vec![0.0; modes];
     for axis in 0..dim {

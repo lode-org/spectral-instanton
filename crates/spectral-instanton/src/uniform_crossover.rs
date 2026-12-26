@@ -25,7 +25,7 @@ use crate::gamma2::eckart_penetration;
 use crate::jet::FluctuationJet;
 use crate::spectral::PI;
 use maryada::{Interval, IntervalOps};
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, sinpi_certified};
 
 /// Why the uniform connection was not evaluated.
 #[derive(Debug, Clone, PartialEq)]
@@ -343,7 +343,7 @@ impl EckartFamily {
         let mut kappa = if on_pole {
             0.0
         } else {
-            let parabolic = PI * z / (PI * z).sin();
+            let parabolic = PI * z / sinpi_certified(z);
             finite(parabolic, "parabolic barrier rate")?
         };
         let mut n = 1u32;
@@ -665,7 +665,7 @@ impl EckartFamily {
         let Ok(direct) = self.direct_focused_pair(beta, n) else {
             return false;
         };
-        let sine = (PI * z).sin();
+        let sine = sinpi_certified(z);
         if sine == 0.0 || !sine.is_finite() {
             return false;
         }
@@ -685,7 +685,7 @@ impl EckartFamily {
         if delta == 0.0 || !delta.is_finite() {
             return Err(UniformRefusal::ActionRoot);
         }
-        let sine = (PI * z).sin();
+        let sine = sinpi_certified(z);
         if sine == 0.0 {
             return Err(UniformRefusal::NonFinite {
                 what: "parabolic barrier rate",
@@ -1456,7 +1456,7 @@ pub(crate) fn regular_csc(delta: f64) -> Result<Estimate, UniformRefusal> {
     }
     let series = csc_series(delta)?;
     let x = PI * delta;
-    let sinx = x.sin();
+    let sinx = sinpi_certified(delta);
     if sinx != 0.0 && x != 0.0 {
         let num = x - sinx;
         let den = x * sinx;

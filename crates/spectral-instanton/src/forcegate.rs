@@ -172,6 +172,7 @@ where
         self.hessian = Some(Box::new(hessian));
     }
 
+    /// Energies with gradients that the surface was asked for, also those that failed.
     pub fn calls(&self) -> u64 {
         self.hook.calls
     }
@@ -607,13 +608,13 @@ where
         hook.hits += 1;
         cached.clone()
     } else {
+        hook.calls += 1;
         let got = (hook.eval)(&x)?;
         if got.1.len() != n_dof {
             return Err(SiError::runtime(
                 "the surface gradient length does not match the geometry",
             ));
         }
-        hook.calls += 1;
         hook.cache.insert(key, got.clone());
         got
     };
@@ -635,6 +636,18 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn a_call_that_fails_is_counted() {
+        let mut gate = RgpotGate::new(|x: &[f64]| match x[0] {
+            x if x > 0.0 => Err(SiError::runtime("the engine did not converge")),
+            x => Ok((0.5 * x * x, vec![x])),
+        });
+        gate.one(&[-1.0]).unwrap();
+        gate.one(&[-1.0]).unwrap();
+        gate.one(&[1.0]).unwrap_err();
+        assert_eq!((gate.calls(), gate.hits()), (2, 1));
+    }
 
     #[test]
     fn a_settled_energy_is_never_that_of_another_state() {

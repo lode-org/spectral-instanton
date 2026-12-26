@@ -3056,14 +3056,45 @@ fn block_amplification(cond: f64, smallest: f64, omega_max: f64) -> f64 {
     cond.max(omega_max.min(1.0) / smallest)
 }
 
-/// `ln D` of one sector at `n_steps` panels with the match at panel `n_star`.
+/// Panels of the half period on both sides of the matching time.
+///
+/// Each leg has one step length. The two lengths are equal when `τ*` is a node
+/// of the uniform mesh, and differ when `τ*` is given and the panels follow.
+#[derive(Clone, Copy, Debug)]
+struct LegMesh {
+    forward: (f64, usize),
+    backward: (f64, usize),
+}
+
+impl LegMesh {
+    fn uniform(half: f64, n_steps: usize, n_star: usize) -> Self {
+        let h = half / n_steps as f64;
+        Self {
+            forward: (h, n_star),
+            backward: (h, n_steps - n_star),
+        }
+    }
+
+    /// `level` times the panels `coarse` on the two sides of `tau`.
+    fn split(half: f64, tau: f64, coarse: (usize, usize), level: usize) -> Self {
+        let leg = |span: f64, panels: usize| {
+            let steps = panels * level;
+            (span / steps as f64, steps)
+        };
+        Self {
+            forward: leg(tau, coarse.0),
+            backward: leg(half - tau, coarse.1),
+        }
+    }
+}
+
+/// `ln D` of one sector on `mesh`, matched where its two legs meet.
 ///
 /// The Dirichlet call returns the kink-frame state, including the grid shift
 /// `S`. The Neumann call subtracts that shift.
 fn sector_log_det<X, P>(
     prop: &mut Propagator<'_, '_, X, P>,
-    n_steps: usize,
-    n_star: usize,
+    mesh: LegMesh,
     dirichlet_state: Option<&DirichletState>,
 ) -> Result<SectorLogDet, SiError>
 where
@@ -3074,7 +3105,7 @@ where
     let dirichlet = dirichlet_state.is_none();
     let dim = problem.dim;
     let half = 0.5 * problem.beta;
-    let h = half / n_steps as f64;
+    let ((h_f, n_f), (h_b, n_b)) = (mesh.forward, mesh.backward);
     prop.leg_sensitivity = 0.0;
     let zero = vec![vec![0.0; dim]; dim];
     let (y0, p0, yb, pb) = if dirichlet {
@@ -3093,10 +3124,10 @@ where
         )
     };
     let (yf, pf, ln_f, r_inv_f, r_log_f) =
-        prop.run_with_inverse(0.0, h, n_star, y0, p0, dirichlet)?;
+        prop.run_with_inverse(0.0, h_f, n_f, y0, p0, dirichlet)?;
     let (yb, pb, ln_b, r_inv_b, r_log_b) = match prop.quarter_reflection {
         Some(r_mat) => {
-            if r_mat.len() != dim * dim || 2 * n_star != n_steps {
+            if r_mat.len() != dim * dim || n_f != n_b {
                 return Err(SiError::value(
                     "quarter reflection requires a dim × dim matrix and the midpoint matching panel",
                 ));
@@ -3131,7 +3162,7 @@ where
             }
             (yb_ref, pb_ref, ln_f, r_inv_b_ref, vec![0.0; dim])
         }
-        None => prop.run_with_inverse(half, -h, n_steps - n_star, yb, pb, dirichlet)?,
+        None => prop.run_with_inverse(half, -h_b, n_b, yb, pb, dirichlet)?,
     };
     if prop.options.fairgrieve_jepson && prop.leg_sensitivity != 0.0 {
         if !(prop.leg_sensitivity.is_finite() && prop.leg_sensitivity > 0.0) {
@@ -5784,9 +5815,8 @@ const SCATTER_ROOM: f64 = 3.0;
 
 /// One level of a Neville table.
 struct TableLevel {
-    steps: usize,
-    star: usize,
-    /// `ln D_B + ln D_C` on `steps` panels.
+    mesh: LegMesh,
+    /// `ln D_B + ln D_C` on `mesh`.
     value: TwoFloat,
     /// Newest diagonal extrapolant.
     extrapolant: f64,
@@ -5940,8 +5970,8 @@ where
         self.independent = true;
         let mut changes = Vec::with_capacity(NOISE_LEVELS);
         for level in levels {
-            let odd = sector_log_det(self, level.steps, level.star, None)?;
-            let even = sector_log_det(self, level.steps, level.star, odd.state.as_ref())?;
+            let odd = sector_log_det(self, level.mesh, None)?;
+            let even = sector_log_det(self, level.mesh, odd.state.as_ref())?;
             let change = precise(odd.value + even.value - level.value);
             if !change.is_finite() {
                 return Err(SiError::runtime("a sector determinant was not finite"));
@@ -6000,7 +6030,7 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, None)
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Node)
 }
 
 pub(crate) fn sector_ratio_with_verified_reflection<X, P>(
@@ -6014,7 +6044,147 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, Some(&reflection.matrix))
+    let place = SectorMatch::Reflection(&reflection.matrix);
+    sector_ratio_impl(problem, pes, tol, options, place)
+}
+
+/// The Hill ratio on a mesh that has a node at `τ*` on every level, wherever
+/// `τ*` is.
+///
+/// The error of the propagation is a series in `h²` only between two times at
+/// which the curvature is smooth. With `τ*` at a [`curvature_corner`] both legs
+/// see one smooth piece each.
+pub(crate) fn sector_ratio_at_corner<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    tol: f64,
+    options: SectorOptions,
+) -> Result<SectorDet, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner)
+}
+
+/// Panels of the corner search per panel of the coarse mesh. `ω h ≤ 1/8` there,
+/// so the fourth difference of a smooth curvature is about `8⁻⁴` of its size,
+/// and that of a corner `1/8`.
+const CORNER_SCAN: usize = 8;
+
+/// Movement of the corner, in coarse panels, that ends its search. The error
+/// left is of a higher order in the movement.
+const CORNER_SHIFT: f64 = 1e-4;
+
+/// The time in `(0, T)` at which the slope of the propagated curvature jumps.
+///
+/// A surface that is written with an odd power of `|q|` has such a corner where
+/// the orbit crosses `q = 0`. The search starts at the largest fourth
+/// difference on a uniform mesh. It then continues the curvature from both
+/// sides with cubics and moves to the time at which the two meet, on a window
+/// that shrinks fourfold. The jump of the slope stays at a corner and falls
+/// 64-fold per round where the curvature is smooth, which gives `None`.
+pub(crate) fn curvature_corner<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    options: SectorOptions,
+) -> Result<Option<f64>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    const ROUNDS: usize = 6;
+    const FOURTH: [f64; 5] = [1.0, -4.0, 6.0, -4.0, 1.0];
+    /// Distances of the four samples of one side, in half-windows.
+    const SAMPLES: [f64; 4] = [1.0, 1.5, 2.0, 2.5];
+    let half = 0.5 * problem.beta;
+    let coarse = (problem.omega_max * half).ceil();
+    let nodes = coarse as usize * CORNER_SCAN;
+    if !(coarse.is_finite() && nodes > 2 * CORNER_SCAN) {
+        return Ok(None);
+    }
+    let step = half / nodes as f64;
+    let mut prop = open_propagator(problem, pes, options, None)?;
+    let axes = identity_columns(problem.dim, 1.0);
+    let mut curvature = |tau: f64| -> Result<Vec<f64>, SiError> {
+        let x = (problem.orbit_at)(tau)?;
+        Ok(prop.curvature_shared(&x, &axes)?.concat())
+    };
+
+    let mut window: VecDeque<Vec<f64>> = VecDeque::new();
+    let mut largest = (0.0, 0);
+    for node in 1..nodes {
+        window.push_back(curvature(step * node as f64)?);
+        if window.len() < FOURTH.len() {
+            continue;
+        }
+        let size: f64 = (0..window[0].len())
+            .map(|i| {
+                let difference: f64 = FOURTH.iter().zip(&window).map(|(c, w)| c * w[i]).sum();
+                difference * difference
+            })
+            .sum();
+        if size > largest.0 {
+            largest = (size, node - FOURTH.len() / 2);
+        }
+        window.pop_front();
+    }
+
+    let mut corner = step * largest.1 as f64;
+    let mut width = 3.0 * step;
+    let mut before: Option<f64> = None;
+    for _ in 0..ROUNDS {
+        let reach = SAMPLES[SAMPLES.len() - 1] * width;
+        if !(corner - reach > 0.0 && corner + reach < half) {
+            return Ok(None);
+        }
+        // Right less left: the value and the slope of the cubics at `corner`.
+        let (mut value, mut slope) = (vec![], vec![]);
+        for side in [1.0, -1.0] {
+            for (k, at) in SAMPLES.iter().enumerate() {
+                let others = || SAMPLES.iter().enumerate().filter(move |(j, _)| *j != k);
+                let weight: f64 = others().map(|(_, b)| b / (b - at)).product();
+                let rate = -weight * others().map(|(_, b)| 1.0 / b).sum::<f64>();
+                let sample = curvature(corner + side * at * width)?;
+                value.resize(sample.len(), 0.0);
+                slope.resize(sample.len(), 0.0);
+                for (i, w) in sample.iter().enumerate() {
+                    value[i] += side * weight * w;
+                    slope[i] += rate * w / width;
+                }
+            }
+        }
+        let jump = crate::bend::dot(&slope, &slope);
+        if !(jump.is_finite() && jump > 0.0) {
+            return Ok(None);
+        }
+        let shift = -crate::bend::dot(&slope, &value) / jump;
+        if shift.abs() > width {
+            return Ok(None);
+        }
+        corner += shift;
+        // The first windows are as wide as the orbit's own changes and may
+        // not show the jump yet.
+        let jump = jump.sqrt();
+        let steady = before.is_some_and(|before| 0.5 * before <= jump && jump <= 2.0 * before);
+        if steady && shift.abs() <= CORNER_SHIFT * half / coarse {
+            return Ok(Some(corner));
+        }
+        before = Some(jump);
+        width *= 0.25;
+    }
+    Ok(None)
+}
+
+/// Where the two legs of the propagation meet.
+#[derive(Clone, Copy)]
+enum SectorMatch<'r> {
+    /// At `τ*`, which is a node of the uniform mesh.
+    Node,
+    /// At the middle, where the second leg is the reflected first one.
+    Reflection(&'r [f64]),
+    /// At `τ*`, with a step length of its own on each side.
+    Corner,
 }
 
 /// Change of [`SectorDet::raw`] from `from` to `to`, two paths of one orbit
@@ -6022,7 +6192,9 @@ where
 ///
 /// Both are taken on one grid of `panels` steps a half period, without
 /// extrapolation: the error of the step is almost the same for the two and
-/// cancels from the difference.
+/// cancels from the difference. Where the common `τ*` of the two is no node of
+/// it, each side of `τ*` has a step length of its own, as in
+/// [`sector_ratio_at_corner`].
 pub(crate) fn sector_ratio_change<X, Y, P>(
     from: &SectorProblem<'_, X>,
     to: &SectorProblem<'_, Y>,
@@ -6061,17 +6233,31 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    let star = (problem.tau_star / (0.5 * problem.beta) * panels as f64).round() as usize;
-    if star == 0 || star >= panels {
+    let half = 0.5 * problem.beta;
+    let at = problem.tau_star / half * panels as f64;
+    let star = at.round() as usize;
+    let on_node = (at - star as f64).abs() <= 4.0 * f64::EPSILON * at;
+    let inside = if on_node {
+        star > 0 && star < panels
+    } else {
+        problem.tau_star > 0.0 && problem.tau_star < half
+    };
+    if !inside {
         return Err(SiError::value(format!(
             "the kink time {:.6e} does not fall inside the {panels}-panel half period",
             problem.tau_star
         )));
     }
+    let mesh = if on_node {
+        LegMesh::uniform(half, panels, star)
+    } else {
+        let sides = (at.ceil() as usize, (panels as f64 - at).ceil() as usize);
+        LegMesh::split(half, problem.tau_star, sides, 1)
+    };
     let mut prop = open_propagator(problem, pes, options, None)?;
-    let odd = sector_log_det(&mut prop, panels, star, None);
+    let odd = sector_log_det(&mut prop, mesh, None);
     let both = odd.and_then(|odd| {
-        let even = sector_log_det(&mut prop, panels, star, odd.state.as_ref())?;
+        let even = sector_log_det(&mut prop, mesh, odd.state.as_ref())?;
         Ok(odd.value + even.value)
     });
     *products += prop.products;
@@ -6087,7 +6273,7 @@ fn sector_ratio_impl<X, P>(
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
-    quarter_reflection: Option<&[f64]>,
+    place: SectorMatch<'_>,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
@@ -6104,6 +6290,10 @@ where
             "the determinant needs a positive frequency and tolerance",
         ));
     }
+    let quarter_reflection = match place {
+        SectorMatch::Reflection(matrix) => Some(matrix),
+        SectorMatch::Node | SectorMatch::Corner => None,
+    };
     let half = 0.5 * problem.beta;
     let mut base_coarse = (problem.omega_max * half).ceil() as usize;
     if (quarter_reflection.is_some() || options.integrator != SymplecticIntegrator::StormerTwoStep)
@@ -6129,13 +6319,17 @@ where
         let coarse = base_coarse
             .checked_mul(scale)
             .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
-        let place = problem.tau_star / half * coarse as f64;
-        let n_star = if quarter_reflection.is_some() {
-            coarse / 2
-        } else {
-            place.round() as usize
+        let at = problem.tau_star / half * coarse as f64;
+        let n_star = match place {
+            SectorMatch::Node => at.round() as usize,
+            SectorMatch::Reflection(_) => coarse / 2,
+            SectorMatch::Corner => at.ceil() as usize,
         };
-        if n_star == 0 || n_star >= coarse {
+        let inside = match place {
+            SectorMatch::Corner => problem.tau_star > 0.0 && problem.tau_star < half,
+            SectorMatch::Node | SectorMatch::Reflection(_) => n_star > 0 && n_star < coarse,
+        };
+        if !inside {
             return Err(SiError::value(format!(
                 "the kink time {:.6e} does not fall inside the {coarse}-panel half period",
                 problem.tau_star
@@ -6143,9 +6337,12 @@ where
         }
         // The zero modes are given at `τ*`. Every level matches at the same
         // time, so an offset between the two is an error that no gap shows.
-        // A caller's node and `place` are four roundings apart at most.
+        // A caller's node and `at` are four roundings apart at most.
         let modes = problem.dirichlet.count + problem.neumann.count;
-        if modes > 0 && (place - n_star as f64).abs() > 4.0 * f64::EPSILON * place {
+        if !matches!(place, SectorMatch::Corner)
+            && modes > 0
+            && (at - n_star as f64).abs() > 4.0 * f64::EPSILON * at
+        {
             return Err(SiError::value(format!(
                 "the zero modes are given at {:.6e}, which is no node of the {coarse}-panel half period",
                 problem.tau_star
@@ -6161,10 +6358,19 @@ where
             // The diagonal gap bounds the coarser rows. The column term added
             // to it is only the matched pair at this level.
             prop.ln_bar = 0.0;
-            let n_steps = coarse * level;
-            let star = n_star * level;
-            let odd = sector_log_det(&mut prop, n_steps, star, None)?;
-            let even = sector_log_det(&mut prop, n_steps, star, odd.state.as_ref())?;
+            let mesh = match place {
+                SectorMatch::Node | SectorMatch::Reflection(_) => {
+                    LegMesh::uniform(half, coarse * level, n_star * level)
+                }
+                SectorMatch::Corner => {
+                    // `ω h ≤ 1` on both sides takes one panel more at most.
+                    let behind = (coarse as f64 - at).ceil() as usize;
+                    LegMesh::split(half, problem.tau_star, (n_star, behind), level)
+                }
+            };
+            let n_steps = mesh.forward.1 + mesh.backward.1;
+            let odd = sector_log_det(&mut prop, mesh, None)?;
+            let even = sector_log_det(&mut prop, mesh, odd.state.as_ref())?;
             let value = odd.value + even.value;
             if !precise(value).is_finite() {
                 return Err(SiError::runtime("a sector determinant was not finite"));
@@ -6186,8 +6392,7 @@ where
                 precise(table[0]),
             );
             levels.push(TableLevel {
-                steps: n_steps,
-                star,
+                mesh,
                 value,
                 extrapolant: precise(table[0]),
                 gap: previous.map_or(f64::INFINITY, |old| precise((table[0] - old).abs())),
@@ -11196,7 +11401,7 @@ mod tests {
         let mut pes = IdentityScale;
         let mut prop = open_pair(&problem, &mut pes);
         prop.options.fairgrieve_jepson = true;
-        let error = match sector_log_det(&mut prop, 2, 1, None) {
+        let error = match sector_log_det(&mut prop, LegMesh::uniform(0.5, 2, 1), None) {
             Err(error) => error,
             Ok(_) => panic!("a positive column defect was priced on the fairgrieve route"),
         };
@@ -11243,7 +11448,7 @@ mod tests {
             let mut prop =
                 open_propagator(&problem, &mut pes, SectorOptions::default(), reflection)?;
             prop.column_slots = 1;
-            let _ = sector_log_det(&mut prop, 2, 1, None)?;
+            let _ = sector_log_det(&mut prop, LegMesh::uniform(0.5, 2, 1), None)?;
             Ok((prop.leg_sensitivity, prop.ln_bar))
         };
         let (forward, doubled) = measure(Some(&mirror))?;
@@ -11538,8 +11743,7 @@ mod tests {
     #[test]
     fn a_table_that_stalls_for_another_reason_is_not_noise() {
         let level = |at: usize, extrapolant: f64, gap: f64| TableLevel {
-            steps: at + 1,
-            star: 1,
+            mesh: LegMesh::uniform(0.5, 2 * (at + 1), at + 1),
             value: TwoFloat::from(extrapolant),
             extrapolant,
             gap,

@@ -31,7 +31,8 @@ use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::pes::{Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{
-    sector_ratio_with_options, SectorDet, SectorModes, SectorOptions, SectorProblem,
+    curvature_corner, sector_ratio_at_corner, sector_ratio_change, sector_ratio_with_options,
+    SectorDet, SectorModes, SectorOptions, SectorProblem,
 };
 use crate::sector_dtn::{dtn_ratio, DtnDet, DtnModes, DtnProblem};
 
@@ -507,34 +508,64 @@ impl Problem {
     /// [`crate::sector_det::sector_ratio`]. Every zero mode here is even about
     /// `T/2`, so its velocity vanishes there.
     fn shoot(&self, panels: usize, tol: f64, doublings: u8) -> Result<SectorDet, SiError> {
+        let options = SectorOptions {
+            unbounded_grid_doublings: doublings,
+            ..SectorOptions::default()
+        };
+        self.propagated(panels, self.tau_star, |problem, pes| {
+            sector_ratio_with_options(problem, pes, tol, options)
+        })
+    }
+
+    /// The corner of the curvature and the determinant matched there.
+    fn at_corner(&self, tol: f64) -> Result<(f64, SectorDet), SiError> {
+        let options = SectorOptions::default();
+        let panels = self.panels();
+        let found = self.propagated(panels, self.tau_star, |problem, pes| {
+            curvature_corner(problem, pes, options)
+        })?;
+        let corner = found.ok_or_else(|| SiError::runtime("no corner"))?;
+        let det = self.propagated(panels, corner, |problem, pes| {
+            sector_ratio_at_corner(problem, pes, tol, options)
+        })?;
+        Ok((corner, det))
+    }
+
+    /// Poses the propagated determinant with the match at `tau_star`.
+    fn propagated<T>(
+        &self,
+        panels: usize,
+        tau_star: f64,
+        run: impl FnOnce(
+            &SectorProblem<'_, &dyn Fn(f64) -> Result<Vec<f64>, SiError>>,
+            &mut Surface<'_>,
+        ) -> Result<T, SiError>,
+    ) -> Result<T, SiError> {
         assert_eq!(self.tau_star, 0.25 * self.beta);
         let posed = Posed::new(self);
         let modes = |which: &[usize]| SectorModes {
-            psi: posed.columns(which, 0.0, self.tau_star),
+            psi: posed.columns(which, 0.0, tau_star),
             psi_dot: vec![0.0; posed.kept.len() * which.len()],
             norm: posed.norm(which),
             count: which.len(),
         };
         let free = self.directions.len() - posed.kept.len();
+        let orbit_at = |tau: f64| Ok(posed.at(tau));
         let problem = SectorProblem {
             beta: self.beta,
             masses: &posed.masses,
             basis: &posed.basis,
             dim: posed.kept.len(),
             free,
-            orbit_at: |tau: f64| Ok(posed.at(tau)),
-            tau_star: self.tau_star,
+            orbit_at: &orbit_at as &dyn Fn(f64) -> Result<Vec<f64>, SiError>,
+            tau_star,
             omega_max: (panels as f64 - 0.5) / (0.5 * self.beta),
             dirichlet: modes(&posed.kinks),
             neumann: modes(&posed.rotations),
             removed: posed.kinks.len() + posed.rotations.len() + free,
             precise: true,
         };
-        let options = SectorOptions {
-            unbounded_grid_doublings: doublings,
-            ..SectorOptions::default()
-        };
-        sector_ratio_with_options(&problem, &mut posed.surface(), tol, options)
+        run(&problem, &mut posed.surface())
     }
 
     /// Asserts that the bar of a propagated determinant covers its error, and
@@ -1278,6 +1309,67 @@ fn a_jump_or_a_cusp_stalls_above_rounding_and_is_refused() {
             );
         }
     }
+}
+
+#[test]
+fn a_cusp_is_found_and_its_determinant_is_covered() -> Result<(), SiError> {
+    let beta = 16.0;
+    for (levels, slopes) in [
+        ([2.0, 2.0], [3.0, 3.0]),
+        ([2.0, 2.0], [0.3, 0.3]),
+        ([0.5, 0.5], [1.5, 0.2]),
+    ] {
+        for at in [1.7, 3.9, 4.0, 4.1, 4.33, 5.0, 6.1] {
+            let name = format!("cusp {slopes:?} at {at}");
+            let problem = Problem::new(beta, 3.5, vec![bent(levels, slopes, at, beta)]);
+            let (corner, det) = problem.at_corner(5e-5)?;
+            assert!((corner - at).abs() < 1e-3, "{name}: {corner}");
+            problem.covered_by(&name, &det);
+        }
+    }
+    Ok(())
+}
+
+/// The same surface along a path that runs a little ahead has its corner a
+/// little earlier. With the match of both at the corner of the first, the
+/// change of the determinant is right up to a share that falls with the step.
+#[test]
+fn the_change_of_a_determinant_with_a_cusp_is_measured_at_the_cusp() -> Result<(), SiError> {
+    let (beta, ahead) = (16.0, 1e-4);
+    for at in [3.9, 4.0, 4.33, 6.1] {
+        let cusp = |at: f64| Problem::new(beta, 3.5, vec![bent([0.5, 0.5], [1.5, 0.2], at, beta)]);
+        let problem = cusp(at);
+        let exact = cusp(at - ahead).exact() - problem.exact();
+        let panels = problem.panels();
+        for (finer, share) in [(2, 0.08), (8, 0.02)] {
+            let (change, _) = problem.propagated(panels, at, |here, pes| {
+                let ran_ahead = |tau: f64| (here.orbit_at)(tau + ahead);
+                let there = SectorProblem {
+                    orbit_at: &ran_ahead as &dyn Fn(f64) -> Result<Vec<f64>, SiError>,
+                    dirichlet: SectorModes::none(),
+                    neumann: SectorModes::none(),
+                    ..*here
+                };
+                sector_ratio_change(here, &there, pes, finer * panels, SectorOptions::default())
+            })?;
+            assert!(
+                (change - exact).abs() < share * exact.abs(),
+                "cusp at {at}: {change:e} for {exact:e}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_smooth_curvature_has_no_corner_that_stops_its_determinant() -> Result<(), SiError> {
+    let (kink, beta) = pendulum(1.0, 0.1);
+    let problem = Problem::new(beta, 1.3, vec![kink, harmonic(0.4, beta), free()]);
+    let found = problem.propagated(problem.panels(), problem.tau_star, |problem, pes| {
+        curvature_corner(problem, pes, SectorOptions::default())
+    })?;
+    assert_eq!(found, None);
+    Ok(())
 }
 
 #[test]

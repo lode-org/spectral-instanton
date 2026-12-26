@@ -12517,11 +12517,6 @@ fn finish_with_hill<P: Pes>(
         (tau_kink / half * coarse as f64).round()
     };
     let tau_star = n_star * half / coarse as f64;
-    // Orbit, velocity and acceleration at τ*.
-    let phi_star = map.forward(omega * tau_star)?;
-    let at = map.inverse(phi_star)?;
-    let rate = omega / at.g;
-    let accel = -omega * at.g_phi / (at.g * at.g) * rate;
     let to_basis = |v: &[f64]| -> Vec<f64> {
         (0..dim)
             .map(|i| {
@@ -12574,73 +12569,66 @@ fn finish_with_hill<P: Pes>(
         }
         out
     };
-    // The zero modes of a path on the grid of the orbit, matched at `τ*`.
-    let zero_modes = |coeff: &[f64], path: &[f64]| -> Result<(SectorModes, SectorModes), SiError> {
-        let at_match = |order: u32| cosine_series(coeff, k_count, d, map, phi_star, order);
-        let x_star = at_match(0);
-        let xp = at_match(1);
-        let xpp = at_match(2);
-        let vel: Vec<f64> = (0..d).map(|a| xp[a] * rate).collect();
-        let acc: Vec<f64> = (0..d)
-            .map(|a| xpp[a] * rate * rate + xp[a] * accel)
-            .collect();
-        let xphi_nodes = chirp::grid_series(coeff, k_count, d, grid, 1)?;
-        // Time translation, odd: ψ = M^{1/2} ẋ.
-        let psi_t = to_basis(&vel);
-        let psi_t_dot = to_basis(&acc);
-        let mut norm_t = 0.0;
-        for t in 0..grid.nodes() {
-            let v: Vec<f64> = (0..d)
-                .map(|a| xphi_nodes[t * d + a] * grid.rate[t])
-                .collect();
-            let p = to_basis(&v);
-            norm_t += grid.weights[t] / grid.rate[t] * dot(&p, &p);
-        }
-        let dirichlet = SectorModes {
-            psi: psi_t,
-            psi_dot: psi_t_dot,
-            norm: vec![norm_t],
-            count: 1,
-        };
-        let neumann = if rotation_axes.is_empty() {
-            SectorModes::none()
-        } else {
-            let rotation_count = rotation_axes.len();
-            let mut psi = vec![0.0; dim * rotation_count];
-            let mut psi_dot = vec![0.0; dim * rotation_count];
-            for (axis, direction) in rotation_axes.iter().copied().enumerate() {
-                let p = to_basis(&rotation(&x_star, direction));
-                let pd = to_basis(&rotation(&vel, direction));
-                for i in 0..dim {
-                    psi[i * rotation_count + axis] = p[i];
-                    psi_dot[i * rotation_count + axis] = pd[i];
-                }
+    // The image of `at` under every rotation, `dim × r`.
+    let rotated = |at: &[f64]| -> Vec<f64> {
+        let mut out = vec![0.0; dim * rotation_axes.len()];
+        for (axis, direction) in rotation_axes.iter().copied().enumerate() {
+            let column = to_basis(&rotation(at, direction));
+            for i in 0..dim {
+                out[i * rotation_axes.len() + axis] = column[i];
             }
-            let mut norm = vec![0.0; rotation_count * rotation_count];
+        }
+        out
+    };
+    // The zero modes of a path on the grid of the orbit, matched at `tau`.
+    let zero_modes =
+        |coeff: &[f64], path: &[f64], tau: f64| -> Result<(SectorModes, SectorModes), SiError> {
+            let (x, vel, acc) = orbit_motion(coeff, k_count, d, map, omega, tau)?;
+            let xphi_nodes = chirp::grid_series(coeff, k_count, d, grid, 1)?;
+            // Time translation, odd: ψ = M^{1/2} ẋ.
+            let mut norm_t = 0.0;
             for t in 0..grid.nodes() {
-                let x = &path[t * d..(t + 1) * d];
-                let cols: Vec<Vec<f64>> = rotation_axes
-                    .iter()
-                    .copied()
-                    .map(|direction| to_basis(&rotation(x, direction)))
+                let v: Vec<f64> = (0..d)
+                    .map(|a| xphi_nodes[t * d + a] * grid.rate[t])
                     .collect();
-                let w = grid.weights[t] / grid.rate[t];
-                for i in 0..rotation_count {
-                    for j in 0..rotation_count {
-                        norm[i * rotation_count + j] += w * dot(&cols[i], &cols[j]);
+                let p = to_basis(&v);
+                norm_t += grid.weights[t] / grid.rate[t] * dot(&p, &p);
+            }
+            let dirichlet = SectorModes {
+                psi: to_basis(&vel),
+                psi_dot: to_basis(&acc),
+                norm: vec![norm_t],
+                count: 1,
+            };
+            let neumann = if rotation_axes.is_empty() {
+                SectorModes::none()
+            } else {
+                let rotation_count = rotation_axes.len();
+                let mut norm = vec![0.0; rotation_count * rotation_count];
+                for t in 0..grid.nodes() {
+                    let x = &path[t * d..(t + 1) * d];
+                    let cols: Vec<Vec<f64>> = rotation_axes
+                        .iter()
+                        .copied()
+                        .map(|direction| to_basis(&rotation(x, direction)))
+                        .collect();
+                    let w = grid.weights[t] / grid.rate[t];
+                    for i in 0..rotation_count {
+                        for j in 0..rotation_count {
+                            norm[i * rotation_count + j] += w * dot(&cols[i], &cols[j]);
+                        }
                     }
                 }
-            }
-            SectorModes {
-                psi,
-                psi_dot,
-                norm,
-                count: rotation_count,
-            }
+                SectorModes {
+                    psi: rotated(&x),
+                    psi_dot: rotated(&vel),
+                    norm,
+                    count: rotation_count,
+                }
+            };
+            Ok((dirichlet, neumann))
         };
-        Ok((dirichlet, neumann))
-    };
-    let (dirichlet, neumann) = zero_modes(coeff, &local.eval.path)?;
+    let (dirichlet, neumann) = zero_modes(coeff, &local.eval.path, tau_star)?;
     let problem = SectorProblem {
         beta,
         masses,
@@ -12658,6 +12646,34 @@ fn finish_with_hill<P: Pes>(
         removed,
         precise: strict,
     };
+    // The problem of the orbit, matched at `tau` in place of `τ*`.
+    let matched_at = |tau: f64| -> Result<SectorProblem<'_, _>, SiError> {
+        let (x, vel, acc) = orbit_motion(coeff, k_count, d, map, omega, tau)?;
+        Ok(SectorProblem {
+            beta,
+            masses,
+            basis: &basis,
+            dim,
+            free,
+            orbit_at: &problem.orbit_at,
+            tau_star: tau,
+            omega_max,
+            dirichlet: SectorModes {
+                psi: to_basis(&vel),
+                psi_dot: to_basis(&acc),
+                ..problem.dirichlet.clone()
+            },
+            neumann: SectorModes {
+                psi: rotated(&x),
+                psi_dot: rotated(&vel),
+                ..problem.neumann.clone()
+            },
+            removed,
+            precise: strict,
+        })
+    };
+    // A corner of the curvature at which the determinant was matched.
+    let mut corner = None;
     let panel_determinant =
         |pes: &mut P, coeff: &[f64], dirichlet: &SectorModes, neumann: &SectorModes| {
             if dirichlet.count + neumann.count >= dim {
@@ -12735,20 +12751,47 @@ fn finish_with_hill<P: Pes>(
                         inner: pes,
                         counter: CallCounter::default(),
                     };
-                    let mut ratio = |options| match &reflection {
-                        Some(reflection) => sector_det::sector_ratio_with_verified_reflection(
-                            &problem,
-                            &mut counted,
-                            tol,
-                            options,
-                            reflection,
-                        ),
-                        None => sector_det::sector_ratio_with_options(
-                            &problem,
-                            &mut counted,
-                            tol,
-                            options,
-                        ),
+                    let at_corner = |pes: &mut CountedPes<'_, P>, options, tau: f64| {
+                        sector_det::sector_ratio_at_corner(&matched_at(tau)?, pes, tol, options)
+                    };
+                    let mut ratio = |options| {
+                        if let Some(tau) = corner {
+                            return at_corner(&mut counted, options, tau);
+                        }
+                        // The certificate of the Lobatto route and the verified
+                        // reflection are those of the uniform mesh.
+                        let found = match &reflection {
+                            Some(reflection) => {
+                                return sector_det::sector_ratio_with_verified_reflection(
+                                    &problem,
+                                    &mut counted,
+                                    tol,
+                                    options,
+                                    reflection,
+                                )
+                            }
+                            None => sector_det::sector_ratio_with_options(
+                                &problem,
+                                &mut counted,
+                                tol,
+                                options,
+                            ),
+                        };
+                        // A corner of the curvature between two nodes leaves a
+                        // table without a series in h².
+                        let without_series = found.as_ref().is_err_and(SiError::has_no_series);
+                        if !(without_series && matches!(hill, HillHessian::SectorProducts)) {
+                            return found;
+                        }
+                        corner = sector_det::curvature_corner(&problem, &mut counted, options)?;
+                        let Some(tau) = corner else {
+                            return found;
+                        };
+                        eprintln!(
+                            "sector determinant: the curvature has a corner at {:.6} of the half period, matching there",
+                            tau / half
+                        );
+                        at_corner(&mut counted, options, tau)
                     };
                     let removed = ratio(sector_options);
                     // Both forms are of one matrix, so noise of the products is
@@ -12758,14 +12801,13 @@ fn finish_with_hill<P: Pes>(
                         Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => false,
                         Err(_) => true,
                     };
-                    let det = if limited && !sector_options.fairgrieve_jepson {
+                    let mut det = if limited && !sector_options.fairgrieve_jepson {
                         let expanded = ratio(sector_options.with_fairgrieve_jepson(true));
-                        let mut det = better_determinant(removed, expanded)?;
-                        det.products = counted.counter.hessian;
-                        det
+                        better_determinant(removed, expanded)?
                     } else {
                         removed?
                     };
+                    det.products = counted.counter.hessian;
                     product_change = det.product_change;
                     det
                 }
@@ -12863,7 +12905,10 @@ fn finish_with_hill<P: Pes>(
                 .map(|(at, c)| c - step(at))
                 .collect();
             let path = chirp::grid_series(&before, k_count, d, grid, 0)?;
-            let (dirichlet, neumann) = zero_modes(&before, &path)?;
+            // The corner of the other path is a little beside this one. Matched
+            // here too, it changes the measured error by a share of order h.
+            let match_at = corner.unwrap_or(tau_star);
+            let (dirichlet, neumann) = zero_modes(&before, &path, match_at)?;
             let kinetic = dirichlet.norm[0] / problem.dirichlet.norm[0];
             let log_rot_before = match rotor {
                 Some(transition) => {
@@ -12881,7 +12926,7 @@ fn finish_with_hill<P: Pes>(
                     let phi = map.forward(omega * tau)?;
                     Ok(cosine_series(&before, k_count, d, map, phi, 0))
                 },
-                tau_star,
+                tau_star: match_at,
                 omega_max,
                 dirichlet,
                 neumann,
@@ -12903,7 +12948,8 @@ fn finish_with_hill<P: Pes>(
                 let panels = doublings
                     .checked_mul(2 * coarse)
                     .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
-                sector_det::sector_ratio_change(&problem, &other, pes, panels, sector_options)?
+                let here = matched_at(match_at)?;
+                sector_det::sector_ratio_change(&here, &other, pes, panels, sector_options)?
             };
             (orbit_error(change + rest, correction.left)?, products)
         }

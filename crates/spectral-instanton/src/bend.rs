@@ -91,6 +91,15 @@ const LAGUERRE: [(f64, f64); 2] = [
     (2.294_280_360_279_042, 0.278_517_733_569_240_8),
 ];
 
+/// Points on each ray of [`shift_at_rest`], and by how much its integrand has
+/// fallen at the end of the ray, in natural logarithms. The shift uses the second
+/// order and its error the change from the first.
+const REST_ORDERS: [usize; 2] = [8, 12];
+const REST_FALL: f64 = 10.0;
+/// Rays of [`shift_at_rest`]. Four of them leave no error from the third and the
+/// sixth harmonic of the direction, whatever the first one is.
+const REST_RAYS: [[f64; 2]; 4] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+
 /// Discretization of the bend integral.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -602,6 +611,9 @@ impl<'p, P: Pes> Ring<'p, P> {
     /// The bend is held at its value when `held`, and is one of the Gaussian
     /// modes otherwise.
     fn weight(&mut self, y: &[f64], frame: &Frame, held: bool) -> Result<Weight, SiError> {
+        if self.n == 1 {
+            return self.weight_at_rest(y, frame);
+        }
         let (action, _) = self.gradient(y)?;
         let blocks = self.blocks(y)?;
         let (border, borders) = if held {
@@ -632,6 +644,63 @@ impl<'p, P: Pes> Ring<'p, P> {
         })
     }
 
+    /// The weight of a ring of one bead, a molecule at rest with its bend held.
+    /// The mode along the barrier is left out: its share is in the rate that the
+    /// bend is compared with. Every other mode has its quantum fluctuation.
+    fn weight_at_rest(&mut self, y: &[f64], frame: &Frame) -> Result<Weight, SiError> {
+        let (d, borders) = (self.d, RIGID + 2);
+        let (action, _) = self.gradient(y)?;
+        let blocks = self.blocks(y)?;
+        let sector = self.sector(&blocks, -1.0, &frame.border, borders);
+        let factor = sector.factor()?;
+        let negative = factor
+            .negative
+            .checked_sub(borders)
+            .ok_or_else(|| SiError::runtime("a bordered sector lost its border"))?;
+        let generators = self.generators(y);
+        let rigid = orthonormal(&generators, RIGID)?;
+        let inside = combine(&rigid, RIGID, &gram(&rigid, RIGID, &sector.diag[0], d), d);
+        let twice = combine(&inside, d, &rigid, RIGID);
+        // The rigid motions go above every vibration.
+        let above = 2.0 * sector.diag[0].iter().map(|v| v * v).sum::<f64>().sqrt();
+        let mut vibrations = sector.diag[0].clone();
+        for a in 0..d {
+            for b in 0..d {
+                let rows = (0..RIGID).map(|k| {
+                    let (left, right) = (rigid[a * RIGID + k], rigid[b * RIGID + k]);
+                    (above * left + twice[a * RIGID + k]) * right
+                });
+                vibrations[a * d + b] += rows.sum::<f64>() - inside[a * d + b] - inside[b * d + a];
+            }
+        }
+        let (values, _) = linalg::eigh(&vibrations, d)?;
+        let mut log_prefactor =
+            linalg::lu_logabs(&gram(&frame.rigid, RIGID, &generators, RIGID), RIGID)?
+                - 0.5 * factor.logabs
+                + 0.5 * values[0].abs().ln();
+        for value in &values[1..d - RIGID] {
+            let angle = self.step * value.abs().sqrt();
+            log_prefactor += if angle < 1e-6 {
+                0.0
+            } else if *value > 0.0 {
+                // `ln(sinh(x)/x)` without overflow.
+                -(angle + (-(-2.0 * angle).exp()).ln_1p() - (2.0 * angle).ln())
+            } else if angle < PI {
+                (angle / angle.sin()).ln()
+            } else {
+                return Err(SiError::runtime(
+                    "a second mode at the saddle is unstable at a fixed bend",
+                ));
+            };
+        }
+        self.kept = Some((sector, factor));
+        Ok(Weight {
+            action,
+            log_prefactor,
+            index: (negative, 0),
+        })
+    }
+
     /// Frame through the straight ring `y` with the bend plane `plane`.
     fn frame(&mut self, y: Vec<f64>, plane: Vec<f64>) -> Result<Frame, SiError> {
         let rigid = orthonormal(&self.generators(&y), RIGID)?;
@@ -644,7 +713,9 @@ impl<'p, P: Pes> Ring<'p, P> {
         let plane = combine(&clean, 2, &polar(&gram(&clean, 2, &plane, 2)), 2);
         let mut velocity = self.velocity(&y);
         let norm = dot(&velocity, &velocity).sqrt();
-        velocity.iter_mut().for_each(|v| *v /= norm);
+        if self.n > 1 {
+            velocity.iter_mut().for_each(|v| *v /= norm);
+        }
         let border = beside(&rigid, RIGID, &plane, 2);
         let mut frame = Frame {
             y,
@@ -1202,6 +1273,56 @@ pub(crate) fn estimated_shift<P: Pes>(
         });
     }
     Ok(shift)
+}
+
+/// `ln κ` with the bend's own potential at the saddle less the one with a
+/// harmonic bend, at and above the crossover, where the path rests there.
+///
+/// The bend is integrated classically over that potential with every other mode
+/// relaxed, and with the quantum fluctuations about each point. The second number
+/// estimates the error of this integral.
+pub(crate) fn shift_at_rest<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+) -> Result<(f64, f64), SiError> {
+    require_molecule(system)?;
+    let mut ring = Ring::new(pes, system, beta, 1);
+    let start: Vec<f64> = (system.x_ts.iter().zip(&ring.root))
+        .map(|(x, r)| x * r)
+        .collect();
+    let y = ring.relax(start)?;
+    let rigid = orthonormal(&ring.generators(&y), RIGID)?;
+    let (eigenvalue, plane) = ring.soft_pair(&y, &rigid)?;
+    let curvature = 2.0 * ring.step * eigenvalue;
+    if !(curvature > 0.0) {
+        return Err(SiError::runtime(
+            "the saddle is unstable against the bend, so it is no saddle of index 1",
+        ));
+    }
+    let frame = ring.frame(y, plane)?;
+    let [mut coarse, mut sum, mut beyond] = [0.0; 3];
+    for direction in REST_RAYS {
+        let mut ray = Ray {
+            ring: &mut ring,
+            frame: &frame,
+            direction,
+        };
+        let end = ray.end(REST_FALL)?;
+        let [first, second] = ray.integrate(end.radius, REST_ORDERS)?;
+        coarse += first.exp();
+        sum += second.exp();
+        beyond += end.beyond.exp();
+    }
+    // A harmonic bend gives `1/curvature` on every ray.
+    let shift = (curvature * sum / REST_RAYS.len() as f64).ln();
+    let error = (coarse / sum).ln().abs() + beyond / sum;
+    if !(shift + error).is_finite() {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),
+        });
+    }
+    Ok((shift, error))
 }
 
 /// Rate at `temperature` integrated over the soft bend of the straight orbit,

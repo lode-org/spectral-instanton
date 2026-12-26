@@ -1693,8 +1693,9 @@ impl<'a> Channel<'a> {
                 found.map_err(|error| {
                     if self.frame.was_lost() {
                         SiError::runtime(format!(
-                            "{error}. On the way the atoms came close to a line, where the quadratic \
-                             surfaces of a bent molecule cannot be turned onto the crossing point"
+                            "{error}. The search for the path came to atoms close to a line, where the \
+                             quadratic surfaces of a bent molecule cannot be turned onto the \
+                             crossing point"
                         ))
                     } else {
                         error

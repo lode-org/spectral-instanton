@@ -603,6 +603,7 @@ impl Diabatic {
             reach: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
+        .with_a_number()
     }
 
     fn records(&self, paths: &[Found], total: Option<&Total>, beta: f64) -> Vec<PathRecord> {

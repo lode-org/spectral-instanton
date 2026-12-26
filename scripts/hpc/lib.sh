@@ -156,7 +156,8 @@ si_steps_report() {
     echo "steps_failed  : ${SI_STEPS_FAILED:-0} of ${SI_STEP_COUNT:-0}"
     echo "utc_end       : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   } | tee -a "${SI_OUT}/provenance.txt"
-  (cd "${SI_OUT}" && sha256sum -- *.log *.txt *.tsv steps.sh > SHA256SUMS)
+  (cd "${SI_OUT}" && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\0' \
+    | sort -z | xargs -0 sha256sum -- > SHA256SUMS)
   echo "results       : ${SI_OUT}"
   [[ ${SI_STEPS_FAILED:-0} -eq 0 ]]
 }

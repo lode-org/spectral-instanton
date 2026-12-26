@@ -113,7 +113,8 @@ pub struct LobattoGoldenOptions {
     pub reactant_hessian_override: Option<Vec<f64>>,
     /// How the reactant geometry of the seed is shown to be the minimum.
     pub reactant_check: ReactantCheck,
-    /// Smallest duration on either surface as a fraction of `beta hbar`.
+    /// Smallest duration on either surface as a fraction of `beta hbar`. The search for the
+    /// path keeps a larger one where a soft mode or a transition without a barrier needs it.
     pub min_split: f64,
     /// Largest `omega |h|` of an element of the determinant. The elements of the
     /// path are split until the stiffest mode of the panel is below it, and below
@@ -289,6 +290,9 @@ pub struct LobattoGoldenOrbit {
     mesh: PanelMesh,
     samples: OrbitSamples,
     rigid_force: Option<f64>,
+    /// The split is the one beside a surface without time that stands for the stationary
+    /// one.
+    beside_stop: bool,
 }
 
 impl LobattoGoldenOrbit {
@@ -412,6 +416,7 @@ impl LobattoGoldenOrbit {
             period: pair.period,
             mesh,
             samples: path.samples,
+            beside_stop: false,
         })
     }
 
@@ -596,7 +601,9 @@ pub fn lobatto_golden_rule_orbit<R: Pes, P: Pes>(
         path.tolerance = path.tolerance.max(resolution).min(LARGEST_TOLERANCE);
     }
     let calls = action.calls;
-    LobattoGoldenOrbit::new(pair, mesh, z, path, calls, options.free_cartesian)
+    let mut orbit = LobattoGoldenOrbit::new(pair, mesh, z, path, calls, options.free_cartesian)?;
+    orbit.beside_stop = search.at_stop.is_some();
+    Ok(orbit)
 }
 
 /// Shorten the change of one pass to `reach` in every coordinate and to a third
@@ -988,6 +995,7 @@ impl PathFactor {
             tau: orbit.tau(),
             action: orbit.action,
             time: self.time.clone(),
+            beside_stop: orbit.beside_stop,
             nodes: &orbit.mesh.element.nodes,
             samples: &orbit.samples,
             hessians: &self.hessians,

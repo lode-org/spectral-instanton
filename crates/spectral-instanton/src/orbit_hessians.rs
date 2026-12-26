@@ -121,7 +121,7 @@ impl OrbitHessians {
                 .collect()
         };
         if !missing.is_empty() {
-            let surface = NodalCurvature::surface(
+            let surface = NodalCurvature::measured(
                 pes,
                 system.masses,
                 system.molecule,

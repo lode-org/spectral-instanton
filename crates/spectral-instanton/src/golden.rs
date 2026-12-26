@@ -29,8 +29,8 @@
 
 use maryada::{EnclosureOps, IntervalOps};
 use rgsafemath_core::{
-    exact_dot_f64, exact_sum_f64, exp_certified, expm1_certified, ln_certified,
-    sincospi_certified_slice, sinpi_certified_slice,
+    repro_dot, repro_sum, exp_certified, expm1_certified, ln_certified, sincospi_certified_slice,
+    sinpi_certified_slice,
 };
 
 use crate::error::{Gamma2Refusal, GoldenRefusal, SiError};
@@ -271,7 +271,7 @@ impl BarParts {
                 "a golden-rule error contribution is not finite",
             ));
         }
-        let delta_ln = exact_sum_f64(&ln);
+        let delta_ln = repro_sum(&ln);
         let bar = rate.abs() * delta_ln + self.mode_gap;
         if !bar.is_finite() {
             return Err(SiError::runtime("the golden-rule error bar is not finite"));
@@ -616,7 +616,7 @@ fn turning_point_from_coefficients(hop: &[f64], coeff: &[f64], dim: usize) -> Op
             let sign = if mode % 2 == 0 { 1.0 } else { -1.0 };
             terms.push(sign * coeff[mode * dim + axis]);
         }
-        tp[axis] = exact_sum_f64(&terms);
+        tp[axis] = repro_sum(&terms);
     }
     Some(tp)
 }
@@ -1469,7 +1469,7 @@ where
     let coords = report.coords.to_vec();
     let dim = pair.masses.len();
     let got = surface_batch(&mut surface, &coords, 1, dim)?;
-    let norm = exact_dot_f64(&got.gradient, &got.gradient).sqrt();
+    let norm = repro_dot(&got.gradient, &got.gradient).sqrt();
     if out_of_bound(norm, tolerance) {
         return Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
             gradient: norm,
@@ -1642,7 +1642,7 @@ fn finish<R, P>(
             curvature: d2,
         }));
     }
-    let log_van = exact_sum_f64(&[
+    let log_van = repro_sum(&[
         fluctuations.log_c0,
         fluctuations.log_c1,
         -fluctuations.log_endpoint,
@@ -1653,7 +1653,7 @@ fn finish<R, P>(
     }
     let log_argument = log_van - ln_certified(-d2);
     let hbar = pair.hbar;
-    let log_rate = exact_sum_f64(&[
+    let log_rate = repro_sum(&[
         0.5 * ln_certified(2.0 * PI * hbar),
         2.0 * ln_certified(delta.abs() / hbar),
         0.5 * log_argument,
@@ -1717,7 +1717,7 @@ fn finish<R, P>(
 
 fn newton_action(hessian: &[f64], gradient: &[f64]) -> Result<f64, SiError> {
     let step = newton_step(hessian, gradient)?;
-    let quad = exact_dot_f64(gradient, &step);
+    let quad = repro_dot(gradient, &step);
     if !quad.is_finite() {
         return Err(SiError::runtime(
             "the golden-rule Newton residual is not finite",
@@ -1763,7 +1763,7 @@ fn schur_tau(hessian: &[f64]) -> Result<f64, SiError> {
     }
     let solved = crate::linalg::solve(&block, n, &column)
         .map_err(|_| SiError::runtime("the golden-rule spectral Hessian is singular"))?;
-    let quad = exact_dot_f64(&column, &solved);
+    let quad = repro_dot(&column, &solved);
     let reduced = hessian[n * nvar + n] - quad;
     if !reduced.is_finite() {
         return Err(SiError::runtime(
@@ -1875,17 +1875,17 @@ where
         &mut accum,
     )?;
     let tau_at = nvar - 1;
-    assembly.action = exact_sum_f64(&accum.action);
-    assembly.gradient[tau_at] = exact_sum_f64(&accum.grad_tau);
-    assembly.hessian[tau_at * nvar + tau_at] = exact_sum_f64(&accum.hess_tau_tau);
+    assembly.action = repro_sum(&accum.action);
+    assembly.gradient[tau_at] = repro_sum(&accum.grad_tau);
+    assembly.hessian[tau_at * nvar + tau_at] = repro_sum(&accum.hess_tau_tau);
     for axis in 0..dim {
-        assembly.gradient[axis] = exact_sum_f64(&accum.grad_hop[axis]);
-        let ht = exact_sum_f64(&accum.hess_hop_tau[axis]);
+        assembly.gradient[axis] = repro_sum(&accum.grad_hop[axis]);
+        let ht = repro_sum(&accum.hess_hop_tau[axis]);
         assembly.hessian[axis * nvar + tau_at] = ht;
         assembly.hessian[tau_at * nvar + axis] = ht;
         for other in 0..dim {
             assembly.hessian[axis * nvar + other] =
-                exact_sum_f64(&accum.hess_hop_hop[axis * dim + other]);
+                repro_sum(&accum.hess_hop_hop[axis * dim + other]);
         }
     }
     if !assembly_finite(&assembly) {
@@ -1954,8 +1954,8 @@ fn add_segment<P: Pes>(
             *slope *= (mode as f64 + 0.5) * PI;
         }
         for axis in 0..dim {
-            xs[node * dim + axis] = hop[axis] + exact_dot_f64(&coeff_by_axis[axis], psi_row);
-            slopes[node * dim + axis] = exact_dot_f64(&coeff_by_axis[axis], dpsi_row);
+            xs[node * dim + axis] = hop[axis] + repro_dot(&coeff_by_axis[axis], psi_row);
+            slopes[node * dim + axis] = repro_dot(&coeff_by_axis[axis], dpsi_row);
         }
     }
     let got = surface_batch(pes, &xs, n_node, dim)?;
@@ -1977,7 +1977,7 @@ fn add_segment<P: Pes>(
             let slope = slopes[node * dim + axis];
             slope_sq[axis] = slope * slope;
         }
-        let m_slope2 = exact_dot_f64(masses, &slope_sq);
+        let m_slope2 = repro_dot(masses, &slope_sq);
         let kinetic = 2.0 * m_slope2 / (duration * ds_dphi);
         let kinetic_tau = -2.0 * m_slope2 / (duration * duration * ds_dphi);
         let kinetic_tau2 = 4.0 * m_slope2 / (duration * duration * duration * ds_dphi);
@@ -2051,8 +2051,8 @@ fn add_segment<P: Pes>(
         for axis in 0..dim {
             let slot = mode * dim + axis;
             let ic = coeff_index(segment, mode, axis, dim, modes);
-            assembly.gradient[ic] = exact_sum_f64(&grad_coeff_terms[slot]);
-            let mixed = exact_sum_f64(&hess_coeff_tau_terms[slot]);
+            assembly.gradient[ic] = repro_sum(&grad_coeff_terms[slot]);
+            let mixed = repro_sum(&hess_coeff_tau_terms[slot]);
             assembly.hessian[ic * nvar + tau_at] = mixed;
             assembly.hessian[tau_at * nvar + ic] = mixed;
         }
@@ -2122,7 +2122,7 @@ impl<P: Pes> Pes for HessianProduct<'_, P> {
         let hess = &got.hessian;
         let mut hv = vec![0.0; dim];
         for row in 0..dim {
-            hv[row] = exact_dot_f64(&hess[row * dim..(row + 1) * dim], v);
+            hv[row] = repro_dot(&hess[row * dim..(row + 1) * dim], v);
         }
         let mut scale = 0.0_f64;
         for value in hess {
@@ -2240,7 +2240,7 @@ fn mat_mul(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
             b_col[k] = b[k * n + j];
         }
         for i in 0..n {
-            c[i * n + j] = exact_dot_f64(&a[i * n..(i + 1) * n], &b_col);
+            c[i * n + j] = repro_dot(&a[i * n..(i + 1) * n], &b_col);
         }
     }
     c
@@ -2390,7 +2390,7 @@ fn bounce_point(
         for mode in 0..modes {
             axis_coeff[mode] = coeff[mode * dim + axis];
         }
-        x[axis] += exact_dot_f64(&axis_coeff, &basis);
+        x[axis] += repro_dot(&axis_coeff, &basis);
     }
     x
 }

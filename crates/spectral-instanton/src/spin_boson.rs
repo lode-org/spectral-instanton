@@ -16,7 +16,7 @@
 use std::f64::consts::PI;
 
 use rgsafemath_core::{
-    exact_sum_f64, exp_certified, expm1_certified, gamma, ln_certified, sincospi_certified,
+    repro_sum, exp_certified, expm1_certified, gamma, ln_certified, sincospi_certified,
 };
 
 use crate::error::SiError;
@@ -150,7 +150,7 @@ impl Correlation<'_> {
             })
             .map(|(place, weight)| 0.5 * width * weight * modulus(start + width * place))
             .collect();
-        exact_sum_f64(&parts)
+        repro_sum(&parts)
     }
 
     /// Curvature `f''(s)`.
@@ -173,7 +173,7 @@ impl Correlation<'_> {
             }
             panels.push(panel);
             if largest < DECAYED {
-                return Some(exact_sum_f64(&panels));
+                return Some(repro_sum(&panels));
             }
             start += width;
         }
@@ -188,7 +188,7 @@ pub(crate) fn log_vibrational_partition(omega: &[f64], beta: f64) -> f64 {
         .iter()
         .map(|omega| -ln_certified(-expm1_certified(-beta * omega)))
         .collect();
-    exact_sum_f64(&terms)
+    repro_sum(&terms)
 }
 
 impl SpinBoson {
@@ -250,7 +250,7 @@ impl SpinBoson {
     }
 
     pub fn zero_point_energy(&self) -> f64 {
-        0.5 * exact_sum_f64(&self.omega)
+        0.5 * repro_sum(&self.omega)
     }
 
     /// Logarithm of the partition function of the reactant, with energies from its lowest
@@ -437,7 +437,7 @@ impl SpinBoson {
             let both = expm1_certified(-omega * s) * expm1_certified(-omega * (beta - s));
             terms.push(factor * both / expm1_certified(-beta * omega));
         }
-        let exponent = exact_sum_f64(&terms);
+        let exponent = repro_sum(&terms);
         // The sum is exact and every term has at most eight rounded operations.
         let rounding = gamma(8) * terms.iter().map(|term| term.abs()).sum::<f64>();
 

@@ -18,7 +18,7 @@
 //! therefore the one that the sweeps carry along, and not that of their own size.
 
 use ndarray::Array2;
-use rgsafemath_core::{exact_sum_f64, gamma, ln_certified, log_sinh_positive};
+use rgsafemath_core::{repro_sum, gamma, ln_certified, log_sinh_positive};
 
 use super::dense::{mass_weighted, row_major, symmetrize};
 use super::mesh::{OrbitSamples, PanelMesh, SurfaceCalls, TimeCurvature};
@@ -331,7 +331,7 @@ pub(super) fn sweep_path(
         -plus.log_det,
         -minus.log_det,
     ];
-    let log_prefactor_ratio = 0.5 * exact_sum_f64(&terms);
+    let log_prefactor_ratio = 0.5 * repro_sum(&terms);
     let size: f64 = terms.iter().map(|term| term.abs()).sum();
     let errors = first_error + second_error + plus.rounding + minus.rounding;
     if !log_prefactor_ratio.is_finite() {

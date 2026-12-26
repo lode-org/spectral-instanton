@@ -5,7 +5,7 @@
 use std::ops::Deref;
 use std::time::Instant;
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, repro_dot, repro_sum, exp_certified, ln_certified};
 use serde::Serialize;
 
 use super::bound_to_free::{BoundToFree, ExactRate};
@@ -167,9 +167,9 @@ impl Diabatic {
             let mode: Vec<f64> = modes.iter().skip(k).step_by(d).copied().collect();
             let frequency = curvature.sqrt();
             let square = 0.5 / (frequency * (0.5 * beta * frequency).tanh());
-            exact_dot_f64(&mode, &slope).powi(2) * square
+            repro_dot(&mode, &slope).powi(2) * square
         });
-        let change = exact_sum_f64(&parts.collect::<Vec<_>>()).sqrt();
+        let change = repro_sum(&parts.collect::<Vec<_>>()).sqrt();
         let value = self.coupling.energy(hop).abs();
         if change <= COUPLING_CHANGE * value {
             return Ok(());
@@ -223,7 +223,7 @@ impl Diabatic {
             .iter()
             .map(|crossing| Ok(self.classical(crossing, beta)?.na_tst_rate))
             .collect();
-        let classical = classical.map(|rates| exact_sum_f64(&rates) * exp_certified(-per_second));
+        let classical = classical.map(|rates| repro_sum(&rates) * exp_certified(-per_second));
         let exact = self.exact(beta);
 
         let found = total.as_ref().ok();
@@ -320,11 +320,11 @@ impl Total {
             .iter()
             .map(|(log, _)| exp_certified(log - largest))
             .collect();
-        let sum = exact_sum_f64(&shares);
+        let sum = repro_sum(&shares);
         let errors: Option<Vec<f64>> = parts.iter().map(|(_, error)| *error).collect();
         Ok(Self {
             log: largest + ln_certified(sum) - log_partition,
-            error: errors.map(|errors| exact_dot_f64(&shares, &errors) / sum),
+            error: errors.map(|errors| repro_dot(&shares, &errors) / sum),
             log_partition: *log_partition,
         })
     }
@@ -350,9 +350,7 @@ impl<'a> Crossing<'a> {
             .zip(&slopes[1])
             .map(|(r, p)| r - p)
             .collect();
-        let [reactant, product] = slopes
-            .each_ref()
-            .map(|slope| exact_dot_f64(slope, &difference));
+        let [reactant, product] = slopes.each_ref().map(|slope| repro_dot(slope, &difference));
         let share = -product / (reactant - product);
         let share = if (0.0..=1.0).contains(&share) {
             share.clamp(START_SHARE, 1.0 - START_SHARE)

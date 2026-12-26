@@ -2,7 +2,7 @@
 //! and the discrete action with exact first and second derivatives.
 
 use ndarray::{s, Array2};
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
+use rgsafemath_core::{repro_dot, repro_sum};
 
 use super::dense::{combination, from_row_major, row_major, symmetrize};
 use super::newton::{ActionGradient, DiscreteAction};
@@ -461,9 +461,9 @@ pub(super) fn assemble_gradient(
             tau_magnitude += (dh / h).abs() * (potential.abs() + kinetic.abs());
         }
     }
-    gradient[n] = exact_sum_f64(&tau_terms);
+    gradient[n] = repro_sum(&tau_terms);
     ActionGradient {
-        action: exact_sum_f64(&action),
+        action: repro_sum(&action),
         gradient,
         tau_magnitude,
     }
@@ -520,7 +520,7 @@ pub(super) fn assemble_hessian(
     }
     let coupling = hessian.slice(s![..n, n]).to_owned();
     hessian.slice_mut(s![n, ..n]).assign(&coupling);
-    hessian[[n, n]] = exact_sum_f64(&tau_terms);
+    hessian[[n, n]] = repro_sum(&tau_terms);
     symmetrize(&hessian)
 }
 
@@ -604,7 +604,7 @@ pub(super) fn total_time_derivatives(
 ) -> Result<[f64; 2], SiError> {
     let (curvature, relaxation) = time_relaxation(hessian, rigid)?;
     let n = relaxation.len();
-    let slope = gradient[n] - exact_dot_f64(&gradient[..n], &relaxation);
+    let slope = gradient[n] - repro_dot(&gradient[..n], &relaxation);
     Ok([slope, curvature])
 }
 
@@ -630,7 +630,7 @@ fn time_relaxation(
     load.resize(size, 0.0);
     let mut relaxation = linalg::solve(&row_major(&system), size, &load)?;
     relaxation.truncate(n);
-    let curvature = hessian[[n, n]] - exact_dot_f64(&coupling, &relaxation);
+    let curvature = hessian[[n, n]] - repro_dot(&coupling, &relaxation);
     if curvature.is_finite() && curvature < 0.0 {
         Ok((curvature, relaxation))
     } else {
@@ -674,11 +674,11 @@ impl TimeCurvature {
         let rest = hessian.slice(s![d..n, d..n]).to_owned();
         let load = hessian.slice(s![d..n, n]).to_vec();
         let relaxation = linalg::solve(&row_major(&rest), n - d, &load)?;
-        let value = hessian[[n, n]] - exact_dot_f64(&load, &relaxation);
+        let value = hessian[[n, n]] - repro_dot(&load, &relaxation);
         let hop_coupling = (0..d)
             .map(|a| {
                 let row = hessian.slice(s![a, d..n]).to_vec();
-                hessian[[a, n]] - exact_dot_f64(&row, &relaxation)
+                hessian[[a, n]] - repro_dot(&row, &relaxation)
             })
             .collect();
         if value.is_finite() && value < 0.0 {

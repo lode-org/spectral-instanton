@@ -855,7 +855,7 @@ pub fn log_abs_det_qr(a: &[f64], n: usize) -> Result<f64, SiError> {
         }
         logs.push(ln_certified(d));
     }
-    let log_det = rgsafemath_core::exact_sum_f64(&logs);
+    let log_det = rgsafemath_core::repro_sum(&logs);
     if !log_det.is_finite() {
         return Err(SiError::runtime("QR log-det sum is not finite"));
     }
@@ -994,7 +994,7 @@ impl SpdFactor {
         let logs: Vec<f64> = (0..self.n)
             .map(|i| ln_certified(self.factor[i * (self.n + 1)]))
             .collect();
-        2.0 * rgsafemath_core::exact_sum_f64(&logs)
+        2.0 * rgsafemath_core::repro_sum(&logs)
     }
 
     /// `‖L‖₁ ‖L‖_∞`, a bound of `‖ |L| |Lᵀ| ‖₂`. The factor, and a solution

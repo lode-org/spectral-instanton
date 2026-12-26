@@ -47,7 +47,7 @@ pub use crate::diabatic_states::StatesConfig;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
 use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
 use diabatic::Diabatic;
-pub use diabatic::{CrossingSummary, PathRecord, StatesSummary, WellSummary};
+pub use diabatic::{BranchRecord, CrossingSummary, PathRecord, StatesSummary, WellSummary};
 pub use fixed_energy::EnergyRecord;
 use fixed_energy::FixedEnergy;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};

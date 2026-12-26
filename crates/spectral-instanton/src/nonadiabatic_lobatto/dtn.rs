@@ -289,11 +289,15 @@ impl SweepMesh {
 /// Cartesian Hessians of a panel at points `(element, xi)` of the elements of a path.
 type PanelHessians<'a> = dyn FnMut(usize, &[(usize, f64)]) -> Result<Vec<Vec<f64>>, SiError> + 'a;
 
-/// Determinant of the fluctuations about a path at fixed `tau`.
-///
-/// The path is given by its `hop`, the signed half `durations` and the Hessians
-/// along it. `time` is its second derivative by `tau`, which has to be known before when
-/// the hop is held.
+/// Determinant of the fluctuations about a path at fixed `tau`, with the unstable ones.
+pub(super) struct Fluctuations {
+    pub determinant: DtnTwoPanelResult,
+    /// Unstable fluctuations that are even and odd about the turning points.
+    pub even: usize,
+    pub odd: usize,
+}
+
+/// [`path_fluctuations`] of a path with the index of a golden-rule instanton.
 ///
 /// Refused with [`GoldenRefusal::OrbitIndex`] unless every fluctuation is stable and the
 /// action is a maximum in `tau`, or one even fluctuation is unstable and the action is a
@@ -310,6 +314,40 @@ pub(super) fn sweep_path(
     time: &TimeCurvature,
     hessians: &mut PanelHessians<'_>,
 ) -> Result<DtnTwoPanelResult, SiError> {
+    let Fluctuations {
+        determinant,
+        even,
+        odd,
+    } = path_fluctuations(mesh, hop, durations, masses, free, time, hessians)?;
+    // Over the path and `tau` together the action has one unstable direction.
+    let minimum = time.value > 0.0;
+    if minimum && even + odd == 0 {
+        let curvature = time.value;
+        return Err(SiError::golden(GoldenRefusal::NonMaximumCurvature {
+            curvature,
+        }));
+    }
+    if odd > 0 || even != usize::from(minimum) {
+        return Err(SiError::golden(GoldenRefusal::OrbitIndex { even, odd }));
+    }
+    Ok(determinant)
+}
+
+/// Fluctuations about a path at fixed `tau`.
+///
+/// The path is given by its `hop`, the signed half `durations` and the Hessians
+/// along it. `time` is its second derivative by `tau`, which has to be known before when
+/// the hop is held. An inverted path that is a minimum in `tau` at the held hop is refused with
+/// [`GoldenRefusal::NonMaximumCurvature`] unless a barrier makes the hop unstable.
+pub(super) fn path_fluctuations(
+    mesh: &SweepMesh,
+    hop: &[f64],
+    durations: [f64; 2],
+    masses: &[f64],
+    free: bool,
+    time: &TimeCurvature,
+    hessians: &mut PanelHessians<'_>,
+) -> Result<Fluctuations, SiError> {
     let d = masses.len();
     let element = LobattoRef::new(mesh.degree, mesh.extra_nodes)?;
     let mut elements = [0; 2];
@@ -339,10 +377,8 @@ pub(super) fn sweep_path(
     }
 
     let hop = RigidSplit::new(hop, masses, free)?;
-    // Over the path and `tau` together the action has one unstable direction.
-    let minimum = time.value > 0.0;
     let normal = durations[0] * durations[1] > 0.0;
-    if minimum && !normal {
+    if time.value > 0.0 && !normal {
         let forward = usize::from(durations[0] < 0.0);
         let order = [&panels[forward], &panels[1 - forward]];
         if !unstable_by_barrier(order, |a| hop.reduce(a))? {
@@ -373,15 +409,6 @@ pub(super) fn sweep_path(
         d - minus.negative
     };
     let odd = panels[0].odd + panels[1].odd + unstable_minus;
-    if minimum && even + odd == 0 {
-        let curvature = time.value;
-        return Err(SiError::golden(GoldenRefusal::NonMaximumCurvature {
-            curvature,
-        }));
-    }
-    if odd > 0 || even != usize::from(minimum) {
-        return Err(SiError::golden(GoldenRefusal::OrbitIndex { even, odd }));
-    }
     let [(first, first_error), (second, second_error)] =
         [0, 1].map(|alpha| panels[alpha].log_det_neg_delta);
     let terms = [
@@ -400,7 +427,7 @@ pub(super) fn sweep_path(
             "the fluctuation determinant is not finite",
         ));
     }
-    Ok(DtnTwoPanelResult {
+    let determinant = DtnTwoPanelResult {
         log_prefactor_ratio,
         rounding: 0.5 * (errors + linalg::EPS * size),
         log_det_neg_delta: [first, second],
@@ -410,6 +437,11 @@ pub(super) fn sweep_path(
         rigid_modes: hop.modes,
         elements,
         degree: mesh.degree,
+    };
+    Ok(Fluctuations {
+        determinant,
+        even,
+        odd,
     })
 }
 

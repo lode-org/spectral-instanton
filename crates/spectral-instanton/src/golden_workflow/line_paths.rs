@@ -22,6 +22,7 @@
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified};
 
 use crate::diabatic_states::Polynomial;
+use crate::pes::{Pes, PesDeriv};
 
 /// Samples of the energy on a line.
 const SAMPLES: usize = 4_000;
@@ -49,6 +50,20 @@ struct Line<'a> {
     /// `ln` of the last distance between two samples over the first one.
     stretch: f64,
     energies: Vec<f64>,
+}
+
+/// A state as a surface of the mass-weighted distance from the crossing alone.
+pub(super) struct OnLine<'a>(&'a Line<'a>);
+
+impl Pes for OnLine<'_> {
+    fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
+        let by_distance = |order: usize| xs.iter().map(|s| self.0.slopes(*s)[order]).collect();
+        PesDeriv {
+            energy: xs.iter().map(|s| self.0.energy(*s)).collect(),
+            gradient: (deriv >= 1).then(|| by_distance(0)),
+            hessian: (deriv >= 2).then(|| by_distance(1)),
+        }
+    }
 }
 
 /// A path of one energy on a line, from the turning point back to the crossing.
@@ -220,9 +235,29 @@ impl LinePath<'_> {
         self.sigma > 0.0 || self.decay() > 0.0
     }
 
+    /// Mass-weighted distance from the crossing to the well.
+    pub(super) fn length(&self) -> f64 {
+        self.lines[0].length
+    }
+
+    /// Both states along the lines, for a path that turns back.
+    pub(super) fn states(&self) -> [OnLine<'_>; 2] {
+        self.lines.map(OnLine)
+    }
+
     /// Geometry on one state at a part of the way in time from the crossing to the turning
     /// point, and its derivative by that part.
     pub fn at(&self, alpha: usize, part: f64, beta: f64) -> [Vec<f64>; 2] {
+        let line = self.lines[alpha];
+        let [s, slope] = self.distance_at(alpha, part, beta);
+        [
+            line.place(s),
+            line.direction.iter().map(|e| slope * e).collect(),
+        ]
+    }
+
+    /// [`Self::at`] as the mass-weighted distance from the crossing.
+    pub(super) fn distance_at(&self, alpha: usize, part: f64, beta: f64) -> [f64; 2] {
         let (line, leg) = (self.lines[alpha], &self.legs[alpha]);
         let half = if alpha == 0 {
             self.half
@@ -237,11 +272,7 @@ impl LinePath<'_> {
         } else {
             0.0
         };
-        let slope = speed * half.abs();
-        [
-            line.place(s),
-            line.direction.iter().map(|e| slope * e).collect(),
-        ]
+        [s, speed * half.abs()]
     }
 }
 

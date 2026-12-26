@@ -1,79 +1,20 @@
 //! One step of outward rounding for the elementary operations.
 //!
-//! Each function returns a binary64 on the named side of the exact result, at
-//! most one step away from it. The step is taken only when the rounding error
-//! has the wrong sign, so an exact result is unchanged.
-//!
-//! A NaN argument produces a NaN. An infinite argument produces the IEEE-754
-//! result, so an infinity stays infinite. A finite sum that overflows above
-//! [`f64::MAX`] is [`f64::INFINITY`] upward and [`f64::MAX`] downward. A finite
-//! sum that overflows below `-f64::MAX` is `-f64::MAX` upward and
-//! [`f64::NEG_INFINITY`] downward.
-//!
-//! Sums take their error from [`rgsafemath_core::eft::two_sum`], which is exact
-//! whenever the rounded sum is finite. Products take theirs from
-//! [`rgsafemath_core::eft::two_prod`] while that residual is a normal value.
-//! [`two_prod`](rgsafemath_core::eft::two_prod) documents the Veltkamp split for
-//! unbiased exponents in `[-400, 400]` and an integer residual outside that
-//! band; the residual of a product is a binary64 when it does not underflow.
-//! The smallest such product is [`EXACT_PRODUCT`], `f64::MIN_POSITIVE /
-//! f64::EPSILON.powi(2)`. Below it, and for every quotient and square root, the
-//! sign comes from the integer significands: `a * b - p` for a product,
-//! `(q * d - n) / d` for a quotient `q = n / d`, and `root^2 - x` for a root.
+//! The sums, products, quotients and roots come from [`rgsafemath_core::outward`].
+//! Each returns the binary64 next to the exact result on the named side, and an
+//! exact result unchanged. A NaN argument produces a NaN. An infinite argument
+//! produces the IEEE-754 result, so an infinity stays infinite.
 
-use rgsafemath_core::eft::{two_prod, two_sum};
 use rgsafemath_core::ln1p_certified;
+pub(crate) use rgsafemath_core::outward::{
+    add_up, div_down, div_up, mul_down, mul_up, sqrt_down, sqrt_up, sub_down,
+};
 
-/// Smallest product magnitude whose [`two_prod`] residual cannot underflow.
+/// Smallest product magnitude whose rounding error cannot underflow.
+///
+/// The error of a product is a multiple of the product of the last places of
+/// its factors.
 pub(crate) const EXACT_PRODUCT: f64 = f64::MIN_POSITIVE / (f64::EPSILON * f64::EPSILON);
-
-/// Sum at or above the exact sum.
-#[must_use]
-pub(crate) fn add_up(left: f64, right: f64) -> f64 {
-    directed_sum(left, right, true)
-}
-
-/// Difference at or below the exact difference.
-#[must_use]
-pub(crate) fn sub_down(left: f64, right: f64) -> f64 {
-    directed_sum(left, -right, false)
-}
-
-/// Product at or above the exact product.
-#[must_use]
-pub(crate) fn mul_up(left: f64, right: f64) -> f64 {
-    directed_product(left, right, true)
-}
-
-/// Product at or below the exact product.
-#[must_use]
-pub(crate) fn mul_down(left: f64, right: f64) -> f64 {
-    directed_product(left, right, false)
-}
-
-/// Quotient at or above the exact quotient.
-#[must_use]
-pub(crate) fn div_up(numerator: f64, denominator: f64) -> f64 {
-    directed_quotient(numerator, denominator, true)
-}
-
-/// Quotient at or below the exact quotient.
-#[must_use]
-pub(crate) fn div_down(numerator: f64, denominator: f64) -> f64 {
-    directed_quotient(numerator, denominator, false)
-}
-
-/// Square root at or above the exact root.
-#[must_use]
-pub(crate) fn sqrt_up(value: f64) -> f64 {
-    directed_sqrt(value, true)
-}
-
-/// Square root at or below the exact root.
-#[must_use]
-pub(crate) fn sqrt_down(value: f64) -> f64 {
-    directed_sqrt(value, false)
-}
 
 /// `-ln(1 - x)` at or above the exact value, for `x` in `[0, 1]`.
 ///
@@ -94,189 +35,10 @@ pub(crate) fn neg_ln_one_minus_up(x: f64) -> f64 {
     (-ln1p_certified(-x)).next_up()
 }
 
-fn directed_sum(left: f64, right: f64, upward: bool) -> f64 {
-    if !left.is_finite() || !right.is_finite() {
-        return left + right;
-    }
-    let (sum, error) = two_sum(left, right);
-    if !sum.is_finite() {
-        return overflow_step(sum, upward);
-    }
-    let sign = if error > 0.0 {
-        1
-    } else if error < 0.0 {
-        -1
-    } else {
-        0
-    };
-    step(sum, sign, upward)
-}
-
-fn directed_product(left: f64, right: f64, upward: bool) -> f64 {
-    if !left.is_finite() || !right.is_finite() {
-        return left * right;
-    }
-    let (product, error) = two_prod(left, right);
-    if !product.is_finite() {
-        return overflow_step(product, upward);
-    }
-    let sign = if product.abs() >= EXACT_PRODUCT && error.is_finite() {
-        if error > 0.0 {
-            1
-        } else if error < 0.0 {
-            -1
-        } else {
-            0
-        }
-    } else {
-        // A residual below EXACT_PRODUCT can flush to zero. The significands
-        // still give the sign of `left * right - product`.
-        product_residual_sign(left, right, product)
-    };
-    step(product, sign, upward)
-}
-
-fn directed_quotient(numerator: f64, denominator: f64, upward: bool) -> f64 {
-    if !numerator.is_finite() || !denominator.is_finite() || denominator == 0.0 {
-        return numerator / denominator;
-    }
-    let quotient = numerator / denominator;
-    if !quotient.is_finite() {
-        return overflow_step(quotient, upward);
-    }
-    // `quotient - exact = (quotient * denominator - numerator) / denominator`.
-    let residual = product_residual_sign(quotient, denominator, numerator);
-    let denominator_sign = if denominator > 0.0 { 1 } else { -1 };
-    let exact_minus_quotient = -residual * denominator_sign;
-    step(quotient, exact_minus_quotient, upward)
-}
-
-fn directed_sqrt(value: f64, upward: bool) -> f64 {
-    if !(value >= 0.0) || !value.is_finite() {
-        return value.sqrt();
-    }
-    let root = value.sqrt();
-    if !root.is_finite() {
-        return root;
-    }
-    // A positive `root^2 - value` means the computed root is too large.
-    let exact_minus_root = -product_residual_sign(root, root, value);
-    step(root, exact_minus_root, upward)
-}
-
-/// `sign` is the sign of `exact - rounded`.
-fn step(rounded: f64, sign: i32, upward: bool) -> f64 {
-    if upward {
-        if sign > 0 {
-            rounded.next_up()
-        } else {
-            rounded
-        }
-    } else if sign < 0 {
-        rounded.next_down()
-    } else {
-        rounded
-    }
-}
-
-fn overflow_step(rounded: f64, upward: bool) -> f64 {
-    if upward {
-        rounded.next_up()
-    } else {
-        rounded.next_down()
-    }
-}
-
-/// Sign of `left * right - reference` from the integer significands.
-fn product_residual_sign(left: f64, right: f64, reference: f64) -> i32 {
-    let (left_sig, left_exp) = significand(left);
-    let (right_sig, right_exp) = significand(right);
-    let (reference_sig, reference_exp) = significand(reference);
-    compare_scaled(
-        left_sig * right_sig,
-        left_exp + right_exp,
-        reference_sig,
-        reference_exp,
-    )
-}
-
-/// `value = significand * 2^exponent`, with `significand` an integer of at most 53 bits.
-fn significand(value: f64) -> (i128, i32) {
-    let bits = value.to_bits();
-    let negative = bits >> 63 != 0;
-    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = (bits & ((1u64 << 52) - 1)) as i128;
-    let (magnitude, exponent) = if raw_exp == 0 {
-        (fraction, -1074)
-    } else {
-        ((1i128 << 52) | fraction, raw_exp - 1023 - 52)
-    };
-    if negative {
-        (-magnitude, exponent)
-    } else {
-        (magnitude, exponent)
-    }
-}
-
-/// Sign of `left * 2^left_exp - right * 2^right_exp`.
-fn compare_scaled(mut left: i128, mut left_exp: i32, mut right: i128, mut right_exp: i32) -> i32 {
-    make_odd(&mut left, &mut left_exp);
-    make_odd(&mut right, &mut right_exp);
-    if left == right && left_exp == right_exp {
-        return 0;
-    }
-    if left == 0 {
-        return -right.signum() as i32;
-    }
-    if right == 0 {
-        return left.signum() as i32;
-    }
-    if left.signum() != right.signum() {
-        return left.signum() as i32;
-    }
-    let sign = left.signum() as i32;
-    let left_mag = left.unsigned_abs();
-    let right_mag = right.unsigned_abs();
-    let left_log = 127 - left_mag.leading_zeros();
-    let right_log = 127 - right_mag.leading_zeros();
-    let left_order = i64::from(left_exp) + i64::from(left_log);
-    let right_order = i64::from(right_exp) + i64::from(right_log);
-    if left_order != right_order {
-        return if left_order > right_order {
-            sign
-        } else {
-            -sign
-        };
-    }
-    // The orders match, so the shift that aligns the exponents is the
-    // difference of two bit indices and fits in a `u128`.
-    let exp_gap = right_exp - left_exp;
-    let (left_aligned, right_aligned) = if exp_gap >= 0 {
-        (left_mag, right_mag << exp_gap as u32)
-    } else {
-        (left_mag << (-exp_gap) as u32, right_mag)
-    };
-    let magnitude = match left_aligned.cmp(&right_aligned) {
-        core::cmp::Ordering::Greater => 1,
-        core::cmp::Ordering::Less => -1,
-        core::cmp::Ordering::Equal => 0,
-    };
-    sign * magnitude
-}
-
-fn make_odd(significand: &mut i128, exponent: &mut i32) {
-    if *significand == 0 {
-        *exponent = 0;
-        return;
-    }
-    let zeros = significand.unsigned_abs().trailing_zeros();
-    *significand >>= zeros;
-    *exponent += zeros as i32;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgsafemath_core::eft::two_prod;
 
     #[test]
     fn exact_results_keep_their_bits() {
@@ -793,5 +555,97 @@ mod tests {
             end -= 1;
         }
         &words[..end]
+    }
+
+    /// Sign of `left * right - reference` from the integer significands.
+    fn product_residual_sign(left: f64, right: f64, reference: f64) -> i32 {
+        let (left_sig, left_exp) = significand(left);
+        let (right_sig, right_exp) = significand(right);
+        let (reference_sig, reference_exp) = significand(reference);
+        compare_scaled(
+            left_sig * right_sig,
+            left_exp + right_exp,
+            reference_sig,
+            reference_exp,
+        )
+    }
+
+    /// `value = significand * 2^exponent`, with `significand` an integer of at most 53 bits.
+    fn significand(value: f64) -> (i128, i32) {
+        let bits = value.to_bits();
+        let negative = bits >> 63 != 0;
+        let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+        let fraction = (bits & ((1u64 << 52) - 1)) as i128;
+        let (magnitude, exponent) = if raw_exp == 0 {
+            (fraction, -1074)
+        } else {
+            ((1i128 << 52) | fraction, raw_exp - 1023 - 52)
+        };
+        if negative {
+            (-magnitude, exponent)
+        } else {
+            (magnitude, exponent)
+        }
+    }
+
+    /// Sign of `left * 2^left_exp - right * 2^right_exp`.
+    fn compare_scaled(
+        mut left: i128,
+        mut left_exp: i32,
+        mut right: i128,
+        mut right_exp: i32,
+    ) -> i32 {
+        make_odd(&mut left, &mut left_exp);
+        make_odd(&mut right, &mut right_exp);
+        if left == right && left_exp == right_exp {
+            return 0;
+        }
+        if left == 0 {
+            return -right.signum() as i32;
+        }
+        if right == 0 {
+            return left.signum() as i32;
+        }
+        if left.signum() != right.signum() {
+            return left.signum() as i32;
+        }
+        let sign = left.signum() as i32;
+        let left_mag = left.unsigned_abs();
+        let right_mag = right.unsigned_abs();
+        let left_log = 127 - left_mag.leading_zeros();
+        let right_log = 127 - right_mag.leading_zeros();
+        let left_order = i64::from(left_exp) + i64::from(left_log);
+        let right_order = i64::from(right_exp) + i64::from(right_log);
+        if left_order != right_order {
+            return if left_order > right_order {
+                sign
+            } else {
+                -sign
+            };
+        }
+        // The orders match, so the shift that aligns the exponents is the
+        // difference of two bit indices and fits in a `u128`.
+        let exp_gap = right_exp - left_exp;
+        let (left_aligned, right_aligned) = if exp_gap >= 0 {
+            (left_mag, right_mag << exp_gap as u32)
+        } else {
+            (left_mag << (-exp_gap) as u32, right_mag)
+        };
+        let magnitude = match left_aligned.cmp(&right_aligned) {
+            core::cmp::Ordering::Greater => 1,
+            core::cmp::Ordering::Less => -1,
+            core::cmp::Ordering::Equal => 0,
+        };
+        sign * magnitude
+    }
+
+    fn make_odd(significand: &mut i128, exponent: &mut i32) {
+        if *significand == 0 {
+            *exponent = 0;
+            return;
+        }
+        let zeros = significand.unsigned_abs().trailing_zeros();
+        *significand >>= zeros;
+        *exponent += zeros as i32;
     }
 }

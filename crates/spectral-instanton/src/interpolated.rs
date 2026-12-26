@@ -7,9 +7,10 @@
 //! smooth in the mass-weighted length of the path. This route measures it at
 //! nested Chebyshev–Lobatto points of that length, interpolates it with the
 //! barycentric formula (Berrut and Trefethen, SIAM Review 46, 2004,
-//! doi:10.1137/S0036144502417715), and doubles the points until `ln κ` settles.
+//! doi:10.1137/S0036144502417715).
 //!
-//! The change of `ln κ` at the last doubling joins the bar. It is an estimate
+//! The change of `ln κ` at the last doubling of the points joins the bar, and
+//! the points double until that bar meets the target. The change is an estimate
 //! and not a bound: a feature of the curvature that is narrower than the
 //! spacing of the points is not seen.
 //!
@@ -40,10 +41,6 @@ use crate::rigid::RigidSymmetry;
 
 /// Nested point counts. The even points of a level are the level before.
 const LEVELS: [usize; 6] = [9, 17, 33, 65, 129, 257];
-
-/// Largest accepted change of `ln κ` at a doubling, as a part of the largest
-/// bar.
-const SETTLED: f64 = 0.1;
 
 /// A refusal on fewer points may come from the interpolation. From this level
 /// on it is returned when the level before refused as well.
@@ -172,13 +169,15 @@ fn converged<P: Pes>(
         searched = pass.curvature;
         match attempt {
             Ok(mut rate) => {
-                let change = previous.map(|value| (rate.log_kappa - value).abs());
-                if let Some(change) = change.filter(|change| *change <= SETTLED * limit) {
+                if let Some(before) = previous.replace(rate.log_kappa) {
                     let session = session.borrow();
                     rate.forces += session.fit.gradients;
-                    return settled(rate, nodes, change, session.determinant_products, limit);
+                    let change = (rate.log_kappa - before).abs();
+                    let products = session.determinant_products;
+                    if let Ok(found) = settled(rate, nodes, change, products, limit) {
+                        return Ok(found);
+                    }
                 }
-                previous = Some(rate.log_kappa);
                 refusal = None;
             }
             Err(error) => {
@@ -1158,6 +1157,31 @@ mod tests {
             let refused = cold_ln_kappa_interpolated(&mut surface, system, beta, options);
             assert!(matches!(refused, Err(SiError::Value(_))));
             assert_eq!(surface.gradients + surface.products, 0);
+        });
+    }
+
+    /// The last change of `ln κ` may take what the orbit leaves of the target,
+    /// and that is half. Where it needs more, the points double once more.
+    #[test]
+    fn the_points_double_until_the_bar_meets_the_target() {
+        proton(|system, beta| {
+            let rate_to = |target: f64| {
+                let options = ColdOptions {
+                    ln_kappa_target: target,
+                    ..ColdOptions::default()
+                };
+                let found = cold_ln_kappa_interpolated(&mut Counted::new(), system, beta, options)
+                    .expect("interpolated rate");
+                assert!(found.rate.bar <= target, "{:.3e}", found.rate.bar);
+                assert!(found.rate.det_bar >= found.change);
+                (found.nodes, found.change)
+            };
+            let (nodes, change) = rate_to(1.0e-2);
+            assert_eq!(nodes, 17);
+            assert_eq!(rate_to(2.5 * change).0, 17);
+            let (nodes, finer) = rate_to(1.5 * change);
+            assert_eq!(nodes, 33);
+            assert!(finer < 1.0e-2 * change, "{finer:.3e} after {change:.3e}");
         });
     }
 

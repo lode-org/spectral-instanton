@@ -48,6 +48,7 @@ use faer::{c64, Mat};
 use crate::coherent_certificate::TraceEnclosure;
 use crate::complex_special::{self, modulus};
 use crate::error::SiError;
+use crate::log_domain::log2;
 use rgsafemath_core::{asinh_certified, cosh_certified, exp_certified, sinh_certified};
 
 // ---------------------------------------------------------------------------
@@ -961,7 +962,7 @@ pub fn validated_window_contour(
         let m_bound =
             (g_norm / (1.0 - r_disk * g_norm)) * exp_certified(-beta * (c.re - a - r_disk));
         let ratio = (4.0 * m_bound * length / tol).max(1.0);
-        let order = (0.5 * ratio.log2()).ceil().max(1.0) as usize;
+        let order = (0.5 * log2(ratio)).ceil().max(1.0) as usize;
         let (phi_nodes, w01) = if let Some(pair) = quad_cache.get(&order) {
             pair.clone()
         } else {

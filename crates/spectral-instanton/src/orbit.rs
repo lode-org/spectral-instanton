@@ -444,6 +444,56 @@ fn lift(coeff: &[f64], k_count: usize, d: usize, k_new: usize) -> Vec<f64> {
     out
 }
 
+/// An orbit of `k` cosines on `wide` of them, the added ones zero, and its
+/// residual there.
+///
+/// The first `k` cosines keep the residual of their own solve. The residual of
+/// the others is what the shorter series leaves out.
+pub(crate) fn widen<P: Pes>(
+    coeff: &[f64],
+    k: usize,
+    wide: usize,
+    beta: f64,
+    masses: &[f64],
+    pes: &mut P,
+    counter: &mut CallCounter,
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let lifted = lift(coeff, k, masses.len(), wide);
+    let at = galerkin::galerkin_cc(
+        &lifted,
+        wide,
+        beta,
+        masses,
+        pes,
+        counter,
+        false,
+        dealias_m(wide),
+    )?;
+    Ok((lifted, at.residual))
+}
+
+/// Step the cosines from `from` on against their kinetic term,
+/// `δc_j = -r_j / (m (β/2)(ω j)²)`.
+///
+/// The surface adds at most its curvature to that term, so this is a Newton
+/// step for every cosine far above the frequencies of the surface.
+pub(crate) fn step_stiff_cosines(
+    coeff: &mut [f64],
+    residual: &[f64],
+    from: usize,
+    beta: f64,
+    masses: &[f64],
+) {
+    let d = masses.len();
+    let omega = 2.0 * PI / beta;
+    for j in from..coeff.len() / d {
+        let kinetic = 0.5 * beta * (omega * j as f64).powi(2);
+        for a in 0..d {
+            coeff[j * d + a] -= residual[j * d + a] / (masses[a] * kinetic);
+        }
+    }
+}
+
 struct TwoGridEstimate {
     change: f64,
     corrected: Vec<f64>,
@@ -463,11 +513,11 @@ struct TwoGridEstimate {
 /// order as the bound's slack when `(ω k)² ≥ 4 w`. Below that ratio it returns
 /// `None` and the caller doubles as before.
 ///
-/// With the estimate it returns the `2k`-cosine orbit after one correction
-/// of the new cosines, `δc_j = -r_j / (m (β/2)(ω j)²)`, from the same
-/// residual. The action is stationary in the orbit but the fluctuation factor
-/// is not, so the uncorrected `k`-cosine orbit would carry its truncation
-/// into the rate at first order.
+/// With the estimate it returns the `2k`-cosine orbit after
+/// [`step_stiff_cosines`] of the new cosines from the same residual. The action
+/// is stationary in the orbit but the fluctuation factor is not, so the
+/// uncorrected `k`-cosine orbit would carry its truncation into the rate at
+/// first order.
 fn two_grid_action_change<P: Pes>(
     coeff: &[f64],
     k: usize,
@@ -489,34 +539,23 @@ fn two_grid_action_change<P: Pes>(
     if (omega * k as f64).powi(2) < 4.0 * curvature {
         return Ok(None);
     }
-    let mut lifted = lift(coeff, k, d, wide);
-    let g = galerkin::galerkin_cc(
-        &lifted,
-        wide,
-        beta,
-        masses,
-        pes,
-        counter,
-        false,
-        dealias_m(wide),
-    )?;
+    let (mut lifted, residual) = widen(coeff, k, wide, beta, masses, pes, counter)?;
     // A lift within tolerance is already a fixed point of the wide-grid
     // Newton test. A kinetic correction here can introduce a tail larger
     // than the trimming threshold and double the next predictor for no gain.
     let (q, rank) =
         galerkin::rigid_generators(&lifted, wide, beta, masses, dealias_m(wide), motion, rigid)?;
-    let (_, norm) = galerkin::projected_residual(&g.residual, wide, d, &q, rank, masses)?;
+    let (_, norm) = galerkin::projected_residual(&residual, wide, d, &q, rank, masses)?;
     let mut change = 0.0;
     for j in k..wide {
         let stiffness = 0.5 * beta * ((omega * j as f64).powi(2) - curvature);
-        let kinetic = 0.5 * beta * (omega * j as f64).powi(2);
         for a in 0..d {
-            let r = g.residual[j * d + a];
+            let r = residual[j * d + a];
             change += r * r / (masses[a] * stiffness);
-            if norm >= tol {
-                lifted[j * d + a] -= r / (masses[a] * kinetic);
-            }
         }
+    }
+    if norm >= tol {
+        step_stiff_cosines(&mut lifted, &residual, k, beta, masses);
     }
     let change = 0.5 * change;
     if !change.is_finite() || lifted.iter().any(|c| !c.is_finite()) {
@@ -527,7 +566,7 @@ fn two_grid_action_change<P: Pes>(
     Ok(Some(TwoGridEstimate {
         change,
         corrected: lifted,
-        lifted_residual: g.residual,
+        lifted_residual: residual,
     }))
 }
 
@@ -2197,28 +2236,41 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
     orbit_from_seed(seed, frame, e_ts, beta, pes, counter, tol, &options, false)
 }
 
-/// The smallest power-of-two cosine count (at least four) whose dropped
-/// coefficients change the mass-scaled Galerkin residual by less than `eta`,
-/// and that change: cosine k of amplitude c on mass m contributes
-/// 2 sqrt(m) (2 pi k / beta)^2 (beta / 2) |c| through the kinetic term.
-fn resolved_cosines(coeff: &[f64], k: usize, masses: &[f64], beta: f64, eta: f64) -> (usize, f64) {
+/// Change of the mass-scaled Galerkin residual when cosine `k` is dropped. An
+/// amplitude c on mass m contributes 2 sqrt(m) (2 pi k / beta)^2 (beta / 2) |c|
+/// through the kinetic term.
+fn cosine_residual(coeff: &[f64], k: usize, masses: &[f64], beta: f64) -> f64 {
     let d = masses.len();
-    let omega = 2.0 * PI / beta;
-    let tail = |from: usize| -> f64 {
-        let mut worst: f64 = 0.0;
-        for kk in from..k {
-            let fac = (omega * kk as f64).powi(2) * (beta / 2.0);
-            for a in 0..d {
-                worst = worst.max(2.0 * masses[a].sqrt() * fac * coeff[kk * d + a].abs());
-            }
-        }
-        worst
-    };
+    let fac = (2.0 * PI / beta * k as f64).powi(2) * (beta / 2.0);
+    let mut worst: f64 = 0.0;
+    for (mass, c) in masses.iter().zip(&coeff[k * d..]) {
+        worst = worst.max(2.0 * mass.sqrt() * fac * c.abs());
+    }
+    worst
+}
+
+/// The fewest cosines whose dropped coefficients each change the mass-scaled
+/// Galerkin residual by less than `eta`.
+pub(crate) fn fewest_cosines(coeff: &[f64], masses: &[f64], beta: f64, eta: f64) -> usize {
+    let mut keep = coeff.len() / masses.len();
+    while keep > 1 && cosine_residual(coeff, keep - 1, masses, beta) < eta {
+        keep -= 1;
+    }
+    keep
+}
+
+/// `k` halved while [`fewest_cosines`] allows and at least four remain, and the
+/// change of the residual that the dropped cosines cause.
+fn resolved_cosines(coeff: &[f64], k: usize, masses: &[f64], beta: f64, eta: f64) -> (usize, f64) {
+    let fewest = fewest_cosines(&coeff[..k * masses.len()], masses, beta, eta);
     let mut keep = k;
-    while keep >= 8 && keep % 2 == 0 && tail(keep / 2) < eta {
+    while keep >= 8 && keep % 2 == 0 && keep / 2 >= fewest {
         keep /= 2;
     }
-    (keep, tail(keep))
+    let dropped = (keep..k)
+        .map(|mode| cosine_residual(coeff, mode, masses, beta))
+        .fold(0.0, f64::max);
+    (keep, dropped)
 }
 
 /// The orbit cut to its [`resolved_cosines`]. The residual of the shorter

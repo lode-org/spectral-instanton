@@ -25,7 +25,6 @@ set -euo pipefail
 # shellcheck source=scripts/hpc/lib.sh
 source "${SLURM_SUBMIT_DIR:-.}/lib.sh"
 si_read_config "$@"
-CPUS="${SLURM_CPUS_PER_TASK:-1}"
 BASE="${SI_BASE_REVISION:?set SI_BASE_REVISION in ${SI_CONFIG_FILE}}"
 PAIRS="${SI_BENCH_PAIRS:-10}"
 
@@ -35,7 +34,6 @@ export XALT_EXECUTABLE_TRACKING=no
 unset LD_PRELOAD
 si_cargo_env
 export CARGO_NET_OFFLINE=true
-export CARGO_BUILD_JOBS="${CPUS}"
 export CARGO_TERM_COLOR=never
 si_make_workdir
 si_link_blas "${SI_WORK_DIR}/blas-shim"

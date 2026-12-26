@@ -111,6 +111,9 @@ The =#SBATCH= lines and =snellius.env= suit Snellius. For another site, copy =sn
 | =SI_MODULES= | Modules for the toolchain, Rust, CMake and Python |
 | =SI_CA_BUNDLE= | Certificate bundle for cargo and git |
 | =SI_TARGET_CPU= | Value for =-C target-cpu=; empty keeps the baseline |
+| =SI_BUILD_JOBS= | Compilers that run at once; empty takes one for each core of the job |
+
+The test build of the library takes 12 GB on eight cores, and other targets compile beside it. A job with less than 2.5 GB for each core sets =SI_BUILD_JOBS= to fewer compilers than it has cores.
 
 Give the partition, cores, memory and wall time of the site on the =sbatch= command line. They override the =#SBATCH= lines.
 

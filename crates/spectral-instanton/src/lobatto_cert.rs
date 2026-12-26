@@ -12,6 +12,8 @@ use crate::error::{CertifiedQuantity, SiError, Uncertified};
 #[cfg(feature = "certify_mpfr")]
 use crate::hvp_cheb::LobattoCurvature;
 #[cfg(feature = "certify_mpfr")]
+use crate::log_domain::log2;
+#[cfg(feature = "certify_mpfr")]
 use crate::pes::{BernsteinOrbit, Pes};
 #[cfg(feature = "certify_mpfr")]
 use crate::sector_det::SectorModes;
@@ -152,7 +154,7 @@ fn frame_widening_bits(curvature_bound: f64, h: f64, steps: usize) -> f64 {
     let error = 2.0 * hypot_certified(1.0_f64, 3.0 + std::f64::consts::SQRT_2 * curvature);
     let largest = 2.0 + curvature;
     let inverse_sigma = 0.5 * (largest + hypot_certified(largest, 2.0));
-    (2.0 * error * inverse_sigma).log2() * steps as f64
+    log2(2.0 * error * inverse_sigma) * steps as f64
 }
 
 #[cfg(feature = "certify_mpfr")]
@@ -238,7 +240,7 @@ pub(crate) fn finite_determinant<P: Pes>(
             Ok(anchor as usize)
         })
         .collect::<Result<_, _>>()?;
-    let eta_bits = (-required_eta.log2()).ceil();
+    let eta_bits = (-log2(required_eta)).ceil();
     if !(eta_bits.is_finite() && eta_bits > 0.0 && eta_bits <= u32::MAX as f64) {
         return Err(SiError::uncertified(Uncertified::Overflow(
             CertifiedQuantity::PrecisionCount,
@@ -254,7 +256,7 @@ pub(crate) fn finite_determinant<P: Pes>(
         .ok_or_else(|| {
             SiError::uncertified(Uncertified::Overflow(CertifiedQuantity::OperationCount))
         })?;
-    let accumulation_bits = (operation_count as f64).log2().ceil();
+    let accumulation_bits = log2(operation_count as f64).ceil();
     if !(accumulation_bits.is_finite()
         && accumulation_bits >= 0.0
         && accumulation_bits <= u32::MAX as f64)

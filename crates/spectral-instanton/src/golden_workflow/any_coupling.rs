@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use super::diabatic::{Crossing, Diabatic, StatesSummary};
 use super::harmonic_orders::HarmonicOrders;
+use super::input_range::require_coupling;
 use super::{
     instanton, refused, schema_version, GoldenSystem, Model, ModelConfig, ThermalPaths, INVERSE_CM,
     KCAL_MOL,
@@ -154,7 +155,8 @@ impl JoinedConfig {
         match &mut config.model {
             ModelConfig::Diabatic { states, .. } => states.resolve(base),
             model @ ModelConfig::SpinBoson { .. } => {
-                model.build()?;
+                let (_, coupling) = model.build()?;
+                require_coupling(coupling / INVERSE_CM)?;
             }
             model => {
                 return Err(SiError::value(format!(

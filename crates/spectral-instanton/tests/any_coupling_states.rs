@@ -398,6 +398,16 @@ fn a_configuration_that_cannot_be_used_exits_two_and_says_why() {
             "coupling_factors",
         ),
         (
+            "zero-coupling",
+            ("coupling_cm1 = 208.51044", "coupling_cm1 = 0.0"),
+            "model.coupling_cm1",
+        ),
+        (
+            "endless-coupling",
+            ("coupling_cm1 = 208.51044", "coupling_cm1 = inf"),
+            "model.coupling_cm1",
+        ),
+        (
             "no-temperature",
             ("temperatures = [300.0]", "temperatures = []"),
             "temperatures",

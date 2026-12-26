@@ -43,7 +43,7 @@ fn require_between(key: &str, value: f64, limits: [f64; 2], unit: &str) -> Resul
 }
 
 /// Refuses a zero or endless coupling as well.
-fn require_coupling(value: f64) -> Result<(), SiError> {
+pub(super) fn require_coupling(value: f64) -> Result<(), SiError> {
     require_between("model.coupling_cm1", value, COUPLING_CM1, "cm^-1")
 }
 

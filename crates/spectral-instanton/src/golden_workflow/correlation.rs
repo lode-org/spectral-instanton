@@ -21,11 +21,14 @@ const PERIODS: usize = 12;
 /// Most times at which the function is taken to see whether it comes back.
 const MOST_TIMES: usize = 60_000;
 /// Modulus over its value at the start where the first decay ends.
-const DECAYED: f64 = 1e-4;
-/// Intervals of the integral over the first decay, from the first to the last sum.
-const INTERVALS: [usize; 5] = [64, 128, 256, 512, 1024];
-/// Change of the integral between two sums that is accepted.
-const CONVERGED: f64 = 1e-3;
+const DECAYED: f64 = 1e-6;
+/// Most times of the search for the end of the first decay.
+const DECAY_TIMES: usize = 2500;
+/// Intervals of the first and of the last sum over the first decay.
+const INTERVALS: [usize; 2] = [64, 4096];
+/// Change of the integral between two sums that is accepted. The inverse Laplace transform
+/// makes an error that changes with the temperature about a hundred times as large.
+const CONVERGED: f64 = 1e-5;
 
 /// One surface in its vibrations. An unstable one has an imaginary frequency.
 struct Vibrations {
@@ -66,8 +69,19 @@ pub(super) struct Behaviour {
     /// Largest integral of the modulus over one later period of the slowest vibration, over
     /// the one around zero. `None` when it takes too many times.
     pub returned: Option<f64>,
-    /// Logarithm of the integral over the real time to the end of the first decay.
+    /// See [`Correlation::log_integral`].
     pub log_integral: Option<f64>,
+}
+
+/// The start of a line `s + i t`.
+#[derive(Clone, Copy)]
+struct Start {
+    /// `ln C(s)`.
+    log: f64,
+    /// Root of the curvature of `ln C`, the inverse width of the first decay.
+    width: f64,
+    /// Half a period of the slowest vibration.
+    half: f64,
 }
 
 impl Correlation {
@@ -184,27 +198,35 @@ impl Correlation {
         (log.is_finite() && start.turned < 1e-6).then_some(log)
     }
 
-    /// The function along the line of the product time `s`, or `None` as for
-    /// [`Self::log_start`].
-    pub fn behaviour(&self, s: f64) -> Option<Behaviour> {
-        let start = self.log_start(s)?;
+    /// `None` as for [`Self::log_start`], or where the function does not fall along the line.
+    fn start(&self, s: f64) -> Option<Start> {
+        let log = self.log_start(s)?;
         let step = 1e-3 * self.beta;
         let [before, after] = [self.log_start(s - step)?, self.log_start(s + step)?];
-        let curvature = (before + after - 2.0 * start) / (step * step);
-        if !(curvature.is_finite() && curvature > 0.0) {
-            return None;
-        }
+        let curvature = (before + after - 2.0 * log) / (step * step);
         let frequencies = self.states.iter().flat_map(|state| &state.frequencies);
         let slowest = frequencies
             .map(|w| w.re + w.im)
             .fold(f64::INFINITY, f64::min);
-        let half = PI / slowest;
-        let modulus = |t: f64| exp_certified(self.log(s, t).log_modulus() - start);
+        (curvature.is_finite() && curvature > 0.0).then_some(Start {
+            log,
+            width: curvature.sqrt(),
+            half: PI / slowest,
+        })
+    }
+
+    /// `|C(s + i t)|` over its value at the start.
+    fn modulus(&self, s: f64, start: Start, t: f64) -> f64 {
+        exp_certified(self.log(s, t).log_modulus() - start.log)
+    }
+
+    /// The function along the line of the product time `s`, or `None` as for
+    /// [`Self::log_start`].
+    pub fn behaviour(&self, s: f64) -> Option<Behaviour> {
+        let start = self.start(s)?;
         Some(Behaviour {
-            returned: self.returned(&modulus, half, curvature.sqrt()),
-            log_integral: self
-                .first_decay(s, &modulus, half, curvature.sqrt())
-                .map(|integral| start + ln_certified(integral)),
+            returned: self.returned(&|t| self.modulus(s, start, t), start.half, start.width),
+            log_integral: self.log_integral(s),
         })
     }
 
@@ -228,54 +250,56 @@ impl Correlation {
         Some(largest / weights[0]).filter(|share| share.is_finite())
     }
 
-    /// Integral of the function over its start, to the time where it has decayed or else is
-    /// smallest within half a period of the slowest vibration.
-    fn first_decay(
-        &self,
-        s: f64,
-        modulus: &impl Fn(f64) -> f64,
-        half: f64,
-        width: f64,
-    ) -> Option<f64> {
-        let step = 0.5 / width;
-        let (mut end, mut least) = (step, f64::INFINITY);
-        for k in 1..MOST_TIMES {
-            let t = k as f64 * step;
-            let size = modulus(t);
-            if t > half {
-                break;
-            }
-            if size < least {
-                (end, least) = (t, size);
-            }
-            if size < DECAYED {
-                break;
-            }
-        }
-        let start = self.log(s, 0.0);
+    /// Logarithm of the integral of `C(s + i t)` over `t`, to the end of the first decay.
+    ///
+    /// Vibrations that are not damped bring the function back later. A continuous spectrum has
+    /// no such return, so the integral ends with half a period of the slowest vibration. Where
+    /// the function has not decayed by then, it fades out over the second half of this time: a
+    /// sharp end would jump from one temperature to the next.
+    pub fn log_integral(&self, s: f64) -> Option<f64> {
+        let start = self.start(s)?;
+        let step = 0.5 / start.width;
+        let half = start.half.min(DECAY_TIMES as f64 * step);
+        let count = (half / step).ceil() as usize;
+        let last = (1..=count)
+            .rev()
+            .find(|k| self.modulus(s, start, *k as f64 * step) >= DECAYED)
+            .unwrap_or(0);
+        let decayed = last < count;
+        let end = if decayed {
+            (last + 1) as f64 * step
+        } else {
+            half
+        };
+        let first = self.log(s, 0.0);
         let sum = |intervals: usize| {
-            let mut last = start.log_determinant.im;
-            let mut turns = 0.0;
+            let mut phase = 0.0;
             let values: Vec<f64> = (0..=intervals)
                 .map(|k| {
-                    let log = self.log(s, end * k as f64 / intervals as f64);
-                    let phase = log.log_determinant.im;
-                    turns -= ((phase - last) / (2.0 * PI)).round();
-                    last = phase;
-                    let angle = log.analytic.im
-                        - start.analytic.im
-                        - 0.5 * (phase + 2.0 * PI * turns - start.log_determinant.im);
+                    let part = k as f64 / intervals as f64;
+                    let log = self.log(s, end * part);
+                    // The branch of the root is the one next to the last time.
+                    let turn = log.log_determinant.im - phase;
+                    phase += turn - 2.0 * PI * (turn / (2.0 * PI)).round();
+                    let angle = log.analytic.im - first.analytic.im - 0.5 * phase;
+                    let fade = if decayed || part <= 0.5 {
+                        1.0
+                    } else {
+                        (PI * (part - 0.5)).cos().powi(2)
+                    };
                     let share = if k == 0 || k == intervals { 0.5 } else { 1.0 };
-                    share * exp_certified(log.log_modulus() - start.log_modulus()) * angle.cos()
+                    share * fade * exp_certified(log.log_modulus() - start.log) * angle.cos()
                 })
                 .collect();
             2.0 * exact_sum_f64(&values) * end / intervals as f64
         };
-        let mut last = f64::NAN;
-        for intervals in INTERVALS {
+        let [mut intervals, most] = INTERVALS;
+        let mut last = sum(intervals);
+        while intervals < most {
+            intervals *= 2;
             let found = sum(intervals);
             if ((found - last) / found).abs() < CONVERGED {
-                return Some(found).filter(|integral| *integral > 0.0);
+                return (found > 0.0).then(|| start.log + ln_certified(found));
             }
             last = found;
         }
@@ -355,7 +379,7 @@ mod tests {
             let exact = bath.exact_rate(1.0, 1.0).unwrap();
             let log = bath.log_reactant_partition(1.0) - bath.zero_point_energy() + exact.log_rate;
             let integral = found.log_integral.unwrap();
-            assert!((integral - log).abs() < 2e-3, "{integral} and {log}");
+            assert!((integral - log).abs() < 1e-3, "{integral} and {log}");
         }
     }
 
@@ -386,7 +410,7 @@ mod tests {
         for s in [0.98, 1.181, 1.38] {
             let behaviour = unstable.behaviour(s).unwrap();
             let integral = behaviour.log_integral.unwrap();
-            assert!((integral + 11.063_069).abs() < 2e-3, "{s}: {integral}");
+            assert!((integral + 11.063_069).abs() < 1e-4, "{s}: {integral}");
             assert!(behaviour.returned.unwrap() < 1e-3);
         }
     }
@@ -407,6 +431,10 @@ mod tests {
         assert!(start(0.2).is_none());
         assert!(start(1.2).is_none());
         assert!(start(1.9).is_none());
+        for angle in [0.2, 1.2, 1.9] {
+            let integral = correlation.log_integral(angle * PI / 3.0);
+            assert!(integral.is_none(), "{angle}");
+        }
         let turns = correlation.log(1.9 * PI / 3.0, 0.0).turned / PI;
         assert!((turns - 2.0).abs() < 1e-9, "{turns}");
     }

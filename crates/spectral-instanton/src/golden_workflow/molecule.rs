@@ -18,7 +18,6 @@ use super::fixed_energy::{
     descends, flux, log_rate, require_bound_energy, require_rotation, settles, thermal_density,
     Cost, Density, EnergyRecord, NoResult,
 };
-use super::hop_time::HopTime;
 use super::{instanton, joined, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
 use crate::climb::relax_minimum;
 use crate::crossed_lines::CrossedLines;
@@ -528,8 +527,24 @@ struct Check {
 struct QuadraticCheck {
     /// `None` when a singularity separates the path from the integral over the time.
     behaviour: Option<Behaviour>,
-    /// Logarithm of the integral over the time, as the instanton has it.
-    log_instanton: f64,
+    leading: Leading,
+}
+
+/// The instanton between two quadratic surfaces as the leading order of an integral over the
+/// time.
+#[derive(Clone, Copy)]
+struct Leading {
+    product_time: f64,
+    log_integral: f64,
+}
+
+impl Leading {
+    fn of_path(path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Self {
+        Self {
+            product_time: beta - path.orbit.tau(),
+            log_integral: path.log_rate_times_zr - 2.0 * ln_certified(coupling.abs()),
+        }
+    }
 }
 
 impl QuadraticCheck {
@@ -540,7 +555,7 @@ impl QuadraticCheck {
     /// The integral over the time divided by its leading order.
     fn log_factor(&self) -> Option<f64> {
         let integral = self.behaviour?.log_integral?;
-        Some(integral - self.log_instanton)
+        Some(integral - self.leading.log_integral)
     }
 }
 
@@ -566,10 +581,10 @@ pub(super) struct Molecule {
     /// Without engines the surfaces are quadratic around the crossing point.
     engines: Option<Engines>,
     kinds: Vec<EquivalentCrossings>,
-    /// Whether an energy contains the rotation.
-    rotates: bool,
     /// [`undecided_image`] of the crossing point.
     undecided_image: Option<f64>,
+    /// Whether an energy contains the rotation.
+    rotates: bool,
 }
 
 struct Engines {
@@ -1187,6 +1202,7 @@ impl Molecule {
                 .map(|solved| &solved.check)
         };
         let quadratic = || checks().filter_map(|check| check.quadratic.as_ref());
+        let factors = solved.iter().flatten().flatten();
         let mut warnings = Vec::new();
         if let Some(share) = largest_return(solved).filter(|share| *share > DOUBTFUL_RETURN) {
             warnings.push(format!(
@@ -1196,8 +1212,8 @@ impl Molecule {
             ));
         }
         let furthest = |a: &f64, b: &f64| a.abs().total_cmp(&b.abs());
-        let factor = quadratic()
-            .filter_map(QuadraticCheck::log_factor)
+        let factor = factors
+            .filter_map(Solved::log_factor)
             .max_by(furthest)
             .filter(|factor| factor.abs() > ln_certified(DOUBTFUL_FACTOR));
         if let Some(factor) = factor {
@@ -1277,6 +1293,13 @@ fn no_exact_result() -> NoResult {
 }
 
 impl Solved {
+    /// Logarithm of the integral over the time divided by its leading order, in `N(E)` for a
+    /// row at an energy.
+    fn log_factor(&self) -> Option<f64> {
+        let at_temperature = || self.check.quadratic.as_ref()?.log_factor();
+        self.log_time_factor.or_else(at_temperature)
+    }
+
     fn product_share(&self) -> f64 {
         1.0 - self.path.orbit.tau() / self.beta
     }
@@ -1300,7 +1323,12 @@ struct Channel<'a> {
     rotation: Rotation,
     /// The last path, from which the next one starts.
     last: RefCell<Option<(f64, Start)>>,
+    /// The paths on the quadratic surfaces that engines needed so far, with their `beta` and
+    /// coupling. `None` where there is none.
+    quadratic: RefCell<Vec<([f64; 2], QuadraticPath)>>,
 }
+
+type QuadraticPath = Option<(Start, Leading)>;
 
 /// Options of a path on quadratic surfaces.
 fn quadratic_options() -> LobattoGoldenOptions {
@@ -1397,6 +1425,7 @@ impl<'a> Channel<'a> {
             internal,
             rotation,
             last: RefCell::new(None),
+            quadratic: RefCell::new(Vec::new()),
         })
     }
 
@@ -1520,12 +1549,30 @@ impl<'a> Channel<'a> {
         }
     }
 
-    /// Path on the quadratic surfaces that a search finds from the free fall, in the coordinates
-    /// of the engines. It costs no gradients.
-    fn quadratic_path(&self, beta: f64) -> Option<Start> {
-        // The path is the same at every coupling.
-        let found = self.solve_quadratic(self.free_fall(beta), beta, 1.0, &quadratic_options());
-        Some(self.placed(Start::of_path(&found.ok()?, beta)))
+    /// Path on the quadratic surfaces. It costs no gradients.
+    fn quadratic_path(&self, beta: f64, coupling: f64) -> QuadraticPath {
+        let key = [beta, coupling];
+        let known = |paths: &Vec<([f64; 2], QuadraticPath)>| {
+            let mut paths = paths.iter();
+            paths.find(|(own, _)| *own == key).map(|own| own.1.clone())
+        };
+        if let Some(path) = known(&self.quadratic.borrow()) {
+            return path;
+        }
+        let start = self.free_fall(beta);
+        let found = self.solve_quadratic(start, beta, coupling, &quadratic_options());
+        let path = found.ok().map(|path| {
+            let leading = Leading::of_path(&path, beta, coupling);
+            (Start::of_path(&path, beta), leading)
+        });
+        self.quadratic.borrow_mut().push((key, path.clone()));
+        path
+    }
+
+    /// The same in the coordinates of the engines.
+    fn quadratic_start(&self, beta: f64, coupling: f64) -> Option<Start> {
+        let (start, _) = self.quadratic_path(beta, coupling)?;
+        Some(self.placed(start))
     }
 
     fn placed(&self, start: Start) -> Start {
@@ -1546,7 +1593,7 @@ impl<'a> Channel<'a> {
         if self.molecule.engines.is_none() {
             return self.crossing_start(beta);
         }
-        self.quadratic_path(beta)
+        self.quadratic_start(beta, 1.0)
             .unwrap_or_else(|| self.placed(self.free_fall(beta)))
     }
 
@@ -1556,7 +1603,7 @@ impl<'a> Channel<'a> {
         if self.molecule.engines.is_none() || before == beta {
             return Some(last);
         }
-        let paths = [before, beta].map(|beta| self.quadratic_path(beta));
+        let paths = [before, beta].map(|beta| self.quadratic_start(beta, 1.0));
         Some(match paths {
             [Some(old), Some(new)] => last.moved(&old, &new),
             _ => last,
@@ -1666,57 +1713,39 @@ impl<'a> Channel<'a> {
         Ok(())
     }
 
-    /// Logarithm of the integral over the time of the hop, divided by its leading order that
-    /// the path on the quadratic surfaces has.
-    fn log_hop_factor(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Option<f64> {
-        let own;
-        let path = if self.molecule.engines.is_none() {
-            path
+    /// The leading order of the path at `beta` on the quadratic surfaces, which is `path` without
+    /// engines, and the function whose integral over the time it belongs to.
+    fn correlation(
+        &self,
+        path: &LobattoGoldenRate,
+        beta: f64,
+        coupling: f64,
+    ) -> Option<(Correlation, Leading)> {
+        let leading = if self.molecule.engines.is_some() {
+            self.quadratic_path(beta, coupling)?.1
         } else {
-            let start = self.crossing_start(beta);
-            own = self.solve_quadratic(start, beta, coupling, &quadratic_options());
-            own.as_ref().ok()?
+            Leading::of_path(path, beta, coupling)
         };
-        let surfaces = [0, 1].map(|state| {
+        let [reactant, product] = &self.internal;
+        let surfaces = [reactant, product].map(|surface| {
             let Quadratic {
                 energy,
                 gradient,
                 hessian,
-            } = &self.internal[state];
+            } = surface;
             (*energy, &gradient[..], &hessian[..])
         });
-        let integral = HopTime::new(surfaces, beta).ok()?;
-        let leading = path.log_rate_times_zr - 2.0 * ln_certified(coupling.abs());
-        Some(integral.log_integral(beta - path.orbit.tau())? - leading)
+        Some((Correlation::new(surfaces, beta).ok()?, leading))
     }
 
     /// Compares the instanton with the integral over the real time on the quadratic surfaces.
     fn check(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Check {
-        let compare = |path: &LobattoGoldenRate| -> Option<QuadraticCheck> {
-            let [reactant, product] = &self.internal;
-            let surfaces = [reactant, product].map(|surface| {
-                let Quadratic {
-                    energy,
-                    gradient,
-                    hessian,
-                } = surface;
-                (*energy, &gradient[..], &hessian[..])
-            });
-            let correlation = Correlation::new(surfaces, beta).ok()?;
-            Some(QuadraticCheck {
-                behaviour: correlation.behaviour(beta - path.orbit.tau()),
-                log_instanton: path.log_rate_times_zr - 2.0 * ln_certified(coupling.abs()),
-            })
-        };
-        let quadratic = if self.molecule.engines.is_some() {
-            let start = self.crossing_start(beta);
-            let found = self.solve_quadratic(start, beta, coupling, &quadratic_options());
-            found.ok().as_ref().and_then(compare)
-        } else {
-            compare(path)
-        };
+        let quadratic = self.correlation(path, beta, coupling);
         Check {
-            quadratic,
+            quadratic: quadratic.map(|(correlation, leading)| QuadraticCheck {
+                behaviour: correlation.behaviour(leading.product_time),
+                leading,
+            }),
             image: self.farthest_image(path),
         }
     }
@@ -1788,7 +1817,8 @@ impl ThermalPaths for Channel<'_> {
     }
 
     fn log_time_factor(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Option<f64> {
-        self.log_hop_factor(path, beta, coupling)
+        let (correlation, leading) = self.correlation(path, beta, coupling)?;
+        Some(correlation.log_integral(leading.product_time)? - leading.log_integral)
     }
 }
 
@@ -2220,7 +2250,7 @@ mod tests {
             let warning = row.warning.as_ref().unwrap();
             assert!(warning.contains("99 % of the correlation"), "{warning}");
         }
-        let energy = pyramid([LIGHT; 3], false).energy_row(4.0, 1e-4);
+        let energy = pyramid([LIGHT; 3], false).energy_row(4.0, None, 1e-4);
         assert!(energy.warning.unwrap().contains("comes back"));
         let hot = pyramid([LIGHT; 3], false).thermal_row(8_000.0, 1e-4);
         assert!(hot.correlation_return.unwrap() < DOUBTFUL_RETURN);

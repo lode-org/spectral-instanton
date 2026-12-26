@@ -16,7 +16,6 @@ mod correlation;
 mod crossing_point;
 mod diabatic;
 mod fixed_energy;
-mod hop_time;
 mod input_range;
 mod line_integral;
 mod line_paths;
@@ -880,7 +879,7 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     let scales = config.scales()?;
     input_range::require(config)?;
     let (model, coupling) = config.model.build()?;
-    input_range::require_warm(config.temperatures.as_deref().unwrap_or_default(), &model)?;
+    input_range::require_warm(scales.temperatures.unwrap_or_default(), &model)?;
     let at_energies = scales
         .energies
         .map(|energies| energy_rows(&model, config.at_energies(energies), coupling))

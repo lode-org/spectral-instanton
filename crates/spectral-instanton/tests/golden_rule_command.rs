@@ -451,6 +451,48 @@ fn an_extreme_value_is_an_error_that_names_it() {
     }
     let cold = molecule("extreme-cold", &[("[600.0]", "[1e-3]")]);
     assert_named(cold, "temperatures", "1e-3");
+    let damped = "oscillator_cm1 = 800.0\nfriction_cm1 = 300.0";
+    for (key, old, value) in [
+        ("oscillator_cm1", "800.0", "1e300"),
+        ("friction_cm1", "300.0", "1e10"),
+    ] {
+        let change = damped.replace(old, value);
+        let config = bath(
+            &format!("extreme-{key}"),
+            &[("cutoff_cm1 = 500.0", &change)],
+        );
+        assert_named(config, key, value);
+    }
+    for (key, old, value) in [
+        ("coupling_cm1", "= 45.7", "= 1e-200"),
+        ("crossing_height_kcal_mol", "= 14.29968588", "= -1e300"),
+        ("reactant_frequencies_cm1", "[848.04", "[1e300"),
+        ("crossing_frequencies_cm1", "[670.56", "[1e-300"),
+        ("reactant_moments_amu_bohr2", "[12.15054", "[1e300"),
+        ("crossing_moments_amu_bohr2", "[12.08498", "[1e-300"),
+        ("masses_amu", "[12.0", "[1e-300"),
+        ("reactant_gradient_hartree_bohr", "[-0.030285144", "[-1e300"),
+        ("product_gradient_hartree_bohr", "[0.022253110", "[1e300"),
+        ("temperatures", "[295.0]", "[295.0, 1e30]"),
+        ("temperatures", "[295.0]", "[295.0, 1e-3]"),
+    ] {
+        let config = crossing(&format!("extreme-{key}-{value}"), &[(old, value)]);
+        let named = value.rsplit(' ').next().unwrap();
+        assert_named(config, key, named.trim_matches(['[', ']']));
+    }
+    for (key, sizes) in [
+        ("reduced_mass_amu", ["1e300", "0.05", "0.05"]),
+        ("mean_gradient_hartree_bohr", ["1.3", "1e-300", "0.05"]),
+        ("gradient_difference_hartree_bohr", ["1.3", "0.05", "1e300"]),
+    ] {
+        let [mass, mean, difference] = sizes;
+        let slopes = format!(
+            "reduced_mass_amu = {mass}\nmean_gradient_hartree_bohr = {mean}\n\
+             gradient_difference_hartree_bohr = {difference}\n"
+        );
+        let value = sizes.iter().find(|size| size.contains('e')).unwrap();
+        assert_named(lengths(&format!("extreme-{key}"), &slopes), key, value);
+    }
 }
 
 #[test]

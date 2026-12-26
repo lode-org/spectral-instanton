@@ -38,7 +38,7 @@ ndarray = "0.17"
 rgmin = { version = "2", default-features = false }
 rgsaddle = { version = "3", default-features = false, features = ["faer"] }
 # Fixed-energy line instanton, which rgsaddle does not carry.
-rginstanton = { version = "0.8", default-features = false }
+rginstanton = { version = "0.9", default-features = false }
 rgpot-core = { version = "3.8.0", default-features = false, features = ["engine"] }
 rustfft = "6.2"
 twofloat = "0.8.4"

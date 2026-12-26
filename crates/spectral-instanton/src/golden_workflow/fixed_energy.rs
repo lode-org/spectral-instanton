@@ -7,8 +7,7 @@ use rgsafemath_core::{exp_certified, ln_certified};
 use serde::Serialize;
 
 use super::{
-    far_from_exact, joined, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths,
-    FINE_ENOUGH, KCAL_MOL,
+    far_from_exact, joined, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths, KCAL_MOL,
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
@@ -395,7 +394,7 @@ pub(super) fn flux(
         }
         (found, finer)
     };
-    on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |flux| flux.at.error)
+    on_a_fine_mesh(coarsest, solve, |flux| flux.at.error)
 }
 
 /// The change of `ln N(E)` when each of its thermal instantons gets the whole integral over the

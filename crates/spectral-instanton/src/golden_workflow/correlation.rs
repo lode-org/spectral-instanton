@@ -123,6 +123,9 @@ pub(super) struct Correlation {
 #[derive(Clone, Copy)]
 struct LogTrace {
     analytic: c64,
+    /// The part of `analytic` that belongs to the determinant. The rest is minus the action of
+    /// the path with these times.
+    zero_point: c64,
     log_determinant: c64,
     /// Sum of the sizes of the phases of the factors of the determinant. On the real axis it
     /// is pi for each negative one.
@@ -143,6 +146,15 @@ pub(super) struct Behaviour {
     pub returned: Option<f64>,
     /// See [`Correlation::log_integral`].
     pub log_integral: Option<f64>,
+    /// See [`Correlation::log_leading`].
+    pub log_leading: Option<f64>,
+}
+
+impl Behaviour {
+    /// Logarithm of the integral over its leading order.
+    pub fn log_factor(self) -> Option<f64> {
+        Some(self.log_integral? - self.log_leading?)
+    }
 }
 
 /// The start of a line `s + i t`.
@@ -194,6 +206,7 @@ impl Correlation {
         let n = self.states[0].slopes.len();
         let times = [c64::new(self.beta - s, -t), c64::new(s, t)];
         let mut analytic = c64::new(0.0, 0.0);
+        let mut zero_point = c64::new(0.0, 0.0);
         let mut log_determinant = c64::new(0.0, 0.0);
         let mut turned = 0.0;
         // The propagators are Gaussians in the sum and in the difference of the end points.
@@ -213,7 +226,7 @@ impl Correlation {
                 pull.push(mode.pull * -*slope);
                 if frequency.im == 0.0 {
                     // Its phase can make many turns from one time to the next.
-                    analytic -= mode.turn * 0.5;
+                    zero_point -= mode.turn * 0.5;
                     log_determinant += mode.sinh;
                 } else {
                     log_determinant += mode.sinh + mode.turn;
@@ -243,7 +256,8 @@ impl Correlation {
         let (sums, squared, turned_sums) = eliminate(&mut sums, &mut force);
         let (differences, _, turned_differences) = eliminate(&mut differences, &mut []);
         LogTrace {
-            analytic: analytic + squared * 0.5,
+            analytic: analytic + squared * 0.5 + zero_point,
+            zero_point,
             log_determinant: log_determinant + sums + differences,
             turned: turned + turned_sums + turned_differences,
         }
@@ -289,6 +303,7 @@ impl Correlation {
         Some(Behaviour {
             returned: self.returned(&|t| self.modulus(s, start, t), start.half, start.width),
             log_integral: self.log_integral(s),
+            log_leading: self.log_leading(s),
         })
     }
 
@@ -310,6 +325,23 @@ impl Correlation {
             .map(|pair| 0.5 * (pair[0] + pair[1]))
             .fold(0.0, f64::max);
         Some(largest / weights[0]).filter(|share| share.is_finite())
+    }
+
+    /// Leading order of [`Self::log_integral`], which is what the instanton between the surfaces
+    /// gives. `s` has to be the time that makes the action stationary.
+    ///
+    /// The action has a maximum there along the real axis, so `exp(-action)` is a Gaussian in
+    /// `t`, and the determinant keeps its value.
+    pub fn log_leading(&self, s: f64) -> Option<f64> {
+        // A complex step has no rounding error, and a difference of two of them a small one.
+        let [tiny, step] = [1e-9, 1e-5].map(|part| part * self.beta);
+        let slope = |s: f64| {
+            let log = self.log(s, tiny);
+            (log.analytic - log.zero_point).im / tiny
+        };
+        let curvature = (slope(s + step) - slope(s - step)) / (2.0 * step);
+        (curvature > 0.0)
+            .then(|| self.log(s, 0.0).log_modulus() + 0.5 * ln_certified(2.0 * PI / curvature))
     }
 
     /// Logarithm of the integral of `C(s + i t)` over `t`, to the end of the first decay.

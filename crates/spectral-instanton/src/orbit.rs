@@ -537,7 +537,9 @@ fn two_grid_action_change<P: Pes>(
 /// The residual stop bounds the action at second order, but the determinant
 /// is read on the same orbit and moves at first order in the orbit error. A
 /// chord Newton that reuses one factor per cosine level contracts linearly
-/// and can stop just inside the target.
+/// and can stop just inside the target. On the pre-CODATA 50 K proton a carried
+/// orbit at residual 8e-7, inside the action target, put `ln det` 1.6e-4 from
+/// the strict orbit.
 pub(crate) const DETERMINANT_RESIDUAL_FRACTION: f64 = 1e-2;
 
 /// Refine on the retained grid before computing the index and tangent.

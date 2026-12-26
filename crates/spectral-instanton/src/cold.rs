@@ -8173,14 +8173,6 @@ fn doubling_moves_orbit(pre: &Precond, added: &[f64]) -> f64 {
 /// while `ln κ` still sat outside the bar `finish` charges.
 const TANGENT_GATE_DOUBLINGS_BEFORE_ANOTHER_LIFT: usize = 2;
 
-/// Fraction of the action's residual target a carried orbit is converged to
-/// before its determinant is read.
-///
-/// The determinant moves at first order in the orbit error. On the
-/// pre-CODATA 50 K proton a carried orbit at residual 8e-7, inside the
-/// action target, put `ln det` 1.6e-4 from the strict orbit.
-const CARRIED_DETERMINANT_RESIDUAL_FRACTION: f64 = 1e-2;
-
 /// Largest β ratio for which a reprojected asymptotic stage may shorten an
 /// overshooting Newton step. The linear model still predicts a decrease.
 /// A larger jump is the rejected corrector, with no second attempt.
@@ -11046,7 +11038,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         // interpolated curvature only needs the forces.
         if curvature != ColdCurvature::Surface && !options.certify.strict {
             let tol = accuracy.search();
-            let target = CARRIED_DETERMINANT_RESIDUAL_FRACTION * tol
+            let target = crate::orbit::DETERMINANT_RESIDUAL_FRACTION * tol
                 / (marched.point.coeff.len() as f64).sqrt();
             if marched.residual_norm > target {
                 let (gradient, hessian, steps) = (

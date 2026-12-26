@@ -25,6 +25,7 @@
 
 mod acc1x;
 mod action;
+mod anharmonic;
 mod bend;
 mod rotation;
 mod bound;
@@ -256,6 +257,7 @@ mod metrics;
 mod net_saddle;
 mod odd_wkb;
 mod orbit;
+mod orbit_energy;
 mod orbit_file;
 pub use orbit_file::{write_orbit_file, OrbitFile};
 mod orbit_response;

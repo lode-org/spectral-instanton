@@ -457,10 +457,18 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         let all = self
             .surface
             .directional(&self.free.point(x), &self.free.direction(v))?;
+        // A surface without higher derivatives leaves them empty.
+        let kept = |of: &[f64]| -> Vec<f64> {
+            if of.is_empty() {
+                Vec::new()
+            } else {
+                self.free.gradient(of)
+            }
+        };
         Ok(DirectionalProduct {
-            value: self.free.gradient(&all.value),
-            cubic: self.free.gradient(&all.cubic),
-            quartic: self.free.gradient(&all.quartic),
+            value: kept(&all.value),
+            cubic: kept(&all.cubic),
+            quartic: kept(&all.quartic),
             // No entry of the map is above one.
             ops: all.ops,
             scale: all.scale,

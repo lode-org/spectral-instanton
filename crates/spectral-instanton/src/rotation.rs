@@ -243,7 +243,7 @@ fn unwrap(angle: f64, near: f64) -> f64 {
 /// The angle of a turn: the mean dihedral over the pairs of a rotor and a
 /// frame atom, zero at the saddle. An exchange of atoms by a turn of `2π/σ`
 /// changes it by exactly `2π/σ`, whatever the shape of the two groups.
-struct Turn {
+pub(crate) struct Turn {
     axis: [usize; 2],
     rotor: Vec<usize>,
     /// `[f, a, b, r]` and the dihedral at the saddle.
@@ -252,7 +252,7 @@ struct Turn {
 }
 
 impl Turn {
-    fn new<P: Pes>(
+    pub(crate) fn new<P: Pes>(
         rotation: &Rotation,
         pes: &mut P,
         system: &ColdSystem<'_>,
@@ -311,7 +311,7 @@ impl Turn {
     }
 
     /// Angle of one geometry near `near`, with its gradient and Hessian.
-    fn jet(&self, x: &[f64], near: f64) -> (f64, Vec<f64>, Vec<f64>) {
+    pub(crate) fn jet(&self, x: &[f64], near: f64) -> (f64, Vec<f64>, Vec<f64>) {
         let d = x.len();
         let share = 1.0 / self.pairs.len() as f64;
         let (mut value, mut gradient, mut hessian) = (0.0, vec![0.0; d], vec![0.0; d * d]);

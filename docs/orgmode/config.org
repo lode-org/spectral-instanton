@@ -23,6 +23,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =bend_integral=  | boolean                          | see below      | Integrate the rate over a soft, doubly degenerate bend of the orbit.        |
 | =[internal_rotation]= | table                       | none           | Integrate the rate over a hindered internal rotation. See below.            |
 | =[rate_constant]= | table                            | none           | The reactants of an absolute rate constant. See below.                      |
+| =[anharmonic]=    | table                            | none           | First-order anharmonic correction of the rate. See below.                   |
 
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
@@ -301,6 +302,20 @@ The symmetry numbers enter as $\sigma_A\sigma_B/\sigma^{\ddagger}$ and the degen
 - A rotation that swaps the reactants with the products, as in a symmetric exchange, does not count for the saddle. For H + H_2 the saddle has 1, not 2.
 
 The table needs =system.molecule = true= with no fixed atoms and a surface of kind =cbe=, =rgpot= or =potlibc=. An rgpot engine or a potlibc surface sees all atoms of the saddle at once with the reactants =separation_angstrom= apart, so the opposite faces of the box must be three times that distance and the size of the molecules apart. A box that is too small gives no rate constant. The =cbe= surface has no box and ignores the one of the geometry.
+
+* =[anharmonic]=
+Gives the first order in =ħ= of every vibration and of the rotation, less that of the reactants, beside the rate of =spectral-instanton rate=. The recommended rate does not contain it. An empty table is enough beside =[rate_constant]=.
+
+| Key                       | Type            | Default                              | Meaning                                                                      |
+|---------------------------+-----------------+--------------------------------------+------------------------------------------------------------------------------|
+| =reactants=               | array of tables | the reactants of =[rate_constant]=   | =name=, =atoms= and =geometry= of each reactant, as in =[rate_constant]=.     |
+| =separation_angstrom=     | number          | 20                                   | Closest approach of two reactants when their energy is calculated.           |
+
+The reaction needs a =cbe=, =rgpot= or =potlibc= surface and =molecule = true=, or =kind = "eckart"= without reactants. Linear reactants and collinear reactions are included. On the =cbe= surface this table switches =bend_integral= on for every route unless you set it, because a soft bend cannot be expanded: the integral then takes the bend and the correction the other modes. That integral can become the recommended rate of a cold row, as it does with =bend_integral = true=. With =[internal_rotation]= it is the same for the named rotation.
+
+The third and fourth derivatives are differences of Hessian-vector products or of forces, so noise in the forces shows up in =anharmonic.bar.step=. The rows near the crossover share about fifteen more orbits and saddle sums. H + CH4 on CBE takes 5 to 15 minutes for one or two temperatures on one core.
+
+[[file:output.org][The report]] has every term, and =docs/derivations/anharmonic-rate.md= the formulas.
 
 * =[output]=
 | Key          | Type                | Default  | Meaning                                                                                                                                                |

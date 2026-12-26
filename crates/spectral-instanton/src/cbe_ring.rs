@@ -74,6 +74,7 @@ pub struct RingSaddle {
 
 /// Block tridiagonal symmetric matrix with scalar off-diagonal blocks `e_j I`
 /// and an optional dense border of `k` columns.
+#[derive(Clone)]
 pub(crate) struct Sector {
     pub(crate) m: usize,
     pub(crate) d: usize,

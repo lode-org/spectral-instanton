@@ -3,11 +3,12 @@
 # requires-python = ">=3.10"
 # dependencies = ["pyyaml>=6"]
 # ///
-"""Print the cargo steps of a GitHub workflow as input for ci.sbatch.
+"""Print the cargo steps of GitHub workflows as input for ci.sbatch.
 
 Each step becomes one `si_step JOB NAME DIRECTORY` call that reads the script
 of the step, so a cluster job runs the commands that the CI runs and the
-workflow file stays their only owner.
+workflow files stay their only owners. JOB is the name of the workflow file
+without its suffix, a slash and the job.
 
 A step counts when a line of its script starts with `cargo`. A step that
 installs software is left out. `if:` conditions are not evaluated. A step
@@ -52,8 +53,8 @@ def combinations(job: dict, only: dict[str, set[str]]) -> list[dict[str, str]]:
     return rows
 
 
-def steps_of(workflow: dict, args: argparse.Namespace) -> list[str]:
-    """Return the lines of the step file for one workflow."""
+def steps_of(stem: str, workflow: dict, args: argparse.Namespace) -> list[str]:
+    """Return the lines of the step file for the workflow in the file `stem`."""
     only: dict[str, set[str]] = {}
     for item in args.matrix:
         key, _, value = item.partition("=")
@@ -65,7 +66,9 @@ def steps_of(workflow: dict, args: argparse.Namespace) -> list[str]:
         if job_id in args.skip_job:
             continue
         for values in combinations(job, only):
-            label = job_id + (":" + ",".join(values.values()) if values else "")
+            label = f"{stem}/{job_id}" + (
+                ":" + ",".join(values.values()) if values else ""
+            )
             job_dir = ((job.get("defaults") or {}).get("run") or {}).get(
                 "working-directory", "."
             )
@@ -108,7 +111,9 @@ def steps_of(workflow: dict, args: argparse.Namespace) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("workflow", type=pathlib.Path, help="a workflow file")
+    parser.add_argument(
+        "workflow", type=pathlib.Path, nargs="+", help="a workflow file; may repeat"
+    )
     parser.add_argument(
         "--job", action="append", default=[], help="keep this job; may repeat"
     )
@@ -123,14 +128,22 @@ def main() -> int:
         help="keep this value of a matrix key; may repeat",
     )
     args = parser.parse_args()
-    workflow = yaml.safe_load(args.workflow.read_text(encoding="utf-8"))
-    unknown = (set(args.job) | set(args.skip_job)) - set(workflow["jobs"])
+    workflows = [
+        (path, yaml.safe_load(path.read_text(encoding="utf-8")))
+        for path in args.workflow
+    ]
+    names = ", ".join(path.name for path, _ in workflows)
+    known = {job for _, workflow in workflows for job in workflow["jobs"]}
+    unknown = (set(args.job) | set(args.skip_job)) - known
     if unknown:
-        parser.error(f"no such job in {args.workflow.name}: {', '.join(sorted(unknown))}")
-    lines = steps_of(workflow, args)
+        parser.error(f"no such job in {names}: {', '.join(sorted(unknown))}")
+    lines = []
+    for path, workflow in workflows:
+        lines.append(f"# The cargo steps of {path.name}.")
+        lines.extend(steps_of(path.stem, workflow, args))
     if not any(line.startswith("si_step ") for line in lines):
         parser.error("the selection holds no cargo step")
-    print(f"# The cargo steps of {args.workflow.name}, written by ci-steps.py.")
+    print("# Written by ci-steps.py.")
     print("\n".join(lines))
     return 0
 

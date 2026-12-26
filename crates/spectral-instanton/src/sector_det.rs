@@ -1877,6 +1877,32 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
+    /// The displacement `M^{-1/2} E y` of every column of `ys`.
+    fn directions(&self, ys: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        let (dim, e) = (self.problem.dim, self.problem.basis);
+        let along = |y: &Vec<f64>| -> Vec<f64> {
+            let rows = self.problem.masses.iter().enumerate();
+            rows.map(|(a, mass)| {
+                let mut s = 0.0;
+                for i in 0..dim {
+                    s += e[a * dim + i] * y[i];
+                }
+                s / mass.sqrt()
+            })
+            .collect()
+        };
+        ys.iter().map(along).collect()
+    }
+
+    /// Announce the next products along `directions`. The surface answers the
+    /// independent ones without an announcement.
+    fn expect<'v>(&mut self, x: &[f64], directions: impl Iterator<Item = &'v Vec<f64>>) {
+        if !self.independent {
+            let mut pairs = directions.map(|v| (x.to_vec(), v.clone()));
+            self.pes.expect_products(&mut pairs);
+        }
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.products += 1;
         let product = if self.independent {
@@ -1898,16 +1924,10 @@ where
         let dim = self.problem.dim;
         let e = self.problem.basis;
         let mut out = Vec::with_capacity(ys.len());
-        for y in ys {
-            let mut v = vec![0.0; d];
-            for a in 0..d {
-                let mut s = 0.0;
-                for i in 0..dim {
-                    s += e[a * dim + i] * y[i];
-                }
-                v[a] = s / self.problem.masses[a].sqrt();
-            }
-            let hv = self.product(x, &v)?;
+        let directions = self.directions(ys);
+        self.expect(x, directions.iter());
+        for v in &directions {
+            let hv = self.product(x, v)?;
             let mut w = vec![0.0; dim];
             for i in 0..dim {
                 let mut s = 0.0;
@@ -2054,8 +2074,7 @@ where
         let d = self.problem.masses.len();
         let dim = self.problem.dim;
         let basis = self.problem.basis;
-        let mut out = Vec::with_capacity(ys.len());
-        for y in ys {
+        let split = |y: &Vec<TwoFloat>| {
             let mut high = vec![0.0; d];
             let mut low = vec![0.0; d];
             for a in 0..d {
@@ -2065,8 +2084,14 @@ where
                 high[a] = precise(projected);
                 low[a] = precise(projected - TwoFloat::from(high[a]));
             }
-            let hv_high = self.product(x, &high)?;
-            let hv_low = self.product(x, &low)?;
+            [high, low]
+        };
+        let words: Vec<[Vec<f64>; 2]> = ys.iter().map(split).collect();
+        self.expect(x, words.iter().flatten());
+        let mut out = Vec::with_capacity(ys.len());
+        for [high, low] in &words {
+            let hv_high = self.product(x, high)?;
+            let hv_low = self.product(x, low)?;
             let mut image = vec![TwoFloat::from(0.0); dim];
             for (i, image_i) in image.iter_mut().enumerate() {
                 for a in 0..d {
@@ -6684,12 +6709,14 @@ fn stormer_monodromy<P: Pes>(
             return Err(SiError::golden(GoldenRefusal::NonFiniteOrbit));
         }
         let mut out = vec![0.0; y.len()];
+        let direction = |col: usize| -> Vec<f64> {
+            (0..dim)
+                .map(|row| y[row * cols + col] / masses[row].sqrt())
+                .collect()
+        };
+        pes.expect_products(&mut (0..cols).map(|col| (x.clone(), direction(col))));
         for col in 0..cols {
-            let mut cart = vec![0.0; dim];
-            for row in 0..dim {
-                cart[row] = y[row * cols + col] / masses[row].sqrt();
-            }
-            let hv = pes.product(&x, &cart)?;
+            let hv = pes.product(&x, &direction(col))?;
             if hv.len() != dim {
                 return Err(SiError::value("directional product length"));
             }

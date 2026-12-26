@@ -53,7 +53,7 @@ use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
 };
 use crate::nonadiabatic_lobatto::CurvatureLevel;
-use crate::pes::{Pes, Phase};
+use crate::pes::{unit_directions, Pes, Phase};
 use crate::sector_det::{self, SectorModes, SectorProblem};
 use crate::sector_dtn::{self, DtnDet, DtnModes, DtnProblem};
 use crate::spectral::{self, PI};
@@ -2041,6 +2041,37 @@ fn node_hessian<P: Pes>(
     molecule: bool,
 ) -> Result<(Vec<f64>, u64), SiError> {
     let d = x.len();
+    let (basis, mut images) = node_directions(x, gradient, molecule)?;
+    let asked = basis.len() - images.len();
+    let pairs = basis.iter().skip(images.len());
+    pes.expect_products(&mut pairs.map(|q| (x.to_vec(), q.clone())));
+    for q in basis.iter().skip(images.len()) {
+        let product = pes.product(x, q)?;
+        if product.len() != d {
+            return Err(SiError::value("directional product length"));
+        }
+        images.push(product);
+    }
+    let mut h = vec![0.0; d * d];
+    for (q, image) in basis.iter().zip(&images) {
+        for a in 0..d {
+            for b in 0..d {
+                h[a * d + b] += image[a] * q[b];
+            }
+        }
+    }
+    Ok((h, asked as u64))
+}
+
+/// An orthonormal basis for [`node_hessian`], and the image of its rigid
+/// directions, which come first.
+#[allow(clippy::type_complexity)]
+fn node_directions(
+    x: &[f64],
+    gradient: &[f64],
+    molecule: bool,
+) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>), SiError> {
+    let d = x.len();
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(d);
     let mut images: Vec<Vec<f64>> = Vec::with_capacity(d);
     if molecule {
@@ -2096,9 +2127,7 @@ fn node_hessian<P: Pes>(
             images.clear();
         }
     }
-    let rigid = basis.len();
-    let mut asked = 0u64;
-    for _ in rigid..d {
+    for _ in basis.len()..d {
         let mut best: Option<(usize, f64)> = None;
         let mut candidate = vec![0.0; d];
         for j in 0..d {
@@ -2131,23 +2160,9 @@ fn node_hessian<P: Pes>(
         }
         let norm = dot(&q, &q).sqrt();
         q.iter_mut().for_each(|v| *v /= norm);
-        let product = pes.product(x, &q)?;
-        if product.len() != d {
-            return Err(SiError::value("directional product length"));
-        }
-        asked += 1;
         basis.push(q);
-        images.push(product);
     }
-    let mut h = vec![0.0; d * d];
-    for (q, image) in basis.iter().zip(&images) {
-        for a in 0..d {
-            for b in 0..d {
-                h[a * d + b] += image[a] * q[b];
-            }
-        }
-    }
-    Ok((h, asked))
+    Ok((basis, images))
 }
 
 /// The order `k_count · d` of the dense assembled operator, if the
@@ -2198,6 +2213,13 @@ fn assemble_scaled_jacobian<P: Pes>(
     let (path, gradient) = (&eval.path, &eval.gradient);
     let nodes = grid.nodes();
     let mut hessians = vec![0.0; nodes * d * d];
+    let at_nodes = path.chunks_exact(d).zip(gradient.chunks_exact(d));
+    pes.expect_products(&mut at_nodes.flat_map(|(x, g)| {
+        // A node without directions is refused below.
+        let (basis, images) = node_directions(x, g, molecule).unwrap_or_default();
+        let asked = basis.into_iter().skip(images.len());
+        asked.map(|q| (x.to_vec(), q)).collect::<Vec<_>>()
+    }));
     for t in 0..nodes {
         let (h, asked) = node_hessian(
             pes,
@@ -4996,6 +5018,9 @@ fn action_jacobian_with_curvatures<P: Pes>(
     let mut jac = vec![0.0; n * n];
     let mut curvatures = Vec::with_capacity(nodes);
     let mut products = 0u64;
+    if nodal.is_none() {
+        pes.expect_products(&mut path.chunks_exact(d).flat_map(unit_directions));
+    }
     for t in 0..nodes {
         let rate = grid.rate[t];
         if !rate.is_finite() || rate <= 0.0 {
@@ -6342,6 +6367,10 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.counter.hessian += 1;
         self.inner.product(x, v)
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        self.inner.expect_products(pairs)
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -7906,16 +7935,7 @@ fn tail_frequency_from_displacement<P: Pes>(
             "the vibrational complement of the reactant is empty",
         ));
     }
-    let mut columns = Vec::with_capacity(vib);
-    for column in 0..vib {
-        let mut direction = vec![0.0; d];
-        for row in 0..d {
-            direction[row] = basis[row * vib + column];
-        }
-        columns.push(vibrational_hessian(
-            pes, position, masses, &eckart, rank, &direction,
-        )?);
-    }
+    let columns = vibrational_columns(pes, position, masses, (&eckart, rank), &basis)?;
     let mut hessian = vec![0.0; vib * vib];
     for column in 0..vib {
         for row in 0..=column {
@@ -8145,6 +8165,34 @@ fn project_eckart(weighted: &mut [f64], eckart: &[f64], rank: usize) -> Result<(
     Ok(())
 }
 
+/// [`vibrational_hessian`] of every column of `basis`.
+fn vibrational_columns<P: Pes>(
+    pes: &mut P,
+    position: &[f64],
+    masses: &[f64],
+    (eckart, rank): (&[f64], usize),
+    basis: &[f64],
+) -> Result<Vec<Vec<f64>>, SiError> {
+    let vib = basis.len() / position.len();
+    let direction = |column: usize| -> Vec<f64> {
+        let rows = basis.chunks_exact(vib);
+        rows.map(|row| row[column]).collect()
+    };
+    pes.expect_products(&mut (0..vib).map(|column| {
+        let physical = displacement(&direction(column), masses);
+        (position.to_vec(), physical)
+    }));
+    (0..vib)
+        .map(|column| vibrational_hessian(pes, position, masses, eckart, rank, &direction(column)))
+        .collect()
+}
+
+/// `direction` of [`vibrational_hessian`] as a displacement.
+fn displacement(direction: &[f64], masses: &[f64]) -> Vec<f64> {
+    let weighted = direction.iter().zip(masses);
+    weighted.map(|(v, mass)| v / mass.sqrt()).collect()
+}
+
 fn vibrational_hessian<P: Pes>(
     pes: &mut P,
     position: &[f64],
@@ -8154,15 +8202,11 @@ fn vibrational_hessian<P: Pes>(
     direction: &[f64],
 ) -> Result<Vec<f64>, SiError> {
     let d = position.len();
-    let mut physical = Vec::with_capacity(d);
-    for (component, mass) in direction.iter().zip(masses) {
-        let value = component / mass.sqrt();
-        if !value.is_finite() {
-            return Err(SiError::NonFinite {
-                quantity: std::borrow::Cow::Borrowed("mass-weighted reactant direction"),
-            });
-        }
-        physical.push(value);
+    let physical = displacement(direction, masses);
+    if physical.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("mass-weighted reactant direction"),
+        });
     }
     let image = pes.product(position, &physical)?;
     if image.len() != d {
@@ -8355,16 +8399,7 @@ fn reactant_newton_step<P: Pes>(
     }
     let basis = vibrational_complement(&eckart, rank, d)?;
     let vib = basis.len() / d;
-    let mut columns = Vec::with_capacity(vib);
-    for column in 0..vib {
-        let mut direction = vec![0.0; d];
-        for row in 0..d {
-            direction[row] = basis[row * vib + column];
-        }
-        columns.push(vibrational_hessian(
-            pes, position, masses, &eckart, rank, &direction,
-        )?);
-    }
+    let columns = vibrational_columns(pes, position, masses, (&eckart, rank), &basis)?;
     let mut hessian = vec![0.0; vib * vib];
     for column in 0..vib {
         for row in 0..=column {
@@ -11110,23 +11145,33 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
         // reflection cannot reach determinant shooting if one product fails.
         let mut left_operator = vec![0.0; dim * dim];
         let mut reflected_operator = vec![0.0; dim * dim];
-        for column in 0..dim {
-            let left_direction: Vec<f64> = (0..d)
+        let left_direction = |column: usize| -> Vec<f64> {
+            (0..d)
                 .map(|row| basis[row * dim + column] / system.masses[row].sqrt())
-                .collect();
-            let reflected_direction: Vec<f64> = (0..d)
+                .collect()
+        };
+        let reflected_direction = |column: usize| -> Vec<f64> {
+            (0..d)
                 .map(|row| {
                     (0..dim)
                         .map(|inner| basis[row * dim + inner] * matrix[inner * dim + column])
                         .sum::<f64>()
                         / system.masses[row].sqrt()
                 })
-                .collect();
-            let left_product = pes.product(&left, &left_direction)?;
+                .collect()
+        };
+        pes.expect_products(&mut (0..dim).flat_map(|column| {
+            [
+                (left.clone(), left_direction(column)),
+                (reflected.clone(), reflected_direction(column)),
+            ]
+        }));
+        for column in 0..dim {
+            let left_product = pes.product(&left, &left_direction(column))?;
             verification_products = verification_products
                 .checked_add(1)
                 .ok_or_else(|| SiError::runtime("symmetry HVP count overflowed"))?;
-            let reflected_product = pes.product(&reflected, &reflected_direction)?;
+            let reflected_product = pes.product(&reflected, &reflected_direction(column))?;
             verification_products = verification_products
                 .checked_add(1)
                 .ok_or_else(|| SiError::runtime("symmetry HVP count overflowed"))?;
@@ -28476,6 +28521,10 @@ pub(crate) mod tests {
     /// The default route meets the same soft eigenvalue: the removed kink lost
     /// it at 48 K and 44 K, and the assembled second variation gave index zero
     /// at 41 K and left it open at 30 K and 10 K.
+    ///
+    /// The kink-removed determinant loses digits here, and how many depends on
+    /// the machine: at 44 K a C maths library without FMA instructions moves the
+    /// rate by 7e-6. The bar covers that, so it is the limit.
     #[test]
     fn default_proton_rates_are_the_strict_ones_below_50_k() {
         for (temp, strict) in [
@@ -28493,7 +28542,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|error| panic!("default proton {temp} K: {error}"));
             assert_eq!(rate.index_one_count, 1);
             assert!(
-                (rate.log_kappa - strict).abs() <= 1.0e-6 && rate.bar <= 1.0e-4,
+                (rate.log_kappa - strict).abs() <= rate.bar && rate.bar <= 1.0e-4,
                 "proton {temp} K: {} bar {:.2e}",
                 rate.log_kappa,
                 rate.bar

@@ -90,6 +90,16 @@ fn check_path(masses: &[f64], path: &[f64], gradient: &[f64]) -> Result<usize, S
     Ok(d)
 }
 
+/// The mass-weighted unit vector of each coordinate as a displacement.
+fn weighted_axes(masses: &[f64]) -> Vec<Vec<f64>> {
+    let d = masses.len();
+    let mut axes = vec![vec![0.0; d]; d];
+    for (b, axis) in axes.iter_mut().enumerate() {
+        axis[b] = masses[b].sqrt().recip();
+    }
+    axes
+}
+
 impl NodalCurvature {
     pub(crate) fn nodes(&self) -> usize {
         self.hessians.len()
@@ -128,11 +138,21 @@ impl NodalCurvature {
         let d = check_path(masses, path, gradient)?;
         let (q, f) = Self::weigh(path, gradient, masses);
         let mut hessians: Vec<Vec<f64>> = Vec::with_capacity(path.len() / d);
-        for (t, (geometry, g)) in path
-            .chunks_exact(d)
-            .zip(gradient.chunks_exact(d))
+        let at_nodes = path.chunks_exact(d).zip(gradient.chunks_exact(d));
+        let once = at_nodes
+            .clone()
             .enumerate()
-        {
+            .filter(|(t, (x, _))| !(0..*t).any(|u| path[u * d..(u + 1) * d] == **x));
+        let mut once = once.map(|(_, node)| node);
+        if molecule {
+            expect_invariant_hessians(pes, &mut once);
+        } else {
+            pes.expect_products(&mut once.flat_map(|(x, _)| {
+                let axes = weighted_axes(masses).into_iter();
+                axes.map(|v| (x.to_vec(), v))
+            }));
+        }
+        for (t, (geometry, g)) in at_nodes.enumerate() {
             if let Some(u) = (0..t).find(|u| path[u * d..(u + 1) * d] == *geometry) {
                 let copy = hessians[u].clone();
                 hessians.push(copy);
@@ -147,10 +167,8 @@ impl NodalCurvature {
                     .collect()
             } else {
                 let mut w = vec![0.0; d * d];
-                for b in 0..d {
-                    let mut direction = vec![0.0; d];
-                    direction[b] = masses[b].sqrt().recip();
-                    let column = pes.product(geometry, &direction)?;
+                for (b, direction) in weighted_axes(masses).iter().enumerate() {
+                    let column = pes.product(geometry, direction)?;
                     if column.len() != d {
                         return Err(SiError::value("directional product length"));
                     }
@@ -472,6 +490,55 @@ pub(crate) fn invariant_hessian<P: Pes>(
     products: &mut u64,
 ) -> Result<Vec<f64>, SiError> {
     let d = x.len();
+    let (basis, mut images) = invariant_directions(x, gradient)?;
+    let asked = basis.iter().skip(images.len());
+    pes.expect_products(&mut asked.map(|v| (x.to_vec(), v.clone())));
+    for v in basis.iter().skip(images.len()) {
+        let image = pes.product(x, v)?;
+        if image.len() != d {
+            return Err(SiError::value("directional product length"));
+        }
+        *products = products
+            .checked_add(1)
+            .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+        images.push(image);
+    }
+    let mut hessian = vec![0.0; d * d];
+    for (q, image) in basis.iter().zip(&images) {
+        for a in 0..d {
+            for b in 0..d {
+                hessian[a * d + b] += image[a] * q[b];
+            }
+        }
+    }
+    symmetrize(&mut hessian, d);
+    Ok(hessian)
+}
+
+/// Announce the products of one [`invariant_hessian`] at each of `nodes`, a
+/// geometry with its gradient, so that a surface with batches works them all
+/// out together. The Hessians are to be asked for next, in the same order and
+/// each geometry once. Returns what [`Pes::expect_products`] returns.
+pub(crate) fn expect_invariant_hessians<'a, P: Pes>(
+    pes: &mut P,
+    nodes: &mut dyn Iterator<Item = (&'a [f64], &'a [f64])>,
+) -> bool {
+    pes.expect_products(&mut nodes.flat_map(|(x, gradient)| {
+        // `invariant_hessian` refuses a geometry without directions.
+        let (basis, images) = invariant_directions(x, gradient).unwrap_or_default();
+        let asked = basis.into_iter().skip(images.len());
+        asked.map(|v| (x.to_vec(), v))
+    }))
+}
+
+/// An orthonormal basis for [`invariant_hessian`], and the image of its rigid
+/// directions, which come first.
+#[allow(clippy::type_complexity)]
+fn invariant_directions(
+    x: &[f64],
+    gradient: &[f64],
+) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>), SiError> {
+    let d = x.len();
     if d % 3 != 0 || gradient.len() != d {
         return Err(SiError::value(
             "a rigid-body Hessian needs three coordinates per atom and a gradient",
@@ -524,11 +591,12 @@ pub(crate) fn invariant_hessian<P: Pes>(
     // no direction: its residual after two Gram-Schmidt passes is at the
     // rounding of the column it came from.
     let drop = rounding_gamma(4 * d)?;
-    let mut basis: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(d);
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(d);
+    let mut images: Vec<Vec<f64>> = Vec::with_capacity(d);
     for (mut v, mut image) in columns {
         let scale = dot(&v, &v).sqrt();
         for _pass in 0..2 {
-            for (q, q_image) in &basis {
+            for (q, q_image) in basis.iter().zip(&images) {
                 let c = dot(q, &v);
                 for i in 0..d {
                     v[i] -= c * q[i];
@@ -540,7 +608,8 @@ pub(crate) fn invariant_hessian<P: Pes>(
         if norm > drop * scale {
             v.iter_mut().for_each(|value| *value /= norm);
             image.iter_mut().for_each(|value| *value /= norm);
-            basis.push((v, image));
+            basis.push(v);
+            images.push(image);
         }
     }
     while basis.len() < d {
@@ -549,7 +618,7 @@ pub(crate) fn invariant_hessian<P: Pes>(
             let mut v = vec![0.0; d];
             v[axis] = 1.0;
             for _pass in 0..2 {
-                for (q, _) in &basis {
+                for q in &basis {
                     let c = dot(q, &v);
                     for i in 0..d {
                         v[i] -= c * q[i];
@@ -570,25 +639,9 @@ pub(crate) fn invariant_hessian<P: Pes>(
         }
         let norm = norm.sqrt();
         v.iter_mut().for_each(|value| *value /= norm);
-        let image = pes.product(x, &v)?;
-        if image.len() != d {
-            return Err(SiError::value("directional product length"));
-        }
-        *products = products
-            .checked_add(1)
-            .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
-        basis.push((v, image));
+        basis.push(v);
     }
-    let mut hessian = vec![0.0; d * d];
-    for (q, image) in &basis {
-        for a in 0..d {
-            for b in 0..d {
-                hessian[a * d + b] += image[a] * q[b];
-            }
-        }
-    }
-    symmetrize(&mut hessian, d);
-    Ok(hessian)
+    Ok((basis, images))
 }
 
 /// Upper bound on the largest curvature magnitude of `Bᵀ W B`, the
@@ -699,6 +752,76 @@ mod tests {
             .unwrap();
         assert_eq!(moved.provenance, Provenance::Carried);
         assert!(moved.is_model());
+    }
+
+    /// Keeps the pairs that were announced and those that were asked for.
+    #[derive(Default)]
+    struct Listener {
+        announced: Vec<Vec<(Vec<f64>, Vec<f64>)>>,
+        asked: Vec<(Vec<f64>, Vec<f64>)>,
+    }
+
+    impl Pes for Listener {
+        fn evaluate(&mut self, _: &[f64], n_geom: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            crate::pes::PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.asked.push((x.to_vec(), v.to_vec()));
+            Ok(v.to_vec())
+        }
+
+        fn expect_products(
+            &mut self,
+            pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+        ) -> bool {
+            self.announced.push(pairs.collect());
+            true
+        }
+    }
+
+    #[test]
+    fn the_products_of_all_invariant_hessians_are_announced_in_the_order_of_the_calls() {
+        let bent = [0.0, 0.0, 0.0, 1.8, 0.1, 0.0, -0.4, 1.7, 0.2];
+        let line = [0.0, 0.0, 0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 3.5];
+        let gradient = [0.01, 0.0, 0.0, -0.01, 0.02, 0.0, 0.0, -0.02, 0.0];
+        let (path, gradients) = ([bent, line].concat(), [gradient, [0.0; 9]].concat());
+        let mut surface = Listener::default();
+        let mut nodes = path.chunks_exact(9).zip(gradients.chunks_exact(9));
+        assert!(expect_invariant_hessians(&mut surface, &mut nodes.clone()));
+        let mut products = 0;
+        nodes
+            .try_for_each(|(x, g)| invariant_hessian(&mut surface, x, g, &mut products).map(|_| ()))
+            .unwrap();
+        // Three vibrations of the bent molecule and four of the line.
+        assert_eq!((products, surface.asked.len()), (7, 7));
+        assert_eq!(surface.announced[0], surface.asked);
+
+        // An orbit that comes back over a geometry asks for it once.
+        let masses = [1.0; 9];
+        let (path, gradients) = (
+            [bent, line, bent].concat(),
+            [gradient, [0.0; 9], gradient].concat(),
+        );
+        for (molecule, count) in [(true, 7), (false, 18)] {
+            let mut surface = Listener::default();
+            let mut counter = CallCounter::default();
+            NodalCurvature::surface(
+                &mut surface,
+                &masses,
+                molecule,
+                &path,
+                &gradients,
+                &mut counter,
+            )
+            .unwrap();
+            assert_eq!(surface.asked.len(), count);
+            assert_eq!(surface.announced[0], surface.asked);
+        }
     }
 
     /// One directional jet, the same value at every column.

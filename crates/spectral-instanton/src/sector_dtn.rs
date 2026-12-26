@@ -919,11 +919,17 @@ where
             return Err(SiError::value("the orbit point does not match the masses"));
         }
         let mut w = Array2::<f64>::zeros((dim, dim));
-        for column in 0..dim {
-            let v: Vec<f64> = (0..d)
-                .map(|a| problem.basis[a * dim + column] / problem.masses[a].sqrt())
-                .collect();
-            let hv = self.pes.product(&x, &v)?;
+        let directions: Vec<Vec<f64>> = (0..dim)
+            .map(|column| {
+                (0..d)
+                    .map(|a| problem.basis[a * dim + column] / problem.masses[a].sqrt())
+                    .collect()
+            })
+            .collect();
+        let pairs = directions.iter().map(|v| (x.clone(), v.clone()));
+        self.pes.expect_products(&mut { pairs });
+        for (column, v) in directions.iter().enumerate() {
+            let hv = self.pes.product(&x, v)?;
             if hv.len() != d {
                 return Err(SiError::value("directional product length"));
             }

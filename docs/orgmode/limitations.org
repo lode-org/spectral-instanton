@@ -124,7 +124,14 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - =lobatto_golden_rule_path_rate= estimates its error by the change of $\ln k$ between two orders of the interpolation. This is not a bound: a change of the curvature that is narrower than the distance of the sampled points is not seen, and neither is a fluctuation that it makes unstable. =PathCurvatureRate::levels= lists the orders and their rates.
 - =LobattoGoldenRate::error= is an estimate and not a bound. It interpolates the surfaces between the quadrature nodes of the path, so it does not see a change of the curvature that is narrower than the distance of these nodes. In a test the frequency of a mode across the path doubled within a fifth of the way from the hop to the turning point. With two elements of degree 8, $\ln k$ was off by $3 \times 10^{-5}$ beside an estimate of $8 \times 10^{-7}$. A second solve with other elements shows such a change.
 - The error of Hessians from a fit is not known. =LogRateError::hessians= and =total= are =None= with them.
+- The golden-rule instanton is a Gaussian integral over real time. In the inverted regime of a bath with stiff modes it can be several times the exact rate, with a small error of the path. The command =golden-rule= warns where it has an exact rate to compare with. A molecule has none.
 - The solver covers the leading golden-rule instanton. It refuses a path with an unstable fluctuation at fixed $\tau$ and a path that is not a maximum in $\tau$. Branch points in the inverted regime and crossings close to a barrier of one surface belong to these cases. In the inverted regime this also refuses some crossings on the inner side of a steep wall where the leading rate would be right, because the index does not tell them from those where it is wrong. Close to a branch point the formula of the leading rate can diverge, and a path that is accepted there gets no warning.
+
+* The rate at any coupling in many coordinates
+- The error of a row is an estimate. The formula that joins the two limits has no theory of its error, and the 30 % for it are the largest error against exact rates of the paper. Two exact rates of 164 are outside their error bars, see the [[file:any-coupling-command.org][page of the command]].
+- The weight that mixes the orbit at a vanishing coupling with a classical rate was chosen to fit published rates of baths. A reaction with other surfaces can need another one.
+- The surfaces are taken as harmonic for the classical rate. The other parts use them as they are, but the vibrations of the reactant are harmonic in both limits.
+- One crossing is allowed. The rate has the coupling at the hop in the golden rule and at the crossing in the classical rate.
 
 * The soft-doublet factor is local
 =si-cbe-doublet= and =C3vDoubletJet= correct the Gaussian factor of one finite ring for one soft pair.

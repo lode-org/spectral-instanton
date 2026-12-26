@@ -6,7 +6,7 @@ use std::time::Instant;
 use rgsafemath_core::{exp_certified, ln_certified};
 use serde::Serialize;
 
-use super::{on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths, KCAL_MOL};
+use super::{far_from_exact, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths, KCAL_MOL};
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::laplace_inversion::{inverse_laplace_at, AtEnergy, ThermalLog};
@@ -57,6 +57,9 @@ pub struct EnergyRecord {
     pub thermal_paths: usize,
     pub gradients: usize,
     pub hessians: usize,
+    /// That the instanton is far from an exact rate, and by which factor. The exact rate is
+    /// that at the energy, or for a bath the one at the stationary temperature.
+    pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
     /// The crossing points of a molecule.
@@ -183,6 +186,12 @@ pub(super) trait FixedEnergy: ThermalPaths {
 
     /// Logarithm of the exact `N(E)`.
     fn exact(&self, energy: f64, coupling: f64) -> Result<f64, NoResult>;
+
+    /// Logarithm of the exact `k Z` at `beta` on the energy scale of the surfaces, for a model
+    /// without an exact `N(E)`.
+    fn exact_thermal_flux(&self, _beta: f64, _coupling: f64) -> Option<f64> {
+        None
+    }
 }
 
 impl FixedEnergy for SpinBoson {
@@ -223,6 +232,12 @@ impl FixedEnergy for SpinBoson {
             "no-exact-result",
             "a finite bath has separate levels, so its exact rate at one energy is no smooth function",
         ))
+    }
+
+    fn exact_thermal_flux(&self, beta: f64, coupling: f64) -> Option<f64> {
+        let rate = self.exact_rate(beta, coupling).ok()?;
+        let partition = self.log_reactant_partition(beta) - beta * self.zero_point_energy();
+        Some(rate.log_rate + partition)
     }
 }
 
@@ -352,6 +367,16 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     let rate =
         |log_probability: f64, density: &Density| exp_certified(log_rate(log_probability, density));
     let log_probability = flux.map(|flux| flux.at.log + ln_certified(2.0 * PI));
+    let at_energy = log_probability.zip(exact.as_ref().ok());
+    let at_energy =
+        at_energy.and_then(|(found, exact)| far_from_exact("the instanton rate", found - exact));
+    let thermal = flux.and_then(|flux| {
+        let exact = model.exact_thermal_flux(flux.at.beta, coupling)?;
+        let kelvin = 1.0 / (KB_HARTREE * flux.at.beta);
+        let rate = format!("the rate at {kelvin:.0} K that this one comes from");
+        let found = model.log_internal_flux(&flux.path, flux.at.beta);
+        far_from_exact(&rate, found - exact)
+    });
     let next_order = flux.map(|flux| flux.at.next_order);
     let reactant_next_order = density.and_then(|density| density.next_order);
     let damped = returned.is_none_or(|share| share < APPROXIMATE_RETURN);
@@ -386,6 +411,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         thermal_paths: cost.paths,
         gradients: cost.gradients,
         hessians: cost.hessians,
+        warning: at_energy.or(thermal),
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
         channels: None,
@@ -393,7 +419,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     }
 }
 
-pub(super) const CSV_COLUMNS: [&str; 21] = [
+pub(super) const CSV_COLUMNS: [&str; 22] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -415,6 +441,7 @@ pub(super) const CSV_COLUMNS: [&str; 21] = [
     "refusal_kind",
     "refusal_reason",
     "exact_refusal_reason",
+    "warning",
 ];
 
 pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
@@ -442,6 +469,7 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         refusal.map(|item| item.kind.clone()).unwrap_or_default(),
         refusal.map(|item| item.reason.clone()).unwrap_or_default(),
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
+        row.warning.clone().unwrap_or_default(),
     ];
     cells.into()
 }
@@ -547,5 +575,20 @@ mod tests {
             assert!(row.ln_error.unwrap() < FINE_ENOUGH);
             assert!(row.exact_refusal.is_some());
         }
+    }
+
+    /// `N(E)` is 1.68 times that of the exact thermal rates, and the thermal rate at the
+    /// stationary temperature is 1.70 times the exact one.
+    #[test]
+    fn a_bath_far_from_its_exact_thermal_rate_has_a_warning() {
+        let cutoff = 1000.0 * crate::golden_workflow::INVERSE_CM;
+        let warning = |driving_force: f64| {
+            let force = driving_force * KCAL_MOL;
+            let bath = SpinBoson::debye(12, 25.0 * KCAL_MOL, cutoff, force).unwrap();
+            row(&bath, 10.0, 5e-5).warning
+        };
+        assert_eq!(warning(35.0), None);
+        let expected = "the rate at 955 K that this one comes from is 1.70 times the exact golden-rule rate of this model";
+        assert_eq!(warning(50.0).as_deref(), Some(expected));
     }
 }

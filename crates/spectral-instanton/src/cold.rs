@@ -7046,6 +7046,10 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
         self.inner.curvature_without_surface_calls()
     }
 
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.inner.curvature_depends_on_phase()
+    }
+
     fn values_without_surface_calls(&self) -> bool {
         self.inner.values_without_surface_calls()
     }
@@ -12965,7 +12969,7 @@ fn finish_with_hill<P: Pes>(
                     // Both forms are of one matrix, so noise of the products is
                     // the same in them. The expanded one lowers only rounding.
                     let limited = match &removed {
-                        Ok(det) => det.bar > tol && det.noise == 0.0,
+                        Ok(det) => det.bar - det.noise > tol,
                         Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => false,
                         Err(_) => true,
                     };

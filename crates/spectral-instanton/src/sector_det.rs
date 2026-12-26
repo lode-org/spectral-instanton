@@ -103,6 +103,11 @@
 //! of one level. Where `Λσ` explains the gaps, the level with the smallest bar
 //! is returned, with the offset and `Λσ` in the place of `F` ([`noisy_level`]).
 //!
+//! A surface that stores its Hessians gives every level the same noise. The
+//! gaps then hardly show it, also in a table that converges. The levels are
+//! propagated again with noise of the measured size, several times, and the
+//! bar gets [`NOISE_ROOM`] times what this changes the extrapolant by.
+//!
 //! The grid breaks the time translation of the kink, so the Dirichlet
 //! zero mode `Ψ` has `S = Q_fᵀ Ω Q_b` of order `h²` instead of zero. The
 //! even sector holds the instanton's negative mode, `Ψ` up to terms of the
@@ -324,7 +329,8 @@ pub struct SectorDet {
     /// above this part and the column term.
     pub continuum_estimate: f64,
     /// Part of [`SectorDet::bar`] that the noise of the products sets, at most
-    /// [`PRODUCT_NOISE_LIMIT`]. Zero where the table converged without it.
+    /// [`PRODUCT_NOISE_LIMIT`]. Zero where the table converged without it and
+    /// no stored Hessian carries it.
     pub noise: f64,
     pub products: u64,
     pub levels: usize,
@@ -2556,8 +2562,8 @@ where
         let times = (0..=nf)
             .map(|n| hf * n as f64)
             .chain(backward.map(|n| half + -hb * n as f64));
-        self.pes
-            .expect_hessians(&mut times.map(|tau| (self.problem.orbit_at)(tau)))
+        let mut points = times.map(|tau| (tau, (self.problem.orbit_at)(tau)));
+        self.pes.expect_hessians(&mut points, half)
     }
 
     /// Propagate `(Y, P)` from `start` over `steps` steps of signed size `h`
@@ -3124,6 +3130,15 @@ impl LegMesh {
         Self {
             forward: (h, n_star),
             backward: (h, n_steps - n_star),
+        }
+    }
+
+    /// The same legs with `finer` times as many panels.
+    fn refined(self, finer: usize) -> Self {
+        let leg = |(h, steps): (f64, usize)| (h / finer as f64, steps * finer);
+        Self {
+            forward: leg(self.forward),
+            backward: leg(self.backward),
         }
     }
 
@@ -5876,19 +5891,22 @@ fn extrapolation_roundoff_floor(nodes: &[f64], amplification: f64, value: f64) -
     f64::EPSILON * lebesgue_constant(nodes) * (amplification.max(1.0) + value.abs())
 }
 
-/// `Σ|ℓᵢ(0)|` of the polynomial extrapolation in `h²` through `nodes`.
-fn lebesgue_constant(nodes: &[f64]) -> f64 {
-    let mut lebesgue = 0.0;
-    for (i, &hi) in nodes.iter().enumerate() {
+/// `ℓᵢ(0)` of the polynomial extrapolation in `h²` through `nodes`.
+fn extrapolation_weights(nodes: &[f64]) -> impl Iterator<Item = f64> + '_ {
+    nodes.iter().enumerate().map(|(i, &hi)| {
         let mut weight = 1.0_f64;
         for (j, &hj) in nodes.iter().enumerate() {
             if i != j {
                 weight *= hj / (hj - hi);
             }
         }
-        lebesgue += weight.abs();
-    }
-    lebesgue
+        weight
+    })
+}
+
+/// `Σ|ℓᵢ(0)|` of the polynomial extrapolation in `h²` through `nodes`.
+fn lebesgue_constant(nodes: &[f64]) -> f64 {
+    extrapolation_weights(nodes).map(f64::abs).sum()
 }
 
 /// Largest error of `ln κ` that the noise of the products may leave, one per
@@ -5905,6 +5923,20 @@ const NOISE_LEVELS: usize = 4;
 /// How many times the scatter measured on [`NOISE_LEVELS`] levels the newest
 /// gap of a table may show and still count as the same noise.
 const SCATTER_ROOM: f64 = 3.0;
+
+/// Draws of the noise in stored Hessians that price what every level shares.
+const NOISE_DRAWS: u64 = 8;
+
+/// The noise charged for them, in root mean squares of the draws. A Student
+/// variable with eight degrees of freedom is above it once in 250 times.
+const NOISE_ROOM: f64 = 4.0;
+
+/// A first draw below this part of the bar needs no others.
+const NEGLIGIBLE_NOISE: f64 = 5.0e-4;
+
+/// Grids, in panels of the newest level, whose Hessians are measured as well
+/// while the noise is open ([`Pes::noise_is_open`]) and more than `tol` allows.
+const FINER_COURSE: [usize; 2] = [2, 4];
 
 /// One level of a Neville table.
 struct TableLevel {
@@ -5932,6 +5964,18 @@ struct ProductNoise {
 }
 
 impl ProductNoise {
+    /// Root mean square of several measurements.
+    fn mean_square(draws: &[Self]) -> Self {
+        let mean = |of: fn(&Self) -> f64| {
+            let squares: f64 = draws.iter().map(|draw| of(draw).powi(2)).sum();
+            (squares / draws.len().max(1) as f64).sqrt()
+        };
+        Self {
+            offset: mean(|draw| draw.offset),
+            scatter: mean(|draw| draw.scatter),
+        }
+    }
+
     fn of(changes: &[f64]) -> Self {
         let mean = changes.iter().sum::<f64>() / changes.len().max(1) as f64;
         Self {
@@ -6059,6 +6103,21 @@ where
             return Ok(None);
         }
         self.products += 1;
+        let first = &levels[..levels.len().min(NOISE_LEVELS)];
+        if !self.pes.redraw_noise(1) {
+            return Ok(Some(ProductNoise::of(&self.changes(first)?)));
+        }
+        let mut draws = Vec::with_capacity(NOISE_DRAWS as usize);
+        for draw in 1..=NOISE_DRAWS {
+            self.pes.redraw_noise(draw);
+            draws.push(ProductNoise::of(&self.changes(first)?));
+        }
+        Ok(Some(ProductNoise::mean_square(&draws)))
+    }
+
+    /// Change of `ln D_B + ln D_C` at each of `levels` with the independent
+    /// products.
+    fn changes(&mut self, levels: &[TableLevel]) -> Result<Vec<f64>, SiError> {
         self.drop_columns(self.generation);
         self.independent = true;
         let mut changes = Vec::with_capacity(NOISE_LEVELS);
@@ -6076,6 +6135,50 @@ where
         }
         Ok(Some(changes))
     }
+
+    /// Error of `ln κ` from noise in stored Hessians, which the levels share
+    /// and their gaps do not show. `levels` are those of the extrapolant that is
+    /// returned, and `bar` is its bar without this. Zero for any other surface.
+    fn shared_noise(&mut self, levels: &[TableLevel], bar: f64) -> Result<f64, SiError> {
+        let half = 0.5 * self.problem.beta;
+        let nodes: Vec<f64> = levels
+            .iter()
+            .map(|level| {
+                let steps = level.mesh.forward.1 + level.mesh.backward.1;
+                (half / steps as f64).powi(2)
+            })
+            .collect();
+        let weights: Vec<f64> = extrapolation_weights(&nodes).collect();
+        let mut squares = 0.0;
+        for draw in 1..=NOISE_DRAWS {
+            if !self.pes.redraw_noise(draw) {
+                return Ok(0.0);
+            }
+            let changes = self.changes(levels);
+            self.independent = false;
+            self.drop_columns(self.generation);
+            let change: f64 = changes?.iter().zip(&weights).map(|(c, w)| c * w).sum();
+            if draw == 1 && change.abs() <= NEGLIGIBLE_NOISE * bar {
+                return Ok(0.0);
+            }
+            squares += change * change;
+        }
+        // `ln κ` has half of `ln D_B + ln D_C`.
+        let noise = 0.5 * NOISE_ROOM * (squares / NOISE_DRAWS as f64).sqrt();
+        eprintln!("sector determinant: noise that every level shares adds {noise:.3e} to the bar");
+        Ok(noise)
+    }
+}
+
+fn within_noise_limit(level: usize, bar: f64) -> Result<(), SiError> {
+    if bar <= PRODUCT_NOISE_LIMIT {
+        return Ok(());
+    }
+    Err(SiError::sector(SectorRefusal::ProductNoise {
+        level,
+        bar,
+        limit: PRODUCT_NOISE_LIMIT,
+    }))
 }
 
 /// Bar stored on a certified gap.
@@ -6531,14 +6634,23 @@ where
                 // as long as a rate may carry it.
                 let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
                 if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
-                    let bar = summed_sector_bar(bar, prop.ln_bar)?;
+                    let column_bar = prop.ln_bar;
+                    let mut noise = prop.shared_noise(&levels, bar)?;
+                    for finer in FINER_COURSE {
+                        if !prop.pes.noise_is_open() || bar + noise <= tol {
+                            break;
+                        }
+                        prop.expect_level(mesh.refined(finer))?;
+                        noise = prop.shared_noise(&levels, bar)?;
+                    }
+                    within_noise_limit(level, noise)?;
                     let product_change = prop.product_change(&levels, tol);
                     return Ok(SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
-                        bar,
+                        bar: summed_sector_bar(bar, column_bar + noise)?,
                         continuum_estimate: truncation,
-                        noise: 0.0,
+                        noise,
                         products: prop.products,
                         levels: level,
                         coarse_steps: coarse,
@@ -6577,7 +6689,15 @@ where
         // Rounding above `tol` changes with every product and would pass for
         // their noise. The expanded form of the determinant does not have it.
         let rounded = !options.fairgrieve_jepson && levels.iter().any(|level| level.roundoff > tol);
-        if !problem.precise && diagnosed && !rounded {
+        let explains = !problem.precise && diagnosed && !rounded;
+        if let Some(newest) = levels.last().filter(|_| explains) {
+            for finer in FINER_COURSE {
+                if prop.pes.noise_is_open() {
+                    prop.expect_level(newest.mesh.refined(finer))?;
+                }
+            }
+        }
+        if explains && !prop.pes.noise_is_open() {
             if let Some(noise) = prop.product_noise(&levels) {
                 let found = noisy_level(&levels, noise, tol);
                 eprintln!(
@@ -6590,13 +6710,11 @@ where
                     )
                 );
                 if let Some((at, bar, truncation)) = found {
-                    if bar > PRODUCT_NOISE_LIMIT {
-                        return Err(SiError::sector(SectorRefusal::ProductNoise {
-                            level: at + 1,
-                            bar,
-                            limit: PRODUCT_NOISE_LIMIT,
-                        }));
-                    }
+                    let bar = match prop.shared_noise(&levels[..=at], bar)? {
+                        0.0 => bar,
+                        noise => truncation + noise,
+                    };
+                    within_noise_limit(at + 1, bar)?;
                     let level = &levels[at];
                     let [dirichlet, neumann, kink] = level.conditions;
                     return Ok(SectorDet {

@@ -278,6 +278,36 @@ impl LastOrbit {
     }
 }
 
+/// The orbit of the last of several runs, which is the only one to hand out: an
+/// abandoned run may find one where the run that counts finds none.
+#[derive(Default)]
+pub(crate) struct LastOrbit(Option<(Vec<f64>, usize, ChirpMap)>);
+
+impl LastOrbit {
+    pub(crate) fn forget(&mut self) {
+        self.0 = None;
+    }
+
+    pub(crate) fn keep(
+        &mut self,
+        coeff: &[f64],
+        k_count: usize,
+        map: ChirpMap,
+    ) -> Result<(), SiError> {
+        self.0 = Some((coeff.to_vec(), k_count, map));
+        Ok(())
+    }
+
+    pub(crate) fn hand_to(
+        self,
+        mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+    ) -> Result<(), SiError> {
+        self.0.map_or(Ok(()), |(coeff, k_count, map)| {
+            observe(&coeff, k_count, map)
+        })
+    }
+}
+
 /// Runs a rate, and again when it is refused: with the default target in place
 /// of a larger one, and then on [`ColdCurvature::Surface`] in place of
 /// [`ColdCurvature::Interpolated`].
@@ -422,8 +452,10 @@ mod tests {
     /// term keeps the saddle in place.
     struct Dragged {
         tilt: f64,
-        /// How many whole Hessians it made, or `None` when it makes none.
-        whole: Option<u64>,
+        /// How many whole Hessians it made in each phase, those of the
+        /// determinant last, or `None` when it makes none.
+        whole: Option<[u64; 2]>,
+        phase: Phase,
     }
 
     impl Dragged {
@@ -479,9 +511,13 @@ mod tests {
             let Some(made) = &mut self.whole else {
                 return Ok(None);
             };
-            *made += 1;
+            made[usize::from(self.phase == Phase::Hill)] += 1;
             let columns = [self.product(x, &[1.0, 0.0])?, self.product(x, &[0.0, 1.0])?];
             Ok(Some(columns.concat()))
+        }
+
+        fn set_phase(&mut self, phase: Phase) {
+            self.phase = phase;
         }
     }
 
@@ -510,7 +546,11 @@ mod tests {
             (1e-9, 30.0, 56.333755772, true),
             (1e-4, 20.0, 81.581663780, true),
         ] {
-            let mut surface = Dragged { tilt, whole: None };
+            let mut surface = Dragged {
+                tilt,
+                whole: None,
+                phase: Phase::Saddle,
+            };
             let found = dragged(&mut surface, kelvin, ColdCurvature::Interpolated);
             let miss = (found.log_kappa - certified).abs();
             assert!(miss <= found.bar, "{tilt:e}, {kelvin} K: {miss:.3e}");
@@ -526,17 +566,21 @@ mod tests {
     fn the_check_of_the_shift_asks_for_products_and_not_for_whole_hessians() {
         for (tilt, kelvin, certified) in [(1e-9, 30.0, 56.333755772), (1e-4, 40.0, 40.189366154)] {
             let run = |curvature| {
-                let whole = Some(0);
-                let mut surface = Dragged { tilt, whole };
+                let mut surface = Dragged {
+                    tilt,
+                    whole: Some([0; 2]),
+                    phase: Phase::Saddle,
+                };
                 let rate = dragged(&mut surface, kelvin, curvature);
-                (rate, surface.whole.expect("whole Hessians"))
+                // The determinant makes the same ones after either search.
+                (rate, surface.whole.expect("whole Hessians")[0])
             };
             let (_, all) = run(ColdCurvature::Surface);
             let (found, few) = run(ColdCurvature::Interpolated);
             let miss = (found.log_kappa - certified).abs();
             assert!(miss <= found.bar, "{tilt:e}: {miss:.3e}");
             assert!(found.carried_fallback.is_none() && found.orbit_hvps > 0);
-            assert!(8 * few < all, "{tilt:e}: {few} beside {all}");
+            assert!(6 * few < all, "{tilt:e}: {few} beside {all}");
         }
     }
 

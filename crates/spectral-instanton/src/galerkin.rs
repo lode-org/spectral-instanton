@@ -131,6 +131,8 @@ fn masses_scale(masses: &[f64], omega: f64, k: usize, beta: f64) -> Vec<f64> {
     masses.iter().map(|m| m * s).collect()
 }
 
+/// The second variation of the action on the cosines, from the Hessians `h` at
+/// the nodes `theta`.
 fn jacobian(
     h: &[f64],
     theta: &[f64],
@@ -142,24 +144,8 @@ fn jacobian(
     beta: f64,
     masses: &[f64],
 ) -> Vec<f64> {
-    let n = theta.len();
     let kd = k_count * d;
-    let mut jac = vec![0.0; kd * kd];
-    let cos = cosine_table(theta, k_count);
-    for t in 0..n {
-        for k in 0..k_count {
-            let left = weights[t] * cos[t * k_count + k];
-            for l in 0..k_count {
-                let wgt = left * cos[t * k_count + l];
-                for a in 0..d {
-                    let p = k * d + a;
-                    for b in 0..d {
-                        jac[p * kd + (l * d + b)] += wgt * h[(t * d + a) * d + b];
-                    }
-                }
-            }
-        }
-    }
+    let mut jac = cosine_pair_block(theta, weights, h, d, k_count);
     for k in 1..k_count {
         let fac = (omega * k as f64).powi(2) * (beta / 2.0);
         for a in 0..d {
@@ -417,43 +403,29 @@ fn apply_hessian(
     v: &[f64],
     transpose: bool,
 ) -> Result<Vec<f64>, SiError> {
-    let (theta, _, weights) = cc_grid(m, beta)?;
-    let n = theta.len();
-    let omega = 2.0 * PI / beta;
-    let cos = cosine_table(&theta, k_count);
-    let mut dx = vec![0.0; n * d];
-    for t in 0..n {
-        for l in 0..k_count {
-            let c = cos[t * k_count + l];
-            for b in 0..d {
-                dx[t * d + b] += c * v[l * d + b];
-            }
-        }
+    let dx = crate::dct::cc_synthesize(v, k_count, d, m)?;
+    if h.len() != dx.len() * d {
+        return Err(SiError::value("nodal Hessians of the wrong length"));
     }
-    let mut y = vec![0.0; n * d];
-    for t in 0..n {
-        for a in 0..d {
-            let mut s = 0.0;
-            for b in 0..d {
+    let mut y = vec![0.0; dx.len()];
+    for ((hessian, dx), y) in h
+        .chunks_exact(d * d)
+        .zip(dx.chunks_exact(d))
+        .zip(y.chunks_exact_mut(d))
+    {
+        for (a, slot) in y.iter_mut().enumerate() {
+            for (b, dx) in dx.iter().enumerate() {
                 let hab = if transpose {
-                    h[(t * d + b) * d + a]
+                    hessian[b * d + a]
                 } else {
-                    h[(t * d + a) * d + b]
+                    hessian[a * d + b]
                 };
-                s += hab * dx[t * d + b];
-            }
-            y[t * d + a] = s;
-        }
-    }
-    let mut out = vec![0.0; k_count * d];
-    for t in 0..n {
-        for k in 0..k_count {
-            let w = weights[t] * cos[t * k_count + k];
-            for a in 0..d {
-                out[k * d + a] += w * y[t * d + a];
+                *slot += hab * dx;
             }
         }
     }
+    let mut out = crate::dct::cc_project(&y, m, k_count, d, beta)?;
+    let omega = 2.0 * PI / beta;
     for k in 1..k_count {
         let fac = (omega * k as f64).powi(2) * (beta / 2.0);
         for a in 0..d {
@@ -1522,30 +1494,17 @@ impl<'a> NodalJacobian<'a> {
         )
     }
 
-    /// The matrix times `v`: a cosine series, the Hessian at each node, and the
-    /// projection of the result, beside the kinetic diagonal.
+    /// The matrix times `v`.
     pub(crate) fn product(&self, v: &[f64]) -> Result<Vec<f64>, SiError> {
-        let d = self.masses.len();
-        let direction = crate::dct::cc_synthesize(v, self.k_count, d, self.m)?;
-        let image: Vec<f64> = self
-            .hessians
-            .chunks_exact(d * d)
-            .zip(direction.chunks_exact(d))
-            .flat_map(|(hessian, dx)| {
-                hessian
-                    .chunks_exact(d)
-                    .map(move |row| row.iter().zip(dx).map(|(h, dx)| h * dx).sum::<f64>())
-            })
-            .collect();
-        let mut out = crate::dct::cc_project(&image, self.m, self.k_count, d, self.beta)?;
-        let omega = 2.0 * PI / self.beta;
-        for (k, (out, v)) in out.chunks_exact_mut(d).zip(v.chunks_exact(d)).enumerate() {
-            let stiffness = masses_scale(self.masses, omega, k, self.beta);
-            for ((slot, stiffness), value) in out.iter_mut().zip(stiffness).zip(v) {
-                *slot += stiffness * value;
-            }
-        }
-        Ok(out)
+        jacobian_matvec(
+            &self.hessians,
+            self.m,
+            self.k_count,
+            self.masses.len(),
+            self.beta,
+            self.masses,
+            v,
+        )
     }
 }
 
@@ -1941,15 +1900,18 @@ fn bordered_from_columns(
 ) -> Result<Vec<f64>, SiError> {
     let n = k_count * d;
     let (theta, _, weights) = cc_grid(m, beta)?;
-    let mut jac = cosine_pair_block(&theta, &weights, columns, d, k_count);
     let omega = 2.0 * PI / beta;
-    for k in 1..k_count {
-        let fac = (omega * k as f64).powi(2) * (beta / 2.0);
-        for a in 0..d {
-            let i = k * d + a;
-            jac[i * n + i] += masses[a] * fac;
-        }
-    }
+    let mut jac = jacobian(
+        columns,
+        &theta,
+        &weights,
+        &[],
+        k_count,
+        d,
+        omega,
+        beta,
+        masses,
+    );
     for i in 0..n {
         for j in (i + 1)..n {
             let mean = 0.5 * (jac[i * n + j] + jac[j * n + i]);
@@ -2549,8 +2511,8 @@ mod matvec_tests {
         assert!(worst < 1.0e-13, "largest difference {worst:e}");
     }
 
-    /// The nodal Jacobian against the matrix that the double sum over the
-    /// cosines assembles, and the surface calls it takes.
+    /// The nodal Jacobian against the assembled matrix, and the surface calls
+    /// it takes.
     #[test]
     fn the_nodal_jacobian_applies_the_assembled_matrix() {
         let (k_count, k_leading, beta) = (6usize, 4usize, 40.0);

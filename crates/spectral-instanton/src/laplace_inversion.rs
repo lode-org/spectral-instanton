@@ -20,7 +20,7 @@
 use std::f64::consts::PI;
 
 use rgsafemath_core::{
-    blue_norm2, comp_clenshaw, cospi_certified, exact_sum_f64, exp_certified, ln_certified,
+    blue_norm2, comp_clenshaw, cospi_certified, repro_sum, exp_certified, ln_certified,
 };
 
 use crate::error::SiError;
@@ -101,7 +101,7 @@ impl Interpolant {
             let terms: Vec<f64> = (0..=n)
                 .map(|j| end(j) * values[j] * cospi_certified((j * k) as f64 / n as f64))
                 .collect();
-            2.0 * end(k) / n as f64 * exact_sum_f64(&terms)
+            2.0 * end(k) / n as f64 * repro_sum(&terms)
         };
         let derivative = |series: &[f64]| {
             let mut slope = vec![0.0; series.len() + 1];

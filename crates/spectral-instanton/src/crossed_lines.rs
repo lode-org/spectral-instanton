@@ -13,7 +13,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, gamma, ln_certified};
+use rgsafemath_core::{repro_sum, exp_certified, expm1_certified, gamma, ln_certified};
 
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
@@ -74,7 +74,7 @@ fn airy(z: f64) -> Result<ScaledAiry, SiError> {
             terms.push(size * phase(s).cos());
             bounds.push(size * (1.0 + DECAYED_EXPONENT + phase(s).abs()));
         }
-        (exact_sum_f64(&terms), gamma(8) * exact_sum_f64(&bounds))
+        (repro_sum(&terms), gamma(8) * repro_sum(&bounds))
     };
     let mut steps = 32;
     let (mut value, _) = integral(steps);
@@ -201,7 +201,7 @@ impl LinearCrossing {
                 2.0 * half * weight * root * self.landau_zener_probability(root * root, coupling)
             })
             .collect();
-        Ok(exact_sum_f64(&terms) / width)
+        Ok(repro_sum(&terms) / width)
     }
 
     /// Logarithm of `k Z = int N(E) exp(-beta E) dE / 2 pi` with the probability of the golden
@@ -209,7 +209,7 @@ impl LinearCrossing {
     pub fn log_thermal_flux(&self, beta: f64, coupling: f64) -> f64 {
         let unit = self.energy_unit();
         let reduced = beta * unit;
-        exact_sum_f64(&[
+        repro_sum(&[
             self.log_scale(coupling),
             ln_certified(unit / (4.0 * PI)),
             -0.5 * ln_certified(PI * reduced),
@@ -319,7 +319,7 @@ impl CrossedLines {
         ];
         let size: f64 = terms.iter().map(|term| term.abs()).sum();
         Ok(ExactLog {
-            log: exact_sum_f64(&terms),
+            log: repro_sum(&terms),
             error: error + gamma(16) * size,
         })
     }
@@ -328,6 +328,7 @@ impl CrossedLines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgsafemath_core::exact_sum_f64;
     use crate::nonadiabatic_lobatto::{lobatto_golden_rule_rate, LobattoGoldenOptions, ReactantCheck};
 
     /// DLMF 9.2 at zero, and `mpmath.airyai` in 30 digits.

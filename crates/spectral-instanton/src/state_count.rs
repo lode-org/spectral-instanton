@@ -9,7 +9,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{repro_sum, exp_certified, ln_certified};
 
 use crate::error::SiError;
 use crate::linalg;
@@ -53,7 +53,7 @@ impl Rotor {
         let mass = |atom: usize| masses[3 * atom];
         let atoms = x.len() / 3;
         let sum =
-            |term: &dyn Fn(usize) -> f64| exact_sum_f64(&(0..atoms).map(term).collect::<Vec<_>>());
+            |term: &dyn Fn(usize) -> f64| repro_sum(&(0..atoms).map(term).collect::<Vec<_>>());
         let total = sum(&mass);
         let centre = [0, 1, 2].map(|k| sum(&|atom| mass(atom) * x[3 * atom + k]) / total);
         let at = |atom: usize, k: usize| x[3 * atom + k] - centre[k];
@@ -141,7 +141,7 @@ impl Rotor {
                 .iter()
                 .map(|level| exp_certified(-beta * (level - lowest)))
                 .collect();
-            log_scale - power * ln_certified(beta) + ln_certified(exact_sum_f64(&terms))
+            log_scale - power * ln_certified(beta) + ln_certified(repro_sum(&terms))
                 - beta * lowest
         })
     }

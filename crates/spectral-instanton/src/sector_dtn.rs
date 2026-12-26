@@ -135,7 +135,7 @@
 //!   doi:10.1016/0024-3795(68)90050-5 (inertia of a Schur complement).
 
 use ndarray::{concatenate, Array2, Axis};
-use rgsafemath_core::{blue_norm2, exact_sum_f64, exp_certified, expm1_certified, gamma, ln_certified};
+use rgsafemath_core::{blue_norm2, repro_sum, exp_certified, expm1_certified, gamma, ln_certified};
 
 use crate::dtn_chain::{
     condense, frobenius, rect, resolve, row_major, row_sum, shifted, square, sweep, symmetrized,
@@ -535,7 +535,7 @@ fn gauged_schur(shares: &[Share; 2]) -> Result<Gauged, SiError> {
     for share in shares {
         for ((i, j), unit) in share.unit.indexed_iter() {
             let exponents = [share.left[i], share.right[j], -scales[i], -scales[j]];
-            let exponent = exact_sum_f64(&exponents);
+            let exponent = repro_sum(&exponents);
             let rounding = exponents.iter().map(|v| v.abs()).sum::<f64>() + 2.0;
             let own = share.error[[i, j]] + unit.abs() * linalg::EPS * rounding;
             value[[i, j]] += unit * exp_certified(exponent);
@@ -568,7 +568,7 @@ fn gauged_schur(shares: &[Share; 2]) -> Result<Gauged, SiError> {
     }
     let mut gauged = Gauged {
         negative,
-        log_abs: exact_sum_f64(&logs),
+        log_abs: repro_sum(&logs),
         scales,
         eigenvalues,
         margin,
@@ -766,8 +766,8 @@ fn match_sectors(
         None => 0.0,
     };
     Ok(Matched {
-        dirichlet_log: exact_sum_f64(&[d.block.log_abs, n_d, -g_d]),
-        neumann_log: exact_sum_f64(&[n.block.log_abs, gauged.log_abs, n_n, -g_n]),
+        dirichlet_log: repro_sum(&[d.block.log_abs, n_d, -g_d]),
+        neumann_log: repro_sum(&[n.block.log_abs, gauged.log_abs, n_n, -g_n]),
         log_factors: [d.block.log_abs, n.block.log_abs, gauged.log_abs],
         // Each sector's frame enters its determinant squared.
         roundoff: [
@@ -1021,7 +1021,7 @@ where
                     + matched.neumann_complement_negative
                     + matched.gauged_schur_negative,
             };
-            rows.push((exact_sum_f64(&terms), roundoff, inertia, matched));
+            rows.push((repro_sum(&terms), roundoff, inertia, matched));
         }
         let index = rows[GAUGE_NEIGHBOURS].2.index;
         let centre = rows[GAUGE_NEIGHBOURS].0;
@@ -1051,7 +1051,7 @@ where
         ];
         let rounding = 2.0 * linalg::EPS * terms.iter().map(|term| term.abs()).sum::<f64>();
         Ok(Level {
-            raw: exact_sum_f64(&terms),
+            raw: repro_sum(&terms),
             log_factors,
             drift,
             sampling: matched.response * unresolved,

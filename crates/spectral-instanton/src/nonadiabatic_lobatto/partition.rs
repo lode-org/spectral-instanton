@@ -3,7 +3,7 @@
 
 use ndarray::{concatenate, Array1, Array2, Axis};
 use rgsafemath_core::{
-    blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, gamma, ln1p_certified, ln_certified,
+    blue_norm2, repro_dot, repro_sum, exp_certified, gamma, ln1p_certified, ln_certified,
     log_sinh_positive, ndarray_ext::gemm_dot2_nd,
 };
 
@@ -72,7 +72,7 @@ impl RigidSplit {
             .collect();
         Ok(Self {
             modes: basis.rank,
-            log_det: exact_sum_f64(&logs),
+            log_det: repro_sum(&logs),
             rigid: from_row_major(d, basis.rank, basis.u)?,
             internal: from_row_major(d, d - basis.rank, basis.q)?,
         })
@@ -205,7 +205,7 @@ fn harmonic_partition(
         frequencies.push(frequency);
     }
     Ok(HarmonicPartition {
-        log: exact_sum_f64(&terms),
+        log: repro_sum(&terms),
         rounding,
         frequencies,
     })
@@ -246,7 +246,7 @@ pub(crate) fn reactant_partition(
     let split = RigidSplit::new(well.coordinates, masses, free)?;
     let vibrations = split.reduce(&mass_weighted(well.hessian, masses)?);
     let mut partition = harmonic_partition(&split, &vibrations, period, "reactant minimum")?;
-    partition.log = exact_sum_f64(&[
+    partition.log = repro_sum(&[
         ln_certified(well.spin_degeneracy),
         -well.energy * period / hbar,
         partition.log,
@@ -309,13 +309,10 @@ fn height_above_minimum(
 ) -> Result<(f64, f64), SiError> {
     let force: Vec<f64> = basis
         .axis_iter(Axis(1))
-        .map(|direction| exact_dot_f64(&direction.to_vec(), gradient))
+        .map(|direction| repro_dot(&direction.to_vec(), gradient))
         .collect();
     let shift = linalg::solve(&row_major(vibrations), force.len(), &force)?;
-    Ok((
-        0.5 * beta * exact_dot_f64(&force, &shift),
-        blue_norm2(&force),
-    ))
+    Ok((0.5 * beta * repro_dot(&force, &shift), blue_norm2(&force)))
 }
 
 /// Energy of a reactant geometry above the harmonic minimum, and the norm of the internal
@@ -485,7 +482,7 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
     log_fluctuation: f64,
 ) -> Result<f64, SiError> {
     let coupling = pair.resolve_coupling(hop)?;
-    Ok(exact_sum_f64(&[
+    Ok(repro_sum(&[
         0.5 * ln_certified(2.0 * PI * pair.hbar),
         2.0 * ln_certified(coupling.abs() / pair.hbar),
         -0.5 * ln_certified(-tau_curvature),
@@ -564,8 +561,8 @@ pub fn na_tst_and_wc_rate(
         .iter()
         .map(|value| value / delta_grad_mw)
         .collect();
-    let slope_r = exact_dot_f64(&normal, &weighted[0]);
-    let slope_p = exact_dot_f64(&normal, &weighted[1]);
+    let slope_r = repro_dot(&normal, &weighted[0]);
+    let slope_p = repro_dot(&normal, &weighted[1]);
     let lambda = -slope_p / (slope_r - slope_p);
 
     let split = RigidSplit::new(crossing.coordinates, masses, free_cartesian)?;
@@ -604,7 +601,7 @@ pub fn na_tst_and_wc_rate(
         )));
     }
 
-    let log_na_tst_rate = exact_sum_f64(&[
+    let log_na_tst_rate = repro_sum(&[
         0.5 * ln_certified(2.0 * PI / (beta * hbar * hbar)),
         2.0 * ln_certified(crossing.coupling.abs()),
         -ln_certified(hbar),

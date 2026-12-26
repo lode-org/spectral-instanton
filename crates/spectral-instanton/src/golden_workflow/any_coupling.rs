@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, repro_dot, exp_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
 use super::diabatic::{Crossing, Diabatic, StatesSummary};
@@ -453,7 +453,7 @@ fn ln_limit_over_golden<S: TwoStates>(
     let [a, b] = [0, 1].map(|which| states.state(which, hop).gradient);
     let gap: Vec<f64> = b.iter().zip(&a).map(|(b, a)| b - a).collect();
     let speeds = path.orbit.hop_velocities()?;
-    let speeds = speeds.map(|velocity| exact_dot_f64(&gap, &velocity).abs());
+    let speeds = speeds.map(|velocity| repro_dot(&gap, &velocity).abs());
     let speed = (speeds[0] * speeds[1]).sqrt();
     let tau = path.orbit.tau();
     if !(tau > 0.0 && tau < beta && speed > 0.0 && speed.is_finite()) {

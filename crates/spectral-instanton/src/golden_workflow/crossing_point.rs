@@ -14,7 +14,7 @@
 
 use std::time::Instant;
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{repro_dot, repro_sum, exp_certified, ln_certified};
 use serde::Serialize;
 
 use super::fixed_energy::{
@@ -126,8 +126,8 @@ impl Coordinate {
         };
         let difference: Vec<f64> = reactant.iter().zip(product).map(|(r, p)| r - p).collect();
         let over_mass = weighted(&difference);
-        let square = exact_dot_f64(&difference, &difference);
-        let square_over_mass = exact_dot_f64(&difference, &over_mass);
+        let square = repro_dot(&difference, &difference);
+        let square_over_mass = repro_dot(&difference, &over_mass);
         if square_over_mass == 0.0 {
             return Err(SiError::value(
                 "the gradients of the two states are the same, so there is no crossing",
@@ -135,7 +135,7 @@ impl Coordinate {
         }
         // The slopes along the normal, in the coordinate with the mass `mass`.
         let slopes = [reactant, product]
-            .map(|own| exact_dot_f64(own, &over_mass) / square_over_mass * square.sqrt());
+            .map(|own| repro_dot(own, &over_mass) / square_over_mass * square.sqrt());
         let mean = (slopes[0] * slopes[1]).abs().sqrt();
         Ok((square / square_over_mass, mean, square.sqrt()))
     }
@@ -380,7 +380,7 @@ impl StatisticalCrossing {
         };
         let (reactant, crossing) = (body(0)?, body(1)?);
         let level = data.height_kcal_mol * KCAL_MOL
-            + 0.5 * (exact_sum_f64(&crossing.omega) - exact_sum_f64(&reactant.omega));
+            + 0.5 * (repro_sum(&crossing.omega) - repro_sum(&reactant.omega));
         Ok(Self {
             reactant,
             crossing,
@@ -464,7 +464,7 @@ impl StatisticalCrossing {
                     terms.push(count * probability);
                 }
             }
-            Ok(exact_sum_f64(&terms))
+            Ok(repro_sum(&terms))
         };
         // The levels of the vibrations and of one angular momentum lie apart. Their density is
         // that of steepest descent, which is smooth.
@@ -645,7 +645,7 @@ impl StatisticalCrossing {
                     terms.push(size * self.probability(passage, start + above, coupling)?);
                 }
             }
-            Ok(exact_sum_f64(&terms))
+            Ok(repro_sum(&terms))
         };
         let mut parts = 4;
         let mut value = integral(parts)?;

@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rgsafemath_core::{blue_norm2, exact_sum_f64};
+use rgsafemath_core::{blue_norm2, repro_sum};
 use serde::Deserialize;
 
 use crate::dft::AMU_TO_AU;
@@ -168,7 +168,7 @@ impl Polynomial {
 
     fn sum(&self, x: &[f64], by: &[usize]) -> f64 {
         let parts = self.terms.iter().map(|term| term.derivative(x, by));
-        exact_sum_f64(&parts.collect::<Vec<_>>())
+        repro_sum(&parts.collect::<Vec<_>>())
     }
 
     pub fn energy(&self, x: &[f64]) -> f64 {
@@ -204,7 +204,7 @@ impl Polynomial {
         let highest = self.terms.iter().map(degree).max().unwrap_or(0);
         for power in (1..=highest).rev() {
             let own = self.terms.iter().filter(|term| degree(term) == power);
-            let coefficient = exact_sum_f64(&own.map(|term| term.coefficient).collect::<Vec<_>>());
+            let coefficient = repro_sum(&own.map(|term| term.coefficient).collect::<Vec<_>>());
             if coefficient != 0.0 {
                 return (power, coefficient);
             }
@@ -410,7 +410,7 @@ fn refined_crossing(
         let [reactant, product] = gradients(near);
         let over = |a: &[f64], b: &[f64]| {
             let parts = a.iter().zip(b).zip(masses).map(|((a, b), m)| a * b / m);
-            exact_sum_f64(&parts.collect::<Vec<_>>())
+            repro_sum(&parts.collect::<Vec<_>>())
         };
         let difference: Vec<f64> = reactant.iter().zip(&product).map(|(r, p)| r - p).collect();
         over(&reactant, &difference) / over(&difference, &difference)

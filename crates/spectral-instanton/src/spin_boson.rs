@@ -16,7 +16,7 @@
 use std::f64::consts::PI;
 
 use rgsafemath_core::{
-    blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, expm1_certified, gamma, ln_certified,
+    blue_norm2, repro_dot, repro_sum, exp_certified, expm1_certified, gamma, ln_certified,
     sincospi_certified,
 };
 
@@ -103,7 +103,7 @@ impl HarmonicWell {
             hessian[k * (d + 1)] = *stiffness;
         }
         Local {
-            energy: self.minimum + 0.5 * exact_dot_f64(&gradient, &shifts),
+            energy: self.minimum + 0.5 * repro_dot(&gradient, &shifts),
             gradient,
             hessian,
         }
@@ -186,7 +186,7 @@ impl Correlation<'_> {
             })
             .map(|(place, weight)| 0.5 * width * weight * modulus(start + width * place))
             .collect();
-        exact_sum_f64(&parts)
+        repro_sum(&parts)
     }
 
     /// Curvature `f''(s)`.
@@ -209,7 +209,7 @@ impl Correlation<'_> {
             }
             panels.push(panel);
             if largest < DECAYED {
-                return Some(exact_sum_f64(&panels));
+                return Some(repro_sum(&panels));
             }
             start += width;
         }
@@ -224,7 +224,7 @@ pub(crate) fn log_vibrational_partition(omega: &[f64], beta: f64) -> f64 {
         .iter()
         .map(|omega| -ln_certified(-expm1_certified(-beta * omega)))
         .collect();
-    exact_sum_f64(&terms)
+    repro_sum(&terms)
 }
 
 /// Squares of the frequencies in units of that of the oscillator, and their shares of the
@@ -265,7 +265,7 @@ fn oscillator_rule(modes: usize, damping: f64) -> Result<(Vec<f64>, Vec<f64>), S
         scale(&mut next);
         for _ in 0..3 {
             for vector in &basis {
-                let part = exact_dot_f64(&next, vector);
+                let part = repro_dot(&next, vector);
                 next.iter_mut()
                     .zip(vector)
                     .for_each(|(value, other)| *value -= part * other);
@@ -278,7 +278,7 @@ fn oscillator_rule(modes: usize, damping: f64) -> Result<(Vec<f64>, Vec<f64>), S
     for (i, row) in basis.iter().enumerate() {
         let image: Vec<f64> = row.iter().zip(&square).map(|(v, w)| v * w).collect();
         for (j, column) in basis.iter().enumerate().take(i + 1) {
-            let entry = exact_dot_f64(&image, column);
+            let entry = repro_dot(&image, column);
             matrix[i * modes + j] = entry;
             matrix[j * modes + i] = entry;
         }
@@ -416,7 +416,7 @@ impl SpinBoson {
     }
 
     pub fn zero_point_energy(&self) -> f64 {
-        0.5 * exact_sum_f64(&self.omega)
+        0.5 * repro_sum(&self.omega)
     }
 
     /// Logarithm of the partition function of the reactant, with energies from its lowest
@@ -603,7 +603,7 @@ impl SpinBoson {
             let both = expm1_certified(-omega * s) * expm1_certified(-omega * (beta - s));
             terms.push(factor * both / expm1_certified(-beta * omega));
         }
-        let exponent = exact_sum_f64(&terms);
+        let exponent = repro_sum(&terms);
         // The sum is exact and every term has at most eight rounded operations.
         let rounding = gamma(8) * terms.iter().map(|term| term.abs()).sum::<f64>();
 

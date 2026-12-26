@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, repro_dot, repro_sum, exp_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
 use super::fixed_energy::{
@@ -185,12 +185,12 @@ impl Pes for Quadratic {
             let force: Vec<f64> = self
                 .hessian
                 .chunks_exact(n_dof)
-                .map(|row| exact_dot_f64(row, x))
+                .map(|row| repro_dot(row, x))
                 .collect();
-            energy.push(exact_sum_f64(&[
+            energy.push(repro_sum(&[
                 self.energy,
-                exact_dot_f64(&self.gradient, x),
-                0.5 * exact_dot_f64(&force, x),
+                repro_dot(&self.gradient, x),
+                0.5 * repro_dot(&force, x),
             ]));
             gradient.extend(force.iter().zip(&self.gradient).map(|(a, b)| a + b));
         }
@@ -212,10 +212,10 @@ impl Quadratic {
         }
         let shift = linalg::solve(&self.hessian, n, &self.gradient).ok()?;
         let frequencies: Vec<f64> = curvatures.iter().map(|value| value.sqrt()).collect();
-        let level = exact_sum_f64(&[
+        let level = repro_sum(&[
             self.energy,
-            -0.5 * exact_dot_f64(&self.gradient, &shift),
-            0.5 * exact_sum_f64(&frequencies),
+            -0.5 * repro_dot(&self.gradient, &shift),
+            0.5 * repro_sum(&frequencies),
         ]);
         Some((shift.iter().map(|value| -value).collect(), level))
     }
@@ -743,7 +743,7 @@ impl Molecule {
             }
         };
         let total = self.total(&solved);
-        let classical = classical.map(|rates| exact_sum_f64(&rates) * exp_certified(-per_second));
+        let classical = classical.map(|rates| repro_sum(&rates) * exp_certified(-per_second));
         let found = total.as_ref().ok();
         let single = self.single(&solved);
         let rate = found.map(|total| exp_certified(total.log));
@@ -791,7 +791,7 @@ impl Molecule {
         };
         let energy = energy_kcal_mol * KCAL_MOL;
         let mut cost = Cost::default();
-        let zero_point = 0.5 * exact_sum_f64(&self.frequencies);
+        let zero_point = 0.5 * repro_sum(&self.frequencies);
         let mut prepare = || -> Result<_, NoResult> {
             require_bound_energy(energy)?;
             let rotor = Rotor::of_atoms(&self.minimum, &coordinate_masses(&self.masses_amu))?;
@@ -939,11 +939,11 @@ impl Molecule {
             .iter()
             .map(|(log, _)| exp_certified(log - largest))
             .collect();
-        let sum = exact_sum_f64(&shares);
+        let sum = repro_sum(&shares);
         let errors: Option<Vec<f64>> = parts.iter().map(|(_, error)| *error).collect();
         Ok(Total {
             log: largest + ln_certified(sum),
-            error: errors.map(|errors| exact_dot_f64(&shares, &errors) / sum),
+            error: errors.map(|errors| repro_dot(&shares, &errors) / sum),
         })
     }
 
@@ -1091,7 +1091,7 @@ impl<'a> Channel<'a> {
             Ok(Quadratic {
                 energy: state.energy,
                 gradient: columns
-                    .map(|column| exact_dot_f64(&column.to_vec(), &slope))
+                    .map(|column| repro_dot(&column.to_vec(), &slope))
                     .collect(),
                 hessian: row_major(&split.reduce(&mass_weighted(&state.hessian, &masses)?)),
             })
@@ -1126,7 +1126,7 @@ impl<'a> Channel<'a> {
                 spin_degeneracy: 1.0,
             };
             let (partition, _) = reactant_partition(&shape, &self.masses, 1.0, 1.0, true).ok()?;
-            let zero_point = 0.5 * exact_sum_f64(&partition.frequencies);
+            let zero_point = 0.5 * repro_sum(&partition.frequencies);
             Some((well.coordinates.clone(), well.energy + zero_point))
         };
         let product = engines.product_well(&self.molecule.crossing, linear, cost);
@@ -1137,7 +1137,7 @@ impl<'a> Channel<'a> {
     fn displacement(&self, internal: &[f64]) -> Vec<f64> {
         let rows = self.split.internal.rows().into_iter();
         rows.zip(&self.masses)
-            .map(|(row, mass)| exact_dot_f64(&row.to_vec(), internal) / mass.sqrt())
+            .map(|(row, mass)| repro_dot(&row.to_vec(), internal) / mass.sqrt())
             .collect()
     }
 
@@ -1154,7 +1154,7 @@ impl<'a> Channel<'a> {
         let difference: Vec<f64> = pairs.map(|(r, p)| r - p).collect();
         let size = blue_norm2(&difference);
         let normal: Vec<f64> = difference.iter().map(|value| value / size).collect();
-        let slopes = gradients.map(|gradient| exact_dot_f64(&normal, gradient));
+        let slopes = gradients.map(|gradient| repro_dot(&normal, gradient));
         (normal, slopes)
     }
 
@@ -1172,9 +1172,9 @@ impl<'a> Channel<'a> {
             .collect();
         let along: Vec<f64> = seam
             .chunks_exact(n)
-            .map(|row| exact_dot_f64(row, &normal))
+            .map(|row| repro_dot(row, &normal))
             .collect();
-        let both = exact_dot_f64(&along, &normal);
+        let both = repro_dot(&along, &normal);
         for (i, row) in seam.chunks_exact_mut(n).enumerate() {
             for (j, value) in row.iter_mut().enumerate() {
                 *value +=
@@ -1427,6 +1427,7 @@ impl ThermalPaths for Channel<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgsafemath_core::exact_sum_f64;
     use crate::workflow::EngineEval;
 
     const LIGHT: f64 = 1.007_825_03;

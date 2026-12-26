@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
-use rgsafemath_core::{exact_sum_f64, exp_certified, gamma, ln_certified};
+use rgsafemath_core::{repro_sum, exp_certified, gamma, ln_certified};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
@@ -644,7 +644,7 @@ impl Reaction {
             terms.push(1.5 * ln_certified(2.0 * PI * beta / reduced));
             terms.push(3.0 * ln_certified(BOHR_TO_ANGSTROM * 1.0e-8));
         }
-        let ln_tst = exact_sum_f64(&terms);
+        let ln_tst = repro_sum(&terms);
         let magnitude: f64 = terms.iter().map(|term| term.abs()).sum();
         // The terms take far fewer than 64 rounded operations each.
         let rounding = gamma(64) * magnitude + gamma(4) * beta * self.energy_scale;
@@ -654,7 +654,7 @@ impl Reaction {
         for body in &self.reactants {
             vibrations += body.vibration_bar(beta)?;
         }
-        let reactants = exact_sum_f64(&[
+        let reactants = repro_sum(&[
             rounding,
             vibrations,
             2.0 * beta * self.interaction,

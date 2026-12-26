@@ -12,7 +12,7 @@ use crate::linalg;
 use crate::log_domain::softplus;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use rgsafemath_core::{
-    exact_sum_f64, exp_certified, expm1_certified, ln1p_certified, ln_certified, log1mexp,
+    repro_sum, exp_certified, expm1_certified, ln1p_certified, ln_certified, log1mexp,
     log_sinh_positive, sincospi_certified,
 };
 use std::f64::consts::{PI, SQRT_2};
@@ -2204,7 +2204,7 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
         let disc = 4.0 * b0 * b0 - pi * pi;
         let shift = if disc >= 0.0 {
             let d_eff = disc.sqrt();
-            exact_sum_f64(&[
+            repro_sum(&[
                 -(pi * pi) / (d_eff + 2.0 * b0),
                 2.0 * ln1p_certified(exp_certified(-d_eff)),
                 -2.0 * log1mexp(2.0 * alpha_e),
@@ -2213,7 +2213,7 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
             // cosh becomes the cosine of ½√(π² − 4 b_0²). The sine of the
             // complement keeps its digits as b_0 → 0, where the cosine cancels.
             let cosine = (2.0 * b0 * b0 / (pi + (-disc).sqrt())).sin();
-            exact_sum_f64(&[
+            repro_sum(&[
                 2.0 * ln_certified(cosine),
                 -2.0 * log_sinh_positive(alpha_e),
                 -bounce_action_corrected / input.hbar,

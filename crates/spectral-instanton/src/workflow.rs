@@ -5921,26 +5921,25 @@ mod tests {
     }
 
     /// The proton model with noise in its products, which repeats at the same
-    /// geometry and direction. The independent products carry other noise.
+    /// geometry and direction. The independent products carry other noise. It
+    /// changes fast from one grid point to the next, but rounding does not
+    /// change it, so that every machine has the same noise.
     struct NoisyWell {
         well: crate::CoupledWell,
         noise: f64,
     }
 
     impl NoisyWell {
-        fn noisy(&mut self, x: &[f64], v: &[f64], seed: u64) -> Result<Vec<f64>, SiError> {
+        fn noisy(&mut self, x: &[f64], v: &[f64], phase: f64) -> Result<Vec<f64>, SiError> {
             let length = v.iter().map(|value| value * value).sum::<f64>().sqrt();
-            let mut state = seed;
-            for value in x.iter().chain(v) {
-                state = (state ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                state ^= state >> 29;
-            }
+            let at: f64 = (x.iter().copied())
+                .chain(v.iter().map(|value| value / length))
+                .zip(1_u32..)
+                .map(|(value, i)| value * f64::from(i + 1).sqrt())
+                .sum();
             let mut product = self.well.product(x, v)?;
-            for value in &mut product {
-                state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                state ^= state >> 32;
-                let unit = (state >> 11) as f64 / (1_u64 << 52) as f64 - 1.0;
-                *value += self.noise * unit * length;
+            for (value, i) in product.iter_mut().zip(1_u32..) {
+                *value += self.noise * length * (1.0e4 * at + phase * f64::from(i)).sin();
             }
             Ok(product)
         }
@@ -5952,7 +5951,7 @@ mod tests {
         }
 
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-            self.noisy(x, v, 0x51)
+            self.noisy(x, v, 1.0)
         }
 
         fn independent_product(
@@ -5960,7 +5959,7 @@ mod tests {
             x: &[f64],
             v: &[f64],
         ) -> Result<Option<Vec<f64>>, SiError> {
-            self.noisy(x, v, 0xa7).map(Some)
+            self.noisy(x, v, 2.0).map(Some)
         }
 
         fn has_directional_second_derivative(&self) -> bool {
@@ -5972,8 +5971,8 @@ mod tests {
     /// the row does not count as inside the target.
     #[test]
     fn noise_that_puts_the_bar_above_the_target_is_named_in_the_row() {
-        /// Hartree/bohr^2. Its bars are 3.6e-3 and 6.6e-3 with these targets.
-        const NOISE: f64 = 1.5e-6;
+        /// Hartree/bohr^2. Its bars are 3.9e-3 and 4.4e-3 with these targets.
+        const NOISE: f64 = 1.0e-6;
         let masses = crate::coupled_masses();
         let x_ts = [0.0, 0.0];
         let e_ts = crate::CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];

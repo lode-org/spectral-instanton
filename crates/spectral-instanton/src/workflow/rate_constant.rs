@@ -999,6 +999,10 @@ impl<'a, P: Pes> Part<'a, P> {
 }
 
 impl<P: Pes> Pes for Part<'_, P> {
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.pes.check_orbit(&|angle| self.embed(&at(angle)))
+    }
+
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         let full: Vec<f64> = xs.chunks(n_dof).flat_map(|x| self.embed(x)).collect();
         self.calls.forces += n_geom as u64;

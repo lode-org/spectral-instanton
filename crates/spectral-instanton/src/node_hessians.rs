@@ -417,6 +417,10 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
     }
 
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.surface.check_orbit(at)
+    }
+
     fn try_evaluate(
         &mut self,
         xs: &[f64],

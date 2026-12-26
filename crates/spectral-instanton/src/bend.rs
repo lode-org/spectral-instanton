@@ -218,6 +218,10 @@ impl<P: Pes> Pes for Counted<'_, P> {
         self.pes.evaluate(xs, n_geom, n_dof, deriv)
     }
 
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.pes.check_orbit(at)
+    }
+
     fn try_evaluate(
         &mut self,
         xs: &[f64],

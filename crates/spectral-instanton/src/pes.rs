@@ -196,6 +196,16 @@ pub trait Pes {
         false
     }
 
+    /// Refuse an orbit on which the energy or the gradient jumps.
+    ///
+    /// `at(φ)` is the geometry at the mapped angle `φ` of the orbit, which goes
+    /// from one turning point to the other in `[0, π]`. Only a surface whose
+    /// products can miss a jump overrides this.
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        let _ = at;
+        Ok(())
+    }
+
     /// The whole Hessian at `x`, row-major, from a surface that makes one for
     /// less than its products along every coordinate. `None` from any other.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -524,6 +534,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
     }
 
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.surface.check_orbit(at)
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.surface.product(x, v)
     }
@@ -668,6 +682,10 @@ impl<P: Pes> Pes for CallTally<'_, P> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.count(n_geom, deriv);
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.surface.check_orbit(at)
     }
 
     fn try_evaluate(

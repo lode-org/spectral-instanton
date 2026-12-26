@@ -49,9 +49,8 @@ pub(super) struct Correlation {
 struct LogTrace {
     analytic: c64,
     log_determinant: c64,
-    /// Sum of the sizes of the phases of the factors of the determinant. On the real axis it
-    /// is pi for each negative one.
-    turned: f64,
+    /// On the real axis, whether the trace converges, see [`Correlation::log_start`].
+    converges: bool,
 }
 
 impl LogTrace {
@@ -114,7 +113,7 @@ impl Correlation {
         let times = [c64::new(self.beta - s, -t), c64::new(s, t)];
         let mut analytic = c64::new(0.0, 0.0);
         let mut log_determinant = c64::new(0.0, 0.0);
-        let mut turned = 0.0;
+        let mut converges = true;
         // The propagators are Gaussians in the sum and in the difference of the end points.
         let mut sums = vec![c64::new(0.0, 0.0); n * n];
         let mut differences = sums.clone();
@@ -124,6 +123,7 @@ impl Correlation {
             let mut coth = Vec::with_capacity(n);
             analytic -= time * vibrations.energy;
             for (frequency, centre) in vibrations.frequencies.iter().zip(&vibrations.centre) {
+                converges &= frequency.im * time.re.abs() < PI;
                 // Every function here is even in the frequency.
                 let flip = (*frequency * time).re < 0.0;
                 let w = if flip { -*frequency } else { *frequency };
@@ -140,7 +140,6 @@ impl Correlation {
                     log_determinant += sinh;
                 } else {
                     log_determinant += sinh + y;
-                    turned += (sinh + y).im.abs();
                 }
             }
             let pull = tanh.iter().zip(&vibrations.centre);
@@ -165,23 +164,34 @@ impl Correlation {
                 }
             }
         }
-        let (sums, squared, turned_sums) = eliminate(&mut sums, &mut force);
-        let (differences, _, turned_differences) = eliminate(&mut differences, &mut []);
+        let (sums, squared, negative_sums) = eliminate(&mut sums, &mut force);
+        let (differences, _, negative_differences) = eliminate(&mut differences, &mut []);
+        let inverted = times.iter().any(|time| time.re < 0.0);
+        converges &= negative_sums == 0 && negative_differences == if inverted { n } else { 0 };
         LogTrace {
             analytic: analytic + squared * 0.5,
             log_determinant: log_determinant + sums + differences,
-            turned: turned + turned_sums + turned_differences,
+            converges,
         }
     }
 
-    /// `ln C(s)` on the real axis, or `None` when a singularity lies between `s` and the start of
-    /// the axis. The fluctuations around the path between the surfaces then have a negative
-    /// eigenvalue, and so has one factor of the determinant. Two of them leave the determinant
-    /// positive.
+    /// `ln C(s)` on the real axis, or `None` where the trace diverges.
+    ///
+    /// `C(s)` is the Laplace transform of a positive measure, the density of the pairs of an
+    /// energy on each surface. The trace therefore converges on one interval of `s`, which ends at
+    /// singularities, and in it the integral over the real time does not depend on `s`. In phase
+    /// space the trace is the integral of a Gaussian, and it converges where
+    /// - the sums are positive definite,
+    /// - the differences are positive definite, or negative definite when the time on one surface
+    ///   is negative, as in the inverted regime, and
+    /// - every unstable vibration makes less than half a turn. At half a turn a loop on one surface
+    ///   gains no action, or with a negative time the differences have a positive eigenvalue.
+    ///
+    /// Later the signs can be the right ones again, behind an even number of singularities.
     pub fn log_start(&self, s: f64) -> Option<f64> {
         let start = self.log(s, 0.0);
         let log = start.log_modulus();
-        (log.is_finite() && start.turned < 1e-6).then_some(log)
+        (log.is_finite() && start.converges).then_some(log)
     }
 
     /// The function along the line of the product time `s`, or `None` as for
@@ -284,18 +294,18 @@ impl Correlation {
 }
 
 /// Logarithm of the determinant of a complex symmetric matrix, whose lower part `a` has, and
-/// `b A^-1 b`, and the sum of the sizes of the phases of the pivots. The real part is positive definite where all vibrations are stable. The pivots
-/// then have positive real parts in any order, so their logarithms have no jumps.
-fn eliminate(a: &mut [c64], b: &mut [c64]) -> (c64, c64, f64) {
+/// `b A^-1 b`, and the number of pivots with a negative real part. The real part is positive
+/// definite where all vibrations are stable. The pivots then have positive real parts in any
+/// order, so their logarithms have no jumps.
+fn eliminate(a: &mut [c64], b: &mut [c64]) -> (c64, c64, usize) {
     let zero = c64::new(0.0, 0.0);
     let n = a.len().isqrt();
-    let (mut log, mut squared, mut turned) = (zero, zero, 0.0);
+    let (mut log, mut squared, mut negative) = (zero, zero, 0);
     let mut column = vec![zero; n];
     for k in 0..n {
         let pivot = a[k * n + k];
-        let factor = pivot.ln();
-        log += factor;
-        turned += factor.im.abs();
+        log += pivot.ln();
+        negative += usize::from(pivot.re < 0.0);
         for i in k + 1..n {
             column[i] = a[i * n + k] / pivot;
         }
@@ -312,7 +322,7 @@ fn eliminate(a: &mut [c64], b: &mut [c64]) -> (c64, c64, f64) {
             }
         }
     }
-    (log, squared, turned)
+    (log, squared, negative)
 }
 
 #[cfg(test)]
@@ -407,7 +417,78 @@ mod tests {
         assert!(start(0.2).is_none());
         assert!(start(1.2).is_none());
         assert!(start(1.9).is_none());
-        let turns = correlation.log(1.9 * PI / 3.0, 0.0).turned / PI;
-        assert!((turns - 2.0).abs() < 1e-9, "{turns}");
+    }
+
+    /// In the inverted regime the time on the product is negative. The values are from the
+    /// independent program too. The bound product has a singularity from `s = -1.45` on.
+    #[test]
+    fn a_negative_time_on_the_product_is_not_behind_a_singularity() {
+        let reactant = [1.0, 0.2, 0.2, 0.5];
+        for (scale, product, s, log, integral) in [
+            (8.0, [1.3, -0.1, -0.1, 0.8], -1.0, 36.791_713, 34.521_021),
+            (4.0, [-0.3, 0.1, 0.1, 0.7], -1.0, -3.619_141, -3.979_742),
+        ] {
+            let slopes = [[scale, 0.4 * scale], [1.6 * scale, 0.7 * scale]];
+            let surfaces = [
+                (1.5 * scale, &slopes[0][..], &reactant[..]),
+                (1.5 * scale, &slopes[1][..], &product[..]),
+            ];
+            let correlation = Correlation::new(surfaces, 3.0).unwrap();
+            let start = correlation.log_start(s).unwrap();
+            assert!((start - log).abs() < 1e-5, "{start}");
+            let found = correlation.behaviour(s).unwrap().log_integral.unwrap();
+            assert!((found - integral).abs() < 2e-3, "{found}");
+            assert_eq!(correlation.log_start(-1.5).is_none(), product[0] > 0.0);
+        }
+        // Behind `s = -1.31` one zero of each kind has passed, with opposite signs.
+        let surfaces = [
+            (0.0, &[1.0, 0.4][..], &[2.7, -0.9, -0.9, 0.6][..]),
+            (0.0, &[1.6, 0.7][..], &[1.5, 0.5, 0.5, 0.8][..]),
+        ];
+        let correlation = Correlation::new(surfaces, 3.0).unwrap();
+        let starts = [-0.5, -1.0, -2.0].map(|s| correlation.log_start(s).is_some());
+        assert_eq!(starts, [true, false, false]);
+    }
+
+    /// With the frequency 1 on the reactant and 3 on the product the sums vanish where
+    /// `tanh((4 + x) / 2) = 3 tanh(3 x / 2)` at `x = -s`, and with 3 and 1 the differences where
+    /// `3 coth(3 (4 + x) / 2) = coth(x / 2)`. Until there an inverted line has no singularity.
+    /// The same holds with the surfaces exchanged and the time counted from the other end.
+    #[test]
+    fn an_inverted_line_is_free_up_to_the_first_singularity() {
+        for (squares, free, behind) in [([1.0, 9.0], 0.22, 0.24), ([9.0, 1.0], 0.69, 0.70)] {
+            let [reactant, product] = squares.map(|k| [k]);
+            let (slope, other) = ([1.0], [2.0]);
+            let surfaces = [
+                (0.5, &slope[..], &reactant[..]),
+                (0.5, &other[..], &product[..]),
+            ];
+            let forward = Correlation::new(surfaces, 4.0).unwrap();
+            let [first, second] = surfaces;
+            let backward = Correlation::new([second, first], 4.0).unwrap();
+            for x in [1e-3, 0.1, free] {
+                let [a, b] = [forward.log_start(-x), backward.log_start(4.0 + x)];
+                assert!((a.unwrap() - b.unwrap()).abs() < 1e-9, "{squares:?} {x}");
+            }
+            assert!(forward.log_start(-behind).is_none());
+            assert!(backward.log_start(4.0 + behind).is_none());
+        }
+    }
+
+    /// Behind two singularities all signs are the right ones again, after a whole turn of the
+    /// unstable vibration on either side.
+    #[test]
+    fn a_line_behind_a_whole_turn_is_behind_two_singularities() {
+        let (slope, other) = ([1.0], [2.0]);
+        let surfaces = [
+            (0.5, &slope[..], &[1.0][..]),
+            (0.5, &other[..], &[-1.0][..]),
+        ];
+        let correlation = Correlation::new(surfaces, 10.0).unwrap();
+        for sign in [1.0, -1.0] {
+            let starts = [1.5, 1.65, 3.2, 4.8, 6.4, 7.6].map(|s| correlation.log_start(sign * s));
+            let found = starts.map(|start| start.is_some());
+            assert_eq!(found, [true, false, false, false, false, false], "{sign}");
+        }
     }
 }

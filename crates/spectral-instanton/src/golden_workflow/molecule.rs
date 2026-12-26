@@ -18,7 +18,10 @@ use super::fixed_energy::{
     descends, flux, log_rate, require_bound_energy, require_level, vibrational_density, Cost,
     Density, EnergyRecord, NoResult,
 };
-use super::{instanton, joined, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
+use super::{
+    instanton, is_normal, joined, start_share, GoldenRecord, ThermalPaths, INVERSE_CM,
+    INVERTED_SHARE, KCAL_MOL, START_SHARE,
+};
 use crate::climb::relax_minimum;
 use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
@@ -48,8 +51,6 @@ const GRADIENT_ERROR: f64 = 3e-6;
 const ENGINE_TOLERANCE: f64 = 2e-4;
 /// Largest displacement of an atom between the hop and a turning point at the start, in bohr.
 const START_REACH: f64 = 0.5;
-/// Smallest part of the thermal time on either surface at the start.
-const START_SHARE: f64 = 0.1;
 /// Distance of an atom from its mirror image where a path and the image are two, in bohr.
 const TWO_PATHS: f64 = 0.2;
 /// The same distance from which the image can already be a path of its own.
@@ -1027,17 +1028,6 @@ struct Channel<'a> {
     last: RefCell<Option<(f64, Start)>>,
 }
 
-/// Options of a path on quadratic surfaces.
-fn quadratic_options() -> LobattoGoldenOptions {
-    LobattoGoldenOptions {
-        reactant_check: ReactantCheck::NoReactant,
-        // The states can curve down together along the normal of the seam. A path is a
-        // minimum there only together with its times.
-        hop_held: true,
-        ..LobattoGoldenOptions::default()
-    }
-}
-
 /// Points of a path, in the coordinates of its surfaces.
 #[derive(Clone)]
 struct Start {
@@ -1064,11 +1054,16 @@ impl Start {
             x.iter().zip(change).map(|(x, change)| x + change).collect()
         };
         let share = self.share + (new.share - old.share);
-        Self {
-            share: share.clamp(
+        let [least, most] = if is_normal(self.share) {
+            [
                 START_SHARE.min(self.share),
                 (1.0 - START_SHARE).max(self.share),
-            ),
+            ]
+        } else {
+            [1.0 - INVERTED_SHARE, INVERTED_SHARE]
+        };
+        Self {
+            share: share.clamp(least, most),
             hop: shift(&self.hop, &old.hop, &new.hop),
             turning: [0, 1].map(|k| shift(&self.turning[k], &old.turning[k], &new.turning[k])),
         }
@@ -1195,20 +1190,21 @@ impl<'a> Channel<'a> {
         Ok(CrossedLines::new(1.0, slopes)?.leading_beta(surface_energy - top))
     }
 
-    /// Share of the thermal time on the reactant for these lines.
-    fn reactant_share(&self) -> f64 {
-        let (_, [reactant, product]) = self.normal();
-        let share = product / (product - reactant);
-        if share.is_finite() {
-            share.clamp(START_SHARE, 1.0 - START_SHARE)
-        } else {
-            0.5
+    /// Options of a path on the quadratic surfaces.
+    fn quadratic_options(&self) -> LobattoGoldenOptions {
+        LobattoGoldenOptions {
+            reactant_check: ReactantCheck::NoReactant,
+            // The states can curve down together along the normal of the seam. A path is a
+            // minimum there only together with its times. In the inverted regime only a path
+            // next to a barrier has a value in this form.
+            hop_held: is_normal(start_share(self.normal().1)),
+            ..LobattoGoldenOptions::default()
         }
     }
 
     /// A hop at the crossing point and the turning points of the free fall from there.
     fn crossing_start(&self, beta: f64) -> Start {
-        let share = self.reactant_share();
+        let share = start_share(self.normal().1);
         let turning = |state: &Quadratic, time: f64| -> Vec<f64> {
             let fall = -0.5 * (0.5 * time).powi(2);
             let step: Vec<f64> = state.gradient.iter().map(|g| fall * g).collect();
@@ -1235,7 +1231,7 @@ impl<'a> Channel<'a> {
     /// gradients.
     fn quadratic_path(&self, beta: f64, coupling: f64) -> Option<Start> {
         let start = self.crossing_start(beta);
-        let found = self.solve_quadratic(start, beta, coupling, &quadratic_options());
+        let found = self.solve_quadratic(start, beta, coupling, &self.quadratic_options());
         Some(self.placed(Start::of_path(&found.ok()?, beta)))
     }
 
@@ -1297,7 +1293,18 @@ impl<'a> Channel<'a> {
                 });
                 let masses = self.masses.clone();
                 let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
-                lobatto_golden_rule_rate(&mut pair, &start.seed(beta), options)
+                let near_seed = !is_normal(start.share);
+                let seed = start.seed(beta);
+                let near = LobattoGoldenOptions {
+                    near_seed,
+                    ..options.clone()
+                };
+                let found = lobatto_golden_rule_rate(&mut pair, &seed, &near);
+                if near_seed && found.is_err() {
+                    lobatto_golden_rule_rate(&mut pair, &seed, options)
+                } else {
+                    found
+                }
             }
             None => self.solve_quadratic(start, beta, coupling, options),
         }?;
@@ -1375,7 +1382,7 @@ impl<'a> Channel<'a> {
         };
         let quadratic = if self.molecule.engines.is_some() {
             let start = self.crossing_start(beta);
-            let found = self.solve_quadratic(start, beta, coupling, &quadratic_options());
+            let found = self.solve_quadratic(start, beta, coupling, &self.quadratic_options());
             found.ok().as_ref().and_then(compare)
         } else {
             compare(path)
@@ -1389,7 +1396,7 @@ impl<'a> Channel<'a> {
 
 impl ThermalPaths for Channel<'_> {
     fn options(&self, beta: f64) -> LobattoGoldenOptions {
-        let exact = quadratic_options();
+        let exact = self.quadratic_options();
         if self.molecule.engines.is_none() {
             return exact;
         }
@@ -1470,6 +1477,12 @@ mod tests {
     /// Energy and gradient of the springs that the shipped files of the pyramid expand to
     /// second order.
     fn springs(x: &[f64], product: bool) -> (f64, Vec<f64>) {
+        pulled_springs(x, product.then_some(-0.12))
+    }
+
+    /// `pull` is the slope of the product along the first bond at the crossing point.
+    fn pulled_springs(x: &[f64], pull: Option<f64>) -> (f64, Vec<f64>) {
+        let (product, pull) = (pull.is_some(), pull.unwrap_or(0.0));
         let stretch = if product { 0.36 } else { 0.0 };
         let mut energy = if product { 0.019_44 } else { 0.0 };
         let mut gradient = vec![0.0; x.len()];
@@ -1481,7 +1494,6 @@ mod tests {
             energy += 0.5 * constant * (length - rest).powi(2);
             if pair == 0 {
                 let step = length - rest - stretch;
-                let pull = if product { -0.12 } else { 0.0 };
                 energy += 0.5 * constant * (step * step - (length - rest).powi(2)) + pull * step;
                 slope = constant * step + pull;
             }
@@ -1512,6 +1524,34 @@ mod tests {
             [reactant, product].map(State::of_point),
         );
         Molecule::new(&masses, at_minimum, at_crossing, engines).unwrap()
+    }
+
+    /// A pyramid in the inverted regime: the product rises along the bond that breaks, and
+    /// more steeply than the reactant.
+    fn inverted_pyramid(engines: bool) -> Molecule {
+        let mut molecule = pyramid([LIGHT; 3], engines);
+        let surface = |x: &[f64]| pulled_springs(x, Some(0.3));
+        let mut point = shipped("product");
+        let slope = |i: usize, step: f64| {
+            let mut moved = point.coordinates_bohr.clone();
+            moved[i] += step;
+            surface(&moved).1
+        };
+        let hessian = (0..12).flat_map(|i| {
+            let ends = slope(i, 1e-4).into_iter().zip(slope(i, -1e-4));
+            ends.map(|(a, b)| (a - b) / 2e-4).collect::<Vec<_>>()
+        });
+        let hessian: Vec<f64> = hessian.collect();
+        point.gradient_hartree_bohr = surface(&point.coordinates_bohr).1;
+        point.hessian_hartree_bohr2 = (0..144)
+            .map(|cell| 0.5 * (hessian[cell] + hessian[12 * (cell % 12) + cell / 12]))
+            .collect();
+        molecule.crossed[1] = State::of_point(point);
+        if let Some(engines) = &mut molecule.engines {
+            let surface: EngineEval = Box::new(move |x: &[f64]| Ok(surface(x)));
+            engines.states[1] = RefCell::new(RgpotGate::new(surface));
+        }
+        molecule
     }
 
     #[test]
@@ -1549,6 +1589,32 @@ mod tests {
             });
             assert!((a.1 / b.1 - 1.0).abs() < 1e-12);
             let gap = (a.0 - b.0).abs();
+            assert!(gap < largest && gap < last, "{temperature}: {gap:e}");
+            last = gap;
+        }
+    }
+
+    /// Both slopes have one sign, and the path has a negative time on the product. The springs
+    /// have a second crossing, whose path is refused, and a search from the reactant minimum ends
+    /// there at 4000 K and above.
+    #[test]
+    fn an_inverted_molecule_has_a_rate() {
+        let mut last = f64::INFINITY;
+        for (temperature, largest) in [
+            (1_000.0, 0.6),
+            (2_000.0, 0.3),
+            (4_000.0, 0.15),
+            (12_000.0, 0.05),
+        ] {
+            let [a, b] = [false, true].map(|engines| {
+                let row = inverted_pyramid(engines).thermal_row(temperature, 1e-4);
+                assert_eq!(row.status, "ok", "{:?}", row.refusal);
+                assert!(row.product_time_fraction.unwrap() < 0.0);
+                let warning = row.warning.unwrap_or_default();
+                assert!(!warning.contains("singularity"), "{warning}");
+                row.ln_rate.unwrap()
+            });
+            let gap = (a - b).abs();
             assert!(gap < largest && gap < last, "{temperature}: {gap:e}");
             last = gap;
         }

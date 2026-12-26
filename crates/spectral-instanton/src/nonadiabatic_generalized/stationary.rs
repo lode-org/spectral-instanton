@@ -554,15 +554,19 @@ impl Problem<'_> {
                     return None;
                 }
                 let fixed = with_flux_of(&path);
-                let start = self.relax(branch, &fixed, sigma, path).ok()?;
-                let top = self.climb(branch, &fixed, start).ok();
+                let top = match self.relax(branch, &fixed, sigma, path) {
+                    Ok(start) => self.climb(branch, &fixed, start).ok(),
+                    Err(Refusal::Free) => None,
+                    Err(_) => return None,
+                };
                 ended.set(top.is_none());
                 top
             };
             let action = |next: &Stationary| next.ring.action;
             point = match self.descend(bounds, &point.ring, &step, attempt, action) {
                 Ok(next) => next,
-                // The path is left without a maximum also by the smallest displacement.
+                // The path is left without a maximum, or with a free direction, also by the
+                // smallest displacement.
                 Err(_) if ended.get() => return Ok(None),
                 Err(reason) => return Err(reason),
             };

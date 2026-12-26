@@ -183,12 +183,12 @@ It tries six positions from 0.5 to 1.75 times half the distance between the mini
 - The rate is the same within 1 % at 1.25, 1.5 and 2 times the distance, because the exact rate does not depend on $x_\alpha$. Two neighbouring positions do not suffice: the rate has a flat maximum near the crossing, where it is 10 % too high for a bias of 22.4 at $x_0 = 4$.
 - The paths with an unknown rate are at most 1 % of $c(0)$, or their $c(0)$ changes by a factor of 10 or more over the same distance. A part of the rate from them would show.
 
-Every branch needs a value at these positions, because one without a value would be in none of the sums. At low temperature a path inside the product well lies up to a thousand $\hbar$ below the start of the search, and each step gains about 13 of them. The searches need up to 220 Newton steps for $\beta$ up to 100. The limit is 500 steps, and the row is refused as =Unresolved= when a search does not end.
+Every branch needs a value at these positions, because one without a value would be in none of the sums. At low temperature a path inside the product well lies up to a thousand $\hbar$ below the start of the search, and each step gains about 13 of them. The searches need up to 220 Newton steps for $\beta$ up to 100. The limit is 500 steps, and the row is refused as =Unresolved= when a search on the finer of two meshes does not end.
 
 Two kinds of paths have no rate but a value. They count as paths with an unknown rate, and only their $c(0)$ matters above.
 
 - In the cold the moment of a hop hardly changes the action. The curvature in this direction falls exponentially with $\beta$ until rounding errors decide its sign. A path at rest with a negative curvature below $10^{-6}$ is such a path, where that of a free particle between fixed ends is $\pi^2$. The width of its fluctuations in this direction is taken as the distance between the wells, which only gives the size of its $c(0)$.
-- The action of a pair can lose its maximum in $\tau$ while the electronic flux moves to the place where this maximum is smallest. When the shortest move does this, the pair has no maximum.
+- The action of a pair can lose its maximum in $\tau$ while the electronic flux moves to the place where this maximum is smallest. When the shortest move does this, or leaves a hop free as above, the pair has no maximum.
 
 A constant rate alone does not show that it is right. For $x_0 = 1.8$, $\beta = 5$ and $\Delta = 1$ it is 0.55 times the exact one at three positions. =position_error= is the largest change over the three distances. When no position passes, the surface near the crossing stays, and its rate is refused as before when it is not reliable.
 

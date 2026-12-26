@@ -168,6 +168,27 @@ fn a_rate_has_a_value_for_every_branch() {
     }
 }
 
+/// The searches on the first mesh need more steps than those on the two finer ones here. The
+/// row was refused although the second mesh has a value for every branch.
+#[test]
+fn a_search_that_stops_on_the_first_mesh_only_is_no_reason_to_refuse() {
+    let model = BiasedDoubleHarmonic {
+        hbar: 1.0,
+        mass: 1.0,
+        omega: 1.0,
+        x0: 4.0,
+        bias: 22.4,
+    };
+    let opts = GeneralizedLobattoOptions {
+        max_newton_iters: 23,
+        ..GeneralizedLobattoOptions::default()
+    };
+    let found = lobatto_generalized_na_rate(&model, 16.0, 1e-3, &opts).unwrap();
+    assert!(found.refused.is_empty() && is_steady(&found));
+    let expected = solve(&model, 16.0, 1e-3).unwrap();
+    assert_close(found.rate_zr / expected.rate_zr, 1.0, 1e-3, "rate");
+}
+
 /// The exact rates are those of the same wells with an open product.
 ///
 /// In the first one the moment of a hop does not change the action of a path, and rounding

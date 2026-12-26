@@ -98,6 +98,9 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     {
         line(&mut out, ERRORS);
     }
+    if let Some(left_out) = report.bar_leaves_out {
+        line(&mut out, &format!("This error leaves out {left_out}."));
+    }
     first_order(&mut out, report);
 
     if let Some(saddle) = &report.saddle {

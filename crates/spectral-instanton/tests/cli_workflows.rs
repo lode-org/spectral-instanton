@@ -736,6 +736,8 @@ fn the_first_order_correction_gives_the_exact_rate_of_a_barrier_through_the_cros
     };
     let without = report(text);
     let with = report(&format!("{text}[anharmonic]\n"));
+    // Nothing is across a path on a line.
+    assert!(with["bar_leaves_out"].is_null() && without["bar_leaves_out"].is_null());
     let number = |value: &serde_json::Value| value.as_f64().expect("a number");
     // From exact scattering, see docs/derivations/uniform-crossover.md.
     for (i, exact) in [1.487, 1.817, 2.280, 2.956].into_iter().enumerate() {
@@ -1160,7 +1162,11 @@ fn a_molecule_with_fixed_atoms_has_a_rate_when_nothing_can_turn() {
         let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
         let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
         assert!((ln_kappa - REFERENCE).abs() < bar, "{ln_kappa}");
+        assert!(report["bar_leaves_out"].is_string(), "{report}");
     }
+    let table = run("rate", &config, "text");
+    let table = String::from_utf8(table.stdout).expect("text UTF-8");
+    assert!(table.contains("leaves out the anharmonicity of the modes across the path"));
     // The orbit file has all atoms, and the forces on those that do not move.
     rate([7, 7], "", false);
     for route in ["uniform", "chirped"] {

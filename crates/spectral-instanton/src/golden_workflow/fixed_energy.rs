@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::f64::consts::PI;
 use std::time::Instant;
 
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certified};
 use serde::Serialize;
 
 use super::{
@@ -29,6 +29,17 @@ const DESCENT: std::ops::Range<f64> = -0.2..0.05;
 /// What steepest descent leaves from which on a rate is approximate.
 const LARGEST_REMAINDER: f64 = 0.2;
 
+/// What steepest descent leaves of the density of states from which on an energy is too low for a
+/// path. A vibration has less than a fifth of a quantum on average there.
+const NO_DENSITY: f64 = 1.0;
+
+/// Widths of the thermal distribution above the lowest level of the reactant where a tenth of it
+/// is below that level.
+const NEAR: f64 = 1.3;
+
+/// Scatter of the levels from which on a row has a warning.
+const DOUBTFUL_SCATTER: f64 = 0.05;
+
 /// One energy. The numbers of the instanton are absent from a refused row, and those of the
 /// exact result stay.
 #[derive(Clone, Debug, Serialize)]
@@ -52,8 +63,11 @@ pub struct EnergyRecord {
     /// Estimated distance of `ln k(E)` from the exact golden-rule rate over smooth densities of
     /// states: the errors of the equations, the logarithm of `time_integral_factor`, and what
     /// steepest descent leaves of `N(E)` and of the density of states. `None` when one of them is
-    /// not known. The separate levels of a small molecule are not in it.
+    /// not known. The separate levels of a small molecule are not in it, see `level_scatter`.
     pub ln_error: Option<f64>,
+    /// Of a molecule, the [`level_scatter`] of the reactant for a window of `k_B T` at the
+    /// stationary temperature, over which `N(E)` changes by a factor of e.
+    pub level_scatter: Option<f64>,
     /// `N(E)` with the whole integral over the time of the hop, divided by the one of the
     /// instanton, which has the leading order. A molecule has it from its harmonic surfaces.
     pub time_integral_factor: Option<f64>,
@@ -194,6 +208,101 @@ pub(super) fn thermal_density(
     })
 }
 
+/// How far the separate levels of a body are from its smooth density of states at `energy`: the
+/// typical relative difference of their number, for a Gaussian average with this width in energy.
+///
+/// The average is the integral of `Z(beta + i t) exp(i E t)` over `t` with a Gaussian factor. The
+/// first decay of the partition function `Z` in `t` is the smooth density, and what comes back later
+/// are the levels. That part oscillates with the energy, and its amplitude over the root of two is the
+/// result. `beta` belongs to the energy, and `turning` is the [`Rotor::classical_power`] and the
+/// [`Rotor::decay`] there. The classical part of the rotation has no levels, and it would hide those
+/// of the vibrations, so it does not decide where the first decay ends. `None` close to the lowest
+/// level, where `Z` does not decay.
+pub(super) fn level_scatter(
+    omega: &[f64],
+    turning: (f64, &dyn Fn(f64) -> (f64, f64)),
+    beta: f64,
+    energy: f64,
+    width: f64,
+) -> Option<f64> {
+    /// The average leaves less than 1e-7 of the function after this time.
+    const LONGEST: f64 = 6.0;
+    /// Values within the shortest time of the function.
+    const VALUES: f64 = 12.0;
+    /// Rise over the smallest value that ends the first decay.
+    const RISE: f64 = 1.1;
+    let fastest = omega.iter().copied().fold(0.0, f64::max);
+    let step = (beta / (omega.len() as f64).sqrt()).min(2.0 * PI / fastest) / VALUES;
+    let count = (LONGEST / (width * step)).ceil() as usize;
+    let (power, levels_of_turning) = turning;
+    let partition = |time: f64| {
+        let (mut size, mut phase) = levels_of_turning(time);
+        for omega in omega {
+            let filled = exp_certified(-beta * omega);
+            let empty = -expm1_certified(-beta * omega);
+            let turn = omega * time;
+            size *= empty / empty.hypot(2.0 * filled.sqrt() * (0.5 * turn).sin());
+            phase -= (filled * turn.sin()).atan2(1.0 - filled * turn.cos());
+        }
+        (size, phase)
+    };
+    let times: Vec<f64> = (0..=count).map(|k| k as f64 * step).collect();
+    let values: Vec<(f64, f64)> = times.iter().map(|time| partition(*time)).collect();
+    let mut end = 0;
+    let risen = values.iter().enumerate().any(|(k, (value, _))| {
+        if *value < values[end].0 {
+            end = k;
+        }
+        *value > RISE * values[end].0
+    });
+    if !risen {
+        return (values[end].0 < 0.5).then_some(0.0);
+    }
+    let sum = |range: std::ops::Range<usize>, turn: fn(f64) -> f64| {
+        let terms = range.map(|k| {
+            let ((size, phase), time) = (values[k], times[k]);
+            let share = if k == 0 { 0.5 } else { 1.0 };
+            let window = exp_certified(-0.5 * (time * width).powi(2));
+            let classical = (beta / beta.hypot(time)).powf(power);
+            let angle = phase - power * (time / beta).atan();
+            let angle = angle + time * (energy + beta * width * width);
+            share * size * classical * window * turn(angle)
+        });
+        exact_sum_f64(&terms.collect::<Vec<_>>())
+    };
+    let smooth = sum(0..end, f64::cos);
+    let levels = sum(end..count + 1, f64::cos).hypot(sum(end..count + 1, f64::sin));
+    (smooth > 0.0).then(|| levels / (2.0_f64.sqrt() * smooth))
+}
+
+/// Warning of a rate at an energy where the separate levels of the reactant count. `width` is that
+/// of [`level_scatter`].
+pub(super) fn separate_levels(scatter: f64, width: f64) -> Option<String> {
+    (scatter > DOUBTFUL_SCATTER).then(|| {
+        format!(
+            "the reactant has separate levels at this energy: averaged over {:.2} kcal/mol, the width \
+             in which N(E) changes by a factor of e, their number differs by about {:.0} % from the \
+             smooth density of states, and the exact rate can differ by twice as much from this one. \
+             ln_error does not contain it",
+            width / KCAL_MOL,
+            100.0 * scatter
+        )
+    })
+}
+
+/// Warning of an energy that is close to the lowest level of the reactant. The smooth `N(E)` goes
+/// on below the level, and an average over the energies that the reactant has loses that part.
+/// `widths` is the distance to that level over the [`AtEnergy::spread`].
+pub(super) fn near_the_lowest_level(widths: f64) -> Option<String> {
+    (0.0..NEAR).contains(&widths).then(|| {
+        format!(
+            "the energy is only {widths:.1} thermal widths above the lowest level of the reactant: \
+             N(E) is smooth where the reactant has separate levels, and an average of such rows \
+             over the energy is lower than the rate at a temperature"
+        )
+    })
+}
+
 /// Refusal of an energy that a bound reactant does not have.
 pub(super) fn require_bound_energy(energy: f64) -> Result<(), NoResult> {
     if energy > 0.0 {
@@ -219,6 +328,38 @@ pub(super) fn require_level(state: &str, level: f64, energy: f64) -> Result<(), 
             level / KCAL_MOL
         ),
     ))
+}
+
+/// The smooth density of states at an energy `above` the lowest level of the reactant, or the
+/// refusal of an energy where it has no meaning. A thermal path has its energy as an average over
+/// many levels. Close to the lowest one the search for its temperature is long, and what it finds
+/// can be wrong by orders of magnitude.
+pub(super) fn reactant_states(
+    omega: &[f64],
+    rotor: &Rotor,
+    rotation: Rotation,
+    above: f64,
+) -> Result<AtEnergy, NoResult> {
+    let turning = rotor.log_partition(rotation)?;
+    let density = thermal_density(omega.len(), above, &|beta| {
+        log_vibrational_partition(omega, beta) + turning(beta)
+    });
+    let turns = rotation != Rotation::Whole || rotor.states_below(above) > 1.0;
+    match density {
+        Ok(density) if turns && density.remainder < NO_DENSITY => Ok(density),
+        _ => Err(too_low(above)),
+    }
+}
+
+pub(super) fn too_low(above: f64) -> NoResult {
+    NoResult::new(
+        "no-rate",
+        format!(
+            "the energy is too low for a path: it is {:.3} kcal/mol above the lowest level of the \
+             reactant, and a path needs an average over many levels",
+            above / KCAL_MOL
+        ),
+    )
 }
 
 /// Refusal of an energy at or below the lowest level that a state has with this rotation.
@@ -374,6 +515,7 @@ pub(super) fn flux(
     let mut start = start;
     let solve = |elements: &ElementLengths, steps: usize| {
         let mut finer = elements.finer(None);
+        let mut no_path = false;
         let mut paths: Vec<(f64, LobattoGoldenRate)> = Vec::new();
         let of_hessians = Cell::new(0.0_f64);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
@@ -385,6 +527,7 @@ pub(super) fn flux(
             };
             let found;
             (found, finer) = path_on(model, beta, coupling, elements, options);
+            no_path |= found.is_err();
             let found = found?;
             let of_this = found.error.hessians.unwrap_or(f64::INFINITY);
             of_hessians.set(of_hessians.get().max(of_this));
@@ -414,9 +557,16 @@ pub(super) fn flux(
         if let Ok(flux) = &found {
             start = flux.at.beta;
         }
+        // With a path at every temperature, a finer mesh does not find the one of the energy.
+        let found = match found {
+            Err(error) if no_path || matches!(error, SiError::Coarse(_)) => Err(error),
+            settled => Ok(settled),
+        };
         (found, finer)
     };
-    on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |flux| flux.at.error)
+    on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |found| {
+        found.as_ref().map_or(0.0, |flux| flux.at.error)
+    })?
 }
 
 /// The change of `ln N(E)` when each of its thermal instantons gets the whole integral over the
@@ -459,6 +609,9 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     let mut solve = || -> Result<(Flux, Option<Density>), NoResult> {
         model.require_energy(energy)?;
         let density = model.reactant_density(energy)?;
+        if (density.as_ref()).is_some_and(|density| density.remainder >= NO_DENSITY) {
+            return Err(too_low(energy));
+        }
         let start = model.start(energy)?;
         let flux = flux(
             model,
@@ -492,6 +645,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         let found = model.log_internal_flux(&flux.path, flux.at.beta);
         far_from_exact(&rate, found - exact)
     });
+    let near = flux.and_then(|flux| near_the_lowest_level(energy / flux.at.spread));
     let next_order = flux.map(|flux| flux.at.next_order);
     let reactant_next_order = density.and_then(|density| density.next_order);
     let settled = found.is_some_and(|(flux, density)| {
@@ -525,6 +679,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         ln_error: flux
             .and_then(Flux::error)
             .map(|error| error + density.map_or(0.0, |density| density.error + density.remainder)),
+        level_scatter: None,
         time_integral_factor: flux
             .and_then(|flux| flux.log_time_factor)
             .map(exp_certified),
@@ -540,7 +695,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         gradients: cost.gradients,
         hessians: cost.hessians,
         engine_calls: None,
-        warning: joined(at_energy.into_iter().chain(thermal)),
+        warning: joined(at_energy.into_iter().chain(thermal).chain(near)),
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
         channels: None,
@@ -558,6 +713,7 @@ pub(super) const CSV_COLUMNS: [&str; 25] = [
     "reactant_states_per_kcal_mol",
     "ln_cumulative_probability",
     "ln_error",
+    "level_scatter",
     "time_integral_factor",
     "next_order",
     "reactant_next_order",
@@ -589,6 +745,7 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         optional(row.reactant_states_per_kcal_mol),
         optional(row.ln_cumulative_probability),
         optional(row.ln_error),
+        optional(row.level_scatter),
         optional(row.time_integral_factor),
         optional(row.next_order),
         optional(row.reactant_next_order),
@@ -685,6 +842,104 @@ mod tests {
         }
     }
 
+    const SMALL_MOLECULE: [f64; 9] = [
+        900.0, 1000.0, 1100.0, 1400.0, 1450.0, 1500.0, 2900.0, 3000.0, 3100.0,
+    ];
+
+    /// All levels below `top`.
+    fn levels(omega: &[f64], top: f64) -> Vec<f64> {
+        let mut levels = vec![0.0];
+        for omega in omega {
+            let below = std::mem::take(&mut levels);
+            for level in below {
+                let ladder = (0..).map(|n| level + n as f64 * omega);
+                levels.extend(ladder.take_while(|level| *level < top));
+            }
+        }
+        levels
+    }
+
+    /// The levels themselves in a Gaussian average against the smooth density, over an interval of
+    /// energies.
+    #[test]
+    fn the_scatter_of_the_levels_is_that_of_their_number() {
+        let molecule = SMALL_MOLECULE.map(|wavenumber| wavenumber / 219_474.63);
+        let levels = levels(&molecule, 20.0 * KCAL_MOL);
+        let (step, kcal) = (0.02 * KCAL_MOL, KCAL_MOL);
+        let smooth: Vec<f64> = (1..1000)
+            .map(|k| step * log_smooth_density(&molecule, k as f64 * step).exp())
+            .collect();
+        for (energy, width) in [(3.0, 0.7), (4.0, 0.7), (8.0, 0.4), (8.0, 0.7), (13.0, 0.7)] {
+            let width = width * kcal;
+            let window = |level: f64, at: f64| (-0.5 * ((level - at) / width).powi(2)).exp();
+            // Over about one oscillation.
+            let square = |k: i32| {
+                let at = (energy + 0.07 * k as f64) * kcal;
+                let count: f64 = levels.iter().map(|level| window(*level, at)).sum();
+                let mean: f64 = (1..)
+                    .zip(&smooth)
+                    .map(|(k, n)| n * window(k as f64 * step, at))
+                    .sum();
+                (count / mean - 1.0).powi(2)
+            };
+            let exact = ((-20..=20).map(square).sum::<f64>() / 41.0).sqrt();
+            let beta = vibrational_density(&molecule, energy * kcal).unwrap().beta;
+            let still = |_: f64| (1.0, 0.0);
+            let scatter =
+                |width: f64| level_scatter(&molecule, (0.0, &still), beta, energy * kcal, width);
+            let found = scatter(width).unwrap();
+            assert!(
+                (0.5..2.0).contains(&(found / exact)),
+                "{energy}, {width}: {found} and {exact}"
+            );
+            assert!(scatter(4.0 * width).unwrap() < 0.05 * found);
+        }
+    }
+
+    /// The same with a classical rotation, which has the root of its energy as its density. The
+    /// levels of the vibrations are still there.
+    #[test]
+    fn the_rotation_does_not_hide_the_levels_of_the_vibrations() {
+        let molecule = SMALL_MOLECULE.map(|wavenumber| wavenumber / 219_474.63);
+        let levels = levels(&molecule, 7.0 * KCAL_MOL);
+        let (step, width) = (0.02 * KCAL_MOL, 0.5 * KCAL_MOL);
+        let density = |energy: f64| {
+            thermal_density(molecule.len(), energy, &|beta| {
+                log_vibrational_partition(&molecule, beta) - 1.5 * beta.ln()
+            })
+            .unwrap()
+        };
+        let smooth: Vec<(f64, f64, f64)> = (40..350)
+            .map(|k| {
+                let energy = k as f64 * step;
+                let own = levels.iter().map(|level| (energy - level).max(0.0).sqrt());
+                let own = own.sum::<f64>() * 2.0 / PI.sqrt();
+                (energy, own, density(energy).log.exp())
+            })
+            .collect();
+        for energy in [3.0, 3.5, 4.0] {
+            let square = |k: i32| {
+                let at = (energy + 0.05 * k as f64) * KCAL_MOL;
+                let [mut own, mut mean] = [0.0; 2];
+                for (energy, one, other) in &smooth {
+                    let window = (-0.5 * ((energy - at) / width).powi(2)).exp();
+                    own += one * window;
+                    mean += other * window;
+                }
+                (own / mean - 1.0).powi(2)
+            };
+            let exact = ((-20..=20).map(square).sum::<f64>() / 41.0).sqrt();
+            let energy = energy * KCAL_MOL;
+            let still = |_: f64| (1.0, 0.0);
+            let beta = density(energy).beta;
+            let found = level_scatter(&molecule, (1.5, &still), beta, energy, width).unwrap();
+            assert!(
+                (0.5..2.5).contains(&(found / exact)),
+                "{energy}: {found} and {exact}"
+            );
+        }
+    }
+
     /// The exact thermal rate of the bath has the same descent as the instanton, so only the
     /// integral over the time of the hop is between the two.
     #[test]
@@ -711,6 +966,22 @@ mod tests {
             assert!(distance.abs() < row.ln_error.unwrap());
             assert!(row.ln_error.unwrap() < 0.03);
             assert!(row.exact_refusal.is_some());
+        }
+    }
+
+    #[test]
+    fn an_energy_close_to_the_lowest_level_has_a_warning() {
+        let cutoff = 1000.0 * crate::golden_workflow::INVERSE_CM;
+        let bath = SpinBoson::debye(12, 25.0 * KCAL_MOL, cutoff, 35.0 * KCAL_MOL).unwrap();
+        for (energy, close) in [(0.5, true), (20.0, false)] {
+            let row = row(&bath, energy, 5e-5);
+            let warning = row.warning.unwrap_or_default();
+            assert!(row.cumulative_probability.is_some(), "{:?}", row.refusal);
+            assert_eq!(
+                warning.contains("thermal widths"),
+                close,
+                "{energy}: {warning}"
+            );
         }
     }
 

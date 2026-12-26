@@ -286,6 +286,15 @@ pub trait Pes {
         false
     }
 
+    /// The same for the next [`Self::independent_product`] calls.
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        let _ = pairs;
+        false
+    }
+
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
     ///
     /// A surface implements this by evaluating its force on dual numbers.
@@ -485,6 +494,13 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.expect_products(pairs)
     }
 
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        self.surface.expect_independent_products(pairs)
+    }
+
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.surface.independent_product(x, v)
     }
@@ -656,6 +672,13 @@ impl<P: Pes> Pes for CallTally<'_, P> {
 
     fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
         self.surface.expect_products(pairs)
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        self.surface.expect_independent_products(pairs)
     }
 
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {

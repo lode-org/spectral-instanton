@@ -3868,17 +3868,20 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
     gate.set_product(move |x, v| lock_engine(&curvature)?.product(source, x, v));
     let batches = Arc::clone(&handle);
     gate.set_batch(move |points| lock_engine(&batches)?.many(points));
+    // Half the step moves every point of the difference and doubles the noise of
+    // the forces in the product.
+    let halved = source.step_bohr.map(|step| HvpSource {
+        step_bohr: Some(0.5 * step),
+        ..source
+    });
     let expected = Arc::clone(&handle);
-    gate.set_expected(move |pairs| {
+    gate.set_expected(move |independent, pairs| {
+        let Some(source) = (if independent { halved } else { Some(source) }) else {
+            return false;
+        };
         lock_engine(&expected).is_ok_and(|mut engine| engine.expect(source, pairs))
     });
-    if let Some(step) = source.step_bohr {
-        // Half the step moves every point of the difference and doubles the
-        // noise of the forces in the product.
-        let halved = HvpSource {
-            step_bohr: Some(0.5 * step),
-            ..source
-        };
+    if let Some(halved) = halved {
         let again = Arc::clone(&handle);
         gate.set_independent_product(move |x, v| lock_engine(&again)?.product(halved, x, v));
     }
@@ -5120,6 +5123,31 @@ mod tests {
             let calls = lock_engine(&handle).expect("engine").calls;
             assert_eq!(calls, if announced { 6 } else { 4 });
         }
+    }
+
+    #[test]
+    fn independent_products_come_from_one_call_and_do_not_change() {
+        let pairs = rows_of_the_quartic(2);
+        let source = HvpSource::new(HvpMethod::TwoCall, Some(1.0e-2)).expect("source");
+        let ask = |surface: EngineSurface| {
+            let (mut gate, handle) = surface_gate(surface, source);
+            let expected = gate.expect_independent_products(&mut pairs.iter().cloned());
+            let mut products = Vec::new();
+            for (x, v) in &pairs {
+                let product = gate.independent_product(x, v).expect("product");
+                products.push(product.expect("a second way"));
+            }
+            let rounds = lock_engine(&handle).expect("engine").rounds;
+            (expected, products, rounds)
+        };
+        let (expected, alone, rounds) = ask(quartic::surface(false));
+        assert_eq!((expected, rounds), (false, 4));
+        assert_eq!(ask(quartic::batched(true)), (true, alone, 1));
+
+        let exact = HvpSource::new(HvpMethod::Exact, None).expect("source");
+        let (mut gate, handle) = surface_gate(quartic::batched(true), exact);
+        assert!(!gate.expect_independent_products(&mut pairs.iter().cloned()));
+        assert_eq!(lock_engine(&handle).expect("engine").rounds, 0);
     }
 
     #[test]

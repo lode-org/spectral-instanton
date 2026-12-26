@@ -1894,11 +1894,12 @@ where
         ys.iter().map(along).collect()
     }
 
-    /// Announce the next products along `directions`. The surface answers the
-    /// independent ones without an announcement.
+    /// Announce the next products along `directions`.
     fn expect<'v>(&mut self, x: &[f64], directions: impl Iterator<Item = &'v Vec<f64>>) {
-        if !self.independent {
-            let mut pairs = directions.map(|v| (x.to_vec(), v.clone()));
+        let mut pairs = directions.map(|v| (x.to_vec(), v.clone()));
+        if self.independent {
+            self.pes.expect_independent_products(&mut pairs);
+        } else {
             self.pes.expect_products(&mut pairs);
         }
     }
@@ -11423,6 +11424,73 @@ mod tests {
         noisy.shift = 0.0;
         let plain = sector_ratio(&problem, &mut noisy, 5.0e-5)?;
         assert!(shifted.bar > plain.bar, "{} {}", shifted.bar, plain.bar);
+        Ok(())
+    }
+
+    /// Counts the independent products that were not announced as the next.
+    struct Announced {
+        surface: NoisyPair,
+        next: std::collections::VecDeque<(Vec<f64>, Vec<f64>)>,
+        asked: usize,
+        alone: usize,
+    }
+
+    impl Pes for Announced {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> crate::pes::PesDeriv {
+            self.surface.evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.surface.product(x, v)
+        }
+
+        fn expect_independent_products(
+            &mut self,
+            pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+        ) -> bool {
+            assert!(self.next.is_empty(), "announced and not asked for");
+            self.next.extend(pairs);
+            true
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.asked += 1;
+            match self.next.pop_front() {
+                Some((at, along)) => assert!(at == x && along == v, "not the next one"),
+                None => self.alone += 1,
+            }
+            self.surface.independent_product(x, v)
+        }
+    }
+
+    #[test]
+    fn the_products_that_measure_the_noise_are_announced() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let noisy = || NoisyPair {
+            seed: 3,
+            noise: 3.0e-3,
+            independent: true,
+            ..NoisyPair::quiet()
+        };
+        let plain = sector_ratio(&problem, &mut noisy(), 5.0e-5)?;
+        let mut announced = Announced {
+            surface: noisy(),
+            next: std::collections::VecDeque::new(),
+            asked: 0,
+            alone: 0,
+        };
+        let same = sector_ratio(&problem, &mut announced, 5.0e-5)?;
+        assert!(same.noise > 0.0);
+        assert_eq!(same.raw.to_bits(), plain.raw.to_bits());
+        assert_eq!(same.bar.to_bits(), plain.bar.to_bits());
+        // The one that finds out whether the surface has a second way.
+        assert_eq!(announced.alone, 1);
+        assert!(announced.asked > 20, "{}", announced.asked);
+        assert!(announced.next.is_empty());
         Ok(())
     }
 

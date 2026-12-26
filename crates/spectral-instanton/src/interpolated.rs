@@ -241,6 +241,7 @@ pub(crate) fn chebyshev_lobatto(count: usize) -> Vec<f64> {
 
 /// Equal cells of mass-weighted length along the orbit from one turning point
 /// to the other.
+#[derive(Clone)]
 pub(crate) struct Path {
     roots: Vec<f64>,
     /// Mass-weighted positions of the cell ends, `(cells + 1) × d`.

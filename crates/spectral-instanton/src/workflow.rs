@@ -1682,8 +1682,9 @@ fn run_rows<P: Pes>(
     };
     let mut orbits = Vec::new();
     // `execute` asked for the energy at the saddle before this loop. The first
-    // accepted row of the uniform route counts it.
-    let mut saddle_calls = u64::from(config.route == RateRoute::Uniform);
+    // accepted row counts it on the uniform route and with `[surrogate]`.
+    let mut saddle_calls =
+        u64::from(config.route == RateRoute::Uniform || config.surrogate.is_some());
     for &temperature in command_temperatures(config, command) {
         let started = Instant::now();
         let effective = effective_temperature(config, temperature);

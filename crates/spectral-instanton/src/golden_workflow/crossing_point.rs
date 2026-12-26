@@ -474,6 +474,7 @@ impl StatisticalCrossing {
                 log: ln_certified(states[intervals] / width),
                 error: 0.0,
                 next_order: None,
+                remainder: 0.0,
             }
         } else {
             self.smooth_density(rotation, energy)?.0
@@ -494,6 +495,7 @@ impl StatisticalCrossing {
                 log: found.log,
                 error: found.total_error(),
                 next_order: Some(found.next_order),
+                remainder: found.remainder,
             },
             found.beta,
         ))

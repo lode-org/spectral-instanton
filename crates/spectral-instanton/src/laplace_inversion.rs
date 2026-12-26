@@ -15,6 +15,10 @@
 //! `c` is left out: the orders after it are then as large and of the opposite sign, as for
 //! two lines near their crossing.
 //!
+//! What is left after `c` is estimated from `c` itself: a positive one, its square, and its
+//! change over the width of the energy in `F`. The last one is what is left where `c` changes
+//! its sign.
+//!
 //! `ln F` is sampled at a few temperatures and interpolated as a polynomial in `ln beta`.
 
 use std::f64::consts::PI;
@@ -32,6 +36,9 @@ const INTERVALS: usize = 8;
 /// would mostly add the errors of the samples: the last Chebyshev polynomial of the finest
 /// interpolation has a fourth derivative 20 times that of the one of degree four.
 const SMOOTH_DEGREE: usize = 5;
+/// Half of the distance between the two next orders that give its slope, as a part of
+/// [`HALF_WIDTH`].
+const SLOPE_STEP: f64 = 0.4;
 /// Part of the interval in which the minimum has to be.
 const CENTRE: f64 = 0.6;
 /// Largest change of `ln beta` from one interval to the next.
@@ -65,19 +72,49 @@ pub struct AtEnergy {
     /// two standard errors from the errors of the samples that jump from one temperature to
     /// the next. More accurate samples make it smaller only where their errors jump.
     pub next_order_error: f64,
+    /// Estimated size of what steepest descent leaves out of `log` after its next order.
+    pub remainder: f64,
     /// Number of temperatures at which `F` was evaluated.
     pub samples: usize,
+    energy: f64,
+    centre: f64,
+    /// The samples of `ln F` at the points of [`place`].
+    values: [f64; INTERVALS + 1],
+}
+
+/// `beta` of the sample `j` in the interval around `centre`.
+fn place(centre: f64, j: usize) -> f64 {
+    exp_certified(centre + HALF_WIDTH * (j as f64 * PI / INTERVALS as f64).cos())
 }
 
 impl AtEnergy {
-    /// Estimated error of `log`. What steepest descent leaves after its next order is not in
-    /// it.
+    /// Estimated numerical error of `log`. What steepest descent leaves after its next order is
+    /// not in it, see [`Self::remainder`].
     pub fn total_error(&self) -> f64 {
         if self.next_order < 0.0 {
             self.error + self.next_order_error
         } else {
             self.error
         }
+    }
+
+    /// Where `F` was sampled in the last interval.
+    pub fn betas(&self) -> [f64; INTERVALS + 1] {
+        std::array::from_fn(|j| place(self.centre, j))
+    }
+
+    /// `ln f(E)` with `F` multiplied by a factor that changes little over the interval.
+    /// `log_factors` are its logarithms at [`Self::betas`].
+    pub fn log_with(&self, log_factors: [f64; INTERVALS + 1]) -> Option<f64> {
+        let values: Vec<f64> = (self.values.iter().zip(log_factors))
+            .map(|(value, factor)| value + factor)
+            .collect();
+        let fine = Interpolant::new(self.centre, self.energy, &values, INTERVALS);
+        let minimum = fine.minimum(1.0)?;
+        let smooth = Interpolant::new(self.centre, self.energy, &values, SMOOTH_DEGREE);
+        let next_order = smooth.next_order(minimum).min(0.0);
+        let log = fine.leading(minimum).ok()? + next_order;
+        log.is_finite().then_some(log)
     }
 }
 
@@ -184,6 +221,13 @@ impl Interpolant {
         Ok(value + beta * self.energy + ln_certified(beta) - 0.5 * ln_certified(2.0 * PI * second))
     }
 
+    /// Change of the next order over the width of the energy in `F`, at the minimum `t`.
+    fn next_order_change(&self, t: f64) -> f64 {
+        let [_, d1, d2, ..] = self.at(t);
+        let [low, high] = [-1.0, 1.0].map(|side| self.next_order(t + side * SLOPE_STEP));
+        (high - low).abs() / (2.0 * SLOPE_STEP * HALF_WIDTH * (d2 - d1).sqrt())
+    }
+
     /// The next order at the minimum `t`.
     fn next_order(&self, t: f64) -> f64 {
         let [_, d1, d2, d3, d4] = self.at(t);
@@ -235,9 +279,8 @@ pub fn inverse_laplace_at(
     }
     let mut samples = 0;
     let mut sample = |centre: f64, j: usize| -> Result<ThermalLog, SiError> {
-        let node = (j as f64 * PI / INTERVALS as f64).cos();
         samples += 1;
-        let found = thermal(exp_certified(centre + HALF_WIDTH * node))?;
+        let found = thermal(place(centre, j))?;
         if found.log.is_finite() {
             Ok(found)
         } else {
@@ -283,20 +326,28 @@ pub fn inverse_laplace_at(
             ));
         };
         let leading = fine.leading(minimum)?;
-        let change = (coarse.leading(coarse_minimum)? - leading).abs();
+        let refined = (coarse.leading(coarse_minimum)? - leading).abs();
         let values = found.map(|one| one.log);
-        let [next_order, higher] = [SMOOTH_DEGREE, SMOOTH_DEGREE + 1]
-            .map(|degree| Interpolant::new(centre, energy, &values, degree))
-            .map(|smooth| smooth.next_order(minimum));
+        let [smooth, higher] = [SMOOTH_DEGREE, SMOOTH_DEGREE + 1]
+            .map(|degree| Interpolant::new(centre, energy, &values, degree));
+        // The slope of the next order needs one degree more than its value.
+        let change = higher.next_order_change(minimum);
+        let [next_order, higher] = [&smooth, &higher].map(|fit| fit.next_order(minimum));
         let scatter = 2.0 * next_order_scatter(centre, energy, &values, minimum);
         let samples_error = found.iter().map(|one| one.error).fold(0.0, f64::max);
         return Ok(AtEnergy {
             log: leading + next_order.min(0.0),
-            error: change + samples_error,
+            error: refined + samples_error,
             beta: fine.beta(minimum),
             next_order,
             next_order_error: (higher - next_order).abs() + scatter,
+            remainder: next_order.max(0.0)
+                + next_order * next_order
+                + 0.5 * change * (1.0 + change),
             samples,
+            energy,
+            centre,
+            values,
         });
     }
     Err(SiError::runtime(format!(
@@ -308,6 +359,7 @@ pub fn inverse_laplace_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crossed_lines::LinearCrossing;
 
     /// `ln F = a ln beta + b beta^3 - c beta` has all derivatives in closed form.
     #[test]
@@ -390,6 +442,46 @@ mod tests {
             .filter(|got| (got.next_order - clean.next_order).abs() <= got.next_order_error)
             .count();
         assert!(covered >= 180, "{covered} of 200");
+    }
+
+    /// Two crossed lines have `N(E) = Ai^2(-E)` in natural units, and below the crossing
+    /// steepest descent changes the sign of its error there.
+    #[test]
+    fn the_remainder_covers_the_lines_below_their_crossing() {
+        let lines = LinearCrossing::new(1.0, 1.0, 2.0).unwrap();
+        let (unit, coupling) = (lines.energy_unit(), 1e-3);
+        for step in 0..60 {
+            let energy = -0.05 * step as f64;
+            let got = inverse_laplace_at(energy * unit, 2.0 / unit, &mut |beta| {
+                Ok(ThermalLog {
+                    log: lines.log_thermal_flux(beta, coupling),
+                    error: 0.0,
+                })
+            })
+            .unwrap();
+            let exact = lines
+                .weak_coupling_probability(energy * unit, coupling)
+                .unwrap();
+            let distance = ((exact / (2.0 * PI)).ln() - got.log).abs();
+            let covered = got.total_error() + got.remainder;
+            assert!(distance <= covered, "{energy}: {distance} {covered}");
+            assert!(energy > -2.0 || covered < 0.03, "{energy}: {covered}");
+        }
+    }
+
+    /// `beta^-6` times `beta^-1`, whose logarithm is linear in that of `beta`.
+    #[test]
+    fn a_factor_of_the_transform_gives_the_transform_of_the_product() {
+        let got = inverse_laplace_at(2.0, 3.2, &mut |beta| {
+            Ok(ThermalLog {
+                log: -6.0 * beta.ln(),
+                error: 0.0,
+            })
+        })
+        .unwrap();
+        let log = got.log_with(got.betas().map(|beta| -beta.ln())).unwrap();
+        assert!((log - (64.0_f64 / 720.0).ln()).abs() < 1e-3, "{log}");
+        assert!((got.log_with([0.0; INTERVALS + 1]).unwrap() - got.log).abs() < 1e-12);
     }
 
     /// The first step from the left is too long, because `W` is steeper on the right.

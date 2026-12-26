@@ -15,6 +15,7 @@ mod bound_to_free;
 mod crossing_point;
 mod diabatic;
 mod fixed_energy;
+mod hop_time;
 mod molecule;
 
 use std::fs;
@@ -43,6 +44,7 @@ use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
 use diabatic::Diabatic;
 pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
 pub use fixed_energy::EnergyRecord;
+use fixed_energy::FixedEnergy;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
 use molecule::Molecule;
 
@@ -234,6 +236,17 @@ trait ThermalPaths {
     fn log_internal_flux(&self, path: &LobattoGoldenRate, _beta: f64) -> f64 {
         path.log_rate_times_zr
     }
+
+    /// Logarithm of the integral over the time of the hop, divided by its leading order that a
+    /// path has. `None` where it is not known.
+    fn log_time_factor(
+        &self,
+        _path: &LobattoGoldenRate,
+        _beta: f64,
+        _coupling: f64,
+    ) -> Option<f64> {
+        None
+    }
 }
 
 impl ThermalPaths for SpinBoson {
@@ -245,6 +258,11 @@ impl ThermalPaths for SpinBoson {
     ) -> Result<LobattoGoldenRate, SiError> {
         let mut pair = self.pair(beta, coupling)?;
         lobatto_golden_rule_rate(&mut pair, &self.crossing_seed(beta), options)
+    }
+
+    fn log_time_factor(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Option<f64> {
+        let exact = FixedEnergy::exact_thermal_flux(self, beta, coupling)?;
+        Some(exact - self.log_internal_flux(path, beta))
     }
 }
 
@@ -264,6 +282,11 @@ impl ThermalPaths for Lines {
     ) -> Result<LobattoGoldenRate, SiError> {
         let mut pair = self.lines.pair(beta, coupling)?;
         lobatto_golden_rule_rate(&mut pair, &self.lines.crossing_seed(beta), options)
+    }
+
+    /// The path of two lines has the whole integral.
+    fn log_time_factor(&self, _: &LobattoGoldenRate, _: f64, _: f64) -> Option<f64> {
+        Some(0.0)
     }
 }
 

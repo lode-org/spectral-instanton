@@ -121,6 +121,7 @@ use rustfft::num_complex::Complex;
 
 use crate::error::SiError;
 use crate::linalg;
+use crate::log_domain::log2;
 use crate::outward::{add_up, mul_up, sqrt_up};
 use rgsafemath_core::{ln_certified, sincospi_certified};
 
@@ -508,7 +509,7 @@ impl Harmonics {
 /// mean square). `the_transform_stays_within_its_rounding` measures it for the
 /// grids of the tests, with prime factors up to 1009.
 pub(crate) fn harmonic_rounding(nodes: usize) -> f64 {
-    UNIT * (6.0 + 2.0 * (nodes.max(2) as f64).log2())
+    UNIT * (6.0 + 2.0 * log2(nodes.max(2) as f64))
 }
 
 /// Bound on the spectral norm of what rounding has added to a Hessian by the
@@ -1185,7 +1186,7 @@ impl<'a> Sector<'a> {
         // scaled against the lowest mode.
         let power = |mode: usize| {
             let size = self.frequency(mode.max(1)).powi(2) + self.harmonics.spectral[0];
-            -(0.5 * size.log2()).round() as i32
+            -(0.5 * log2(size)).round() as i32
         };
         let mut powers: Vec<i32> = below()
             .flat_map(|mode| std::iter::repeat_n(power(mode), self.rows_of(mode)))

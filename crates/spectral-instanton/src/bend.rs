@@ -67,14 +67,29 @@ pub(crate) const NEAR_SPLIT: &str = "the temperature is too close to";
 
 /// Rigid motions of a free nonlinear molecule.
 pub(crate) const RIGID: usize = 6;
-/// Vectors of the block inverse iteration for the softest modes.
-const SOFT_BLOCK: usize = 6;
+/// Vectors of the block inverse iteration for the modes nearest zero, in
+/// turn until the bend is among them.
+const SOFT_BLOCKS: [usize; 3] = [6, 12, 24];
 const SOFT_SWEEPS: usize = 12;
 /// Two eigenvalues closer than this, relative to the gap to the next one, are
 /// a degenerate pair.
 const DEGENERACY: f64 = 1e-3;
 /// `1/3` of the change under a doubling is left of an error in `1/n²`.
 const RICHARDSON: f64 = 1.0 / 3.0;
+/// Largest `β_N ω` of the stiffest saddle mode on the ring of
+/// [`estimated_shift`]. Its shift is then within 0.03 of the one of the integral
+/// on H + CH4 between 300 and 120 K.
+const ESTIMATE_STEP: f64 = 0.7;
+/// Hessians of the whole ring after which [`estimated_shift`] gives up. It took 37
+/// on H + CH4 at 100 K, and 264 at 60 K without a result.
+const ESTIMATE_HESSIANS: usize = 50;
+/// First two points of the Gauss-Laguerre rule of order three. The third one
+/// lies far out, where rings are hard to follow. Without its weight of 0.01 the
+/// estimated integral is too small, by at most 1 % of the Gaussian one.
+const LAGUERRE: [(f64, f64); 2] = [
+    (0.415_774_556_783_479_1, 0.711_093_009_929_173),
+    (2.294_280_360_279_042, 0.278_517_733_569_240_8),
+];
 
 /// Discretization of the bend integral.
 #[derive(Clone, Copy, Debug)]
@@ -320,6 +335,8 @@ pub(crate) struct Ring<'p, P: Pes> {
     kept: Option<(Sector, Factor)>,
     pub(crate) forces: u64,
     pub(crate) hvps: u64,
+    /// No Hessian is taken once `hvps` has reached this.
+    most_hvps: u64,
 }
 
 /// The straight ring, the fixed gauge slice through it and the bend plane.
@@ -417,6 +434,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             kept: None,
             forces: 0,
             hvps: 0,
+            most_hvps: u64::MAX,
         }
     }
 
@@ -479,6 +497,12 @@ impl<'p, P: Pes> Ring<'p, P> {
     /// Mass-weighted Hessian of every bead with `2/β_N²` on its diagonal.
     pub(crate) fn blocks(&mut self, y: &[f64]) -> Result<Vec<Vec<f64>>, SiError> {
         let (n, d) = (self.n, self.d);
+        if self.hvps >= self.most_hvps {
+            // Not a runtime error, after which a branch would try shorter steps.
+            return Err(SiError::value(
+                "the bend is so soft that its estimate takes too many calls",
+            ));
+        }
         let x = self.cartesian(y);
         let mut directions = vec![0.0; d * n * d];
         for a in 0..d {
@@ -574,60 +598,10 @@ impl<'p, P: Pes> Ring<'p, P> {
         ))
     }
 
-    /// Softest degenerate pair of the even sector: its eigenvalue and vectors.
+    /// The bend of the straight ring `y`: its eigenvalue and vectors.
     fn soft_pair(&mut self, y: &[f64], rigid: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         let blocks = self.blocks(y)?;
-        let sector = self.sector(&blocks, -1.0, rigid, RIGID);
-        let factor = sector.factor()?;
-        let rows = y.len();
-        // A fixed start without a symmetry of the molecule.
-        let start: Vec<f64> = (0..rows * SOFT_BLOCK)
-            .map(|i| (1.0 + 7.3 * i as f64 + 0.37 * (i as f64).powi(2)).sin())
-            .collect();
-        let mut block = orthonormal(&start, SOFT_BLOCK)?;
-        let mut values = Vec::new();
-        for _ in 0..SOFT_SWEEPS {
-            let mut next = vec![0.0; rows * SOFT_BLOCK];
-            for c in 0..SOFT_BLOCK {
-                let column: Vec<f64> = (0..rows).map(|r| block[r * SOFT_BLOCK + c]).collect();
-                let (solved, _) = sector.solve(&factor, &column, &[0.0; RIGID]);
-                for (r, v) in solved.into_iter().enumerate() {
-                    next[r * SOFT_BLOCK + c] = v;
-                }
-            }
-            block = orthonormal(&next, SOFT_BLOCK)?;
-            let mut applied = vec![0.0; rows * SOFT_BLOCK];
-            for c in 0..SOFT_BLOCK {
-                let column: Vec<f64> = (0..rows).map(|r| block[r * SOFT_BLOCK + c]).collect();
-                for (r, v) in sector.product(&column).into_iter().enumerate() {
-                    applied[r * SOFT_BLOCK + c] = v;
-                }
-            }
-            let (ritz, vectors) =
-                linalg::eigh(&gram(&block, SOFT_BLOCK, &applied, SOFT_BLOCK), SOFT_BLOCK)?;
-            block = combine(&block, SOFT_BLOCK, &vectors, SOFT_BLOCK);
-            values = ritz;
-        }
-        let mut pairs: Vec<usize> = (0..SOFT_BLOCK - 1)
-            .filter(|&i| {
-                let gap = |j: usize| (values[j] - values[i]).abs();
-                let outside = [i.checked_sub(1), Some(i + 2).filter(|&j| j < SOFT_BLOCK)]
-                    .into_iter()
-                    .flatten()
-                    .map(gap)
-                    .fold(f64::INFINITY, f64::min);
-                gap(i + 1) < DEGENERACY * outside
-            })
-            .collect();
-        pairs.sort_by(|&a, &b| values[a].abs().total_cmp(&values[b].abs()));
-        let &pair = pairs.first().ok_or_else(|| {
-            SiError::runtime("the straight orbit has no doubly degenerate soft bend")
-        })?;
-        let plane = block
-            .chunks_exact(SOFT_BLOCK)
-            .flat_map(|row| [row[pair], row[pair + 1]])
-            .collect();
-        Ok((0.5 * (values[pair] + values[pair + 1]), plane))
+        bend_of(&self.sector(&blocks, -1.0, rigid, RIGID))
     }
 
     /// The bend is held at its value when `held`, and is one of the Gaussian
@@ -791,6 +765,88 @@ impl<'p, P: Pes> Ring<'p, P> {
             "the ring did not relax at a fixed bend amplitude",
         ))
     }
+}
+
+/// Lowest pair of equal eigenvalues of `sector` outside its border, and its
+/// vectors.
+///
+/// The lowest pair is the bend on both sides of the split. Pairs of one
+/// symmetry repel each other on cooling, so the pair that falls through zero
+/// stays the lowest one. The pair nearest zero can be another once the bend is
+/// well below zero.
+fn bend_of(sector: &Sector) -> Result<(f64, Vec<f64>), SiError> {
+    let factor = sector.factor()?;
+    // One negative mode is the unstable motion of the orbit. More of them hold
+    // a pair, which a narrow block can miss.
+    let split = factor.negative > sector.k + 1;
+    for width in SOFT_BLOCKS {
+        if width + sector.k > sector.m * sector.d {
+            break;
+        }
+        let (values, block) = nearest_zero(sector, &factor, width)?;
+        if let Some(pair) = lowest_pair(&values).filter(|&i| !split || values[i] < 0.0) {
+            let plane = block
+                .chunks_exact(width)
+                .flat_map(|row| [row[pair], row[pair + 1]])
+                .collect();
+            return Ok((0.5 * (values[pair] + values[pair + 1]), plane));
+        }
+    }
+    Err(SiError::runtime(
+        "the straight orbit has no doubly degenerate soft bend",
+    ))
+}
+
+/// The `width` modes of `sector` nearest zero, by inverse iteration outside its
+/// border: eigenvalues in ascending order and vectors in columns. The modes
+/// furthest from zero may not have converged.
+fn nearest_zero(
+    sector: &Sector,
+    factor: &Factor,
+    width: usize,
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let rows = sector.m * sector.d;
+    // A fixed start without a symmetry of the molecule.
+    let start: Vec<f64> = (0..rows * width)
+        .map(|i| (1.0 + 7.3 * i as f64 + 0.37 * (i as f64).powi(2)).sin())
+        .collect();
+    let mut block = orthonormal(&start, width)?;
+    let mut values = Vec::new();
+    for _ in 0..SOFT_SWEEPS {
+        let mut next = vec![0.0; rows * width];
+        for c in 0..width {
+            let column: Vec<f64> = (0..rows).map(|r| block[r * width + c]).collect();
+            let (solved, _) = sector.solve(factor, &column, &vec![0.0; sector.k]);
+            for (r, v) in solved.into_iter().enumerate() {
+                next[r * width + c] = v;
+            }
+        }
+        block = orthonormal(&next, width)?;
+        let mut applied = vec![0.0; rows * width];
+        for c in 0..width {
+            let column: Vec<f64> = (0..rows).map(|r| block[r * width + c]).collect();
+            for (r, v) in sector.product(&column).into_iter().enumerate() {
+                applied[r * width + c] = v;
+            }
+        }
+        let (ritz, vectors) = linalg::eigh(&gram(&block, width, &applied, width), width)?;
+        block = combine(&block, width, &vectors, width);
+        values = ritz;
+    }
+    Ok((values, block))
+}
+
+/// First of the two lowest equal values in an ascending list.
+fn lowest_pair(values: &[f64]) -> Option<usize> {
+    (0..values.len().saturating_sub(1)).find(|&i| {
+        let gap = |j: usize| (values[j] - values[i]).abs();
+        let outside = [i.checked_sub(1), Some(i + 2).filter(|&j| j < values.len())]
+            .into_iter()
+            .flatten()
+            .map(gap)
+            .fold(f64::INFINITY, f64::min);
+        gap(i + 1) < DEGENERACY * outside
+    })
 }
 
 /// Orthogonal factor of a 2 × 2 matrix.
@@ -1018,11 +1074,11 @@ fn direction(angle: f64, offset: f64) -> [f64; 2] {
 /// Straight ring of `n` beads from the cosines of the orbit.
 fn straight_ring<P: Pes>(
     ring: &mut Ring<'_, P>,
-    orbit: &Straight,
+    orbit: &Orbit,
 ) -> Result<(Vec<f64>, f64, Vec<f64>), SiError> {
     let mut start = Vec::with_capacity(ring.n * ring.d);
     for j in 0..ring.n {
-        let x = orbit.orbit.at(PI * (j as f64 + 0.5) / ring.n as f64)?;
+        let x = orbit.at(PI * (j as f64 + 0.5) / ring.n as f64)?;
         start.extend(x.iter().zip(&ring.root).map(|(x, r)| x * r));
     }
     let y = ring.relax(start)?;
@@ -1096,6 +1152,63 @@ fn bent_ring<P: Pes>(
     ))
 }
 
+fn require_molecule(system: &ColdSystem<'_>) -> Result<(), SiError> {
+    match system_motion(system)? {
+        spectral::ExternalMotion::Molecule { linear: false } => Ok(()),
+        _ => Err(SiError::value(
+            "the bend integral is defined for a free nonlinear molecule",
+        )),
+    }
+}
+
+/// Estimate of the `ln κ` integrated over the bend less the Gaussian one, for a
+/// straight `orbit` of Morse index 1.
+///
+/// The bend goes along one direction of a small ring, at the points of a
+/// Gauss-Laguerre rule for its own Gaussian. This takes about a hundredth of
+/// the calls of the integral. A softer bend reaches further out, so a bend that
+/// is about to split gives an error.
+pub(crate) fn estimated_shift<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    orbit: &Orbit,
+) -> Result<f64, SiError> {
+    require_molecule(system)?;
+    let saddle = cbe::saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?;
+    let stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v)).sqrt();
+    let n = (0.5 * beta * stiffest / ESTIMATE_STEP).ceil().max(8.0) as usize;
+    let mut ring = Ring::new(pes, system, beta, n);
+    ring.most_hvps = (ESTIMATE_HESSIANS * n * ring.d) as u64;
+    let (y, eigenvalue, plane) = straight_ring(&mut ring, orbit)?;
+    // The action rises as `curvature r²/2`.
+    let curvature = 2.0 * ring.step * eigenvalue;
+    if !(curvature > 0.0) {
+        return Err(SiError::runtime(
+            "the straight ring is unstable against the bend",
+        ));
+    }
+    let frame = ring.frame(y, plane)?;
+    let mut ray = Ray {
+        ring: &mut ring,
+        frame: &frame,
+        direction: [1.0, 0.0],
+    };
+    let mut held = Held::start(&frame);
+    let mut ratio = 0.0;
+    for (u, weight) in LAGUERRE {
+        held = ray.follow(held, (2.0 * u / curvature).sqrt())?;
+        ratio += weight * (ray.log_weight(&held)? + u).exp();
+    }
+    let shift = ratio.ln();
+    if !shift.is_finite() {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("estimate of the bend integral"),
+        });
+    }
+    Ok(shift)
+}
+
 /// Rate at `temperature` integrated over the soft bend of the straight orbit,
 /// with the Gaussian rate of the orbit of Morse index 1 beside it.
 ///
@@ -1121,14 +1234,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     settings: &BendSettings,
     before_bent: impl FnOnce(&mut P),
 ) -> Result<BendRate, SiError> {
-    if !matches!(
-        system_motion(system)?,
-        spectral::ExternalMotion::Molecule { linear: false }
-    ) {
-        return Err(SiError::value(
-            "the bend integral is defined for a free nonlinear molecule",
-        ));
-    }
+    require_molecule(system)?;
     if settings.radial.contains(&0) || settings.angular < 2 {
         return Err(SiError::value(
             "the bend integral needs a radial and an angular rule",
@@ -1142,7 +1248,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     }
 
     let mut ring = Ring::new(pes, system, beta, n);
-    let (y, coarse_eigenvalue, plane) = straight_ring(&mut ring, &straight)?;
+    let (y, coarse_eigenvalue, plane) = straight_ring(&mut ring, &straight.orbit)?;
     let frame = ring.frame(y, plane)?;
     let mut end = Ray {
         ring: &mut ring,
@@ -1240,7 +1346,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     let (mut forces, mut hvps) = (ring.forces, ring.hvps);
 
     let mut fine = Ring::new(pes, system, beta, 2 * n);
-    let (y, soft_eigenvalue, plane) = straight_ring(&mut fine, &straight)?;
+    let (y, soft_eigenvalue, plane) = straight_ring(&mut fine, &straight.orbit)?;
     if (soft_eigenvalue > 0.0) != (straight.index() == 1) {
         return Err(SiError::runtime(format!(
             "{NEAR_SPLIT} the split to tell the index of the straight orbit"
@@ -1451,13 +1557,106 @@ mod tests {
         }
     }
 
-    fn rate_at_150_kelvin<P: Pes>(pes: &mut P) -> BendRate {
+    /// Modes without a border or a coupling, one for each value.
+    fn uncoupled(values: &[f64]) -> Sector {
+        Sector {
+            m: values.len(),
+            d: 1,
+            diag: values.iter().map(|v| vec![*v]).collect(),
+            off: vec![0.0; values.len() - 1],
+            border: Vec::new(),
+            k: 0,
+        }
+    }
+
+    /// Row numbers that hold the plane, and its eigenvalue.
+    fn bend_rows(values: &[f64]) -> Result<(f64, Vec<usize>), SiError> {
+        let (value, plane) = bend_of(&uncoupled(values))?;
+        let rows = plane
+            .chunks_exact(2)
+            .enumerate()
+            .filter(|(_, row)| dot(row, row) > 0.5)
+            .map(|(i, _)| i)
+            .collect();
+        Ok((value, rows))
+    }
+
+    #[test]
+    fn the_bend_is_the_lowest_pair_and_not_the_one_nearest_zero() {
+        // Unstable motion, bend, another pair, and the rest.
+        let split = [-7.0, -2.2, -2.2, 1.7, 1.7, 5.0, 9.0, 11.0, 14.0];
+        let (value, rows) = bend_rows(&split).expect("bend");
+        assert!((value + 2.2).abs() < 1e-9, "{value}");
+        assert_eq!(rows, [1, 2]);
+
+        let warm = [-7.0, 1.2, 1.2, 1.7, 1.7, 5.0, 9.0, 11.0, 14.0];
+        let (value, rows) = bend_rows(&warm).expect("bend");
+        assert!((value - 1.2).abs() < 1e-9, "{value}");
+        assert_eq!(rows, [1, 2]);
+    }
+
+    /// Eight modes lie nearer zero than the bend, more than the first block holds.
+    #[test]
+    fn a_bend_far_below_zero_is_found_in_a_wider_block() {
+        let values = [
+            -7.0, -3.0, -3.0, 0.5, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5, 1.7, 9.0, 11.0, 13.0, 15.0, 17.0,
+            19.0, 21.0, 23.0,
+        ];
+        let (value, rows) = bend_rows(&values).expect("bend");
+        assert!((value + 3.0).abs() < 1e-9, "{value}");
+        assert_eq!(rows, [1, 2]);
+    }
+
+    #[test]
+    fn negative_modes_without_a_pair_are_refused() {
+        let values = [-7.0, -3.0, -2.0, 1.7, 1.7, 5.0, 9.0, 11.0, 14.0];
+        let error = bend_rows(&values).expect_err("no bend");
+        assert!(error.to_string().contains("doubly degenerate"), "{error}");
+    }
+
+    fn saddle_of_cbe() -> Vec<f64> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let x_ts: Vec<f64> = std::fs::read(root.join("testdata/cbe_saddle_x.f64"))
+        std::fs::read(root.join("testdata/cbe_saddle_x.f64"))
             .expect("saddle")
             .chunks_exact(8)
             .map(|b| f64::from_le_bytes(b.try_into().expect("eight bytes")))
-            .collect();
+            .collect()
+    }
+
+    /// At 45 K the bend of T + CH4 has `λ = -3.4e-7` and another pair 3.2e-7.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_plane_holds_the_bend_of_cold_tritium_and_methane() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let x_ts = saddle_of_cbe();
+        let mut masses = masses();
+        for mass in &mut masses[15..] {
+            *mass *= 3.016_049_28 / 1.007_94;
+        }
+        let e_ts = pes.evaluate(&x_ts, 1, 18, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 45.0);
+        let straight = Straight::solve(&mut pes, &system, beta).expect("straight orbit");
+        assert_eq!(straight.index(), 3);
+        let mut ring = Ring::new(&mut pes, &system, beta, 128);
+        let (y, bend, plane) = straight_ring(&mut ring, &straight.orbit).expect("ring");
+        assert!((bend + 3.45e-7).abs() < 0.05e-7, "{bend}");
+        // Refused when a negative mode is left outside the plane and the orbit.
+        ring.frame(y, plane).expect("frame");
+    }
+
+    fn rate_at_150_kelvin<P: Pes>(pes: &mut P) -> BendRate {
+        let x_ts = saddle_of_cbe();
         let masses = masses();
         let e_ts = pes.evaluate(&x_ts, 1, 18, 0).energy[0];
         let system = ColdSystem {

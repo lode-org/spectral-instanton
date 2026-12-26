@@ -1814,7 +1814,7 @@ pub(crate) fn symmetric_inertia(matrix: &[f64], width: usize) -> Result<Bordered
 /// cosine transform of the weighted samples at orders `0..2 k_count − 1`
 /// gives every entry. The work is `O(k_count · nodes · d²)` where the double
 /// loop over `k` and `l` is `O(k_count² · nodes · d²)`.
-fn cosine_pair_block(
+pub(crate) fn cosine_pair_block(
     theta: &[f64],
     weights: &[f64],
     columns: &[f64],

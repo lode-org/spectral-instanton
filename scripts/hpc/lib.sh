@@ -118,16 +118,22 @@ si_provenance() {
   echo "modules       : $(module -t list 2>&1 | paste -sd' ')"
 }
 
-# Run a command and write its wall time, and its peak memory where GNU time
-# exists, to FILE: si_timed FILE COMMAND...
-si_timed() {
-  local file="$1" rc=0 start="${SECONDS}"
-  shift
-  if [[ -x /usr/bin/time ]]; then
-    /usr/bin/time -v -o "${file}" "$@" || rc=$?
-  else
-    "$@" || rc=$?
-    echo "Elapsed (wall clock) seconds: $((SECONDS - start))" > "${file}"
+# Run one step of a workflow as its runner does: si_step JOB NAME DIRECTORY,
+# with the script of the step on standard input. The output goes to a
+# numbered log in SI_OUT, and steps.tsv there gets one row with the exit
+# status and the seconds. A failed step does not stop the steps after it.
+si_step() {
+  local job="$1" name="$2" dir="$3" rc=0 start="${SECONDS}" number script
+  SI_STEP_COUNT=$((${SI_STEP_COUNT:-0} + 1))
+  printf -v number '%02d' "${SI_STEP_COUNT}"
+  script="${SI_WORK_DIR}/step-${number}.sh"
+  cat > "${script}"
+  echo "step ${number}: ${job} / ${name}"
+  (cd "${SI_SRC}/${dir}" && bash --noprofile --norc -eo pipefail "${script}") \
+    > "${SI_OUT}/${number}.log" 2>&1 || rc=$?
+  printf '%s\t%s\t%s\t%s\t%s\n' "${number}" "${rc}" "$((SECONDS - start))" "${job}" "${name}" \
+    >> "${SI_OUT}/steps.tsv"
+  if [[ ${rc} -ne 0 ]]; then
+    SI_STEPS_FAILED=$((${SI_STEPS_FAILED:-0} + 1))
   fi
-  return "${rc}"
 }

@@ -102,10 +102,14 @@ pub(super) fn require_warm(temperatures: &[f64], model: &Model) -> Result<(), Si
             molecule.summary().reactant_frequencies_cm1,
             molecule.crossing_hessians(),
         ),
-        Model::Diabatic(model) => (
-            model.summary().reactant_frequencies_cm1,
-            model.crossing_hessians(),
-        ),
+        Model::Diabatic(model) => {
+            let summary = model.summary();
+            let mut wavenumbers = summary.reactant_frequencies_cm1;
+            for well in summary.other_wells {
+                wavenumbers.extend(well.frequencies_cm1);
+            }
+            (wavenumbers, model.crossing_hessians())
+        }
         Model::CrossingPoint(crossing) => (crossing.wavenumbers(), Vec::new()),
         Model::CrossedLines(_) => return Ok(()),
     };

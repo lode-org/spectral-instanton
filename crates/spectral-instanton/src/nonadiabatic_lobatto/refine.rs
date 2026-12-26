@@ -483,7 +483,7 @@ impl<'a> Tube<'a> {
         Ok(Refined {
             level: Level {
                 action: found.action / path.hbar,
-                prefactor: log_fluctuation - 0.5 * (-time.value).ln(),
+                prefactor: log_fluctuation - 0.5 * time.value.abs().ln(),
             },
             samples: found.samples,
             time,
@@ -547,7 +547,7 @@ impl<'a> Tube<'a> {
         let log_fluctuation = self.log_fluctuation(sweep, path.hop, path.tau, &path.time, None)?;
         let stored = Level {
             action: path.action / path.hbar,
-            prefactor: log_fluctuation - 0.5 * (-path.time.value).ln(),
+            prefactor: log_fluctuation - 0.5 * path.time.value.abs().ln(),
         };
         let middle = self.refine(parts, degree + 2, path.tau, sweep)?;
         let finest = self.refine(parts, degree + 4, path.tau, sweep)?;
@@ -627,7 +627,7 @@ impl<'a> Tube<'a> {
         ))?;
         let (hop, tau) = (finer.hop(), finer.tau());
         let log_fluctuation = self.log_fluctuation(sweep, hop, tau, &time, Some(finer))?;
-        Ok(log_fluctuation - 0.5 * (-time.value).ln())
+        Ok(log_fluctuation - 0.5 * time.value.abs().ln())
     }
 }
 

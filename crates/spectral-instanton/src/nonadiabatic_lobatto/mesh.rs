@@ -705,7 +705,8 @@ impl TimeCurvature {
                 hessian[[a, n]] - exact_dot_f64(&row, &relaxation)
             })
             .collect();
-        if value.is_finite() && value < 0.0 {
+        // `sweep_path` has the number of unstable fluctuations that belongs to either sign.
+        if value.is_finite() && value != 0.0 {
             Ok(Self {
                 value,
                 hop_coupling: Some(hop_coupling),

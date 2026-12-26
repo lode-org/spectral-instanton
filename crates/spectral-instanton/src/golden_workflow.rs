@@ -12,11 +12,14 @@
 
 pub mod any_coupling;
 mod bound_to_free;
+mod correlation;
 mod crossing_point;
 mod diabatic;
 mod fixed_energy;
 mod hop_time;
 mod input_range;
+mod line_integral;
+mod line_paths;
 mod molecule;
 
 use std::fs;
@@ -43,7 +46,7 @@ pub use crate::diabatic_states::StatesConfig;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
 use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
 use diabatic::Diabatic;
-pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
+pub use diabatic::{CrossingSummary, PathRecord, StatesSummary, WellSummary};
 pub use fixed_energy::EnergyRecord;
 use fixed_energy::FixedEnergy;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
@@ -601,10 +604,15 @@ impl GoldenReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct GoldenRecord {
     pub temperature_k: f64,
-    /// `ok`, `approximate` for a rate that depends on where the time integral ends, or
-    /// `refused`.
+    /// `ok`, `approximate` for a rate that depends on where the time integral ends or that
+    /// steepest descent does not hold for, or `refused`.
     pub status: &'static str,
-    /// [`SpinBoson::correlation_return`].
+    /// Ratio of the thermal integral over the energy to its value by steepest descent, along
+    /// straight lines, for a crossing next to a barrier of the reactant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integral_over_leading: Option<f64>,
+    /// [`SpinBoson::correlation_return`]. For a molecule it is that of the quadratic surfaces of
+    /// its crossing point.
     pub correlation_return: Option<f64>,
     pub ratio_to_classical: Option<f64>,
     pub exact_ratio_to_classical: Option<f64>,
@@ -624,8 +632,9 @@ pub struct GoldenRecord {
     pub newton_steps: Option<usize>,
     pub gradients: Option<usize>,
     pub hessians: Option<usize>,
-    /// That the instanton is far from the exact rate, and by which factor. Without an exact
-    /// rate there is no such check.
+    /// Why the rate is less certain than its status says, from [`joined`]: that it is far from
+    /// the exact rate and by which factor, what the harmonic surfaces of a molecule show,
+    /// or that steepest descent does not hold for paths next to a barrier.
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
@@ -734,6 +743,12 @@ fn instanton(
     )
 }
 
+/// The warning of a row with all its reasons.
+fn joined(reasons: impl IntoIterator<Item = String>) -> Option<String> {
+    let reasons: Vec<String> = reasons.into_iter().collect();
+    (!reasons.is_empty()).then(|| reasons.join("; "))
+}
+
 /// The warning of `rate` when it is more than a factor of [`FAR_FROM_EXACT`] from the exact
 /// one. Its argument is the logarithm of the instanton rate over the exact rate.
 fn far_from_exact(rate: &str, log_ratio: f64) -> Option<String> {
@@ -774,6 +789,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
             Some(_) if returned.is_some_and(|share| share < APPROXIMATE_RETURN) => "ok",
             Some(_) => "approximate",
         },
+        integral_over_leading: None,
         correlation_return: returned,
         ratio_to_classical: log_rate.map(ratio),
         exact_ratio_to_classical: exact_log_rate.map(ratio),

@@ -481,7 +481,7 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
     Ok(exact_sum_f64(&[
         0.5 * (2.0 * PI * pair.hbar).ln(),
         2.0 * (coupling.abs() / pair.hbar).ln(),
-        -0.5 * (-tau_curvature).ln(),
+        -0.5 * tau_curvature.abs().ln(),
         log_fluctuation,
         -action / pair.hbar,
     ]))

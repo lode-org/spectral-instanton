@@ -1729,9 +1729,7 @@ fn settle<P: Pes>(
     let system = &config.system;
     let (found, left) = match free_coordinates(system, geometry) {
         None => {
-            let (molecule, periodic) = (system.molecule, system.periodic);
-            let search =
-                saddle::locate(config, pes, given, &geometry.masses_au, molecule, periodic)?;
+            let search = saddle::locate(config, pes, given, &geometry.masses_au, None)?;
             let point = |saddle: saddle::Saddle| (saddle.x.clone(), saddle);
             (search.saddle.map(point), search.left)
         }
@@ -1741,7 +1739,7 @@ fn settle<P: Pes>(
                 free: &free,
             };
             let (start, masses) = (free.start(), free.masses());
-            let search = saddle::locate(config, &mut surface, start, masses, false, false)?;
+            let search = saddle::locate(config, &mut surface, start, masses, Some(&free))?;
             let point = |saddle: saddle::Saddle| (free.point(&saddle.x), saddle);
             (search.saddle.map(point), search.left)
         }

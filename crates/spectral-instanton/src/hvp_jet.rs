@@ -63,7 +63,7 @@ impl Tay {
 
     pub fn exp(self) -> Result<Self, SiError> {
         let mut w = [0.0; 4];
-        w[0] = libm::exp(self.c[0]);
+        w[0] = rgsafemath_core::exp_certified(self.c[0]);
         if !w[0].is_finite() {
             return Err(SiError::runtime("the Taylor exponential overflowed"));
         }

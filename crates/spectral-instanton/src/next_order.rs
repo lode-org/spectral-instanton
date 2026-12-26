@@ -691,7 +691,7 @@ pub fn quartic_window_gamma(half: f64, points: usize) -> Result<f64, SiError> {
     let mut acceleration = vec![0.0; n];
     for i in 0..n {
         let t = nodes[i];
-        let shape = 1.0 / (1.0 + libm::exp(-t));
+        let shape = 1.0 / (1.0 + rgsafemath_core::exp_certified(-t));
         let tower = hvp_tower_from_force(&[shape], &[1.0], quartic_force)?;
         curvature[i] = tower.hvp[0];
         third[i] = tower.cubic[0];

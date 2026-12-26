@@ -495,7 +495,7 @@ pub fn kinetic_gradient(
 }
 
 /// `2 Σ_t w_t cos(kφ_t) f_t / φ̇_t`.
-fn potential_projection(
+pub(crate) fn potential_projection(
     samples: &[f64],
     k_count: usize,
     d: usize,

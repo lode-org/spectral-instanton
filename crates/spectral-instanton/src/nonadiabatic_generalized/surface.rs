@@ -73,8 +73,11 @@ pub(super) struct Grids {
 #[derive(Debug, Clone)]
 pub(super) struct Choice {
     pub(super) surface: Surface,
-    /// Largest relative change of the rate to the [`FARTHER_SURFACES`], for a surface with
-    /// a relevant part of `c(0)` on paths whose rate is unknown.
+    /// Whether it is far from the crossing, where paths with an unknown rate may be a
+    /// relevant part of `c(0)`.
+    pub(super) distant: bool,
+    /// Largest relative change of the rate to the [`FARTHER_SURFACES`] of a distant surface,
+    /// and the change to the distant surface for one near the crossing.
     pub(super) position_error: Option<f64>,
 }
 
@@ -547,15 +550,20 @@ impl<'a> Branches<'a> {
         } else {
             None
         };
-        let distant = distant.filter(|distant| {
+        let mut position_error = None;
+        if let Some(distant) = distant {
             let rates = surface.ln_rate().zip(distant.surface.ln_rate());
             let limit = LARGEST_DISAGREEMENT.ln();
-            unreliable || rates.is_none_or(|(near, far)| (near - far).abs() > limit)
-        });
-        Ok(distant.unwrap_or(Choice {
+            if unreliable || rates.is_none_or(|(near, far)| (near - far).abs() > limit) {
+                return Ok(distant);
+            }
+            position_error = Some(surface.rate_change(&distant.surface));
+        }
+        Ok(Choice {
             surface,
-            position_error: None,
-        }))
+            distant: false,
+            position_error,
+        })
     }
 
     /// First surface of `grid` with the golden rule, from which on the rate stays the same.
@@ -597,6 +605,7 @@ impl<'a> Branches<'a> {
             if let Some(surface) = missing {
                 unresolved.get_or_insert(Choice {
                     surface,
+                    distant: true,
                     position_error,
                 });
                 return None;
@@ -604,6 +613,7 @@ impl<'a> Branches<'a> {
             let few = surface.hopping_share(Contribution::is_unknown) <= LARGEST_GAP;
             (few || shift >= LEAST_SHIFT).then_some(Choice {
                 surface,
+                distant: true,
                 position_error,
             })
         });

@@ -29,8 +29,9 @@ use crate::workflow::{
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabatic surface; \
     close to the crossover temperature the rate is up to 30 % too large, and at low \
-    temperature it is up to 40 % too small, so compare it with the exact rate, or with the \
-    golden rule at weak coupling for a biased model";
+    temperature it is up to 40 % too small; rate_error estimates the whole error and is no \
+    bound, so compare the rate with the exact one, or with the golden rule at weak coupling \
+    for a biased model";
 
 /// What the two exact rates of a report are, and which one is the reference of the solver.
 /// They differ in what the product does. An instanton rate has a reactant in thermal
@@ -58,6 +59,9 @@ const LEAST_ENERGY_RATIO: f64 = 2.2;
 
 /// Magnitude of [`GeneralizedNaRate::next_order`] above which a row has a warning.
 const LARGE_NEXT_ORDER: f64 = 0.2;
+
+/// Relative change of the rate to another dividing surface above which a row has a warning.
+const LARGE_SURFACE_CHANGE: f64 = 0.1;
 
 fn schema_version() -> u32 {
     1
@@ -371,9 +375,18 @@ pub struct AnyCouplingRecord {
     pub rate_zr: Option<f64>,
     pub exact_rate_zr: Option<f64>,
     pub ratio_to_exact: Option<f64>,
-    /// Relative change of the rate at the last refinement of the mesh. The distance of the
-    /// theory from the exact rate is not part of it.
-    pub mesh_error: Option<f64>,
+    /// Estimated relative error of `rate_zr` against the exact rate: the sum of
+    /// `surface_error`, the size of `next_order`, `theory_error` and `numerical_error`. It is
+    /// no bound.
+    pub rate_error: Option<f64>,
+    /// Part of the error from the choice of the dividing surface. Absent without another
+    /// surface to compare with.
+    pub surface_error: Option<f64>,
+    /// Part of the error from the expansion around the paths.
+    pub theory_error: Option<f64>,
+    /// Only the numerical part of the error: the relative change of the rate at the last
+    /// refinement of the mesh.
+    pub numerical_error: Option<f64>,
     /// Largest relative change of the rate when a distant surface moves further out. Absent
     /// for a surface near the crossing.
     pub position_error: Option<f64>,
@@ -632,8 +645,14 @@ impl References {
 
 fn warning(rate: &GeneralizedNaRate) -> Option<String> {
     let energies = rate.energy_ratio.zip(rate.product_energy_ratio);
+    let change = rate
+        .surface_change
+        .filter(|change| change.abs() > LARGE_SURFACE_CHANGE);
+    let too_large = change.is_some_and(|change| change < 0.0);
     let low = |&(reactant, product): &(f64, f64)| {
-        reactant.max(product) < LEAST_ENERGY_RATIO && rate.action_margin >= CLEAR_OF_CROSSOVER
+        reactant.max(product) < LEAST_ENERGY_RATIO
+            && rate.action_margin >= CLEAR_OF_CROSSOVER
+            && !too_large
     };
     let low_energy = energies.filter(low).map(|(reactant, product)| {
         format!(
@@ -649,7 +668,19 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
             100.0 * size
         )
     });
-    let warnings: Vec<_> = low_energy.into_iter().chain(large_order).collect();
+    let surface = change.map(|change| {
+        format!(
+            "the rate depends on the choice of the dividing surface: another one that holds \
+             too gives a rate that is {:.0} % {}, so this rate may be too {}",
+            100.0 * change.abs(),
+            if too_large { "smaller" } else { "larger" },
+            if too_large { "large" } else { "small" },
+        )
+    });
+    let warnings: Vec<_> = [surface, low_energy, large_order]
+        .into_iter()
+        .flatten()
+        .collect();
     (!warnings.is_empty()).then(|| warnings.join("; "))
 }
 
@@ -691,7 +722,10 @@ fn row(
         ratio_to_exact: solved
             .zip(exact)
             .map(|(rate, exact)| rate.rate_zr / exact.rate_zr),
-        mesh_error: solved.and_then(|rate| rate.mesh_error),
+        rate_error: solved.map(GeneralizedNaRate::relative_error),
+        surface_error: solved.and_then(GeneralizedNaRate::surface_error),
+        theory_error: solved.map(|rate| rate.theory_error),
+        numerical_error: solved.and_then(|rate| rate.mesh_error),
         position_error: solved.and_then(|rate| rate.position_error),
         unresolved_branches: unresolved_branches(&found),
         exact_error: exact.map(|exact| exact.error),
@@ -756,7 +790,7 @@ pub fn execute(config: &AnyCouplingConfig) -> Result<AnyCouplingReport, SiError>
     })
 }
 
-const CSV_COLUMNS: [&str; 42] = [
+const CSV_COLUMNS: [&str; 45] = [
     "system",
     "command",
     "model",
@@ -766,7 +800,10 @@ const CSV_COLUMNS: [&str; 42] = [
     "rate_zr",
     "exact_rate_zr",
     "ratio_to_exact",
-    "mesh_error",
+    "rate_error",
+    "surface_error",
+    "theory_error",
+    "numerical_error",
     "position_error",
     "unresolved_branches",
     "exact_error",
@@ -819,7 +856,10 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             optional(row.rate_zr),
             optional(row.exact_rate_zr),
             optional(row.ratio_to_exact),
-            optional(row.mesh_error),
+            optional(row.rate_error),
+            optional(row.surface_error),
+            optional(row.theory_error),
+            optional(row.numerical_error),
             optional(row.position_error),
             count(row.unresolved_branches),
             optional(row.exact_error),

@@ -200,6 +200,17 @@ pub const CLEAR_OF_CROSSOVER: f64 = 2.5;
 /// Error of the next order from its differences that does not matter.
 const NEXT_ORDER_TOLERANCE: f64 = 0.02;
 
+/// Part of the rate that is missing for a path without energy above both wells.
+///
+/// This and [`CROSSOVER_ERROR`] are from 697 rates of double wells at 1.6 to 5 with `beta`
+/// from 1.5, without the wells at 2, 3 and 4. [`GeneralizedNaRate::relative_error`] holds the
+/// exact rate for 98 % of them. It also holds it for all 186 rates of the wells left out, and
+/// for 278 of 281 rates of the SH and SD bonds.
+const LOW_ENERGY_ERROR: f64 = 0.2;
+
+/// Error close to the crossover times the square of [`GeneralizedNaRate::action_margin`].
+const CROSSOVER_ERROR: f64 = 0.3;
+
 /// Largest share in the rate of the paths without an estimate of such a change.
 const LARGEST_UNKNOWN_CHANGE: f64 = 0.1;
 
@@ -397,6 +408,19 @@ pub struct GeneralizedNaRate {
     /// distances [`FARTHER_SURFACES`] times this one. For a surface near the crossing it is
     /// the change to the distant one, and `None` when that was not needed or not found.
     pub position_error: Option<f64>,
+    /// Relative change of the rate from this dividing surface to the other one that holds as
+    /// well: a distant one for a surface near the crossing, and the reverse. The exact rate does
+    /// not depend on the surface. Both rates can have the same error, so the change is a sign
+    /// of an error and no bound.
+    ///
+    /// It is `None` when only one of them holds, and for an [`Self::action_margin`] between 3
+    /// and [`FAR_FROM_CROSSOVER`], where the distant one is not evaluated. It is also `None`
+    /// when the distant one was taken because of the disagreement, see
+    /// [`LARGEST_DISAGREEMENT`]: the rate near the crossing is wrong then.
+    pub surface_change: Option<f64>,
+    /// Estimated relative error of the expansion around the paths, see
+    /// [`Self::relative_error`].
+    pub theory_error: f64,
     /// Positions at which the diabatic potentials were evaluated, on all meshes.
     pub pot_evals: usize,
     /// Positions at which their second derivatives were evaluated. Every step uses
@@ -404,6 +428,47 @@ pub struct GeneralizedNaRate {
     pub hess_evals: usize,
     /// Nodes of the ring on the mesh of the result.
     pub quad_nodes_per_instanton: usize,
+}
+
+impl GeneralizedNaRate {
+    /// Estimated relative error of the rate by the choice of the dividing surface: the larger
+    /// one of [`Self::surface_change`] and [`Self::position_error`]. `None` without both.
+    #[must_use]
+    pub fn surface_error(&self) -> Option<f64> {
+        let change = self.surface_change.map(f64::abs);
+        change
+            .into_iter()
+            .chain(self.position_error)
+            .reduce(f64::max)
+    }
+
+    /// Estimated relative error of the rate against the exact one. It is an estimate and no
+    /// bound.
+    ///
+    /// This is the sum of the parts from the surface ([`Self::surface_error`]), from the
+    /// integral over time ([`Self::next_order`], or its limit [`LARGEST_NEXT_ORDER`] when it
+    /// is unknown), from the theory ([`Self::theory_error`]) and from the mesh
+    /// ([`Self::mesh_error`]).
+    ///
+    /// The part of the theory is
+    ///
+    /// ```text
+    /// 0.2 exp(-E / (hbar omega)) + 0.3 / m^2 + |expansion_change| + p / 2
+    /// ```
+    ///
+    /// The first term is the shortfall of a path with an energy `E` of few quanta `hbar omega`
+    /// above both wells, and the second one the surplus of a path with a small
+    /// [`Self::action_margin`] `m`. Their two numbers come from a comparison with exact rates
+    /// of double wells. The third one is its limit [`LARGEST_EXPANSION_CHANGE`] when it is
+    /// unknown. The last one is there for a surface with only the golden rule, which misses
+    /// that a path can hop back, with the Landau--Zener exponent `p` of the hop.
+    #[must_use]
+    pub fn relative_error(&self) -> f64 {
+        self.surface_error().unwrap_or(0.0)
+            + self.next_order.map_or(LARGEST_NEXT_ORDER, f64::abs)
+            + self.theory_error
+            + self.mesh_error.unwrap_or(0.0)
+    }
 }
 
 /// Rate of a two-state model for any diabatic coupling `delta`, from instantons on
@@ -498,16 +563,21 @@ pub fn lobatto_generalized_na_rate(
     let mut evaluations = 0;
     loop {
         let mesh = problem(elements);
+        let branches = Branches::new(&mesh, symmetry, &rules);
         let Choice {
             surface,
             distant,
             position_error,
-        } = Branches::new(&mesh, symmetry, &rules).choose(&grids, opts.refine_xa)?;
+            surface_change,
+        } = branches.choose(&grids, opts.refine_xa)?;
+        let hops_back = branches.hops_back(&surface);
         evaluations += mesh.evaluations();
         let checks = |mesh_error| Checks {
             mesh_error,
             distant,
             position_error,
+            surface_change,
+            hops_back,
         };
         let unresolved = |surface: Surface| GeneralizedNaRefusal::Unresolved {
             x_alpha: surface.x_alpha * system.length,
@@ -578,6 +648,8 @@ struct Checks {
     mesh_error: Option<f64>,
     distant: bool,
     position_error: Option<f64>,
+    surface_change: Option<f64>,
+    hops_back: f64,
 }
 
 /// See [`GeneralizedNaRate::next_order`].
@@ -659,6 +731,21 @@ fn energy_ratios(system: &Reduced, surface: &Surface) -> Option<[f64; 2]> {
     Some(floors.map(|floor| 2.0 * (energy - floor) / well.frequency))
 }
 
+/// See [`GeneralizedNaRate::relative_error`].
+fn theory_error(
+    energy_ratios: Option<[f64; 2]>,
+    margin: f64,
+    expansion_change: Option<f64>,
+    hops_back: f64,
+) -> f64 {
+    // The ratios are to the zero-point energy, half a quantum.
+    let quanta = energy_ratios.map_or(0.0, |[reactant, product]| 0.5 * reactant.max(product));
+    LOW_ENERGY_ERROR * (-quanta).exp()
+        + CROSSOVER_ERROR / (margin * margin)
+        + expansion_change.map_or(LARGEST_EXPANSION_CHANGE, f64::abs)
+        + hops_back
+}
+
 /// Convert the best surface to the units of the model.
 fn report(
     problem: &Problem,
@@ -669,6 +756,8 @@ fn report(
         mesh_error,
         distant,
         position_error,
+        surface_change,
+        hops_back,
     }: Checks,
 ) -> Result<GeneralizedNaRate, GeneralizedNaRefusal> {
     let (system, mesh) = (&problem.system, &problem.mesh);
@@ -738,6 +827,12 @@ fn report(
         .collect();
     let residuals = surface.paths.iter().map(|p| p.residual);
     let energy_ratios = energy_ratios(system, &surface);
+    let theory_error = theory_error(
+        energy_ratios,
+        surface.action_margin(),
+        expansion_change,
+        hops_back,
+    );
     Ok(GeneralizedNaRate {
         rate_zr,
         c0_total,
@@ -762,6 +857,8 @@ fn report(
         elems_per_panel: mesh.elements,
         mesh_error,
         position_error,
+        surface_change,
+        theory_error,
         pot_evals: evaluations,
         hess_evals: evaluations,
         quad_nodes_per_instanton: mesh.ring_nodes(),

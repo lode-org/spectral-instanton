@@ -23,12 +23,31 @@ Close to the crossover the maximum of the action in the imaginary time is flat f
 |     3 |         3.25 |        0.98 |                    1.06 |                   1.01 |
 |   3.5 |         2.75 |        1.00 |                    1.12 |                   1.02 |
 
-The step is larger between temperatures that are closer. For $x_0 = 1.6$ the ratio is 0.79 at $\beta = 5.75$ and 1.17 at 5.77. At a coupling of 100 cm^{-1} it is 0.86 at 324 K and 1.13 at 323 K for the SH bond below, and 1.00 at 271 K and 1.27 at 270 K for SD.
+The step is larger between temperatures that are closer: over wells at 1.6 to 4 and the bonds below it is 14 to 95 %. For $x_0 = 1.6$ the ratio is 0.79 at $\beta = 5.75$ and 1.17 at 5.77. At a coupling of 100 cm^{-1} it is 0.86 at 324 K and 1.13 at 323 K for the SH bond below, and 1.00 at 271 K and 1.27 at 270 K for SD.
 
-=mesh_error= shows neither this nor the error at low temperature, so read =ratio_to_exact= too, and =ratio_to_projected= where a row has it.
+On both sides of such a step, up to an =action_margin= of 3, the solver evaluates both surfaces. The rate stays that of one surface and is no mean. The difference to the other one is =surface_error=, and above 10 % the row has a =warning= that says whether the rate may be too large or too small. The exact rate does not depend on the surface, so a difference is a sign of an error. It is no bound: both rates can be wrong by the same amount.
+
+** The error of the rate
+=rate_error= is one estimate of the whole relative error, for the distance of the exact rate from =rate_zr=. It is the sum of four parts:
+
+- =surface_error=, from the choice of the dividing surface.
+- the size of =next_order=, from the integral over time, or 1 when this is unknown.
+- =theory_error=, from the expansion around the paths. It is $0.2\, e^{-E / \hbar\omega} + 0.3 / m^2 + |c| + p / 2$ with the larger one $E$ of the energies of the path above the reactant and the product, the =action_margin= $m$ and the =expansion_change= $c$, or 0.2 when $c$ is unknown. The exponent $p$ of the hop is there only for a surface with the golden rule alone, which misses that a path can hop back.
+- =numerical_error=, from the mesh. It is small nearly always and says nothing about the other three.
+
+The factors 0.2 and 0.3 come from a comparison with exact rates of double wells at other $x_0$ than 2, 3 and 4. It is an estimate and no bound, and a rate can lie outside. The rows below have an exact rate, and most of them are close to the temperature where the surface changes. The second column has those with the exact rate inside:
+
+| Rows                                                   | Inside      | Median of =rate_error= | Median distance |
+|--------------------------------------------------------+-------------+------------------------+-----------------|
+| Double wells at 1.6 to 5, $\beta$ below 1.5            | 19 of 19    |                   0.06 |            0.06 |
+| The same wells except 2, 3 and 4, $\beta$ from 1.5     | 203 of 205  |                   0.33 |            0.07 |
+| Double wells at 2, 3 and 4, $\beta$ from 1.5           | 186 of 186  |                   0.20 |            0.06 |
+| SH and SD, 150 to 500 K                                | 278 of 281  |                   0.27 |            0.12 |
+
+The three bonds outside are SD at 150 K, with 0.72 times the exact rate and a =rate_error= of 0.34 to 0.36. The estimate is often several times too large, because =next_order= is. So =ratio_to_exact= is better where there is one, and =ratio_to_projected= where a row has it.
 
 ** Weak coupling and the distant surface
-At weak coupling a surface far from the crossing gives the golden rule, and the rate there does not depend on the position. The solver looks for such a surface when the paths near the crossing have no reliable rate, which happens for a strongly biased reaction and close to the crossover. Far from the crossover, where =action_margin= is more than 5, it also takes the distant surface when the two rates differ by more than a factor of 1.1: for a biased reaction at low temperature the rate near the crossing can be 2.3 times too large. In 1470 rows of biased wells with $\beta$ from 8 to 60 every rate is then 0.92 to 1.10 times the golden rule. =position_error= is the change of the rate with the position. For a surface near the crossing it is the change to the distant one, so it is at most 10 %. The surface is used only while the coupling is weak enough for the golden rule. The [[file:nonadiabatic.org][page of the solver]] has the conditions. In 825 rows of double wells and of the SH and SD bonds where they hold, the rate was 0.79 to 1.15 times the exact one.
+At weak coupling a surface far from the crossing gives the golden rule, and the rate there does not depend on the position. The solver looks for such a surface when the paths near the crossing have no reliable rate, which happens for a strongly biased reaction and close to the crossover. Far from the crossover, where =action_margin= is more than 5, it also takes the distant surface when the two rates differ by more than a factor of 1.1: for a biased reaction at low temperature the rate near the crossing can be 2.3 times too large. In 1470 rows of biased wells with $\beta$ from 8 to 60 every rate is then 0.92 to 1.10 times the golden rule. =position_error= is the change of the rate with the position. For a surface near the crossing it is the change to the distant one. It is at most 10 % there, unless =action_margin= is below 3. The surface is used only while the coupling is weak enough for the golden rule. The [[file:nonadiabatic.org][page of the solver]] has the conditions. In 825 rows of double wells and of the SH and SD bonds where they hold, the rate was 0.79 to 1.15 times the exact one.
 
 For the double well without a bias at a coupling of $10^{-4}$ these are the ratios to the exact rate:
 
@@ -164,7 +183,10 @@ The report has =schema_version=, =command=, =validity=, =conventions=, =system=,
 | =rate_zr=                                            | Rate of the solver.                                                                                  |
 | =exact_rate_zr=                                      | Exact rate, or null when neither of the two is certain and for the biased model. The next three are null then too. |
 | =ratio_to_exact=                                     | =rate_zr= over =exact_rate_zr=.                                                                      |
-| =mesh_error=                                         | Relative change of =rate_zr= when the elements of the path were halved. Its numerical error is about a seventh of this. |
+| =rate_error=                                         | Estimated relative error of =rate_zr= against the exact rate, the sum of =surface_error=, the size of =next_order=, =theory_error= and =numerical_error=. |
+| =surface_error=                                      | Part of it from the choice of the dividing surface: the difference to the other surface or =position_error=, whichever is larger. Null when no other surface was compared. |
+| =theory_error=                                       | Part of it from the expansion around the paths.                                                      |
+| =numerical_error=                                    | Part of it from the mesh: the relative change of =rate_zr= when the elements of the path were halved. The rate has about a seventh of this. |
 | =exact_error=                                        | Estimated relative error of =exact_rate_zr=.                                                         |
 | =exact_method=                                       | =scattering= or =flux-side=, see below.                                                              |
 | =projected_rate_zr=                                  | Exact rate of the model with an open product, where levels below the asymptotes can matter. See below. |

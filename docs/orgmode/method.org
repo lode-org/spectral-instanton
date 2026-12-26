@@ -188,6 +188,8 @@ On the Corchado 2009 (CBE) surface of H + CH4 the =rate= command integrates over
 
 On the CBE surface, down to 40 K, the bent orbits lie less than $0.1\,\hbar$ below the straight one, so none of them has a neighbourhood of its own: the Gaussian factor of any one orbit is too large by one or two orders of magnitude, and multiplying it by three makes it worse.
 
+The pair is the lowest one of equal modes of the straight orbit, and not the one nearest zero. On cooling another pair can come nearer to zero than the bend: on the CBE surface below about 46 K for T + CH4, 38 K for D + CH4 and 20 K for H + CH4.
+
 With $z$ the amplitude of the pair and every other mode relaxed and Gaussian at fixed $z$,
 
 \[

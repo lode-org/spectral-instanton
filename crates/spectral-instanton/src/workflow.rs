@@ -3790,8 +3790,6 @@ fn atomic_units(energy: f64, forces: Vec<f64>) -> (f64, Vec<f64>) {
     (energy * EV_TO_HARTREE, gradient)
 }
 
-/// Error of second order removed from two central differences, the second of
-/// twice the step.
 fn length(values: &[f64]) -> f64 {
     values.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
@@ -3819,6 +3817,8 @@ fn energies_fit(differences: &[(Vec<f64>, f64)]) -> bool {
         .any(|(_, jump)| *jump > LARGEST_ENERGY_JUMP)
 }
 
+/// Error of second order removed from two central differences, the second of
+/// twice the step.
 fn fourth_order(narrow: &[f64], wide: &[f64]) -> Vec<f64> {
     narrow
         .iter()

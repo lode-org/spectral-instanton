@@ -274,6 +274,26 @@ fn a_cold_biased_model_gives_its_golden_rule() {
     assert!(number(&rows[2], "position_error") < 0.01);
 }
 
+/// The row had status `ok` and a rate.
+#[test]
+fn a_correlation_function_that_does_not_decay_is_refused() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = -0.02676"),
+        ("x0 = 4.0", "x0 = 2.51375"),
+        ("[6.0]", "[22.7378]"),
+        (COUPLINGS, "[0.03581]"),
+    ];
+    let report = report(&any_coupling(&well("undamped", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "refused");
+    assert!(row["rate_zr"].is_null());
+    assert_eq!(row["refusal"]["kind"], "no-decay");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("does not decay"), "{reason}");
+    assert!(reason.contains("95 %"), "{reason}");
+    assert!(row["golden_rule_rate_zr"].is_null());
+}
+
 #[test]
 fn a_bias_belongs_to_the_biased_model_only() {
     for (name, model) in [

@@ -126,6 +126,8 @@ There is no exact rate at any coupling, so =exact_rate_zr= and =ratio_to_exact= 
 
 The golden rule is itself an approximation. For a bias that is a multiple of $\hbar\omega$ the exact golden rule of these wells is a Bessel function, and the closed form is within 1.1 % of it for a bias of 8 to 32 and $\beta$ of 1 to 80. Without a bias it is 5 % below it at $\beta = 6$, and it does not hold below that temperature, where only the lowest level of each well takes part.
 
+These wells are closed, and at low temperature the correlation function of two nearly equal ones comes back before it has decayed. There is no rate then, and the row is refused as =no-decay= when more than 75 % of it is left after half a period of the wells. This needs a bias below $0.15\, \hbar\omega$. The golden rule of these wells has the same Gaussian integral over time, so =golden_rule_rate_zr= is null there too. The [[file:nonadiabatic.org][page of the solver]] has the numbers.
+
 ** =[model]= with =kind = "predissociation"=
 | Key                               | Type   | Meaning                                                                       |
 |-----------------------------------+--------+-------------------------------------------------------------------------------|
@@ -165,7 +167,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =prov
 | =scattering_rate_zr=, =flux_side_rate_zr=            | Both exact rates.                                                                                    |
 | =flux_side_plateau_error=                            | Largest relative change of the flux-side rate over its plateau, at most 0.25.                        |
 | =flux_side_rounding_error=                           | Bound of the relative rounding error of the flux-side rate, at most 0.01. It is certified for the double well and an estimate for the bond. |
-| =golden_rule_rate_zr=                                | Weak-coupling limit for harmonic wells that do not end at their minimum, with the bias of the model. Null for the bond. |
+| =golden_rule_rate_zr=                                | Weak-coupling limit for harmonic wells that do not end at their minimum, with the bias of the model. Null for the bond, and in a row that is refused as =no-decay=. |
 | =surface_position=                                   | $x_\alpha$, the distance from the crossing of the potentials.                                        |
 | =position_error=                                     | Largest relative change of the rate when a distant surface moves further out. Null for a surface near the crossing. |
 | =nuclear_share=, =mixed_share=, =electronic_share=   | Parts of the rate from paths with two, one and no nuclear flux operators.                            |
@@ -174,7 +176,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =prov
 | =energy_ratio=                                       | Energy of the main path above the minimum of the reactant, over the zero-point energy of a harmonic well with the curvature there. |
 | =warning=                                            | Null, or why the rate may be wrong although it is not refused.                                       |
 | =elements_per_panel=, =potential_evaluations=        | Mesh and cost.                                                                                       |
-| =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =anharmonic=, =imaginary-time=, =mesh=, =no-path=, =cancelled= and =invalid-input=. |
+| =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =anharmonic=, =imaginary-time=, =no-decay=, =mesh=, =no-path=, =cancelled= and =invalid-input=. |
 | =exact_refusal=                                      | Null, or the same for =exact_rate_zr=.                                                               |
 | =scattering_refusal=, =flux_side_refusal=            | Null, or the same for the two exact rates.                                                           |
 | =wall_seconds=                                       | Wall time of the row.                                                                                |

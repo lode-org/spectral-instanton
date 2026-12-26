@@ -249,6 +249,21 @@ impl<'a> Reduced<'a> {
         })
     }
 
+    /// Frequency of the wells when both are closed, the larger one of the two.
+    ///
+    /// A well is closed when its potential is above the crossing at the distance between the
+    /// wells behind its minimum. The motion in an open one does not come back.
+    pub(super) fn closed_frequency(&self) -> Option<f64> {
+        let [reactant, product] = self.wells;
+        let value = |x: f64, state: usize| self.states(x)[state][0];
+        let top = value(0.0, 0);
+        if value(reactant - self.span, 0) <= top || value(product + self.span, 1) <= top {
+            return None;
+        }
+        let stiffness = self.states(reactant)[0][2].max(self.states(product)[1][2]);
+        (stiffness > 0.0).then(|| stiffness.sqrt())
+    }
+
     /// Value, first and second derivative of both diabatic potentials.
     pub(super) fn states(&self, x: f64) -> [[f64; 3]; 2] {
         let scale = |(v, dv, ddv): (f64, f64, f64)| {

@@ -129,6 +129,14 @@ pub const DISTANT_POSITIONS: [f64; 6] = [0.5, 0.62, 0.76, 0.92, 1.25, 1.75];
 /// Largest number of elements per panel that the refinement of a mesh reaches.
 pub const MOST_ELEMENTS: usize = 64;
 
+/// Largest part of the correlation function of two closed wells that is left after half a
+/// period of their motion.
+///
+/// The integral over time is that of a Gaussian without an end. Against the integral of the
+/// golden rule up to half a period it is 1.20 to 1.23 times too large at this limit, 1.8 at
+/// 0.9 and 2.6 at 0.95. Below 0.7 the two are always within 15 %.
+pub const LARGEST_RETURN: f64 = 0.75;
+
 /// Largest [`GeneralizedNaRate::mesh_error`], the relative change of the rate when all
 /// elements are halved. The error of the rate on the finer mesh is about a seventh of it.
 pub const LARGEST_MESH_ERROR: f64 = 5e-3;
@@ -430,6 +438,8 @@ pub struct GeneralizedNaRate {
 ///   fluctuations of the path, which would change the rate by more than 20 %.
 /// - [`GeneralizedNaRefusal::ImaginaryTime`]: with its fluctuations, `c(0)` has its minimum
 ///   at another imaginary time, where the rate would be more than 20 % smaller.
+/// - [`GeneralizedNaRefusal::NoDecay`]: two closed wells whose correlation function comes back
+///   before it is gone, see [`LARGEST_RETURN`].
 /// - [`GeneralizedNaRefusal::NoRate`]: no branch with a rate.
 /// - [`GeneralizedNaRefusal::Mesh`]: 64 elements per panel do not resolve the rate.
 pub fn lobatto_generalized_na_rate(
@@ -596,6 +606,16 @@ fn report(
     let positive = position_error.is_some() || ln_correlation < f64::INFINITY;
     if !(rate > 0.0 && positive) {
         return Err(GeneralizedNaRefusal::Cancelled { x_alpha });
+    }
+    if let Some(frequency) = system.closed_frequency() {
+        // One vibration gives `exp(-K (1 - cos(w t)) / w^2)` with the second derivative `K`.
+        let remaining = (-2.0 * surface.width() / frequency.powi(2)).exp();
+        if remaining > LARGEST_RETURN {
+            return Err(GeneralizedNaRefusal::NoDecay {
+                remaining,
+                half_period: PI / frequency * system.time,
+            });
+        }
     }
     let before = problem.evaluations();
     let expansion_change = expansion_change(problem, rules, &surface, rate)?;

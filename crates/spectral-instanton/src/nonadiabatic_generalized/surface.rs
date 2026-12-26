@@ -146,7 +146,7 @@ impl Surface {
     /// after the other, until the rest is one.
     fn integrate_time(&mut self) {
         while self.known().next().is_some() {
-            let width = -self.sum(|p| p.flux * p.curvature) / self.sum(|p| p.flux);
+            let width = self.width();
             if width > 0.0 && self.time_spread(width) <= LARGEST_TIME_SPREAD {
                 let integral = (2.0 * PI / width).sqrt();
                 for path in self.paths.iter_mut().filter(|p| p.rate.is_ok()) {
@@ -163,6 +163,11 @@ impl Surface {
                 }
             }
         }
+    }
+
+    /// Second derivative of `-ln c` in real time at `t = 0`, for the paths with a rate.
+    pub(super) fn width(&self) -> f64 {
+        -self.sum(|p| p.flux * p.curvature) / self.sum(|p| p.flux)
     }
 
     /// Next order of the integral of the paths with a rate over real time by the spread of

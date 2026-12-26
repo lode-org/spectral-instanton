@@ -102,10 +102,10 @@ fn the_estimate_is_near_the_exact_change() {
     let cases: [(&str, &dyn GeneralizedNaModel, f64, f64); 6] = [
         ("flat behind the wells", &flat(8.0), 8.0, -0.014),
         ("flat behind the wells", &flat(12.0), 12.0, -0.023),
-        ("deep Morse wells", &morse(2.5, 20.0), 12.0, 0.024),
+        ("deep Morse wells", &morse(2.5, 20.0), 9.0, 0.038),
         ("Morse wells", &morse(2.0, 8.0), 8.0, 0.092),
         ("quartic wells", &quartic, 4.0, -0.113),
-        ("quartic wells", &quartic, 12.0, -0.140),
+        ("quartic wells", &quartic, 6.0, -0.118),
     ];
     for (what, model, beta, exact) in cases {
         let found = distant(model, beta, 1e-4, 10.0).unwrap().expansion_change;
@@ -119,7 +119,7 @@ fn the_estimate_is_near_the_exact_change() {
 
 #[test]
 fn harmonic_wells_have_hardly_a_change() {
-    for beta in [6.0, 24.0] {
+    for beta in [6.0, 12.0] {
         let opts = GeneralizedLobattoOptions::default();
         let model = BiasedHarmonic { bias: 0.0 };
         let rate = lobatto_generalized_na_rate(&model, beta, 1e-4, &opts).unwrap();

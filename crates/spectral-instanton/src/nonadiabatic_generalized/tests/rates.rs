@@ -187,17 +187,20 @@ fn rate_approaches_the_born_oppenheimer_instanton() {
 }
 
 /// A distant surface leaves only the electronic flux, which is the golden rule. The wells
-/// do not end at their minima, which would change the rate at the low temperature.
+/// do not end at their minima, which would change the rate at the low temperature. Without a
+/// bias their correlation function does not decay there.
 #[test]
 fn a_distant_surface_gives_the_golden_rule() {
-    for (beta, error) in [(6.0, 1e-5), (48.0, 1e-4)] {
-        let model = ZarotiadisDoubleHarmonic {
-            beta,
-            ..ZarotiadisDoubleHarmonic::paper_default()
+    for (beta, bias, error) in [(6.0, 0.0, 1e-5), (48.0, 8.0, 1e-4)] {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0: 4.0,
+            bias,
         };
-        let wells = BiasedHarmonic { bias: 0.0 };
-        let found = lobatto_generalized_na_rate(&wells, beta, 1e-4, &at(10.0)).unwrap();
-        let expected = golden_rule_analytic_rate_zr(&model, 1e-4);
+        let found = lobatto_generalized_na_rate(&model, beta, 1e-4, &at(10.0)).unwrap();
+        let expected = biased_golden_rule_rate_zr(&model, beta, 1e-4);
         assert_close(
             found.rate_zr / expected,
             1.0,

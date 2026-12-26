@@ -23,7 +23,7 @@ use crate::{
     Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError, AMU,
     KB_DEFAULT,
 };
-use crate::forcegate::{LARGEST_ENERGY_JUMP, WRONG_STATE};
+use crate::forcegate::{LARGEST_ENERGY_JUMP, SMALLEST_GRADIENT_JUMP, WRONG_STATE};
 use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile};
 
 pub(crate) const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
@@ -35,11 +35,10 @@ const OTHER_PRODUCT_STEPS: [f64; 3] = [0.9, 1.1, 0.5];
 /// Largest change of a central difference when its step doubles, by the largest curvature met
 /// so far. AM1 of hydroxymethylene stays below 0.004, and a wrong state gives about 1.
 const LARGEST_STEP_CHANGE: f64 = 0.05;
-/// Hartree/bohr. What an electronic-structure code leaves in a gradient is smaller.
-const SMALLEST_GRADIENT_JUMP: f64 = 1.0e-4;
 
 mod crossover;
 mod rate_constant;
+mod saddle;
 mod text;
 mod uniform;
 
@@ -51,6 +50,7 @@ pub use rate_constant::{
     RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
     RowRateConstants, SpeciesSummary,
 };
+pub use saddle::SaddleShift;
 pub use uniform::RateRoute;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -347,6 +347,10 @@ pub struct WorkflowReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hvp: Option<HvpSource>,
     pub geometry: Option<String>,
+    /// The saddle that the rates refer to. Absent when it is the geometry of
+    /// the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saddle: Option<SaddleShift>,
     /// `None` when the surface is not one of potlibc.
     pub charge: Option<crate::SurfaceCharge>,
     pub provenance: Provenance,
@@ -666,8 +670,9 @@ pub struct StoppingBar {
     /// with the direct determinant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpolation: Option<f64>,
-    /// Estimated error of `ln κ` from products that are differences of
-    /// forces. `None` where it is not estimated.
+    /// Estimated error of `ln κ` from products that are differences of forces,
+    /// and from what noisy forces leave of the distance to the saddle. `None`
+    /// where it is not estimated.
     pub products: Option<f64>,
 }
 
@@ -907,6 +912,7 @@ pub fn execute(
             .geometry
             .as_ref()
             .map(|path| path.display().to_string()),
+        saddle: None,
         charge: None,
         provenance,
         crossover: None,
@@ -993,6 +999,7 @@ pub fn execute(
                 config,
                 &mut barrier.clone(),
                 &system,
+                &saddle::Left::default(),
                 || eckart_options(config),
                 vec![],
                 &mut report,
@@ -1542,6 +1549,29 @@ fn run_generic_monitored<P: Pes + Send>(
         Option<&FreeCoordinates>,
     ) -> Result<Option<f64>, SiError>,
 ) {
+    let before = monitor(pes);
+    let found = match &before.failure {
+        Some(reason) => Err(SiError::runtime(reason.clone())),
+        None => settle(config, geometry, saddle_energy, pes, report),
+    };
+    let after = monitor(pes);
+    let (settled, saddle_energy, left) = match found {
+        Ok(found) => found,
+        Err(error) => {
+            // A failed engine call answers with zeros and explains more.
+            let reason = after.failure;
+            for &temperature in command_temperatures(config, command) {
+                let error = (reason.as_ref())
+                    .map_or_else(|| error.clone(), |reason| SiError::runtime(reason.clone()));
+                (report.results).push(refused(temperature, error, Instant::now()));
+            }
+            return;
+        }
+    };
+    if let (Some(saddle), Some(_)) = (&mut report.saddle, after.force_calls) {
+        saddle.forces = calls_between(&before, &after);
+    }
+    let geometry = settled.as_ref().unwrap_or(geometry);
     let atoms = orbit_atoms(config, geometry);
     let free = free_coordinates(&config.system, geometry);
     match &free {
@@ -1551,6 +1581,7 @@ fn run_generic_monitored<P: Pes + Send>(
             geometry,
             None,
             saddle_energy,
+            &left,
             pes,
             report,
             &mut monitor,
@@ -1565,6 +1596,7 @@ fn run_generic_monitored<P: Pes + Send>(
             geometry,
             Some(free),
             saddle_energy,
+            &left,
             &mut FreeSurface { surface: pes, free },
             report,
             |pes: &mut FreeSurface<'_, P>| monitor(pes.surface),
@@ -1584,10 +1616,50 @@ fn run_generic_monitored<P: Pes + Send>(
         command,
         geometry,
         saddle_energy,
+        &left,
         pes,
         report,
         |pes| monitor(pes).failure,
     );
+}
+
+/// The geometry of the saddle where the file misses it, the energy there, and
+/// what the noise of the forces leaves uncertain about it.
+fn settle<P: Pes>(
+    config: &WorkflowConfig,
+    geometry: &Geometry,
+    energy: f64,
+    pes: &mut P,
+    report: &mut WorkflowReport,
+) -> Result<(Option<Geometry>, f64, saddle::Left), SiError> {
+    let given = &geometry.coordinates_bohr;
+    let system = &config.system;
+    let (found, left) = match free_coordinates(system, geometry) {
+        None => {
+            let (molecule, periodic) = (system.molecule, system.periodic);
+            let search =
+                saddle::locate(config, pes, given, &geometry.masses_au, molecule, periodic)?;
+            let point = |saddle: saddle::Saddle| (saddle.x.clone(), saddle);
+            (search.saddle.map(point), search.left)
+        }
+        Some(free) => {
+            let mut surface = FreeSurface {
+                surface: pes,
+                free: &free,
+            };
+            let (start, masses) = (free.start(), free.masses());
+            let search = saddle::locate(config, &mut surface, start, masses, false, false)?;
+            let point = |saddle: saddle::Saddle| (free.point(&saddle.x), saddle);
+            (search.saddle.map(point), search.left)
+        }
+    };
+    let Some((x, saddle)) = found else {
+        return Ok((None, energy, left));
+    };
+    report.saddle = Some(saddle.shift(&x, given, energy));
+    let mut settled = geometry.clone();
+    settled.coordinates_bohr = x;
+    Ok((Some(settled), saddle.energy, left))
 }
 
 /// The rows of a surface in the coordinates that the solver moves. `sample`
@@ -1599,6 +1671,7 @@ fn run_rows<P: Pes>(
     geometry: &Geometry,
     free: Option<&FreeCoordinates>,
     saddle_energy: f64,
+    left: &saddle::Left,
     pes: &mut P,
     report: &mut WorkflowReport,
     mut monitor: impl FnMut(&mut P) -> SurfaceSnapshot,
@@ -1611,6 +1684,17 @@ fn run_rows<P: Pes>(
     ) -> Result<Option<f64>, SiError>,
     sample: impl Fn(&mut P, f64, &CosineOrbit<'_>) -> Result<(OrbitFile, u64), SiError>,
 ) {
+    // The noise that shows in the products also leaves the saddle uncertain.
+    let mut step_error =
+        |system: &ColdSystem<'_>, beta: f64, products: Differenced<'_>, calls: u64, free| {
+            let error = step_error(system, beta, products, calls, free)?;
+            let left = left.error(beta)?;
+            Ok::<_, SiError>(
+                error
+                    .map(|error| error + left)
+                    .or((left > 0.0).then_some(left)),
+            )
+        };
     let writes_orbit = config.orbit_file(command).is_some();
     let turning = |orbit: Option<&Orbit>| orbit.and_then(|orbit| turning_points(orbit, free));
     let mut previous = monitor(pes);
@@ -1732,6 +1816,11 @@ fn run_rows<P: Pes>(
                 current = monitor(pes);
                 failure.map(|()| row)
             }
+            // Above the crossover there is no orbit.
+            (Ok(row), None) => left.error(beta).map(|error| {
+                products = (error > 0.0).then_some(error);
+                row
+            }),
             (result, _) => result,
         };
         let surface_failure = current.failure.as_deref();
@@ -1883,6 +1972,7 @@ fn run_rows<P: Pes>(
         config,
         pes,
         &system,
+        left,
         || cold_options(config),
         orbits,
         report,
@@ -4584,6 +4674,7 @@ mod tests {
             &config,
             &mut barrier,
             &system,
+            &saddle::Left::default(),
             || eckart_options(&config),
             vec![],
             &mut report,
@@ -4659,6 +4750,7 @@ mod tests {
             &config,
             &mut barrier.clone(),
             &system,
+            &saddle::Left::default(),
             || eckart_options(&config),
             vec![],
             &mut report,
@@ -4888,6 +4980,7 @@ mod tests {
             pes: "toy".to_string(),
             hvp: None,
             geometry: None,
+            saddle: None,
             charge: None,
             provenance: Provenance {
                 git_sha: "0".to_string(),

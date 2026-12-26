@@ -34,7 +34,8 @@ use maryada::{EnclosureOps, Interval, IntervalOps};
 use ndarray::Array1;
 use rgsaddle::{index_at, IndexCheck};
 use rgsafemath_core::{
-    exp_certified, ln1p_certified, ln_certified, log_add_exp_certified, log_sinh_positive,
+    acos_certified, atan2_certified, exp_certified, ln1p_certified, ln_certified,
+    log_add_exp_certified, log_sinh_positive,
 };
 use rustfft::num_complex::Complex;
 
@@ -304,7 +305,7 @@ fn pinned_complex_sqrt(value: Complex<f64>) -> Complex<f64> {
         let real = ((magnitude + value.re) * 0.5).sqrt();
         Complex::new(real, value.im / (2.0 * real))
     } else {
-        let imaginary = libm::copysign(((magnitude - value.re) * 0.5).sqrt(), value.im);
+        let imaginary = ((magnitude - value.re) * 0.5).sqrt().copysign(value.im);
         Complex::new(value.im / (2.0 * imaginary), imaginary)
     }
 }
@@ -312,7 +313,7 @@ fn pinned_complex_sqrt(value: Complex<f64>) -> Complex<f64> {
 fn pinned_complex_log(value: Complex<f64>) -> Complex<f64> {
     Complex::new(
         ln_certified(libm::hypot(value.re, value.im)),
-        libm::atan2(value.im, value.re),
+        atan2_certified(value.im, value.re),
     )
 }
 
@@ -937,7 +938,7 @@ fn eckart_ellipse(barrier: &Eckart, energy: f64) -> Result<(Ellipse, bool, f64),
         barrier.width * libm::acosh(ratio)
     } else {
         let ratio = (barrier.barrier / energy).sqrt();
-        barrier.width * libm::acos(ratio)
+        barrier.width * acos_certified(ratio)
     };
     if !(turning.is_finite() && ge(turning, 0.0)) {
         return Err(SiError::runtime("the Eckart turning point is not finite"));
@@ -1852,7 +1853,7 @@ fn closed_midpoint_panel_budget(
         return Err(SiError::value("positive Eckart refinement budget inputs"));
     }
     let panels = if uniform {
-        libm::ceil(upper / target.sqrt())
+        (upper / target.sqrt()).ceil()
     } else {
         let cusp = opacity / beta_barrier.sqrt();
         if !cusp.is_finite() || !gt(cusp, 0.0) {
@@ -1861,7 +1862,7 @@ fn closed_midpoint_panel_budget(
             ));
         }
         let exponent = 2.0 / 3.0;
-        libm::ceil(upper * libm::pow(cusp, exponent) / (2.0 * libm::pow(target, exponent)))
+        (upper * libm::pow(cusp, exponent) / (2.0 * libm::pow(target, exponent))).ceil()
     };
     if !panels.is_finite() || gt(panels, usize::MAX as f64) {
         return Err(SiError::runtime(

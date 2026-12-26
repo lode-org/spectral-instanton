@@ -37,7 +37,7 @@ use libloading::Library;
 use crate::carried::invariant_hessian;
 use crate::cold::{cold_ln_kappa_with_orbit, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
-use crate::interpolated::{chebyshev_lobatto, HessianTable, Path};
+use crate::interpolated::{chebyshev_lobatto, ScatteredTable, Path};
 use crate::linalg::eigh;
 use crate::step_error::{MeasuredAlong, Orbit};
 use crate::pes::{whole_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
@@ -78,6 +78,11 @@ const BOUGHT: usize = 3;
 /// No force is bought within this part of the orbit's length from a known one.
 const NEAR: f64 = 4e-3;
 
+/// A Hessian is measured at a known force within this part of the orbit's
+/// length. Farther off, the one force saved costs a whole Hessian later, when
+/// the orbit asks for it again at its own place.
+const ON_ORBIT: f64 = 4e-4;
+
 /// Orbit solves before the route gives up.
 const MAX_SOLVES: usize = 150;
 
@@ -95,9 +100,6 @@ const BEHIND: f64 = 0.25;
 
 /// Index of the saddle point among the points.
 const SADDLE: usize = 0;
-
-/// Places on the orbit closer than this, on a length of 2, are one.
-const SAME_PLACE: f64 = 1e-6;
 
 /// `GPR_SUCCESS`.
 const SUCCESS: c_int = 0;
@@ -360,7 +362,7 @@ struct Learnt {
     hessians: HashMap<Vec<u64>, Vec<f64>>,
     /// The orbit, and what turns the Hessians of the process on it into the
     /// measured ones without their carry.
-    uncarried: Option<(Path, HessianTable)>,
+    uncarried: Option<(Path, ScatteredTable)>,
     /// True forces, and true Hessian-vector products behind the Hessians.
     forces: u64,
     products: u64,
@@ -474,9 +476,8 @@ impl Learnt {
         &self,
         path: &Path,
         sites: &BTreeMap<usize, usize>,
-    ) -> Result<HessianTable, SiError> {
-        let mut places = Vec::with_capacity(sites.len());
-        let mut differences = Vec::with_capacity(sites.len());
+    ) -> Result<ScatteredTable, SiError> {
+        let mut known = Vec::with_capacity(sites.len());
         for &at in sites.values() {
             let point = &self.points[at];
             let (Some(place), Some(measured)) = (path.nearest(&point.x), &point.hessian) else {
@@ -486,20 +487,14 @@ impl Learnt {
                 hessian: true,
                 ..Want::default()
             };
-            // Two sites can have one Hessian, or lie beyond one end.
-            if places
-                .iter()
-                .any(|other: &f64| (other - place).abs() < SAME_PLACE)
-            {
-                continue;
-            }
-            let x = path.position(place);
-            let ours = self.process.predict(&x, self.d(), want)?.hessian;
-            places.push(place);
-            differences.push(measured.iter().zip(&ours).map(|(a, b)| a - b).collect());
+            let ours = self
+                .process
+                .predict(&path.position(place), self.d(), want)?
+                .hessian;
+            let carry = measured.iter().zip(&ours).map(|(a, b)| a - b).collect();
+            known.push((place, carry));
         }
-        let differences: Vec<&[f64]> = differences.iter().map(Vec::as_slice).collect();
-        HessianTable::new(places, &differences)
+        ScatteredTable::new(known)
     }
 
     /// `ln κ` with the measured Hessians on the orbit as they are. The solver
@@ -664,7 +659,7 @@ impl Pes for Learnt {
             let hessian = match &self.uncarried {
                 Some((path, carries)) => {
                     let place = path.nearest(x).unwrap_or(0.0);
-                    let carry = carries.at(place)?;
+                    let carry = carries.at(place);
                     hessian.iter().zip(&carry).map(|(a, b)| a + b).collect()
                 }
                 None => hessian,
@@ -855,7 +850,7 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
         let nodes = HESSIANS[level];
         let places = chebyshev_lobatto(HESSIANS[HESSIANS.len() - 1]);
         if round == 0 {
-            let near = NEAR * path.length();
+            let near = ON_ORBIT * path.length();
             let stride = (places.len() - 1) / (nodes - 1);
             for key in (0..places.len()).step_by(stride) {
                 if let Entry::Vacant(site) = sites.entry(key) {
@@ -954,8 +949,15 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
             step.product_error = products(&along, room)?;
         }
         eprintln!(
-            "surrogate: {} forces, {} Hessians, ln kappa {:.8}, error {error:.1e}",
-            step.forces, step.hessians, step.ln_kappa
+            "surrogate: {} forces, {} Hessians, ln kappa {:.8}, error {error:.1e} \
+             (Hessians {:.1e}, forces {:.1e}, carry {})",
+            step.forces,
+            step.hessians,
+            step.ln_kappa,
+            step.hessian_change,
+            step.force_change,
+            step.carry_change
+                .map_or("not asked".to_string(), |change| format!("{change:.1e}"))
         );
         steps.push(step);
         let product_error = step.product_error.unwrap_or(0.0);

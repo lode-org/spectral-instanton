@@ -30,7 +30,7 @@ use crate::chirp::ChirpMap;
 use crate::cold::system_motion;
 use crate::carried::invariant_matrix;
 use crate::error::SiError;
-use crate::interpolated::{HessianTable, Path};
+use crate::interpolated::{ScatteredTable, Path};
 use crate::spectral::ExternalMotion;
 use crate::{linalg, ColdSystem};
 
@@ -208,17 +208,14 @@ pub(crate) fn measured_step_error(
     if !everywhere {
         known.push((place(along.path, along.saddle)?, at_saddle.clone()));
     }
-    let table = HessianTable::new(
-        known.iter().map(|(place, _)| *place).collect(),
-        &known.iter().map(|(_, e)| e.as_slice()).collect::<Vec<_>>(),
-    )?;
+    let table = ScatteredTable::new(known)?;
     let along_orbit: Vec<Measured> = MeasuredAlong::places(along.orbit)
         .iter()
         .zip(&along.hessians)
         .map(|(x, hessian)| {
             Ok(Measured {
                 hessian: weighted(hessian),
-                error: table.at(place(along.path, x)?)?,
+                error: table.at(place(along.path, x)?),
             })
         })
         .collect::<Result<_, SiError>>()?;
@@ -227,7 +224,7 @@ pub(crate) fn measured_step_error(
     for (i, (green, measured)) in response.green.iter().zip(&along_orbit).enumerate() {
         groups[i * GROUPS / READ_AT] += 0.5 * dot(green, &measured.error);
     }
-    let vibrations = saddle_response(system, beta, motion, &weighted(&along.saddle_hessian))?;
+    let vibrations = saddle_response(system, beta, motion, &weighted(along.saddle_hessian))?;
     finite(groups.iter().map(|g| g.abs()).sum::<f64>() + dot(&vibrations, &at_saddle).abs())
 }
 

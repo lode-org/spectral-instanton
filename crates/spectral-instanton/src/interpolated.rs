@@ -421,6 +421,75 @@ impl HessianTable {
     }
 }
 
+/// Degree of the polynomials that [`ScatteredTable`] blends.
+const BLENDED: usize = 3;
+
+/// Places of a [`ScatteredTable`] closer than this are one.
+const SAME_PLACE: f64 = 1e-4;
+
+/// Matrices known at any places of `[-1, 1]`, with the rational interpolant of
+/// Floater and Hormann, Numer. Math. 107, 315 (2007), between them. It is smooth
+/// and has no poles. A polynomial through all places would swing where they are
+/// not Chebyshev points. Beyond the ends the matrices are constant.
+pub(crate) struct ScatteredTable {
+    places: Vec<f64>,
+    weights: Vec<f64>,
+    matrices: Vec<Vec<f64>>,
+}
+
+impl ScatteredTable {
+    pub(crate) fn new(mut known: Vec<(f64, Vec<f64>)>) -> Result<Self, SiError> {
+        if known.is_empty() || known.iter().any(|(place, _)| !place.is_finite()) {
+            return Err(SiError::value("a table needs finite places"));
+        }
+        known.sort_by(|a, b| a.0.total_cmp(&b.0));
+        known.dedup_by(|a, b| a.0 - b.0 < SAME_PLACE);
+        let (places, matrices): (Vec<f64>, Vec<Vec<f64>>) = known.into_iter().unzip();
+        let last = places.len() - 1;
+        let degree = BLENDED.min(last);
+        let weights = (0..=last)
+            .map(|k| {
+                let sum: f64 = (k.saturating_sub(degree)..=k.min(last - degree))
+                    .map(|first| {
+                        (first..=first + degree)
+                            .filter(|&j| j != k)
+                            .map(|j| 1.0 / (places[k] - places[j]).abs())
+                            .product::<f64>()
+                    })
+                    .sum();
+                if k % 2 == 0 {
+                    sum
+                } else {
+                    -sum
+                }
+            })
+            .collect();
+        Ok(Self {
+            places,
+            weights,
+            matrices,
+        })
+    }
+
+    pub(crate) fn at(&self, place: f64) -> Vec<f64> {
+        let place = place.clamp(self.places[0], self.places[self.places.len() - 1]);
+        if let Some(k) = self.places.iter().position(|&known| known == place) {
+            return self.matrices[k].clone();
+        }
+        let shares: Vec<f64> = (self.places.iter().zip(&self.weights))
+            .map(|(known, weight)| weight / (place - known))
+            .collect();
+        let whole: f64 = shares.iter().sum();
+        let mut out = vec![0.0; self.matrices[0].len()];
+        for (share, matrix) in shares.iter().zip(&self.matrices) {
+            for (sum, value) in out.iter_mut().zip(matrix) {
+                *sum += share / whole * value;
+            }
+        }
+        out
+    }
+}
+
 /// Cartesian Hessians at Chebyshev–Lobatto points of the path length.
 #[derive(Default)]
 struct HessianFit {
@@ -786,6 +855,33 @@ mod tests {
             periodic: false,
         };
         run(&system, 1.0 / (KB_DEFAULT * 150.0))
+    }
+
+    #[test]
+    fn a_scattered_table_keeps_cubics_and_stays_calm_off_chebyshev_points() {
+        let cubic = |u: f64| 1.0 + u * (0.5 - u * (2.0 - 3.0 * u));
+        let table = ScatteredTable::new(
+            [0.3, -1.0, 0.31, 1.0, -0.4, 0.8, 0.3]
+                .map(|u| (u, vec![cubic(u)]))
+                .to_vec(),
+        )
+        .expect("table");
+        for step in 0..=40 {
+            let u = f64::from(step) / 20.0 - 1.0;
+            assert!((table.at(u)[0] - cubic(u)).abs() < 1e-12, "{u}");
+        }
+        // Equal steps, where the polynomial through all places swings to 60.
+        let runge = |u: f64| 1.0 / (1.0 + 25.0 * u * u);
+        let equal = (0..=20).map(|k| f64::from(k) / 10.0 - 1.0);
+        let table =
+            ScatteredTable::new(equal.map(|u| (u, vec![runge(u)])).collect()).expect("table");
+        for step in 0..=200 {
+            let u = f64::from(step) / 100.0 - 1.0;
+            assert!((table.at(u)[0] - runge(u)).abs() < 5e-3, "{u}");
+        }
+        let single = ScatteredTable::new(vec![(0.2, vec![4.0])]).expect("table");
+        assert_eq!(single.at(-1.0), vec![4.0]);
+        assert!(ScatteredTable::new(Vec::new()).is_err());
     }
 
     #[test]

@@ -260,7 +260,7 @@ reactant = "../../testdata/model_pyramid_reactant.json"
 product = "../../testdata/model_pyramid_product.json"
 #+end_src
 
-Relative paths start at the directory of the configuration. The structures have to be a minimum of the reactant and the lowest point of the crossing. The command does not search for them. It refuses a reactant with a force that moves its minimum too far, and it gives no classical rate at a crossing point that is not the lowest one.
+Relative paths start at the directory of the configuration. The structures have to be a minimum of the reactant and the lowest point of the crossing. With engines the command moves the first one to the minimum next to it, see [[*Surfaces from rgpot][below]]. It does not search for the crossing point, and gives no classical rate where that is not the lowest one.
 
 The rate has no degeneracy of the electronic states in it. For a triplet that goes to a singlet, =coupling_cm1= is the root of the mean square over the three components: each one is a third of the reactant and has a rate of its own.
 
@@ -278,7 +278,7 @@ product = { engine = "../../../../build/libmopac_engine.so", config = "../../../
 
 | Key                   | Meaning                                                                                                     |
 |-----------------------+-------------------------------------------------------------------------------------------------------------|
-| =minimum=             | XYZ file of the minimum of the reactant in ångström.                                                        |
+| =minimum=             | XYZ file of a structure near the minimum of the reactant in ångström.                                       |
 | =crossing=            | XYZ file of the lowest crossing, with the same atoms in the same order.                                     |
 | =reactant=, =product= | =engine= is the shared library. =config= has its settings as an encoded =BuiltinParams= message of rgpot. |
 
@@ -299,6 +299,16 @@ The path uses differences of gradients as Hessians. Errors of the gradients that
 A self-consistent field can settle on another electronic state at some geometries. MOPAC did so through mopacc 0.2.2 for the singlet of this molecule in about 1 of 7000 calls with =tolerance = 1e-5=, at an energy 4.5 eV too high, and rounding decides which call it is. No such call was seen with =1e-6= for this molecule, but there were some for HCOH. Take a later mopacc. One gradient of another state makes a column of a Hessian differ from its row. The command takes such a column again with another step, up to three times. A Hessian that stays asymmetric by more than 5 % of its largest entry is refused: the state then changes close to the path, or the forces are not the derivatives of the energy. Another tolerance or another start of the self-consistent field can help.
 
 A rate at one temperature takes about 9000 gradients for each crossing point of this molecule with five atoms, and a rate at one energy ten to twenty times as many.
+
+The rate has the vibrations of the reactant in it, and these change in first order with the distance from the minimum. For the stretch of an OH molecule 0.001 ångström change $\ln k$ by 0.05 at 200 K. The command therefore looks for the minimum next to the file, in the way of [[file:output.org][the saddle]] of a tunneling factor, and refuses a file without one within 0.26 ångström. What noisy forces leave uncertain about it is in =ln_rate_error= and =ln_error=. The search needs two gradients when the file is at the minimum, and otherwise a few Hessians. Where the two are not the same, =molecule.minimum= in the report has these fields:
+
+| Field                       | Meaning                                                             |
+|-----------------------------+---------------------------------------------------------------------|
+| =moved_angstrom=            | Largest distance of an atom from its place in the file.             |
+| =energy_change_hartree=     | Energy of the minimum minus that of the file.                       |
+| =gradient_hartree_per_bohr= | Largest component of the gradient at the file.                      |
+| =coordinates_angstrom=      | The atoms of the minimum, in the order of the file.                 |
+| =forces=, =hvps=            | Gradients of the search, and the Hessian-vector products from them. |
 
 ** Quadratic surfaces
 With =kind = "quadratic"= a state is its energy, gradient and Hessian at the crossing point, from any method. The keys =minimum=, =reactant= and =product= name JSON files with these fields. The first one is the reactant at its minimum, the other two are the states at the crossing point.

@@ -38,7 +38,7 @@ const LARGEST_STEP_CHANGE: f64 = 0.05;
 
 mod crossover;
 mod rate_constant;
-mod saddle;
+pub(crate) mod saddle;
 mod text;
 mod uniform;
 
@@ -50,7 +50,8 @@ pub use rate_constant::{
     RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
     RowRateConstants, SpeciesSummary,
 };
-pub use saddle::SaddleShift;
+pub use saddle::StationaryPoint;
+use saddle::Target;
 pub use uniform::RateRoute;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -361,7 +362,7 @@ pub struct WorkflowReport {
     /// The saddle that the rates refer to. Absent when it is the geometry of
     /// the file.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub saddle: Option<SaddleShift>,
+    pub saddle: Option<StationaryPoint>,
     /// `None` when the surface is not one of potlibc.
     pub charge: Option<crate::SurfaceCharge>,
     pub provenance: Provenance,
@@ -1725,15 +1726,19 @@ fn settle<P: Pes>(
     pes: &mut P,
     report: &mut WorkflowReport,
 ) -> Result<(Option<Geometry>, f64, saddle::Left), SiError> {
+    // The surrogate is an expansion about the geometry of the file.
+    if config.pes.kind() == "gpridge" {
+        return Ok((None, energy, saddle::Left::default()));
+    }
     let given = &geometry.coordinates_bohr;
     let system = &config.system;
     let (found, left) = match free_coordinates(system, geometry) {
         None => {
             let (molecule, periodic) = (system.molecule, system.periodic);
-            let search =
-                saddle::locate(config, pes, given, &geometry.masses_au, molecule, periodic)?;
-            let point = |saddle: saddle::Saddle| (saddle.x.clone(), saddle);
-            (search.saddle.map(point), search.left)
+            let masses = &geometry.masses_au;
+            let search = saddle::locate(Target::Saddle, pes, given, masses, molecule, periodic)?;
+            let point = |saddle: saddle::Found| (saddle.x.clone(), saddle);
+            (search.found.map(point), search.left)
         }
         Some(free) => {
             let mut surface = FreeSurface {
@@ -1741,9 +1746,9 @@ fn settle<P: Pes>(
                 free: &free,
             };
             let (start, masses) = (free.start(), free.masses());
-            let search = saddle::locate(config, &mut surface, start, masses, false, false)?;
-            let point = |saddle: saddle::Saddle| (free.point(&saddle.x), saddle);
-            (search.saddle.map(point), search.left)
+            let search = saddle::locate(Target::Saddle, &mut surface, start, masses, false, false)?;
+            let point = |saddle: saddle::Found| (free.point(&saddle.x), saddle);
+            (search.found.map(point), search.left)
         }
     };
     let Some((x, saddle)) = found else {

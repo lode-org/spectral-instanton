@@ -33,7 +33,7 @@ use rgmin::rtr::RtrRadius;
 use crate::bordered::{BorderedIteration, BorderedOperator, BorderedSolver};
 use crate::carried::{propagated_curvature, NodalCurvature, Provenance};
 use crate::node_hessians::{rigid_motions_are_free, NodeHessians};
-use crate::orbit_hessians::{self, OrbitHessians};
+use crate::orbit_hessians::{self, LastOrbit, OrbitHessians};
 use crate::cbe::{rounding_gamma, saddle_log_2sinh, saddle_modes, SaddleModes};
 use crate::chirp::{self, ChirpEval, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
@@ -6705,15 +6705,21 @@ pub(crate) fn found_or_on_the_surface<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     mut options: ColdOptions<'_>,
-    mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+    observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     if !orbit_hessians::can_retry(&options) {
         return orbit_rate(pes, system, beta, &mut options, observe);
     }
-    let (mut rate, abandoned) =
-        orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
-            orbit_rate(pes, system, beta, options, &mut observe)
-        })?;
+    let mut orbit = LastOrbit::default();
+    let found = orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
+        orbit.forget();
+        orbit_rate(pes, system, beta, options, |coeff, k_count, map| {
+            orbit.keep(coeff, k_count, map)
+        })
+    });
+    let handed = orbit.hand_to(observe);
+    let (mut rate, abandoned) = found?;
+    handed?;
     if abandoned.is_some() {
         rate.carried_fallback = abandoned;
     }

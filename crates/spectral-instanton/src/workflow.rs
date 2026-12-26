@@ -1981,13 +1981,14 @@ fn run_rows<P: Pes>(
             && record.refusal.is_some()
             && takes_integral(&record)
         {
-            apply_rotation(
-                &mut record,
-                Err(SiError::runtime(
+            let reason = match config.route {
+                RateRoute::Uniform => {
                     "the uniform route returns no orbit that is unstable against the turn; \
-                     use route = \"chirped\"",
-                )),
-            );
+                     use route = \"chirped\""
+                }
+                RateRoute::Chirped => "the refused search returns no orbit to start the turn from",
+            };
+            apply_rotation(&mut record, Err(SiError::runtime(reason)));
         }
         if let (Some(rotation), Some(orbit), false, true) = (
             &config.internal_rotation,

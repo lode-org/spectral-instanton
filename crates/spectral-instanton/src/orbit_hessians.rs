@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::carried::{bofill, NodalCurvature, Provenance};
-use crate::chirp::{cosine_coefficients, phi_derivative};
+use crate::chirp::{cosine_coefficients, phi_derivative, ChirpMap};
 use crate::cold::{CarriedFallback, ColdCurvature, ColdOptions, ColdSystem, CountedPes};
 use crate::counter::CallCounter;
 use crate::dct::cc_synthesize;
@@ -243,6 +243,36 @@ pub(crate) fn can_retry(options: &ColdOptions<'_>) -> bool {
         || (!options.certify.strict && options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR)
 }
 
+/// The orbit of the last of several runs, which is the only one to hand out: an
+/// abandoned run may find one where the run that counts finds none.
+#[derive(Default)]
+pub(crate) struct LastOrbit(Option<(Vec<f64>, usize, ChirpMap)>);
+
+impl LastOrbit {
+    pub(crate) fn forget(&mut self) {
+        self.0 = None;
+    }
+
+    pub(crate) fn keep(
+        &mut self,
+        coeff: &[f64],
+        k_count: usize,
+        map: ChirpMap,
+    ) -> Result<(), SiError> {
+        self.0 = Some((coeff.to_vec(), k_count, map));
+        Ok(())
+    }
+
+    pub(crate) fn hand_to(
+        self,
+        mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+    ) -> Result<(), SiError> {
+        self.0.map_or(Ok(()), |(coeff, k_count, map)| {
+            observe(&coeff, k_count, map)
+        })
+    }
+}
+
 /// Runs a rate, and again when it is refused: with the default target in place
 /// of a larger one, and then on [`ColdCurvature::Surface`] in place of
 /// [`ColdCurvature::Interpolated`].
@@ -286,7 +316,9 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cold::found_or_on_the_surface;
     use crate::cold::{cold_ln_kappa_jacobi, cold_ln_kappa_with_options, CertifyOptions, ColdRate};
+    use crate::interpolated::interpolated_with_orbit;
     use crate::pes::{DirectionalProduct, Phase};
     use crate::spectral::KB_PRE_CODATA;
     use crate::{cold_ln_kappa_interpolated, coupled_masses, CoupledWell, PesDeriv, KB_DEFAULT};
@@ -704,6 +736,85 @@ mod tests {
             );
             assert!(matches!(refused, Err(SiError::Runtime(_))));
         });
+    }
+
+    /// Answers no product in the first determinant. After that it answers
+    /// nothing, or everything where `recovers`.
+    struct Failing {
+        well: CoupledWell,
+        recovers: bool,
+        determinant: bool,
+        failed: bool,
+    }
+
+    impl Pes for Failing {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            self.well.evaluate(xs, n, d, deriv)
+        }
+
+        fn try_evaluate(
+            &mut self,
+            xs: &[f64],
+            n: usize,
+            d: usize,
+            deriv: u8,
+        ) -> Result<PesDeriv, SiError> {
+            if self.failed && !self.recovers {
+                return Err(SiError::runtime("no answer"));
+            }
+            self.well.try_evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            if self.failed && self.recovers {
+                return self.well.product(x, v);
+            }
+            if self.failed || self.determinant {
+                self.failed = true;
+                return Err(SiError::runtime("no answer"));
+            }
+            self.well.product(x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+
+        fn set_phase(&mut self, phase: Phase) {
+            self.determinant = phase == Phase::Hill;
+        }
+    }
+
+    #[test]
+    fn only_the_run_that_counts_hands_out_its_orbit() {
+        for interpolated in [false, true] {
+            for recovers in [false, true] {
+                let mut orbits = 0;
+                let mut pes = Failing {
+                    well: CoupledWell::new(1.0),
+                    recovers,
+                    determinant: false,
+                    failed: false,
+                };
+                let options = ColdOptions {
+                    ln_kappa_target: 1e-2,
+                    ..ColdOptions::default()
+                };
+                let answered = proton(150.0, |system, beta| {
+                    let observe = |_: &[f64], _, _| {
+                        orbits += 1;
+                        Ok(())
+                    };
+                    if interpolated {
+                        interpolated_with_orbit(&mut pes, system, beta, options, observe).is_ok()
+                    } else {
+                        found_or_on_the_surface(&mut pes, system, beta, options, observe).is_ok()
+                    }
+                });
+                assert!(pes.failed);
+                assert_eq!((answered, orbits), (recovers, usize::from(recovers)));
+            }
+        }
     }
 
     #[test]

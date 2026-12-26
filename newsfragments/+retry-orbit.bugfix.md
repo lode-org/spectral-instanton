@@ -1,0 +1,1 @@
+A temperature that is computed again after a refusal no longer takes the orbit of the refused run for the integral over an internal rotation when the last run finds none. This could happen with a `target` above the default.

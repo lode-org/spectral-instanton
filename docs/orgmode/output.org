@@ -209,7 +209,7 @@ Just above the temperature where the orbit splits, two counts of its negative mo
 | =ln_kappa=          | The uniform =ln κ=, or null.                                                                                                               |
 | =bar.total=         | The sum of the four parts below.                                                                                                           |
 | =bar.next_order=    | The first correction in =ħ= along the path, which the formula leaves out: twice its mean over the energies up to the top of the barrier, or that mean plus the value at the energy of the orbit where the row used its own orbit. |
-| =bar.continuation=  | Change when the orbits are continued to or past the crossover by another model. Three times that where the row used its own orbit. |
+| =bar.continuation=  | Change when the orbits are continued to or past the crossover by another model. Three times that where the row used its own orbit. Where a mode across the path is much stiffer along the orbits than at the saddle, also the change when the modes are classical and the distance between two forms of the formula. |
 | =bar.orbits=        | Largest change when one of the orbits is left out. Zero where the row used its own orbit.                                                  |
 | =bar.numerical=     | Numerical bar of the orbit or orbits. It includes =stopping_bar.products= where the row has that, also when the row used the four orbits.  |
 | =temperature_ratio= | Temperature over the crossover temperature.                                                                                                |

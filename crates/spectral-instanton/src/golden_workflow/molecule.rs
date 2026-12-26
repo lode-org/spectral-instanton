@@ -717,9 +717,18 @@ impl Molecule {
             let kinds = self.channels()?;
             let [_, product] = kinds[0].lowest_levels(&mut Cost::default());
             let above = |level: f64| beta * (level - (seam.lowest_level() - engines.zero));
+            let bend = match self.kinds.as_slice() {
+                [_] => seam.free_bend(beta, &at),
+                _ => Err(SiError::value(
+                    "the masses are not the same in all crossings",
+                )),
+            };
+            // The two bends of a linear molecule are the softest vibrations.
+            let covered = if matches!(bend, Ok(Some(_))) { 2 } else { 0 };
             Ok(ReachRecord::new(
-                well.look(beta, None)?.0,
-                seam.look(beta, Some(&at))?,
+                well.look(beta, None, 0)?.0,
+                seam.look(beta, Some(&at), covered)?,
+                bend,
                 product.map(above),
             ))
         };
@@ -737,7 +746,7 @@ impl Molecule {
             let (partition, _) = reactant_partition(&self.well(), &masses, beta, 1.0, true)?;
             Ok((self.channels()?, partition))
         });
-        let (solved, classical) = match &prepared {
+        let (mut solved, classical) = match &prepared {
             Err(error) => (Err(NoResult::from(error.clone())), Err(error.clone())),
             Ok((channels, partition)) => {
                 let solve = |channel: &Channel<'_>| -> Result<Solved, NoResult> {
@@ -769,7 +778,17 @@ impl Molecule {
         };
         let total = self.total(&solved);
         let reach = total.as_ref().ok().and_then(|_| self.reach(beta));
-        let classical = classical.map(|rates| exact_sum_f64(&rates) * exp_certified(-per_second));
+        let bend = reach.as_ref().and_then(|reach| reach.bend);
+        let shift = bend.map_or(0.0, |bend| bend.ln_factor);
+        if let (Some(bend), Ok(solved)) = (bend, &mut solved) {
+            for solved in solved.iter_mut().flatten() {
+                solved.log += shift;
+                solved.error = solved.error.map(|error| error + bend.ln_error);
+            }
+        }
+        let total = self.total(&solved);
+        let classical =
+            classical.map(|rates| exact_sum_f64(&rates) * exp_certified(shift - per_second));
         let found = total.as_ref().ok();
         let single = self.single(&solved);
         let rate = found.map(|total| exp_certified(total.log));

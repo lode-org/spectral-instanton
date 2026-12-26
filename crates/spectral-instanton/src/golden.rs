@@ -498,6 +498,7 @@ fn mode_error<R, P>(
         tau: solved.rate.tau,
         action: solved.rate.action,
         time: solved.rate.tau_curvature.into(),
+        beside_stop: false,
         nodes: &nodes,
         samples: &samples,
         hessians: &hessians,

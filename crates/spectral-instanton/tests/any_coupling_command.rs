@@ -412,6 +412,9 @@ fn a_rate_that_is_too_large_because_the_correlation_comes_back_has_a_warning() {
     let row = &report["results"][0];
     assert_eq!(row["status"], "ok");
     assert!(number(row, "next_order").abs() < 0.02);
+    let excess = number(row, "return_excess");
+    assert!(close(excess, 0.17, 0.05), "{row}");
+    assert!(number(row, "rate_error") > excess, "{row}");
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("17 % of the rate"), "{warning}");
     assert!(!warning.contains("too small"), "{warning}");

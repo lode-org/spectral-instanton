@@ -375,8 +375,8 @@ pub struct AnyCouplingRecord {
     pub exact_rate_zr: Option<f64>,
     pub ratio_to_exact: Option<f64>,
     /// Estimated relative error of `rate_zr` against the exact rate: the sum of
-    /// `surface_error`, the size of `next_order` up to 0.2, `theory_error` and
-    /// `numerical_error`. It is no bound.
+    /// `surface_error`, the size of `next_order` up to 0.2 or that of `return_excess` when it is
+    /// larger, `theory_error` and `numerical_error`. It is no bound.
     pub rate_error: Option<f64>,
     /// Part of the error from the choice of the dividing surface. Absent without another
     /// surface to compare with.
@@ -428,6 +428,9 @@ pub struct AnyCouplingRecord {
     pub product_energy_ratio: Option<f64>,
     /// Next order of the integral over time, relative to the rate. It is not in `rate_zr`.
     pub next_order: Option<f64>,
+    /// Part of the rate that its integral over one period of two closed wells does not have.
+    /// Absent when a well is open.
+    pub return_excess: Option<f64>,
     /// Why the rate may be wrong although it is not refused.
     pub warning: Option<String>,
     pub elements_per_panel: Option<usize>,
@@ -798,6 +801,7 @@ fn row(
         energy_ratio: solved.and_then(|rate| rate.energy_ratio),
         product_energy_ratio: solved.and_then(|rate| rate.product_energy_ratio),
         next_order: solved.and_then(|rate| rate.next_order),
+        return_excess: solved.and_then(|rate| rate.return_excess),
         warning: solved.and_then(warning),
         elements_per_panel: solved.map(|rate| rate.elems_per_panel),
         potential_evaluations: solved.map(|rate| rate.pot_evals),
@@ -836,7 +840,7 @@ pub fn execute(config: &AnyCouplingConfig) -> Result<AnyCouplingReport, SiError>
     })
 }
 
-const CSV_COLUMNS: [&str; 45] = [
+const CSV_COLUMNS: [&str; 46] = [
     "system",
     "command",
     "model",
@@ -872,6 +876,7 @@ const CSV_COLUMNS: [&str; 45] = [
     "energy_ratio",
     "product_energy_ratio",
     "next_order",
+    "return_excess",
     "warning",
     "elements_per_panel",
     "potential_evaluations",
@@ -928,6 +933,7 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             optional(row.energy_ratio),
             optional(row.product_energy_ratio),
             optional(row.next_order),
+            optional(row.return_excess),
             row.warning.clone().unwrap_or_default(),
             count(row.elements_per_panel),
             count(row.potential_evaluations),

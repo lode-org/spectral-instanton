@@ -501,8 +501,8 @@ impl GeneralizedNaRate {
     ///
     /// This is the sum of the parts from the surface ([`Self::surface_error`]), from the
     /// integral over time (the size of [`Self::next_order`], but at most 0.2, and 0.2 when it
-    /// is unknown), from the theory ([`Self::theory_error`]) and from the mesh
-    /// ([`Self::mesh_error`]).
+    /// is unknown, or that of [`Self::return_excess`] when it is larger), from the theory
+    /// ([`Self::theory_error`]) and from the mesh ([`Self::mesh_error`]).
     ///
     /// The part of the theory is
     ///
@@ -518,9 +518,10 @@ impl GeneralizedNaRate {
     /// that a path can hop back, with the Landau--Zener exponent `p` of the hop.
     #[must_use]
     pub fn relative_error(&self) -> f64 {
-        let time_error = self.next_order.map_or(LARGEST_TIME_ERROR, |size| {
+        let next_order = self.next_order.map_or(LARGEST_TIME_ERROR, |size| {
             size.abs().min(LARGEST_TIME_ERROR)
         });
+        let time_error = next_order.max(self.return_excess.map_or(0.0, f64::abs));
         self.surface_error().unwrap_or(0.0)
             + time_error
             + self.theory_error

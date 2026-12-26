@@ -31,7 +31,7 @@ On both sides of such a step, up to an =action_margin= of 3, the solver evaluate
 =rate_error= is one estimate of the whole relative error, for the distance of the exact rate from =rate_zr=. It is the sum of four parts:
 
 - =surface_error=, from the choice of the dividing surface.
-- the size of =next_order=, from the integral over time, but at most 0.2, and 0.2 when this is unknown.
+- the size of =next_order=, from the integral over time, but at most 0.2, and 0.2 when this is unknown. For two closed wells it is the size of =return_excess= when that is larger.
 - =theory_error=, from the expansion around the paths. It is $0.2\, e^{-E / \hbar\omega} + 0.3 / m^2 + |c| + p / 2$ with the larger one $E$ of the energies of the path above the reactant and the product, the =action_margin= $m$ and the =expansion_change= $c$, or 0.2 when $c$ is unknown. The exponent $p$ of the hop is there only for a surface with the golden rule alone, which misses that a path can hop back.
 - =numerical_error=, from the mesh. It is small nearly always and says nothing about the other three.
 
@@ -206,7 +206,7 @@ The report has =schema_version=, =command=, =validity=, =conventions=, =system=,
 | =rate_zr=                                            | Rate of the solver.                                                                                  |
 | =exact_rate_zr=                                      | Exact rate, or null when neither of the two is certain and for the biased model. The next three are null then too. |
 | =ratio_to_exact=                                     | =rate_zr= over =exact_rate_zr=.                                                                      |
-| =rate_error=                                         | Estimated relative error of =rate_zr= against the exact rate, the sum of =surface_error=, the size of =next_order= up to 0.2, =theory_error= and =numerical_error=. |
+| =rate_error=                                         | Estimated relative error of =rate_zr= against the exact rate, the sum of =surface_error=, the size of =next_order= up to 0.2 or that of =return_excess= when it is larger, =theory_error= and =numerical_error=. |
 | =surface_error=                                      | Part of it from the choice of the dividing surface: the difference to the other surface or =position_error=, whichever is larger. Null when no other surface was compared. |
 | =theory_error=                                       | Part of it from the expansion around the paths.                                                      |
 | =numerical_error=                                    | Part of it from the mesh: the relative change of =rate_zr= when the elements of the path were halved. The rate has about a seventh of this. |
@@ -229,6 +229,7 @@ The report has =schema_version=, =command=, =validity=, =conventions=, =system=,
 | =energy_ratio=                                       | Energy of the main path above the minimum of the reactant, over the zero-point energy of a harmonic well with the curvature there. |
 | =product_energy_ratio=                               | The same energy above the lowest product potential behind the crossing, in the same unit.             |
 | =next_order=                                         | Next order of the integral over time, relative to the rate. It is not in =rate_zr=. Null when it is unknown. |
+| =return_excess=                                      | Part of the rate that its integral over one period of two closed wells does not have, negative when the rate is too small. Null when a well is open. |
 | =warning=                                            | Null, or why the rate may be wrong although it is not refused.                                       |
 | =elements_per_panel=, =potential_evaluations=        | Mesh and cost.                                                                                       |
 | =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =anharmonic=, =imaginary-time=, =no-decay=, =time-integral=, =time-spread=, =strong-coupling=, =mesh=, =unresolved=, =no-path=, =cancelled= and =invalid-input=. |

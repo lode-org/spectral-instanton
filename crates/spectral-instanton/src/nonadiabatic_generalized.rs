@@ -366,9 +366,10 @@ pub struct GeneralizedNaRate {
     /// position of the dividing surface. `None` for elements of degree 1, where the
     /// number of beads belongs to the method.
     pub mesh_error: Option<f64>,
-    /// Largest relative change of the rate to the dividing surfaces at the distances
-    /// [`FARTHER_SURFACES`] times this one. `None` when [`Self::unknown_fraction`] is small
-    /// at this position.
+    /// Relative change of the rate with the position of the dividing surface, on which the
+    /// exact rate does not depend. For a distant surface it is the largest change to the
+    /// distances [`FARTHER_SURFACES`] times this one. For a surface near the crossing it is
+    /// the change to the distant one, and `None` when that was not needed or not found.
     pub position_error: Option<f64>,
     /// Positions at which the diabatic potentials were evaluated, on all meshes.
     pub pot_evals: usize,
@@ -471,11 +472,13 @@ pub fn lobatto_generalized_na_rate(
         let mesh = problem(elements);
         let Choice {
             surface,
+            distant,
             position_error,
         } = Branches::new(&mesh, symmetry, &rules).choose(&grids, opts.refine_xa)?;
         evaluations += mesh.evaluations();
         let checks = |mesh_error| Checks {
             mesh_error,
+            distant,
             position_error,
         };
         let unresolved = |surface: Surface| GeneralizedNaRefusal::Unresolved {
@@ -542,9 +545,10 @@ pub fn rpi_generalized_na_rate(
     lobatto_generalized_na_rate(model, beta, delta, &opts)
 }
 
-/// Relative changes of a rate, as in [`GeneralizedNaRate`].
+/// Relative changes of a rate, as in [`GeneralizedNaRate`], and whether its surface is distant.
 struct Checks {
     mesh_error: Option<f64>,
+    distant: bool,
     position_error: Option<f64>,
 }
 
@@ -582,6 +586,7 @@ fn report(
     evaluations: usize,
     Checks {
         mesh_error,
+        distant,
         position_error,
     }: Checks,
 ) -> Result<GeneralizedNaRate, GeneralizedNaRefusal> {
@@ -594,7 +599,7 @@ fn report(
         });
     }
     let share = surface.hopping_share(Contribution::is_unknown);
-    if share > LARGEST_GAP && position_error.is_none() {
+    if share > LARGEST_GAP && !distant {
         let mut branches: Vec<Branch> = Vec::new();
         for path in surface.paths.iter().filter(|p| p.is_unknown()) {
             // A branch has two paths when a projection holds one of them.
@@ -611,7 +616,7 @@ fn report(
     let rate = surface.sum(|p| p.rate.unwrap_or(0.0));
     let ln_correlation = surface.ln_correlation();
     // At a distant surface, paths without a part in the rate decide the sign of `c(0)`.
-    let positive = position_error.is_some() || ln_correlation < f64::INFINITY;
+    let positive = distant || ln_correlation < f64::INFINITY;
     if !(rate > 0.0 && positive) {
         return Err(GeneralizedNaRefusal::Cancelled { x_alpha });
     }

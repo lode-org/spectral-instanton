@@ -3611,7 +3611,7 @@ mod tests {
     fn a_batch_of_cbe_products_has_the_bits_of_single_products() {
         let _serial = cbe_test_guard();
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let mut pes = CbePes::open_located().expect("libcbe");
+        let pes = CbePes::open_located().expect("libcbe");
         let bytes = std::fs::read(root.join("testdata/cbe_saddle_x.f64")).expect("saddle");
         let saddle: Vec<f64> = bytes
             .chunks_exact(8)

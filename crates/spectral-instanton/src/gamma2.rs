@@ -19,6 +19,7 @@ use crate::linalg;
 use crate::log_domain::{log_cosh, softplus};
 use crate::pes::Pes;
 use crate::spectral::{cosine_at, cosine_path, PI as SPECTRAL_PI};
+use crate::two_word::precise;
 use rgsafemath_core::{
     cospi_certified, exp_certified, expm1_certified, ln1p_certified, ln_certified,
     log_sinh_positive, sincospi_certified,
@@ -972,7 +973,7 @@ fn first_order_richardson(
             stage: std::borrow::Cow::Borrowed("bead_refinement"),
         }));
     }
-    let step = precise_value(fine - coarse).abs();
+    let step = precise(fine - coarse).abs();
     if !step.is_finite() {
         return Err(SiError::gamma2(Gamma2Refusal::NumericalEnclosure {
             stage: std::borrow::Cow::Borrowed("bead_refinement"),
@@ -980,7 +981,7 @@ fn first_order_richardson(
     }
     // A sharp Matsubara cutoff omits sum_{k>B/2} O(k^-2) = O(B^-1).
     // Doubling B therefore removes the leading term with 2*fine - coarse.
-    let extrapolated = precise_value(TwoFloat::from(2.0) * fine - coarse);
+    let extrapolated = precise(TwoFloat::from(2.0) * fine - coarse);
     if !extrapolated.is_finite() {
         return Err(SiError::gamma2(Gamma2Refusal::NumericalEnclosure {
             stage: std::borrow::Cow::Borrowed("bead_extrapolation"),
@@ -1054,7 +1055,7 @@ fn orbit_wick_mapped<P: Pes + Send>(
             .checked_add(used_j)
             .ok_or_else(|| SiError::runtime("orbit wick jet count wrapped"))?;
         if let Some((prev, previous_inner_estimate, previous_stationarity_error)) = previous {
-            let step = precise_value(gamma - prev).abs();
+            let step = precise(gamma - prev).abs();
             let (extrap, refinement_step, propagated_stationarity) = first_order_richardson(
                 prev,
                 previous_inner_estimate,
@@ -1881,10 +1882,6 @@ fn schur_temple_gap(
         return Ok(None);
     }
     Ok(Some(candidate_lower))
-}
-
-fn precise_value(value: TwoFloat) -> f64 {
-    value.hi() + value.lo()
 }
 
 struct SymmetricSpectrumEnclosure {
@@ -2745,7 +2742,7 @@ fn static_scalar_diagrams<P: Pes>(
         let eigenvalue = TwoFloat::from(masses[0]) * TwoFloat::from(frequency * frequency)
             / TwoFloat::from(dt)
             + TwoFloat::from(dt) * TwoFloat::from(curvature);
-        let eigenvalue_nearest = precise_value(eigenvalue);
+        let eigenvalue_nearest = precise(eigenvalue);
         if !strictly_positive(eigenvalue_nearest) {
             return Err(SiError::gamma2(Gamma2Refusal::ReactantNotMinimum {
                 curvature_upper: eigenvalue_nearest,
@@ -2789,9 +2786,7 @@ fn static_scalar_diagrams<P: Pes>(
             stage: std::borrow::Cow::Borrowed("static_scalar_diagrams"),
         }));
     }
-    let scale = precise_value(quartic_diagram).abs()
-        + precise_value(tadpole).abs()
-        + precise_value(sunset).abs();
+    let scale = precise(quartic_diagram).abs() + precise(tadpole).abs() + precise(sunset).abs();
     let operations = beads
         .checked_mul(beads)
         .and_then(|count| count.checked_mul(8))
@@ -2869,7 +2864,7 @@ fn local_quartic_and_source<P: Pes>(
                 form += TwoFloat::from(vp[idx]) * TwoFloat::from(jet.quartic[idx]);
                 source[idx] += dt * eval_p * jet.cubic[idx];
             }
-            let form_value = precise_value(form);
+            let form_value = precise(form);
             diag_forms[p][bead] = form_value;
             diag_bars[p][bead] = add_up(
                 mul_up(d as f64, jet.roundoff()),
@@ -2916,8 +2911,8 @@ fn local_quartic_and_source<P: Pes>(
                     f_sum += TwoFloat::from(sum_dir[idx]) * TwoFloat::from(jp.quartic[idx]);
                     f_diff += TwoFloat::from(diff_dir[idx]) * TwoFloat::from(jm.quartic[idx]);
                 }
-                let f_sum_value = precise_value(f_sum);
-                let f_diff_value = precise_value(f_diff);
+                let f_sum_value = precise(f_sum);
+                let f_diff_value = precise(f_diff);
                 let f_sum_bar = add_up(
                     mul_up(d as f64, jp.roundoff()),
                     mul_up(f64::EPSILON, f_sum_value.abs()),
@@ -2952,7 +2947,7 @@ fn local_quartic_and_source<P: Pes>(
             }
         }
     }
-    let total_value = precise_value(total);
+    let total_value = precise(total);
     total_bar = add_up(total_bar, mul_up(f64::EPSILON, total_value.abs()));
     let scale = 0.125 * dt;
     Ok((-scale * total_value, source, mul_up(scale, total_bar)))
@@ -2969,7 +2964,7 @@ fn enclosed_polarization(terms: &[(f64, f64)], divisor: f64) -> Result<(f64, f64
         absolute = add_up(absolute, mul_up(coefficient.abs(), value.abs()));
     }
     let divided = sum / TwoFloat::from(divisor);
-    let value = precise_value(divided);
+    let value = precise(divided);
     let operations = terms
         .len()
         .checked_mul(2)
@@ -3346,9 +3341,8 @@ fn sunset_deterministic<P: Pes>(
                     bounded_axis_dot(&time_modes[left_mode], &sols[column], left_axis, d)?;
                 let (right, right_rounding) =
                     bounded_axis_dot(&time_modes[right_mode], &sols[row], right_axis, d)?;
-                let value = precise_value(
-                    (TwoFloat::from(left) + TwoFloat::from(right)) / TwoFloat::from(2.0),
-                );
+                let value =
+                    precise((TwoFloat::from(left) + TwoFloat::from(right)) / TwoFloat::from(2.0));
                 let left_error = add_up(
                     left_rounding,
                     mul_up(fourier_enclosure.norm_upper, sol_errors[column]),
@@ -3523,8 +3517,7 @@ fn sunset_deterministic<P: Pes>(
             sunset += contraction;
         }
     }
-    let value =
-        precise_value(TwoFloat::from(dt) * TwoFloat::from(dt) * sunset / TwoFloat::from(12.0));
+    let value = precise(TwoFloat::from(dt) * TwoFloat::from(dt) * sunset / TwoFloat::from(12.0));
     let green_operations = big
         .checked_mul(big)
         .and_then(|count| count.checked_mul(rank))
@@ -4583,7 +4576,7 @@ fn dot_vec(left: &[f64], right: &[f64]) -> f64 {
         .fold(TwoFloat::from(0.0), |sum, (a, b)| {
             sum + TwoFloat::from(*a) * TwoFloat::from(*b)
         });
-    precise_value(value)
+    precise(value)
 }
 
 fn project_generators(vector: &[f64], generators: &[Vec<f64>]) -> Vec<f64> {
@@ -6374,7 +6367,7 @@ mod tests {
                 expected += TwoFloat::from(third[left] * third[right] * element.powi(3));
             }
         }
-        let expected = dt * dt * precise_value(expected) / 12.0;
+        let expected = dt * dt * precise(expected) / 12.0;
 
         let mut sunset_pes = Cubic {
             curvature: 2.0,

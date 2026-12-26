@@ -8,8 +8,10 @@
 //! Newton step to the next they are updated with the gradients that the
 //! residual needs anyway ([`crate::carried`]).
 //!
-//! The model decides only how fast the search converges. Every residual, every
-//! test of a step and the final residual limit read the forces of the surface.
+//! Every residual, every test of a step and the final residual limit read the
+//! forces of the surface. The residual does not show how far the jumps of a
+//! cold orbit are shifted against each other, so the surface is also asked for
+//! the stiffness of that shift before an orbit is accepted.
 //! A step that does not contract asks for new Hessians. When it fails from the
 //! same path again, the points are doubled, until the Hessian is measured at
 //! every node, which is the Jacobian of [`ColdCurvature::Surface`].
@@ -285,7 +287,9 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
 mod tests {
     use super::*;
     use crate::cold::{cold_ln_kappa_jacobi, cold_ln_kappa_with_options, CertifyOptions, ColdRate};
-    use crate::{cold_ln_kappa_interpolated, coupled_masses, CoupledWell, KB_DEFAULT};
+    use crate::pes::DirectionalProduct;
+    use crate::spectral::KB_PRE_CODATA;
+    use crate::{cold_ln_kappa_interpolated, coupled_masses, CoupledWell, PesDeriv, KB_DEFAULT};
 
     fn proton<R>(kelvin: f64, run: impl FnOnce(&ColdSystem<'_>, f64) -> R) -> R {
         let masses = coupled_masses();
@@ -341,6 +345,163 @@ mod tests {
         }
     }
 
+    /// `(kelvin, ln κ)` of the certified search under each Boltzmann constant.
+    /// The eigenvalue of the shift is below `1e-10` at the coldest.
+    #[test]
+    fn the_jumps_of_a_cold_proton_orbit_are_not_shifted() {
+        let under_2018 = [
+            (12.0, 25061.498324933),
+            (25.0, 11523.579946210),
+            (30.0, 9440.753869339),
+            (34.0, 8215.544144263),
+        ];
+        let before_2018 = [(4.0, 77128.601124237), (17.5, 16879.285774882)];
+        for (boltzmann, rates) in [
+            (KB_DEFAULT, &under_2018[..]),
+            (KB_PRE_CODATA, &before_2018[..]),
+        ] {
+            for &(kelvin, certified) in rates {
+                proton(kelvin * boltzmann / KB_DEFAULT, |system, beta| {
+                    let found = cold_ln_kappa_interpolated(
+                        &mut CoupledWell::new(1.0),
+                        system,
+                        beta,
+                        on(ColdCurvature::Interpolated),
+                    )
+                    .expect("interpolated rate")
+                    .rate;
+                    let miss = (found.log_kappa - certified).abs();
+                    assert!(miss <= found.bar, "{kelvin} K, k = {boltzmann}: {miss:.3e}");
+                    assert!(found.carried_fallback.is_none(), "{kelvin} K");
+                    assert!(orbit_cost(&found) < 80_000, "{}", orbit_cost(&found));
+                });
+            }
+        }
+    }
+
+    /// Hydrogen in a quartic well, dragging a heavier coordinate along:
+    /// `V = b (u² − 1)² + t u³ + ½ k (y − x/2)²` with `u = x/a`. The cubic
+    /// term keeps the saddle in place.
+    struct Dragged {
+        tilt: f64,
+        /// How many whole Hessians it made, or `None` when it makes none.
+        whole: Option<u64>,
+    }
+
+    impl Dragged {
+        const HALF_WIDTH: f64 = 0.7;
+        const BARRIER: f64 = 0.01;
+        const SPRING: f64 = 0.02;
+        const MASSES: [f64; 2] = [1836.0, 9180.0];
+    }
+
+    impl Pes for Dragged {
+        fn evaluate(&mut self, xs: &[f64], _n: usize, _d: usize, _deriv: u8) -> PesDeriv {
+            let (mut energy, mut gradient) = (Vec::new(), Vec::new());
+            for at in xs.chunks_exact(2) {
+                let (u, drag) = (at[0] / Self::HALF_WIDTH, at[1] - 0.5 * at[0]);
+                let w = u * u - 1.0;
+                energy.push(
+                    Self::BARRIER * w * w
+                        + self.tilt * u.powi(3)
+                        + 0.5 * Self::SPRING * drag * drag,
+                );
+                gradient.push(
+                    (4.0 * Self::BARRIER * u * w + 3.0 * self.tilt * u * u) / Self::HALF_WIDTH
+                        - 0.5 * Self::SPRING * drag,
+                );
+                gradient.push(Self::SPRING * drag);
+            }
+            PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            Ok(DirectionalProduct {
+                value: self.product(x, v)?,
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 40,
+                scale: 1.0,
+            })
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let u = x[0] / Self::HALF_WIDTH;
+            let along = (4.0 * Self::BARRIER * (3.0 * u * u - 1.0) + 6.0 * self.tilt * u)
+                / Self::HALF_WIDTH.powi(2);
+            let drag = Self::SPRING * (v[1] - 0.5 * v[0]);
+            Ok(vec![along * v[0] - 0.5 * drag, drag])
+        }
+
+        fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+            let Some(made) = &mut self.whole else {
+                return Ok(None);
+            };
+            *made += 1;
+            let columns = [self.product(x, &[1.0, 0.0])?, self.product(x, &[0.0, 1.0])?];
+            Ok(Some(columns.concat()))
+        }
+    }
+
+    fn dragged(surface: &mut Dragged, kelvin: f64, curvature: ColdCurvature) -> ColdRate {
+        let system = ColdSystem {
+            masses: &Dragged::MASSES,
+            x_ts: &[0.0, 0.0],
+            e_ts: Dragged::BARRIER,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        cold_ln_kappa_with_options(surface, &system, beta, on(curvature)).expect("cold rate")
+    }
+
+    #[test]
+    fn the_jumps_are_not_shifted_without_a_reflection_either() {
+        // Tilt, kelvin, certified `ln κ`, and whether the search stays on the
+        // interpolated Hessians. At 10 K a tilt of 1e-13 leaves the shift
+        // without a stiffness that they resolve. No certified rate exists
+        // there, and the reference is the symmetric one.
+        for (tilt, kelvin, certified, stays) in [
+            (0.0, 10.0, 175.503169094, true),
+            (1e-13, 10.0, 175.503169094, false),
+            (1e-13, 30.0, 56.333755814, true),
+            (1e-9, 30.0, 56.333755772, true),
+            (1e-4, 20.0, 81.581663780, true),
+        ] {
+            let mut surface = Dragged { tilt, whole: None };
+            let found = dragged(&mut surface, kelvin, ColdCurvature::Interpolated);
+            let miss = (found.log_kappa - certified).abs();
+            assert!(miss <= found.bar, "{tilt:e}, {kelvin} K: {miss:.3e}");
+            assert_eq!(
+                found.carried_fallback.is_none(),
+                stays,
+                "{tilt:e}, {kelvin} K"
+            );
+        }
+    }
+
+    #[test]
+    fn the_check_of_the_shift_asks_for_products_and_not_for_whole_hessians() {
+        for (tilt, kelvin, certified) in [(1e-9, 30.0, 56.333755772), (1e-4, 40.0, 40.189366154)] {
+            let run = |curvature| {
+                let whole = Some(0);
+                let mut surface = Dragged { tilt, whole };
+                let rate = dragged(&mut surface, kelvin, curvature);
+                (rate, surface.whole.expect("whole Hessians"))
+            };
+            let (_, all) = run(ColdCurvature::Surface);
+            let (found, few) = run(ColdCurvature::Interpolated);
+            let miss = (found.log_kappa - certified).abs();
+            assert!(miss <= found.bar, "{tilt:e}: {miss:.3e}");
+            assert!(found.carried_fallback.is_none() && found.orbit_hvps > 0);
+            assert!(8 * few < all, "{tilt:e}: {few} beside {all}");
+        }
+    }
+
     #[test]
     fn the_search_and_the_determinant_interpolate_together() {
         proton(150.0, |system, beta| {
@@ -360,6 +521,67 @@ mod tests {
             assert!(miss <= found.bar, "{miss:.3e}");
             assert!(found.orbit_hvps < direct.orbit_hvps && found.det_hvps < direct.det_hvps);
         });
+    }
+
+    /// The well with an error of up to 5e-9 hartree/bohr in its gradient, as an
+    /// SCF leaves it. The error changes from point to point.
+    struct Noisy {
+        well: CoupledWell,
+        gradients: usize,
+    }
+
+    impl Pes for Noisy {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            self.gradients += n_geom;
+            assert!(self.gradients < 20_000, "the search does not end");
+            let mut point = self.well.evaluate(xs, n_geom, n_dof, deriv);
+            for (value, x) in point.gradient.iter_mut().flatten().zip(xs) {
+                let mixed = x.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+                *value += 1.0e-8 * (mixed as f64 / f64::from(u32::MAX) - 0.5);
+            }
+            point
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            self.well.directional(x, v)
+        }
+    }
+
+    #[test]
+    fn the_search_ends_on_a_gradient_with_noise() {
+        for shift in 0..4 {
+            proton(250.0, |system, beta| {
+                let beta = beta * (1.0 + 1.0e-9 * f64::from(shift));
+                let rate = |options| {
+                    cold_ln_kappa_with_options(&mut CoupledWell::new(1.0), system, beta, options)
+                        .expect("clean surface")
+                };
+                let clean = rate(ColdOptions::default());
+                let mut noisy = Noisy {
+                    well: CoupledWell::new(1.0),
+                    gradients: 0,
+                };
+                let found = cold_ln_kappa_with_options(
+                    &mut noisy,
+                    system,
+                    beta,
+                    on(ColdCurvature::Interpolated),
+                )
+                .expect("noisy surface");
+                let miss = (found.log_kappa - clean.log_kappa).abs();
+                assert!(miss <= clean.bar + found.bar, "{shift}: {miss:.3e}");
+            });
+        }
     }
 
     #[test]

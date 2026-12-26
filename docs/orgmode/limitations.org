@@ -4,7 +4,7 @@
 Read this page before relying on a number from this software. It lists what the checks do not cover and where a route is narrower than its name suggests.
 
 * What the stopping bar is
-=stopping_bar.total= combines an estimate of what the finite time steps leave in the determinant (=stopping_bar.continuum_estimate=), the tolerance allocated to the orbit, what the step of differenced products does (=stopping_bar.products=), and rounding terms. It is an estimate of how far the calculation was from converged when it stopped. It is not a rigorous enclosure of the error in =ln κ=.
+=stopping_bar.total= combines an estimate of what the finite time steps leave in the determinant (=stopping_bar.continuum_estimate=), the tolerance allocated to the orbit or its measured error where that is larger, what the step of differenced products does (=stopping_bar.products=), and rounding terms. It is an estimate of how far the calculation was from converged when it stopped. It is not a rigorous enclosure of the error in =ln κ=.
 
 One part of it is a bound and not an estimate: the effect of the couplings between Fourier modes that the band elimination of the Hill matrix drops, and the rounding of that factorization and of the dense factorization used when the band is not kept. The dropped-coupling part is proved for the matrix of the sampled Hessians in exact arithmetic. It is evaluated on the computed inverse, so the bar divides it by one minus the relative rounding bound when that bound is below one. The derivation is the documentation of the core's =error= and the module documentation of the banded factorization.
 
@@ -58,7 +58,7 @@ With =determinant = "interpolated"= the Hessians of the determinant are interpol
 * Where the interpolated orbit search was tested
 With =orbit = "interpolated"= the search reads interpolated Hessians. The orbit meets the residual limit of ="direct"=, but the path to it is another one, so a surface with two orbits at one temperature could give the other one.
 
-- It was compared with the direct search on H + CH4 from 58 K to 295 K, on D + CH4 and D + CD4 from 60 K to 200 K, on H + H2 from 100 K to 300 K and on the =proton= model from 40 K to 300 K. The two values of =ln κ= differed by at most =1e-5=, less than the bar. No bent orbit was compared.
+- It was compared with the direct search on H + CH4 from 58 K to 295 K, on D + CH4 and D + CD4 from 60 K to 200 K, on H + H2 from 100 K to 300 K and on the =proton= model from 3 K to 300 K. The two values of =ln κ= differed by at most =1e-5=, less than the bar. No bent orbit was compared.
 - When both searches are refused, the refusal takes about twice as long as with ="direct"=.
 
 * The uniform route is checked by an estimate
@@ -77,7 +77,7 @@ With =strictness = "certified"= the search can then need more cosines than its l
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
 
-- An error of the orbit enters only through what it does to the zero modes. A wrong path on which the velocity and the rotations still satisfy their equations is not noticed; the orbit's own residual is the =orbit_bar= of the rate.
+- An error of the orbit enters only through what it does to the zero modes. A wrong path on which the velocity and the rotations still satisfy their equations is not noticed; what the distance from the orbit does to the determinant is in the =orbit_bar= of the rate.
 - A kink beside a direction that decays more slowly by $\Delta\omega$ is resolved to about $\beta\,\Delta\omega=75$, and beside a rotation to about $\beta\omega=140$. Past that the roundoff admixture of the slower direction hides the sign, and the determinant is refused with =Roundoff= or =InertiaUnresolved=. A direction that decays as fast as the kink or faster sets no limit.
 - The element length follows the largest frequency at the saddle and at the two turning points. A curvature that is much larger in between costs accuracy, which the bar shows.
 

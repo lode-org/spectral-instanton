@@ -18,7 +18,7 @@
 //! therefore the one that the sweeps carry along, and not that of their own size.
 
 use ndarray::Array2;
-use rgsafemath_core::{exact_sum_f64, gamma, log_sinh_positive};
+use rgsafemath_core::{exact_sum_f64, gamma, ln_certified, log_sinh_positive};
 
 use super::dense::{mass_weighted, row_major, symmetrize};
 use super::mesh::{OrbitSamples, PanelMesh, SurfaceCalls, TimeCurvature};
@@ -408,7 +408,10 @@ pub fn dtn_scaling_stability_probe(
             let block = condense(&element, half / count as f64, 1, &unit)?;
             let exact = -(LN_2 + log_sinh_positive(0.5 * beta_omega));
             let factor = |log_delta: f64, neumann: f64, dirichlet: f64| {
-                0.5 * (2.0 * log_delta - 4.0 * LN_2 - neumann.ln() - dirichlet.ln())
+                0.5 * (2.0 * log_delta
+                    - 4.0 * LN_2
+                    - ln_certified(neumann)
+                    - ln_certified(dirichlet))
             };
             let error = |value: f64| ((value - exact) / exact.abs().max(1.0)).abs();
 
@@ -430,7 +433,7 @@ pub fn dtn_scaling_stability_probe(
                 dirichlet = inner - square / held;
                 neumann = inner - square / free;
             }
-            let raw = factor(delta.ln(), neumann, dirichlet);
+            let raw = factor(ln_certified(delta), neumann, dirichlet);
             let raw_log_prefactor = raw.is_finite().then_some(raw);
             Ok(DtnStabilityRow {
                 beta_omega,

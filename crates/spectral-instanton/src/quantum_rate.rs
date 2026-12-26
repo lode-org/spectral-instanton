@@ -370,8 +370,10 @@ pub fn semiclassical_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<f
     // α (β_red − 1)² / β_red, as α (β_red − 1) ((β_red − 1) / β_red).
     // Dividing before the second multiply stays finite when (β_red − 1)²
     // overflows, and it does not cancel as β_red → 1⁺.
-    let log_prefactor =
-        (2.0_f64).ln() + 0.5 * (std::f64::consts::PI.ln() + opacity.ln() - reduced_beta.ln());
+    let log_prefactor = ln_certified(2.0)
+        + 0.5
+            * (ln_certified(std::f64::consts::PI) + ln_certified(opacity)
+                - ln_certified(reduced_beta));
     let gap = reduced_beta - 1.0;
     let log_rate = log_prefactor + opacity * (gap * (gap / reduced_beta));
     if !log_rate.is_finite() {
@@ -445,7 +447,7 @@ pub fn error_function_crossover_truncation(
         return Err(SiError::runtime("the normal tail left [0, 1/2]"));
     }
     let phi_cdf = 1.0 - tail_half;
-    let delta_ln_kappa = (-tail_half).ln_1p();
+    let delta_ln_kappa = ln1p_certified(-tail_half);
     let normal_pdf = rgsafemath_core::normal_pdf_certified(z);
     let d_ln_phi_dz = normal_pdf / phi_cdf;
     let parameter_bar = (d_ln_phi_dz * sigma_z).abs();
@@ -652,7 +654,7 @@ pub fn shooting_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<Shooti
     // scattering energy integral instead carries the steepest-descent
     // Jacobian d beta / d E.  On the Eckart orbit their ratio is
     // sqrt(reduced_beta - 1).
-    let energy_saddle_conversion = -0.5 * (reduced_beta - 1.0).ln();
+    let energy_saddle_conversion = -0.5 * ln_certified(reduced_beta - 1.0);
     let log_kappa = qtst_log_kappa + longitudinal_conversion + energy_saddle_conversion;
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("the Eckart shooting rate was not finite"));
@@ -708,7 +710,7 @@ pub fn cold_eckart_rate_with_options(
     let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, options)?;
     let qtst_log_kappa = rate.log_kappa;
     let longitudinal_conversion = -rate.log_det;
-    let energy_saddle_conversion = -0.5 * (reduced_beta - 1.0).ln();
+    let energy_saddle_conversion = -0.5 * ln_certified(reduced_beta - 1.0);
     let log_kappa = qtst_log_kappa + longitudinal_conversion + energy_saddle_conversion;
     if !log_kappa.is_finite() {
         return Err(SiError::runtime(

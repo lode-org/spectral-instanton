@@ -61,6 +61,7 @@ use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::gauss_jacobi_rule;
 use crate::step_error::Orbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
+use rgsafemath_core::{acos_certified, atan2_certified, exp_certified, ln_certified};
 
 /// Start of every refusal of an integral over a soft mode next to the
 /// temperature where the orbit splits. The Gaussian rate diverges there.
@@ -637,8 +638,8 @@ impl<'p, P: Pes> Ring<'p, P> {
         if !(phase > 0.0) {
             return Err(SiError::runtime("a bent ring left the phase slice"));
         }
-        let log_prefactor =
-            linalg::lu_logabs(&slice, RIGID)? + phase.ln() - 0.5 * (even.logabs + odd.logabs);
+        let log_prefactor = linalg::lu_logabs(&slice, RIGID)? + ln_certified(phase)
+            - 0.5 * (even.logabs + odd.logabs);
         self.kept = held.then_some((sector, even));
         Ok(Weight {
             action,
@@ -708,7 +709,7 @@ impl<'p, P: Pes> Ring<'p, P> {
     fn gaussian_integral(&mut self, frame: &Frame, y: &[f64]) -> Result<f64, SiError> {
         let weight = self.weight(y, frame, false)?;
         weight.require_index_one()?;
-        Ok(weight.over(&frame.centre) - (2.0 * self.step).ln())
+        Ok(weight.over(&frame.centre) - ln_certified(2.0 * self.step))
     }
 
     /// Ring with bend `z` and every other mode stationary, and the derivative
@@ -780,10 +781,10 @@ impl<'p, P: Pes> Ring<'p, P> {
 /// Orthogonal factor of a 2 × 2 matrix.
 fn polar(m: &[f64]) -> [f64; 4] {
     if m[0] * m[3] - m[1] * m[2] >= 0.0 {
-        let (s, c) = (m[2] - m[1]).atan2(m[0] + m[3]).sin_cos();
+        let (s, c) = atan2_certified(m[2] - m[1], m[0] + m[3]).sin_cos();
         [c, -s, s, c]
     } else {
-        let (s, c) = (m[2] + m[1]).atan2(m[0] - m[3]).sin_cos();
+        let (s, c) = atan2_certified(m[2] + m[1], m[0] - m[3]).sin_cos();
         [c, s, s, -c]
     }
 }
@@ -904,9 +905,9 @@ impl<P: Pes> Ray<'_, '_, P> {
         let mut sums = [0.0; N];
         for (r, w, which) in nodes {
             held = self.follow(held, r)?;
-            sums[which] += w * self.log_weight(&held)?.exp();
+            sums[which] += w * exp_certified(self.log_weight(&held)?);
         }
-        Ok(sums.map(f64::ln))
+        Ok(sums.map(ln_certified))
     }
 
     /// [`end_of`] the integrand on this ray.
@@ -920,7 +921,7 @@ impl<P: Pes> Ray<'_, '_, P> {
         let unit = 0.1 / self.ring.largest(&across);
         end_of(Held::start(self.frame), unit, fall, |from, r| {
             let held = self.follow(from.clone(), r)?;
-            let here = r.ln() + self.log_weight(&held)?;
+            let here = ln_certified(r) + self.log_weight(&held)?;
             Ok((held, here))
         })
     }
@@ -980,7 +981,7 @@ fn end_of<S>(
             }
             return Ok(End {
                 radius: next,
-                beyond: here - decay.ln(),
+                beyond: here - ln_certified(decay),
             });
         }
         if beyond <= 0.0 {
@@ -1152,7 +1153,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         harmonic[0] += (action - frame.centre.action) * angle.cos();
         harmonic[1] += (action - frame.centre.action) * angle.sin();
     }
-    let offset = harmonic[1].atan2(harmonic[0]);
+    let offset = atan2_certified(harmonic[1], harmonic[0]);
     // The integrand falls fastest and slowest where `cos 3φ` is 1 and -1.
     for angle in [0.0, PI] {
         end = end.slower(
@@ -1172,12 +1173,12 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         let [value] = Ray {
             ring: &mut ring,
             frame: &frame,
-            direction: direction(x.acos(), offset),
+            direction: direction(acos_certified(*x), offset),
         }
         .integrate(radius, [settings.radial[1]])?;
-        sum += w * value.exp() / PI;
+        sum += w * exp_certified(value) / PI;
     }
-    let coarse = sum.ln();
+    let coarse = ln_certified(sum);
     // The rule of order one has its node at a right angle.
     let middle = direction(0.5 * PI, offset);
     let [low, high] = Ray {
@@ -1288,7 +1289,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         beads: doubling.abs(),
         radial: (high - low).abs(),
         angular: (coarse - high).abs(),
-        cut: (end.beyond - coarse).exp(),
+        cut: exp_certified(end.beyond - coarse),
         coordinate: coordinate.abs(),
     };
     if !(log_kappa.is_finite() && bar.total().is_finite()) {

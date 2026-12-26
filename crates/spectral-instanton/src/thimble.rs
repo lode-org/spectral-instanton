@@ -79,6 +79,7 @@ use crate::error::{SiError, ThimbleRefusal};
 use crate::log_domain::softplus;
 use crate::spectral::PI;
 use gauss_jacobi_quad::{cc_project, clenshaw_curtis_panel};
+use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified};
 
 const DEGREE: usize = 48;
 const PANELS: usize = 16;
@@ -546,8 +547,8 @@ impl Curve {
         if multi {
             for j in first..=nodes {
                 let period = beta_c / u[j];
-                let width = 0.5 * (2.0 * PI * energy_u[j] * u[j] * u[j] / beta_c).ln();
-                transverse[j] = log_kappa[j] + action[j] - period.ln() - width;
+                let width = 0.5 * ln_certified(2.0 * PI * energy_u[j] * u[j] * u[j] / beta_c);
+                transverse[j] = log_kappa[j] + action[j] - ln_certified(period) - width;
             }
         }
         let transverse_top = if multi && grid.top() {
@@ -657,9 +658,9 @@ impl Curve {
 
 fn logistic(x: f64) -> f64 {
     if x > 0.0 {
-        1.0 / (1.0 + (-x).exp())
+        1.0 / (1.0 + exp_certified(-x))
     } else {
-        let e = x.exp();
+        let e = exp_certified(x);
         e / (1.0 + e)
     }
 }
@@ -667,9 +668,9 @@ fn logistic(x: f64) -> f64 {
 /// `ln |1 + e^z|`.
 fn log_abs_one_plus_exp(z: Complex64) -> f64 {
     if z.re > 0.0 {
-        z.re + (Complex64::new(1.0, 0.0) + (-z).exp()).norm().ln()
+        z.re + ln_certified((Complex64::new(1.0, 0.0) + (-z).exp()).norm())
     } else {
-        (Complex64::new(1.0, 0.0) + z.exp()).norm().ln()
+        ln_certified((Complex64::new(1.0, 0.0) + z.exp()).norm())
     }
 }
 
@@ -729,7 +730,7 @@ impl<'a> Problem<'a> {
             eps: c.eps[0],
             phi: c.phi[0],
             curvature,
-            log_jacobian: 0.5 * (c.energy[1].ln() - e1.ln()),
+            log_jacobian: 0.5 * (ln_certified(c.energy[1]) - ln_certified(e1)),
         };
         Self { curve, beta, crest }
     }
@@ -752,7 +753,7 @@ impl<'a> Problem<'a> {
     fn log_density(&self, u: f64) -> f64 {
         let s = self.curve.real(u);
         self.beta * (self.curve.barrier - s.eps[0]) - softplus(s.phi[0])
-            + 0.5 * (s.energy[1].ln() - s.eps[1].ln())
+            + 0.5 * (ln_certified(s.energy[1]) - ln_certified(s.eps[1]))
     }
 
     fn density(&self, u: f64, mirror: Mirror) -> Density {
@@ -764,11 +765,11 @@ impl<'a> Problem<'a> {
         let beta = self.beta;
         let barrier = curve.barrier;
         let crest = self.crest;
-        let log_j = 0.5 * (n1.ln() - e1.ln());
+        let log_j = 0.5 * (ln_certified(n1) - ln_certified(e1));
         let log_j_u = 0.5 * (n2 / n1 - e2 / e1);
         let sig = logistic(p0);
         let lift = beta * (barrier - e0);
-        let log_below = lift - softplus(p0) + log_j + e1.ln();
+        let log_below = lift - softplus(p0) + log_j + ln_certified(e1);
         let slope_below = (-beta * e1 - sig * p1 + log_j_u) / e1;
 
         let x = crest.eps - e0;
@@ -785,7 +786,7 @@ impl<'a> Problem<'a> {
         };
         let sig_above = logistic(phi_above);
         let lift_above = beta * (barrier - crest.eps - x);
-        let log_above = lift_above - softplus(phi_above) + log_j_above + e1.ln();
+        let log_above = lift_above - softplus(phi_above) + log_j_above + ln_certified(e1);
         let slope_above = -beta - sig_above * (p1 / e1 + 2.0 * curvature * x) + log_j_above_x;
 
         let t = &curve.transverse_tail;
@@ -837,7 +838,8 @@ impl<'a> Problem<'a> {
         let barrier = self.curve.barrier;
         if !above {
             let lift = (self.beta * (barrier - e0)).re;
-            let value = lift - shift - log_abs_one_plus_exp(p0) + 0.5 * product.norm().ln();
+            let value =
+                lift - shift - log_abs_one_plus_exp(p0) + 0.5 * ln_certified(product.norm());
             return Some((value, p0));
         }
         let ratio = n1 / e1;
@@ -849,8 +851,8 @@ impl<'a> Problem<'a> {
         let phi_above = 2.0 * crest.phi - p0 + crest.curvature * x * x;
         let lift = (self.beta * (barrier - crest.eps - x)).re;
         let value = lift - shift - log_abs_one_plus_exp(phi_above) + 2.0 * crest.log_jacobian
-            - 0.5 * ratio.norm().ln()
-            + e1.norm().ln();
+            - 0.5 * ln_certified(ratio.norm())
+            + ln_certified(e1.norm());
         Some((value, phi_above))
     }
 
@@ -898,9 +900,11 @@ impl<'a> Problem<'a> {
             if !(analytic && (positive || negative || strip)) {
                 continue;
             }
-            let log_bound =
-                half.ln() + (64.0_f64 / 15.0).ln() + top + (1.0 - DEGREE as f64) * rho.ln()
-                    - (rho * rho - 1.0).ln();
+            let log_bound = ln_certified(half)
+                + ln_certified(64.0_f64 / 15.0)
+                + top
+                + (1.0 - DEGREE as f64) * ln_certified(rho)
+                - ln_certified(rho * rho - 1.0);
             let better = match best {
                 Some((current, _)) => log_bound < current,
                 None => true,
@@ -909,7 +913,7 @@ impl<'a> Problem<'a> {
                 best = Some((log_bound, rho));
             }
         }
-        best.map(|(log_bound, rho)| (log_bound.exp(), rho))
+        best.map(|(log_bound, rho)| (exp_certified(log_bound), rho))
     }
 }
 
@@ -920,7 +924,7 @@ fn log_interval(fraction: f64) -> Result<(f64, f64), SiError> {
     if !(nonnegative && fraction.partial_cmp(&1.0) == Some(Less)) {
         return Err(refuse(ThimbleRefusal::WiderThanIntegral { fraction }));
     }
-    Ok((-(-fraction).ln_1p(), fraction.ln_1p()))
+    Ok((-ln1p_certified(-fraction), ln1p_certified(fraction)))
 }
 
 /// Whether `slope` is positive at `x − step` and negative at `x + step`, so
@@ -1046,7 +1050,7 @@ fn analyse(curve: &Curve, beta: f64, log_kappa_rpi: f64) -> Result<Analysis, SiE
         return Err(refuse(ThimbleRefusal::NotConcave { curvature }));
     }
     let shift = finite(problem.log_density(u_star), "log-density maximum")?;
-    let log_kappa_laplace = beta.ln() + shift + 0.5 * (2.0 * PI / -curvature).ln();
+    let log_kappa_laplace = ln_certified(beta) + shift + 0.5 * ln_certified(2.0 * PI / -curvature);
 
     // Panels start uniform and are halved until every side has an analytic
     // ellipse; one that cannot be halved further is refused.
@@ -1107,7 +1111,7 @@ fn analyse(curve: &Curve, beta: f64, log_kappa_rpi: f64) -> Result<Analysis, SiE
         let result = clenshaw_curtis_panel(lo, hi, DEGREE, |u| {
             evaluations += 1;
             let d = problem.density(u, Mirror::Model);
-            let value = (d.log_below - shift).exp();
+            let value = exp_certified(d.log_below - shift);
             integrand_sample(
                 value,
                 value * (d.scale_below + shift.abs()) * 4.0 * f64::EPSILON,
@@ -1117,7 +1121,7 @@ fn analyse(curve: &Curve, beta: f64, log_kappa_rpi: f64) -> Result<Analysis, SiE
         rounding += result.rounding;
         let error = clenshaw_curtis_panel(lo, hi, DEGREE, |u| {
             let d = problem.density(u, Mirror::Model);
-            let value = (d.log_below - shift).exp() * d.error_below;
+            let value = exp_certified(d.log_below - shift) * d.error_below;
             integrand_sample(value, 0.0)
         })?;
         weighted_error += error.value;
@@ -1132,7 +1136,7 @@ fn analyse(curve: &Curve, beta: f64, log_kappa_rpi: f64) -> Result<Analysis, SiE
             let result = clenshaw_curtis_panel(lo, hi, DEGREE, |u| {
                 evaluations += 1;
                 let d = problem.density(u, mirror);
-                let value = (d.log_above - shift).exp();
+                let value = exp_certified(d.log_above - shift);
                 integrand_sample(
                     value,
                     value * (d.scale_above + shift.abs()) * 4.0 * f64::EPSILON,
@@ -1145,7 +1149,7 @@ fn analyse(curve: &Curve, beta: f64, log_kappa_rpi: f64) -> Result<Analysis, SiE
         }
         let error = clenshaw_curtis_panel(lo, hi, DEGREE, |u| {
             let d = problem.density(u, Mirror::Model);
-            let value = (d.log_above - shift).exp() * d.error_above;
+            let value = exp_certified(d.log_above - shift) * d.error_above;
             integrand_sample(value, 0.0)
         })?;
         weighted_error += error.value;
@@ -1156,33 +1160,36 @@ fn analyse(curve: &Curve, beta: f64, log_kappa_rpi: f64) -> Result<Analysis, SiE
         return Err(refuse(ThimbleRefusal::OpenTail { above: false }));
     }
     let deepest_eps_u = curve.real(u_min).eps[1];
-    let tail_below = (deepest.log_below - deepest_eps_u.ln() - shift).exp() / deepest.slope_below;
+    let tail_below = exp_certified(deepest.log_below - ln_certified(deepest_eps_u) - shift)
+        / deepest.slope_below;
     let tail_above = if top {
         if deepest.slope_above.partial_cmp(&0.0) != Some(Less) {
             return Err(refuse(ThimbleRefusal::OpenTail { above: true }));
         }
-        (deepest.log_above - deepest_eps_u.ln() - shift).exp() / -deepest.slope_above
+        exp_certified(deepest.log_above - ln_certified(deepest_eps_u) - shift)
+            / -deepest.slope_above
     } else {
         let upper = problem.density(u_max, Mirror::Model);
         if upper.slope_below.partial_cmp(&0.0) != Some(Less) {
             return Err(refuse(ThimbleRefusal::OpenTail { above: true }));
         }
         let upper_eps_u = curve.real(u_max).eps[1];
-        (upper.log_below - upper_eps_u.ln() - shift).exp() / -upper.slope_below
+        exp_certified(upper.log_below - ln_certified(upper_eps_u) - shift) / -upper.slope_below
     };
 
     let core = below + above[0];
     let integral = positive_integral(core + 0.5 * (tail_below + tail_above))?;
-    let log_kappa = beta.ln() + shift + integral.ln();
+    let log_kappa = ln_certified(beta) + shift + ln_certified(integral);
 
     let beta_c = curve.grid.beta_c;
     let u_beta = beta_c / beta;
     let b = curve.real(u_beta);
     let slope_beta = b.energy[1] * u_beta * u_beta / beta_c;
-    let log_kappa_family = beta.ln() + beta * (curve.barrier - b.eps[0]) - b.phi[0]
-        + 0.5 * (2.0 * PI * slope_beta).ln();
+    let log_kappa_family = ln_certified(beta) + beta * (curve.barrier - b.eps[0]) - b.phi[0]
+        + 0.5 * ln_certified(2.0 * PI * slope_beta);
     let z = (curve.barrier - b.energy[0]) / slope_beta.sqrt();
-    let log_kappa_truncated = log_kappa_rpi + rgsafemath_core::normal_cdf_certified(z).ln();
+    let log_kappa_truncated =
+        log_kappa_rpi + ln_certified(rgsafemath_core::normal_cdf_certified(z));
 
     Ok(Analysis {
         log_kappa,

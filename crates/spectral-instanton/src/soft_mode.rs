@@ -31,7 +31,7 @@
 use crate::golden::gauss_legendre;
 use crate::{linalg, SiError};
 use crate::log_jet::LogJet;
-use rgsafemath_core::expm1_certified;
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 /// `Q[u⁴] − 3 cᵀ H_h⁻¹ c` with `c = C_h[u,u]` the mixed third derivative
@@ -62,9 +62,9 @@ pub fn ln_erfcx(z: f64) -> Result<f64, SiError> {
     }
     if z < 0. {
         // erfcx(z) = 2 exp(z²) − erfcx(−z), and erfcx(−z) exp(−z²) ≤ 1.
-        return Ok(z * z + (2. - (-z * z).exp() * erfcx(-z)).ln());
+        return Ok(z * z + ln_certified(2. - exp_certified(-z * z) * erfcx(-z)));
     }
-    Ok(erfcx(z).ln())
+    Ok(ln_certified(erfcx(z)))
 }
 
 /// `ln ∫ exp[−(a r²/2 + b r⁴/4)/ħ] d²x` for `b > 0` and `ħ > 0`.
@@ -75,7 +75,7 @@ pub fn ln_radial_quartic(a: f64, b: f64, hbar: f64) -> Result<f64, SiError> {
         ));
     }
     let z = a / (2. * (b * hbar).sqrt());
-    Ok(PI.ln() + 0.5 * (PI * hbar / b).ln() + ln_erfcx(z)?)
+    Ok(ln_certified(PI) + 0.5 * ln_certified(PI * hbar / b) + ln_erfcx(z)?)
 }
 
 #[allow(clippy::excessive_precision)]
@@ -316,7 +316,7 @@ pub fn crossover_pair_integral(a: f64, b: f64, hbar: f64) -> Result<CrossoverInt
     let crossover_scale = 2.0 * (b * hbar).sqrt();
     let z = a / crossover_scale;
     let pref = PI * (PI * hbar / b).sqrt();
-    let log_integral = pref.ln() + ln_erfcx(z)?;
+    let log_integral = ln_certified(pref) + ln_erfcx(z)?;
     let integral = pref * erfcx(z);
     let gaussian_ratio = if a > 0.0 {
         // I_2 / (2π ħ / a) = z √π erfcx(z).
@@ -327,7 +327,7 @@ pub fn crossover_pair_integral(a: f64, b: f64, hbar: f64) -> Result<CrossoverInt
     let instanton_ratio = if a < 0.0 {
         // I_2 / (2π √(π ħ / b) exp(z²)) = 1 − ½ exp(−z²) erfcx(|z|).
         let az = -z;
-        Some(1.0 - 0.5 * (-(az * az)).exp() * erfcx(az))
+        Some(1.0 - 0.5 * exp_certified(-(az * az)) * erfcx(az))
     } else {
         None
     };
@@ -466,7 +466,7 @@ fn log_abs_det_sym(h: &[f64], m: usize) -> Result<f64, SiError> {
         if !(lam.is_finite() && lam.abs() > 1e-15) {
             return Err(SiError::runtime("singular hard Hessian along relaxed path"));
         }
-        sum += lam.abs().ln();
+        sum += ln_certified(lam.abs());
     }
     Ok(sum)
 }
@@ -582,7 +582,7 @@ pub fn relaxed_reduced_action_integral<A: SoftHardAction>(
     let mut sum_lo = 0.0;
     let mut sum_nlo = 0.0;
     for s in &samples {
-        let e = (s.log_weight_lo - shift).exp();
+        let e = exp_certified(s.log_weight_lo - shift);
         let term = s.jac_weight * e;
         sum_lo += term;
         sum_nlo += term * s.nlo_factor;
@@ -591,16 +591,16 @@ pub fn relaxed_reduced_action_integral<A: SoftHardAction>(
     if !(sum_lo > 0.0 && sum_lo.is_finite()) {
         return Err(SiError::runtime("non-positive relaxed crossover integral"));
     }
-    let log_integral_lo = shift + sum_lo.ln();
+    let log_integral_lo = shift + ln_certified(sum_lo);
     let log_integral_with_hard_nlo = if sum_nlo > 0.0 {
-        shift + sum_nlo.ln()
+        shift + ln_certified(sum_nlo)
     } else {
         log_integral_lo
     };
 
     Ok(RelaxedCrossoverResult {
-        integral_lo: log_integral_lo.exp(),
-        integral_with_hard_nlo: log_integral_with_hard_nlo.exp(),
+        integral_lo: exp_certified(log_integral_lo),
+        integral_with_hard_nlo: exp_certified(log_integral_with_hard_nlo),
         log_integral_lo,
         log_integral_with_hard_nlo,
         min_reduced_action: min_s,
@@ -685,7 +685,7 @@ impl EckartSoftModeModel {
         // At x_top: V''(x_top) = -α² (B² − A²)² / (8 B³) = -ω_b².
         let alpha =
             omega_b * (8.0 * b_param.powi(3)).sqrt() / (b_param * b_param - asymptote * asymptote);
-        let x_top = -((b_param - asymptote) / (b_param + asymptote)).ln() / alpha;
+        let x_top = -ln_certified((b_param - asymptote) / (b_param + asymptote)) / alpha;
 
         let mut hard_harmonics = Vec::with_capacity(k_max);
         hard_harmonics.push(0);
@@ -710,7 +710,7 @@ impl EckartSoftModeModel {
     pub fn pot_jet(&self, dx: f64) -> (f64, f64, f64, f64, f64) {
         let z = self.alpha * (self.x_top + dx);
         // σ = 1 / (1 + e^{-z}) = 0.5 * (1 + tanh(z/2)), stable for all z.
-        let tail = (-z.abs()).exp();
+        let tail = exp_certified(-z.abs());
         let (major, minor) = (1.0 / (1.0 + tail), tail / (1.0 + tail));
         // (σ, 1 - σ), each without a difference.
         let (sig, q) = if z >= 0.0 {
@@ -819,11 +819,11 @@ impl EckartSoftModeModel {
             let num = expm1_certified(-2.0 * a1) * expm1_certified(-2.0 * a2);
             let barrier = if depth >= 1.0 {
                 let d_arg = PI * (depth - 1.0).sqrt();
-                (d_arg - p).exp() + (-(p + d_arg)).exp()
+                exp_certified(d_arg - p) + exp_certified(-(p + d_arg))
             } else {
-                2.0 * (-p).exp() * (PI * (1.0 - depth).sqrt()).cos()
+                2.0 * exp_certified(-p) * (PI * (1.0 - depth).sqrt()).cos()
             };
-            num / (1.0 + (-2.0 * p).exp() + barrier)
+            num / (1.0 + exp_certified(-2.0 * p) + barrier)
         } else {
             let barrier = if depth >= 1.0 {
                 (0.5 * PI * (depth - 1.0).sqrt()).cosh()
@@ -847,7 +847,8 @@ impl EckartSoftModeModel {
         let span = 1.0 - a;
         for (&u, &w) in rule.phi.iter().zip(&rule.weight) {
             let e = a + span * u;
-            integral += w * span * self.beta * (-self.beta * (e - 1.0)).exp() * transmission(e);
+            integral +=
+                w * span * self.beta * exp_certified(-self.beta * (e - 1.0)) * transmission(e);
         }
         // [1, inf): substitute E = 1 + t / beta, t = u / (1 - u).
         for (&u, &w) in rule.phi.iter().zip(&rule.weight) {
@@ -858,7 +859,7 @@ impl EckartSoftModeModel {
                 continue;
             }
             let e = 1.0 + t / self.beta;
-            integral += w * dt * (-t).exp() * transmission(e);
+            integral += w * dt * exp_certified(-t) * transmission(e);
         }
         Ok(integral)
     }
@@ -891,8 +892,10 @@ impl EckartSoftModeModel {
             reduction: ls,
             kappa_erfcx_bare: prefactor * erfcx_bare.integral,
             kappa_erfcx_ls: prefactor * erfcx_ls.integral,
-            kappa_relaxed_lo: (prefactor.ln() + relaxed.log_integral_lo).exp(),
-            kappa_relaxed_hard_nlo: (prefactor.ln() + relaxed.log_integral_with_hard_nlo).exp(),
+            kappa_relaxed_lo: exp_certified(ln_certified(prefactor) + relaxed.log_integral_lo),
+            kappa_relaxed_hard_nlo: exp_certified(
+                ln_certified(prefactor) + relaxed.log_integral_with_hard_nlo,
+            ),
             z_ls: erfcx_ls.z,
             max_relax_residual: relaxed.max_relax_residual,
         })

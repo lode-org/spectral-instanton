@@ -4,6 +4,7 @@ use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::linalg::{self, orthonormal_span};
 use crate::pes::Pes;
+use rgsafemath_core::ln_certified;
 
 pub const PI: f64 = std::f64::consts::PI;
 
@@ -179,7 +180,7 @@ pub fn thermal_phase(b_int: f64) -> Result<f64, SiError> {
     if !(b_int.is_finite() && b_int > 0.0) {
         return Err(SiError::runtime("the orbit has no kinetic weight"));
     }
-    let phase = 0.5 * ((2.0 * PI).ln() + b_int.ln());
+    let phase = 0.5 * (ln_certified(2.0 * PI) + ln_certified(b_int));
     if !phase.is_finite() {
         return Err(SiError::runtime("the thermal phase was not finite"));
     }
@@ -1016,7 +1017,7 @@ pub(crate) fn eckart_rank_basis(
     let mut log_i = 0.0;
     for v in ieval.iter().skip(skip) {
         if *v > 0.0 {
-            log_i += v.abs().ln();
+            log_i += ln_certified(v.abs());
         }
     }
     if !log_i.is_finite() {
@@ -1090,7 +1091,7 @@ pub fn eckart_basis(x: &[f64], masses: &[f64]) -> Result<(Vec<f64>, f64, Vec<f64
     for index in &kept {
         let moment = inertia.moments[*index];
         if moment > inertia.floor {
-            log_i += moment.abs().ln();
+            log_i += ln_certified(moment.abs());
         }
     }
     Ok((q, log_i, inertia.moments))
@@ -1584,7 +1585,7 @@ pub fn log_abs_det3(a: &[f64; 9]) -> Result<f64, SiError> {
     if det == 0.0 || det.is_subnormal() {
         return Err(SiError::SingularDeterminant { factor: det });
     }
-    let log_det = det.abs().ln();
+    let log_det = ln_certified(det.abs());
     if !log_det.is_finite() {
         return Err(SiError::SingularDeterminant { factor: det });
     }

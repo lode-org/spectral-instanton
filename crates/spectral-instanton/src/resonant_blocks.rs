@@ -29,15 +29,16 @@
 //! ```
 
 use crate::error::SiError;
+use rgsafemath_core::exp_certified;
 
 const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
 
 /// Logistic barrier transmission `f(i) = 1/(1 + e^{−2πi})`.
 pub fn logistic_transmission(i: f64) -> f64 {
     if i >= 0.0 {
-        1.0 / (1.0 + (-TWO_PI * i).exp())
+        1.0 / (1.0 + exp_certified(-TWO_PI * i))
     } else {
-        let e = (TWO_PI * i).exp();
+        let e = exp_certified(TWO_PI * i);
         e / (1.0 + e)
     }
 }
@@ -98,7 +99,7 @@ pub fn thermal_coefficients(
     let m2 = k * k * k * (1.0 + cos * cos) / (sin * sin * sin);
     let (mut k0, mut k1) = (0.0, 0.0);
     for b in blocks {
-        let boltzmann = (-tau * b.energy).exp();
+        let boltzmann = exp_certified(-tau * b.energy);
         k0 += tau * m * b.degeneracy as f64 * boltzmann;
         k1 -= tau
             * boltzmann

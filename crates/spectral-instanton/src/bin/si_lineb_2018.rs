@@ -32,6 +32,7 @@ use spectral_instanton::{
     cbe_masses, coupled_masses, CbePes, CoupledWell, Pes, RgpotGate, SiError,
     AMU_IN_ELECTRON_MASSES, BOHR_PER_ANGSTROM, HARTREE_PER_EV, HESS_STEP, KB_DEFAULT,
 };
+use rgsafemath_core::ln_certified;
 
 const METHOD: &str =
     "our reimplementation of the 2018 method (Asgeirsson, Arnaldsson and Jonsson, JCP 148, 102334)";
@@ -969,7 +970,7 @@ fn inverse_logdet_symmetric(matrix: &[f64], n: usize) -> Result<(Vec<f64>, f64),
         if value == 0.0 {
             return Err("open ring block is singular".into());
         }
-        logdet += value.abs().ln();
+        logdet += ln_certified(value.abs());
         for row in 0..n {
             for column in 0..n {
                 inverse[row * n + column] +=
@@ -1094,7 +1095,10 @@ fn ring_log_pseudodeterminant(
     }
     let logdet_lu = logabsdet(border.clone(), rank)?;
     let (border_values, _) = eigensymmetric(&border, rank, false)?;
-    let logdet_eigen: f64 = border_values.iter().map(|value| value.abs().ln()).sum();
+    let logdet_eigen: f64 = border_values
+        .iter()
+        .map(|value| ln_certified(value.abs()))
+        .sum();
     Ok((logdet_open + logdet_lu, logdet_open + logdet_eigen))
 }
 
@@ -1174,7 +1178,8 @@ fn score_replicas(
             b_n += difference * difference;
         }
     }
-    let phase = (2.0 * std::f64::consts::PI * b_n * replicas as f64 / path.period).ln() * 0.5;
+    let phase =
+        ln_certified(2.0 * std::f64::consts::PI * b_n * replicas as f64 / path.period) * 0.5;
     let mut saddle_sinh = 0.0;
     for value in saddle_values.iter().copied().filter(|value| *value > 0.0) {
         let argument = 0.5 * path.period * value.sqrt();
@@ -1184,7 +1189,7 @@ fn score_replicas(
             return Err("positive saddle mode vanished at machine precision".into());
         };
     }
-    let common = (replicas as f64).ln() + phase + saddle_sinh - path.action;
+    let common = ln_certified(replicas as f64) + phase + saddle_sinh - path.action;
     let ln_kappa = (common - 0.5 * ring_lu, common - 0.5 * ring_eigen);
     if !ln_kappa.0.is_finite() || !ln_kappa.1.is_finite() {
         return Err("HQTST score is not finite".into());

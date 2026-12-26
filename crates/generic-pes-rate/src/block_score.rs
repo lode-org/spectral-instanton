@@ -6,6 +6,7 @@
 
 use crate::logdet::{factor_cyclic, logdet_cyclic_strict, note_multiply_adds};
 use crate::GenericPesError;
+use rgsafemath_core::ln_certified;
 
 pub struct BlockScore {
     pub log_abs_kept: f64,
@@ -166,7 +167,7 @@ fn score_transverse(
         "time residual {residual} eigen_error {eigen_error} shift_bound {shift_error_bound} certified_gap {sigma} tau {tau}"
     );
     Ok(Transverse {
-        log_abs_kept: log_shift - (lambda + tau).abs().ln(),
+        log_abs_kept: log_shift - ln_certified((lambda + tau).abs()),
         n_negative_kept: n_kept_neg,
         n_removed: 1,
         gap_ratio,
@@ -370,7 +371,7 @@ pub fn spring_ring_kept_log(spring: f64, beads: usize) -> f64 {
     let mut log = 0.0;
     for j in 1..beads {
         let s = (std::f64::consts::PI * j as f64 / beads as f64).sin();
-        log += (4.0 * spring * s * s).ln();
+        log += ln_certified(4.0 * spring * s * s);
     }
     log
 }

@@ -36,6 +36,7 @@ use crate::pes::Pes;
 use crate::qnf::{saddle_thermal_form, NormalForm, ThermalForm};
 use crate::SiError;
 use std::f64::consts::PI;
+use rgsafemath_core::{exp_certified, ln_certified};
 
 /// The saddle normal form of a surface, with the gaps of its derivative
 /// tensors between the step and the doubled step.
@@ -466,8 +467,8 @@ impl LeadingPrimitive {
                     node.depth
                 )));
             }
-            let value =
-                node.log_kappa - node.period.ln() + node.action - 0.5 * (2.0 * PI / slope).ln();
+            let value = node.log_kappa - ln_certified(node.period) + node.action
+                - 0.5 * ln_certified(2.0 * PI / slope);
             node_log_amplitude.push((node.depth, value));
             action_gaps.push((node.period * node.depth - w) + node.action);
             ln_a.push(value);
@@ -533,8 +534,8 @@ pub fn matched_leading(
         .iter()
         .map(|(e, _)| *e)
         .fold(f64::NEG_INFINITY, f64::max);
-    let sum: f64 = terms.iter().map(|(e, w)| w * (e - top).exp()).sum();
-    let primitive_value = tau * top.exp() * sum;
+    let sum: f64 = terms.iter().map(|(e, w)| w * exp_certified(e - top)).sum();
+    let primitive_value = tau * exp_certified(top) * sum;
     // M − 1/u = (π/c)[1/sin x − 1/x], x = πu/c; the series below 1e−2
     // carries every term above rounding.
     let u = c - tau;
@@ -553,7 +554,7 @@ pub fn matched_leading(
     }
     Ok(MolecularMatched {
         tau,
-        log_kappa: total.ln(),
+        log_kappa: ln_certified(total),
         primitive: primitive_value,
         boundary,
     })

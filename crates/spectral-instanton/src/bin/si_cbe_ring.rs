@@ -15,6 +15,7 @@ use std::time::Instant;
 use serde_json::json;
 use spectral_instanton::cbe_ring::{even_power_bracket, ring_rung, ring_saddle};
 use spectral_instanton::{cbe_ln_kappa, cosine_path, CbePes, Pes, KB_DEFAULT};
+use rgsafemath_core::exp_certified;
 
 fn argument(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -96,7 +97,7 @@ fn main() {
                 "kind": "rung",
                 "N": rung.beads,
                 "log_kappa": rung.log_kappa,
-                "kappa": rung.log_kappa.exp(),
+                "kappa": exp_certified(rung.log_kappa),
                 "action": rung.action,
                 "raw": rung.raw,
                 "phase_log": rung.phase_log,
@@ -122,10 +123,11 @@ fn main() {
                     "kind": "bracket",
                     "log_kappa_low": lo,
                     "log_kappa_high": hi,
-                    "kappa_low": lo.exp(),
-                    "kappa_high": hi.exp(),
-                    "kappa_mid": 0.5 * (lo.exp() + hi.exp()),
-                    "relative_half_width": (hi.exp() - lo.exp()) / (hi.exp() + lo.exp()),
+                    "kappa_low": exp_certified(lo),
+                    "kappa_high": exp_certified(hi),
+                    "kappa_mid": 0.5 * (exp_certified(lo) + exp_certified(hi)),
+                    "relative_half_width": (exp_certified(hi) - exp_certified(lo))
+                        / (exp_certified(hi) + exp_certified(lo)),
                     "last_ratio": ratio,
                 })
             ),

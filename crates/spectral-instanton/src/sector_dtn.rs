@@ -135,7 +135,7 @@
 //!   doi:10.1016/0024-3795(68)90050-5 (inertia of a Schur complement).
 
 use ndarray::{concatenate, Array2, Axis};
-use rgsafemath_core::{blue_norm2, exact_sum_f64, expm1_certified, gamma};
+use rgsafemath_core::{blue_norm2, exact_sum_f64, exp_certified, expm1_certified, gamma, ln_certified};
 
 use crate::dtn_chain::{
     condense, frobenius, rect, resolve, row_major, row_sum, shifted, square, sweep, symmetrized,
@@ -538,9 +538,9 @@ fn gauged_schur(shares: &[Share; 2]) -> Result<Gauged, SiError> {
             let exponent = exact_sum_f64(&exponents);
             let rounding = exponents.iter().map(|v| v.abs()).sum::<f64>() + 2.0;
             let own = share.error[[i, j]] + unit.abs() * linalg::EPS * rounding;
-            value[[i, j]] += unit * exponent.exp();
+            value[[i, j]] += unit * exp_certified(exponent);
             // A bound past binary64 stays infinite beside a panel that vanishes.
-            error[[i, j]] += (own.ln() + exponent).exp();
+            error[[i, j]] += exp_certified(ln_certified(own) + exponent);
         }
     }
     let value = symmetrized(&value);
@@ -564,7 +564,7 @@ fn gauged_schur(shares: &[Share; 2]) -> Result<Gauged, SiError> {
         if *eigenvalue < 0.0 {
             negative += 1;
         }
-        logs.push(eigenvalue.abs().ln());
+        logs.push(ln_certified(eigenvalue.abs()));
     }
     let mut gauged = Gauged {
         negative,
@@ -604,13 +604,13 @@ fn tilt(
     let log_lengths = |a: &Array2<f64>| -> Vec<f64> {
         a.columns()
             .into_iter()
-            .map(|column| blue_norm2(&column.to_vec()).ln())
+            .map(|column| ln_certified(blue_norm2(&column.to_vec())))
             .collect()
     };
     let moves: Vec<f64> = log_lengths(&columns.dirichlet)
         .iter()
         .zip(log_lengths(&columns.neumann))
-        .map(|(dirichlet, neumann)| distance.ln() + dirichlet.max(neumann))
+        .map(|(dirichlet, neumann)| ln_certified(distance) + dirichlet.max(neumann))
         .collect();
     let mut change = Array2::<f64>::zeros((moves.len(), moves.len()));
     for (share, state) in shares.iter().zip(states) {
@@ -618,14 +618,14 @@ fn tilt(
         let onto_neumann = log_lengths(&pulls.dirichlet.t().dot(&neumann.unit));
         let onto_dirichlet = log_lengths(&pulls.neumann.t().dot(&dirichlet.unit));
         let between = pulls.dirichlet.t().dot(&state.delta.unit);
-        let between = frobenius(&between.dot(&pulls.neumann)).ln() + state.delta.log_scale;
+        let between = ln_certified(frobenius(&between.dot(&pulls.neumann))) + state.delta.log_scale;
         for ((i, j), change) in change.indexed_iter_mut() {
             for log in [
                 moves[i] + onto_neumann[j] + neumann.logs[j],
                 moves[j] + onto_dirichlet[i] + dirichlet.logs[i],
                 moves[i] + moves[j] + between,
             ] {
-                *change += (log - scales[i] - scales[j]).exp();
+                *change += exp_certified(log - scales[i] - scales[j]);
             }
         }
     }
@@ -975,7 +975,7 @@ where
             .map(|e| e.link(false))
             .collect();
         let (left, right) = (sweep(&left)?, sweep(&right)?);
-        let free = 2.0 * problem.free as f64 * (0.5 * problem.beta).ln();
+        let free = 2.0 * problem.free as f64 * ln_certified(0.5 * problem.beta);
         let bubble_negative = elements.iter().map(|e| e.bubble_negative).sum::<usize>();
         let unresolved = elements.iter().map(|e| e.unresolved).sum::<f64>();
 
@@ -1045,9 +1045,9 @@ where
             log_factors.extend(chain.log_factors(last));
         }
         let terms = [
-            -0.5 * problem.masses.len() as f64 * 4.0_f64.ln(),
+            -0.5 * problem.masses.len() as f64 * ln_certified(4.0),
             -0.5 * log_sum,
-            problem.removed() as f64 * problem.beta.ln(),
+            problem.removed() as f64 * ln_certified(problem.beta),
         ];
         let rounding = 2.0 * linalg::EPS * terms.iter().map(|term| term.abs()).sum::<f64>();
         Ok(Level {

@@ -60,6 +60,7 @@ use crate::dct;
 use crate::error::SiError;
 use crate::pes::Pes;
 use crate::spectral::{self, PI};
+use rgsafemath_core::{atan2_certified, exp_certified, ln1p_certified, ln_certified};
 
 /// Basis family used to represent and adapt the cold instanton orbit.
 ///
@@ -104,7 +105,7 @@ fn sinhc_pair(h: f64) -> Result<(f64, f64), SiError> {
 fn asinh_gap(hi: f64, lo: f64, gap: f64) -> f64 {
     let roots = (1.0 + hi * hi).sqrt() + (1.0 + lo * lo).sqrt();
     let bracket = 1.0 + (hi + lo) / roots;
-    (gap * bracket * (-lo.asinh()).exp()).ln_1p()
+    ln1p_certified(gap * bracket * exp_certified(-lo.asinh()))
 }
 
 /// Nonlinear WKB cubic-phase + Mobius asymmetric chirp map `θ ↦ φ`.
@@ -314,7 +315,7 @@ impl NonlinearChirpMap {
         let a_minus = self.s_minus + h_minus;
         let one_minus_u = 2.0 * self.sigma * a_plus.cosh() * h_plus.sinh();
         let one_plus_u = 2.0 * self.sigma * a_minus.cosh() * h_minus.sinh();
-        let theta = 2.0 * one_minus_u.sqrt().atan2(one_plus_u.sqrt());
+        let theta = 2.0 * atan2_certified(one_minus_u.sqrt(), one_plus_u.sqrt());
         let (sc_plus, e_plus) = sinhc_pair(h_plus)?;
         let (sc_minus, e_minus) = sinhc_pair(h_minus)?;
         let product = a_plus.cosh() * sc_plus * w_plus * a_minus.cosh() * sc_minus * w_minus;
@@ -399,7 +400,7 @@ impl NonlinearChirpMap {
         let qp1 = one_p_a * big_q_plus / inv_denom;
         let qm1 = one_m_a * big_q_minus / inv_denom;
         if self.eta == 0.0 {
-            let phi = 2.0 * qp1.sqrt().atan2(qm1.sqrt());
+            let phi = 2.0 * atan2_certified(qp1.sqrt(), qm1.sqrt());
             if !phi.is_finite() {
                 return Err(SiError::runtime(
                     "nonlinear chirp forward map produced a non-finite phase",
@@ -429,7 +430,7 @@ impl NonlinearChirpMap {
         }
         let q_plus = qp1 / factor_plus;
         let q_minus = qm1 / factor_minus;
-        let phi = 2.0 * q_plus.sqrt().atan2(q_minus.sqrt());
+        let phi = 2.0 * atan2_certified(q_plus.sqrt(), q_minus.sqrt());
         if !phi.is_finite() {
             return Err(SiError::runtime(
                 "nonlinear chirp forward map produced a non-finite phase",
@@ -980,7 +981,7 @@ fn spectral_tail_candidate(
         return None;
     }
     let new_th = theta_star + step_theta;
-    let new_sig = (sigma.ln() + step_log).exp();
+    let new_sig = exp_certified(ln_certified(sigma) + step_log);
     if !(new_th.is_finite() && (0.0..PI).contains(&new_th) && new_sig.is_normal()) {
         return None;
     }

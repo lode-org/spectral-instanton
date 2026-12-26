@@ -23,6 +23,7 @@ use crate::dct;
 use crate::error::SiError;
 use crate::pes::Pes;
 use crate::spectral::PI;
+use rgsafemath_core::{acos_certified, atan2_certified, exp_certified, ln1p_certified, ln_certified};
 
 pub use gauss_jacobi_quad::MapPoint;
 
@@ -1102,13 +1103,13 @@ pub fn chirped_strip(
     for pair in index.windows(2) {
         let left = amplitude[pair[0]];
         let right = amplitude[pair[1]];
-        let local = -(right / left).ln() / (pair[1] - pair[0]) as f64;
+        let local = -ln_certified(right / left) / (pair[1] - pair[0]) as f64;
         if !(local > 0.0 && local.is_finite()) {
             return Ok(hold);
         }
         slope = slope.min(local);
     }
-    let tail_modes = (-allowance.get().ln()) / slope;
+    let tail_modes = (-ln_certified(allowance.get())) / slope;
     if !tail_modes.is_finite() || tail_modes < 1.0 || tail_modes > usize::MAX as f64 {
         return Ok(hold);
     }
@@ -1329,10 +1330,10 @@ fn pole_phase(map: &ChirpMap) -> impl Fn(f64) -> Result<f64, SiError> {
     let gap = |p: f64, q: f64, delta: f64| {
         let scale = (1.0 + p * p).sqrt() + (1.0 + q * q).sqrt();
         let displacement = delta * (1.0 + (p + q) / scale);
-        (displacement * (-libm::asinh(q)).exp()).ln_1p()
+        ln1p_certified(displacement * exp_certified(-libm::asinh(q)))
     };
     move |u| {
-        let half_angle = 0.5 * u.acos();
+        let half_angle = 0.5 * acos_certified(u);
         let from_plus = 2.0 * half_angle.sin().powi(2) / sigma;
         let from_minus = 2.0 * half_angle.cos().powi(2) / sigma;
         let interior = plus - from_plus;
@@ -1343,7 +1344,7 @@ fn pole_phase(map: &ChirpMap) -> impl Fn(f64) -> Result<f64, SiError> {
         {
             return Err(SiError::value("invalid pole sample in the chirp map"));
         }
-        Ok(2.0 * top.sqrt().atan2(bottom.sqrt()))
+        Ok(2.0 * atan2_certified(top.sqrt(), bottom.sqrt()))
     }
 }
 

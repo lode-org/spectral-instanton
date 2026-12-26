@@ -38,6 +38,7 @@
 use crate::error::SiError;
 use crate::soft_mode::erfcx;
 use std::f64::consts::PI;
+use rgsafemath_core::{exp_certified, ln_certified};
 
 /// Exact equal-action quartic ray map and triangular spherical volume Jacobian.
 ///
@@ -156,7 +157,7 @@ pub fn three_coord_fourier_benchmark() -> Result<ThreeCoordIsotopeBenchmark, SiE
         let i_a = quartic_radial_integral(a_q, ba)?;
         let i_b = quartic_radial_integral(a_q, bb)?;
         let i_dir2 = quartic_radial_integral(a_q, 2.0 * bb - ba)?;
-        let exp_ac = (-ac).exp();
+        let exp_ac = exp_certified(-ac);
 
         z_a += 2.0 * dc * exp_ac * i_a;
         z_b += 2.0 * dc * exp_ac * i_b;
@@ -167,7 +168,7 @@ pub fn three_coord_fourier_benchmark() -> Result<ThreeCoordIsotopeBenchmark, SiE
         let mut inner_ray = 0.0;
         for iu in 0..nu_grid {
             let u = (iu as f64 + 0.5) * du;
-            let pa = (-a_q * u * u - ba * u).exp();
+            let pa = exp_certified(-a_q * u * u - ba * u);
             let (_, j_ray) = equal_action_quartic_ray(u, a_q, ba, a_q, bb, 2)?;
             inner_ray += du * pa * j_ray * j_ray;
         }
@@ -216,7 +217,7 @@ impl Lcg {
     fn next_normal(&mut self) -> f64 {
         let u1 = self.next_u01();
         let u2 = self.next_u01();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+        (-2.0 * ln_certified(u1)).sqrt() * (2.0 * PI * u2).cos()
     }
 }
 
@@ -249,7 +250,7 @@ pub fn high_dim_fourier_transport_benchmark(
         lam_a.push(la);
         lam_b.push(lb);
         // Each pair (a_k, b_k) contributes sqrt(la / lb)^2 = la / lb to det(B_2^{-1/2} A_2^{1/2}).
-        log_det_ratio += (la / lb).ln();
+        log_det_ratio += ln_certified(la / lb);
     }
 
     // Precompute cos/sin basis on 4K+1 uniform quadrature nodes.
@@ -307,7 +308,7 @@ pub fn high_dim_fourier_transport_benchmark(
             quad_b += lam_b[k] * p2;
         }
         let q4_a = quartic_action(&a_c, &b_c);
-        if rng.next_u01() <= (-q4_a).exp() {
+        if rng.next_u01() <= exp_certified(-q4_a) {
             accepted += 1;
             // 1. Direct FEP: exp(A - B) = exp(quad_a - quad_b).
             log_w_dir.push(quad_a - quad_b);
@@ -318,7 +319,7 @@ pub fn high_dim_fourier_transport_benchmark(
             let ba_ray = quad_a / r2;
             let bb_ray = quad_b / r2;
             let (_, j_ray) = equal_action_quartic_ray(r2, a_ray, ba_ray, a_ray, bb_ray, d)?;
-            log_w_ray.push(j_ray.ln());
+            log_w_ray.push(ln_certified(j_ray));
 
             // 3. Harmonic-whitened nonlinear ray:
             //    z = A_2^{1/2} x -> y_lin = B_2^{-1/2} z = sqrt(la/lb) x has identical quadratic
@@ -334,15 +335,19 @@ pub fn high_dim_fourier_transport_benchmark(
             let (_, j_wh) = equal_action_quartic_ray(1.0, q4_a, quad_a, q4_b, quad_a, d)?;
             wh_j_min = wh_j_min.min(j_wh);
             wh_j_max = wh_j_max.max(j_wh);
-            log_w_wh.push(log_det_ratio + j_wh.ln());
+            log_w_wh.push(log_det_ratio + ln_certified(j_wh));
         }
     }
 
     let stats = |lw: &[f64]| -> (f64, f64) {
         let m = lw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let s1: f64 = lw.iter().map(|&v| (v - m).exp()).sum::<f64>() / lw.len() as f64;
-        let s2: f64 = lw.iter().map(|&v| (2.0 * (v - m)).exp()).sum::<f64>() / lw.len() as f64;
-        (m + s1.ln(), (s2 / (s1 * s1) - 1.0).max(0.0))
+        let s1: f64 = lw.iter().map(|&v| exp_certified(v - m)).sum::<f64>() / lw.len() as f64;
+        let s2: f64 = lw
+            .iter()
+            .map(|&v| exp_certified(2.0 * (v - m)))
+            .sum::<f64>()
+            / lw.len() as f64;
+        (m + ln_certified(s1), (s2 / (s1 * s1) - 1.0).max(0.0))
     };
     let (_, cv2_dir) = stats(&log_w_dir);
     let (_, cv2_ray) = stats(&log_w_ray);

@@ -14,7 +14,7 @@ use crate::hvp_jet::{hvp_tower_from_force, Tay};
 use crate::linalg;
 use crate::quantum_rate::Eckart;
 use crate::spectral::PI;
-use rgsafemath_core::exp_certified;
+use rgsafemath_core::{exp_certified, ln1p_certified};
 
 /// Open Dirichlet chain, or a periodic ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +84,7 @@ pub fn apply_first_order(
             "the first-order factor lies outside the expansion disk",
         ));
     }
-    let linear = hbar_gamma1.ln_1p();
+    let linear = ln1p_certified(hbar_gamma1);
     if !linear.is_finite() {
         return Err(SiError::runtime("the linear rate factor was not finite"));
     }

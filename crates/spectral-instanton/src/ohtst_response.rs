@@ -25,6 +25,7 @@
 use crate::error::SiError;
 use crate::linalg;
 use crate::quad::gauss_legendre_rule;
+use rgsafemath_core::{atan2_certified, exp_certified, ln_certified};
 
 /// Smooth 2D potential energy surface `V(x, y)` with analytical gradient and
 /// Hessian used for exact OH-TST hyperplanar integration and geometric response.
@@ -173,7 +174,7 @@ pub fn evaluate_plane_2d<P: Potential2D>(
     let (mut e_vss, mut e_vsp, mut e_vpp) = (0.0, 0.0, 0.0);
 
     for &(w, v, vs, vp, vss, vsp, vpp) in &vals {
-        let bw = w * (-beta * (v - min_v)).exp();
+        let bw = w * exp_certified(-beta * (v - min_v));
         z_shift += bw;
         e_v += bw * v;
         e_v2 += bw * v * v;
@@ -192,7 +193,7 @@ pub fn evaluate_plane_2d<P: Potential2D>(
         return Err(SiError::runtime("non-positive plane partition integral"));
     }
     let inv_z = 1.0 / z_shift;
-    let log_z = z_shift.ln() - beta * min_v;
+    let log_z = ln_certified(z_shift) - beta * min_v;
     let mean_v = e_v * inv_z;
     let var_v = (e_v2 * inv_z - mean_v * mean_v).max(0.0);
     let m_vs = e_vs * inv_z;
@@ -238,7 +239,7 @@ pub fn optimize_ohtst_plane_2d<P: Potential2D>(
     let (_, _, h0) = pes.eval_jet(0.0, 0.0);
     let h0_mat = [h0[0], h0[1], h0[1], h0[2]];
     let (_, h0_vecs) = linalg::eigh(&h0_mat, 2)?;
-    let phi_saddle = h0_vecs[2].atan2(h0_vecs[0]);
+    let phi_saddle = atan2_certified(h0_vecs[2], h0_vecs[0]);
     let fixed = evaluate_plane_2d(pes, beta, 0.0, phi_saddle, y_half, n_quad)?;
     let mut s = s_init;
     let mut phi = phi_init;
@@ -282,7 +283,7 @@ pub fn optimize_ohtst_plane_2d<P: Potential2D>(
     let relaxation_shift = cur.c_beta[0] * h_inv_c[0] + cur.c_beta[1] * h_inv_c[1];
     let frozen_curvature = cur.var_v;
     let optimized_curvature = frozen_curvature - relaxation_shift;
-    let flux_ratio = (cur.log_z - fixed.log_z).exp();
+    let flux_ratio = exp_certified(cur.log_z - fixed.log_z);
 
     Ok(OhtstResponse {
         stats: cur,

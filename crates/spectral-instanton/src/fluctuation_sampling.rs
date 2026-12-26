@@ -28,7 +28,7 @@ use crate::linalg::eigh;
 use crate::pes::Pes;
 use crate::spectral::fluctuation_samples;
 use rgmin::laplace_quad::psis_smooth_log_weights;
-use rgsafemath_core::log_sum_exp_certified;
+use rgsafemath_core::{exp_certified, ln_certified, log_sum_exp_certified};
 use std::f64::consts::PI;
 
 /// Result of [`anharmonic_fluctuation_factor`].
@@ -87,12 +87,12 @@ impl Xoshiro {
         ((self.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     }
     fn normal(&mut self) -> f64 {
-        (-2.0 * self.uniform().ln()).sqrt() * (2.0 * PI * self.uniform()).cos()
+        (-2.0 * ln_certified(self.uniform())).sqrt() * (2.0 * PI * self.uniform()).cos()
     }
 }
 
 fn log_mean_exp(v: &[f64]) -> f64 {
-    log_sum_exp_certified(v) - (v.len() as f64).ln()
+    log_sum_exp_certified(v) - ln_certified(v.len() as f64)
 }
 
 /// The second variation about a path, diagonalized, with what a draw needs.
@@ -358,7 +358,7 @@ pub fn anharmonic_fluctuation_factor<P: Pes>(
     let ln_factor = log_mean_exp(&logs);
     let per_pair: Vec<f64> = pair_weights
         .iter()
-        .map(|p| 0.5 * ((p[0] - ln_factor).exp() + (p[1] - ln_factor).exp()))
+        .map(|p| 0.5 * (exp_certified(p[0] - ln_factor) + exp_certified(p[1] - ln_factor)))
         .collect();
     let mean = per_pair.iter().sum::<f64>() / pairs as f64;
     let spread = per_pair.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (pairs - 1) as f64;
@@ -453,7 +453,7 @@ pub fn annealed_fluctuation_factor<P: Pes>(
         let (mut s1, mut s2) = (0.0, 0.0);
         for &v in ds {
             let wgt = if v.is_finite() {
-                (-step * (v - lo)).exp()
+                exp_certified(-step * (v - lo))
             } else {
                 0.0
             };
@@ -494,7 +494,7 @@ pub fn annealed_fluctuation_factor<P: Pes>(
         ladder.push(lambda);
         // Systematic resampling on the incremental weights.
         let top = logs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let weights: Vec<f64> = logs.iter().map(|v| (v - top).exp()).collect();
+        let weights: Vec<f64> = logs.iter().map(|v| exp_certified(v - top)).collect();
         let total: f64 = weights.iter().sum();
         let offset = rng.uniform();
         let (mut cursor, mut running) = (0usize, weights[0]);
@@ -522,7 +522,7 @@ pub fn annealed_fluctuation_factor<P: Pes>(
                 let taylor = fl.taylor(&eta);
                 let new = fl.shift(pes, &eta, 1.0, taylor);
                 tried += 1;
-                if new.is_finite() && rng.uniform().ln() < -lambda * (new - ds[i]) {
+                if new.is_finite() && ln_certified(rng.uniform()) < -lambda * (new - ds[i]) {
                     z[i].copy_from_slice(&trial);
                     ds[i] = new;
                     hit += 1;

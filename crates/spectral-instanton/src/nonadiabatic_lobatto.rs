@@ -67,6 +67,7 @@ use partition::{log_unnormalized_rate, reactant_factor, rigid_force, ReactantFac
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 use refine::Tube;
 use start::{search_split, SplitSearch};
+use rgsafemath_core::exp_certified;
 
 pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
@@ -964,9 +965,9 @@ impl PathFactor {
         };
         Ok(LobattoGoldenRate {
             orbit: orbit.clone(),
-            rate: log_rate.exp(),
+            rate: exp_certified(log_rate),
             log_rate,
-            rate_times_zr: log_rate_times_zr.exp(),
+            rate_times_zr: exp_certified(log_rate_times_zr),
             log_rate_times_zr,
             tau_curvature: self.time.value,
             log_partition: reactant.log_partition,

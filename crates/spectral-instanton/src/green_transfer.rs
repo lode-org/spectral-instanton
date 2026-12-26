@@ -58,7 +58,7 @@
 
 use crate::SiError;
 use crate::linalg::dot;
-use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder};
+use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder, ln_certified};
 
 /// One node of the chain: diagonal block, coupling to the next node, and
 /// the symmetric site vertices `S⁽³⁾` (`d³`) and `S⁽⁴⁾` (`d⁴`), row-major.
@@ -571,8 +571,8 @@ impl GreenTransfer {
                     )));
                 }
                 anchor_conditioning = lo / hi;
-                logabsdet += ev.iter().map(|x| x.abs().ln()).sum::<f64>()
-                    - 2. * scales.iter().map(|x| x.ln()).sum::<f64>();
+                logabsdet += ev.iter().map(|x| ln_certified(x.abs())).sum::<f64>()
+                    - 2. * scales.iter().map(|x| ln_certified(*x)).sum::<f64>();
                 anchor_signs = ev.iter().map(|x| x.signum()).collect();
                 (0..w * w)
                     .map(|i| scales[i / w] * v[i] / ev[i % w].abs().sqrt())

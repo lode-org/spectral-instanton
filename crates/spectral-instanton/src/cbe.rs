@@ -24,6 +24,7 @@ use crate::orbit::{self, Instanton};
 use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse, SIGN_OPEN};
 use crate::pes::{CallTally, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::spectral::{self, KB_DEFAULT};
+use rgsafemath_core::exp_certified;
 
 #[cfg(test)]
 pub(crate) struct PoisonTolerantMutex<T>(std::sync::Mutex<T>);
@@ -2053,7 +2054,7 @@ fn score_at<P: Pes>(
         None => OrbitResponse::default(),
     };
     Ok(Scored {
-        kappa: logk.exp(),
+        kappa: exp_certified(logk),
         log_kappa: logk,
         action,
         phase,

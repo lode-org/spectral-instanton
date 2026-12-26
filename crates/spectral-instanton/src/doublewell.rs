@@ -9,6 +9,7 @@ use crate::error::{CertifiedQuantity, SiError, Uncertified};
 use crate::hill::{self, HillRatio, LN_KAPPA_TARGET};
 use crate::pes::{Pes, PesDeriv};
 use crate::resurgence::StieltjesWitness;
+use rgsafemath_core::{exp_certified, ln_certified};
 
 const PI: f64 = std::f64::consts::PI;
 
@@ -36,12 +37,12 @@ pub fn well(v0: f64) -> Well {
 }
 
 pub fn splitting(phi: f64, action: f64) -> f64 {
-    let theta = (1.0 / phi) * (action / (2.0 * PI)).sqrt() * (-action).exp();
+    let theta = (1.0 / phi) * (action / (2.0 * PI)).sqrt() * exp_certified(-action);
     2.0 * theta
 }
 
 fn half_length_omega() -> f64 {
-    (6.0 / LN_KAPPA_TARGET).ln()
+    ln_certified(6.0 / LN_KAPPA_TARGET)
 }
 
 fn u_of(tau: f64, info: &Well) -> f64 {
@@ -89,7 +90,7 @@ pub fn spectral_splitting(v0: f64) -> Result<Split, SiError> {
     let hw = hill::hill_log_ratio_with_index::<0>(&constant, nq, 1, beta, 0, Some(modes), true)?;
     let logdet_k = hk.logdet_inst + hk.tail;
     let logdet_w = hw.logdet_inst + hw.tail;
-    let phi2 = (logdet_k - logdet_w).exp();
+    let phi2 = exp_certified(logdet_k - logdet_w);
     let phi = phi2.sqrt();
     Ok(Split {
         phi2,

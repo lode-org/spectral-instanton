@@ -57,6 +57,7 @@ use spectral_instanton::{
     CoupledWell, GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions, OrbitSeed, Pes,
     PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError, KB_DEFAULT,
 };
+use rgsafemath_core::{exp_certified, ln_certified};
 
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -1701,7 +1702,7 @@ fn diffusion_cm2_s_from_ln_k_s(ln_k_s: f64) -> Result<f64, SiError> {
     if !ln_k_s.is_finite() {
         return Err(SiError::NonFiniteCurvature);
     }
-    let diff_cm2_s = TA_H_DIFFUSION_FACTOR_CM2 * ln_k_s.exp();
+    let diff_cm2_s = TA_H_DIFFUSION_FACTOR_CM2 * exp_certified(ln_k_s);
     if !diff_cm2_s.is_finite() {
         return Err(SiError::NonFiniteCurvature);
     }
@@ -2009,10 +2010,10 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 hvp_total = hvp_total
                     .checked_add(products)
                     .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
-                let ln_k_qtst = -(2.0 * std::f64::consts::PI * beta).ln() + log_2sinh_r
+                let ln_k_qtst = -ln_certified(2.0 * std::f64::consts::PI * beta) + log_2sinh_r
                     - log_2sinh_ts
                     - beta * barrier_ha;
-                let ln_k_s = ln_k_qtst - AU_TIME_S.ln();
+                let ln_k_s = ln_k_qtst - ln_certified(AU_TIME_S);
                 let diff_cm2_s = diffusion_cm2_s_from_ln_k_s(ln_k_s)?;
                 let dft_total = pes.oracle().calls();
                 let dft_delta = dft_total - dft_before;
@@ -2147,7 +2148,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             hvp_total = hvp_total
                 .checked_add(products)
                 .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
-            let ln_k_qtst = -(2.0 * std::f64::consts::PI * beta).ln() + log_2sinh_r
+            let ln_k_qtst = -ln_certified(2.0 * std::f64::consts::PI * beta) + log_2sinh_r
                 - log_2sinh_ts
                 - beta * barrier_ha;
 
@@ -2208,7 +2209,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             let phase = thermal_phase(b_int)?;
             let ln_kappa = ln_kappa_from_ts_product(ratio.raw, phase, log_2sinh_ts, action)?;
             let ln_k_au = ln_k_qtst + ln_kappa;
-            let ln_k_s = ln_k_au - AU_TIME_S.ln();
+            let ln_k_s = ln_k_au - ln_certified(AU_TIME_S);
             if !action.is_finite()
                 || !phase.is_finite()
                 || !ln_kappa.is_finite()
@@ -2263,7 +2264,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 barrier_ha / HARTREE_PER_EV,
                 ratio.modes,
                 ratio.n_negative_kept,
-                ln_k_qtst - AU_TIME_S.ln(),
+                ln_k_qtst - ln_certified(AU_TIME_S),
                 ratio.raw,
                 ratio.third_order.abs(),
                 t_start.elapsed().as_secs_f64(),
@@ -3193,8 +3194,9 @@ fn main() -> Result<(), SiError> {
             .sum::<Result<f64, SiError>>()?;
         let barrier = e_ts - e_r;
         // k_QTST = (1/2 pi beta) * prod_R 2sinh / prod_TS' 2sinh * exp(-beta dV), hbar = 1.
-        let ln_k_qtst =
-            -(2.0 * std::f64::consts::PI * beta).ln() + log_2sinh_r - log_2sinh - beta * barrier;
+        let ln_k_qtst = -ln_certified(2.0 * std::f64::consts::PI * beta) + log_2sinh_r
+            - log_2sinh
+            - beta * barrier;
         let ln_k = ln_k_qtst + log_kappa;
         rate_rows.push(("reactant_energy_ha", format!("{e_r:.12}")));
         rate_rows.push(("reactant_gmax_ev_a", format!("{gmax_r:.3e}")));
@@ -3205,12 +3207,18 @@ fn main() -> Result<(), SiError> {
         rate_rows.push(("ln_k_au", format!("{ln_k:.9}")));
         rate_rows.push((
             "k_qtst_per_s",
-            format!("{:.6e}", ln_k_qtst.exp() / AU_TIME_S),
+            format!("{:.6e}", exp_certified(ln_k_qtst) / AU_TIME_S),
         ));
-        rate_rows.push(("k_per_s", format!("{:.6e}", ln_k.exp() / AU_TIME_S)));
+        rate_rows.push((
+            "k_per_s",
+            format!("{:.6e}", exp_certified(ln_k) / AU_TIME_S),
+        ));
         rate_rows.push((
             "log10_k_per_s",
-            format!("{:.4}", (ln_k - AU_TIME_S.ln()) / std::f64::consts::LN_10),
+            format!(
+                "{:.4}",
+                (ln_k - ln_certified(AU_TIME_S)) / std::f64::consts::LN_10
+            ),
         ));
     }
     let stats = pes.stats;
@@ -3232,7 +3240,7 @@ fn main() -> Result<(), SiError> {
         ("phase", format!("{phase:.9}")),
         ("log_2sinh_ts", format!("{log_2sinh:.9}")),
         ("ln_kappa", format!("{log_kappa:.9}")),
-        ("kappa", format!("{:.9e}", log_kappa.exp())),
+        ("kappa", format!("{:.9e}", exp_certified(log_kappa))),
         ("solver_energy_calls", format!("{}", counter.energy)),
         ("solver_gradient_calls", format!("{}", counter.gradient)),
         ("solver_hessian_calls", format!("{}", counter.hessian)),

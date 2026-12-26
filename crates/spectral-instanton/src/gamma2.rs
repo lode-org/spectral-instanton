@@ -19,7 +19,7 @@ use crate::linalg;
 use crate::log_domain::{log_cosh, softplus};
 use crate::pes::Pes;
 use crate::spectral::{cosine_at, cosine_path, PI as SPECTRAL_PI};
-use rgsafemath_core::log_sinh_positive;
+use rgsafemath_core::{exp_certified, expm1_certified, ln1p_certified, ln_certified, log_sinh_positive};
 use twofloat::TwoFloat;
 
 const PI: f64 = SPECTRAL_PI;
@@ -267,7 +267,7 @@ pub fn eckart_penetration(mass: f64, width: f64, height: f64, b: f64) -> Result<
     if !strictly_positive(gamma) || !strictly_greater(b, 1.0) {
         return Err(SiError::runtime("the Eckart parameter is not positive"));
     }
-    let correction = -0.5 * (b - 1.0).ln() + PI * PI / (4.0 * gamma);
+    let correction = -0.5 * ln_certified(b - 1.0) + PI * PI / (4.0 * gamma);
     if !correction.is_finite() {
         return Err(SiError::runtime(
             "the Eckart penetration correction was not finite",
@@ -619,7 +619,7 @@ pub fn eckart_quadrature_estimate_ln_kappa(
         return Err(SiError::runtime("the Eckart barrier transmission vanished"));
     }
     let half_tol = 0.5 * tol;
-    let log_tail_ratio = -half_tol.ln() - log_t_top;
+    let log_tail_ratio = -ln_certified(half_tol) - log_t_top;
     let mut emax = if log_tail_ratio > 0.0 {
         height + log_tail_ratio / beta
     } else {
@@ -641,7 +641,8 @@ pub fn eckart_quadrature_estimate_ln_kappa(
                 }
                 let log_transmission = eckart_log_transmission(energy, mass, width, height)?;
                 Ok::<Option<f64>, SiError>(Some(
-                    log_spacing + log_weight + jacobian.ln() + log_transmission - beta * energy,
+                    log_spacing + log_weight + ln_certified(jacobian) + log_transmission
+                        - beta * energy,
                 ))
             },
         )?
@@ -649,16 +650,16 @@ pub fn eckart_quadrature_estimate_ln_kappa(
         if !log_integral.is_finite() {
             return Err(SiError::runtime("the Eckart rate vanished"));
         }
-        let log_kappa = beta.ln() + beta * height + log_integral;
+        let log_kappa = ln_certified(beta) + beta * height + log_integral;
         if let Some(coarse) = previous_log_integral {
-            let relative_step = (coarse - log_integral).exp_m1().abs();
+            let relative_step = expm1_certified(coarse - log_integral).abs();
             let quad_err = relative_step / 3.0;
             if quad_err <= half_tol {
                 let log_tail_bound = -beta * (emax - height) - log_kappa;
-                if log_tail_bound <= half_tol.ln() {
+                if log_tail_bound <= ln_certified(half_tol) {
                     return Ok(log_kappa);
                 }
-                emax = height + (-half_tol.ln() - log_kappa) / beta;
+                emax = height + (-ln_certified(half_tol) - log_kappa) / beta;
                 previous_log_integral = None;
                 continue;
             }
@@ -796,8 +797,8 @@ pub fn cumulant_resummed_first_order(
     Ok(CumulantCorrection {
         expansion_parameter,
         first_order_factor,
-        first_order_log: expansion_parameter.ln_1p(),
-        resummed_factor: expansion_parameter.exp(),
+        first_order_log: ln1p_certified(expansion_parameter),
+        resummed_factor: exp_certified(expansion_parameter),
         resummed_log: expansion_parameter,
     })
 }
@@ -4625,7 +4626,7 @@ pub fn eckart_semiclassical(mass: f64, width: f64, height: f64, b: f64) -> Resul
     if !strictly_positive(kinetic) {
         return Err(SiError::runtime("the Eckart orbit has no kinetic weight"));
     }
-    let phase = 0.5 * (2.0 * PI * kinetic).ln();
+    let phase = 0.5 * ln_certified(2.0 * PI * kinetic);
     let rate = phase - action;
     if !rate.is_finite() {
         return Err(SiError::runtime(

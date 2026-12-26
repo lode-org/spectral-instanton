@@ -58,7 +58,10 @@ use crate::pes::Pes;
 use crate::quantum_rate::{AsymmetricEckart, Eckart};
 use crate::spectral::{cosine_path, ExternalMotion, PI};
 use crate::twoloop::{two_loop, AsymmetricEckart as TwoLoopAsymmetric};
-use rgsafemath_core::{exp_certified, log_add_exp_certified, log_sinh_positive, log_sum_exp_certified};
+use rgsafemath_core::{
+    exp_certified, ln1p_certified, ln_certified, log_add_exp_certified, log_sinh_positive,
+    log_sum_exp_certified,
+};
 
 /// Leading instanton, the linear order-ħ factor, and the cumulant, as
 /// `ln κ`, with the bars on those logarithms summed from the pieces named
@@ -1070,7 +1073,7 @@ where
             "the thermal transmission integral was not positive",
         ));
     }
-    let ln_kappa = beta * barrier + integral.ln();
+    let ln_kappa = beta * barrier + ln_certified(integral);
     let rate = integral / (2.0 * PI * beta * mass).sqrt();
     if !ln_kappa.is_finite() || !(rate > 0.0) {
         return Err(SiError::value("the scattering rate was not finite"));
@@ -1179,7 +1182,7 @@ where
                 let e = lo + step * xi;
                 let prob = transmission(e)?;
                 if prob > 0.0 {
-                    terms.push((step * wi).ln() - beta * (e - v_ts) + prob.ln());
+                    terms.push(ln_certified(step * wi) - beta * (e - v_ts) + ln_certified(prob));
                 }
             }
         }
@@ -1193,7 +1196,7 @@ where
             "the thermal transmission integral is empty or not finite",
         ));
     }
-    Ok(beta.ln() + log_integral)
+    Ok(ln_certified(beta) + log_integral)
 }
 
 /// Converged 1D quantum scattering tunneling factor `ln κ` via the Riccati
@@ -1239,7 +1242,7 @@ where
     let coarse_x = eval(h_base, 0.80 * xmax, 16, 12)?;
     let coarse_q = eval(h_base, xmax, 8, 6)?;
     let bar = sum_abs(&[fine - coarse_h, fine - coarse_x, fine - coarse_q])?;
-    let rate = (fine - beta * (v_ts - v_left)).exp() / (2.0 * PI * beta * mass).sqrt();
+    let rate = exp_certified(fine - beta * (v_ts - v_left)) / (2.0 * PI * beta * mass).sqrt();
     Ok(ScatteringRate {
         rate,
         ln_kappa: fine,
@@ -1279,9 +1282,9 @@ pub fn exact_asymmetric_eckart_ln_kappa(
             log_add_exp_certified(lc_p, log_cosh(2.0 * PI * c_val.sqrt()))
         } else {
             let cos_d = (2.0 * PI * (-c_val).sqrt()).cos();
-            lc_p + (cos_d * (-lc_p).exp()).ln_1p()
+            lc_p + ln1p_certified(cos_d * exp_certified(-lc_p))
         };
-        let p = (log_num - log_den).exp().clamp(0.0, 1.0);
+        let p = exp_certified(log_num - log_den).clamp(0.0, 1.0);
         Ok(p)
     };
     gl_thermal_ln_kappa(&tx, beta, v_min, v_ts, 32, 24)
@@ -2081,7 +2084,7 @@ fn morse_rate(sigma: Option<f64>, grid: &MorseGrid) -> Result<ScatteringRate, Si
     let reactant = (paper.mass / (2.0 * PI * beta)).sqrt() * partition;
     let rate = integral / (2.0 * PI * reactant);
     let tst = paper_tst_rate()?;
-    let ln_kappa = rate.ln() - tst.ln();
+    let ln_kappa = ln_certified(rate) - ln_certified(tst);
     if !(rate > 0.0) || !ln_kappa.is_finite() {
         return Err(SiError::value("the coupled rate was not positive"));
     }
@@ -2186,7 +2189,7 @@ pub fn eckart_morse_adiabatic_ln_ratio() -> Result<f64, SiError> {
         for p in 0..panels {
             for (phi, w) in rule.phi.iter().zip(&rule.weight) {
                 let u = lower + (p as f64 + phi) * width;
-                sum += width * w * (-u).exp() * transmission(u / beta);
+                sum += width * w * exp_certified(-u) * transmission(u / beta);
             }
         }
         sum
@@ -2199,19 +2202,19 @@ pub fn eckart_morse_adiabatic_ln_ratio() -> Result<f64, SiError> {
             .collect()
     };
     let (inner, outer) = (levels(paper.chi_0), levels(paper.chi_inf));
-    let reactant: f64 = outer.iter().map(|e| (-beta * e).exp()).sum();
+    let reactant: f64 = outer.iter().map(|e| exp_certified(-beta * e)).sum();
     let mut numerator = 0.0;
     for (n, e0) in inner.iter().enumerate() {
         let Some(e_inf) = outer.get(n) else { break };
         let gap = (e_inf - e0).max(0.0);
         // The strip lower limit shifts the Boltzmann factor by e^{−βΔ_n}.
-        numerator += (-beta * e0).exp() * thermal(beta * gap);
+        numerator += exp_certified(-beta * e0) * thermal(beta * gap);
     }
     let ratio = numerator / (reactant * thermal(0.0));
     if !(ratio > 0.0 && ratio.is_finite()) {
         return Err(SiError::value("the adiabatic ratio was not positive"));
     }
-    Ok(ratio.ln())
+    Ok(ln_certified(ratio))
 }
 
 /// Coupled-channel log-derivative rate at one `σ_e` (`None` is the uncoupled
@@ -2263,7 +2266,7 @@ pub fn converged_eckart_morse(sigma: Option<f64>) -> Result<ScatteringRate, SiEr
         base.ln_kappa - dvr.ln_kappa,
         base.bar,
     ])?;
-    let rate = paper_tst_rate()? * ln_kappa.exp();
+    let rate = paper_tst_rate()? * exp_certified(ln_kappa);
     if !(rate > 0.0) || !rate.is_finite() {
         return Err(SiError::value(
             "the extrapolated coupled rate was not positive",

@@ -23,6 +23,7 @@
 //!   doi:10.1088/1751-8113/42/4/045301.
 
 use crate::error::SiError;
+use rgsafemath_core::exp_certified;
 
 /// Exact 2×2 real transfer matrix `[[a, b], [c, d]]` (`det = 1` for exact transport).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -257,8 +258,8 @@ pub fn amplitude_tilt_sandwich(
     let (mut lo, mut hi) = (0.0, 0.0);
     for (&d, &w) in depths.iter().zip(norm_weights) {
         let delta = d - d_star;
-        lo += w * (slope_c * delta + 0.5 * m_curv * delta * delta).exp();
-        hi += w * (slope_c * delta + 0.5 * cap_m_curv * delta * delta).exp();
+        lo += w * exp_certified(slope_c * delta + 0.5 * m_curv * delta * delta);
+        hi += w * exp_certified(slope_c * delta + 0.5 * cap_m_curv * delta * delta);
     }
     Ok((lo, hi))
 }

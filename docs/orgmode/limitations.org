@@ -71,6 +71,8 @@ The cosine series of an orbit converges fast only on a surface whose higher deri
 
 With =strictness = "certified"= the search can then need more cosines than its limit of 4096. The temperature is refused with the kind =insufficient-resolution= and a reason that starts with =cosine_limit=. This happens for collinear H + H_{2} on the LSTH surface at 80 % of the crossover temperature. The refusal says nothing against the surface or the geometry. =strictness = "production"= has a wider tolerance for the orbit and needs far fewer cosines, but its determinant has a tolerance of its own, which such a surface can also miss.
 
+A second derivative that jumps, as between the pieces of a piecewise surface, is no obstacle to the determinant of the Störmer grids. It finds the times of the jumps along the orbit and divides the time grid there, which takes about three times as many Hessian products. A sharp bend of the second derivative is not divided. The determinant then either converges on finer grids or the temperature is refused with a reason that contains =curvature_unresolved=.
+
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
 

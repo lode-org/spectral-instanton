@@ -1,0 +1,79 @@
+//! The exact rate of biased wells from the decay widths of the reactant.
+
+use super::super::*;
+use super::assert_close;
+
+fn wells(x0: f64, bias: f64) -> BiasedDoubleHarmonic {
+    BiasedDoubleHarmonic {
+        hbar: 1.0,
+        mass: 1.0,
+        omega: 1.0,
+        x0,
+        bias,
+    }
+}
+
+/// Separate code found the levels with a banded solver and one extrapolation less.
+#[test]
+fn the_rate_agrees_with_separate_code() {
+    for (x0, bias, beta, delta, expected) in [
+        (3.7729, 8.9596, 14.4126, 0.7258, 6.2256e-8),
+        (3.776, 12.6626, 5.0011, 0.6802, 1.5434e-4),
+        (2.8064, -3.0003, 13.3571, 0.3415, 4.1056e-25),
+    ] {
+        let found = biased_decay_width_rate(&wells(x0, bias), beta, delta).unwrap();
+        assert_close(found.rate_zr / expected, 1.0, 2e-3, &format!("x0 = {x0}"));
+        assert!(found.mesh_error < 1e-4 && found.error() < 0.03, "{found:?}");
+        assert_eq!(found.end < 0.0, bias < 0.0);
+        assert!(found.end.abs() < x0 && found.end.abs() > 0.9 * x0);
+    }
+}
+
+/// The rate falls by 75 orders of magnitude here, and no level loses its width in rounding
+/// errors.
+#[test]
+fn weak_coupling_gives_the_golden_rule() {
+    for (x0, bias, beta) in [(4.0, 22.4, 6.0), (4.0, 22.4, 40.0), (5.0, -20.0, 24.0)] {
+        let model = wells(x0, bias);
+        let found = biased_decay_width_rate(&model, beta, 1e-3).unwrap();
+        let expected = biased_golden_rule_rate_zr(&model, beta, 1e-3);
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        assert_close(found.rate_zr / expected, 1.0, 0.015, &what);
+    }
+}
+
+#[test]
+fn the_rate_does_not_depend_on_the_units() {
+    let expected = biased_decay_width_rate(&wells(2.5, 2.6), 5.9, 0.52).unwrap();
+    let (hbar, mass, omega) = (0.7_f64, 1.3_f64, 0.9_f64);
+    let (length, energy) = ((hbar / (mass * omega)).sqrt(), hbar * omega);
+    let model = BiasedDoubleHarmonic {
+        hbar,
+        mass,
+        omega,
+        x0: 2.5 * length,
+        bias: 2.6 * energy,
+    };
+    let found = biased_decay_width_rate(&model, 5.9 / energy, 0.52 * energy).unwrap();
+    assert_close(
+        found.rate_zr / (expected.rate_zr * omega),
+        1.0,
+        1e-9,
+        "rate",
+    );
+    assert_close(found.end / (expected.end * length), 1.0, 1e-9, "end");
+}
+
+#[test]
+fn a_rate_without_separate_levels_is_refused() {
+    // The coupling leaves one minimum, and the inverted regime has one.
+    for (model, delta) in [(wells(1.0, 0.0), 1.5), (wells(2.0, 9.0), 0.1)] {
+        let error = biased_decay_width_rate(&model, 5.0, delta).unwrap_err();
+        assert!(error.to_string().contains("no two minima"), "{error}");
+    }
+    let error = biased_decay_width_rate(&wells(2.0, 1.0), 1.0, 1.0).unwrap_err();
+    assert!(error.to_string().contains("wide"), "{error}");
+    let error = biased_decay_width_rate(&wells(2.0, 1.0), 0.05, 0.1).unwrap_err();
+    assert!(error.to_string().contains("more than 150"), "{error}");
+    assert!(biased_decay_width_rate(&wells(2.0, 1.0), -1.0, 0.1).is_err());
+}

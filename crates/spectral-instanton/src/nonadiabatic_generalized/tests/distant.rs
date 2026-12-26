@@ -269,6 +269,84 @@ fn a_distant_surface_replaces_one_with_another_rate() {
     }
 }
 
+/// Biased wells at `x0` with `hbar = m = omega = 1`.
+fn biased_wells(x0: f64, bias: f64) -> BiasedDoubleHarmonic {
+    BiasedDoubleHarmonic {
+        hbar: 1.0,
+        mass: 1.0,
+        omega: 1.0,
+        x0,
+        bias,
+    }
+}
+
+/// One pair of nuclear flux operators near the crossing hardly falls in real time, and has no
+/// maximum in the imaginary time a little farther out. The second of these rates was refused, and the
+/// others were 1.74, 1.19, 1.37 and 1.21 times the exact ones. The last two are closer to the
+/// crossover.
+#[test]
+fn a_distant_surface_replaces_one_at_medium_coupling() {
+    for (x0, bias, beta, delta) in [
+        (
+            2.5361033918996414,
+            2.588695629831838,
+            5.903899161377109,
+            0.5201039580738158,
+        ),
+        (3.776, 12.6626, 5.0011, 0.6802),
+        (2.8064, -3.0003, 13.3571, 0.3415),
+        (3.1100, -3.8694, 4.21, 0.547),
+        (3.6642, -4.7169, 3.55, 0.777),
+    ] {
+        let model = biased_wells(x0, bias);
+        let exact = biased_decay_width_rate(&model, beta, delta).unwrap();
+        let found = solve(&model, beta, delta).unwrap();
+        let what = format!("x0 = {x0}, bias = {bias}");
+        assert!(exact.error() < 0.05, "{what}: {}", exact.error());
+        assert_close(found.rate_zr / exact.rate_zr, 1.0, 0.1, &what);
+        assert!(is_steady(&found), "{what}");
+    }
+}
+
+/// The rates were 1.21 and 0.77 times the exact ones. The coupling is too strong for the golden
+/// rule, at a distant surface in the first case and at the one near the crossing in the second.
+#[test]
+fn a_rate_that_stays_undecided_is_refused() {
+    let error = solve(&biased_wells(2.5264, -2.1271), 7.9948, 1.0408).unwrap_err();
+    assert!(
+        matches!(error, GeneralizedNaRefusal::TimeSpread { spread } if spread > LARGEST_NEAR_SPREAD),
+        "{error}"
+    );
+    let error = solve(&biased_wells(2.6518, 1.4364), 2.8575, 0.7902).unwrap_err();
+    assert!(
+        matches!(error, GeneralizedNaRefusal::StrongCoupling { hop_exponent, .. }
+            if hop_exponent > LARGEST_SUBSTITUTE_EXPONENT),
+        "{error}"
+    );
+}
+
+/// With hardly a diabatic barrier the expansion counts too many hops. The distant surfaces have
+/// 1.52, 1.43 and 1.33 times the exact rates, and only the coupling relative to the barrier
+/// tells them from good ones.
+#[test]
+fn a_distant_surface_needs_a_barrier_at_medium_coupling() {
+    for (x0, share, beta, delta) in [
+        (1.71, -0.78, 11.0, 0.13),
+        (2.16, -0.78, 15.7, 0.141),
+        (2.69, 0.75, 6.0, 0.28),
+    ] {
+        let model = biased_wells(x0, share * 2.0 * x0 * x0);
+        let error = solve(&model, beta, delta).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                GeneralizedNaRefusal::NoMaximum { .. } | GeneralizedNaRefusal::NoRate { .. }
+            ),
+            "x0 = {x0}: {error}"
+        );
+    }
+}
+
 /// The rate at a distant surface is also constant here, at 0.39 and 0.07 times the exact
 /// one, because it misses that the reaction paths hop back.
 #[test]

@@ -258,6 +258,13 @@ impl<'a> Reduced<'a> {
             .fold(f64::INFINITY, f64::min)
     }
 
+    /// Energy of the crossing of the diabatic potentials above the higher of the two wells.
+    pub(super) fn barrier(&self) -> f64 {
+        let crossing = self.crossing(self.wells[0], self.wells[1]);
+        let [reactant, product] = [0, 1].map(|state| self.states(self.wells[state])[state][0]);
+        self.states(crossing)[0][0] - reactant.max(product)
+    }
+
     /// Value, first and second derivative of both diabatic potentials.
     pub(super) fn states(&self, x: f64) -> [[f64; 3]; 2] {
         let scale = |(v, dv, ddv): (f64, f64, f64)| {

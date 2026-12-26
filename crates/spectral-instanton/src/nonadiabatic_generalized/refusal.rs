@@ -163,6 +163,9 @@ pub enum Refusal {
     NoAmplitude,
     /// The action has no minimum near the path.
     Unstable,
+    /// The action does not change in one direction of the path, as for the moment of a hop at
+    /// low temperature, so the path has no Gaussian fluctuations.
+    Free,
     /// The Newton iteration stopped with this decrement, in units of the square root of
     /// `hbar`.
     NotConverged { decrement: f64 },
@@ -177,6 +180,7 @@ impl fmt::Display for Refusal {
         match self {
             Self::NoAmplitude => f.write_str("the electronic amplitude vanishes on the path"),
             Self::Unstable => f.write_str("the action has no minimum near the path"),
+            Self::Free => f.write_str("the action does not change in one direction of the path"),
             Self::NotConverged { decrement } => {
                 write!(
                     f,

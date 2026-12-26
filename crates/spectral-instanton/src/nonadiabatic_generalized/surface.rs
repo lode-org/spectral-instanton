@@ -368,7 +368,7 @@ impl<'a> Branches<'a> {
             let seed = self.problem.seed(&own, &bounds);
             match self.problem.summit(&own, &bounds, &seed) {
                 Ok(Some(top)) => self.add_pair(&mut out, pair, &top, Ok(())),
-                Ok(None) => without_maximum.push(pair),
+                Ok(None) | Err(Refusal::Free) => without_maximum.push(pair),
                 Err(reason) => out.refuse_pair(pair, &reason),
             }
         }
@@ -378,7 +378,7 @@ impl<'a> Branches<'a> {
             let own = Branch::of_wells(pair.0);
             let bounds = own.bounds(x_alpha);
             let seed = self.problem.seed(&own, &bounds);
-            match self.problem.relax(&own, &bounds, common, seed) {
+            match self.problem.rest(&own, &bounds, common, seed) {
                 Ok(path) => self.add_pair(&mut out, pair, &path, Err(NoRate::NoMaximum)),
                 Err(reason) => out.refuse_pair(pair, &reason),
             }
@@ -392,7 +392,7 @@ impl<'a> Branches<'a> {
             let seed = self.problem.seed(&branch, &bounds);
             let found = self
                 .problem
-                .relax(&branch, &bounds, common, seed)
+                .rest(&branch, &bounds, common, seed)
                 .and_then(|path| Ok((self.problem.excursions(&branch, &path)?, path)));
             match found {
                 Ok((excursions, path)) if path.held[other_well] => {

@@ -2124,9 +2124,15 @@ mod tests {
 
     #[test]
     fn one_solve_gives_the_inverse_at_every_time() {
-        // The whole matrix in one sector with a border, and two sectors.
-        for (even, kernel) in [(false, Kernel::Mixed), (true, Kernel::PhaseAndRigid)] {
-            let case = Case::random(&mut Lcg(5), &[-1.7, 0.8, 5.0], 6, 0.6, even, kernel);
+        // The whole matrix in one sector with a border, and two sectors. LAPACK
+        // factors the matrices of 48 modes in blocks of columns.
+        for (modes, limit, even, kernel) in [
+            (6, 1e-12, false, Kernel::Mixed),
+            (6, 1e-12, true, Kernel::PhaseAndRigid),
+            (48, 1e-10, false, Kernel::Mixed),
+            (48, 1e-10, true, Kernel::PhaseAndRigid),
+        ] {
+            let case = Case::random(&mut Lcg(5), &[-1.7, 0.8, 5.0], modes, 0.6, even, kernel);
             let mut inverse = HillCoreInverse::new(&case.core()).expect("inverse");
             let times: Vec<f64> = (0..7).map(|node| BETA * f64::from(node) / 9.0).collect();
             let greens = inverse.greens(&times).expect("Green's functions");
@@ -2161,8 +2167,8 @@ mod tests {
                 }
                 for (got, want) in green.iter().zip(&want) {
                     assert!(
-                        (got - want).abs() <= 1e-12 * (1.0 + want.abs()),
-                        "{kernel:?} at {tau}: {got} against {want}"
+                        (got - want).abs() <= limit * (1.0 + want.abs()),
+                        "{modes} modes, {kernel:?} at {tau}: {got} against {want}"
                     );
                 }
             }

@@ -619,8 +619,8 @@ fn eckart_instanton_samples(
     let amplitude = (reduced * reduced - 1.0).sqrt();
     let mut samples = vec![0.0; nodes];
     for (index, sample) in samples.iter_mut().enumerate() {
-        let phase = 2.0 * PI * (index as f64) / (nodes as f64);
-        *sample = width * libm::asinh(amplitude * libm::cos(phase));
+        let turns = 2.0 * (index as f64) / (nodes as f64);
+        *sample = width * libm::asinh(amplitude * cospi_certified(turns));
     }
     Ok(samples)
 }
@@ -722,8 +722,8 @@ fn transverse_value(sigma: f64, nodes: usize) -> Result<f64, SiError> {
     let amplitude = (reduced * reduced - 1.0).sqrt();
     let mut chi = vec![0.0; nodes];
     for (index, value) in chi.iter_mut().enumerate() {
-        let phase = 2.0 * PI * (index as f64) / (nodes as f64);
-        let position = paper.width * libm::asinh(amplitude * libm::cos(phase));
+        let turns = 2.0 * (index as f64) / (nodes as f64);
+        let position = paper.width * libm::asinh(amplitude * cospi_certified(turns));
         let gaussian = exp_certified(-position * position / (2.0 * sigma * sigma));
         *value = paper.chi_inf + (paper.chi_0 - paper.chi_inf) * gaussian;
     }

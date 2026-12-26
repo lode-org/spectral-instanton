@@ -102,6 +102,7 @@ pub struct RgpotGate<F> {
     hook: Box<Hook<F>>,
     pot: PotentialImpl,
     product: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
+    independent: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     batch: Option<Batch>,
     expected: Option<Expected>,
@@ -134,6 +135,7 @@ where
             hook,
             pot,
             product: None,
+            independent: None,
             hessian: None,
             batch: None,
             expected: None,
@@ -171,6 +173,15 @@ where
         H: FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send + 'static,
     {
         self.product = Some(Box::new(product));
+    }
+
+    /// Curvature closure for [`Pes::independent_product`]. A later call
+    /// replaces the one stored here.
+    pub fn set_independent_product<H>(&mut self, product: H)
+    where
+        H: FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send + 'static,
+    {
+        self.independent = Some(Box::new(product));
     }
 
     /// Exact energy Hessian. A later call replaces the one stored here.
@@ -417,6 +428,10 @@ impl<F> Pes for RgpotGate<F>
 where
     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>,
 {
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        RgpotGate::settled(self, x)
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.hvp(x, v)
     }
@@ -425,6 +440,21 @@ where
         self.expected
             .as_mut()
             .is_some_and(|expected| expected(pairs))
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        if x.len() != v.len() {
+            return Err(SiError::value("Hessian action length"));
+        }
+        let Some(product) = self.independent.as_mut() else {
+            return Ok(None);
+        };
+        self.product_calls += 1;
+        let out = product(x, v)?;
+        if out.len() != x.len() {
+            return Err(SiError::value("Hessian action length"));
+        }
+        Ok(Some(out))
     }
 
     /// The matrix from [`Self::set_hessian`].

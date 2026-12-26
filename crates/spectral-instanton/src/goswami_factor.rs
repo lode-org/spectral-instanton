@@ -286,23 +286,35 @@ pub(crate) fn orbit_moments<P: Pes>(
         ));
     }
     let directional = pes.has_directional_second_derivative();
+    let tangent = |i: usize, speed: f64| -> Vec<f64> {
+        let v = &qd[i * d..(i + 1) * d];
+        v.iter().map(|x| x / speed).collect()
+    };
+    let displacement = |t: &[f64]| -> Vec<f64> { (0..d).map(|a| t[a] / root[a]).collect() };
+    let speed2 = |i: usize| -> f64 { qd[i * d..(i + 1) * d].iter().map(|x| x * x).sum() };
+    if !directional {
+        // A speed that is zero is refused below.
+        pes.expect_products(&mut (0..nodes).map(|i| {
+            let t = tangent(i, speed2(i).sqrt());
+            (xs[i * d..(i + 1) * d].to_vec(), displacement(&t))
+        }));
+    }
     let mut f = 0.0;
     let mut h = 0.0;
     let mut energies = Vec::with_capacity(nodes);
     let mut along_path = Vec::with_capacity(nodes);
     for i in 0..nodes {
-        let v = &qd[i * d..(i + 1) * d];
-        let speed2: f64 = v.iter().map(|x| x * x).sum();
+        let speed2 = speed2(i);
         if !(speed2 > 0.0 && speed2.is_finite()) {
             return Err(SiError::runtime(
                 "the orbit speed vanishes inside the half period",
             ));
         }
         let speed = speed2.sqrt();
-        let t: Vec<f64> = v.iter().map(|x| x / speed).collect();
+        let t = tangent(i, speed);
         let grad_q: Vec<f64> = (0..d).map(|a| gradient[i * d + a] / root[a]).collect();
         let vs: f64 = (0..d).map(|a| grad_q[a] * t[a]).sum();
-        let direction: Vec<f64> = (0..d).map(|a| t[a] / root[a]).collect();
+        let direction = displacement(&t);
         let x = &xs[i * d..(i + 1) * d];
         let hv = if directional {
             pes.directional(x, &direction)?.value

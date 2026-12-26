@@ -878,6 +878,7 @@ impl Molecule {
                         Some(HvpMethod::FourCall),
                         None,
                         check_images,
+                        None,
                         &minimum,
                     )
                     .map(|(gate, engine, _)| (RefCell::new(gate), engine))

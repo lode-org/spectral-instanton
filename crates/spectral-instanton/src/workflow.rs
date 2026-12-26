@@ -1,6 +1,8 @@
 //! Configuration-driven command surface shared by the CLI and Python module.
 
+use std::collections::VecDeque;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -9,14 +11,16 @@ use std::time::Instant;
 use readcon_core::helpers::symbol_to_atomic_number;
 use readcon_core::iterators::ConFrameIterator;
 use readcon_core::types::lengths_and_angles;
-use rgpot_core::engine::{EngineCaps, EnginePotential, EngineRequest};
+use rgpot_core::engine::{EngineCaps, EngineError, EnginePotential, EngineRequest, JetBatchRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::bend::NEAR_SPLIT;
+use crate::forcegate::Pairs;
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
+use crate::pes::unit_directions;
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
 use crate::step_error::{
-    extrapolation, ln_kappa_step_error, saddle_step_error, step_error_products, Orbit,
+    extrapolation, ln_kappa_step_error, saddle_step_error, step_error_products, Orbit, Row,
 };
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
@@ -200,6 +204,9 @@ pub enum PesConfig {
         /// Refuse an engine that misses periodic images in a short cell.
         #[serde(default = "default_check_periodic_images")]
         check_periodic_images: bool,
+        /// Most geometries in one call of an engine that answers many
+        /// together. No limit without the key, and no batches with 1.
+        batch: Option<NonZeroUsize>,
     },
     Potlibc(crate::potlibc::PotlibcConfig),
     Gpridge {
@@ -224,6 +231,9 @@ pub enum OracleConfig {
         hvp_step_bohr: Option<f64>,
         #[serde(default = "default_check_periodic_images")]
         check_periodic_images: bool,
+        /// Most geometries in one call of an engine that answers many
+        /// together. No limit without the key, and no batches with 1.
+        batch: Option<NonZeroUsize>,
     },
 }
 
@@ -557,6 +567,8 @@ pub struct BendGaussian {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct IntegralEvaluations {
     pub forces: u64,
+    /// As in [`Evaluations`].
+    pub engine_calls: Option<u64>,
     pub solver_force_requests: Option<u64>,
     pub hvps: u64,
     /// Those of `hvps` that an rgpot engine served as exact products.
@@ -602,6 +614,7 @@ impl BendSummary {
             beads: Some(rate.beads),
             evaluations: IntegralEvaluations {
                 forces: rate.forces,
+                engine_calls: None,
                 solver_force_requests: None,
                 hvps: rate.hvps,
                 exact_hvps: None,
@@ -707,6 +720,7 @@ impl RotationSummary {
             beads: Some(rate.beads),
             evaluations: IntegralEvaluations {
                 forces: rate.forces,
+                engine_calls: None,
                 solver_force_requests: None,
                 hvps: rate.hvps,
                 exact_hvps: None,
@@ -763,6 +777,9 @@ impl StoppingBar {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Evaluations {
     pub forces: u64,
+    /// Calls that an rgpot engine answered one after the other. A batch is one
+    /// call, however many geometries it holds.
+    pub engine_calls: Option<u64>,
     pub solver_force_requests: Option<u64>,
     pub hvps: u64,
     /// Those of `hvps` that an rgpot engine served as exact products.
@@ -1199,6 +1216,7 @@ fn run_surface(
             hvp,
             hvp_step_bohr,
             check_periodic_images,
+            batch,
         } => {
             let geometry = require_geometry(geometry, "rgpot")?;
             let (mut pes, stats, source) = engine_gate(
@@ -1207,6 +1225,7 @@ fn run_surface(
                 *hvp,
                 *hvp_step_bohr,
                 *check_periodic_images,
+                *batch,
                 geometry,
             )?;
             report.hvp = Some(source);
@@ -1273,6 +1292,7 @@ fn run_surface(
                     let latched = gate.take_failure();
                     SurfaceSnapshot {
                         force_calls: Some(gate.calls()),
+                        engine_calls: None,
                         exact_hvps: None,
                         hessians: None,
                         failure: surface
@@ -1691,6 +1711,7 @@ fn calls_between(before: &SurfaceSnapshot, after: &SurfaceSnapshot) -> u64 {
 #[derive(Clone, Debug, Default)]
 struct SurfaceSnapshot {
     force_calls: Option<u64>,
+    engine_calls: Option<u64>,
     exact_hvps: Option<u64>,
     hessians: Option<u64>,
     failure: Option<String>,
@@ -2517,6 +2538,9 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
         record.evaluations.solver_force_requests = Some(record.evaluations.forces);
         record.evaluations.forces = after - before;
     }
+    if let (Some(before), Some(after)) = (before.engine_calls, after.engine_calls) {
+        record.evaluations.engine_calls = Some(after - before);
+    }
     if let (Some(before), Some(after)) = (before.exact_hvps, after.exact_hvps) {
         record.evaluations.exact_hvps = Some(after - before);
     }
@@ -2558,6 +2582,9 @@ fn apply_integral_delta(
     if let (Some(before), Some(end)) = (before.force_calls, end.force_calls) {
         evaluations.solver_force_requests = Some(evaluations.forces);
         evaluations.forces = end - before;
+    }
+    if let (Some(before), Some(end)) = (before.engine_calls, end.engine_calls) {
+        evaluations.engine_calls = Some(end - before);
     }
     if let (Some(before), Some(end)) = (before.exact_hvps, end.exact_hvps) {
         evaluations.exact_hvps = Some(end - before);
@@ -3336,6 +3363,19 @@ pub(crate) struct EngineSurface {
     hessians: u64,
     /// Length of the largest product along a unit vector that was in order, in atomic units.
     largest_curvature: f64,
+    /// Calls of the engine library, where a batch is one.
+    rounds: u64,
+    /// Most geometries in one call for forces. One where the engine has no
+    /// batches.
+    batch: usize,
+    /// The same for exact products.
+    product_batch: usize,
+    /// Products of [`Self::expect`] that were not asked for yet, in order.
+    ready: VecDeque<(Row, Vec<f64>)>,
+    /// Products that were asked for one at a time. The saddle point is
+    /// analysed more than once, each time by a recurrence that needs one
+    /// product to choose the next. Empty without batches.
+    alone: Vec<(Row, Vec<f64>)>,
 }
 
 impl EngineSurface {
@@ -3368,6 +3408,11 @@ impl EngineSurface {
                 exact_products: 0,
                 hessians: 0,
                 largest_curvature: 0.0,
+                rounds: 0,
+                batch: 1,
+                product_batch: 1,
+                ready: VecDeque::new(),
+                alone: Vec::new(),
             })
         };
         if let Some(angles) = skew_angles(&geometry.cell_angstrom) {
@@ -3388,6 +3433,14 @@ impl EngineSurface {
             load()?.require_every_image(geometry)?;
         }
         load()
+    }
+
+    /// Send up to `most` geometries in one call where the engine says that it
+    /// answers many together.
+    fn use_batches(&mut self, most: usize) {
+        let caps = self.engine.caps().unwrap_or_default();
+        self.batch = if caps.batched { most } else { 1 };
+        self.product_batch = if caps.jet_order > 0 { self.batch } else { 1 };
     }
 
     /// Refuse an engine that counts too few periodic images in a short cell.
@@ -3453,8 +3506,72 @@ impl EngineSurface {
         )))
     }
 
+    /// Energies and gradients at `points`, in batches where the engine has
+    /// them.
+    fn many(&mut self, points: &[Vec<f64>]) -> Result<Vec<(f64, Vec<f64>)>, SiError> {
+        self.in_batches(
+            points,
+            |engine| &mut engine.batch,
+            Self::together,
+            |engine, point| engine.one(point),
+        )
+    }
+
+    /// The answers to `all`, at most `limit` in one call of `together`. A batch
+    /// that fails is halved, so that one too large for the memory of the device
+    /// gets through, and a geometry that the engine refuses is found and
+    /// reported by `one`.
+    fn in_batches<Q, A>(
+        &mut self,
+        all: &[Q],
+        limit: fn(&mut Self) -> &mut usize,
+        together: fn(&mut Self, &[Q]) -> Result<Vec<A>, EngineError>,
+        one: fn(&mut Self, &Q) -> Result<A, SiError>,
+    ) -> Result<Vec<A>, SiError> {
+        let mut answers = Vec::with_capacity(all.len());
+        let mut rest = all;
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(rest.len().min((*limit(self)).max(1)));
+            rest = later;
+            if let [single] = now {
+                answers.push(one(self, single)?);
+                continue;
+            }
+            match together(self, now) {
+                Ok(more) => answers.extend(more),
+                Err(EngineError::Unsupported { .. }) => {
+                    *limit(self) = 1;
+                    answers.extend(self.in_batches(now, limit, together, one)?);
+                }
+                Err(_) => {
+                    let (first, second) = now.split_at(now.len().div_ceil(2));
+                    answers.extend(self.in_batches(first, limit, together, one)?);
+                    answers.extend(self.in_batches(second, limit, together, one)?);
+                    *limit(self) = first.len().min(*limit(self));
+                }
+            }
+        }
+        Ok(answers)
+    }
+
+    fn together(&mut self, points: &[Vec<f64>]) -> Result<Vec<(f64, Vec<f64>)>, EngineError> {
+        let positions: Vec<f64> = points.iter().flat_map(|x| angstrom(x)).collect();
+        self.rounds += 1;
+        let answers = self.engine.force_batch(
+            &self.atomic_numbers,
+            &positions,
+            &self.cell.repeat(points.len()),
+        )?;
+        self.calls += points.len() as u64;
+        Ok(answers
+            .into_iter()
+            .map(|answer| atomic_units(answer.energy, answer.forces))
+            .collect())
+    }
+
     fn one(&mut self, coordinates: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         self.calls += 1;
+        self.rounds += 1;
         let positions = angstrom(coordinates);
         let result = self
             .engine
@@ -3469,12 +3586,7 @@ impl EngineSurface {
                     .unwrap_or_default();
                 SiError::runtime(format!("rgpot force: {error}{cell}"))
             })?;
-        let gradient = result
-            .forces
-            .into_iter()
-            .map(|force| -force * EV_TO_HARTREE / ANGSTROM_TO_BOHR)
-            .collect();
-        Ok((result.energy * EV_TO_HARTREE, gradient))
+        Ok(atomic_units(result.energy, result.forces))
     }
 
     fn has_exact_products(&self) -> bool {
@@ -3487,6 +3599,7 @@ impl EngineSurface {
     }
 
     fn engine_product(&mut self, positions: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.rounds += 1;
         let product = self
             .engine
             .hvp(
@@ -3498,8 +3611,7 @@ impl EngineSurface {
                 v,
             )
             .map_err(|error| SiError::runtime(format!("rgpot hvp: {error}")))?;
-        let scale = EV_TO_HARTREE / (ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR);
-        Ok(product.into_iter().map(|value| value * scale).collect())
+        Ok(product.into_iter().map(|value| value * PRODUCT).collect())
     }
 
     /// The Hessian from the exact products along every coordinate. An engine
@@ -3507,17 +3619,16 @@ impl EngineSurface {
     /// calculates it once for all of them.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Vec<f64>, SiError> {
         self.hessians += 1;
-        let positions = angstrom(x);
         let d = x.len();
+        let axes: Vec<_> = unit_directions(x).collect();
+        let counted = self.exact_products;
+        let products = self.exact_products(&axes);
+        self.exact_products = counted;
         let mut hessian = vec![0.0; d * d];
-        let mut unit = vec![0.0; d];
-        for column in 0..d {
-            unit[column] = 1.0;
-            let product = self.engine_product(&positions, &unit)?;
+        for (column, product) in products?.into_iter().enumerate() {
             if product.len() != d {
                 return Err(SiError::value("Hessian action length"));
             }
-            unit[column] = 0.0;
             for (row, value) in product.into_iter().enumerate() {
                 hessian[row * d + column] = value;
             }
@@ -3525,70 +3636,81 @@ impl EngineSurface {
         Ok(hessian)
     }
 
-    /// `H v` from central differences of the gradient along `v`. A gradient of
-    /// another electronic state is taken again with other steps.
-    fn difference_product(
+    /// Central differences of the gradient of every pair along the unit vector
+    /// of its direction, one for each of `widths`, and how far the change of
+    /// the energy over each is from the integral of the two gradients. A pair
+    /// whose differences do not `fit` met a gradient of another electronic
+    /// state and is taken again with other steps, before the next pair is
+    /// judged: `fit` may depend on the pairs before it, and the answer must not
+    /// depend on the size of a batch.
+    fn central_differences(
         &mut self,
-        x: &[f64],
-        v: &[f64],
-        method: HvpMethod,
-        step: f64,
-    ) -> Result<Vec<f64>, SiError> {
-        let norm = v.iter().map(|value| value * value).sum::<f64>().sqrt();
-        if norm <= f64::EPSILON {
-            return Ok(vec![0.0; x.len()]);
-        }
-        let unit: Vec<f64> = v.iter().map(|value| value / norm).collect();
-        for factor in [1.0].into_iter().chain(OTHER_PRODUCT_STEPS) {
-            let step = factor * step;
-            let (narrow, jump) = self.central_difference(x, &unit, step)?;
-            let product = if method == HvpMethod::TwoCall {
-                (!(jump > LARGEST_ENERGY_JUMP)).then_some(narrow)
-            } else {
-                let (wide, _) = self.central_difference(x, &unit, 2.0 * step)?;
-                self.steps_agree(&narrow, &wide, step)
-                    .then(|| fourth_order(&narrow, &wide))
+        pairs: &[Row],
+        widths: &[f64],
+        fit: impl Fn(&mut Self, &[(Vec<f64>, f64)], f64) -> bool,
+    ) -> Result<Vec<Vec<Vec<f64>>>, SiError> {
+        let around = |x: &[f64], unit: &[f64], factor: f64| -> Vec<Vec<f64>> {
+            let steps = widths.iter().flat_map(|width| {
+                let step = factor * width;
+                [step, -step]
+            });
+            let moved = |step: f64| x.iter().zip(unit).map(|(x, v)| x + step * v).collect();
+            steps.map(moved).collect()
+        };
+        let unit = |v: &[f64]| {
+            let norm = length(v);
+            if norm <= f64::EPSILON {
+                return None;
+            }
+            Some(v.iter().map(|value| value / norm).collect::<Vec<_>>())
+        };
+        let units: Vec<_> = pairs.iter().map(|(_, v)| unit(v)).collect();
+        let points: Vec<_> = pairs
+            .iter()
+            .zip(&units)
+            .filter_map(|((x, _), unit)| Some(around(x, unit.as_ref()?, 1.0)))
+            .flatten()
+            .collect();
+        let mut answers = self.many(&points)?.into_iter();
+        let mut found = Vec::with_capacity(pairs.len());
+        for ((x, _), unit) in pairs.iter().zip(&units) {
+            let Some(unit) = unit else {
+                found.push(vec![vec![0.0; x.len()]; widths.len()]);
+                continue;
             };
-            if let Some(product) = product {
-                return Ok(product.into_iter().map(|value| value * norm).collect());
+            let mut sides: Vec<_> = answers.by_ref().take(2 * widths.len()).collect();
+            let mut factor = 1.0;
+            let mut others = OTHER_PRODUCT_STEPS.into_iter();
+            loop {
+                let differences: Vec<_> = sides
+                    .chunks_exact(2)
+                    .zip(widths)
+                    .map(|(sides, width)| {
+                        central_difference(&sides[0], &sides[1], unit, factor * width)
+                    })
+                    .collect();
+                if fit(self, &differences, factor) {
+                    found.push(differences.into_iter().map(|(along, _)| along).collect());
+                    break;
+                }
+                factor = others.next().ok_or_else(|| {
+                    SiError::runtime(format!(
+                        "the gradients of the engine near one geometry do not belong to one smooth surface: the Hessian-vector product along one direction stays inconsistent with {} different steps. {WRONG_STATE}",
+                        1 + OTHER_PRODUCT_STEPS.len(),
+                    ))
+                })?;
+                sides = self.many(&around(x, unit, factor))?;
             }
         }
-        Err(SiError::runtime(format!(
-            "the gradients of the engine near one geometry do not belong to one smooth surface: the Hessian-vector product along one direction stays inconsistent with {} different steps. {WRONG_STATE}",
-            1 + OTHER_PRODUCT_STEPS.len(),
-        )))
-    }
-
-    /// Central difference of the gradient along the unit vector `unit`, and how far the
-    /// change of the energy is from the integral of the two gradients.
-    fn central_difference(
-        &mut self,
-        x: &[f64],
-        unit: &[f64],
-        step: f64,
-    ) -> Result<(Vec<f64>, f64), SiError> {
-        let mut displaced = |sign: f64| {
-            let point: Vec<f64> = x
-                .iter()
-                .zip(unit)
-                .map(|(point, direction)| point + sign * step * direction)
-                .collect();
-            self.one(&point)
-        };
-        let (plus, minus) = (displaced(1.0)?, displaced(-1.0)?);
-        let pairs = || plus.1.iter().zip(&minus.1);
-        let slopes: f64 = pairs().zip(unit).map(|((a, b), unit)| (a + b) * unit).sum();
-        let difference = pairs().map(|(a, b)| (a - b) / (2.0 * step)).collect();
-        Ok((difference, (plus.0 - minus.0 - step * slopes).abs()))
+        Ok(found)
     }
 
     /// Whether the central differences with `step` and with twice of it belong to one smooth
     /// surface. A gradient of another state is in one of them only, or enters both with
     /// different weights.
     fn steps_agree(&mut self, narrow: &[f64], wide: &[f64], step: f64) -> bool {
-        let size = |values: &[f64]| values.iter().map(|v| v * v).sum::<f64>().sqrt();
         let change: Vec<f64> = narrow.iter().zip(wide).map(|(a, b)| a - b).collect();
-        let (change, larger) = (size(&change), size(narrow).max(size(wide)));
+        let (change, larger) = (length(&change), length(narrow).max(length(wide)));
         // Numbers that are not finite pass, and the caller refuses them.
         let apart = change > LARGEST_STEP_CHANGE * larger.max(self.largest_curvature)
             && 2.0 * step * change > SMALLEST_GRADIENT_JUMP;
@@ -3598,36 +3720,189 @@ impl EngineSurface {
         !apart
     }
 
-    /// Products along the unit vectors with the step and with half of it.
-    fn step_pair(
+    /// `H v` of every pair from central differences of the gradient along `v`.
+    fn difference_products(
         &mut self,
-        x: &[f64],
-        v: &[f64],
+        pairs: &[Row],
         method: HvpMethod,
         step: f64,
-    ) -> Result<(Vec<f64>, Vec<f64>), SiError> {
-        let mut central = |step| self.difference_product(x, v, HvpMethod::TwoCall, step);
-        let (half, run) = (central(0.5 * step)?, central(step)?);
-        if method == HvpMethod::TwoCall {
-            return Ok((run, half));
+    ) -> Result<Vec<Vec<f64>>, SiError> {
+        let along: Vec<Vec<f64>> = if method == HvpMethod::TwoCall {
+            let all = self.central_differences(pairs, &[step], |_, d, _| energies_fit(d))?;
+            all.into_iter().flatten().collect()
+        } else {
+            let widths = [step, 2.0 * step];
+            let all = self.central_differences(pairs, &widths, |engine, d, factor| {
+                engine.steps_agree(&d[0].0, &d[1].0, factor * step)
+            })?;
+            all.iter().map(|d| fourth_order(&d[0], &d[1])).collect()
+        };
+        let products = along.into_iter().zip(pairs);
+        Ok(products
+            .map(|(along, (_, v))| along.into_iter().map(|value| value * length(v)).collect())
+            .collect())
+    }
+
+    /// Products of each pair with the step and with half of it.
+    fn step_pairs(
+        &mut self,
+        pairs: &[Row],
+        method: HvpMethod,
+        step: f64,
+    ) -> Result<Vec<Row>, SiError> {
+        let widths = [0.5 * step, step, 2.0 * step];
+        let used = if method == HvpMethod::TwoCall { 2 } else { 3 };
+        let all = self.central_differences(pairs, &widths[..used], |_, d, _| energies_fit(d))?;
+        let orders = |(mut d, (_, v)): (Vec<Vec<f64>>, &Row)| {
+            let norm = length(v);
+            d.iter_mut().flatten().for_each(|value| *value *= norm);
+            match &d[..] {
+                [half, run, wide] => (fourth_order(run, wide), fourth_order(half, run)),
+                _ => (d[1].clone(), d[0].clone()),
+            }
+        };
+        Ok(all.into_iter().zip(pairs).map(orders).collect())
+    }
+
+    fn exact_products(&mut self, pairs: &[Row]) -> Result<Vec<Vec<f64>>, SiError> {
+        self.in_batches(
+            pairs,
+            |engine| &mut engine.product_batch,
+            Self::exact_batch,
+            |engine, (x, v)| engine.exact_product(x, v),
+        )
+    }
+
+    /// Exact products of all pairs in one call, from an engine with batches of
+    /// them.
+    fn exact_batch(&mut self, pairs: &[Row]) -> Result<Vec<Vec<f64>>, EngineError> {
+        let positions: Vec<f64> = pairs.iter().flat_map(|(x, _)| angstrom(x)).collect();
+        let directions: Vec<f64> = pairs.iter().flat_map(|(_, v)| v.clone()).collect();
+        self.rounds += 1;
+        let jet = self.engine.taylor_jet(
+            &JetBatchRequest {
+                positions: &positions,
+                directions: &directions,
+                atomic_numbers: &self.atomic_numbers,
+                boxes: &self.cell.repeat(pairs.len()),
+            },
+            1,
+        )?;
+        self.exact_products += pairs.len() as u64;
+        let products = jet.derivative(1).unwrap_or_default();
+        Ok(products
+            .chunks_exact(3 * self.atomic_numbers.len())
+            .map(|product| product.iter().map(|value| value * PRODUCT).collect())
+            .collect())
+    }
+
+    /// Work out the products that [`Self::product`] is asked for next, all at
+    /// once. A failure is met again when the product is asked for.
+    fn expect(&mut self, source: HvpSource, pairs: Pairs) -> bool {
+        let batch = if source.step_bohr.is_some() {
+            self.batch
+        } else {
+            self.product_batch
+        };
+        if batch == 1 {
+            return false;
         }
-        let wide = central(2.0 * step)?;
-        Ok((fourth_order(&run, &wide), fourth_order(&half, &run)))
+        let pairs: Vec<Row> = pairs.collect();
+        let known = self.ready.iter().map(|(pair, _)| pair);
+        if pairs.len() <= self.ready.len() && pairs.iter().eq(known.take(pairs.len())) {
+            return true;
+        }
+        self.ready.clear();
+        if pairs.iter().any(|(x, v)| x.len() != v.len()) {
+            return false;
+        }
+        let products = match source.step_bohr {
+            Some(step) => self.difference_products(&pairs, source.method, step),
+            None => self.exact_products(&pairs),
+        };
+        self.ready
+            .extend(pairs.into_iter().zip(products.into_iter().flatten()));
+        !self.ready.is_empty()
     }
 
     fn product(&mut self, source: HvpSource, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         if x.len() != v.len() {
             return Err(SiError::value("HVP dimensions disagree"));
         }
-        match source.step_bohr {
-            Some(step) => self.difference_product(x, v, source.method, step),
-            None => self.exact_product(x, v),
+        let next = self.ready.front();
+        if next.is_some_and(|((at, along), _)| at == x && along == v) {
+            if let Some((_, product)) = self.ready.pop_front() {
+                return Ok(product);
+            }
         }
+        let known = self.alone.iter();
+        let mut known = known.filter(|((at, along), _)| at == x && along == v);
+        if let Some((_, product)) = known.next() {
+            return Ok(product.clone());
+        }
+        let pair = (x.to_vec(), v.to_vec());
+        let product = match source.step_bohr {
+            Some(step) => {
+                let asked = std::slice::from_ref(&pair);
+                self.difference_products(asked, source.method, step)?
+                    .remove(0)
+            }
+            None => self.exact_product(x, v)?,
+        };
+        if self.batch > 1 {
+            if self.alone.len() == KEPT_ALONE {
+                self.alone.clear();
+            }
+            self.alone.push((pair, product.clone()));
+        }
+        Ok(product)
     }
+}
+
+/// Most products in [`EngineSurface::alone`].
+const KEPT_ALONE: usize = 512;
+
+/// Hartree/bohr² in a product of the engine, for a direction in bohr.
+const PRODUCT: f64 = EV_TO_HARTREE / (ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR);
+
+/// Energy and gradient from the energy and the forces of the engine.
+fn atomic_units(energy: f64, forces: Vec<f64>) -> (f64, Vec<f64>) {
+    let gradient = forces
+        .into_iter()
+        .map(|force| -force * EV_TO_HARTREE / ANGSTROM_TO_BOHR)
+        .collect();
+    (energy * EV_TO_HARTREE, gradient)
 }
 
 /// Error of second order removed from two central differences, the second of
 /// twice the step.
+fn length(values: &[f64]) -> f64 {
+    values.iter().map(|value| value * value).sum::<f64>().sqrt()
+}
+
+/// Central difference of the gradient along `unit` between two geometries that
+/// are `step` from the middle, and how far the change of the energy is from
+/// the integral of the two gradients.
+fn central_difference(
+    plus: &(f64, Vec<f64>),
+    minus: &(f64, Vec<f64>),
+    unit: &[f64],
+    step: f64,
+) -> (Vec<f64>, f64) {
+    let pairs = || plus.1.iter().zip(&minus.1);
+    let slopes: f64 = pairs().zip(unit).map(|((a, b), unit)| (a + b) * unit).sum();
+    let difference = pairs().map(|(a, b)| (a - b) / (2.0 * step)).collect();
+    (difference, (plus.0 - minus.0 - step * slopes).abs())
+}
+
+/// Whether no difference has a jump of the energy between its two sides. One
+/// that is not finite passes, and the caller refuses it.
+fn energies_fit(differences: &[(Vec<f64>, f64)]) -> bool {
+    !differences
+        .iter()
+        .any(|(_, jump)| *jump > LARGEST_ENERGY_JUMP)
+}
+
 fn fourth_order(narrow: &[f64], wide: &[f64]) -> Vec<f64> {
     narrow
         .iter()
@@ -3657,9 +3932,11 @@ pub(crate) fn engine_gate(
     hvp: Option<HvpMethod>,
     hvp_step_bohr: Option<f64>,
     check_images: bool,
+    batch: Option<NonZeroUsize>,
     geometry: &Geometry,
 ) -> Result<(EngineGate, EngineHandle, HvpSource), SiError> {
-    let surface = EngineSurface::open(engine, config, check_images, geometry)?;
+    let mut surface = EngineSurface::open(engine, config, check_images, geometry)?;
+    surface.use_batches(batch.map_or(usize::MAX, NonZeroUsize::get));
     let source = HvpSource::choose(hvp, hvp_step_bohr, surface.has_exact_products())?;
     let (gate, handle) = surface_gate(surface, source);
     Ok((gate, handle, source))
@@ -3689,6 +3966,12 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
         let again = Arc::clone(&handle);
         gate.set_independent_product(move |x, v| lock_engine(&again)?.product(halved, x, v));
     }
+    let batches = Arc::clone(&handle);
+    gate.set_batch(move |points| lock_engine(&batches)?.many(points));
+    let expected = Arc::clone(&handle);
+    gate.set_expected(move |pairs| {
+        lock_engine(&expected).is_ok_and(|mut engine| engine.expect(source, pairs))
+    });
     (gate, handle)
 }
 
@@ -3746,24 +4029,27 @@ fn engine_step_error(
         HvpMethod::TwoCall => (2, 4),
         HvpMethod::Exact => return Ok(0.0),
     };
-    let pair = |x: &[f64], v: &[f64]| {
+    let pairs = |asked: &[Row]| {
         let mut engine = lock_engine(handle)?;
         let Some(free) = free else {
-            return engine.step_pair(x, v, source.method, step);
+            return engine.step_pairs(asked, source.method, step);
         };
-        let (run, half) =
-            engine.step_pair(&free.point(x), &free.direction(v), source.method, step)?;
-        Ok((free.gradient(&run), free.gradient(&half)))
+        let whole = asked
+            .iter()
+            .map(|(x, v)| (free.point(x), free.direction(v)));
+        let products = engine.step_pairs(&whole.collect::<Vec<_>>(), source.method, step)?;
+        let kept = |(run, half): &Row| (free.gradient(run), free.gradient(half));
+        Ok(products.iter().map(kept).collect())
     };
     let Differenced::Along { orbit, change } = products else {
-        return saddle_step_error(system, beta, order, pair);
+        return saddle_step_error(system, beta, order, pairs);
     };
     let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
     let points = STEP_ERROR_POINTS
         .rev()
         .find(|points| step_error_products(system.masses.len(), *points) <= budget)
         .unwrap_or(*STEP_ERROR_POINTS.start());
-    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, pair)?;
+    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, pairs)?;
     // The samples miss how errors add up along the propagated columns, and the
     // first grids of the determinant can cancel by accident. Neither has been
     // seen where the other failed.
@@ -3772,13 +4058,15 @@ fn engine_step_error(
 }
 
 fn engine_stats(gate: &mut EngineGate, handle: &EngineHandle) -> SurfaceSnapshot {
-    let counts = lock_engine(handle)
-        .ok()
-        .map(|engine| (engine.calls, engine.exact_products, engine.hessians));
+    let counts = lock_engine(handle).ok().map(|engine| {
+        let forces = (engine.calls, engine.rounds);
+        (forces.0, forces.1, engine.exact_products, engine.hessians)
+    });
     SurfaceSnapshot {
-        force_calls: counts.map(|(calls, _, _)| calls),
-        exact_hvps: counts.map(|(_, products, _)| products),
-        hessians: counts.map(|(_, _, hessians)| hessians),
+        force_calls: counts.map(|(calls, ..)| calls),
+        engine_calls: counts.map(|(_, rounds, ..)| rounds),
+        exact_hvps: counts.map(|(_, _, products, _)| products),
+        hessians: counts.map(|(.., hessians)| hessians),
         failure: gate.take_failure().map(|error| error.to_string()),
         gp: None,
     }
@@ -3923,6 +4211,7 @@ fn build_oracle(
             hvp,
             hvp_step_bohr,
             check_periodic_images,
+            batch,
         } => {
             let (pes, handle, source) = engine_gate(
                 engine,
@@ -3930,6 +4219,7 @@ fn build_oracle(
                 *hvp,
                 *hvp_step_bohr,
                 *check_periodic_images,
+                *batch,
                 geometry,
             )?;
             Ok((WorkflowOracle::Rgpot(pes), Some(handle), Some(source)))
@@ -3947,11 +4237,15 @@ fn gpridge_stats(
     let counts = handle
         .as_ref()
         .and_then(|engine| lock_engine(engine).ok())
-        .map(|engine| (engine.calls, engine.exact_products, engine.hessians));
+        .map(|engine| {
+            let forces = (engine.calls, engine.rounds);
+            (forces.0, forces.1, engine.exact_products, engine.hessians)
+        });
     SurfaceSnapshot {
-        force_calls: counts.map(|(calls, _, _)| calls),
-        exact_hvps: counts.map(|(_, products, _)| products),
-        hessians: counts.map(|(_, _, hessians)| hessians),
+        force_calls: counts.map(|(calls, ..)| calls),
+        engine_calls: counts.map(|(_, rounds, ..)| rounds),
+        exact_hvps: counts.map(|(_, _, products, _)| products),
+        hessians: counts.map(|(.., hessians)| hessians),
         failure,
         gp: Some(GpridgeStats {
             true_energy_calls: stats.true_energy_calls,
@@ -4332,6 +4626,7 @@ mod tests {
     fn engine_calls_are_split_between_the_row_and_the_bend() {
         let counted = |force_calls| SurfaceSnapshot {
             force_calls: Some(force_calls),
+            engine_calls: Some(force_calls / 50),
             exact_hvps: Some(3 * force_calls),
             hessians: Some(force_calls / 100),
             failure: None,
@@ -4359,10 +4654,12 @@ mod tests {
         );
         let bend = row.bend.as_ref().expect("bend");
         assert_eq!(bend.evaluations.forces, 30_000);
+        assert_eq!(bend.evaluations.engine_calls, Some(600));
         assert_eq!(bend.evaluations.exact_hvps, Some(90_000));
         assert_eq!(bend.evaluations.hessians, Some(300));
         assert_eq!(bend.evaluations.solver_force_requests, Some(900));
         assert_eq!(row.evaluations.forces, 400);
+        assert_eq!(row.evaluations.engine_calls, Some(8));
         assert_eq!(row.evaluations.exact_hvps, Some(1_200));
         assert_eq!(row.evaluations.hessians, Some(4));
         assert_eq!(row.evaluations.solver_force_requests, Some(gaussian));
@@ -4378,7 +4675,8 @@ mod tests {
     /// One atom with `E = y x² + z⁴` in eV and Å.
     mod quartic {
         use rgpot_core::engine::{
-            CoordTransformFn, EnginePotential, EngineSymbols, RgpotEngineCaps, RgpotEnginePot,
+            CoordTransformFn, EnginePotential, EngineSymbols, RgpotEngineCaps,
+            RgpotEngineDerivativeReport, RgpotEnginePot, ENGINE_ERR_UNSUPPORTED,
         };
         use std::cell::Cell;
         use std::ffi::{c_char, c_int, c_long, c_void};
@@ -4449,11 +4747,117 @@ mod tests {
             [2.0 * (y * a + x * b), 2.0 * x * a, 12.0 * z * z * c]
         }
 
+        /// Most geometries that [`batched`] answers in one call.
+        pub const ROOM: usize = 5;
+
+        /// Every geometry as [`force`] answers it. One below `x = -9` is refused.
+        unsafe extern "C" fn force_batch(
+            engine: *mut RgpotEnginePot,
+            systems: c_long,
+            atoms: c_long,
+            r: *const f64,
+            numbers: *const c_int,
+            forces: *mut f64,
+            energies: *mut f64,
+            _: *mut f64,
+            _: *const f64,
+            _: Option<CoordTransformFn>,
+            _: *mut c_void,
+        ) -> c_int {
+            let systems = systems as usize;
+            unsafe {
+                if systems > ROOM || (0..systems).any(|n| *r.add(3 * n) < -9.0) {
+                    return 1;
+                }
+                (0..systems).fold(0, |code, n| {
+                    let (at, forces) = (r.add(3 * n), forces.add(3 * n));
+                    let (energy, null) = (energies.add(n), std::ptr::null_mut());
+                    let cell = std::ptr::null();
+                    code | force(
+                        engine,
+                        atoms,
+                        at,
+                        numbers,
+                        forces,
+                        energy,
+                        null,
+                        cell,
+                        None,
+                        null.cast(),
+                    )
+                })
+            }
+        }
+        unsafe extern "C" fn no_batch(
+            _: *mut RgpotEnginePot,
+            _: c_long,
+            _: c_long,
+            _: *const f64,
+            _: *const c_int,
+            _: *mut f64,
+            _: *mut f64,
+            _: *mut f64,
+            _: *const f64,
+            _: Option<CoordTransformFn>,
+            _: *mut c_void,
+        ) -> c_int {
+            ENGINE_ERR_UNSUPPORTED
+        }
+        unsafe extern "C" fn jets(
+            _: *mut RgpotEnginePot,
+            systems: c_long,
+            _: c_long,
+            r: *const f64,
+            _: *const c_int,
+            v: *const f64,
+            _: c_long,
+            out: *mut f64,
+            _: *mut RgpotEngineDerivativeReport,
+            _: *const f64,
+        ) -> c_int {
+            for n in 0..systems as usize {
+                unsafe {
+                    *out.add(3 * n).cast::<[f64; 3]>() =
+                        product(*r.add(3 * n).cast(), *v.add(3 * n).cast());
+                }
+            }
+            0
+        }
+        unsafe extern "C" fn batched_caps(
+            _: *const RgpotEnginePot,
+            out: *mut RgpotEngineCaps,
+        ) -> c_int {
+            unsafe {
+                (*out).batched = 1;
+                (*out).analytic_hvp = 1;
+                (*out).jet_order = 1;
+            }
+            0
+        }
+
+        /// An engine that says it has batches. Those of forces are refused
+        /// without `served`.
+        pub fn batched(served: bool) -> super::EngineSurface {
+            let forces = if served { force_batch } else { no_batch };
+            let symbols = EngineSymbols::new(version, create, destroy, force)
+                .with_force_batch(forces)
+                .with_hvp(hvp)
+                .with_taylor_jet(jets)
+                .with_caps(batched_caps);
+            let mut surface = open(symbols);
+            surface.use_batches(usize::MAX);
+            surface
+        }
+
         pub fn surface(exact: bool) -> super::EngineSurface {
             let mut symbols = EngineSymbols::new(version, create, destroy, force);
             if exact {
                 symbols = symbols.with_hvp(hvp).with_caps(caps);
             }
+            open(symbols)
+        }
+
+        fn open(symbols: EngineSymbols) -> super::EngineSurface {
             super::EngineSurface {
                 engine: unsafe { EnginePotential::from_symbols(symbols, &[]) }.expect("engine"),
                 atomic_numbers: vec![1],
@@ -4462,8 +4866,105 @@ mod tests {
                 exact_products: 0,
                 hessians: 0,
                 largest_curvature: 0.0,
+                rounds: 0,
+                batch: 1,
+                product_batch: 1,
+                ready: std::collections::VecDeque::new(),
+                alone: Vec::new(),
             }
         }
+    }
+
+    /// `count` geometries with a direction each.
+    fn rows_of_the_quartic(count: usize) -> Vec<Row> {
+        let row = |n: usize| {
+            let n = n as f64;
+            (vec![0.7 + 0.1 * n, -0.4, 1.1], vec![0.3, 1.2 - n, -2.0])
+        };
+        (0..count).map(row).collect()
+    }
+
+    #[test]
+    fn expected_products_come_from_few_calls_and_do_not_change() {
+        let pairs = rows_of_the_quartic(6);
+        let ask = |surface, method| {
+            let source = HvpSource::new(method, None).expect("source");
+            let (mut gate, handle) = surface_gate(surface, source);
+            let expected = gate.expect_products(&mut pairs.iter().cloned());
+            let answers = pairs.iter().map(|(x, v)| gate.product(x, v));
+            let products = answers.collect::<Result<Vec<_>, _>>().expect("products");
+            (expected, products, engine_stats(&mut gate, &handle))
+        };
+        // A batch of 24 geometries is halved until five fit: 24, 12, 6, 3 and
+        // then the rest in threes.
+        for (method, forces, exact, calls) in [
+            (HvpMethod::FourCall, 24, 0, 11),
+            (HvpMethod::Exact, 0, 6, 1),
+        ] {
+            let (expected, single, one_by_one) = ask(quartic::surface(true), method);
+            assert!(!expected);
+            assert_eq!(one_by_one.engine_calls, Some(forces + exact));
+            let (expected, together, counts) = ask(quartic::batched(true), method);
+            assert!(expected);
+            assert_eq!(together, single, "{method:?}");
+            assert_eq!(counts.force_calls, Some(forces));
+            assert_eq!(counts.exact_hvps, Some(exact));
+            assert_eq!(counts.engine_calls, Some(calls), "{method:?}");
+        }
+        // One call finds out that there are no batches.
+        let (_, together, counts) = ask(quartic::batched(false), HvpMethod::FourCall);
+        let (_, single, _) = ask(quartic::surface(true), HvpMethod::FourCall);
+        assert_eq!(together, single);
+        assert_eq!(counts.engine_calls, Some(25));
+    }
+
+    #[test]
+    fn a_second_announcement_of_known_products_costs_nothing() {
+        let pairs = rows_of_the_quartic(4);
+        let mut engine = quartic::batched(true);
+        let source = HvpSource::new(HvpMethod::Exact, None).expect("source");
+        assert!(engine.expect(source, &mut pairs.iter().cloned()));
+        for node in pairs.chunks(2) {
+            assert!(engine.expect(source, &mut node.iter().cloned()));
+            for (x, v) in node {
+                engine.product(source, x, v).expect("product");
+            }
+        }
+        assert_eq!((engine.rounds, engine.exact_products), (1, 4));
+        // Others than the expected ones are answered as well.
+        assert!(engine.expect(source, &mut pairs.iter().cloned()));
+        let (x, v) = &pairs[2];
+        let alone = quartic::surface(true).product(source, x, v);
+        for _ in 0..2 {
+            let again = engine.product(source, x, v);
+            assert_eq!(again.ok().as_ref(), alone.as_ref().ok());
+            assert_eq!(engine.rounds, 3);
+        }
+    }
+
+    #[test]
+    fn a_limit_of_the_batch_holds_and_one_turns_batches_off() {
+        let points: Vec<_> = rows_of_the_quartic(6)
+            .into_iter()
+            .map(|row| row.0)
+            .collect();
+        for (most, calls) in [(4, 2), (2, 3), (1, 6)] {
+            let mut engine = quartic::batched(true);
+            engine.use_batches(most);
+            engine.many(&points).expect("forces");
+            assert_eq!((engine.rounds, engine.calls), (calls, 6));
+        }
+    }
+
+    #[test]
+    fn a_whole_hessian_is_one_call_of_an_engine_with_batches() {
+        let x = [0.7, -0.4, 1.1];
+        let mut engine = quartic::batched(true);
+        let hessian = engine.whole_hessian(&x).expect("Hessian");
+        let single = quartic::surface(true).whole_hessian(&x).expect("Hessian");
+        assert_eq!(hessian, single);
+        assert_eq!((engine.rounds, engine.hessians), (1, 1));
+        assert_eq!(engine.exact_products, 0);
     }
 
     #[test]
@@ -4643,17 +5144,20 @@ mod tests {
         let exact = quartic::product(x.map(|value| value / ANGSTROM_TO_BOHR), v)[2] * EV_TO_HARTREE
             / ANGSTROM_TO_BOHR.powi(2);
         let mut engine = quartic::surface(false);
-        let (run, half) = engine
-            .step_pair(&x, &v, HvpMethod::TwoCall, 1.0e-2)
-            .expect("pair");
+        let pair = |engine: &mut EngineSurface, method| {
+            let row = [(x.to_vec(), v.to_vec())];
+            engine
+                .step_pairs(&row, method, 1.0e-2)
+                .expect("pair")
+                .remove(0)
+        };
+        let (run, half) = pair(&mut engine, HvpMethod::TwoCall);
         assert_eq!(engine.calls, 4);
         let miss = run[2] - exact;
         assert!(miss > 1e-6, "{miss}");
         assert!((run[2] - half[2] - 0.75 * miss).abs() < 1e-12);
 
-        let (run, half) = engine
-            .step_pair(&x, &v, HvpMethod::FourCall, 1.0e-2)
-            .expect("pair");
+        let (run, half) = pair(&mut engine, HvpMethod::FourCall);
         assert_eq!(engine.calls, 10);
         assert!((run[2] - exact).abs() < 1e-12 && (half[2] - exact).abs() < 1e-12);
     }
@@ -4798,6 +5302,7 @@ mod tests {
     fn a_refused_row_takes_no_surface_delta() {
         let before = SurfaceSnapshot {
             force_calls: Some(10),
+            engine_calls: Some(2),
             exact_hvps: Some(3),
             hessians: Some(1),
             failure: None,
@@ -4805,6 +5310,7 @@ mod tests {
         };
         let after = SurfaceSnapshot {
             force_calls: Some(18),
+            engine_calls: Some(3),
             exact_hvps: Some(7),
             hessians: Some(3),
             failure: None,
@@ -4844,6 +5350,7 @@ mod tests {
             stopping_bar: StoppingBar::default(),
             evaluations: Evaluations {
                 forces: 4,
+                engine_calls: None,
                 hvps: 2,
                 ..Evaluations::default()
             },
@@ -4934,6 +5441,7 @@ mod tests {
 
         let before = SurfaceSnapshot {
             force_calls: Some(10),
+            engine_calls: Some(2),
             exact_hvps: Some(3),
             hessians: Some(1),
             failure: None,
@@ -4941,6 +5449,7 @@ mod tests {
         };
         let after = SurfaceSnapshot {
             force_calls: Some(18),
+            engine_calls: Some(3),
             exact_hvps: Some(7),
             hessians: Some(3),
             failure: None,
@@ -5164,6 +5673,7 @@ mod tests {
             total_evaluations: None,
             evaluations: Evaluations {
                 forces: 8,
+                engine_calls: None,
                 solver_force_requests: Some(4),
                 hvps: 2,
                 saddle_hvps: 1,

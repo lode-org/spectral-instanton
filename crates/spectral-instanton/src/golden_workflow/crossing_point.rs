@@ -399,6 +399,12 @@ impl StatisticalCrossing {
         self.reactant.omega.len()
     }
 
+    /// All vibrations of the reactant and of the crossing point, as wavenumbers.
+    pub fn wavenumbers(&self) -> Vec<f64> {
+        let both = self.reactant.omega.iter().chain(&self.crossing.omega);
+        both.map(|omega| omega / INVERSE_CM).collect()
+    }
+
     pub fn has_rotation(&self) -> bool {
         self.reactant.rotor.is_some()
     }
@@ -474,6 +480,7 @@ impl StatisticalCrossing {
                 log: ln_certified(states[intervals] / width),
                 error: 0.0,
                 next_order: None,
+                remainder: 0.0,
             }
         } else {
             self.smooth_density(rotation, energy)?.0
@@ -494,6 +501,7 @@ impl StatisticalCrossing {
                 log: found.log,
                 error: found.total_error(),
                 next_order: Some(found.next_order),
+                remainder: found.remainder,
             },
             found.beta,
         ))

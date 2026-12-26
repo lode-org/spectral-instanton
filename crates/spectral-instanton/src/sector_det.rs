@@ -1710,22 +1710,45 @@ where
         Ok(product)
     }
 
+    /// `H(x) v` for the rows `v` of `directions`. Several go to the surface as
+    /// one batch. [`Pes::independent_product`] has no batch.
+    fn products(&mut self, x: &[f64], directions: &[f64]) -> Result<Vec<f64>, SiError> {
+        let d = self.problem.masses.len();
+        let rows = directions.chunks_exact(d.max(1));
+        let count = rows.len();
+        if self.independent || count < 2 {
+            let mut images = Vec::with_capacity(directions.len());
+            for v in rows {
+                images.extend(self.product(x, v)?);
+            }
+            return Ok(images);
+        }
+        self.products += count as u64;
+        let images = self.pes.products(x, directions, 1, d, count)?;
+        if images.len() != directions.len() {
+            return Err(SiError::value("directional product length"));
+        }
+        Ok(images)
+    }
+
     /// `Eᵀ M^{-1/2} H(x) M^{-1/2} E y` for every column of `ys`.
     fn curvature(&mut self, x: &[f64], ys: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, SiError> {
         let d = self.problem.masses.len();
         let dim = self.problem.dim;
         let e = self.problem.basis;
-        let mut out = Vec::with_capacity(ys.len());
+        let mut directions = Vec::with_capacity(ys.len() * d);
         for y in ys {
-            let mut v = vec![0.0; d];
             for a in 0..d {
                 let mut s = 0.0;
                 for i in 0..dim {
                     s += e[a * dim + i] * y[i];
                 }
-                v[a] = s / self.problem.masses[a].sqrt();
+                directions.push(s / self.problem.masses[a].sqrt());
             }
-            let hv = self.product(x, &v)?;
+        }
+        let images = self.products(x, &directions)?;
+        let mut out = Vec::with_capacity(ys.len());
+        for hv in images.chunks_exact(d.max(1)) {
             let mut w = vec![0.0; dim];
             for i in 0..dim {
                 let mut s = 0.0;
@@ -10464,6 +10487,83 @@ mod tests {
             other => panic!("a NaN gap was not InconsistentCurvature: {other}"),
         }
         assert!(prop.projected.is_empty());
+    }
+
+    /// [`MatrixHarmonic`] with a count of its batches. It refuses a product
+    /// that is asked on its own.
+    struct Together {
+        well: MatrixHarmonic,
+        batches: usize,
+    }
+
+    impl Pes for Together {
+        fn evaluate(&mut self, _: &[f64], n: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            blank_deriv(n)
+        }
+
+        fn product(&mut self, _: &[f64], _: &[f64]) -> Result<Vec<f64>, SiError> {
+            Err(SiError::runtime("a product on its own"))
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.well.product(x, v).map(Some)
+        }
+
+        fn products(
+            &mut self,
+            points: &[f64],
+            directions: &[f64],
+            n_points: usize,
+            n_dof: usize,
+            n_directions: usize,
+        ) -> Result<Vec<f64>, SiError> {
+            self.batches += 1;
+            self.well
+                .products(points, directions, n_points, n_dof, n_directions)
+        }
+    }
+
+    /// The columns of a frame go to the surface as one batch, and each keeps the
+    /// bits of a product on its own. Independent products have no batch.
+    #[test]
+    fn the_columns_of_a_frame_are_one_batch() -> Result<(), SiError> {
+        let well = || MatrixHarmonic {
+            w: vec![1.3, -0.7, -0.7, 2.1],
+            dim: 2,
+        };
+        let problem = pair_problem(false);
+        let x = [0.1, 0.2];
+        let ys = vec![vec![0.6, -0.8], vec![0.3, 1.1]];
+        let bits = |columns: &[Vec<f64>]| -> Vec<u64> {
+            columns.iter().flatten().map(|v| v.to_bits()).collect()
+        };
+
+        let mut alone = well();
+        let mut prop = open_pair(&problem, &mut alone);
+        let mut expected = Vec::new();
+        for y in &ys {
+            expected.extend(prop.curvature(&x, std::slice::from_ref(y))?);
+        }
+        assert_eq!(prop.products, 2);
+
+        for (independent, batches) in [(false, 1), (true, 0)] {
+            let mut together = Together {
+                well: well(),
+                batches: 0,
+            };
+            {
+                let mut prop = open_pair(&problem, &mut together);
+                prop.independent = independent;
+                assert_eq!(bits(&prop.curvature(&x, &ys)?), bits(&expected));
+                assert_eq!(prop.products, 2);
+            }
+            assert_eq!(together.batches, batches);
+        }
+        Ok(())
     }
 
     /// A cached combination adds its outward defect. Subtracting it would

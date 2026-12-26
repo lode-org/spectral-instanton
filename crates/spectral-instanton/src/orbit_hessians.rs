@@ -24,6 +24,7 @@ use crate::cold::{CarriedFallback, ColdCurvature, ColdOptions, ColdSystem, Count
 use crate::counter::CallCounter;
 use crate::dct::cc_synthesize;
 use crate::error::SiError;
+use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::interpolated::{chebyshev_lobatto, lengths_along, HessianTable};
 use crate::pes::Pes;
 
@@ -234,37 +235,49 @@ fn follow_the_gradient(curvature: &mut NodalCurvature) -> Result<(), SiError> {
     Ok(())
 }
 
-/// Runs a rate on [`ColdCurvature::Interpolated`], and again on
-/// [`ColdCurvature::Surface`] when it is refused.
+/// Whether a refused rate can be tried again with safer options.
+pub(crate) fn can_retry(options: &ColdOptions<'_>) -> bool {
+    options.curvature == ColdCurvature::Interpolated
+        || (!options.certify.strict && options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR)
+}
+
+/// Runs a rate, and again when it is refused: with the default target in place
+/// of a larger one, and then on [`ColdCurvature::Surface`] in place of
+/// [`ColdCurvature::Interpolated`].
 ///
-/// A refusal is then always the one of the surface route. Strict certification
-/// does not accept this curvature, and that refusal stands. `run` leaves
-/// [`ColdCurvature::Surface`] in the options when it took that route already.
-/// The second value is what the abandoned run cost.
+/// A refusal is then always the one of the surface route with the default
+/// target. Strict certification does not accept the interpolated curvature, and
+/// that refusal stands. `run` leaves [`ColdCurvature::Surface`] in the options
+/// when it took that route already. The second value is the first refusal and
+/// what all abandoned runs cost.
 pub(crate) fn or_on_the_surface<P: Pes, R>(
     pes: &mut P,
     options: &mut ColdOptions<'_>,
     mut run: impl FnMut(&mut CountedPes<'_, P>, &mut ColdOptions<'_>) -> Result<R, SiError>,
 ) -> Result<(R, Option<CarriedFallback>), SiError> {
     let mut counted = CountedPes::new(pes);
-    match run(&mut counted, options) {
-        Ok(rate) => Ok((rate, None)),
-        Err(error) if options.curvature == ColdCurvature::Surface || options.certify.strict => {
-            Err(error)
+    let mut abandoned: Option<CarriedFallback> = None;
+    loop {
+        let error = match run(&mut counted, options) {
+            Ok(rate) => return Ok((rate, abandoned)),
+            Err(error) => error,
+        };
+        if options.certify.strict {
+            return Err(error);
         }
-        Err(error) => {
-            let spent = std::mem::take(&mut counted.counter);
+        if options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR {
+            options.ln_kappa_target = LN_KAPPA_CERTIFICATION_BAR;
+        } else if options.curvature != ColdCurvature::Surface {
             options.curvature = ColdCurvature::Surface;
-            let rate = run(&mut counted, options)?;
-            Ok((
-                rate,
-                Some(CarriedFallback {
-                    reason: error.to_string(),
-                    forces: spent.gradient,
-                    hvps: spent.hessian,
-                }),
-            ))
+        } else {
+            return Err(error);
         }
+        let spent = &counted.counter;
+        abandoned = Some(CarriedFallback {
+            reason: abandoned.map_or_else(|| error.to_string(), |first| first.reason),
+            forces: spent.gradient,
+            hvps: spent.hessian,
+        });
     }
 }
 
@@ -489,5 +502,72 @@ mod tests {
         });
         assert!(refused.is_err());
         assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn a_refused_loose_run_is_repeated_with_the_default_target_first() {
+        let mut well = CoupledWell::new(1.0);
+        let mut runs = Vec::new();
+        let mut options = ColdOptions {
+            ln_kappa_target: 1e-2,
+            ..on(ColdCurvature::Interpolated)
+        };
+        let (_, abandoned) = or_on_the_surface(&mut well, &mut options, |pes, options| {
+            pes.evaluate(&[0.1, 0.0], 1, 2, 1);
+            runs.push((options.curvature, options.ln_kappa_target));
+            match runs.len() {
+                3 => Ok(()),
+                n => Err(SiError::index(1, n + 1)),
+            }
+        })
+        .expect("the third run");
+        assert_eq!(
+            runs,
+            [
+                (ColdCurvature::Interpolated, 1e-2),
+                (ColdCurvature::Interpolated, 1e-4),
+                (ColdCurvature::Surface, 1e-4)
+            ]
+        );
+        let abandoned = abandoned.expect("two abandoned runs");
+        assert_eq!(abandoned.forces, 2);
+        assert!(abandoned.reason.contains("Morse index 2"));
+    }
+
+    /// Next to the crossover a loose search often ends on the saddle.
+    #[test]
+    fn a_loose_target_answers_wherever_the_default_does() {
+        let mut barrier = crate::quantum_rate::Eckart::from_opacity(3.0, 100.0).expect("barrier");
+        let masses = [barrier.mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0],
+            e_ts: barrier.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let mut repeated = 0;
+        for tenth in (900..1000).step_by(2) {
+            let beta = 1.0 / (KB_DEFAULT * 0.1 * f64::from(tenth));
+            let mut rate = |target: f64| {
+                let options = ColdOptions {
+                    ln_kappa_target: target,
+                    ..ColdOptions::default()
+                };
+                cold_ln_kappa_with_options(&mut barrier, &system, beta, options)
+            };
+            let Ok(default) = rate(1e-4) else { continue };
+            for target in [1e-3, 1e-2, 1e-1] {
+                let loose = rate(target).expect("a loose rate");
+                let miss = (loose.log_kappa - default.log_kappa).abs();
+                assert!(loose.bar <= target);
+                assert!(
+                    miss <= loose.bar + default.bar,
+                    "{tenth}: {miss:.3e} at {target}"
+                );
+                repeated += usize::from(loose.carried_fallback.is_some());
+            }
+        }
+        assert!(repeated > 0);
     }
 }

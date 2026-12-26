@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, row_is_refused, surface_takes_bend,
     RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, WorkflowCommand, WorkflowConfig,
@@ -270,10 +271,12 @@ pub(super) fn plain(row: &RateRecord) -> Option<Estimate> {
 /// Put the uniform rate and the recommendation in every row. The plain rows
 /// are finished before the first call here, so their values do not depend on
 /// it, also on a surface that learns from its calls.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn add_uniform<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
     system: &ColdSystem<'_>,
+    left: &Left,
     options: impl Fn() -> ColdOptions<'static>,
     mut orbits: Vec<Option<ColdRate>>,
     report: &mut WorkflowReport,
@@ -351,8 +354,17 @@ pub(super) fn add_uniform<P: Pes>(
             )
         } else {
             let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
+            // The errors of the products and of the saddle, together where the
+            // row has an orbit.
+            let products = row.stopping_bar.products;
             let mut rate = match &family {
-                Some(Ok(family)) => family.uniform(beta).map_err(|error| error.to_string()),
+                Some(Ok(family)) => family
+                    .uniform(beta)
+                    .and_then(|mut rate| {
+                        rate.bar.numerical += products.map_or_else(|| left.error(beta), Ok)?;
+                        Ok(rate)
+                    })
+                    .map_err(|error| error.to_string()),
                 Some(Err(reason)) => Err(reason.clone()),
                 None => Err(format!(
                     "there is no plain orbit at this temperature, and T/Tc = {:.3} is too far \
@@ -361,7 +373,7 @@ pub(super) fn add_uniform<P: Pes>(
                 )),
             };
             if has_orbit && (ratio >= CrossoverFamily::OWN_ORBIT_FROM || rate.is_err()) {
-                let products = row.stopping_bar.products.unwrap_or(0.0);
+                let products = products.unwrap_or(0.0);
                 let (alone, spent) = counted(pes, monitor, |pes| {
                     let orbit = match orbit {
                         Some(mut orbit) => {
@@ -488,7 +500,9 @@ pub(super) fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Op
         Some(reason) => format!("was refused: {reason}"),
         None if wanted => "needs the plain orbit, which was refused".to_string(),
         None if surface_takes_bend(&config.pes) => {
-            "is not computed (bend_integral = true gives it)".to_string()
+            "is not computed (bend_integral = true gives it for a free nonlinear molecule whose \
+             straight orbit has a threefold axis)"
+                .to_string()
         }
         None => "is not available on this surface".to_string(),
     };
@@ -649,7 +663,10 @@ mod tests {
         let warning = |settings: &str, row: &RateRecord| soft_mode_warning(&config(settings), row);
         for off in ["bend_integral = false", "route = \"uniform\""] {
             let text = warning(off, &with(None, None)).expect("off");
-            assert!(text.contains("bend_integral = true gives it"), "{text}");
+            assert!(
+                text.contains("bend_integral = true gives it for a free nonlinear molecule"),
+                "{text}"
+            );
         }
         let refused = with(Some(BendSummary::refused("no path".to_string())), None);
         let text = warning("", &refused).expect("refused");

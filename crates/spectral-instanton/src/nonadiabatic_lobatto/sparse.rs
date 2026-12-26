@@ -21,6 +21,7 @@ use super::mesh::{
 use super::newton::{
     find_stationary_path, ActionGradient, DiscreteAction, StationaryPath, LARGEST_TOLERANCE,
 };
+use super::path_hessian::PathHessian;
 use super::path_curvature::{sample_path_curvature, Curvature, PanelLength};
 use super::start::{search_split, SplitSearch};
 use super::{
@@ -220,7 +221,7 @@ impl<R: Pes, P: Pes> DiscreteAction for ModelAction<'_, '_, R, P> {
         self.action.gradient(z, samples)
     }
 
-    fn hessian(&mut self, z: &[f64], samples: &OrbitSamples) -> Result<Array2<f64>, SiError> {
+    fn hessian(&mut self, z: &[f64], samples: &OrbitSamples) -> Result<PathHessian, SiError> {
         let d = self.action.mesh.layout.dim;
         let nodes = match self.nodes.take() {
             Some(mut nodes) => {
@@ -253,6 +254,7 @@ impl<R: Pes, P: Pes> DiscreteAction for ModelAction<'_, '_, R, P> {
             z,
             samples,
             &curvatures,
+            self.action.free_cartesian,
         ))
     }
 

@@ -51,6 +51,7 @@ mod newton;
 mod noise;
 mod partition;
 mod path_curvature;
+mod path_hessian;
 mod refine;
 mod ring;
 mod sparse;
@@ -1021,7 +1022,7 @@ impl PathFactor {
         // Without a held hop an unstable fluctuation is the first thing to be refused.
         let held = held.then(curvature_by_time).transpose()?;
         let time = held.clone().unwrap_or_else(|| 0.0.into());
-        let (dtn, swept) = two_panel_determinant(
+        let (dtn, swept, swept_nodes) = two_panel_determinant(
             pair, mesh, z, samples, &sweep, free, &time, curvature, &hessians, calls,
         )?;
         let time = match held {
@@ -1035,6 +1036,7 @@ impl PathFactor {
             hessians: TakenHessians {
                 path: hessians,
                 swept,
+                swept_nodes,
                 sweep,
                 free,
                 hop_held: options.hop_held,

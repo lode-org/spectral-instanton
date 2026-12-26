@@ -29,7 +29,8 @@
 
 use std::f64::consts::PI;
 
-use super::dtn::{path_fluctuations, DtnTwoPanelResult, Fluctuations, SweepMesh};
+use super::dtn::{path_fluctuations, DtnTwoPanelResult, Fluctuations, SurfacePart, SweepMesh};
+use super::path_hessian::only_diagonal;
 use super::noise::TakenHessians;
 use super::mesh::{LobattoAction, PanelMesh, SurfaceCalls};
 use super::newton::{find_stationary_path, DiscreteAction, NewtonOptions};
@@ -282,6 +283,7 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
             options,
         )?;
         let mut swept = [Vec::new(), Vec::new()];
+        let mut swept_nodes: [Vec<(usize, f64)>; 2] = [Vec::new(), Vec::new()];
         let Fluctuations {
             determinant,
             even,
@@ -293,15 +295,28 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
             &masses,
             free,
             &0.0.into(),
-            &mut |alpha, nodes| {
-                swept[alpha] = if nodes == mesh.nodes(alpha) {
-                    hessians[alpha].clone()
-                } else {
-                    nodal_hessians(
+            &mut |alpha, nodes, part| {
+                let own = mesh.nodes(alpha);
+                let known = own.windows(nodes.len()).position(|own| own == nodes);
+                let found = match known {
+                    Some(first) => hessians[alpha][first..first + nodes.len()].to_vec(),
+                    None => nodal_hessians(
                         &mut *pair, mesh, &z, &samples, alpha, nodes, surfaces, free, calls,
-                    )?
+                    )?,
                 };
-                Ok(swept[alpha].clone())
+                for (&node, hessian) in nodes.iter().zip(&found) {
+                    if !swept_nodes[alpha].contains(&node) {
+                        swept_nodes[alpha].push(node);
+                        swept[alpha].push(hessian.clone());
+                    }
+                }
+                match part {
+                    SurfacePart::Whole => Ok(found),
+                    SurfacePart::Diagonal => found
+                        .iter()
+                        .map(|hessian| only_diagonal(hessian, masses.len()))
+                        .collect(),
+                }
             },
         )?;
         Ok(HeldPath {
@@ -318,6 +333,7 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
             hessians: TakenHessians {
                 path: hessians,
                 swept,
+                swept_nodes,
                 sweep,
                 free,
                 hop_held: options.hop_held,

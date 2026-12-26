@@ -294,9 +294,9 @@ impl DiscreteAction for Broken {
         }
     }
 
-    fn hessian(&mut self, z: &[f64], (): &()) -> Result<Array2<f64>, SiError> {
+    fn hessian(&mut self, z: &[f64], (): &()) -> Result<PathHessian, SiError> {
         let stiffness = if (self.fails)(z[1]) { 0.0 } else { 1.0 };
-        Ok(Array2::from_diag(&arr1(&[stiffness, -1.0])))
+        Ok(Array2::from_diag(&arr1(&[stiffness, -1.0])).into())
     }
 
     fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {

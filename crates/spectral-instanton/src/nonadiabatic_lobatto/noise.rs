@@ -6,7 +6,8 @@
 //! drawn noise on each Hessian. The position of the path has no part in this: it comes from
 //! the forces alone, and `S` does not change with it in first order.
 
-use super::dtn::{sweep_path, SweepMesh};
+use super::dtn::{sweep_path, SurfacePart, SweepMesh};
+use super::path_hessian::only_diagonal;
 use super::mesh::path_time_curvature;
 use super::path_curvature::path_points;
 use super::LobattoGoldenRate;
@@ -20,6 +21,8 @@ pub(super) struct TakenHessians {
     pub path: [Vec<Vec<f64>>; 2],
     /// At those of the elements of the determinant.
     pub swept: [Vec<Vec<f64>>; 2],
+    /// The nodes of `swept`, in the same order.
+    pub swept_nodes: [Vec<(usize, f64)>; 2],
     pub sweep: SweepMesh,
     pub free: bool,
     pub hop_held: bool,
@@ -75,15 +78,30 @@ impl LobattoGoldenRate {
             masses,
             taken.free,
             &time,
-            &mut |alpha, nodes| {
-                if nodes == mesh.nodes(alpha) {
-                    return Ok(along[alpha].clone());
+            &mut |alpha, nodes, part| {
+                let own = mesh.nodes(alpha);
+                let hessians = if let Some(first) =
+                    own.windows(nodes.len()).position(|own| own == nodes)
+                {
+                    along[alpha][first..first + nodes.len()].to_vec()
+                } else {
+                    let mut known = Vec::with_capacity(nodes.len());
+                    for node in nodes {
+                        let at = taken.swept_nodes[alpha]
+                            .iter()
+                            .position(|kept| kept == node)
+                            .ok_or_else(|| SiError::value("a swept node has no stored Hessian"))?;
+                        known.push(taken.swept[alpha][at].clone());
+                    }
+                    noisy(alpha, &path_points(mesh, z, alpha, nodes)?, &known)?
+                };
+                match part {
+                    SurfacePart::Whole => Ok(hessians),
+                    SurfacePart::Diagonal => hessians
+                        .iter()
+                        .map(|hessian| only_diagonal(hessian, d))
+                        .collect(),
                 }
-                noisy(
-                    alpha,
-                    &path_points(mesh, z, alpha, nodes)?,
-                    &taken.swept[alpha],
-                )
             },
         )?;
         Ok(swept.log_prefactor_ratio

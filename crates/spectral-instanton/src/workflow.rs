@@ -2768,6 +2768,7 @@ pub(crate) fn refusal_kind(error: &SiError) -> &'static str {
         }
         SiError::Coarse(_) | SiError::CosineLimit { .. } => "insufficient-resolution",
         SiError::RouteUnavailable { .. } => "route-unavailable",
+        SiError::Memory { .. } => "insufficient-memory",
         _ => "numerical-refusal",
     }
 }

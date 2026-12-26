@@ -16,6 +16,7 @@ mod crossing_point;
 mod diabatic;
 mod fixed_energy;
 mod hop_time;
+mod input_range;
 mod molecule;
 
 use std::fs;
@@ -427,13 +428,7 @@ impl ModelConfig {
                 (Model::CrossedLines(Lines { lines, attempt }), coupling_cm1)
             }
         };
-        let coupling = coupling_cm1 * INVERSE_CM;
-        if !coupling.is_finite() || coupling == 0.0 {
-            return Err(SiError::value(
-                "model.coupling_cm1 has to be finite and not zero",
-            ));
-        }
-        Ok((model, coupling))
+        Ok((model, coupling_cm1 * INVERSE_CM))
     }
 }
 
@@ -456,6 +451,7 @@ impl GoldenConfig {
             )));
         }
         config.scales()?;
+        input_range::require(&config)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
             // The files are read once, for the report.
@@ -866,7 +862,9 @@ fn energy_rows(
 
 pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     let scales = config.scales()?;
+    input_range::require(config)?;
     let (model, coupling) = config.model.build()?;
+    input_range::require_warm(config.temperatures.as_deref().unwrap_or_default(), &model)?;
     let at_energies = scales
         .energies
         .map(|energies| energy_rows(&model, config.at_energies(energies), coupling))

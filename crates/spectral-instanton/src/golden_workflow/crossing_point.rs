@@ -399,6 +399,12 @@ impl StatisticalCrossing {
         self.reactant.omega.len()
     }
 
+    /// The vibrations of the reactant and of the crossing point as wavenumbers.
+    pub fn wavenumbers(&self) -> Vec<f64> {
+        let both = self.reactant.omega.iter().chain(&self.crossing.omega);
+        both.map(|w| w / INVERSE_CM).collect()
+    }
+
     pub fn has_rotation(&self) -> bool {
         self.reactant.rotor.is_some()
     }

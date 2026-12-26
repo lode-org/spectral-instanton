@@ -38,6 +38,8 @@ const MAX_HALVINGS: usize = 8;
 /// Periods of the slowest mode over which [`SpinBoson::correlation_return`] looks for the
 /// correlation function. A bath of two or three modes comes back to its start within them.
 const PERIODS: usize = 12;
+/// Largest number of panels in half a period of the slowest mode.
+const MOST_PANELS: f64 = 1e6;
 /// Sum over the modes above which the modulus of the integrand counts as zero.
 const DECAYED_EXPONENT: f64 = 40.0;
 /// [`SpinBoson::correlation_return`] of a bath without a rate. The time integral grows by
@@ -553,9 +555,14 @@ impl SpinBoson {
         let correlation = self.correlation(beta, self.stationary_time(beta)?);
         let rule = gauss_legendre_rule(PANEL_NODES)?;
         let half = PI / self.slowest();
-        let panels = (0.5 * half * correlation.curvature().sqrt())
-            .ceil()
-            .max(1.0) as usize;
+        let panels = (0.5 * half * correlation.curvature().sqrt()).ceil();
+        if panels.is_nan() || panels > MOST_PANELS {
+            return Err(SiError::value(format!(
+                "the slowest mode of the bath is too slow: the correlation function decays about {panels:.1e} \
+                 times faster than half a period of this mode, and at most {MOST_PANELS:.0e} is accepted"
+            )));
+        }
+        let panels = panels.max(1.0) as usize;
         let weights: Vec<f64> = (0..=2 * PERIODS)
             .map(|part| correlation.weight(&rule, part as f64 * half, half, panels))
             .collect();
@@ -785,5 +792,15 @@ mod tests {
         assert!(SpinBoson::debye(0, 40.0, 0.5, 10.0).is_err());
         assert!(SpinBoson::debye(12, -40.0, 0.5, 10.0).is_err());
         assert!(SpinBoson::debye(12, 40.0, f64::NAN, 10.0).is_err());
+    }
+
+    #[test]
+    fn a_bath_that_is_too_slow_for_its_time_integral_is_an_error() {
+        for (energy, cutoff, driving_force) in [(1.0, 1e-9, 0.0), (1.0, 1.0, 1e300)] {
+            let model = SpinBoson::debye(12, energy, cutoff, driving_force).unwrap();
+            let error = model.correlation_return(1.0).unwrap_err().to_string();
+            assert!(error.contains("too slow"), "{error}");
+            assert!(model.exact_rate(1.0, 0.3).is_err());
+        }
     }
 }

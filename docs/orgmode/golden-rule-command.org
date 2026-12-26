@@ -49,7 +49,7 @@ With =cutoff_cm1= the bath has the Debye spectral density
 \[
 J(\omega) = \frac{\lambda}{2} \frac{\omega \omega_c}{\omega^2 + \omega_c^2}
 \]
-with the modes $\omega_j = \omega_c \tan\frac{(j - 1/2) \pi}{2 f}$, $j = 1, \dots, f$. Each carries the same share of $\lambda$. The number of modes changes the result: with 12, 24 and 48 modes the exact ratio of the example is 36.63, 36.98 and 37.07.
+with the modes $\omega_j = \omega_c \tan\frac{(j - 1/2) \pi}{2 f}$, $j = 1, \dots, f$. Each carries the same share of $\lambda$. The number of modes changes the result: with 12, 24 and 48 modes the exact ratio of the example is 36.63, 36.98 and 37.07. The memory of a path grows with the square of the number of modes, or of the coordinates of a molecule, and it is larger at a low temperature or energy, up to the largest mesh. The example needs 41 MB at 300 K. With 50 modes it needs 0.5 GB there and 1.7 GB at 50 K, and with 100 modes 1.7 GB at 300 K and more than 6 GB at an energy of 0.01 kcal/mol.
 
 With =oscillator_cm1= and =friction_cm1= it has that of a damped oscillator that is coupled to the electron,
 \[
@@ -511,7 +511,7 @@ With =kind = "quadratic"= a state is its energy, gradient and Hessian at the cro
 
 The Hessian needs both triangles. A file with zeros in place of one of them is refused, and so is a Hessian that differs from its transpose by more than 5 % of its largest entry. Below that the mean of the two is used.
 
-The optional key =crossing_height_kcal_mol= replaces the energies: it is the height of the crossing point above the minimum, for example from a better method. The surfaces are quadratic in the mass-weighted coordinates without the rigid motions at the crossing point. The path has to stay where this holds.
+The optional key =crossing_height_kcal_mol= replaces the energies: it is the height of the crossing point above the minimum, for example from a better method. It has to be above 0, and the command refuses files whose crossing point is not above the minimum. The surfaces are quadratic in the mass-weighted coordinates without the rigid motions at the crossing point. The path has to stay where this holds.
 
 The search for a path starts from the path in closed form, which two quadratic surfaces have for given times. A surface may curve down at the crossing point, as a product does that falls apart. The path can then spend less than half a period of that motion on it, and more of the time goes to the other surface. A search on surfaces from rgpot starts from a free fall, because such a surface mostly flattens soon after the crossing point.
 
@@ -550,6 +550,7 @@ A molecule is no bath, and its instanton can have an error that the bath command
 | The correlation function comes back.         | 0.05              | =correlation_return= of the quadratic surfaces. The bath has no rate from 0.9 on. In a real molecule the anharmonic vibrations and the turning can prevent the return. |
 | The integral over the time differs.          | a factor of 1.2   | The integral over the first decay, divided by the instanton of the same surfaces. It is the error of the instanton there, and it is large for low barriers and at low temperature. In a row at a fixed energy it is =time_integral_factor=. |
 | A singularity separates the path.            |                   | The correlation function is not positive at the time of the path, so the path does not belong to the integral and =correlation_return= is null. This happens when the product is not bound. |
+| A net force or a net torque.                 | 1 % of the largest component of the gradients | A gradient at the minimum or at the crossing point moves or turns the whole molecule, which a free molecule does not do. The rate leaves this part out. When the rest of the gradient is wrong too, for example in a file with another orientation or from an engine with a field, so is the rate. |
 | The rate is not checked.                     |                   | The quadratic surfaces have no path at this temperature, so there is nothing to compare, and =correlation_return= is null. This happens with engines when a surface curves down at the crossing point. |
 | The integral is not known in full.           |                   | The vibrations have too wide a span, or the integral has no value above zero. =correlation_return= is null or the factor is missing. |
 | An image of the crossing point is close.     | 0.1 to 0.2 bohr   | A rearrangement moves an atom of the crossing point by this distance. The image counts as the same crossing. If it is another one, the rate is up to twice as large. |

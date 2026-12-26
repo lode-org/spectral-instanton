@@ -27,9 +27,9 @@ use crate::golden::DiabaticPair;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::{
     height_of_minimum, lobatto_golden_rule_rate, log_rigid_factor, mass_weighted, minimum_offset,
-    na_tst_and_wc_rate, per_root_mass, reactant_partition, row_major, CrossingPoint,
-    LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate, ReactantCheck,
-    ReactantWell, RigidSplit,
+    largest_component, na_tst_and_wc_rate, per_root_mass, reactant_partition, rigid_part,
+    row_major, CrossingPoint, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
+    NaTstWcRate, ReactantCheck, ReactantWell, RigidSplit, RIGID_FORCE,
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
@@ -757,9 +757,15 @@ impl Molecule {
                     )));
                 }
                 minimum.energy_hartree -= depth;
+                let in_files = (reactant.energy_hartree - minimum.energy_hartree) / KCAL_MOL;
                 if let Some(height) = crossing_height_kcal_mol {
                     let energy = minimum.energy_hartree + height * KCAL_MOL;
                     (reactant.energy_hartree, product.energy_hartree) = (energy, energy);
+                } else if in_files <= 0.0 {
+                    return Err(SiError::value(format!(
+                        "the crossing point is {in_files:.2} kcal/mol above the minimum of the \
+                         reactant in the files of the surfaces, and it has to be above it"
+                    )));
                 }
                 Self::new(
                     masses_amu,
@@ -1205,6 +1211,7 @@ impl Molecule {
                     .to_string(),
             );
         }
+        warnings.extend(self.rigid_warning());
         if checks().any(|check| check.quadratic.is_none()) {
             warnings.push(
                 "the rate is not checked against the integral over the time, because the harmonic \
@@ -1241,6 +1248,38 @@ impl Molecule {
             }
         }
         joined(warnings)
+    }
+
+    /// The rate takes the rigid motions out of the gradients. Without a word a net force would
+    /// then hide that the gradients are wrong or those of a molecule that something holds.
+    fn rigid_warning(&self) -> Option<String> {
+        let states = [&self.reactant, &self.crossed[0], &self.crossed[1]];
+        let largest = largest_component(states.map(|state| &state.gradient[..]));
+        let minimum = "the reactant at its minimum";
+        let mut points = vec![(minimum, &self.minimum, &self.reactant, &self.masses_amu)];
+        let names = [
+            "the reactant at the crossing point",
+            "the product at the crossing point",
+        ];
+        // The rigid motions depend on the masses, and an isotope has its own at each crossing.
+        for kind in &self.kinds {
+            for (what, state) in names.into_iter().zip(&self.crossed) {
+                points.push((what, &self.crossing, state, &kind.masses));
+            }
+        }
+        let parts = points.into_iter().filter_map(|(what, x, state, masses)| {
+            let part = rigid_part(x, &state.gradient, &coordinate_masses(masses)).ok()?;
+            Some((part, what, net_pull(x, &state.gradient, masses)))
+        });
+        let (part, what, [force, torque]) = parts.max_by(|a, b| a.0.total_cmp(&b.0))?;
+        if part <= RIGID_FORCE * largest {
+            return None;
+        }
+        Some(format!(
+            "the gradient of {what} has a net force of {force:.1e} hartree/bohr and a net torque of \
+             {torque:.1e} hartree, and a free molecule has none: the rate leaves them out, and it is \
+             wrong if the rest of the gradient is"
+        ))
     }
 
     /// `log_rate` is the logarithm of the rate for one crossing point.
@@ -1330,6 +1369,27 @@ struct QuadraticPath {
     start: Option<Start>,
     /// `None` where no search found a path.
     leading: Option<Leading>,
+}
+
+/// Sizes of the net force and of the net torque around the centre of mass.
+fn net_pull(x: &[f64], gradient: &[f64], masses_amu: &[f64]) -> [f64; 2] {
+    let total = exact_sum_f64(masses_amu);
+    let along = |values: &[f64], axis: usize| -> Vec<f64> {
+        values.iter().skip(axis).step_by(3).copied().collect()
+    };
+    let arms = [0, 1, 2].map(|axis| {
+        let places = along(x, axis);
+        let centre = exact_dot_f64(&places, masses_amu) / total;
+        places
+            .iter()
+            .map(|place| place - centre)
+            .collect::<Vec<_>>()
+    });
+    let pulls = [0, 1, 2].map(|axis| along(gradient, axis));
+    let force = [0, 1, 2].map(|axis| exact_sum_f64(&pulls[axis]));
+    let torque = [(1, 2), (2, 0), (0, 1)]
+        .map(|(a, b)| exact_dot_f64(&arms[a], &pulls[b]) - exact_dot_f64(&arms[b], &pulls[a]));
+    [blue_norm2(&force), blue_norm2(&torque)]
 }
 
 /// Options of a path on quadratic surfaces.

@@ -34,7 +34,9 @@ use crate::pbc::{displacement, prepare_cell};
 use crate::pes::Phase;
 use crate::pes::{Pes, PesDeriv};
 use crate::spectral::{fluctuation_samples, log_two_sinh};
-use rgsafemath_core::{cbrt_certified, sincos_certified, sinhcosh_certified};
+use rgsafemath_core::cbrt_certified;
+#[cfg(any(test, feature = "gpridge"))]
+use rgsafemath_core::{sincos_certified, sinhcosh_certified};
 
 pub const BOHR_PER_ANGSTROM: f64 = crate::units::ANGSTROM_TO_BOHR;
 pub const HARTREE_PER_EV: f64 = crate::units::EV_TO_HARTREE;

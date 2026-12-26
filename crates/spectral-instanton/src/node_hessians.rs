@@ -19,6 +19,8 @@
 //! answers from the same Hessians with other noise of that size, and the
 //! determinant prices what this changes.
 
+use std::collections::BTreeSet;
+
 use rgsafemath_core::dot2;
 
 use crate::carried::{invariant_hessian, rigid_basis, rigid_columns, NodalCurvature};
@@ -118,43 +120,90 @@ impl Known {
 /// is their rounding.
 const EXACT: f64 = 64.0 * f64::EPSILON;
 
-/// Highest order of the differences in [`noise_along`].
+/// Highest order of the divided differences in [`noise_along`].
 const DIFFERENCES: usize = 16;
 
-/// Size `σ` of the noise in `course`, Hessians in `d` coordinates at equal steps
-/// of time from a turning point of the orbit. `None` where they are exact.
+/// How much larger [`noise_along`] may be on every second point and still be
+/// noise. Without noise it is the course of the Hessians, which half of the
+/// points resolve much worse.
+const HALF_COURSE: f64 = 3.0;
+
+/// Noise in the products behind stored Hessians.
+#[derive(Clone, Copy, Debug)]
+struct Noise {
+    size: f64,
+    /// Whether the course of the Hessians may be all there is.
+    open: bool,
+}
+
+/// Size `σ` of the noise in `course`, Hessians in `d` coordinates by their time
+/// on the orbit.
 ///
-/// The orbit runs back as it came, so the course goes on to the other side of
-/// the turning point as its mirror image. The differences of order `k` of a
-/// smooth course fall with `k`. Those of independent noise have `C(2k, k)` times
-/// its variance, so every order gives an estimate and the smallest one has the
-/// least of the smooth course in it (Moré and Wild, SIAM J. Sci. Comput. 33,
-/// 1292 (2011)). Symmetric noise shows here too, and an engine may have made its
-/// Hessians symmetric.
+/// The orbit turns at `0` and at `half` and runs back as it came, so the course
+/// goes on beyond both as its mirror image. Divided differences of order `k`
+/// with weights of length one fall with `k` for a smooth course. Those of
+/// independent noise keep its variance, so every order gives an estimate and the
+/// smallest one has the least of the smooth course in it (Moré and Wild, SIAM J.
+/// Sci. Comput. 33, 1292 (2011), for equal steps). Symmetric noise shows here
+/// too, and an engine may have made its Hessians symmetric.
 ///
 /// `σ` is the noise of one component of a product along a unit vector. The
 /// Hessian is the symmetric part of `products` of them along orthonormal
 /// directions, and the sum of its squares then has `σ² products (d + 1)/2`.
-fn noise_along(course: &[&[f64]], d: usize, products: usize) -> Option<f64> {
-    let largest = (course.iter().copied().flatten()).fold(0.0_f64, |most, h| most.max(h.abs()));
-    let mirrored = course.iter().skip(1).rev().chain(course);
-    let mut rows: Vec<Vec<f64>> = mirrored.map(|h| h.to_vec()).collect();
+fn noise_along(course: &[(f64, &[f64])], half: f64, d: usize, products: usize) -> f64 {
+    let highest = DIFFERENCES.min(course.len().saturating_sub(1));
+    let mut points = course.to_vec();
+    if course.first().is_some_and(|(time, _)| *time == 0.0) {
+        points.extend(course[1..=highest].iter().map(|(time, h)| (-time, *h)));
+    }
+    if course.last().is_some_and(|(time, _)| *time == half) {
+        let before = &course[course.len() - 1 - highest..course.len() - 1];
+        points.extend(before.iter().map(|(time, h)| (2.0 * half - time, *h)));
+    }
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut least = f64::INFINITY;
-    let mut binomial = 1.0;
-    for order in 1..=DIFFERENCES.min(course.len().saturating_sub(1)) {
-        for at in 1..rows.len() {
-            let (before, after) = rows.split_at_mut(at);
-            for (low, high) in before[at - 1].iter_mut().zip(&after[0]) {
-                *low = high - *low;
+    let mut weights = Vec::with_capacity(highest + 1);
+    for order in 1..=highest {
+        let mut squares = 0.0;
+        for window in points.windows(order + 1) {
+            let length = window[order].0 - window[0].0;
+            weights.clear();
+            weights.extend(window.iter().enumerate().map(|(i, (time, _))| {
+                let others = window.iter().enumerate().filter(|(j, _)| *j != i);
+                let apart = others.map(|(_, (other, _))| 4.0 * (time - other) / length);
+                1.0 / apart.product::<f64>()
+            }));
+            let norm = weights.iter().map(|w| w * w).sum::<f64>().sqrt();
+            for ab in 0..d * d {
+                let difference: f64 = window
+                    .iter()
+                    .zip(&weights)
+                    .map(|((_, h), w)| h[ab] * w)
+                    .sum();
+                squares += (difference / norm).powi(2);
             }
         }
-        rows.pop();
-        binomial *= (4 * order - 2) as f64 / order as f64;
-        let squares: f64 = rows.iter().flatten().map(|value| value * value).sum();
-        least = least.min(squares / (rows.len() as f64 * binomial));
+        least = least.min(squares / (points.len() - order) as f64);
     }
-    let size = (least / (0.5 * (products * (d + 1)) as f64)).sqrt();
-    (size.is_finite() && size > EXACT * largest).then_some(size)
+    (least / (0.5 * (products * (d + 1)) as f64)).sqrt()
+}
+
+/// The noise in `course` as in [`noise_along`]. `None` where the Hessians are
+/// exact.
+fn noise_in(course: &[(f64, &[f64])], half: f64, d: usize, products: usize) -> Option<Noise> {
+    let entries = course.iter().flat_map(|(_, h)| h.iter());
+    let largest = entries.fold(0.0_f64, |most, h| most.max(h.abs()));
+    let size = noise_along(course, half, d, products);
+    if !size.is_finite() || size <= EXACT * largest {
+        return None;
+    }
+    let mut every_second: Vec<(f64, &[f64])> = course.iter().copied().step_by(2).collect();
+    if course.len() % 2 == 0 {
+        every_second.extend(course.last());
+    }
+    let of_half = noise_along(&every_second, half, d, products);
+    let open = !(of_half <= HALF_COURSE * size);
+    Some(Noise { size, open })
 }
 
 /// The known Hessians with other noise, as far as they were asked for.
@@ -209,12 +258,12 @@ pub(crate) struct NodeHessians<'p, P> {
     active: bool,
     generation: u64,
     known: Known,
-    /// Indices of the Hessians along the longest leg of a grid.
-    course: Vec<usize>,
+    /// Times of all grids so far, each with the index of its Hessian.
+    course: Vec<(f64, usize)>,
     /// Whether the surface makes whole Hessians.
     whole: bool,
     /// Noise of the products along `course`.
-    noise: Option<f64>,
+    noise: Option<Noise>,
     redrawn: Redrawn,
     /// Gradients that the measurements took.
     pub(crate) gradients: u64,
@@ -328,11 +377,15 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
         self.molecule && !self.whole
     }
 
-    fn measure_noise(&mut self) -> Result<(), SiError> {
-        let hessians: Vec<&[f64]> = (self.course.iter())
-            .map(|index| self.known.hessians[*index].as_slice())
+    fn measure_noise(&mut self, half: f64) -> Result<(), SiError> {
+        let hessians: Vec<(f64, &[f64])> = (self.course.iter())
+            .map(|(time, index)| (*time, self.known.hessians[*index].as_slice()))
             .collect();
-        let Some(place) = self.course.first().map(|index| &self.known.places[*index]) else {
+        let Some(place) = self
+            .course
+            .first()
+            .map(|(_, index)| &self.known.places[*index])
+        else {
             return Ok(());
         };
         let d = place.len();
@@ -341,7 +394,7 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
         } else {
             0
         };
-        self.noise = noise_along(&hessians, d, d - known);
+        self.noise = noise_in(&hessians, half, d, d - known);
         Ok(())
     }
 
@@ -389,7 +442,7 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
             return self.surface.independent_product(x, v);
         }
         let index = self.index_of(x, v)?;
-        let Some(size) = self.noise else {
+        let Some(Noise { size, .. }) = self.noise else {
             return Ok(None);
         };
         self.known.last = index;
@@ -423,16 +476,18 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
 
     fn expect_hessians(
         &mut self,
-        points: &mut dyn Iterator<Item = Result<Vec<f64>, SiError>>,
-        leg: usize,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
     ) -> Result<(), SiError> {
         if !self.active {
             return Ok(());
         }
         self.forget_an_older_surface();
-        let points: Vec<Vec<f64>> = points.collect::<Result<_, _>>()?;
+        let points: Vec<(f64, Vec<f64>)> = points
+            .map(|(time, point)| Ok((time, point?)))
+            .collect::<Result<_, SiError>>()?;
         let mut unknown: Vec<Vec<f64>> = Vec::new();
-        for x in &points {
+        for (_, x) in &points {
             let apart = rounding_of(x);
             let met = unknown.iter().any(|y| same_place(y, x, apart));
             if !met && self.known.find(x).is_none() {
@@ -440,13 +495,19 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
             }
         }
         self.measure(unknown)?;
-        if leg > self.course.len() {
-            self.course = (points.iter().take(leg))
-                .filter_map(|x| self.known.find(x))
-                .collect();
-            self.measure_noise()?;
+        // One Hessian at two times would pass for one without noise.
+        let mut met: BTreeSet<usize> = self.course.iter().map(|(_, index)| *index).collect();
+        for (time, x) in &points {
+            if let Some(index) = self.known.find(x).filter(|index| met.insert(*index)) {
+                self.course.push((*time, index));
+            }
         }
-        Ok(())
+        self.course.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.measure_noise(half)
+    }
+
+    fn noise_is_open(&self) -> bool {
+        self.active && self.noise.is_some_and(|noise| noise.open)
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -536,6 +597,8 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
+
     use crate::pes::CallTally;
     use crate::{coupled_masses, CoupledWell};
 
@@ -655,13 +718,13 @@ mod tests {
 
     /// Places at equal times from the turning point of an oscillation.
     fn swing(i: usize) -> [f64; 2] {
-        let phase = 0.05 * i as f64;
+        let phase = PI * i as f64 / 59.0;
         [phase.cos(), 0.2 * (2.0 * phase).cos()]
     }
 
     fn expect_swing<P: Pes>(nodes: &mut NodeHessians<'_, P>) {
-        let mut points = (0..60).map(|i| Ok(swing(i).to_vec()));
-        nodes.expect_hessians(&mut points, 60).expect("Hessians");
+        let mut points = (0..60).map(|i| (i as f64, Ok(swing(i).to_vec())));
+        nodes.expect_hessians(&mut points, 59.0).expect("Hessians");
     }
 
     #[test]
@@ -672,7 +735,8 @@ mod tests {
             let mut well = Rough(CoupledWell::new(1.0), 1e-6, symmetric);
             let mut nodes = NodeHessians::new(&mut well, false, true);
             expect_swing(&mut nodes);
-            let size = nodes.noise.expect("noise");
+            let Noise { size, open } = nodes.noise.expect("noise");
+            assert!(!open);
             assert!((size / 1e-6 - 1.0).abs() < 0.3, "{symmetric}: {size:.3e}");
             let asked = nodes.products;
             let measured: Vec<Vec<f64>> = (0..60)
@@ -717,6 +781,114 @@ mod tests {
         }
         assert!(!nodes.redraw_noise(1));
         assert_eq!(nodes.products, 120);
+    }
+
+    /// One oscillation of a sharp jump, once with points that resolve it and
+    /// once with too few of them.
+    #[test]
+    fn a_coarse_course_is_not_called_noise() {
+        let mut state = 5;
+        let mut noise = |steps: &[u32], size: f64| {
+            let mut times: Vec<f64> = (steps.iter())
+                .flat_map(|n| (0..=*n).map(move |i| f64::from(i) / f64::from(*n)))
+                .collect();
+            times.sort_by(f64::total_cmp);
+            times.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+            let hessians: Vec<[f64; 1]> = (times.iter())
+                .map(|time| {
+                    let sech = 1.0 / (1.0 + 63.0 * (PI * time).cos().powi(2));
+                    [sech * (2.0 - 3.0 * sech) + random_sign(&mut state, size)]
+                })
+                .collect();
+            let course: Vec<(f64, &[f64])> = times
+                .iter()
+                .copied()
+                .zip(hessians.iter().map(|h| &h[..]))
+                .collect();
+            noise_in(&course, 1.0, 1, 1)
+        };
+        let coarse = [20, 30, 40, 50];
+        assert!(noise(&coarse, 0.0).is_some_and(|noise| noise.open));
+        assert!(noise(&coarse, 1e-7).is_some_and(|noise| noise.open));
+        let seen = noise(&coarse, 1e-2).expect("noise");
+        assert!(
+            !seen.open && (seen.size / 1e-2 - 1.0).abs() < 0.4,
+            "{seen:?}"
+        );
+        let fine = coarse.map(|n| 6 * n);
+        assert!(noise(&fine, 0.0).is_none_or(|noise| noise.size < 1e-12));
+        let seen = noise(&fine, 1e-7).expect("noise");
+        assert!(
+            !seen.open && (seen.size / 1e-7 - 1.0).abs() < 0.3,
+            "{seen:?}"
+        );
+    }
+
+    /// The Hessian from bent to straight, across the length at which the third
+    /// rotation is asked of the surface. Its image from the gradient would leave
+    /// 1e-16 divided by the distance from the line.
+    #[test]
+    fn a_molecule_next_to_a_line_keeps_the_digits_of_its_hessian() {
+        let springs = Springs {
+            generation: 0,
+            stiffness: 0.3,
+        };
+        let turned = |side: f64| -> Vec<f64> {
+            let (along, across) = ([0.36, -0.48, 0.8], [0.8, 0.6, 0.0]);
+            [(0.0, 0.0), (1.05, side), (2.2, 0.0)]
+                .iter()
+                .flat_map(|(a, b)| (0..3).map(move |c| 0.3 + a * along[c] + b * across[c]))
+                .collect()
+        };
+        let exact = |x: &[f64]| -> Vec<f64> {
+            let mut hessian = vec![0.0; 81];
+            for (a, b, rest) in [(0, 1, 1.0), (1, 2, 1.2), (0, 2, 1.7)] {
+                let apart: Vec<f64> = (0..3).map(|c| x[3 * a + c] - x[3 * b + c]).collect();
+                let r = apart.iter().map(|c| c * c).sum::<f64>().sqrt();
+                for (i, j) in (0..9).map(|ij| (ij / 3, ij % 3)) {
+                    let across = f64::from(u8::from(i == j)) * (1.0 - rest / r);
+                    let value = across + rest * apart[i] * apart[j] / r.powi(3);
+                    for (p, q, sign) in [(a, a, 1.0), (b, b, 1.0), (a, b, -1.0), (b, a, -1.0)] {
+                        hessian[9 * (3 * p + i) + 3 * q + j] += sign * 0.3 * value;
+                    }
+                }
+            }
+            hessian
+        };
+        let mut asked = Vec::new();
+        for side in [
+            0.6, 0.1, 0.03, 0.02, 0.01, 6e-3, 3e-3, 1e-4, 1e-6, 1e-9, 1e-13, 0.0,
+        ] {
+            let x = turned(side);
+            let mut surface = ExactSprings(springs.gradient(&x), exact(&x));
+            let mut products = 0;
+            let gradient = springs.gradient(&x);
+            let hessian = invariant_hessian(&mut surface, &x, &gradient, &mut products);
+            let hessian = hessian.expect("Hessian");
+            let off = (hessian.iter().zip(&surface.1))
+                .fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
+            assert!(off < 1e-13, "{side:e}: {off:.1e}");
+            asked.push(products);
+        }
+        assert_eq!(asked[..4], [3; 4]);
+        assert_eq!(asked[4..], [4; 8]);
+    }
+
+    /// One geometry with its gradient and its Hessian.
+    struct ExactSprings(Vec<f64>, Vec<f64>);
+
+    impl Pes for ExactSprings {
+        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            PesDeriv {
+                energy: vec![0.0],
+                gradient: Some(self.0.clone()),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, _: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(self.1.chunks_exact(9).map(|row| dot2(row, v)).collect())
+        }
     }
 
     /// The gradient says what the Hessian does to a rigid motion, so the noise
@@ -846,7 +1018,10 @@ mod tests {
         // The third and the last one are known by then.
         let points = [moved(0.0), moved(0.1), moved(0.0), moved(0.2), moved(0.1)];
         nodes
-            .expect_hessians(&mut points.iter().cloned().map(Ok), points.len())
+            .expect_hessians(
+                &mut (0..).map(f64::from).zip(points.iter().cloned().map(Ok)),
+                4.0,
+            )
             .expect("Hessians");
         assert_eq!((nodes.products, nodes.gradients), (9, 3));
         for x in &points {

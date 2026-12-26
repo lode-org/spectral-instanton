@@ -2475,8 +2475,8 @@ where
         let times = (0..=n_star)
             .map(|n| h * n as f64)
             .chain(backward.map(|n| half + -h * n as f64));
-        let mut points = times.map(|tau| (self.problem.orbit_at)(tau));
-        self.pes.expect_hessians(&mut points, n_star + 1)
+        let mut points = times.map(|tau| (tau, (self.problem.orbit_at)(tau)));
+        self.pes.expect_hessians(&mut points, half)
     }
 
     /// Propagate `(Y, P)` from `start` over `steps` steps of signed size `h`
@@ -5765,6 +5765,10 @@ const NOISE_ROOM: f64 = 4.0;
 /// A first draw below this part of the bar needs no others.
 const NEGLIGIBLE_NOISE: f64 = 5.0e-4;
 
+/// Grids, in panels of the newest level, whose Hessians are measured as well
+/// while the noise is open ([`Pes::noise_is_open`]) and more than `tol` allows.
+const FINER_COURSE: [usize; 2] = [2, 4];
+
 /// One level of a Neville table.
 struct TableLevel {
     steps: usize,
@@ -6211,7 +6215,14 @@ where
                 let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
                 if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
                     let column_bar = prop.ln_bar;
-                    let noise = prop.shared_noise(&levels, bar)?;
+                    let mut noise = prop.shared_noise(&levels, bar)?;
+                    for finer in FINER_COURSE {
+                        if !prop.pes.noise_is_open() || bar + noise <= tol {
+                            break;
+                        }
+                        prop.expect_level(finer * n_steps, finer * star)?;
+                        noise = prop.shared_noise(&levels, bar)?;
+                    }
                     within_noise_limit(level, noise)?;
                     return Ok(SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
@@ -6256,7 +6267,15 @@ where
         // Rounding above `tol` changes with every product and would pass for
         // their noise. The expanded form of the determinant does not have it.
         let rounded = !options.fairgrieve_jepson && levels.iter().any(|level| level.roundoff > tol);
-        if !problem.precise && diagnosed && !rounded {
+        let explains = !problem.precise && diagnosed && !rounded;
+        if let Some(newest) = levels.last().filter(|_| explains) {
+            for finer in FINER_COURSE {
+                if prop.pes.noise_is_open() {
+                    prop.expect_level(finer * newest.steps, finer * newest.star)?;
+                }
+            }
+        }
+        if explains && !prop.pes.noise_is_open() {
             if let Some(noise) = prop.product_noise(&levels) {
                 let found = noisy_level(&levels, noise, tol);
                 eprintln!(

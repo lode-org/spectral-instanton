@@ -279,16 +279,23 @@ pub trait Pes {
 
     /// The geometries at which the next [`Self::product`] calls need every
     /// column of the Hessian. A store of Hessians measures them here together.
-    /// The first `leg` points are at equal steps of time from a turning point of
-    /// the orbit. The default leaves `points` unread, and the products are asked
+    /// Each point comes with its time on the orbit, which turns at `0` and at
+    /// `half`. The default leaves `points` unread, and the products are asked
     /// for either way.
     fn expect_hessians(
         &mut self,
-        points: &mut dyn Iterator<Item = Result<Vec<f64>, SiError>>,
-        leg: usize,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
     ) -> Result<(), SiError> {
-        let _ = (points, leg);
+        let _ = (points, half);
         Ok(())
+    }
+
+    /// Whether what [`Self::redraw_noise`] draws may be the course of the
+    /// Hessians along the orbit and no noise, because the points of
+    /// [`Self::expect_hessians`] are too far apart to tell.
+    fn noise_is_open(&self) -> bool {
+        false
     }
 
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.

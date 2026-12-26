@@ -482,34 +482,46 @@ The atoms and their order must be those of the surface. A model atom goes by the
 The command moves both points to the minimum and to the lowest crossing next to it. =molecule.source= in the report has where they end in bohr, the names and numbers of the states, the charge, and the coupling at both points. The coupling of the rate is the one at the hop. There are no rows for fixed energies.
 
 ** What the rate leaves out
-The instanton takes the vibrations as harmonic, the coupling at the hop only, and one path. The command looks on the surface how far this holds, and =reach= in a row has what it finds:
+The instanton takes the vibrations as harmonic, apart from [[*The bend of a linear crossing][the bend of a linear crossing]], the coupling at the hop only, and one path. The command looks on the surface how far this holds, and =reach= in a row has what it finds:
 
 | Field                   | Meaning                                                                                                      |
 |-------------------------+--------------------------------------------------------------------------------------------------------------|
 | =reactant=, =crossing=  | The least harmonic vibration at the minimum and in the crossing. =excess_over_kt= is how far the energy is above the harmonic one at the thermal width, over $k_B T$. It is null when the valley of the vibration ends before. |
 | =coupling=              | The vibration in the crossing that changes the coupling most. =ratio= is the coupling at the thermal width over the one at the crossing. |
+| =bend=                  | The integral over the softest bend of a linear crossing. =ln_factor= is its logarithm over the harmonic bend, and =ln_error= the error of the sum over its steps. Null without such a bend. |
 | =product_level_over_kt= | The lowest level of the product above the lowest one in the crossing, over $k_B T$. Null when the product has no minimum below the crossing. |
 | =not_covered=           | The reasons why the rate is approximate, in words. The last entry is there always: minima and crossings that are not in the configuration are not in the rate. |
 
 A row is =approximate= when an energy departs by more than a quarter of $k_B T$, when the square of the coupling changes by more than a quarter, or when the lowest level of the product is above the one in the crossing. These are signs and not an estimate of the error.
 
+** The bend of a linear crossing
+A linear molecule has pairs of bends. When the softest vibration in the crossing is such a pair, the rate has an integral over it in place of the harmonic bend. A harmonic bend with a low wavenumber turns the molecule further than its bonds allow, and the coupling changes on the way. In the example the wavenumber is 53 cm⁻¹. The energy stays flat up to a bend of about 70° and is then a wall, and the coupling doubles up to there.
+
+The command walks along the floor of the valley, with all stiff vibrations relaxed on the crossing, and adds up the classical weight of the bend and of the rotation of the bent molecule. The coupling, the slope between the two states and the other vibrations, with their zero-point energy, are those of each place. The walk ends where the energy is $7\,k_B T$ above the crossing and the weight has fallen as far. In the example this divides the rate by 4.5 at 300 K and by 6.5 at 2000 K. The classical rate has the same factor, so =ratio_to_classical= does not change.
+
+- The bend itself is classical and has no levels of its own. Where $k_B T$ is below its quantum the rate keeps the harmonic bend, and =crossing= has how far that holds.
+- Where nothing stops the bend or the valley ends before, the rate keeps the harmonic bend, and =not_covered= has the reason. The same holds for crossings with different isotopes in them.
+- A row without an instanton rate has no integral, and its classical rate has the harmonic bend.
+- The reactant keeps its harmonic vibrations. In the example its bend leads out of the well, so there is no integral over it, and =reactant= marks the row.
+- A crossing that is not linear, and surfaces that are not from potlibc, keep the harmonic bend.
+
 ** How far off the example is
-All rows of the example are =approximate=, and the rate is much too high. The comparison is with the golden-rule sum over the quantum states of both surfaces in all coordinates of the molecule, with the coupling at every geometry and the same harmonic partition function of the reactant. The sum comes from a calculation of this project and not from the literature. It is exact in the coordinates for a molecule that does not rotate, and approximate in how the rotation couples to the bend:
+All rows of the example are =approximate=, and the rate at low temperature is too high. The comparison is with the golden-rule sum over the quantum states of both surfaces in all coordinates of the molecule, with the coupling at every geometry and the same harmonic partition function of the reactant. The sum comes from a calculation of this project and not from the literature. It is exact in the coordinates for a molecule that does not rotate, and approximate in how the rotation couples to the bend, so it holds within a factor of about 1.5:
 
-| Temperature | Instanton, s⁻¹ | Quantum sum, s⁻¹ | Ratio |
-|-------------+----------------+------------------+-------|
-| 300 K       | $3.2 \times 10^{5}$  | $1.6 \times 10^{4}$ | 20  |
-| 500 K       | $4.5 \times 10^{7}$  | $3.1 \times 10^{6}$ | 14  |
-| 1000 K      | $1.7 \times 10^{9}$  | $2.6 \times 10^{8}$ | 6.5 |
-| 2000 K      | $1.1 \times 10^{10}$ | $2.7 \times 10^{9}$ | 4.1 |
+| Temperature | Instanton, s⁻¹ | Quantum sum, s⁻¹ | Ratio | Ratio with a harmonic bend |
+|-------------+----------------+------------------+-------+----------------------------|
+| 300 K       | $7.1 \times 10^{4}$ | $1.6 \times 10^{4}$ | 4.5 | 20  |
+| 500 K       | $9.3 \times 10^{6}$ | $3.1 \times 10^{6}$ | 3.0 | 14  |
+| 1000 K      | $3.1 \times 10^{8}$ | $2.6 \times 10^{8}$ | 1.2 | 6.5 |
+| 2000 K      | $1.7 \times 10^{9}$ | $2.7 \times 10^{9}$ | 0.6 | 4.1 |
 
-=not_covered= names two causes:
+Two causes are left:
 
-- The bend in the crossing is no harmonic vibration. Its wavenumber of 53 cm⁻¹ gives it more room than the molecule has: the energy stays flat up to a bend of about 70° and is then a wall. A classical integral over the bend, with the coupling that grows along it, makes the rate smaller by a factor of 3 at 300 K and 4 at 2000 K.
-- The product has a well of its own just below the crossing, and the molecule vibrates in it. The path has the first pass from one surface to the other and not the later ones, in which the vibration comes back to the crossing. Here they cancel most of the first pass. In energies: at 300 K the rate goes through the lowest level of the two stretches of the product, and the coupling between this level and the reactant is close to a zero. For a molecule that does not rotate, the first pass alone is above the sum over the states by a factor of 4.5 at 300 K, 3.4 at 500 K, 1.7 at 1000 K and 1.2 at 2000 K. That is most of what the bend leaves.
+- The product has a well of its own just below the crossing, and the molecule vibrates in it. The path has the first pass from one surface to the other and not the later ones, in which the vibration comes back to the crossing. Here they cancel most of the first pass. In energies: at 300 K the rate goes through the lowest level of the two stretches of the product, and the coupling between this level and the reactant is close to a zero. For a molecule that does not rotate, the first pass alone is above the sum over the states by a factor of 4.5 at 300 K, 3.4 at 500 K, 1.7 at 1000 K and 1.2 at 2000 K. =not_covered= names this one.
+- The coupling is the one on the floor of the valley. Its square averaged over the stretch in the crossing is larger, by a factor of 1.1 at 300 K, 1.4 at 1000 K and 1.7 at 2000 K in a classical calculation. That is why the hot rates are too low.
 
 The energy of the lowest product level is in the rate already, so a rate without the energies below it would not be better. Such an error can also go the other way. In the two stretches alone at 300 K, with the well of the product up to 8 kcal/mol deeper, the first pass is between 100 times above the sum and half of it.
 
-The harmonic partition function of the reactant is wrong too, which the ratios do not show. A classical integral over the well gives 0.74 of it at 300 K, so the instanton is about 15 times above the rate there. The well is only 1.3 kcal/mol deep. At 1000 K and above this is less than $k_B T$, and a rate out of the well has little meaning.
+The harmonic partition function of the reactant is wrong too, which the ratios do not show. A classical integral over the well gives 0.74 of it at 300 K, so the instanton is about 3.4 times above the rate there. The well is only 1.3 kcal/mol deep. At 1000 K and above this is less than $k_B T$, and a rate out of the well has little meaning.
 
-Do not use such a rate as a number. It can be more than ten times too high.
+Do not use such a rate as a number.

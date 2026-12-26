@@ -37,7 +37,7 @@ pub use crate::diabatic_states::StatesConfig;
 pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
 pub use fixed_energy::EnergyRecord;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
-pub use reach::{CouplingChange, Departure, ReachRecord};
+pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 
 /// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.
@@ -428,7 +428,8 @@ pub struct GoldenRecord {
     /// `ln k` with `k` in inverse seconds.
     pub ln_rate: Option<f64>,
     /// Estimated error of `ln_rate` as a solution of the instanton equations. The
-    /// distance of the instanton from the exact rate is not part of it.
+    /// distance of the instanton from the exact rate is not part of it. With an integral over
+    /// a bend it has the error of the sum over its steps.
     pub ln_rate_error: Option<f64>,
     /// `S / hbar`.
     pub action: Option<f64>,

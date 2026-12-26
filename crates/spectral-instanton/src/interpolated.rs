@@ -832,6 +832,35 @@ mod tests {
     }
 
     #[test]
+    fn whole_hessians_replace_the_products_of_the_interpolated_search() {
+        proton(|system, beta| {
+            let run = |whole, curvature| {
+                let mut surface = Counted {
+                    whole,
+                    ..Counted::new()
+                };
+                let options = ColdOptions {
+                    curvature,
+                    ..ColdOptions::default()
+                };
+                let found = cold_ln_kappa_interpolated(&mut surface, system, beta, options)
+                    .expect("interpolated rate");
+                assert!(found.rate.carried_fallback.is_none());
+                (surface, found.rate)
+            };
+            let (_, expected) = run(false, ColdCurvature::Interpolated);
+            let (direct, _) = run(true, ColdCurvature::Surface);
+            let (surface, rate) = run(true, ColdCurvature::Interpolated);
+            let miss = (rate.log_kappa - expected.log_kappa).abs();
+            assert!(miss < 1e-8, "{miss:.3e}");
+            assert!(expected.orbit_hvps > 0);
+            assert_eq!((rate.orbit_hvps, rate.det_hvps), (0, 0));
+            assert_eq!(surface.products, rate.hvps);
+            assert!(2 * surface.hessians < direct.hessians);
+        });
+    }
+
+    #[test]
     fn a_surface_refusal_ends_the_run() {
         proton(|system, beta| {
             let mut surface = Counted::new();

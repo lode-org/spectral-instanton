@@ -15,6 +15,7 @@ use crate::error::SiError;
 use crate::laplace_inversion::{inverse_laplace_at, AtEnergy, ThermalLog};
 use crate::nonadiabatic_lobatto::{LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck};
 use crate::spin_boson::{log_vibrational_partition, SpinBoson, APPROXIMATE_RETURN};
+use crate::state_count::{Rotation, Rotor};
 use crate::units::KB_HARTREE;
 use crate::workflow::{optional, refusal_kind, Refusal};
 
@@ -27,6 +28,9 @@ const DESCENT: std::ops::Range<f64> = -0.2..0.05;
 #[derive(Clone, Debug, Serialize)]
 pub struct EnergyRecord {
     pub energy_kcal_mol: f64,
+    /// Angular momentum of a molecule, where the configuration has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angular_momentum: Option<u32>,
     /// `ok`, `approximate` or `refused`.
     pub status: &'static str,
     /// `N(E)` of the instanton to second order in the coupling, the sum of the reaction
@@ -128,10 +132,21 @@ pub(super) struct Density {
 
 /// The smooth density of states of harmonic vibrations at `energy` above their lowest level.
 pub(super) fn vibrational_density(omega: &[f64], energy: f64) -> Result<AtEnergy, SiError> {
-    let start = omega.len() as f64 / energy;
-    inverse_laplace_at(energy, start, &mut |beta| {
+    thermal_density(omega.len(), energy, &|beta| {
+        log_vibrational_partition(omega, beta)
+    })
+}
+
+/// The smooth density of states at `energy` of a body with `modes` vibrations and this
+/// logarithm of its partition function.
+pub(super) fn thermal_density(
+    modes: usize,
+    energy: f64,
+    log_partition: &dyn Fn(f64) -> f64,
+) -> Result<AtEnergy, SiError> {
+    inverse_laplace_at(energy, modes as f64 / energy, &mut |beta| {
         Ok(ThermalLog {
-            log: log_vibrational_partition(omega, beta),
+            log: log_partition(beta),
             error: 0.0,
         })
     })
@@ -159,6 +174,30 @@ pub(super) fn require_level(state: &str, level: f64, energy: f64) -> Result<(), 
         "no-rate",
         format!(
             "the {state} has no state at this energy: its lowest vibrational level is at {:.2} kcal/mol",
+            level / KCAL_MOL
+        ),
+    ))
+}
+
+/// Refusal of an energy at or below the lowest level that the reactant has with this rotation.
+/// `vibrational` is its lowest level without the rotation.
+pub(super) fn require_rotation(
+    rotor: &Rotor,
+    rotation: Rotation,
+    vibrational: f64,
+    energy: f64,
+) -> Result<(), NoResult> {
+    let Rotation::Momentum(_) = rotation else {
+        return require_level("reactant", vibrational, energy);
+    };
+    let level = vibrational + rotor.lowest_level(rotation)?;
+    if energy > level {
+        return Ok(());
+    }
+    Err(NoResult::new(
+        "no-rate",
+        format!(
+            "the reactant has no state at this energy: its lowest level with this angular momentum is at {:.2} kcal/mol",
             level / KCAL_MOL
         ),
     ))
@@ -375,6 +414,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     let damped = returned.is_none_or(|share| share < APPROXIMATE_RETURN);
     EnergyRecord {
         energy_kcal_mol,
+        angular_momentum: None,
         status: match found {
             None => "refused",
             Some(_) if damped && descends(next_order) && descends(reactant_next_order) => "ok",

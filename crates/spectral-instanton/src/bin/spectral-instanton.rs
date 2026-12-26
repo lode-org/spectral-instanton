@@ -30,7 +30,8 @@ enum Command {
     /// Golden-rule rate of a two-state model, at weak coupling only.
     ///
     /// Compares the instanton with the exact golden-rule rate of the same model, at the
-    /// configured temperatures also with classical (Marcus) theory, or at fixed energies.
+    /// configured temperatures also with classical (Marcus) theory, or at fixed energies. A
+    /// crossing point with its frequencies also has the rate of Landau and Zener.
     /// All of them are of second order in the diabatic coupling. They do not hold at strong coupling, and the command does not check how
     /// strong the coupling is.
     GoldenRule(Arguments),
@@ -206,8 +207,16 @@ fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiE
     let config = GoldenConfig::from_path(&arguments.config)?;
     refuse_text(&arguments, config.output.as_ref())?;
     let (format, output) = destination(&arguments, config.output.as_ref());
+    config.require_format(format)?;
     let report = golden_workflow::execute(&config)?;
     golden_workflow::write_or_print(&report, format, output)?;
+    if let Some(warning) = report
+        .crossing_point
+        .as_ref()
+        .and_then(|crossing| crossing.mass_warning.as_ref())
+    {
+        eprintln!("spectral-instanton warning: {warning}");
+    }
     Ok(!report.every_row_refused())
 }
 

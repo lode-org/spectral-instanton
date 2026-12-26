@@ -297,7 +297,7 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
         }
         if options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR {
             options.ln_kappa_target = LN_KAPPA_CERTIFICATION_BAR;
-        } else if options.curvature == ColdCurvature::Interpolated {
+        } else if options.curvature != ColdCurvature::Surface {
             options.curvature = ColdCurvature::Surface;
         } else {
             return Err(error);
@@ -580,28 +580,6 @@ mod tests {
                 assert_eq!((answered, orbits), (recovers, usize::from(recovers)));
             }
         }
-    }
-
-    #[test]
-    fn a_loose_carried_run_is_not_repeated_on_the_surface() {
-        let mut well = CoupledWell::new(1.0);
-        let mut runs = Vec::new();
-        let mut options = ColdOptions {
-            ln_kappa_target: 1e-2,
-            ..on(ColdCurvature::Carried)
-        };
-        let refused = or_on_the_surface(&mut well, &mut options, |_, options| {
-            runs.push((options.curvature, options.ln_kappa_target));
-            Err::<(), _>(SiError::index(1, 3))
-        });
-        assert!(refused.is_err());
-        assert_eq!(
-            runs,
-            [
-                (ColdCurvature::Carried, 1e-2),
-                (ColdCurvature::Carried, 1e-4)
-            ]
-        );
     }
 
     #[test]

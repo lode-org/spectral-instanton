@@ -5510,7 +5510,7 @@ mod tests {
             assert!(error.to_string().contains("target"), "{settings}: {error}");
         }
         // A bar that rounding keeps above the target is no rate.
-        let report = execute(&proton("target = 1e-13"), WorkflowCommand::Rate).expect("report");
+        let report = execute(&proton("target = 1e-11"), WorkflowCommand::Rate).expect("report");
         assert_eq!(report.results[0].status, "refused");
         assert_eq!(report.results[0].stopping_bar.target_met, None);
     }

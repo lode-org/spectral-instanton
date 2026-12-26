@@ -44,6 +44,7 @@ mod adapt;
 mod broken;
 mod dense;
 mod dtn;
+mod guided;
 mod mesh;
 mod newton;
 mod partition;
@@ -73,6 +74,7 @@ pub(crate) use adapt::ElementLengths;
 pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub(crate) use dense::{mass_weighted, row_major};
+pub(crate) use guided::lobatto_golden_rule_guided_rate;
 pub(crate) use mesh::PanelSamples;
 pub(crate) use partition::{
     height_of_minimum, log_rigid_factor, minimum_offset, per_root_mass, reactant_partition,
@@ -134,8 +136,8 @@ pub struct LobattoGoldenOptions {
     ///
     /// The rate is the same number. This form also has a value where both surfaces are flat
     /// or straight along a direction, as for two lines that cross. A path of such surfaces
-    /// is not fixed by `tau` alone, so the hop cannot be relaxed. It needs a negative second
-    /// derivative at the held hop, which the inverted regime does not have.
+    /// is not fixed by `tau` alone, so the hop cannot be relaxed. In the inverted regime
+    /// only a path next to a barrier has a rate in this form.
     pub hop_held: bool,
     /// Give a path whose elements are too coarse for an estimate of its error, with an
     /// infinite error in place of [`GoldenRefusal::CoarsePath`].
@@ -843,11 +845,13 @@ fn surrogate_orbit_from<R: Pes, P: Pes>(
 /// Refused with [`GoldenRefusal::OrbitIndex`] when a fluctuation at fixed `tau`
 /// is unstable, and with [`GoldenRefusal::NonMaximumCurvature`] when the action
 /// is not a maximum in `tau`. A path that passes both has the index of the
-/// leading golden-rule instanton. The converse does not hold. A path with one
-/// unstable even fluctuation and a minimum in `tau` has that index too. It occurs
-/// in the inverted regime at a crossing on the inner side of a steep wall, behind
-/// a branch point of the flux correlation function, and is refused because its
-/// rate can be far too small.
+/// leading golden-rule instanton. A path with one unstable even fluctuation and a
+/// minimum in `tau` has that index too. With [`LobattoGoldenOptions::hop_held`] it is
+/// accepted when it has a positive time on both surfaces, as a path over the top of a
+/// barrier next to the crossing (Ye et al., J. Chem. Theory Comput. (2025),
+/// doi:10.1021/acs.jctc.5c01040). In the inverted regime a barrier has such paths too, and
+/// so has a crossing on the inner side of a steep wall, behind a branch point of the flux
+/// correlation function. The second kind is refused because its rate can be far too small.
 ///
 /// Refused with [`GoldenRefusal::CoarsePath`] when the elements are too coarse for an
 /// error of the path in [`LogRateError`]: on finer elements no path is found, `S''`

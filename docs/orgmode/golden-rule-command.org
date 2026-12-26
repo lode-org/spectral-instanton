@@ -80,7 +80,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | Field                             | Meaning                                                                                          |
 |-----------------------------------+--------------------------------------------------------------------------------------------------|
 | =temperature_k=                   | The temperature.                                                                                 |
-| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, or =refused= without an instanton rate. |
+| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends or when [[*Paths that merge][paths merge]], or =refused= without an instanton rate. |
 | =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
 | =ratio_to_classical=              | Instanton rate over the classical rate.                                                          |
 | =exact_ratio_to_classical=        | Exact golden-rule rate over the classical rate.                                                  |
@@ -92,7 +92,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
 | =newton_steps=                    | Newton iterations for the path.                                                                  |
 | =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian.                                          |
-| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
+| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], that [[*Paths that merge][paths merge]], or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
 | =refusal=                         | Null, or the kind and the reason of a missing instanton rate.                                    |
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
@@ -436,16 +436,47 @@ product = "repulsive"
 | =coordinates=    | A name for each coordinate.                                                                          |
 | =states=         | Two states with a =name= each.                                                                       |
 | =energy_hartree= | A list of terms that are added, for a state or a coupling. A term is =coefficient= times a power of each coordinate in =powers=, in hartree and bohr. Powers are whole numbers up to 20, and a term without =powers= is a constant. |
-| =minima_bohr=    | A point near the minimum of the reactant. A product needs none.                                       |
+| =minima_bohr=    | A point near each minimum of the reactant. A product needs none.                                     |
 | =couplings=      | The coupling of the two states in =between=, in either order.                                        |
 | =crossings_bohr= | A point near each lowest crossing of the two states.                                                 |
 
-The command moves each point to the minimum or to the lowest crossing next to it, and =states= in the report has where it ends, with the frequencies of the reactant and the height and the coupling of each crossing. The rate is the sum over the crossings that the file has. A crossing that is not in the file is not in the rate.
+The command moves each point to the minimum or to the lowest crossing next to it, and =states= in the report has where it ends, with the frequencies of the reactant and the height and the coupling of each crossing. The rate is the sum over the wells and the crossings that the file has. A well or a crossing that is not in the file is not in the rate.
 
 A normal mode with the wavenumber $\tilde\nu$ in units of $\sqrt{\mathrm{u}}\,\mathrm{bohr}$ is a coordinate with the mass 1 and the coefficient $\frac{1}{2} \cdot 1822.888 \cdot (4.55634 \times 10^{-6}\, \tilde\nu)^2$.
 
 ** The coupling
 The rate has the coupling at the hop. This is the leading order, and the error is about the square of the change of the coupling over the width of the path. A row is refused when the coupling changes by more than half of its value over the thermal width of the reactant around the hop. A coupling that is zero at the crossing, as at a conical intersection, is such a case.
+
+** A crossing next to a barrier
+The reactant can have a barrier near the crossing. The configuration =crates/spectral-instanton/examples/config/golden-rule-beside-barrier.toml= is model A of Ye et al., J. Chem. Theory Comput. (2025), doi:10.1021/acs.jctc.5c01040. The reactant has two wells with a barrier between them, and it crosses a repulsive line on the side of the higher well. Both wells are in =minima_bohr=:
+
+| $\beta$, 1/hartree | Temperature | $\log_{10} k$, instanton | $\log_{10} k$, exact |
+|--------------------+-------------+--------------------------+----------------------|
+| 1000               | 315.8 K     | -2.79                    | -2.77                |
+| 2500               | 126.3 K     | -11.87                   | -11.87               |
+
+- *Wells.* The wells are in equilibrium with each other. The rate is the sum over the paths from every well, divided by the partition function of all wells together. =other_wells= in =states= has the wells after the first one with their heights and frequencies.
+- *Which path carries the rate.* At the higher temperature it is the path from the higher well. At the lower one it is the path from the deeper well, which goes through the barrier.
+- *A well without a path.* A well behind the barrier has no path at a high temperature. Its entry in =paths= has a refusal of the kind =no-path=, and it adds nothing. The row is refused when no well has a path through one of the crossings.
+- *Several coordinates.* With one coordinate all paths are found. With more the search starts from straight lines between each well and the crossing, and a path that is far from them can be missed.
+
+*** Paths that merge
+At some temperatures two paths of one well merge and disappear. The rate of a path is infinite there. On the other side the well has no path, but still a share of the rate. The command therefore also takes the thermal integral over the energy along the straight lines from the wells to the crossing. =integral_over_leading= in a row is this integral divided by its value by steepest descent, which is what an instanton has. The coupling and the slopes of the states cancel in it.
+
+When the factor is below 0.9 or above 1.2 the row has a =warning= and the status =approximate=. With one coordinate the lines are the paths, and =rate_per_s= is then the instanton rate times this factor. For the wells of model A with a tilt of 0.013 in place of 0.005 hartree/bohr this gives:
+
+| $\beta$, 1/hartree | =integral_over_leading= | Instanton over exact rate | =rate_per_s= over exact rate |
+|--------------------+-------------------------+---------------------------+------------------------------|
+|                500 |                    1.03 |                      1.05 |                         1.05 |
+|                600 |                    0.86 |                      1.20 |                         1.03 |
+|                650 |                    0.46 |                      2.17 |                         1.01 |
+|                700 |                    1.46 |                      0.67 |                         0.98 |
+|                760 |                    1.78 |                      0.54 |                         0.96 |
+|                780 |                    0.80 |                      1.16 |                         0.93 |
+
+With several coordinates =rate_per_s= stays the instanton rate, because the lines are not the paths. The rates in =paths= are always those of the instantons.
+
+The integral has an error of its own of up to 18 %, so a factor inside these bounds is no proof of a good rate. For wells like those of model A the instanton rate was then 0.74 to 1.13 times the exact one.
 
 ** The exact rate
 With one coordinate, a reactant that is bound on both sides and a product that is open on one side the row has the exact rate
@@ -466,14 +497,14 @@ with the levels $\phi_n$ of the whole reactant state and the product $\psi_E$ no
 The hydrogen atom is in its lowest level at 300 K. The well is far from harmonic over the width of this level, and the instanton does not contain it. The row has a =warning=.
 
 ** Paths
-=paths= in a row has one entry for each crossing:
+=paths= in a row has one entry for each path from a well through a crossing, and one for a well without a path:
 
 | Field                                                   | Meaning                                                        |
 |---------------------------------------------------------+----------------------------------------------------------------|
-| =crossing_bohr=                                         | The crossing.                                                  |
+| =minimum_bohr=, =crossing_bohr=                         | The well and the crossing.                                     |
 | =hop_bohr=                                              | Where the path changes the state.                              |
 | =turning_reactant_bohr=, =turning_product_bohr=         | Where it turns on either state.                                |
 | =rate_per_s=, =ln_error=, =action=, =product_time_fraction= | Those of this path.                                        |
-| =refusal=                                               | Null, or why this path has no rate. The row is then refused too. |
+| =refusal=                                               | Null, or why this path has no rate. The row is then refused too, except for the kind =no-path=. |
 
 A row with more than one path has no =action= and no =product_time_fraction= of its own. CSV has the sum only.

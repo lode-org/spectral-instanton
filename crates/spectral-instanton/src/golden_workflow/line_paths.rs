@@ -1,0 +1,390 @@
+//! Paths of two states along straight lines from their crossing.
+//!
+//! On a line from the crossing to a well of the reactant, and on one along the slope of the
+//! product, a path of the energy `E` needs only integrals:
+//! ```text
+//! beta(E) = 2 t_R(E) + 2 sigma t_P(E),   t(E) = int ds / sqrt(2 (V - E)).
+//! ```
+//! `s` is the mass-weighted distance from the crossing up to the turning point. The product
+//! counts with `sigma = 1` when it goes on in the direction that comes from the well, and with
+//! `sigma = -1` when it turns back (the inverted regime). With one coordinate these are the
+//! exact paths and all of them are found. With more coordinates they are where a solve starts.
+//!
+//! Next to a barrier `beta(E)` can rise and fall, so one temperature can have several paths or
+//! none. Those where `beta` falls with the energy carry the rate. On the others the second
+//! derivative of the action over both the path and the time has the wrong sign, and the rate
+//! would be imaginary.
+//!
+//! The transition amplitude at one energy is `exp(-W_R - sigma W_P)` with the decays
+//! `W = int ds sqrt(2 (V - E))`. It is at most one, so a path that turns back with a larger decay
+//! on the product carries no rate. Such paths go over a barrier of the product.
+
+use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified};
+
+use crate::diabatic_states::Polynomial;
+
+/// Samples of the energy on a line.
+const SAMPLES: usize = 4_000;
+/// Range of the line on the product, over the distance from the crossing to the farthest well.
+const PRODUCT_RANGE: f64 = 20.0;
+/// Integration points between the turning point and the crossing.
+const POINTS: usize = 400;
+/// Range of `ln((E - V_min) / (V_crossing - E))`, and its step.
+const ENERGIES: f64 = 26.0;
+const ENERGY_STEP: f64 = 0.1;
+const BISECTIONS: usize = 60;
+/// Height of a barrier that is none, over the height of the crossing.
+const FLAT: f64 = 1e-9;
+
+/// A state along a straight line from the crossing.
+struct Line<'a> {
+    state: &'a Polynomial,
+    crossing: &'a [f64],
+    /// Change of the coordinates with the mass-weighted distance.
+    direction: Vec<f64>,
+    step: f64,
+    energies: Vec<f64>,
+}
+
+/// A path of one energy on a line, from the turning point back to the crossing.
+struct Leg {
+    turning: f64,
+    /// Time from the turning point at equal steps of `w`.
+    times: Vec<f64>,
+    /// `int ds sqrt(2 (V - E))`.
+    decay: f64,
+    /// `y = b sinh(w asinh(1 / b))` with the distance `turning y^2` from the turning point.
+    b: f64,
+}
+
+/// A path along both lines at one temperature.
+pub(super) struct LinePath<'a> {
+    lines: [&'a Line<'a>; 2],
+    legs: [Leg; 2],
+    /// `sigma` of the product.
+    sigma: f64,
+    pub(super) energy: f64,
+    /// Half of the time on the reactant.
+    half: f64,
+    /// Time on the reactant.
+    pub tau: f64,
+}
+
+impl<'a> Line<'a> {
+    fn new(state: &'a Polynomial, crossing: &'a [f64], direction: Vec<f64>, length: f64) -> Self {
+        let mut line = Self {
+            state,
+            crossing,
+            direction,
+            step: length / SAMPLES as f64,
+            energies: Vec::new(),
+        };
+        line.energies = (0..=SAMPLES)
+            .map(|i| line.energy(i as f64 * line.step))
+            .collect();
+        line
+    }
+
+    fn place(&self, s: f64) -> Vec<f64> {
+        let parts = self.crossing.iter().zip(&self.direction);
+        parts.map(|(x, e)| x + s * e).collect()
+    }
+
+    fn energy(&self, s: f64) -> f64 {
+        self.state.energy(&self.place(s))
+    }
+
+    /// First and second derivative by the distance.
+    fn slopes(&self, s: f64) -> [f64; 2] {
+        let (x, e) = (self.place(s), &self.direction);
+        let bend: Vec<f64> = self
+            .state
+            .hessian(&x)
+            .chunks_exact(e.len())
+            .map(|row| exact_dot_f64(row, e))
+            .collect();
+        [
+            exact_dot_f64(&self.state.gradient(&x), e),
+            exact_dot_f64(&bend, e),
+        ]
+    }
+
+    /// Where a path of `energy` turns. With `to_the_end` the state has to stay below this
+    /// energy from there to the end of the line, which is the well.
+    fn turning(&self, energy: f64, to_the_end: bool) -> Option<f64> {
+        let first = self.energies.iter().position(|value| *value <= energy)?;
+        if first == 0 || (to_the_end && self.energies[first..].iter().any(|v| *v > energy)) {
+            return None;
+        }
+        let (mut above, mut below) = ((first - 1) as f64 * self.step, first as f64 * self.step);
+        for _ in 0..BISECTIONS {
+            let middle = 0.5 * (above + below);
+            if self.energy(middle) > energy {
+                above = middle;
+            } else {
+                below = middle;
+            }
+        }
+        Some(above)
+    }
+
+    fn leg(&self, energy: f64, to_the_end: bool) -> Option<Leg> {
+        let turning = self.turning(energy, to_the_end)?;
+        let [slope, bend] = self.slopes(turning).map(f64::abs);
+        if !(turning > 0.0 && slope > 0.0) {
+            return None;
+        }
+        // A path that turns next to the well spends its time there.
+        let b = (2.0 * slope / (bend * turning).max(slope)).sqrt().min(1.0);
+        let mut leg = Leg {
+            turning,
+            times: vec![0.0],
+            decay: 0.0,
+            b,
+        };
+        let stretch = b.recip().asinh();
+        // Time and decay by `w`.
+        let rates = |i: usize| {
+            let w = i as f64 / POINTS as f64;
+            let y = b * (w * stretch).sinh();
+            let height = self.energy(turning * (1.0 - y * y)) - energy;
+            let slowness = if i == 0 {
+                (2.0 * slope * turning).sqrt().recip()
+            } else {
+                y / (2.0 * height).sqrt()
+            };
+            let time = 2.0 * turning * slowness * b * stretch * (w * stretch).cosh();
+            [time, if i == 0 { 0.0 } else { 2.0 * height * time }]
+        };
+        let mut before = rates(0);
+        let mut time = 0.0;
+        for i in 1..=POINTS {
+            let own = rates(i);
+            time += 0.5 * (before[0] + own[0]) / POINTS as f64;
+            leg.decay += 0.5 * (before[1] + own[1]) / POINTS as f64;
+            leg.times.push(time);
+            before = own;
+        }
+        time.is_finite().then_some(leg)
+    }
+}
+
+impl Leg {
+    fn time(&self) -> f64 {
+        self.times[POINTS]
+    }
+
+    /// Distance from the crossing at a time from the turning point.
+    fn at(&self, time: f64) -> f64 {
+        let next = self.times.partition_point(|own| *own < time);
+        let next = next.clamp(1, POINTS);
+        let (low, high) = (self.times[next - 1], self.times[next]);
+        let w = (next as f64 - 1.0 + (time - low) / (high - low)) / POINTS as f64;
+        let y = self.b * (w.min(1.0) * self.b.recip().asinh()).sinh();
+        self.turning * (1.0 - y * y).max(0.0)
+    }
+}
+
+impl LinePath<'_> {
+    /// `W = 2 W_R + 2 sigma W_P`.
+    pub(super) fn decay(&self) -> f64 {
+        2.0 * (self.legs[0].decay + self.sigma * self.legs[1].decay)
+    }
+
+    /// `beta(E)`.
+    pub(super) fn period(&self) -> f64 {
+        2.0 * (self.legs[0].time() + self.sigma * self.legs[1].time())
+    }
+
+    /// Whether the transition amplitude is at most one.
+    pub(super) fn carries_rate(&self) -> bool {
+        self.sigma > 0.0 || self.decay() > 0.0
+    }
+
+    /// Geometry on one state at a part of the way in time from the crossing to the turning
+    /// point, and its derivative by that part.
+    pub fn at(&self, alpha: usize, part: f64, beta: f64) -> [Vec<f64>; 2] {
+        let (line, leg) = (self.lines[alpha], &self.legs[alpha]);
+        let half = if alpha == 0 {
+            self.half
+        } else {
+            0.5 * beta - self.half
+        };
+        // A path colder than the lowest energy rests at the turning point.
+        let time = ((1.0 - part) * half.abs() - (half.abs() - leg.time())).max(0.0);
+        let s = leg.at(time);
+        let speed = if time > 0.0 {
+            (2.0 * (line.energy(s) - self.energy)).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        let slope = speed * half.abs();
+        [
+            line.place(s),
+            line.direction.iter().map(|e| slope * e).collect(),
+        ]
+    }
+}
+
+/// The lines from one crossing to one well, and both ways along the slope of the product.
+pub(super) struct CrossingLines<'a> {
+    reactant: Line<'a>,
+    products: [(f64, Line<'a>); 2],
+    /// Energies of the well and of the crossing.
+    pub(super) bottom: f64,
+    pub(super) top: f64,
+}
+
+/// Direction of a mass-weighted vector by the coordinates, for a distance of one.
+fn unit(weighted: &[f64], masses: &[f64]) -> Vec<f64> {
+    let size = blue_norm2(weighted);
+    let parts = weighted.iter().zip(masses);
+    parts.map(|(e, mass)| e / size / mass.sqrt()).collect()
+}
+
+impl<'a> CrossingLines<'a> {
+    /// `range` is the mass-weighted distance from the crossing to the farthest well.
+    pub fn new(
+        states: &'a [Polynomial; 2],
+        masses: &[f64],
+        crossing: &'a [f64],
+        well: &[f64],
+        range: f64,
+    ) -> Self {
+        let away: Vec<f64> = (well.iter().zip(crossing).zip(masses))
+            .map(|((w, x), mass)| (w - x) * mass.sqrt())
+            .collect();
+        let gradient = states[1].gradient(crossing);
+        let slope: Vec<f64> = (gradient.iter().zip(masses))
+            .map(|(g, mass)| -g / mass.sqrt())
+            .collect();
+        let onward = -exact_dot_f64(&away, &slope).signum();
+        let product = |sign: f64| {
+            let slope: Vec<f64> = slope.iter().map(|g| sign * g).collect();
+            let line = Line::new(
+                &states[1],
+                crossing,
+                unit(&slope, masses),
+                PRODUCT_RANGE * range,
+            );
+            (sign * onward, line)
+        };
+        let length = blue_norm2(&away);
+        Self {
+            reactant: Line::new(&states[0], crossing, unit(&away, masses), length),
+            products: [product(1.0), product(-1.0)],
+            bottom: states[0].energy(well),
+            top: states[0].energy(crossing),
+        }
+    }
+
+    /// Whether the reactant is higher between the crossing and the well than at the crossing.
+    pub(super) fn is_behind_barrier(&self) -> bool {
+        self.barrier() - self.top > FLAT * (self.top - self.bottom)
+    }
+
+    fn barrier(&self) -> f64 {
+        let energies = self.reactant.energies.iter().copied();
+        energies.fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// Transmission through the barrier at an energy above the crossing, and `None` above it.
+    pub(super) fn transmission(&self, energy: f64) -> Option<f64> {
+        if energy >= self.barrier() {
+            return None;
+        }
+        let heights = self.reactant.energies.iter().map(|own| own - energy);
+        let decay: f64 = heights
+            .filter(|height| *height > 0.0)
+            .map(|height| 2.0 * (2.0 * height).sqrt() * self.reactant.step)
+            .sum();
+        Some(exp_certified(-decay))
+    }
+
+    /// Second derivative of the reactant at the crossing on the way to the well.
+    pub(super) fn bend_at_crossing(&self) -> f64 {
+        self.reactant.slopes(0.0)[1]
+    }
+
+    /// Frequency along the line at the well.
+    pub(super) fn frequency(&self) -> f64 {
+        let end = SAMPLES as f64 * self.reactant.step;
+        self.reactant.slopes(end)[1].max(0.0).sqrt()
+    }
+
+    /// The path of one energy along the product with this place in the list. `level` is
+    /// `ln((E - V_min) / (V_crossing - E))`.
+    pub(super) fn path(&'a self, product: usize, level: f64) -> Option<LinePath<'a>> {
+        let energy = self.bottom + (self.top - self.bottom) / (1.0 + (-level).exp());
+        self.path_of(product, energy)
+    }
+
+    /// [`Self::path`] with the energy below the crossing. The time is that of its own period.
+    pub(super) fn path_of(&'a self, product: usize, energy: f64) -> Option<LinePath<'a>> {
+        let (sigma, line) = &self.products[product];
+        let legs = [self.reactant.leg(energy, true)?, line.leg(energy, false)?];
+        let half = legs[0].time();
+        Some(LinePath {
+            lines: [&self.reactant, line],
+            sigma: *sigma,
+            energy,
+            half,
+            tau: 2.0 * half,
+            legs,
+        })
+    }
+
+    /// The paths that carry the rate at `beta`.
+    pub fn paths(&'a self, beta: f64) -> Vec<LinePath<'a>> {
+        let mut found = Vec::new();
+        for product in 0..self.products.len() {
+            let mut keep = |path: Option<LinePath<'a>>| {
+                found.extend(path.filter(LinePath::carries_rate));
+            };
+            let path = |level: f64| {
+                let mut path = self.path(product, level)?;
+                let excess = path.period() - beta;
+                // What a path colder than the lowest energy lacks is spent on the reactant.
+                path.half = 0.5 * beta - path.sigma * path.legs[1].time();
+                path.tau = 2.0 * path.half;
+                Some((excess, path))
+            };
+            let mut before = path(-ENERGIES);
+            if let Some((excess, _)) = &before {
+                if *excess < 0.0 {
+                    keep(before.take().map(|(_, path)| path));
+                    before = path(-ENERGIES);
+                }
+            }
+            let steps = (2.0 * ENERGIES / ENERGY_STEP) as usize;
+            let level = |i: usize| -ENERGIES + i as f64 * ENERGY_STEP;
+            for i in 1..=steps {
+                let own = path(level(i));
+                if let (Some((low, _)), Some((high, _))) = (&before, &own) {
+                    if *low >= 0.0 && *high < 0.0 {
+                        keep(root(&path, level(i - 1), level(i)));
+                    }
+                }
+                before = own;
+            }
+        }
+        found
+    }
+}
+
+/// Bisection between an energy with too long a time and one with too short a time.
+fn root<'a>(
+    path: &impl Fn(f64) -> Option<(f64, LinePath<'a>)>,
+    mut low: f64,
+    mut high: f64,
+) -> Option<LinePath<'a>> {
+    for _ in 0..BISECTIONS {
+        let middle = 0.5 * (low + high);
+        if path(middle)?.0 >= 0.0 {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    path(low).map(|(_, path)| path)
+}

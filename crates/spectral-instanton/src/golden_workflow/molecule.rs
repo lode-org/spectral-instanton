@@ -711,6 +711,7 @@ impl Molecule {
         GoldenRecord {
             temperature_k: temperature,
             status: if found.is_some() { "ok" } else { "refused" },
+            integral_over_leading: None,
             correlation_return: found.and_then(|_| largest_return(&solved)),
             ratio_to_classical: rate.zip(classical_rate).map(|(rate, other)| rate / other),
             exact_ratio_to_classical: None,

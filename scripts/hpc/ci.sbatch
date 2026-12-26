@@ -55,12 +55,4 @@ source "${SI_OUT}/steps.sh"
 
 grep -hE '^test result:|^test .* (FAILED|failed)$|panicked at|^error' "${SI_OUT}"/[0-9]*.log \
   > "${SI_OUT}/tests.summary" || true
-{
-  echo "=== steps: number, exit status, seconds, job, name ==="
-  cat "${SI_OUT}/steps.tsv"
-  echo "steps_failed  : ${SI_STEPS_FAILED:-0} of ${SI_STEP_COUNT:-0}"
-  echo "utc_end       : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-} | tee -a "${SI_OUT}/provenance.txt"
-(cd "${SI_OUT}" && sha256sum -- *.log *.txt *.tsv steps.sh > SHA256SUMS)
-echo "results       : ${SI_OUT}"
-[[ ${SI_STEPS_FAILED:-0} -eq 0 ]]
+si_steps_report

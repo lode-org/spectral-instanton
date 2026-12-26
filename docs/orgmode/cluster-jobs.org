@@ -8,12 +8,13 @@ The crate takes about nine minutes to build on eight cores, and its tests about 
 |------+-----|
 | =stage.sbatch= | Fetches the sources and the crates that the revisions lock, on a node with network access |
 | =ci.sbatch= | Runs the cargo steps of a CI workflow on one revision |
+| =deny.sbatch= | Checks the dependencies of one revision against its =cargo-deny= policy, on a node with network access |
 | =tests-at.sbatch= | Runs named tests at each revision of a list, and keeps the report of one program run at each |
 | =bench.sbatch= | Times two revisions against each other in alternating pairs |
 
 =lib.sh= has the steps the jobs share. =ci-steps.py= reads the steps from the workflow file. =bench-summary.py= reduces the timings to one table.
 
-Every job but =stage.sbatch= runs offline. It checks the revision out into the scratch directory of the job and builds there. It copies its results to =results/<job id>/= under the work directory and removes the build.
+=stage.sbatch= and =deny.sbatch= use the network. Every other job runs offline. It checks the revision out into the scratch directory of the job and builds there. It copies its results to =results/<job id>/= under the work directory and removes the build.
 
 * Set up a run
 Copy the directory to the cluster and give it a settings file and a place for the logs:
@@ -33,7 +34,7 @@ stage=$(sbatch --parsable stage.sbatch)
 sbatch --dependency=afterok:${stage} ci.sbatch
 #+end_src
 
-=ci.sbatch= reads =.github/workflows/ci.yml= of the revision it tests, so it runs what the CI of that revision runs. Steps that install software are left out, because the module stack provides it. =SI_CI_ARGS= selects among the steps: =--job test --matrix crate=spectral-instanton= runs the default build and test of one crate, and =--skip-job deny= leaves out =cargo-deny= where the cluster has none.
+=ci.sbatch= reads =.github/workflows/ci.yml= of the revision it tests, so it runs what the CI of that revision runs. Steps that install software are left out, because the module stack provides it. =SI_CI_ARGS= selects among the steps: =--job test --matrix crate=spectral-instanton= runs the default build and test of one crate, and =--skip-job deny= leaves the dependency check to =deny.sbatch=.
 
 A step that fails does not stop the later ones. The job exits with an error when any step failed.
 
@@ -45,6 +46,15 @@ A step that fails does not stop the later ones. The job exits with an error when
 | =provenance.txt= | Commit, host, modules, compiler and BLAS |
 
 The build step compiles the library and its test target at the same time. Together they need about 9 GiB at eight parallel jobs, so give the job 16 GiB.
+
+* Check the dependency policy
+#+begin_src sh
+sbatch deny.sbatch
+#+end_src
+
+=cargo-deny= reads the advisory database from the network, so this check has a job of its own on the partition of =stage.sbatch=. The job downloads the release of =cargo-deny= that the workflow of the revision installs, compares its checksum, and keeps it in =tools/= under the work directory. It then runs the cargo steps of the workflow job =SI_DENY_JOB=, which is =deny= unless the settings say otherwise. Its results have the layout of =ci.sbatch=.
+
+Run it after a change to =Cargo.toml=, =Cargo.lock= or =deny.toml=.
 
 * Run named tests at more than one revision
 A test that fails on one machine and passes on another may depend on the machine and not on the change. =tests-at.sbatch= runs the same tests at each revision on one node.

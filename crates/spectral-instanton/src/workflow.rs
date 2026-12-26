@@ -3976,6 +3976,13 @@ impl Pes for WorkflowOracle {
         }
     }
 
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        match self {
+            Self::Cbe(pes) => pes.independent_product(x, v),
+            Self::Rgpot(pes) => pes.independent_product(x, v),
+        }
+    }
+
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<crate::DirectionalProduct, SiError> {
         match self {
             Self::Cbe(pes) => pes.directional(x, v),
@@ -4167,6 +4174,21 @@ fn blas_provenance() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wrapper of the gpridge route hands on both ways to a product.
+    #[cfg(feature = "gpridge")]
+    #[test]
+    fn the_gpridge_oracle_passes_on_the_independent_product() {
+        let forces: EngineEval = Box::new(|x| Ok((0.0, vec![0.0; x.len()])));
+        let mut gate = RgpotGate::new(forces);
+        gate.set_product(|_, v| Ok(v.to_vec()));
+        gate.set_independent_product(|_, v| Ok(v.iter().map(|value| 2.0 * value).collect()));
+        let mut oracle = WorkflowOracle::Rgpot(gate);
+        let (x, v) = ([0.0; 3], [1.0, 2.0, 3.0]);
+        assert_eq!(oracle.product(&x, &v).unwrap(), v);
+        let independent = oracle.independent_product(&x, &v).unwrap();
+        assert_eq!(independent, Some(vec![2.0, 4.0, 6.0]));
+    }
 
     #[test]
     fn a_refused_row_prints_no_counts() {

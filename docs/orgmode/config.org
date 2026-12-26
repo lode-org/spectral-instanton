@@ -112,10 +112,10 @@ The largest printed error of =ln κ= that you accept, as an absolute number. A t
 
 | Temperature | ="direct"=, =1e-4= | ="direct"=, =1e-2= | ="interpolated"=, =1e-4= | ="interpolated"=, =1e-2= |
 |-------------+--------------------+--------------------+--------------------------+--------------------------|
-| 300 K       | 10 088             | 10 117             | 2 252                    | 2 281                    |
-| 200 K       | 21 089             | 18 754             | 4 037                    | 3 430                    |
-| 150 K       | 26 932             | 23 868             | 5 380                    | 4 044                    |
-| 100 K       | 44 847             | 38 351             | 11 091                   | 6 899                    |
+| 300 K       | 4 215              | 4 244              | 2 252                    | 2 281                    |
+| 200 K       | 9 152              | 7 393              | 4 037                    | 3 430                    |
+| 150 K       | 11 745             | 9 257              | 5 380                    | 4 044                    |
+| 100 K       | 21 358             | 16 014             | 11 091                   | 6 899                    |
 
 The target must be above zero and at most =0.1=. It cannot be combined with =strictness = "certified"=, which has tighter tolerances of its own.
 

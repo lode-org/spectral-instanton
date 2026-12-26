@@ -2426,11 +2426,6 @@ where
         Ok((y, p, log_det, r_inv, r_log))
     }
 
-    /// Propagate `(Y, P)` from `start` over `steps` steps of signed size `h`
-    /// and return the orthonormal frame `(Y, P)`, `ln |det R|`, and the
-    /// inverse-growth columns. `dirichlet` marks `Y(start) = 0`, whose first
-    /// curvature product is zero without a call. Each inverse column is
-    /// `mantissa * exp(log_scale)`.
     /// Announces the geometries of both legs of [`sector_log_det`]. The times
     /// are formed as [`Self::run_with_inverse`] forms them.
     fn expect_level(&mut self, n_steps: usize, n_star: usize) -> Result<(), SiError> {
@@ -2450,6 +2445,11 @@ where
             .expect_hessians(&mut times.map(|tau| (self.problem.orbit_at)(tau)))
     }
 
+    /// Propagate `(Y, P)` from `start` over `steps` steps of signed size `h`
+    /// and return the orthonormal frame `(Y, P)`, `ln |det R|`, and the
+    /// inverse-growth columns. `dirichlet` marks `Y(start) = 0`, whose first
+    /// curvature product is zero without a call. Each inverse column is
+    /// `mantissa * exp(log_scale)`.
     fn run_with_inverse(
         &mut self,
         start: f64,

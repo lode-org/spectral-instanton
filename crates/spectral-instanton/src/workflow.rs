@@ -38,7 +38,7 @@ const LARGEST_STEP_CHANGE: f64 = 0.05;
 
 mod crossover;
 mod rate_constant;
-mod saddle;
+pub(crate) mod saddle;
 mod text;
 mod uniform;
 
@@ -50,7 +50,8 @@ pub use rate_constant::{
     RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
     RowRateConstants, SpeciesSummary,
 };
-pub use saddle::SaddleShift;
+pub use saddle::StationaryPoint;
+use saddle::Target;
 pub use uniform::RateRoute;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -357,12 +358,12 @@ pub struct WorkflowReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hvp: Option<HvpSource>,
     pub geometry: Option<String>,
+    /// `None` when the surface is not one of potlibc.
+    pub charge: Option<crate::SurfaceCharge>,
     /// The saddle that the rates refer to. Absent when it is the geometry of
     /// the file.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub saddle: Option<SaddleShift>,
-    /// `None` when the surface is not one of potlibc.
-    pub charge: Option<crate::SurfaceCharge>,
+    pub saddle: Option<StationaryPoint>,
     pub provenance: Provenance,
     /// The crossover and the orbits behind `uniform`. `None` when the command
     /// or the configuration does not ask for the uniform rate.
@@ -971,8 +972,8 @@ pub fn execute(
             .geometry
             .as_ref()
             .map(|path| path.display().to_string()),
-        saddle: None,
         charge: None,
+        saddle: None,
         provenance,
         crossover: None,
         results: Vec::new(),
@@ -1733,15 +1734,19 @@ fn settle<P: Pes>(
     pes: &mut P,
     report: &mut WorkflowReport,
 ) -> Result<(Option<Geometry>, f64, saddle::Left), SiError> {
+    // The surrogate is an expansion about the geometry of the file.
+    if config.pes.kind() == "gpridge" {
+        return Ok((None, energy, saddle::Left::default()));
+    }
     let given = &geometry.coordinates_bohr;
     let system = &config.system;
     let (found, left) = match free_coordinates(system, geometry) {
         None => {
             let (molecule, periodic) = (system.molecule, system.periodic);
-            let search =
-                saddle::locate(config, pes, given, &geometry.masses_au, molecule, periodic)?;
-            let point = |saddle: saddle::Saddle| (saddle.x.clone(), saddle);
-            (search.saddle.map(point), search.left)
+            let masses = &geometry.masses_au;
+            let search = saddle::locate(Target::Saddle, pes, given, masses, molecule, periodic)?;
+            let point = |saddle: saddle::Found| (saddle.x.clone(), saddle);
+            (search.found.map(point), search.left)
         }
         Some(free) => {
             let mut surface = FreeSurface {
@@ -1749,9 +1754,9 @@ fn settle<P: Pes>(
                 free: &free,
             };
             let (start, masses) = (free.start(), free.masses());
-            let search = saddle::locate(config, &mut surface, start, masses, false, false)?;
-            let point = |saddle: saddle::Saddle| (free.point(&saddle.x), saddle);
-            (search.saddle.map(point), search.left)
+            let search = saddle::locate(Target::Saddle, &mut surface, start, masses, false, false)?;
+            let point = |saddle: saddle::Found| (free.point(&saddle.x), saddle);
+            (search.found.map(point), search.left)
         }
     };
     let Some((x, saddle)) = found else {
@@ -2996,8 +3001,8 @@ fn finite_after_conversion(value: f64, message: &'static str) -> Result<f64, SiE
 fn read_con(path: &Path) -> Result<Geometry, SiError> {
     let text = fs::read_to_string(path)
         .map_err(|error| SiError::runtime(format!("read {}: {error}", path.display())))?;
-    let frame = ConFrameIterator::new(&text)
-        .next()
+    let mut frames = ConFrameIterator::new(&text);
+    let frame = (frames.next())
         .ok_or_else(|| SiError::value(format!("{}: no CON frame", path.display())))?
         .map_err(|error| {
             let mut message = format!("{}: {error}", path.display());
@@ -3010,6 +3015,9 @@ fn read_con(path: &Path) -> Result<Geometry, SiError> {
         return Err(SiError::value(
             "CON geometry must contain at least one atom",
         ));
+    }
+    if frames.next().is_some() {
+        return Err(more_than_one_geometry(path, frame.atom_data.len(), ""));
     }
     let mut coordinates_bohr = Vec::with_capacity(frame.atom_data.len() * 3);
     let mut symbols = Vec::with_capacity(frame.atom_data.len());
@@ -3121,6 +3129,18 @@ fn reads_only_the_diagonal(
     Ok(false)
 }
 
+/// A count that misses atoms and the first of several geometries look the same
+/// from here, and either could be another system than the one that was meant.
+/// `first` says where the first geometry is.
+fn more_than_one_geometry(path: &Path, atoms: usize, first: &str) -> SiError {
+    SiError::value(format!(
+        "{} goes on after atom {atoms}, the last one that its header counts: the count is wrong, \
+         or the file has more than one geometry. To use one frame of a trajectory, copy it to a \
+         file of its own{first}",
+        path.display()
+    ))
+}
+
 pub(crate) fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, SiError> {
     let text = fs::read_to_string(path)
         .map_err(|error| SiError::runtime(format!("read {}: {error}", path.display())))?;
@@ -3140,7 +3160,7 @@ pub(crate) fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, 
     let masses_au = masses_au(masses, count, "XYZ")?;
     let mut symbols = Vec::with_capacity(count);
     let mut coordinates_bohr = Vec::with_capacity(3 * count);
-    for (atom, line) in lines.take(count).enumerate() {
+    for (atom, line) in lines.by_ref().take(count).enumerate() {
         let fields: Vec<_> = line.split_whitespace().collect();
         if fields.len() < 4 {
             return Err(SiError::value(format!(
@@ -3164,6 +3184,10 @@ pub(crate) fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, 
     }
     if symbols.len() != count {
         return Err(SiError::value("XYZ has fewer atoms than its header"));
+    }
+    if lines.any(|line| !line.trim().is_empty()) {
+        let first = format!(". The first one is the first {} lines", count + 2);
+        return Err(more_than_one_geometry(path, count, &first));
     }
     let fixed = vec![false; coordinates_bohr.len()];
     Ok(Geometry {
@@ -4744,7 +4768,7 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,warning,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,charge,charge_note"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,charge,charge_note"
         );
         assert_eq!(
             lines.next().expect("ok row"),
@@ -5128,8 +5152,8 @@ mod tests {
             pes: "toy".to_string(),
             hvp: None,
             geometry: None,
-            saddle: None,
             charge: None,
+            saddle: None,
             provenance: Provenance {
                 git_sha: "0".to_string(),
                 crate_version: "0".to_string(),
@@ -5312,6 +5336,49 @@ mod tests {
         assert!(matches!(error, SiError::Value(_)), "{error}");
         assert_eq!(error.to_string(), "CON masses must be positive and finite");
         fs::remove_file(path).expect("remove temporary CON");
+    }
+
+    #[test]
+    fn a_file_that_goes_on_after_its_atoms_is_refused() {
+        let path = |suffix: &str| {
+            std::env::temp_dir().join(format!(
+                "spectral-instanton-longer-{}.{suffix}",
+                std::process::id()
+            ))
+        };
+        let xyz = path("xyz");
+        let read = |text: &str| {
+            fs::write(&xyz, text).expect("write XYZ");
+            read_xyz(&xyz, Some(&[1.0]))
+        };
+        assert!(read("1\n\nH 0 0 0\n \n\n").is_ok());
+        for more in ["H 0 0 1\n", "1\n\nH 0 0 1\n", "\nH 0 0 1\n"] {
+            let error = read(&format!("1\n\nH 0 0 0\n{more}")).expect_err("more atoms");
+            assert!(matches!(error, SiError::Value(_)), "{error}");
+            for part in [
+                "after atom 1,",
+                "of its own. The first one is the first 3 lines",
+            ] {
+                assert!(error.to_string().contains(part), "{error}");
+            }
+        }
+        fs::remove_file(&xyz).expect("remove temporary XYZ");
+
+        let source = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/malonaldehyde_saddle.con"),
+        )
+        .expect("read CON fixture");
+        let con = path("con");
+        let read = |text: &str| {
+            fs::write(&con, text).expect("write CON");
+            read_con(&con)
+        };
+        assert!(read(&format!("{source}\n \n")).is_ok());
+        for more in [source.as_str(), "0.0 0.0 0.0 0 9\n"] {
+            let error = read(&format!("{source}{more}")).expect_err("more atoms");
+            assert!(error.to_string().contains("after atom 9,"), "{error}");
+        }
+        fs::remove_file(&con).expect("remove temporary CON");
     }
 
     #[test]

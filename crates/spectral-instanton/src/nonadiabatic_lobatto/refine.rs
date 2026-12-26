@@ -33,7 +33,7 @@ use super::dense::from_row_major;
 use super::dtn::{split_nodes, sweep_path, SweepMesh};
 use super::mesh::{
     assemble_gradient, assemble_hessian, path_time_curvature, OrbitSamples, PanelMesh,
-    PanelSamples, TimeCurvature,
+    PanelSamples, Shares, TimeCurvature,
 };
 use super::newton::{find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions};
 use super::path_curvature::path_points;
@@ -70,6 +70,8 @@ pub(crate) struct StoredPath<'a> {
     pub beside_stop: bool,
     /// Quadrature nodes of an element.
     pub nodes: &'a [f64],
+    /// Lengths of the elements of both panels.
+    pub shares: &'a [Shares; 2],
     /// Path and surfaces at these nodes. `dx` is the derivative by their coordinate.
     pub samples: &'a OrbitSamples,
     pub hessians: &'a [Vec<Vec<f64>>; 2],
@@ -258,6 +260,8 @@ impl Level {
 /// A path of the tube on finer elements.
 struct Refined {
     mesh: PanelMesh,
+    /// Parts of every element of the stored path.
+    parts: [Vec<usize>; 2],
     z: Vec<f64>,
     samples: OrbitSamples,
     time: TimeCurvature,
@@ -302,12 +306,13 @@ fn remainder([first, second]: [f64; 2]) -> f64 {
     second * ratio / (1.0 - ratio)
 }
 
-/// `(element, xi)` on elements that are `parts` equal parts of those of the path.
-fn within_parts((element, xi): (usize, f64), parts: usize) -> (usize, f64) {
-    let position = 0.5 * (xi + 1.0) * parts as f64;
-    let part = (position as usize).min(parts - 1);
+/// `(element, xi)` on elements that are equal parts of those of the path, `parts` for each.
+fn within_parts((element, xi): (usize, f64), parts: &[usize]) -> (usize, f64) {
+    let position = 0.5 * (xi + 1.0) * parts[element] as f64;
+    let part = (position as usize).min(parts[element] - 1);
     let start = part as f64;
-    (element * parts + part, 2.0 * (position - start) - 1.0)
+    let before: usize = parts[..element].iter().sum();
+    (before + part, 2.0 * (position - start) - 1.0)
 }
 
 impl<'a> Tube<'a> {
@@ -322,10 +327,6 @@ impl<'a> Tube<'a> {
         };
         let panels = [panel(0)?, panel(1)?];
         Ok(Self { path, rule, panels })
-    }
-
-    fn elements(&self) -> [usize; 2] {
-        [self.panels[0].len(), self.panels[1].len()]
     }
 
     fn expansion(&self, alpha: usize, (element, time): (usize, f64)) -> Result<Expansion, SiError> {
@@ -409,33 +410,32 @@ impl<'a> Tube<'a> {
         alpha: usize,
         nodes: &[(usize, f64)],
     ) -> Result<Vec<f64>, SiError> {
-        let parts = finer.mesh.layout.elements[alpha] / self.panels[alpha].len();
         let nodes: Vec<_> = nodes
             .iter()
-            .map(|&node| within_parts(node, parts))
+            .map(|&node| within_parts(node, &finer.parts[alpha]))
             .collect();
         path_points(&finer.mesh, &finer.z, alpha, &nodes)
     }
 
-    /// Stationary path of the tube with every element of the stored one in `parts`
-    /// equal parts of `degree`. It starts from `tau`, and keeps it beside a stop.
+    /// Stationary path of the tube with the elements of the stored one in `parts` equal
+    /// parts of `degree`. It starts from `tau`, and keeps it beside a stop.
     fn refine(
         &self,
-        parts: [usize; 2],
+        parts: &[Vec<usize>; 2],
         degree: usize,
         tau: f64,
         sweep: &SweepMesh,
     ) -> Result<Refined, SiError> {
         let path = self.path;
-        let elements = self.elements();
-        let mesh = PanelMesh::new(
-            path.masses.len(),
-            [elements[0] * parts[0], elements[1] * parts[1]],
-            degree,
-            EXTRA_NODES,
-        )?;
-        let nodes =
-            [0, 1].map(|alpha| split_nodes(elements[alpha], parts[alpha], &mesh.element.nodes));
+        let shares = [0, 1].map(|alpha| {
+            path.shares[alpha]
+                .iter()
+                .zip(&parts[alpha])
+                .flat_map(|(share, &parts)| std::iter::repeat_n(share / parts as f64, parts))
+                .collect()
+        });
+        let mesh = PanelMesh::new(path.masses.len(), shares, degree, EXTRA_NODES)?;
+        let nodes = [0, 1].map(|alpha| split_nodes(&parts[alpha], &mesh.element.nodes));
         let points = |alpha: usize| {
             let at = |&node: &(usize, f64)| self.expansion(alpha, node);
             nodes[alpha].iter().map(at).collect::<Result<Vec<_>, _>>()
@@ -488,16 +488,17 @@ impl<'a> Tube<'a> {
             samples: found.samples,
             time,
             mesh,
+            parts: parts.clone(),
             z,
         })
     }
 
     /// The stored path in the basis of `action`, without its `tau`.
-    fn start(&self, action: &TubeAction<'_>, parts: [usize; 2]) -> Result<Vec<f64>, SiError> {
+    fn start(&self, action: &TubeAction<'_>, parts: &[Vec<usize>; 2]) -> Result<Vec<f64>, SiError> {
         let (mesh, d) = (action.mesh, self.path.masses.len());
         let mut z = vec![0.0; mesh.layout.n_coord + 1];
-        for (alpha, parts) in parts.into_iter().enumerate() {
-            let ends = split_nodes(self.panels[alpha].len(), parts, &[-1.0, 1.0]);
+        for (alpha, parts) in parts.iter().enumerate() {
+            let ends = split_nodes(parts, &[-1.0, 1.0]);
             for e in 0..mesh.layout.elements[alpha] {
                 let offsets = mesh.layout.element_offsets(alpha, e);
                 for (&offset, &end) in offsets.iter().zip(&ends[2 * e..2 * e + 2]) {
@@ -511,7 +512,7 @@ impl<'a> Tube<'a> {
                     .zip(&mesh.element.weights)
                     .zip(&mesh.element.shapes)
                 {
-                    let share = weight / parts as f64;
+                    let share = weight / parts[ends[2 * e].0] as f64;
                     for (&offset, slope) in offsets.iter().zip(&shape.derivatives).skip(2) {
                         for (value, velocity) in z[offset..].iter_mut().zip(&point.velocity) {
                             *value += share * slope * velocity;
@@ -526,7 +527,7 @@ impl<'a> Tube<'a> {
     /// Error of `ln k` from the elements of the stored path.
     ///
     /// The finer paths have two and four degrees more than `degree` on every element of
-    /// the stored one, which is divided into `parts` equal parts. The elements of `sweep`
+    /// the stored one, which is divided into its `parts`. The elements of `sweep`
     /// give the determinants of all paths and need a small error of their own. `coupling`
     /// is asked for its value at the hops.
     ///
@@ -538,7 +539,7 @@ impl<'a> Tube<'a> {
     pub fn path_error(
         &self,
         sweep: &SweepMesh,
-        parts: [usize; 2],
+        parts: &[Vec<usize>; 2],
         degree: usize,
         coupling: &mut dyn FnMut(&[f64]) -> Result<f64, SiError>,
     ) -> Result<f64, SiError> {
@@ -593,7 +594,7 @@ impl<'a> Tube<'a> {
         let finer = |more: usize| {
             let mesh = SweepMesh {
                 degree: sweep.degree + more,
-                ..*sweep
+                ..sweep.clone()
             };
             let path = self.path;
             self.log_fluctuation(&mesh, path.hop, path.tau, &path.time, None)
@@ -606,10 +607,8 @@ impl<'a> Tube<'a> {
     /// `L` of a finer path with the Hessians where it runs, without the coupling.
     fn prefactor_there(&self, finer: &Refined, sweep: &SweepMesh) -> Result<f64, SiError> {
         let (path, mesh) = (self.path, &finer.mesh);
-        let elements = self.elements();
         let hessians = |alpha: usize| {
-            let parts = mesh.layout.elements[alpha] / elements[alpha];
-            let nodes = split_nodes(elements[alpha], parts, &mesh.element.nodes);
+            let nodes = split_nodes(&finer.parts[alpha], &mesh.element.nodes);
             nodes
                 .iter()
                 .zip(finer.samples[alpha].x.chunks_exact(path.masses.len()))
@@ -705,8 +704,8 @@ pub(crate) fn path_error(
     let durations = [0.5 * path.tau, 0.5 * (path.period - path.tau)];
     let options = LobattoGoldenOptions::default();
     let (masses, hessians, degree) = (path.masses, path.hessians, options.degree);
-    let sweep = SweepMesh::new([1; 2], durations, masses, hessians, degree, &options)?;
-    Tube::new(path)?.path_error(&sweep, sweep.parts, degree, coupling)
+    let sweep = SweepMesh::new(path.shares, durations, masses, hessians, degree, &options)?;
+    Tube::new(path)?.path_error(&sweep, &sweep.parts, degree, coupling)
 }
 
 #[cfg(test)]
@@ -767,14 +766,15 @@ mod tests {
     #[test]
     fn a_time_lies_in_the_part_that_contains_it() {
         for (node, parts, expected) in [
-            ((1, -0.5), 1, (1, -0.5)),
-            ((0, -1.0), 4, (0, -1.0)),
-            ((0, 1.0), 4, (3, 1.0)),
-            ((2, 0.25), 2, (5, -0.5)),
-            ((1, -0.4), 5, (6, 0.0)),
+            ((1, -0.5), [1, 1, 1], (1, -0.5)),
+            ((0, -1.0), [4, 1, 1], (0, -1.0)),
+            ((0, 1.0), [4, 1, 1], (3, 1.0)),
+            ((2, 0.25), [2, 2, 2], (5, -0.5)),
+            ((2, 0.25), [1, 3, 2], (5, -0.5)),
+            ((1, -0.4), [5, 5, 5], (6, 0.0)),
         ] {
-            let (element, xi) = within_parts(node, parts);
-            assert_eq!(element, expected.0, "{node:?} in {parts} parts");
+            let (element, xi) = within_parts(node, &parts);
+            assert_eq!(element, expected.0, "{node:?} in {parts:?} parts");
             assert!((xi - expected.1).abs() < 1e-15, "{xi} and {expected:?}");
         }
     }

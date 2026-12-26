@@ -35,7 +35,8 @@
 //!
 //! A panel without a length is stiffer than the softest mode by `1 / (omega^2 beta hbar |T|)`.
 //! For a soft bath this is beyond the precision of a number, and the linear system at the
-//! stop is singular. The search then keeps ten times farther away from the stops.
+//! stop is singular. The search then keeps ten times farther away from the stops. A start
+//! that lies between the stop and the first split with a path is moved out in the same way.
 //!
 //! A step that is too long for a stiff mode can end where no path relaxes, or where the
 //! action has no maximum in `tau`. The slope there can have either sign in the rounding
@@ -147,16 +148,25 @@ impl Stops {
             .map(ends)
     }
 
-    /// Wider intervals and their end at `x`, when `x` is an end of these and the last path
-    /// at `kept` is not between it and the stop.
+    /// Wider intervals and their end on the side of `x`, where no path relaxes. While the
+    /// search has no path, any `x` can be too close to its stop, and the new end is farther
+    /// away than it. Later only an end of these intervals is moved, and only when the last
+    /// path at `kept` is not between it and the stop.
     fn wider(self, x: f64, kept: Option<f64>) -> Option<(Self, f64)> {
-        let width = WIDEN * self.width;
-        let stop = [0.0, 1.0]
-            .into_iter()
-            .find(|stop| (x - stop).abs() < 1.5 * self.width)?;
-        let closer = |path: f64| (0.0..1.0).contains(&((path - stop) / (x - stop)));
-        (width < SPLIT_STEP && !kept.is_some_and(closer))
-            .then(|| (Self { width }, stop + width.copysign(x - stop)))
+        let stop = if x.abs() < (x - 1.0).abs() { 0.0 } else { 1.0 };
+        let distance = (x - stop).abs();
+        let mut width = WIDEN * self.width;
+        if let Some(path) = kept {
+            let closer = (0.0..1.0).contains(&((path - stop) / (x - stop)));
+            if distance >= 1.5 * self.width || closer {
+                return None;
+            }
+        } else {
+            while width <= distance {
+                width *= WIDEN;
+            }
+        }
+        (width < SPLIT_STEP).then(|| (Self { width }, stop + width.copysign(x - stop)))
     }
 
     /// The split beside a stop that stands for a zero of the slope at `zero`, when `x` and

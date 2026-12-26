@@ -86,7 +86,9 @@
 //! a rise far inside the tolerance: over two levels it still falls at least as
 //! `h²` does, and the table is certified there when the small gap and the rise
 //! fit the tolerance together, both charged at the contraction of the
-//! second-order rule without extrapolation, `((k − 1)/k)²`.
+//! second-order rule without extrapolation, `((k − 1)/k)²`. Any other gap
+//! inside the tolerance that follows a small one and did not fall at least by
+//! that contraction starts the three further levels again.
 //!
 //! Products from differences of forces carry the noise of those forces, which
 //! the extrapolation amplifies by the same `Λ`. Their gaps stop falling far
@@ -5507,12 +5509,14 @@ impl DiagonalGaps {
     /// table had converged.
     ///
     /// A gap is `|E_k − E_{k−1}|` and passes through zero where the truncation
-    /// `E` turns around between two levels. The next gap is then larger
-    /// although the table converges. Over the two levels together it still
-    /// falls by at least `((k − 2)/k)²`, the contraction of the second-order
-    /// rule without any extrapolation. A gap that grew and fell less than that
-    /// is a table that does not converge, as on an orbit at the temperature
-    /// where one of its modes turns unstable.
+    /// `E` turns around between two levels. The next gap is then larger, or
+    /// smaller by less than `((k − 1)/k)²`, the contraction of the second-order
+    /// rule without any extrapolation, although the table converges. Over the
+    /// two levels together it still falls by at least `((k − 2)/k)²`, as that
+    /// rule does. A gap that fell less is a table that does not converge, as on
+    /// an orbit at the temperature where one of its modes turns unstable. Both
+    /// conditions never hold at two levels in a row, so a table that contracts
+    /// slowly at every level has no dip.
     fn dip_below(&self, gap: f64) -> Option<f64> {
         if self.previous.len() < CERTIFYING_RATIOS {
             return None;
@@ -5521,8 +5525,9 @@ impl DiagonalGaps {
             return None;
         };
         let level = (self.previous.len() + 2) as f64;
+        let slow = gap >= dip * ((level - 1.0) / level).powi(2);
         let fell = gap <= before * ((level - 2.0) / level).powi(2);
-        (dip > 0.0 && gap >= dip && fell).then_some(dip)
+        (dip > 0.0 && slow && fell).then_some(dip)
     }
 
     /// The bar of the extrapolant whose `gap` rose from a chance dip, if there
@@ -5534,16 +5539,17 @@ impl DiagonalGaps {
     /// [`DiagonalGaps::beside_rounding`], are both charged at `((k − 1)/k)²`,
     /// the contraction of the second-order rule without any extrapolation.
     ///
-    /// Where that does not fit, [`DiagonalGaps::refine_past`] has to move the
-    /// rise out of the window of a certificate. It gets all its levels for
-    /// that, however many went to earlier gaps, if the rise is inside `tol`. A
-    /// rise outside is a grid too coarse for the series.
+    /// Where that does not fit, or where the gap after the dip did not rise,
+    /// [`DiagonalGaps::refine_past`] has to move the dip out of the window of a
+    /// certificate. It gets all its levels for that, however many went to
+    /// earlier gaps, if the gap is inside `tol`. A gap outside is a grid too
+    /// coarse for the series.
     fn bar_of_rise(&mut self, gap: f64, roundoff: f64, tol: f64) -> Option<(f64, f64)> {
         let dip = self.dip_below(gap)?;
         let level = (self.previous.len() + 2) as f64;
         let q = ((level - 1.0) / level).powi(2);
         let truncation = (dip + gap + 2.0 * roundoff) * q / (1.0 - q);
-        if truncation <= tol {
+        if gap >= dip && truncation <= tol {
             return Some((truncation.max(roundoff), truncation));
         }
         if 0.5 * gap <= tol {
@@ -7274,6 +7280,29 @@ mod tests {
             2.896e-6,
         ];
         assert_eq!(decide(&coarse, 1.515e-10, 5e-5), None);
+    }
+
+    /// The gaps of `exp(−x² − 2x⁴)` at opacity 3 and 108 K for a crossover at
+    /// 300 K. The sixth gap is small by chance and the seventh is 0.92 of it,
+    /// after two spare levels were taken.
+    #[test]
+    fn a_chance_dip_without_a_rise_has_all_spare_levels_again() {
+        let tol = 5e-5;
+        let gaps = [
+            1.112, 2.331e-1, 6.615e-3, 8.008e-3, 1.583e-3, 3.636e-5, 3.337e-5, 5.690e-6, 7.502e-8,
+        ];
+        let (level, bar) = decide(&gaps, 1.422e-11, tol).expect("a certificate");
+        assert_eq!(level, 10);
+        // The ratio next to the dip is still charged to the tail.
+        let slowest = gaps[6] / gaps[5];
+        assert!(
+            bar >= gaps[8] * slowest / (1.0 - slowest) && bar <= tol,
+            "{bar:e}"
+        );
+        // A table that contracts slowly at every level has no dip and ends
+        // with its spare levels.
+        let slow: Vec<f64> = (0..12).map(|i| 9e-5 * 0.9_f64.powi(i)).collect();
+        assert_eq!(decide(&slow, 1e-12, tol), None);
     }
 
     /// The gaps of H + CH4 on the CBE surface at 57.52 K, next to the

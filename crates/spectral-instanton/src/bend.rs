@@ -92,8 +92,9 @@ const LAGUERRE: [(f64, f64); 2] = [
 ];
 
 /// Points on each ray of [`shift_at_rest`], and by how much its integrand has
-/// fallen at the end of the ray, in natural logarithms.
-const REST_ORDER: usize = 8;
+/// fallen at the end of the ray, in natural logarithms. The shift uses the second
+/// order and its error the change from the first.
+const REST_ORDERS: [usize; 2] = [8, 12];
 const REST_FALL: f64 = 10.0;
 /// Rays of [`shift_at_rest`]. Four of them leave no error from the third and the
 /// sixth harmonic of the direction, whatever the first one is.
@@ -1270,12 +1271,13 @@ pub(crate) fn estimated_shift<P: Pes>(
 /// harmonic bend, at and above the crossover, where the path rests there.
 ///
 /// The bend is integrated classically over that potential with every other mode
-/// relaxed, and with the quantum fluctuations about each point.
+/// relaxed, and with the quantum fluctuations about each point. The second number
+/// estimates the error of this integral.
 pub(crate) fn shift_at_rest<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-) -> Result<f64, SiError> {
+) -> Result<(f64, f64), SiError> {
     require_molecule(system)?;
     let mut ring = Ring::new(pes, system, beta, 1);
     let start: Vec<f64> = (system.x_ts.iter().zip(&ring.root))
@@ -1291,25 +1293,28 @@ pub(crate) fn shift_at_rest<P: Pes>(
         ));
     }
     let frame = ring.frame(y, plane)?;
-    let mut sum = 0.0;
+    let [mut coarse, mut sum, mut beyond] = [0.0; 3];
     for direction in REST_RAYS {
         let mut ray = Ray {
             ring: &mut ring,
             frame: &frame,
             direction,
         };
-        let radius = ray.end(REST_FALL)?.radius;
-        let [ray] = ray.integrate(radius, [REST_ORDER])?;
-        sum += ray.exp();
+        let end = ray.end(REST_FALL)?;
+        let [first, second] = ray.integrate(end.radius, REST_ORDERS)?;
+        coarse += first.exp();
+        sum += second.exp();
+        beyond += end.beyond.exp();
     }
     // A harmonic bend gives `1/curvature` on every ray.
     let shift = (curvature * sum / REST_RAYS.len() as f64).ln();
-    if !shift.is_finite() {
+    let error = (coarse / sum).ln().abs() + beyond / sum;
+    if !(shift + error).is_finite() {
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),
         });
     }
-    Ok(shift)
+    Ok((shift, error))
 }
 
 /// Rate at `temperature` integrated over the soft bend of the straight orbit,

@@ -1522,7 +1522,7 @@ fn surrogate_rate<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     found_orbit: impl FnMut(&[f64], usize, crate::ChirpMap) -> Result<(), SiError>,
-    products: impl FnMut(&MeasuredAlong<'_>) -> Result<Option<f64>, SiError>,
+    products: impl FnMut(&MeasuredAlong<'_>, f64) -> Result<Option<f64>, SiError>,
 ) -> Result<crate::SurrogateRate, SiError> {
     let Some(surrogate) = config.surrogate.as_ref().filter(|_| free.is_none()) else {
         return Err(SiError::value(
@@ -1719,8 +1719,8 @@ fn run_rows<P: Pes>(
         };
         let result = match (config.route, config.determinant) {
             _ if config.surrogate.is_some() => {
-                let errors = |along: &MeasuredAlong<'_>| {
-                    step_error(&system, beta, Differenced::Measured(along), 0, None)
+                let errors = |along: &MeasuredAlong<'_>, room| {
+                    step_error(&system, beta, Differenced::Measured(along, room), 0, None)
                 };
                 surrogate_rate(
                     config,
@@ -3371,7 +3371,8 @@ enum Differenced<'a> {
     /// At the saddle only. The determinant had whole Hessians.
     Saddle,
     /// At the saddle and in Hessians at a few places of the orbit.
-    Measured(&'a MeasuredAlong<'a>),
+    /// The error may be up to the second value.
+    Measured(&'a MeasuredAlong<'a>, f64),
 }
 
 /// Error of `ln κ` from the step of differenced products. Zero with exact
@@ -3405,28 +3406,32 @@ fn engine_step_error(
     let orbit = match products {
         Differenced::Along(orbit) => orbit,
         Differenced::Saddle => return saddle_step_error(system, beta, order, pair),
-        Differenced::Measured(along) => {
+        Differenced::Measured(along, room) => {
+            let miss = |everywhere, method, other_step, scale: f64| {
+                measured_step_error(system, beta, along, everywhere, |x, v| {
+                    let mut engine = lock_engine(handle)?;
+                    let run = engine.difference_product(x, v, source.method, step)?;
+                    let other = engine.difference_product(x, v, method, other_step)?;
+                    Ok(run
+                        .iter()
+                        .zip(&other)
+                        .map(|(a, b)| scale * (a - b))
+                        .collect())
+                })
+            };
             // The engine still knows every force behind these Hessians. Those
-            // of a four-call product hold the two-call one of twice the step.
-            // Its error is larger than that of the product and is seen for
-            // free. Noise shows in it too: what the estimate misses of it has
-            // three eighths of the size of the noise in the product.
-            let everywhere = source.method == HvpMethod::FourCall;
-            return measured_step_error(system, beta, along, everywhere, |x, v| {
-                let mut engine = lock_engine(handle)?;
-                let run = engine.difference_product(x, v, source.method, step)?;
-                let (other, scale) = if everywhere {
-                    (2.0 * step, 1.0)
-                } else {
-                    (0.5 * step, 4.0 / 3.0)
-                };
-                let other = engine.difference_product(x, v, HvpMethod::TwoCall, other)?;
-                Ok(run
-                    .iter()
-                    .zip(&other)
-                    .map(|(a, b)| scale * (a - b))
-                    .collect())
-            });
+            // of a four-call product hold the two-call one of twice the step,
+            // whose error is larger and is seen for free. Noise shows in it
+            // too: what this misses of it has three eighths of the size of the
+            // noise in the product.
+            if source.method == HvpMethod::FourCall {
+                let coarse = miss(true, HvpMethod::TwoCall, 2.0 * step, 1.0)?;
+                if coarse <= room {
+                    return Ok(coarse);
+                }
+            }
+            let half = crate::step_error::extrapolation(order);
+            return miss(false, source.method, 0.5 * step, half);
         }
     };
     let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;

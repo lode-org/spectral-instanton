@@ -69,6 +69,7 @@ With =route = "uniform"= the bar holds the change of =ln κ= between nested grid
 * The error of a learned rate is an estimate
 With =[surrogate]= the error is the sum of three changes of =ln κ=: with the last Hessians, with the forces between them, and without the carry of the Hessians to the final orbit. This is an estimate and not a bound.
 
+- A Hessian is measured along the internal coordinates only. Translations and rotations follow from the gradient. The energy of a program with an integration grid changes a little when the molecule turns, and that error is not seen.
 - A change of the curvature that is narrower than the spacing of the Hessians is not seen.
 - The forces are bought where the process is least sure of the energy. It is sure of it only as far as its kernel describes the surface. A surface with a seam or a switching function on the path can break that.
 - @@TESTED@@

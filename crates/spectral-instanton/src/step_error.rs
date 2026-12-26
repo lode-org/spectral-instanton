@@ -28,6 +28,7 @@ use std::f64::consts::{PI, SQRT_2};
 
 use crate::chirp::ChirpMap;
 use crate::cold::system_motion;
+use crate::carried::invariant_matrix;
 use crate::error::SiError;
 use crate::interpolated::{HessianTable, Path};
 use crate::spectral::ExternalMotion;
@@ -162,7 +163,7 @@ impl MeasuredAlong<'_> {
 }
 
 /// Error of `ln κ` when its determinant reads whole Hessians that were made of
-/// products along the coordinate axes at a few places of the orbit.
+/// the products of [`invariant_matrix`] at a few places of the orbit.
 ///
 /// No other direction of a product occurs, so the error is a matrix at each
 /// place, and nothing is measured along soft modes. `error(x, v)` returns that
@@ -189,13 +190,8 @@ pub(crate) fn measured_step_error(
         out
     };
     let mut errors_at = |x: &[f64]| -> Result<Vec<f64>, SiError> {
-        let mut rows = Vec::with_capacity(d * d);
-        for a in 0..d {
-            let mut v = vec![0.0; d];
-            v[a] = 1.0;
-            rows.extend(error(x, &v)?);
-        }
-        Ok(weighted(&rows))
+        // The directions of `invariant_hessian`, which made the Hessians.
+        invariant_matrix(x, &vec![0.0; d], |v| error(x, v)).map(|errors| weighted(&errors))
     };
     let at_saddle = errors_at(along.saddle)?;
     let mut sites = along.sites.clone();
@@ -266,7 +262,7 @@ fn finite(error: f64) -> Result<f64, SiError> {
 }
 
 /// Takes the change between a step and half of it to the error of the step.
-fn extrapolation(order: i32) -> f64 {
+pub(crate) fn extrapolation(order: i32) -> f64 {
     1.0 / (1.0 - 0.5_f64.powi(order))
 }
 

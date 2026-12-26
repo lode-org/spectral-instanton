@@ -67,6 +67,8 @@ target = 1e-2
 library = "/opt/gpridge/lib/libgpridge.so"
 #+end_src
 
+- *The negative modes are counted on the surface.* The last solve before a rate is accepted uses the measured Hessians on the final orbit and counts all negative modes with them. The temperature is refused unless there is exactly one. Between the measured points the Hessians are interpolated.
+- *Products from differences of forces are checked in the run.* With ="four-call"= the forces of each product also give the two-call product of twice the step, and the difference to it is taken as the error. When that leaves the target out of reach, and always with ="two-call"=, the products at the saddle point and at both ends of the orbit are made again with half the step. This costs two more forces for each internal coordinate and place, 72 for H + CH_{4}. Noise in the forces shows in both. A run whose products are too wrong for =target= ends after the first Hessians.
 - *It gives the Gaussian rate only.* The integral over a soft bend and the rate through the crossover would ask the surface for far more than the process saves. They are off, and =bend_integral = true=, =uniform = true= and =[internal_rotation]= are refused.
 - *It takes a free molecule* on a =cbe=, =rgpot= or =potlibc= surface with =strictness = "production"=, below the crossover temperature, and no =route=, =orbit= or =determinant=.
 - *Atoms of one element are treated alike.* The process does not know that they can be exchanged.

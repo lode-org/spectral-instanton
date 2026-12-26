@@ -34,12 +34,13 @@ use std::path::Path as FilePath;
 
 use libloading::Library;
 
+use crate::carried::invariant_hessian;
 use crate::cold::{cold_ln_kappa_with_orbit, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
 use crate::interpolated::{chebyshev_lobatto, HessianTable, Path};
 use crate::linalg::eigh;
 use crate::step_error::{MeasuredAlong, Orbit};
-use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{whole_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
 
 /// Nested counts of Hessians along the orbit.
 const HESSIANS: [usize; 5] = [5, 9, 17, 33, 65];
@@ -456,8 +457,11 @@ impl Learnt {
         };
         if self.points[at].hessian.is_none() {
             surface.set_phase(Phase::Hill);
-            let (hessian, products) = measured_hessian(surface, &self.points[at].x)?;
-            self.products += products;
+            let point = &self.points[at];
+            let hessian = match whole_hessian(surface, &point.x)? {
+                Some(hessian) => hessian,
+                None => invariant_hessian(surface, &point.x, &point.gradient, &mut self.products)?,
+            };
             self.measured += 1;
             self.points[at].hessian = Some(hessian);
         }
@@ -596,7 +600,8 @@ impl Learnt {
         for point in &self.points {
             self.process.observe(point)?;
         }
-        self.fit(self.hessians() <= 2 * FITTED_HESSIANS)
+        // The new process has lost its length scales.
+        self.fit(true)
     }
 }
 
@@ -765,7 +770,7 @@ pub fn surrogate_ln_kappa<P: Pes>(
         beta,
         options,
         |_, _, _| Ok(()),
-        |_| Ok(None),
+        |_, _| Ok(None),
     )
 }
 
@@ -778,7 +783,7 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
     beta: f64,
     options: SurrogateOptions<'_>,
     mut observe: impl FnMut(&[f64], usize, crate::chirp::ChirpMap) -> Result<(), SiError>,
-    mut products: impl FnMut(&MeasuredAlong<'_>) -> Result<Option<f64>, SiError>,
+    mut products: impl FnMut(&MeasuredAlong<'_>, f64) -> Result<Option<f64>, SiError>,
 ) -> Result<SurrogateRate, SiError> {
     let d = system.x_ts.len();
     let target = options.target;
@@ -897,6 +902,11 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
             }
             Err(Failed::Refused(error)) => {
                 refusal = error;
+                // The process carried a rate with fewer Hessians. More of them
+                // only bring it closer to its rounding.
+                if steps.last().is_some_and(|last| last.error().is_finite()) {
+                    break;
+                }
                 before = None;
                 (round, level, number_change) = (0, level + 1, 0.0);
                 continue;
@@ -932,8 +942,16 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
         }
         let error = step.error();
         let settled = rate.bar + error <= target;
-        if settled {
-            step.product_error = products(&learnt.measured_along(&orbit, &path, &sites)?)?;
+        // Asked with the first value too: products that are too wrong for the
+        // target cost no more Hessians then.
+        if settled || steps.is_empty() {
+            let room = if settled {
+                target - rate.bar - error
+            } else {
+                target
+            };
+            let along = learnt.measured_along(&orbit, &path, &sites)?;
+            step.product_error = products(&along, room)?;
         }
         eprintln!(
             "surrogate: {} forces, {} Hessians, ln kappa {:.8}, error {error:.1e}",
@@ -976,7 +994,30 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
             (round, level, number_change) = (0, level + 1, 0.0);
         }
     }
-    Err(refusal)
+    Err(refused(refusal, steps.last(), target))
+}
+
+/// The refusal after the last level. A solver that fails on the process says
+/// nothing about the surface, so the estimate reached before it comes first.
+fn refused(error: SiError, last: Option<&SurrogateStep>, target: f64) -> SiError {
+    let Some(last) = last.filter(|last| last.error().is_finite()) else {
+        return match error {
+            SiError::Coarse(_) => error,
+            _ => SiError::coarse(format!(
+                "surrogate: the learned surface gave no error estimate of ln kappa; its last \
+                 solve ended with: {error}"
+            )),
+        };
+    };
+    if matches!(error, SiError::Coarse(_)) {
+        return error;
+    }
+    SiError::coarse(format!(
+        "surrogate: the error estimate of ln kappa is {:.1e} with {} Hessians on the orbit, and \
+         the target is {target:.1e}; more of them did not help, the solver ended with: {error}",
+        last.error() + last.product_error.unwrap_or(0.0),
+        last.nodes
+    ))
 }
 
 /// Why a solve on the process gave no rate.
@@ -1066,9 +1107,7 @@ fn settle_orbit<P: Pes>(
             None => {
                 let nodes = std::mem::take(&mut learnt.nodes);
                 if nodes.is_empty() {
-                    return Err(outcome.err().unwrap_or_else(|| {
-                        SiError::runtime("surrogate: the solver asked for no orbit")
-                    }));
+                    return Err(no_orbit(outcome.err()));
                 }
                 let length = nodes
                     .chunks_exact(d)
@@ -1109,12 +1148,19 @@ fn settle_orbit<P: Pes>(
             last = miss;
             learnt.fit(true)?;
         } else {
-            return found.ok_or_else(|| {
-                outcome
-                    .err()
-                    .unwrap_or_else(|| SiError::runtime("surrogate: no orbit"))
-            });
+            return found.ok_or_else(|| no_orbit(outcome.err()));
         }
+    }
+}
+
+/// The refusal when more forces near the orbit cannot help its search.
+fn no_orbit(error: Option<SiError>) -> SiError {
+    match error {
+        Some(error @ SiError::Value(_)) => error,
+        Some(error) => SiError::coarse(format!(
+            "surrogate: no orbit on the learned surface: {error}"
+        )),
+        None => SiError::coarse("surrogate: no orbit on the learned surface"),
     }
 }
 

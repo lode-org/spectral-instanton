@@ -471,6 +471,22 @@ pub(crate) fn invariant_hessian<P: Pes>(
     gradient: &[f64],
     products: &mut u64,
 ) -> Result<Vec<f64>, SiError> {
+    invariant_matrix(x, gradient, |v| {
+        let image = pes.product(x, v)?;
+        *products = products
+            .checked_add(1)
+            .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+        Ok(image)
+    })
+}
+
+/// [`invariant_hessian`] from any map that is linear in its direction. With a
+/// zero `gradient` the rigid motions have no image.
+pub(crate) fn invariant_matrix(
+    x: &[f64],
+    gradient: &[f64],
+    mut product: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+) -> Result<Vec<f64>, SiError> {
     let d = x.len();
     if d % 3 != 0 || gradient.len() != d {
         return Err(SiError::value(
@@ -570,13 +586,10 @@ pub(crate) fn invariant_hessian<P: Pes>(
         }
         let norm = norm.sqrt();
         v.iter_mut().for_each(|value| *value /= norm);
-        let image = pes.product(x, &v)?;
+        let image = product(&v)?;
         if image.len() != d {
             return Err(SiError::value("directional product length"));
         }
-        *products = products
-            .checked_add(1)
-            .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
         basis.push((v, image));
     }
     let mut hessian = vec![0.0; d * d];

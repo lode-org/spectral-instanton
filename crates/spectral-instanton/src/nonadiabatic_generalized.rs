@@ -568,8 +568,10 @@ pub fn lobatto_generalized_na_rate(
             distant,
             position_error,
         };
-        let doubt = |mesh: &Problem, surface: &Surface| {
-            let reason = (!distant).then(|| Branches::new(mesh, symmetry, &rules).doubt(surface));
+        // On the mesh of the choice, because the exponent of the hop is smaller on a finer one
+        // and has the same limit in both.
+        let doubt = |surface: &Surface| {
+            let reason = (!distant).then(|| Branches::new(&mesh, symmetry, &rules).doubt(surface));
             reason.flatten().map_or(Ok(()), Err)
         };
         let unresolved = |surface: Surface| GeneralizedNaRefusal::Unresolved {
@@ -580,7 +582,7 @@ pub fn lobatto_generalized_na_rate(
             if surface.is_unresolved() {
                 return Err(unresolved(surface));
             }
-            doubt(&mesh, &surface)?;
+            doubt(&surface)?;
             return report(&mesh, &rules, surface, evaluations, checks(None));
         }
         let halved = problem(2 * elements);
@@ -593,7 +595,7 @@ pub fn lobatto_generalized_na_rate(
         };
         let missing = [&finer, &surface].into_iter().find(|s| s.is_unresolved());
         if change <= LARGEST_MESH_ERROR && missing.is_none() {
-            doubt(&halved, &finer)?;
+            doubt(&surface)?;
             let checks = checks(Some(change));
             return report(&halved, &rules, finer, evaluations, checks);
         }

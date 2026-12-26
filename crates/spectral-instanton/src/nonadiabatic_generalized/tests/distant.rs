@@ -377,8 +377,9 @@ fn a_distant_surface_replaces_one_at_medium_coupling() {
     }
 }
 
-/// The rates were 1.21 and 0.77 times the exact ones. The coupling is too strong for the golden
-/// rule, at a distant surface in the first case and at the one near the crossing in the second.
+/// The rates were 1.21, 0.77 and 0.81 times the exact ones. The coupling is too strong for the
+/// golden rule, at a distant surface in the first case and at the one near the crossing in the
+/// others. On the mesh of the rate the exponent of the last one is below the limit.
 #[test]
 fn a_rate_that_stays_undecided_is_refused() {
     let error = solve(&biased_wells(2.5264, -2.1271), 7.9948, 1.0408).unwrap_err();
@@ -386,12 +387,17 @@ fn a_rate_that_stays_undecided_is_refused() {
         matches!(error, GeneralizedNaRefusal::TimeSpread { spread } if spread > LARGEST_NEAR_SPREAD),
         "{error}"
     );
-    let error = solve(&biased_wells(2.6518, 1.4364), 2.8575, 0.7902).unwrap_err();
-    assert!(
-        matches!(error, GeneralizedNaRefusal::StrongCoupling { hop_exponent, .. }
-            if hop_exponent > LARGEST_SUBSTITUTE_EXPONENT),
-        "{error}"
-    );
+    for (x0, bias, beta, delta) in [
+        (2.6518, 1.4364, 2.8575, 0.7902),
+        (3.1448, 0.6414, 2.6227, 0.8353),
+    ] {
+        let error = solve(&biased_wells(x0, bias), beta, delta).unwrap_err();
+        assert!(
+            matches!(error, GeneralizedNaRefusal::StrongCoupling { hop_exponent, .. }
+                if hop_exponent > LARGEST_SUBSTITUTE_EXPONENT),
+            "x0 = {x0}: {error}"
+        );
+    }
 }
 
 /// With hardly a diabatic barrier the expansion counts too many hops. The distant surfaces have

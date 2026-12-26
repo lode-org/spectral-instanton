@@ -54,7 +54,9 @@ pub const LARGEST_HOP_EXPONENT: f64 = 0.2;
 ///
 /// It is above [`LARGEST_HOP_EXPONENT`] because the choice is then between this rate and none.
 /// For biased wells with a coupling of 0.1 to 1.5 and an exponent of 0.2 to 0.45 the rate was
-/// 0.81 to 1.11 times the exact one. Above it the rate is too small by up to 40 %.
+/// 0.85 to 1.08 times the exact one. Above it the rate is too small by up to 40 %. These are
+/// the exponents on a mesh of 4 elements for each panel. The speed at the crossing is that over
+/// one element, so with twice as many the exponent is up to a fifth smaller.
 pub const LARGEST_SUBSTITUTE_EXPONENT: f64 = 0.45;
 
 /// Largest coupling at a distant surface that stands in for one near the crossing, relative to

@@ -42,7 +42,7 @@ For 572 biased wells drawn at random, these are the ratios to =projected_rate_zr
 | Between 10 and 16 % away               |    23 |
 | Refused                                |   113 |
 
-The limits come from these wells and others like them. Two sets that were drawn later check them. In 377 wells of the same ranges 309 have a rate. It is 0.89 to 1.15 times the exact one for all but 2, which are at 0.81 and 1.25, and the second has a =warning=. In 296 wells with a bias from 0.55 to 0.97 of the reorganization energy 197 have a rate, 0.94 to 1.11 times the exact one.
+The limits come from these wells and others like them. Two sets that were drawn later check them. In 377 wells of the same ranges 308 have a rate. It is 0.89 to 1.15 times the exact one for all but one, which is at 1.25 and has a =warning=. In 296 wells with a bias from 0.55 to 0.97 of the reorganization energy 197 have a rate, 0.94 to 1.11 times the exact one.
 
 ** The double well at weak coupling
 For the double well without a bias at a coupling of $10^{-4}$ these are the ratios to the exact rate:

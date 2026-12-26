@@ -18,6 +18,7 @@ mod diabatic;
 mod fixed_energy;
 mod input_range;
 mod molecule;
+mod turning;
 
 use std::fs;
 use std::path::Path;
@@ -681,6 +682,11 @@ const FINE_ENOUGH: f64 = 5e-3;
 const HELPFUL: f64 = 0.7;
 /// Largest number of elements of a path.
 const MOST_ELEMENTS: usize = 16;
+/// Meshes without a result, one after the other, that end the refinement of a known result.
+const MOST_FAILURES: usize = 2;
+/// Newton steps for the mesh after such a one. A path mostly needs about ten, and a mesh without
+/// one takes all that it may have.
+const FEW_STEPS: usize = 20;
 /// Factor to the exact rate, in either direction, above which a row has a warning.
 const FAR_FROM_EXACT: f64 = 1.1;
 
@@ -712,18 +718,21 @@ fn path_on(
     (found, finer)
 }
 
-/// Result on the first mesh with an error below [`FINE_ENOUGH`], or else the one with the
+/// Result on the first mesh with an error of at most [`FINE_ENOUGH`], or else the one with the
 /// smallest error. The first mesh is `coarsest`, and each other one is that which `solve`
-/// returns for the mesh before it. The refinement ends at [`MOST_ELEMENTS`], or when it no
-/// longer helps because the error is one of rounding. Without any result the refusal is that
-/// of the finest mesh, and says how many elements that has.
+/// returns for the mesh before it, with at most the given number of Newton steps. The refinement
+/// ends at [`MOST_ELEMENTS`], or when it no longer helps because the error is one of rounding. A
+/// mesh without a result does not end it, but [`MOST_FAILURES`] of them do once there is a result.
+/// Without any result the refusal is that of the finest mesh, and says how many elements that
+/// has.
 pub(super) fn on_a_fine_mesh<T>(
     coarsest: ElementLengths,
-    mut solve: impl FnMut(&ElementLengths) -> (Result<T, SiError>, ElementLengths),
+    mut solve: impl FnMut(&ElementLengths, usize) -> (Result<T, SiError>, ElementLengths),
     error: impl Fn(&T) -> f64,
 ) -> Result<T, SiError> {
     let mut elements = coarsest;
-    let (mut best, mut finer) = solve(&elements);
+    let (mut best, mut finer) = solve(&elements, usize::MAX);
+    let mut failures = 0;
     loop {
         let before = best.as_ref().map_or(f64::INFINITY, &error);
         if before <= FINE_ENOUGH {
@@ -740,12 +749,15 @@ pub(super) fn on_a_fine_mesh<T>(
         }
         elements = finer;
         let found;
-        (found, finer) = solve(&elements);
-        let after = found.as_ref().map_or(f64::INFINITY, &error);
-        if best.is_err() || after < before {
+        let failed = before.is_finite() && failures > 0;
+        (found, finer) = solve(&elements, if failed { FEW_STEPS } else { usize::MAX });
+        let after = found.as_ref().ok().map(&error);
+        failures = if after.is_some() { 0 } else { failures + 1 };
+        if best.is_err() || after.is_some_and(|after| after < before) {
             best = found;
         }
-        if before.is_finite() && after > HELPFUL * before {
+        let helps = after.map_or(failures < MOST_FAILURES, |after| after <= HELPFUL * before);
+        if before.is_finite() && !helps {
             return best;
         }
     }
@@ -762,7 +774,13 @@ fn instanton(
     let options = model.options(beta);
     on_a_fine_mesh(
         ElementLengths::of(&options),
-        |elements| path_on(model, beta, coupling, elements, options.clone()),
+        |elements, steps| {
+            let options = LobattoGoldenOptions {
+                max_iterations: options.max_iterations.min(steps),
+                ..options.clone()
+            };
+            path_on(model, beta, coupling, elements, options)
+        },
         |rate| rate.error.total().unwrap_or(f64::INFINITY),
     )
 }
@@ -1074,4 +1092,45 @@ pub fn write_or_print(
         OutputFormat::Csv | OutputFormat::Text => render_csv(report)?,
     };
     write_text(&text, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Error of the result on each mesh in turn, `None` for a mesh without one, and the error
+    /// of the result that is reported with whether each solved mesh had all its Newton steps.
+    fn refined(errors: &[Option<f64>]) -> (Option<f64>, Vec<bool>) {
+        let mut solved = Vec::new();
+        let coarsest = ElementLengths::of(&LobattoGoldenOptions::default());
+        let solve = |elements: &ElementLengths, steps: usize| {
+            let found = errors[solved.len()].ok_or_else(|| SiError::runtime("no path"));
+            solved.push(steps > FEW_STEPS);
+            (found, elements.finer(None))
+        };
+        let found = on_a_fine_mesh(coarsest, solve, |error| *error);
+        (found.ok(), solved)
+    }
+
+    #[test]
+    fn one_mesh_without_a_path_does_not_end_the_refinement() {
+        let cases = [
+            (
+                &[Some(0.1), None, Some(1e-3)][..],
+                Some(1e-3),
+                &[true, true, false][..],
+            ),
+            (
+                &[Some(0.1), None, None, Some(1e-3)],
+                Some(0.1),
+                &[true, true, false],
+            ),
+            (&[None, None, Some(0.1), Some(1e-3)], Some(1e-3), &[true; 4]),
+            (&[None; 4], None, &[true; 4]),
+            (&[Some(0.1), Some(0.09)], Some(0.09), &[true; 2]),
+        ];
+        for (errors, best, full) in cases {
+            assert_eq!(refined(errors), (best, full.to_vec()));
+        }
+    }
 }

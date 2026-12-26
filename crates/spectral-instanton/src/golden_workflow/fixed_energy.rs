@@ -383,13 +383,15 @@ pub(super) fn flux(
 ) -> Result<Flux, SiError> {
     let coarsest = ElementLengths::of(&model.options(start));
     let mut start = start;
-    let solve = |elements: &ElementLengths| {
+    let solve = |elements: &ElementLengths, steps: usize| {
         let mut finer = elements.finer(None);
         let mut paths: Vec<(f64, LobattoGoldenRate)> = Vec::new();
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
+            let options = model.options(beta);
             let options = LobattoGoldenOptions {
                 reactant_check: ReactantCheck::NoReactant,
-                ..model.options(beta)
+                max_iterations: options.max_iterations.min(steps),
+                ..options
             };
             let found;
             (found, finer) = path_on(model, beta, coupling, elements, options);

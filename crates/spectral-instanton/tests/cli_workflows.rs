@@ -752,9 +752,13 @@ fn the_uniform_route_is_refused_where_it_does_not_apply() {
 /// `build/libcbe.so`, which is there only after a build by hand, so the library
 /// comes from the search that puts the one of `cbe-surface` first.
 fn h_ch4_cbe_example() -> String {
+    cbe_example("h-ch4-cbe.toml")
+}
+
+fn cbe_example(name: &str) -> String {
     const SHIPPED_LIBRARY: &str = "\"../../../../build/libcbe.so\"";
     let shipped = manifest().join("examples/config");
-    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml")).expect("read config");
+    let text = std::fs::read_to_string(shipped.join(name)).expect("read config");
     assert!(text.contains(SHIPPED_LIBRARY), "{text}");
     let library = spectral_instanton::locate_cbe_library().expect("libcbe");
     text.replace(SHIPPED_LIBRARY, &format!("\"{}\"", library.display()))
@@ -806,14 +810,11 @@ fn a_learned_rate_holds_its_error_estimate_with_few_surface_calls() {
     let directory = temporary_directory("spectral-instanton-surrogate");
     let config = directory.join("cbe.toml");
     let library = std::env::var("GPR_CAPI").expect("GPR_CAPI");
-    let text = h_ch4_cbe_example()
+    let text = cbe_example("h-ch4-cbe-surrogate.toml")
         .replace("[300.0]", "[280.0]")
-        .replace("\"certified\"", "\"production\"");
-    std::fs::write(
-        &config,
-        format!("{text}\n[surrogate]\nlibrary = \"{library}\"\n"),
-    )
-    .expect("write config");
+        .replace("/opt/gpridge/lib/libgpridge.so", &library);
+    assert!(text.contains(&library), "{text}");
+    std::fs::write(&config, text).expect("write config");
     let output = run("rate", &config, "json");
     assert!(
         output.status.success(),

@@ -1,6 +1,7 @@
 //! Rows of the `golden-rule` command for a molecule that is free to move and turn.
 //!
-//! The two surfaces come from rgpot engines or are quadratic around the crossing point. A
+//! The two surfaces come from rgpot engines or from the diabatic states of a potlibc surface,
+//! or are quadratic around the crossing point. A
 //! minimum often reaches several crossing points that are rearrangements of the one in the
 //! file. The rate is the sum over them, and isotopes can make some of them different.
 
@@ -17,6 +18,7 @@ use super::fixed_energy::{
     descends, flux, log_rate, require_bound_energy, require_level, vibrational_density, Cost,
     Density, EnergyRecord, NoResult,
 };
+use super::reach::{ReachRecord, Vibrations};
 use super::{instanton, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
 use crate::climb::relax_minimum;
 use crate::crossed_lines::CrossedLines;
@@ -31,6 +33,8 @@ use crate::nonadiabatic_lobatto::{
     ReactantWell, RigidSplit,
 };
 use crate::pes::{Pes, PesDeriv};
+use crate::potlibc::states::{Part, PotlibcStates, SecondOrder, StatesReader};
+use crate::potlibc::{PotlibcStatesConfig, SurfaceCharge};
 use crate::rearrangements::{distance, equivalent_crossings, rearrangements, EquivalentCrossings};
 use crate::spectral::ExternalMotion;
 use crate::units::KB_HARTREE;
@@ -259,10 +263,10 @@ impl Pes for EngineSide<'_> {
 }
 
 /// One state to second order at one geometry, in Cartesian coordinates.
-struct State {
-    energy: f64,
-    gradient: Vec<f64>,
-    hessian: Vec<f64>,
+pub(super) struct State {
+    pub energy: f64,
+    pub gradient: Vec<f64>,
+    pub hessian: Vec<f64>,
 }
 
 impl State {
@@ -275,6 +279,14 @@ impl State {
             gradient,
             hessian,
         })
+    }
+
+    fn of_states(part: SecondOrder) -> Self {
+        Self {
+            energy: part.energy,
+            gradient: part.gradient,
+            hessian: part.hessian,
+        }
     }
 
     fn of_point(point: SurfacePoint) -> Self {
@@ -297,6 +309,23 @@ pub struct MoleculeSummary {
     pub crossing_height_kcal_mol: f64,
     /// Energy of the product minus that of the reactant at the crossing point.
     pub crossing_gap_kcal_mol: f64,
+    /// Present when the states are those of a potlibc surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<StatesSource>,
+}
+
+/// The potlibc surface that a molecule has its states from.
+#[derive(Clone, Debug, Serialize)]
+pub struct StatesSource {
+    pub surface: String,
+    /// Numbers of the states in the order of potlibc, from 1 on.
+    pub reactant: usize,
+    pub product: usize,
+    pub charge: SurfaceCharge,
+    pub minimum_bohr: Vec<f64>,
+    pub crossing_bohr: Vec<f64>,
+    pub coupling_at_minimum_cm1: f64,
+    pub coupling_at_crossing_cm1: f64,
 }
 
 /// The crossing points of one kind in a row.
@@ -349,10 +378,13 @@ pub(super) struct Molecule {
     /// Without engines the surfaces are quadratic around the crossing point.
     engines: Option<Engines>,
     kinds: Vec<EquivalentCrossings>,
+    source: Option<StatesSource>,
 }
 
 struct Engines {
     states: [RefCell<EngineGate>; 2],
+    /// A coupling that depends on the geometry, in place of the constant one.
+    coupling: Option<StatesReader>,
     /// Energy of the reactant minimum.
     zero: f64,
     /// Minimum of the product below the crossing point, once it was looked for.
@@ -363,6 +395,7 @@ impl Engines {
     fn new(states: [RefCell<EngineGate>; 2], zero: f64) -> Self {
         Self {
             states,
+            coupling: None,
             zero,
             product: OnceCell::new(),
         }
@@ -514,6 +547,48 @@ impl Molecule {
         }
     }
 
+    /// Two diabatic states of a potlibc surface, and their coupling at the crossing point.
+    pub fn of_states(
+        masses_amu: &[f64],
+        config: &PotlibcStatesConfig,
+    ) -> Result<(Self, f64), SiError> {
+        let mut read = PotlibcStates::read(masses_amu, config)?;
+        let (minimum, crossing) = (read.minimum.clone(), read.crossing.clone());
+        let well = read.second_order(Part::Reactant, &minimum)?;
+        let reactant = read.second_order(Part::Reactant, &crossing)?;
+        let product = read.second_order(Part::Product, &crossing)?;
+        let reader = read.reader();
+        let coupling = |x: &[f64]| reader.energy(Part::Coupling, x);
+        let couplings = [coupling(&minimum)?, coupling(&crossing)?];
+        let source = StatesSource {
+            surface: config.surface.clone(),
+            reactant: config.reactant,
+            product: config.product,
+            charge: read.charge,
+            minimum_bohr: minimum.clone(),
+            crossing_bohr: crossing.clone(),
+            coupling_at_minimum_cm1: couplings[0] / INVERSE_CM,
+            coupling_at_crossing_cm1: couplings[1] / INVERSE_CM,
+        };
+        let [first, second, _] = read.parts;
+        let engines = Engines {
+            coupling: Some(reader),
+            ..Engines::new([first, second].map(RefCell::new), well.energy)
+        };
+        let mut molecule = Self::new(
+            masses_amu,
+            (read.symbols.clone(), minimum, State::of_states(well)),
+            (
+                read.symbols,
+                crossing,
+                [reactant, product].map(State::of_states),
+            ),
+            Some(engines),
+        )?;
+        molecule.source = Some(source);
+        Ok((molecule, couplings[1]))
+    }
+
     fn new(
         masses_amu: &[f64],
         (elements, minimum, mut reactant): (Vec<String>, Vec<f64>, State),
@@ -543,6 +618,7 @@ impl Molecule {
             crossed,
             engines,
             kinds,
+            source: None,
         };
         // The frequencies do not depend on the temperature.
         let masses = coordinate_masses(masses_amu);
@@ -572,6 +648,7 @@ impl Molecule {
             reactant_frequencies_cm1: self.frequencies.iter().map(|w| w / INVERSE_CM).collect(),
             crossing_height_kcal_mol: reactant / KCAL_MOL,
             crossing_gap_kcal_mol: (product - reactant) / KCAL_MOL,
+            source: self.source.clone(),
         }
     }
 
@@ -620,6 +697,35 @@ impl Molecule {
         na_tst_and_wc_rate(&crossing, &self.well(), &channel.masses, beta, 1.0, true)
     }
 
+    /// What the rate at this temperature leaves out. An engine without a coupling of its own
+    /// takes too long for the energies.
+    fn reach(&self, beta: f64) -> Option<ReachRecord> {
+        let engines = self.engines.as_ref()?;
+        let coupling = engines.coupling.as_ref()?;
+        let look = || {
+            let masses = coordinate_masses(&self.masses_amu);
+            let around = |count: usize| {
+                move |x: &[f64]| {
+                    let states = engines.states[..count].iter();
+                    states.map(|engine| State::of_engine(engine, x)).collect()
+                }
+            };
+            let (reactant, both) = (around(1), around(2));
+            let at = |x: &[f64]| coupling.energy(Part::Coupling, x);
+            let well = Vibrations::new(&self.minimum, &masses, &reactant)?;
+            let seam = Vibrations::new(&self.crossing, &masses, &both)?;
+            let kinds = self.channels()?;
+            let [_, product] = kinds[0].lowest_levels(&mut Cost::default());
+            let above = |level: f64| beta * (level - (seam.lowest_level() - engines.zero));
+            Ok(ReachRecord::new(
+                well.look(beta, None)?.0,
+                seam.look(beta, Some(&at))?,
+                product.map(above),
+            ))
+        };
+        Some(look().unwrap_or_else(|error: SiError| ReachRecord::unknown(&error)))
+    }
+
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -662,6 +768,7 @@ impl Molecule {
             }
         };
         let total = self.total(&solved);
+        let reach = total.as_ref().ok().and_then(|_| self.reach(beta));
         let classical = classical.map(|rates| exact_sum_f64(&rates) * exp_certified(-per_second));
         let found = total.as_ref().ok();
         let single = self.single(&solved);
@@ -669,7 +776,11 @@ impl Molecule {
         let classical_rate = classical.as_ref().ok().copied();
         GoldenRecord {
             temperature_k: temperature,
-            status: if found.is_some() { "ok" } else { "refused" },
+            status: match found {
+                None => "refused",
+                Some(_) if reach.as_ref().is_some_and(|reach| reach.approximate) => "approximate",
+                Some(_) => "ok",
+            },
             correlation_return: None,
             ratio_to_classical: rate.zip(classical_rate).map(|(rate, other)| rate / other),
             exact_ratio_to_classical: None,
@@ -691,6 +802,7 @@ impl Molecule {
             }),
             channels: Some(self.records(&solved, |solved| solved.log)),
             paths: None,
+            reach,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
     }
@@ -1170,13 +1282,21 @@ impl<'a> Channel<'a> {
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
         let found = match &self.molecule.engines {
-            Some(Engines { states, zero, .. }) => {
+            Some(Engines {
+                states,
+                coupling: field,
+                zero,
+                ..
+            }) => {
                 let [reactant, product] = [0, 1].map(|state| EngineSide {
                     engine: &states[state],
                     zero: *zero,
                 });
                 let masses = self.masses.clone();
                 let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
+                if let Some(field) = field.clone() {
+                    pair = pair.with_coupling_field(move |hop| field.energy(Part::Coupling, hop));
+                }
                 lobatto_golden_rule_rate(&mut pair, &start.seed(beta), options)
             }
             None => self.solve_quadratic(start, beta, coupling, options),

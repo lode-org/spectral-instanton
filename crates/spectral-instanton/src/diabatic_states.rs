@@ -1,4 +1,5 @@
 //! Two diabatic states and their coupling from a file, for every command that takes them.
+//! Those of a potlibc surface come from [`crate::potlibc::states`].
 //!
 //! One file has the states as polynomials in named coordinates, the minima of each state, and
 //! the couplings between them with the crossings where the state can change. The configuration
@@ -14,6 +15,7 @@ use crate::dft::AMU_TO_AU;
 use crate::error::SiError;
 use crate::linalg;
 use crate::pes::{Pes, PesDeriv};
+use crate::potlibc::PotlibcStatesConfig;
 use crate::rearrangements::distance;
 use crate::workflow::resolve_path;
 
@@ -35,13 +37,18 @@ pub enum StatesConfig {
         /// Name of the state that is made.
         product: String,
     },
+    /// Two diabatic states of a surface in potlibc, for a molecule that is free to move and
+    /// turn. The masses are those of its atoms.
+    Potlibc(PotlibcStatesConfig),
 }
 
 impl StatesConfig {
     /// Takes the relative paths from the directory `base`.
     pub(crate) fn resolve(&mut self, base: &Path) {
-        let Self::Polynomial { file, .. } = self;
-        resolve_path(base, file);
+        match self {
+            Self::Polynomial { file, .. } => resolve_path(base, file),
+            Self::Potlibc(config) => config.resolve(base),
+        }
     }
 }
 
@@ -242,7 +249,12 @@ impl DiabaticStates {
             file,
             reactant,
             product,
-        } = states;
+        } = states
+        else {
+            return Err(SiError::value(
+                "only polynomial states have coordinates of their own",
+            ));
+        };
         let text = fs::read_to_string(file)
             .map_err(|error| SiError::runtime(format!("read {}: {error}", file.display())))?;
         let parsed: StatesFile = serde_json::from_str(&text)

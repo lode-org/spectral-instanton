@@ -569,5 +569,135 @@ fn an_unknown_name_lists_the_closest_ones() {
         "{message}"
     );
     let library = refusal(Path::new("/no/libpotlibc.so"), "water", "O H H", "");
-    assert!(library.contains("set pes.library"), "{library}");
+    assert!(library.contains("set the key `library`"), "{library}");
+}
+
+/// `golden-rule` with two states of a stand-in, both atoms at first a little off the minimum
+/// and off the crossing.
+fn golden_rule(library: &Path, surface: &str, atoms: [&str; 2], states: [usize; 2]) -> Output {
+    static CASES: AtomicUsize = AtomicUsize::new(0);
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "potlibc-states-{}",
+        CASES.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&directory).expect("create the directory of the case");
+    let [first, second] = atoms;
+    for (file, distance) in [("minimum", 1.33), ("crossing", 1.53)] {
+        std::fs::write(
+            directory.join(format!("{file}.xyz")),
+            format!("2\n\n{first} 0.0 0.0 0.0\n{second} 0.0 0.0 {distance}\n"),
+        )
+        .expect("write geometry");
+    }
+    let config = directory.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+                temperatures = [600.0]
+                [system]
+                name = "stand-in"
+                [model]
+                kind = "diabatic"
+                masses_amu = [24.0, 24.0]
+                [model.states]
+                kind = "potlibc"
+                surface = "{surface}"
+                library = "{}"
+                reactant = {}
+                product = {}
+                minimum = "minimum.xyz"
+                crossing = "crossing.xyz"
+            "#,
+            library.display(),
+            states[0],
+            states[1],
+        ),
+    )
+    .expect("write config");
+    run("golden-rule", &config)
+}
+
+/// The states depend on the distance of two atoms, and a file of polynomials has the same
+/// states in one coordinate with the reduced mass. The rates differ by the rotation: the
+/// moment of inertia grows from 2.5 bohr at the minimum to 2.93 bohr at the crossing.
+#[test]
+fn two_states_give_the_rate_of_the_same_states_in_one_coordinate() {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(
+        directory.join("potlibc-states.json"),
+        r#"{
+            "coordinates": ["r"],
+            "states": [
+                {"name": "spring", "minima_bohr": [[0.0]],
+                 "energy_hartree": [{"coefficient": 0.17, "powers": {"r": 2}}]},
+                {"name": "line",
+                 "energy_hartree": [{"coefficient": 0.0575},
+                                    {"coefficient": -0.06, "powers": {"r": 1}}]}
+            ],
+            "couplings": [{"between": ["spring", "line"], "crossings_bohr": [[0.43]],
+                "energy_hartree": [{"coefficient": 2e-4},
+                                   {"coefficient": 2e-4, "powers": {"r": 1}}]}]
+        }"#,
+    )
+    .expect("write states");
+    let config = directory.join("potlibc-states.toml");
+    std::fs::write(
+        &config,
+        r#"
+            temperatures = [600.0]
+            [system]
+            name = "the same states in one coordinate"
+            [model]
+            kind = "diabatic"
+            masses_amu = [12.0]
+            [model.states]
+            kind = "polynomial"
+            file = "potlibc-states.json"
+            reactant = "spring"
+            product = "line"
+        "#,
+    )
+    .expect("write config");
+    let line = &rows(&run("golden-rule", &config))[0];
+    let found = golden_rule(&libraries()[1], "three-states", ["M", "H"], [1, 3]);
+    let molecule = &rows(&found)[0];
+    let ratio = |field: &str| {
+        let rate = |row: &serde_json::Value| row[field].as_f64().expect("rate");
+        rate(molecule) / rate(line)
+    };
+    let inertia = (2.930_6_f64 / 2.5).powi(2);
+    for field in ["rate_per_s", "classical_rate_per_s"] {
+        let error = ratio(field) / inertia - 1.0;
+        assert!(error.abs() < 0.03, "{field}: {error}");
+    }
+}
+
+#[test]
+fn states_that_a_surface_does_not_have_are_refused() {
+    let [old, new] = libraries();
+    let message = |library, surface, atoms, states| {
+        let output = golden_rule(library, surface, atoms, states);
+        assert_eq!(output.status.code(), Some(2), "{surface} {states:?}");
+        String::from_utf8(output.stderr).expect("UTF-8")
+    };
+    let pair = ["M", "H"];
+    for (states, wrong) in [
+        ([1, 4], "1 and 4"),
+        ([0, 1], "0 and 1"),
+        ([3, 3], "3 and 3"),
+    ] {
+        let text = message(new, "three-states", pair, states);
+        assert!(text.contains("the diabatic states 1 to 3"), "{text}");
+        assert!(text.contains(wrong), "{text}");
+    }
+    let text = message(new, "free-pair", ["H", "H"], [1, 2]);
+    assert!(
+        text.contains("one surface without diabatic states"),
+        "{text}"
+    );
+    let text = message(old, "three-states", pair, [1, 3]);
+    assert!(text.contains("needs a later one"), "{text}");
+    let text = message(new, "three-states", ["H", "M"], [1, 3]);
+    assert!(text.contains("for the atoms M H in this order"), "{text}");
 }

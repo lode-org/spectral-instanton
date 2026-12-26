@@ -12,6 +12,7 @@ mod bound_to_free;
 mod diabatic;
 mod fixed_energy;
 mod molecule;
+mod reach;
 
 use std::fs;
 use std::path::Path;
@@ -35,7 +36,8 @@ use diabatic::Diabatic;
 pub use crate::diabatic_states::StatesConfig;
 pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
 pub use fixed_energy::EnergyRecord;
-pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
+pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
+pub use reach::{CouplingChange, Departure, ReachRecord};
 use molecule::Molecule;
 
 /// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.
@@ -106,7 +108,8 @@ pub enum ModelConfig {
     },
     /// Diabatic states in coordinates of their own, with a coupling that can depend on them.
     Diabatic {
-        /// Masses in the order of the coordinates in the file of the states.
+        /// Masses in the order of the coordinates in the file of the states, or of the atoms of
+        /// a potlibc surface.
         masses_amu: Vec<f64>,
         states: StatesConfig,
     },
@@ -220,9 +223,17 @@ impl ModelConfig {
     }
 
     /// The model and its coupling in atomic units. The file of diabatic states has a coupling
-    /// of its own, and the one here is 1.
+    /// of its own, and the one here is 1. That of a potlibc surface is the one at the crossing
+    /// point.
     fn build(&self) -> Result<(Model, f64), SiError> {
         let (model, coupling_cm1) = match *self {
+            Self::Diabatic {
+                ref masses_amu,
+                states: StatesConfig::Potlibc(ref states),
+            } => {
+                let (molecule, coupling) = Molecule::of_states(masses_amu, states)?;
+                return Ok((Model::Molecule(Box::new(molecule)), coupling));
+            }
             Self::Diabatic {
                 ref masses_amu,
                 ref states,
@@ -403,8 +414,8 @@ impl GoldenReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct GoldenRecord {
     pub temperature_k: f64,
-    /// `ok`, `approximate` for a rate that depends on where the time integral ends, or
-    /// `refused`.
+    /// `ok`, `approximate` for a rate that depends on where the time integral ends or that
+    /// [`ReachRecord`] has remarks on, or `refused`.
     pub status: &'static str,
     /// [`SpinBoson::correlation_return`].
     pub correlation_return: Option<f64>,
@@ -437,6 +448,9 @@ pub struct GoldenRecord {
     /// The paths through the crossings of diabatic states.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paths: Option<Vec<PathRecord>>,
+    /// What the rate leaves out, for the states of a potlibc surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach: Option<ReachRecord>,
     pub wall_seconds: f64,
 }
 
@@ -557,6 +571,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         classical_refusal: None,
         channels: None,
         paths: None,
+        reach: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
 }

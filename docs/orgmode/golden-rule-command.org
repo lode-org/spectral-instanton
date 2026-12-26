@@ -1,7 +1,7 @@
 #+TITLE: Golden-rule command
 #+OPTIONS: toc:nil num:nil
 
-=spectral-instanton golden-rule <config.toml>= computes the rate of electron transfer between two states with the instanton of [[file:nonadiabatic.org][the two-panel solver]]. The same report has the exact golden-rule rate of the model and the classical rate of Marcus theory. With energies in place of temperatures in the file it gives [[*Rates at a fixed energy][rates at a fixed energy]]. A [[*A molecule from files][molecule from files]] has no exact rate, and its classical rate is that of nonadiabatic transition-state theory. [[*Diabatic states from a file][Diabatic states from a file]] have that classical rate too, and an exact rate in one coordinate.
+=spectral-instanton golden-rule <config.toml>= computes the rate of electron transfer between two states with the instanton of [[file:nonadiabatic.org][the two-panel solver]]. The same report has the exact golden-rule rate of the model and the classical rate of Marcus theory. With energies in place of temperatures in the file it gives [[*Rates at a fixed energy][rates at a fixed energy]]. A [[*A molecule from files][molecule from files]] has no exact rate, and its classical rate is that of nonadiabatic transition-state theory. [[*Diabatic states from a file][Diabatic states from a file]] have that classical rate too, and an exact rate in one coordinate. [[*Diabatic states from potlibc][Diabatic states from potlibc]] are those of a molecule.
 
 * Weak coupling only
 All three rates are of second order in the electronic coupling $\Delta$. They hold when the coupling is so weak that a passage of the crossing point seldom changes the state. At a stronger coupling they are wrong, and the command gives them all the same: it does not check how strong the coupling is. The number of the exact rate is exact within the golden rule, so it does not show this either.
@@ -71,8 +71,8 @@ This is every diabatic crossing seen from close by, and the exact result is know
 ** =[model]= with =kind = "diabatic"=
 | Key           | Type            | Meaning                                                                              |
 |---------------+-----------------+--------------------------------------------------------------------------------------|
-| =masses_amu=  | list of numbers | Mass of each coordinate, in the order of the coordinates in the file.                |
-| =states=      | table           | The two states and their coupling, see [[*Diabatic states from a file][below]].                                    |
+| =masses_amu=  | list of numbers | Mass of each coordinate, in the order of the coordinates in the file. For a potlibc surface the mass of each atom. |
+| =states=      | table           | The two states and their coupling, from [[*Diabatic states from a file][a file]] or from [[*Diabatic states from potlibc][potlibc]]. |
 
 * Report
 The report has =schema_version=, =command=, =validity=, =system=, =model=, =modes=, =provenance= as for the [[file:output.org][other commands]], and =results= with one row for each temperature. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused.
@@ -80,7 +80,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | Field                             | Meaning                                                                                          |
 |-----------------------------------+--------------------------------------------------------------------------------------------------|
 | =temperature_k=                   | The temperature.                                                                                 |
-| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, or =refused= without an instanton rate. |
+| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends or when =reach= has a reason, or =refused= without an instanton rate. |
 | =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
 | =ratio_to_classical=              | Instanton rate over the classical rate.                                                          |
 | =exact_ratio_to_classical=        | Exact golden-rule rate over the classical rate.                                                  |
@@ -95,6 +95,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =refusal=                         | Null, or the kind and the reason of a missing instanton rate.                                    |
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
+| =reach=                           | For states from potlibc only: [[*What the rate leaves out][what the rate leaves out]].            |
 
 CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=. =git_sha= is last, and there is no wall time.
 
@@ -444,3 +445,71 @@ The hydrogen atom is in its lowest level at 300 K. The well is far from harmonic
 | =refusal=                                               | Null, or why this path has no rate. The row is then refused too. |
 
 A row with more than one path has no =action= and no =product_time_fraction= of its own. CSV has the sum only.
+
+* Diabatic states from potlibc
+Some surfaces of the [[https://github.com/OmniPotentRPC/potlibc][potlibc]] catalogue are made of two or more diabatic states. =kind = "potlibc"= takes two of them by the name of the surface, with a coupling that changes with the geometry. The molecule is free to move and turn, as for [[*A molecule from files][a molecule from files]]. The configuration =crates/spectral-instanton/examples/config/golden-rule-potlibc.toml= is the model of an excited atom that is quenched by a diatomic molecule:
+
+#+begin_src toml
+schema_version = 1
+temperatures = [300.0, 500.0, 1000.0, 2000.0]
+
+[system]
+name = "model of an excited atom that is quenched by a diatomic molecule"
+
+[model]
+kind = "diabatic"
+masses_amu = [6.04695, 1.00782503, 2.01565]
+
+[model.states]
+kind = "potlibc"
+surface = "mch-wl"
+reactant = 1
+product = 2
+minimum = "../../testdata/mch_wl_minimum.xyz"
+crossing = "../../testdata/mch_wl_crossing.xyz"
+#+end_src
+
+| Key                   | Meaning                                                                                                     |
+|-----------------------+-------------------------------------------------------------------------------------------------------------|
+| =surface=             | Name in the catalogue. One without diabatic states is refused.                                              |
+| =library=             | Optional. The file =libpotlibc.so=, see [[file:install.org][installation]]. It needs a version of potlibc with diabatic states. |
+| =reactant=, =product= | Numbers of the two states in the order of potlibc, from 1 on. The first is not always the lowest.           |
+| =minimum=             | XYZ file in ångström of a point near the minimum of the reactant.                                           |
+| =crossing=            | XYZ file of a point near the lowest crossing, with the same atoms in the same order.                        |
+
+The atoms and their order must be those of the surface. A model atom goes by the letter that potlibc gives it, here M, H and X. A surface with a group of atoms in place of one is refused. potlibc has no masses, so =masses_amu= decides them.
+
+The command moves both points to the minimum and to the lowest crossing next to it. =molecule.source= in the report has where they end in bohr, the names and numbers of the states, the charge, and the coupling at both points. The coupling of the rate is the one at the hop. There are no rows for fixed energies.
+
+** What the rate leaves out
+The instanton takes the vibrations as harmonic, the coupling at the hop only, and one path. The command looks on the surface how far this holds, and =reach= in a row has what it finds:
+
+| Field                   | Meaning                                                                                                      |
+|-------------------------+--------------------------------------------------------------------------------------------------------------|
+| =reactant=, =crossing=  | The least harmonic vibration at the minimum and in the crossing. =excess_over_kt= is how far the energy is above the harmonic one at the thermal width, over $k_B T$. It is null when the valley of the vibration ends before. |
+| =coupling=              | The vibration in the crossing that changes the coupling most. =ratio= is the coupling at the thermal width over the one at the crossing. |
+| =product_level_over_kt= | The lowest level of the product above the lowest one in the crossing, over $k_B T$. Null when the product has no minimum below the crossing. |
+| =not_covered=           | The reasons why the rate is approximate, in words. The last entry is there always: minima and crossings that are not in the configuration are not in the rate. |
+
+A row is =approximate= when an energy departs by more than a quarter of $k_B T$, when the square of the coupling changes by more than a quarter, or when the lowest level of the product is above the one in the crossing. These are signs and not an estimate of the error.
+
+** How far off the example is
+All rows of the example are =approximate=, and the rate is much too high. The comparison is with the golden-rule sum over the quantum states of both surfaces in all coordinates of the molecule, with the coupling at every geometry and the same harmonic partition function of the reactant. The sum comes from a calculation of this project and not from the literature. It is exact in the coordinates for a molecule that does not rotate, and approximate in how the rotation couples to the bend:
+
+| Temperature | Instanton, s⁻¹ | Quantum sum, s⁻¹ | Ratio |
+|-------------+----------------+------------------+-------|
+| 300 K       | $3.2 \times 10^{5}$  | $1.6 \times 10^{4}$ | 20  |
+| 500 K       | $4.5 \times 10^{7}$  | $3.1 \times 10^{6}$ | 14  |
+| 1000 K      | $1.7 \times 10^{9}$  | $2.6 \times 10^{8}$ | 6.5 |
+| 2000 K      | $1.1 \times 10^{10}$ | $2.7 \times 10^{9}$ | 4.1 |
+
+=not_covered= names two causes:
+
+- The bend in the crossing is no harmonic vibration. Its wavenumber of 53 cm⁻¹ gives it more room than the molecule has: the energy stays flat up to a bend of about 70° and is then a wall. A classical integral over the bend, with the coupling that grows along it, makes the rate smaller by a factor of 3 at 300 K and 4 at 2000 K.
+- The product has a well of its own just below the crossing, and the molecule vibrates in it. The path has the first pass from one surface to the other and not the later ones, in which the vibration comes back to the crossing. Here they cancel most of the first pass. In energies: at 300 K the rate goes through the lowest level of the two stretches of the product, and the coupling between this level and the reactant is close to a zero. For a molecule that does not rotate, the first pass alone is above the sum over the states by a factor of 4.5 at 300 K, 3.4 at 500 K, 1.7 at 1000 K and 1.2 at 2000 K. That is most of what the bend leaves.
+
+The energy of the lowest product level is in the rate already, so a rate without the energies below it would not be better. Such an error can also go the other way. In the two stretches alone at 300 K, with the well of the product up to 8 kcal/mol deeper, the first pass is between 100 times above the sum and half of it.
+
+The harmonic partition function of the reactant is wrong too, which the ratios do not show. A classical integral over the well gives 0.74 of it at 300 K, so the instanton is about 15 times above the rate there. The well is only 1.3 kcal/mol deep. At 1000 K and above this is less than $k_B T$, and a rate out of the well has little meaning.
+
+Do not use such a rate as a number. It can be more than ten times too high.

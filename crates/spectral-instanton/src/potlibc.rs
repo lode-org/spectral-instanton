@@ -9,6 +9,13 @@
 //! can be zero, and that may write to standard output. It therefore runs in a
 //! child process. When the child ends, the calculation gets an error that says
 //! how, and the report on standard output stays intact.
+//!
+//! Some surfaces are the lowest eigenvalue of a matrix of diabatic states. [`states`] reads
+//! two of these states with their coupling.
+
+pub(crate) mod states;
+
+pub use states::PotlibcStatesConfig;
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::{self, Read, Write};
@@ -41,6 +48,9 @@ const STATIONARY_FORCE: f64 = 1.5e-5;
 
 /// `POTLIBC_UNKNOWN_CHARGE` of potlibc.h.
 const UNKNOWN_CHARGE: c_int = c_int::MIN;
+
+/// `POTLIBC_ATOM_MODEL` of potlibc.h.
+const MODEL_ATOM: c_int = 2;
 
 /// The keys of `[pes]` with `kind = "potlibc"`.
 #[derive(Clone, Debug, Deserialize)]
@@ -104,7 +114,7 @@ pub(crate) fn open_surface(
     config: &PotlibcConfig,
     atoms: Option<Atoms>,
 ) -> Result<PotlibcSurface, SiError> {
-    let (surface, opened) = SurfaceProcess::open(config, atoms)?;
+    let (surface, opened) = SurfaceProcess::open(config, atoms, None)?;
     let handle = SurfaceHandle(Arc::new(Mutex::new(surface)));
     let forces = handle.clone();
     let products = handle.clone();
@@ -139,6 +149,7 @@ impl SurfaceHandle {
 
 const FORCES: u8 = 1;
 const PRODUCT: u8 = 2;
+const STATES: u8 = 3;
 
 const ANSWER: u8 = 0;
 const INVALID_INPUT: u8 = 1;
@@ -158,7 +169,12 @@ struct SurfaceProcess {
 static FORK: Mutex<()> = Mutex::new(());
 
 impl SurfaceProcess {
-    fn open(config: &PotlibcConfig, atoms: Option<Atoms>) -> Result<(Self, Opened), SiError> {
+    /// With `pair` the process answers for these two diabatic states and for nothing else.
+    fn open(
+        config: &PotlibcConfig,
+        atoms: Option<Atoms>,
+        pair: Option<[usize; 2]>,
+    ) -> Result<(Self, Opened), SiError> {
         let start = |error: io::Error| {
             SiError::runtime(format!("start the process of a potlibc surface: {error}"))
         };
@@ -170,7 +186,7 @@ impl SurfaceProcess {
         if pid == 0 {
             drop(pipe);
             let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                serve(child_pipe, config, atoms)
+                serve(child_pipe, config, atoms, pair)
             }));
             // SAFETY: `_exit` has no precondition.
             unsafe { libc::_exit(c_int::from(!matches!(served, Ok(Ok(()))))) }
@@ -331,10 +347,20 @@ fn write_message(pipe: &mut UnixStream, answer: Result<Vec<u8>, SiError>) -> io:
 
 /// The child: open the surface, say what it is or why it did not open, then
 /// answer requests until the parent closes its end.
-fn serve(mut pipe: UnixStream, config: &PotlibcConfig, atoms: Option<Atoms>) -> io::Result<()> {
+fn serve(
+    mut pipe: UnixStream,
+    config: &PotlibcConfig,
+    atoms: Option<Atoms>,
+    pair: Option<[usize; 2]>,
+) -> io::Result<()> {
     // SAFETY: both descriptors belong to the process.
     unsafe { libc::dup2(2, 1) };
-    let (surface, opened) = match Surface::open(config, atoms) {
+    let opened = match pair {
+        None => Surface::open(config, atoms).map(|(surface, opened)| (surface, None, opened)),
+        Some(pair) => Surface::open_states(config, atoms, pair)
+            .map(|(surface, states, opened)| (surface, Some(states), opened)),
+    };
+    let (surface, states, opened) = match opened {
         Ok(opened) => opened,
         Err(error) => return write_message(&mut pipe, Err(error)),
     };
@@ -343,14 +369,18 @@ fn serve(mut pipe: UnixStream, config: &PotlibcConfig, atoms: Option<Atoms>) -> 
     let mut request = [0];
     let mut arrays = vec![0; 2 * length];
     while pipe.read(&mut request)? == 1 {
-        let answer = if request[0] == FORCES {
-            pipe.read_exact(&mut arrays[..length])?;
-            surface
-                .energy_and_gradient(&doubles(&arrays[..length]))
-                .map(|(energy, gradient)| [vec![energy], gradient].concat())
-        } else {
+        let answer = if request[0] == PRODUCT {
             pipe.read_exact(&mut arrays)?;
             surface.product(&doubles(&arrays[..length]), &doubles(&arrays[length..]))
+        } else {
+            pipe.read_exact(&mut arrays[..length])?;
+            let x = doubles(&arrays[..length]);
+            match &states {
+                Some(states) if request[0] == STATES => states.evaluate(&surface, &x),
+                _ => surface
+                    .energy_and_gradient(&x)
+                    .map(|(energy, gradient)| [vec![energy], gradient].concat()),
+            }
         };
         write_message(&mut pipe, answer.map(|values| bytes(&values)))?;
     }
@@ -445,14 +475,15 @@ unsafe fn symbol<T: Copy>(library: &libloading::Library, name: &str) -> Result<T
 }
 
 impl Surface {
-    fn open(config: &PotlibcConfig, atoms: Option<Atoms>) -> Result<(Self, Opened), SiError> {
+    /// The surface of this name, before anything about its atoms was compared.
+    fn load(config: &PotlibcConfig, atoms: Option<Atoms>) -> Result<(Self, Metadata), SiError> {
         let name = config.surface.as_str();
         let path = config.library.as_deref().unwrap_or(Path::new(LIBRARY));
         // SAFETY: loading runs the library's constructors, which is what the
         // configuration asks for.
         let library = unsafe { libloading::Library::new(path) }.map_err(|error| {
             SiError::runtime(format!(
-                "load potlibc: {error}; set pes.library to the path of libpotlibc.so"
+                "load potlibc: {error}; set the key `library` to the path of libpotlibc.so"
             ))
         })?;
         // SAFETY: the types repeat potlibc.h.
@@ -465,8 +496,9 @@ impl Surface {
                 symbol::<Product>(&library, "potlibc_hessian_vector_product")?,
             )
         };
-        let id = CString::new(name)
-            .map_err(|_| SiError::value("pes.surface contains a NUL character"))?;
+        let id = CString::new(name).map_err(|_| {
+            SiError::value("the name of the potlibc surface contains a NUL character")
+        })?;
         let mut handle = std::ptr::null_mut();
         // SAFETY: `id` and `handle` live through both calls.
         let mut status = unsafe { create(id.as_ptr(), &mut handle) };
@@ -497,8 +529,20 @@ impl Surface {
         surface.check(unsafe { get_metadata(surface.handle, metadata.as_mut_ptr()) })?;
         // SAFETY: all-zero is a valid value and potlibc has filled it.
         let metadata = unsafe { metadata.assume_init() };
-        surface.check_interface(&metadata)?;
+        surface.check_units(&metadata)?;
         surface.probe = probe_direction(3 * metadata.atom_count);
+        Ok((surface, metadata))
+    }
+
+    fn open(config: &PotlibcConfig, atoms: Option<Atoms>) -> Result<(Self, Opened), SiError> {
+        let (surface, metadata) = Self::load(config, atoms)?;
+        if metadata.capabilities & ENERGY_FORCES_PRODUCTS != ENERGY_FORCES_PRODUCTS {
+            return Err(SiError::runtime(format!(
+                "potlibc surface `{}` does not give energies, forces and Hessian-vector products",
+                surface.name
+            )));
+        }
+        let name = config.surface.as_str();
         let published = surface.atoms(&metadata)?;
         let reference = match atoms {
             Some(atoms) => {
@@ -536,7 +580,7 @@ impl Surface {
         )))
     }
 
-    fn check_interface(&self, metadata: &Metadata) -> Result<(), SiError> {
+    fn check_units(&self, metadata: &Metadata) -> Result<(), SiError> {
         // SAFETY: potlibc keeps its strings until the handle is destroyed.
         let units = unsafe {
             [
@@ -550,12 +594,6 @@ impl Surface {
                 "potlibc surface `{}` is in units of {}, not in atomic units",
                 self.name,
                 units.join(", ")
-            )));
-        }
-        if metadata.capabilities & ENERGY_FORCES_PRODUCTS != ENERGY_FORCES_PRODUCTS {
-            return Err(SiError::runtime(format!(
-                "potlibc surface `{}` does not give energies, forces and Hessian-vector products",
-                self.name
             )));
         }
         Ok(())
@@ -590,7 +628,11 @@ impl Surface {
             } else {
                 // SAFETY: potlibc keeps its strings until the handle is destroyed.
                 let (label, meaning) = unsafe { (text(atom.label), text(atom.description)) };
-                PublishedAtom::Other(format!("the pseudo-atom {label} ({meaning})"))
+                let what = format!("the pseudo-atom {label} ({meaning})");
+                match atom.kind {
+                    MODEL_ATOM => PublishedAtom::Model { label, what },
+                    _ => PublishedAtom::Other(what),
+                }
             });
         }
         Ok(atoms)
@@ -813,6 +855,12 @@ fn probe_direction(length: usize) -> Vec<f64> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PublishedAtom {
     Element(u64),
+    /// One nucleus that stands for no particular element.
+    Model {
+        label: String,
+        what: String,
+    },
+    /// Several atoms in one, or an atom that potlibc does not know.
     Other(String),
 }
 
@@ -843,7 +891,7 @@ fn elements(surface: &str, published: &[PublishedAtom]) -> Result<Vec<u64>, Stri
     for (index, atom) in published.iter().enumerate() {
         match atom {
             PublishedAtom::Element(number) => expected.push(*number),
-            PublishedAtom::Other(what) => {
+            PublishedAtom::Model { what, .. } | PublishedAtom::Other(what) => {
                 let position = (index + 1).to_string();
                 match others.iter_mut().find(|(other, _)| other == what) {
                     Some((_, positions)) => positions.push(position),

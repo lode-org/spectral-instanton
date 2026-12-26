@@ -1,0 +1,23 @@
+# Needs the potlibc library with its surfaces, in a version with diabatic states. Add
+# `library = "/path/to/libpotlibc.so"` to [model.states] when the system does not find it.
+schema_version = 1
+temperatures = [300.0, 500.0, 1000.0, 2000.0]
+
+[system]
+name = "model of an excited atom that is quenched by a diatomic molecule"
+
+[model]
+kind = "diabatic"
+# potlibc has no masses for this surface. These are the ones it has for the surfaces `mxh-*`.
+masses_amu = [6.04695, 1.00782503, 2.01565]
+
+[model.states]
+kind = "potlibc"
+surface = "mch-wl"
+reactant = 1
+product = 2
+minimum = "../../testdata/mch_wl_minimum.xyz"
+crossing = "../../testdata/mch_wl_crossing.xyz"
+
+[output]
+format = "json"

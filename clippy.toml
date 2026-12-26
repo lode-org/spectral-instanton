@@ -2,8 +2,7 @@
 # the same bits on every CPU. Those of the platform depend on its mathematics
 # library and on fused multiply-add. A step of the lint jobs denies these
 # methods in the libraries and the programs. The tests may call them as a
-# reference. `f64::log2` is not here, as rgsafemath 0.14 has no kernel for it.
-# The exact sums that add big integers on the heap are a reference as well.
+# reference. The exact sums that add big integers on the heap are one as well.
 disallowed-methods = [
     { path = "f64::exp", reason = "use rgsafemath_core::exp_certified" },
     { path = "f64::exp_m1", reason = "use rgsafemath_core::expm1_certified" },
@@ -11,6 +10,7 @@ disallowed-methods = [
     { path = "f64::ln", reason = "use rgsafemath_core::ln_certified" },
     { path = "f64::ln_1p", reason = "use rgsafemath_core::ln1p_certified" },
     { path = "f64::log", reason = "divide two calls of rgsafemath_core::ln_certified" },
+    { path = "f64::log2", reason = "use log_domain::log2" },
     { path = "f64::log10", reason = "its bits depend on the platform" },
     { path = "f64::sin", reason = "use rgsafemath_core::sin_certified, or sinpi_certified for a multiple of pi" },
     { path = "f64::cos", reason = "use rgsafemath_core::cos_certified, or cospi_certified for a multiple of pi" },

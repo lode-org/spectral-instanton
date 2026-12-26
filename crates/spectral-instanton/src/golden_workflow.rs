@@ -9,8 +9,10 @@
 //! [`crate::laplace_inversion`].
 
 mod bound_to_free;
+mod correlation;
 mod diabatic;
 mod fixed_energy;
+mod input_range;
 mod molecule;
 
 use std::fs;
@@ -266,13 +268,7 @@ impl ModelConfig {
                 (Model::CrossedLines(Lines { lines, attempt }), coupling_cm1)
             }
         };
-        let coupling = coupling_cm1 * INVERSE_CM;
-        if !coupling.is_finite() || coupling == 0.0 {
-            return Err(SiError::value(
-                "model.coupling_cm1 has to be finite and not zero",
-            ));
-        }
-        Ok((model, coupling))
+        Ok((model, coupling_cm1 * INVERSE_CM))
     }
 }
 
@@ -295,6 +291,7 @@ impl GoldenConfig {
             )));
         }
         config.rows()?;
+        input_range::require(&config)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
             // The files are read once, for the report.
@@ -397,7 +394,8 @@ pub struct GoldenRecord {
     /// `ok`, `approximate` for a rate that depends on where the time integral ends, or
     /// `refused`.
     pub status: &'static str,
-    /// [`SpinBoson::correlation_return`].
+    /// [`SpinBoson::correlation_return`]. For a molecule it is that of the quadratic surfaces of
+    /// its crossing point.
     pub correlation_return: Option<f64>,
     pub ratio_to_classical: Option<f64>,
     pub exact_ratio_to_classical: Option<f64>,
@@ -417,8 +415,8 @@ pub struct GoldenRecord {
     pub newton_steps: Option<usize>,
     pub gradients: Option<usize>,
     pub hessians: Option<usize>,
-    /// That the instanton is far from the exact rate, and by which factor. Without an exact
-    /// rate there is no such check.
+    /// Why the rate is less certain than its status says, from [`joined`]: that it is far from
+    /// the exact rate and by which factor, or what the harmonic surfaces of a molecule show.
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
@@ -523,8 +521,14 @@ fn instanton(
     on_a_fine_mesh(
         ElementLengths::of(&options),
         |elements| path_on(model, beta, coupling, elements, options.clone()),
-        |rate| rate.error.total().unwrap_or(f64::INFINITY),
+        |rate| rate.error.of_elements().unwrap_or(f64::INFINITY),
     )
+}
+
+/// The warning of a row with all its reasons.
+fn joined(reasons: impl IntoIterator<Item = String>) -> Option<String> {
+    let reasons: Vec<String> = reasons.into_iter().collect();
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 /// The warning of `rate` when it is more than a factor of [`FAR_FROM_EXACT`] from the exact
@@ -593,7 +597,9 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
 }
 
 pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
+    input_range::require(config)?;
     let (model, coupling) = config.model.build()?;
+    input_range::require_warm(config.temperatures.as_deref().unwrap_or_default(), &model)?;
     let (energy_reference, results) = match (config.rows()?, &model) {
         (Rows::Temperatures(temperatures), Model::SpinBoson(bath)) => {
             let rows = temperatures

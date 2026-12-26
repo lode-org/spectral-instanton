@@ -1,12 +1,15 @@
 //! Rows of the `golden-rule` command at a fixed energy.
 
+use std::cell::Cell;
 use std::f64::consts::PI;
 use std::time::Instant;
 
 use rgsafemath_core::{exp_certified, ln_certified};
 use serde::Serialize;
 
-use super::{far_from_exact, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths, KCAL_MOL};
+use super::{
+    far_from_exact, joined, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths, KCAL_MOL,
+};
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::laplace_inversion::{inverse_laplace_at, AtEnergy, ThermalLog};
@@ -57,8 +60,9 @@ pub struct EnergyRecord {
     pub thermal_paths: usize,
     pub gradients: usize,
     pub hessians: usize,
-    /// That the instanton is far from an exact rate, and by which factor. The exact rate is
-    /// that at the energy, or for a bath the one at the stationary temperature.
+    /// Why the rate is less certain than its status says, as at a temperature. The exact rate is
+    /// that at the energy, or for a bath the one at the stationary temperature. A molecule is
+    /// checked at that temperature.
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
@@ -117,8 +121,17 @@ pub(super) struct Cost {
 
 /// `N(E) / (2 pi hbar)`, and the thermal path at its stationary temperature.
 pub(super) struct Flux {
+    /// Its errors leave out those of the Hessians, which finer elements do not make smaller.
     pub at: AtEnergy,
     pub path: LobattoGoldenRate,
+    /// Largest error of `ln k` from the Hessians between the points where they are known.
+    of_hessians: f64,
+}
+
+impl Flux {
+    pub fn total_error(&self) -> f64 {
+        self.at.total_error() + self.of_hessians
+    }
 }
 
 /// Density of states of the reactant.
@@ -292,6 +305,7 @@ pub(super) fn flux(
     let mut start = start;
     let solve = |elements: &ElementLengths| {
         let mut finer = elements.finer(None);
+        let of_hessians = Cell::new(0.0_f64);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
             let options = LobattoGoldenOptions {
                 reactant_check: ReactantCheck::NoReactant,
@@ -300,6 +314,8 @@ pub(super) fn flux(
             let found;
             (found, finer) = path_on(model, beta, coupling, elements, options);
             let found = found?;
+            let of_this = found.error.hessians.unwrap_or(f64::INFINITY);
+            of_hessians.set(of_hessians.get().max(of_this));
             cost.paths += 1;
             cost.gradients += found.calls.gradients;
             cost.hessians += found.calls.hessians;
@@ -309,13 +325,15 @@ pub(super) fn flux(
             let found = path(beta)?;
             Ok(ThermalLog {
                 log: model.log_internal_flux(&found, beta),
-                error: found.error.total().unwrap_or(f64::INFINITY),
+                error: found.error.of_elements().unwrap_or(f64::INFINITY),
             })
         })
         .and_then(|at| {
+            let path = path(at.beta)?;
             Ok(Flux {
                 at,
-                path: path(at.beta)?,
+                path,
+                of_hessians: of_hessians.get(),
             })
         });
         if let Ok(flux) = &found {
@@ -400,7 +418,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         reactant_states_per_kcal_mol: density.map(|density| exp_certified(density.log) * KCAL_MOL),
         ln_cumulative_probability: log_probability,
         ln_error: flux
-            .map(|flux| flux.at.total_error() + density.map_or(0.0, |density| density.error))
+            .map(|flux| flux.total_error() + density.map_or(0.0, |density| density.error))
             .filter(|error| error.is_finite()),
         next_order,
         reactant_next_order,
@@ -411,7 +429,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         thermal_paths: cost.paths,
         gradients: cost.gradients,
         hessians: cost.hessians,
-        warning: at_energy.or(thermal),
+        warning: joined(at_energy.into_iter().chain(thermal)),
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
         channels: None,

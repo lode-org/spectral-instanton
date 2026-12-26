@@ -332,7 +332,7 @@ fn the_model_surface_has_consistent_derivatives() {
 
 /// The gradient gives the Hessian of a free molecule along its six rigid
 /// motions, so a point of the interpolated determinant takes twelve products
-/// for six atoms. One more checks the first point.
+/// for six atoms. The first one takes all eighteen, which show it.
 #[test]
 fn the_interpolated_determinant_asks_no_product_for_a_rigid_motion() {
     let mut top = Top::new(0.2, 0.0);
@@ -351,7 +351,7 @@ fn the_interpolated_determinant_asks_no_product_for_a_rigid_motion() {
     let found = cold_ln_kappa_interpolated(&mut top, &system, beta, ColdOptions::default())
         .expect("interpolated rate");
     let points = found.nodes as u64;
-    assert_eq!(found.rate.det_hvps, 12 * points + 1);
+    assert_eq!(found.rate.det_hvps, 12 * points + 6);
     assert_eq!(found.rate.forces, direct.forces + points);
     let miss = (found.rate.log_kappa - direct.log_kappa).abs();
     assert!(

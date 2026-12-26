@@ -403,6 +403,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
     }
 
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.surface.settled(x)
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.surface.product(x, v)
     }

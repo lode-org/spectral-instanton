@@ -211,6 +211,14 @@ const LOW_ENERGY_ERROR: f64 = 0.2;
 /// Error close to the crossover times the square of [`GeneralizedNaRate::action_margin`].
 const CROSSOVER_ERROR: f64 = 0.3;
 
+/// Largest part of [`GeneralizedNaRate::relative_error`] from the integral over time.
+///
+/// This is empirical. [`GeneralizedNaRate::next_order`] is a term of a series that does not
+/// converge at low temperature, so it grows on where the error of the rate levels off. With
+/// this limit the estimate holds every exact rate that it holds with the whole term, of 1207.
+/// The smallest limit that does so for the 182 rates of the scoreboard is 0.156.
+const LARGEST_TIME_ERROR: f64 = 0.2;
+
 /// Largest share in the rate of the paths without an estimate of such a change.
 const LARGEST_UNKNOWN_CHANGE: f64 = 0.1;
 
@@ -446,7 +454,7 @@ impl GeneralizedNaRate {
     /// bound.
     ///
     /// This is the sum of the parts from the surface ([`Self::surface_error`]), from the
-    /// integral over time ([`Self::next_order`], or its limit [`LARGEST_NEXT_ORDER`] when it
+    /// integral over time (the size of [`Self::next_order`], but at most 0.2, and 0.2 when it
     /// is unknown), from the theory ([`Self::theory_error`]) and from the mesh
     /// ([`Self::mesh_error`]).
     ///
@@ -464,8 +472,11 @@ impl GeneralizedNaRate {
     /// that a path can hop back, with the Landau--Zener exponent `p` of the hop.
     #[must_use]
     pub fn relative_error(&self) -> f64 {
+        let time_error = self.next_order.map_or(LARGEST_TIME_ERROR, |size| {
+            size.abs().min(LARGEST_TIME_ERROR)
+        });
         self.surface_error().unwrap_or(0.0)
-            + self.next_order.map_or(LARGEST_NEXT_ORDER, f64::abs)
+            + time_error
             + self.theory_error
             + self.mesh_error.unwrap_or(0.0)
     }

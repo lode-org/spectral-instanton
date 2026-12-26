@@ -3,6 +3,7 @@ mod bo_instanton;
 mod boundary;
 mod correlation;
 mod distant;
+mod error;
 mod flux_side;
 mod limits;
 mod paths;

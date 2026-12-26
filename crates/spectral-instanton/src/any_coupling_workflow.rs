@@ -376,8 +376,8 @@ pub struct AnyCouplingRecord {
     pub exact_rate_zr: Option<f64>,
     pub ratio_to_exact: Option<f64>,
     /// Estimated relative error of `rate_zr` against the exact rate: the sum of
-    /// `surface_error`, the size of `next_order`, `theory_error` and `numerical_error`. It is
-    /// no bound.
+    /// `surface_error`, the size of `next_order` up to 0.2, `theory_error` and
+    /// `numerical_error`. It is no bound.
     pub rate_error: Option<f64>,
     /// Part of the error from the choice of the dividing surface. Absent without another
     /// surface to compare with.

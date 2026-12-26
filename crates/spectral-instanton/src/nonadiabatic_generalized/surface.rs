@@ -565,7 +565,7 @@ impl<'a> Branches<'a> {
             let differ = |(near, far): (f64, f64)| (near - far).abs() > LARGEST_DISAGREEMENT.ln();
             let far = margin > FAR_FROM_CROSSOVER;
             if unreliable || (far && rates.is_none_or(differ)) {
-                let holds = unknown <= LARGEST_GAP && !far;
+                let holds = unknown <= LARGEST_GAP && !far && !near.is_unresolved();
                 let rates = rates.filter(|_| holds);
                 return Ok(Choice {
                     surface_change: rates.map(|(near, far)| (near - far).exp_m1()),

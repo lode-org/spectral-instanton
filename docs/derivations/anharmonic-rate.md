@@ -154,7 +154,7 @@ is not recommended:
 | | 125 | −0.36 | −0.04 | 0.33 |
 | | 100 | +0.13 | +0.59 | 0.46 |
 | bend alone, two quartic terms | 150 | −0.11, −0.14 | −0.03, −0.03 | 0.08, 0.11 |
-| | 100 | −0.16, −0.19 | −0.15, −0.11 | 0.09, 0.08 |
+| | 100 | −0.18, −0.22 | −0.17, −0.14 | 0.09, 0.08 |
 
 The values are \(\ln k\) less the exact one. The correction makes six of the seven
 better. The push is below 0.1 on both models and does not tell them apart. On

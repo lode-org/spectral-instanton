@@ -50,6 +50,7 @@ mod partition;
 mod path_curvature;
 mod refine;
 mod ring;
+mod sparse;
 mod start;
 #[cfg(test)]
 mod tests;
@@ -75,8 +76,8 @@ pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub(crate) use dense::{mass_weighted, row_major};
 pub(crate) use mesh::PanelSamples;
 pub(crate) use partition::{
-    height_of_minimum, log_rigid_factor, minimum_offset, per_root_mass, reactant_partition,
-    RigidSplit,
+    height_of_minimum, log_rigid_factor, minimum_offset, per_root_mass, raised_by_noise,
+    reactant_partition, RigidSplit,
 };
 pub use mesh::SurfaceCalls;
 pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantCheck, ReactantWell};
@@ -85,6 +86,7 @@ pub use path_curvature::{
     OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
 };
 pub(crate) use refine::{path_error, StoredPath};
+pub(crate) use sparse::{lobatto_golden_rule_sparse_rate, NearbyHessians, PlacedHessian};
 pub use ring::{rpi_golden_rule_rate, RpiGoldenRate};
 
 /// Discretization, tolerances and physics of a two-panel solve.
@@ -529,8 +531,9 @@ pub struct LogRateError {
     /// mode that is the same on both surfaces.
     pub rounding: f64,
     /// Hessians between the points where they are known. It is zero with
-    /// [`HessianSource::Surface`] and the change of `ln k` in the last refinement of
-    /// [`lobatto_golden_rule_path_rate`]. It is `None` with Hessians from a fit and with
+    /// [`HessianSource::Surface`]. From [`lobatto_golden_rule_path_rate`] it contains the
+    /// last refinement and, for a free molecule, the noise of the Hessians with the one of
+    /// the reactant. It is `None` with Hessians from a fit and with
     /// those that the caller brings along in [`Curvature::Path`].
     pub hessians: Option<f64>,
     /// Energy of the reactant geometry above the harmonic minimum, over `k_B T`. With
@@ -543,6 +546,11 @@ impl LogRateError {
     /// Sum of the parts, or `None` when one of them is not known.
     pub fn total(&self) -> Option<f64> {
         Some(self.path + self.determinant + self.rounding + self.hessians? + self.reactant?)
+    }
+
+    /// [`Self::total`] without [`Self::hessians`], which finer elements do not make smaller.
+    pub(crate) fn of_elements(&self) -> Option<f64> {
+        Some(self.path + self.determinant + self.rounding + self.reactant?)
     }
 }
 

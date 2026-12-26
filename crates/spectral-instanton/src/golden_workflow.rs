@@ -523,7 +523,7 @@ fn instanton(
     on_a_fine_mesh(
         ElementLengths::of(&options),
         |elements| path_on(model, beta, coupling, elements, options.clone()),
-        |rate| rate.error.total().unwrap_or(f64::INFINITY),
+        |rate| rate.error.of_elements().unwrap_or(f64::INFINITY),
     )
 }
 

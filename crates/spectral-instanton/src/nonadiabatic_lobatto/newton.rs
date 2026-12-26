@@ -50,6 +50,11 @@ pub(super) trait DiscreteAction {
     fn hessian(&mut self, z: &[f64], samples: &Self::Samples) -> Result<Array2<f64>, SiError>;
     /// Orthonormal rigid motions of the path of a free molecule.
     fn rigid_basis(&self, z: &[f64]) -> Result<Option<Array2<f64>>, SiError>;
+    /// Take what the samples of a step that was refused say about the Hessian at its start.
+    /// Without anything to learn the next step has the same Hessian and is shorter.
+    fn learn_from_refused(&mut self, _samples: &Self::Samples) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -387,6 +392,7 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
     let mut scaled = units.gradient(&state.gradient, gauge.as_ref());
     let mut rounding = 0.0_f64;
     let mut iterations = 0;
+    let mut refused = 0;
     loop {
         let target = options.tolerance.max(rounding);
         if scaled.residual <= target {
@@ -427,7 +433,8 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
         }
 
         let mut accepted = None;
-        for _ in 0..RADIUS_TRIES {
+        let mut learned = false;
+        for _ in refused..RADIUS_TRIES {
             if radius < SMALLEST_RADIUS {
                 break;
             }
@@ -478,7 +485,16 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
             }
             good_steps = 0;
             radius = 0.25 * step.length.min(radius);
+            learned = action.learn_from_refused(&trial_samples);
+            if learned {
+                break;
+            }
         }
+        if learned {
+            refused += 1;
+            continue;
+        }
+        refused = 0;
         let Some((next, next_samples, next_state, next_scaled)) = accepted else {
             break;
         };

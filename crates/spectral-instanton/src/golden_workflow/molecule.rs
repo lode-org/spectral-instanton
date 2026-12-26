@@ -17,7 +17,7 @@ use super::fixed_energy::{
     descends, flux, log_rate, require_bound_energy, require_level, vibrational_density, Cost,
     Density, EnergyRecord, NoResult,
 };
-use super::{instanton, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
+use super::{instanton, GoldenRecord, ThermalPaths, FINE_ENOUGH, INVERSE_CM, KCAL_MOL};
 use crate::climb::relax_minimum;
 use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
@@ -25,14 +25,16 @@ use crate::error::SiError;
 use crate::golden::DiabaticPair;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::{
-    height_of_minimum, lobatto_golden_rule_rate, log_rigid_factor, mass_weighted, minimum_offset,
-    na_tst_and_wc_rate, per_root_mass, reactant_partition, row_major, CrossingPoint,
-    LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate, ReactantCheck,
-    ReactantWell, RigidSplit,
+    height_of_minimum, lobatto_golden_rule_rate, lobatto_golden_rule_sparse_rate, log_rigid_factor,
+    mass_weighted, minimum_offset, na_tst_and_wc_rate, per_root_mass, raised_by_noise,
+    reactant_partition, row_major, CrossingPoint, LobattoGoldenOptions, LobattoGoldenRate,
+    LobattoGoldenSeed, NaTstWcRate, NearbyHessians, PathCurvatureOptions, PlacedHessian,
+    ReactantCheck, ReactantWell, RigidSplit,
 };
 use crate::pes::{Pes, PesDeriv};
 use crate::rearrangements::{distance, equivalent_crossings, rearrangements, EquivalentCrossings};
 use crate::spectral::ExternalMotion;
+use crate::spin_boson::log_vibrational_partition;
 use crate::units::KB_HARTREE;
 use crate::RgpotGate;
 use crate::workflow::{
@@ -41,6 +43,14 @@ use crate::workflow::{
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
 const GRADIENT_ERROR: f64 = 3e-6;
+/// Hessians of an engine along a path. The largest order takes 34, and two elements on each
+/// surface have 36 nodes. The gradients between the nodes of a cold path are off by up to
+/// 4 % of the largest one, and those of another electronic state by about all of it.
+const PATH_HESSIANS: PathCurvatureOptions = PathCurvatureOptions {
+    max_order: 16,
+    tolerance: 0.5 * FINE_ENOUGH,
+    gradient_tolerance: 0.1,
+};
 /// Smallest tolerance of a path on surfaces of an engine.
 const ENGINE_TOLERANCE: f64 = 2e-4;
 /// Largest displacement of an atom between the hop and a turning point at the start, in bohr.
@@ -343,6 +353,8 @@ pub(super) struct Molecule {
     minimum: Vec<f64>,
     reactant: State,
     frequencies: Vec<f64>,
+    /// The same with the noise of the Hessian of the minimum added to it.
+    raised_frequencies: Vec<f64>,
     crossing: Vec<f64>,
     /// The reactant and the product at the crossing point.
     crossed: [State; 2],
@@ -539,6 +551,7 @@ impl Molecule {
             minimum,
             reactant,
             frequencies: Vec::new(),
+            raised_frequencies: Vec::new(),
             crossing,
             crossed,
             engines,
@@ -548,6 +561,16 @@ impl Molecule {
         let masses = coordinate_masses(masses_amu);
         let (partition, _) = reactant_partition(&molecule.well(), &masses, 1.0, 1.0, true)?;
         molecule.frequencies = partition.frequencies;
+        let State {
+            gradient, hessian, ..
+        } = &molecule.reactant;
+        let raised = raised_by_noise(&molecule.minimum, gradient, hessian, &masses)?;
+        let well = ReactantWell {
+            hessian: &raised,
+            ..molecule.well()
+        };
+        let (partition, _) = reactant_partition(&well, &masses, 1.0, 1.0, true)?;
+        molecule.raised_frequencies = partition.frequencies;
         Ok(molecule)
     }
 
@@ -562,6 +585,19 @@ impl Molecule {
 
     pub fn modes(&self) -> usize {
         self.frequencies.len()
+    }
+
+    /// Change of the zero-point energy of the reactant by the noise of its Hessian.
+    fn zero_point_noise(&self) -> f64 {
+        let pairs = self.raised_frequencies.iter().zip(&self.frequencies);
+        0.5 * exact_sum_f64(&pairs.map(|(raised, w)| raised - w).collect::<Vec<_>>())
+    }
+
+    /// Change of `ln Z_R` by the noise of the Hessian of the reactant.
+    fn partition_noise(&self, beta: f64) -> f64 {
+        let [raised, log] = [&self.raised_frequencies, &self.frequencies]
+            .map(|omega| log_vibrational_partition(omega, beta));
+        (raised - log - beta * self.zero_point_noise()).abs()
     }
 
     pub fn summary(&self) -> MoleculeSummary {
@@ -644,7 +680,10 @@ impl Molecule {
                             + channel.log_rigid(&path, beta)
                             - partition.log
                             - per_second,
-                        error: path.error.total().map(|error| error + partition.rounding),
+                        error: path
+                            .error
+                            .total()
+                            .map(|error| error + partition.rounding + self.partition_noise(beta)),
                         beta,
                         next_order: None,
                         path,
@@ -704,6 +743,8 @@ impl Molecule {
         let mut prepare = || -> Result<_, NoResult> {
             require_bound_energy(energy)?;
             let density = vibrational_density(&self.frequencies, energy)?;
+            let raised = vibrational_density(&self.raised_frequencies, energy)?;
+            let noise = (raised.log - density.log).abs();
             let channels = self.channels()?;
             let mut open = Vec::with_capacity(channels.len());
             for channel in channels {
@@ -721,14 +762,14 @@ impl Molecule {
                         .map_err(NoResult::closed),
                 );
             }
-            Ok((open, density))
+            Ok((open, density, noise))
         };
         let prepared = prepare();
         let mut density = None;
-        let solved = prepared.map(|(channels, states)| {
+        let solved = prepared.map(|(channels, states, noise)| {
             density = Some(Density {
                 log: states.log,
-                error: states.total_error(),
+                error: states.total_error() + noise,
                 next_order: Some(states.next_order),
             });
             let mut solve = |channel: Result<Channel<'_>, NoResult>| -> Result<Solved, NoResult> {
@@ -739,7 +780,10 @@ impl Molecule {
                 self.require_minimum(flux.at.beta)?;
                 Ok(Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
-                    error: Some(flux.at.total_error()).filter(|error| error.is_finite()),
+                    error: Some(
+                        flux.total_error() + (flux.at.beta * self.zero_point_noise()).abs(),
+                    )
+                    .filter(|error| error.is_finite()),
                     beta: flux.at.beta,
                     next_order: Some(flux.at.next_order),
                     path: flux.path,
@@ -907,6 +951,8 @@ struct Channel<'a> {
     internal: [Quadratic; 2],
     /// The last path, from which the next one starts.
     last: RefCell<Option<(f64, Start)>>,
+    /// Hessians of the engines along the last path, and at the crossing point before it.
+    nearby: RefCell<NearbyHessians>,
 }
 
 /// Options of a path on quadratic surfaces.
@@ -999,6 +1045,12 @@ impl<'a> Channel<'a> {
             split,
             internal,
             last: RefCell::new(None),
+            nearby: RefCell::new(molecule.crossed.each_ref().map(|state| {
+                vec![PlacedHessian {
+                    fraction: 0.0,
+                    hessian: state.hessian.clone(),
+                }]
+            })),
         })
     }
 
@@ -1179,7 +1231,14 @@ impl<'a> Channel<'a> {
                 });
                 let masses = self.masses.clone();
                 let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
-                lobatto_golden_rule_rate(&mut pair, &start.seed(beta), options)
+                lobatto_golden_rule_sparse_rate(
+                    &mut pair,
+                    &start.seed(beta),
+                    options,
+                    &PATH_HESSIANS,
+                    &mut self.nearby.borrow_mut(),
+                    GRADIENT_ERROR,
+                )
             }
             None => self.solve_quadratic(start, beta, coupling, options),
         }?;
@@ -1470,7 +1529,7 @@ mod tests {
         assert_eq!(levels, [None, None]);
     }
 
-    /// One displaced gradient in about a hundred is that of another electronic state.
+    /// One displaced gradient in about sixty is that of another electronic state.
     #[test]
     fn a_path_survives_an_engine_that_changes_its_state_now_and_then() {
         let smooth = pyramid([LIGHT; 3], true).thermal_row(400.0, 1e-4);
@@ -1483,7 +1542,7 @@ mod tests {
             let displaced = x.iter().zip(&last).all(|(a, b)| (a - b).abs() < 0.011);
             last.copy_from_slice(x);
             calls += 1;
-            if displaced && calls % 97 == 0 {
+            if displaced && calls % 61 == 0 {
                 count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 gradient[3] += 0.2;
                 gradient[0] -= 0.2;
@@ -1493,7 +1552,8 @@ mod tests {
         let engines = molecule.engines.as_mut().unwrap();
         engines.states[1] = RefCell::new(RgpotGate::new(jumping));
         let row = molecule.thermal_row(400.0, 1e-4);
-        assert!(changed.load(std::sync::atomic::Ordering::Relaxed) > 5);
+        let changed = changed.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(changed > 2, "{changed}");
         let (jumped, smooth) = (row.ln_rate.unwrap(), smooth.ln_rate.unwrap());
         assert!((jumped - smooth).abs() < 1e-5, "{jumped} {smooth}");
     }

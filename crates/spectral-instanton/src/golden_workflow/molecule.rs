@@ -1723,7 +1723,7 @@ mod tests {
         for engines in [false, true] {
             let mut molecule = pyramid([LIGHT; 3], engines);
             let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
-            let lift = 0.01;
+            let lift = 0.016;
             if let Some(engines) = &mut molecule.engines {
                 let raised: EngineEval = Box::new(move |x: &[f64]| {
                     let (energy, gradient) = springs(x, true);

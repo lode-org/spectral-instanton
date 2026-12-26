@@ -20,7 +20,7 @@ use serde::Serialize;
 use super::fixed_energy::{
     descends, log_rate, require_bound_energy, require_rotation, thermal_density, Density, NoResult,
 };
-use super::{INVERSE_CM, KCAL_MOL};
+use super::{far_from_exact, INVERSE_CM, KCAL_MOL};
 use crate::crossed_lines::LinearCrossing;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
 use crate::error::SiError;
@@ -40,9 +40,6 @@ const DECAYED: f64 = 40.0;
 /// Points on each part of a thermal average.
 const POINTS: usize = 16;
 const MAX_HALVINGS: usize = 14;
-/// Largest distance of an instanton from the counted states, in the logarithm of the rate, that
-/// is not approximate.
-const CLOSE: f64 = 0.1;
 /// Relative change of a thermal average with twice as many parts that is accepted.
 const CONVERGED: f64 = 1e-9;
 
@@ -278,6 +275,8 @@ pub struct CrossingEnergyRecord {
     pub stationary_temperature_k: Option<f64>,
     /// Energy of the instanton in the coordinate of the crossing.
     pub instanton_path_energy_kcal_mol: Option<f64>,
+    /// That the instanton is far from the weak-coupling rate, and by which factor.
+    pub warning: Option<String>,
     pub instanton_refusal: Option<Refusal>,
     /// Why the row has no rate at all.
     pub refusal: Option<Refusal>,
@@ -294,6 +293,8 @@ pub struct CrossingThermalRecord {
     /// As in [`CrossingEnergyRecord`].
     pub instanton_status: &'static str,
     pub instanton_path_energy_kcal_mol: Option<f64>,
+    /// As in [`CrossingEnergyRecord`].
+    pub warning: Option<String>,
     pub instanton_refusal: Option<Refusal>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
@@ -322,13 +323,19 @@ fn positive(name: &str, values: &[f64]) -> Result<(), SiError> {
     Err(SiError::value(format!("model.{name} has to be positive")))
 }
 
-/// Status of an instanton next to the counted states of the same model.
-fn status(instanton: Option<f64>, counted: Option<f64>, descends: bool) -> &'static str {
-    match instanton.zip(counted) {
-        None => "refused",
-        Some((rate, counted)) if descends && (rate / counted).ln().abs() < CLOSE => "ok",
-        Some(_) => "approximate",
-    }
+/// Status and warning of an instanton next to the counted states of the same model, which have
+/// the exact rate.
+fn against_the_count(
+    instanton: Option<f64>,
+    counted: Option<f64>,
+    descends: bool,
+) -> (&'static str, Option<String>) {
+    let Some((rate, exact)) = instanton.zip(counted) else {
+        return ("refused", None);
+    };
+    let warning = far_from_exact("the instanton rate", (rate / exact).ln());
+    let close = descends && warning.is_none();
+    (if close { "ok" } else { "approximate" }, warning)
 }
 
 impl StatisticalCrossing {
@@ -570,6 +577,11 @@ impl StatisticalCrossing {
         };
         let weak_coupling_rate = of_count(|counted| counted.weak_coupling);
         let instanton_rate = found.map(|found| rate(found.log_probability, &found.density));
+        let descends = found.is_some_and(|found| {
+            descends(Some(found.next_order)) && descends(found.density.next_order)
+        });
+        let (instanton_status, warning) =
+            against_the_count(instanton_rate, weak_coupling_rate, descends);
         CrossingEnergyRecord {
             energy_kcal_mol,
             angular_momentum: momentum,
@@ -582,17 +594,12 @@ impl StatisticalCrossing {
                 .map(|found| exp_certified(found.log_probability)),
             reactant_states_per_kcal_mol: sums
                 .map(|counted| exp_certified(counted.density.log) * KCAL_MOL),
-            instanton_status: status(
-                instanton_rate,
-                weak_coupling_rate,
-                found.is_some_and(|found| {
-                    descends(Some(found.next_order)) && descends(found.density.next_order)
-                }),
-            ),
+            instanton_status,
             next_order: found.map(|found| found.next_order),
             reactant_next_order: found.and_then(|found| found.density.next_order),
             stationary_temperature_k: found.map(|found| 1.0 / (KB_HARTREE * found.beta)),
             instanton_path_energy_kcal_mol: found.map(|found| found.path_energy / KCAL_MOL),
+            warning,
             instanton_refusal: instanton
                 .as_ref()
                 .and_then(|found| found.as_ref().err())
@@ -681,17 +688,18 @@ impl StatisticalCrossing {
         let instanton = instanton();
         let found = instanton.as_ref().ok();
         let average = averages.as_ref().ok();
+        let weak_coupling_rate = average.map(|[weak, _]| *weak);
+        let instanton_rate = found.map(|[rate, _]| *rate);
+        let (instanton_status, warning) =
+            against_the_count(instanton_rate, weak_coupling_rate, true);
         CrossingThermalRecord {
             temperature_k: temperature,
-            weak_coupling_rate_per_s: average.map(|[weak, _]| *weak),
+            weak_coupling_rate_per_s: weak_coupling_rate,
             landau_zener_rate_per_s: average.map(|[_, landau_zener]| *landau_zener),
-            instanton_rate_per_s: found.map(|[rate, _]| *rate),
-            instanton_status: status(
-                found.map(|[rate, _]| *rate),
-                average.map(|[weak, _]| *weak),
-                true,
-            ),
+            instanton_rate_per_s: instanton_rate,
+            instanton_status,
             instanton_path_energy_kcal_mol: found.map(|[_, energy]| *energy),
+            warning,
             instanton_refusal: instanton.as_ref().err().map(NoResult::refusal),
             refusal: averages
                 .as_ref()
@@ -702,7 +710,7 @@ impl StatisticalCrossing {
     }
 }
 
-pub(super) const ENERGY_COLUMNS: [&str; 18] = [
+pub(super) const ENERGY_COLUMNS: [&str; 19] = [
     "energy_kcal_mol",
     "angular_momentum",
     "weak_coupling_rate_per_s",
@@ -721,9 +729,10 @@ pub(super) const ENERGY_COLUMNS: [&str; 18] = [
     "instanton_refusal_reason",
     "refusal_kind",
     "refusal_reason",
+    "warning",
 ];
 
-pub(super) const THERMAL_COLUMNS: [&str; 10] = [
+pub(super) const THERMAL_COLUMNS: [&str; 11] = [
     "temperature_k",
     "weak_coupling_rate_per_s",
     "landau_zener_rate_per_s",
@@ -734,6 +743,7 @@ pub(super) const THERMAL_COLUMNS: [&str; 10] = [
     "instanton_refusal_reason",
     "refusal_kind",
     "refusal_reason",
+    "warning",
 ];
 
 fn refusal_cells(refusal: Option<&Refusal>) -> [String; 2] {
@@ -766,6 +776,7 @@ pub(super) fn energy_cells(row: &CrossingEnergyRecord) -> Vec<String> {
         instanton_reason,
         kind,
         reason,
+        row.warning.clone().unwrap_or_default(),
     ];
     cells.into()
 }
@@ -784,6 +795,7 @@ pub(super) fn thermal_cells(row: &CrossingThermalRecord) -> Vec<String> {
         instanton_reason,
         kind,
         reason,
+        row.warning.clone().unwrap_or_default(),
     ];
     cells.into()
 }
@@ -908,14 +920,24 @@ mod tests {
         let model = methoxy(true);
         for (energy, largest) in [(10.0, 0.05), (14.0, 0.05), (20.0, 0.05)] {
             let row = model.energy_row(energy, None, COUPLING);
-            assert_eq!(row.instanton_status, "ok", "{row:?}");
+            assert_eq!(
+                (row.instanton_status, &row.warning),
+                ("ok", &None),
+                "{row:?}"
+            );
             let ratio = row.instanton_rate_per_s.unwrap() / row.weak_coupling_rate_per_s.unwrap();
             assert!((ratio - 1.0).abs() < largest, "{energy}: {ratio}");
         }
-        assert_eq!(
-            model.energy_row(4.0, None, COUPLING).instanton_status,
-            "approximate"
+        let far = model.energy_row(4.0, None, COUPLING);
+        assert_eq!(far.instanton_status, "approximate");
+        let ratio = far.instanton_rate_per_s.unwrap() / far.weak_coupling_rate_per_s.unwrap();
+        let warning = far.warning.as_ref().unwrap();
+        assert!(
+            warning.contains(&format!("is {ratio:.2} times the exact")),
+            "{warning}"
         );
+        let cells = energy_cells(&far);
+        assert_eq!((ENERGY_COLUMNS[18], &cells[18]), ("warning", warning));
         let cold = model.energy_row(1.0, None, COUPLING);
         assert_eq!(cold.instanton_refusal.unwrap().kind, "below-lowest-level");
         assert!(cold.weak_coupling_rate_per_s.unwrap() > 0.0 && cold.refusal.is_none());

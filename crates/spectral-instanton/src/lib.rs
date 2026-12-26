@@ -38,6 +38,7 @@ mod climb;
 mod forcegate;
 mod index;
 mod interpolated;
+mod node_hessians;
 mod orbit_hessians;
 mod jet;
 mod kink_nufft;

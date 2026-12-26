@@ -243,6 +243,18 @@ pub trait Pes {
         Ok(products)
     }
 
+    /// The geometries at which the next [`Self::product`] calls need every
+    /// column of the Hessian. A store of Hessians measures them here together.
+    /// The default leaves `points` unread, and the products are asked for
+    /// either way.
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = Result<Vec<f64>, SiError>>,
+    ) -> Result<(), SiError> {
+        let _ = points;
+        Ok(())
+    }
+
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
     ///
     /// A surface implements this by evaluating its force on dual numbers.

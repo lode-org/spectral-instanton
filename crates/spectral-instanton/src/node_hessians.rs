@@ -1,0 +1,476 @@
+//! One Hessian for each geometry that the fluctuation determinant asks about.
+//!
+//! The sector determinant propagates two blocks of columns over several grids
+//! in imaginary time, and multiplies the Hessian by every column at every time.
+//! The grids are multiples of one coarse grid and share many of their times,
+//! and both blocks visit all of them. [`NodeHessians`] measures the Hessian the
+//! first time a geometry is met and answers every later product from it. For a
+//! molecule the rigid motions are known from the gradient
+//! ([`invariant_hessian`]), so a Hessian takes `d − 6` products and one
+//! gradient.
+//!
+//! Nothing is interpolated: each answer is the surface's own Hessian at that
+//! geometry, up to the rounding of the sum.
+
+use rgsafemath_core::dot2;
+
+use crate::carried::{invariant_hessian, NodalCurvature};
+use crate::error::SiError;
+use crate::pes::{
+    dense_hessian, whole_hessian, BernsteinOrbit, DirectionalProduct, Pes, PesDeriv, Phase,
+};
+use crate::rigid::RigidSymmetry;
+
+/// Two times that are equal in exact arithmetic give geometries that differ in
+/// their last bits. Below this part of the largest coordinate they are one.
+const SAME_PLACE: f64 = 1.0 / (1_u64 << 44) as f64;
+
+fn same_place(a: &[f64], b: &[f64]) -> bool {
+    let largest = b.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| (a - b).abs() <= SAME_PLACE * largest)
+}
+
+pub(crate) struct NodeHessians<'p, P> {
+    surface: &'p mut P,
+    molecule: bool,
+    active: bool,
+    generation: u64,
+    places: Vec<Vec<f64>>,
+    hessians: Vec<Vec<f64>>,
+    last: usize,
+    /// Gradients that the measurements took.
+    pub(crate) gradients: u64,
+    /// Products that the surface answered.
+    pub(crate) products: u64,
+}
+
+impl<'p, P: Pes> NodeHessians<'p, P> {
+    /// With `active` false every call goes to the surface.
+    pub(crate) fn new(surface: &'p mut P, molecule: bool, active: bool) -> Self {
+        Self {
+            generation: surface.generation(),
+            surface,
+            molecule,
+            active,
+            places: Vec::new(),
+            hessians: Vec::new(),
+            last: 0,
+            gradients: 0,
+            products: 0,
+        }
+    }
+
+    /// Whether the products of `surface` are worth keeping. A surface that
+    /// answers them without a call has nothing to save, and one with linear
+    /// products has a store in the determinant itself.
+    pub(crate) fn pays(surface: &P) -> bool {
+        !surface.linear_product() && !surface.curvature_without_surface_calls()
+    }
+
+    /// Whether [`invariant_hessian`] holds for a free molecule on `surface`.
+    pub(crate) fn turns_freely(surface: &P, molecule: bool) -> bool {
+        molecule && !surface.periodic() && surface.spatial_dimension().is_none_or(|n| n == 3)
+    }
+
+    /// Takes over Hessians that were measured at the nodes of the orbit.
+    pub(crate) fn know(&mut self, measured: &NodalCurvature, path: &[f64], masses: &[f64]) {
+        let d = masses.len();
+        if !self.active {
+            return;
+        }
+        for (place, weighted) in path.chunks_exact(d).zip(&measured.hessians) {
+            self.places.push(place.to_vec());
+            self.hessians.push(
+                weighted
+                    .iter()
+                    .enumerate()
+                    .map(|(ab, value)| value * (masses[ab / d] * masses[ab % d]).sqrt())
+                    .collect(),
+            );
+        }
+    }
+
+    fn is_at(&self, index: usize, x: &[f64]) -> bool {
+        self.places
+            .get(index)
+            .is_some_and(|place| same_place(place, x))
+    }
+
+    fn find(&self, x: &[f64]) -> Option<usize> {
+        (0..self.places.len()).find(|index| self.is_at(*index, x))
+    }
+
+    fn at(&mut self, x: &[f64]) -> Result<&[f64], SiError> {
+        self.forget_an_older_surface();
+        if !self.is_at(self.last, x) {
+            self.last = match self.find(x) {
+                Some(known) => known,
+                None => {
+                    self.measure(vec![x.to_vec()])?;
+                    self.places.len() - 1
+                }
+            };
+        }
+        Ok(&self.hessians[self.last])
+    }
+
+    fn forget_an_older_surface(&mut self) {
+        let generation = self.surface.generation();
+        if generation != self.generation {
+            self.places.clear();
+            self.hessians.clear();
+            self.generation = generation;
+        }
+    }
+
+    /// Measures the Hessian at each of `points`, with one call for all their
+    /// gradients.
+    fn measure(&mut self, points: Vec<Vec<f64>>) -> Result<(), SiError> {
+        let mut left = points.into_iter().peekable();
+        // The first point tells whether the surface has whole Hessians.
+        while let Some(x) = left.peek() {
+            let Some(hessian) = whole_hessian(&mut *self.surface, x)? else {
+                break;
+            };
+            self.places.extend(left.next());
+            self.hessians.push(hessian);
+        }
+        let left: Vec<Vec<f64>> = left.collect();
+        let Some(d) = left.first().map(Vec::len) else {
+            return Ok(());
+        };
+        if !self.molecule {
+            for x in left {
+                self.products += d as u64;
+                self.hessians.push(dense_hessian(&mut *self.surface, &x)?);
+                self.places.push(x);
+            }
+            return Ok(());
+        }
+        self.gradients += left.len() as u64;
+        let gradients = self
+            .surface
+            .try_evaluate(&left.concat(), left.len(), d, 1)?
+            .gradient
+            .filter(|gradients| gradients.len() == left.len() * d)
+            .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
+        for (x, gradient) in left.into_iter().zip(gradients.chunks_exact(d)) {
+            self.hessians.push(invariant_hessian(
+                &mut *self.surface,
+                &x,
+                gradient,
+                &mut self.products,
+            )?);
+            self.places.push(x);
+        }
+        Ok(())
+    }
+}
+
+impl<P: Pes> Pes for NodeHessians<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.surface.evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        self.surface.try_evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        if !self.active {
+            self.products += 1;
+            return self.surface.product(x, v);
+        }
+        if v.len() != x.len() {
+            return Err(SiError::value("directional product length"));
+        }
+        let hessian = self.at(x)?;
+        Ok(hessian
+            .chunks_exact(v.len())
+            .map(|row| dot2(row, v))
+            .collect())
+    }
+
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = Result<Vec<f64>, SiError>>,
+    ) -> Result<(), SiError> {
+        if !self.active {
+            return Ok(());
+        }
+        self.forget_an_older_surface();
+        let mut unknown: Vec<Vec<f64>> = Vec::new();
+        for x in points {
+            let x = x?;
+            if self.find(&x).is_none() && !unknown.iter().any(|y| same_place(y, &x)) {
+                unknown.push(x);
+            }
+        }
+        self.measure(unknown)
+    }
+
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.surface.whole_hessian(x)
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        self.products += 1;
+        self.surface.directional(x, v)
+    }
+
+    /// The store has no jet, so the determinant reads [`Self::product`].
+    fn has_directional_second_derivative(&self) -> bool {
+        !self.active && self.surface.has_directional_second_derivative()
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        self.surface.curvature_without_surface_calls()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        self.surface.values_without_surface_calls()
+    }
+
+    fn enclosed_product(
+        &mut self,
+        x: &[maryada::Interval],
+        v: &[maryada::Interval],
+    ) -> Result<crate::pes::EnclosedProduct, SiError> {
+        self.products += 1;
+        self.surface.enclosed_product(x, v)
+    }
+
+    fn taylor_jet(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        order: usize,
+    ) -> Result<Vec<maryada::Interval>, crate::pes::TaylorRefusal> {
+        self.surface.taylor_jet(x, v, order)
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.surface.set_phase(phase);
+    }
+
+    fn generation(&self) -> u64 {
+        self.surface.generation()
+    }
+
+    fn linear_product(&self) -> bool {
+        self.surface.linear_product()
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        self.surface.spatial_dimension()
+    }
+
+    fn periodic(&self) -> bool {
+        self.surface.periodic()
+    }
+
+    fn rigid_symmetry(&self, x: &[f64], masses: &[f64]) -> Result<RigidSymmetry, SiError> {
+        self.surface.rigid_symmetry(x, masses)
+    }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        self.surface.certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(&mut self, orbit: &BernsteinOrbit<'_>) -> Result<f64, SiError> {
+        self.surface.certified_real_hessian_bound(orbit)
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        self.surface.coupled_well_mpfr_v0()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pes::CallTally;
+    use crate::{coupled_masses, CoupledWell};
+
+    /// Three atoms on springs that prefer a bent geometry.
+    struct Springs {
+        generation: u64,
+        stiffness: f64,
+    }
+
+    impl Springs {
+        fn gradient(&self, x: &[f64]) -> Vec<f64> {
+            let mut gradient = vec![0.0; 9];
+            for (a, b, rest) in [(0, 1, 1.0), (1, 2, 1.2), (0, 2, 1.7)] {
+                let apart: Vec<f64> = (0..3).map(|c| x[3 * a + c] - x[3 * b + c]).collect();
+                let r = apart.iter().map(|c| c * c).sum::<f64>().sqrt();
+                for (c, along) in apart.iter().enumerate() {
+                    let pull = self.stiffness * (r - rest) * along / r;
+                    gradient[3 * a + c] += pull;
+                    gradient[3 * b + c] -= pull;
+                }
+            }
+            gradient
+        }
+    }
+
+    impl Pes for Springs {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            PesDeriv {
+                energy: vec![0.0],
+                gradient: Some(self.gradient(xs)),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let h = 1e-5;
+            let moved = |sign: f64| -> Vec<f64> {
+                let at: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + sign * h * v).collect();
+                self.gradient(&at)
+            };
+            Ok(moved(1.0)
+                .iter()
+                .zip(moved(-1.0))
+                .map(|(up, down)| (up - down) / (2.0 * h))
+                .collect())
+        }
+
+        fn generation(&self) -> u64 {
+            self.generation
+        }
+    }
+
+    const BENT: [f64; 9] = [0.1, 0.9, 0.0, 0.0, 0.0, 0.2, 1.1, -0.1, 0.0];
+
+    #[test]
+    fn a_molecule_is_measured_once_with_three_products_and_a_gradient() {
+        let mut springs = Springs {
+            generation: 0,
+            stiffness: 0.3,
+        };
+        let v: Vec<f64> = (0..9).map(|i| (i as f64 - 3.5) / 7.0).collect();
+        let asked = springs.product(&BENT, &v).expect("product");
+        let mut tally = CallTally::new(&mut springs);
+        let mut nodes = NodeHessians::new(&mut tally, true, true);
+        // The second geometry is the first one with other rounding.
+        let nudged: Vec<f64> = BENT
+            .iter()
+            .map(|x| x * (1.0 + 4.0 * f64::EPSILON))
+            .collect();
+        for x in [&BENT[..], &nudged] {
+            let read = nodes.product(x, &v).expect("product");
+            for (a, b) in read.iter().zip(&asked) {
+                assert!((a - b).abs() < 1e-9, "{a} {b}");
+            }
+        }
+        assert_eq!((nodes.products, nodes.gradients), (3, 1));
+        let mut elsewhere = BENT;
+        elsewhere[0] += 1e-9;
+        nodes.product(&elsewhere, &v).expect("product");
+        assert_eq!((nodes.products, nodes.gradients), (6, 2));
+        assert_eq!((tally.products, tally.gradients), (6, 2));
+    }
+
+    #[test]
+    fn announced_geometries_are_measured_together() {
+        /// Counts how often gradients are asked for, whatever their number.
+        struct Asked(Springs, usize);
+        impl Pes for Asked {
+            fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, _: u8) -> PesDeriv {
+                self.1 += 1;
+                let rows = xs.chunks_exact(d);
+                PesDeriv {
+                    energy: vec![0.0; n],
+                    gradient: Some(rows.flat_map(|x| self.0.gradient(x)).collect()),
+                    hessian: None,
+                }
+            }
+            fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+                self.0.product(x, v)
+            }
+        }
+        let springs = Springs {
+            generation: 0,
+            stiffness: 0.3,
+        };
+        let mut surface = Asked(springs, 0);
+        let mut nodes = NodeHessians::new(&mut surface, true, true);
+        let moved = |by: f64| -> Vec<f64> {
+            let mut x = BENT.to_vec();
+            x[0] += by;
+            x
+        };
+        // The third and the last one are known by then.
+        let points = [moved(0.0), moved(0.1), moved(0.0), moved(0.2), moved(0.1)];
+        nodes
+            .expect_hessians(&mut points.iter().cloned().map(Ok))
+            .expect("Hessians");
+        assert_eq!((nodes.products, nodes.gradients), (9, 3));
+        for x in &points {
+            nodes.product(x, &[1.0; 9]).expect("product");
+        }
+        assert_eq!((nodes.products, nodes.gradients), (9, 3));
+        assert_eq!(surface.1, 1);
+    }
+
+    #[test]
+    fn a_new_generation_of_the_surface_is_measured_again() {
+        let mut v = [1.0; 9];
+        v[0] = -1.0;
+        let mut springs = Springs {
+            generation: 0,
+            stiffness: 0.3,
+        };
+        let mut nodes = NodeHessians::new(&mut springs, true, true);
+        let before = nodes.product(&BENT, &v).expect("product");
+        nodes.surface.generation = 1;
+        nodes.surface.stiffness = 0.6;
+        let after = nodes.product(&BENT, &v).expect("product");
+        for (a, b) in before.iter().zip(&after) {
+            assert!((2.0 * a - b).abs() < 1e-9, "{a} {b}");
+        }
+        assert_eq!(nodes.products, 6);
+    }
+
+    #[test]
+    fn known_hessians_ask_nothing_and_an_inactive_store_asks_every_time() {
+        let masses = coupled_masses();
+        let path = [0.3, 0.1, -0.2, 0.05];
+        let v = [0.4, -0.7];
+        let mut well = CoupledWell::new(1.0);
+        let gradient = well.evaluate(&path, 2, 2, 1).gradient.expect("gradient");
+        let mut counter = crate::counter::CallCounter::default();
+        let measured =
+            NodalCurvature::surface(&mut well, &masses, false, &path, &gradient, &mut counter)
+                .expect("Hessians");
+        let asked = well.product(&path[2..], &v).expect("product");
+
+        let mut nodes = NodeHessians::new(&mut well, false, true);
+        nodes.know(&measured, &path, &masses);
+        let read = nodes.product(&path[2..], &v).expect("product");
+        for (a, b) in read.iter().zip(&asked) {
+            assert!((a - b).abs() <= 1e-14 * b.abs(), "{a} {b}");
+        }
+        assert_eq!(nodes.products, 0);
+
+        let mut plain = NodeHessians::new(&mut well, false, false);
+        plain.know(&measured, &path, &masses);
+        for _ in 0..2 {
+            assert_eq!(plain.product(&path[2..], &v).expect("product"), asked);
+        }
+        assert_eq!(plain.products, 2);
+    }
+}

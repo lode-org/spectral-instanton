@@ -2431,6 +2431,25 @@ where
     /// inverse-growth columns. `dirichlet` marks `Y(start) = 0`, whose first
     /// curvature product is zero without a call. Each inverse column is
     /// `mantissa * exp(log_scale)`.
+    /// Announces the geometries of both legs of [`sector_log_det`]. The times
+    /// are formed as [`Self::run_with_inverse`] forms them.
+    fn expect_level(&mut self, n_steps: usize, n_star: usize) -> Result<(), SiError> {
+        if self.options.integrator != SymplecticIntegrator::StormerTwoStep {
+            return Ok(());
+        }
+        let half = 0.5 * self.problem.beta;
+        let h = half / n_steps as f64;
+        let backward = match self.quarter_reflection {
+            Some(_) => 0..0,
+            None => 0..n_steps - n_star + 1,
+        };
+        let times = (0..=n_star)
+            .map(|n| h * n as f64)
+            .chain(backward.map(|n| half + -h * n as f64));
+        self.pes
+            .expect_hessians(&mut times.map(|tau| (self.problem.orbit_at)(tau)))
+    }
+
     fn run_with_inverse(
         &mut self,
         start: f64,
@@ -5771,6 +5790,7 @@ where
             prop.ln_bar = 0.0;
             let n_steps = coarse * level;
             let star = n_star * level;
+            prop.expect_level(n_steps, star)?;
             let odd = sector_log_det(&mut prop, n_steps, star, None)?;
             let even = sector_log_det(&mut prop, n_steps, star, odd.state.as_ref())?;
             let value = odd.value + even.value;

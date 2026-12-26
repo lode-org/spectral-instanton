@@ -723,8 +723,9 @@ pub struct ColdRate {
     pub continuum_estimate: Option<f64>,
     /// Error that the distance of the point from the orbit leaves in `ln κ`,
     /// or the tolerance where that is larger. It is measured with the last
-    /// correction of the fixed-β corrector and is not a bound. After an
-    /// interpolated search it is the tolerance.
+    /// correction of the fixed-β corrector, unless the distance is too small to
+    /// matter, and is not a bound. After an interpolated search it is the
+    /// tolerance.
     pub orbit_bar: f64,
     /// Nominal floating-point and eigenvalue roundoff terms for the orbit solve.
     pub roundoff_bar: f64,
@@ -2446,14 +2447,44 @@ struct Local {
     correction: Option<LastCorrection>,
 }
 
-/// The last correction of an accepted fixed-β orbit, from which `finish`
-/// measures the error of `ln κ` that the orbit leaves ([`orbit_error`]).
+/// The last correction of an accepted fixed-β orbit. The corrector accepts the
+/// point by it and does not take it. `finish` measures with it the error of
+/// `ln κ` that the orbit leaves ([`orbit_error`]), and takes it where that error
+/// needs it ([`ColdOrbit::corrected`]).
 struct LastCorrection {
     /// The correction of the coefficients.
     step: Vec<f64>,
+    /// Its norm in the path metric.
+    size: f64,
     /// Estimated distance of the point from the orbit, in lengths of `step`.
     left: f64,
 }
+
+impl LastCorrection {
+    /// A correction the point has not taken. The next one is smaller by the
+    /// contraction `theta`, and the linear solve was wrong by `rel`.
+    fn untaken(step: Vec<f64>, size: f64, theta: f64, rel: f64) -> Self {
+        Self {
+            step,
+            size,
+            left: 1.0 / (1.0 - theta) + rel,
+        }
+    }
+
+    /// Whether the orbit is so close that its error is not worth measuring.
+    fn negligible(&self, tol: f64) -> bool {
+        self.left * self.size * LARGEST_ORBIT_FACTOR <= ORBIT_ERROR_SHARE * tol
+    }
+}
+
+/// Share of the orbit's tolerance above which its measured error is taken out
+/// of the path. Below it the correction would change nothing the bar can show.
+const ORBIT_ERROR_SHARE: f64 = 0.1;
+
+/// Factor from the distance of a point from its orbit to the error of `ln κ`,
+/// assumed where the error is not measured. It was at most 28 for four
+/// opacities of `exp(-u² - 2u⁴)` and four of the Eckart barrier.
+const LARGEST_ORBIT_FACTOR: f64 = 50.0;
 
 impl Local {
     /// The nodal Hessians that answer a Jacobian product, or `None` when each
@@ -3058,6 +3089,71 @@ fn trust_region_event(
     }
 }
 
+/// `r / √m`, coordinate by coordinate.
+fn mass_scaled(r: &[f64], masses: &[f64]) -> Vec<f64> {
+    r.chunks_exact(masses.len())
+        .flat_map(|row| row.iter().zip(masses).map(|(value, m)| value / m.sqrt()))
+        .collect()
+}
+
+/// The evaluation of the surface on the path of `point`, without nodal
+/// Hessians.
+fn local_at<P: Pes>(
+    pes: &mut P,
+    counter: &mut CallCounter,
+    system: &ColdSystem<'_>,
+    rotor: Option<&RotorModel>,
+    principal_axes: bool,
+    point: &Point,
+) -> Result<Local, SiError> {
+    let grid = ChirpGrid::new(point.map, point.beta(), dealias_m(point.k_count))?;
+    let eval = chirp::evaluate(
+        &point.coeff,
+        point.k_count,
+        system.masses,
+        &grid,
+        system.e_ts,
+        pes,
+        counter,
+    )?;
+    let symmetry = declared_symmetry(pes, system)?;
+    let rigid = if let Some(symmetry) = symmetry {
+        declared_orbit_basis(&point.coeff, point.k_count, system.masses, symmetry)?
+    } else if principal_axes {
+        let (ts_rank, _, _) = molecular_ts_axes(system.x_ts, system.masses, system.molecule)?;
+        rigid_basis_principal(
+            &point.coeff,
+            point.k_count,
+            system.masses,
+            system.molecule,
+            ts_rank,
+        )?
+    } else {
+        rigid_basis(
+            &point.coeff,
+            point.k_count,
+            system.masses,
+            system_motion(system)?,
+            rotor,
+        )?
+    };
+    let mut rq = mass_scaled(&eval.residual, system.masses);
+    let mut rq_lam = mass_scaled(&eval.residual_log_beta, system.masses);
+    project(&mut rq, &rigid);
+    project(&mut rq_lam, &rigid);
+    Ok(Local {
+        grid,
+        eval,
+        rq,
+        rq_lam,
+        rigid,
+        curvature: None,
+        whole: OnceCell::new(),
+        symmetry,
+        correction: None,
+    })
+}
+
 impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     fn d(&self) -> usize {
         self.system.masses.len()
@@ -3086,60 +3182,20 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     }
 
     fn local(&mut self, point: &Point) -> Result<Local, SiError> {
-        let grid = ChirpGrid::new(point.map, point.beta(), dealias_m(point.k_count))?;
-        let eval = chirp::evaluate(
-            &point.coeff,
-            point.k_count,
-            self.system.masses,
-            &grid,
-            self.system.e_ts,
+        let mut local = local_at(
             self.pes,
             &mut self.counter,
+            self.system,
+            self.rotor.as_ref(),
+            self.principal_axes,
+            point,
         )?;
-        let symmetry = declared_symmetry(self.pes, self.system)?;
-        let rigid = if let Some(symmetry) = symmetry {
-            declared_orbit_basis(&point.coeff, point.k_count, self.system.masses, symmetry)?
-        } else if self.principal_axes {
-            let (ts_rank, _, _) =
-                molecular_ts_axes(self.system.x_ts, self.system.masses, self.system.molecule)?;
-            rigid_basis_principal(
-                &point.coeff,
-                point.k_count,
-                self.system.masses,
-                self.system.molecule,
-                ts_rank,
-            )?
-        } else {
-            rigid_basis(
-                &point.coeff,
-                point.k_count,
-                self.system.masses,
-                system_motion(self.system)?,
-                self.rotor.as_ref(),
-            )?
-        };
-        let mut rq = self.scaled(&eval.residual, point.k_count);
-        let mut rq_lam = self.scaled(&eval.residual_log_beta, point.k_count);
-        project(&mut rq, &rigid);
-        project(&mut rq_lam, &rigid);
-        keep_mirrored(&mut rq, self.linear.mirror.as_deref());
-        keep_mirrored(&mut rq_lam, self.linear.mirror.as_deref());
-        let curvature = if self.carry || self.interpolation.is_some() {
-            Some(self.carried_curvature(&eval)?)
-        } else {
-            None
-        };
-        Ok(Local {
-            grid,
-            eval,
-            rq,
-            rq_lam,
-            rigid,
-            curvature,
-            whole: OnceCell::new(),
-            symmetry,
-            correction: None,
-        })
+        keep_mirrored(&mut local.rq, self.linear.mirror.as_deref());
+        keep_mirrored(&mut local.rq_lam, self.linear.mirror.as_deref());
+        if self.carry || self.interpolation.is_some() {
+            local.curvature = Some(self.carried_curvature(&local.eval)?);
+        }
+        Ok(local)
     }
 
     fn classify_fixed_index(&mut self, point: &Point, local: &Local) -> Result<(), SiError> {
@@ -3799,6 +3855,43 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         self.try_solve(local, pre, k_count, &rhs, rel)
     }
 
+    /// The correction that accepts the orbit at `trial`, solved well enough to
+    /// measure the orbit's error with it. `found` is the correction and its
+    /// size at the relative accuracy `rel`, which decided on the orbit, and
+    /// `step` the size of the one before.
+    ///
+    /// The better solve decides nothing. With noise in the forces it can put an
+    /// orbit outside its tolerance that no further step brings closer.
+    #[allow(clippy::too_many_arguments)]
+    fn last_correction(
+        &mut self,
+        local: &Local,
+        pre: &Precond,
+        trial: &Local,
+        k_count: usize,
+        found: (Vec<f64>, f64),
+        step: f64,
+        rel: f64,
+    ) -> Result<Option<LastCorrection>, SiError> {
+        let (mut correction, mut size) = found;
+        let mut solved = rel;
+        if rel > LAST_CORRECTION_FORCING {
+            match self.simplified_fixed(local, pre, trial, k_count, LAST_CORRECTION_FORCING) {
+                Ok(better) => {
+                    let length = self.correction_norm(&better, 0.0, k_count);
+                    if length < step {
+                        (correction, size, solved) = (better, length, LAST_CORRECTION_FORCING);
+                    }
+                }
+                Err(LinearFailure::Unresolved(_)) => {}
+                Err(LinearFailure::Failed(error)) => return Err(error),
+            }
+        }
+        Ok((0.0 < size && size < step).then(|| {
+            LastCorrection::untaken(self.scaled(&correction, k_count), size, size / step, solved)
+        }))
+    }
+
     /// `point` moved by the mass-weighted correction `dq`.
     fn moved(&self, point: &Point, dq: &[f64]) -> Point {
         let mut moved = point.clone();
@@ -3908,47 +4001,21 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         self.linear.resumed = diagnostic
             .filter(|_| self.interpolation.is_none() && step > 0.0)
             .map(|_| {
+                // The point is not moved, so both corrections are still due.
                 let both: Vec<f64> = pair
                     .newton
                     .iter()
                     .zip(&pair.simplified)
                     .map(|(newton, simplified)| newton + simplified)
                     .collect();
-                LastCorrection {
-                    step: self.scaled(&both, point.k_count),
-                    left: correction_left(simplified / step, rel),
-                }
+                LastCorrection::untaken(
+                    self.scaled(&both, point.k_count),
+                    self.correction_norm(&both, 0.0, point.k_count),
+                    simplified / step,
+                    rel,
+                )
             });
         Ok(diagnostic)
-    }
-
-    /// `point` moved by the correction that accepts it.
-    ///
-    /// The corrector measures how far the accepted point is from the orbit,
-    /// and compares that with an allowance that knows nothing of `ln κ`. The
-    /// determinant is of first order in the distance, with a factor of 15 in
-    /// `ln κ` below a barrier of the form `exp(-u² - 2u⁴)`. The correction is
-    /// known, so it is taken; the new residual costs no Hessian product. Where
-    /// it does not lower the residual, the point stays and the whole
-    /// correction is its distance.
-    fn take_correction(
-        &mut self,
-        point: Point,
-        mut local: Local,
-        mut last: LastCorrection,
-    ) -> Result<(Point, Local), SiError> {
-        let mut moved = point.clone();
-        for (slot, step) in moved.coeff.iter_mut().zip(&last.step) {
-            *slot += step;
-        }
-        let mut moved_local = self.local(&moved)?;
-        if inf_norm(&moved_local.rq)? < inf_norm(&local.rq)? {
-            moved_local.correction = Some(last);
-            return Ok((moved, moved_local));
-        }
-        last.left += 1.0;
-        local.correction = Some(last);
-        Ok((point, local))
     }
 
     /// The terminal stage of a strict fixed-β corrector whose residual meets
@@ -4031,6 +4098,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 CorrectionVerdict::Settled(diagnostic) => {
                     trial_local.correction = (size > 0.0).then(|| LastCorrection {
                         step: self.scaled(&last, k_count),
+                        size,
                         left: diagnostic / size,
                     });
                     return Ok(TerminalStage::Settled {
@@ -4383,8 +4451,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 Constraint::Arclength { .. } => !first && !uncorrected,
             };
             if g <= target && done {
-                if let Some(last) = last.take() {
-                    (point, local) = self.take_correction(point, local, last)?;
+                if last.is_some() {
+                    local.correction = last;
                 }
                 let residual_norm = inf_norm(&self.scaled(&local.eval.residual, point.k_count))?;
                 return Ok(Outcome::Accepted(Corrected {
@@ -4697,20 +4765,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 if settled && g1 <= target {
                     let n1 = norm(&s1);
                     let _ = self.residual_contraction_step(n0, n1, rel, dz)?;
-                    let rel = if self.interpolation.is_none() {
-                        rel.min(LAST_CORRECTION_FORCING)
-                    } else {
-                        rel
-                    };
                     let correction =
                         self.simplified_fixed(&local, pre, &trial_local, point.k_count, rel)?;
                     let simplified = self.correction_norm(&correction, 0.0, point.k_count);
-                    if self.interpolation.is_none() && 0.0 < simplified && simplified < dz {
-                        last = Some(LastCorrection {
-                            step: self.scaled(&correction, point.k_count),
-                            left: correction_left(simplified / dz, rel),
-                        });
-                    }
                     diagnostic = contraction_diagnostic(dz, simplified)?;
                     settled = match diagnostic {
                         Some(value) => value <= target,
@@ -4719,6 +4776,17 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                             false
                         }
                     };
+                    if settled && self.interpolation.is_none() {
+                        last = self.last_correction(
+                            &local,
+                            pre,
+                            &trial_local,
+                            point.k_count,
+                            (correction, simplified),
+                            dz,
+                            rel,
+                        )?;
+                    }
                 } else {
                     if carried && self.interpolation.is_none() {
                         self.stale = true;
@@ -5035,16 +5103,8 @@ fn contraction_diagnostic(step: f64, simplified: f64) -> Result<Option<f64>, SiE
 }
 
 /// Largest relative residual of the linear solve for the last correction of
-/// an orbit. The error of that solve stays in the orbit.
+/// an orbit, by which the orbit's error is measured.
 const LAST_CORRECTION_FORCING: f64 = 0.1;
-
-/// The part of a simplified Newton correction that taking it leaves over.
-///
-/// The next one is smaller by the contraction `theta`, and the linear solve
-/// was wrong by `rel`.
-fn correction_left(theta: f64, rel: f64) -> f64 {
-    theta / (1.0 - theta) + rel
-}
 
 /// Excess of the raw negative tally over the border directions inside it.
 ///
@@ -7100,6 +7160,53 @@ pub(crate) struct ColdOrbit {
     /// The continuation tests read the record.
     #[allow(dead_code)]
     rung_lams: Vec<f64>,
+}
+
+impl ColdOrbit {
+    /// The orbit moved by its last correction, or `None` where that does not lower
+    /// the residual. `spent` are the Hessian products that showed it is needed.
+    fn corrected<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        principal_axes: bool,
+        last: &LastCorrection,
+        spent: u64,
+    ) -> Result<Option<Self>, SiError> {
+        let mut point = self.point.clone();
+        for (slot, step) in point.coeff.iter_mut().zip(&last.step) {
+            *slot += step;
+        }
+        let mut counter = CallCounter::default();
+        let rotor = self.rotor.as_ref();
+        let mut local = local_at(pes, &mut counter, system, rotor, principal_axes, &point)?;
+        if !(inf_norm(&local.rq)? < inf_norm(&self.local.rq)?) {
+            return Ok(None);
+        }
+        let left = last.left - 1.0;
+        local.correction = Some(LastCorrection {
+            step: last.step.clone(),
+            size: last.size,
+            left,
+        });
+        let total = |a: u64, b: u64| {
+            a.checked_add(b)
+                .ok_or_else(|| SiError::runtime("the surface call count overflowed"))
+        };
+        Ok(Some(Self {
+            saddle: self.saddle.clone(),
+            rotor: self.rotor.clone(),
+            residual_norm: inf_norm(&mass_scaled(&local.eval.residual, system.masses))?,
+            contraction_diagnostic: left * last.size,
+            point,
+            local,
+            forces: total(self.forces, counter.gradient)?,
+            hvps: total(self.hvps, spent)?,
+            newton: self.newton.clone(),
+            rung_lams: self.rung_lams.clone(),
+            ..*self
+        }))
+    }
 }
 
 /// A beta-tangent predictor followed by the unchanged fixed-beta Newton
@@ -11379,6 +11486,7 @@ fn jacobi_flow_on_point<P: Pes>(
     Ok((flow, products))
 }
 
+#[derive(Clone, Copy)]
 struct FinishParams<'a, 's> {
     system: &'a ColdSystem<'s>,
     orbit: &'a ColdOrbit,
@@ -11438,8 +11546,9 @@ fn better_determinant(
 /// `ln κ`. The determinant, the phase and the rotational term are of first
 /// order in the distance, and the factor depends on the barrier, so it is
 /// measured: `change` is the difference of `ln κ` between the orbit and the
-/// path without its last correction, and `left` is the part of that correction
-/// which is still missing. The action is of second order and is left out.
+/// path moved back by its last correction, and `left` is the distance from the
+/// orbit in lengths of that correction. The action is of second order and is
+/// left out.
 fn orbit_error(change: f64, left: f64) -> Result<f64, SiError> {
     let error = left * change.abs();
     if !error.is_finite() {
@@ -12167,7 +12276,11 @@ fn finish_with_hill<P: Pes>(
             sum.checked_add(reflection.as_ref().map_or(0, |verified| verified.products))
         })
         .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
-    let (orbit_error, error_products) = match &local.correction {
+    let measured = local
+        .correction
+        .as_ref()
+        .filter(|correction| !correction.negligible(tol));
+    let (orbit_error, error_products) = match measured {
         None => (0.0, 0),
         Some(correction) => {
             let step = |at: usize| correction.step.get(at).copied().unwrap_or(0.0);
@@ -12225,6 +12338,25 @@ fn finish_with_hill<P: Pes>(
     let det_hvps = det_hvps
         .checked_add(error_products)
         .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+    // A path with a verified reflection stays. The linear solve for the
+    // correction stops before it resolves the shift of the kink, which is an
+    // asymmetry of the path. The parity tolerance follows the residual, which
+    // falls with the correction while the asymmetry does not.
+    if let Some(correction) = measured.filter(|correction| {
+        reflection.is_none() && correction.left >= 1.0 && orbit_error > ORBIT_ERROR_SHARE * tol
+    }) {
+        let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
+        if let Some(orbit) = moved {
+            return finish_with_hill(
+                pes,
+                FinishParams {
+                    orbit: &orbit,
+                    ..params
+                },
+                hill,
+            );
+        }
+    }
     let log_kappa = det_raw + phase + log_rot.value + log_2sinh - action;
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("ln κ was not finite"));
@@ -24520,21 +24652,30 @@ pub(crate) mod tests {
         }
     }
 
-    /// The search accepted these orbits one Newton correction early, at a
-    /// distance within its allowance. `ln κ` was off by 9.99e-5 at 96.2 K with
-    /// a bar of 7.2e-5, and by 4.3e-5 and 2.7e-5 at the other two. The
-    /// allowance is in atomic units, so the crossover is at 300 K here. The
-    /// references are quadratures of the periodic orbit.
+    /// The barrier `exp(-u² - 2u⁴)` with its crossover at 300 K, and `β` at
+    /// `kelvin`. The orbit's allowance is in atomic units, so the scale counts.
+    fn steep_barrier_at(kelvin: f64, opacity: f64) -> (SteepGaussian, f64) {
+        let thermal = crate::units::KB_HARTREE * 300.0;
+        (
+            SteepGaussian::new(opacity * thermal, 2.0, opacity),
+            1.0 / (crate::units::KB_HARTREE * kelvin),
+        )
+    }
+
+    /// The search accepted the first of these orbits at a distance within its
+    /// allowance that is an error of 9.99e-5 in `ln κ`, with a bar of 7.2e-5.
+    /// The others were off by 4.3e-5 and 2.7e-5. The references are quadratures
+    /// of the periodic orbit.
     #[test]
-    fn an_orbit_takes_the_correction_that_accepts_it() -> Result<(), SiError> {
+    fn an_orbit_takes_the_correction_that_its_error_needs() -> Result<(), SiError> {
         for (kelvin, opacity, exact) in [
             (96.2, 3.0, 6.097_282_608),
             (89.7, 3.0, 6.692_413_125),
             (99.0, 6.0, 12.350_988_546),
         ] {
-            let thermal = crate::units::KB_HARTREE * 300.0;
-            let rate = SteepGaussian::new(opacity * thermal, 2.0, opacity)
-                .rate(1.0 / (crate::units::KB_HARTREE * kelvin))?;
+            let (mut pes, beta) = steep_barrier_at(kelvin, opacity);
+            let system = pes.system();
+            let rate = cold_ln_kappa(&mut pes, &system, beta)?;
             let error = (rate.log_kappa - exact).abs();
             assert!(
                 error <= rate.bar,
@@ -24546,14 +24687,13 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The same orbit with 0.6 of its last correction undone. The whole of it
-    /// is an error of 1e-4, which the certification bar refuses. The error
-    /// share has to grow with the error.
+    /// The orbit at 96.2 K with a last correction that stops at 0.6 of its way,
+    /// so an error of 4e-5 is left. The orbit's share is 2.5e-5 here and has to
+    /// grow with the error.
     #[test]
     fn an_orbit_short_of_its_correction_widens_the_bar() -> Result<(), SiError> {
-        let (opacity, exact) = (3.0, 6.097_282_608);
-        let beta = 1.0 / (crate::units::KB_HARTREE * 96.2);
-        let mut pes = SteepGaussian::new(opacity * crate::units::KB_HARTREE * 300.0, 2.0, opacity);
+        let exact = 6.097_282_608;
+        let (mut pes, beta) = steep_barrier_at(96.2, 3.0);
         let system = pes.system();
         let mut orbit = cold_orbit(
             &mut pes,
@@ -24562,34 +24702,23 @@ pub(crate) mod tests {
             ColdOptions::default(),
             ColdPreconditioner::Saddle,
         )?;
-        let point = &mut orbit.point;
-        let local = &mut orbit.local;
-        let correction = local
+        let correction = orbit
+            .local
             .correction
             .as_mut()
             .expect("the accepted orbit keeps its last correction");
-        assert!(correction.left < 0.5, "{}", correction.left);
-        let undone = 0.6;
-        correction.left += undone;
-        for (slot, step) in point.coeff.iter_mut().zip(&correction.step) {
-            *slot -= undone * step;
-        }
-        local.eval = chirp::evaluate(
-            &point.coeff,
-            point.k_count,
-            system.masses,
-            &local.grid,
-            system.e_ts,
-            &mut pes,
-            &mut CallCounter::default(),
-        )?;
+        assert!((1.0..1.5).contains(&correction.left), "{}", correction.left);
+        let (part, tol) = (0.6, 0.5 * cold_budget_half());
+        correction.step.iter_mut().for_each(|step| *step *= part);
+        correction.size *= part;
+        correction.left /= part;
         let rate = finish(
             &mut pes,
             FinishParams {
                 system: &system,
                 orbit: &orbit,
                 beta,
-                tol: cold_budget_half(),
+                tol,
                 strict: false,
                 limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                 principal_axes: false,
@@ -24604,7 +24733,7 @@ pub(crate) mod tests {
         let error = (rate.log_kappa - exact).abs();
         // The time steps of the determinant leave 2e-6 of this error, which is
         // not the orbit's to cover.
-        assert!(error > cold_budget_half(), "{error:e}");
+        assert!(error > tol, "{error:e}");
         assert!(
             rate.orbit_bar > 0.9 * error && error <= rate.orbit_bar + rate.det_bar,
             "{error:e} against {:e} and {:e}",
@@ -24615,10 +24744,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_correction_leaves_its_contraction_and_the_error_of_its_solve() {
-        assert_eq!(correction_left(0.0, 0.0), 0.0);
-        assert_eq!(correction_left(0.5, 0.1), 1.1);
-        assert!(correction_left(1.0, 0.1).is_infinite());
+    fn an_untaken_correction_leaves_itself_its_contraction_and_its_solve() {
+        let left = |theta, rel| LastCorrection::untaken(vec![0.0], 1.0, theta, rel).left;
+        assert_eq!(left(0.0, 0.0), 1.0);
+        assert_eq!(left(0.5, 0.1), 2.1);
+        assert!(left(1.0, 0.1).is_infinite());
     }
 
     /// The jump that replaces an overshooting step was longer than that step
@@ -34569,7 +34699,7 @@ pub(crate) mod tests {
             "the orbit tolerance is the default path's"
         );
         assert!(
-            3 * seeded.forces < direct.forces,
+            4 * seeded.forces < direct.forces,
             "{} forces against the continuation's {}: a converged orbit seeded at its own beta costs a fraction of it",
             seeded.forces,
             direct.forces

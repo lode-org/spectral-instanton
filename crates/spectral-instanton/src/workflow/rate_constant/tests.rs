@@ -292,6 +292,7 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
         hvp: None,
         geometry: None,
         saddle: None,
+        charge: None,
         provenance: super::super::Provenance {
             git_sha: String::new(),
             crate_version: String::new(),

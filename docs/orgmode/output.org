@@ -13,21 +13,30 @@ A run writes one report. JSON is the full form; CSV flattens the same fields, wi
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
 
 * Report
-| Field            | Type           | Meaning                                                                             |
-|------------------+----------------+-------------------------------------------------------------------------------------|
-| =schema_version= | integer        | =1=.                                                                                |
-| =command=        | string         | =rate=, =orbit= or =scan=.                                                          |
-| =system=         | string         | =system.name= from the configuration.                                               |
-| =strictness=     | string         | =production= or =certified=.                                                        |
-| =kb_convention=  | string         | =codata2018= or =pre_codata=.                                                       |
-| =pes=            | string         | The surface kind.                                                                   |
-| =hvp=            | object         | Only with an rgpot engine: =method= and =step_bohr= of its Hessian-vector products. |
-| =geometry=       | string or null | The resolved geometry path.                                                         |
-| =saddle=         | object         | Only where the saddle is not the geometry of the file. See below.                   |
-| =provenance=     | object         | See below.                                                                          |
-| =crossover=      | object or null | The crossover temperature. See below.                                               |
-| =results=        | array          | One row per temperature, in the order evaluated.                                    |
-| =rate_constant=  | object         | See below. Only with =[rate_constant]= in the configuration, for a =rate= or =scan= with at least one =ok= row. |
+| Field            | Type           | Meaning                                                                                       |
+|------------------+----------------+-----------------------------------------------------------------------------------------------|
+| =schema_version= | integer        | =1=.                                                                                          |
+| =command=        | string         | =rate=, =orbit= or =scan=.                                                                    |
+| =system=         | string         | =system.name= from the configuration.                                                         |
+| =strictness=     | string         | =production= or =certified=.                                                                  |
+| =kb_convention=  | string         | =codata2018= or =pre_codata=.                                                                 |
+| =pes=            | string         | The surface kind.                                                                             |
+| =hvp=            | object         | Only with an rgpot engine: =method= and =step_bohr= of its Hessian-vector products.           |
+| =geometry=       | string or null | The resolved geometry path, or the atoms and the origin of a geometry that potlibc publishes. |
+| =saddle=         | object         | Only where the saddle is not the geometry of the file. See below.                             |
+| =charge=         | object or null | The charge of a potlibc surface, see below.                                                   |
+| =provenance=     | object         | See below.                                                                                    |
+| =crossover=      | object or null | The crossover temperature. See below.                                                         |
+| =results=        | array          | One row per temperature, in the order evaluated.                                              |
+| =rate_constant=  | object         | See below. Only with =[rate_constant]= in the configuration, for a =rate= or =scan= with at least one =ok= row.|
+
+** =charge=
+Null with every other kind of surface.
+
+| Field   | Type            | Meaning                                                                                          |
+|---------+-----------------+--------------------------------------------------------------------------------------------------|
+| =value= | integer or null | The charge that potlibc publishes. Where it publishes none, =pes.charge=, or null without that key. |
+| =note=  | string or null  | Why potlibc does not confirm =value=. Null when it does.                                         |
 
 ** =provenance=
 | Field           | Meaning                                                                                          |
@@ -323,7 +332,7 @@ recommended, recommended_ln_kappa, recommended_bar, recommended_reason,
 uniform_ln_kappa, uniform_bar, uniform_bar_next_order,
 uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
-warning
+warning, charge, charge_note
 #+end_src
 
 With =[rate_constant]= these follow:

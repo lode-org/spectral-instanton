@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use readcon_core::helpers::{atomic_number_to_symbol, symbol_to_atomic_number};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{RgpotGate, SiError};
 
@@ -35,15 +35,12 @@ const SURFACE_UNAVAILABLE: c_int = 3;
 const UNSUPPORTED: c_int = 10;
 const ATOM_COUNT_REQUIRED: c_int = 11;
 
-/// The ions of the potlibc catalogue. potlibc publishes no charge, only the
-/// name and the reference of a surface; every other surface is of a neutral
-/// system.
-const IONS: [(&str, i32); 4] = [
-    ("h3pluskbnn", 1),
-    ("h3pluskbnnd", 1),
-    ("h3plusuno", 1),
-    ("h3plusunod", 1),
-];
+/// Largest force component, in hartree/bohr, at a published geometry that may
+/// stand for the saddle point. It is the limit of a tight geometry optimization.
+const STATIONARY_FORCE: f64 = 1.5e-5;
+
+/// `POTLIBC_UNKNOWN_CHARGE` of potlibc.h.
+const UNKNOWN_CHARGE: c_int = c_int::MIN;
 
 /// The keys of `[pes]` with `kind = "potlibc"`.
 #[derive(Clone, Debug, Deserialize)]
@@ -54,28 +51,72 @@ pub struct PotlibcConfig {
     /// The potlibc shared library. The system's loader finds it when absent.
     #[serde(default)]
     pub library: Option<PathBuf>,
-    /// Total charge of the system.
+    /// Total charge of the system. The one that potlibc publishes when absent.
     #[serde(default)]
-    pub charge: i32,
+    pub charge: Option<i32>,
+}
+
+/// Total charge of the system on a potlibc surface, for the report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceCharge {
+    /// The charge that potlibc publishes, or else the one of the configuration.
+    pub value: Option<i32>,
+    /// Why potlibc does not confirm `value`. `None` when it does.
+    pub note: Option<String>,
+}
+
+/// The atoms of a configuration with `system.geometry`.
+#[derive(Clone, Copy)]
+pub(crate) struct Atoms<'a> {
+    pub symbols: &'a [String],
+    pub coordinates_bohr: &'a [f64],
+}
+
+/// The geometry that potlibc publishes for a surface.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ReferenceGeometry {
+    pub symbols: Vec<String>,
+    pub coordinates_bohr: Vec<f64>,
+    pub origin: String,
+}
+
+/// What the child says about the surface that it opened.
+#[derive(Serialize, Deserialize)]
+struct Opened {
+    charge: SurfaceCharge,
+    /// Present when the configuration gives no geometry.
+    reference: Option<ReferenceGeometry>,
 }
 
 type Evaluation = Box<dyn FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send>;
 pub(crate) type PotlibcGate = RgpotGate<Evaluation>;
 
+pub(crate) struct PotlibcSurface {
+    pub gate: PotlibcGate,
+    pub handle: SurfaceHandle,
+    pub charge: SurfaceCharge,
+    pub reference: Option<ReferenceGeometry>,
+}
+
 /// Open the surface and refuse one that does not describe the given atoms.
-pub(crate) fn potlibc_gate(
+/// Without atoms, take the geometry that potlibc publishes.
+pub(crate) fn open_surface(
     config: &PotlibcConfig,
-    symbols: &[String],
-    coordinates_bohr: &[f64],
-) -> Result<(PotlibcGate, SurfaceHandle), SiError> {
-    let surface = SurfaceProcess::open(config, symbols, coordinates_bohr)?;
+    atoms: Option<Atoms>,
+) -> Result<PotlibcSurface, SiError> {
+    let (surface, opened) = SurfaceProcess::open(config, atoms)?;
     let handle = SurfaceHandle(Arc::new(Mutex::new(surface)));
     let forces = handle.clone();
     let products = handle.clone();
     let evaluation: Evaluation = Box::new(move |x| forces.lock().energy_and_gradient(x));
     let mut gate = RgpotGate::new(evaluation);
     gate.set_product(move |x, v| products.lock().product(x, v));
-    Ok((gate, handle))
+    Ok(PotlibcSurface {
+        gate,
+        handle,
+        charge: opened.charge,
+        reference: opened.reference,
+    })
 }
 
 /// The surface behind a gate, for the failures that the solver does not report.
@@ -117,11 +158,7 @@ struct SurfaceProcess {
 static FORK: Mutex<()> = Mutex::new(());
 
 impl SurfaceProcess {
-    fn open(
-        config: &PotlibcConfig,
-        symbols: &[String],
-        coordinates_bohr: &[f64],
-    ) -> Result<Self, SiError> {
+    fn open(config: &PotlibcConfig, atoms: Option<Atoms>) -> Result<(Self, Opened), SiError> {
         let start = |error: io::Error| {
             SiError::runtime(format!("start the process of a potlibc surface: {error}"))
         };
@@ -133,7 +170,7 @@ impl SurfaceProcess {
         if pid == 0 {
             drop(pipe);
             let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                serve(child_pipe, config, symbols, coordinates_bohr)
+                serve(child_pipe, config, atoms)
             }));
             // SAFETY: `_exit` has no precondition.
             unsafe { libc::_exit(c_int::from(!matches!(served, Ok(Ok(()))))) }
@@ -150,8 +187,9 @@ impl SurfaceProcess {
             ended: None,
             failure: None,
         };
-        surface.receive(0, "was opened")?;
-        Ok(surface)
+        let opened = serde_json::from_slice(&surface.receive("was opened")?)
+            .map_err(|error| SiError::runtime(format!("read what a surface is: {error}")))?;
+        Ok((surface, opened))
     }
 
     fn energy_and_gradient(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
@@ -188,7 +226,7 @@ impl SurfaceProcess {
                 }
                 // A child that has ended shows in the answer that never comes.
                 let _ = self.pipe.write_all(&message);
-                self.receive(length, doing)
+                self.receive_numbers(length, doing)
             }
         };
         if let Err(error) = &answer {
@@ -197,7 +235,7 @@ impl SurfaceProcess {
         answer
     }
 
-    fn receive(&mut self, length: usize, doing: &str) -> Result<Vec<f64>, SiError> {
+    fn receive(&mut self, doing: &str) -> Result<Vec<u8>, SiError> {
         let Ok((tag, payload)) = read_message(&mut self.pipe) else {
             let reason = format!(
                 "the potlibc surface `{}` stopped the program while it {doing} ({}); its last \
@@ -216,7 +254,11 @@ impl SurfaceProcess {
                 _ => SiError::runtime(text),
             });
         }
-        let values = doubles(&payload);
+        Ok(payload)
+    }
+
+    fn receive_numbers(&mut self, length: usize, doing: &str) -> Result<Vec<f64>, SiError> {
+        let values = doubles(&self.receive(doing)?);
         if values.len() != length {
             return Err(SiError::runtime(format!(
                 "the process of the potlibc surface `{}` gave {} numbers in place of {length}",
@@ -271,13 +313,14 @@ fn read_message(pipe: &mut UnixStream) -> io::Result<(u8, Vec<u8>)> {
     Ok((head[0], payload))
 }
 
-fn write_message(pipe: &mut UnixStream, answer: &Result<Vec<f64>, SiError>) -> io::Result<()> {
+fn bytes(values: &[f64]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+}
+
+fn write_message(pipe: &mut UnixStream, answer: Result<Vec<u8>, SiError>) -> io::Result<()> {
     let (tag, payload) = match answer {
-        Ok(values) => (
-            ANSWER,
-            values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
-        ),
-        Err(SiError::Value(text)) => (INVALID_INPUT, text.clone().into_bytes()),
+        Ok(payload) => (ANSWER, payload),
+        Err(SiError::Value(text)) => (INVALID_INPUT, text.into_bytes()),
         Err(error) => (FAILURE, error.to_string().into_bytes()),
     };
     let mut message = vec![tag];
@@ -286,35 +329,30 @@ fn write_message(pipe: &mut UnixStream, answer: &Result<Vec<f64>, SiError>) -> i
     pipe.write_all(&message)
 }
 
-/// The child: open the surface, say whether that worked, then answer requests
-/// until the parent closes its end.
-fn serve(
-    mut pipe: UnixStream,
-    config: &PotlibcConfig,
-    symbols: &[String],
-    coordinates_bohr: &[f64],
-) -> io::Result<()> {
+/// The child: open the surface, say what it is or why it did not open, then
+/// answer requests until the parent closes its end.
+fn serve(mut pipe: UnixStream, config: &PotlibcConfig, atoms: Option<Atoms>) -> io::Result<()> {
     // SAFETY: both descriptors belong to the process.
     unsafe { libc::dup2(2, 1) };
-    let surface = match Surface::open(config, symbols, coordinates_bohr) {
-        Ok(surface) => surface,
-        Err(error) => return write_message(&mut pipe, &Err(error)),
+    let (surface, opened) = match Surface::open(config, atoms) {
+        Ok(opened) => opened,
+        Err(error) => return write_message(&mut pipe, Err(error)),
     };
-    write_message(&mut pipe, &Ok(Vec::new()))?;
-    let bytes = 8 * coordinates_bohr.len();
+    write_message(&mut pipe, Ok(serde_json::to_vec(&opened)?))?;
+    let length = 8 * surface.probe.len();
     let mut request = [0];
-    let mut arrays = vec![0; 2 * bytes];
+    let mut arrays = vec![0; 2 * length];
     while pipe.read(&mut request)? == 1 {
         let answer = if request[0] == FORCES {
-            pipe.read_exact(&mut arrays[..bytes])?;
+            pipe.read_exact(&mut arrays[..length])?;
             surface
-                .energy_and_gradient(&doubles(&arrays[..bytes]))
+                .energy_and_gradient(&doubles(&arrays[..length]))
                 .map(|(energy, gradient)| [vec![energy], gradient].concat())
         } else {
             pipe.read_exact(&mut arrays)?;
-            surface.product(&doubles(&arrays[..bytes]), &doubles(&arrays[bytes..]))
+            surface.product(&doubles(&arrays[..length]), &doubles(&arrays[length..]))
         };
-        write_message(&mut pipe, &answer)?;
+        write_message(&mut pipe, answer.map(|values| bytes(&values)))?;
     }
     Ok(())
 }
@@ -344,10 +382,33 @@ struct AtomDescription {
     mass_reference: *const c_char,
 }
 
+/// `potlibc_electronic_state`, which potlibc has together with
+/// `potlibc_get_electronic_state`.
+#[repr(C)]
+struct ElectronicState {
+    charge: c_int,
+    charge_source: c_int,
+    charge_reference: *const c_char,
+    multiplicity: c_int,
+    multiplicity_reference: *const c_char,
+}
+
+/// `potlibc_reference_geometry`, which potlibc has together with
+/// `potlibc_get_reference_geometry`.
+#[repr(C)]
+struct PublishedGeometry {
+    source: c_int,
+    coordinates: *const f64,
+    description: *const c_char,
+    reference: *const c_char,
+}
+
 type Create = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
 type CreateSized = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void) -> c_int;
 type GetMetadata = unsafe extern "C" fn(*const c_void, *mut Metadata) -> c_int;
 type GetAtom = unsafe extern "C" fn(*const c_void, usize, *mut AtomDescription) -> c_int;
+type GetElectronicState = unsafe extern "C" fn(*const c_void, *mut ElectronicState) -> c_int;
+type GetReferenceGeometry = unsafe extern "C" fn(*const c_void, *mut PublishedGeometry) -> c_int;
 type Evaluate = unsafe extern "C" fn(*mut c_void, usize, *const f64, *mut f64, *mut f64) -> c_int;
 type Product = unsafe extern "C" fn(*mut c_void, usize, *const f64, *const f64, *mut f64) -> c_int;
 type StatusString = unsafe extern "C" fn(c_int) -> *const c_char;
@@ -384,11 +445,7 @@ unsafe fn symbol<T: Copy>(library: &libloading::Library, name: &str) -> Result<T
 }
 
 impl Surface {
-    fn open(
-        config: &PotlibcConfig,
-        symbols: &[String],
-        coordinates_bohr: &[f64],
-    ) -> Result<Self, SiError> {
+    fn open(config: &PotlibcConfig, atoms: Option<Atoms>) -> Result<(Self, Opened), SiError> {
         let name = config.surface.as_str();
         let path = config.library.as_deref().unwrap_or(Path::new(LIBRARY));
         // SAFETY: loading runs the library's constructors, which is what the
@@ -414,16 +471,21 @@ impl Surface {
         // SAFETY: `id` and `handle` live through both calls.
         let mut status = unsafe { create(id.as_ptr(), &mut handle) };
         if status == ATOM_COUNT_REQUIRED {
+            let Some(atoms) = atoms else {
+                return Err(SiError::value(format!(
+                    "potlibc surface `{name}` takes any number of atoms and needs system.geometry"
+                )));
+            };
             // SAFETY: as above.
-            status = unsafe { create_sized(id.as_ptr(), symbols.len(), &mut handle) };
+            status = unsafe { create_sized(id.as_ptr(), atoms.symbols.len(), &mut handle) };
         }
-        let surface = Self {
+        let mut surface = Self {
             name: name.to_string(),
             library,
             handle,
             evaluate,
             product,
-            probe: probe_direction(coordinates_bohr.len()),
+            probe: Vec::new(),
         };
         if status == INVALID_SURFACE_ID || status == SURFACE_UNAVAILABLE {
             return Err(surface.unavailable());
@@ -436,11 +498,26 @@ impl Surface {
         // SAFETY: all-zero is a valid value and potlibc has filled it.
         let metadata = unsafe { metadata.assume_init() };
         surface.check_interface(&metadata)?;
-        check_atoms(name, symbols, &surface.atoms(&metadata)?)
-            .and_then(|()| check_charge(name, config.charge))
+        surface.probe = probe_direction(3 * metadata.atom_count);
+        let published = surface.atoms(&metadata)?;
+        let reference = match atoms {
+            Some(atoms) => {
+                check_atoms(name, atoms.symbols, &published).map_err(SiError::Value)?;
+                None
+            }
+            None => {
+                let elements = elements(name, &published).map_err(SiError::Value)?;
+                Some(surface.reference_geometry(&elements)?)
+            }
+        };
+        let charge = system_charge(name, config.charge, surface.published_charge()?)
             .map_err(SiError::Value)?;
-        surface.check_not_constant(coordinates_bohr)?;
-        Ok(surface)
+        surface.check_not_constant(match (&reference, atoms) {
+            (Some(reference), _) => &reference.coordinates_bohr,
+            (None, Some(atoms)) => atoms.coordinates_bohr,
+            (None, None) => unreachable!("one of the two gives the geometry"),
+        })?;
+        Ok((surface, Opened { charge, reference }))
     }
 
     fn check(&self, status: c_int) -> Result<(), SiError> {
@@ -517,6 +594,85 @@ impl Surface {
             });
         }
         Ok(atoms)
+    }
+
+    /// The charge, or why there is none.
+    fn published_charge(&self) -> Result<Result<i32, String>, SiError> {
+        // SAFETY: the type repeats potlibc.h.
+        let Ok(get_state) = (unsafe {
+            symbol::<GetElectronicState>(&self.library, "potlibc_get_electronic_state")
+        }) else {
+            return Ok(Err(format!(
+                "this version of potlibc does not publish the charge of `{}`",
+                self.name
+            )));
+        };
+        let mut state = std::mem::MaybeUninit::<ElectronicState>::zeroed();
+        // SAFETY: `handle` is live and `state` has the header's layout.
+        self.check(unsafe { get_state(self.handle, state.as_mut_ptr()) })?;
+        // SAFETY: all-zero is a valid value and potlibc has filled it.
+        let state = unsafe { state.assume_init() };
+        if state.charge != UNKNOWN_CHARGE {
+            return Ok(Ok(state.charge));
+        }
+        // SAFETY: potlibc keeps its strings until the handle is destroyed.
+        let reason = unsafe { text(state.charge_reference) };
+        Ok(Err(format!(
+            "potlibc does not know the charge of `{}`: {reason}",
+            self.name
+        )))
+    }
+
+    /// The published geometry, if it is a stationary point of this surface. It
+    /// can also be a test input or the saddle point of another surface.
+    fn reference_geometry(&self, elements: &[u64]) -> Result<ReferenceGeometry, SiError> {
+        let refuse = |reason: &str| {
+            SiError::value(format!(
+                "potlibc surface `{}` needs system.geometry: {reason}",
+                self.name
+            ))
+        };
+        // SAFETY: the type repeats potlibc.h.
+        let get_geometry = unsafe {
+            symbol::<GetReferenceGeometry>(&self.library, "potlibc_get_reference_geometry")
+        }
+        .map_err(|_| refuse("this version of potlibc does not say what its geometries are"))?;
+        let mut geometry = std::mem::MaybeUninit::<PublishedGeometry>::zeroed();
+        // SAFETY: `handle` is live and `geometry` has the header's layout.
+        self.check(unsafe { get_geometry(self.handle, geometry.as_mut_ptr()) })?;
+        // SAFETY: all-zero is a valid value and potlibc has filled it.
+        let geometry = unsafe { geometry.assume_init() };
+        if geometry.coordinates.is_null() {
+            return Err(refuse("potlibc has no geometry for it"));
+        }
+        // SAFETY: potlibc publishes three coordinates for each atom, and keeps
+        // them and its strings until the handle is destroyed.
+        let (coordinates, origin) = unsafe {
+            (
+                std::slice::from_raw_parts(geometry.coordinates, self.probe.len()).to_vec(),
+                format!(
+                    "{} ({})",
+                    text(geometry.description),
+                    text(geometry.reference)
+                ),
+            )
+        };
+        let (_, gradient) = self.energy_and_gradient(&coordinates)?;
+        let force = gradient.iter().fold(0.0_f64, |max, g| max.max(g.abs()));
+        if force > STATIONARY_FORCE {
+            return Err(refuse(&format!(
+                "the published geometry, {origin}, is not stationary on this surface; the largest \
+                 force on it is {force:.1e} hartree/bohr"
+            )));
+        }
+        Ok(ReferenceGeometry {
+            symbols: elements
+                .iter()
+                .map(|&z| atomic_number_to_symbol(z).to_string())
+                .collect(),
+            coordinates_bohr: coordinates,
+            origin: format!("potlibc for {}: {origin}", element_list(elements)),
+        })
     }
 
     /// Refuse a surface whose energy does not depend on the geometry.
@@ -680,11 +836,8 @@ fn element_list(numbers: &[u64]) -> String {
     symbols.join(" ")
 }
 
-fn check_atoms(
-    surface: &str,
-    symbols: &[String],
-    published: &[PublishedAtom],
-) -> Result<(), String> {
+/// The elements of the surface, if it is made of nothing else.
+fn elements(surface: &str, published: &[PublishedAtom]) -> Result<Vec<u64>, String> {
     let mut expected = Vec::with_capacity(published.len());
     let mut others: Vec<(&str, Vec<String>)> = Vec::new();
     for (index, atom) in published.iter().enumerate() {
@@ -713,6 +866,15 @@ fn check_atoms(
             others.join("; ")
         ));
     }
+    Ok(expected)
+}
+
+fn check_atoms(
+    surface: &str,
+    symbols: &[String],
+    published: &[PublishedAtom],
+) -> Result<(), String> {
+    let expected = elements(surface, published)?;
     let mut found = Vec::with_capacity(symbols.len());
     for (index, symbol) in symbols.iter().enumerate() {
         match symbol_to_atomic_number(symbol) {
@@ -745,18 +907,31 @@ fn check_atoms(
     ))
 }
 
-fn check_charge(surface: &str, charge: i32) -> Result<(), String> {
-    let expected = IONS
-        .iter()
-        .find(|(name, _)| *name == surface)
-        .map_or(0, |(_, charge)| *charge);
-    if charge == expected {
-        return Ok(());
+/// Compare the charge of the configuration with the published one. A charge
+/// that potlibc does not know is no reason to refuse the surface.
+fn system_charge(
+    surface: &str,
+    configured: Option<i32>,
+    published: Result<i32, String>,
+) -> Result<SurfaceCharge, String> {
+    match (configured, published) {
+        (Some(charge), Ok(expected)) if charge != expected => Err(format!(
+            "potlibc surface `{surface}` is for a system of charge {expected}, and pes.charge is \
+             {charge}"
+        )),
+        (_, Ok(charge)) => Ok(SurfaceCharge {
+            value: Some(charge),
+            note: None,
+        }),
+        (Some(charge), Err(reason)) => Ok(SurfaceCharge {
+            value: Some(charge),
+            note: Some(format!("{reason}; pes.charge was not checked")),
+        }),
+        (None, Err(reason)) => Ok(SurfaceCharge {
+            value: None,
+            note: Some(reason),
+        }),
     }
-    Err(format!(
-        "potlibc surface `{surface}` is for a system of charge {expected}, and pes.charge is \
-         {charge}"
-    ))
 }
 
 fn surface_names(directories: &[PathBuf]) -> Vec<String> {
@@ -797,20 +972,20 @@ mod tests {
         text.split_whitespace().map(str::to_string).collect()
     }
 
-    fn elements(numbers: &[u64]) -> Vec<PublishedAtom> {
+    fn published(numbers: &[u64]) -> Vec<PublishedAtom> {
         numbers.iter().map(|&z| PublishedAtom::Element(z)).collect()
     }
 
     #[test]
     fn matching_atoms_pass_and_isotope_symbols_count_as_hydrogen() {
-        let published = elements(&[1, 6, 1]);
+        let published = published(&[1, 6, 1]);
         assert_eq!(check_atoms("s", &symbols("H C H"), &published), Ok(()));
         assert_eq!(check_atoms("s", &symbols("D C T"), &published), Ok(()));
     }
 
     #[test]
     fn another_order_and_other_atoms_have_their_own_messages() {
-        let published = elements(&[1, 6, 1]);
+        let published = published(&[1, 6, 1]);
         let order = check_atoms("s", &symbols("C H H"), &published).unwrap_err();
         assert!(
             order.contains("for the atoms H C H in this order"),
@@ -841,13 +1016,25 @@ mod tests {
     }
 
     #[test]
-    fn the_charge_must_be_that_of_the_surface() {
-        assert_eq!(check_charge("ch52008", 0), Ok(()));
-        assert_eq!(check_charge("h3plusuno", 1), Ok(()));
-        assert!(check_charge("ch52008", 1).unwrap_err().contains("charge 0"));
-        assert!(check_charge("h3plusuno", 0)
-            .unwrap_err()
-            .contains("charge 1"));
+    fn a_known_charge_is_compared_and_an_unknown_one_is_noted() {
+        let known = SurfaceCharge {
+            value: Some(1),
+            note: None,
+        };
+        assert_eq!(system_charge("s", None, Ok(1)), Ok(known.clone()));
+        assert_eq!(system_charge("s", Some(1), Ok(1)), Ok(known));
+        let other = system_charge("s", Some(0), Ok(1)).unwrap_err();
+        assert!(other.contains("charge 1, and pes.charge is 0"), "{other}");
+
+        let unknown = || Err("no charge".to_string());
+        let absent = system_charge("s", None, unknown()).unwrap();
+        assert_eq!(
+            (absent.value, absent.note.as_deref()),
+            (None, Some("no charge"))
+        );
+        let given = system_charge("s", Some(-1), unknown()).unwrap();
+        assert_eq!(given.value, Some(-1));
+        assert!(given.note.unwrap().ends_with("pes.charge was not checked"));
     }
 
     #[test]

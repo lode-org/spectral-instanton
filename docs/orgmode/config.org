@@ -115,7 +115,7 @@ With =determinant = "interpolated"= as well, the whole rate at 100 K takes 11 58
 | 150 K       | 82 149                  | 39 045                        | 33     |
 | 100 K       | 185 273                 | 117 761                       | 65     |
 
-*Whole Hessians.* Where the =rgpot= engine reports an exact Hessian-vector product, this route builds whole Hessians from exact products along all coordinates, whatever =hvp= says about the other products. It takes one at each point of the determinant, and one at each node of the orbit in every Newton step that asks the surface. With =orbit = "interpolated"= those are the steps for which measuring the Hessian at a few nodes would cost more, and the measured ones are made of the products that =hvp= selects. An engine that keeps the Hessian of its last geometry, such as that of NWChem, calculates it once for each matrix. Any other engine answers one product per coordinate. They are counted in =evaluations.hessians=, and not in =hvps=, =exact_hvps= or =forces=. The saddle keeps the products that =hvp= selects. An engine without exact products forms them from differences of forces, as in the table.
+*Whole Hessians.* Where the =rgpot= engine reports an exact Hessian-vector product, this route builds whole Hessians from exact products along all coordinates, whatever =hvp= says about the other products. It takes one at each point of the determinant, and one at each node of the orbit where the search needs a Hessian: every node in every Newton step with =orbit = "direct"=, and with =orbit = "interpolated"= the few measured nodes, or every node in a step that asks the surface. An engine that keeps the Hessian of its last geometry, such as that of NWChem, calculates it once for each matrix. Any other engine answers one product per coordinate. They are counted in =evaluations.hessians=, and not in =hvps=, =exact_hvps= or =forces=. The saddle keeps the products that =hvp= selects. An engine without exact products forms them from differences of forces, as in the table.
 
 It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"=. Any other combination is refused. See [[file:limitations.org][limitations]] for what was tested.
 
@@ -232,9 +232,13 @@ A surface of the [[https://github.com/OmniPotentRPC/potlibc][potlibc]] catalogue
 |-----------+---------+----------+------------------------------------------------------------------------------------------------------------------|
 | =surface= | string  | required | The name in the catalogue, for example ="ch52008"=. A name that does not exist is refused with the closest ones. |
 | =library= | path    | none     | =libpotlibc.so=. Without it the system's loader looks for potlibc. See [[file:install.org][installation]].       |
-| =charge=  | integer | =0=      | The total charge of the system. It must be =1= for the H_{3}^{+} surfaces and =0= for all others.                |
+| =charge=  | integer | none     | The total charge of the system. Without it the charge is the one that potlibc publishes. See below.              |
 
-Needs =system.geometry= with the atoms of the surface in the order that potlibc publishes. Other atoms, another order or another charge are refused, and the message has the order to use. A surface with a pseudo-atom, or with an atom whose element potlibc does not know, is refused too. The Hessian-vector products are the exact ones of potlibc.
+Needs =system.geometry= with the atoms of the surface in the order that potlibc publishes. Other atoms or another order are refused, and the message has the order to use. A surface with a pseudo-atom, or with an atom whose element potlibc does not know, is refused too. The Hessian-vector products are the exact ones of potlibc.
+
+*Charge.* A =charge= other than the published one is refused. potlibc does not know the charge of 22 surfaces, and version 0.2.2 and older publish none. The run then goes on, and =charge= in [[file:output.org][the report]] says why the charge is not known. Of these 22 only =sioh= is made of elements; the others have pseudo-atoms and are refused.
+
+*Published geometry.* Without =system.geometry= the calculation takes the geometry that potlibc publishes, if no force component on it exceeds $1.5 \times 10^{-5}$ hartree/bohr. Many of these geometries are test inputs or saddle points of another surface, and are refused with the force on them. =system.masses_amu= is still needed, in the published order of the atoms. =geometry= in the report has this order and the place of the geometry in the deposit. =[rate_constant]= needs =system.geometry=.
 
 The surface runs in a process of its own. When it stops that process, returns a number that is not finite, or returns zero for the force and for the curvature, the temperature gets a refusal and no rate. See [[file:limitations.org][limitations]] for what these checks do not see.
 

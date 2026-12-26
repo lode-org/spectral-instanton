@@ -8,6 +8,7 @@
 //! theory, or of nonadiabatic transition-state theory for a molecule. At a fixed energy the rate comes from thermal instantons through
 //! [`crate::laplace_inversion`].
 
+pub mod any_coupling;
 mod bound_to_free;
 mod diabatic;
 mod fixed_energy;
@@ -78,12 +79,18 @@ pub struct GoldenSystem {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ModelConfig {
-    /// Two harmonic states in a bath with the Debye spectral density.
+    /// Two harmonic states in a bath with the Debye spectral density, from `cutoff_cm1`, or
+    /// with that of a damped oscillator, from its frequency and its friction.
     SpinBoson {
         modes: usize,
         reorganization_energy_kcal_mol: f64,
         driving_force_kcal_mol: f64,
-        cutoff_cm1: f64,
+        #[serde(default)]
+        cutoff_cm1: Option<f64>,
+        #[serde(default)]
+        oscillator_cm1: Option<f64>,
+        #[serde(default)]
+        friction_cm1: Option<f64>,
         coupling_cm1: f64,
     },
     /// Two straight lines in one coordinate that cross.
@@ -144,6 +151,13 @@ impl Model {
             }
             Self::CrossedLines(_) => "crossing of the two lines",
         }
+    }
+}
+
+fn refused(error: &SiError) -> Refusal {
+    Refusal {
+        kind: refusal_kind(error).to_string(),
+        reason: error.to_string(),
     }
 }
 
@@ -243,14 +257,28 @@ impl ModelConfig {
                 reorganization_energy_kcal_mol,
                 driving_force_kcal_mol,
                 cutoff_cm1,
+                oscillator_cm1,
+                friction_cm1,
                 coupling_cm1,
             } => {
-                let bath = SpinBoson::debye(
-                    modes,
-                    reorganization_energy_kcal_mol * KCAL_MOL,
-                    cutoff_cm1 * INVERSE_CM,
-                    driving_force_kcal_mol * KCAL_MOL,
-                )?;
+                let reorganization = reorganization_energy_kcal_mol * KCAL_MOL;
+                let driving_force = driving_force_kcal_mol * KCAL_MOL;
+                let bath = match (cutoff_cm1, oscillator_cm1, friction_cm1) {
+                    (Some(cutoff), None, None) => {
+                        SpinBoson::debye(modes, reorganization, cutoff * INVERSE_CM, driving_force)
+                    }
+                    (None, Some(frequency), Some(friction)) => SpinBoson::brownian_oscillator(
+                        modes,
+                        reorganization,
+                        frequency * INVERSE_CM,
+                        friction * INVERSE_CM,
+                        driving_force,
+                    ),
+                    _ => Err(SiError::value(
+                        "a spin-boson model needs either cutoff_cm1, or oscillator_cm1 with \
+                         friction_cm1",
+                    )),
+                }?;
                 (Model::SpinBoson(bath), coupling_cm1)
             }
             Self::CrossingLines {

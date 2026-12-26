@@ -56,6 +56,7 @@ mod tests;
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::pes::{Pes, Phase};
+use crate::quad::lobatto_shapes_at;
 
 use dtn::{two_panel_determinant, SweepMesh};
 use mesh::{
@@ -310,6 +311,17 @@ impl LobattoGoldenOrbit {
     /// Geometry of the hop.
     pub fn hop(&self) -> &[f64] {
         &self.dofs[..self.mesh.layout.dim]
+    }
+
+    /// Velocities in imaginary time with which the path leaves the hop, on the reactant and
+    /// on the product. They are opposite to each other at a stationary hop.
+    pub fn hop_velocities(&self) -> Result<[Vec<f64>; 2], SiError> {
+        let shapes = lobatto_shapes_at(self.mesh.element.degree, -1.0)?;
+        Ok([0, 1].map(|alpha| {
+            let (length, _) = self.mesh.element_length(&self.dofs, self.period, alpha);
+            let slopes = self.mesh.combine(&self.dofs, alpha, 0, &shapes.derivatives);
+            slopes.iter().map(|slope| 2.0 * slope / length).collect()
+        }))
     }
 
     /// Turning point on the reactant surface.

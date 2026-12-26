@@ -4,7 +4,7 @@
 =spectral-instanton golden-rule <config.toml>= computes the rate of electron transfer between two states with the instanton of [[file:nonadiabatic.org][the two-panel solver]]. The same report has the exact golden-rule rate of the model and the classical rate of Marcus theory. With energies in place of temperatures in the file it gives [[*Rates at a fixed energy][rates at a fixed energy]]. A [[*A molecule from files][molecule from files]] has no exact rate, and its classical rate is that of nonadiabatic transition-state theory. [[*Diabatic states from a file][Diabatic states from a file]] have that classical rate too, and an exact rate in one coordinate.
 
 * Weak coupling only
-All three rates are of second order in the electronic coupling $\Delta$. They hold when the coupling is so weak that a passage of the crossing point seldom changes the state. At a stronger coupling they are wrong, and the command gives them all the same: it does not check how strong the coupling is. The number of the exact rate is exact within the golden rule, so it does not show this either.
+All three rates are of second order in the electronic coupling $\Delta$. They hold when the coupling is so weak that a passage of the crossing point seldom changes the state. At a stronger coupling they are wrong, and the command gives them all the same: it does not check how strong the coupling is. The [[file:any-coupling-command.org][any-coupling command]] takes the models =spin-boson= and =diabatic= at any coupling. The number of the exact rate is exact within the golden rule, so it does not show this either.
 
 The ratio to the classical rate does not depend on $\Delta$, because every rate is proportional to $\Delta^2$.
 
@@ -41,14 +41,21 @@ Unknown keys are an error. =temperatures=, =schema_version= and =[output]= are t
 | =modes=                          | integer | Number $f$ of bath modes, at least one.                                                           |
 | =reorganization_energy_kcal_mol= | number  | Reorganization energy $\lambda$, positive.                                                        |
 | =driving_force_kcal_mol=         | number  | Driving force $\epsilon$. The product well is lower than the reactant well by it.                 |
-| =cutoff_cm1=                     | number  | Characteristic frequency $\omega_c$ of the bath as a wavenumber, positive.                        |
+| =cutoff_cm1=                     | number  | Characteristic frequency $\omega_c$ of a Debye bath as a wavenumber, positive.                    |
+| =oscillator_cm1=, =friction_cm1= | number  | Frequency $\Omega$ and friction $\gamma$ of a damped oscillator as wavenumbers, in place of =cutoff_cm1=. |
 | =coupling_cm1=                   | number  | Electronic coupling $\Delta$ as a wavenumber, not zero. It is the same at every geometry.         |
 
-The bath has the Debye spectral density
+With =cutoff_cm1= the bath has the Debye spectral density
 \[
 J(\omega) = \frac{\lambda}{2} \frac{\omega \omega_c}{\omega^2 + \omega_c^2}
 \]
 with the modes $\omega_j = \omega_c \tan\frac{(j - 1/2) \pi}{2 f}$, $j = 1, \dots, f$. Each carries the same share of $\lambda$. The number of modes changes the result: with 12, 24 and 48 modes the exact ratio of the example is 36.63, 36.98 and 37.07.
+
+With =oscillator_cm1= and =friction_cm1= it has that of a damped oscillator that is coupled to the electron,
+\[
+J(\omega) = \frac{\lambda}{2} \frac{\gamma \Omega^2 \omega}{(\omega^2 - \Omega^2)^2 + \gamma^2 \omega^2} .
+\]
+The modes are then the nodes of a Gauss rule for this density, and the number of modes hardly matters: with 14 modes the exact rate has five digits for a friction from $\Omega$ to $32\, \Omega$. The friction has to be 0.02 to 50 times $\Omega$, and there can be up to 60 modes. A few modes with a weak friction come back as those of a small Debye bath do, see [[*Baths without a rate][below]].
 
 ** =[model]= with =kind = "crossing-lines"=
 | Key                                | Type   | Meaning                                                                                       |

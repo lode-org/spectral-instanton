@@ -4,8 +4,9 @@
 For each case the table gives the median wall time of each arm, the ratio of
 the medians, the median of the paired ratios, how many pairs the second arm
 won, and the two-sided sign test on that count. A case whose arms disagree on
-ln kappa or on the count of force or Hessian-product calls is marked: its
-arms did different work, so its times do not compare the same calculation.
+the count of force or Hessian-product calls is marked: its arms did different
+work, so its times do not compare the same calculation. The last column is the
+difference of ln kappa that is largest in size.
 """
 
 from __future__ import annotations
@@ -60,7 +61,7 @@ def main() -> int:
             (pair[arm]["forces"], pair[arm]["hvps"]) for pair in whole for arm in "AB"
         }
         shift = max(
-            abs(pair["B"]["ln_kappa"] - pair["A"]["ln_kappa"]) for pair in whole
+            (pair["B"]["ln_kappa"] - pair["A"]["ln_kappa"] for pair in whole), key=abs
         )
         print(
             f"{route} {temperature:g}\t{len(whole)}"
@@ -68,7 +69,7 @@ def main() -> int:
             f"\t{statistics.median(a) / statistics.median(b):.4f}"
             f"\t{statistics.median(ratios):.4f}"
             f"\t{wins}\t{sign_test(wins, len(whole) - ties):.4f}"
-            f"\t{'yes' if len(work) == 1 else 'NO'}\t{shift:.3e}"
+            f"\t{'yes' if len(work) == 1 else 'NO'}\t{shift:+.3e}"
         )
     return status
 

@@ -1890,6 +1890,9 @@ fn takes_integral(record: &RateRecord) -> bool {
         .is_none_or(|refusal| refusal.kind == "morse-index")
 }
 
+/// Between the refusal of an orbit and that of the integral about it.
+const REFUSED_TOO: &str = " was refused too: ";
+
 /// Put the integrated rate beside the Gaussian one of the row. A row that was
 /// refused because the straight orbit has index 3 returns the integrated rate.
 fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
@@ -1901,7 +1904,7 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
         }
         (Err(error), Some(refusal)) => {
             refusal.reason = format!(
-                "{}; the rate integrated over the bend was refused too: {error}",
+                "{}; the rate integrated over the bend{REFUSED_TOO}{error}",
                 refusal.reason
             );
             return;
@@ -1976,7 +1979,7 @@ fn apply_rotation(record: &mut RateRecord, rate: Result<RotationRate, SiError>) 
         }
         (Err(error), Some(refusal)) => {
             refusal.reason = format!(
-                "{}; the rate integrated over the rotation was refused too: {error}",
+                "{}; the rate integrated over the rotation{REFUSED_TOO}{error}",
                 refusal.reason
             );
             return;

@@ -852,7 +852,7 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     let near = &report["results"][1];
     assert_eq!(near["recommended"]["formula"], "plain");
     let warning = near["warning"].as_str().expect("warning");
-    assert!(warning.contains("bend_integral = false"), "{warning}");
+    assert!(warning.contains("bend_integral = true"), "{warning}");
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 

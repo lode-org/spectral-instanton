@@ -26,6 +26,7 @@ use crate::linalg::{self, norm2};
 use crate::next_order::{apply_first_order, eckart_force, sample_eckart, FirstOrderRate};
 use crate::quantum_rate::{semiclassical_eckart_rate, Eckart};
 use crate::spectral::{KB_DEFAULT, PI};
+use rgsafemath_core::{exp_certified, ln_certified};
 
 const JET: usize = 5;
 
@@ -56,7 +57,7 @@ impl Jet {
 
     fn exp(self) -> Result<Self, SiError> {
         let mut w = [0.0; JET];
-        w[0] = rgsafemath_core::exp_certified(self.c[0]);
+        w[0] = exp_certified(self.c[0]);
         if !w[0].is_finite() {
             return Err(SiError::runtime("the action jet exponential overflowed"));
         }
@@ -98,7 +99,7 @@ impl Jet {
             quotient[m] = (deriv[m] - sum) / self.c[0];
         }
         let mut c = [0.0; JET];
-        c[0] = rgsafemath_core::ln_certified(self.c[0].abs());
+        c[0] = ln_certified(self.c[0].abs());
         for k in 1..JET {
             c[k] = quotient[k - 1] / (k as f64);
         }
@@ -970,10 +971,7 @@ fn ln_det_series(coefficients: &[Vec<f64>], n: usize) -> Result<Jet, SiError> {
         }
     }
     let mut c = [0.0; JET];
-    c[0] = evals
-        .iter()
-        .map(|value| rgsafemath_core::ln_certified(*value))
-        .sum();
+    c[0] = evals.iter().map(|value| ln_certified(*value)).sum();
     for order in 1..JET {
         let moment = order - 1;
         let mut derivative = 0.0;

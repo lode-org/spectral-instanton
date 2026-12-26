@@ -47,7 +47,7 @@ use crate::error::{
 use crate::hvp_cheb::HillHessian;
 use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
 use crate::fdjet::HessianStepPair;
-use crate::galerkin::{self, dealias_m, KrylovTrace, MinresOutcome, HALVING};
+use crate::galerkin::{self, cosine_pair_block, dealias_m, KrylovTrace, MinresOutcome, HALVING};
 use crate::linalg::{self, dot, norm2};
 use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
@@ -4976,7 +4976,8 @@ fn action_jacobian_with_curvatures<P: Pes>(
             "the Jacobian path does not match the chirp grid",
         ));
     }
-    let mut jac = vec![0.0; n * n];
+    let mut weights = Vec::with_capacity(nodes);
+    let mut hessians = Vec::with_capacity(nodes * d * d);
     let mut curvatures = Vec::with_capacity(nodes);
     let mut products = 0u64;
     for t in 0..nodes {
@@ -4984,9 +4985,9 @@ fn action_jacobian_with_curvatures<P: Pes>(
         if !rate.is_finite() || rate <= 0.0 {
             return Err(SiError::runtime("the chirp grid rate is not positive"));
         }
-        let weight = 2.0 * grid.weights[t] / rate;
+        weights.push(2.0 * grid.weights[t] / rate);
         let geometry = &path[t * d..(t + 1) * d];
-        let hessian = match nodal {
+        let hessian: Vec<f64> = match nodal {
             Some(nodal) => nodal.hessians[t]
                 .iter()
                 .enumerate()
@@ -5023,33 +5024,59 @@ fn action_jacobian_with_curvatures<P: Pes>(
             }
             curvatures.push(w_node);
         }
-        let cosines = grid.map.basis_row(k_count, grid.phi[t]);
-        for (k, ck) in cosines.iter().enumerate() {
-            for (l, cl) in cosines.iter().enumerate() {
-                let factor = weight * ck * cl;
+        hessians.extend(hessian);
+    }
+    let mut jac = if grid.map.amplitude_mode() == AmplitudeMode::Envelope {
+        modulated_pair_block(grid, &weights, &hessians, d, k_count)
+    } else {
+        cosine_pair_block(&grid.phi, &weights, &hessians, d, k_count)
+    };
+    // The kinetic part joins no two coordinates and is proportional to the mass.
+    for l in 0..k_count {
+        let mut probe = vec![0.0; k_count];
+        probe[l] = 1.0;
+        let kinetic = chirp::kinetic_gradient(&probe, k_count, &[1.0], grid)?;
+        if kinetic.len() != k_count {
+            return Err(SiError::runtime(
+                "the kinetic Jacobian column has the wrong length",
+            ));
+        }
+        for (k, value) in kinetic.iter().enumerate() {
+            for (a, mass) in masses.iter().enumerate() {
+                jac[(k * d + a) * n + l * d + a] += mass * value;
+            }
+        }
+    }
+    Ok((jac, curvatures, products))
+}
+
+/// [`cosine_pair_block`] for the modulated basis of `grid`. The product of two of
+/// its functions is not a sum of two cosines, so each pair is summed over the nodes.
+fn modulated_pair_block(
+    grid: &ChirpGrid,
+    weights: &[f64],
+    hessians: &[f64],
+    d: usize,
+    k_count: usize,
+) -> Vec<f64> {
+    let n = k_count * d;
+    let mut block = vec![0.0; n * n];
+    for (t, weight) in weights.iter().enumerate() {
+        let hessian = &hessians[t * d * d..(t + 1) * d * d];
+        let basis = grid.map.basis_row(k_count, grid.phi[t]);
+        for (k, left) in basis.iter().enumerate() {
+            for (l, right) in basis.iter().enumerate() {
+                let factor = weight * left * right;
                 for a in 0..d {
                     let row = k * d + a;
                     for b in 0..d {
-                        jac[row * n + l * d + b] += factor * hessian[a * d + b];
+                        block[row * n + l * d + b] += factor * hessian[a * d + b];
                     }
                 }
             }
         }
     }
-    for column in 0..n {
-        let mut probe = vec![0.0; n];
-        probe[column] = 1.0;
-        let kinetic = chirp::kinetic_gradient(&probe, k_count, masses, grid)?;
-        if kinetic.len() != n {
-            return Err(SiError::runtime(
-                "the kinetic Jacobian column has the wrong length",
-            ));
-        }
-        for (row, value) in kinetic.iter().enumerate() {
-            jac[row * n + column] += *value;
-        }
-    }
-    Ok((jac, curvatures, products))
+    block
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32090,6 +32117,67 @@ pub(crate) mod tests {
             return Err(SiError::runtime(format!(
                 "assembled Jacobian gap {gap} above the rounding bar {bar}"
             )));
+        }
+        Ok(())
+    }
+
+    /// The entries are sums over the nodes at angles that are rounded once, and the
+    /// operator reads the same angles from the nodes of its transform.
+    #[test]
+    fn every_assembled_column_is_the_operator_on_a_unit_vector() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut pes = CoupledWell::new(1.0);
+        let e_ts = pes.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let (k_count, d) = (5usize, 2usize);
+        let n = k_count * d;
+        let mut coeff = vec![0.0; n];
+        for (slot, value) in coeff[d..].iter_mut().zip([0.1, -0.2, 0.03, 0.05, -0.01]) {
+            *slot = value;
+        }
+        let chirped = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        for map in [
+            ChirpMap::plain(0.5 * PI)?,
+            chirped,
+            chirped.with_amplitude(AmplitudeMode::Envelope, 0.3)?,
+        ] {
+            let grid = ChirpGrid::new(map, 1.0, dealias_m(k_count))?;
+            let mut counter = CallCounter::default();
+            let eval = chirp::evaluate(
+                &coeff,
+                k_count,
+                &masses,
+                &grid,
+                e_ts,
+                &mut pes,
+                &mut counter,
+            )?;
+            let (jac, _, products) = action_jacobian_with_curvatures(
+                &mut pes, &masses, k_count, &grid, &eval.path, None, false,
+            )?;
+            assert_eq!(products, (grid.nodes() * d) as u64);
+            for column in 0..n {
+                let mut unit = vec![0.0; n];
+                unit[column] = 1.0;
+                let image = chirp::jacobian_matvec(
+                    &eval.path,
+                    k_count,
+                    &masses,
+                    &grid,
+                    &unit,
+                    &mut pes,
+                    &mut counter,
+                )?;
+                let scale = image
+                    .iter()
+                    .fold(1.0_f64, |most, value| most.max(value.abs()));
+                for (row, value) in image.iter().enumerate() {
+                    let gap = (jac[row * n + column] - value).abs();
+                    assert!(
+                        gap <= 16.0 * n as f64 * f64::EPSILON * scale,
+                        "{map:?}, entry {row} {column}: {gap:e} of {scale:e}"
+                    );
+                }
+            }
         }
         Ok(())
     }

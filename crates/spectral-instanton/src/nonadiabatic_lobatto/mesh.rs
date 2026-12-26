@@ -231,24 +231,34 @@ impl PanelLayout {
     }
 }
 
+/// Lengths of the elements of a panel as parts of its duration, from the hop outward.
+pub(super) type Shares = Vec<f64>;
+
+/// `elements` of one length on each panel.
+pub(super) fn equal_shares(elements: [usize; 2]) -> [Shares; 2] {
+    elements.map(|count| vec![(count as f64).recip(); count])
+}
+
 /// Elements of both folded panels, from the hop to the turning points.
 #[derive(Debug, Clone)]
 pub(super) struct PanelMesh {
     pub layout: PanelLayout,
     pub element: ReferenceElement,
+    pub shares: [Shares; 2],
 }
 
 impl PanelMesh {
     pub fn new(
         dim: usize,
-        elements: [usize; 2],
+        shares: [Shares; 2],
         degree: usize,
         extra_nodes: usize,
     ) -> Result<Self, SiError> {
         let element = ReferenceElement::new(degree, degree.saturating_add(1 + extra_nodes))?;
         Ok(Self {
-            layout: PanelLayout::new(dim, elements, degree)?,
+            layout: PanelLayout::new(dim, [shares[0].len(), shares[1].len()], degree)?,
             element,
+            shares,
         })
     }
 
@@ -258,11 +268,17 @@ impl PanelMesh {
         [0.5 * tau, 0.5 * (period - tau)]
     }
 
-    /// Signed length of one element of a panel, and its derivative by `tau`.
-    pub fn element_length(&self, z: &[f64], period: f64, alpha: usize) -> (f64, f64) {
-        let count = self.layout.elements[alpha] as f64;
+    /// Signed length of an element of a panel, and its derivative by `tau`.
+    pub fn element_length(
+        &self,
+        z: &[f64],
+        period: f64,
+        alpha: usize,
+        element: usize,
+    ) -> (f64, f64) {
+        let share = self.shares[alpha][element];
         let rate = if alpha == 0 { 0.5 } else { -0.5 };
-        (self.half_durations(z, period)[alpha] / count, rate / count)
+        (self.half_durations(z, period)[alpha] * share, rate * share)
     }
 
     /// `sum_i c_i z_i` over the vertices and bubbles of one element.
@@ -335,10 +351,10 @@ impl PanelMesh {
         let mut z = vec![0.0; self.layout.n_coord + 1];
         z[..d].copy_from_slice(&seed.hop);
         for (alpha, end) in turning.into_iter().enumerate() {
-            let count = self.layout.elements[alpha];
-            for vertex in 1..=count {
-                let fraction = vertex as f64 / count as f64;
-                let offset = self.layout.vertex_offset(alpha, vertex);
+            let mut fraction = 0.0;
+            for (element, share) in self.shares[alpha].iter().enumerate() {
+                fraction += share;
+                let offset = self.layout.vertex_offset(alpha, element + 1);
                 for a in 0..d {
                     z[offset + a] = seed.hop[a] + fraction * (end[a] - seed.hop[a]);
                 }
@@ -350,11 +366,19 @@ impl PanelMesh {
 
     /// Panel times of [`Self::nodes`], from zero at the hop.
     pub fn times(&self, z: &[f64], period: f64, alpha: usize) -> Vec<f64> {
-        let (h, _) = self.element_length(z, period, alpha);
-        self.nodes(alpha)
-            .into_iter()
-            .map(|(element, xi)| h * (element as f64 + 0.5 * (xi + 1.0)))
-            .collect()
+        let mut start = 0.0;
+        let mut times = Vec::with_capacity(self.shares[alpha].len() * self.element.nodes.len());
+        for element in 0..self.shares[alpha].len() {
+            let (h, _) = self.element_length(z, period, alpha, element);
+            times.extend(
+                self.element
+                    .nodes
+                    .iter()
+                    .map(|xi| start + h * 0.5 * (xi + 1.0)),
+            );
+            start += h;
+        }
+        times
     }
 
     /// Orthonormal rigid motions of the path of a free molecule.
@@ -437,8 +461,8 @@ pub(super) fn assemble_gradient(
     let (mut action, mut tau_terms) = (Vec::new(), Vec::new());
     let mut tau_magnitude = 0.0;
     for (alpha, panel) in samples.iter().enumerate() {
-        let (h, dh) = mesh.element_length(z, period, alpha);
         for e in 0..mesh.layout.elements[alpha] {
+            let (h, dh) = mesh.element_length(z, period, alpha, e);
             let offsets = mesh.layout.element_offsets(alpha, e);
             let (mut kinetic, mut potential) = (0.0, 0.0);
             for (q, shape) in mesh.element.shapes.iter().enumerate() {
@@ -485,8 +509,8 @@ pub(super) fn assemble_hessian(
     let mut hessian = Array2::<f64>::zeros((n + 1, n + 1));
     let mut tau_terms = Vec::new();
     for (alpha, panel) in samples.iter().enumerate() {
-        let (h, dh) = mesh.element_length(z, period, alpha);
         for e in 0..mesh.layout.elements[alpha] {
+            let (h, dh) = mesh.element_length(z, period, alpha, e);
             let offsets = mesh.layout.element_offsets(alpha, e);
             let mut kinetic = 0.0;
             for (q, shape) in mesh.element.shapes.iter().enumerate() {

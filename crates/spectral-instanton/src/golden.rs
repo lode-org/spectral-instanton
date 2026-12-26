@@ -500,6 +500,7 @@ fn mode_error<R, P>(
         time: solved.rate.tau_curvature.into(),
         beside_stop: false,
         nodes: &nodes,
+        shares: &[vec![1.0], vec![1.0]],
         samples: &samples,
         hessians: &hessians,
         clock: &clock,

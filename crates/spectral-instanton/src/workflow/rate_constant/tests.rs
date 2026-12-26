@@ -292,8 +292,8 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
         pes: "test".to_string(),
         hvp: None,
         geometry: None,
-        saddle: None,
         charge: None,
+        saddle: None,
         provenance: super::super::Provenance {
             git_sha: String::new(),
             crate_version: String::new(),

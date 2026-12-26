@@ -137,13 +137,13 @@ const CSV_COLUMNS: [&str; 21] = [
     "temperature_ratio",
     "plain_refusal_kind",
     "plain_refusal_reason",
-    "warning",
     "bend_estimate_shift",
     "bend_estimate_refusal",
     "total_forces",
     "total_hvps",
     "total_hessians",
     "total_gradient_equivalents",
+    "warning",
 ];
 
 /// The CSV header with the columns of this module after the `plain` ones.
@@ -176,7 +176,6 @@ pub(super) fn cells(row: &RateRecord, plain: impl IntoIterator<Item = String>) -
         optional(uniform.map(|u| u.temperature_ratio)),
         refusal.map(|r| r.kind.clone()).unwrap_or_default(),
         refusal.map(|r| r.reason.clone()).unwrap_or_default(),
-        row.warning.clone().unwrap_or_default(),
         optional(bend.and_then(|bend| bend.shift)),
         bend.and_then(|bend| bend.refusal.clone())
             .unwrap_or_default(),
@@ -184,6 +183,7 @@ pub(super) fn cells(row: &RateRecord, plain: impl IntoIterator<Item = String>) -
         count(calls.map(|calls| calls.hvps)),
         count(calls.and_then(|calls| calls.hessians)),
         count(calls.and_then(|calls| calls.gradient_equivalents)),
+        row.warning.clone().unwrap_or_default(),
     ];
     plain.into_iter().chain(own).collect()
 }

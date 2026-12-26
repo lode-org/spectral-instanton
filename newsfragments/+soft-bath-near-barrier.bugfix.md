@@ -1,0 +1,1 @@
+The `golden-rule` command gives a rate for a soft bath when the driving force is almost the reorganization energy, such as 39.99996 of 40 kcal/mol at a cutoff of 5 per cm and 300 K. The search for the path began too close to a surface without time and was refused there.

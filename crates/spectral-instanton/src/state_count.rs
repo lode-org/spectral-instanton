@@ -1,0 +1,314 @@
+//! Rotational and vibrational states of a molecule at a fixed energy.
+//!
+//! The vibrations are harmonic and counted with all their combinations, by the direct count of
+//! Beyer and Swinehart, Commun. ACM 16, 379 (1973), doi:10.1145/362248.362275. The rotation is
+//! that of a rigid body, either all of it as a classical one or the levels of one angular
+//! momentum.
+//!
+//! Everything is in atomic units. Symmetry numbers are never in here.
+
+use std::f64::consts::PI;
+
+use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
+
+use crate::error::SiError;
+use crate::linalg;
+
+/// Smallest moment of inertia over the largest one below which a molecule is linear.
+const LINEAR: f64 = 1e-6;
+/// Largest angular momentum. The levels need a matrix with twice as many rows.
+const LARGEST_MOMENTUM: u32 = 500;
+
+/// The part of the rotation that a rate at a fixed energy contains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rotation {
+    /// The energy is that of the vibrations.
+    Without,
+    /// The energy is that of the vibrations and of the whole rotation.
+    Whole,
+    /// The energy is the same, and the angular momentum is kept. The energy moves freely
+    /// between the vibrations and the `2 J + 1` levels of the rotation about the body.
+    Momentum(u32),
+}
+
+/// A rigid body with its principal moments of inertia from the smallest one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rotor {
+    moments: [f64; 3],
+}
+
+impl Rotor {
+    pub fn new(mut moments: [f64; 3]) -> Result<Self, SiError> {
+        moments.sort_by(f64::total_cmp);
+        if !(moments[0] > 0.0 && moments[2].is_finite()) {
+            return Err(SiError::value(
+                "the three moments of inertia have to be positive and finite",
+            ));
+        }
+        Ok(Self { moments })
+    }
+
+    /// The body of atoms at `x` with a mass for every coordinate.
+    pub fn of_atoms(x: &[f64], masses: &[f64]) -> Result<Self, SiError> {
+        let mass = |atom: usize| masses[3 * atom];
+        let atoms = x.len() / 3;
+        let sum =
+            |term: &dyn Fn(usize) -> f64| exact_sum_f64(&(0..atoms).map(term).collect::<Vec<_>>());
+        let total = sum(&mass);
+        let centre = [0, 1, 2].map(|k| sum(&|atom| mass(atom) * x[3 * atom + k]) / total);
+        let at = |atom: usize, k: usize| x[3 * atom + k] - centre[k];
+        let mut tensor = [0.0; 9];
+        for k in 0..3 {
+            for l in 0..3 {
+                tensor[3 * k + l] = sum(&|atom| {
+                    let square: f64 = (0..3).map(|m| at(atom, m).powi(2)).sum();
+                    let own = if k == l { square } else { 0.0 };
+                    mass(atom) * (own - at(atom, k) * at(atom, l))
+                });
+            }
+        }
+        let moments = linalg::eigvalsh_values(&tensor, 3)?;
+        let largest = moments[2];
+        if !(largest.is_finite() && largest > 0.0) {
+            return Err(SiError::value("a single atom does not rotate"));
+        }
+        // The small moment of a linear molecule is zero to rounding.
+        Self::new([moments[0].max(0.1 * LINEAR * largest), moments[1], largest])
+    }
+
+    fn is_linear(&self) -> bool {
+        self.moments[0] < LINEAR * self.moments[2]
+    }
+
+    /// Energies of the `2 J + 1` levels of one angular momentum, without the `2 J + 1`
+    /// directions in space, from the lowest one. A linear molecule has one.
+    pub fn levels(&self, momentum: u32) -> Result<Vec<f64>, SiError> {
+        if momentum > LARGEST_MOMENTUM {
+            return Err(SiError::value(format!(
+                "the angular momentum is {momentum}, and at most {LARGEST_MOMENTUM} is accepted"
+            )));
+        }
+        let j = f64::from(momentum);
+        let square = j * (j + 1.0);
+        let [a, b, c] = self.moments.map(|moment| 0.5 / moment);
+        if self.is_linear() {
+            return Ok(vec![c * square]);
+        }
+        // The states with the projection k on the axis of the smallest moment. The other two
+        // moments mix k with k + 2.
+        let n = 2 * momentum as usize + 1;
+        let mut matrix = vec![0.0; n * n];
+        for row in 0..n {
+            let k = row as f64 - j;
+            matrix[row * (n + 1)] = 0.5 * (b + c) * (square - k * k) + a * k * k;
+            if row + 2 < n {
+                let step = (square - k * (k + 1.0)) * (square - (k + 1.0) * (k + 2.0));
+                let mixed = 0.25 * (b - c) * step.max(0.0).sqrt();
+                matrix[row * n + row + 2] = mixed;
+                matrix[(row + 2) * n + row] = mixed;
+            }
+        }
+        linalg::eigvalsh_values(&matrix, n)
+    }
+
+    /// The lowest energy that the rotation leaves to the vibrations.
+    pub fn lowest_level(&self, rotation: Rotation) -> Result<f64, SiError> {
+        match rotation {
+            Rotation::Without | Rotation::Whole => Ok(0.0),
+            Rotation::Momentum(momentum) => Ok(self.levels(momentum)?[0]),
+        }
+    }
+
+    /// Logarithm of the partition function of this part of the rotation, as a function of
+    /// `beta`.
+    pub fn log_partition(
+        &self,
+        rotation: Rotation,
+    ) -> Result<impl Fn(f64) -> f64 + 'static, SiError> {
+        let levels = match rotation {
+            Rotation::Momentum(momentum) => self.levels(momentum)?,
+            Rotation::Without | Rotation::Whole => vec![0.0],
+        };
+        // Q = 2 I / beta, or sqrt(pi I_1 I_2 I_3) (2 / beta)^(3/2).
+        let (log_scale, power) = match (rotation, self.is_linear()) {
+            (Rotation::Whole, true) => (ln_certified(2.0 * self.moments[2]), 1.0),
+            (Rotation::Whole, false) => (ln_certified(8.0 * PI * self.volume()) * 0.5, 1.5),
+            _ => (0.0, 0.0),
+        };
+        Ok(move |beta: f64| {
+            let lowest = levels[0];
+            let terms: Vec<f64> = levels
+                .iter()
+                .map(|level| exp_certified(-beta * (level - lowest)))
+                .collect();
+            log_scale - power * ln_certified(beta) + ln_certified(exact_sum_f64(&terms))
+                - beta * lowest
+        })
+    }
+
+    fn volume(&self) -> f64 {
+        self.moments.iter().product()
+    }
+
+    /// Number of classical states of the whole rotation below `energy`.
+    fn states_below(&self, energy: f64) -> f64 {
+        let energy = energy.max(0.0);
+        if self.is_linear() {
+            2.0 * self.moments[2] * energy
+        } else {
+            8.0 / 3.0 * (2.0 * self.volume()).sqrt() * energy.powf(1.5)
+        }
+    }
+}
+
+/// Numbers of states in intervals of one width. The state `j` stands for the energies within
+/// half of a width from `j` widths.
+#[derive(Clone, Debug)]
+pub(crate) struct StateCount {
+    pub width: f64,
+    pub states: Vec<f64>,
+}
+
+impl StateCount {
+    /// All combinations of harmonic vibrations up to `intervals` widths above their lowest
+    /// level. A quantum counts as its nearest number of widths.
+    pub fn vibrations(omega: &[f64], width: f64, intervals: usize) -> Self {
+        let mut states = vec![0.0; intervals + 1];
+        states[0] = 1.0;
+        for omega in omega {
+            let quantum = ((omega / width).round() as usize).max(1);
+            for j in quantum..=intervals {
+                states[j] += states[j - quantum];
+            }
+        }
+        Self { width, states }
+    }
+
+    /// These states with the ones of the rotation.
+    pub fn rotating(self, rotor: &Rotor, rotation: Rotation) -> Result<Self, SiError> {
+        let intervals = self.states.len();
+        let width = self.width;
+        let turning: Vec<f64> = match rotation {
+            Rotation::Without => return Ok(self),
+            Rotation::Whole => {
+                let below: Vec<f64> = (0..=intervals)
+                    .map(|j| rotor.states_below((j as f64 - 0.5) * width))
+                    .collect();
+                below.windows(2).map(|pair| pair[1] - pair[0]).collect()
+            }
+            Rotation::Momentum(momentum) => {
+                let mut turning = vec![0.0; intervals];
+                for level in rotor.levels(momentum)? {
+                    if let Some(states) = turning.get_mut((level / width).round() as usize) {
+                        *states += 1.0;
+                    }
+                }
+                turning
+            }
+        };
+        let mut states = vec![0.0; intervals];
+        for (j, count) in self.states.iter().enumerate() {
+            if *count > 0.0 {
+                for (total, more) in states[j..].iter_mut().zip(&turning) {
+                    *total += count * more;
+                }
+            }
+        }
+        Ok(Self { width, states })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spin_boson::log_vibrational_partition;
+
+    /// Every combination of the quanta by three loops.
+    #[test]
+    fn the_count_has_every_combination() {
+        let count = StateCount::vibrations(&[2.0, 3.0, 7.0], 1.0, 40);
+        let mut expected = vec![0.0; 41];
+        for a in 0..=20 {
+            for b in 0..=13 {
+                for c in 0..=5 {
+                    if let Some(states) = expected.get_mut(2 * a + 3 * b + 7 * c) {
+                        *states += 1.0;
+                    }
+                }
+            }
+        }
+        assert_eq!(count.states, expected);
+    }
+
+    /// The sum over the states is the partition function.
+    #[test]
+    fn the_states_give_the_partition_functions() {
+        let omega = [6.0, 9.0, 14.0];
+        let rotor = Rotor::new([0.3, 0.9, 1.4]).unwrap();
+        let beta = 0.1;
+        for rotation in [Rotation::Without, Rotation::Whole, Rotation::Momentum(3)] {
+            let count = StateCount::vibrations(&omega, 0.02, 20_000)
+                .rotating(&rotor, rotation)
+                .unwrap();
+            let sum: f64 = count
+                .states
+                .iter()
+                .enumerate()
+                .map(|(j, states)| states * (-beta * j as f64 * count.width).exp())
+                .sum();
+            let expected = log_vibrational_partition(&omega, beta)
+                + rotor.log_partition(rotation).unwrap()(beta);
+            assert!((sum.ln() - expected).abs() < 1e-3, "{rotation:?}: {sum}");
+        }
+    }
+
+    /// The levels of `J = 1` are `A + B`, `A + C` and `B + C`, and all levels of a symmetric
+    /// top are known.
+    #[test]
+    fn a_rigid_body_has_its_known_levels() {
+        let rotor = Rotor::new([1.0, 2.0, 5.0]).unwrap();
+        let [a, b, c] = [0.5, 0.25, 0.1];
+        for (level, expected) in rotor.levels(1).unwrap().iter().zip([b + c, a + c, a + b]) {
+            assert!((level - expected).abs() < 1e-14);
+        }
+        assert_eq!(rotor.levels(0).unwrap(), [0.0]);
+        let top = Rotor::new([1.0, 5.0, 5.0]).unwrap().levels(2).unwrap();
+        for (level, k) in top.iter().zip([0.0, 1.0, 1.0, 2.0, 2.0]) {
+            let expected: f64 = c * 6.0 + (a - c) * k * k;
+            assert!((level - expected).abs() < 1e-14);
+        }
+        assert!(rotor.levels(501).is_err());
+    }
+
+    /// Every angular momentum with its `2 J + 1` directions gives the classical rotation at a
+    /// high temperature.
+    #[test]
+    fn all_angular_momenta_together_are_the_classical_rotation() {
+        let bent = Rotor::new([40.0, 90.0, 120.0]).unwrap();
+        let line = Rotor::of_atoms(&[0.0, 0.0, 0.0, 0.0, 0.0, 2.0], &[40.0; 6]).unwrap();
+        assert!(line.is_linear() && !bent.is_linear());
+        for (rotor, largest) in [(bent, 0.01), (line, 0.01)] {
+            let beta = 0.8;
+            let sum: f64 = (0..90)
+                .map(|j| {
+                    let one = rotor.log_partition(Rotation::Momentum(j)).unwrap()(beta);
+                    f64::from(2 * j + 1) * one.exp()
+                })
+                .sum();
+            let whole = rotor.log_partition(Rotation::Whole).unwrap()(beta).exp();
+            assert!((sum / whole - 1.0).abs() < largest, "{sum} {whole}");
+        }
+    }
+
+    #[test]
+    fn atoms_have_their_moments_of_inertia() {
+        // Two pairs of unit masses on two axes.
+        let x = [1.0, 5.0, 0.0, -1.0, 5.0, 0.0, 0.0, 7.0, 0.0, 0.0, 3.0, 0.0];
+        let rotor = Rotor::of_atoms(&x, &[1.0; 12]).unwrap();
+        for (moment, expected) in rotor.moments.iter().zip([2.0, 8.0, 10.0]) {
+            assert!((moment - expected).abs() < 1e-12);
+        }
+        assert!(Rotor::of_atoms(&[0.0; 3], &[1.0; 3]).is_err());
+        assert!(Rotor::new([0.0, 1.0, 1.0]).is_err());
+    }
+}

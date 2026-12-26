@@ -21,7 +21,9 @@ use crate::bend::NEAR_SPLIT;
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::pes::unit_directions;
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
-use crate::step_error::{ln_kappa_step_error, saddle_step_error, step_error_products, Orbit, Row};
+use crate::step_error::{
+    extrapolation, ln_kappa_step_error, saddle_step_error, step_error_products, Orbit, Row,
+};
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, BendRate, BendSettings, CbePes, CertifyOptions, ColdCurvature,
@@ -370,12 +372,12 @@ pub struct WorkflowReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hvp: Option<HvpSource>,
     pub geometry: Option<String>,
+    /// `None` when the surface is not one of potlibc.
+    pub charge: Option<crate::SurfaceCharge>,
     /// The saddle that the rates refer to. Absent when it is the geometry of
     /// the file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saddle: Option<StationaryPoint>,
-    /// `None` when the surface is not one of potlibc.
-    pub charge: Option<crate::SurfaceCharge>,
     pub provenance: Provenance,
     /// The crossover and the orbits behind `uniform`. `None` when the command
     /// or the configuration does not ask for the uniform rate.
@@ -995,8 +997,8 @@ pub fn execute(
             .geometry
             .as_ref()
             .map(|path| path.display().to_string()),
-        saddle: None,
         charge: None,
+        saddle: None,
         provenance,
         crossover: None,
         results: Vec::new(),
@@ -1954,7 +1956,7 @@ fn run_rows<P: Pes>(
                 let differenced = if current.hessians > previous.hessians {
                     Differenced::Saddle
                 } else {
-                    Differenced::Along(orbit)
+                    Differenced::of(solved.as_ref(), orbit)
                 };
                 let failure = step_error(&system, beta, differenced, calls, free)
                     .map(|error| products = error);
@@ -2010,7 +2012,7 @@ fn run_rows<P: Pes>(
                 &mut record,
                 &previous,
                 &mut monitor,
-                |orbit, calls| step_error(&system, beta, Differenced::Along(orbit), calls, free),
+                |bent, calls| step_error(&system, beta, bent, calls, free),
                 |pes, rate| {
                     report.orbit_file = sample_orbit(pes, rate)?;
                     Ok(())
@@ -2062,7 +2064,13 @@ fn run_rows<P: Pes>(
                 match turn.turned_orbit().map(|orbit| {
                     let orbit = orbit?;
                     turned_points = turning(Some(&orbit));
-                    step_error(&system, beta, Differenced::Along(&orbit), calls, free)
+                    step_error(
+                        &system,
+                        beta,
+                        Differenced::of(turn.turned.as_deref(), &orbit),
+                        calls,
+                        free,
+                    )
                 }) {
                     Some(Ok(error)) => {
                         products = error;
@@ -2145,9 +2153,7 @@ fn run_rows<P: Pes>(
                     row,
                     &before,
                     &mut monitor,
-                    |orbit, calls| {
-                        step_error(&system, beta, Differenced::Along(orbit), calls, free)
-                    },
+                    |bent, calls| step_error(&system, beta, bent, calls, free),
                     |_, _| Ok(()),
                     turning,
                 );
@@ -2184,7 +2190,7 @@ fn integrate_bend<P: Pes>(
     record: &mut RateRecord,
     before: &SurfaceSnapshot,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-    mut step_error: impl FnMut(&Orbit, u64) -> Result<Option<f64>, SiError>,
+    mut step_error: impl FnMut(Differenced<'_>, u64) -> Result<Option<f64>, SiError>,
     mut keep: impl FnMut(&mut P, &mut ColdRate) -> Result<(), SiError>,
     turning: impl Fn(Option<&Orbit>) -> Option<[Vec<[f64; 3]>; 2]>,
 ) -> SurfaceSnapshot {
@@ -2202,7 +2208,10 @@ fn integrate_bend<P: Pes>(
         let after = monitor(pes);
         bend_failure = after.failure.clone();
         let calls = calls_between(before, &after);
-        match (bend.bent_orbit.as_ref()).map(|orbit| step_error(orbit, calls)) {
+        let bent = Some(&bend.gaussian).filter(|_| bend.gaussian_orbit == GaussianOrbit::Bent);
+        match (bend.bent_orbit.as_ref())
+            .map(|orbit| step_error(Differenced::of(bent, orbit), calls))
+        {
             Some(Ok(error)) => products = error,
             Some(Err(error)) => rate = Err(error),
             None => {}
@@ -3781,8 +3790,6 @@ fn atomic_units(energy: f64, forces: Vec<f64>) -> (f64, Vec<f64>) {
     (energy * EV_TO_HARTREE, gradient)
 }
 
-/// Error of second order removed from two central differences, the second of
-/// twice the step.
 fn length(values: &[f64]) -> f64 {
     values.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
@@ -3810,6 +3817,8 @@ fn energies_fit(differences: &[(Vec<f64>, f64)]) -> bool {
         .any(|(_, jump)| *jump > LARGEST_ENERGY_JUMP)
 }
 
+/// Error of second order removed from two central differences, the second of
+/// twice the step.
 fn fourth_order(narrow: &[f64], wide: &[f64]) -> Vec<f64> {
     narrow
         .iter()
@@ -3894,9 +3903,21 @@ const STEP_ERROR_POINTS: std::ops::RangeInclusive<usize> = 3..=64;
 #[derive(Clone, Copy)]
 enum Differenced<'a> {
     /// At the saddle and in the determinant along this orbit.
-    Along(&'a Orbit),
+    Along {
+        orbit: &'a Orbit,
+        /// What half the step changes, where the rate measured it:
+        /// [`ColdRate::product_change`].
+        change: Option<f64>,
+    },
     /// At the saddle only. The determinant had whole Hessians.
     Saddle,
+}
+
+impl<'a> Differenced<'a> {
+    fn of(rate: Option<&ColdRate>, orbit: &'a Orbit) -> Self {
+        let change = rate.and_then(|rate| rate.product_change);
+        Self::Along { orbit, change }
+    }
 }
 
 /// Error of `ln κ` from the step of differenced products. Zero with exact
@@ -3930,7 +3951,7 @@ fn engine_step_error(
         let kept = |(run, half): &Row| (free.gradient(run), free.gradient(half));
         Ok(products.iter().map(kept).collect())
     };
-    let Differenced::Along(orbit) = products else {
+    let Differenced::Along { orbit, change } = products else {
         return saddle_step_error(system, beta, order, pairs);
     };
     let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
@@ -3938,7 +3959,12 @@ fn engine_step_error(
         .rev()
         .find(|points| step_error_products(system.masses.len(), *points) <= budget)
         .unwrap_or(*STEP_ERROR_POINTS.start());
-    ln_kappa_step_error(system, beta, orbit, order, points, pairs)
+    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, pairs)?;
+    // The samples miss how errors add up along the propagated columns, and the
+    // first grids of the determinant can cancel by accident. Neither has been
+    // seen where the other failed.
+    let measured = change.map_or(0.0, |change| extrapolation(order) * change);
+    Ok(sampled.max(measured))
 }
 
 fn engine_stats(gate: &mut EngineGate, handle: &EngineHandle) -> SurfaceSnapshot {
@@ -4973,6 +4999,39 @@ mod tests {
         assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
     }
 
+    /// The larger of what the samples along the orbit show and what the rate
+    /// measured. The difference between a step and half of it is 15/16 of the
+    /// error of the longer one, for a formula of fourth order.
+    #[test]
+    fn the_step_error_is_the_larger_of_two_estimates() {
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+        let (_, handle) = surface_gate(quartic::surface(false), source);
+        let system = ColdSystem {
+            masses: &[1836.0; 3],
+            x_ts: &[1.0, -0.5, 1.0],
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut coeff = vec![0.0; 3 * 8];
+        coeff[..3].copy_from_slice(system.x_ts);
+        coeff[3] = 0.1;
+        let orbit = Orbit::new(&coeff, 8, crate::chirp::ChirpMap::plain(1.0).expect("map"));
+        let error = |change| {
+            let along = Differenced::Along {
+                orbit: &orbit,
+                change,
+            };
+            engine_step_error(&handle, source, &system, 1000.0, along, 1000, None)
+                .expect("step error")
+        };
+        let sampled = error(None);
+        assert!(sampled > 0.0 && sampled.is_finite(), "{sampled}");
+        assert_eq!(error(Some(0.5 * sampled)), sampled);
+        let measured = error(Some(3.0 * sampled));
+        assert!((measured / (3.2 * sampled) - 1.0).abs() < 1e-12);
+    }
+
     #[test]
     fn a_product_with_a_gradient_of_another_state_is_taken_again() {
         let (x, v) = ([0.7, -0.4, 1.1], [0.3, 1.2, -2.0]);
@@ -5461,7 +5520,7 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,warning,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,charge,charge_note"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,charge,charge_note"
         );
         assert_eq!(
             lines.next().expect("ok row"),
@@ -5846,8 +5905,8 @@ mod tests {
             pes: "toy".to_string(),
             hvp: None,
             geometry: None,
-            saddle: None,
             charge: None,
+            saddle: None,
             provenance: Provenance {
                 git_sha: "0".to_string(),
                 crate_version: "0".to_string(),
@@ -6625,26 +6684,25 @@ mod tests {
     }
 
     /// The proton model with noise in its products, which repeats at the same
-    /// geometry and direction. The independent products carry other noise.
+    /// geometry and direction. The independent products carry other noise. It
+    /// changes fast from one grid point to the next, but rounding does not
+    /// change it, so that every machine has the same noise.
     struct NoisyWell {
         well: crate::CoupledWell,
         noise: f64,
     }
 
     impl NoisyWell {
-        fn noisy(&mut self, x: &[f64], v: &[f64], seed: u64) -> Result<Vec<f64>, SiError> {
+        fn noisy(&mut self, x: &[f64], v: &[f64], phase: f64) -> Result<Vec<f64>, SiError> {
             let length = v.iter().map(|value| value * value).sum::<f64>().sqrt();
-            let mut state = seed;
-            for value in x.iter().chain(v) {
-                state = (state ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                state ^= state >> 29;
-            }
+            let at: f64 = (x.iter().copied())
+                .chain(v.iter().map(|value| value / length))
+                .zip(1_u32..)
+                .map(|(value, i)| value * f64::from(i + 1).sqrt())
+                .sum();
             let mut product = self.well.product(x, v)?;
-            for value in &mut product {
-                state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                state ^= state >> 32;
-                let unit = (state >> 11) as f64 / (1_u64 << 52) as f64 - 1.0;
-                *value += self.noise * unit * length;
+            for (value, i) in product.iter_mut().zip(1_u32..) {
+                *value += self.noise * length * (1.0e4 * at + phase * f64::from(i)).sin();
             }
             Ok(product)
         }
@@ -6656,7 +6714,7 @@ mod tests {
         }
 
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-            self.noisy(x, v, 0x51)
+            self.noisy(x, v, 1.0)
         }
 
         fn independent_product(
@@ -6664,7 +6722,7 @@ mod tests {
             x: &[f64],
             v: &[f64],
         ) -> Result<Option<Vec<f64>>, SiError> {
-            self.noisy(x, v, 0xa7).map(Some)
+            self.noisy(x, v, 2.0).map(Some)
         }
 
         fn has_directional_second_derivative(&self) -> bool {
@@ -6676,8 +6734,8 @@ mod tests {
     /// the row does not count as inside the target.
     #[test]
     fn noise_that_puts_the_bar_above_the_target_is_named_in_the_row() {
-        /// Hartree/bohr^2. Its bars are 3.6e-3 and 6.6e-3 with these targets.
-        const NOISE: f64 = 1.5e-6;
+        /// Hartree/bohr^2. Its bars are 3.9e-3 and 4.4e-3 with these targets.
+        const NOISE: f64 = 1.0e-6;
         let masses = crate::coupled_masses();
         let x_ts = [0.0, 0.0];
         let e_ts = crate::CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];

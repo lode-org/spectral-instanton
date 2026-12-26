@@ -99,6 +99,12 @@ fn a_rate_does_not_depend_on_the_distance_of_the_file_from_the_minimum() {
             "ln_cumulative_probability",
             "ln_error",
         ),
+        (
+            "momentum",
+            "energies_kcal_mol = [5.0]\nangular_momenta = [5]",
+            "ln_cumulative_probability",
+            "ln_error",
+        ),
     ] {
         let row = |name: &str, off: f64| {
             let report = run(&format!("{kind}-{name}"), off, -1, rows).expect("a report");

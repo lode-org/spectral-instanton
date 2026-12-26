@@ -1,13 +1,15 @@
 //! The rate that holds through the crossover temperature, beside the plain one.
 
+use std::fmt::Write;
 use std::time::Instant;
 
 use serde::Serialize;
 
+use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, row_is_refused, surface_takes_bend,
-    RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, WorkflowCommand, WorkflowConfig,
-    WorkflowReport, REFUSED_TOO,
+    BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, WorkflowCommand,
+    WorkflowConfig, WorkflowReport, REFUSED_TOO,
 };
 use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
@@ -22,6 +24,13 @@ const SAME_RATE: f64 = 0.1;
 /// Distance in `ln κ` between a plain rate next to the crossover and the one
 /// its neighbours give that marks the plain one as wrong.
 const NEIGHBOUR_TOLERANCE: f64 = 0.1;
+/// Error that the estimate of the bend may have, as a factor, before a rate that
+/// needs the integral goes without it. On H + CH4 it was off by less than a tenth
+/// from 300 to 120 K.
+const ESTIMATE_MARGIN: f64 = 1.5;
+/// Largest estimate that is trusted. It grows too slowly for a softer bend: on
+/// H + CH4 at 100 K it is 0.40, and the integral gives 0.59.
+const ESTIMATE_LIMIT: f64 = 0.3;
 
 /// Where the plain rate ends, and the orbits that carry the uniform one there.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -62,6 +71,9 @@ pub struct UniformSummary {
     /// Surface calls of this row beyond `evaluations` and `crossover`.
     pub evaluations: UniformCalls,
     pub refusal: Option<String>,
+    /// The orbits next to the crossover contradict the plain rate of this row.
+    #[serde(skip)]
+    pub plain_is_wrong: bool,
 }
 
 /// An estimate, not a bound. The anharmonicity of the modes across the path
@@ -82,6 +94,9 @@ pub enum Formula {
     Plain,
     BendIntegrated,
     RotationIntegrated,
+    /// The uniform rate with the shift that the integral over the bend gives.
+    UniformBendIntegrated,
+    UniformRotationIntegrated,
 }
 
 impl Formula {
@@ -91,6 +106,8 @@ impl Formula {
             Self::Plain => "plain",
             Self::BendIntegrated => "bend-integrated",
             Self::RotationIntegrated => "rotation-integrated",
+            Self::UniformBendIntegrated => "uniform-bend-integrated",
+            Self::UniformRotationIntegrated => "uniform-rotation-integrated",
         }
     }
 }
@@ -105,7 +122,7 @@ pub struct Recommendation {
     pub reason: String,
 }
 
-const CSV_COLUMNS: [&str; 15] = [
+const CSV_COLUMNS: [&str; 21] = [
     "recommended",
     "recommended_ln_kappa",
     "recommended_bar",
@@ -121,6 +138,12 @@ const CSV_COLUMNS: [&str; 15] = [
     "plain_refusal_kind",
     "plain_refusal_reason",
     "warning",
+    "bend_estimate_shift",
+    "bend_estimate_refusal",
+    "total_forces",
+    "total_hvps",
+    "total_hessians",
+    "total_gradient_equivalents",
 ];
 
 /// The CSV header with the columns of this module after the `plain` ones.
@@ -134,6 +157,9 @@ pub(super) fn cells(row: &RateRecord, plain: impl IntoIterator<Item = String>) -
     let uniform = row.uniform.as_ref();
     let bar = uniform.map(|u| u.bar.clone()).unwrap_or_default();
     let refusal = row.plain_refusal.as_ref();
+    let bend = row.bend_estimate.as_ref();
+    let calls = row.total_evaluations.as_ref();
+    let count = |value: Option<u64>| value.map(|n| n.to_string()).unwrap_or_default();
     let own: [String; CSV_COLUMNS.len()] = [
         best.map(|b| b.formula.name().to_string())
             .unwrap_or_default(),
@@ -151,13 +177,20 @@ pub(super) fn cells(row: &RateRecord, plain: impl IntoIterator<Item = String>) -
         refusal.map(|r| r.kind.clone()).unwrap_or_default(),
         refusal.map(|r| r.reason.clone()).unwrap_or_default(),
         row.warning.clone().unwrap_or_default(),
+        optional(bend.and_then(|bend| bend.shift)),
+        bend.and_then(|bend| bend.refusal.clone())
+            .unwrap_or_default(),
+        count(calls.map(|calls| calls.forces)),
+        count(calls.map(|calls| calls.hvps)),
+        count(calls.and_then(|calls| calls.hessians)),
+        count(calls.and_then(|calls| calls.gradient_equivalents)),
     ];
     plain.into_iter().chain(own).collect()
 }
 
 /// Run `work` and return its calls beside its result. A surface with its own
 /// force counter reports that one, and a failure of the surface wins.
-fn counted<P: Pes, T>(
+pub(super) fn counted<P: Pes, T>(
     pes: &mut P,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
     work: impl FnOnce(&mut CountedPes<'_, P>) -> Result<T, SiError>,
@@ -234,6 +267,14 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
     let formula = row.recommended.as_ref().map(|best| best.formula);
     let (ln_kappa, numerical) = match (formula, &row.uniform, over_soft_mode(row)) {
         (Some(Formula::Uniform), Some(uniform), _) => (uniform.ln_kappa?, uniform.bar.numerical),
+        (
+            Some(Formula::UniformBendIntegrated | Formula::UniformRotationIntegrated),
+            Some(uniform),
+            Some((_, _, bar)),
+        ) => (
+            row.recommended.as_ref()?.ln_kappa,
+            uniform.bar.numerical.map(|own| own + bar),
+        ),
         (Some(formula), _, Some((integrated, ln_kappa, bar))) if formula == integrated => {
             (ln_kappa, Some(bar))
         }
@@ -267,13 +308,16 @@ pub(super) fn plain(row: &RateRecord) -> Option<Estimate> {
     })
 }
 
-/// Put the uniform rate and the recommendation in every row. The plain rows
-/// are finished before the first call here, so their values do not depend on
-/// it, also on a surface that learns from its calls.
+/// Put the uniform rate and the recommendation in every row, without the rate
+/// integrated over a soft mode, which [`settle`] adds. The plain rows are
+/// finished before the first call here, so their values do not depend on it,
+/// also on a surface that learns from its calls.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn add_uniform<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
     system: &ColdSystem<'_>,
+    left: &Left,
     options: impl Fn() -> ColdOptions<'static>,
     mut orbits: Vec<Option<ColdRate>>,
     report: &mut WorkflowReport,
@@ -365,7 +409,13 @@ pub(super) fn add_uniform<P: Pes>(
             rate.map_err(|error| error.to_string())
         } else {
             match &family {
-                Some(Ok(family)) => family.uniform(beta).map_err(|error| error.to_string()),
+                Some(Ok(family)) => family
+                    .uniform(beta)
+                    .and_then(|mut rate| {
+                        rate.bar.numerical += left.error(beta)?;
+                        Ok(rate)
+                    })
+                    .map_err(|error| error.to_string()),
                 Some(Err(reason)) => Err(reason.clone()),
                 None => Err(format!(
                     "there is no plain orbit at this temperature, and T/Tc = {:.3} is too far \
@@ -401,7 +451,8 @@ fn apply(
                 orbits: Some(rate.bar.orbits),
                 numerical: Some(rate.bar.numerical),
             };
-            row.recommended = Some(or_integrated(row, recommend(row, &rate, ratio)));
+            summary.plain_is_wrong = contradicted(row, &rate).is_some();
+            row.recommended = Some(recommend(row, &rate, ratio));
             if row_is_refused(row.status, row.refusal.is_some()) {
                 row.status = "ok";
                 row.plain_refusal = row.refusal.take();
@@ -415,45 +466,186 @@ fn apply(
     row.uniform = Some(summary);
 }
 
+/// Largest distance of the plain rate from the one over a soft mode at which the
+/// row still recommends the plain one.
+fn allowed(best: Option<&Recommendation>) -> f64 {
+    best.and_then(|best| best.bar)
+        .unwrap_or(NEIGHBOUR_TOLERANCE)
+}
+
+/// Whether the recommendation can change with the rate integrated over the bend.
+/// An estimate that was refused counts as a soft bend.
+pub(super) fn needs_bend(row: &RateRecord) -> bool {
+    let best = row.recommended.as_ref();
+    let estimate = row.bend_estimate.as_ref();
+    best.is_some()
+        && estimate.is_some_and(|bend| !stays_within(bend, allowed(best) / ESTIMATE_MARGIN))
+}
+
+/// Whether the bend moves the rate by no more than `allowed`, by its estimate.
+fn stays_within(bend: &BendEstimate, allowed: f64) -> bool {
+    bend.shift
+        .is_some_and(|shift| shift.abs() <= allowed.min(ESTIMATE_LIMIT))
+}
+
+/// Finish the recommendation of a row whose integrals are done, and its warning.
+pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
+    if let Some(best) = row.recommended.take() {
+        let mut best = or_integrated(row, best);
+        let skipped = row.bend_estimate.as_ref().filter(|_| row.bend.is_none());
+        let shift = skipped.and_then(|bend| bend.shift);
+        if let (Formula::Plain, Some(shift)) = (best.formula, shift) {
+            let _ = write!(
+                best.reason,
+                ". The bend is not integrated, because that changes ln kappa by only about \
+                 {shift:.2} here; bend_integral = true gives that rate"
+            );
+        }
+        row.recommended = Some(best);
+    }
+    row.warning = soft_mode_warning(config, row);
+}
+
+/// How far the integral over the soft mode of the row moves its plain rate.
+fn soft_shift(row: &RateRecord) -> Option<f64> {
+    let (_, integrated, _) = over_soft_mode(row)?;
+    Some(integrated - row.ln_kappa?)
+}
+
 /// Both the plain and the uniform rate diverge where a mode across the orbit
-/// softens to zero. The rate integrated over that mode replaces a plain one
-/// that lies further from it than its bar, or than [`NEIGHBOUR_TOLERANCE`] where
-/// the plain one has no bar.
+/// softens to zero. The integral over that mode moves the recommended one by
+/// what it moves the plain rate, if that is more than the bar, or than
+/// [`NEIGHBOUR_TOLERANCE`] where there is no bar. The integral itself is built on
+/// the plain rate and breaks down with it towards the crossover, so the uniform
+/// rate takes the shift alone.
 fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
-    let (Formula::Plain, Some((formula, ln_kappa, own))) = (best.formula, over_soft_mode(row))
+    let (Some((integral, integrated, own)), Some(shift)) = (over_soft_mode(row), soft_shift(row))
     else {
         return best;
     };
-    let gap = (ln_kappa - best.ln_kappa).abs();
-    if gap <= best.bar.unwrap_or(NEIGHBOUR_TOLERANCE) {
+    let gap = shift.abs();
+    if gap <= allowed(Some(&best)) {
         return best;
     }
-    Recommendation {
-        formula,
-        ln_kappa,
-        bar: best.bar.map(|bar| bar + own),
-        reason: format!(
-            "a mode across the orbit is soft here: the plain rate lies {gap:.2} from the one \
-             integrated over that mode{}",
-            match best.bar {
-                Some(_) => ", more than the bar".to_string(),
-                None => format!(". Nothing measures the rest of the error: {}", best.reason),
-            }
-        ),
+    let bar = best.bar.map(|bar| bar + own);
+    match best.formula {
+        Formula::Plain => Recommendation {
+            formula: integral,
+            ln_kappa: integrated,
+            bar,
+            reason: format!(
+                "a mode across the orbit is soft here: the plain rate lies {gap:.2} from the one \
+                 integrated over that mode{}",
+                match best.bar {
+                    Some(_) => ", more than the bar".to_string(),
+                    None => format!(". Nothing measures the rest of the error: {}", best.reason),
+                }
+            ),
+        },
+        Formula::Uniform if !plain_is_wrong(row) => Recommendation {
+            formula: match integral {
+                Formula::RotationIntegrated => Formula::UniformRotationIntegrated,
+                _ => Formula::UniformBendIntegrated,
+            },
+            ln_kappa: best.ln_kappa + shift,
+            bar,
+            reason: format!(
+                "a mode across the orbit is soft here: the integral over it moves the plain rate \
+                 by {shift:.2}, more than the bar, and this is the uniform rate moved by as much. \
+                 The uniform one is used because {}",
+                best.reason
+            ),
+        },
+        _ => best,
     }
+}
+
+fn plain_is_wrong(row: &RateRecord) -> bool {
+    (row.uniform.as_ref()).is_some_and(|uniform| uniform.plain_is_wrong)
+}
+
+/// Whether the uniform rate of the row belongs to a path that rests at the
+/// saddle.
+fn is_at_rest(row: &RateRecord) -> bool {
+    let uniform = row.uniform.as_ref();
+    uniform.is_some_and(|rate| rate.ln_kappa.is_some() && rate.temperature_ratio >= 1.0)
+}
+
+/// Whether to look at the potential of the bend at the saddle.
+pub(super) fn needs_bend_at_rest(config: &WorkflowConfig, row: &RateRecord) -> bool {
+    is_at_rest(row)
+        && config.system.molecule
+        && config.internal_rotation.is_none()
+        && integrates_bend(config)
+}
+
+/// The warning of a row at or above the crossover, where no integral over a soft
+/// mode corrects the rate.
+fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> {
+    const LEFT: &str = "The bar does not contain this, and no setting corrects it at or above the \
+                        crossover temperature";
+    if config.internal_rotation.is_some() {
+        return Some(format!(
+            "the internal rotation is harmonic in this rate, which can then be far too high. The \
+             integral over it needs an orbit, so its rates below the crossover temperature show \
+             by how much. {LEFT}"
+        ));
+    }
+    let estimate = row.bend_estimate.as_ref();
+    let Some(shift) = estimate.and_then(|bend| bend.shift) else {
+        let missing = match estimate.and_then(|bend| bend.refusal.as_deref()) {
+            Some(reason) => format!("was refused: {reason}"),
+            None if surface_takes_bend(&config.pes) => {
+                "is not computed (bend_integral = true gives it for a free nonlinear molecule \
+                 whose saddle has a threefold axis)"
+                    .to_string()
+            }
+            None => "is not available on this surface".to_string(),
+        };
+        return Some(format!(
+            "a soft bend would not show: the estimate of what it does to this rate {missing}. \
+             Where it is soft this rate is too high. {LEFT}"
+        ));
+    };
+    if shift.abs() <= allowed(row.recommended.as_ref()) {
+        return None;
+    }
+    Some(format!(
+        "the bend of the molecule at the saddle is soft and is harmonic in this rate. By the \
+         potential of the bend there, ln kappa is too {} by about {:.2}, a factor of {:.1} in the \
+         rate. {LEFT}",
+        if shift < 0.0 { "high" } else { "low" },
+        shift.abs(),
+        shift.abs().exp()
+    ))
 }
 
 /// What can make the rate of the row wrong by more than its bar. The plain and
 /// the uniform rate diverge at a soft mode across the orbit, and without a rate
-/// integrated over that mode nothing shows whether they do. At and above the
-/// crossover there is no orbit with such a mode.
-pub(super) fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Option<String> {
+/// integrated over that mode nothing shows whether they do.
+fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Option<String> {
+    if config.system.molecule && is_at_rest(row) {
+        return warning_at_rest(config, row);
+    }
     let colder = |uniform: &UniformSummary| uniform.temperature_ratio < 1.0;
     let below = row.ln_kappa.is_some() || row.uniform.as_ref().is_some_and(colder);
-    if !below || !config.system.molecule || over_soft_mode(row).is_some() {
+    if !below || !config.system.molecule {
         return None;
     }
-    best(row)?;
+    let left = best(row)?;
+    if over_soft_mode(row).is_some() {
+        let shift = soft_shift(row).filter(|_| plain_is_wrong(row))?;
+        return (shift.abs() > left.bar.unwrap_or(NEIGHBOUR_TOLERANCE)).then(|| {
+            format!(
+                "a mode across the orbit is soft here: the integral over it moves the plain rate \
+                 by {shift:.2}. That is not in this rate or its bar, because the orbits next to \
+                 this temperature contradict the plain rate that the integral starts from"
+            )
+        });
+    }
+    if let Some(bend) = row.bend_estimate.as_ref().filter(|_| row.bend.is_none()) {
+        return left_out(bend, allowed(row.recommended.as_ref()));
+    }
     let (mode, wanted, refusal) = if config.internal_rotation.is_some() {
         let turn = row.internal_rotation.as_ref();
         let refusal = turn.and_then(|turn| turn.refusal.as_deref());
@@ -485,7 +677,9 @@ pub(super) fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Op
         Some(reason) => format!("was refused: {reason}"),
         None if wanted => "needs the plain orbit, which was refused".to_string(),
         None if surface_takes_bend(&config.pes) => {
-            "is not computed (bend_integral = true gives it)".to_string()
+            "is not computed (bend_integral = true gives it for a free nonlinear molecule whose \
+             straight orbit has a threefold axis)"
+                .to_string()
         }
         None => "is not available on this surface".to_string(),
     };
@@ -493,6 +687,30 @@ pub(super) fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Op
         "a soft {mode} would not show: the rate integrated over it {missing}. Where it is soft \
          this rate is too high, without limit towards the temperature where the orbit splits, and \
          the bar does not contain that"
+    ))
+}
+
+/// The warning of a row whose bend was not integrated because the recommended
+/// rate would not change.
+fn left_out(bend: &BendEstimate, allowed: f64) -> Option<String> {
+    if stays_within(bend, allowed) {
+        return None;
+    }
+    let what = match (bend.shift, &bend.refusal) {
+        (Some(shift), _) => format!(
+            "is soft and is not integrated. That would {} ln kappa by about {:.2} or more",
+            if shift < 0.0 { "lower" } else { "raise" },
+            shift.abs()
+        ),
+        (None, refusal) => format!(
+            "may be soft and is not integrated, and the estimate of what that would change was \
+             refused: {}",
+            refusal.as_deref().unwrap_or("")
+        ),
+    };
+    Some(format!(
+        "the bend of the orbit {what}. The bar does not contain this. bend_integral = true gives \
+         the rate integrated over the bend"
     ))
 }
 
@@ -508,7 +726,7 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
                 .to_string(),
         });
     }
-    let plain = row.ln_kappa.map(|ln_kappa| Recommendation {
+    row.ln_kappa.map(|ln_kappa| Recommendation {
         formula: Formula::Plain,
         ln_kappa,
         bar: None,
@@ -516,8 +734,15 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
             "the uniform rate was refused, and nothing here measures the error of the plain one: \
              {reason}"
         ),
-    });
-    plain.map(|plain| or_integrated(row, plain))
+    })
+}
+
+/// The plain rate that the orbits next to the row give, where it contradicts its
+/// own.
+fn contradicted(row: &RateRecord, rate: &CrossoverRate) -> Option<f64> {
+    let gap = (row.ln_kappa? - rate.neighbours_plain?).abs();
+    let agrees = gap <= NEIGHBOUR_TOLERANCE;
+    rate.neighbours_plain.filter(|_| !agrees)
 }
 
 fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendation {
@@ -542,13 +767,11 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
         });
     };
     let gap = (plain - rate.ln_kappa).abs();
-    if let Some(expected) = rate.neighbours_plain {
-        if !((plain - expected).abs() <= NEIGHBOUR_TOLERANCE) {
-            return uniform(format!(
-                "the plain rate is wrong here: the orbits next to it give ln kappa = \
-                 {expected:.3} for it"
-            ));
-        }
+    if let Some(expected) = contradicted(row, rate) {
+        return uniform(format!(
+            "the plain rate is wrong here: the orbits next to it give ln kappa = {expected:.3} \
+             for it"
+        ));
     }
     if gap > bar {
         return uniform(format!(
@@ -610,14 +833,131 @@ mod tests {
             (Formula::BendIntegrated, 78.0)
         );
         assert!((soft.bar.expect("bar") - 0.11).abs() < 1.0e-15);
-        let alone = |integrated| plain_alone(&row(80.0, integrated), "why").expect("rate");
+        let alone = |integrated| {
+            let row = row(80.0, integrated);
+            or_integrated(&row, plain_alone(&row, "why").expect("rate"))
+        };
         assert_eq!(alone(79.95).formula, Formula::Plain);
         let soft = alone(78.0);
         assert_eq!((soft.formula, soft.bar), (Formula::BendIntegrated, None));
         assert!(soft.reason.contains("why"), "{}", soft.reason);
-        // The integral corrects the bend, not the crossover.
-        let hot = or_integrated(&row(2.0, 1.0), best(Formula::Uniform, 1.5));
-        assert_eq!((hot.formula, hot.ln_kappa), (Formula::Uniform, 1.5));
+    }
+
+    #[test]
+    fn a_soft_mode_moves_the_uniform_rate_by_what_it_moves_the_plain_one() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [300.0]
+                [system]
+                name = "bend"
+                molecule = true
+                [pes]
+                kind = "cbe"
+                library = "libcbe.so"
+            "#,
+        )
+        .expect("config");
+        let settled = |integrated, plain_is_wrong| {
+            let mut row = row(2.0, integrated);
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(1.5),
+                bar: UniformBar {
+                    numerical: Some(0.02),
+                    ..UniformBar::default()
+                },
+                temperature_ratio: 0.9,
+                plain_is_wrong,
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(best(Formula::Uniform, 1.5));
+            settle(&config, &mut row);
+            let rate = super::best(&row).expect("a rate");
+            (row.recommended.expect("rate"), rate, row.warning)
+        };
+        for within in [1.95, 2.05] {
+            let (stiff, rate, warning) = settled(within, false);
+            assert_eq!((stiff.formula, rate.ln_kappa), (Formula::Uniform, 1.5));
+            assert_eq!((rate.numerical, warning), (Some(0.02), None));
+        }
+        let (soft, rate, warning) = settled(1.0, false);
+        assert_eq!(soft.formula, Formula::UniformBendIntegrated);
+        assert_eq!((soft.ln_kappa, rate.ln_kappa), (0.5, 0.5));
+        assert!((rate.bar.expect("bar") - 0.11).abs() < 1.0e-15);
+        assert!((rate.numerical.expect("numerical") - 0.03).abs() < 1.0e-15);
+        assert!(warning.is_none());
+
+        // The integral starts from a plain rate that is wrong.
+        let (kept, rate, warning) = settled(1.0, true);
+        assert_eq!((kept.formula, rate.ln_kappa), (Formula::Uniform, 1.5));
+        let warning = warning.expect("the shift is left out");
+        assert!(warning.contains("by -1.00"), "{warning}");
+        assert!(settled(1.95, true).2.is_none());
+    }
+
+    #[test]
+    fn the_bend_is_integrated_only_where_the_estimate_says_it_matters() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [60.0]
+                [system]
+                name = "bend"
+                molecule = true
+                [pes]
+                kind = "cbe"
+                library = "libcbe.so"
+            "#,
+        )
+        .expect("config");
+        let estimated = |shift: Option<f64>, formula, bar| {
+            let mut row = row(80.0, 78.0);
+            row.bend = None;
+            row.bend_estimate = Some(BendEstimate {
+                shift,
+                refusal: shift.is_none().then(|| "lost".to_string()),
+                ..BendEstimate::default()
+            });
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(80.0),
+                temperature_ratio: 0.5,
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(Recommendation {
+                bar,
+                ..best(formula, 80.0)
+            });
+            row
+        };
+        let plain = |shift, bar| needs_bend(&estimated(shift, Formula::Plain, bar));
+        assert!(!plain(Some(-0.19), Some(0.3)));
+        assert!(plain(Some(-0.21), Some(0.3)));
+        assert!(plain(Some(0.21), Some(0.3)));
+        assert!(plain(None, Some(0.3)));
+        // The estimate is not trusted there, whatever the bar.
+        assert!(plain(Some(-0.31), Some(9.0)));
+        // Without a bar the plain rate may be off by the tolerance.
+        assert!(!plain(Some(-0.06), None) && plain(Some(-0.07), None));
+        let uniform = |shift| needs_bend(&estimated(shift, Formula::Uniform, Some(0.3)));
+        assert!(!uniform(Some(-0.19)) && uniform(Some(-0.21)) && uniform(None));
+        // Without a recommendation the integral changes nothing.
+        let mut none = estimated(None, Formula::Plain, Some(0.3));
+        none.recommended = None;
+        assert!(!needs_bend(&none));
+
+        let settled = |shift, formula| {
+            let mut row = estimated(shift, formula, Some(0.3));
+            settle(&config, &mut row);
+            (row.recommended.expect("rate").reason, row.warning)
+        };
+        let (reason, warning) = settled(Some(-0.1), Formula::Plain);
+        assert!(reason.contains("bend_integral = true"), "{reason}");
+        assert!(warning.is_none());
+        let (reason, warning) = settled(Some(-0.1), Formula::Uniform);
+        assert!(reason.is_empty() && warning.is_none(), "{reason}");
+        for shift in [Some(-0.31), None] {
+            let warning = settled(shift, Formula::Uniform).1.expect("a soft bend");
+            assert!(warning.contains("not integrated"), "{warning}");
+            assert!(warning.contains("bend_integral = true gives"), "{warning}");
+        }
     }
 
     #[test]
@@ -646,7 +986,10 @@ mod tests {
         let warning = |settings: &str, row: &RateRecord| soft_mode_warning(&config(settings), row);
         for off in ["bend_integral = false", "route = \"uniform\""] {
             let text = warning(off, &with(None, None)).expect("off");
-            assert!(text.contains("bend_integral = true gives it"), "{text}");
+            assert!(
+                text.contains("bend_integral = true gives it for a free nonlinear molecule"),
+                "{text}"
+            );
         }
         let refused = with(Some(BendSummary::refused("no path".to_string())), None);
         let text = warning("", &refused).expect("refused");
@@ -665,8 +1008,36 @@ mod tests {
         lost.uniform = Some(ratio(0.9));
         let text = warning("", &lost).expect("no orbit");
         assert!(text.contains("needs the plain orbit"), "{text}");
-        lost.uniform = Some(ratio(1.1));
-        assert!(warning("", &lost).is_none());
+
+        // At and above the crossover the potential at the saddle tells.
+        lost.uniform = Some(ratio(1.0));
+        let text = warning("bend_integral = false", &lost).expect("no estimate");
+        assert!(
+            text.contains("is not computed (bend_integral = true"),
+            "{text}"
+        );
+        let mut at_rest = |shift: Option<f64>| {
+            lost.bend_estimate = Some(BendEstimate {
+                shift,
+                refusal: shift.is_none().then(|| "no pair".to_string()),
+                ..BendEstimate::default()
+            });
+            warning("", &lost)
+        };
+        assert!(at_rest(Some(-0.09)).is_none());
+        for (shift, said) in [
+            (Some(-0.5), "the bend of the molecule at the saddle is soft"),
+            (Some(-0.5), "too high by about 0.50, a factor of 1.6"),
+            (Some(0.5), "too low by about 0.50"),
+            (None, "was refused: no pair"),
+        ] {
+            let text = at_rest(shift).expect("a warning");
+            assert!(text.contains(said), "{text}");
+        }
+        lost.bend_estimate = None;
+        let turn = "[internal_rotation]\naxis = [0, 1]\nrotor = [2]\nframe = [3]";
+        let text = warning(turn, &lost).expect("rotation");
+        assert!(text.contains("internal rotation is harmonic"), "{text}");
 
         // The integral of a row that the uniform rate rescued was refused too.
         lost.uniform = Some(ratio(0.9));
@@ -755,6 +1126,9 @@ mod tests {
         turn.integrated.ln_kappa = Some(78.0);
         turn.integrated.bar.total = Some(0.02);
         row.internal_rotation = Some(turn);
+        let hot = or_integrated(&row, best(Formula::Uniform, 79.0));
+        let expected = (Formula::UniformRotationIntegrated, 77.0);
+        assert_eq!((hot.formula, hot.ln_kappa), expected);
         row.stopping_bar.total = Some(1.0e-5);
         row.recommended = Some(or_integrated(&row, best(Formula::Plain, 80.0)));
         let formula = row.recommended.as_ref().map(|best| best.formula);

@@ -19,10 +19,12 @@ Progress messages go to standard error. The report goes to standard output or to
 | =command=        | string         | =rate=, =orbit= or =scan=.                                                                    |
 | =system=         | string         | =system.name= from the configuration.                                                         |
 | =strictness=     | string         | =production= or =certified=.                                                                  |
+| =target=         | number         | The largest accepted error of =ln κ=, see [[file:config.org][the configuration]].             |
 | =kb_convention=  | string         | =codata2018= or =pre_codata=.                                                                 |
 | =pes=            | string         | The surface kind.                                                                             |
 | =hvp=            | object         | Only with an rgpot engine: =method= and =step_bohr= of its Hessian-vector products.           |
 | =geometry=       | string or null | The resolved geometry path, or the atoms and the origin of a geometry that potlibc publishes. |
+| =saddle=         | object         | Only where the saddle is not the geometry of the file. See below.                             |
 | =charge=         | object or null | The charge of a potlibc surface, see below.                                                   |
 | =provenance=     | object         | See below.                                                                                    |
 | =crossover=      | object or null | The crossover temperature. See below.                                                         |
@@ -44,6 +46,23 @@ Null with every other kind of surface.
 | =crate_version= | The crate version.                                                                               |
 | =blas=          | The BLAS implementation found among the executable's dynamic links.                              |
 | =thread_policy= | =serial=. The calculation runs on one thread.                                                    |
+
+** =saddle=
+A tunneling factor compares the orbit with the saddle, so every row uses the stationary point of the surface next to =system.geometry=. Newton's method finds it. A file with a few decimals misses it by enough to change =ln κ= by more than its bar, and a linear molecule off its axis by the last decimal would turn about that axis.
+
+The file stays as it is when no component of its gradient is above 3e-11 hartree/bohr. Otherwise the search goes up along one mode and down along all others, by at most 0.05 angstrom a step. The one mode is the unstable one with the largest force, or the softest where none is unstable. The modes are made again after every 0.005 angstrom, which costs one Hessian-vector product for each of them, and each step costs one gradient. An rgpot engine is asked twice for each gradient of the search, so that an answer from [[file:config.org][another electronic state]] is seen. H + CH_4 with three decimals takes four gradients and twelve products, which are 54 force calls of an engine without exact products. A gpridge run makes no search.
+
+All rows are refused where there is no saddle within 0.26 angstrom of the file, and the reason says how the search ended. That happens where the surface curves up in every direction at the file, where the search moves away by more than 0.53 angstrom, and where it ends at a saddle further than 0.26 angstrom from the file. A poor geometry can lead to another saddle, so one within 0.26 angstrom of the wanted saddle is not always enough. =moved_angstrom= shows what was found.
+
+Noise in the forces ends the search before it is at the saddle. Six steps that come no closer then show how far away it can be. Twice the largest change of =ln κ= along one of them is in =stopping_bar.products=, in =uniform.bar.numerical= and in the =numerical_bar= of the harmonic rate constant. A row is refused when that is above 0.05. This is an estimate from a few samples of the noise and not a bound.
+
+| Field                       | Meaning                                                             |
+|-----------------------------+---------------------------------------------------------------------|
+| =moved_angstrom=            | Largest distance of an atom from its place in the file.             |
+| =energy_change_hartree=     | Energy of the saddle minus that of the file.                        |
+| =gradient_hartree_per_bohr= | Largest component of the gradient at the geometry of the file, with an almost linear molecule put on its axis. |
+| =coordinates_angstrom=      | The atoms of the saddle, in the order of the file.                  |
+| =forces=, =hvps=            | Surface calls of the search. The rows do not count them.            |
 
 ** =crossover=
 Null for the =orbit= command and with =uniform = false=.
@@ -67,12 +86,14 @@ Null for the =orbit= command and with =uniform = false=.
 | =formula=       | string or null | The formula behind =ln_kappa=, see below.       |
 | =ln_kappa=      | number or null | The plain =ln κ= of one orbit, by =formula=.    |
 | =stopping_bar=  | object         | The bars the calculation stopped at.            |
-| =evaluations=   | object         | Counts of surface calls.                        |
+| =evaluations=   | object         | Surface calls of the plain rate.                |
+| =total_evaluations= | object or null | Surface calls of the whole row.             |
 | =components=    | object         | The terms that add up to =ln_kappa=.            |
 | =orbit=         | object         | Orbit diagnostics.                              |
 | =uniform=       | object or null | The rate that holds through the crossover.      |
 | =plain_refusal= | object or null | Why a row with a uniform rate has no plain one. |
 | =bend=          | object or null | The integrated and the Gaussian rate, compared. |
+| =bend_estimate= | object or null | How far the bend would move the plain rate.     |
 | =internal_rotation= | object or null | The same for a hindered internal rotation.  |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
@@ -85,10 +106,10 @@ Null for the =orbit= command and with =uniform = false=.
 | =bend-integrated= | The rate integrated over the soft bend. The straight orbit has Morse index 3 at this temperature, so it has no Gaussian rate. |
 | =rotation-integrated= | The rate integrated over an internal rotation. The orbit from the saddle has Morse index 2 at this temperature, so it has no Gaussian rate. |
 
-*The returned value jumps where the formula changes.* On the Corchado 2009 (CBE) surface of H + CH4 this is at 57.52 K. The Gaussian rate diverges on both sides of that temperature and the integrated rate does not. The split belongs to the CBE surface and not to the reaction, see [[file:method.org][the method page]]. Do not join the =ln_kappa= of rows with different formulas into one curve: take =bend.integrated.ln_kappa=, which is on both sides, or stay on one side. =recommended.ln_kappa= takes the integrated rate on both sides too, up to where it differs from the plain one by less than the bar.
+*The returned value jumps where the formula changes.* On the Corchado 2009 (CBE) surface of H + CH4 this is at 57.52 K. The Gaussian rate diverges on both sides of that temperature and the integrated rate does not. The split belongs to the CBE surface and not to the reaction, see [[file:method.org][the method page]]. Do not join the =ln_kappa= of rows with different formulas into one curve: take =bend.integrated.ln_kappa= of a run with =bend_integral = true=, which is on both sides, or stay on one side. =recommended.ln_kappa= takes the integrated rate on both sides too, up to where it differs from the plain one by less than the bar.
 
 ** =bend=
-Null when the bend is not integrated (=bend_integral= in [[file:config.org][the configuration]]) and on a refused row. Both rates are given on every row that has it. On a =gaussian= row the integral is relative to the returned =ln_kappa=.
+Null on a refused row and where the bend is not integrated. Without =bend_integral= in [[file:config.org][the configuration]] this is so wherever the recommended rate does not need it. Both rates are given on every row that has it. On a =gaussian= row the integral is relative to the returned =ln_kappa=.
 
 | Field                               | Meaning                                                                                                                                                  |
 |-------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -106,8 +127,10 @@ Null when the bend is not integrated (=bend_integral= in [[file:config.org][the 
 | =straight_orbit_morse_index=        | 1 where the straight orbit is stable against the bend and 3 where it is not.                                                                             |
 | =soft_eigenvalue=                   | The eigenvalue of the bend on the straight orbit, in atomic units of a squared frequency. It is zero at a split.                                         |
 | =beads=                             | The two ring sizes of the integral.                                                                                                                      |
-| =evaluations=                       | =forces=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out. |
+| =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out. |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                  |
+
+*When the bend is integrated.* An estimate decides it where the configuration does not, see =bend_estimate= below. A row whose straight orbit has index 3 has no other rate, and the bend is always integrated there.
 
 On a =bend-integrated= row the =orbit= fields describe the bent orbit, =stopping_bar= has only its =total= and =products=, and =components= is null, because the integral is not a sum of those terms. No count contains the calls of the first attempt, which ended when the straight orbit turned out to have index 3.
 
@@ -132,27 +155,50 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 | =action_range=                      | The largest less the smallest action over the period, in units of =ħ=. A value well below 1 means an almost free rotation.                                            |
 | =exchange=                          | The weight of the paths that exchange identical nuclei by one period of a free turn. They are left out, *also of the bar*. See [[file:limitations.org][limitations]]. |
 | =angles=, =beads=                   | The number of angles in one period and the two ring sizes.                                                                                                            |
-| =evaluations=                       | =forces=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out. |
+| =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out. |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                               |
 
 On a =rotation-integrated= row the =orbit= fields describe the orbit turned by half a period, =stopping_bar= has only its =total= and =products=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.
 
 =stopping_bar=, =evaluations=, =components= and =orbit= belong to the plain rate. Where the plain rate was refused they are null, also when the row is =ok= because it has a uniform rate. Read =recommended.ln_kappa= to get one rate at every temperature.
 
+** =bend_estimate=
+Below the crossover it is null with =bend_integral= in the configuration, on a surface or route that leaves the bend out by default, and on a row without a plain rate. At and above the crossover it is null where the bend is not integrated below it either: with =bend_integral = false=, with =[internal_rotation]=, and on a surface or route that leaves the bend out by default.
+
+| Field         | Meaning                                                                                                              |
+|---------------+----------------------------------------------------------------------------------------------------------------------|
+| =shift=       | Estimate of what the integral over the bend adds to =ln κ=, negative where the rate without it is too high. Null when it was refused. |
+| =evaluations= | Gradients, products and whole Hessians that it took.                                                                 |
+| =refusal=     | Why there is no estimate. The bend then counts as soft.                                                              |
+
+Below the crossover the estimate follows the bend in one direction on a ring of few beads, to two points. The bend is integrated where 1.5 times the shift exceeds the bar of the recommended rate, or the shift exceeds 0.3. Beyond that it is too small: on the CBE surface of H + CH4 it was within 0.03 of the integral from 300 to 120 K, and gave −0.40 at 100 K where the integral gives −0.59. A bar of null counts as 0.1.
+
+At and above the crossover the path rests at the saddle. The estimate is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. It is not added to any rate. A shift beyond the bar gives a =warning=.
+
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
 |------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =formula=  | =uniform=, =plain=, =bend-integrated= or =rotation-integrated=. |
+| =formula=  | =uniform=, =plain=, =bend-integrated=, =rotation-integrated=, =uniform-bend-integrated= or =uniform-rotation-integrated=. |
 | =ln_kappa= | The value of that formula.                                                                                                                                                             |
 | =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. Null when the uniform rate was refused, because nothing in the report measures the error then.             |
-| =reason=   | One sentence on why this formula.                                                                                                                                                      |
+| =reason=   | Why this formula. Where the plain rate is recommended without the integral over the bend, also by how much that would change it.                                                      |
 
 The uniform rate is recommended at and above the crossover, where the plain one was refused or disagrees with the orbits next to it, and wherever the two differ by more than a tenth of the bar. Colder than that they are the same rate, and the plain one is recommended. Its =bar= is then the bar of the uniform rate plus the difference.
 
 Both rates treat every mode across the orbit as Gaussian and diverge where one softens to zero, on the CBE surface of H + CH4 at 57.52 K. Where the plain rate would be recommended but lies further from the one integrated over the bend or the internal rotation than its bar, the integrated rate is recommended. Its =bar= is then the sum of both. Where the uniform rate was refused the plain one has no bar; the integrated rate then takes over from a distance of 0.1 on, without a bar. Below that temperature only the integrated rate exists. It is recommended without a bar: =stopping_bar.total= then has the error of the integral, and nothing measures the error of the semiclassical factor along the path.
 
+Towards the crossover the integrated rate fails with the plain one that it is built on. Where the uniform rate would be recommended and the integral moves the plain rate by more than the bar, the uniform rate moved by as much is recommended:
+
+\[
+\ln\kappa = \ln\kappa_\mathrm{uniform} + (\ln\kappa_\mathrm{integrated} - \ln\kappa_\mathrm{plain}) .
+\]
+
+This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar= is the sum of both. [[file:limitations.org][Limitations]] has its error against exact rates. At and above the crossover there is no orbit to integrate over, so the recommended value jumps there by about that shift. The =warning= of those rows gives its size. Where the orbits next to the crossover contradict the plain rate, the uniform one is kept and =warning= names the shift that it leaves out.
+
 ** =warning=
-Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
+Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
+
+At and above the crossover no setting integrates over the mode. The warning then names the bend and says by how much =ln κ= is too high or too low, where that is more than the bar by =bend_estimate=. Without an estimate it says that a soft bend would not show, and with =[internal_rotation]= that the rotation is harmonic in the rate.
 
 Just above the temperature where the orbit splits, two counts of its negative modes can disagree. The integral is then refused with both routes, and the rate that is left diverges; the warning says so. Below that temperature only =route = "chirped"= integrates over an internal rotation.
 
@@ -185,7 +231,9 @@ All in units of =ln κ=. Each is null where the plain rate was refused. These ar
 | =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve. Null with =route = "uniform"=, where it is part of =determinant=. |
 | =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
 | =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
-| =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. |
+| =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
+| =target_met= | Whether =total= is at most the =target= of the run. It can be false in an accepted row for three reasons: =products=, noise of the forces in the determinant, and the integral over a soft bend or an internal rotation. |
+| =above_target= | The reason when =target_met= is false, otherwise null. |
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
 
@@ -195,16 +243,25 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 | Field                                           | Meaning                                                                                                                                                            |
 |-------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =forces=                                        | Gradient evaluations of the surface. With an rgpot engine this contains those of differenced products and leaves out the engine's exact products. With =route = "uniform"= also the evaluations of the energy alone, and in the first accepted row the energy at the saddle: every energy or force call. |
+| =engine_calls=                                  | Calls that an rgpot engine answered one after the other. A batch is one call, however many geometries it holds. Null on every other surface.                       |
 | =solver_force_requests=                         | Gradients the solver asked for, when a monitored engine reports its own count in =forces=. Otherwise null.                                                         |
 | =hvps=                                          | Hessian-vector products in total.                                                                                                                                  |
 | =saddle_hvps=, =orbit_hvps=, =determinant_hvps= | The same, split by stage. They sum to =hvps=.                                                                                                                      |
 | =exact_hvps=                                    | How many of =hvps= an rgpot engine served as exact products: 0 when they are differences of forces, null on every other surface.                                   |
 | =hessians=                                      | Whole Hessians that an rgpot engine made from its exact products. They are not in =hvps= and =exact_hvps=. Always 0 with =determinant = "direct"= and null on every other surface. |
 | =interpolation_nodes=                           | Points on the orbit where the Hessian was measured. Only present with =determinant = "interpolated"=. Then =determinant_hvps= counts the products at these points, and is 0 when the engine made whole Hessians there. |
-| =orbit_fallback= | Why the search on interpolated Hessians was given up. The search with =orbit = "direct"= ran after it, and the counts above include both. =orbit_hvps= holds every product of the search that was given up, also those of its saddle point and determinant. Absent when that did not happen, see [[file:config.org][the configuration]]. |
+| =orbit_fallback= | Why the first run was given up: one with interpolated Hessians in the search, or with a =target= above the default. A run with the default target and then one with =orbit = "direct"= came after it, and the counts above include all of them. =orbit_hvps= holds every product of the runs that were given up, also those of its saddle point and determinant. Absent when that did not happen, see [[file:config.org][the configuration]]. |
 | =gpridge=                                       | Null, or the Gaussian-process counters: =true_energy_calls=, =true_gradient_calls=, =true_hessian_calls=, =gp_hessians=, =gp_predictions=, =fits=, =observations=. |
 
 Where the plain rate was refused every field in this object is null.
+
+** =total_evaluations=
+The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate= and =internal_rotation=. It leaves out =crossover.evaluations=, which the rows share, and the calls of a search that ended in a refusal. Null on a refused row.
+
+| Field                    | Meaning                                                                                                                                       |
+|--------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|
+| =forces=, =hvps=, =hessians= | The sums, with the meanings above.                                                                                                        |
+| =gradient_equivalents=   | The cost as a number of gradients. A product counts two, or none where =forces= has its differences, and a whole Hessian two per coordinate. Null with =gpridge=. |
 
 ** =components=
 On a =gaussian= row =ln_kappa= is =log_determinant + phase + rotation + stable_modes − action=, with a null term counted as zero. [[file:method.org][The method page]] defines each term.
@@ -309,12 +366,14 @@ internal_rotation_gaussian_ln_kappa, internal_rotation_gaussian_bar,
 internal_rotation_saddle_orbit_morse_index,
 internal_rotation_symmetry_number, internal_rotation_action_range,
 internal_rotation_exchange, internal_rotation_refusal,
-bar_products, hessians,
+bar_products, hessians, target, target_met,
 recommended, recommended_ln_kappa, recommended_bar, recommended_reason,
 uniform_ln_kappa, uniform_bar, uniform_bar_next_order,
 uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
-warning, charge, charge_note
+warning, bend_estimate_shift, bend_estimate_refusal, total_forces,
+total_hvps, total_hessians, total_gradient_equivalents, charge,
+charge_note
 #+end_src
 
 With =[rate_constant]= these follow:

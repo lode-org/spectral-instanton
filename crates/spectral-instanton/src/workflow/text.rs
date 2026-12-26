@@ -4,7 +4,7 @@
 use std::fmt::Write;
 
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
-use super::{crossover, Formula, RateFormula, RateRecord, WorkflowReport};
+use super::{above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport};
 
 const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
                       calculation, not a bound. Where they are missing, nothing here estimates \
@@ -61,7 +61,12 @@ pub(super) fn render(report: &WorkflowReport) -> String {
             Some(best) => {
                 let error = best.bar.map(|bar| format!(" ± {bar:.2}"));
                 cells.push(format!("{:.6}{}", best.ln_kappa, error.unwrap_or_default()));
-                let numerical = best.numerical.map(|bar| format!("{bar:.1e}"));
+                let above = best
+                    .numerical
+                    .and_then(|bar| missed_target(row, report.target, bar));
+                let mark = above.as_ref().map_or("", |_| " (above the target)");
+                let numerical = best.numerical.map(|bar| format!("{bar:.1e}{mark}"));
+                notes.extend(above.map(|text| format!("{} K: {text}", row.temperature_k)));
                 cells.push(numerical.unwrap_or("-".to_string()));
             }
             None => {
@@ -106,6 +111,17 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         .any(|row| crossover::best(row).is_some())
     {
         line(&mut out, ERRORS);
+    }
+
+    if let Some(saddle) = &report.saddle {
+        line(&mut out, "");
+        line(
+            &mut out,
+            &format!(
+                "The saddle is {:.1e} angstrom from the geometry of the file",
+                saddle.moved_angstrom
+            ),
+        );
     }
 
     let Some(constants) = constants else {
@@ -154,6 +170,21 @@ fn formula(row: &RateRecord) -> Option<&'static str> {
         Some(best) if best.formula != Formula::Plain => Some(best.formula.name()),
         _ => row.formula.map(RateFormula::name),
     }
+}
+
+/// Why `bar`, that of the rate in the table, is above the target.
+fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
+    let formula = match row.recommended.as_ref().map(|best| best.formula) {
+        Some(Formula::Uniform) => None,
+        Some(Formula::BendIntegrated | Formula::UniformBendIntegrated) => {
+            Some(RateFormula::BendIntegrated)
+        }
+        Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => {
+            Some(RateFormula::RotationIntegrated)
+        }
+        Some(Formula::Plain) | None => row.formula,
+    };
+    above_target(target, bar, formula, row.stopping_bar.products)
 }
 
 /// A bar of `ln k` is not small, so the range is given and not a `±`.

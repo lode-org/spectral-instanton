@@ -377,6 +377,9 @@ pub enum SectorRefusal {
     /// `defect` estimates what this does to the logarithm of the ratio, from
     /// the sums of the curvature over the nodes of the levels up to `level`.
     CurvatureUnresolved { level: usize, defect: f64, tol: f64 },
+    /// The Hessian-vector products carry noise that leaves the logarithm of
+    /// the ratio uncertain by up to `bar`, more than a rate may carry.
+    ProductNoise { level: usize, bar: f64, limit: f64 },
     /// `dgesdd` did not certify a singular value strictly above the column defect.
     ///
     /// `lower` is the singular value after the backward-error allowance is
@@ -2127,6 +2130,10 @@ impl fmt::Display for SectorRefusal {
                 f,
                 "sector_refusal:curvature_unresolved:level={level}:defect={defect:.6e}:tol={tol:.6e}"
             ),
+            SectorRefusal::ProductNoise { level, bar, limit } => write!(
+                f,
+                "sector_refusal:product_noise:level={level}:bar={bar:.6e}:limit={limit:.6e}: the noise of the forces in the Hessian-vector products leaves ln kappa uncertain by up to {bar:.1e}. Converge the self-consistent field of the engine more tightly, or make hvp_step_bohr larger, which divides the noise by the step"
+            ),
             SectorRefusal::Uncertified { injected, lower } => write!(
                 f,
                 "sector_refusal:uncertified:injected={injected:.6e}:lower={lower:.6e}"
@@ -3067,6 +3074,16 @@ mod tests {
             unresolved.to_string(),
             "sector_refusal:curvature_unresolved:level=5:defect=2.500000e-3:tol=5.000000e-5"
         );
+        let noise = SiError::sector(SectorRefusal::ProductNoise {
+            level: 4,
+            bar: 0.025,
+            limit: 0.01,
+        })
+        .to_string();
+        assert!(noise.starts_with(
+            "sector_refusal:product_noise:level=4:bar=2.500000e-2:limit=1.000000e-2: "
+        ));
+        assert!(noise.contains("hvp_step_bohr"), "{noise}");
         let uncertified = SiError::sector(SectorRefusal::Uncertified {
             injected: 1.25,
             lower: 0.5,

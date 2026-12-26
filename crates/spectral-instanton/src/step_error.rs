@@ -29,6 +29,7 @@ use std::f64::consts::{PI, SQRT_2};
 use crate::chirp::ChirpMap;
 use crate::cold::system_motion;
 use crate::error::SiError;
+use crate::pes::unit_directions;
 use crate::spectral::ExternalMotion;
 use crate::{linalg, ColdSystem};
 
@@ -84,12 +85,16 @@ struct Measured {
     error: Vec<f64>,
 }
 
+/// A geometry with a direction, or the two products there.
+pub(crate) type Row = (Vec<f64>, Vec<f64>);
+
 /// Products that [`ln_kappa_step_error`] asks for in `d` coordinates.
 pub(crate) fn step_error_products(d: usize, points: usize) -> usize {
     d + points * (d + SOFT_MODES)
 }
 
-/// `pair(x, v)` returns `H v` from the step of the run and from half of it.
+/// `pairs` returns `H v` from the step of the run and from half of it, for
+/// each geometry with a direction `v` that it is given.
 /// `order` is the power of the step in the error of the first.
 pub(crate) fn ln_kappa_step_error(
     system: &ColdSystem<'_>,
@@ -97,36 +102,37 @@ pub(crate) fn ln_kappa_step_error(
     orbit: &Orbit,
     order: i32,
     points: usize,
-    mut pair: impl FnMut(&[f64], &[f64]) -> Result<(Vec<f64>, Vec<f64>), SiError>,
+    mut pairs: impl FnMut(&[Row]) -> Result<Vec<Row>, SiError>,
 ) -> Result<f64, SiError> {
     let d = system.masses.len();
     let root: Vec<f64> = system.masses.iter().map(|m| m.sqrt()).collect();
     let extrapolate = extrapolation(order);
     let motion = system_motion(system)?;
-    let at_saddle = saddle_step_error(system, beta, order, &mut pair)?;
+    let at_saddle = saddle_step_error(system, beta, order, &mut pairs)?;
     let places: Vec<Vec<f64>> = (0..points)
         .map(|i| orbit.at_mapped(PI * (i as f64 + 0.5) / points as f64))
         .collect();
-    let along: Vec<Measured> = places
-        .iter()
-        .map(|x| measure(system.masses, x, order, &mut pair))
-        .collect::<Result<_, _>>()?;
+    let along = measure(system.masses, &places, order, &mut pairs)?;
     let response = Response::new(system, beta, orbit, motion, &along)?;
 
     let count = GROUPS.min(points);
     let mut axes = vec![0.0; count];
     let mut soft = vec![0.0; count];
-    for (i, x) in places.iter().enumerate() {
+    let along_modes: Vec<Row> = places
+        .iter()
+        .enumerate()
+        .flat_map(|(i, x)| response.soft.iter().map(move |mode| (i, x, mode)))
+        .map(|(i, x, mode)| {
+            let shape = mode.along[i * d..(i + 1) * d].iter().zip(&root);
+            (x.clone(), shape.map(|(u, root)| u / root).collect())
+        })
+        .collect();
+    let mut products = along_modes.iter().zip(pairs(&along_modes)?);
+    for (i, at) in along.iter().enumerate() {
         let group = i * count / points;
-        axes[group] += 0.5 * dot(&response.green[i], &along[i].error);
-        for mode in &response.soft {
-            let v: Vec<f64> = mode.along[i * d..(i + 1) * d]
-                .iter()
-                .zip(&root)
-                .map(|(u, root)| u / root)
-                .collect();
-            let (run, half) = pair(x, &v)?;
-            let miss = extrapolate * (dot(&v, &run) - dot(&v, &half));
+        axes[group] += 0.5 * dot(&response.green[i], &at.error);
+        for (mode, ((_, v), (run, half))) in response.soft.iter().zip(products.by_ref()) {
+            let miss = extrapolate * (dot(v, &run) - dot(v, &half));
             soft[group] += 0.5 * response.weight[i] / mode.value * miss;
         }
     }
@@ -141,10 +147,10 @@ pub(crate) fn saddle_step_error(
     system: &ColdSystem<'_>,
     beta: f64,
     order: i32,
-    pair: impl FnMut(&[f64], &[f64]) -> Result<(Vec<f64>, Vec<f64>), SiError>,
+    pairs: impl FnMut(&[Row]) -> Result<Vec<Row>, SiError>,
 ) -> Result<f64, SiError> {
     let motion = system_motion(system)?;
-    let saddle = measure(system.masses, system.x_ts, order, pair)?;
+    let saddle = measure(system.masses, &[system.x_ts.to_vec()], order, pairs)?.remove(0);
     let response = saddle_response(system, beta, motion, &saddle.hessian)?;
     finite(dot(&response, &saddle.error).abs())
 }
@@ -166,27 +172,29 @@ fn extrapolation(order: i32) -> f64 {
 
 fn measure(
     masses: &[f64],
-    x: &[f64],
+    places: &[Vec<f64>],
     order: i32,
-    mut pair: impl FnMut(&[f64], &[f64]) -> Result<(Vec<f64>, Vec<f64>), SiError>,
-) -> Result<Measured, SiError> {
+    mut pairs: impl FnMut(&[Row]) -> Result<Vec<Row>, SiError>,
+) -> Result<Vec<Measured>, SiError> {
     let d = masses.len();
-    let mut hessian = vec![0.0; d * d];
-    let mut error = vec![0.0; d * d];
-    for a in 0..d {
-        let mut v = vec![0.0; d];
-        v[a] = 1.0;
-        let (run, half) = pair(x, &v)?;
-        for b in 0..d {
-            let scale = 0.5 / (masses[a].sqrt() * masses[b].sqrt());
-            let miss = extrapolation(order) * (run[b] - half[b]);
-            for at in [a * d + b, b * d + a] {
-                hessian[at] += scale * run[b];
-                error[at] += scale * miss;
+    let axes: Vec<Row> = places.iter().flat_map(|x| unit_directions(x)).collect();
+    let products = pairs(&axes)?;
+    let at_place = |products: &[Row]| {
+        let mut hessian = vec![0.0; d * d];
+        let mut error = vec![0.0; d * d];
+        for (a, (run, half)) in products.iter().enumerate() {
+            for b in 0..d {
+                let scale = 0.5 / (masses[a].sqrt() * masses[b].sqrt());
+                let miss = extrapolation(order) * (run[b] - half[b]);
+                for at in [a * d + b, b * d + a] {
+                    hessian[at] += scale * run[b];
+                    error[at] += scale * miss;
+                }
             }
         }
-    }
-    Ok(Measured { hessian, error })
+        Measured { hessian, error }
+    };
+    Ok(products.chunks(d).map(at_place).collect())
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -536,12 +544,15 @@ mod tests {
         let mut coeff = vec![0.0; 2 * 24];
         coeff[2] = 0.1;
         let orbit = Orbit::new(&coeff, 24, ChirpMap::plain(0.5 * PI).expect("map"));
-        let pair = |_: &[f64], v: &[f64]| {
-            let product = |miss: f64| vec![barrier * v[0], (vibration + miss) * v[1]];
-            Ok((product(miss), product(miss / 16.0)))
+        let pairs = |asked: &[Row]| {
+            let both = |(_, v): &Row| {
+                let product = |miss: f64| vec![barrier * v[0], (vibration + miss) * v[1]];
+                (product(miss), product(miss / 16.0))
+            };
+            Ok(asked.iter().map(both).collect())
         };
-        let error = ln_kappa_step_error(&system, BETA, &orbit, 4, 16, pair);
-        let saddle = saddle_step_error(&system, BETA, 4, pair);
+        let error = ln_kappa_step_error(&system, BETA, &orbit, 4, 16, pairs);
+        let saddle = saddle_step_error(&system, BETA, 4, pairs);
         (
             error.expect("estimate"),
             saddle.expect("estimate"),

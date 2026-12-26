@@ -53,7 +53,7 @@ use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
 };
 use crate::nonadiabatic_lobatto::CurvatureLevel;
-use crate::pes::{Pes, Phase};
+use crate::pes::{unit_directions, Pes, Phase};
 use crate::sector_det::{self, SectorModes, SectorProblem};
 use crate::sector_dtn::{self, DtnDet, DtnModes, DtnProblem};
 use crate::spectral::{self, PI};
@@ -379,6 +379,16 @@ pub struct ColdOptions<'trace> {
     /// None mode leaves `a` unread in the basis. A nonzero `a` still selects
     /// ladder version 10.
     pub amplitude_coefficient: f64,
+    /// Largest bar of `ln κ`: a rate with a larger one is refused. Only the
+    /// noise of the products in the determinant may put it above, by up to
+    /// 0.01. Half of it is
+    /// the allowance of the orbit and the other half that of the determinant,
+    /// except with [`CertifyOptions::strict`], which has tighter ones of its
+    /// own. A rate that is refused with a larger target than the default is
+    /// computed again with the default. A ladder checkpoint does not store the
+    /// target and takes only the default,
+    /// [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`].
+    pub ln_kappa_target: f64,
 }
 
 /// How the fluctuation step reads the second variation of the orbit.
@@ -540,6 +550,7 @@ impl Default for ColdOptions<'_> {
             map: ColdMap::Chirp,
             amplitude: AmplitudeMode::None,
             amplitude_coefficient: 0.0,
+            ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
         }
     }
 }
@@ -564,6 +575,7 @@ impl std::fmt::Debug for ColdOptions<'_> {
             .field("map", &self.map)
             .field("amplitude", &self.amplitude)
             .field("amplitude_coefficient", &self.amplitude_coefficient)
+            .field("ln_kappa_target", &self.ln_kappa_target)
             .finish()
     }
 }
@@ -582,6 +594,19 @@ impl<'trace> ColdOptions<'trace> {
             && self.map == other.map
             && self.amplitude == other.amplitude
             && self.amplitude_coefficient.to_bits() == other.amplitude_coefficient.to_bits()
+            && self.ln_kappa_target.to_bits() == other.ln_kappa_target.to_bits()
+    }
+
+    fn accuracy(&self) -> Result<Accuracy, SiError> {
+        if !(self.ln_kappa_target.is_finite() && self.ln_kappa_target > 0.0) {
+            return Err(SiError::value(
+                "the target of ln kappa must be a positive number",
+            ));
+        }
+        Ok(Accuracy {
+            strict: self.certify.strict,
+            target: self.ln_kappa_target,
+        })
     }
 
     pub(crate) fn reborrow<'a>(&'a mut self, forward_trace: bool) -> ColdOptions<'a> {
@@ -609,7 +634,42 @@ impl<'trace> ColdOptions<'trace> {
             map: self.map,
             amplitude: self.amplitude,
             amplitude_coefficient: self.amplitude_coefficient,
+            ln_kappa_target: self.ln_kappa_target,
         }
+    }
+}
+
+/// The part of [`ColdOptions`] that sets every tolerance of a solve.
+#[derive(Clone, Copy, Debug)]
+struct Accuracy {
+    strict: bool,
+    /// See [`ColdOptions::ln_kappa_target`].
+    target: f64,
+}
+
+impl Accuracy {
+    /// [`ColdOptions::default`].
+    const PRODUCTION: Self = Self {
+        strict: false,
+        target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+    };
+
+    /// Allowance of the orbit, and again of the determinant.
+    fn share(self) -> f64 {
+        if self.strict {
+            crate::hill::action_tolerance()
+        } else {
+            0.5 * self.target
+        }
+    }
+
+    /// Tolerance of the orbit at the wanted temperature. The residual says only
+    /// roughly what the orbit does to `ln κ`. A target above the default is
+    /// therefore solved with half of the [`share`](Self::share) that the bar
+    /// holds for the orbit.
+    fn search(self) -> f64 {
+        let share = self.share();
+        share.min((0.5 * share).max(Self::PRODUCTION.share()))
     }
 }
 
@@ -631,7 +691,8 @@ pub enum ColdLadderRoute {
     BetaTangent,
 }
 
-/// A carried or interpolated attempt abandoned for the Surface route.
+/// An attempt with carried or interpolated Hessians, or with a target above the
+/// default, that was abandoned for the Surface route or the default target.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarriedFallback {
     /// The error that ended the attempt.
@@ -1975,6 +2036,37 @@ fn node_hessian<P: Pes>(
     molecule: bool,
 ) -> Result<(Vec<f64>, u64), SiError> {
     let d = x.len();
+    let (basis, mut images) = node_directions(x, gradient, molecule)?;
+    let asked = basis.len() - images.len();
+    let pairs = basis.iter().skip(images.len());
+    pes.expect_products(&mut pairs.map(|q| (x.to_vec(), q.clone())));
+    for q in basis.iter().skip(images.len()) {
+        let product = pes.product(x, q)?;
+        if product.len() != d {
+            return Err(SiError::value("directional product length"));
+        }
+        images.push(product);
+    }
+    let mut h = vec![0.0; d * d];
+    for (q, image) in basis.iter().zip(&images) {
+        for a in 0..d {
+            for b in 0..d {
+                h[a * d + b] += image[a] * q[b];
+            }
+        }
+    }
+    Ok((h, asked as u64))
+}
+
+/// An orthonormal basis for [`node_hessian`], and the image of its rigid
+/// directions, which come first.
+#[allow(clippy::type_complexity)]
+fn node_directions(
+    x: &[f64],
+    gradient: &[f64],
+    molecule: bool,
+) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>), SiError> {
+    let d = x.len();
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(d);
     let mut images: Vec<Vec<f64>> = Vec::with_capacity(d);
     if molecule {
@@ -2030,9 +2122,7 @@ fn node_hessian<P: Pes>(
             images.clear();
         }
     }
-    let rigid = basis.len();
-    let mut asked = 0u64;
-    for _ in rigid..d {
+    for _ in basis.len()..d {
         let mut best: Option<(usize, f64)> = None;
         let mut candidate = vec![0.0; d];
         for j in 0..d {
@@ -2065,23 +2155,9 @@ fn node_hessian<P: Pes>(
         }
         let norm = dot(&q, &q).sqrt();
         q.iter_mut().for_each(|v| *v /= norm);
-        let product = pes.product(x, &q)?;
-        if product.len() != d {
-            return Err(SiError::value("directional product length"));
-        }
-        asked += 1;
         basis.push(q);
-        images.push(product);
     }
-    let mut h = vec![0.0; d * d];
-    for (q, image) in basis.iter().zip(&images) {
-        for a in 0..d {
-            for b in 0..d {
-                h[a * d + b] += image[a] * q[b];
-            }
-        }
-    }
-    Ok((h, asked))
+    Ok((basis, images))
 }
 
 /// The order `k_count · d` of the dense assembled operator, if the
@@ -2132,6 +2208,13 @@ fn assemble_scaled_jacobian<P: Pes>(
     let (path, gradient) = (&eval.path, &eval.gradient);
     let nodes = grid.nodes();
     let mut hessians = vec![0.0; nodes * d * d];
+    let at_nodes = path.chunks_exact(d).zip(gradient.chunks_exact(d));
+    pes.expect_products(&mut at_nodes.flat_map(|(x, g)| {
+        // A node without directions is refused below.
+        let (basis, images) = node_directions(x, g, molecule).unwrap_or_default();
+        let asked = basis.into_iter().skip(images.len());
+        asked.map(|q| (x.to_vec(), q)).collect::<Vec<_>>()
+    }));
     for t in 0..nodes {
         let (h, asked) = node_hessian(
             pes,
@@ -4930,6 +5013,9 @@ fn action_jacobian_with_curvatures<P: Pes>(
     let mut jac = vec![0.0; n * n];
     let mut curvatures = Vec::with_capacity(nodes);
     let mut products = 0u64;
+    if nodal.is_none() {
+        pes.expect_products(&mut path.chunks_exact(d).flat_map(unit_directions));
+    }
     for t in 0..nodes {
         let rate = grid.rate[t];
         if !rate.is_finite() || rate <= 0.0 {
@@ -6165,7 +6251,7 @@ pub(crate) fn found_or_on_the_surface<P: Pes>(
     mut options: ColdOptions<'_>,
     mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    if options.curvature != ColdCurvature::Interpolated {
+    if !orbit_hessians::can_retry(&options) {
         return orbit_rate(pes, system, beta, &mut options, observe);
     }
     let (mut rate, abandoned) =
@@ -6257,6 +6343,15 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.counter.hessian += 1;
         self.inner.product(x, v)
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        self.inner.expect_products(pairs)
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.counter.hessian += 1;
+        self.inner.independent_product(x, v)
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -6536,11 +6631,7 @@ fn observed_rate<P: Pes>(
         }
     };
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
-    let tol = if options.certify.strict {
-        crate::hill::action_tolerance()
-    } else {
-        cold_budget_half()
-    };
+    let tol = options.accuracy()?.share();
     let mut sector_options = sector_options;
     if options.estimate.fairgrieve_jepson {
         sector_options.fairgrieve_jepson = true;
@@ -6553,6 +6644,7 @@ fn observed_rate<P: Pes>(
             beta,
             tol,
             strict: options.certify.strict,
+            limit: options.ln_kappa_target,
             principal_axes: options.principal_axes,
             sector_options,
             symmetry,
@@ -6746,15 +6838,12 @@ pub fn cold_ln_kappa_step_pair<P: HessianStepPair>(
 ) -> Result<StepPairRate, SiError> {
     let options = ColdOptions::default();
     let strict = options.certify.strict;
+    let limit = options.ln_kappa_target;
     let principal_axes = options.principal_axes;
     let determinant = options.determinant;
     let fluctuation = options.fluctuation;
     let curvature = options.curvature;
-    let tol = if strict {
-        crate::hill::action_tolerance()
-    } else {
-        cold_budget_half()
-    };
+    let tol = options.accuracy()?.share();
     let finish_default = |pes: &mut P, orbit: &ColdOrbit| {
         finish(
             pes,
@@ -6764,6 +6853,7 @@ pub fn cold_ln_kappa_step_pair<P: HessianStepPair>(
                 beta,
                 tol,
                 strict,
+                limit,
                 principal_axes,
                 sector_options: sector_det::SectorOptions::default(),
                 symmetry: QuarterSymmetry::HalfPeriod,
@@ -6978,7 +7068,7 @@ fn cold_ln_kappa_seeded<P: Pes>(
         seed.k_count,
         map,
         seed_beta,
-        options.certify.strict,
+        options.accuracy()?,
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
         options.determinant,
@@ -7011,7 +7101,7 @@ pub fn cold_ln_kappa_from_orbit<P: Pes>(
         k_count,
         map,
         beta,
-        false,
+        Accuracy::PRODUCTION,
         false,
         false,
         ColdDeterminant::UniformStormer,
@@ -7071,11 +7161,7 @@ pub fn cold_ln_kappa_from_uniform_on_map<P: Pes>(
             chirp::decay_fitted_map(&coeff, k, system.masses, &grid)?
         }
         (None, ColdGridMap::NearestPole) => {
-            let tol = if options.certify.strict {
-                crate::hill::action_tolerance()
-            } else {
-                cold_budget_half()
-            };
+            let tol = options.accuracy()?.share();
             chirp::pole_fitted_map(
                 &coeff,
                 k,
@@ -7095,7 +7181,7 @@ pub fn cold_ln_kappa_from_uniform_on_map<P: Pes>(
         k,
         fitted,
         beta,
-        options.certify.strict,
+        options.accuracy()?,
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
         options.determinant,
@@ -7157,11 +7243,7 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
         ColdGridMap::KineticMoments => chirp::fitted_map(&coeff, k, system.masses, &grid)?,
         ColdGridMap::CosineDecay => chirp::decay_fitted_map(&coeff, k, system.masses, &grid)?,
         ColdGridMap::NearestPole => {
-            let tol = if options.certify.strict {
-                crate::hill::action_tolerance()
-            } else {
-                cold_budget_half()
-            };
+            let tol = options.accuracy()?.share();
             chirp::pole_fitted_map(
                 &coeff,
                 k,
@@ -7181,7 +7263,7 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
         k,
         fitted,
         seed.beta,
-        options.certify.strict,
+        options.accuracy()?,
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
         options.determinant,
@@ -7297,11 +7379,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
         ColdGridMap::KineticMoments => chirp::fitted_map(&coeff, k, system.masses, &grid)?,
         ColdGridMap::CosineDecay => chirp::decay_fitted_map(&coeff, k, system.masses, &grid)?,
         ColdGridMap::NearestPole => {
-            let tol = if options.certify.strict {
-                crate::hill::action_tolerance()
-            } else {
-                cold_budget_half()
-            };
+            let tol = options.accuracy()?.share();
             chirp::pole_fitted_map(
                 &coeff,
                 k,
@@ -7321,7 +7399,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
         k,
         fitted,
         seed_beta,
-        options.certify.strict,
+        options.accuracy()?,
         SEEDED_RETRIES,
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
@@ -7342,15 +7420,16 @@ fn correct_seeded_rate<P: Pes>(
     k_count: usize,
     map: ChirpMap,
     seed_beta: f64,
-    strict: bool,
+    accuracy: Accuracy,
     fairgrieve_jepson: bool,
     flow_gate: bool,
     determinant: ColdDeterminant,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     // One attempt: the callers of the seeded rate fall back on its refusal.
-    let (orbit, tol) =
-        correct_seeded_orbit(pes, system, beta, coeff, k_count, map, seed_beta, strict, 1)?;
+    let (orbit, tol) = correct_seeded_orbit(
+        pes, system, beta, coeff, k_count, map, seed_beta, accuracy, 1,
+    )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     finish(
         pes,
@@ -7359,7 +7438,8 @@ fn correct_seeded_rate<P: Pes>(
             orbit: &orbit,
             beta,
             tol,
-            strict,
+            strict: accuracy.strict,
+            limit: accuracy.target,
             principal_axes: false,
             sector_options: sector_det::SectorOptions {
                 fairgrieve_jepson,
@@ -7383,7 +7463,7 @@ fn correct_seeded_orbit<P: Pes>(
     k_count: usize,
     map: ChirpMap,
     seed_beta: f64,
-    strict: bool,
+    accuracy: Accuracy,
     attempts: usize,
 ) -> Result<(ColdOrbit, f64), SiError> {
     let d = system.masses.len();
@@ -7399,11 +7479,8 @@ fn correct_seeded_orbit<P: Pes>(
         ));
     }
     let rotor = system_rotor_for(pes, system)?;
-    let tol = if strict {
-        crate::hill::action_tolerance()
-    } else {
-        cold_budget_half()
-    };
+    let strict = accuracy.strict;
+    let tol = accuracy.share();
     pes.set_phase(Phase::Saddle);
     let saddle = saddle_for_system(pes, system)?;
     let mut at = 0usize;
@@ -7831,16 +7908,7 @@ fn tail_frequency_from_displacement<P: Pes>(
             "the vibrational complement of the reactant is empty",
         ));
     }
-    let mut columns = Vec::with_capacity(vib);
-    for column in 0..vib {
-        let mut direction = vec![0.0; d];
-        for row in 0..d {
-            direction[row] = basis[row * vib + column];
-        }
-        columns.push(vibrational_hessian(
-            pes, position, masses, &eckart, rank, &direction,
-        )?);
-    }
+    let columns = vibrational_columns(pes, position, masses, (&eckart, rank), &basis)?;
     let mut hessian = vec![0.0; vib * vib];
     for column in 0..vib {
         for row in 0..=column {
@@ -8070,6 +8138,34 @@ fn project_eckart(weighted: &mut [f64], eckart: &[f64], rank: usize) -> Result<(
     Ok(())
 }
 
+/// [`vibrational_hessian`] of every column of `basis`.
+fn vibrational_columns<P: Pes>(
+    pes: &mut P,
+    position: &[f64],
+    masses: &[f64],
+    (eckart, rank): (&[f64], usize),
+    basis: &[f64],
+) -> Result<Vec<Vec<f64>>, SiError> {
+    let vib = basis.len() / position.len();
+    let direction = |column: usize| -> Vec<f64> {
+        let rows = basis.chunks_exact(vib);
+        rows.map(|row| row[column]).collect()
+    };
+    pes.expect_products(&mut (0..vib).map(|column| {
+        let physical = displacement(&direction(column), masses);
+        (position.to_vec(), physical)
+    }));
+    (0..vib)
+        .map(|column| vibrational_hessian(pes, position, masses, eckart, rank, &direction(column)))
+        .collect()
+}
+
+/// `direction` of [`vibrational_hessian`] as a displacement.
+fn displacement(direction: &[f64], masses: &[f64]) -> Vec<f64> {
+    let weighted = direction.iter().zip(masses);
+    weighted.map(|(v, mass)| v / mass.sqrt()).collect()
+}
+
 fn vibrational_hessian<P: Pes>(
     pes: &mut P,
     position: &[f64],
@@ -8079,15 +8175,11 @@ fn vibrational_hessian<P: Pes>(
     direction: &[f64],
 ) -> Result<Vec<f64>, SiError> {
     let d = position.len();
-    let mut physical = Vec::with_capacity(d);
-    for (component, mass) in direction.iter().zip(masses) {
-        let value = component / mass.sqrt();
-        if !value.is_finite() {
-            return Err(SiError::NonFinite {
-                quantity: std::borrow::Cow::Borrowed("mass-weighted reactant direction"),
-            });
-        }
-        physical.push(value);
+    let physical = displacement(direction, masses);
+    if physical.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("mass-weighted reactant direction"),
+        });
     }
     let image = pes.product(position, &physical)?;
     if image.len() != d {
@@ -8280,16 +8372,7 @@ fn reactant_newton_step<P: Pes>(
     }
     let basis = vibrational_complement(&eckart, rank, d)?;
     let vib = basis.len() / d;
-    let mut columns = Vec::with_capacity(vib);
-    for column in 0..vib {
-        let mut direction = vec![0.0; d];
-        for row in 0..d {
-            direction[row] = basis[row * vib + column];
-        }
-        columns.push(vibrational_hessian(
-            pes, position, masses, &eckart, rank, &direction,
-        )?);
-    }
+    let columns = vibrational_columns(pes, position, masses, (&eckart, rank), &basis)?;
     let mut hessian = vec![0.0; vib * vib];
     for column in 0..vib {
         for row in 0..=column {
@@ -9093,6 +9176,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
             beta,
             tol,
             strict: false,
+            limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             principal_axes: false,
             sector_options: sector_det::SectorOptions::default(),
             symmetry: QuarterSymmetry::HalfPeriod,
@@ -9153,11 +9237,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         ));
     }
     let rotor = system_rotor_for(pes, system)?;
-    let tol = if options.certify.strict {
-        crate::hill::action_tolerance()
-    } else {
-        cold_budget_half()
-    };
+    let tol = options.accuracy()?.share();
     pes.set_phase(Phase::Saddle);
     let saddle = saddle_for_system(pes, system)?;
     let mut at = 0usize;
@@ -9408,7 +9488,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
                         lam_target,
                         grid_map: options.grid_map,
                         slope_rung: options.slope_rung,
-                        strict: options.certify.strict,
+                        accuracy: options.accuracy()?,
                     }),
                 )?;
                 (
@@ -9455,6 +9535,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
             beta,
             tol,
             strict: options.certify.strict,
+            limit: options.ln_kappa_target,
             principal_axes: false,
             sector_options: sector_det::SectorOptions {
                 fairgrieve_jepson: options.estimate.fairgrieve_jepson,
@@ -9591,13 +9672,28 @@ fn march<P: Pes>(
     }
 }
 
+/// Lower bound on the action's rounding in the cold bar.
+///
+/// [`finish_with_hill`] charges `√k · nodes · ε · (|S| + b_int + β|V‡|)`.
+/// The action and the kinetic integral are non-negative, so the barrier
+/// term alone is a lower bound. A final basis is never coarser than the
+/// opening one, and the bound grows with it. A target below the bound is
+/// already above every bar the solve can publish.
+fn action_rounding_floor(k_count: usize, nodes: usize, beta: f64, barrier: f64) -> Option<f64> {
+    if k_count == 0 || nodes == 0 || !(beta.is_finite() && beta > 0.0) || !barrier.is_finite() {
+        return None;
+    }
+    let floor = (k_count as f64).sqrt() * (nodes as f64) * f64::EPSILON * beta * barrier.abs();
+    (floor.is_finite() && floor >= 0.0).then_some(floor)
+}
+
 /// The target and the rules of one continuation.
 #[derive(Clone, Copy, Debug)]
 struct MarchPlan {
     lam_target: f64,
     grid_map: ColdGridMap,
     slope_rung: bool,
-    strict: bool,
+    accuracy: Accuracy,
     stop: MarchStop,
     /// Upper limit on every residual target of the continuation.
     residual_cap: f64,
@@ -9605,14 +9701,14 @@ struct MarchPlan {
 
 /// Inputs of one fixed-beta continuation.
 ///
-/// `slope_rung` and `strict` are named fields so a new parameter cannot slide
-/// one boolean into the other.
+/// `slope_rung` is a named field so a new parameter cannot slide one boolean
+/// into the other.
 #[derive(Clone, Copy, Debug)]
 struct FixedBeta {
     lam_target: f64,
     grid_map: ColdGridMap,
     slope_rung: bool,
-    strict: bool,
+    accuracy: Accuracy,
 }
 
 impl MarchPlan {
@@ -9622,7 +9718,7 @@ impl MarchPlan {
             lam_target: spec.lam_target,
             grid_map: spec.grid_map,
             slope_rung: spec.slope_rung,
-            strict: spec.strict,
+            accuracy: spec.accuracy,
             stop: MarchStop::Fixed,
             residual_cap: f64::INFINITY,
         }
@@ -9637,17 +9733,8 @@ fn tangent_fallback_plan(lam_target: f64) -> MarchPlan {
         lam_target,
         grid_map: ColdGridMap::KineticMoments,
         slope_rung: false,
-        strict: false,
+        accuracy: Accuracy::PRODUCTION,
     })
-}
-
-/// Allowance for one continuation step.
-fn march_tolerance(strict: bool) -> f64 {
-    if strict {
-        crate::hill::action_tolerance()
-    } else {
-        cold_budget_half()
-    }
 }
 
 /// The tightened residual target used after a seeded basis doubling.
@@ -9716,13 +9803,33 @@ fn march_to<P: Pes>(
         lam_target,
         grid_map,
         slope_rung,
-        strict,
+        accuracy,
         stop,
         residual_cap,
     } = plan;
+    let strict = accuracy.strict;
     let d = machine.system.masses.len();
     let lam_c = point.lam;
-    let tol = march_tolerance(strict);
+    let tol = accuracy.share();
+    // The fixed-β continuation is the rate's orbit. Its bar is formed only
+    // after the march, and a target below the action's rounding makes every
+    // tighter basis a longer solve of a rate that will be refused.
+    if matches!(stop, MarchStop::Fixed) {
+        let rate_beta = lam_target.exp();
+        let nodes = ChirpGrid::new(point.map, rate_beta, dealias_m(point.k_count))?.nodes();
+        if let Some(floor) =
+            action_rounding_floor(point.k_count, nodes, rate_beta, machine.system.e_ts)
+        {
+            if floor > accuracy.target {
+                return Err(SiError::runtime(format!(
+                    "the rounding of the action keeps the bar above the target {target:.6e}: \
+                     the opening basis charges at least {floor:.6e}",
+                    target = accuracy.target
+                )));
+            }
+        }
+    }
+    let last_tol = accuracy.search();
     let mut rungs = 0usize;
     let mut rejected = 0usize;
     let mut doublings = 0usize;
@@ -9817,7 +9924,7 @@ fn march_to<P: Pes>(
         // scaling with the coefficient count, not a proved map from the path
         // metric into ln κ.
         let mut target = if terminal {
-            tol / (pred.coeff.len() as f64).sqrt()
+            last_tol / (pred.coeff.len() as f64).sqrt()
         } else {
             rung_target(quadratic)
         }
@@ -9964,7 +10071,7 @@ fn march_to<P: Pes>(
                 carried_diagnostic = None;
                 resume = true;
                 if terminal {
-                    target = (tol / (start.coeff.len() as f64).sqrt()).min(residual_cap);
+                    target = (last_tol / (start.coeff.len() as f64).sqrt()).min(residual_cap);
                     let lifted_residual = inf_norm(&fine.rq)?;
                     if lifted_residual <= target && !strict {
                         match machine.contraction_at(&start, &fine, quadratic, target, strict)? {
@@ -10309,7 +10416,10 @@ fn cold_orbit_with_linear<'s, P: Pes>(
     let curvature = options.curvature;
     let grid_map = options.grid_map;
     let slope_rung = options.slope_rung;
-    let strict = options.certify.strict;
+    let accuracy = match options.accuracy() {
+        Ok(accuracy) => accuracy,
+        Err(error) => return Err(refuse(error, linear)),
+    };
     let opening = if onset.is_some() {
         onset::opening_map(options)
     } else {
@@ -10379,7 +10489,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         let mut residual_cap = f64::INFINITY;
         if let Some(onset) = &onset {
             // The rate moves by at most 3/2 of the share left unbalanced.
-            let share = 0.5 * march_tolerance(strict);
+            let share = 0.5 * accuracy.search();
             match onset.step(&machine, at, &point, lam_target, share) {
                 Ok(step) => {
                     tangent = step.tangent;
@@ -10402,7 +10512,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                     lam_target,
                     grid_map,
                     slope_rung,
-                    strict,
+                    accuracy,
                 })
             },
         ) {
@@ -10418,7 +10528,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         // surface Newton from there converges quadratically, and Newton on
         // interpolated curvature only needs the forces.
         if curvature != ColdCurvature::Surface && !options.certify.strict {
-            let tol = cold_budget_half();
+            let tol = accuracy.search();
             let target = CARRIED_DETERMINANT_RESIDUAL_FRACTION * tol
                 / (marched.point.coeff.len() as f64).sqrt();
             if marched.residual_norm > target {
@@ -11008,23 +11118,33 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
         // reflection cannot reach determinant shooting if one product fails.
         let mut left_operator = vec![0.0; dim * dim];
         let mut reflected_operator = vec![0.0; dim * dim];
-        for column in 0..dim {
-            let left_direction: Vec<f64> = (0..d)
+        let left_direction = |column: usize| -> Vec<f64> {
+            (0..d)
                 .map(|row| basis[row * dim + column] / system.masses[row].sqrt())
-                .collect();
-            let reflected_direction: Vec<f64> = (0..d)
+                .collect()
+        };
+        let reflected_direction = |column: usize| -> Vec<f64> {
+            (0..d)
                 .map(|row| {
                     (0..dim)
                         .map(|inner| basis[row * dim + inner] * matrix[inner * dim + column])
                         .sum::<f64>()
                         / system.masses[row].sqrt()
                 })
-                .collect();
-            let left_product = pes.product(&left, &left_direction)?;
+                .collect()
+        };
+        pes.expect_products(&mut (0..dim).flat_map(|column| {
+            [
+                (left.clone(), left_direction(column)),
+                (reflected.clone(), reflected_direction(column)),
+            ]
+        }));
+        for column in 0..dim {
+            let left_product = pes.product(&left, &left_direction(column))?;
             verification_products = verification_products
                 .checked_add(1)
                 .ok_or_else(|| SiError::runtime("symmetry HVP count overflowed"))?;
-            let reflected_product = pes.product(&reflected, &reflected_direction)?;
+            let reflected_product = pes.product(&reflected, &reflected_direction(column))?;
             verification_products = verification_products
                 .checked_add(1)
                 .ok_or_else(|| SiError::runtime("symmetry HVP count overflowed"))?;
@@ -11221,6 +11341,8 @@ struct FinishParams<'a, 's> {
     beta: f64,
     tol: f64,
     strict: bool,
+    /// Largest bar of the rate.
+    limit: f64,
     principal_axes: bool,
     sector_options: sector_det::SectorOptions,
     symmetry: QuarterSymmetry,
@@ -11248,6 +11370,10 @@ fn better_determinant(
     expanded: Result<sector_det::SectorDet, SiError>,
 ) -> Result<sector_det::SectorDet, SiError> {
     let (removed, expanded) = match (removed, expanded) {
+        // It names the setting that helps, which the rounding of `removed` does not.
+        (Err(_), Err(noise @ SiError::Sector(SectorRefusal::ProductNoise { .. }))) => {
+            return Err(noise);
+        }
         (removed, Err(_)) => return removed,
         (Err(_), expanded) => return expanded,
         (Ok(removed), Ok(expanded)) => (removed, expanded),
@@ -11284,6 +11410,7 @@ fn finish_with_hill<P: Pes>(
         beta,
         tol,
         strict,
+        limit,
         principal_axes,
         sector_options,
         symmetry,
@@ -11825,6 +11952,7 @@ fn finish_with_hill<P: Pes>(
         det_raw,
         det_bar,
         continuum_estimate,
+        noise_bar,
         det_products,
         det_levels,
         det_panels,
@@ -11860,8 +11988,15 @@ fn finish_with_hill<P: Pes>(
                         ),
                     };
                     let removed = ratio(sector_options);
+                    // Both forms are of one matrix and sample the same curvature,
+                    // so noise of the products is the same in them. The expanded
+                    // one lowers only rounding.
                     let limited = match &removed {
-                        Ok(det) => det.bar > tol,
+                        Ok(det) => det.bar > tol && det.noise == 0.0,
+                        Err(SiError::Sector(
+                            SectorRefusal::ProductNoise { .. }
+                            | SectorRefusal::CurvatureUnresolved { .. },
+                        )) => false,
                         Err(_) => true,
                     };
                     if limited && !sector_options.fairgrieve_jepson {
@@ -11881,6 +12016,7 @@ fn finish_with_hill<P: Pes>(
                 det.raw,
                 det.bar,
                 Some(det.continuum_estimate),
+                det.noise,
                 det.products,
                 det.levels,
                 det.coarse_steps,
@@ -11943,6 +12079,7 @@ fn finish_with_hill<P: Pes>(
                 det.raw,
                 det.estimate,
                 None,
+                0.0,
                 det.products,
                 det.levels,
                 det.elements,
@@ -12009,10 +12146,10 @@ fn finish_with_hill<P: Pes>(
         rot_roundoff,
         saddle_roundoff,
     ]);
-    let exceeds_share = strict && (orbit_bar > cold_budget_half() || det_bar > cold_budget_half());
-    let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+    let exceeds_share = strict && orbit_bar.max(det_bar) > 0.5 * limit;
+    // The noise of the products has a limit of its own.
     let refuse_total = |total: f64| -> Result<(), SiError> {
-        if !total.is_finite() || exceeds_share || total > limit {
+        if !total.is_finite() || exceeds_share || total - noise_bar > limit {
             Err(SiError::runtime(format!(
                 "cold ln kappa bar {total:.6e} exceeds certification bar {limit:.6e}"
             )))
@@ -12038,7 +12175,7 @@ fn finish_with_hill<P: Pes>(
         }
         Err(error) => return Err(error),
     };
-    let bar = match summed_certification_bar(split.total, spectrum_bar) {
+    let bar = match summed_certification_bar(split.total, spectrum_bar, noise_bar, limit) {
         Ok(bar) => bar,
         Err(error) if priced_raised => {
             let heuristic = crate::bound::publish_cold_split(
@@ -12047,7 +12184,7 @@ fn finish_with_hill<P: Pes>(
                 heuristic_roundoff,
                 symmetry_bar,
             );
-            match summed_certification_bar(heuristic.total, spectrum_bar) {
+            match summed_certification_bar(heuristic.total, spectrum_bar, noise_bar, limit) {
                 Ok(_) => return Err(SiError::numeric(NumericRefusal::UncertifiedRate)),
                 Err(_) => return Err(error),
             }
@@ -12286,22 +12423,27 @@ fn molecular_log_rot(
     rotational_piece(&avg, average_bar, transition, nonlinear_transition_log)
 }
 
-/// Add the saddle spectrum bar and refuse a total above the certification
-/// line.
+/// Add the saddle spectrum bar and refuse a total above `limit`. `noise_bar`,
+/// the part that the noise of the products sets, has a limit of its own and
+/// does not count.
 ///
 /// A zero spectrum keeps the validated bits. A positive spectrum is widened,
 /// and an inexact sum rounds outward.
-fn summed_certification_bar(validated: f64, spectrum_bar: f64) -> Result<f64, SiError> {
+fn summed_certification_bar(
+    validated: f64,
+    spectrum_bar: f64,
+    noise_bar: f64,
+    limit: f64,
+) -> Result<f64, SiError> {
     if !(spectrum_bar.is_finite() && spectrum_bar >= 0.0) {
         return Err(SiError::runtime(
             "the saddle spectrum bar is not a finite non-negative number",
         ));
     }
     let bar = crate::bound::add_bar(validated, crate::bound::widen_bar(spectrum_bar));
-    if bar > crate::hill::LN_KAPPA_CERTIFICATION_BAR {
+    if bar - noise_bar > limit {
         return Err(SiError::runtime(format!(
-            "cold ln kappa bar {bar:.6e} exceeds certification bar {:.6e}",
-            crate::hill::LN_KAPPA_CERTIFICATION_BAR
+            "cold ln kappa bar {bar:.6e} exceeds certification bar {limit:.6e}"
         )));
     }
     Ok(bar)
@@ -12391,8 +12533,9 @@ pub struct LadderCheckpoint<'a> {
 /// replacing whatever file is already at the checkpoint path. That seal is
 /// the whole ladder, so a snapshot of the last station receives the same
 /// bytes. The file is replaced only after its new bytes are on disk.
-/// A path that cannot be written, or a snapshot step past the last station,
-/// is refused before the first solve.
+/// A path that cannot be written, a snapshot step past the last station, or a
+/// [`ColdOptions::ln_kappa_target`] besides the default is refused before the
+/// first solve.
 pub fn cold_ladder_checkpoint<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -12401,6 +12544,7 @@ pub fn cold_ladder_checkpoint<P: Pes>(
     checkpoint: LadderCheckpoint<'_>,
 ) -> Result<Vec<Result<ColdRate, SiError>>, SiError> {
     checkpoint_path_ready(checkpoint.path)?;
+    checkpoint::refuse_target(&checkpoint.options)?;
     if let Some(path) = checkpoint.snapshot_path {
         checkpoint_path_ready(path)?;
     }
@@ -15769,6 +15913,12 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
                     out.f64(*defect);
                     out.f64(*tol);
                 }
+                SectorRefusal::ProductNoise { level, bar, limit } => {
+                    out.u8(6);
+                    put_usize(out, *level)?;
+                    out.f64(*bar);
+                    out.f64(*limit);
+                }
             }
         }
         SiError::UnresolvedKinkSign { value, radius } => {
@@ -16865,6 +17015,11 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
                 defect: inp.f64()?,
                 tol: inp.f64()?,
             })),
+            6 => Ok(SiError::sector(SectorRefusal::ProductNoise {
+                level: get_usize(inp)?,
+                bar: inp.f64()?,
+                limit: inp.f64()?,
+            })),
             _ => Err(SiError::runtime("cold checkpoint sector tag is unknown")),
         },
         40 => Ok(SiError::UnresolvedKinkSign {
@@ -17202,6 +17357,7 @@ fn decode_ladder(
         map,
         amplitude,
         amplitude_coefficient,
+        ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
@@ -17296,6 +17452,28 @@ pub(crate) mod tests {
         PreconditionerRefusal, PrefactorRefusal, ShapeRefusal, SpdRefusal,
     };
     use crate::doublewell::DoubleWell;
+
+    /// The proton at 150 K, the temperature of the rate-target refusal.
+    /// The opening basis already rounds the action above `1e-13` and under
+    /// `1e-11`, so only the tighter target is refused before the march.
+    #[test]
+    fn the_opening_basis_rounds_the_proton_action_above_1e_13() {
+        let mut well = CoupledWell::new(1.0);
+        let barrier = well.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let beta = 1.0 / (crate::spectral::KB_PRE_CODATA * 150.0);
+        let k = requested_basis();
+        let map = opening_map(&ColdOptions::default()).expect("opening map");
+        let nodes = ChirpGrid::new(map, beta, dealias_m(k))
+            .expect("opening grid")
+            .nodes();
+        let floor = action_rounding_floor(k, nodes, beta, barrier).expect("floor");
+        assert!(floor > 1.0e-13, "{floor:e}");
+        assert!(floor < 1.0e-11, "{floor:e}");
+    }
+
+    fn requested_basis() -> usize {
+        crate::bound::requested_cosines(ColdOptions::default().minimum_cosines).expect("basis")
+    }
 
     #[test]
     fn coupled_well_majorant_is_finite_and_a_plain_well_refuses() {
@@ -17902,6 +18080,7 @@ pub(crate) mod tests {
             | SectorRefusal::UnboundedGap { .. }
             | SectorRefusal::Stalled { .. }
             | SectorRefusal::CurvatureUnresolved { .. }
+            | SectorRefusal::ProductNoise { .. }
             | SectorRefusal::Uncertified { .. } => {}
         }
     }
@@ -18565,6 +18744,11 @@ pub(crate) mod tests {
                 level: 5,
                 defect: 2.0e-3,
                 tol: 5.0e-5,
+            }),
+            SiError::sector(SectorRefusal::ProductNoise {
+                level: 4,
+                bar: 2.5e-2,
+                limit: 1.0e-2,
             }),
             SiError::UnresolvedKinkSign {
                 value: 1.5,
@@ -21514,6 +21698,7 @@ pub(crate) mod tests {
             map: ColdMap::Chirp,
             amplitude: AmplitudeMode::None,
             amplitude_coefficient: 0.0,
+            ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
         };
         let refused = cold_ladder_resume(
             &mut pes,
@@ -24855,6 +25040,7 @@ pub(crate) mod tests {
                 beta,
                 tol: cold_budget_half(),
                 strict: false,
+                limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                 principal_axes: false,
                 sector_options: sector_det::SectorOptions::default(),
                 symmetry: QuarterSymmetry::HalfPeriod,
@@ -27486,15 +27672,20 @@ pub(crate) mod tests {
         let plan = tangent_fallback_plan(1.0);
         assert!(!plan.slope_rung);
         assert!(
-            !plan.strict,
+            !plan.accuracy.strict,
             "the tangent fallback must use cold_budget_half, not action_tolerance"
         );
         assert_eq!(
-            march_tolerance(plan.strict).to_bits(),
+            plan.accuracy.share().to_bits(),
             cold_budget_half().to_bits()
         );
         assert_ne!(
-            march_tolerance(true).to_bits(),
+            Accuracy {
+                strict: true,
+                ..Accuracy::PRODUCTION
+            }
+            .share()
+            .to_bits(),
             cold_budget_half().to_bits()
         );
     }
@@ -28000,7 +28191,7 @@ pub(crate) mod tests {
             validate_cold_bar(just_below, 0.0, 0.0, 0.0, false).expect("sum under 1e-4");
         assert!(under_sum < line);
 
-        let over_total = summed_certification_bar(at_sum, 1.0e-10);
+        let over_total = summed_certification_bar(at_sum, 1.0e-10, 0.0, line);
         assert!(
             matches!(
                 &over_total,
@@ -28008,23 +28199,27 @@ pub(crate) mod tests {
             ),
             "summed_certification_bar {over_total:?}"
         );
-        let at_total = summed_certification_bar(at_sum, 0.0).expect("total at 1e-4");
+        let at_total = summed_certification_bar(at_sum, 0.0, 0.0, line).expect("total at 1e-4");
         assert_eq!(at_total, line);
-        let under_total =
-            summed_certification_bar(under_sum, 0.0).expect("spectrum bar inside the line");
+        let under_total = summed_certification_bar(under_sum, 0.0, 0.0, line)
+            .expect("spectrum bar inside the line");
         assert!(under_total < line);
     }
 
     #[test]
     fn the_default_march_allowance_is_5e_5() {
         assert_eq!(cold_budget_half(), 5.0e-5);
-        assert_eq!(march_tolerance(false), 5.0e-5);
-        assert_eq!(march_tolerance(true), 5.0e-8);
+        assert_eq!(Accuracy::PRODUCTION.share(), 5.0e-5);
+        let strict = Accuracy {
+            strict: true,
+            ..Accuracy::PRODUCTION
+        };
+        assert_eq!(strict.share(), 5.0e-8);
     }
 
     #[test]
     fn the_loose_default_bar_scales_as_5e_5_over_sqrt_n() {
-        let allowance = march_tolerance(false);
+        let allowance = Accuracy::PRODUCTION.share();
         assert_eq!(allowance, 5.0e-5);
         let mut previous = f64::INFINITY;
         for coefficients in [2usize, 432usize] {
@@ -28064,7 +28259,7 @@ pub(crate) mod tests {
             ColdPreconditioner::Saddle,
         )?;
         let coefficients = orbit.point.coeff.len();
-        let tol = march_tolerance(false);
+        let tol = Accuracy::PRODUCTION.share();
         let target = tightened_seed_target(tol, coefficients);
         let projected = inf_norm(&orbit.local.rq)?;
         assert!(
@@ -28102,7 +28297,7 @@ pub(crate) mod tests {
         )?;
         // The target closer to the crossover is `Onset::step`'s.
         let coefficients = orbit.point.coeff.len();
-        let tol = march_tolerance(false);
+        let tol = Accuracy::PRODUCTION.share();
         let bar = tol / (coefficients as f64).sqrt();
         // Loose continuation rungs record `tol`, so every tighter tolerance
         // belongs to the terminal rung. All of them must equal the bar at the
@@ -28258,6 +28453,81 @@ pub(crate) mod tests {
         }
     }
 
+    /// The well of the proton with a second way to its products.
+    struct TwiceMeasured {
+        well: CoupledWell,
+        /// Relative difference of the two ways.
+        apart: f64,
+    }
+
+    impl Pes for TwiceMeasured {
+        fn evaluate(&mut self, xs: &[f64], n: usize, dof: usize, deriv: u8) -> PesDeriv {
+            self.well.evaluate(xs, n, dof, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.well.product(x, v)
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            self.well.directional(x, v)
+        }
+
+        fn enclosed_product(
+            &mut self,
+            x: &[maryada::Interval],
+            v: &[maryada::Interval],
+        ) -> Result<crate::pes::EnclosedProduct, SiError> {
+            self.well.enclosed_product(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            let product = self.well.product(x, v)?;
+            Ok(Some(
+                product
+                    .iter()
+                    .map(|value| value * (1.0 + self.apart))
+                    .collect(),
+            ))
+        }
+    }
+
+    /// At 30 K rounding ends the table of the removed kink. That is no noise of
+    /// the products, and the expanded form still gives the rate.
+    #[test]
+    fn rounding_of_a_deep_rate_does_not_pass_for_noise_of_the_products() {
+        let masses = coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let mut pes = TwiceMeasured {
+            well: CoupledWell::new(1.0),
+            apart: 1.0e-9,
+        };
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let kelvin = spectral::pre_codata_kelvin(30.0);
+        let (options, saddle) = (ColdOptions::default(), ColdPreconditioner::Saddle);
+        let beta = 1.0 / (spectral::KB_DEFAULT * kelvin);
+        let twice = cold_ln_kappa_with_preconditioner(&mut pes, &system, beta, options, saddle)
+            .expect("30 K with a second way to the products");
+        let once = try_proton_rate_with(kelvin, ColdOptions::default(), saddle).expect("30 K");
+        assert_eq!(twice.log_kappa.to_bits(), once.log_kappa.to_bits());
+        assert_eq!(twice.bar.to_bits(), once.bar.to_bits());
+    }
+
     /// The reflection is used only where the surface has it to the last bit.
     /// A cubic term of 1e-14 leaves the orbit of 40 K without one.
     #[test]
@@ -28304,6 +28574,7 @@ pub(crate) mod tests {
             raw,
             bar,
             continuum_estimate: 0.0,
+            noise: 0.0,
             products: 3,
             levels: 2,
             coarse_steps: 8,
@@ -28319,6 +28590,15 @@ pub(crate) mod tests {
             .expect("the bars overlap");
         assert_eq!(kept.bar, 1.0e-9);
         assert!(better_determinant(Ok(det(1.0, 1.0e-9)), Ok(det(1.1, 1.0e-9))).is_err());
+        let noise = SiError::sector(SectorRefusal::ProductNoise {
+            level: 4,
+            bar: 2.5e-2,
+            limit: 1.0e-2,
+        });
+        assert!(matches!(
+            better_determinant(refused(), Err(noise)),
+            Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))
+        ));
         assert_eq!(
             better_determinant(refused(), Ok(det(2.0, 0.0)))
                 .map(|d| d.raw)
@@ -31132,6 +31412,7 @@ pub(crate) mod tests {
                     beta,
                     tol: cold_budget_half(),
                     strict: false,
+                    limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                     principal_axes: false,
                     sector_options: sector_det::SectorOptions::default(),
                     symmetry: QuarterSymmetry::HalfPeriod,
@@ -31444,6 +31725,7 @@ pub(crate) mod tests {
                     beta,
                     tol,
                     strict: strict_flag,
+                    limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                     principal_axes,
                     sector_options: sector_det::SectorOptions::default(),
                     symmetry: QuarterSymmetry::HalfPeriod,
@@ -34074,6 +34356,7 @@ pub(crate) mod tests {
                 beta,
                 tol: cold_budget_half(),
                 strict: false,
+                limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                 principal_axes: false,
                 sector_options: crate::sector_det::SectorOptions::default(),
                 symmetry: QuarterSymmetry::HalfPeriod,
@@ -34091,6 +34374,7 @@ pub(crate) mod tests {
                 beta,
                 tol: cold_budget_half(),
                 strict: false,
+                limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                 principal_axes: false,
                 sector_options: crate::sector_det::SectorOptions::default(),
                 symmetry: QuarterSymmetry::Auto,
@@ -34561,7 +34845,7 @@ pub(crate) mod tests {
                 lam_target: lam_past_crossover(omega_b),
                 grid_map: ColdGridMap::KineticMoments,
                 slope_rung: false,
-                strict: false,
+                accuracy: Accuracy::PRODUCTION,
             }),
         );
         if started.elapsed() >= std::time::Duration::from_secs(2) {
@@ -34659,7 +34943,10 @@ pub(crate) mod tests {
                             lam_target,
                             grid_map: ColdGridMap::KineticMoments,
                             slope_rung: false,
-                            strict,
+                            accuracy: Accuracy {
+                                strict,
+                                ..Accuracy::PRODUCTION
+                            },
                         }),
                     )?
                 }
@@ -36043,6 +36330,7 @@ pub(crate) mod tests {
                 beta: 4.0,
                 tol: cold_budget_half(),
                 strict: false,
+                limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                 principal_axes: false,
                 sector_options: sector_det::SectorOptions::default(),
                 symmetry: QuarterSymmetry::HalfPeriod,
@@ -37144,6 +37432,7 @@ pub(crate) mod tests {
                 beta,
                 tol: cold_budget_half(),
                 strict: false,
+                limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                 principal_axes: false,
                 sector_options: sector_det::SectorOptions::default(),
                 symmetry: QuarterSymmetry::HalfPeriod,
@@ -37868,6 +38157,7 @@ pub(crate) mod tests {
                 beta: 4.0,
                 tol: cold_budget_half(),
                 strict: false,
+                limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                 principal_axes: false,
                 sector_options: sector_det::SectorOptions::default().with_fairgrieve_jepson(true),
                 symmetry: QuarterSymmetry::HalfPeriod,
@@ -37890,6 +38180,7 @@ pub(crate) mod tests {
                 beta: 4.0,
                 tol: cold_budget_half(),
                 strict: false,
+                limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                 principal_axes: false,
                 sector_options: sector_det::SectorOptions::default(),
                 symmetry: QuarterSymmetry::HalfPeriod,
@@ -41325,6 +41616,7 @@ pub(crate) mod tests {
                 beta,
                 tol,
                 strict: false,
+                limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
                 principal_axes: false,
                 sector_options: sector_det::SectorOptions::default(),
                 symmetry: QuarterSymmetry::HalfPeriod,
@@ -41454,7 +41746,8 @@ pub(crate) mod tests {
         }
         let class = |width: f64| -> Result<std::cmp::Ordering, SiError> {
             let total = priced_split_total(inputs, width)?;
-            let bar = summed_certification_bar(total, 0.0);
+            let bar =
+                summed_certification_bar(total, 0.0, 0.0, crate::hill::LN_KAPPA_CERTIFICATION_BAR);
             Ok(match bar {
                 Ok(bar) if bar.to_bits() == limit.to_bits() => std::cmp::Ordering::Equal,
                 Ok(bar) if bar < limit => std::cmp::Ordering::Less,

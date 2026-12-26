@@ -5,11 +5,20 @@ use super::*;
 /// products from central differences of the exact gradient.
 struct Distances {
     leps: bool,
+    /// Product of the charges of the first and the last atom.
+    charges: f64,
 }
 
 impl Distances {
     /// Energy and its slope along each distance.
     fn value(&self, r: &[f64]) -> (f64, Vec<f64>) {
+        let (energy, mut slopes) = self.neutral(r);
+        let far = r.len().min(2) - 1;
+        slopes[far] -= self.charges / (r[far] * r[far]);
+        (energy + self.charges / r[far], slopes)
+    }
+
+    fn neutral(&self, r: &[f64]) -> (f64, Vec<f64>) {
         if !self.leps {
             let (depth, size) = (0.01, 3.0_f64);
             let mut energy = 0.0;
@@ -178,7 +187,10 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
     let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
     let settings = config.rate_constant.as_ref().unwrap();
     settings.validate(&config, Some(&geometry)).unwrap();
-    let mut pes = Distances { leps: true };
+    let mut pes = Distances {
+        leps: true,
+        charges: 0.0,
+    };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let reaction = Reaction::solve(settings, &geometry, energy, &mut pes).unwrap();
     for (temperature, reference) in LEPS {
@@ -211,6 +223,34 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
     assert!(summary.assumed.is_empty());
     assert!(summary.left_out.contains(&UNREPORTED_PRODUCTS.to_string()));
     assert_eq!(summary.reactants[1].frequencies_cm1.len(), 1);
+}
+
+#[test]
+fn the_bar_holds_what_two_charged_reactants_still_have_between_them() {
+    let geometry = leps_geometry();
+    let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
+    let settings = config.rate_constant.as_ref().unwrap();
+    let start = &geometry.coordinates_bohr;
+    let barrier = |charges| {
+        let mut pes = Distances {
+            leps: true,
+            charges,
+        };
+        let energy = pes.gradient(start).0;
+        let reaction = Reaction::solve(settings, &geometry, energy, &mut pes).unwrap();
+        // The charges raise the saddle by this much, and nothing at infinity.
+        let own = reaction.summary.barrier_hartree - charges / start[8];
+        (own, reaction.interaction)
+    };
+    let neutral = barrier(0.0).0;
+    for charges in [0.03, 0.01, 0.001, -0.001, -0.01] {
+        let (own, bar) = barrier(charges);
+        let error = (own - neutral).abs();
+        assert!(
+            error <= bar && bar < 1.1 * error,
+            "{charges}: error {error:.3e}, bar {bar:.3e}"
+        );
+    }
 }
 
 #[test]
@@ -255,7 +295,10 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
         }],
     };
     assert_eq!(settings.unit(), "1/s");
-    let mut pes = Distances { leps: false };
+    let mut pes = Distances {
+        leps: false,
+        charges: 0.0,
+    };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let reaction = Reaction::solve(&settings, &geometry, energy, &mut pes).unwrap();
     for (temperature, reference) in FOUR_ATOMS {
@@ -317,7 +360,10 @@ fn run_at(
     fail: bool,
     geometry: Geometry,
 ) -> WorkflowReport {
-    let mut pes = Distances { leps: true };
+    let mut pes = Distances {
+        leps: true,
+        charges: 0.0,
+    };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let mut report = empty_report(config);
     let mut calls = 0;
@@ -587,7 +633,10 @@ fn reactants_that_do_not_fit_in_the_box_are_refused() {
     let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
     let settings = config.rate_constant.as_ref().unwrap();
     let mut geometry = leps_geometry();
-    let mut pes = Distances { leps: true };
+    let mut pes = Distances {
+        leps: true,
+        charges: 0.0,
+    };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let mut refusal = |cell: [f64; 9]| {
         geometry.cell_angstrom = cell;

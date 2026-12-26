@@ -183,8 +183,8 @@ impl Search {
 }
 
 /// Slope along each mode in mass-weighted coordinates.
-fn slopes(modes: &SaddleModes, gradient: &[f64], masses: &[f64]) -> Vec<f64> {
-    (modes.vectors.iter())
+fn slopes(vectors: &[Vec<f64>], gradient: &[f64], masses: &[f64]) -> Vec<f64> {
+    (vectors.iter())
         .map(|mode| {
             (mode.iter().zip(gradient).zip(masses))
                 .map(|((component, slope), mass)| component * slope / mass.sqrt())
@@ -194,9 +194,18 @@ fn slopes(modes: &SaddleModes, gradient: &[f64], masses: &[f64]) -> Vec<f64> {
 }
 
 /// `½ gᵀ|H|⁻¹g`, the distance in energy from the stationary point of the
-/// harmonic surface.
-fn offset(modes: &SaddleModes, slopes: &[f64]) -> f64 {
-    (slopes.iter().zip(&modes.values))
+/// harmonic surface with the mass-weighted curvatures `values` along `vectors`.
+pub(super) fn strain(
+    values: &[f64],
+    vectors: &[Vec<f64>],
+    gradient: &[f64],
+    masses: &[f64],
+) -> f64 {
+    offset(values, &slopes(vectors, gradient, masses))
+}
+
+fn offset(values: &[f64], slopes: &[f64]) -> f64 {
+    (slopes.iter().zip(values))
         .filter(|(slope, _)| **slope != 0.0)
         .map(|(slope, curvature)| 0.5 * slope * slope / curvature.abs())
         .sum()
@@ -209,14 +218,14 @@ pub(super) fn newton_step(
     gradient: &[f64],
     masses: &[f64],
 ) -> (Vec<f64>, f64) {
-    let slopes = slopes(modes, gradient, masses);
+    let slopes = slopes(&modes.vectors, gradient, masses);
     let mut step = vec![0.0; masses.len()];
     for ((slope, curvature), mode) in slopes.iter().zip(&modes.values).zip(&modes.vectors) {
         for ((moved, component), mass) in step.iter_mut().zip(mode).zip(masses) {
             *moved -= component * slope / (curvature * mass.sqrt());
         }
     }
-    (step, offset(modes, &slopes))
+    (step, offset(&modes.values, &slopes))
 }
 
 /// A step of the search.
@@ -232,7 +241,7 @@ struct Step {
 /// moves further than [`LONGEST_STEP`].
 fn step_to(target: Target, modes: &SaddleModes, gradient: &[f64], masses: &[f64]) -> Step {
     let values = &modes.values;
-    let slopes = slopes(modes, gradient, masses);
+    let slopes = slopes(&modes.vectors, gradient, masses);
     // Of several unstable modes the one with the largest force leads along the
     // reaction. The bends across a line of atoms can be unstable too, and
     // their force is zero by symmetry.
@@ -269,7 +278,7 @@ fn step_to(target: Target, modes: &SaddleModes, gradient: &[f64], masses: &[f64]
     shorten(&mut moved);
     Step {
         moved,
-        offset: offset(modes, &slopes),
+        offset: offset(&modes.values, &slopes),
         newton,
     }
 }

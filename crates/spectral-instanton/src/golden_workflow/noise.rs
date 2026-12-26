@@ -40,7 +40,7 @@ impl Signs {
         Self(seed)
     }
 
-    fn next(&mut self) -> f64 {
+    pub fn next(&mut self) -> f64 {
         // SplitMix64 of Steele, Lea and Flood, doi:10.1145/2714064.2660195.
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut bits = self.0;

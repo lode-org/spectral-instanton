@@ -1627,6 +1627,22 @@ mod tests {
         assert!((found - bottom).abs() < 1e-8, "{found} {bottom}");
     }
 
+    /// The Hessians that a path has kept give its determinant and its curvature again.
+    #[test]
+    fn no_noise_on_the_hessians_changes_nothing() {
+        let molecule = pyramid([LIGHT; 3], true);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let path = instanton(&molecule.channels().unwrap()[0], beta, 1e-4).unwrap();
+        let changes = |size: f64| {
+            let mut signs = Signs::new(1);
+            let mut noise = |_| (0..144).map(|_| size * signs.next()).collect();
+            path.changes_by_hessian_noise(1, &mut noise).unwrap()[0]
+        };
+        assert!(changes(0.0).abs() < 1e-12, "{:e}", changes(0.0));
+        let ratio = changes(2e-6) / changes(1e-6);
+        assert!((ratio - 2.0).abs() < 1e-3, "{ratio}");
+    }
+
     /// Only the measurement of the noise asks for these products.
     #[test]
     fn a_product_that_fails_leaves_the_rate_without_its_noise() {

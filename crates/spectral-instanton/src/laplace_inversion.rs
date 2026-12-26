@@ -446,7 +446,8 @@ mod tests {
     /// Independent errors of the samples scatter the result as [`AtEnergy::noise`] says.
     #[test]
     fn the_noise_of_the_samples_is_that_of_the_result() {
-        let sample = 1e-5;
+        // Small enough to leave the sign of the next order.
+        let sample = 1e-6;
         let mut state = 1_u64;
         let mut transform = |level: f64| {
             inverse_laplace_at(2.0, 1.0, &mut |beta| {

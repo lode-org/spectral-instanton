@@ -247,7 +247,7 @@ impl<R: Pes, P: Pes> DiscreteAction for ModelAction<'_, '_, R, P> {
             }
         }
         self.nodes = Some(nodes);
-        Ok(assemble_hessian(
+        assemble_hessian(
             masses,
             self.action.pair.period,
             self.action.mesh,
@@ -255,7 +255,7 @@ impl<R: Pes, P: Pes> DiscreteAction for ModelAction<'_, '_, R, P> {
             samples,
             &curvatures,
             self.action.free_cartesian,
-        ))
+        )
     }
 
     fn rigid_basis(&self, z: &[f64]) -> Result<Option<Array2<f64>>, SiError> {

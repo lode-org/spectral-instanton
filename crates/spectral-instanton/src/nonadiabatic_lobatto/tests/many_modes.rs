@@ -78,7 +78,7 @@ fn solved<A: DiscreteAction<Samples = OrbitSamples>>(
         whole_steps,
         ..LobattoGoldenOptions::default().newton()
     };
-    let search = search_split(action, &mut z, &options).unwrap();
+    let search = search_split(action, &mut z, false, &options).unwrap();
     for value in &mut z[..d] {
         *value += kick;
     }

@@ -1399,7 +1399,7 @@ impl Molecule {
             let kinds = self.channels(Rotation::Without)?;
             let (_, product) = kinds[0].lowest_levels(&mut Cost::default());
             let above = |level: f64| beta * (level - (seam.lowest_level() - engines.zero));
-            let bend = match self.kinds.as_slice() {
+            let bend = match self.crossings.kinds.as_slice() {
                 [_] => seam.free_bend(beta, &at),
                 _ => Err(SiError::value(
                     "the masses are not the same in all crossings",
@@ -1800,7 +1800,7 @@ impl Molecule {
         &self,
         solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
     ) -> Option<f64> {
-        let channels = solved.as_ref().ok()?.iter().zip(&self.kinds);
+        let channels = solved.as_ref().ok()?.iter().zip(&self.crossings.kinds);
         let open: Vec<(&Solved, f64)> = channels
             .filter_map(|(solved, kind)| Some((solved.as_ref().ok()?, kind.count as f64)))
             .collect();
@@ -4006,19 +4006,31 @@ mod tests {
             Ok(Solved {
                 log: 0.0,
                 error: None,
+                noise: None,
                 beta,
                 next_order: None,
                 remainder: 0.0,
+                widths: None,
                 log_time_factor: None,
-                check: channel.check(&path, beta, 1e-4),
+                check: channel.check(&path, beta, 1e-4, &mut Cost::default()),
+                excess: Excess::Small(0.0),
                 path,
             })
         };
         let mut solved: Vec<Result<Solved, NoResult>> = channels.iter().map(solve).collect();
-        let quadratic = solved[1].as_mut().ok().unwrap().check.quadratic.as_mut();
-        let behaviour = quadratic.unwrap().behaviour.as_mut().unwrap();
-        (behaviour.returned, behaviour.log_integral) = (None, None);
-        let warning = molecule.warning(&Ok(solved)).unwrap();
+        let quadratic = solved[1]
+            .as_mut()
+            .ok()
+            .unwrap()
+            .check
+            .quadratic
+            .as_mut()
+            .unwrap();
+        quadratic.returned = None;
+        quadratic.integral = Integral::OfPath(None);
+        let solved = Ok(solved);
+        let total = molecule.total(&solved).unwrap();
+        let warning = molecule.warning(&solved, &total).unwrap();
         assert!(warning.contains("comes back"), "{warning}");
         assert!(warning.contains("not known in full"), "{warning}");
     }

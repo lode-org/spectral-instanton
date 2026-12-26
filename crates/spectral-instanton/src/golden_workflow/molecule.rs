@@ -14,7 +14,7 @@ use std::time::Instant;
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
-use super::correlation::Correlation;
+use super::correlation::{without_free_bends, Correlation};
 use super::fixed_energy::{
     descends, flux, log_rate, require_bound_energy, require_rotation, settles, thermal_density,
     vibrational_density, Cost, Density, EnergyRecord, NoResult,
@@ -80,6 +80,12 @@ const UNKNOWN_ERROR: &str = "the noise of the forces of the engine is large enou
                              not confirmed";
 /// Return of the correlation function from which a rate has a warning.
 const DOUBTFUL_RETURN: f64 = 0.05;
+/// Largest step of an atom that takes a product from a saddle, in bohr.
+const PUSH: f64 = 0.2;
+/// Saddles that a product can leave on its way to a minimum.
+const PUSHES: usize = 3;
+/// A product whose softest vibration has a lower wavenumber is in pieces, in cm^-1.
+const SOFTEST_WELL: f64 = 20.0;
 /// Geometries at which the engines are asked whether they have a second crossing too.
 const GAPS: usize = 8;
 /// Largest distance between the crossing points of two quadratic surfaces, in bohr.
@@ -592,6 +598,10 @@ struct Solved {
 
 /// What the quadratic surfaces and the images of a path say about its rate.
 struct Check {
+    /// Return of the correlation function without the bends that a product holds, where it is
+    /// above [`DOUBTFUL_RETURN`]. A second crossing or a singularity then comes from such a
+    /// bend, and `quadratic` is `None`.
+    held_return: Option<f64>,
     /// `None` where the quadratic surfaces have no path.
     quadratic: Option<QuadraticCheck>,
     /// Distance of the path from its farthest image, in bohr.
@@ -718,6 +728,8 @@ struct Engines {
     product: OnceCell<Option<Well>>,
     /// Energies with gradients that both engines had calculated before the first row.
     first_calls: u64,
+    /// Whether the product has a minimum where the molecule holds together, once it was asked.
+    holds: OnceCell<bool>,
 }
 
 impl Engines {
@@ -731,6 +743,7 @@ impl Engines {
             noise: Ok(None),
             product: OnceCell::new(),
             first_calls,
+            holds: OnceCell::new(),
         }
     }
 
@@ -744,28 +757,53 @@ impl Engines {
     /// Minimum that the product relaxes to from the crossing point. There is none when the
     /// molecule falls apart, or when the engine fails on the way.
     fn product_well(&self, crossing: &[f64], linear: bool, cost: &mut Cost) -> Option<&Well> {
-        let relax = || -> Option<Well> {
-            let engine = &mut *self.states[1].borrow_mut();
-            let before = engine.calls();
-            let shared = RgpotGate::new(|x: &[f64]| engine.one(x));
-            let motion = ExternalMotion::Molecule { linear };
-            let relaxed = relax_minimum(shared, crossing, motion)
-                .map(|(_, coordinates, report, _)| (coordinates, report));
-            cost.gradients += (engine.calls() - before) as usize;
-            let (coordinates, report) = relaxed.ok()?;
-            if !(report.grad_norm <= rgmin::Control::default().gtol) {
-                return None;
-            }
-            cost.hessians += 1;
-            Some(Well {
-                energy: report.value - self.zero,
-                hessian: engine
-                    .checked_hessian(&coordinates, FOUR_CALL_STEP_BOHR)
-                    .ok()?,
-                coordinates,
-            })
-        };
+        let relax = || self.relax_product(crossing, linear, cost);
         self.product.get_or_init(relax).as_ref()
+    }
+
+    fn relax_product(&self, from: &[f64], linear: bool, cost: &mut Cost) -> Option<Well> {
+        let engine = &mut *self.states[1].borrow_mut();
+        let before = engine.calls();
+        let shared = RgpotGate::new(|x: &[f64]| engine.one(x));
+        let motion = ExternalMotion::Molecule { linear };
+        let relaxed = relax_minimum(shared, from, motion)
+            .map(|(_, coordinates, report, _)| (coordinates, report));
+        cost.gradients += (engine.calls() - before) as usize;
+        let (coordinates, report) = relaxed.ok()?;
+        if !(report.grad_norm <= rgmin::Control::default().gtol) {
+            return None;
+        }
+        cost.hessians += 1;
+        Some(Well {
+            energy: report.value - self.zero,
+            hessian: engine
+                .checked_hessian(&coordinates, FOUR_CALL_STEP_BOHR)
+                .ok()?,
+            coordinates,
+        })
+    }
+
+    /// Whether the product relaxes from the crossing point to a minimum. A symmetric geometry can
+    /// end on a saddle, which it leaves with a push along its softest vibration.
+    fn product_holds(&self, molecule: &Molecule, linear: bool, cost: &mut Cost) -> bool {
+        let masses = coordinate_masses(&molecule.masses_amu);
+        let mut look = || -> Option<bool> {
+            let softest = |well: &Well| well.softest_vibration(&masses).ok();
+            let well = self.product_well(&molecule.crossing, linear, cost)?;
+            let (mut curvature, mut push) = softest(well)?;
+            let mut from = well.coordinates.clone();
+            for _ in 0..PUSHES {
+                if curvature > 0.0 {
+                    break;
+                }
+                from.iter_mut().zip(&push).for_each(|(x, step)| *x += step);
+                let well = self.relax_product(&from, false, cost)?;
+                (curvature, push) = softest(&well)?;
+                from = well.coordinates;
+            }
+            Some(curvature > (SOFTEST_WELL * INVERSE_CM).powi(2))
+        };
+        *self.holds.get_or_init(|| look().unwrap_or(false))
     }
 }
 
@@ -831,6 +869,24 @@ fn relaxed_reactant(
     let mut point = found.shift(&found.x, file, energy);
     point.forces = forces;
     Ok((Some(point), found.x, search.left))
+}
+
+impl Well {
+    /// Curvature of the softest vibration in mass-weighted coordinates, and a push of the atoms
+    /// along it.
+    fn softest_vibration(&self, masses: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        let split = RigidSplit::new(&self.coordinates, masses, true)?;
+        let matrix = split.reduce(&mass_weighted(&self.hessian, masses)?);
+        let n = matrix.nrows();
+        let (curvatures, modes) = linalg::eigh(&row_major(&matrix), n)?;
+        let mode: Vec<f64> = modes.iter().step_by(n).copied().collect();
+        let rows = split.internal.rows().into_iter().zip(masses);
+        let step = rows.map(|(row, mass)| exact_dot_f64(&row.to_vec(), &mode) / mass.sqrt());
+        let step: Vec<f64> = step.collect();
+        let largest = step.chunks(3).map(blue_norm2).fold(0.0, f64::max);
+        let push = step.iter().map(|part| PUSH / largest * part);
+        Ok((curvatures[0], push.collect()))
+    }
 }
 
 /// Masses of all coordinates in atomic units.
@@ -1330,7 +1386,7 @@ impl Molecule {
                         next_order: None,
                         remainder: 0.0,
                         log_time_factor: None,
-                        check: channel.check(&path, beta, coupling),
+                        check: channel.check(&path, beta, coupling, &mut cost),
                         path,
                     })
                 };
@@ -1368,6 +1424,7 @@ impl Molecule {
                 None => "refused",
                 Some(total) if total.unknown_error => "approximate",
                 Some(_) if reach.as_ref().is_some_and(|reach| reach.approximate) => "approximate",
+                Some(_) if comes_back(&solved) => "approximate",
                 Some(_) => "ok",
             },
             integral_over_leading: None,
@@ -1486,7 +1543,7 @@ impl Molecule {
                     next_order: Some(flux.at.next_order),
                     remainder: flux.at.remainder,
                     log_time_factor: flux.log_time_factor,
-                    check: channel.check(&flux.path, flux.at.beta, coupling),
+                    check: channel.check(&flux.path, flux.at.beta, coupling, &mut cost),
                     path: flux.path,
                 })
             };
@@ -1519,6 +1576,7 @@ impl Molecule {
                 Some(total)
                     if !total.unknown_error
                         && settled
+                        && !comes_back(&solved)
                         && descends(reactant_next_order)
                         && orders().all(|next| descends(Some(next))) =>
                 {
@@ -1667,8 +1725,9 @@ impl Molecule {
         let returned = largest_return(solved).filter(|share| *share > DOUBTFUL_RETURN);
         if let Some(share) = returned {
             warnings.push(format!(
-                "{:.0} % of the correlation function of the harmonic surfaces comes back, so the \
-                 rate depends on where the integral over the time ends",
+                "the molecule vibrates in the product and comes back to the crossing point, with \
+                 {:.0} % of the correlation function of the harmonic surfaces. The rate has the \
+                 first pass only, so it can be much too high",
                 100.0 * share.min(1.0)
             ));
         }
@@ -1833,8 +1892,18 @@ impl Molecule {
 fn largest_return(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<f64> {
     let checks = solved.iter().flatten().flatten();
     checks
-        .filter_map(|solved| solved.check.quadratic.as_ref()?.returned)
+        .filter_map(|solved| {
+            let check = &solved.check;
+            check
+                .held_return
+                .or_else(|| check.quadratic.as_ref()?.returned)
+        })
         .max_by(f64::total_cmp)
+}
+
+/// Whether so much comes back that the first pass is no rate.
+fn comes_back(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+    largest_return(solved).is_some_and(|share| share > DOUBTFUL_RETURN)
 }
 
 fn no_exact_result() -> NoResult {
@@ -2397,6 +2466,26 @@ impl<'a> Channel<'a> {
         Ok(!(same_sign && last.abs() > 0.5 * quadratic))
     }
 
+    /// Return of the correlation function without the downward vibrations of the product that
+    /// have no force along them. `None` without such a vibration, or when the product of the
+    /// engines falls apart.
+    fn return_without_free_bends(
+        &self,
+        surfaces: [(f64, &[f64], &[f64]); 2],
+        beta: f64,
+        cost: &mut Cost,
+    ) -> Option<f64> {
+        let held = without_free_bends(surfaces, self.molecule.engines.is_some()).ok()??;
+        if let Some(engines) = &self.molecule.engines {
+            let linear = self.split.modes == 5;
+            if !engines.product_holds(self.molecule, linear, cost) {
+                return None;
+            }
+        }
+        let held = held.each_ref().map(|(e, g, h)| (*e, &g[..], &h[..]));
+        Correlation::new(held, beta).ok()?.returned_without_path()
+    }
+
     /// The leading order of the path at `beta` on the quadratic surfaces, which is `path` without
     /// engines, and the function whose integral over the time it belongs to.
     fn correlation(
@@ -2423,9 +2512,28 @@ impl<'a> Channel<'a> {
     }
 
     /// Compares the instanton with the integral over the real time on the quadratic surfaces.
-    fn check(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Check {
+    fn check(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64, cost: &mut Cost) -> Check {
+        let surfaces = self.internal.each_ref().map(|surface| {
+            let Quadratic {
+                energy,
+                gradient,
+                hessian,
+            } = surface;
+            (*energy, &gradient[..], &hessian[..])
+        });
+        let held_return = self
+            .return_without_free_bends(surfaces, beta, cost)
+            .filter(|share| *share > DOUBTFUL_RETURN);
+        if held_return.is_some() {
+            return Check {
+                held_return,
+                quadratic: None,
+                image: self.farthest_image(path),
+            };
+        }
         let quadratic = self.correlation(path, beta, coupling);
         Check {
+            held_return: None,
             quadratic: quadratic.map(|(correlation, leading)| {
                 let time = leading.product_time;
                 let behaviour = correlation.behaviour(time);
@@ -2650,7 +2758,7 @@ mod tests {
         for (temperature, largest) in [(2_000.0, 0.03), (8_000.0, 0.01)] {
             let [a, b] = [&quadratic, &engine].map(|molecule| {
                 let row = molecule.thermal_row(temperature, 1e-4);
-                assert_eq!(row.status, "ok", "{:?}", row.refusal);
+                assert_ne!(row.status, "refused", "{:?}", row.refusal);
                 (row.ln_rate.unwrap(), row.classical_rate_per_s.unwrap())
             });
             assert!((a.1 / b.1 - 1.0).abs() < 1e-12);
@@ -2828,7 +2936,7 @@ mod tests {
         ] {
             let [a, b] = [false, true].map(|engines| {
                 let row = inverted_pyramid(engines).thermal_row(temperature, 1e-4);
-                assert_eq!(row.status, "ok", "{:?}", row.refusal);
+                assert_ne!(row.status, "refused", "{:?}", row.refusal);
                 assert!(row.product_time_fraction.unwrap() < 0.0);
                 let warning = row.warning.unwrap_or_default();
                 assert!(!warning.contains("singularity"), "{warning}");
@@ -3153,16 +3261,67 @@ mod tests {
         let [cold, engine] =
             [false, true].map(|engines| pyramid([LIGHT; 3], engines).thermal_row(600.0, 1e-4));
         for row in [&cold, &engine] {
-            assert_eq!(row.status, "ok");
+            assert_eq!(row.status, "approximate");
             assert!(row.correlation_return.unwrap() > 0.9);
             let warning = row.warning.as_ref().unwrap();
             assert!(warning.contains("99 % of the correlation"), "{warning}");
         }
         let energy = pyramid([LIGHT; 3], false).energy_row(4.0, None, 1e-4);
+        assert_eq!(energy.status, "approximate");
         assert!(energy.warning.unwrap().contains("comes back"));
         let hot = pyramid([LIGHT; 3], false).thermal_row(8_000.0, 1e-4);
         assert!(hot.correlation_return.unwrap() < DOUBTFUL_RETURN);
         assert!(!hot.warning.unwrap_or_default().contains("comes back"));
+    }
+
+    /// The product bends down where the second and the third bond change in opposite directions,
+    /// and has no force along this. A wall holds the molecule in it or not. Every row has one
+    /// warning at most.
+    #[test]
+    fn a_bend_without_a_force_brings_back_a_product_that_holds_together() {
+        let bent = |wall: f64| -> EngineEval {
+            Box::new(move |x: &[f64]| {
+                let (mut energy, mut gradient) = springs(x, true);
+                let apart = |j: usize| [0, 1, 2].map(|k| x[3 * j + k] - x[k]);
+                let bonds = [apart(2), apart(3)];
+                let lengths = bonds.map(|bond| blue_norm2(&bond));
+                let change = lengths[0] - lengths[1];
+                energy += -0.08 * change.powi(2) + wall * change.powi(4);
+                let slope = -0.16 * change + 4.0 * wall * change.powi(3);
+                for (j, sign) in [(0, 1.0), (1, -1.0)] {
+                    for k in 0..3 {
+                        let part = sign * slope * bonds[j][k] / lengths[j];
+                        gradient[3 * (j + 2) + k] += part;
+                        gradient[k] -= part;
+                    }
+                }
+                Ok((energy, gradient))
+            })
+        };
+        let molecule = |wall: f64, engines: bool| {
+            let mut molecule = pyramid([LIGHT; 3], true);
+            let product = RefCell::new(RgpotGate::new(bent(wall)));
+            molecule.crossed[1] = State::of_engine(&product, &molecule.crossing).unwrap();
+            if engines {
+                molecule.engines.as_mut().unwrap().states[1] = product;
+            } else {
+                molecule.engines = None;
+            }
+            molecule.thermal_row(600.0, 1e-4)
+        };
+        for row in [molecule(0.05, false), molecule(0.05, true)] {
+            assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+            assert!(row.correlation_return.unwrap() > 0.5);
+            let warning = row.warning.unwrap();
+            assert!(warning.contains("comes back"), "{warning}");
+            assert!(!warning.contains(';'), "{warning}");
+        }
+        let open = molecule(0.0, true);
+        assert_eq!(open.status, "ok", "{:?}", open.refusal);
+        assert!(open
+            .correlation_return
+            .is_none_or(|share| share < DOUBTFUL_RETURN));
+        assert!(!open.warning.unwrap_or_default().contains("comes back"));
     }
 
     /// The product bends down a little along the bond that breaks, so nothing comes back. The

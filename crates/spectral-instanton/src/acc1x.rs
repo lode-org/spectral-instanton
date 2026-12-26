@@ -58,7 +58,7 @@ use crate::pes::Pes;
 use crate::quantum_rate::{AsymmetricEckart, Eckart};
 use crate::spectral::{cosine_path, ExternalMotion, PI};
 use crate::twoloop::{two_loop, AsymmetricEckart as TwoLoopAsymmetric};
-use rgsafemath_core::{log_add_exp_certified, log_sinh_positive, log_sum_exp_certified};
+use rgsafemath_core::{exp_certified, log_add_exp_certified, log_sinh_positive, log_sum_exp_certified};
 
 /// Leading instanton, the linear order-ħ factor, and the cumulant, as
 /// `ln κ`, with the bars on those logarithms summed from the pieces named
@@ -224,8 +224,7 @@ impl PaperEckart {
 pub fn paper_tst_rate() -> Result<f64, SiError> {
     let paper = paper_eckart();
     let beta = paper.beta();
-    let rate = rgsafemath_core::exp_certified(-beta * paper.barrier())
-        / (2.0 * PI * beta * paper.mass).sqrt();
+    let rate = exp_certified(-beta * paper.barrier()) / (2.0 * PI * beta * paper.mass).sqrt();
     if !(rate > 0.0) || !rate.is_finite() {
         return Err(SiError::value("the paper TST rate was not positive"));
     }
@@ -722,7 +721,7 @@ fn transverse_value(sigma: f64, nodes: usize) -> Result<f64, SiError> {
     for (index, value) in chi.iter_mut().enumerate() {
         let phase = 2.0 * PI * (index as f64) / (nodes as f64);
         let position = paper.width * libm::asinh(amplitude * libm::cos(phase));
-        let gaussian = rgsafemath_core::exp_certified(-position * position / (2.0 * sigma * sigma));
+        let gaussian = exp_certified(-position * position / (2.0 * sigma * sigma));
         *value = paper.chi_inf + (paper.chi_0 - paper.chi_inf) * gaussian;
     }
     let along = wick_morse(&chi, paper.mass, paper.omega, beta)?;
@@ -922,7 +921,7 @@ fn riccati_step(y: Cx, curvature: f64, dh: f64) -> Result<Cx, SiError> {
         let z = p * dh;
         let magnitude = z.abs();
         let (cred, sred, lred) = if magnitude > 20.0 {
-            let collapsed = rgsafemath_core::exp_certified(-2.0 * magnitude);
+            let collapsed = exp_certified(-2.0 * magnitude);
             (
                 1.0 + collapsed,
                 -(1.0 - collapsed) / p,
@@ -1059,7 +1058,7 @@ where
             grid.h_wing,
             grid.xmax,
         )?;
-        let weight = rgsafemath_core::exp_certified(-u) * probability;
+        let weight = exp_certified(-u) * probability;
         if !weight.is_finite() {
             return Err(SiError::value("a Boltzmann weight was not finite"));
         }
@@ -1291,7 +1290,7 @@ pub fn exact_asymmetric_eckart_ln_kappa(
 fn asymmetric_potential(v0: f64, v_inf: f64, width: f64, x: f64) -> f64 {
     let u = x / width;
     let sech = 1.0 / libm::cosh(u);
-    let fermi = 1.0 / (1.0 + rgsafemath_core::exp_certified(-2.0 * u));
+    let fermi = 1.0 / (1.0 + exp_certified(-2.0 * u));
     v0 * sech * sech + v_inf * fermi
 }
 
@@ -1480,7 +1479,7 @@ struct MorseChannels {
 
 fn morse_potential(y: f64, omega: f64, chi: f64, mass: f64) -> f64 {
     let alpha = (2.0 * mass * omega * chi).sqrt();
-    let z = rgsafemath_core::exp_certified(-alpha * y);
+    let z = exp_certified(-alpha * y);
     (omega / (4.0 * chi)) * (1.0 - z) * (1.0 - z)
 }
 
@@ -1569,7 +1568,7 @@ fn morse_partition(beta: f64, omega: f64, chi: f64) -> Result<f64, SiError> {
             break;
         }
         let energy = omega * (x - chi * x * x);
-        partition += rgsafemath_core::exp_certified(-beta * energy);
+        partition += exp_certified(-beta * energy);
         level += 1;
         if level > 10_000 {
             return Err(SiError::value("Morse partition did not terminate"));
@@ -1593,10 +1592,7 @@ fn channel_potential(
     width: f64,
 ) -> Vec<f64> {
     let chi = match sigma {
-        Some(sigma) => {
-            chi_inf
-                + (chi_0 - chi_inf) * rgsafemath_core::exp_certified(-x * x / (2.0 * sigma * sigma))
-        }
+        Some(sigma) => chi_inf + (chi_0 - chi_inf) * exp_certified(-x * x / (2.0 * sigma * sigma)),
         None => chi_inf,
     };
     let n = channels.n_ch;
@@ -2069,7 +2065,7 @@ fn morse_rate(sigma: Option<f64>, grid: &MorseGrid) -> Result<ScatteringRate, Si
                         other => SiError::value(format!("{other} at translational u={u}")),
                     },
                 )?;
-            let weight = rgsafemath_core::exp_certified(-beta * channels.eps[0] - u) * probability;
+            let weight = exp_certified(-beta * channels.eps[0] - u) * probability;
             if !weight.is_finite() {
                 return Err(SiError::value("a coupled Boltzmann weight was not finite"));
             }

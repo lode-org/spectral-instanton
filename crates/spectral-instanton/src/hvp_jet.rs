@@ -14,6 +14,7 @@
 //! given a substitute.
 
 use crate::error::{NextOrderRefusal, SiError};
+use rgsafemath_core::exp_certified;
 
 /// Coefficient of `t^k` in a univariate series, truncated after `t^3`.
 ///
@@ -63,7 +64,7 @@ impl Tay {
 
     pub fn exp(self) -> Result<Self, SiError> {
         let mut w = [0.0; 4];
-        w[0] = rgsafemath_core::exp_certified(self.c[0]);
+        w[0] = exp_certified(self.c[0]);
         if !w[0].is_finite() {
             return Err(SiError::runtime("the Taylor exponential overflowed"));
         }

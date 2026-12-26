@@ -14,6 +14,7 @@ use crate::hvp_jet::{hvp_tower_from_force, Tay};
 use crate::linalg;
 use crate::quantum_rate::Eckart;
 use crate::spectral::PI;
+use rgsafemath_core::exp_certified;
 
 /// Open Dirichlet chain, or a periodic ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -691,7 +692,7 @@ pub fn quartic_window_gamma(half: f64, points: usize) -> Result<f64, SiError> {
     let mut acceleration = vec![0.0; n];
     for i in 0..n {
         let t = nodes[i];
-        let shape = 1.0 / (1.0 + rgsafemath_core::exp_certified(-t));
+        let shape = 1.0 / (1.0 + exp_certified(-t));
         let tower = hvp_tower_from_force(&[shape], &[1.0], quartic_force)?;
         curvature[i] = tower.hvp[0];
         third[i] = tower.cubic[0];

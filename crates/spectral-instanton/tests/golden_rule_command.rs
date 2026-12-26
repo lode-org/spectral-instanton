@@ -674,6 +674,36 @@ fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
     assert_eq!(&rows[0][place], warning);
 }
 
+/// The function of the cold molecule returns, so the integral over the time says nothing there.
+#[test]
+fn a_molecule_has_its_ratio_to_the_exact_rate_of_the_harmonic_surfaces() {
+    let config = molecule("ratio", &[("[600.0]", "[8000.0, 600.0]")]);
+    let rows = &report(&golden_rule(&config, &[]))["results"];
+    let ratio = number(&rows[0], "harmonic_ratio_to_exact");
+    assert!((ratio - 1.0).abs() < 0.15, "{ratio}");
+    let channel = &rows[0]["channels"][0];
+    assert_close(
+        "channel",
+        number(channel, "harmonic_ratio_to_exact"),
+        ratio,
+        1e-12,
+    );
+    assert!(rows[1]["harmonic_ratio_to_exact"].is_null());
+
+    let output = golden_rule(&config, &["--format", "csv"]);
+    let mut reader = csv::Reader::from_reader(&output.stdout[..]);
+    let mut header = reader.headers().unwrap().iter();
+    let place = header
+        .position(|item| item == "harmonic_ratio_to_exact")
+        .unwrap();
+    let cells: Vec<_> = reader
+        .records()
+        .map(|row| row.unwrap()[place].to_string())
+        .collect();
+    assert_close("csv", cells[0].parse().unwrap(), ratio, 1e-9);
+    assert_eq!(cells[1], "");
+}
+
 /// The classical limit counts the crossings, the rigid motions and the vibrations of both
 /// theories in the same way.
 #[test]

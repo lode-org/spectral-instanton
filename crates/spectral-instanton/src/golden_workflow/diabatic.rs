@@ -487,6 +487,7 @@ impl Diabatic {
             },
             integral_over_leading: ratio,
             correlation_return: None,
+            harmonic_ratio_to_exact: None,
             ratio_to_classical: over_classical(rate),
             exact_ratio_to_classical: over_classical(exact_rate),
             rate_per_s: rate,

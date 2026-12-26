@@ -52,6 +52,8 @@ pub struct EnergyRecord {
     pub stationary_temperature_k: Option<f64>,
     /// [`SpinBoson::correlation_return`] at that temperature.
     pub correlation_return: Option<f64>,
+    /// As at that temperature.
+    pub harmonic_ratio_to_exact: Option<f64>,
     /// `S / hbar` of the thermal path at that temperature.
     pub action: Option<f64>,
     pub product_time_fraction: Option<f64>,
@@ -409,6 +411,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         reactant_next_order,
         stationary_temperature_k: flux.map(|flux| 1.0 / (KB_HARTREE * flux.at.beta)),
         correlation_return: returned,
+        harmonic_ratio_to_exact: None,
         action: flux.map(|flux| flux.path.orbit.action()),
         product_time_fraction: flux.map(|flux| 1.0 - flux.path.orbit.tau() / flux.at.beta),
         thermal_paths: cost.paths,
@@ -422,7 +425,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     }
 }
 
-pub(super) const CSV_COLUMNS: [&str; 22] = [
+pub(super) const CSV_COLUMNS: [&str; 23] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -436,6 +439,7 @@ pub(super) const CSV_COLUMNS: [&str; 22] = [
     "reactant_next_order",
     "stationary_temperature_k",
     "correlation_return",
+    "harmonic_ratio_to_exact",
     "action",
     "product_time_fraction",
     "thermal_paths",
@@ -464,6 +468,7 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         optional(row.reactant_next_order),
         optional(row.stationary_temperature_k),
         optional(row.correlation_return),
+        optional(row.harmonic_ratio_to_exact),
         optional(row.action),
         optional(row.product_time_fraction),
         row.thermal_paths.to_string(),

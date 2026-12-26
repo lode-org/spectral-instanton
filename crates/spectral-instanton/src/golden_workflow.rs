@@ -403,6 +403,10 @@ pub struct GoldenRecord {
     /// [`SpinBoson::correlation_return`]. For a molecule it is that of the quadratic surfaces of
     /// its crossing point.
     pub correlation_return: Option<f64>,
+    /// Instanton over exact rate on the harmonic surfaces at the crossing point of a molecule,
+    /// without the return of its correlation function. `None` where that rate says nothing, and
+    /// for a model without a crossing point.
+    pub harmonic_ratio_to_exact: Option<f64>,
     pub ratio_to_classical: Option<f64>,
     pub exact_ratio_to_classical: Option<f64>,
     pub rate_per_s: Option<f64>,
@@ -603,6 +607,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         },
         integral_over_leading: None,
         correlation_return: returned,
+        harmonic_ratio_to_exact: None,
         ratio_to_classical: log_rate.map(ratio),
         exact_ratio_to_classical: exact_log_rate.map(ratio),
         rate_per_s: log_rate.map(rate),
@@ -690,10 +695,11 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
 const REPORT_COLUMNS: [&str; 4] = ["system", "command", "model", "modes"];
 const LAST_COLUMN: &str = "git_sha";
 
-const CSV_COLUMNS: [&str; 19] = [
+const CSV_COLUMNS: [&str; 20] = [
     "temperature_k",
     "status",
     "correlation_return",
+    "harmonic_ratio_to_exact",
     "ratio_to_classical",
     "exact_ratio_to_classical",
     "rate_per_s",
@@ -720,6 +726,7 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
         row.temperature_k.to_string(),
         row.status.to_string(),
         optional(row.correlation_return),
+        optional(row.harmonic_ratio_to_exact),
         optional(row.ratio_to_classical),
         optional(row.exact_ratio_to_classical),
         optional(row.rate_per_s),

@@ -26,6 +26,8 @@ const DECAYED: f64 = 1e-4;
 const INTERVALS: [usize; 5] = [64, 128, 256, 512, 1024];
 /// Change of the integral between two sums that is accepted.
 const CONVERGED: f64 = 1e-3;
+/// Halvings of a stretch of the time in the search for a path.
+const HALVINGS: i32 = 30;
 
 /// One surface in its vibrations. An unstable one has an imaginary frequency.
 struct Vibrations {
@@ -39,6 +41,8 @@ struct Vibrations {
 pub(super) struct Correlation {
     beta: f64,
     states: [Vibrations; 2],
+    /// Directions of the vibrations of the reactant in the coordinates, in columns.
+    directions: Vec<f64>,
     /// Directions of the vibrations of the product in those of the reactant, row-major.
     turn: Vec<f64>,
 }
@@ -104,7 +108,13 @@ impl Correlation {
             beta,
             states: [reactant, product],
             turn: (0..n * n).map(|cell| overlap(cell / n, cell % n)).collect(),
+            directions: from,
         })
+    }
+
+    /// Whether the reactant bends down in a direction. It then has no levels.
+    pub fn reactant_bends_down(&self) -> bool {
+        self.states[0].frequencies.iter().any(|w| w.im > 0.0)
     }
 
     /// `ln C(s + i t)`, in the vibrations of the reactant.
@@ -192,6 +202,70 @@ impl Correlation {
         let start = self.log(s, 0.0);
         let log = start.log_modulus();
         (log.is_finite() && start.converges).then_some(log)
+    }
+
+    /// Product time and hopping point, in the coordinates of the surfaces, of the path that the
+    /// integral over the real time belongs to, for a path at `s` behind a singularity.
+    pub fn convergent_path(&self, s: f64) -> Option<(f64, Vec<f64>)> {
+        let converges = |s: f64| self.log_start(s).is_some();
+        let near = |end: f64| {
+            let mut steps = (1..=HALVINGS).map(|k| end + (s - end) * 0.5_f64.powi(k));
+            steps.find(|s| converges(*s))
+        };
+        let inside = near(0.0).or_else(|| near(self.beta))?;
+        let end = |outside: f64| bisect(inside, outside, converges);
+        let [low, high] = [-self.beta, 2.0 * self.beta].map(end);
+        // The slope of the action with `s` is the gap between the surfaces at the hopping point.
+        // The logarithm of `C` is convex at every scale of the action, so the gap has one zero.
+        let before = |s: f64| self.hop(s).is_ok_and(|hop| self.gap(&hop) > 0.0);
+        let time = bisect(low, high, before);
+        let hop = self.hop(time).ok()?;
+        let n = hop.len();
+        let row = |k: usize| exact_dot_f64(&self.directions[k * n..(k + 1) * n], &hop);
+        Some((time, (0..n).map(row).collect()))
+    }
+
+    /// The point where the path at the product time `s` changes from one surface to the other,
+    /// in the vibrations of the reactant.
+    fn hop(&self, s: f64) -> Result<Vec<f64>, SiError> {
+        let n = self.states[0].centre.len();
+        let mut sums = vec![0.0; n * n];
+        let mut force = vec![0.0; n];
+        for (state, (vibrations, time)) in self.states.iter().zip([self.beta - s, s]).enumerate() {
+            let modes = vibrations.frequencies.iter().zip(&vibrations.centre);
+            for (k, (w, centre)) in modes.enumerate() {
+                let pull = (*w * (*w * (0.5 * time)).tanh()).re;
+                let share = |i: usize| match state {
+                    0 => f64::from(u8::from(i == k)),
+                    _ => self.turn[i * n + k],
+                };
+                for i in 0..n {
+                    force[i] += pull * centre * share(i);
+                    for j in 0..n {
+                        sums[i * n + j] += pull * share(i) * share(j);
+                    }
+                }
+            }
+        }
+        linalg::solve(&sums, n, &force)
+    }
+
+    /// Energy of the product minus that of the reactant at a point in the vibrations of the
+    /// reactant.
+    fn gap(&self, point: &[f64]) -> f64 {
+        let n = point.len();
+        let energy = |state: usize, place: &dyn Fn(usize) -> f64| {
+            let Vibrations {
+                frequencies,
+                centre,
+                energy,
+            } = &self.states[state];
+            let modes = frequencies.iter().zip(centre).enumerate();
+            let parts = modes.map(|(k, (w, c))| 0.5 * (*w * *w).re * (place(k) - c).powi(2));
+            energy + parts.sum::<f64>()
+        };
+        let turned = |k: usize| (0..n).map(|i| self.turn[i * n + k] * point[i]).sum();
+        energy(1, &turned) - energy(0, &|k| point[k])
     }
 
     /// The function along the line of the product time `s`, or `None` as for
@@ -291,6 +365,19 @@ impl Correlation {
         }
         None
     }
+}
+
+/// The last place from `from` to `to` where `holds` is true, which it is at `from`.
+fn bisect(mut from: f64, mut to: f64, holds: impl Fn(f64) -> bool) -> f64 {
+    for _ in 0..HALVINGS {
+        let middle = 0.5 * (from + to);
+        if holds(middle) {
+            from = middle;
+        } else {
+            to = middle;
+        }
+    }
+    from
 }
 
 /// Logarithm of the determinant of a complex symmetric matrix, whose lower part `a` has, and
@@ -417,6 +504,48 @@ mod tests {
         assert!(start(0.2).is_none());
         assert!(start(1.2).is_none());
         assert!(start(1.9).is_none());
+    }
+
+    /// Two coordinates, turned against each other. Along the first one the product bends down, and
+    /// it crosses the reactant again at `x = -4`, below the first crossing. The path of the
+    /// first crossing is behind the singularity, and the integral belongs to the second one.
+    #[test]
+    fn the_integral_behind_a_singularity_belongs_to_the_second_crossing() {
+        let surfaces = |turn: f64| {
+            let (sin, cos) = turn.sin_cos();
+            let slope = |g: f64| [g * cos, g * sin];
+            let hessian = move |k: f64, across: f64| {
+                let mixed = (k - across) * sin * cos;
+                let diagonal = [
+                    k * cos * cos + across * sin * sin,
+                    k * sin * sin + across * cos * cos,
+                ];
+                [diagonal[0], mixed, mixed, diagonal[1]]
+            };
+            [
+                (slope(3.0), hessian(1.0, 2.0)),
+                (slope(-1.0), hessian(-1.0, 2.0)),
+            ]
+        };
+        let mut last = None;
+        for turn in [0.0, 0.7] {
+            let both = surfaces(turn);
+            let [a, b] = &both;
+            let of = |s: &([f64; 2], [f64; 4])| (0.0, s.0, s.1);
+            let [a, b] = [of(a), of(b)];
+            let pair = [(a.0, &a.1[..], &a.2[..]), (b.0, &b.1[..], &b.2[..])];
+            let correlation = Correlation::new(pair, 6.0).unwrap();
+            assert!(correlation.log_start(2.0).is_none());
+            let (time, hop) = correlation.convergent_path(2.0).unwrap();
+            let integral = |s: f64| correlation.behaviour(s).unwrap().log_integral.unwrap();
+            assert!((integral(time) - integral(0.8 * time)).abs() < 0.02);
+            let along = hop[0] * turn.cos() + hop[1] * turn.sin();
+            let across = hop[1] * turn.cos() - hop[0] * turn.sin();
+            assert!((along + 4.0).abs() < 1e-6 && across.abs() < 1e-9, "{hop:?}");
+            let found = (time, integral(time));
+            let (first, log): (f64, f64) = *last.get_or_insert(found);
+            assert!((found.0 - first).abs() < 1e-5 && (found.1 - log).abs() < 1e-9);
+        }
     }
 
     /// In the inverted regime the time on the product is negative. The values are from the

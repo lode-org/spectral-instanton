@@ -322,6 +322,18 @@ fn paths_that_merge_in_two_coordinates_have_a_warning_only() {
     }
 }
 
+/// For a light particle the rate of the integral is also 1.18 times the exact one.
+#[test]
+fn paths_that_merge_and_a_rate_far_from_the_exact_one_are_both_in_the_warning() {
+    let report = merging_wells().run("barrier-merging-light", &[0.2], &[temperature(335.0)]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(warns_of_merging_paths(row), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    let exact = "; the instanton rate is 1.18 times the exact golden-rule rate of this model";
+    assert!(warning.ends_with(exact), "{warning}");
+}
+
 /// The start of the search is then no longer the exact path.
 #[test]
 fn a_crossing_next_to_a_barrier_has_a_rate_in_two_coordinates() {

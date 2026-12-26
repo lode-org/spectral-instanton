@@ -58,7 +58,7 @@ The paper takes $k_\mathrm{BO}$ from ring-polymer dynamics. Here it is an instan
 - The classical rate also limits how much a coupling can speed up the reaction.
 
 ** Fast modes
-The lower adiabatic surface holds for modes that are slower than the electron. A faster one follows each state for itself, and only makes the coupling smaller by the overlap of its two wells. A Debye bath, or one with a strong friction, has a tail of such modes. With them in the surface the rate on it is too large: for the Debye bath below it was 3.6 times too large at a coupling of 3.16 $k_B T$, and it grew with the number of modes.
+The lower adiabatic surface holds for modes that are slower than the electron. A faster one follows each state for itself, and only makes the coupling smaller by the overlap of its two wells. A Debye bath, or one with a strong friction, has a tail of such modes. With them in the surface the rate is too large: for a Debye bath with a reorganization energy of 40 $k_B T$ and a frequency of 1 $k_B T / \hbar$ it was 3.6 times too large at a coupling of 3.16 $k_B T$, and it grew with the number of modes.
 
 So the surface has only the slow modes, and the smaller coupling
 \[
@@ -80,9 +80,9 @@ Both rates of the lower surface are multiplied by the ratio of the golden rules 
 - =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates.
 - =reactant=: the anharmonicity of the reactant.
 - =growth=: the formula lets the golden rule grow with the coupling as much as the lower surface. This is the change of the rate when it does not.
-- =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place.
+- =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the second set did not change it.
 
-The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.18, which is a factor of 1.5, and the largest one is 0.29. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test.
+The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.18, which is a factor of 1.5, and the largest one is 0.29. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
 
 | $\beta \epsilon$ | $\beta \hbar \Omega$ | $\gamma / \Omega$ | Error bars   | Largest distance |
 |------------------+-----------------------+-------------------+--------------+------------------|
@@ -106,16 +106,53 @@ A double well in one coordinate showed that the action of the golden-rule orbit 
 |                            3 | -9.62 $\pm$ 0.23   | -9.62  |
 |                            5 | -7.54 $\pm$ 0.18   | -7.53  |
 
-** Refused rows
-A row has no rate when one of the limits is missing or the error is too large:
+** Test with other baths
+Two more sets of baths have exact rates from the hierarchical equations of motion. They change by less than 0.01 in $\log_{10}$ with a deeper hierarchy. All couplings are between 0.1 and 5.6 $k_B T$.
 
-- The barrier on the lower adiabatic surface is less than 2 $k_B T$, or the surface has no saddle or no minimum on the side of the reactant.
+The first set, ten baths, showed that the fast modes were missing: 7 of 42 rates were outside their error bars. The treatment of the fast modes and its part of the error were made with these baths at hand.
+
+The second set is the test of the result. It has 13 baths at five couplings each, drawn at random and written down before the command had a rate for one of them. *None of 48 exact rates is outside its error bar* for the 11 baths S3 to U3. With S1 and S2 it is none of 55. These two are counted apart, because one part of the error became narrower when six of their exact rates were already known. The reason for that change was the double well above. Without the fast modes 15 of 51 were outside, and 20 of 59 with S1 and S2.
+
+| Baths | Density | Rates | Error bars | Largest distance | Factor |
+|-------+---------+-------+------------+------------------+--------|
+| S1 to S5 | Debye | 19 | 0.02 to 0.41 | 0.28 | 1.9 |
+| T1 to T5 | damped oscillator, friction 3 to 7 times the frequency | 21 | 0.03 to 0.33 | 0.23 | 1.7 |
+| U1 to U3 | damped oscillator, friction 0.7 to 0.8 times the frequency | 15 | 0.02 to 0.25 | 0.08 | 1.2 |
+
+Half of these bars are below 0.19, and the largest distance is 0.87 of its bar.
+
+*The rate is mostly too large.* This is so for 50 of the 55 rates, by up to 1.9 times. In the first set it is up to 2.1 times. The five rates that are too small are off by 1.2 times at most. The error bar is the same on both sides, so above the rate it is wider than it has to be.
+
+These are the baths, in units of $k_B T$ and $\hbar$. The couplings are $10^{-0.75}$, $10^{-0.25}$, $10^{0.125}$, $10^{0.375}$ and $10^{0.625}$.
+
+| Bath | Reorganization energy | Driving force | Frequency | Friction |
+|------+-----------------------+---------------+-----------+----------|
+| S1   |                  35.7 |          13.9 |      0.35 |          |
+| S2   |                  40.9 |           5.6 |      0.54 |          |
+| S3   |                  39.8 |           3.5 |       2.6 |          |
+| S4   |                  30.1 |           6.2 |      2.74 |          |
+| S5   |                  35.7 |           6.2 |      0.64 |          |
+| T1   |                  38.3 |           0.7 |      2.54 |      7.8 |
+| T2   |                  34.4 |          12.6 |      3.48 |     16.8 |
+| T3   |                  33.5 |           5.7 |      1.55 |     11.4 |
+| T4   |                    39 |          13.7 |      2.02 |      8.9 |
+| T5   |                  42.8 |           4.9 |      4.95 |     15.6 |
+| U1   |                  33.6 |           6.4 |      3.61 |      2.7 |
+| U2   |                  35.7 |           1.8 |       4.3 |      2.9 |
+| U3   |                    35 |           5.9 |      4.96 |      3.8 |
+
+** Refused rows
+A row has no rate when one of the limits is missing or the error is too large. =refusal_reason= has the reason with its numbers, and what gives a rate instead:
+
+- The barrier on the lower adiabatic surface is less than 2 $k_B T$, or the surface has no saddle or no minimum on the side of the reactant. A lower temperature or a smaller coupling helps. Otherwise the reactant is no state of its own, and the populations have to be followed in time.
 - The reaction is in the inverted regime. The golden-rule path has no real hop there.
 - The golden rule has no rate. The [[file:golden-rule-command.org][golden-rule command]] has the reasons.
-- One of the two other lines between fast and slow modes leaves no rate. This happens for a fast bath with a driving force and a low barrier.
-- The estimated error is above 0.5, a factor of three.
+- One of the two other lines between fast and slow modes leaves no rate. This happens for a fast bath with a driving force and a low barrier. A lower temperature or a smaller coupling helps here too.
+- The estimated error is above 0.5, a factor of three. The reason names its largest part. A smaller coupling usually has a smaller error, and an exact method for the bath has none of these.
 
-=log10_golden_rule= stays in the row when it is known. A file of diabatic states with more than one crossing, or with more than one minimum of the reactant, cannot be used.
+In the second set above 10 of the 65 rows have no rate, all at couplings from 1.3 $k_B T$ on. Four of them had one without the fast modes, and the exact rate was outside all four error bars.
+
+=log10_golden_rule= stays in the row when it is known. It is no substitute for the rate at such a coupling. A file of diabatic states with more than one crossing, or with more than one minimum of the reactant, cannot be used.
 
 ** Report
 The exit status and the first fields are those of the other models below, and =states= is that of the golden-rule command. The rates are $k$ and not $k Z_R$.

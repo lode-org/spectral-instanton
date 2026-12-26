@@ -49,7 +49,7 @@ use crate::workflow::{
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "a barrier left on the lower adiabatic surface and no inverted regime; \
     the formula that joins the two limits was up to 30 % wrong for the baths of its paper, and \
-    with modes faster than the electron the rate was up to twice the exact one; the error of \
+    with modes faster than the electron the rate was up to 2.1 times the exact one; the error of \
     each row is an estimate that has this in it";
 
 /// Largest error of the formula itself against exact rates in the paper.
@@ -60,7 +60,8 @@ const FULL_ERROR_FROM: f64 = 0.25;
 /// Relative error of a golden-rule rate that is an instanton without an exact rate beside it.
 const GOLDEN_ERROR: f64 = 0.1;
 /// Other places of the line between fast and slow modes, over its own. Between them is a
-/// factor of two. The change of the rate is a part of its error.
+/// factor of two. The change of the rate is a part of its error. At half of its place nearly
+/// every mode of a damped bath is fast, and rows are lost where the golden rule holds.
 const MOVED_LINES: [f64; 2] = [FRAC_1_SQRT_2, SQRT_2];
 /// Largest error of a rate, in its log10. It is a factor of three.
 const LARGEST_ERROR: f64 = 0.5;
@@ -242,6 +243,33 @@ impl JoinedErrors {
             self.growth,
             self.fast_modes,
         ])
+    }
+
+    fn largest(&self) -> &'static str {
+        let parts = [
+            (self.formula, "the formula that joins the two limits"),
+            (self.golden_rule, "the golden rule"),
+            (self.lower_surface, "the rate on the lower surface"),
+            (
+                self.lower_surface_limit,
+                "the rate on the lower surface for a vanishing coupling",
+            ),
+            (self.reactant, "the anharmonicity of the reactant"),
+            (
+                self.growth,
+                "the growth of the golden rule with the coupling",
+            ),
+            (
+                self.fast_modes,
+                "the choice of the line between fast and slow modes",
+            ),
+        ];
+        let first = parts[0];
+        let largest = parts[1..].iter().fold(
+            first,
+            |most, part| if part.0 > most.0 { *part } else { most },
+        );
+        largest.1
     }
 
     fn scaled(self, factor: f64) -> Self {
@@ -578,7 +606,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
             let joined = joined.map_err(|error| {
                 SiError::value(format!(
                     "the line between fast and slow modes decides whether there is a rate. It is \
-                     at {:.0} cm^-1, and for one at {:.0} cm^-1 {error}",
+                     at {:.0} cm^-1, and with a line at {:.0} cm^-1 {error}",
                     line / INVERSE_CM,
                     moved / INVERSE_CM
                 ))
@@ -589,7 +617,10 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         if error > LARGEST_ERROR {
             return Err(SiError::value(format!(
                 "the estimated error of the log10 of the rate is {error:.2}, and above \
-                 {LARGEST_ERROR} the rate would say too little"
+                 {LARGEST_ERROR} the rate would say too little. Its largest part is {}. A smaller \
+                 coupling usually has a smaller error, and an exact method for the bath has none of \
+                 these. The golden rule of the row is no substitute",
+                errors.largest()
             )));
         }
         row.rate_per_s = Some(exp_certified(ln_rate - ln_certified(AU_TIME_S)));

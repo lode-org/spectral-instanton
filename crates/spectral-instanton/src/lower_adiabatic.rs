@@ -529,10 +529,18 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             let [a, b] = [0, 1].map(|which| self.states.state(which, &reactant.x).energy);
             a < b
         };
-        if !own_side || !(barrier >= LEAST_BARRIER) {
+        if !own_side {
+            return Err(SiError::value(
+                "the coupling leaves no minimum of the lower adiabatic surface on the side of the \
+                 reactant, so there is no rate constant. A smaller coupling has one",
+            ));
+        }
+        if !(barrier >= LEAST_BARRIER) {
             return Err(SiError::value(format!(
                 "the barrier on the lower adiabatic surface is {barrier:.2} k_B T, and the \
-                 reactant is a state of its own from {LEAST_BARRIER} on"
+                 reactant is a state of its own from {LEAST_BARRIER} on. A lower temperature or a \
+                 smaller coupling gives a higher barrier in k_B T. At this one the population has \
+                 to be followed in time, and the golden rule of the row is no substitute"
             )));
         }
         // Partition function of the reactant over that without the coupling.

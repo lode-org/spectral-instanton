@@ -75,10 +75,10 @@ pub(super) fn record<P: Pes>(
         crate::cbe::uniform_ln_kappa_watched(pes, system, kelvin, &hill, |coeff, k_count| {
             found_orbit(coeff, k_count, plain)
         })?;
-    if rate.bar.is_nan() || rate.bar > target {
+    let limited = rate.bar - rate.energy_bar.unwrap_or(0.0);
+    if limited.is_nan() || limited > target {
         return Err(SiError::runtime(format!(
-            "uniform ln kappa bar {:.6e} exceeds certification bar {target:.6e}",
-            rate.bar
+            "uniform ln kappa bar {limited:.6e} exceeds certification bar {target:.6e}"
         )));
     }
     let kept = keep_orbit(pes, &CosineOrbit::from_uniform(&rate)?)?;
@@ -91,8 +91,9 @@ pub(super) fn record<P: Pes>(
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
             total: Some(rate.bar),
-            determinant: Some(rate.bar - orbit_bar),
+            determinant: Some(limited - orbit_bar),
             orbit: Some(orbit_bar),
+            energies: rate.energy_bar,
             ..StoppingBar::default()
         },
         evaluations: Evaluations {
@@ -120,7 +121,7 @@ pub(super) fn record<P: Pes>(
         wall_seconds: started.elapsed().as_secs_f64(),
         ..RateRecord::default()
     };
-    Ok((row, rate.orbit_forces + kept))
+    Ok((row, rate.orbit_forces + rate.action_forces + kept))
 }
 
 #[cfg(test)]

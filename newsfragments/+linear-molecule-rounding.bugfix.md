@@ -1,0 +1,1 @@
+A linear molecule whose atoms are off the axis by the rounding of a coordinate has two rotations. It was refused with "Ward rigid generator rank 6 disagrees with certified rigid rank 5", for example in the search for a golden-rule path at a high temperature.

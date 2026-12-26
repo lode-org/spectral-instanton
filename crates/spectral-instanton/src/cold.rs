@@ -3762,6 +3762,19 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         (self.metric_dot(dq, dq, k_count) + dlam * dlam).sqrt()
     }
 
+    /// On the carried route, a predictor that already meets the residual
+    /// target and whose first surface Newton step is rejected marks a branch
+    /// point where the exact Jacobian is unusable at any step length: a
+    /// shorter step only moves the predictor onto the same point.
+    fn refuse_branch_point(&self, first: bool, residual: f64, target: f64) -> Result<(), SiError> {
+        if self.carry && first && residual <= target {
+            return Err(SiError::runtime(
+                "the carried continuation reached a branch point whose surface Newton step is rejected from a converged predictor",
+            ));
+        }
+        Ok(())
+    }
+
     /// Simplified Newton correction `-J(z)^{-1} R(z+δz)` at fixed `λ`.
     /// The Jacobian stays at `local`; the residual is the trial point's.
     fn simplified_fixed(
@@ -4380,18 +4393,27 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             if let Some(away) = &mut excursion {
                 away.step = dz;
             }
-            let mut dc = self.scaled(&dq, point.k_count);
-            let mut trial = point.clone();
-            for i in 0..dc.len() {
-                trial.coeff[i] += dc[i];
-            }
-            trial.lam += dlam;
             // A step on carried curvature that fails a test is a fault of the
             // model: it is retaken from the same point on surface Hessians.
             let carried = local
                 .curvature
                 .as_ref()
                 .is_some_and(NodalCurvature::is_model);
+            if !fixed && correction_leaves_step(dz, step_length) {
+                if carried {
+                    self.stale = true;
+                    continue;
+                }
+                self.refuse_branch_point(first, g, target)?;
+                radius.update(f64::NEG_INFINITY, 0.5 * n0 * n0, step_length);
+                return Ok(Outcome::Rejected);
+            }
+            let mut dc = self.scaled(&dq, point.k_count);
+            let mut trial = point.clone();
+            for i in 0..dc.len() {
+                trial.coeff[i] += dc[i];
+            }
+            trial.lam += dlam;
             let mut trial_local = match self.local(&trial) {
                 Ok(trial_local) => trial_local,
                 Err(_) if carried => {
@@ -4592,16 +4614,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     self.stale = true;
                     continue;
                 }
-                // On the carried route, a predictor that already meets the
-                // residual target and whose first surface Newton step is
-                // rejected marks a branch point where the exact Jacobian is
-                // unusable at any step length: a shorter step only moves the
-                // predictor onto the same point.
-                if self.carry && first && g <= target {
-                    return Err(SiError::runtime(
-                        "the carried continuation reached a branch point whose surface Newton step is rejected from a converged predictor",
-                    ));
-                }
+                self.refuse_branch_point(first, g, target)?;
                 return Ok(Outcome::Rejected);
             }
             previous_forcing = Some((g, rel));
@@ -4732,6 +4745,25 @@ fn trust_scores_are_usable(actual: f64, model: f64) -> Result<(), SiError> {
     Err(SiError::continuation(format!(
         "the trust-region model does not predict a descent: actual {actual:.6e}, model {model:.6e}"
     )))
+}
+
+/// Largest Newton correction of an arclength step, in steps.
+const CORRECTION_STEPS: f64 = 10.0;
+
+/// Whether the Newton correction `dz` of an arclength step `h` leads away from
+/// the branch, so that the step has to be shorter.
+///
+/// The correction is perpendicular to the tangent, and at ten steps the chord
+/// stands at 84° to it. Where the branch turns in β inside the step, the
+/// predictor lies beyond every orbit and the Jacobian there is almost
+/// singular. The correction then has no scale: one of 2300 steps changed
+/// `ln β` by 917, and `β` overflowed before the merit could reject it.
+///
+/// A step below one unit of the path metric, a factor `e` in `β`, is measured
+/// against that unit. A very short step is corrected by the error of the last
+/// orbit, which does not shrink with it.
+fn correction_leaves_step(dz: f64, h: f64) -> bool {
+    dz > CORRECTION_STEPS * h.max(1.0)
 }
 
 /// A rejection stalls when the stored radius did not strictly shrink.
@@ -24357,6 +24389,35 @@ pub(crate) mod tests {
             assert!(rate.k_count <= 192, "{} cosines", rate.k_count);
         }
         Ok(())
+    }
+
+    /// At these ratios one step ended so close to a point where the Jacobian
+    /// is singular that its first Newton correction changed `ln β` by several
+    /// hundred. `β` overflowed, and the call failed in place of taking a
+    /// shorter step. The references are quadratures of the periodic orbit.
+    #[test]
+    fn a_step_beside_a_singular_jacobian_is_retaken() -> Result<(), SiError> {
+        for (kelvin, exact) in [
+            (123.45, 4.346_577_098),
+            (123.5, 4.344_163_215),
+            (123.55, 4.341_751_601),
+            (123.6, 4.339_342_252),
+        ] {
+            let rate = SteepGaussian::log_kappa(2.0, 3.0, 300.0 / kelvin)?;
+            let error = (rate.log_kappa - exact).abs();
+            assert!(error < 1e-4, "{kelvin}: {} against {exact}", rate.log_kappa);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_correction_far_beyond_the_step_leaves_it() {
+        assert!(!correction_leaves_step(2.6 * 4.0, 4.0));
+        assert!(correction_leaves_step(41.0, 4.0));
+        // The error of the last orbit is no reason to shorten a short step.
+        assert!(!correction_leaves_step(1e-3, 1e-6));
+        assert!(correction_leaves_step(917.0, 0.44));
+        assert!(correction_leaves_step(f64::INFINITY, 1.0));
     }
 
     fn cartesian_masses(atom_masses: &[f64]) -> Vec<f64> {

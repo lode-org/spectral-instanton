@@ -1,0 +1,363 @@
+//! Exact golden-rule rate of one coordinate from a bound state to one that is open on one
+//! side.
+//!
+//! With the levels `E_n` and the functions `phi_n` of the reactant and the function `psi_E` of
+//! the product at the energy `E`, normalized to `<psi_E | psi_E'> = delta(E - E')`,
+//! ```text
+//! k Z = 2 pi / hbar sum_n exp(-beta E_n) |<psi_E_n | Delta | phi_n>|^2,
+//! Z = sum_n exp(-beta E_n).
+//! ```
+//! The coupling is taken at every geometry and not only at the hop. The levels come from a grid
+//! of sinc functions. The product is integrated from its closed side by the rule of Numerov,
+//! and its amplitude is read where it moves like a classical particle.
+//!
+//! Everything is in atomic units.
+
+use std::f64::consts::PI;
+
+use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
+
+use crate::diabatic_states::Polynomial;
+use crate::error::SiError;
+use crate::linalg;
+
+/// Energies above the crossing that count, in `k_B T`.
+const HIGHEST_LEVEL: f64 = 40.0;
+/// `int |p| dx` behind a turning point where a function has decayed.
+const DECAYED: f64 = 40.0;
+/// Share of the largest wave number of the grid that the product of both functions reaches.
+const BANDWIDTH: f64 = 0.7;
+/// Largest phase of the product in one step.
+const PHASE_STEP: f64 = 0.04;
+/// Largest relative change of the wave number on its own length where the amplitude is read.
+/// The first correction is taken along, so the error is about the square.
+const SMOOTH: f64 = 1e-4;
+const MOST_POINTS: usize = 2_000;
+const MOST_STEPS: usize = 20_000_000;
+/// Rounding error of the functions of the reactant, relative to their norm.
+const ROUNDING: f64 = 1e-15;
+/// Largest estimated error of `ln k`.
+const LARGEST_ERROR: f64 = 0.01;
+
+/// The two states, their coupling and the mass.
+pub(super) struct BoundToFree<'a> {
+    pub reactant: &'a Polynomial,
+    pub product: &'a Polynomial,
+    pub coupling: &'a Polynomial,
+    pub mass: f64,
+    /// Minimum of the reactant.
+    pub minimum: f64,
+    /// Energy of the highest crossing.
+    pub crossing: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExactRate {
+    pub log_rate: f64,
+    /// Estimated error of `log_rate`.
+    pub error: f64,
+}
+
+/// Points `first + i step`.
+struct Grid {
+    first: f64,
+    step: f64,
+    points: usize,
+}
+
+impl BoundToFree<'_> {
+    /// `ln k`, or why there is none: the product is bound or open on both sides, or the rate is
+    /// zero to rounding.
+    pub fn log_rate(&self, beta: f64) -> Result<ExactRate, SiError> {
+        let (degree, leading) = self.reactant.leading();
+        if degree == 0 || degree % 2 == 1 || leading <= 0.0 {
+            return Err(SiError::value(
+                "the exact rate needs a reactant that is bound on both sides",
+            ));
+        }
+        let (degree, leading) = self.product.leading();
+        if degree % 2 == 0 {
+            return Err(SiError::value(if degree > 0 && leading > 0.0 {
+                "the product is bound in one coordinate. Its levels are separate, and the golden \
+                 rule has no rate without a continuum"
+            } else {
+                "the exact rate needs a product that is closed on one side"
+            }));
+        }
+        // Mirror a product that is open towards negative values.
+        let open = -leading.signum();
+        let coarse = self.with_width(beta, open, 1.0)?;
+        let fine = self.with_width(beta, open, 1.25)?;
+        let error = (fine.log_rate - coarse.log_rate).abs() + fine.error;
+        if !(error < LARGEST_ERROR) {
+            return Err(SiError::runtime(format!(
+                "the exact rate has an estimated error of {error:.1e}, and at most {LARGEST_ERROR} \
+                 is accepted. A rate of deep tunnelling is lost in the rounding errors"
+            )));
+        }
+        Ok(ExactRate { error, ..fine })
+    }
+
+    fn momentum(&self, state: &Polynomial, energy: f64, x: f64) -> f64 {
+        (2.0 * self.mass * (state.energy(&[x]) - energy).abs()).sqrt()
+    }
+
+    /// Where the functions of the reactant up to `energy` have decayed on the side `sign`.
+    fn wall(&self, energy: f64, sign: f64) -> f64 {
+        let step = 0.01 / self.momentum(self.reactant, energy, self.minimum);
+        let (mut x, mut decay) = (self.minimum, 0.0);
+        while decay < DECAYED {
+            // The step grows with the distance, since a well can be far wider than its waves.
+            let step = step.max(1e-3 * (x - self.minimum).abs());
+            x += sign * step;
+            decay = if self.reactant.energy(&[x]) > energy {
+                decay + step * self.momentum(self.reactant, energy, x)
+            } else {
+                0.0
+            };
+        }
+        x
+    }
+
+    fn grid(&self, highest: f64, finer: f64) -> Result<Grid, SiError> {
+        let [first, last] = [-1.0, 1.0].map(|sign| self.wall(highest, sign));
+        let samples = 2_000;
+        let fastest = |state: &Polynomial| {
+            (0..=samples)
+                .map(|i| first + (last - first) * i as f64 / samples as f64)
+                .filter(|x| self.reactant.energy(&[*x]) < highest && state.energy(&[*x]) < highest)
+                .map(|x| self.momentum(state, highest, x))
+                .fold(0.0, f64::max)
+        };
+        let fastest = fastest(self.reactant) + fastest(self.product);
+        let step = 2.0 * PI * BANDWIDTH / (finer * fastest);
+        let points = ((last - first) / step).ceil() + 1.0;
+        if !(points <= MOST_POINTS as f64) {
+            return Err(SiError::value(format!(
+                "the exact rate needs {points:.0} points of a grid, and at most {MOST_POINTS} are \
+                 taken"
+            )));
+        }
+        Ok(Grid {
+            first,
+            step,
+            points: points as usize,
+        })
+    }
+
+    /// Levels of the reactant, and its functions as the columns of a row-major matrix.
+    fn levels(&self, grid: &Grid) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+        let n = grid.points;
+        let unit = 1.0 / (2.0 * self.mass * grid.step * grid.step);
+        let mut hamiltonian = vec![0.0; n * n];
+        for (i, row) in hamiltonian.chunks_exact_mut(n).enumerate() {
+            for (j, value) in row.iter_mut().enumerate() {
+                let apart = i.abs_diff(j);
+                *value = match apart {
+                    0 => unit * PI * PI / 3.0 + self.reactant.energy(&[grid.at(i)]),
+                    _ => {
+                        let sign = if apart % 2 == 0 { 2.0 } else { -2.0 };
+                        sign * unit / (apart * apart) as f64
+                    }
+                };
+            }
+        }
+        linalg::eigh(&hamiltonian, n)
+    }
+
+    /// The product at `energy` on the points of the grid, normalized in energy.
+    fn product_wave(&self, grid: &Grid, energy: f64, open: f64) -> Result<Vec<f64>, SiError> {
+        let n = grid.points;
+        let edges = [grid.first, grid.at(n - 1)];
+        let (closed_edge, open_edge) = if open > 0.0 {
+            (edges[0], edges[1])
+        } else {
+            (edges[1], edges[0])
+        };
+        let gap = |x: f64| 2.0 * self.mass * (self.product.energy(&[x]) - energy);
+        let fastest = (0..n)
+            .map(|i| (-gap(grid.at(i))).max(0.0).sqrt())
+            .fold(1.0 / (grid.step * n as f64), f64::max);
+        let parts = (grid.step * fastest / PHASE_STEP).ceil().max(4.0) as usize;
+        let step = open * grid.step / parts as f64;
+        // Steps from the closed edge to where the product has decayed.
+        let (mut before, mut decay) = (0_usize, 0.0);
+        while decay < DECAYED {
+            before += 1;
+            let inside = gap(closed_edge - before as f64 * step).max(0.0).sqrt();
+            decay = if inside > 0.0 {
+                decay + step.abs() * inside
+            } else {
+                0.0
+            };
+            if before > MOST_STEPS {
+                return Err(SiError::value("the product does not close on one side"));
+            }
+        }
+        let place = |i: usize| closed_edge + (i as f64 - before as f64) * step;
+        let mut wave = vec![0.0; n];
+        let factor = step * step / 12.0;
+        let mut last = [0.0, 1e-200];
+        let mut curves = [gap(place(0)), gap(place(1))];
+        for i in 1..MOST_STEPS {
+            let x = place(i + 1);
+            let curve = gap(x);
+            let next = (2.0 * last[1] * (1.0 + 5.0 * factor * curves[1])
+                - last[0] * (1.0 - factor * curves[0]))
+                / (1.0 - factor * curve);
+            if i >= before && (i - before) % parts == 0 {
+                let point = (i - before) / parts;
+                if point < n {
+                    wave[if open > 0.0 { point } else { n - 1 - point }] = last[1];
+                }
+            }
+            let outside = (place(i) - open_edge) * open > 0.0;
+            if outside {
+                let slope = (next - last[0]) / (2.0 * step)
+                    - step / 12.0 * (curve * next - curves[0] * last[0]);
+                if let Some(amplitude) = self.amplitude(energy, place(i), last[1], slope) {
+                    let scale = (2.0 * self.mass / PI).sqrt() / amplitude;
+                    wave.iter_mut().for_each(|value| *value *= scale);
+                    return Ok(wave);
+                }
+            }
+            last = [last[1], next];
+            curves = [curves[1], curve];
+            if next.abs() > 1e200 {
+                last = last.map(|value| value * 1e-200);
+                wave.iter_mut().for_each(|value| *value *= 1e-200);
+            }
+        }
+        Err(SiError::value(
+            "the product does not become a free particle on its open side",
+        ))
+    }
+
+    /// `A` of the wave `A w sin(int w^-2 dx)` with the value `wave` and the slope `slope`, or
+    /// `None` where the wave number still changes too fast.
+    fn amplitude(&self, energy: f64, x: f64, wave: f64, slope: f64) -> Option<f64> {
+        let [value, first, second] = self.product.along(x);
+        let square = 2.0 * self.mass * (energy - value);
+        let [first, second] = [first, second].map(|part| -2.0 * self.mass * part);
+        let smooth = second.abs() / square.powi(2) + first * first / square.powi(3);
+        if !(square > 0.0 && smooth < SMOOTH) {
+            return None;
+        }
+        let number = (square - second / (4.0 * square)
+            + 5.0 * first * first / (16.0 * square * square))
+            .sqrt();
+        let width = number.sqrt().recip();
+        let widening = -0.5 * width / number * first / (2.0 * number);
+        Some((wave / width).hypot(width * slope - widening * wave))
+    }
+
+    fn with_width(&self, beta: f64, open: f64, finer: f64) -> Result<ExactRate, SiError> {
+        let bottom = self.reactant.energy(&[self.minimum]);
+        let highest = self.crossing.max(bottom) + HIGHEST_LEVEL / beta;
+        let grid = self.grid(highest, finer)?;
+        let n = grid.points;
+        let (levels, functions) = self.levels(&grid)?;
+        let couplings: Vec<f64> = (0..n)
+            .map(|i| self.coupling.energy(&[grid.at(i)]))
+            .collect();
+        let (mut flux, mut rounding, mut partition) = (vec![], vec![], vec![]);
+        for (level, energy) in levels.iter().enumerate() {
+            if *energy > highest {
+                break;
+            }
+            let weight = exp_certified(-beta * (energy - levels[0]));
+            partition.push(weight);
+            let wave = self.product_wave(&grid, *energy, open)?;
+            let coupled = wave
+                .iter()
+                .zip(&couplings)
+                .map(|(wave, coupling)| wave * coupling);
+            let coupled: Vec<f64> = coupled.map(|value| value * grid.step.sqrt()).collect();
+            let parts = coupled
+                .iter()
+                .zip(functions.iter().skip(level).step_by(n))
+                .map(|(wave, function)| wave * function);
+            let overlap = exact_sum_f64(&parts.collect::<Vec<_>>());
+            let squares: Vec<f64> = coupled.iter().map(|value| value * value).collect();
+            let noise = ROUNDING * exact_sum_f64(&squares).sqrt();
+            flux.push(weight * overlap * overlap);
+            rounding.push(weight * noise * (2.0 * overlap.abs() + noise));
+        }
+        let [flux, rounding, partition] =
+            [flux, rounding, partition].map(|parts| exact_sum_f64(&parts));
+        if !(flux > 0.0 && partition > 0.0) {
+            return Err(SiError::runtime("the exact rate is zero to rounding"));
+        }
+        Ok(ExactRate {
+            log_rate: ln_certified(2.0 * PI) + ln_certified(flux) - ln_certified(partition),
+            error: rounding / flux,
+        })
+    }
+}
+
+impl Grid {
+    fn at(&self, i: usize) -> f64 {
+        self.first + i as f64 * self.step
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn polynomial(coefficients: &[f64]) -> Polynomial {
+        Polynomial::in_one_coordinate(coefficients)
+    }
+
+    const MASS: f64 = 1836.0;
+    /// `beta` and `ln k`.
+    const REFERENCE: [(f64, f64); 2] = [
+        (500.0, -21.673_667_359_693_42),
+        (1500.0, -22.040_290_347_826_53),
+    ];
+
+    /// The overlaps of Hermite functions with an Airy function, in 30 digits by mpmath.
+    #[test]
+    fn a_harmonic_state_and_a_line_have_their_known_rate() {
+        for (sign, slope) in [(1.0, -0.06), (-1.0, 0.06)] {
+            let (reactant, product) = (polynomial(&[0.0, 0.0, 0.17]), polynomial(&[0.0575, slope]));
+            let coupling = polynomial(&[2e-4, sign * 1e-4]);
+            let model = BoundToFree {
+                reactant: &reactant,
+                product: &product,
+                coupling: &coupling,
+                mass: MASS,
+                minimum: 0.0,
+                crossing: 0.035,
+            };
+            for (beta, expected) in REFERENCE {
+                let got = model.log_rate(beta).unwrap();
+                assert!(
+                    (got.log_rate - expected).abs() < 1e-6,
+                    "{sign} {beta}: {} is not {expected}",
+                    got.log_rate
+                );
+                // Tunnelling at the lower temperature leaves less above the rounding errors.
+                assert!(got.error < 1e-3, "{beta}: {:e}", got.error);
+            }
+        }
+    }
+
+    #[test]
+    fn a_state_without_a_continuum_has_no_exact_rate() {
+        let (well, line) = (polynomial(&[0.0, 0.0, 0.1]), polynomial(&[0.05, -0.06]));
+        let one = polynomial(&[1e-4]);
+        let model = |reactant, product| BoundToFree {
+            reactant,
+            product,
+            coupling: &one,
+            mass: MASS,
+            minimum: 0.0,
+            crossing: 0.03,
+        };
+        let refusal = |model: BoundToFree<'_>| model.log_rate(1000.0).unwrap_err().to_string();
+        assert!(refusal(model(&well, &well)).contains("continuum"));
+        assert!(refusal(model(&well, &one)).contains("closed on one side"));
+        assert!(refusal(model(&line, &line)).contains("bound on both sides"));
+    }
+}

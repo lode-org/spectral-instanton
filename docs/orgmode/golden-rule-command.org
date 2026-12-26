@@ -1,7 +1,7 @@
 #+TITLE: Golden-rule command
 #+OPTIONS: toc:nil num:nil
 
-=spectral-instanton golden-rule <config.toml>= computes the rate of electron transfer between two states with the instanton of [[file:nonadiabatic.org][the two-panel solver]]. The same report has the exact golden-rule rate of the model and the classical rate of Marcus theory. With energies in place of temperatures in the file it gives [[*Rates at a fixed energy][rates at a fixed energy]]. A [[*A molecule from files][molecule from files]] has no exact rate, and its classical rate is that of nonadiabatic transition-state theory.
+=spectral-instanton golden-rule <config.toml>= computes the rate of electron transfer between two states with the instanton of [[file:nonadiabatic.org][the two-panel solver]]. The same report has the exact golden-rule rate of the model and the classical rate of Marcus theory. With energies in place of temperatures in the file it gives [[*Rates at a fixed energy][rates at a fixed energy]]. A [[*A molecule from files][molecule from files]] has no exact rate, and its classical rate is that of nonadiabatic transition-state theory. [[*Diabatic states from a file][Diabatic states from a file]] have that classical rate too, and an exact rate in one coordinate.
 
 * Weak coupling only
 All three rates are of second order in the electronic coupling $\Delta$. They hold when the coupling is so weak that a passage of the crossing point seldom changes the state. At a stronger coupling they are wrong, and the command gives them all the same: it does not check how strong the coupling is. The number of the exact rate is exact within the golden rule, so it does not show this either.
@@ -67,6 +67,12 @@ This is every diabatic crossing seen from close by, and the exact result is know
 | =masses_amu=   | list of numbers | Mass of each atom, in the order of the atoms in the files. They decide the isotopes.       |
 | =coupling_cm1= | number          | Coupling $\Delta$ as a wavenumber, not zero. It is the same at every geometry.              |
 | =surfaces=     | table           | The two states, see [[*A molecule from files][below]].                                                              |
+
+** =[model]= with =kind = "diabatic"=
+| Key           | Type            | Meaning                                                                              |
+|---------------+-----------------+--------------------------------------------------------------------------------------|
+| =masses_amu=  | list of numbers | Mass of each coordinate, in the order of the coordinates in the file.                |
+| =states=      | table           | The two states and their coupling, see [[*Diabatic states from a file][below]].                                    |
 
 * Report
 The report has =schema_version=, =command=, =validity=, =system=, =model=, =modes=, =provenance= as for the [[file:output.org][other commands]], and =results= with one row for each temperature. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused.
@@ -331,3 +337,108 @@ A path that leaves the symmetry of its crossing point is refused, because its mi
 =molecule= in the report has the elements, the masses, the wavenumbers of the reactant, the height of the crossing point and the difference of the two energies there. =modes= is the number of vibrations.
 
 =classical_rate_per_s= is nonadiabatic transition-state theory: classical motion through the lowest crossing with quantum vibrations of the reactant and in the crossing. =classical_refusal= says why it is missing. =exact_rate_per_s= is always null.
+
+* Diabatic states from a file
+Any two states that are polynomials in a few coordinates, with a coupling that can change with the geometry. The configuration =crates/spectral-instanton/examples/config/golden-rule-two-states.toml= is an atom that leaves an anharmonic well for a repulsive line:
+
+#+begin_src toml
+schema_version = 1
+temperatures = [600.0, 300.0]
+
+[system]
+name = "carbon atom that leaves an anharmonic well"
+
+[model]
+kind = "diabatic"
+masses_amu = [12.0]
+
+[model.states]
+kind = "polynomial"
+file = "../../testdata/model_well_and_line.json"
+reactant = "bound"
+product = "repulsive"
+#+end_src
+
+=reactant= and =product= are names of states in the file. Relative paths start at the directory of the configuration. The rows are for temperatures only.
+
+** The file
+#+begin_src json
+{
+  "coordinates": ["x"],
+  "states": [
+    {
+      "name": "bound",
+      "energy_hartree": [
+        {"coefficient": 0.17, "powers": {"x": 2}},
+        {"coefficient": -0.17, "powers": {"x": 3}},
+        {"coefficient": 0.1, "powers": {"x": 4}}
+      ],
+      "minima_bohr": [[0.0]]
+    },
+    {
+      "name": "repulsive",
+      "energy_hartree": [
+        {"coefficient": 0.0575},
+        {"coefficient": -0.06, "powers": {"x": 1}}
+      ]
+    }
+  ],
+  "couplings": [
+    {
+      "between": ["bound", "repulsive"],
+      "energy_hartree": [
+        {"coefficient": 2e-4},
+        {"coefficient": 2e-4, "powers": {"x": 1}}
+      ],
+      "crossings_bohr": [[0.5]]
+    }
+  ]
+}
+#+end_src
+
+| Field            | Meaning                                                                                              |
+|------------------+------------------------------------------------------------------------------------------------------|
+| =coordinates=    | A name for each coordinate.                                                                          |
+| =states=         | Two states with a =name= each.                                                                       |
+| =energy_hartree= | A list of terms that are added, for a state or a coupling. A term is =coefficient= times a power of each coordinate in =powers=, in hartree and bohr. Powers are whole numbers up to 20, and a term without =powers= is a constant. |
+| =minima_bohr=    | A point near the minimum of the reactant. A product needs none.                                       |
+| =couplings=      | The coupling of the two states in =between=, in either order.                                        |
+| =crossings_bohr= | A point near each lowest crossing of the two states.                                                 |
+
+The command moves each point to the minimum or to the lowest crossing next to it, and =states= in the report has where it ends, with the frequencies of the reactant and the height and the coupling of each crossing. The rate is the sum over the crossings that the file has. A crossing that is not in the file is not in the rate.
+
+A normal mode with the wavenumber $\tilde\nu$ in units of $\sqrt{\mathrm{u}}\,\mathrm{bohr}$ is a coordinate with the mass 1 and the coefficient $\frac{1}{2} \cdot 1822.888 \cdot (4.55634 \times 10^{-6}\, \tilde\nu)^2$.
+
+** The coupling
+The rate has the coupling at the hop. This is the leading order, and the error is about the square of the change of the coupling over the width of the path. A row is refused when the coupling changes by more than half of its value over the thermal width of the reactant around the hop. A coupling that is zero at the crossing, as at a conical intersection, is such a case.
+
+** The exact rate
+With one coordinate, a reactant that is bound on both sides and a product that is open on one side the row has the exact rate
+\[
+k = \frac{2 \pi}{\hbar Z} \sum_n e^{-\beta E_n} \left| \langle \psi_{E_n} | \Delta | \phi_n \rangle \right|^2 ,
+\qquad
+Z = \sum_n e^{-\beta E_n} ,
+\]
+with the levels $\phi_n$ of the whole reactant state and the product $\psi_E$ normalized in energy. The coupling is in the integral at every geometry. Its estimated error is below 1 %, or =exact_refusal= says why there is no exact rate. The other rates use the harmonic vibrations at the minimum for $Z$.
+
+| Mass, u | Temperature | Instanton over exact rate |
+|---------+-------------+---------------------------|
+| 12      | 600 K       | 1.008                     |
+| 12      | 300 K       | 1.009                     |
+| 1.008   | 600 K       | 1.046                     |
+| 1.008   | 300 K       | 1.200                     |
+
+The hydrogen atom is in its lowest level at 300 K. The well is far from harmonic over the width of this level, and the instanton does not contain it.
+
+** Paths
+=paths= in a row has one entry for each crossing:
+
+| Field                                                   | Meaning                                                        |
+|---------------------------------------------------------+----------------------------------------------------------------|
+| =crossing_bohr=                                         | The crossing.                                                  |
+| =hop_bohr=                                              | Where the path changes the state.                              |
+| =turning_reactant_bohr=, =turning_product_bohr=         | Where it turns on either state.                                |
+| =rate_per_s=, =ln_error=, =action=, =product_time_fraction= | Those of this path.                                        |
+| =refusal=                                               | Null, or why this path has no rate. The row is then refused too. |
+
+A row with more than one path has no =action= and no =product_time_fraction= of its own. CSV has the sum only.

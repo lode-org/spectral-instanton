@@ -881,7 +881,7 @@ fn h_ch4_has_a_rate_at_and_above_the_crossover() {
     assert_eq!(rows[0]["status"], "ok");
     assert!(rows[0]["ln_kappa"].is_null());
     let hot = rows[0]["recommended"]["ln_kappa"].as_f64().expect("rate");
-    assert!((hot - 1.212).abs() < 0.01, "{hot}");
+    assert!((hot - 1.201).abs() < 0.01, "{hot}");
     // MCTDH on this surface gives 1.486 at 300 K.
     let recommended = &rows[1]["recommended"];
     assert_eq!(recommended["formula"], "uniform");

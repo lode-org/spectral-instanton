@@ -39,6 +39,10 @@ use rgsafemath_core::exact_sum_f64;
 /// barrier that is not close to a parabola there, the rate does not follow
 /// them.
 const FAMILY: [f64; 4] = [0.22, 0.36, 0.6, 1.0];
+/// Distances of the orbits that are tried where [`FAMILY`] does not fix the
+/// rate. A mode across the path that stiffens fast along the orbit does that:
+/// its share at the crossover does not follow from orbits so far away.
+const CLOSER_FAMILY: [f64; 4] = [0.06, 0.12, 0.22, 0.36];
 /// Smallest `β/β_c` at which one orbit alone gives a rate, where the family
 /// gives none. Closer in, the bifurcating eigenvalue is too small for the index
 /// test of the solver.
@@ -482,6 +486,8 @@ impl CrossoverFamily {
     pub const OWN_ORBIT_CAN: f64 = NEAREST_ORBIT;
     /// Largest `β/β_c` a family can answer for.
     pub const COLDEST: f64 = 1.0 + FAMILY[FAMILY.len() - 1];
+    /// The same for the family of [`CrossoverFamily::closer`].
+    pub const COLDEST_CLOSER: f64 = 1.0 + CLOSER_FAMILY[CLOSER_FAMILY.len() - 1];
 
     pub fn new<P: Pes>(
         pes: &mut P,
@@ -489,9 +495,38 @@ impl CrossoverFamily {
         beta_c: f64,
         options: impl Fn() -> ColdOptions<'static>,
     ) -> Result<Self, SiError> {
+        Self::at(pes, system, beta_c, options, &FAMILY, &[])
+    }
+
+    /// A family closer to the crossover, for a rate that the one of [`new`]
+    /// refuses. `known` holds the orbits of that one, which are not solved again.
+    ///
+    /// [`new`]: CrossoverFamily::new
+    pub fn closer<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta_c: f64,
+        options: impl Fn() -> ColdOptions<'static>,
+        known: &[OwnOrbit],
+    ) -> Result<Self, SiError> {
+        Self::at(pes, system, beta_c, options, &CLOSER_FAMILY, known)
+    }
+
+    fn at<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta_c: f64,
+        options: impl Fn() -> ColdOptions<'static>,
+        family: &[f64],
+        known: &[OwnOrbit],
+    ) -> Result<Self, SiError> {
         let mut orbits = vec![];
         let mut refused = vec![];
-        for delta in FAMILY {
+        for delta in family {
+            if let Some(orbit) = known.iter().find(|orbit| orbit.ratio == 1.0 + delta) {
+                orbits.push(*orbit);
+                continue;
+            }
             let beta = beta_c * (1.0 + delta);
             let mut solve = |options: ColdOptions<'_>| {
                 let rate = cold_ln_kappa_with_options(pes, system, beta, options)?;
@@ -519,7 +554,7 @@ impl CrossoverFamily {
             return Err(SiError::runtime(format!(
                 "only {} of {} orbits below the crossover were found: {}",
                 orbits.len(),
-                FAMILY.len(),
+                family.len(),
                 reasons.join("; ")
             )));
         }

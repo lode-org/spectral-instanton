@@ -257,7 +257,7 @@ rate, and the model enters only terms that fall like \(e^{-\Delta S}\) against
 it. Above the crossover there is no orbit. \(\ln A\) is continued with its slope
 at \(\delta=0\), and \(h\) with its value.
 
-Orbits closer to the crossover are not used. Their action gap is below one, so
+Orbits closer to the crossover are not used first. Their action gap is below one, so
 they see only the tip of the barrier, while the particle is spread over more
 than that. On \(e^{-x^2-0.45x^4}\) with \(\gamma=12\) the \(A\) of the orbit at
 \(\delta=0.09\), continued with its slope, gives a \(\ln\kappa\) that is 0.45 too
@@ -265,6 +265,15 @@ low. The four orbits give one that is 0.28 too low, and the formula without its
 first correction in \(\hbar\) accounts for that. Where the four give no rate, one
 orbit from \(\delta=0.06\) on still does, with a larger bar. Closer in, the
 bifurcating eigenvalue is too small for the index test of the solver.
+
+A mode across the path that changes fast along the orbit is the opposite case: its
+share at the crossover does not follow from orbits as far away as \(\delta=1\).
+For collinear D + D\(_2\) the four orbits leave \(\ln\kappa\) open by 0.3 to 0.6
+above the crossover. Where the four orbits, and the one of the temperature itself,
+give no rate, orbits at \(\delta=0.06,0.12,0.22,0.36\) are therefore tried last,
+with the same limit on what they may leave open. For D + D\(_2\) at twice the
+crossover temperature they give \(0.63\pm0.53\), where exact scattering gives 0.38.
+Barriers that narrow fast stay refused.
 
 **Repetitions.** The \(n\)-fold orbit has the action \(n\,\Delta S(\beta/n)\).
 Its prefactor takes the ratio \(R\) of the transverse partition functions of

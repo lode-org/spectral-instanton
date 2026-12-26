@@ -70,7 +70,7 @@ Null for the =orbit= command and with =uniform = false=.
 | Field           | Meaning                                                                                                                                |
 |-----------------+----------------------------------------------------------------------------------------------------------------------------------------|
 | =temperature_k= | The crossover temperature of the saddle.                                                                                               |
-| =orbits_at=     | =β/β_c= of the orbits below the crossover that give the uniform rate at, above and just below it. Empty when no row needed them.        |
+| =orbits_at=     | =β/β_c= of the orbits below the crossover that give the uniform rate at, above and just below it: 1.22, 1.36, 1.6 and 2. Where these do not fix it, 1.06 and 1.12 as well. Empty when no row needed them. |
 | =failed_orbits= | The orbits among them that were refused, each with =at= and =reason=. Three are enough.                                                |
 | =evaluations=   | Gradients (=forces=), Hessian-vector products (=hvps=) and whole Hessians (=hessians=, null without an rgpot engine) for the saddle and these orbits. The rows do not count them. |
 | =wall_seconds=  | Time for all uniform rates of the report.                                                                                              |

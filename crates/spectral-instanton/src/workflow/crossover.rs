@@ -48,6 +48,31 @@ pub struct CrossoverSummary {
     pub refusal: Option<String>,
 }
 
+impl CrossoverSummary {
+    fn count(&mut self, calls: UniformCalls) {
+        self.evaluations.forces += calls.forces;
+        self.evaluations.hvps += calls.hvps;
+        let hessians = self.evaluations.hessians.zip(calls.hessians);
+        self.evaluations.hessians = hessians.map(|(before, more)| before + more);
+    }
+
+    /// Lists the orbits of `family` that are not listed yet.
+    fn list(&mut self, family: &CrossoverFamily) {
+        let orbits = family.orbits.iter().map(|orbit| orbit.ratio);
+        self.orbits_at.extend(orbits);
+        self.orbits_at.sort_by(f64::total_cmp);
+        self.orbits_at.dedup();
+        for (at, reason) in &family.refused {
+            if self.failed_orbits.iter().all(|failed| failed.at != *at) {
+                self.failed_orbits.push(FailedOrbit {
+                    at: *at,
+                    reason: reason.clone(),
+                });
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FailedOrbit {
     pub at: f64,
@@ -363,27 +388,15 @@ pub(super) fn add_uniform<P: Pes>(
             let (family, calls) = counted(pes, monitor, |pes| {
                 CrossoverFamily::new(pes, system, beta_c, &options)
             });
-            summary.evaluations.forces += calls.forces;
-            summary.evaluations.hvps += calls.hvps;
-            let hessians = summary.evaluations.hessians.zip(calls.hessians);
-            summary.evaluations.hessians = hessians.map(|(before, more)| before + more);
+            summary.count(calls);
             family.map_err(|error| error.to_string())
         });
     match &family {
-        Some(Ok(family)) => {
-            summary.orbits_at = family.orbits.iter().map(|orbit| orbit.ratio).collect();
-            summary.failed_orbits = family
-                .refused
-                .iter()
-                .map(|(at, reason)| FailedOrbit {
-                    at: *at,
-                    reason: reason.clone(),
-                })
-                .collect();
-        }
+        Some(Ok(family)) => summary.list(family),
         Some(Err(reason)) => summary.refusal = Some(reason.clone()),
         None => {}
     }
+    let mut closer: Option<Option<CrossoverFamily>> = None;
     for (row, orbit) in report.results.iter_mut().zip(orbits) {
         let beta = beta_of(row);
         let ratio = beta / beta_c;
@@ -402,14 +415,13 @@ pub(super) fn add_uniform<P: Pes>(
             // The errors of the products and of the saddle, together where the
             // row has an orbit.
             let products = row.stopping_bar.products;
+            let of_family = |family: &CrossoverFamily, products: Option<f64>| {
+                let mut rate = family.uniform(beta)?;
+                rate.bar.numerical += products.map_or_else(|| left.error(beta), Ok)?;
+                Ok::<_, SiError>(rate)
+            };
             let mut rate = match &family {
-                Some(Ok(family)) => family
-                    .uniform(beta)
-                    .and_then(|mut rate| {
-                        rate.bar.numerical += products.map_or_else(|| left.error(beta), Ok)?;
-                        Ok(rate)
-                    })
-                    .map_err(|error| error.to_string()),
+                Some(Ok(family)) => of_family(family, products).map_err(|error| error.to_string()),
                 Some(Err(reason)) => Err(reason.clone()),
                 None => Err(format!(
                     "there is no plain orbit at this temperature, and T/Tc = {:.3} is too far \
@@ -431,6 +443,28 @@ pub(super) fn add_uniform<P: Pes>(
                 });
                 calls = spent;
                 rate = alone.map_err(|error| error.to_string());
+            }
+            if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER {
+                let closer = closer.get_or_insert_with(|| {
+                    let known = match &family {
+                        Some(Ok(family)) => &family.orbits[..],
+                        _ => &[],
+                    };
+                    let (closer, calls) = counted(pes, monitor, |pes| {
+                        CrossoverFamily::closer(pes, system, beta_c, &options, known)
+                    });
+                    summary.count(calls);
+                    let closer = closer.ok();
+                    if let Some(closer) = &closer {
+                        summary.list(closer);
+                        summary.refusal = None;
+                    }
+                    closer
+                });
+                if let Some(Ok(closer)) = closer.as_ref().map(|family| of_family(family, products))
+                {
+                    rate = Ok(closer);
+                }
             }
             rate
         };

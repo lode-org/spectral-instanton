@@ -117,6 +117,57 @@ fn uphill(x: f64) -> [f64; 3] {
     ]
 }
 
+/// Eckart barrier along `x` with a mode of frequency `far - drop sech²x` across
+/// it. Both coordinates have the mass `mass`.
+struct Stiffer {
+    mass: f64,
+    far: f64,
+    drop: f64,
+}
+
+impl Pes for Stiffer {
+    fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
+        let mut energy = vec![];
+        let mut gradient = vec![];
+        let mut hessian = vec![];
+        for x in points.chunks_exact(width).take(count) {
+            let y = x[1];
+            let t = x[0].tanh();
+            let top = 1.0 - t * t;
+            let slope = -2.0 * t * top;
+            let bend = top * (6.0 * t * t - 2.0);
+            let frequency = self.far - self.drop * top;
+            let coupling = self.mass * frequency * self.drop;
+            energy.push(top + 0.5 * self.mass * (frequency * y).powi(2));
+            gradient.push(slope * (1.0 - coupling * y * y));
+            gradient.push(self.mass * frequency * frequency * y);
+            let mixed = -2.0 * coupling * slope * y;
+            hessian.push(
+                bend * (1.0 - coupling * y * y) + self.mass * (self.drop * slope * y).powi(2),
+            );
+            hessian.extend([mixed, mixed]);
+            hessian.push(self.mass * frequency * frequency);
+        }
+        PesDeriv {
+            energy,
+            gradient: (order >= 1).then_some(gradient),
+            hessian: (order >= 2).then_some(hessian),
+        }
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let hessian = self.evaluate(x, 1, 2, 2).hessian.expect("hessian");
+        Ok(hessian
+            .chunks_exact(2)
+            .map(|row| row[0] * v[0] + row[1] * v[1])
+            .collect())
+    }
+}
+
 struct Case {
     barrier: Barrier,
     masses: Vec<f64>,
@@ -340,4 +391,73 @@ fn a_barrier_that_narrows_too_fast_is_refused_above_the_crossover() {
         Err(error) => error,
     };
     assert!(!refusal.to_string().is_empty());
+}
+
+/// Orbits closer to the crossover give the same rate as the usual ones where
+/// both fix it, and refuse a barrier that narrows too fast as those do. The mode
+/// is stiffer along the orbit, and its zero-point energy lowers the barrier.
+#[test]
+fn closer_orbits_agree_with_the_usual_ones_and_refuse_the_same_barrier() {
+    let beta_c = 12.0;
+    let mass = 2.0 * (beta_c / (2.0 * PI)).powi(2);
+    let mut surface = Stiffer {
+        mass,
+        far: 30.0 / beta_c,
+        drop: 2.0 / beta_c,
+    };
+    let lower = Eckart {
+        barrier: 1.0 - 0.5 * surface.drop,
+        width: 1.0,
+        mass,
+    };
+    let masses = [mass; 2];
+    let system = ColdSystem {
+        masses: &masses,
+        x_ts: &[0.0; 2],
+        e_ts: 1.0,
+        molecule: false,
+        periodic: false,
+    };
+    let usual =
+        CrossoverFamily::new(&mut surface, &system, beta_c, ColdOptions::default).expect("orbits");
+    let closer = CrossoverFamily::closer(
+        &mut surface,
+        &system,
+        beta_c,
+        ColdOptions::default,
+        &usual.orbits,
+    )
+    .expect("closer orbits");
+    assert_eq!(closer.orbits[2..], usual.orbits[..2]);
+    for ratio in [0.5, 0.7, 0.9, 1.1] {
+        let exact = exact_eckart_rate(&lower, 1.0 / (KB_DEFAULT * ratio * beta_c))
+            .expect("exact rate")
+            .log_kappa;
+        let [near, far] = [&closer, &usual].map(|family| {
+            let rate = family.uniform(ratio * beta_c).expect("uniform");
+            assert_covers(&rate, exact, &format!("β/βc {ratio}"));
+            rate.ln_kappa
+        });
+        assert!((near - far).abs() < 1.0e-3, "{near} and {far}");
+    }
+
+    let mut case = Case::new(narrow, 0.0, 0.0, 12.0);
+    let mut barrier = Barrier {
+        profile: case.barrier.profile,
+        direction: case.barrier.direction.clone(),
+        side: case.barrier.side,
+    };
+    let known = case
+        .family()
+        .map(|family| family.orbits)
+        .unwrap_or_default();
+    let refusal = CrossoverFamily::closer(
+        &mut barrier,
+        &case.system(),
+        case.beta_c,
+        ColdOptions::default,
+        &known,
+    )
+    .and_then(|family| family.uniform(0.7 * case.beta_c));
+    assert!(refusal.is_err());
 }

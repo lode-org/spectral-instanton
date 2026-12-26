@@ -29,13 +29,85 @@ const INTERVALS: [usize; 2] = [64, 4096];
 /// Change of the integral between two sums that is accepted. The inverse Laplace transform
 /// makes an error that changes with the temperature about a hundred times as large.
 const CONVERGED: f64 = 1e-5;
+/// Below this product of a frequency and a time the propagator is a series in it.
+const SLOW: f64 = 0.1;
+/// Below this product of a frequency and `beta` a direction is flat and has no period.
+const FLAT: f64 = 1e-5;
 
 /// One surface in its vibrations. An unstable one has an imaginary frequency.
 struct Vibrations {
     frequencies: Vec<c64>,
-    /// Stationary point in the directions of the vibrations, and its energy.
-    centre: Vec<f64>,
+    /// Gradient in the directions of the vibrations, and the energy, where it was taken.
+    slopes: Vec<f64>,
     energy: f64,
+}
+
+/// The propagator of one vibration for the time `t`. Every function here is even in the
+/// frequency, and stays finite when the frequency is zero.
+struct Propagator {
+    /// `w tanh(w t / 2)` and `w coth(w t / 2)`.
+    tanh: c64,
+    coth: c64,
+    /// `tanh(w t / 2) / w`.
+    pull: c64,
+    /// `(t / 2 - pull) / w^2`, the action that a slope gains.
+    gain: c64,
+    /// `ln(exp(-w t) sinh(w t) / w)`, for the frequency with a positive real part of `w t`.
+    sinh: c64,
+    /// This `w t`.
+    turn: c64,
+}
+
+impl Propagator {
+    fn new(frequency: c64, time: c64) -> Self {
+        let one = c64::new(1.0, 0.0);
+        let half = time * 0.5;
+        let flip = (frequency * time).re < 0.0;
+        let w = if flip { -frequency } else { frequency };
+        let y = w * time;
+        if y.norm() < SLOW {
+            let z = y * y * 0.25;
+            let series = |terms: [f64; 5]| {
+                let sum = |sum: c64, term: &f64| sum * z + *term;
+                terms.iter().rev().fold(c64::new(0.0, 0.0), sum)
+            };
+            let tanh = one
+                - z * series([
+                    1.0 / 3.0,
+                    -2.0 / 15.0,
+                    17.0 / 315.0,
+                    -62.0 / 2835.0,
+                    1382.0 / 155_925.0,
+                ]);
+            let gain = series([
+                1.0 / 24.0,
+                -1.0 / 60.0,
+                17.0 / 2520.0,
+                -31.0 / 11_340.0,
+                691.0 / 623_700.0,
+            ]);
+            let sinh = z * series([2.0 / 3.0, -4.0 / 45.0, 64.0 / 2835.0, -32.0 / 4725.0, 0.0]);
+            return Self {
+                tanh: w * w * half * tanh,
+                coth: one / (half * tanh),
+                pull: half * tanh,
+                gain: time * time * time * gain,
+                sinh: time.ln() + sinh - y,
+                turn: y,
+            };
+        }
+        let small = (-y).exp();
+        let (tanh, square) = ((one - small) / (one + small), w * w);
+        let pull = tanh / w;
+        Self {
+            tanh: w * tanh,
+            coth: w / tanh,
+            pull,
+            gain: (half - pull) / square,
+            sinh: (one - small * small).ln() - LN_2 - w.ln(),
+            turn: y,
+        }
+    }
 }
 
 /// `C(z)` of a reactant and a product at one temperature.
@@ -97,19 +169,14 @@ impl Correlation {
                     exact_dot_f64(&direction, gradient)
                 })
                 .collect();
-            let centre: Vec<f64> = slopes
-                .iter()
-                .zip(&curvatures)
-                .map(|(g, k)| -g / k)
-                .collect();
             let frequency = |k: &f64| match k.abs().sqrt() {
                 w if *k < 0.0 => c64::new(0.0, w),
                 w => c64::new(w, 0.0),
             };
             let vibrations = Vibrations {
                 frequencies: curvatures.iter().map(frequency).collect(),
-                energy: energy + 0.5 * exact_dot_f64(&slopes, &centre),
-                centre,
+                slopes,
+                energy,
             };
             Ok::<_, SiError>((vibrations, directions))
         };
@@ -124,7 +191,7 @@ impl Correlation {
 
     /// `ln C(s + i t)`, in the vibrations of the reactant.
     fn log(&self, s: f64, t: f64) -> LogTrace {
-        let n = self.states[0].centre.len();
+        let n = self.states[0].slopes.len();
         let times = [c64::new(self.beta - s, -t), c64::new(s, t)];
         let mut analytic = c64::new(0.0, 0.0);
         let mut log_determinant = c64::new(0.0, 0.0);
@@ -137,28 +204,22 @@ impl Correlation {
             let mut tanh = Vec::with_capacity(n);
             let mut coth = Vec::with_capacity(n);
             analytic -= time * vibrations.energy;
-            for (frequency, centre) in vibrations.frequencies.iter().zip(&vibrations.centre) {
-                // Every function here is even in the frequency.
-                let flip = (*frequency * time).re < 0.0;
-                let w = if flip { -*frequency } else { *frequency };
-                let y = w * time;
-                let small = (-y).exp();
-                let one = c64::new(1.0, 0.0);
-                tanh.push(w * (one - small) / (one + small));
-                coth.push(w * (one + small) / (one - small));
-                analytic -= tanh[tanh.len() - 1] * (centre * centre);
-                let sinh = (one - small * small).ln() - LN_2 - w.ln();
+            let mut pull = Vec::with_capacity(n);
+            for (frequency, slope) in vibrations.frequencies.iter().zip(&vibrations.slopes) {
+                let mode = Propagator::new(*frequency, time);
+                analytic += mode.gain * (slope * slope);
+                tanh.push(mode.tanh);
+                coth.push(mode.coth);
+                pull.push(mode.pull * -*slope);
                 if frequency.im == 0.0 {
                     // Its phase can make many turns from one time to the next.
-                    analytic -= y * 0.5;
-                    log_determinant += sinh;
+                    analytic -= mode.turn * 0.5;
+                    log_determinant += mode.sinh;
                 } else {
-                    log_determinant += sinh + y;
-                    turned += (sinh + y).im.abs();
+                    log_determinant += mode.sinh + mode.turn;
+                    turned += (mode.sinh + mode.turn).im.abs();
                 }
             }
-            let pull = tanh.iter().zip(&vibrations.centre);
-            let pull: Vec<c64> = pull.map(|(tanh, centre)| *tanh * *centre).collect();
             for i in 0..n {
                 if state == 0 {
                     force[i] += pull[i] * SQRT_2;
@@ -207,6 +268,7 @@ impl Correlation {
         let frequencies = self.states.iter().flat_map(|state| &state.frequencies);
         let slowest = frequencies
             .map(|w| w.re + w.im)
+            .filter(|w| *w * self.beta > FLAT)
             .fold(f64::INFINITY, f64::min);
         (curvature.is_finite() && curvature > 0.0).then_some(Start {
             log,
@@ -413,6 +475,51 @@ mod tests {
             assert!((integral + 11.063_069).abs() < 1e-4, "{s}: {integral}");
             assert!(behaviour.returned.unwrap() < 1e-3);
         }
+    }
+
+    /// The series of a slow vibration and the closed form meet, also for complex times and for an
+    /// imaginary frequency.
+    #[test]
+    fn a_slow_vibration_has_the_propagator_of_a_fast_one() {
+        let time = c64::new(1.0, 0.7);
+        for direction in [c64::new(1.0, 0.0), c64::new(0.0, 1.0)] {
+            let at = |size: f64| Propagator::new(direction * (size / time.norm()), time);
+            let [series, closed] = [at(SLOW * (1.0 - 1e-9)), at(SLOW * (1.0 + 1e-9))];
+            let pairs = [
+                (series.tanh, closed.tanh),
+                (series.coth, closed.coth),
+                (series.pull, closed.pull),
+                (series.gain, closed.gain),
+                (series.sinh + series.turn, closed.sinh + closed.turn),
+            ];
+            for (k, (a, b)) in pairs.into_iter().enumerate() {
+                assert!((a - b).norm() < 1e-7 * b.norm(), "{k}: {a} and {b}");
+            }
+        }
+    }
+
+    /// `C(s)` of the reactant with the frequency 1 and a product that is a line is the limit of
+    /// a product that is almost one.
+    #[test]
+    fn a_flat_product_has_the_integral_of_an_almost_flat_one() {
+        let (slope, other) = ([4.0], [-5.0]);
+        let at = |curvature: f64| {
+            let product = [curvature];
+            let surfaces = [
+                (8.0, &slope[..], &[1.0][..]),
+                (8.0, &other[..], &product[..]),
+            ];
+            Correlation::new(surfaces, 3.0)
+                .unwrap()
+                .behaviour(1.2)
+                .unwrap()
+        };
+        let flat = at(0.0);
+        for curvature in [1e-5, -1e-5] {
+            let near = at(curvature).log_integral.unwrap();
+            assert!((flat.log_integral.unwrap() - near).abs() < 1e-3);
+        }
+        assert!(flat.returned.unwrap() < 1e-3);
     }
 
     /// The product is unstable with the frequency 3. The fluctuations have a negative eigenvalue

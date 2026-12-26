@@ -10,7 +10,7 @@ The theory goes from the golden rule at weak coupling to the Born--Oppenheimer l
 
 - *A barrier.* The coupling lowers the barrier of the lower adiabatic surface. When hardly any is left, the row is refused. For the example this happens above a coupling of 6.1.
 - *A temperature clearly below the crossover, or a weak coupling.* At a higher temperature the row is refused, unless the coupling is so weak that the golden rule holds. Just below this limit =action_margin= is less than 3 and the rate is too large, by up to 28 %. At $\beta = 3$ the rate of the example is up to 14 % too large, and above a coupling of 1.5 it is refused.
-- *A temperature that is not too low.* The rate becomes too small, see the section on low temperature. The row has a =warning= when the energy of the path above both the reactant and the product is less than 2.2 times the zero-point energy, or when =next_order= is above 0.2 in size. When =next_order= is above 1, or the wells are not harmonic any more, or the path is at the wrong imaginary time, the row is refused.
+- *A temperature that is not too low.* The rate becomes too small, by up to 40 %, see the section on low temperature. The row has a =warning= when the energy of the path above both the reactant and the product is less than 2.2 times the zero-point energy, or when =next_order= is above 0.2 in size. When =next_order= is above 1, or the wells are not harmonic any more, or the path is at the wrong imaginary time, the row is refused.
 
 Close to the crossover the maximum of the action in the imaginary time is flat for the paths with two nuclear fluxes, and the integral over time is too large. When =action_margin= would be less than 1.8, the solver takes a distant dividing surface if one holds, see the next section. It has no such paths. At a stronger coupling the surface near the crossing stays. The rate is not continuous in the temperature where the surface changes: the rate of the near surface is then still too large, and at small $x_0$ that of the distant one is too small. Between temperatures $0.25$ apart in $\beta$ the ratio to the exact rate rises by 8 to 27 % there. These are the ratios at a coupling of $10^{-4}$, with the distant surface in the first column of ratios and the near one after it:
 
@@ -43,6 +43,8 @@ For the double well without a bias at a coupling of $10^{-4}$ these are the rati
 |     4 |        1.09 |          1.04 |        1.02 |        1.00 |        0.99 |        0.98 |        0.95 |        0.83 |
 
 ** Low temperature
+For 98 double wells without a bias, drawn at random, 38 rates were 0.60 to 0.83 times the exact one. The worst was 0.597 times it, at $x_0 = 1.60055$, $\beta = 11.2511$ and a coupling of 0.22011. The eight rates below 0.70 times the exact one are now refused, because =next_order= is above 1.
+
 These are the ratios to the exact rate for the example. The last two columns are =expansion_change= and =next_order= at a coupling of $10^{-4}$.
 
 | $\beta$ | Coupling $10^{-4}$ | Coupling 3 | Coupling 5 | Coupling 6 | Change | Next order |

@@ -47,10 +47,10 @@ enum Command {
     /// golden rule, and is often refused at medium and strong coupling.
     ///
     /// The rate is up to 30 % too large just below the temperature at which it is refused as
-    /// too close to the crossover. It is too small at low temperature, and a row has a
-    /// warning when the path has little energy above both the reactant and the product, or when
-    /// this next order is above 20 % of the rate. The reported mesh error does not show this,
-    /// so compare the rate with the exact one in the same row, where there is one.
+    /// too close to the crossover. It is up to 40 % too small at low temperature, and a row
+    /// has a warning when the path has little energy above both the reactant and the product, or
+    /// when this next order is above 20 % of the rate. The reported mesh error does not show
+    /// this, so compare the rate with the exact one in the same row, where there is one.
     AnyCoupling(Arguments),
 }
 

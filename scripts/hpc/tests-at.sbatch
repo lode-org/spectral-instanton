@@ -69,10 +69,11 @@ for revision in "${revisions[@]}"; do
   log="${SI_OUT}/${number}-${SI_SHA:0:8}.log"
   start=${SECONDS}
   status=0
+  # Bash ignores errexit in a group before `||`, so each step has its own exit.
   (
-    cd "${SI_WORK_DIR}/src-${number}/crates/spectral-instanton"
+    cd "${SI_WORK_DIR}/src-${number}/crates/spectral-instanton" || exit
     if [[ -n "${SI_PROBE_PREPARE:-}" ]]; then
-      "${SI_PROBE_PREPARE}"
+      "${SI_PROBE_PREPARE}" || exit
     fi
     cargo test --release --locked --no-fail-fast "${features[@]}" "${targets[@]}" -- \
       "${tests[@]}" --nocapture --test-threads 1
@@ -81,12 +82,12 @@ for revision in "${revisions[@]}"; do
   if [[ ${#run_args[@]} -gt 0 ]]; then
     run_status=0
     (
-      cd "${SI_WORK_DIR}/src-${number}/crates/spectral-instanton"
+      cd "${SI_WORK_DIR}/src-${number}/crates/spectral-instanton" || exit
       # The example configurations of the H + CH4 surface name this file.
       if [[ "${SI_PROBE_FEATURES:-}" == *cbe-surface* ]]; then
-        mkdir -p ../../build
+        mkdir -p ../../build || exit
         python3 cbe-surface/complex_step.py cbe-surface/pot \
-          "${SI_WORK_DIR}/cbe-${number}" ../../build/libcbe.so >&2
+          "${SI_WORK_DIR}/cbe-${number}" ../../build/libcbe.so >&2 || exit
       fi
       cargo run --release --locked "${features[@]}" --bin spectral-instanton -- "${run_args[@]}"
     ) > "${SI_OUT}/${number}-${SI_SHA:0:8}.report" 2> "${SI_OUT}/${number}-${SI_SHA:0:8}.run.log" \
@@ -94,10 +95,10 @@ for revision in "${revisions[@]}"; do
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${number}" "${revision}" "${SI_SHA}" "${status}" \
     "$((SECONDS - start))" "${run_status}" >> "${SI_OUT}/revisions.tsv"
-  if [[ ${status} -ne 0 ]]; then
+  if [[ ${status} -ne 0 || ! "${run_status}" =~ ^(-|0)$ ]]; then
     failed=$((failed + 1))
   fi
-  echo "=== ${revision} ${SI_SHA:0:8}: exit ${status} ==="
+  echo "=== ${revision} ${SI_SHA:0:8}: tests exit ${status}, program exit ${run_status} ==="
   grep -E '^test .* \.\.\. |^test result:|panicked at|^error' "${log}" || true
 done
 

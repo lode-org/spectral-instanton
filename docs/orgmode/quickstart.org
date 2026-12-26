@@ -68,6 +68,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
   "results": [
     {
       "bend": null,
+      "bend_estimate": null,
       "components": {
         "action": -5.999999999999997,
         "log_determinant": 2.264029852483418e-9,
@@ -119,6 +120,12 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "total": 8.018946192597123e-8
       },
       "temperature_k": 150.0,
+      "total_evaluations": {
+        "forces": 2818,
+        "gradient_equivalents": 18358,
+        "hessians": null,
+        "hvps": 7770
+      },
       "uniform": {
         "bar": {
           "continuation": 0.0,
@@ -141,6 +148,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
     },
     {
       "bend": null,
+      "bend_estimate": null,
       "components": {
         "action": -16.000000000000004,
         "log_determinant": -0.34657359081362316,
@@ -192,6 +200,12 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "total": 5.80285597359804e-8
       },
       "temperature_k": 100.0,
+      "total_evaluations": {
+        "forces": 4894,
+        "gradient_equivalents": 36594,
+        "hessians": null,
+        "hvps": 15850
+      },
       "uniform": {
         "bar": {
           "continuation": 0.0,

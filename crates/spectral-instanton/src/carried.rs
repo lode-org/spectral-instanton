@@ -14,7 +14,7 @@ use crate::cbe::{rounding_gamma, SaddleModes};
 use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::linalg::{self, dot};
-use crate::pes::{whole_hessian, Pes};
+use crate::pes::{hessian_columns, whole_hessian, Pes};
 
 /// Where a set of nodal Hessians came from.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +123,7 @@ impl NodalCurvature {
     ) -> Result<Self, SiError> {
         let d = check_path(masses, path, gradient)?;
         let (q, f) = Self::weigh(path, gradient, masses);
+        let inverse_roots: Vec<f64> = masses.iter().map(|mass| mass.sqrt().recip()).collect();
         let mut hessians: Vec<Vec<f64>> = Vec::with_capacity(path.len() / d);
         for (t, (geometry, g)) in path
             .chunks_exact(d)
@@ -142,17 +143,12 @@ impl NodalCurvature {
                     .map(|ab| h[ab] / (masses[ab / d] * masses[ab % d]).sqrt())
                     .collect()
             } else {
-                let mut w = vec![0.0; d * d];
-                for b in 0..d {
-                    let mut direction = vec![0.0; d];
-                    direction[b] = masses[b].sqrt().recip();
-                    let column = pes.product(geometry, &direction)?;
-                    if column.len() != d {
-                        return Err(SiError::value("directional product length"));
-                    }
-                    add_products(counter, 1)?;
-                    for a in 0..d {
-                        w[a * d + b] = column[a] / masses[a].sqrt();
+                let mut w = hessian_columns(pes, geometry, &inverse_roots)?;
+                add_products(counter, d as u64)?;
+                for (row, mass) in w.chunks_exact_mut(d).zip(masses) {
+                    let root = mass.sqrt();
+                    for value in row {
+                        *value /= root;
                     }
                 }
                 w

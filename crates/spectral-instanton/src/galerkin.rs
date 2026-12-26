@@ -9,7 +9,7 @@ use crate::error::{KrylovRefusal, ShapeContext, ShapeRefusal, SiError};
 use crate::harmonics::cosine_table;
 use crate::linalg::{self, dot, norm2, orthonormal_span};
 use crate::newton::{LinearResidual, NewtonIterate, StepMetric};
-use crate::pes::Pes;
+use crate::pes::{hessian_columns, Pes};
 use crate::spectral::{self, PI};
 #[cfg(test)]
 use crate::trace::{SolverEvent, SolverTraceSink};
@@ -1516,20 +1516,11 @@ fn nodal_hessians<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
 ) -> Result<Vec<f64>, SiError> {
-    let mut hessians = vec![0.0; x.len() * d];
-    for b in 0..d {
-        let mut direction = vec![0.0; d];
-        direction[b] = 1.0;
-        for (geometry, hessian) in x.chunks_exact(d).zip(hessians.chunks_exact_mut(d * d)) {
-            let column = pes.product(geometry, &direction)?;
-            if column.len() != d {
-                return Err(SiError::value("orbit Jacobian product length"));
-            }
-            counter.add_products(1);
-            for (row, value) in hessian.chunks_exact_mut(d).zip(column) {
-                row[b] = value;
-            }
-        }
+    let unit = vec![1.0; d];
+    let mut hessians = Vec::with_capacity(x.len() * d);
+    for geometry in x.chunks_exact(d) {
+        counter.add_products(d);
+        hessians.extend(hessian_columns(pes, geometry, &unit)?);
     }
     Ok(hessians)
 }

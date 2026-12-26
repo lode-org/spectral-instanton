@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Compile the CBE library, real gradient plus a forward-mode product.
+"""Compile the CBE library, real gradient plus forward-mode products.
 
 The real objects are i-PI 3.3.1 ``ch52008.f`` and ``utility.f`` with
-``cbe_batch.f90``. The product compiles that potential on dual numbers, so
+``cbe_batch.f90``. The products compile that potential on dual numbers, so
 ``H v`` is the directional derivative of the analytic gradient. There is no
-finite-difference step.
+finite-difference step. ``dual_mod`` has one direction and three derivatives,
+``tangent_mod`` has the first derivative along many directions.
 """
 
 import re
@@ -125,6 +126,36 @@ def transform(text, idents, commons):
     return text
 
 
+def to_tangent(text, names):
+    """Turn the dual-number source into one with many directions.
+
+    ``names`` are the routines and common blocks that ``rename_idents`` gave the
+    prefix ``z``. They take ``w`` here, so one library holds both.
+    """
+    prefixed = "|".join(sorted(names, key=len, reverse=True))
+    text = re.sub(rf"\bz({prefixed})\b", r"w\1", text, flags=re.I)
+    text = text.replace("use dual_mod", "use tangent_mod")
+    text = text.replace("type(dual)", "type(tangent)")
+    text = re.sub(r"\bdual\(([^()]*),0d0,0d0,0d0\)", r"tangent(\1,0d0)", text)
+    if re.search(r"\bdual\b", text, flags=re.I):
+        raise SystemExit("a dual number is left in the source with many directions")
+    return text
+
+
+def fixed_form(text):
+    """Free-form source as fixed form without a limit on the line length."""
+    lines = []
+    continued = False
+    for line in text.splitlines():
+        body = line.strip()
+        if not body or body.startswith("!"):
+            lines.append("!" + body.lstrip("!"))
+            continue
+        lines.append(("     &" if continued else "      ") + body.removesuffix("&"))
+        continued = body.endswith("&")
+    return "\n".join(lines) + "\n"
+
+
 def harvest(text):
     subs = set(re.findall(r"(?i)^\s*subroutine\s+([A-Za-z_][\w]*)", text, re.M))
     calls = set(re.findall(r"(?i)\bcall\s+([A-Za-z_][\w]*)", text))
@@ -149,44 +180,25 @@ def main():
     ut_s, ut_c, ut_k = harvest(ut)
     idents = ch_s | ch_c | ut_s | ut_c
     commons = ch_k | ut_k
-    (work / "ch52008_c.f").write_text(to_dual(transform(ch, idents, commons)))
-    (work / "utility_c.f").write_text(to_dual(transform(ut, idents, commons)))
+    dual = to_dual(transform(ch, idents, commons) + transform(ut, idents, commons))
+    tangent = to_tangent(dual, idents | commons | {"PTPACM"})
+    # A number type, the potential on it and its entry points are one source:
+    # the compiler puts an operator in place of its call only within a source.
+    for module, potential, entry in [
+        ("dual_mod", dual, "cbe_hvp"),
+        ("tangent_mod", tangent, "cbe_products"),
+    ]:
+        parts = [(here / f"{name}.f90").read_text() for name in (module, entry)]
+        source = fixed_form(parts[0]) + potential + fixed_form(parts[1])
+        (work / f"{entry}.f").write_text(source)
     flags = ["-O3", "-fPIC", "-std=legacy", "-ffixed-line-length-none"]
     run(["gfortran", *flags, "-c", str(pot / "ch52008.f"), str(pot / "utility.f")], work)
-    run(
-        ["gfortran", "-O3", "-fPIC", "-c", str(here / "dual_mod.f90")],
-        work,
-    )
-    run(["gfortran", *flags, "-c", "ch52008_c.f", "utility_c.f"], work)
-    run(
-        [
-            "gfortran",
-            *flags,
-            "-c",
-            str(here / "cbe_batch.f90"),
-            str(here / "cbe_hvp.f90"),
-        ],
-        work,
-    )
+    run(["gfortran", *flags, "-c", str(here / "cbe_batch.f90")], work)
+    inlined = [*flags, "-fno-semantic-interposition"]
+    run(["gfortran", *inlined, "-c", "cbe_hvp.f", "cbe_products.f"], work)
     out.parent.mkdir(parents=True, exist_ok=True)
-    run(
-        [
-            "gfortran",
-            "-O3",
-            "-fPIC",
-            "-shared",
-            "-o",
-            str(out),
-            "ch52008.o",
-            "utility.o",
-            "cbe_batch.o",
-            "cbe_hvp.o",
-            "dual_mod.o",
-            "ch52008_c.o",
-            "utility_c.o",
-        ],
-        work,
-    )
+    objects = ["ch52008.o", "utility.o", "cbe_batch.o", "cbe_hvp.o", "cbe_products.o"]
+    run(["gfortran", "-O3", "-fPIC", "-shared", "-o", str(out), *objects], work)
 
 
 if __name__ == "__main__":

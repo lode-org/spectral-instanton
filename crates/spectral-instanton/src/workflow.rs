@@ -3818,6 +3818,20 @@ impl Pes for WorkflowOracle {
         }
     }
 
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        match self {
+            Self::Cbe(pes) => pes.products(points, directions, n_points, n_dof, n_directions),
+            Self::Rgpot(pes) => pes.products(points, directions, n_points, n_dof, n_directions),
+        }
+    }
+
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<crate::DirectionalProduct, SiError> {
         match self {
             Self::Cbe(pes) => pes.directional(x, v),

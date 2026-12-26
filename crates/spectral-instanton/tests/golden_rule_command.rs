@@ -619,6 +619,24 @@ fn the_shipped_molecule_has_the_rate_of_three_equal_crossings() {
     );
 }
 
+/// The six vibrations of the shipped molecule bring its correlation function back.
+#[test]
+fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
+    let config = molecule("returns", &[]);
+    let row = &report(&golden_rule(&config, &[]))["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(number(row, "correlation_return") > 0.9);
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("comes back"), "{warning}");
+
+    let output = golden_rule(&config, &["--format", "csv"]);
+    let mut reader = csv::Reader::from_reader(&output.stdout[..]);
+    let header = reader.headers().unwrap().clone();
+    let place = header.iter().position(|item| item == "warning").unwrap();
+    let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
+    assert_eq!(&rows[0][place], warning);
+}
+
 /// The classical limit counts the crossings, the rigid motions and the vibrations of both
 /// theories in the same way.
 #[test]

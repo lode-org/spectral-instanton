@@ -9,6 +9,7 @@
 //! [`crate::laplace_inversion`].
 
 mod bound_to_free;
+mod correlation;
 mod diabatic;
 mod fixed_energy;
 mod molecule;
@@ -397,7 +398,8 @@ pub struct GoldenRecord {
     /// `ok`, `approximate` for a rate that depends on where the time integral ends, or
     /// `refused`.
     pub status: &'static str,
-    /// [`SpinBoson::correlation_return`].
+    /// [`SpinBoson::correlation_return`]. For a molecule it is that of the quadratic surfaces of
+    /// its crossing point.
     pub correlation_return: Option<f64>,
     pub ratio_to_classical: Option<f64>,
     pub exact_ratio_to_classical: Option<f64>,
@@ -420,8 +422,8 @@ pub struct GoldenRecord {
     /// Every call of the engines of a molecule in this row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine_calls: Option<u64>,
-    /// That the instanton is far from the exact rate, and by which factor. Without an exact
-    /// rate there is no such check.
+    /// Why the rate is less certain than its status says, from [`joined`]: that it is far from
+    /// the exact rate and by which factor, or what the harmonic surfaces of a molecule show.
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
@@ -528,6 +530,12 @@ fn instanton(
         |elements| path_on(model, beta, coupling, elements, options.clone()),
         |rate| rate.error.of_elements().unwrap_or(f64::INFINITY),
     )
+}
+
+/// The warning of a row with all its reasons.
+fn joined(reasons: impl IntoIterator<Item = String>) -> Option<String> {
+    let reasons: Vec<String> = reasons.into_iter().collect();
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 /// The warning of `rate` when it is more than a factor of [`FAR_FROM_EXACT`] from the exact

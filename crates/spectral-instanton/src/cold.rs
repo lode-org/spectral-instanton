@@ -6349,6 +6349,13 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
         self.inner.expect_products(pairs)
     }
 
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        self.inner.expect_independent_products(pairs)
+    }
+
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.counter.hessian += 1;
         self.inner.independent_product(x, v)

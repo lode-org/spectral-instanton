@@ -106,7 +106,7 @@ fn debye(name: &str, modes: usize, parts: [f64; 3], factors: &[f64]) -> Value {
 fn a_debye_bath_has_its_exact_rates_inside_the_error_bars() {
     let factors = [-1.0, 0.0, 0.25, 0.5, 0.75].map(|log| 10_f64.powf(log));
     let report = debye("debye", 20, [40.0, 0.0, 1.0], &factors);
-    let exact = [-6.338, -4.364, -3.891, -3.381, -2.718];
+    let exact = [-6.338, -4.364, -3.891, -3.381, -2.7184];
     let rows = report["results"].as_array().unwrap();
     assert_eq!(rows.len(), exact.len());
     for (row, exact) in rows.iter().zip(exact) {

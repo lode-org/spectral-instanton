@@ -78,8 +78,10 @@ fn build_cbe_surface(out_dir: &std::path::Path) {
     for path in [
         script.clone(),
         pes.join("dual_mod.f90"),
+        pes.join("tangent_mod.f90"),
         pes.join("cbe_batch.f90"),
         pes.join("cbe_hvp.f90"),
+        pes.join("cbe_products.f90"),
         pot.join("ch52008.f"),
         pot.join("utility.f"),
     ] {

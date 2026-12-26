@@ -141,6 +141,11 @@ type CbeJet = unsafe extern "C" fn(
 type CbeProducts =
     unsafe extern "C" fn(i32, i32, *const f64, *const f64, *mut f64, *mut i64, *mut f64);
 
+/// Fewest directions that [`CbePes::products`] sends through one evaluation of
+/// the potential. An evaluation has room for 18 and costs as much with fewer,
+/// about two single products.
+const SHARED_DIRECTIONS: usize = 3;
+
 static LIVE: AtomicBool = AtomicBool::new(false);
 
 /// Environment variable naming the H + CH4 surface library.
@@ -419,9 +424,10 @@ impl CbePes {
         Ok(value)
     }
 
-    /// The products of [`Pes::products`]. The directions at one geometry go
-    /// through the gradient together, so they share the values, the divisions
-    /// and the elementary functions of the potential.
+    /// The products of [`Pes::products`], with the bits of [`Self::product`].
+    /// The directions at one geometry go through the gradient together, so they
+    /// share the values, the divisions and the elementary functions of the
+    /// potential. [`Self::roundoff`] then covers every product of the batch.
     pub fn products(
         &self,
         points: &[f64],
@@ -433,10 +439,16 @@ impl CbePes {
         let cells = check_product_batch(points, directions, n_points, n_dof, n_directions)?;
         Self::batch_shape(points, n_points, n_dof)?;
         let mut values = Vec::with_capacity(cells);
-        let Some(products) = self.products else {
+        let shared = self.products.filter(|_| n_directions >= SHARED_DIRECTIONS);
+        let Some(products) = shared else {
+            let (mut ops, mut scale) = (0, 0.0_f64);
             for along in directions.chunks_exact(points.len().max(1)) {
                 values.extend(self.product(points, along)?);
+                ops += self.ops.get();
+                scale = scale.max(self.scale.get());
             }
+            self.ops.set(ops);
+            self.scale.set(scale);
             check_finite_batch(&values, ShapeContext::BatchedHvpProduct)?;
             return Ok(values);
         };
@@ -3591,6 +3603,57 @@ mod tests {
         let energy = spot.energy[0];
         let _ = (energy, slope);
         assert!(column.ops > 0, "the jet counted no operations");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn a_batch_of_cbe_products_has_the_bits_of_single_products() {
+        let _serial = cbe_test_guard();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let bytes = std::fs::read(root.join("testdata/cbe_saddle_x.f64")).expect("saddle");
+        let saddle: Vec<f64> = bytes
+            .chunks_exact(8)
+            .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("f64")))
+            .collect();
+        let d = saddle.len();
+        // The saddle, and two geometries with every atom away from its place.
+        let points: Vec<f64> = (0..3 * d)
+            .map(|i| saddle[i % d] + 0.03 * (i / d) as f64 * (1.0 + 2.3 * i as f64).sin())
+            .collect();
+        for (n, m) in [(1, d), (3, d + 2), (3, SHARED_DIRECTIONS), (2, 1)] {
+            let points = &points[..n * d];
+            let directions: Vec<f64> = (0..m * n * d)
+                .map(|i| {
+                    let (column, row) = (i / (n * d), i % d);
+                    let unit = if column % d == row { 1.0 } else { 0.0 };
+                    if column < d {
+                        unit
+                    } else {
+                        (0.7 + 1.9 * i as f64).cos()
+                    }
+                })
+                .collect();
+            let batch = pes.products(points, &directions, n, d, m).expect("batch");
+            let bar = pes.roundoff();
+            let (mut ops, mut scale) = (0, 0.0_f64);
+            let mut single = Vec::with_capacity(batch.len());
+            for along in directions.chunks_exact(n * d) {
+                single.extend(pes.product(points, along).expect("product"));
+                ops += pes.ops.get();
+                scale = scale.max(pes.scale.get());
+            }
+            let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&batch),
+                bits(&single),
+                "{n} geometries, {m} directions"
+            );
+            assert_eq!(bar.to_bits(), (ops as f64 * f64::EPSILON * scale).to_bits());
+        }
     }
 
     /// The real saddle. Eckart is projected out, and a repeated vibrational

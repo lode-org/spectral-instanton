@@ -160,6 +160,12 @@ pub struct SurrogateConfig {
 /// `target` with `[surrogate]`, where each digit costs true Hessians.
 const SURROGATE_TARGET: f64 = 1e-2;
 
+impl WorkflowConfig {
+    fn surrogate_target(&self) -> f64 {
+        self.target.unwrap_or(SURROGATE_TARGET)
+    }
+}
+
 fn schema_version() -> u32 {
     1
 }
@@ -1533,7 +1539,7 @@ fn surrogate_rate<P: Pes>(
         crate::SurrogateOptions {
             library: &surrogate.library,
             atom_types: &atom_types,
-            target: config.target.unwrap_or(SURROGATE_TARGET),
+            target: config.surrogate_target(),
         },
         found_orbit,
     )
@@ -1694,6 +1700,10 @@ fn run_rows<P: Pes>(
             Ok::<_, SiError>(Some(file))
         };
         let mut surrogate_steps = Vec::new();
+        let surrogate_target = match config.surrogate {
+            Some(_) => config.surrogate_target(),
+            None => f64::INFINITY,
+        };
         let mut keep_orbit = |pes: &mut P, rate: &mut ColdRate| -> Result<(), SiError> {
             solved = Some(rate.clone());
             report.orbit_file = sample_orbit(pes, rate)?;
@@ -1782,7 +1792,17 @@ fn run_rows<P: Pes>(
             (Ok(mut row), None) => {
                 row.stopping_bar.add_products(products);
                 row.orbit.turning_points = turning(orbit.as_ref());
-                row
+                match row.stopping_bar.total.filter(|&bar| bar > surrogate_target) {
+                    Some(bar) => refused(
+                        temperature,
+                        SiError::coarse(format!(
+                            "the error of ln kappa is {bar:.1e} with that of the differenced \
+                             products, and the target is {surrogate_target:.1e}"
+                        )),
+                        started,
+                    ),
+                    None => row,
+                }
             }
             (Err(error), None) => {
                 let skips_bend = !integrates_bend(config)
@@ -3894,6 +3914,30 @@ mod tests {
             let config: WorkflowConfig = toml::from_str(&format!("{text}{turn}")).expect("config");
             let error = validate_config(&config, None).expect_err("refused");
             assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_surrogate_is_refused_beside_settings_it_does_not_read() {
+        let cbe = "kind = \"cbe\"\nlibrary = \"libcbe.so\"";
+        let table = "[surrogate]\nlibrary = \"libgpridge.so\"";
+        for (top, pes, table, reason) in [
+            ("target = 1e-2", cbe, "", "target needs [surrogate]"),
+            ("target = 0.0", cbe, table, "positive finite target"),
+            ("", "kind = \"proton\"", table, "potlibc surface"),
+            ("strictness = \"certified\"", cbe, table, "production"),
+            ("route = \"uniform\"", cbe, table, "route"),
+            ("orbit = \"direct\"", cbe, table, "orbit"),
+            ("bend_integral = true", cbe, table, "bend_integral"),
+            ("uniform = true", cbe, table, "uniform"),
+        ] {
+            let text = format!(
+                "temperatures = [300.0]\n{top}\n[system]\nname = \"h\"\nmolecule = true\n\
+                 [pes]\n{pes}\n{table}\n"
+            );
+            let config: WorkflowConfig = toml::from_str(&text).expect("config");
+            let error = validate_surrogate(&config).expect_err("refused");
+            assert!(error.to_string().contains(reason), "{top}: {error}");
         }
     }
 

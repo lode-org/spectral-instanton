@@ -10470,8 +10470,8 @@ fn march_to<P: Pes>(
         }
         .min(residual_cap);
         // Doubling the cosines must not move the residual by more than the
-        // rung tolerance; that covers truncation and quadrature together.
-        // When it does, the corrector resumes from the lifted orbit.
+        // rung tolerance. When it does, the corrector resumes from the lifted
+        // orbit.
         let mut start = Start::from(pred);
         let mut resume = false;
         let mut carried_diagnostic: Option<f64> = None;
@@ -10576,9 +10576,26 @@ fn march_to<P: Pes>(
                     map: c.point.map,
                     beta_exact: None,
                 };
-                let fine = machine.local(&lifted)?;
-                let coarse = lift(&c.local.rq, c.point.k_count, d, k_new);
-                let shift = sup_abs_diff(&fine.rq, &coarse)?;
+                // The terminal rung evaluates the lifted orbit, which covers
+                // truncation and quadrature together. The orbit of an earlier
+                // rung only starts the next step. The gradient at its nodes
+                // has its residual on the added cosines, with no further call.
+                let (fine, shift) = if terminal {
+                    let fine = machine.local(&lifted)?;
+                    let coarse = lift(&c.local.rq, c.point.k_count, d, k_new);
+                    let shift = sup_abs_diff(&fine.rq, &coarse)?;
+                    (Some(fine), shift)
+                } else {
+                    let doubled = chirp::residual_on_doubled_basis(
+                        &c.point.coeff,
+                        c.point.k_count,
+                        machine.system.masses,
+                        &c.local.grid,
+                        &c.local.eval.gradient,
+                    )?;
+                    let added = c.point.coeff.len();
+                    (None, inf_norm(&machine.scaled(&doubled, k_new)[added..])?)
+                };
                 // A slope proposal may raise a rung the residual test has
                 // already passed. It never lowers one, and it is not itself
                 // a truncation bound. One native doubling is scored by the
@@ -10609,11 +10626,11 @@ fn march_to<P: Pes>(
                 // the fine Jacobian. It is never reused.
                 carried_diagnostic = None;
                 resume = true;
-                if terminal {
+                if let Some(fine) = &fine {
                     target = (last_tol / (lifted.coeff.len() as f64).sqrt()).min(residual_cap);
                     let lifted_residual = inf_norm(&fine.rq)?;
                     if lifted_residual <= target && !strict && machine.interpolation.is_none() {
-                        match machine.contraction_at(&lifted, &fine, quadratic, target, strict)? {
+                        match machine.contraction_at(&lifted, fine, quadratic, target, strict)? {
                             Some(value) if value <= target => {
                                 carried_diagnostic = Some(value);
                             }
@@ -10630,7 +10647,10 @@ fn march_to<P: Pes>(
                         resume = false;
                     }
                 }
-                start = Start::from((lifted, fine));
+                start = Start {
+                    point: lifted,
+                    local: fine,
+                };
             };
         let Some(corrected) = corrected else {
             rejected += 1;
@@ -10646,7 +10666,7 @@ fn march_to<P: Pes>(
         quadratic = corrected.quadratic;
         branch_target = target;
         let mut next = corrected.point;
-        let local = corrected.local;
+        let mut local = corrected.local;
         let mut previous = point.coeff.clone();
         let mut old_tangent = machine.scaled(&tangent.q, next.k_count);
         // Interpolated Hessians do not have the reflection of the surface.
@@ -10691,6 +10711,12 @@ fn march_to<P: Pes>(
             previous = chirp::reproject(&previous, next.k_count, d, &point.map, &grid)?;
             old_tangent = chirp::reproject(&old_tangent, next.k_count, d, &next.map, &grid)?;
             next.map = map;
+            // Two things need the orbit on its refitted grid. An energy stop
+            // reads its energy, and carried Hessians learn from the gradient of
+            // every path, here on the nodes that the next step starts from.
+            if by_energy || machine.carry || machine.interpolation.is_some() {
+                local = machine.local(&next)?;
+            }
         }
         if terminal {
             let contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
@@ -10734,7 +10760,7 @@ fn march_to<P: Pes>(
             previous: before,
         } = &mut last_energy
         {
-            let reached = jacobi::orbit_energy(&machine.local(&point)?, point.beta())?;
+            let reached = jacobi::orbit_energy(&local, point.beta())?;
             if reached <= *energy {
                 // Along the oriented secant the previous branch point sits at
                 // arclength `-sign * scale` and this one at zero.
@@ -24857,9 +24883,11 @@ pub(crate) mod tests {
     }
 
     /// The surface is asked for each path once: the predictor of every step,
-    /// the trial of every Newton step, and every orbit on twice its cosines.
-    /// A doubled basis goes on from that last evaluation, and the refitted
-    /// grid needs none.
+    /// the trial of every Newton step, the orbit of every doubled basis, and
+    /// the last orbit on twice its cosines. The steps before the last judge
+    /// their basis from the gradients at hand. Interpolated Hessians, which
+    /// learn from every path, take one more on each refitted grid, and so does
+    /// a search for an orbit of given energy.
     #[test]
     fn the_search_asks_for_no_path_twice() -> Result<(), SiError> {
         let masses = coupled_masses();
@@ -24872,14 +24900,16 @@ pub(crate) mod tests {
             molecule: false,
             periodic: false,
         };
+        let fresh = || Paths {
+            well: CoupledWell::new(1.0),
+            asked: 0,
+            seen: Default::default(),
+        };
+        let mut energy = f64::NAN;
         for curvature in [ColdCurvature::Surface, ColdCurvature::Interpolated] {
             let mut doublings = 0;
             for kelvin in [250.0, 150.0, 100.0] {
-                let mut well = Paths {
-                    well: CoupledWell::new(1.0),
-                    asked: 0,
-                    seen: Default::default(),
-                };
+                let mut well = fresh();
                 let orbit = cold_orbit(
                     &mut well,
                     &system,
@@ -24890,12 +24920,31 @@ pub(crate) mod tests {
                     },
                     ColdPreconditioner::Saddle,
                 )?;
-                let paths = 2 * orbit.rungs + orbit.rejected + orbit.newton_steps + orbit.doublings;
+                let refitted = match curvature {
+                    ColdCurvature::Interpolated => orbit.rungs - 1,
+                    _ => 0,
+                };
+                let paths = orbit.rungs
+                    + orbit.rejected
+                    + orbit.newton_steps
+                    + orbit.doublings
+                    + refitted
+                    + 1;
                 assert_eq!(well.asked, paths, "{curvature:?} at {kelvin} K");
                 assert_eq!(well.seen.len(), paths, "{curvature:?} at {kelvin} K");
                 doublings += orbit.doublings;
+                energy = jacobi::orbit_energy(&orbit.local, orbit.point.beta())?;
             }
             assert!(doublings > 0, "{curvature:?}");
+        }
+        for curvature in [ColdCurvature::Surface, ColdCurvature::Carried] {
+            let mut well = fresh();
+            let options = ColdOptions {
+                curvature,
+                ..ColdOptions::default()
+            };
+            jacobi_orbit(&mut well, &system, energy, 1.0e9, options)?;
+            assert_eq!(well.asked, well.seen.len(), "{curvature:?}");
         }
         Ok(())
     }

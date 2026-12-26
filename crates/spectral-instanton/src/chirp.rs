@@ -613,6 +613,26 @@ pub(crate) fn potential_projection(
     dct::cc_project(&scaled, grid.m, k_count, d, 2.0 * PI)
 }
 
+/// The residual of a path on twice its cosines, from the `gradient` at the
+/// nodes of `grid`. No call of the surface is needed.
+pub(crate) fn residual_on_doubled_basis(
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    grid: &ChirpGrid,
+    gradient: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = masses.len();
+    let mut lifted = coeff.to_vec();
+    lifted.resize(2 * k_count * d, 0.0);
+    let mut residual = potential_projection(gradient, 2 * k_count, d, grid)?;
+    let kinetic = kinetic_gradient(&lifted, 2 * k_count, masses, grid)?;
+    for (slot, value) in residual.iter_mut().zip(kinetic) {
+        *slot += value;
+    }
+    Ok(residual)
+}
+
 /// One evaluation of the chirped action and its gradient.
 #[derive(Debug, Clone)]
 pub struct ChirpEval {

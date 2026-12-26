@@ -1,10 +1,15 @@
-//! States of the symmetric two-channel model by parity, and what their rounding errors do
-//! to the flux-side rate.
+//! States of the two-channel model, and what their rounding errors do to the flux-side
+//! rate.
 //!
-//! The reflection `x -> -x` that also exchanges the two diabatic states commutes with the
+//! # Parity
+//!
+//! The model is symmetric. The reflection `x -> -x` that also exchanges the two diabatic states commutes with the
 //! Hamiltonian `H`. With the Hamiltonian `h` of state 0 and the reflection `J` of its nodes
 //! the two parities have the matrices `h + Delta J` and `h - Delta J`. The projection on
 //! the products is `1/2 + P`, where `P` changes the parity and has a norm of at most `1/2`.
+//!
+//! The open product of the projected rate has no such symmetry. Its states are in one
+//! group, and `P` connects all of them. The bound is the same.
 //!
 //! # The bound
 //!
@@ -47,18 +52,19 @@ const MARGIN: f64 = 1.01;
 /// belongs to two states whose energies are too close for the correction.
 const LARGEST_MIXING: f64 = 1e-3;
 
-/// The matrix of one parity.
-struct Parity<'a> {
-    /// Row-major Hamiltonian of diabatic state 0.
+/// A matrix with a band and, for one parity of the symmetric model, the coupling on its
+/// other diagonal.
+struct Banded<'a> {
+    /// Row-major Hamiltonian of diabatic state 0, or of both states without a symmetry.
     diabatic: &'a [f64],
     size: usize,
     /// Entries of `diabatic` further from the diagonal are zero.
     band: usize,
-    /// Coupling with the sign of the parity.
+    /// Coupling with the sign of the parity, zero without a symmetry.
     coupling: f64,
 }
 
-impl Parity<'_> {
+impl Banded<'_> {
     fn matrix(&self) -> Vec<f64> {
         let mut out = self.diabatic.to_vec();
         for (i, row) in out.chunks_mut(self.size).enumerate() {
@@ -176,7 +182,7 @@ impl Parity<'_> {
     }
 }
 
-/// States of one parity below a cutoff.
+/// States of one matrix below a cutoff.
 struct States {
     energies: Vec<f64>,
     vectors: Vec<Vec<f64>>,
@@ -234,15 +240,16 @@ fn dot(x: &[f64], y: &[f64]) -> f64 {
 }
 
 /// Bound of the norm of the difference between the matrix and one with exactly these states.
-fn distance(even: &States, odd: &States) -> f64 {
-    std::f64::consts::SQRT_2 * even.residual.hypot(odd.residual)
+fn distance(groups: &[States]) -> f64 {
+    let residuals: Vec<f64> = groups.iter().map(|group| group.residual).collect();
+    std::f64::consts::SQRT_2 * blue_norm2(&residuals)
 }
 
-/// States of both parities below a cutoff and the projection on the products.
+/// States below a cutoff and the projection on the products.
 pub(super) struct FluxStates {
-    even: States,
-    odd: States,
-    /// `P` between the even states, in rows, and the odd ones.
+    /// The even and the odd states, or one group without a symmetry.
+    groups: Vec<States>,
+    /// `P` between the states of the first group, in rows, and those of the last one.
     change: Vec<f64>,
     /// Number of all states of the matrix.
     all: usize,
@@ -273,7 +280,7 @@ impl FluxStates {
         e_max: f64,
     ) -> Result<Self, SiError> {
         let of = |coupling| {
-            Parity {
+            Banded {
                 diabatic,
                 size: product.len(),
                 band,
@@ -281,26 +288,44 @@ impl FluxStates {
             }
             .states(e_max)
         };
-        let (even, odd) = (of(coupling)?, of(-coupling)?);
-        let shift = distance(&even, &odd);
-        if [&even, &odd]
-            .iter()
-            .any(|s| !(s.range().1 < s.above - shift))
-        {
+        Self::from_groups(vec![of(coupling)?, of(-coupling)?], product)
+    }
+
+    /// `hamiltonian` is the matrix of both diabatic states with `band` diagonals on each
+    /// side, and `product` their projection on the products.
+    pub(super) fn without_symmetry(
+        hamiltonian: &[f64],
+        band: usize,
+        product: &[f64],
+        e_max: f64,
+    ) -> Result<Self, SiError> {
+        let states = Banded {
+            diabatic: hamiltonian,
+            size: product.len(),
+            band,
+            coupling: 0.0,
+        }
+        .states(e_max)?;
+        Self::from_groups(vec![states], product)
+    }
+
+    fn from_groups(groups: Vec<States>, product: &[f64]) -> Result<Self, SiError> {
+        let shift = distance(&groups);
+        if groups.iter().any(|s| !(s.range().1 < s.above - shift)) {
             return Err(SiError::runtime(
                 "the states below and above e_max are not separate",
             ));
         }
-        let mut change = Vec::with_capacity(even.vectors.len() * odd.vectors.len());
-        for x in &even.vectors {
+        let (rows, columns) = (&groups[0].vectors, &groups[groups.len() - 1].vectors);
+        let mut change = Vec::with_capacity(rows.len() * columns.len());
+        for x in rows {
             let flux: Vec<f64> = x.iter().zip(product).map(|(v, p)| v * (p - 0.5)).collect();
-            change.extend(odd.vectors.iter().map(|y| exact_dot_f64(&flux, y)));
+            change.extend(columns.iter().map(|y| exact_dot_f64(&flux, y)));
         }
         Ok(Self {
-            even,
-            odd,
+            all: groups.len() * product.len(),
+            groups,
             change,
-            all: 2 * product.len(),
         })
     }
 
@@ -308,17 +333,20 @@ impl FluxStates {
     pub(super) fn correlation(&self, beta: f64, times: Times) -> Rounded {
         let Times { mean, width } = times;
         let quarter = 0.25 * beta;
-        let shift = distance(&self.even, &self.odd);
-        let lowest = self.even.range().0.min(self.odd.range().0) - shift;
+        let (first, last) = (&self.groups[0], &self.groups[self.groups.len() - 1]);
+        let shift = distance(&self.groups);
+        let lowest = first.range().0.min(last.range().0) - shift;
         let boltzmann = |energy: f64| exp_certified(-0.5 * beta * (energy - lowest));
         let damping = |gap: f64| exp_certified(-0.5 * (gap * width).powi(2));
 
         let (mut rate, mut flux2, mut integral2) = (0.0, 0.0, 0.0);
-        let rows = self.change.chunks(self.odd.energies.len());
-        for (even, row) in self.even.energies.iter().zip(rows) {
-            for (odd, element) in self.odd.energies.iter().zip(row) {
-                let gap = even - odd;
-                let weight = 2.0 * boltzmann(*even) * boltzmann(*odd) * element * element;
+        // Each pair of parities stands for two pairs of states.
+        let pairs = self.groups.len() as f64;
+        let rows = self.change.chunks(last.energies.len());
+        for (left, row) in first.energies.iter().zip(rows) {
+            for (right, element) in last.energies.iter().zip(row) {
+                let gap = left - right;
+                let weight = pairs * boltzmann(*left) * boltzmann(*right) * element * element;
                 let wave = sinpi_certified(gap * mean / PI) * damping(gap);
                 rate += weight * gap * wave;
                 flux2 += weight * gap * gap;
@@ -329,16 +357,17 @@ impl FluxStates {
         let time = mean.hypot(width);
         let (flux, integral) = (flux2.sqrt(), integral2.sqrt());
         // Errors of the projection from the overlaps of the states and from its own sums.
-        let (even, odd) = (self.even.overlap, self.odd.overlap);
-        let states = self.even.energies.len() + self.odd.energies.len();
-        let projection = std::f64::consts::FRAC_1_SQRT_2 * (even + odd + even * odd)
+        let (left, right) = (first.overlap, last.overlap);
+        let states: usize = self.groups.iter().map(|group| group.energies.len()).sum();
+        let projection = std::f64::consts::FRAC_1_SQRT_2 * (left + right + left * right)
             + 2.0 * unit_roundoff() * (1.0 + (states as f64).sqrt());
         let of_projection = projection / (E * quarter);
         let of_matrix = (2.0 + 1.0 / E) * shift + 0.5 * quarter * shift * shift;
         let rest = self.rest(beta, lowest, shift, boltzmann, damping);
         let whole_flux = flux + of_projection + rest.flux + of_matrix;
-        let largest = [&self.even, &self.odd]
-            .into_iter()
+        let largest = self
+            .groups
+            .iter()
             .map(|states| states.range())
             .fold(0.0_f64, |m, (low, high)| m.max(low.abs()).max(high.abs()));
         // Rounding of the arguments and of the sum. The exponents magnify it.
@@ -368,7 +397,11 @@ impl FluxStates {
         boltzmann: impl Fn(f64) -> f64,
         damping: impl Fn(f64) -> f64,
     ) -> Rest {
-        let above = self.even.above.min(self.odd.above) - shift;
+        let above = self
+            .groups
+            .iter()
+            .fold(f64::INFINITY, |m, s| m.min(s.above))
+            - shift;
         if above == f64::INFINITY {
             return Rest::default();
         }
@@ -377,7 +410,7 @@ impl FluxStates {
         let energy = (above - lowest).max(4.0 / beta);
         let (mut rate, mut flux2, mut integral2) =
             (all * high * high, all * high * high, all * high * high);
-        for state in self.even.energies.iter().chain(&self.odd.energies) {
+        for state in self.groups.iter().flat_map(|group| &group.energies) {
             let weight = 0.5 * boltzmann(*state) * high;
             let wave = damping((above - state).max(0.0));
             rate += weight * wave;
@@ -461,8 +494,9 @@ mod tests {
                 let moved: Vec<f64> = chain().iter().zip(&change).map(|(h, e)| h + e).collect();
                 let moved = states(&moved, coupling, f64::INFINITY);
                 // Both parities change, each by `norm`.
-                exact.even.residual = norm * std::f64::consts::FRAC_1_SQRT_2;
-                exact.odd.residual = exact.even.residual;
+                for group in &mut exact.groups {
+                    group.residual = norm * std::f64::consts::FRAC_1_SQRT_2;
+                }
                 for beta in [0.5, 3.0] {
                     let Rounded { rate, error } = exact.correlation(beta, TIMES);
                     let found = (moved.correlation(beta, TIMES).rate - rate).abs();
@@ -488,7 +522,7 @@ mod tests {
             let all = states(&chain(), coupling, f64::INFINITY);
             for e_max in [3.0, 5.0, 7.0] {
                 let low = states(&chain(), coupling, e_max);
-                assert!(low.even.energies.len() < SIZE);
+                assert!(low.groups[0].energies.len() < SIZE);
                 for beta in [0.5, 3.0, 12.0] {
                     let Rounded { rate, error } = low.correlation(beta, TIMES);
                     let found = (all.correlation(beta, TIMES).rate - rate).abs();
@@ -501,10 +535,76 @@ mod tests {
         }
     }
 
+    /// The symmetric model without its symmetry has the same rate, and a bound that covers
+    /// what the cutoff and a change of the matrix do.
+    #[test]
+    fn one_group_of_states_gives_the_rate_of_the_two_parities() {
+        let double = 2 * SIZE;
+        let both = |coupling: f64, change: &[f64]| {
+            let mut out = change.to_vec();
+            for i in 0..SIZE {
+                for j in 0..SIZE {
+                    out[i * double + j] += chain()[i * SIZE + j];
+                    out[(double - 1 - i) * double + double - 1 - j] += chain()[i * SIZE + j];
+                }
+                out[i * double + SIZE + i] += coupling;
+                out[(SIZE + i) * double + i] += coupling;
+            }
+            out
+        };
+        let right = |i: usize| f64::from(i > SIZE / 3);
+        let product: Vec<f64> = (0..SIZE)
+            .map(right)
+            .chain((0..SIZE).map(|i| 1.0 - right(SIZE - 1 - i)))
+            .collect();
+        let of = |matrix: &[f64], e_max| {
+            FluxStates::without_symmetry(matrix, double, &product, e_max).unwrap()
+        };
+        let still = vec![0.0; double * double];
+        for coupling in [0.1, 1.0] {
+            let parities = states(&chain(), coupling, f64::INFINITY);
+            let mut whole = of(&both(coupling, &still), f64::INFINITY);
+            let low = of(&both(coupling, &still), 5.0);
+            assert!(low.groups[0].energies.len() < double);
+            let mut entries = numbers(3);
+            let mut change = still.clone();
+            for i in 0..double {
+                for j in 0..=i {
+                    let entry = 1e-6 * entries.next().unwrap();
+                    change[i * double + j] = entry;
+                    change[j * double + i] = entry;
+                }
+            }
+            let moved = of(&both(coupling, &change), f64::INFINITY);
+            for beta in [0.5, 3.0] {
+                let expected = parities.correlation(beta, TIMES);
+                let found = whole.correlation(beta, TIMES);
+                assert!(
+                    (found.rate - expected.rate).abs() <= found.error + expected.error,
+                    "{coupling} {beta}: {found:?} {expected:?}"
+                );
+                let cut = low.correlation(beta, TIMES);
+                assert!(
+                    (cut.rate - found.rate).abs() <= cut.error,
+                    "{cut:?} {found:?}"
+                );
+            }
+            whole.groups[0].residual = blue_norm2(&change) * std::f64::consts::FRAC_1_SQRT_2;
+            for beta in [0.5, 3.0] {
+                let Rounded { rate, error } = whole.correlation(beta, TIMES);
+                let found = (moved.correlation(beta, TIMES).rate - rate).abs();
+                assert!(
+                    found <= error && error < 1e5 * found,
+                    "{found:e}, {error:e}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_missing_state_is_found() {
         let diabatic = chain();
-        let parity = Parity {
+        let parity = Banded {
             diabatic: &diabatic,
             size: SIZE,
             band: 1,

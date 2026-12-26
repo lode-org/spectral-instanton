@@ -61,6 +61,13 @@ impl GeneralizedNaModel for BiasedFlat {
     }
 }
 
+/// Whether the rate stays the same at the other positions, as at every distant surface.
+fn is_steady(found: &GeneralizedNaRate) -> bool {
+    found
+        .position_error
+        .is_some_and(|error| error <= LARGEST_GAP)
+}
+
 /// The states cross at -2.8. The guess for the reactant well at -2.3 is on the side of the
 /// product, and a path from there ends in the product well.
 #[test]
@@ -70,7 +77,7 @@ fn a_cold_exothermic_reaction_has_its_golden_rule() {
         let ratio = found.rate_zr / golden_rule(22.4, beta);
         assert_close(ratio, 1.0, 0.05, &format!("beta = {beta}"));
         if let Some(error) = found.position_error {
-            assert!(error <= LARGEST_GAP, "{error}");
+            assert!(error <= 0.05, "{error}");
         }
     }
 }
@@ -92,8 +99,33 @@ fn a_part_that_grows_in_time_does_not_hide_in_the_sum() {
         let expected = biased_golden_rule_rate_zr(&model, beta, 1e-3);
         let what = format!("bias = {bias}, beta = {beta}");
         assert_close(found.rate_zr / expected, 1.0, 0.01, &what);
-        assert!(found.position_error.is_some(), "{what}");
+        assert!(is_steady(&found), "{what}");
     }
+}
+
+/// Which of two surfaces has the smaller cost depends on the mesh here, and the rates there
+/// differ by 1.9 %. The error of the mesh was the only one of the row.
+#[test]
+fn a_rate_near_the_crossing_has_the_change_to_a_distant_surface() {
+    let model = BiasedDoubleHarmonic {
+        hbar: 1.0,
+        mass: 1.0,
+        omega: 1.0,
+        x0: 3.0,
+        bias: 2.7,
+    };
+    let rates = [2, 16].map(|elems_per_panel| {
+        let opts = GeneralizedLobattoOptions {
+            elems_per_panel,
+            ..GeneralizedLobattoOptions::default()
+        };
+        lobatto_generalized_na_rate(&model, 40.0, 1e-3, &opts).unwrap()
+    });
+    let [first, finer] = &rates;
+    assert!(finer.x_alpha_star > 1.2 * first.x_alpha_star);
+    let change = (finer.rate_zr / first.rate_zr - 1.0).abs();
+    let (mesh, position) = (first.mesh_error.unwrap(), first.position_error.unwrap());
+    assert!(change > mesh && change < mesh + position, "{change}");
 }
 
 /// Fluctuations inside the product well are 1e21 times the rate here.
@@ -111,7 +143,78 @@ fn a_path_inside_one_well_has_no_part_in_the_rate() {
         .paths
         .iter()
         .any(|p| p.rate_zr == Err(NoRate::OneWell)));
-    assert!(found.position_error.is_some());
+    assert!(is_steady(&found));
+}
+
+/// A path in the product well is 400 `hbar` below its start here. It needs 52 Newton steps on
+/// the second mesh, and the rate was accepted without its four branches.
+#[test]
+fn a_rate_has_a_value_for_every_branch() {
+    let model = BiasedHarmonic { bias: 22.4 };
+    let found = solve(&model, 24.0, 0.05).unwrap();
+    assert!(found.refused.is_empty() && is_steady(&found));
+    let expected = golden_rule(22.4, 24.0) * (0.05_f64 / 1e-4).powi(2);
+    assert_close(found.rate_zr / expected, 1.0, 0.05, "rate");
+
+    let opts = GeneralizedLobattoOptions {
+        max_newton_iters: 40,
+        ..GeneralizedLobattoOptions::default()
+    };
+    match lobatto_generalized_na_rate(&model, 24.0, 0.05, &opts) {
+        Err(GeneralizedNaRefusal::Unresolved { refused, .. }) => assert!(refused
+            .iter()
+            .any(|r| matches!(r.reason, Refusal::NotConverged { .. }))),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The searches on the first mesh need more steps than those on the two finer ones here. The
+/// row was refused although the second mesh has a value for every branch.
+#[test]
+fn a_search_that_stops_on_the_first_mesh_only_is_no_reason_to_refuse() {
+    let model = BiasedDoubleHarmonic {
+        hbar: 1.0,
+        mass: 1.0,
+        omega: 1.0,
+        x0: 4.0,
+        bias: 22.4,
+    };
+    let opts = GeneralizedLobattoOptions {
+        max_newton_iters: 23,
+        ..GeneralizedLobattoOptions::default()
+    };
+    let found = lobatto_generalized_na_rate(&model, 16.0, 1e-3, &opts).unwrap();
+    assert!(found.refused.is_empty() && is_steady(&found));
+    let expected = solve(&model, 16.0, 1e-3).unwrap();
+    assert_close(found.rate_zr / expected.rate_zr, 1.0, 1e-3, "rate");
+}
+
+/// The exact rates are those of the same wells with an open product.
+///
+/// In the first one the moment of a hop does not change the action of a path, and rounding
+/// errors make its Hessian indefinite. In the other two the action of a pair loses its
+/// maximum in the imaginary time on the way to the best places of the electronic fluxes.
+/// These searches have a result and did not fail, so the rate does not miss their branches.
+#[test]
+fn a_path_without_a_rate_still_has_a_value() {
+    for (x0, bias, beta, delta, exact, tolerance) in [
+        (5.9686, 32.9878, 42.997, 0.02, 2.0888e-19, 0.01),
+        (2.2228, 7.6743, 27.578, 0.05023, 1.7975e-9, 0.09),
+        (4.0, 28.8, 4.0, 0.02, 2.1432e-5, 0.02),
+    ] {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0,
+            bias,
+        };
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        let found = solve(&model, beta, delta).unwrap();
+        assert_close(found.rate_zr / exact, 1.0, tolerance, &what);
+        assert!(is_steady(&found), "{what}");
+        assert!(found.refused.is_empty(), "{what}");
+    }
 }
 
 /// Close to the crossover the paths near the crossing have a maximum of the action, but one
@@ -133,7 +236,7 @@ fn a_distant_surface_replaces_one_with_a_low_action_margin() {
         "{error}"
     );
     let found = solve(&model, beta, 1e-4).unwrap();
-    assert!(found.position_error.is_some());
+    assert!(is_steady(&found));
     let exact = exact_two_channel_scattering_rate(&model, 1e-4, &ExactScatteringOptions::default())
         .unwrap();
     assert_close(found.rate_zr / exact, 1.0, 0.02, "rate");
@@ -148,6 +251,7 @@ fn a_distant_surface_replaces_one_with_another_rate() {
         (5.0, 21.0, 24.0),
         (5.0, -20.0, 24.0),
         (4.0, 11.0, 24.0),
+        (3.8, 10.0, 24.0),
         (2.0, 1.0, 40.0),
     ] {
         let model = BiasedDoubleHarmonic {
@@ -161,7 +265,7 @@ fn a_distant_surface_replaces_one_with_another_rate() {
         let found = solve(&model, beta, 1e-3).unwrap();
         let expected = biased_golden_rule_rate_zr(&model, beta, 1e-3);
         assert_close(found.rate_zr / expected, 1.0, 0.01, &what);
-        assert!(found.position_error.is_some(), "{what}");
+        assert!(is_steady(&found), "{what}");
     }
 }
 

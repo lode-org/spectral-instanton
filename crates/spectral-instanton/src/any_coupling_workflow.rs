@@ -29,8 +29,8 @@ use crate::workflow::{
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabatic surface; \
     close to the crossover temperature the rate is up to 30 % too large, and at low \
-    temperature it is too small, so compare it with the exact rate, or with the golden rule at \
-    weak coupling for a biased model";
+    temperature it is up to 40 % too small, so compare it with the exact rate, or with the \
+    golden rule at weak coupling for a biased model";
 
 /// Relative numerical error of the scattering rate. Its largest change with twice the
 /// sectors was 2e-4, for wells at 2.3 to 6 and `beta` from 1.5 to 12 in units with
@@ -38,7 +38,8 @@ const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabat
 const SCATTERING_ERROR: f64 = 2e-4;
 
 /// Energy of the path above both the reactant and the product, in units of the zero-point
-/// energy, below which a row has a warning. The rate was often 10 to 30 % too small there.
+/// energy, below which a row has a warning. The rate was 10 to 40 % too small there, and most
+/// of those below 0.7 times the exact one have a [`GeneralizedNaRate::next_order`] above 1.
 ///
 /// Close to the crossover the rate becomes too large and the two errors cancel, so a row with
 /// a margin below [`CLEAR_OF_CROSSOVER`] has no such warning.
@@ -564,7 +565,7 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
         format!(
             "the energy of the path is {reactant:.2} times the zero-point energy above the \
              reactant and {product:.2} times above the product, and with both below \
-             {LEAST_ENERGY_RATIO} the rate is often 10 to 30 % too small"
+             {LEAST_ENERGY_RATIO} the rate is up to 40 % too small"
         )
     });
     let large_order = rate.next_order.filter(|t| t.abs() > LARGE_NEXT_ORDER);

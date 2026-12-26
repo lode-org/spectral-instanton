@@ -385,6 +385,8 @@ A molecule is no bath, and its instanton can have an error that the bath command
 
 The example has a warning: it has only six vibrations, and 99 % of its correlation function comes back.
 
+The integral needs no engine calls. For a molecule of five atoms it takes about 0.01 to 0.02 s for each crossing point and temperature. The time grows with the number of vibrations and with the span of their frequencies. With quadratic surfaces and vibrations from 30 to 3300 cm⁻¹ it is about 30 % of the run: 2 of 7 s for 30 vibrations, and 13 of 46 s for 66, on one thread.
+
 * Diabatic states from a file
 Any two states that are polynomials in a few coordinates, with a coupling that can change with the geometry. The configuration =crates/spectral-instanton/examples/config/golden-rule-two-states.toml= is an atom that leaves an anharmonic well for a repulsive line:
 

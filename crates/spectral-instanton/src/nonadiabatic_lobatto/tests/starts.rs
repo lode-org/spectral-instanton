@@ -318,7 +318,7 @@ fn tried(start: f64, peak: f64, fails: fn(f64) -> bool) -> (Vec<f64>, bool) {
         whole_steps: false,
         trace: None,
     };
-    let found = search_split(&mut action, &mut [0.0, start], &options).is_ok();
+    let found = search_split(&mut action, &mut [0.0, start], false, &options).is_ok();
     (action.tried, found)
 }
 

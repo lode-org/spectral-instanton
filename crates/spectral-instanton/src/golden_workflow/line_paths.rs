@@ -27,6 +27,9 @@ use crate::diabatic_states::Polynomial;
 const SAMPLES: usize = 4_000;
 /// Range of the line on the product, over the distance from the crossing to the farthest well.
 const PRODUCT_RANGE: f64 = 20.0;
+/// `ln` of the last distance between two samples on the product over the first one. A stiff
+/// product can turn much closer to the crossing than the well of the reactant is.
+const STRETCH: f64 = 14.0;
 /// Integration points between the turning point and the crossing.
 const POINTS: usize = 400;
 /// Range of `ln((E - V_min) / (V_crossing - E))`, and its step.
@@ -42,7 +45,9 @@ struct Line<'a> {
     crossing: &'a [f64],
     /// Change of the coordinates with the mass-weighted distance.
     direction: Vec<f64>,
-    step: f64,
+    length: f64,
+    /// `ln` of the last distance between two samples over the first one.
+    stretch: f64,
     energies: Vec<f64>,
 }
 
@@ -71,18 +76,32 @@ pub(super) struct LinePath<'a> {
 }
 
 impl<'a> Line<'a> {
-    fn new(state: &'a Polynomial, crossing: &'a [f64], direction: Vec<f64>, length: f64) -> Self {
+    fn new(
+        state: &'a Polynomial,
+        crossing: &'a [f64],
+        direction: Vec<f64>,
+        length: f64,
+        stretch: f64,
+    ) -> Self {
         let mut line = Self {
             state,
             crossing,
             direction,
-            step: length / SAMPLES as f64,
+            length,
+            stretch,
             energies: Vec::new(),
         };
-        line.energies = (0..=SAMPLES)
-            .map(|i| line.energy(i as f64 * line.step))
-            .collect();
+        line.energies = (0..=SAMPLES).map(|i| line.energy(line.sample(i))).collect();
         line
+    }
+
+    /// Distance of a sample from the crossing.
+    fn sample(&self, i: usize) -> f64 {
+        let part = i as f64 / SAMPLES as f64;
+        if self.stretch == 0.0 {
+            return self.length * part;
+        }
+        self.length * (self.stretch * part).exp_m1() / self.stretch.exp_m1()
     }
 
     fn place(&self, s: f64) -> Vec<f64> {
@@ -116,7 +135,7 @@ impl<'a> Line<'a> {
         if first == 0 || (to_the_end && self.energies[first..].iter().any(|v| *v > energy)) {
             return None;
         }
-        let (mut above, mut below) = ((first - 1) as f64 * self.step, first as f64 * self.step);
+        let (mut above, mut below) = (self.sample(first - 1), self.sample(first));
         for _ in 0..BISECTIONS {
             let middle = 0.5 * (above + below);
             if self.energy(middle) > energy {
@@ -266,12 +285,13 @@ impl<'a> CrossingLines<'a> {
                 crossing,
                 unit(&slope, masses),
                 PRODUCT_RANGE * range,
+                STRETCH,
             );
             (sign * onward, line)
         };
         let length = blue_norm2(&away);
         Self {
-            reactant: Line::new(&states[0], crossing, unit(&away, masses), length),
+            reactant: Line::new(&states[0], crossing, unit(&away, masses), length, 0.0),
             products: [product(1.0), product(-1.0)],
             bottom: states[0].energy(well),
             top: states[0].energy(crossing),
@@ -294,9 +314,10 @@ impl<'a> CrossingLines<'a> {
             return None;
         }
         let heights = self.reactant.energies.iter().map(|own| own - energy);
+        let step = self.reactant.length / SAMPLES as f64;
         let decay: f64 = heights
             .filter(|height| *height > 0.0)
-            .map(|height| 2.0 * (2.0 * height).sqrt() * self.reactant.step)
+            .map(|height| 2.0 * (2.0 * height).sqrt() * step)
             .sum();
         Some(exp_certified(-decay))
     }
@@ -308,8 +329,9 @@ impl<'a> CrossingLines<'a> {
 
     /// Frequency along the line at the well.
     pub(super) fn frequency(&self) -> f64 {
-        let end = SAMPLES as f64 * self.reactant.step;
-        self.reactant.slopes(end)[1].max(0.0).sqrt()
+        self.reactant.slopes(self.reactant.length)[1]
+            .max(0.0)
+            .sqrt()
     }
 
     /// The path of one energy along the product with this place in the list. `level` is

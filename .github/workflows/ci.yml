@@ -152,10 +152,10 @@ jobs:
         working-directory: crates/spectral-instanton
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install LAPACK, BLAS and CMake
+      - name: Install LAPACK, BLAS, CMake and the Cap'n Proto compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y liblapack-dev libopenblas-dev cmake
+          sudo apt-get install -y liblapack-dev libopenblas-dev cmake capnproto
       - name: Install Rust 1.89.0
         run: |
           rustup toolchain install 1.89.0 --profile minimal --component rustfmt,clippy
@@ -172,5 +172,5 @@ jobs:
       - name: Elementary functions of the run time come from rgsafemath
         run: >-
           cargo clippy --locked --lib --bins
-          --features con,conf,gpridge,orbit-corpus,rgpot,thimble
+          --features capnp-wire,con,conf,gpridge,orbit-corpus,rgpot,thimble
           -- -D clippy::disallowed_methods

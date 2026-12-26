@@ -12190,7 +12190,7 @@ fn finish_with_hill<P: Pes>(
     };
     let series = |phi: f64, order: u32| cosine_series(coeff, k_count, d, map, phi, order);
     let orbit_at = |tau: f64| -> Result<Vec<f64>, SiError> {
-        let phi = map.forward(omega * tau)?;
+        let phi = map.forward(half_period_angle(beta, tau))?;
         Ok(cosine_series(coeff, k_count, d, map, phi, 0))
     };
     pes.set_phase(Phase::Hill);
@@ -12418,7 +12418,7 @@ fn finish_with_hill<P: Pes>(
         dim,
         free,
         orbit_at: |tau: f64| {
-            let phi = map.forward(omega * tau)?;
+            let phi = map.forward(half_period_angle(beta, tau))?;
             Ok(cosine_series(coeff, k_count, d, map, phi, 0))
         },
         tau_star,
@@ -12795,6 +12795,23 @@ fn cosine_series(
         }
     }
     out
+}
+
+/// The angle of a time on the half period, with an end that rounding moved
+/// outside put back. The map refuses any other angle outside.
+///
+/// The orbit is solved at `exp(ln beta)`. The rounding of the logarithm makes
+/// that period differ from `beta` by up to `eps * |ln beta|` of it. At most eight
+/// more operations of half an epsilon each make the time: the map, the frequency
+/// and the step of a grid.
+fn half_period_angle(beta: f64, tau: f64) -> f64 {
+    let theta = 2.0 * PI / beta * tau;
+    let end = theta.clamp(0.0, PI);
+    if (theta - end).abs() <= (4.0 + beta.ln().abs()) * f64::EPSILON * PI {
+        end
+    } else {
+        theta
+    }
 }
 
 /// Position, velocity and acceleration in `τ`.
@@ -33848,6 +33865,32 @@ pub(crate) mod tests {
             );
             assert!(matches!(result, Err(SiError::Symmetry(_))));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_end_of_the_half_period_that_rounding_moved_is_still_on_the_orbit() -> Result<(), SiError>
+    {
+        let map = ChirpMap::new(0.5 * PI, 0.66)?;
+        let mut refused_by_the_map = 0;
+        for kelvin in 80..400 {
+            let beta = 1.0 / (spectral::KB_DEFAULT * f64::from(kelvin));
+            let (omega, half) = (2.0 * PI / beta, 0.5 * beta);
+            for panels in [12, 24, 96] {
+                // The orbit is solved at the logarithm of the period.
+                let last = ChirpGrid::new(map, beta.ln().exp(), panels)?.tau[panels];
+                for (tau, end) in [(half - last, 0.0), (last, PI)] {
+                    refused_by_the_map += usize::from(map.forward(omega * tau).is_err());
+                    let phi = map.forward(half_period_angle(beta, tau))?;
+                    assert!((phi - end).abs() < 1.0e-13, "{kelvin} K: {phi} for {end}");
+                }
+            }
+            for wrong in [-2.0e-14, PI + 2.0e-14, -1.0e-3, 4.0, f64::NAN] {
+                let angle = half_period_angle(beta, wrong / omega);
+                assert!(map.forward(angle).is_err(), "{kelvin} K: {wrong}");
+            }
+        }
+        assert!(refused_by_the_map > 0);
         Ok(())
     }
 

@@ -586,6 +586,12 @@ pub struct CertifyOptions {
     /// and an accepted rate carries [`ColdRate::flow_index`]. The panel route
     /// refuses the flag with [`DtnRefusal::ShootingControls`].
     pub jacobi_flow: bool,
+    /// Read the Hill spectrum of the secant route from the certified FEAST
+    /// window [`crate::hill::hill_eigenvalues_feast`].
+    ///
+    /// Off by default. The default Hill spectrum is the dense symmetric
+    /// eigensolver [`crate::hill::hill_eigenvalues`].
+    pub feast_hill: bool,
 }
 
 /// Heuristic estimators. None of them proves a rate or a sign.
@@ -659,8 +665,8 @@ pub struct ColdSecantRate {
     /// the certification bar.
     pub curvature_spread: f64,
     /// Upper bound on `Σ -ln(1 - η/|λ|)` over the kept Hill eigenvalues,
-    /// where `η` bounds the removed zero modes, widened by the FEAST
-    /// matching radius, and the round-off floor.
+    /// where `η` bounds the removed zero modes and the round-off floor.
+    /// The opt-in FEAST window also widens `η` by its matching radius.
     pub hill_resolution: f64,
     /// Secant updates applied to the nodal blocks during the search.
     pub secant_applied: u64,
@@ -13508,8 +13514,10 @@ fn cold_orbit_with_linear<'s, P: Pes>(
 /// saddle.
 /// At the converged orbit the surface curvature is taken once and the
 /// fluctuation determinant is the bordered Hill ratio. The Morse index is the
-/// negative count of the FEAST window of that spectrum with the rigid and
-/// phase modes removed, and of the bordered factorization. A kept eigenvalue
+/// negative count of that spectrum with the rigid and phase modes removed,
+/// and of the bordered factorization. The spectrum is the dense eigensolver
+/// unless [`CertifyOptions::feast_hill`] selects the FEAST window.
+/// A kept eigenvalue
 /// whose lower bound is not above the bound on the removed modes and the
 /// round-off floor is [`SiError::UnresolvedHillMode`].
 ///
@@ -13571,6 +13579,7 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
         options.certify.strict,
         options.ln_kappa_target,
         options.certify.jacobi_flow,
+        options.certify.feast_hill,
     )?;
     rate.secant_applied = applied;
     rate.secant_skipped = skipped;
@@ -13668,6 +13677,7 @@ fn uniform_cosines_at(
 }
 
 /// One curvature pass on a uniform grid and the bordered Hill determinant.
+#[allow(clippy::too_many_arguments)]
 fn finish_hill<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -13677,6 +13687,7 @@ fn finish_hill<P: Pes>(
     strict: bool,
     limit: f64,
     flow_gate: bool,
+    feast_hill: bool,
 ) -> Result<ColdSecantRate, SiError> {
     let masses = system.masses;
     let d = masses.len();
@@ -13763,7 +13774,7 @@ fn finish_hill<P: Pes>(
             n_remove,
             translations: declared_translations,
         };
-        match hill_on_curvature(&hessians, nq, beta, border) {
+        match hill_on_curvature(&hessians, nq, beta, border, feast_hill) {
             Err(SiError::Coarse(why)) => {
                 let next = nq.checked_mul(2);
                 let side = next.and_then(|n| d.checked_mul(n / 2 + 1));
@@ -13929,6 +13940,7 @@ fn hill_on_curvature(
     nq: usize,
     beta: f64,
     border: crate::hill::DeclaredHillBorder<'_>,
+    feast_hill: bool,
 ) -> Result<(crate::hill::HillRatio, f64, f64), SiError> {
     let masses = border.masses;
     let n_remove = border.n_remove;
@@ -13950,7 +13962,7 @@ fn hill_on_curvature(
         resolution,
         negative,
         ..
-    } = hill_spectrum_resolution(&mean, nq, d, beta, ratio.modes, n_remove)?;
+    } = hill_spectrum_resolution(&mean, nq, d, beta, ratio.modes, n_remove, feast_hill)?;
     if negative != 1 || ratio.n_negative_kept != 1 {
         return Err(SiError::index(
             1,
@@ -14003,6 +14015,76 @@ struct HillResolution {
 /// Resolution term of the Hill spectrum of `samples` at `modes` with
 /// `n_remove` zero modes, and the count of negative eigenvalues past them.
 ///
+/// The default is the dense symmetric eigensolver over the whole spectrum.
+/// `feast_hill` selects the certified FEAST window.
+fn hill_spectrum_resolution(
+    samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    modes: usize,
+    n_remove: usize,
+    feast_hill: bool,
+) -> Result<HillResolution, SiError> {
+    if feast_hill {
+        feast_hill_spectrum_resolution(samples, nq, d, beta, modes, n_remove)
+    } else {
+        dense_hill_spectrum_resolution(samples, nq, d, beta, modes, n_remove)
+    }
+}
+
+/// Dense Hill resolution over every eigenvalue.
+///
+/// The `n_remove` values of least magnitude are the zero modes. `η` is the
+/// larger of those magnitudes and the round-off floor. Every kept eigenvalue
+/// enters [`hill_resolution`].
+fn dense_hill_spectrum_resolution(
+    samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    modes: usize,
+    n_remove: usize,
+) -> Result<HillResolution, SiError> {
+    let hill = crate::hill::HillMatrix::new(samples, nq, d, beta, modes)?;
+    let window = hill.dense_window(None)?;
+    let mut values = window.values;
+    values.sort_by(|left, right| left.abs().total_cmp(&right.abs()));
+    if values.len() <= n_remove {
+        return Err(SiError::runtime(
+            "the Hill spectrum keeps no eigenvalue past the zero modes",
+        ));
+    }
+    let (zero, kept) = values.split_at(n_remove);
+    let eta = zero
+        .iter()
+        .fold(window.floor, |bound, value| bound.max(value.abs()));
+    if !eta.is_finite() {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("the Hill eigenvalue resolution"),
+        });
+    }
+    let smallest = kept[0].abs();
+    if smallest.partial_cmp(&eta) != Some(std::cmp::Ordering::Greater) {
+        return Err(SiError::UnresolvedHillMode {
+            smallest,
+            floor: eta,
+        });
+    }
+    let resolution = hill_resolution(eta, kept)?;
+    let negative = kept.iter().filter(|value| **value < 0.0).count();
+    Ok(HillResolution {
+        resolution,
+        negative,
+        eta,
+        radius: window.radius,
+        limit: window.limit,
+        above: window.above,
+    })
+}
+
+/// Certified FEAST resolution of the Hill spectrum.
+///
 /// The half width `L` comes from
 /// [`rgsaddle::eigensolve::pencil_window_limit`]. The search starts at
 /// `2^20` floors and grows sixteenfold until a numeric factor says the
@@ -14031,7 +14113,7 @@ struct HillResolution {
 /// [`crate::hill::HillMatrix::reach`], at a count of zero, or once the tail
 /// is at most `1/64` of the window's share. Each edge left out drops a
 /// credit, so the bound holds wherever the edges stop.
-fn hill_spectrum_resolution(
+fn feast_hill_spectrum_resolution(
     samples: &[f64],
     nq: usize,
     d: usize,
@@ -21209,6 +21291,7 @@ fn decode_ladder(
         certify: CertifyOptions {
             strict,
             jacobi_flow,
+            feast_hill: false,
         },
         fluctuation,
         estimate: EstimatorOptions { fairgrieve_jepson },
@@ -22993,6 +23076,7 @@ pub(crate) mod tests {
             certify: CertifyOptions {
                 strict: false,
                 jacobi_flow: true,
+                feast_hill: false,
             },
             ..ColdOptions::default()
         };
@@ -26210,6 +26294,7 @@ pub(crate) mod tests {
             certify: CertifyOptions {
                 strict: true,
                 jacobi_flow: false,
+                feast_hill: false,
             },
             ..ColdOptions::default()
         };
@@ -45096,7 +45181,7 @@ pub(crate) mod tests {
             n_remove: 1,
             translations: None,
         };
-        match hill_on_curvature(&hessians, nq, 1.0e-3, border) {
+        match hill_on_curvature(&hessians, nq, 1.0e-3, border, false) {
             Err(SiError::UnresolvedHillMode { smallest, floor }) => {
                 assert!(smallest <= floor, "{smallest} {floor}");
             }
@@ -47381,7 +47466,17 @@ pub(crate) mod tests {
             samples[t * d * d] = omega2[0];
             samples[t * d * d + 3] = omega2[1];
         }
-        let spectrum = hill_spectrum_resolution(&samples, nq, d, beta, modes, 1)?;
+        let dense = hill_spectrum_resolution(&samples, nq, d, beta, modes, 1, false)?;
+        assert_eq!(
+            (dense.negative, dense.above),
+            (1, 0),
+            "the default Hill resolution left eigenvalues outside a window"
+        );
+        assert!(
+            !CertifyOptions::default().feast_hill,
+            "the default Hill spectrum is not the dense eigensolver"
+        );
+        let spectrum = hill_spectrum_resolution(&samples, nq, d, beta, modes, 1, true)?;
         assert_eq!((spectrum.negative, spectrum.above), (1, 32));
         assert!(
             spectrum.eta >= spectrum.radius,
@@ -47542,7 +47637,7 @@ pub(crate) mod tests {
             declared.raw
         );
         assert_eq!(declared.n_negative_kept, 1);
-        let spectrum = hill_spectrum_resolution(&samples, nq, d, beta, modes, 7)?;
+        let spectrum = hill_spectrum_resolution(&samples, nq, d, beta, modes, 7, false)?;
         assert_eq!(spectrum.negative, 1);
         let resolution = spectrum.resolution;
         let spread = 0.0;

@@ -3,7 +3,8 @@
 `cold_ln_kappa_with_curvature(.., ColdCurvature::Secant(update))` runs the cold continuation with one mass-weighted `d x d` secant curvature block per chirped node in place of surface Hessian products.
 It then takes the surface curvature once on a uniform grid and evaluates one bordered Hill determinant.
 `ColdCurvature::Products` is the default path.
-The secant proton rows at 150 K and 100 K, the 50 K bar, the 30 K outcome and the secant H + CH4 rows were recorded with the FEAST Hill window on OpenBLAS.
+The default Hill spectrum is the dense eigensolver.
+The secant proton rows at 150 K and 100 K, the 50 K bar, the 30 K outcome and the secant H + CH4 rows were recorded with the opt-in FEAST Hill window on OpenBLAS.
 The other rows, and the gradient and HVP counts at 50 K and 30 K, were recorded on base commit `31fc7631` with the dense Hill spectrum.
 The nodal model rows were recorded on `7a02c0fa` with OpenBLAS.
 The malonaldehyde rows are the status lines `si-malonaldehyde-rgpot` prints.

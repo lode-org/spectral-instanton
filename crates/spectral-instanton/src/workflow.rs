@@ -1872,6 +1872,7 @@ fn certify_options(config: &WorkflowConfig) -> CertifyOptions {
     CertifyOptions {
         strict: config.strictness == Strictness::Certified,
         jacobi_flow: false,
+        feast_hill: false,
     }
 }
 

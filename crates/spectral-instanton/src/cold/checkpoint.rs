@@ -1178,6 +1178,8 @@ fn decode(
         certify: CertifyOptions {
             strict,
             jacobi_flow,
+            // The ladder checkpoint keeps the dense Hill default.
+            feast_hill: false,
         },
         fluctuation,
         estimate: EstimatorOptions { fairgrieve_jepson },
@@ -1456,6 +1458,7 @@ mod tests {
             certify: CertifyOptions {
                 strict: true,
                 jacobi_flow: true,
+                feast_hill: false,
             },
             fluctuation: ColdFluctuation::DtnPanels,
             estimate: EstimatorOptions {

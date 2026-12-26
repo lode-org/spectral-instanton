@@ -3760,7 +3760,7 @@ pub fn hill_matrix_audit(
 /// `[-limit, limit]`, from [`hill_eigenvalues`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct HillWindow {
-    /// FEAST values in the window, ascending.
+    /// Values in the window, ascending.
     pub values: Vec<f64>,
     /// Each eigenvalue of the Hill matrix in the window lies within `radius`
     /// of its own entry of `values`.
@@ -3963,7 +3963,55 @@ impl HillMatrix {
             .map_err(|err| SiError::runtime(format!("Hill inertia: {err}")))
     }
 
-    /// Certified eigenvalues in `[-limit, limit]`, as in [`hill_eigenvalues`].
+    /// Eigenvalues in `[-limit, limit]` from the dense symmetric eigensolver.
+    ///
+    /// [`crate::linalg::eigvalsh`] returns every eigenvalue of the stored
+    /// matrix. The radius is the round-off floor. No contour factorization
+    /// and no inertia count run on this route.
+    pub(crate) fn dense_window(&self, limit: Option<f64>) -> Result<HillWindow, SiError> {
+        let (floor, dim) = (self.floor, self.dim());
+        if let Some(limit) = limit {
+            if !(limit.is_finite() && limit > 2.0 * floor) {
+                return Err(SiError::value(format!(
+                    "the Hill window {limit:e} is not finite and above twice the floor {floor:e}"
+                )));
+            }
+        }
+        let limit = limit.map_or(self.reach, |limit| limit.min(self.reach));
+        let mut cells = Vec::with_capacity(dim * dim);
+        for row in self.matrix.rows() {
+            cells.extend(row.iter().copied());
+        }
+        let mut evals = crate::linalg::eigvalsh(&cells, dim)?;
+        if evals.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a Hill eigenvalue"),
+            });
+        }
+        evals.sort_by(f64::total_cmp);
+        let mut values = Vec::with_capacity(evals.len());
+        let (mut below, mut above) = (0_usize, 0_usize);
+        for value in evals {
+            if value < -limit {
+                below += 1;
+            } else if value > limit {
+                above += 1;
+            } else {
+                values.push(value);
+            }
+        }
+        Ok(HillWindow {
+            values,
+            radius: floor,
+            floor,
+            limit,
+            below,
+            above,
+            dim,
+        })
+    }
+
+    /// Certified eigenvalues in `[-limit, limit]`, as in [`hill_eigenvalues_feast`].
     pub(crate) fn window(&self, limit: Option<f64>) -> Result<HillWindow, SiError> {
         use crate::outward::{add_up, div_up, mul_up, sqrt_down, sqrt_up, sub_down};
         let (floor, dim) = (self.floor, self.dim());
@@ -4108,6 +4156,23 @@ fn feast_overlap(vectors: ndarray::ArrayView2<f64>) -> f64 {
     overlap
 }
 
+/// Eigenvalues of the unbordered Hill matrix at `modes` in `[-limit, limit]`,
+/// from the dense symmetric eigensolver [`crate::linalg::eigvalsh`].
+///
+/// This is the default Hill spectrum. `None` returns every eigenvalue.
+/// The radius is the round-off floor from [`hill_round_off_floor`].
+/// [`hill_eigenvalues_feast`] is the opt-in certified FEAST window.
+pub fn hill_eigenvalues(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    modes: usize,
+    limit: Option<f64>,
+) -> Result<HillWindow, SiError> {
+    HillMatrix::new(w_samples, nq, d, beta, modes)?.dense_window(limit)
+}
+
 /// Certified eigenvalues of the unbordered Hill matrix at `modes` in
 /// `[-limit, limit]`, from [`rgsaddle::eigensolve::feast_symmetric`].
 ///
@@ -4129,7 +4194,7 @@ fn feast_overlap(vectors: ndarray::ArrayView2<f64>) -> f64 {
 /// The floor stands in for the rounding of the Hill matrix. A value within
 /// `radius` of an edge is refused, so each matched eigenvalue is in the
 /// window and the matching covers it.
-pub fn hill_eigenvalues(
+pub fn hill_eigenvalues_feast(
     w_samples: &[f64],
     nq: usize,
     d: usize,
@@ -5080,13 +5145,13 @@ mod double_frequency_nyquist {
             })
             .collect();
         expected.sort_by(f64::total_cmp);
-        let whole = super::hill_eigenvalues(&w, nq, d, beta, modes, None)?;
+        let whole = super::hill_eigenvalues_feast(&w, nq, d, beta, modes, None)?;
         assert_eq!((whole.below, whole.above), (0, 0));
         assert_eq!(whole.values.len(), expected.len());
         for (got, want) in whole.values.iter().zip(&expected) {
             assert!((got - want).abs() <= whole.radius, "{got} vs {want}");
         }
-        let window = super::hill_eigenvalues(&w, nq, d, beta, modes, Some(1.0))?;
+        let window = super::hill_eigenvalues_feast(&w, nq, d, beta, modes, Some(1.0))?;
         let inside: Vec<f64> = expected
             .iter()
             .copied()
@@ -5106,6 +5171,44 @@ mod double_frequency_nyquist {
         Ok(())
     }
 
+    /// The default Hill spectrum is the dense eigensolver, whose radius is
+    /// the round-off floor. The FEAST window adds a certified radius.
+    #[test]
+    fn the_default_hill_spectrum_is_dense() -> Result<(), crate::error::SiError> {
+        let (beta, nq, d, modes) = (20.0, 64usize, 2usize, 8usize);
+        let omega2 = [0.25, -0.01];
+        let mut w = vec![0.0; nq * d * d];
+        for t in 0..nq {
+            w[t * d * d] = omega2[0];
+            w[t * d * d + 3] = omega2[1];
+        }
+        let whole = super::hill_eigenvalues(&w, nq, d, beta, modes, None)?;
+        assert_eq!(
+            whole.radius, whole.floor,
+            "the default Hill spectrum is not the dense eigensolver"
+        );
+        assert_eq!((whole.below, whole.above), (0, 0));
+        assert_eq!(whole.values.len(), whole.dim);
+        Ok(())
+    }
+
+    #[test]
+    fn the_feast_hill_window_adds_a_certified_radius() -> Result<(), crate::error::SiError> {
+        let (beta, nq, d, modes) = (20.0, 64usize, 2usize, 8usize);
+        let omega2 = [0.25, -0.01];
+        let mut w = vec![0.0; nq * d * d];
+        for t in 0..nq {
+            w[t * d * d] = omega2[0];
+            w[t * d * d + 3] = omega2[1];
+        }
+        let certified = super::hill_eigenvalues_feast(&w, nq, d, beta, modes, Some(1.0))?;
+        assert!(
+            certified.radius > certified.floor,
+            "the FEAST Hill window did not add a certified radius"
+        );
+        Ok(())
+    }
+
     /// The constant curvature `0.25` is the eigenvalue of the zero frequency,
     /// so a window edge there is refused.
     #[test]
@@ -5117,7 +5220,7 @@ mod double_frequency_nyquist {
             w[t * d * d + 3] = -0.01;
         }
         let floor = super::hill_round_off_floor(&w, nq, d, beta, modes)?;
-        match super::hill_eigenvalues(&w, nq, d, beta, modes, Some(0.25)) {
+        match super::hill_eigenvalues_feast(&w, nq, d, beta, modes, Some(0.25)) {
             Err(crate::error::SiError::Runtime(message)) => assert_eq!(
                 message,
                 format!(

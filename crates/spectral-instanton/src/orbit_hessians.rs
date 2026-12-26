@@ -523,6 +523,67 @@ mod tests {
         });
     }
 
+    /// The well with an error of up to 5e-9 hartree/bohr in its gradient, as an
+    /// SCF leaves it. The error changes from point to point.
+    struct Noisy {
+        well: CoupledWell,
+        gradients: usize,
+    }
+
+    impl Pes for Noisy {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            self.gradients += n_geom;
+            assert!(self.gradients < 20_000, "the search does not end");
+            let mut point = self.well.evaluate(xs, n_geom, n_dof, deriv);
+            for (value, x) in point.gradient.iter_mut().flatten().zip(xs) {
+                let mixed = x.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+                *value += 1.0e-8 * (mixed as f64 / f64::from(u32::MAX) - 0.5);
+            }
+            point
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            self.well.directional(x, v)
+        }
+    }
+
+    #[test]
+    fn the_search_ends_on_a_gradient_with_noise() {
+        for shift in 0..4 {
+            proton(250.0, |system, beta| {
+                let beta = beta * (1.0 + 1.0e-9 * f64::from(shift));
+                let rate = |options| {
+                    cold_ln_kappa_with_options(&mut CoupledWell::new(1.0), system, beta, options)
+                        .expect("clean surface")
+                };
+                let clean = rate(ColdOptions::default());
+                let mut noisy = Noisy {
+                    well: CoupledWell::new(1.0),
+                    gradients: 0,
+                };
+                let found = cold_ln_kappa_with_options(
+                    &mut noisy,
+                    system,
+                    beta,
+                    on(ColdCurvature::Interpolated),
+                )
+                .expect("noisy surface");
+                let miss = (found.log_kappa - clean.log_kappa).abs();
+                assert!(miss <= clean.bar + found.bar, "{shift}: {miss:.3e}");
+            });
+        }
+    }
+
     #[test]
     fn strict_certification_and_fixed_energies_refuse_the_model() {
         proton(150.0, |system, beta| {

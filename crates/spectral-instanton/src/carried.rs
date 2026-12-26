@@ -325,7 +325,9 @@ impl NodalCurvature {
     /// Each node of `path` takes the matrix of the nearest node of `from` in
     /// the mass-weighted metric, updated by [`bofill`] on the secant between
     /// them. A node whose geometry is bitwise that of its source keeps the
-    /// source's matrix and label; one updated node makes the set a model.
+    /// source's matrix and label; one updated node makes the set a model. A
+    /// node whose secant [`is_noise`] keeps the matrix and also the position of
+    /// its source, so that the next secant is measured from there and is longer.
     /// `None` when an update fails.
     pub(crate) fn carried(
         from: &Self,
@@ -339,8 +341,12 @@ impl NodalCurvature {
                 "the carried curvature does not match the coordinates",
             ));
         }
-        let (q, f) = Self::weigh(path, gradient, masses);
+        let (mut q, mut f) = Self::weigh(path, gradient, masses);
         let nodes = path.len() / d;
+        let noise = GRADIENT_NOISE
+            * f.chunks_exact(d)
+                .map(|at| dot(at, at).sqrt())
+                .fold(0.0, f64::max);
         let mut hessians = Vec::with_capacity(nodes);
         let mut sources = Vec::with_capacity(nodes);
         let mut moved = false;
@@ -367,7 +373,11 @@ impl NodalCurvature {
                 moved = true;
                 let s: Vec<f64> = qt.iter().zip(qu).map(|(a, b)| a - b).collect();
                 let y: Vec<f64> = ft.iter().zip(fu).map(|(a, b)| a - b).collect();
-                if bofill(&mut h, &s, &y, dot(fu, fu).sqrt(), dot(ft, ft).sqrt()) == Secant::Failed
+                if is_noise(&h, &s, &y, noise) {
+                    q[t * d..(t + 1) * d].copy_from_slice(qu);
+                    f[t * d..(t + 1) * d].copy_from_slice(fu);
+                } else if bofill(&mut h, &s, &y, dot(fu, fu).sqrt(), dot(ft, ft).sqrt())
+                    == Secant::Failed
                 {
                     return Ok(None);
                 }
@@ -400,6 +410,26 @@ impl NodalCurvature {
             .map(|a| masses[a].sqrt() * (0..d).map(|b| h[a * d + b] * w[b]).sum::<f64>())
             .collect()
     }
+}
+
+/// Noise of a surface's gradient, by the largest one on the path. The SCF of an
+/// electronic-structure code leaves about this much.
+const GRADIENT_NOISE: f64 = 1.0e-6;
+
+/// The part of a Hessian that `noise / |s|` may reach before a secant is refused.
+const NOISE_IN_HESSIAN: f64 = 0.1;
+
+/// Whether an update of `h` to the secant `h s = y` could take noise of the
+/// gradient for curvature: `s` is so short that the noise divided by it is a
+/// large part of `h`, and `h` predicts `y` to within the noise.
+fn is_noise(h: &[f64], s: &[f64], y: &[f64], noise: f64) -> bool {
+    let norm = |v: &[f64]| dot(v, v).sqrt();
+    let miss: Vec<f64> = y
+        .iter()
+        .zip(h.chunks_exact(s.len()))
+        .map(|(y, row)| y - dot(row, s))
+        .collect();
+    noise > NOISE_IN_HESSIAN * norm(h) * norm(s) && norm(&miss) <= noise
 }
 
 /// Bofill's update of the symmetric `h` to the secant `h s = y`.
@@ -697,6 +727,39 @@ mod tests {
             Secant::Failed
         );
         assert_eq!(failed, h);
+    }
+
+    #[test]
+    fn a_short_move_does_not_carry_the_noise_of_the_gradient() {
+        let masses = vec![1.0, 1.0];
+        let h = vec![2.0, 0.5, 0.5, -1.0];
+        let force = |x: &[f64], noise: f64| {
+            vec![
+                1.0 + h[0] * x[0] + h[1] * x[1] + noise,
+                h[2] * x[0] + h[3] * x[1] - noise,
+            ]
+        };
+        let start = [0.1, 0.2];
+        let (q, f) = NodalCurvature::weigh(&start, &force(&start, 0.0), &masses);
+        let from = NodalCurvature {
+            d: 2,
+            q,
+            f,
+            hessians: vec![h.clone()],
+            provenance: Provenance::Surface,
+        };
+        let moved = [0.1 + 1e-9, 0.2];
+        let carried = |noise| {
+            NodalCurvature::carried(&from, &moved, &force(&moved, noise), &masses)
+                .unwrap()
+                .unwrap()
+        };
+        let kept = carried(1e-7);
+        assert_eq!(kept.hessians, vec![h.clone()]);
+        assert_eq!((kept.q, kept.f), (from.q.clone(), from.f.clone()));
+        assert_eq!(kept.provenance, Provenance::Carried);
+        // What the noise cannot explain is curvature.
+        assert_ne!(carried(1e-4).hessians, vec![h.clone()]);
     }
 
     #[test]

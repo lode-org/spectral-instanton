@@ -32,6 +32,8 @@ minimage = { version = "0.3.5", default-features = false, features = ["capi"] }
 # CON spec v4. readcon-db 0.4 has the same requirement, so a program that links
 # both keeps one copy.
 readcon-core = { version = "0.27.3", default-features = false }
+# The corpus of orbits. 0.4.1 asks for rustc 1.91.1, above the 1.89 of this crate.
+readcon-db = { version = "=0.4.0", default-features = false, optional = true }
 # IEEE 1788.1 binary64 intervals with exact directed rounding; 0.2 needs rustc 1.89.
 maryada = "=0.2.1"
 ndarray = "0.17"
@@ -82,6 +84,9 @@ cuda = []
 hpc = ["openmp", "mpi", "dlpack", "cuda", "capnp-wire"]
 pyo3 = ["dep:pyo3"]
 conf = ["dep:rgconf"]
+# Append the orbit of every rated temperature to a readcon-db corpus. Builds
+# LMDB and zstd from their C sources.
+orbit-corpus = ["dep:readcon-db"]
 # Build the H + CH4 (CBE) surface library into OUT_DIR with python3 and
 # gfortran, from the potential sources in the repository checkout. Tests that
 # need that surface are ignored without it.

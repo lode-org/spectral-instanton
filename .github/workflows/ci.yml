@@ -92,7 +92,7 @@ jobs:
   # tests that call the gpridge library stay ignored, because it is a separate
   # project. The check of `gjp-native` does not link, so it needs no library.
   features:
-    name: features gpridge and gjp-native
+    name: features gpridge, gjp-native and orbit-corpus
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -112,16 +112,16 @@ jobs:
           workspaces: crates/spectral-instanton
       - name: Check the native quadrature rules
         run: cargo check --locked --all-targets --features gjp-native
-      - name: Test the library with gpridge
+      - name: Test the library with gpridge and the corpus of orbits
         run: >-
-          cargo test --release --locked --no-fail-fast --features con,gpridge
-          --lib -- gpridge gp_local::
+          cargo test --release --locked --no-fail-fast --features con,gpridge,orbit-corpus
+          --lib -- gpridge gp_local:: orbit_file::
       # si-gpridge-cpmd needs gpridge, so its tests on the H + CH4 surface run here.
       - name: Test the programs and the examples with gpridge
         run: >-
           cargo test --release --locked --no-fail-fast
-          --features con,gpridge,cbe-surface
-          --bins --examples --test nq_max_cli --test ta_h
+          --features con,gpridge,cbe-surface,orbit-corpus
+          --bins --examples --test nq_max_cli --test ta_h --test orbit_file
 
   # No other job compiles the MPFR certificate of the determinant. `rug` builds
   # GMP and MPFR from source, which needs m4.

@@ -22,7 +22,7 @@ use crate::{
     Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError, AMU,
     KB_DEFAULT,
 };
-use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile};
+use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile, RowOrbit};
 
 pub(crate) const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
 const TWO_CALL_STEP_BOHR: f64 = 3.0e-4;
@@ -298,6 +298,9 @@ pub struct OutputConfig {
     pub path: Option<PathBuf>,
     /// Trajectory of the orbit, written by the `orbit` command only.
     pub orbit_file: Option<PathBuf>,
+    /// Corpus of orbits: a readcon-db directory that takes one trajectory for each
+    /// rated temperature of an `orbit`, `rate` or `scan` run.
+    pub orbit_corpus: Option<PathBuf>,
 }
 
 fn default_format() -> OutputFormat {
@@ -346,6 +349,10 @@ pub struct WorkflowReport {
     /// [`crate::write_orbit_file`].
     #[serde(skip)]
     pub orbit_file: Option<OrbitFile>,
+    /// The orbits of the rated rows of a run whose configuration names a corpus for
+    /// them. See [`crate::write_orbit_corpus`].
+    #[serde(skip)]
+    pub orbits: Vec<RowOrbit>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -771,7 +778,10 @@ impl WorkflowConfig {
                     resolve_path(base, path);
                 }
             }
-            if let Some(path) = &mut output.orbit_file {
+            for path in [&mut output.orbit_file, &mut output.orbit_corpus]
+                .into_iter()
+                .flatten()
+            {
                 if path != Path::new("-") {
                     resolve_path(base, path);
                 }
@@ -813,7 +823,7 @@ pub fn execute(
     let geometry = read_geometry(&config.system)?;
     if let Some(geometry) = geometry
         .as_ref()
-        .filter(|_| config.orbit_file(command).is_some())
+        .filter(|_| config.orbit_file(command).is_some() || config.orbit_corpus().is_some())
     {
         orbit_file::check_masses(&orbit_atoms(config, geometry))?;
     }
@@ -837,6 +847,7 @@ pub fn execute(
         results: Vec::new(),
         rate_constant: None,
         orbit_file: None,
+        orbits: Vec::new(),
     };
     match &config.pes {
         PesConfig::Eckart {
@@ -1487,7 +1498,8 @@ fn run_rows<P: Pes>(
     ) -> Result<Option<f64>, SiError>,
     sample: impl Fn(&mut P, f64, &CosineOrbit<'_>) -> Result<(OrbitFile, u64), SiError>,
 ) {
-    let writes_orbit = config.orbit_file(command).is_some();
+    let collects = config.orbit_corpus().is_some();
+    let writes_orbit = collects || config.orbit_file(command).is_some();
     let turning = |orbit: Option<&Orbit>| orbit.and_then(|orbit| turning_points(orbit, free));
     let mut previous = monitor(pes);
     if let Some(reason) = previous.failure.as_deref() {
@@ -1516,6 +1528,10 @@ fn run_rows<P: Pes>(
     let mut saddle_calls = u64::from(config.route == RateRoute::Uniform);
     for &temperature in command_temperatures(config, command) {
         let started = Instant::now();
+        if collects {
+            // The orbit of another row does not stand in for the orbit of this one.
+            report.orbit_file = None;
+        }
         let effective = effective_temperature(config, temperature);
         let beta = 1.0 / (KB_DEFAULT * effective);
         let options = cold_options(config);
@@ -1787,6 +1803,15 @@ fn run_rows<P: Pes>(
         }
         // A row that a soft mode was integrated for has another orbit.
         orbits.push(solved.filter(|_| record.formula == Some(RateFormula::Gaussian)));
+        if collects && record.refusal.is_none() {
+            if let Some(orbit) = report.orbit_file.clone() {
+                report.orbits.push(RowOrbit {
+                    row: report.results.len(),
+                    temperature_k: record.temperature_k,
+                    orbit,
+                });
+            }
+        }
         report.results.push(record);
     }
     crossover::add_uniform(
@@ -4555,6 +4580,7 @@ mod tests {
             results: vec![row],
             rate_constant: None,
             orbit_file: None,
+            orbits: Vec::new(),
         }
     }
 

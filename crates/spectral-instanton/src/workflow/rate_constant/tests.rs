@@ -282,6 +282,7 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
         results: Vec::new(),
         rate_constant: None,
         orbit_file: None,
+        orbits: Vec::new(),
     }
 }
 

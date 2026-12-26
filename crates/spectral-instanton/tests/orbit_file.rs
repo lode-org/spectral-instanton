@@ -45,6 +45,110 @@ fn an_orbit_file_that_cannot_be_written_is_refused_before_the_run() {
 }
 
 #[test]
+fn a_corpus_of_orbits_that_cannot_be_written_is_refused_before_the_run() {
+    let directory = temporary_directory("spectral-instanton-orbit-corpus");
+    let corpus = directory.join("orbits.db");
+    let mut cases = Vec::new();
+    if cfg!(feature = "orbit-corpus") {
+        cases.extend([
+            ("rate", "eckart.toml", corpus.as_path(), "have none"),
+            ("scan", "proton.toml", corpus.as_path(), "have none"),
+            (
+                "orbit",
+                "h-ch4-cbe.toml",
+                Path::new("-"),
+                "needs a directory",
+            ),
+        ]);
+    } else {
+        cases.push((
+            "rate",
+            "h-ch4-cbe.toml",
+            corpus.as_path(),
+            "orbit-corpus feature",
+        ));
+    }
+    for (command, config, path, reason) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .arg(command)
+            .arg(manifest().join("examples/config").join(config))
+            .arg("--orbit-corpus")
+            .arg(path)
+            .output()
+            .expect("run spectral-instanton");
+        assert_eq!(output.status.code(), Some(2), "{command} {config}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{command} {config}: {stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(!corpus.exists());
+    }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[cfg(feature = "orbit-corpus")]
+#[test]
+#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+fn a_scan_appends_the_orbit_of_every_temperature_to_the_corpus() {
+    use readcon_db::{ConCorpus, FrameKey};
+
+    let directory = temporary_directory("spectral-instanton-orbit-corpus-scan");
+    let shipped = manifest().join("examples/config");
+    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml"))
+        .expect("read config")
+        .replace("[300.0]", "[300.0, 250.0]")
+        .replace("\"../", &format!("\"{}/../", shipped.display()));
+    let config = directory.join("cbe.toml");
+    std::fs::write(&config, text).expect("write config");
+    let corpus = directory.join("orbits.db");
+    let scan = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+            .arg("scan")
+            .arg(&config)
+            .arg("--orbit-corpus")
+            .arg(&corpus)
+            .output()
+            .expect("run spectral-instanton");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("report")
+    };
+    let report = scan();
+    // A second run appends after the trajectories of the first.
+    scan();
+    let stored = ConCorpus::open_readonly(&corpus).expect("corpus");
+    for trajectory in 1..=4_u64 {
+        let row = &report["results"][((trajectory - 1) % 2) as usize];
+        let metadata = stored
+            .trajectory_metadata(trajectory)
+            .expect("trajectory")
+            .expect("metadata");
+        let kept = &metadata["spectral_rate_report"];
+        assert_eq!(kept["command"], "scan");
+        assert_eq!(kept["results"].as_array().expect("rows").len(), 1);
+        assert_eq!(kept["results"][0]["temperature_k"], row["temperature_k"]);
+        assert_eq!(kept["results"][0]["status"], "ok");
+        let text = stored
+            .get_frame_text(FrameKey {
+                traj_id: trajectory,
+                frame_idx: 0,
+            })
+            .expect("frame");
+        let first = ConFrameIterator::new(&text)
+            .next()
+            .expect("frame")
+            .expect("CON frame");
+        let orbit = &first.header.metadata["spectral_orbit"];
+        assert!(orbit["nodes"].as_u64().expect("nodes") >= 65);
+    }
+    assert!(stored.trajectory_metadata(5).is_err());
+    stored.close();
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+#[test]
 fn one_file_cannot_hold_the_report_and_the_orbit() {
     let directory = temporary_directory("spectral-instanton-one-file");
     std::fs::create_dir(directory.join("below")).expect("create directory");

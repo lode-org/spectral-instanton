@@ -8,7 +8,7 @@ A run writes one report. JSON is the full form; CSV flattens the same fields, wi
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
 | 3      | The report was written and every row is =refused=.                          |
-| 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
+| 2      | The configuration could not be read, or the run could not start. No report. An orbit file or a corpus of orbits that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
 
@@ -329,6 +329,30 @@ The cell, its orientation, the boundary conditions and the atom ids come from a 
 On a =bend-integrated= row the file holds the bent orbit that the =orbit= fields and =bend.gaussian= describe, one of three equivalent ones. =components.action= is null on that row, so =action_over_hbar= in the file is the only place with its action.
 
 The surface is evaluated at 65 nodes or more for the file. =evaluations.forces= includes them.
+
+* Corpus of orbits
+=orbit=, =rate= and =scan= with =--orbit-corpus DIRECTORY= or =[output].orbit_corpus= append the orbit of every rated temperature to a [[https://github.com/lode-org/readcon-db][readcon-db]] corpus. The program needs the =orbit-corpus= feature for it:
+
+#+begin_src sh
+cargo run --release --features cbe-surface,orbit-corpus --bin spectral-instanton -- \
+  scan examples/config/h-ch4-cbe.toml --orbit-corpus orbits.db
+#+end_src
+
+Each orbit is one trajectory with the frames of the orbit file above. Its number follows the last trajectory of the corpus, so one corpus collects the runs of a campaign: other temperatures, other systems and other surfaces. A refused temperature appends nothing. The corpus is written after the report.
+
+The metadata of a trajectory is the object ={"spectral_rate_report": ...}=. It has a copy of the report with the row of this temperature alone in =results=, so the rate, its error and the counts of the run stay beside the path.
+
+#+begin_src python
+from readcon_db import ConCorpus
+
+corpus = ConCorpus("orbits.db", readonly=True)
+report = corpus.trajectory_metadata(1)["spectral_rate_report"]
+print(report["results"][0]["temperature_k"], report["results"][0]["ln_kappa"])
+#+end_src
+
+=chemparseplot.parse.spectral_instanton.read_orbit= reads one trajectory of the corpus as it reads an orbit file, and =chemparseplot.parse.spectral_rate.read_rate_report= reads the report of its metadata.
+
+The corpus is a directory with a memory-mapped database. readcon-db refuses a directory on a network file system, so name a local disk. A build without the feature refuses the request before the run, with exit status 2.
 
 * Chirp map from a surface-provider calculation
 The =surface_rates= example exports a C interface for applications that supply their own potential. A strict chirped rate can use a map fitted on independent data. Call =spectral_surface_rate_refined_on_map= with mode 2, a physical-time cosine seed, and a two-double array containing the center in radians and the width. A null map selects the configured fit. The ordinary =spectral_surface_rate_refined= entry point also uses that fit.

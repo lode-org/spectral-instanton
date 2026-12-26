@@ -274,8 +274,9 @@ The table needs =system.molecule = true= with no fixed atoms and a surface of ki
 | =format=     | ="json"=, ="csv"= or ="text"= | ="json"= | Report format. ="text"= is a short table for reading.                                                                                                     |
 | =path=       | path                | none     | Where to write the report. ="-"= or absent means standard output.                                                                                      |
 | =orbit_file= | path                | none     | Where =orbit= writes the path of the atoms, as a =.con= trajectory. =rate= and =scan= ignore it. See [[file:output.org][the output reference]]. |
+| =orbit_corpus= | path              | none     | A readcon-db directory that takes the orbit of every rated temperature of =orbit=, =rate= and =scan=, one trajectory each. Needs a build with the =orbit-corpus= feature. See [[file:output.org][the output reference]]. |
 
-=--format=, =--output= and, for =orbit=, =--orbit-file= on the command line override this table. A path on the command line is resolved from the working directory.
+=--format=, =--output=, =--orbit-corpus= and, for =orbit=, =--orbit-file= on the command line override this table. A path on the command line is resolved from the working directory.
 
 * Examples
 H + CH4 with its rate constants is in =examples/config/h-ch4-cbe-rate-constant.toml=.

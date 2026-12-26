@@ -94,6 +94,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =temperature_k=                   | The temperature.                                                                                 |
 | =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends or when [[*Paths that merge][paths merge]], or =refused= without an instanton rate. |
 | =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
+| =harmonic_ratio_to_exact=         | For a molecule, instanton over exact rate on its harmonic surfaces, see [[*Error on the harmonic surfaces][there]]. Null for the other models. |
 | =ratio_to_classical=              | Instanton rate over the classical rate.                                                          |
 | =exact_ratio_to_classical=        | Exact golden-rule rate over the classical rate.                                                  |
 | =rate_per_s=, =exact_rate_per_s=  | Both rates in s⁻¹.                                                                               |
@@ -247,6 +248,7 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =next_order=, =reactant_next_order=                        | $c$ for $N$ and for $\rho$. A negative one is contained in them.                                  |
 | =stationary_temperature_k=                                 | Temperature of the minimum of $W$.                                                               |
 | =correlation_return=                                       | As above, for the bath or the molecule at this temperature.                                      |
+| =harmonic_ratio_to_exact=                                  | As above, at this temperature.                                                                   |
 | =action=, =product_time_fraction=                          | Those of the thermal path at this temperature.                                                   |
 | =thermal_paths=, =gradients=, =hessians=                   | Instantons and evaluations of the surfaces for the whole row.                                    |
 | =warning=                                                  | As above. The bath and the molecule are checked at =stationary_temperature_k=.                    |
@@ -359,6 +361,7 @@ Isotopes make some of them different. =channels= in a row has one entry for each
 | =rate_per_s=               | Rate through all of them.                                                  |
 | =ln_error=                 | As =ln_rate_error= or =ln_error=, for this kind.                           |
 | =action=, =product_time_fraction=, =stationary_temperature_k= | Those of its path. The last one is for a fixed energy. |
+| =harmonic_ratio_to_exact=  | As for the row, on the harmonic surfaces of this kind.                     |
 | =refusal=                  | Null, or why this kind has no rate.                                        |
 
 A row is refused with the first of its kinds that has no rate. The exception is a fixed energy below the lowest level of the product of one kind: no state is open there, so this kind adds nothing to the sum of the others. When this holds for every kind, the row is refused.
@@ -372,22 +375,40 @@ A path that leaves the symmetry of its crossing point is refused, because its mi
 
 =classical_rate_per_s= is nonadiabatic transition-state theory: classical motion through the lowest crossing with quantum vibrations of the reactant and in the crossing. =classical_refusal= says why it is missing. =exact_rate_per_s= is always null.
 
+** Error on the harmonic surfaces
+=harmonic_ratio_to_exact= is the instanton divided by the integral over the first decay of the correlation function, both on the quadratic surfaces at the crossing point. This integral is the exact golden-rule rate of these surfaces. That of a row counts each kind of crossing with its rate.
+
+It tests the instanton on harmonic surfaces and not on those of the molecule, where the error can be another one. It is null in these cases:
+- More than 5 % of the correlation function comes back. The integral then depends on where it ends.
+- The integral belongs to a [[*A second crossing][second crossing]] and not to the path, or the harmonic surfaces have no path.
+- The integral does not converge.
+- The reactant bends down in a direction at the crossing point, as a bond does beyond its inflection point. Its harmonic surface has no levels there, but the reactant has.
+
 ** Warnings of a molecule
 A molecule is no bath, and its instanton can have an error that the bath command would see. The command takes the quadratic surfaces at the crossing point, also with engines, and integrates their correlation function over real time. =warning= says what it finds. It changes neither the status nor the rate, because the vibrations of a real molecule are not harmonic.
 
 | Warning                                      | Limit             | Meaning                                                                                  |
 |----------------------------------------------+-------------------+------------------------------------------------------------------------------------------|
 | The correlation function comes back.         | 0.05              | =correlation_return= of the quadratic surfaces. The bath has no rate from 0.9 on. In a real molecule the anharmonic vibrations and the turning can prevent the return. |
-| The integral over the time differs.          | a factor of 1.2   | The integral over the first decay, divided by the instanton of the same surfaces. It is the error of the instanton there, and it is large for low barriers and at low temperature. |
-| A singularity separates the path.            |                   | The trace of the correlation function diverges at the time of the path, so the path does not belong to the integral and =correlation_return= is null. This happens when the product is not bound. |
+| The integral over the time differs.          | a factor of 1.1   | The instanton of the harmonic surfaces divided by the integral over the first decay. It is the error of the instanton there, and it is large for low barriers and at low temperature. A function that comes back has the first warning only. |
+| The harmonic surfaces cross again.           | a factor of 1.1   | A second crossing, whose path has the integral over the time, see [[*A second crossing][below]]. |
+| A singularity separates the path.            |                   | The trace of the correlation function diverges at the time of the path, and no other line was found on which it converges. =correlation_return= is null here and in the row above. |
 | An image of the crossing point is close.     | 0.1 to 0.2 bohr   | A rearrangement moves an atom of the crossing point by this distance. The image counts as the same crossing. If it is another one, the rate is up to twice as large. |
 | An image of the path is close.               | 0.1 to 0.2 bohr   | The same for a path that is less symmetric than its crossing point.                      |
 
 The example has a warning: it has only six vibrations, and 99 % of its correlation function comes back.
 
-The integral needs no engine calls. For a molecule of five atoms it takes about 0.01 to 0.02 s for each crossing point and temperature. The time grows with the number of vibrations and with the span of their frequencies. With quadratic surfaces and vibrations from 30 to 3300 cm⁻¹ it is about 30 % of the run: 2 of 7 s for 30 vibrations, and 13 of 46 s for 66, on one thread.
+The integral needs no engine calls, except for a [[*A second crossing][second crossing]]. For a molecule of five atoms it takes about 0.01 to 0.02 s for each crossing point and temperature. The time grows with the number of vibrations and with the span of their frequencies. With quadratic surfaces and vibrations from 30 to 3300 cm⁻¹ it is about 30 % of the run: 2 of 7 s for 30 vibrations, and 13 of 46 s for 66, on one thread.
 
 A molecule can be in the inverted regime too. Both surfaces then rise in the same direction at the crossing point, and =product_time_fraction= is below 0, or above 1 where the reactant is the steeper one. A rate at a fixed energy is refused there, because it needs slopes of opposite sign.
+
+** A second crossing
+A product that bends down at the crossing point has a harmonic surface that falls on both sides. On the side of the reactant it can meet the reactant again, often close to its minimum. The integral over the time then belongs to the path of that second crossing, and says nothing about the path of the first one. The two rates can differ by many orders of magnitude. A singularity of the correlation function lies between the paths.
+
+This alone is no error of the rate. A rate is for one crossing point and those equivalent to it. For products along one coordinate that go up on the side of the reactant, it stayed within 7 % of the exact rate behind the singularity.
+
+- With engines the command takes the energies of both states at eight geometries on the straight line from the crossing point to the second crossing. The row has no warning when the states keep their order there and are apart at the end by more than half the largest gap that the harmonic surfaces have on the line. The methoxy cation with AM1 is such a case: its two states are 23 kcal/mol apart where the harmonic surfaces cross again. The command does not look beside this line, so it can miss a crossing that needs a detour.
+- With files the harmonic surfaces are all there is. The =warning= says where the path of the second crossing changes the surface: how far away, and how much lower or higher. It also has the power of ten between the integral and the instanton. When the molecule has it, it needs a rate of its own.
 
 * Diabatic states from a file
 Any two states that are polynomials in a few coordinates, with a coupling that can change with the geometry. The configuration =crates/spectral-instanton/examples/config/golden-rule-two-states.toml= is an atom that leaves an anharmonic well for a repulsive line:

@@ -11,6 +11,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, closed]
     paths:
+      - "clippy.toml"
       - "crates/spectral-instanton/Cargo.toml"
       - "crates/spectral-instanton/Cargo.lock"
       - "crates/spectral-instanton/build.rs"

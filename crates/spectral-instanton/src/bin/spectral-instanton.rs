@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use spectral_instanton::any_coupling_workflow::{self, AnyCouplingConfig};
+use spectral_instanton::golden_workflow::any_coupling::{self, JoinedConfig};
 use spectral_instanton::golden_workflow::{self, GoldenConfig};
 use spectral_instanton::workflow::{
     execute, write_or_print, OutputConfig, OutputFormat, WorkflowCommand, WorkflowConfig,
@@ -30,15 +31,22 @@ enum Command {
     /// Golden-rule rate of a two-state model, at weak coupling only.
     ///
     /// Compares the instanton with the exact golden-rule rate of the same model, at the
-    /// configured temperatures also with classical (Marcus) theory, or at fixed energies.
+    /// configured temperatures also with classical (Marcus) theory, or at fixed energies. A
+    /// crossing point with its frequencies also has the rate of Landau and Zener.
     /// All of them are of second order in the diabatic coupling. They do not hold at strong coupling, and the command does not check how
     /// strong the coupling is.
     GoldenRule(Arguments),
-    /// Rate of a one-coordinate two-state model at any coupling, beside the exact rate.
+    /// Rate of a two-state model at any coupling.
     ///
-    /// The model is a double well, with or without a bias, or a bound state that crosses a repulsive one.
+    /// For a bath of harmonic modes or diabatic states from a file, with any number of
+    /// coordinates, the rate joins the golden rule with the rate on the lower adiabatic
+    /// surface. The report has both limits and an estimate of the error that includes the
+    /// theory. A row without one of the limits is refused, as in the inverted regime or with
+    /// less than 2 k_B T of a barrier left.
     ///
-    /// Holds from weak to strong coupling while the lower adiabatic surface keeps a clear
+    /// A model with one coordinate has the exact rate beside it. It is a double well, with or without a bias, or a bound state that crosses a repulsive one.
+    ///
+    /// Its rate holds from weak to strong coupling while the lower adiabatic surface keeps a clear
     /// barrier, at a temperature that is neither close to the crossover nor low. A row is
     /// refused when the quantum fluctuations around the path would change the rate by more
     /// than about 20 %, because the wells are not harmonic over them or because the path is at
@@ -207,17 +215,38 @@ fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiE
     let config = GoldenConfig::from_path(&arguments.config)?;
     refuse_text(&arguments, config.output.as_ref())?;
     let (format, output) = destination(&arguments, config.output.as_ref());
+    config.require_format(format)?;
     let report = golden_workflow::execute(&config)?;
     golden_workflow::write_or_print(&report, format, output)?;
+    if let Some(warning) = report
+        .crossing_point
+        .as_ref()
+        .and_then(|crossing| crossing.mass_warning.as_ref())
+    {
+        eprintln!("spectral-instanton warning: {warning}");
+    }
     Ok(!report.every_row_refused())
 }
 
 fn run_any_coupling(arguments: Arguments) -> Result<bool, spectral_instanton::SiError> {
+    if JoinedConfig::is_in(&arguments.config)? {
+        return run_joined(arguments);
+    }
     let config = AnyCouplingConfig::from_path(&arguments.config)?;
     refuse_text(&arguments, config.output.as_ref())?;
     let (format, output) = destination(&arguments, config.output.as_ref());
     let report = any_coupling_workflow::execute(&config)?;
     any_coupling_workflow::write_or_print(&report, format, output)?;
+    Ok(report.results.iter().any(|row| row.refusal.is_none()))
+}
+
+/// The command for a model with many coordinates.
+fn run_joined(arguments: Arguments) -> Result<bool, spectral_instanton::SiError> {
+    let config = JoinedConfig::from_path(&arguments.config)?;
+    refuse_text(&arguments, config.output.as_ref())?;
+    let (format, output) = destination(&arguments, config.output.as_ref());
+    let report = any_coupling::execute(&config)?;
+    any_coupling::write_or_print(&report, format, output)?;
     Ok(report.results.iter().any(|row| row.refusal.is_none()))
 }
 

@@ -15,10 +15,14 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, gamma, ln_certified};
+use rgsafemath_core::{
+    blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, expm1_certified, gamma, ln_certified,
+};
 
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
+use crate::linalg;
+use crate::lower_adiabatic::Local;
 use crate::nonadiabatic_lobatto::LobattoGoldenSeed;
 use crate::pes::{Pes, PesDeriv};
 use crate::quad::{gauss_legendre_rule, QuadratureRule};
@@ -44,6 +48,17 @@ pub const NO_RATE_RETURN: f64 = 0.9;
 /// [`SpinBoson::correlation_return`] above which the rate is approximate, because it
 /// depends on where the time integral ends. This is the error of a good instanton.
 pub const APPROXIMATE_RETURN: f64 = 0.01;
+
+/// Grid of the density of [`SpinBoson::brownian_oscillator`] and its half-width in the
+/// logarithm of the frequency.
+const DENSITY_POINTS: usize = 20_001;
+const DENSITY_RANGE: f64 = 13.0;
+/// The poles of the rule go beyond the rates of the oscillator by this factor.
+const POLES_BEYOND: f64 = 3.0;
+/// Smallest friction over the frequency. The peak of a weaker one is as narrow as the grid.
+const LEAST_DAMPING: f64 = 0.02;
+/// The rule converges to all digits with fewer modes.
+const MOST_OSCILLATOR_MODES: usize = 60;
 
 fn positive(value: f64) -> bool {
     value.is_finite() && value > 0.0
@@ -72,6 +87,28 @@ pub struct HarmonicWell {
     stiffness: Vec<f64>,
     centre: Vec<f64>,
     minimum: f64,
+}
+
+impl HarmonicWell {
+    pub(crate) fn local(&self, x: &[f64]) -> Local {
+        let d = x.len();
+        let shifts: Vec<f64> = x.iter().zip(&self.centre).map(|(x, c)| x - c).collect();
+        let gradient: Vec<f64> = self
+            .stiffness
+            .iter()
+            .zip(&shifts)
+            .map(|(k, shift)| k * shift)
+            .collect();
+        let mut hessian = vec![0.0; d * d];
+        for (k, stiffness) in self.stiffness.iter().enumerate() {
+            hessian[k * (d + 1)] = *stiffness;
+        }
+        Local {
+            energy: self.minimum + 0.5 * exact_dot_f64(&gradient, &shifts),
+            gradient,
+            hessian,
+        }
+    }
 }
 
 impl Pes for HarmonicWell {
@@ -191,6 +228,83 @@ pub(crate) fn log_vibrational_partition(omega: &[f64], beta: f64) -> f64 {
     exact_sum_f64(&terms)
 }
 
+/// Squares of the frequencies in units of that of the oscillator, and their shares of the
+/// reorganization energy, for the density of [`SpinBoson::brownian_oscillator`].
+///
+/// This is a Gauss rule for the rational functions with poles at `w^2 = -v_j^2`. A bath enters
+/// the action of a path through `1 / (w^2 + v^2)` at the frequencies `v` of the path, so the
+/// poles go from below the slowest rate of the oscillator, `W^2 / g`, to above the friction.
+/// The nodes are the eigenvalues of `w^2` in the space that one division for each pole spans.
+fn oscillator_rule(modes: usize, damping: f64) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let square: Vec<f64> = (0..DENSITY_POINTS)
+        .map(|k| {
+            let place = 2.0 * k as f64 / (DENSITY_POINTS - 1) as f64 - 1.0;
+            (2.0 * DENSITY_RANGE * place).exp()
+        })
+        .collect();
+    // The share of `lambda` in a step of the logarithm of the frequency.
+    let share =
+        |square: &f64| square.sqrt() / ((square - 1.0).powi(2) + damping * damping * square);
+    let mut basis = vec![square.iter().map(|w| share(w).sqrt()).collect::<Vec<f64>>()];
+    let scale = |v: &mut Vec<f64>| {
+        let size = blue_norm2(v);
+        v.iter_mut().for_each(|value| *value /= size);
+    };
+    scale(&mut basis[0]);
+    let slowest = (1.0 / damping).min(1.0) / POLES_BEYOND;
+    let fastest = damping.max(1.0) * POLES_BEYOND;
+    for pole in 1..modes {
+        // Neighbours in this order are far apart, which keeps the vectors independent.
+        let place = van_der_corput(pole);
+        let pole = slowest * (fastest / slowest).powf(place);
+        let last = &basis[basis.len() - 1];
+        let mut next: Vec<f64> = last
+            .iter()
+            .zip(&square)
+            .map(|(v, w)| v / (w + pole * pole))
+            .collect();
+        scale(&mut next);
+        for _ in 0..3 {
+            for vector in &basis {
+                let part = exact_dot_f64(&next, vector);
+                next.iter_mut()
+                    .zip(vector)
+                    .for_each(|(value, other)| *value -= part * other);
+            }
+            scale(&mut next);
+        }
+        basis.push(next);
+    }
+    let mut matrix = vec![0.0; modes * modes];
+    for (i, row) in basis.iter().enumerate() {
+        let image: Vec<f64> = row.iter().zip(&square).map(|(v, w)| v * w).collect();
+        for (j, column) in basis.iter().enumerate().take(i + 1) {
+            let entry = exact_dot_f64(&image, column);
+            matrix[i * modes + j] = entry;
+            matrix[j * modes + i] = entry;
+        }
+    }
+    let (nodes, vectors) = linalg::eigh(&matrix, modes)?;
+    if !nodes.iter().all(|node| *node > 0.0 && node.is_finite()) {
+        return Err(SiError::runtime(
+            "the modes of the bath are too many to be told apart",
+        ));
+    }
+    let shares = vectors[..modes].iter().map(|v| v * v).collect();
+    Ok((nodes, shares))
+}
+
+/// Points that fill `(0, 1)` evenly from the first on.
+fn van_der_corput(mut index: usize) -> f64 {
+    let (mut value, mut digit) = (0.0, 0.5);
+    while index > 0 {
+        value += digit * (index % 2) as f64;
+        digit *= 0.5;
+        index /= 2;
+    }
+    value
+}
+
 impl SpinBoson {
     /// Bath with the Debye spectral density
     /// `J(w) = (lambda / 2) w w_c / (w^2 + w_c^2)` in the discretization
@@ -223,6 +337,59 @@ impl SpinBoson {
         Ok(Self {
             huang_rhys: omega.iter().map(|omega| share / omega).collect(),
             omega,
+            driving_force,
+        })
+    }
+
+    /// Bath with the spectral density of a damped oscillator with the frequency `W` and the
+    /// friction `g`, `J(w) = (lambda / 2) g W^2 w / ((w^2 - W^2)^2 + g^2 w^2)`.
+    ///
+    /// The modes are the nodes of a rational Gauss rule, so that few of them stand for the
+    /// continuous bath: with 14 the golden-rule rate has five digits and the imaginary
+    /// frequency of the adiabatic barrier four, for a friction from `W` to `32 W`.
+    ///
+    /// This is the model of Lawrence, Fletcher, Lindoy and Manolopoulos, J. Chem. Phys. 151,
+    /// 114119 (2019), doi:10.1063/1.5116800.
+    pub fn brownian_oscillator(
+        modes: usize,
+        reorganization_energy: f64,
+        frequency: f64,
+        friction: f64,
+        driving_force: f64,
+    ) -> Result<Self, SiError> {
+        if modes == 0 || modes > MOST_OSCILLATOR_MODES {
+            return Err(SiError::value(format!(
+                "a bath of this density needs 1 to {MOST_OSCILLATOR_MODES} modes"
+            )));
+        }
+        if !positive(reorganization_energy) || !positive(frequency) || !positive(friction) {
+            return Err(SiError::value(
+                "the reorganization energy, the frequency of the oscillator and its friction have to be positive",
+            ));
+        }
+        if !driving_force.is_finite() {
+            return Err(SiError::value("the driving force is not finite"));
+        }
+        let damping = friction / frequency;
+        if !(LEAST_DAMPING..=1.0 / LEAST_DAMPING).contains(&damping) {
+            return Err(SiError::value(format!(
+                "the friction has to be {LEAST_DAMPING} to {} times the frequency of the oscillator",
+                1.0 / LEAST_DAMPING
+            )));
+        }
+        let (nodes, shares) = oscillator_rule(modes, damping)?;
+        let omega: Vec<f64> = nodes
+            .iter()
+            .map(|square| frequency * square.sqrt())
+            .collect();
+        let huang_rhys = omega
+            .iter()
+            .zip(&shares)
+            .map(|(omega, share)| reorganization_energy * share / omega)
+            .collect();
+        Ok(Self {
+            omega,
+            huang_rhys,
             driving_force,
         })
     }
@@ -589,6 +756,33 @@ mod tests {
         // decay.
         assert!(at(12, 1.0, 2.398, 0.25).require_rate(1.0).unwrap() < 1e-8);
         assert!(at(12, 0.025, 14.388, 0.25).require_rate(1.0).is_err());
+    }
+
+    /// `log10(k beta hbar)` of the continuous bath, from a quadrature over the density in
+    /// SciPy. The published tables have -8.00, -9.05 and -9.12.
+    #[test]
+    fn a_few_modes_stand_for_the_damped_oscillator() {
+        for (frequency, friction, expected) in [
+            (4.0, 4.0, -7.998_934),
+            (4.0, 128.0, -9.046_227),
+            (0.5, 0.5, -9.122),
+        ] {
+            let bath = |modes| {
+                SpinBoson::brownian_oscillator(modes, 60.0, frequency, friction, 0.0).unwrap()
+            };
+            let model = bath(14);
+            assert!((model.reorganization_energy() - 60.0).abs() < 1e-12);
+            let rate = model.exact_rate(1.0, 0.1).unwrap().log_rate / 10f64.ln();
+            assert!(
+                (rate - expected).abs() < 1e-3,
+                "{frequency} {friction}: {rate}"
+            );
+            let more = bath(24).exact_rate(1.0, 0.1).unwrap().log_rate / 10f64.ln();
+            assert!((rate - more).abs() < 5e-5, "{rate} {more}");
+        }
+        assert!(SpinBoson::brownian_oscillator(14, 60.0, 4.0, 0.01, 0.0).is_err());
+        assert!(SpinBoson::brownian_oscillator(0, 60.0, 4.0, 4.0, 0.0).is_err());
+        assert!(SpinBoson::brownian_oscillator(14, 60.0, 4.0, f64::NAN, 0.0).is_err());
     }
 
     #[test]

@@ -178,6 +178,51 @@ impl Pes for Stiffer {
     }
 }
 
+/// A barrier along a line whose products carry noise, and which has a second way
+/// to them.
+struct Noisy {
+    barrier: Barrier,
+    /// Largest noise of one product, relative to the direction.
+    noise: f64,
+    /// Products of the first way since the last one of the second.
+    since: usize,
+}
+
+impl Noisy {
+    fn differenced(&self, x: &[f64], v: &[f64], salt: u64) -> Vec<f64> {
+        let mut state = salt;
+        for value in x.iter().chain(v) {
+            state = (state ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            state ^= state >> 29;
+        }
+        state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let unit = ((state ^ (state >> 32)) >> 11) as f64 / (1_u64 << 52) as f64 - 1.0;
+        let mut product = self.barrier.hessian_times(x, v);
+        product[0] += self.noise * unit * v[0];
+        product
+    }
+}
+
+impl Pes for Noisy {
+    fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
+        self.barrier.evaluate(points, count, width, order)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.since += 1;
+        Ok(self.differenced(x, v, 0x51))
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.since = 0;
+        Ok(Some(self.differenced(x, v, 0xa7)))
+    }
+}
+
 struct Case {
     barrier: Barrier,
     masses: Vec<f64>,
@@ -375,6 +420,39 @@ fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
             assert_covers(&rate, case.exact(0.0, ratio), &format!("β/βc {ratio}"));
         }
     }
+}
+
+/// Noise that is too large ends the determinant with its own refusal, and no
+/// search for a corner follows the measurement of the noise. Small noise does not
+/// hide a corner, and is in the bar of the grid that has it as a node.
+#[test]
+fn noise_of_the_products_starts_no_search_for_a_corner() {
+    let run = |profile: Profile, noise: f64| {
+        let case = Case::new(profile, 0.0, 0.0, 12.0);
+        let mut surface = Noisy {
+            barrier: Barrier::line(profile),
+            noise,
+            since: 0,
+        };
+        let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
+        (rate, surface.since)
+    };
+    let (refused, since) = run(narrow, 1e-3);
+    let refusal = refused.expect_err("noise above the limit").to_string();
+    assert!(
+        refusal.starts_with("sector_refusal:product_noise:"),
+        "{refusal}"
+    );
+    assert_eq!(since, 0, "products after the noise was known");
+    let quiet = run(ridge::<10>, 0.0).0.expect("quiet corner");
+    let noisy = run(ridge::<10>, 1e-5).0.expect("noisy corner");
+    let change = (noisy.log_kappa - quiet.log_kappa).abs();
+    assert!(
+        noisy.bar > 2.0 * quiet.bar && change < noisy.bar,
+        "{change:e} {:e} {:e}",
+        noisy.bar,
+        quiet.bar
+    );
 }
 
 #[test]

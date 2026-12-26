@@ -292,6 +292,24 @@ impl Correlation {
         })
     }
 
+    /// The return on the line where the function is smallest on the real axis. Between two
+    /// bound surfaces its logarithm is convex, so there is one such line, and no path is needed
+    /// to find it. `None` when a surface is not bound.
+    pub fn returned_without_path(&self) -> Option<f64> {
+        let mut frequencies = self.states.iter().flat_map(|state| &state.frequencies);
+        if !frequencies.all(|w| w.im == 0.0 && w.re > 0.0) {
+            return None;
+        }
+        let step = 1e-3 * self.beta;
+        let [low, high] = [2.0 * step, self.beta - 2.0 * step];
+        let rise = |s: f64| Some(self.log_start(s + step)? - self.log_start(s - step)?);
+        if !(rise(low)? < 0.0 && rise(high)? > 0.0) {
+            return None;
+        }
+        let falls = |s: f64| rise(s).is_some_and(|rise| rise < 0.0);
+        self.behaviour(bisect(low, high, falls))?.returned
+    }
+
     fn returned(&self, modulus: &impl Fn(f64) -> f64, half: f64, width: f64) -> Option<f64> {
         let count = (2.0 * half * width).ceil().max(16.0);
         if count * (2 * PERIODS) as f64 > MOST_TIMES as f64 {
@@ -378,6 +396,50 @@ fn bisect(mut from: f64, mut to: f64, holds: impl Fn(f64) -> bool) -> f64 {
         }
     }
     from
+}
+
+/// Energy, gradient and row-major Hessian of a surface at the crossing, in mass-weighted
+/// coordinates.
+pub(super) type Surface = (f64, Vec<f64>, Vec<f64>);
+
+/// Both surfaces without the downward vibrations of the product, or `None` when these stay.
+///
+/// On a harmonic surface such a vibration takes the molecule away for good, and nothing comes
+/// back. Where the molecule has a force along one of them, it does fall apart that way, and all
+/// of them stay. Without a force they are bends that the molecule holds further out, and the
+/// other vibrations then bring it back to the crossing. There is a force when the top along the
+/// vibration is more than half a quantum above the crossing.
+///
+/// `asked` says that the product itself is asked whether it holds the molecule. Where it cannot
+/// be, a product that has most of its force along the downward vibrations falls apart too.
+pub(super) fn without_free_bends(
+    surfaces: [(f64, &[f64], &[f64]); 2],
+    asked: bool,
+) -> Result<Option<[Surface; 2]>, SiError> {
+    let (_, gradient, hessian) = surfaces[1];
+    let n = gradient.len();
+    let (curvatures, directions) = linalg::eigh(hessian, n)?;
+    let mode = |k: usize| -> Vec<f64> { (0..n).map(|i| directions[i * n + k]).collect() };
+    let force = |k: usize| exact_dot_f64(&mode(k), gradient).powi(2);
+    let has_force = |k: usize| force(k) > (-curvatures[k]).powf(1.5);
+    let (downward, kept): (Vec<usize>, Vec<usize>) = (0..n).partition(|k| curvatures[*k] < 0.0);
+    let along: f64 = downward.iter().map(|k| force(*k)).sum();
+    let falls = !asked && along > 0.5 * exact_dot_f64(gradient, gradient);
+    if downward.is_empty() || kept.is_empty() || falls || downward.into_iter().any(has_force) {
+        return Ok(None);
+    }
+    let kept: Vec<Vec<f64>> = kept.into_iter().map(mode).collect();
+    Ok(Some(surfaces.map(|(energy, gradient, hessian)| {
+        let rows: Vec<&[f64]> = hessian.chunks_exact(n).collect();
+        let bent = |b: &[f64]| -> Vec<f64> { rows.iter().map(|r| exact_dot_f64(r, b)).collect() };
+        let bent: Vec<Vec<f64>> = kept.iter().map(|b| bent(b)).collect();
+        let slopes = kept.iter().map(|a| exact_dot_f64(a, gradient)).collect();
+        let within = kept
+            .iter()
+            .flat_map(|a| bent.iter().map(|b| exact_dot_f64(a, b)))
+            .collect();
+        (energy, slopes, within)
+    })))
 }
 
 /// Logarithm of the determinant of a complex symmetric matrix, whose lower part `a` has, and
@@ -486,6 +548,68 @@ mod tests {
             assert!((integral + 11.063_069).abs() < 2e-3, "{s}: {integral}");
             assert!(behaviour.returned.unwrap() < 1e-3);
         }
+    }
+
+    /// A row of three atoms that vibrates in a well of the product just below the crossing. The
+    /// two stretches are those of a surface of potlibc, and the values are from an independent
+    /// program. The bend curves down on the product and has no force.
+    #[test]
+    fn a_free_bend_does_not_hide_the_return_of_the_stretches() {
+        let slopes = [
+            [2.160_902_124_895_94e-3, -1.958_902_937_051_04e-3, 0.0],
+            [-1.582_732_096_125_57e-4, 1.434_764_029_141_25e-4, 0.0],
+        ];
+        let hessian = |stretches: [f64; 3], bend: f64| {
+            let [a, b, c] = stretches;
+            [a, b, 0.0, b, c, 0.0, 0.0, 0.0, bend]
+        };
+        let hessians = [
+            hessian(
+                [1.278_101_377e-4, -8.728_733_122e-5, 8.672_524_222e-5],
+                3.51e-5,
+            ),
+            hessian(
+                [1.030_711_799e-4, -2.330_450_994e-5, 2.837_230_529e-5],
+                -2.51e-6,
+            ),
+        ];
+        let surfaces = [0, 1].map(|k| (0.0, &slopes[k][..], &hessians[k][..]));
+        let held = without_free_bends(surfaces, false).unwrap().unwrap();
+        assert!(held.iter().all(|(_, slope, _)| slope.len() == 2));
+        let held = [0, 1].map(|k| (held[k].0, &held[k].1[..], &held[k].2[..]));
+        assert!(without_free_bends(held, false).unwrap().is_none());
+        for (kelvin, expected) in [(300.0, 1.158), (500.0, 1.165), (1000.0, 1.200)] {
+            let beta = 1.0 / (3.166_811_563e-6 * kelvin);
+            let with_bend = Correlation::new(surfaces, beta).unwrap();
+            assert!(with_bend.returned_without_path().is_none());
+            let without = Correlation::new(held, beta).unwrap();
+            let returned = without.returned_without_path().unwrap();
+            assert!((returned - expected).abs() < 0.01, "{kelvin} K: {returned}");
+        }
+    }
+
+    /// The top along the downward vibration is `g^2 / 2 w^2` above the crossing, and half a
+    /// quantum is `w / 2`. One vibration with a force keeps all of them.
+    #[test]
+    fn a_downward_vibration_with_a_force_stays_and_keeps_the_others() {
+        let frequency: f64 = 0.003;
+        let limit = frequency.powf(1.5);
+        let down = -frequency * frequency;
+        let hessian = [2e-5, 0.0, 0.0, 0.0, down, 0.0, 0.0, 0.0, 0.5 * down];
+        let left_out = |other: f64, force: f64, asked: bool| {
+            let slope = [other, force, 0.0];
+            let surface = (0.0, &slope[..], &hessian[..]);
+            without_free_bends([surface; 2], asked).unwrap()
+        };
+        for asked in [false, true] {
+            assert!(left_out(1e-3, 1.01 * limit, asked).is_none());
+            let [_, (_, slope, _)] = left_out(1e-3, 0.99 * limit, asked).unwrap();
+            assert_eq!(slope.len(), 1);
+        }
+        let weak = 0.5 * limit;
+        assert!(left_out(0.9 * weak, weak, false).is_none());
+        assert!(left_out(1.1 * weak, weak, false).is_some());
+        assert!(left_out(0.9 * weak, weak, true).is_some());
     }
 
     /// The product is unstable with the frequency 3. The fluctuations have a negative eigenvalue

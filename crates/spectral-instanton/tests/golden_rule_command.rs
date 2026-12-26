@@ -637,7 +637,7 @@ fn the_shipped_molecule_has_the_rate_of_three_equal_crossings() {
     assert_eq!(frequencies.len(), 6);
 
     let row = &report["results"][0];
-    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["status"], "approximate", "{row}");
     assert_eq!(row["exact_refusal"]["kind"], "no-exact-result");
     let channels = row["channels"].as_array().unwrap();
     assert_eq!(channels.len(), 1);
@@ -661,7 +661,7 @@ fn the_shipped_molecule_has_the_rate_of_three_equal_crossings() {
 fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
     let config = molecule("returns", &[]);
     let row = &report(&golden_rule(&config, &[]))["results"][0];
-    assert_eq!(row["status"], "ok");
+    assert_eq!(row["status"], "approximate");
     assert!(number(row, "correlation_return") > 0.9);
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("comes back"), "{warning}");

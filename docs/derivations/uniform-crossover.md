@@ -275,6 +275,14 @@ with the same limit on what they may leave open. For D + D\(_2\) at twice the
 crossover temperature they give \(0.63\pm0.53\), where exact scattering gives 0.38.
 Barriers that narrow fast stay refused.
 
+**A third derivative that jumps.** \(A\) is smooth only where the potential is.
+A surface written with an odd power of \(|q|\), such as BKMP2 for H + H\(_2\),
+has a jump of \(V'''\) where \(q=0\), and a symmetric orbit crosses this place at
+its barrier. For \(V=1-q^2-c|q|^3\) the period changes linearly with the
+amplitude and not with its square, so \(\Delta S\) goes like \(\delta^3\), and
+\(\ln A\) runs away for \(\delta\to 0\). The orbits next to the crossover show this.
+The four that are used first lie farther out and do not.
+
 **Repetitions.** The \(n\)-fold orbit has the action \(n\,\Delta S(\beta/n)\).
 Its prefactor takes the ratio \(R\) of the transverse partition functions of
 orbit and saddle to the power \(n\), and the single orbit already holds one
@@ -334,3 +342,20 @@ On \(e^{-x^2-0.45x^4}\), smooth and narrower than its parabola, with
 | 1.30 | 4.570 | 4.189 | 0.51 |
 | 1.40 | 5.461 | 5.055 | 0.57 |
 | 1.60 | 7.385 | 6.938 | 0.67 |
+
+H + H\(_2\) on BKMP2 has its crossover at 345.2 K. The exact rate constants are
+those of Vaníček, Miller, Castillo and Aoiz, J. Chem. Phys. 123, 054108 (2005),
+in cm³/s:
+
+| \(T\) (K) | exact | uniform | bar on \(\ln\kappa\) |
+|---|---|---|---|
+| 200 | 2.01e-18 | 2.11e-18 | 0.29 |
+| 250 | 3.67e-17 | 3.37e-17 | 0.62 |
+| 300 | 3.24e-16 | 2.60e-16 | 0.99 |
+| 400 | 6.30e-15 | 5.55e-15 | 0.79 |
+| 600 | 1.57e-13 | 1.32e-13 | 0.59 |
+| 1000 | 2.69e-12 | 2.25e-12 | 0.42 |
+
+On the same surface D + D\(_2\), H + DH and H + HD \(\to\) H\(_2\) + D were
+compared at ten temperatures each from 200 K to 1000 K. Every exact value lies
+inside the bar, and the largest difference in \(\ln\kappa\) is 0.22.

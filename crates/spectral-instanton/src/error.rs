@@ -1593,6 +1593,22 @@ impl fmt::Display for RpiPcRefusal {
 }
 
 impl SiError {
+    /// Whether the table of a determinant has no series in the time step. The
+    /// cause then lies in the curvature along the orbit. Noise of the products
+    /// that is measured has a refusal of its own and is no such cause.
+    pub(crate) fn has_no_series(&self) -> bool {
+        matches!(
+            self,
+            Self::Sector(SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. })
+        )
+    }
+
+    /// Whether a tighter orbit is refused for the same cause. It has the same
+    /// curvature and the same products.
+    pub(crate) fn stays_on_a_tighter_orbit(&self) -> bool {
+        self.has_no_series() || matches!(self, Self::Sector(SectorRefusal::ProductNoise { .. }))
+    }
+
     pub fn value(msg: impl Into<String>) -> Self {
         SiError::Value(msg.into())
     }
@@ -3059,8 +3075,9 @@ mod tests {
             level: 4,
             bar: 0.025,
             limit: 0.01,
-        })
-        .to_string();
+        });
+        assert!(!noise.has_no_series() && noise.stays_on_a_tighter_orbit());
+        let noise = noise.to_string();
         assert!(noise.starts_with(
             "sector_refusal:product_noise:level=4:bar=2.500000e-2:limit=1.000000e-2: "
         ));

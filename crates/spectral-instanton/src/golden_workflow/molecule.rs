@@ -307,6 +307,9 @@ pub struct MoleculeSummary {
     pub crossing_height_kcal_mol: f64,
     /// Energy of the product minus that of the reactant at the crossing point.
     pub crossing_gap_kcal_mol: f64,
+    /// Calls of both engines at the minimum and at the crossing point, before the first row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_calls: Option<u64>,
 }
 
 /// The crossing points of one kind in a row.
@@ -369,15 +372,26 @@ struct Engines {
     zero: f64,
     /// Minimum of the product below the crossing point, once it was looked for.
     product: OnceCell<Option<Well>>,
+    /// [`Self::calls`] for the minimum and the crossing point.
+    first_calls: u64,
 }
 
 impl Engines {
     fn new(states: [RefCell<EngineGate>; 2], zero: f64) -> Self {
-        Self {
+        let mut engines = Self {
             states,
             zero,
             product: OnceCell::new(),
-        }
+            first_calls: 0,
+        };
+        engines.first_calls = engines.calls();
+        engines
+    }
+
+    /// Energies with gradients that both engines have calculated, also for differences and
+    /// for paths that were given up.
+    fn calls(&self) -> u64 {
+        self.states.iter().map(|state| state.borrow().calls()).sum()
     }
 
     /// Minimum that the product relaxes to from the crossing point. There is none when the
@@ -608,7 +622,18 @@ impl Molecule {
             reactant_frequencies_cm1: self.frequencies.iter().map(|w| w / INVERSE_CM).collect(),
             crossing_height_kcal_mol: reactant / KCAL_MOL,
             crossing_gap_kcal_mol: (product - reactant) / KCAL_MOL,
+            engine_calls: self.engines.as_ref().map(|engines| engines.first_calls),
         }
+    }
+
+    fn engine_calls(&self) -> Option<u64> {
+        self.engines.as_ref().map(Engines::calls)
+    }
+
+    fn engine_calls_since(&self, before: Option<u64>) -> Option<u64> {
+        self.engine_calls()
+            .zip(before)
+            .map(|(now, before)| now - before)
     }
 
     /// Refuses a geometry of an engine that is not the minimum at this temperature. The energy
@@ -658,6 +683,7 @@ impl Molecule {
 
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {
         let started = Instant::now();
+        let calls_before = self.engine_calls();
         let beta = 1.0 / (KB_HARTREE * temperature);
         let per_second = ln_certified(AU_TIME_S);
         let mut cost = Cost::default();
@@ -722,6 +748,7 @@ impl Molecule {
             newton_steps: found.map(|_| newton_steps),
             gradients: found.map(|_| cost.gradients),
             hessians: found.map(|_| cost.hessians),
+            engine_calls: self.engine_calls_since(calls_before),
             warning: None,
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
@@ -737,6 +764,7 @@ impl Molecule {
 
     pub fn energy_row(&self, energy_kcal_mol: f64, coupling: f64) -> EnergyRecord {
         let started = Instant::now();
+        let calls_before = self.engine_calls();
         let energy = energy_kcal_mol * KCAL_MOL;
         let mut cost = Cost::default();
         let zero_point = 0.5 * exact_sum_f64(&self.frequencies);
@@ -842,6 +870,7 @@ impl Molecule {
             thermal_paths: cost.paths,
             gradients: cost.gradients,
             hessians: cost.hessians,
+            engine_calls: self.engine_calls_since(calls_before),
             warning: None,
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
@@ -1578,6 +1607,32 @@ mod tests {
         assert_eq!((row.status, closed.rate_per_s), ("ok", None));
         let (rate, only) = (row.rate_per_s.unwrap(), open.rate_per_s.unwrap());
         assert!((rate / only - 1.0).abs() < 1e-12, "{rate} {only}");
+    }
+
+    #[test]
+    fn a_row_has_every_call_of_the_engines() {
+        let mut molecule = pyramid([LIGHT; 3], true);
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counting = |product: bool| {
+            let count = std::sync::Arc::clone(&asked);
+            let surface: EngineEval = Box::new(move |x: &[f64]| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(springs(x, product))
+            });
+            RefCell::new(RgpotGate::new(surface))
+        };
+        let states = [counting(false), counting(true)];
+        State::of_engine(&states[0], &molecule.minimum).unwrap();
+        molecule.engines = Some(Engines::new(states, 0.0));
+        let calls = || asked.swap(0, std::sync::atomic::Ordering::Relaxed);
+        // The minimum itself and two geometries for each of twelve coordinates.
+        assert_eq!((molecule.summary().engine_calls, calls()), (Some(25), 25));
+        let row = molecule.thermal_row(400.0, 1e-4);
+        assert_eq!(row.engine_calls, Some(calls()));
+        assert!(row.engine_calls > row.gradients.map(|n| n as u64 + 24 * 10));
+        assert_eq!(molecule.energy_row(9.0, 1e-4).engine_calls, Some(calls()));
+        let quadratic = pyramid([LIGHT; 3], false);
+        assert_eq!(quadratic.thermal_row(400.0, 1e-4).engine_calls, None);
     }
 
     #[test]

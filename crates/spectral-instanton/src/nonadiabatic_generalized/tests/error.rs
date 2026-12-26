@@ -16,6 +16,16 @@ fn the_whole_error_holds_the_exact_rate() {
         };
         lobatto_generalized_na_rate(&model, beta, delta, &GeneralizedLobattoOptions::default())
     };
+    let biased = |x0: f64, bias: f64, beta: f64, delta: f64| {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0,
+            bias,
+        };
+        lobatto_generalized_na_rate(&model, beta, delta, &GeneralizedLobattoOptions::default())
+    };
     let bond =
         |isotope: f64, kelvin: f64, coupling: f64| instanton(&hydride(isotope), kelvin, coupling);
     for (case, found, exact, exact_error) in [
@@ -60,6 +70,12 @@ fn the_whole_error_holds_the_exact_rate() {
             well(4.0, 8.0, 2.0),
             6.425_583_3e-14,
             0.0102,
+        ),
+        (
+            "biased wells 2.8, 6.9, 0.65",
+            biased(2.79972, 3.85981, 6.94585, 0.646308),
+            4.37234e-05,
+            0.0052,
         ),
     ] {
         let found = found.unwrap_or_else(|error| panic!("{case}: {error}"));

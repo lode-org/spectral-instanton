@@ -611,9 +611,9 @@ impl<'a> Branches<'a> {
     }
 
     /// Estimated part of the rate that hops back, relative to it, at a surface that has only
-    /// the golden rule.
+    /// the golden rule: no pair of nuclear flux operators matters there.
     pub(super) fn hops_back(&self, surface: &Surface) -> f64 {
-        if surface.known_share(|p| p.branch.electronic() == 2) < 1.0 - LARGEST_GAP {
+        if surface.action_margin() < f64::INFINITY {
             return 0.0;
         }
         0.5 * self.hop_exponent(surface)

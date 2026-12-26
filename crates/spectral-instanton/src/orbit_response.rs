@@ -229,7 +229,7 @@ pub(crate) fn orbit_response<P: Pes>(
     let highest = highest.clamp(2, modes.max(2));
     let (kernel, rank) = analytic_kernel_vectors(coeff, k_count, masses, beta, highest, n_remove)?;
     let hat = fft_axis0(w, nq, d)?;
-    let inverse = HillCoreInverse::new(&HillCore {
+    let mut inverse = HillCoreInverse::new(&HillCore {
         hat: &hat,
         d,
         beta,
@@ -237,27 +237,27 @@ pub(crate) fn orbit_response<P: Pes>(
         kernel: &kernel,
         rank,
     })?;
-    let green = |t: usize| -> Result<Vec<f64>, SiError> {
-        let mut g = inverse.at(grid[t])?;
-        let (curvatures, axes) = linalg::eigh(hessian(t), d)?;
-        for (axis, curvature) in curvatures.iter().enumerate() {
-            // A negative curvature keeps its tail. A pole is a refusal.
-            let above = exterior_green_sum(*curvature, beta, highest)?;
-            for (row, line) in g.chunks_exact_mut(d).enumerate() {
-                for (column, value) in line.iter_mut().enumerate() {
-                    *value += above * axes[row * d + axis] * axes[column * d + axis];
+    let mut greens_at = |at: &[usize]| -> Result<Vec<Vec<f64>>, SiError> {
+        let times: Vec<f64> = at.iter().map(|&t| grid[t]).collect();
+        let mut greens = inverse.greens(&times)?;
+        for (g, &t) in greens.iter_mut().zip(at) {
+            let (curvatures, axes) = linalg::eigh(hessian(t), d)?;
+            for (axis, curvature) in curvatures.iter().enumerate() {
+                // A negative curvature keeps its tail. A pole is a refusal.
+                let above = exterior_green_sum(*curvature, beta, highest)?;
+                for (row, line) in g.chunks_exact_mut(d).enumerate() {
+                    for (column, value) in line.iter_mut().enumerate() {
+                        *value += above * axes[row * d + axis] * axes[column * d + axis];
+                    }
                 }
             }
         }
-        Ok(g)
+        Ok(greens)
     };
 
     let mut nodes = coarsest_grid(nq);
     let mut at: Vec<usize> = (0..=nodes / 2).map(|j| j * (nq / nodes)).collect();
-    let mut greens = at
-        .iter()
-        .map(|&t| green(t))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut greens = greens_at(&at)?;
 
     // |tr(g dW)| is at most the nuclear norm of g times the norm of dW, and
     // dW is about the steepest change of W per length on the orbit times the
@@ -362,10 +362,7 @@ pub(crate) fn orbit_response<P: Pes>(
         }
         let stride = nq / nodes;
         at = (0..nodes / 2).map(|j| j * stride + stride / 2).collect();
-        greens = at
-            .iter()
-            .map(|&t| green(t))
-            .collect::<Result<Vec<_>, _>>()?;
+        greens = greens_at(&at)?;
         let between = change_at(&at, &greens)?;
         let last = values[values.len() - 1];
         values = values

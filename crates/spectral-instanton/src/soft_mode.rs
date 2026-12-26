@@ -29,9 +29,9 @@
 //! 4537 (1997), arXiv:chao-dyn/9701022.
 
 use crate::golden::gauss_legendre;
-use crate::{linalg, SiError};
+use crate::{harmonics, linalg, SiError};
 use crate::log_jet::LogJet;
-use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{cospi_certified, exp_certified, expm1_certified, ln_certified, sinpi_certified};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 /// `Q[u⁴] − 3 cᵀ H_h⁻¹ c` with `c = C_h[u,u]` the mixed third derivative
@@ -791,12 +791,35 @@ impl EckartSoftModeModel {
         lyapunov_schmidt_quartic(&hess, n, &u, &hard_cols, &cubic_uu, quartic_uuuu)
     }
 
-    fn basis_val(&self, k: usize, theta: f64) -> f64 {
-        if k == 0 {
-            1.0 / self.beta.sqrt()
-        } else {
-            (2.0 / self.beta).sqrt() * ((k as f64) * theta).cos()
+    /// The cosine basis functions at quadrature point `t`, one for each order
+    /// from 0 to the highest hard harmonic.
+    fn basis_at(&self, t: usize) -> Vec<f64> {
+        let highest = self
+            .hard_harmonics
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let norm = (2.0 / self.beta).sqrt();
+        let mut basis = vec![1.0 / self.beta.sqrt(); highest + 1];
+        harmonics::for_each_cosine(2.0 * t as f64 / self.nq as f64, highest + 1, |k, cosine| {
+            if k > 0 {
+                basis[k] = norm * cosine;
+            }
+        });
+        basis
+    }
+
+    /// The displacement from the barrier top for the soft amplitude `r` and
+    /// the hard amplitudes `y`, where the basis functions have the values
+    /// `basis`.
+    fn displacement(&self, basis: &[f64], r: f64, y: &[f64]) -> f64 {
+        let mut dx = r * basis[1];
+        for (idx, &k) in self.hard_harmonics.iter().enumerate() {
+            dx += y[idx] * basis[k];
         }
+        dx
     }
 
     /// Eckart (1930) transmission probability `T(E)`, zero up to the asymptote:
@@ -821,7 +844,7 @@ impl EckartSoftModeModel {
                 let d_arg = PI * (depth - 1.0).sqrt();
                 exp_certified(d_arg - p) + exp_certified(-(p + d_arg))
             } else {
-                2.0 * exp_certified(-p) * (PI * (1.0 - depth).sqrt()).cos()
+                2.0 * exp_certified(-p) * cospi_certified((1.0 - depth).sqrt())
             };
             num / (1.0 + exp_certified(-2.0 * p) + barrier)
         } else {
@@ -829,7 +852,7 @@ impl EckartSoftModeModel {
                 (0.5 * PI * (depth - 1.0).sqrt()).cosh()
             } else {
                 // cos(½π√(1 − x)) = sin(½π (1 − √(1 − x)))
-                (0.5 * PI * depth / (1.0 + (1.0 - depth).sqrt())).sin()
+                sinpi_certified(0.5 * depth / (1.0 + (1.0 - depth).sqrt()))
             };
             a1.sinh() * a2.sinh() / ((0.5 * p).sinh().powi(2) + barrier * barrier)
         };
@@ -931,11 +954,8 @@ impl SoftHardAction for EckartSoftModeModel {
         let dt = self.beta / (self.nq as f64);
         let mut pot = 0.0;
         for t in 0..self.nq {
-            let theta = 2.0 * PI * (t as f64) / (self.nq as f64);
-            let mut dx = r * self.basis_val(1, theta);
-            for (idx, &k) in self.hard_harmonics.iter().enumerate() {
-                dx += y[idx] * self.basis_val(k, theta);
-            }
+            let basis = self.basis_at(t);
+            let dx = self.displacement(&basis, r, y);
             let (v0, _, _, _, _) = self.pot_jet(dx);
             pot += dt * v0;
         }
@@ -951,14 +971,11 @@ impl SoftHardAction for EckartSoftModeModel {
         }
         let dt = self.beta / (self.nq as f64);
         for t in 0..self.nq {
-            let theta = 2.0 * PI * (t as f64) / (self.nq as f64);
-            let mut dx = r * self.basis_val(1, theta);
-            for (idx, &k) in self.hard_harmonics.iter().enumerate() {
-                dx += y[idx] * self.basis_val(k, theta);
-            }
+            let basis = self.basis_at(t);
+            let dx = self.displacement(&basis, r, y);
             let (_, v1, _, _, _) = self.pot_jet(dx);
             for (idx, &k) in self.hard_harmonics.iter().enumerate() {
-                g[idx] += dt * v1 * self.basis_val(k, theta);
+                g[idx] += dt * v1 * basis[k];
             }
         }
         g
@@ -974,14 +991,11 @@ impl SoftHardAction for EckartSoftModeModel {
         let dt = self.beta / (self.nq as f64);
         let mut phi = vec![0.0; m];
         for t in 0..self.nq {
-            let theta = 2.0 * PI * (t as f64) / (self.nq as f64);
-            let mut dx = r * self.basis_val(1, theta);
-            for (idx, &k) in self.hard_harmonics.iter().enumerate() {
-                let p = self.basis_val(k, theta);
-                phi[idx] = p;
-                dx += y[idx] * p;
+            let basis = self.basis_at(t);
+            for (value, &k) in phi.iter_mut().zip(&self.hard_harmonics) {
+                *value = basis[k];
             }
-            let (_, _, v2, _, _) = self.pot_jet(dx);
+            let (_, _, v2, _, _) = self.pot_jet(self.displacement(&basis, r, y));
             for a in 0..m {
                 let w = dt * v2 * phi[a];
                 for b in 0..=a {
@@ -1021,16 +1035,12 @@ impl SoftHardAction for EckartSoftModeModel {
         let mut phi_s = vec![0.0; mp];
         let norm = (2.0 / self.beta).sqrt();
         for t in 0..self.nq {
-            let theta = 2.0 * PI * (t as f64) / (self.nq as f64);
-            let mut dx = r * self.basis_val(1, theta);
-            for (idx, &k) in self.hard_harmonics.iter().enumerate() {
-                dx += y[idx] * self.basis_val(k, theta);
-            }
+            let basis = self.basis_at(t);
+            let dx = self.displacement(&basis, r, y);
             let (_, _, v2, _, _) = self.pot_jet(dx);
             for (idx, &k) in pos_ks.iter().enumerate() {
-                let ang = (k as f64) * theta;
-                phi_c[idx] = norm * ang.cos();
-                phi_s[idx] = norm * ang.sin();
+                phi_c[idx] = basis[k];
+                phi_s[idx] = norm * sinpi_certified(2.0 * (k * t) as f64 / self.nq as f64);
             }
             for a in 0..mp {
                 let wc = dt * v2 * phi_c[a];
@@ -1082,13 +1092,10 @@ impl SoftHardAction for EckartSoftModeModel {
         let dt = self.beta / (self.nq as f64);
         let mut phi = vec![0.0; mp];
         for t in 0..self.nq {
-            let theta = 2.0 * PI * (t as f64) / (self.nq as f64);
-            let mut dx = r * self.basis_val(1, theta);
-            for (idx, &k) in self.hard_harmonics.iter().enumerate() {
-                dx += y[idx] * self.basis_val(k, theta);
-            }
+            let basis = self.basis_at(t);
+            let dx = self.displacement(&basis, r, y);
             for (ia, &a) in pos_indices.iter().enumerate() {
-                phi[ia] = self.basis_val(self.hard_harmonics[a], theta);
+                phi[ia] = basis[self.hard_harmonics[a]];
             }
             let (_, _, _, v3, v4) = self.pot_jet(dx);
             // exp(-S) carries P_3 = -S^(3) and Q_4 = -S^(4).
@@ -1122,9 +1129,9 @@ impl SoftHardAction for EckartSoftModeModel {
             }
             let (_, _, _, v3_0, v4_0) = self.pot_jet(0.0);
             for t in 0..self.nq {
-                let theta = 2.0 * PI * (t as f64) / (self.nq as f64);
+                let basis = self.basis_at(t);
                 for (ia, &a) in pos_indices.iter().enumerate() {
-                    phi[ia] = self.basis_val(self.hard_harmonics[a], theta);
+                    phi[ia] = basis[self.hard_harmonics[a]];
                 }
                 for a in 0..mp {
                     for b in 0..mp {

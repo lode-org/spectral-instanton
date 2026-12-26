@@ -59,8 +59,8 @@ use crate::quantum_rate::{AsymmetricEckart, Eckart};
 use crate::spectral::{cosine_path, ExternalMotion, PI};
 use crate::twoloop::{two_loop, AsymmetricEckart as TwoLoopAsymmetric};
 use rgsafemath_core::{
-    exp_certified, ln1p_certified, ln_certified, log_add_exp_certified, log_sinh_positive,
-    log_sum_exp_certified,
+    cospi_certified, exp_certified, ln1p_certified, ln_certified, log_add_exp_certified,
+    log_sinh_positive, log_sum_exp_certified,
 };
 
 /// Leading instanton, the linear order-ħ factor, and the cumulant, as
@@ -1281,7 +1281,7 @@ pub fn exact_asymmetric_eckart_ln_kappa(
         let log_den = if c_val >= 0.0 {
             log_add_exp_certified(lc_p, log_cosh(2.0 * PI * c_val.sqrt()))
         } else {
-            let cos_d = (2.0 * PI * (-c_val).sqrt()).cos();
+            let cos_d = cospi_certified(2.0 * (-c_val).sqrt());
             lc_p + ln1p_certified(cos_d * exp_certified(-lc_p))
         };
         let p = exp_certified(log_num - log_den).clamp(0.0, 1.0);

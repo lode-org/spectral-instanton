@@ -13,6 +13,7 @@
 
 use crate::chirp::{cosine_series, ChirpMap};
 use crate::error::SiError;
+use crate::harmonics;
 use crate::linalg::{self, dot, eigh};
 use crate::pes::Pes;
 use crate::spectral::{cosine_path, cosine_slope, PI};
@@ -1797,16 +1798,14 @@ fn phase_mode(coeff: &[f64], k_count: usize, beta: f64, masses: &[f64], tau: f64
     let d = masses.len();
     let frequency = 2.0 * PI / beta;
     let mut phase = vec![0.0; 2 * d];
-    for coordinate in 0..d {
-        let root = masses[coordinate].sqrt();
-        for mode in 1..k_count {
-            let rate = frequency * mode as f64;
-            let angle = rate * tau;
-            let amplitude = coeff[mode * d + coordinate];
-            phase[coordinate] -= root * rate * angle.sin() * amplitude;
-            phase[d + coordinate] -= root * rate * rate * angle.cos() * amplitude;
+    harmonics::for_each(2.0 * tau / beta, k_count, |mode, sine, cosine| {
+        let rate = frequency * mode as f64;
+        for coordinate in 0..d {
+            let amplitude = masses[coordinate].sqrt() * coeff[mode * d + coordinate];
+            phase[coordinate] -= rate * sine * amplitude;
+            phase[d + coordinate] -= rate * rate * cosine * amplitude;
         }
-    }
+    });
     phase
 }
 

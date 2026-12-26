@@ -30,7 +30,7 @@ use crate::chirp::{self, ChirpGrid, ChirpMap};
 use crate::linalg::dot;
 use crate::{ColdSystem, Pes, SiError};
 use std::f64::consts::PI;
-use rgsafemath_core::exp_certified;
+use rgsafemath_core::{cospi_certified, exp_certified};
 
 /// Displacement of the expansion along the unstable mode, in units of the
 /// zero-point length `ω_b^{-1/2}`.
@@ -270,7 +270,8 @@ fn balance(
     // that a vanishing amplitude gives F = −½ β Δ a on every basis.
     let (mut amplitude, mut pull) = (0.0, 0.0);
     for t in 0..grid.nodes() {
-        let weight = grid.weights[t] / grid.rate[t] * (omega * grid.tau[t]).cos();
+        let cosine = cospi_certified(2.0 * grid.tau[t] / beta);
+        let weight = grid.weights[t] / grid.rate[t] * cosine;
         for i in 0..d {
             let root = masses[i].sqrt();
             amplitude += weight * mode[i] * root * (path[t * d + i] - system.x_ts[i]);

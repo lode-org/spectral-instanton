@@ -30,11 +30,12 @@ use crate::hill::{
     action_tolerance, hill_harmonic_tail_from_fourier, hill_log_ratio_on_orbit, translation_level,
     hill_log_ratio_harmonic_tail, hill_log_ratio_local_harmonic, logdet_tolerance, HillOrbit,
 };
+use crate::interpolated::chebyshev_lobatto;
 use crate::linalg;
 use crate::pes::Pes;
 use crate::sector_det::SectorProblem;
 use crate::spectral;
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, sinpi_certified};
 
 fn prefactor_invalid(detail: &'static str) -> SiError {
     SiError::prefactor(PrefactorRefusal::InvalidInput { detail })
@@ -965,24 +966,21 @@ pub fn build_clustered_half_period_edges(
                 raw
             };
             let right_count = panels - left_count;
-            // Canonical `gauss_jacobi_quad::half_period_grid` supplies the exact
-            // Gauss--Jacobi (alpha = beta = -1/2) Chebyshev--Lobatto angles
-            // `theta_j = pi * j / m`, clustering quadratically at both turning
-            // points (`0`, `half`) and at the kink centre (`tau_star`).
-            let (theta_l, _, _) = gauss_jacobi_quad::half_period_grid(left_count, 2.0 * half)?;
-            let mut left = Vec::with_capacity(left_count + 1);
-            for &th in &theta_l {
-                left.push(0.5 * tau_star * (1.0 - th.cos()));
-            }
+            // The Chebyshev--Lobatto points `cos(pi * j / m)` cluster
+            // quadratically at both turning points (`0`, `half`) and at the
+            // kink centre (`tau_star`).
+            let mut left: Vec<f64> = chebyshev_lobatto(left_count + 1)
+                .iter()
+                .map(|x| 0.5 * tau_star * (1.0 - x))
+                .collect();
             left[0] = 0.0;
             left[left_count] = tau_star;
 
-            let (theta_r, _, _) = gauss_jacobi_quad::half_period_grid(right_count, 2.0 * half)?;
             let span_r = half - tau_star;
-            let mut right = Vec::with_capacity(right_count + 1);
-            for &th in &theta_r {
-                right.push(tau_star + 0.5 * span_r * (1.0 - th.cos()));
-            }
+            let mut right: Vec<f64> = chebyshev_lobatto(right_count + 1)
+                .iter()
+                .map(|x| tau_star + 0.5 * span_r * (1.0 - x))
+                .collect();
             right[0] = tau_star;
             right[right_count] = half;
             Ok((left, right))
@@ -1091,7 +1089,6 @@ pub fn gauss_jacobi_fourier_blocks<P: Pes>(
         n_half
     };
     let mut hat = vec![Complex::new(0.0, 0.0); nq * d * d];
-    let omega = 2.0 * PI / beta;
 
     // Exact analytical Fourier coefficients of the piecewise-constant baseline:
     // W_0 on [0, tau*] and W_h on [tau*, beta/2].
@@ -1101,7 +1098,7 @@ pub fn gauss_jacobi_fourier_blocks<P: Pes>(
         hat[i].re = frac_l * w0[i] + frac_r * wh[i];
     }
     for n in 1..=n_limit {
-        let coeff_step = (omega * n as f64 * tau_star).sin() / (PI * n as f64);
+        let coeff_step = sinpi_certified(n as f64 * frac_l) / (PI * n as f64);
         let dst = n * d * d;
         for i in 0..d * d {
             hat[dst + i].re = coeff_step * (w0[i] - wh[i]);
@@ -1128,30 +1125,12 @@ pub fn gauss_jacobi_fourier_blocks<P: Pes>(
             continue;
         }
         let norm_w = 2.0 * weight / beta;
-        let phi = omega * tau;
-        let c1 = phi.cos();
-        let two_c1 = 2.0 * c1;
-        let mut c_prev = 1.0;
-        let mut c_curr = c1;
-        for i in 0..d * d {
-            hat[i].re += norm_w * delta_w[i];
-        }
-        if n_limit >= 1 {
-            let w1 = norm_w * c_curr;
-            for i in 0..d * d {
-                hat[d * d + i].re += w1 * delta_w[i];
+        harmonics::for_each_cosine(2.0 * tau / beta, n_limit + 1, |n, cosine| {
+            let block = &mut hat[n * d * d..(n + 1) * d * d];
+            for (entry, delta) in block.iter_mut().zip(&delta_w) {
+                entry.re += norm_w * cosine * delta;
             }
-        }
-        for n in 2..=n_limit {
-            let c_next = two_c1 * c_curr - c_prev;
-            c_prev = c_curr;
-            c_curr = c_next;
-            let wn = norm_w * c_curr;
-            let dst = n * d * d;
-            for i in 0..d * d {
-                hat[dst + i].re += wn * delta_w[i];
-            }
-        }
+        });
     }
     for n in 1..=n_limit {
         if n < n_half {

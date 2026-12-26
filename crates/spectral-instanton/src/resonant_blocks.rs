@@ -29,7 +29,7 @@
 //! ```
 
 use crate::error::SiError;
-use rgsafemath_core::exp_certified;
+use rgsafemath_core::{exp_certified, sincospi_certified};
 
 const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
 
@@ -74,6 +74,18 @@ impl ResonantBlock {
     }
 }
 
+/// `M(τ) = (π/c) / sin(πτ/c)` and its first two derivatives. `M` is the
+/// thermal integral over the barrier whose first crossover is at `τ = c`.
+pub(crate) fn barrier_factor(tau: f64, c: f64) -> [f64; 3] {
+    let k = std::f64::consts::PI / c;
+    let (sin, cos) = sincospi_certified(tau / c);
+    [
+        k / sin,
+        -k * k * cos / (sin * sin),
+        k * k * k * (1.0 + cos * cos) / (sin * sin * sin),
+    ]
+}
+
 /// Leading and first-order thermal coefficients `(K₀, K₁)`.
 pub fn thermal_coefficients(
     blocks: &[ResonantBlock],
@@ -91,12 +103,7 @@ pub fn thermal_coefficients(
             "resonant thermal transform needs 0 < τ < 2π/λ",
         ));
     }
-    let x = std::f64::consts::PI * tau / c;
-    let k = std::f64::consts::PI / c;
-    let (sin, cos) = x.sin_cos();
-    let m = k / sin;
-    let m1 = -k * k * cos / (sin * sin);
-    let m2 = k * k * k * (1.0 + cos * cos) / (sin * sin * sin);
+    let [m, m1, m2] = barrier_factor(tau, c);
     let (mut k0, mut k1) = (0.0, 0.0);
     for b in blocks {
         let boltzmann = exp_certified(-tau * b.energy);

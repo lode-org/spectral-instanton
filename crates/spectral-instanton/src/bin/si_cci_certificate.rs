@@ -44,7 +44,7 @@ use spectral_instanton::coherent_certificate::{
 };
 use spectral_instanton::units::{BOHR_TO_ANGSTROM, HARTREE_TO_EV};
 use spectral_instanton::SiError;
-use rgsafemath_core::exp_certified;
+use rgsafemath_core::{cospi_certified, exp_certified};
 
 /// Mass of the mass-scaled Jacobi coordinate of H + H₂ (electron masses).
 const H_MASS: f64 = 1.00782503223 * 1822.888486209;
@@ -799,7 +799,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|i| lo + (hi - lo) * i as f64 / panels as f64)
                 .collect();
             let node = |a: f64, b: f64, d: usize, i: usize| {
-                0.5 * (a + b) + 0.5 * (b - a) * (std::f64::consts::PI * i as f64 / d as f64).cos()
+                0.5 * (a + b) + 0.5 * (b - a) * cospi_certified(i as f64 / d as f64)
             };
             let mut energies = Vec::new();
             for w in edges.windows(2) {

@@ -1430,7 +1430,7 @@ fn sample_on_chebyshev(
     let mut phase = Vec::with_capacity(n);
     let angle = pole_phase(series.map);
     for j in 0..n {
-        let u = ((j as f64 + 0.5) * PI / n as f64).cos();
+        let u = cospi_certified((j as f64 + 0.5) / n as f64);
         let phi = angle(u)?;
         nodes.push(u);
         phase.push(phi);

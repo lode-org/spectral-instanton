@@ -17,7 +17,7 @@ use super::reference_element::Element;
 use super::{normal, ZarotiadisDoubleHarmonic, PI};
 use crate::error::SiError;
 use crate::linalg;
-use rgsafemath_core::ln_certified;
+use rgsafemath_core::{cospi_certified, ln_certified};
 
 /// Polynomial degree of the elements.
 const DEGREE: usize = 6;
@@ -144,7 +144,7 @@ impl Adiabat<'_> {
         for h in lengths {
             for x in &element.nodes[..element.degree] {
                 let t = start + 0.5 * h * (x + 1.0);
-                path.push(self.system.wells[0] * (2.0 * PI * t).cos());
+                path.push(self.system.wells[0] * cospi_certified(2.0 * t));
             }
             start += h;
         }

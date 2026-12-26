@@ -79,7 +79,9 @@ use crate::error::{SiError, ThimbleRefusal};
 use crate::log_domain::softplus;
 use crate::spectral::PI;
 use gauss_jacobi_quad::{cc_project, clenshaw_curtis_panel};
-use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified};
+use rgsafemath_core::{
+    cospi_certified, exp_certified, ln1p_certified, ln_certified, sincospi_certified,
+};
 
 const DEGREE: usize = 48;
 const PANELS: usize = 16;
@@ -222,7 +224,9 @@ impl FamilyGrid {
 
     fn u(&self, j: usize) -> f64 {
         self.u_min
-            + (self.u_max - self.u_min) * 0.5 * (1.0 + (PI * j as f64 / self.nodes as f64).cos())
+            + (self.u_max - self.u_min)
+                * 0.5
+                * (1.0 + cospi_certified(j as f64 / self.nodes as f64))
     }
 
     fn first_orbit(&self) -> usize {
@@ -879,8 +883,8 @@ impl<'a> Problem<'a> {
             let mut negative = true;
             let mut strip = true;
             for k in 0..ELLIPSE_POINTS {
-                let angle = 2.0 * PI * k as f64 / ELLIPSE_POINTS as f64;
-                let unit = Complex64::new(angle.cos(), angle.sin());
+                let (sine, cosine) = sincospi_certified(2.0 * k as f64 / ELLIPSE_POINTS as f64);
+                let unit = Complex64::new(cosine, sine);
                 let z = mid + half * 0.5 * (unit * rho + unit.conj() / rho);
                 match self.log_modulus(z, above, shift) {
                     Some((value, phi)) if value.is_finite() => {
@@ -978,7 +982,7 @@ fn panel_nodes(lo: f64, hi: f64) -> Vec<f64> {
     for panel in 0..PANELS {
         let mid = lo + (panel as f64 + 0.5) * width;
         for i in (1..=DEGREE).rev() {
-            out.push(mid + 0.5 * width * (PI * i as f64 / DEGREE as f64).cos());
+            out.push(mid + 0.5 * width * cospi_certified(i as f64 / DEGREE as f64));
         }
     }
     out.push(hi);

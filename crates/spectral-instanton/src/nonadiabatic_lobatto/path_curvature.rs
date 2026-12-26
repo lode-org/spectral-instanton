@@ -33,6 +33,7 @@ use crate::quad::{
     barycentric_weights, gauss_legendre_rule, lagrange_cardinals, lobatto_shapes_at, QuadratureRule,
 };
 use crate::ward::ward_project_hessian;
+use rgsafemath_core::sinpi_certified;
 
 /// Quadrature nodes for the arc length inside one element.
 const LENGTH_NODES: usize = 24;
@@ -223,11 +224,7 @@ pub struct PathCurvatureRate {
 /// Chebyshev--Lobatto points on `[0, 1]`.
 fn chebyshev_fractions(order: usize) -> Vec<f64> {
     (0..=order)
-        .map(|t| {
-            (std::f64::consts::FRAC_PI_2 * (t as f64 / order as f64))
-                .sin()
-                .powi(2)
-        })
+        .map(|t| sinpi_certified(0.5 * t as f64 / order as f64).powi(2))
         .collect()
 }
 

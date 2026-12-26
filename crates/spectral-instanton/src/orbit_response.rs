@@ -63,7 +63,7 @@ use crate::hill_band::{HillCore, HillCoreInverse};
 use crate::linalg;
 use crate::pes::Pes;
 use crate::spectral::{self, ExternalMotion};
-use rgsafemath_core::ln1p_certified;
+use rgsafemath_core::{cospi_certified, ln1p_certified};
 
 /// Square of the highest frequency of the Green's function over the largest
 /// curvature. The modes above take the curvature at their own time and no
@@ -455,7 +455,7 @@ fn highest_cosines(values: &[f64]) -> f64 {
     let half = values.len() - 1;
     let nodes = 2 * half;
     let turn: Vec<f64> = (0..nodes)
-        .map(|j| (2.0 * PI * j as f64 / nodes as f64).cos())
+        .map(|j| cospi_certified(2.0 * j as f64 / nodes as f64))
         .collect();
     (half / 2 + 1..=half)
         .map(|mode| 2.0 * cosine_mean(values, |j| turn[mode * j % nodes]).abs())

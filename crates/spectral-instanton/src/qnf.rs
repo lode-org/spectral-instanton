@@ -27,7 +27,7 @@
 //! Every coefficient comes from the third and fourth derivatives of the
 //! surface at the saddle; nothing is fitted.
 
-use crate::resonant_blocks::ResonantBlock;
+use crate::resonant_blocks::{barrier_factor, ResonantBlock};
 use crate::scattering_composition::Complex;
 use std::collections::BTreeMap;
 use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
@@ -147,11 +147,7 @@ impl NormalForm {
             ));
         }
         let trace = self.thermal_trace(tau)?;
-        let k = std::f64::consts::PI / c;
-        let (sin, cos) = (k * tau).sin_cos();
-        let m0 = k / sin;
-        let m1 = -k * k * cos / (sin * sin);
-        let m2 = k * k * k * (1.0 + cos * cos) / (sin * sin * sin);
+        let [m0, m1, m2] = barrier_factor(tau, c);
         let ratio = -(self.a / (lambda * lambda) * (tau * m2 + 2.0 * m1)
             - trace.b / lambda * (tau * m1 + m0)
             + trace.d * tau * m0)

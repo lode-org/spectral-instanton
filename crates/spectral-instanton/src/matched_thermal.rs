@@ -23,7 +23,7 @@
 
 use crate::error::SiError;
 use crate::golden::gauss_legendre;
-use crate::resonant_blocks::ResonantBlock;
+use crate::resonant_blocks::{barrier_factor, ResonantBlock};
 use rgsafemath_core::exp_certified;
 
 const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
@@ -244,12 +244,7 @@ pub fn matched_thermal(
     let (b0, b1) = if u.abs() < 0.1 * c {
         (f0.regular(u), f1.regular(u))
     } else {
-        let x = std::f64::consts::PI * tau / c;
-        let k = std::f64::consts::PI / c;
-        let (sin, cos) = x.sin_cos();
-        let m = k / sin;
-        let m1 = -k * k * cos / (sin * sin);
-        let m2 = k * k * k * (1.0 + cos * cos) / (sin * sin * sin);
+        let [m, m1, m2] = barrier_factor(tau, c);
         let (mut d0, mut d1) = (0.0, 0.0);
         for b in blocks {
             let boltz = exp_certified(-tau * b.energy);

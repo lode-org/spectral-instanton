@@ -418,6 +418,25 @@ fn a_rate_that_is_too_large_because_the_correlation_comes_back_has_a_warning() {
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("17 % of the rate"), "{warning}");
     assert!(!warning.contains("too small"), "{warning}");
+    assert!(warning.contains("golden rule"), "{warning}");
+}
+
+/// The golden rule is 0.24 times the exact rate here, and the warning said that it is too large.
+#[test]
+fn a_warning_says_nothing_about_a_golden_rule_with_another_error() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 6.52126"),
+        ("x0 = 4.0", "x0 = 3.66178"),
+        ("[6.0]", "[5.56151]"),
+        (COUPLINGS, "[1.5127]"),
+    ];
+    let report = report(&any_coupling(&well("other-error", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(number(row, "golden_rule_rate_zr") < 0.5 * number(row, "projected_rate_zr"));
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("too large"), "{warning}");
+    assert!(!warning.contains("golden rule"), "{warning}");
 }
 
 /// Four branches had no value on the mesh of this rate, and nothing in the row said so.

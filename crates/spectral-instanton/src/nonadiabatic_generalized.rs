@@ -115,7 +115,7 @@ pub use scattering::{
     exact_two_channel_scattering_rate, two_channel_cumulative_reaction_prob, ExactScatteringOptions,
 };
 pub use surface::{
-    FARTHER_SURFACES, LARGEST_HOP_EXPONENT, LARGEST_SUBSTITUTE_COUPLING,
+    FARTHER_SURFACES, LARGEST_HOP_EXPONENT, LARGEST_SUBSTITUTE_COUPLING, LARGEST_DOUBTFUL_EXPONENT,
     LARGEST_SUBSTITUTE_EXPONENT, REFINEMENT_DEGREE, SURFACE_COST,
 };
 
@@ -204,6 +204,13 @@ pub const LARGEST_SUBSTITUTE_CHANGE: f64 = 0.6;
 /// not used below [`NEAR_CROSSOVER`] and [`LEAST_ENERGY_RATIO`], where the widths are different
 /// without a bias too.
 pub const LARGEST_NEAR_SPREAD: f64 = 0.03;
+
+/// Largest size of a negative [`GeneralizedNaRate::next_order`] at a surface near the crossing,
+/// for a path with an energy of [`LEAST_ENERGY_RATIO`] or more above both wells.
+///
+/// The rate is too large by about this part there: for 16 wells and bonds above this limit it
+/// was 1.17 to 1.77 times the exact one, and more than 1.2 times for 15 of them.
+pub const LARGEST_SURPLUS: f64 = 0.25;
 
 /// Energy of the path above both the reactant and the product, in units of the zero-point
 /// energy, below which the rate is too small. It was 10 to 40 % too small there, and most of
@@ -569,6 +576,11 @@ impl GeneralizedNaRate {
 /// [`LARGEST_SUBSTITUTE_CHANGE`], with a barrier for [`LARGEST_SUBSTITUTE_COUPLING`] and an
 /// energy above [`LEAST_ENERGY_RATIO`].
 ///
+/// The same holds close to the crossover, and above a high barrier where the next order of the
+/// integral over time shows that the rate near the crossing is too large ([`LARGEST_SURPLUS`]).
+/// Where such a sign is weaker, the two rates are compared as above [`FAR_FROM_CROSSOVER`], and
+/// the exponent is at most [`LARGEST_DOUBTFUL_EXPONENT`].
+///
 /// Every branch needs a value at the surface of the rate, and at the farther ones that it is
 /// compared with. The mesh is refined when one has none, unless its path needs more than
 /// [`GeneralizedLobattoOptions::max_newton_iters`] steps.
@@ -595,7 +607,8 @@ impl GeneralizedNaRate {
 /// - [`GeneralizedNaRefusal::NoDecay`]: two closed wells whose correlation function comes back
 ///   before it is gone, see [`LARGEST_RETURN`].
 /// - [`GeneralizedNaRefusal::TimeIntegral`]: the next order of the integral over time is
-///   larger than the rate, which happens at low temperature.
+///   larger than the rate, which happens at low temperature, or it is below minus
+///   [`LARGEST_SURPLUS`] above a high barrier and no distant surface passes the checks.
 /// - [`GeneralizedNaRefusal::TimeSpread`]: the branches near the crossing fall too differently
 ///   in real time for one Gaussian, and no distant surface passes the checks.
 /// - [`GeneralizedNaRefusal::StrongCoupling`]: the best surface leaves only the golden rule, and

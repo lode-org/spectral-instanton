@@ -26,6 +26,12 @@ const CONVERGED: f64 = 1e-12;
 const MAX_HALVINGS: usize = 12;
 /// `sigma s^2` where the Airy integral ends.
 const DECAYED_EXPONENT: f64 = 40.0;
+/// `-z` from which `Ai(z)` is its asymptotic series. The integral is `exp(-sqrt(-z))` times as
+/// large as `Ai` and loses that part of its digits, and the smallest term of the series is
+/// `exp(-4/3 (-z)^(3/2))` of the first.
+const OSCILLATING: f64 = 16.0;
+/// Largest error of the phase of `Ai` in radians.
+const MAX_PHASE_ERROR: f64 = 1e-3;
 
 /// Widths from the crossing where the middle of an interval has the mean of the probability of
 /// Landau and Zener to 1e-4.
@@ -57,7 +63,51 @@ struct ScaledAiry {
 /// ```
 /// `sigma = sqrt(z)` is the saddle, where the exponential is all of the decay of `Ai`. The
 /// integrand is even and analytic, so the trapezoidal rule converges exponentially.
+///
+/// Far below zero this is a large factor times a small integral, and there [`oscillating_airy`]
+/// is used.
 fn airy(z: f64) -> Result<ScaledAiry, SiError> {
+    if z <= -OSCILLATING {
+        oscillating_airy(-z)
+    } else {
+        airy_integral(z)
+    }
+}
+
+/// `Ai(-x)` for a large `x` by its asymptotic series, DLMF 9.7.9,
+/// ```text
+/// Ai(-x) = (cos(zeta - pi/4) P + sin(zeta - pi/4) Q) / (sqrt(pi) x^(1/4)),    zeta = 2/3 x^(3/2),
+/// ```
+/// with the even terms `u_k / zeta^k` in `P` and the odd ones in `Q`, each with alternating signs.
+fn oscillating_airy(x: f64) -> Result<ScaledAiry, SiError> {
+    let zeta = 2.0 / 3.0 * x * x.sqrt();
+    let phase_error = gamma(4) * zeta;
+    if phase_error.is_nan() || phase_error > MAX_PHASE_ERROR {
+        return Err(SiError::coarse(
+            "the golden-rule probability oscillates so fast this far above the crossing that \
+             rounding hides its phase",
+        ));
+    }
+    let mut parts = [vec![1.0], vec![]];
+    let (mut term, mut k) = (1.0_f64, 1_usize);
+    while term > 0.1 * f64::EPSILON {
+        let order = k as f64;
+        term *= (6.0 * order - 5.0) * (6.0 * order - 3.0) * (6.0 * order - 1.0)
+            / (216.0 * order * (2.0 * order - 1.0) * zeta);
+        parts[k % 2].push(if k % 4 < 2 { term } else { -term });
+        k += 1;
+    }
+    let [even, odd] = parts.map(|terms| exact_sum_f64(&terms));
+    let (sin, cos) = (zeta - 0.25 * PI).sin_cos();
+    let amplitude = 1.0 / (PI.sqrt() * x.sqrt().sqrt());
+    Ok(ScaledAiry {
+        log_scale: 0.0,
+        value: amplitude * (cos * even + sin * odd),
+        error: amplitude * (phase_error + gamma(16)),
+    })
+}
+
+fn airy_integral(z: f64) -> Result<ScaledAiry, SiError> {
     let sigma = if z > 1.0 {
         z.sqrt()
     } else {
@@ -341,6 +391,21 @@ mod tests {
         (-5.0, 0.350_761_009_024_114_3),
     ];
 
+    /// `mpmath.airyai` in 40 digits, on both sides of the start of the asymptotic series. The last
+    /// one is next to a zero.
+    const OSCILLATING_AIRY: [(f64, f64); 10] = [
+        (-10.0, 0.040_241_238_486_443_19),
+        (-15.9, -0.226_693_950_298_588_13),
+        (-16.0, -0.143_057_931_669_099_7),
+        (-16.1, -0.036_852_200_363_437_863),
+        (-30.0, -0.087_968_188_456_842_16),
+        (-100.0, 0.176_753_393_239_552_9),
+        (-1032.5, 0.095_104_142_378_151),
+        (-2e4, -0.018_490_642_668_563_353),
+        (-1e6, -0.002_191_261_141_343_057_4),
+        (-1_028.527_182_637_553_3, 3.501_468_959_784_996e-13),
+    ];
+
     #[test]
     fn the_airy_function_has_its_known_values() {
         for (z, expected) in AIRY {
@@ -352,6 +417,16 @@ mod tests {
             );
             assert!(got.error < 1e-12 * got.value.abs(), "{z}: {:e}", got.error);
         }
+        for (z, expected) in OSCILLATING_AIRY {
+            let got = airy(z).unwrap();
+            let [value, error] = [got.value, got.error].map(|own| got.log_scale.exp() * own);
+            assert!(
+                (value - expected).abs() < error,
+                "Ai({z}) = {value}, not {expected}"
+            );
+            assert!(error < 1e-6 * z.abs().powf(-0.25), "{z}: {error:e}");
+        }
+        assert!(airy(-1e12).is_err());
         let far = airy(400.0).unwrap();
         let log = far.log_scale + far.value.ln();
         // The first two terms of the asymptotic series.
@@ -359,6 +434,21 @@ mod tests {
         let expected =
             -zeta - 0.5 * PI.ln() - 0.25 * 400.0_f64.ln() - 2.0_f64.ln() - 5.0 / 72.0 / zeta;
         assert!((log - expected).abs() < 1e-7, "{log} {expected}");
+    }
+
+    /// There is no step where the series takes over from the integral.
+    #[test]
+    fn both_forms_of_the_airy_function_agree() {
+        for j in 0..=80 {
+            let x = OSCILLATING - 4.0 + 0.1 * f64::from(j);
+            let integral = airy_integral(-x).unwrap();
+            let integral = integral.log_scale.exp() * integral.value;
+            let series = oscillating_airy(x).unwrap().value;
+            assert!(
+                (series - integral).abs() < 1e-13,
+                "{x}: {series} {integral}"
+            );
+        }
     }
 
     fn lines() -> CrossedLines {

@@ -73,6 +73,7 @@ pub struct EnergyRecord {
 }
 
 /// Why a row has no result, with the kind of the report.
+#[derive(Clone)]
 pub(super) struct NoResult {
     kind: &'static str,
     reason: String,
@@ -206,10 +207,37 @@ pub(super) fn require_rotation(
     ))
 }
 
+/// Refusal of a golden-rule probability of one coordinate that no probability can have. A sum
+/// over the open states of the other coordinates can be above 1, because it counts them.
+pub(super) fn require_weak_coupling(probability: f64) -> Result<(), NoResult> {
+    if probability <= 1.0 {
+        return Ok(());
+    }
+    Err(NoResult::new(
+        "strong-coupling",
+        format!(
+            "the golden rule gives a probability of {probability:.3} to change the state, which is \
+             above 1: the coupling is too strong for the golden rule here"
+        ),
+    ))
+}
+
 /// A model of one crossing with rates at a fixed energy.
 pub(super) trait FixedEnergy: ThermalPaths {
     /// Whether the method holds at this energy.
     fn require_energy(&self, energy: f64) -> Result<(), NoResult>;
+
+    /// Number of coordinates. With one, `N(E)` is a probability.
+    fn coordinates(&self) -> usize;
+
+    /// [`require_weak_coupling`] for `ln N`, where `N` is a probability.
+    fn require_probability(&self, log: f64) -> Result<(), NoResult> {
+        if self.coordinates() == 1 {
+            require_weak_coupling(exp_certified(log))
+        } else {
+            Ok(())
+        }
+    }
 
     /// Density of states of the reactant, where there is a bound one.
     fn reactant_density(&self, energy: f64) -> Result<Option<Density>, SiError>;
@@ -238,6 +266,10 @@ impl FixedEnergy for SpinBoson {
     fn require_energy(&self, energy: f64) -> Result<(), NoResult> {
         require_bound_energy(energy)?;
         require_level("product", self.product_level(), energy)
+    }
+
+    fn coordinates(&self) -> usize {
+        self.frequencies().len()
     }
 
     fn reactant_density(&self, energy: f64) -> Result<Option<Density>, SiError> {
@@ -292,6 +324,10 @@ impl FixedEnergy for Lines {
         ))
     }
 
+    fn coordinates(&self) -> usize {
+        1
+    }
+
     /// The levels of a vibration are one quantum apart.
     fn reactant_density(&self, _energy: f64) -> Result<Option<Density>, SiError> {
         Ok(self.attempt.map(|quantum| Density {
@@ -314,7 +350,9 @@ impl FixedEnergy for Lines {
     }
 
     fn exact(&self, energy: f64, coupling: f64) -> Result<f64, NoResult> {
-        Ok(self.lines.log_exact_probability(energy, coupling)?.log)
+        let log = self.lines.log_exact_probability(energy, coupling)?.log;
+        self.require_probability(log)?;
+        Ok(log)
     }
 }
 
@@ -395,6 +433,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         let (share, has_rate) = model.correlation_return(flux.at.beta);
         returned = share;
         has_rate?;
+        model.require_probability(flux.at.log + ln_certified(2.0 * PI))?;
         Ok((flux, density))
     };
     let solved = solve();

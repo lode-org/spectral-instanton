@@ -409,10 +409,7 @@ mod tests {
         let mut tally = CallTally::new(&mut springs);
         let mut nodes = NodeHessians::new(&mut tally, true, true);
         // The second geometry is the first one with other rounding.
-        let nudged: Vec<f64> = BENT
-            .iter()
-            .map(|x| x * (1.0 + f64::EPSILON))
-            .collect();
+        let nudged: Vec<f64> = BENT.iter().map(|x| x * (1.0 + f64::EPSILON)).collect();
         for x in [&BENT[..], &nudged] {
             let read = nodes.product(x, &v).expect("product");
             for (a, b) in read.iter().zip(&asked) {

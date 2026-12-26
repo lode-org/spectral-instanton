@@ -112,24 +112,24 @@ The largest printed error of =ln κ= that you accept, as an absolute number. A t
 
 | Temperature | ="direct"=, =1e-4= | ="direct"=, =1e-2= | ="interpolated"=, =1e-4= | ="interpolated"=, =1e-2= |
 |-------------+--------------------+--------------------+--------------------------+--------------------------|
-| 300 K       | 4 215              | 4 244              | 2 252                    | 2 281                    |
-| 200 K       | 9 152              | 7 393              | 4 037                    | 3 430                    |
-| 150 K       | 11 745             | 9 257              | 5 380                    | 4 044                    |
-| 100 K       | 21 358             | 16 014             | 11 091                   | 6 899                    |
+| 300 K       | 4 217              | 4 246              | 2 252                    | 2 281                    |
+| 200 K       | 9 179              | 7 395              | 4 037                    | 3 430                    |
+| 150 K       | 11 772             | 9 259              | 5 380                    | 4 044                    |
+| 100 K       | 21 410             | 16 041             | 11 091                   | 6 899                    |
 
 The target must be above zero and at most =0.1=. It cannot be combined with =strictness = "certified"=, which has tighter tolerances of its own. A temperature is refused before the orbit search when the rounding of the action on the first basis is already above the target.
 
 ** =determinant=
-="direct"= asks the surface for the Hessian at every time step of the determinant and at every node of the orbit. The determinant steps over several grids, for two boundary conditions, and each geometry is measured once for all of them. A Hessian is made of one product for each coordinate. For a free molecule it is made of one gradient and six products fewer, because the gradient gives the Hessian along the rigid motions. The gradients are counted in =forces=. With =strictness = "certified"= each product is asked for on its own, as often as it is needed.
+="direct"= asks the surface for the Hessian at every time step of the determinant and at every node of the orbit. The determinant steps over several grids, for two boundary conditions, and each geometry is measured once for all of them. A Hessian is made of one product for each coordinate. For a free molecule it is made of one gradient and six products fewer, because the gradient gives the Hessian along the rigid motions. One product at the first node checks that. Where it fails, as in an outer field, every coordinate gets a product. The gradients are counted in =forces=. With =strictness = "certified"= each product is asked for on its own, as often as it is needed.
 
 The table shows what this saves for H + CH4 on the =cbe= surface in gradients of the whole rate, with two gradients for a product. =ln κ= is the same.
 
 | Temperature | A product for each use | A Hessian for each geometry |
 |-------------+------------------------+-----------------------------|
-| 300 K       | 10 088                 | 4 215                       |
-| 200 K       | 21 089                 | 9 152                       |
-| 150 K       | 26 932                 | 11 745                      |
-| 100 K       | 44 847                 | 21 358                      |
+| 300 K       | 10 088                 | 4 217                       |
+| 200 K       | 21 089                 | 9 179                       |
+| 150 K       | 26 932                 | 11 772                      |
+| 100 K       | 44 847                 | 21 410                      |
 
 ="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until =ln κ= changes by at most a tenth of =target=. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
 
@@ -139,9 +139,9 @@ The table shows what this saves for H + CH4 on the =cbe= surface in gradients of
 
 | Temperature | Force calls, ="direct"= | Force calls, ="interpolated"= | Points |
 |-------------+-------------------------+-------------------------------+--------|
-| 300 K       | 13 215                  | 9 368                         | 17     |
-| 150 K       | 51 826                  | 39 305                        | 33     |
-| 100 K       | 136 910                 | 116 695                       | 65     |
+| 300 K       | 13 219                  | 9 368                         | 17     |
+| 150 K       | 51 879                  | 39 305                        | 33     |
+| 100 K       | 136 963                 | 116 695                       | 65     |
 
 *Whole Hessians.* Where the =rgpot= engine reports an exact Hessian-vector product, this route builds whole Hessians from exact products along all coordinates, whatever =hvp= says about the other products. It takes one at each point of the determinant, and one at each node of the orbit where the search needs a Hessian: every node in every Newton step with =orbit = "direct"=, and with =orbit = "interpolated"= the few measured nodes, or every node in a step that asks the surface. An engine that keeps the Hessian of its last geometry, such as that of NWChem, calculates it once for each matrix. Any other engine answers one product per coordinate. They are counted in =evaluations.hessians=, and not in =hvps=, =exact_hvps= or =forces=. The saddle keeps the products that =hvp= selects. An engine without exact products forms them from differences of forces, as in the table.
 

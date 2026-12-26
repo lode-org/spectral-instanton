@@ -11438,9 +11438,10 @@ fn finish_with_hill<P: Pes>(
                             Some(whole) => whole,
                             None => {
                                 if turns_freely {
-                                    let stiffest = saddle.values.iter().fold(0.0, |most, value| {
-                                        value.abs().max(most)
-                                    });
+                                    let stiffest = saddle
+                                        .values
+                                        .iter()
+                                        .fold(0.0, |most, value| value.abs().max(most));
                                     let d = masses.len();
                                     let (x, g) = (&path[..d], &gradient[..d]);
                                     turns_freely =

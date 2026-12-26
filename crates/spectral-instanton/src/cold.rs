@@ -697,7 +697,8 @@ pub struct CarriedFallback {
     pub reason: String,
     /// Surface gradients the abandoned attempt evaluated.
     pub forces: u64,
-    /// Hessian-vector products the abandoned attempt asked of the surface.
+    /// Hessian-vector products the abandoned attempt asked of the surface. A
+    /// batch of products counts in full, also when the surface refuses it.
     pub hvps: u64,
 }
 

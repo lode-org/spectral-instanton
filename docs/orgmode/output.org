@@ -310,7 +310,9 @@ Each has these fields:
 
 =bar= of =recommended= is =recommended.bar= of the row plus the numerical errors of the reactants. =bar= of =plain_instanton= also has the distance between the two rates, so it grows towards the crossover, where the plain formula breaks down. Both are null where =recommended.bar= is, because nothing in the report measures the approximation then, and always for =harmonic_tst=.
 
-=numerical_bar= takes =uniform.bar.numerical= for the uniform rate, =stopping_bar.total= for the plain one and the bar of the integral for an integrated one. For the reactants it adds their distance from their minima, twice the change of their energy when =separation_angstrom= is doubled, the rounding, and the error of the frequencies when the surface reports the error of its Hessian products.
+=numerical_bar= takes =uniform.bar.numerical= for the uniform rate, =stopping_bar.total= for the plain one and the bar of the integral for an integrated one. For the reactants it adds their distance from their minima, a bound of the energy that two of them still have between them, the rounding, and the error of the frequencies when the surface reports the error of its Hessian products.
+
+The energy between two reactants comes from its change when their distance is doubled. Its bound holds for charged reactants and for anything that falls off faster. Where the change would take more than =target= of =ln k= and the force falls off as that of two charges does, the energy is calculated at four times the distance too and extrapolated to infinity with $1/r$. =barrier_hartree= is then without it, =extrapolated_hartree= says how much it was, and the bar holds the error of the extrapolation and what the field of one reactant does to the vibrations of the other. An ion with a neutral molecule and two neutral ones are not extrapolated.
 
 No bar holds the error of the surface, the anharmonicity of the reactants, of the saddle and of the modes across the path, or the coupling of rotation and vibration.
 
@@ -322,6 +324,7 @@ The =rate_constant= of the report has what the rows share:
 |----------------------------------------+------------------------------------------------------------------------------------------------------|
 | =unit=                                 | =cm3/s= or =1/s=.                                                                                    |
 | =barrier_hartree=, =barrier_kcal_mol=  | The saddle energy minus the energy of the reactants, without zero-point energy.                      |
+| =extrapolated_hartree=                 | Energy that two charged reactants still had between them, which the barrier is without. Else absent. |
 | =symmetry_factor=, =electronic_factor= | The two factors of the rate from the symmetry numbers and the degeneracies.                          |
 | =saddle=, =reactants=                  | Name, atoms, origin of the geometry, symmetry number, degeneracy and frequencies in cm⁻¹.            |
 | =assumed=                              | The symmetry numbers and degeneracies that the configuration does not give.                          |

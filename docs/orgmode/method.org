@@ -74,7 +74,7 @@ k_{\text{HQTST}} = \frac{\prod_r\sigma_r}{\sigma^{\ddagger}}\,\frac{g^{\ddagger}
 
 The factor with the reduced mass $\mu$ of the relative motion is there for two reactants only. The vibrational factors are $\prod_j [2\sinh(\beta\omega_j/2)]^{-1}$. The rotational ones are $\sqrt{\pi\prod_i 2I_i/\beta}$, or $2I/\beta$ for a linear molecule, and 1 for an atom.
 
-$\Delta V$ takes the energy of two reactants from one geometry with both of them far apart, so a surface that takes a fixed number of atoms is enough.
+$\Delta V$ takes the energy of two reactants from one geometry with both of them far apart, so a surface that takes a fixed number of atoms is enough. The $1/r$ tail between two charged ones is extrapolated to infinity.
 
 The command prints $k$ with the recommended $\kappa$ of the row and with the plain one of the single orbit, each under its own name. The energy, the vibrations and the rotation of the saddle cancel in $k$, and only the symmetry number and the degeneracy of the saddle remain.
 

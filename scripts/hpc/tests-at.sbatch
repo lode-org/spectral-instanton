@@ -11,7 +11,9 @@
 # Run named tests of the library at several revisions on one node, offline,
 # and keep what each run printed. The same tests on the same machine at
 # every revision tell a change of the code from a difference of the machine.
-# stage.sbatch must have fetched the revisions first.
+# The settings can also name one run of the spectral-instanton program, whose
+# report is kept for each revision. stage.sbatch must have fetched the
+# revisions first.
 #
 #   sbatch tests-at.sbatch [RUN_ENV]
 #
@@ -52,8 +54,9 @@ features=()
 if [[ -n "${SI_PROBE_FEATURES:-}" ]]; then
   features=(--features "${SI_PROBE_FEATURES}")
 fi
+read -r -a run_args <<< "${SI_PROBE_RUN:-}"
 
-printf 'number\trevision\tcommit\texit\tseconds\n' > "${SI_OUT}/revisions.tsv"
+printf 'number\trevision\tcommit\texit\tseconds\trun_exit\n' > "${SI_OUT}/revisions.tsv"
 failed=0
 number=0
 for revision in "${revisions[@]}"; do
@@ -71,8 +74,23 @@ for revision in "${revisions[@]}"; do
     cargo test --release --locked --no-fail-fast "${features[@]}" --lib -- \
       --exact "${tests[@]}" --nocapture --test-threads 1
   ) > "${log}" 2>&1 || status=$?
-  printf '%s\t%s\t%s\t%s\t%s\n' "${number}" "${revision}" "${SI_SHA}" "${status}" \
-    "$((SECONDS - start))" >> "${SI_OUT}/revisions.tsv"
+  run_status="-"
+  if [[ ${#run_args[@]} -gt 0 ]]; then
+    run_status=0
+    (
+      cd "${SI_WORK_DIR}/src-${number}/crates/spectral-instanton"
+      # The example configurations of the H + CH4 surface name this file.
+      if [[ "${SI_PROBE_FEATURES:-}" == *cbe-surface* ]]; then
+        mkdir -p ../../build
+        python3 cbe-surface/complex_step.py cbe-surface/pot \
+          "${SI_WORK_DIR}/cbe-${number}" ../../build/libcbe.so >&2
+      fi
+      cargo run --release --locked "${features[@]}" --bin spectral-instanton -- "${run_args[@]}"
+    ) > "${SI_OUT}/${number}-${SI_SHA:0:8}.report" 2> "${SI_OUT}/${number}-${SI_SHA:0:8}.run.log" \
+      || run_status=$?
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${number}" "${revision}" "${SI_SHA}" "${status}" \
+    "$((SECONDS - start))" "${run_status}" >> "${SI_OUT}/revisions.tsv"
   if [[ ${status} -ne 0 ]]; then
     failed=$((failed + 1))
   fi
@@ -80,7 +98,7 @@ for revision in "${revisions[@]}"; do
   grep -E '^test .* \.\.\. |^test result:|panicked at|^error' "${log}" || true
 done
 
-(cd "${SI_OUT}" && sha256sum -- *.log revisions.tsv provenance.txt > SHA256SUMS)
+(cd "${SI_OUT}" && sha256sum -- [0-9]*-* revisions.tsv provenance.txt > SHA256SUMS)
 echo "revisions     : ${number}, with a failing run: ${failed}"
 echo "results       : ${SI_OUT}"
 echo "utc_end       : $(date -u +%Y-%m-%dT%H:%M:%SZ)"

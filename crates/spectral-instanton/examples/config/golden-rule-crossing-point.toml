@@ -1,6 +1,6 @@
-# The second crossing of the methoxy cation, with the data of the third example of NAST 2.0.
-# Its mass does not belong to its Cartesian slopes: 4.203 amu does, and gives 45 times less at
-# 295 K. See "The mass belongs to the slopes" in docs/orgmode/golden-rule-command.org.
+# The second crossing of the methoxy cation, with the data of the third example of NAST 2.0,
+# doi:10.1021/acsomega.6c07270. The gradients of the two states are in the order C, H, H, H, O and
+# give the slopes and the mass of the coordinate that crosses.
 schema_version = 1
 energies_kcal_mol = [2.0, 4.0, 6.0, 10.0, 14.0, 20.0, 40.0]
 temperatures = [295.0]
@@ -10,9 +10,21 @@ name = "CH3O+, triplet to singlet, hydrogen moves to oxygen"
 
 [model]
 kind = "crossing-point"
-reduced_mass_amu = 1.3188641
-mean_gradient_hartree_bohr = 0.08190326591
-gradient_difference_hartree_bohr = 0.1657563917
+masses_amu = [12.0, 1.00782503, 1.00782503, 1.00782503, 15.9949146]
+reactant_gradient_hartree_bohr = [
+    [-0.030285144, 0.056267811, 0.005487100],
+    [-0.013848832, -0.005831508, -0.034862281],
+    [0.003774955, -0.008920339, -0.001037068],
+    [0.004963920, -0.008226224, -0.001604078],
+    [0.035395102, -0.033289740, 0.032016327],
+]
+product_gradient_hartree_bohr = [
+    [0.022253110, -0.041322470, -0.003999202],
+    [0.010174276, 0.004280572, 0.025607228],
+    [-0.002783609, 0.006544441, 0.000761126],
+    [-0.003639436, 0.006045097, 0.001203330],
+    [-0.026004342, 0.024452360, -0.023572481],
+]
 coupling_cm1 = 45.7
 crossing_height_kcal_mol = 14.29968588
 reactant_frequencies_cm1 = [848.04, 853.84, 1121.78, 1122.13, 1229.91, 1238.5, 2676.06, 2683.03, 2685.26]

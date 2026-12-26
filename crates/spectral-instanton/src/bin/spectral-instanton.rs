@@ -218,6 +218,13 @@ fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiE
     config.require_format(format)?;
     let report = golden_workflow::execute(&config)?;
     golden_workflow::write_or_print(&report, format, output)?;
+    if let Some(warning) = report
+        .crossing_point
+        .as_ref()
+        .and_then(|crossing| crossing.mass_warning.as_ref())
+    {
+        eprintln!("spectral-instanton warning: {warning}");
+    }
     Ok(!report.every_row_refused())
 }
 

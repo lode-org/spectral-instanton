@@ -37,10 +37,10 @@ use crate::workflow::{
     Provenance, Refusal,
 };
 
-pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
-use crossing_point::{CrossingData, StatisticalCrossing};
-use diabatic::Diabatic;
 pub use crate::diabatic_states::StatesConfig;
+pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
+use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
+use diabatic::Diabatic;
 pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
 pub use fixed_energy::EnergyRecord;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
@@ -124,13 +124,31 @@ pub enum ModelConfig {
         rotation: bool,
         surfaces: SurfacesConfig,
     },
+    /// Diabatic states in coordinates of their own, with a coupling that can depend on them.
+    Diabatic {
+        /// Masses in the order of the coordinates in the file of the states.
+        masses_amu: Vec<f64>,
+        states: StatesConfig,
+    },
     /// A crossing point with its vibrations, its rotation and two straight lines through it.
     CrossingPoint {
-        reduced_mass_amu: f64,
-        /// `sqrt(|F_0 F_1|)` of the slopes along the coordinate of the crossing.
-        mean_gradient_hartree_bohr: f64,
+        /// Mass of the coordinate that crosses. The gradients give it when it is missing.
+        #[serde(default)]
+        reduced_mass_amu: Option<f64>,
+        /// `sqrt(|F_0 F_1|)` of the slopes along the coordinate of the crossing. The two
+        /// lengths take the place of the gradients.
+        #[serde(default)]
+        mean_gradient_hartree_bohr: Option<f64>,
         /// `|F_0 - F_1|`.
-        gradient_difference_hartree_bohr: f64,
+        #[serde(default)]
+        gradient_difference_hartree_bohr: Option<f64>,
+        /// Masses in the order of the atoms in the gradients.
+        #[serde(default)]
+        masses_amu: Option<Vec<f64>>,
+        #[serde(default)]
+        reactant_gradient_hartree_bohr: Option<Vec<[f64; 3]>>,
+        #[serde(default)]
+        product_gradient_hartree_bohr: Option<Vec<[f64; 3]>>,
         coupling_cm1: f64,
         /// Energy of the crossing point above the reactant minimum without vibrations.
         crossing_height_kcal_mol: f64,
@@ -147,12 +165,6 @@ pub enum ModelConfig {
         crossing_symmetry_number: u32,
         #[serde(default = "one")]
         crossing_optical_isomers: u32,
-    },
-    /// Diabatic states in coordinates of their own, with a coupling that can depend on them.
-    Diabatic {
-        /// Masses in the order of the coordinates in the file of the states.
-        masses_amu: Vec<f64>,
-        states: StatesConfig,
     },
 }
 
@@ -290,6 +302,9 @@ impl ModelConfig {
                 reduced_mass_amu,
                 mean_gradient_hartree_bohr,
                 gradient_difference_hartree_bohr,
+                ref masses_amu,
+                ref reactant_gradient_hartree_bohr,
+                ref product_gradient_hartree_bohr,
                 coupling_cm1,
                 crossing_height_kcal_mol,
                 ref reactant_frequencies_cm1,
@@ -300,10 +315,33 @@ impl ModelConfig {
                 crossing_symmetry_number,
                 crossing_optical_isomers,
             } => {
+                let lengths = (mean_gradient_hartree_bohr, gradient_difference_hartree_bohr);
+                let gradients = (
+                    masses_amu,
+                    reactant_gradient_hartree_bohr,
+                    product_gradient_hartree_bohr,
+                );
+                let slopes = match (lengths, gradients) {
+                    ((Some(mean), Some(difference)), (None, None, None)) => {
+                        Slopes::Lengths { mean, difference }
+                    }
+                    ((None, None), (Some(masses_amu), Some(reactant), Some(product))) => {
+                        Slopes::Gradients {
+                            masses_amu,
+                            states: [reactant, product],
+                        }
+                    }
+                    _ => {
+                        return Err(SiError::value(
+                            "the slopes of a crossing point are either masses_amu, \
+                             reactant_gradient_hartree_bohr and product_gradient_hartree_bohr, or \
+                             mean_gradient_hartree_bohr and gradient_difference_hartree_bohr",
+                        ));
+                    }
+                };
                 let crossing = StatisticalCrossing::new(&CrossingData {
                     reduced_mass_amu,
-                    mean_gradient: mean_gradient_hartree_bohr,
-                    gradient_difference: gradient_difference_hartree_bohr,
+                    slopes,
                     height_kcal_mol: crossing_height_kcal_mol,
                     frequencies: [reactant_frequencies_cm1, crossing_frequencies_cm1],
                     moments: [reactant_moments_amu_bohr2, crossing_moments_amu_bohr2],
@@ -567,6 +605,9 @@ pub struct GoldenRecord {
     pub newton_steps: Option<usize>,
     pub gradients: Option<usize>,
     pub hessians: Option<usize>,
+    /// That the instanton is far from the exact rate, and by which factor. Without an exact
+    /// rate there is no such check.
+    pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
     /// Why a molecule has no classical rate.
@@ -588,10 +629,12 @@ const FINE_ENOUGH: f64 = 5e-3;
 const HELPFUL: f64 = 0.7;
 /// Largest number of elements of a path.
 const MOST_ELEMENTS: usize = 16;
+/// Factor to the exact rate, in either direction, above which a row has a warning.
+const FAR_FROM_EXACT: f64 = 1.1;
 
 /// The path on `elements`, and the elements that would resolve it better. A path that is
 /// too coarse for an estimate of its error is a refusal, but tells where to refine.
-pub(super) fn path_on(
+fn path_on(
     model: &(impl ThermalPaths + ?Sized),
     beta: f64,
     coupling: f64,
@@ -672,6 +715,15 @@ fn instanton(
     )
 }
 
+/// The warning of `rate` when it is more than a factor of [`FAR_FROM_EXACT`] from the exact
+/// one. Its argument is the logarithm of the instanton rate over the exact rate.
+fn far_from_exact(rate: &str, log_ratio: f64) -> Option<String> {
+    (log_ratio.abs() > ln_certified(FAR_FROM_EXACT)).then(|| {
+        let ratio = exp_certified(log_ratio);
+        format!("{rate} is {ratio:.2} times the exact golden-rule rate of this model")
+    })
+}
+
 fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
     let started = Instant::now();
     let beta = 1.0 / (KB_HARTREE * temperature);
@@ -716,6 +768,9 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         newton_steps: solved.map(|rate| rate.orbit.iterations()),
         gradients: solved.map(|rate| rate.calls.gradients),
         hessians: solved.map(|rate| rate.calls.hessians),
+        warning: log_rate
+            .zip(exact_log_rate)
+            .and_then(|(found, exact)| far_from_exact("the instanton rate", found - exact)),
         refusal: instanton.as_ref().err().map(refusal),
         exact_refusal: exact.as_ref().err().map(refusal),
         classical_refusal: None,
@@ -762,7 +817,6 @@ fn energy_rows(
     coupling: f64,
 ) -> Result<GoldenResults, SiError> {
     Ok(match model {
-        Model::Diabatic(_) => return Err(SiError::value(DIABATIC_ENERGIES)),
         Model::CrossingPoint(crossing) => GoldenResults::CrossingEnergies(
             energies
                 .map(|(energy, momentum)| crossing.energy_row(energy, momentum, coupling))
@@ -783,6 +837,7 @@ fn energy_rows(
                 .map(|(energy, momentum)| molecule.energy_row(energy, momentum, coupling))
                 .collect(),
         ),
+        Model::Diabatic(_) => return Err(SiError::value(DIABATIC_ENERGIES)),
     })
 }
 
@@ -833,7 +888,7 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
 const REPORT_COLUMNS: [&str; 4] = ["system", "command", "model", "modes"];
 const LAST_COLUMN: &str = "git_sha";
 
-const CSV_COLUMNS: [&str; 18] = [
+const CSV_COLUMNS: [&str; 19] = [
     "temperature_k",
     "status",
     "correlation_return",
@@ -852,6 +907,7 @@ const CSV_COLUMNS: [&str; 18] = [
     "refusal_kind",
     "refusal_reason",
     "exact_refusal_reason",
+    "warning",
 ];
 
 fn csv_cells(row: &GoldenRecord) -> Vec<String> {
@@ -877,6 +933,7 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
         refusal.map(|item| item.kind.clone()).unwrap_or_default(),
         refusal.map(|item| item.reason.clone()).unwrap_or_default(),
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
+        row.warning.clone().unwrap_or_default(),
     ];
     cells.into()
 }

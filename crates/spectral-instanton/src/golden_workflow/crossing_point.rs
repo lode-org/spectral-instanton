@@ -14,13 +14,13 @@
 
 use std::time::Instant;
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 use serde::Serialize;
 
 use super::fixed_energy::{
     descends, log_rate, require_bound_energy, require_rotation, thermal_density, Density, NoResult,
 };
-use super::{INVERSE_CM, KCAL_MOL};
+use super::{far_from_exact, INVERSE_CM, KCAL_MOL};
 use crate::crossed_lines::LinearCrossing;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
 use crate::error::SiError;
@@ -40,17 +40,133 @@ const DECAYED: f64 = 40.0;
 /// Points on each part of a thermal average.
 const POINTS: usize = 16;
 const MAX_HALVINGS: usize = 14;
-/// Largest distance of an instanton from the counted states, in the logarithm of the rate, that
-/// is not approximate.
-const CLOSE: f64 = 0.1;
 /// Relative change of a thermal average with twice as many parts that is accepted.
 const CONVERGED: f64 = 1e-9;
 
+/// Relative distance of a given mass from the one of the gradients that needs no warning.
+const SAME_MASS: f64 = 0.01;
+
+/// The slopes of the two states in Cartesian coordinates.
+pub(super) enum Slopes<'a> {
+    /// `sqrt(|F_0 F_1|)` and `|F_0 - F_1|`.
+    Lengths { mean: f64, difference: f64 },
+    /// The gradients of the reactant and of the product, with the masses of the atoms.
+    Gradients {
+        masses_amu: &'a [f64],
+        states: [&'a [[f64; 3]]; 2],
+    },
+}
+
+/// The coordinate that takes the molecule through the crossing.
+///
+/// Both probabilities depend on `|F_0 - F_1|^2 / mu` and `|F_0 F_1| / mu`. In mass-weighted
+/// coordinates the mass is 1 and the normal of the seam is `(g_0 - g_1) / sqrt(m)`, so the
+/// mass for the Cartesian length of `g_0 - g_1` is
+/// ```text
+/// mu = sum_i (g_0 - g_1)_i^2 / sum_i ((g_0 - g_1)_i^2 / m_i).
+/// ```
+#[derive(Debug)]
+struct Coordinate {
+    mass_amu: f64,
+    mean: f64,
+    difference: f64,
+    /// The mass of the gradients, where the configuration has them.
+    matching_mass_amu: Option<f64>,
+}
+
+impl Coordinate {
+    fn new(mass_amu: Option<f64>, slopes: &Slopes<'_>) -> Result<Self, SiError> {
+        let (matching, mean, difference) = match *slopes {
+            Slopes::Lengths { mean, difference } => (None, mean, difference),
+            Slopes::Gradients { masses_amu, states } => {
+                let (mass, mean, difference) = Self::of_gradients(masses_amu, states)?;
+                (Some(mass), mean, difference)
+            }
+        };
+        let mass_amu = mass_amu.or(matching).ok_or_else(|| {
+            SiError::value(
+                "model.reduced_mass_amu is missing: give it with the lengths of the gradients, or \
+                 give the gradients and masses_amu in place of the lengths",
+            )
+        })?;
+        Ok(Self {
+            mass_amu,
+            mean,
+            difference,
+            matching_mass_amu: matching,
+        })
+    }
+
+    /// The mass and the two lengths.
+    fn of_gradients(
+        masses_amu: &[f64],
+        states: [&[[f64; 3]]; 2],
+    ) -> Result<(f64, f64, f64), SiError> {
+        positive("masses_amu", masses_amu)?;
+        if states.iter().any(|own| own.len() != masses_amu.len()) {
+            return Err(SiError::value(format!(
+                "each gradient has three numbers for each atom, but there are {} masses and \
+                 gradients for {} and {} atoms",
+                masses_amu.len(),
+                states[0].len(),
+                states[1].len()
+            )));
+        }
+        let [reactant, product] = states.map(|own| own.as_flattened());
+        if reactant
+            .iter()
+            .chain(product)
+            .any(|value| !value.is_finite())
+        {
+            return Err(SiError::value("the gradients have to be finite"));
+        }
+        let weighted = |values: &[f64]| -> Vec<f64> {
+            let masses = masses_amu.iter().flat_map(|mass| [mass; 3]);
+            values.iter().zip(masses).map(|(g, m)| g / m).collect()
+        };
+        let difference: Vec<f64> = reactant.iter().zip(product).map(|(r, p)| r - p).collect();
+        let over_mass = weighted(&difference);
+        let square = exact_dot_f64(&difference, &difference);
+        let square_over_mass = exact_dot_f64(&difference, &over_mass);
+        if square_over_mass == 0.0 {
+            return Err(SiError::value(
+                "the gradients of the two states are the same, so there is no crossing",
+            ));
+        }
+        // The slopes along the normal, in the coordinate with the mass `mass`.
+        let slopes = [reactant, product]
+            .map(|own| exact_dot_f64(own, &over_mass) / square_over_mass * square.sqrt());
+        let mean = (slopes[0] * slopes[1]).abs().sqrt();
+        Ok((square / square_over_mass, mean, square.sqrt()))
+    }
+
+    /// What a reader of the rates has to know about the mass.
+    fn warning(&self) -> Option<String> {
+        let Some(matching) = self.matching_mass_amu else {
+            return Some(format!(
+                "the mass of {} amu was not checked: the configuration has the slopes as two \
+                 lengths. The mass has to be that of the coordinate of the slopes, which is \
+                 sum(dg^2) / sum(dg^2 / m) for the lengths of Cartesian gradients. Give the \
+                 gradients and masses_amu in place of the lengths to have it calculated",
+                self.mass_amu
+            ));
+        };
+        ((self.mass_amu / matching - 1.0).abs() > SAME_MASS).then(|| {
+            format!(
+                "reduced_mass_amu is {} amu, but the mass that belongs to the Cartesian gradients is \
+                 {matching:.4} amu. The rates are for the given mass. Leave out reduced_mass_amu to \
+                 use the other one",
+                self.mass_amu
+            )
+        })
+    }
+}
+
 /// The data of one crossing point in the units of the configuration.
 pub(super) struct CrossingData<'a> {
-    pub reduced_mass_amu: f64,
-    pub mean_gradient: f64,
-    pub gradient_difference: f64,
+    /// That of the gradients when it is missing.
+    pub reduced_mass_amu: Option<f64>,
+    pub slopes: Slopes<'a>,
     pub height_kcal_mol: f64,
     /// Of the reactant and of the crossing point, as wavenumbers.
     pub frequencies: [&'a [f64]; 2],
@@ -105,6 +221,7 @@ enum Passage {
 pub(super) struct StatisticalCrossing {
     reactant: Body,
     crossing: Body,
+    coordinate: Coordinate,
     lines: LinearCrossing,
     /// Lowest vibrational level of the crossing point.
     level: f64,
@@ -120,6 +237,14 @@ pub struct CrossingPointSummary {
     pub path_degeneracy: f64,
     /// Whether the energies contain the rotation.
     pub rotation: bool,
+    /// The mass and the slopes in the rates.
+    pub reduced_mass_amu: f64,
+    pub mean_gradient_hartree_bohr: f64,
+    pub gradient_difference_hartree_bohr: f64,
+    /// The mass that belongs to the gradients, or null where the configuration has none.
+    pub matching_mass_amu: Option<f64>,
+    /// Null when the mass belongs to the gradients.
+    pub mass_warning: Option<String>,
 }
 
 /// One energy, and one angular momentum where the configuration has them. All rates contain
@@ -150,6 +275,8 @@ pub struct CrossingEnergyRecord {
     pub stationary_temperature_k: Option<f64>,
     /// Energy of the instanton in the coordinate of the crossing.
     pub instanton_path_energy_kcal_mol: Option<f64>,
+    /// That the instanton is far from the weak-coupling rate, and by which factor.
+    pub warning: Option<String>,
     pub instanton_refusal: Option<Refusal>,
     /// Why the row has no rate at all.
     pub refusal: Option<Refusal>,
@@ -166,6 +293,8 @@ pub struct CrossingThermalRecord {
     /// As in [`CrossingEnergyRecord`].
     pub instanton_status: &'static str,
     pub instanton_path_energy_kcal_mol: Option<f64>,
+    /// As in [`CrossingEnergyRecord`].
+    pub warning: Option<String>,
     pub instanton_refusal: Option<Refusal>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
@@ -194,23 +323,27 @@ fn positive(name: &str, values: &[f64]) -> Result<(), SiError> {
     Err(SiError::value(format!("model.{name} has to be positive")))
 }
 
-/// Status of an instanton next to the counted states of the same model.
-fn status(instanton: Option<f64>, counted: Option<f64>, descends: bool) -> &'static str {
-    match instanton.zip(counted) {
-        None => "refused",
-        Some((rate, counted)) if descends && (rate / counted).ln().abs() < CLOSE => "ok",
-        Some(_) => "approximate",
-    }
+/// Status and warning of an instanton next to the counted states of the same model, which have
+/// the exact rate.
+fn against_the_count(
+    instanton: Option<f64>,
+    counted: Option<f64>,
+    descends: bool,
+) -> (&'static str, Option<String>) {
+    let Some((rate, exact)) = instanton.zip(counted) else {
+        return ("refused", None);
+    };
+    let warning = far_from_exact("the instanton rate", (rate / exact).ln());
+    let close = descends && warning.is_none();
+    (if close { "ok" } else { "approximate" }, warning)
 }
 
 impl StatisticalCrossing {
     pub fn new(data: &CrossingData<'_>) -> Result<Self, SiError> {
-        positive("reduced_mass_amu", &[data.reduced_mass_amu])?;
-        positive("mean_gradient_hartree_bohr", &[data.mean_gradient])?;
-        positive(
-            "gradient_difference_hartree_bohr",
-            &[data.gradient_difference],
-        )?;
+        let coordinate = Coordinate::new(data.reduced_mass_amu, &data.slopes)?;
+        positive("reduced_mass_amu", &[coordinate.mass_amu])?;
+        positive("mean_gradient_hartree_bohr", &[coordinate.mean])?;
+        positive("gradient_difference_hartree_bohr", &[coordinate.difference])?;
         let [reactant, crossing] = data.frequencies;
         positive("reactant_frequencies_cm1", reactant)?;
         positive("crossing_frequencies_cm1", crossing)?;
@@ -252,10 +385,11 @@ impl StatisticalCrossing {
             reactant,
             crossing,
             lines: LinearCrossing::new(
-                data.reduced_mass_amu * AMU_TO_AU,
-                data.mean_gradient,
-                data.gradient_difference,
+                coordinate.mass_amu * AMU_TO_AU,
+                coordinate.mean,
+                coordinate.difference,
             )?,
+            coordinate,
             level,
             degeneracy: of_reactant * isomers / of_crossing,
         })
@@ -274,6 +408,11 @@ impl StatisticalCrossing {
             lowest_level_kcal_mol: self.level / KCAL_MOL,
             path_degeneracy: self.degeneracy,
             rotation: self.has_rotation(),
+            reduced_mass_amu: self.coordinate.mass_amu,
+            mean_gradient_hartree_bohr: self.coordinate.mean,
+            gradient_difference_hartree_bohr: self.coordinate.difference,
+            matching_mass_amu: self.coordinate.matching_mass_amu,
+            mass_warning: self.coordinate.warning(),
         }
     }
 
@@ -438,6 +577,11 @@ impl StatisticalCrossing {
         };
         let weak_coupling_rate = of_count(|counted| counted.weak_coupling);
         let instanton_rate = found.map(|found| rate(found.log_probability, &found.density));
+        let descends = found.is_some_and(|found| {
+            descends(Some(found.next_order)) && descends(found.density.next_order)
+        });
+        let (instanton_status, warning) =
+            against_the_count(instanton_rate, weak_coupling_rate, descends);
         CrossingEnergyRecord {
             energy_kcal_mol,
             angular_momentum: momentum,
@@ -450,17 +594,12 @@ impl StatisticalCrossing {
                 .map(|found| exp_certified(found.log_probability)),
             reactant_states_per_kcal_mol: sums
                 .map(|counted| exp_certified(counted.density.log) * KCAL_MOL),
-            instanton_status: status(
-                instanton_rate,
-                weak_coupling_rate,
-                found.is_some_and(|found| {
-                    descends(Some(found.next_order)) && descends(found.density.next_order)
-                }),
-            ),
+            instanton_status,
             next_order: found.map(|found| found.next_order),
             reactant_next_order: found.and_then(|found| found.density.next_order),
             stationary_temperature_k: found.map(|found| 1.0 / (KB_HARTREE * found.beta)),
             instanton_path_energy_kcal_mol: found.map(|found| found.path_energy / KCAL_MOL),
+            warning,
             instanton_refusal: instanton
                 .as_ref()
                 .and_then(|found| found.as_ref().err())
@@ -474,7 +613,7 @@ impl StatisticalCrossing {
     fn require_level(&self, rotation: Rotation, energy: f64) -> Result<(), NoResult> {
         require_bound_energy(energy)?;
         match &self.reactant.rotor {
-            Some(rotor) => require_rotation(rotor, rotation, energy),
+            Some(rotor) => require_rotation("reactant", rotor, rotation, 0.0, energy),
             None => Ok(()),
         }
     }
@@ -549,17 +688,18 @@ impl StatisticalCrossing {
         let instanton = instanton();
         let found = instanton.as_ref().ok();
         let average = averages.as_ref().ok();
+        let weak_coupling_rate = average.map(|[weak, _]| *weak);
+        let instanton_rate = found.map(|[rate, _]| *rate);
+        let (instanton_status, warning) =
+            against_the_count(instanton_rate, weak_coupling_rate, true);
         CrossingThermalRecord {
             temperature_k: temperature,
-            weak_coupling_rate_per_s: average.map(|[weak, _]| *weak),
+            weak_coupling_rate_per_s: weak_coupling_rate,
             landau_zener_rate_per_s: average.map(|[_, landau_zener]| *landau_zener),
-            instanton_rate_per_s: found.map(|[rate, _]| *rate),
-            instanton_status: status(
-                found.map(|[rate, _]| *rate),
-                average.map(|[weak, _]| *weak),
-                true,
-            ),
+            instanton_rate_per_s: instanton_rate,
+            instanton_status,
             instanton_path_energy_kcal_mol: found.map(|[_, energy]| *energy),
+            warning,
             instanton_refusal: instanton.as_ref().err().map(NoResult::refusal),
             refusal: averages
                 .as_ref()
@@ -570,7 +710,7 @@ impl StatisticalCrossing {
     }
 }
 
-pub(super) const ENERGY_COLUMNS: [&str; 18] = [
+pub(super) const ENERGY_COLUMNS: [&str; 19] = [
     "energy_kcal_mol",
     "angular_momentum",
     "weak_coupling_rate_per_s",
@@ -589,9 +729,10 @@ pub(super) const ENERGY_COLUMNS: [&str; 18] = [
     "instanton_refusal_reason",
     "refusal_kind",
     "refusal_reason",
+    "warning",
 ];
 
-pub(super) const THERMAL_COLUMNS: [&str; 10] = [
+pub(super) const THERMAL_COLUMNS: [&str; 11] = [
     "temperature_k",
     "weak_coupling_rate_per_s",
     "landau_zener_rate_per_s",
@@ -602,6 +743,7 @@ pub(super) const THERMAL_COLUMNS: [&str; 10] = [
     "instanton_refusal_reason",
     "refusal_kind",
     "refusal_reason",
+    "warning",
 ];
 
 fn refusal_cells(refusal: Option<&Refusal>) -> [String; 2] {
@@ -634,6 +776,7 @@ pub(super) fn energy_cells(row: &CrossingEnergyRecord) -> Vec<String> {
         instanton_reason,
         kind,
         reason,
+        row.warning.clone().unwrap_or_default(),
     ];
     cells.into()
 }
@@ -652,6 +795,7 @@ pub(super) fn thermal_cells(row: &CrossingThermalRecord) -> Vec<String> {
         instanton_reason,
         kind,
         reason,
+        row.warning.clone().unwrap_or_default(),
     ];
     cells.into()
 }
@@ -667,16 +811,18 @@ mod tests {
         670.56, 1063.90, 1093.35, 1301.17, 1429.34, 2071.39, 2855.30, 2966.86,
     ];
 
-    /// The second crossing of the methoxy cation in the third example of NAST 2.0.
+    /// The second crossing of the methoxy cation, the example in `examples/config`.
     fn methoxy(rotating: bool) -> StatisticalCrossing {
         let moments = [
             [12.150_54, 59.526_99, 59.530_90],
             [12.084_98, 56.731_15, 57.9621],
         ];
         StatisticalCrossing::new(&CrossingData {
-            reduced_mass_amu: 1.318_864_1,
-            mean_gradient: 0.081_903_265_91,
-            gradient_difference: 0.165_756_391_7,
+            reduced_mass_amu: Some(4.202_821_3),
+            slopes: Slopes::Lengths {
+                mean: 0.081_903_265_91,
+                difference: 0.165_756_391_7,
+            },
             height_kcal_mol: 0.022_788 / KCAL_MOL,
             frequencies: [&REACTANT, &CROSSING],
             moments: moments.map(|own| rotating.then_some(own)),
@@ -686,6 +832,55 @@ mod tests {
     }
 
     const COUPLING: f64 = 45.7 * INVERSE_CM;
+
+    /// The rates of two lines depend on the slopes in mass-weighted coordinates only, where the
+    /// mass is 1. A gradient along the seam is in neither.
+    #[test]
+    fn the_mass_belongs_to_the_gradients() {
+        let masses = [12.0, 1.0];
+        let normal = [[0.03, -0.02, 0.0], [0.01, 0.0, 0.05]];
+        // Orthogonal to the normal in mass-weighted coordinates.
+        let along = [[0.02, 0.03, 0.0], [0.0, 0.7, 0.0]];
+        let state = |slope: f64, seam: f64| -> [[f64; 3]; 2] {
+            std::array::from_fn(|i| {
+                std::array::from_fn(|k| slope * normal[i][k] + seam * along[i][k])
+            })
+        };
+        let (reactant, product) = (state(0.7, 0.3), state(-0.4, 0.3));
+        let coordinate = |mass| {
+            let slopes = Slopes::Gradients {
+                masses_amu: &masses,
+                states: [&reactant, &product],
+            };
+            Coordinate::new(mass, &slopes).unwrap()
+        };
+        let found = coordinate(None);
+        let square = 0.0013 / 12.0 + 0.0026;
+        let close = |value: f64, expected: f64| {
+            assert!((value / expected - 1.0).abs() < 1e-12, "{value} {expected}");
+        };
+        close(
+            found.difference.powi(2) / found.mass_amu,
+            1.1 * 1.1 * square,
+        );
+        close(found.mean.powi(2) / found.mass_amu, 0.7 * 0.4 * square);
+        close(found.difference, 1.1 * 0.0039_f64.sqrt());
+        assert!(found.warning().is_none());
+
+        // The slope and the mass along the path have the same quotients.
+        let along_path = 0.0013 / 144.0 + 0.0026;
+        let mass = square / along_path;
+        close(
+            (1.1 * square).powi(2) / along_path / mass,
+            1.1 * 1.1 * square,
+        );
+        assert!(mass < found.mass_amu);
+        assert!(coordinate(Some(1.005 * found.mass_amu)).warning().is_none());
+        let warning = coordinate(Some(1.02)).warning().unwrap();
+        assert!(warning.contains("1.02 amu"), "{warning}");
+        let matching = format!("{:.4} amu", found.mass_amu);
+        assert!(warning.contains(&matching), "{warning}");
+    }
 
     /// `k(T)` is the average of `k(E)` with the density of the reactant. The rows are sums over
     /// counted states, and the averages come from the partition functions.
@@ -725,14 +920,24 @@ mod tests {
         let model = methoxy(true);
         for (energy, largest) in [(10.0, 0.05), (14.0, 0.05), (20.0, 0.05)] {
             let row = model.energy_row(energy, None, COUPLING);
-            assert_eq!(row.instanton_status, "ok", "{row:?}");
+            assert_eq!(
+                (row.instanton_status, &row.warning),
+                ("ok", &None),
+                "{row:?}"
+            );
             let ratio = row.instanton_rate_per_s.unwrap() / row.weak_coupling_rate_per_s.unwrap();
             assert!((ratio - 1.0).abs() < largest, "{energy}: {ratio}");
         }
-        assert_eq!(
-            model.energy_row(4.0, None, COUPLING).instanton_status,
-            "approximate"
+        let far = model.energy_row(4.0, None, COUPLING);
+        assert_eq!(far.instanton_status, "approximate");
+        let ratio = far.instanton_rate_per_s.unwrap() / far.weak_coupling_rate_per_s.unwrap();
+        let warning = far.warning.as_ref().unwrap();
+        assert!(
+            warning.contains(&format!("is {ratio:.2} times the exact")),
+            "{warning}"
         );
+        let cells = energy_cells(&far);
+        assert_eq!((ENERGY_COLUMNS[18], &cells[18]), ("warning", warning));
         let cold = model.energy_row(1.0, None, COUPLING);
         assert_eq!(cold.instanton_refusal.unwrap().kind, "below-lowest-level");
         assert!(cold.weak_coupling_rate_per_s.unwrap() > 0.0 && cold.refusal.is_none());

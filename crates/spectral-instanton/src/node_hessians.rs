@@ -552,6 +552,50 @@ mod tests {
         assert_eq!((nodes.products, nodes.gradients), (0, 0));
     }
 
+    /// With noisy forces the search may keep a node at the position of an older
+    /// path. What is stored goes by the path that the Hessians were measured on.
+    #[test]
+    fn noisy_nodes_are_known_by_their_path() {
+        struct Noisy(CoupledWell);
+        impl Pes for Noisy {
+            fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+                let mut values = self.0.evaluate(xs, n, d, deriv);
+                for value in values.gradient.iter_mut().flatten() {
+                    *value = (*value * 1e6).round() / 1e6;
+                }
+                values
+            }
+            fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+                self.0.product(x, v)
+            }
+        }
+        let masses = coupled_masses();
+        let v = [0.4, -0.7];
+        let older = [0.3, 0.1, -0.2, 0.05];
+        let path = older.map(|x| x + 1e-9);
+        let mut well = Noisy(CoupledWell::new(1.0));
+        let mut measured = |path: &[f64]| {
+            let gradient = well.evaluate(path, 2, 2, 1).gradient.expect("gradient");
+            let mut counter = crate::counter::CallCounter::default();
+            NodalCurvature::surface(&mut well, &masses, false, path, &gradient, &mut counter)
+                .expect("Hessians")
+        };
+        let mut kept = measured(&path);
+        let stale = measured(&older);
+        (kept.q, kept.f) = (stale.q, stale.f);
+
+        let asked = well.product(&path[..2], &v).expect("product");
+        let mut nodes = NodeHessians::new(&mut well, false, true);
+        nodes.know(&kept, &path, &masses);
+        let read = nodes.product(&path[..2], &v).expect("product");
+        for (a, b) in read.iter().zip(&asked) {
+            assert!((a - b).abs() <= 1e-14 * b.abs(), "{a} {b}");
+        }
+        assert_eq!(nodes.products, 0);
+        nodes.product(&older[..2], &v).expect("product");
+        assert_eq!(nodes.products, 2);
+    }
+
     #[test]
     fn an_outer_field_shows_in_the_rigid_motions() {
         /// Springs whose first atom is held to a point by a weak spring.

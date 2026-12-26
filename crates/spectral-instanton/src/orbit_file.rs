@@ -583,7 +583,7 @@ fn append_orbits(
 /// last trajectory of the corpus. The metadata of the trajectory is the object
 /// `{"spectral_rate_report": ...}` with a copy of the report that has this row alone in
 /// `results`. A row whose rate comes from the uniform formula alone has no orbit. A
-/// configuration that names no corpus appends nothing, and neither does a run with no rate.
+/// configuration that names no corpus appends nothing.
 #[cfg(feature = "orbit-corpus")]
 pub fn write_orbit_corpus(
     config: &WorkflowConfig,
@@ -592,14 +592,8 @@ pub fn write_orbit_corpus(
     let Some(path) = config.orbit_corpus() else {
         return Ok(Vec::new());
     };
-    if report.results.iter().all(|row| row.refusal.is_some()) {
-        return Ok(Vec::new());
-    }
     if report.orbits.is_empty() {
-        return Err(SiError::runtime(format!(
-            "{} got no orbit: no rate of this run keeps one",
-            path.display()
-        )));
+        return Ok(Vec::new());
     }
     let whole = serde_json::to_value(report)
         .map_err(|error| SiError::runtime(format!("the report as JSON: {error}")))?;

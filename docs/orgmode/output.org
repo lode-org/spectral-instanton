@@ -439,7 +439,7 @@ cargo run --release --features cbe-surface,orbit-corpus --bin spectral-instanton
   scan examples/config/h-ch4-cbe.toml --orbit-corpus orbits.db
 #+end_src
 
-Each orbit is one trajectory with the frames of the orbit file above. Its number follows the last trajectory of the corpus, so one corpus collects the runs of a campaign: other temperatures, other systems and other surfaces, also from runs that end at the same time. A refused temperature appends nothing, and neither does one whose rate comes from the uniform formula alone, because that rate has no orbit. The corpus is opened before the surface, and written after the report.
+Each orbit is one trajectory with the frames of the orbit file above. Its number follows the last trajectory of the corpus, so one corpus collects the runs of a campaign: other temperatures, other systems and other surfaces, also from runs that end at the same time. A refused temperature appends nothing, and neither does one whose rate comes from the uniform formula alone, because that rate has no orbit. The program names such a temperature on standard error. The corpus is opened before the surface, and written after the report.
 
 The metadata of a trajectory is the object ={"spectral_rate_report": ...}=. It has a copy of the report with the row of this temperature alone in =results=, so the rate, its error and the counts of the run stay beside the path.
 

@@ -184,7 +184,7 @@ At and above the crossover the path rests at the saddle. The shift is then the i
 | =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. Null when the uniform rate was refused, because nothing in the report measures the error then.             |
 | =reason=   | Why this formula. Where the plain rate is recommended without the integral over the bend, also by how much that would change it.                                                      |
 
-The uniform rate is recommended at and above the crossover, where the plain one was refused or does not follow the orbits farther below the crossover, and wherever the two differ by more than a tenth of the bar. Colder than that they are the same rate, and the plain one is recommended. Its =bar= is then the bar of the uniform rate plus the difference.
+The uniform rate is recommended at and above the crossover, where the plain one was refused or does not follow the orbits farther below the crossover, and wherever the two differ by more than a tenth of the bar. The part =uniform.bar.zero_point_push= is left out of the bar in this comparison and in those below, so it changes no choice. Colder than that they are the same rate, and the plain one is recommended. Its =bar= is then the bar of the uniform rate plus the difference.
 
 Both rates treat every mode across the orbit as Gaussian and diverge where one softens to zero, on the CBE surface of H + CH4 at 57.52 K. Where the plain rate would be recommended but lies further from the one integrated over the bend or the internal rotation than its bar, the integrated rate is recommended. Its =bar= is then the sum of both. Where the uniform rate was refused the plain one has no bar; the integrated rate then takes over from a distance of 0.1 on, without a bar. Below that temperature only the integrated rate exists. It is recommended without a bar: =stopping_bar.total= then has the error of the integral, and nothing measures the error of the semiclassical factor along the path.
 
@@ -194,7 +194,7 @@ Towards the crossover the integrated rate fails with the plain one that it is bu
 \ln\kappa = \ln\kappa_\mathrm{uniform} + (\ln\kappa_\mathrm{integrated} - \ln\kappa_\mathrm{plain}) .
 \]
 
-This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar= is the sum of both. [[file:limitations.org][Limitations]] has its error against exact rates. At and above the crossover there is no orbit to integrate over, and the =shift= of =bend_estimate= from the saddle takes the place of the bracket. The two approximations meet at the crossover to within 0.1 in the models that were tested. Where the plain rate does not follow the orbits farther below the crossover, the uniform one is kept and =warning= names the shift that it leaves out.
+This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar= is the sum of both. The integral lets the path follow the mode and so has =uniform.zero_point_push= for it. That share is therefore taken off the uniform rate and added to the bar. [[file:limitations.org][Limitations]] has its error against exact rates. At and above the crossover there is no orbit to integrate over, and the =shift= of =bend_estimate= from the saddle takes the place of the bracket. The two approximations meet at the crossover to within 0.1 in the models that were tested. Where the plain rate does not follow the orbits farther below the crossover, the uniform one is kept and =warning= names the shift that it leaves out.
 
 ** =warning=
 Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
@@ -207,10 +207,12 @@ Just above the temperature where the orbit splits, two counts of its negative mo
 | Field               | Meaning                                                                                                                                    |
 |---------------------+--------------------------------------------------------------------------------------------------------------------------------------------|
 | =ln_kappa=          | The uniform =ln κ=, or null.                                                                                                               |
-| =bar.total=         | The sum of the four parts below.                                                                                                           |
+| =zero_point_push=   | How much of =ln_kappa= is that term. It is above zero only where a mode is so much stiffer along the orbit that the usual formula fails by more than its bar. Take it off before you add an anharmonic correction of second order, which has the same term. |
+| =bar.total=         | The sum of the five parts below.                                                                                                           |
 | =bar.next_order=    | The first correction in =ħ= along the path, which the formula leaves out: twice its mean over the energies up to the top of the barrier, or that mean plus the value at the energy of the orbit where the row used its own orbit. |
 | =bar.continuation=  | Change when the orbits are continued to or past the crossover by another model. Three times that where the row used its own orbit. Where a mode across the path is much stiffer along the orbits than at the saddle, also the change when the modes are classical and the distance between two forms of the formula. |
 | =bar.orbits=        | Largest change when one of the orbits is left out. Zero where the row used its own orbit.                                                  |
+| =bar.zero_point_push= | What the zero-point energy of the modes across the path leaves open below the crossover. It changes the path, and the usual formula leaves that out. This is the distance from the rate that has it, or the size of the term where =ln_kappa= has it. Zero at and above the crossover. |
 | =bar.numerical=     | Numerical bar of the orbit or orbits. It includes =stopping_bar.products= where the row has that, also when the row used the four orbits.  |
 | =temperature_ratio= | Temperature over the crossover temperature.                                                                                                |
 | =evaluations=       | Gradients, products and whole Hessians of this row on top of =evaluations= and =crossover.evaluations=. |
@@ -370,6 +372,7 @@ bar_products, hessians, target, target_met,
 recommended, recommended_ln_kappa, recommended_bar, recommended_reason,
 uniform_ln_kappa, uniform_bar, uniform_bar_next_order,
 uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
+uniform_bar_zero_point_push, uniform_zero_point_push,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
 warning, bend_estimate_shift, bend_estimate_refusal, total_forces,
 total_hvps, total_hessians, total_gradient_equivalents, charge,

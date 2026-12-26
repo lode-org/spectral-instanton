@@ -286,7 +286,7 @@ The four that are used first lie farther out and do not.
 **A mode that is stiffer along the orbit.** Its frequency is higher away from the
 saddle, so \(h<0\), and the factor \(e^{n\delta_n h}\) of the \(n\)-fold orbit,
 \(\delta_n=\rho/n-1\), grows above the crossover. It grows most in the term with
-\(n=2\), which should fade there. With \(h=-8.6\) at twice the crossover temperature,
+\(n=2\), which should fade there. With \(h=-4.3\) at twice the crossover temperature,
 that term adds 7.8 to a \(\kappa\) of 1.35. The factor stands in front of a
 Gaussian integral over the depth \(u\) of the energy below the top. Left under it,
 with \(s=\mathrm{d}\ln A/\mathrm{d}\rho\) at \(\delta_n\) and
@@ -323,6 +323,44 @@ At the saddle the modes take the share \(-h/A\) of the barrier away, and
 longer limit the rate, and the bar failed in tests. The integral alone is therefore
 refused above a share of 0.75.
 
+**What the zero-point energy does to the path.** \(h\) is the change of the
+transverse factor on a fixed orbit. A zero-point energy that changes along the path
+also changes the barrier, and the orbit follows it. With
+\(\tilde h=h-\mathrm{d}\ln A/\mathrm{d}\rho\), which is zero on a barrier without
+modes across the path, that adds
+
+\[
+s=\frac{\tilde h^2}{4A}
+\]
+
+to \(\ln\kappa\) at every temperature below the crossover. It is of the order
+\(\hbar\), like \(W_2\), and always positive. The formula lacks it. On a barrier
+with \(\gamma=20\) and \(h=-4.3\) it is 0.23.
+
+There is also a fault. In the term of the orbit that runs twice the factor
+\(e^{2\delta_2h}\) grows below the crossover temperature too, as long as
+\(\rho<2\). At 0.9 of that temperature, with \(\gamma=34.7\) and \(h=-10\), the
+formula gave \(\ln\kappa=5.79\) where scattering gives 1.90.
+
+A second rate has neither fault. It takes the terms \(n=1\) and \(n=2\) of the
+formula as \(I_1\) and \(I_2\), and gives \(I_1\) the factor
+\(\exp[s-h^2\rho/(4A)]\). Far below the crossover \(I_1\) contains
+\(h^2\rho/(4A)\) by itself, so that exactly \(s\) is left. The orbits that run three
+times or more keep their terms.
+
+Where a row has its own orbit and \(\tilde h<0\), the formula stays the value as long
+as the two differ by no more than its bar without this part. From one to two bars the
+value goes over to the second rate. The bar gets the distance between the two while the
+formula is the value, \(s\) where the second rate is, and a mean in between. For
+\(\tilde h>0\) the formula always stays, because in all models it held the exact
+value. The rate of the four orbits keeps its value too, and its bar gets the same part,
+which falls to zero at the crossover temperature.
+
+An anharmonic correction of second order around the orbit contains \(s\).
+`CrossoverRate::zero_point_push` is what the value has of it, and such a correction has
+to take that off first. The integral over a soft bend contains it for the bend. Where a
+rate is moved by that integral, the share goes from the value into the bar.
+
 **Repetitions.** The \(n\)-fold orbit has the action \(n\,\Delta S(\beta/n)\).
 Its prefactor takes the ratio \(R\) of the transverse partition functions of
 orbit and saddle to the power \(n\), and the single orbit already holds one
@@ -356,7 +394,8 @@ no further call to the surface. The bar of the four orbits carries \(2|W_2|\),
 scaled with \(\rho\) above the crossover. The bar adds the change when
 \(\ln A\) is continued without its slope, three times for one orbit alone, the
 largest change when one orbit is left out, and the numerical bar of the orbits.
-Where a model changes \(\ln\kappa\) by more than 0.3 the rate is refused. The anharmonicity of the modes across the path is not in the bar.
+Where a model changes \(\ln\kappa\) by more than 0.3 the rate is refused. Of the
+anharmonicity of the modes across the path the bar has only \(s\).
 
 **Checks.** \(\ln\kappa\) of the symmetric Eckart barrier with
 \(\gamma=12\) and a crossover at 300 K:
@@ -384,6 +423,16 @@ scattering:
 | 1.25 | 0.715 | 1.944 | 0.638 | 0.40 |
 | 1 | 1.096 | 1.862 | 1.020 | 0.41 |
 | 0.91 | 1.320 | 1.854 | 1.584 | 0.75 |
+
+The same with \(\gamma=30\) and a mode of frequency
+\((30-14\operatorname{sech}^2x)/\beta_c\), below the crossover:
+
+| \(\beta/\beta_c\) | exact | formula | uniform | bar |
+|---|---|---|---|---|
+| 1.11 | 2.011 | 1.995 | 1.995 | 0.37 |
+| 1.22 | 2.594 | 3.226 | 2.495 | 0.57 |
+| 1.35 | 3.468 | 3.426 | 3.426 | 0.24 |
+| 1.49 | 4.670 | 4.254 | 4.457 | 0.54 |
 
 On \(e^{-x^2-0.45x^4}\), smooth and narrower than its parabola, with
 \(\gamma=12\):

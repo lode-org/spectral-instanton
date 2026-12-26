@@ -241,6 +241,10 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
             .collect())
     }
 
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        !self.active && self.surface.expect_products(pairs)
+    }
+
     fn expect_hessians(
         &mut self,
         points: &mut dyn Iterator<Item = Result<Vec<f64>, SiError>>,

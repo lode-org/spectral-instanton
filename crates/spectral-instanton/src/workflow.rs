@@ -3356,6 +3356,9 @@ const PROCESS_SERIAL: i32 = 2;
 /// An engine slower than this is not asked for a larger cell.
 const SLOW_ENGINE_SECONDS: f64 = 10.0;
 
+/// A product with the way to it: another step gives another number.
+type Asked = (HvpSource, Row);
+
 pub(crate) struct EngineSurface {
     engine: EnginePotential,
     atomic_numbers: Vec<i32>,
@@ -3373,11 +3376,11 @@ pub(crate) struct EngineSurface {
     /// The same for exact products.
     product_batch: usize,
     /// Products of [`Self::expect`] that were not asked for yet, in order.
-    ready: VecDeque<(Row, Vec<f64>)>,
+    ready: VecDeque<(Asked, Vec<f64>)>,
     /// Products that were asked for one at a time. The saddle point is
     /// analysed more than once, each time by a recurrence that needs one
     /// product to choose the next. Empty without batches.
-    alone: Vec<(Row, Vec<f64>)>,
+    alone: Vec<(Asked, Vec<f64>)>,
 }
 
 impl EngineSurface {
@@ -3823,8 +3826,12 @@ impl EngineSurface {
             return false;
         }
         let pairs: Vec<Row> = pairs.collect();
-        let known = self.ready.iter().map(|(pair, _)| pair);
-        if pairs.len() <= self.ready.len() && pairs.iter().eq(known.take(pairs.len())) {
+        let mut known = self.ready.iter().map(|(asked, _)| asked);
+        if pairs.iter().all(|pair| {
+            known
+                .next()
+                .is_some_and(|(by, at)| *by == source && at == pair)
+        }) {
             return true;
         }
         self.ready.clear();
@@ -3835,8 +3842,8 @@ impl EngineSurface {
             Some(step) => self.difference_products(&pairs, source.method, step),
             None => self.exact_products(&pairs),
         };
-        self.ready
-            .extend(pairs.into_iter().zip(products.into_iter().flatten()));
+        let asked = pairs.into_iter().map(|pair| (source, pair));
+        self.ready.extend(asked.zip(products.into_iter().flatten()));
         !self.ready.is_empty()
     }
 
@@ -3844,15 +3851,13 @@ impl EngineSurface {
         if x.len() != v.len() {
             return Err(SiError::value("HVP dimensions disagree"));
         }
-        let next = self.ready.front();
-        if next.is_some_and(|((at, along), _)| at == x && along == v) {
+        let same = |(by, (at, along)): &Asked| *by == source && at == x && along == v;
+        if self.ready.front().is_some_and(|(asked, _)| same(asked)) {
             if let Some((_, product)) = self.ready.pop_front() {
                 return Ok(product);
             }
         }
-        let known = self.alone.iter();
-        let mut known = known.filter(|((at, along), _)| at == x && along == v);
-        if let Some((_, product)) = known.next() {
+        if let Some((_, product)) = self.alone.iter().find(|(asked, _)| same(asked)) {
             return Ok(product.clone());
         }
         let pair = (x.to_vec(), v.to_vec());
@@ -3868,7 +3873,7 @@ impl EngineSurface {
             if self.alone.len() == KEPT_ALONE {
                 self.alone.clear();
             }
-            self.alone.push((pair, product.clone()));
+            self.alone.push(((source, pair), product.clone()));
         }
         Ok(product)
     }
@@ -4145,6 +4150,13 @@ impl Pes for WorkflowOracle {
         match self {
             Self::Cbe(pes) => pes.independent_product(x, v),
             Self::Rgpot(pes) => pes.independent_product(x, v),
+        }
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        match self {
+            Self::Cbe(pes) => pes.expect_products(pairs),
+            Self::Rgpot(pes) => pes.expect_products(pairs),
         }
     }
 
@@ -5169,6 +5181,114 @@ mod tests {
                 before + 4 * calls
             );
             quartic::OTHER_STATE.set(0);
+        }
+    }
+
+    #[test]
+    fn a_wrong_state_inside_a_batch_of_products_is_taken_again() {
+        let pairs = rows_of_the_quartic(3);
+        for (method, each) in [(HvpMethod::FourCall, 4), (HvpMethod::TwoCall, 2)] {
+            let source = HvpSource::new(method, None).expect("source");
+            let ask = |wrong: u64| {
+                let mut engine = quartic::batched(true);
+                engine.use_batches(quartic::ROOM);
+                quartic::OTHER_STATE.set(wrong);
+                assert!(engine.expect(source, &mut pairs.iter().cloned()), "{wrong}");
+                let calls = engine.calls;
+                let answers = pairs.iter().map(|(x, v)| engine.product(source, x, v));
+                let products: Vec<_> = answers.collect::<Result<_, _>>().expect("products");
+                assert_eq!(engine.calls, calls, "a product was asked for alone");
+                (products.concat(), calls)
+            };
+            let (clean, calls) = ask(0);
+            assert_eq!(calls, 3 * each);
+            for wrong in 0..calls {
+                let (again, more) = ask(1 << wrong);
+                // Only the pair that met it.
+                assert_eq!(more, calls + each, "{method:?} {wrong}");
+                for (again, clean) in again.iter().zip(&clean) {
+                    assert!((again - clean).abs() < 1e-7, "{method:?} {wrong}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_product_with_half_the_step_is_not_one_that_is_known() {
+        let row = (vec![0.7, -0.4, 1.1], vec![0.0, 0.0, 1.0]);
+        let whole = HvpSource::new(HvpMethod::TwoCall, Some(1.0e-2)).expect("source");
+        let (mut alone, _) = surface_gate(quartic::surface(false), whole);
+        let product = alone.product(&row.0, &row.1).expect("product");
+        let half = alone.independent_product(&row.0, &row.1).expect("half");
+        let half = half.expect("a second way");
+        assert_ne!(product, half);
+        for announced in [false, true] {
+            let (mut gate, handle) = surface_gate(quartic::batched(true), whole);
+            if announced {
+                let twice = [row.clone(), row.clone()];
+                assert!(gate.expect_products(&mut twice.into_iter()));
+            }
+            for _ in 0..2 {
+                let again = gate.independent_product(&row.0, &row.1).expect("half");
+                assert_eq!(again.as_ref(), Some(&half), "{announced}");
+                let again = gate.product(&row.0, &row.1).expect("product");
+                assert_eq!(again, product, "{announced}");
+            }
+            let calls = lock_engine(&handle).expect("engine").calls;
+            assert_eq!(calls, if announced { 6 } else { 4 });
+        }
+    }
+
+    #[test]
+    fn a_stiff_direction_later_in_a_batch_does_not_hide_a_wrong_state() {
+        let weak = (vec![0.7, -0.4, 1.1], vec![1.0, 0.0, 0.0]);
+        let stiff = (vec![0.7, -0.4, 100.0], vec![0.0, 0.0, 1.0]);
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+        let ask = |wrong: u64| {
+            let mut engine = quartic::batched(true);
+            quartic::OTHER_STATE.set(wrong);
+            let mut pairs = [weak.clone(), stiff.clone()].into_iter();
+            assert!(engine.expect(source, &mut pairs));
+            let product = engine.product(source, &weak.0, &weak.1).expect("product");
+            (product, engine.calls)
+        };
+        let (clean, calls) = ask(0);
+        assert_eq!(calls, 8);
+        // The weak direction meets it in the batch and when it is taken again.
+        let (again, calls) = ask(1 | 1 << 8);
+        assert_eq!(calls, 16);
+        for (again, clean) in again.iter().zip(&clean) {
+            assert!((again - clean).abs() < 1e-7, "{again} {clean}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_state_inside_a_batch_of_the_path_is_taken_again() {
+        let path: Vec<f64> = (0..5)
+            .flat_map(|n| [0.7 + 0.1 * f64::from(n), -0.4, 1.1])
+            .collect();
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+        let ask = |wrong: u64| {
+            let (mut gate, handle) = surface_gate(quartic::batched(true), source);
+            quartic::OTHER_STATE.set(wrong);
+            let got = gate.evaluate(&path, 5, 3, 1);
+            assert!(gate.take_failure().is_none(), "{wrong}");
+            let first = gate.one(&path[..3]).expect("cached").0;
+            assert_eq!(first, got.energy[0], "{wrong}");
+            let rounds = lock_engine(&handle).expect("engine").rounds;
+            (
+                [got.energy, got.gradient.expect("gradient")].concat(),
+                rounds,
+            )
+        };
+        let (clean, rounds) = ask(0);
+        assert_eq!(rounds, 1);
+        for wrong in 0..5 {
+            let (again, rounds) = ask(1 << wrong);
+            assert!(rounds > 1, "{wrong}");
+            for (again, clean) in again.iter().zip(&clean) {
+                assert!((again - clean).abs() < 1e-8, "{wrong}: {again} {clean}");
+            }
         }
     }
 

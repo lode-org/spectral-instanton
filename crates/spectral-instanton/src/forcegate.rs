@@ -217,11 +217,12 @@ where
         let Some(batch) = self.batch.as_mut() else {
             return 0;
         };
-        let bits = |x: &[f64]| -> Vec<u64> { x.iter().map(|v| v.to_bits()).collect() };
         let mut seen = HashSet::new();
         let new: Vec<Vec<f64>> = xs
             .chunks_exact(n_dof.max(1))
-            .filter(|x| !self.hook.cache.contains_key(&bits(x)) && seen.insert(bits(x)))
+            .filter(|x| {
+                !self.hook.cache.contains_key(&geometry_key(x)) && seen.insert(geometry_key(x))
+            })
             .map(<[f64]>::to_vec)
             .collect();
         if new.len() < 2 {
@@ -235,7 +236,7 @@ where
         }
         let answered = new.len() as u64;
         self.hook.calls += answered;
-        let keys = new.iter().map(|x| bits(x));
+        let keys = new.iter().map(|x| geometry_key(x));
         self.hook.cache.extend(keys.zip(values));
         answered
     }

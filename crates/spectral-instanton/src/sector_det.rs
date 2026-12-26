@@ -1879,6 +1879,15 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
+    /// Announce the next products along `directions`. The surface answers the
+    /// independent ones without an announcement.
+    fn expect<'v>(&mut self, x: &[f64], directions: impl Iterator<Item = &'v Vec<f64>>) {
+        if !self.independent {
+            let mut pairs = directions.map(|v| (x.to_vec(), v.clone()));
+            self.pes.expect_products(&mut pairs);
+        }
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.products += 1;
         let product = if self.independent {
@@ -1918,8 +1927,7 @@ where
         let e = self.problem.basis;
         let mut out = Vec::with_capacity(ys.len());
         let directions = self.directions(ys);
-        let mut pairs = directions.iter().map(|v| (x.to_vec(), v.clone()));
-        self.pes.expect_products(&mut pairs);
+        self.expect(x, directions.iter());
         for v in &directions {
             let hv = self.product(x, v)?;
             let mut w = vec![0.0; dim];
@@ -2081,8 +2089,7 @@ where
             [high, low]
         };
         let words: Vec<[Vec<f64>; 2]> = ys.iter().map(split).collect();
-        let mut pairs = words.iter().flatten().map(|v| (x.to_vec(), v.clone()));
-        self.pes.expect_products(&mut pairs);
+        self.expect(x, words.iter().flatten());
         let mut out = Vec::with_capacity(ys.len());
         for [high, low] in &words {
             let hv_high = self.product(x, high)?;

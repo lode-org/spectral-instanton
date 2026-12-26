@@ -19,6 +19,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =command=        | string         | =rate=, =orbit= or =scan=.                                                                    |
 | =system=         | string         | =system.name= from the configuration.                                                         |
 | =strictness=     | string         | =production= or =certified=.                                                                  |
+| =target=         | number         | The largest accepted error of =ln κ=, see [[file:config.org][the configuration]].             |
 | =kb_convention=  | string         | =codata2018= or =pre_codata=.                                                                 |
 | =pes=            | string         | The surface kind.                                                                             |
 | =hvp=            | object         | Only with an rgpot engine: =method= and =step_bohr= of its Hessian-vector products.           |
@@ -217,6 +218,8 @@ All in units of =ln κ=. Each is null where the plain rate was refused. These ar
 | =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
 | =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. |
+| =target_met= | Whether =total= is at most the =target= of the run. It can be false in an accepted row for two reasons: =products=, and the integral over a soft bend or an internal rotation. |
+| =above_target= | The reason when =target_met= is false, otherwise null. |
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
 
@@ -232,7 +235,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 | =exact_hvps=                                    | How many of =hvps= an rgpot engine served as exact products: 0 when they are differences of forces, null on every other surface.                                   |
 | =hessians=                                      | Whole Hessians that an rgpot engine made from its exact products. They are not in =hvps= and =exact_hvps=. Always 0 with =determinant = "direct"= and null on every other surface. |
 | =interpolation_nodes=                           | Points on the orbit where the Hessian was measured. Only present with =determinant = "interpolated"=. Then =determinant_hvps= counts the products at these points, and is 0 when the engine made whole Hessians there. |
-| =orbit_fallback= | Why the search on interpolated Hessians was given up. The search with =orbit = "direct"= ran after it, and the counts above include both. =orbit_hvps= holds every product of the search that was given up, also those of its saddle point and determinant. Absent when that did not happen, see [[file:config.org][the configuration]]. |
+| =orbit_fallback= | Why the first run was given up: one with interpolated Hessians in the search, or with a =target= above the default. A run with the default target and then one with =orbit = "direct"= came after it, and the counts above include all of them. =orbit_hvps= holds every product of the runs that were given up, also those of its saddle point and determinant. Absent when that did not happen, see [[file:config.org][the configuration]]. |
 | =gpridge=                                       | Null, or the Gaussian-process counters: =true_energy_calls=, =true_gradient_calls=, =true_hessian_calls=, =gp_hessians=, =gp_predictions=, =fits=, =observations=. |
 
 Where the plain rate was refused every field in this object is null.
@@ -348,13 +351,13 @@ internal_rotation_gaussian_ln_kappa, internal_rotation_gaussian_bar,
 internal_rotation_saddle_orbit_morse_index,
 internal_rotation_symmetry_number, internal_rotation_action_range,
 internal_rotation_exchange, internal_rotation_refusal,
-bar_products, hessians,
+bar_products, hessians, target, target_met,
 recommended, recommended_ln_kappa, recommended_bar, recommended_reason,
 uniform_ln_kappa, uniform_bar, uniform_bar_next_order,
 uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
-warning, bend_estimate_shift, bend_estimate_refusal, total_forces,
-total_hvps, total_hessians, total_gradient_equivalents, charge, charge_note
+bend_estimate_shift, bend_estimate_refusal, total_forces,
+total_hvps, total_hessians, total_gradient_equivalents, warning, charge, charge_note
 #+end_src
 
 With =[rate_constant]= these follow:

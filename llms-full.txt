@@ -405,6 +405,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =orbit=          | ="direct"= or ="interpolated"=   | see below      | Where the Hessians that steer the search of the orbit come from. See below. |
 | =determinant=    | ="direct"= or ="interpolated"=   | ="direct"=     | Where the Hessians of the fluctuation determinant come from. See below.     |
 | =strictness=     | ="production"= or ="certified"=  | ="production"= | ="certified"= tightens the orbit and determinant checks.                    |
+| =target=         | number                           | =1e-4=         | Largest error of =ln κ= that you accept. See below.                         |
 | =uniform=        | boolean                          | see below      | Give the rate that holds through the crossover temperature. See below.      |
 | =kb_convention=  | ="codata2018"= or ="pre_codata"= | ="codata2018"= | Which Boltzmann constant turns a temperature into =β=. See below.           |
 | =[system]=       | table                            | required       | What is being computed.                                                     |
@@ -466,7 +467,7 @@ A row whose =ln_kappa= is integrated over a soft bend or an internal rotation ha
 | 80 K        | 66 439                | 35 060                | 5 250                    | 13 414                   |
 | 60 K        | 168 828               | 24 026                | 16 585                   | 5 704                    |
 
-The route aims at an error of =5e-5= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =1e-4= is refused.
+The route aims at half of =target= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =target= is refused.
 
 It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"= and without a =determinant= setting other than ="direct"=. For a free molecule whose products are differences of forces, as they can be through =rgpot=, the run moves the whole molecule and compares the forces, which takes 63 more gradients. The error that the differences put on the translations joins the bar. See [[file:limitations.org][limitations]] for what was tested.
 
@@ -495,10 +496,28 @@ It is the default for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =
 
 With =determinant = "interpolated"= as well, the whole rate at 100 K takes 11 586 gradients instead of 94 077.
 
+** =target=
+The largest printed error of =ln κ= that you accept, as an absolute number. A temperature whose error comes out larger is refused, with one exception below. A larger target costs less, by a little or by a lot (see the table). Half of it is the tolerance of the orbit and half that of the determinant, and =determinant = "interpolated"= adds points until =ln κ= changes by less than a tenth of it.
+
+- *It bounds the numerical error only.* The error of the semiclassical approximation is a different number, =recommended.bar=, and mostly the larger one. A target far below it buys digits that the theory does not have.
+- *The exception.* An rgpot engine can form its products from differences of forces. The error of that, =stopping_bar.products=, is known only after the rate was accepted and is added to the printed error then. It does not refuse the temperature. When it lifts the printed error above the target, the text report writes =(above the target)= beside the error and gives the reason below the table, and =stopping_bar.target_met= is false in JSON and CSV. The integrals over a soft bend and over an internal rotation are marked in the same way: the target does not limit their error.
+- *A refused temperature is repeated with the default target.* Close to the crossover temperature the orbit is short, and a search with a loose tolerance can end on the saddle point or miss the orbit. The row then has =evaluations.orbit_fallback= with the reason, and the calls of both runs are counted. A loose target therefore refuses nothing that the default accepts.
+- *The part of the orbit is an allowance and not a measured error.* The search stops at a residual, and half of =target= stands for what the rest does to =ln κ=. Close to the crossover of a low barrier it can be too small. The Eckart barrier with =opacity = 2= has an error of 7e-5 beside a bar of 5e-5 at 0.88 of its crossover temperature, with the default target. =target_met= compares the printed error and does not see this. A target above the default is searched with half of the allowance to leave a margin.
+- *What it saves depends on* =determinant=. The table shows H + CH4 on the =cbe= surface in gradients, with two gradients for a Hessian-vector product. The real error of every rate in it is below =4e-5=.
+
+| Temperature | ="direct"=, =1e-4= | ="direct"=, =1e-2= | ="interpolated"=, =1e-4= | ="interpolated"=, =1e-2= |
+|-------------+--------------------+--------------------+--------------------------+--------------------------|
+| 300 K       | 10 088             | 10 117             | 2 252                    | 2 281                    |
+| 200 K       | 21 089             | 18 754             | 4 037                    | 3 430                    |
+| 150 K       | 26 932             | 23 868             | 5 380                    | 4 044                    |
+| 100 K       | 44 847             | 38 351             | 11 091                   | 6 899                    |
+
+The target must be above zero and at most =0.1=. It cannot be combined with =strictness = "certified"=, which has tighter tolerances of its own. A temperature is refused before the orbit search when the rounding of the action on the first basis is already above the target.
+
 ** =determinant=
 ="direct"= asks the surface for a Hessian-vector product at every time step of the determinant.
 
-="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until =ln κ= changes by at most =1e-5=. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
+="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until =ln κ= changes by at most a tenth of =target=. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
 
 - *The accuracy check is an estimate, not a bound.* The change of =ln κ= at the last doubling is added to the bar and reported as =stopping_bar.interpolation=. A feature of the curvature that is narrower than the spacing of the points can escape it.
 - *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls, with =orbit = "direct"=.
@@ -2376,6 +2395,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =command=        | string         | =rate=, =orbit= or =scan=.                                                                    |
 | =system=         | string         | =system.name= from the configuration.                                                         |
 | =strictness=     | string         | =production= or =certified=.                                                                  |
+| =target=         | number         | The largest accepted error of =ln κ=, see [[file:config.org][the configuration]].             |
 | =kb_convention=  | string         | =codata2018= or =pre_codata=.                                                                 |
 | =pes=            | string         | The surface kind.                                                                             |
 | =hvp=            | object         | Only with an rgpot engine: =method= and =step_bohr= of its Hessian-vector products.           |
@@ -2574,6 +2594,8 @@ All in units of =ln κ=. Each is null where the plain rate was refused. These ar
 | =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
 | =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. |
+| =target_met= | Whether =total= is at most the =target= of the run. It can be false in an accepted row for two reasons: =products=, and the integral over a soft bend or an internal rotation. |
+| =above_target= | The reason when =target_met= is false, otherwise null. |
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
 
@@ -2589,7 +2611,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 | =exact_hvps=                                    | How many of =hvps= an rgpot engine served as exact products: 0 when they are differences of forces, null on every other surface.                                   |
 | =hessians=                                      | Whole Hessians that an rgpot engine made from its exact products. They are not in =hvps= and =exact_hvps=. Always 0 with =determinant = "direct"= and null on every other surface. |
 | =interpolation_nodes=                           | Points on the orbit where the Hessian was measured. Only present with =determinant = "interpolated"=. Then =determinant_hvps= counts the products at these points, and is 0 when the engine made whole Hessians there. |
-| =orbit_fallback= | Why the search on interpolated Hessians was given up. The search with =orbit = "direct"= ran after it, and the counts above include both. =orbit_hvps= holds every product of the search that was given up, also those of its saddle point and determinant. Absent when that did not happen, see [[file:config.org][the configuration]]. |
+| =orbit_fallback= | Why the first run was given up: one with interpolated Hessians in the search, or with a =target= above the default. A run with the default target and then one with =orbit = "direct"= came after it, and the counts above include all of them. =orbit_hvps= holds every product of the runs that were given up, also those of its saddle point and determinant. Absent when that did not happen, see [[file:config.org][the configuration]]. |
 | =gpridge=                                       | Null, or the Gaussian-process counters: =true_energy_calls=, =true_gradient_calls=, =true_hessian_calls=, =gp_hessians=, =gp_predictions=, =fits=, =observations=. |
 
 Where the plain rate was refused every field in this object is null.
@@ -2705,13 +2727,13 @@ internal_rotation_gaussian_ln_kappa, internal_rotation_gaussian_bar,
 internal_rotation_saddle_orbit_morse_index,
 internal_rotation_symmetry_number, internal_rotation_action_range,
 internal_rotation_exchange, internal_rotation_refusal,
-bar_products, hessians,
+bar_products, hessians, target, target_met,
 recommended, recommended_ln_kappa, recommended_bar, recommended_reason,
 uniform_ln_kappa, uniform_bar, uniform_bar_next_order,
 uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
-warning, bend_estimate_shift, bend_estimate_refusal, total_forces,
-total_hvps, total_hessians, total_gradient_equivalents, charge, charge_note
+bend_estimate_shift, bend_estimate_refusal, total_forces,
+total_hvps, total_hessians, total_gradient_equivalents, warning, charge, charge_note
 #+end_src
 
 With =[rate_constant]= these follow:
@@ -2953,12 +2975,14 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
+        "above_target": null,
         "continuum_estimate": 3.018319364613294e-8,
         "determinant": 6.617444900424222e-24,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 6.268279838284546e-12,
         "symmetry": 0.0,
+        "target_met": true,
         "total": 8.018946192597123e-8
       },
       "temperature_k": 150.0,
@@ -3031,12 +3055,14 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
+        "above_target": null,
         "continuum_estimate": 8.000006348769544e-9,
         "determinant": 1.6543612251060553e-24,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 2.855338721085438e-11,
         "symmetry": 0.0,
+        "target_met": true,
         "total": 5.80285597359804e-8
       },
       "temperature_k": 100.0,
@@ -3069,7 +3095,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
   ],
   "schema_version": 1,
   "strictness": "certified",
-  "system": "symmetric Eckart toy"
+  "system": "symmetric Eckart toy",
+  "target": 0.0001
 }
 #+end_src
 

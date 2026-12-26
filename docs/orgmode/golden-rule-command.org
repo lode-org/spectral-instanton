@@ -92,7 +92,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | Field                             | Meaning                                                                                          |
 |-----------------------------------+--------------------------------------------------------------------------------------------------|
 | =temperature_k=                   | The temperature.                                                                                 |
-| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends when [[*Paths that merge][paths merge]] or when [[*Noise of the forces][noise of the forces]] leaves no error, or =refused= without an instanton rate. |
+| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, when [[*Paths that merge][paths merge]] or when [[*Noise of the forces][noise of the forces]] leaves no error, or =refused= without an instanton rate. |
 | =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
 | =ratio_to_classical=              | Instanton rate over the classical rate. Null for a rate without an error because of [[*Noise of the forces][noise]]. |
 | =exact_ratio_to_classical=        | Exact golden-rule rate over the classical rate.                                                  |

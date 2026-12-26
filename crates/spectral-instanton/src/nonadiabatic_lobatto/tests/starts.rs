@@ -112,6 +112,56 @@ fn a_cold_bath_far_in_the_inverted_regime_is_solved() {
     assert_close("time", rate.orbit.tau() / beta, exact.tau / beta, 1e-4);
 }
 
+/// The bath of the test before. The stiff modes move only close to the hop.
+#[test]
+fn short_elements_at_the_hop_resolve_a_cold_bath() {
+    let (beta, lambda) = (17.985, 27.98);
+    let wells = bath(12, lambda, 3.0, beta);
+    let seed = classical_seed(&wells, lambda);
+    let solve = |shares: Option<[Vec<f64>; 2]>, keep_coarse: bool| {
+        let options = LobattoGoldenOptions {
+            element_shares: shares,
+            keep_coarse,
+            ..LobattoGoldenOptions::default()
+        };
+        lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options)
+    };
+
+    let coarse = solve(None, true).unwrap();
+    assert_eq!(coarse.error.total(), Some(f64::INFINITY));
+    assert!(matches!(
+        solve(None, false),
+        Err(SiError::Golden(GoldenRefusal::CoarsePath { .. }))
+    ));
+
+    let finer = ElementLengths::coarsest().finer(Some(&coarse.orbit));
+    assert!(finer.count() <= 8, "{finer:?}");
+    let rate = solve(Some(finer.shares()), false).unwrap();
+    let error = rate.error.total().unwrap();
+    assert!(error < 1e-3, "{error:e}");
+    assert_close("ln k", rate.log_rate, wells.exact().log_rate, error + 1e-9);
+
+    for shares in [vec![0.5, 0.4], vec![1.5, -0.5], vec![]] {
+        let refused = solve(Some([shares, vec![1.0]]), true);
+        assert!(matches!(refused, Err(SiError::Value(_))), "{refused:?}");
+    }
+}
+
+/// Elements of one length are the same whether they are given by number or by length.
+#[test]
+fn equal_lengths_are_the_elements_of_their_number() {
+    let wells = bath(6, 27.98, 0.25, 2.398);
+    let seed = classical_seed(&wells, 27.98);
+    let mut options = LobattoGoldenOptions {
+        elements_reactant: 4,
+        ..LobattoGoldenOptions::default()
+    };
+    let by_number = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options).unwrap();
+    options.element_shares = Some([vec![0.25; 4], vec![0.5; 2]]);
+    let by_length = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options).unwrap();
+    assert_eq!(by_number.log_rate, by_length.log_rate);
+}
+
 #[test]
 fn a_transition_without_a_barrier_has_a_rate() {
     for beta in [0.5, 2.398, 7.194] {

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::correlation::Correlation;
 use super::fixed_energy::{
     descends, flux, log_rate, require_bound_energy, require_rotation, settles, thermal_density,
-    Cost, Density, EnergyRecord, NoResult,
+    vibrational_density, Cost, Density, EnergyRecord, NoResult,
 };
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::reach::{ReachRecord, Vibrations};
@@ -1264,7 +1264,7 @@ impl Molecule {
             let well = Vibrations::new(&self.minimum, &masses, &reactant)?;
             let seam = Vibrations::new(&self.crossing, &masses, &both)?;
             let kinds = self.channels(Rotation::Without)?;
-            let [_, product] = kinds[0].lowest_levels(&mut Cost::default());
+            let (_, product) = kinds[0].lowest_levels(&mut Cost::default());
             let above = |level: f64| beta * (level - (seam.lowest_level() - engines.zero));
             let bend = match self.kinds.as_slice() {
                 [_] => seam.free_bend(beta, &at),
@@ -1296,6 +1296,7 @@ impl Molecule {
             let partition = |well: &ReactantWell<'_>| {
                 reactant_partition(well, &masses, beta, 1.0, true).map(|(partition, _)| partition)
             };
+            let noise = self.deviation_by_minimum(|well| Ok(partition(well)?.log))?;
             Ok((
                 self.channels(Rotation::Without)?,
                 partition(&self.well())?,
@@ -2698,13 +2699,6 @@ mod tests {
         }
     }
 
-    impl Molecule {
-        fn engine_calls(&self) -> u64 {
-            let states = &self.engines.as_ref().unwrap().states;
-            states.iter().map(|state| state.borrow().calls()).sum()
-        }
-    }
-
     /// The pyramid of the springs with a product that curves down along the first bond, but
     /// only near the crossing point, as the surface of a real molecule does.
     fn flattening_pyramid(curvature: f64, width: f64) -> Molecule {
@@ -2747,8 +2741,8 @@ mod tests {
         assert_eq!(row.status, "ok", "{:?}", row.refusal);
         // A search from the closed path of the quadratic surfaces takes 263 000 calls.
         assert!(
-            molecule.engine_calls() < 40_000,
-            "{}",
+            molecule.engine_calls().unwrap() < 40_000,
+            "{:?}",
             molecule.engine_calls()
         );
     }

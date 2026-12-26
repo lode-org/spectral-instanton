@@ -342,7 +342,7 @@ impl Sparse<'_> {
         let mut solve = || {
             let mut search = SplitSearch::default();
             if along_split {
-                search = search_split(&mut model, &mut z, &newton)?;
+                search = search_split(&mut model, &mut z, self.options.near_seed, &newton)?;
             }
             if search.at_stop.is_some() {
                 newton.max_iterations = 0;
@@ -423,7 +423,7 @@ impl Sparse<'_> {
         let mut newton = self.options.newton();
         let mut z = orbit.dofs.clone();
         let mut model = ModelAction::new(self.action(pair, *calls), along, self.noise);
-        let search = search_split(&mut model, &mut z, &newton);
+        let search = search_split(&mut model, &mut z, self.options.near_seed, &newton);
         let beside_stop = matches!(&search, Ok(search) if search.at_stop.is_some());
         newton.max_iterations = if beside_stop { 0 } else { LAST_STEPS };
         newton.tolerance *= LAST_TOLERANCE;

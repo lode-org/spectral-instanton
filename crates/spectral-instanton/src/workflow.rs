@@ -2175,7 +2175,7 @@ fn run_rows<P: Pes>(
         }
         let undecided =
             integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
-        straight.push(orbit.filter(|_| undecided));
+        straight.push(orbit.clone().filter(|_| undecided));
         if !failed && command == WorkflowCommand::Rate {
             record.anharmonic = anharmonic::of_path(config, pes, &system, &record, orbit.as_ref());
             if record.anharmonic.is_some() {

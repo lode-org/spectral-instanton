@@ -30,6 +30,7 @@
 use std::f64::consts::PI;
 
 use super::dtn::{path_fluctuations, DtnTwoPanelResult, Fluctuations, SweepMesh};
+use super::noise::TakenHessians;
 use super::mesh::{LobattoAction, PanelMesh, SurfaceCalls};
 use super::newton::{find_stationary_path, DiscreteAction, NewtonOptions};
 use super::partition::{log_unnormalized_rate, reactant_factor};
@@ -86,6 +87,7 @@ struct HeldPath {
     slope: f64,
     determinant: DtnTwoPanelResult,
     stable: bool,
+    hessians: TakenHessians,
 }
 
 impl HeldPath {
@@ -121,6 +123,7 @@ struct Minimum {
     determinant: DtnTwoPanelResult,
     /// `S''` of the whole `c`.
     curvature: f64,
+    hessians: TakenHessians,
 }
 
 /// Paths of one pair at fixed times.
@@ -278,6 +281,7 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
             mesh.layout.degree,
             options,
         )?;
+        let mut swept = [Vec::new(), Vec::new()];
         let Fluctuations {
             determinant,
             even,
@@ -290,12 +294,14 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
             free,
             &0.0.into(),
             &mut |alpha, nodes| {
-                if nodes == mesh.nodes(alpha) {
-                    return Ok(hessians[alpha].clone());
-                }
-                nodal_hessians(
-                    &mut *pair, mesh, &z, &samples, alpha, nodes, surfaces, free, calls,
-                )
+                swept[alpha] = if nodes == mesh.nodes(alpha) {
+                    hessians[alpha].clone()
+                } else {
+                    nodal_hessians(
+                        &mut *pair, mesh, &z, &samples, alpha, nodes, surfaces, free, calls,
+                    )?
+                };
+                Ok(swept[alpha].clone())
             },
         )?;
         Ok(HeldPath {
@@ -309,6 +315,13 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
             z,
             determinant,
             stable: even + odd == 0,
+            hessians: TakenHessians {
+                path: hessians,
+                swept,
+                sweep,
+                free,
+                hop_held: options.hop_held,
+            },
         })
     }
 
@@ -485,6 +498,7 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
                 error: (log(&derivatives) - log(&fewer)).abs(),
                 determinant: there.determinant,
                 curvature,
+                hessians: there.hessians,
             });
         }
         Err(no_minimum())
@@ -612,6 +626,7 @@ fn rate_in_front<R: Pes, P: Pes>(
         })),
         hessian_source: [HessianSource::Surface; 2],
         calls: *calls,
+        hessians: found.hessians,
     })
 }
 

@@ -514,55 +514,6 @@ pub(crate) fn rigid_columns(
     gradient: &[f64],
 ) -> Result<Vec<(Vec<f64>, Vec<f64>)>, SiError> {
     let d = x.len();
-    let (basis, mut images) = invariant_directions(x, gradient)?;
-    let asked = basis.iter().skip(images.len());
-    pes.expect_products(&mut asked.map(|v| (x.to_vec(), v.clone())));
-    for v in basis.iter().skip(images.len()) {
-        let image = pes.product(x, v)?;
-        if image.len() != d {
-            return Err(SiError::value("directional product length"));
-        }
-        *products = products
-            .checked_add(1)
-            .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
-        images.push(image);
-    }
-    let mut hessian = vec![0.0; d * d];
-    for (q, image) in basis.iter().zip(&images) {
-        for a in 0..d {
-            for b in 0..d {
-                hessian[a * d + b] += image[a] * q[b];
-            }
-        }
-    }
-    symmetrize(&mut hessian, d);
-    Ok(hessian)
-}
-
-/// Announce the products of one [`invariant_hessian`] at each of `nodes`, a
-/// geometry with its gradient, so that a surface with batches works them all
-/// out together. The Hessians are to be asked for next, in the same order and
-/// each geometry once. Returns what [`Pes::expect_products`] returns.
-pub(crate) fn expect_invariant_hessians<'a, P: Pes>(
-    pes: &mut P,
-    nodes: &mut dyn Iterator<Item = (&'a [f64], &'a [f64])>,
-) -> bool {
-    pes.expect_products(&mut nodes.flat_map(|(x, gradient)| {
-        // `invariant_hessian` refuses a geometry without directions.
-        let (basis, images) = invariant_directions(x, gradient).unwrap_or_default();
-        let asked = basis.into_iter().skip(images.len());
-        asked.map(|v| (x.to_vec(), v))
-    }))
-}
-
-/// An orthonormal basis for [`invariant_hessian`], and the image of its rigid
-/// directions, which come first.
-#[allow(clippy::type_complexity)]
-fn invariant_directions(
-    x: &[f64],
-    gradient: &[f64],
-) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>), SiError> {
-    let d = x.len();
     if d % 3 != 0 || gradient.len() != d {
         return Err(SiError::value(
             "a rigid-body Hessian needs three coordinates per atom and a gradient",
@@ -614,20 +565,29 @@ fn invariant_directions(
     Ok(columns)
 }
 
-/// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
-/// `d − 6` directional products (`d − 5` for a collinear `x`).
-///
-/// Invariance gives `H t = 0` for every translation `t`, and differentiating
-/// `∇V(x)ᵀ L x = 0` gives `H L(x − c) = L ∇V(x)` for every rotation
-/// generator `L` and centre `c`. Only the orthogonal complement of those
-/// columns is asked of the surface. The rigid columns inherit the computed
-/// gradient's error, which the surface does not report.
-pub(crate) fn invariant_hessian<P: Pes>(
+/// Announce the products of one [`invariant_hessian`] at each of `nodes`, a
+/// geometry with its gradient, so that a surface with batches works them all
+/// out together. The Hessians are to be asked for next, in the same order and
+/// each geometry once. Returns what [`Pes::expect_products`] returns.
+pub(crate) fn expect_invariant_hessians<'a, P: Pes>(
     pes: &mut P,
+    nodes: &mut dyn Iterator<Item = (&'a [f64], &'a [f64])>,
+) -> bool {
+    pes.expect_products(&mut nodes.flat_map(|(x, gradient)| {
+        // `invariant_hessian` refuses a geometry without directions.
+        let (basis, images) = invariant_directions(x, gradient).unwrap_or_default();
+        let asked = basis.into_iter().skip(images.len());
+        asked.map(|v| (x.to_vec(), v))
+    }))
+}
+
+/// An orthonormal basis for [`invariant_hessian`], and the image of its rigid
+/// directions, which come first.
+#[allow(clippy::type_complexity)]
+fn invariant_directions(
     x: &[f64],
     gradient: &[f64],
-    products: &mut u64,
-) -> Result<Vec<f64>, SiError> {
+) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>), SiError> {
     let d = x.len();
     let columns = rigid_columns(x, gradient)?;
     // A rotation inside the span of the others (a collinear geometry) adds
@@ -685,6 +645,46 @@ pub(crate) fn invariant_hessian<P: Pes>(
         basis.push(v);
     }
     Ok((basis, images))
+}
+
+/// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
+/// `d − 6` directional products (`d − 5` for a collinear `x`).
+///
+/// Invariance gives `H t = 0` for every translation `t`, and differentiating
+/// `∇V(x)ᵀ L x = 0` gives `H L(x − c) = L ∇V(x)` for every rotation
+/// generator `L` and centre `c`. Only the orthogonal complement of those
+/// columns is asked of the surface. The rigid columns inherit the computed
+/// gradient's error, which the surface does not report.
+pub(crate) fn invariant_hessian<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    gradient: &[f64],
+    products: &mut u64,
+) -> Result<Vec<f64>, SiError> {
+    let d = x.len();
+    let (basis, mut images) = invariant_directions(x, gradient)?;
+    let asked = basis.iter().skip(images.len());
+    pes.expect_products(&mut asked.map(|v| (x.to_vec(), v.clone())));
+    for v in basis.iter().skip(images.len()) {
+        let image = pes.product(x, v)?;
+        if image.len() != d {
+            return Err(SiError::value("directional product length"));
+        }
+        *products = products
+            .checked_add(1)
+            .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+        images.push(image);
+    }
+    let mut hessian = vec![0.0; d * d];
+    for (q, image) in basis.iter().zip(&images) {
+        for a in 0..d {
+            for b in 0..d {
+                hessian[a * d + b] += image[a] * q[b];
+            }
+        }
+    }
+    symmetrize(&mut hessian, d);
+    Ok(hessian)
 }
 
 /// Upper bound on the largest curvature magnitude of `Bᵀ W B`, the

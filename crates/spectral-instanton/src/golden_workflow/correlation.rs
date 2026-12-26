@@ -58,6 +58,9 @@ struct LogTrace {
     log_determinant: c64,
     /// On the real axis, whether the trace converges, see [`Correlation::log_start`].
     converges: bool,
+    /// Sum of the sizes of the phases of the factors of the determinant. On the real axis it
+    /// is pi for each negative one.
+    turned: f64,
 }
 
 impl LogTrace {
@@ -138,6 +141,7 @@ impl Correlation {
         let mut analytic = c64::new(0.0, 0.0);
         let mut log_determinant = c64::new(0.0, 0.0);
         let mut converges = true;
+        let mut turned = 0.0;
         // The propagators are Gaussians in the sum and in the difference of the end points.
         let mut sums = vec![c64::new(0.0, 0.0); n * n];
         let mut differences = sums.clone();
@@ -164,6 +168,7 @@ impl Correlation {
                     log_determinant += sinh;
                 } else {
                     log_determinant += sinh + y;
+                    turned += (sinh + y).im.abs();
                 }
             }
             let pull = tanh.iter().zip(&vibrations.centre);
@@ -188,14 +193,16 @@ impl Correlation {
                 }
             }
         }
-        let (sums, squared, negative_sums) = eliminate(&mut sums, &mut force);
-        let (differences, _, negative_differences) = eliminate(&mut differences, &mut []);
+        let (sums, squared, negative_sums, turned_sums) = eliminate(&mut sums, &mut force);
+        let (differences, _, negative_differences, turned_differences) =
+            eliminate(&mut differences, &mut []);
         let inverted = times.iter().any(|time| time.re < 0.0);
         converges &= negative_sums == 0 && negative_differences == if inverted { n } else { 0 };
         LogTrace {
             analytic: analytic + squared * 0.5,
             log_determinant: log_determinant + sums + differences,
             converges,
+            turned: turned + turned_sums + turned_differences,
         }
     }
 
@@ -408,15 +415,17 @@ fn bisect(mut from: f64, mut to: f64, holds: impl Fn(f64) -> bool) -> f64 {
 /// `b A^-1 b`, and the number of pivots with a negative real part. The real part is positive
 /// definite where all vibrations are stable. The pivots then have positive real parts in any
 /// order, so their logarithms have no jumps.
-fn eliminate(a: &mut [c64], b: &mut [c64]) -> (c64, c64, usize) {
+fn eliminate(a: &mut [c64], b: &mut [c64]) -> (c64, c64, usize, f64) {
     let zero = c64::new(0.0, 0.0);
     let n = a.len().isqrt();
-    let (mut log, mut squared, mut negative) = (zero, zero, 0);
+    let (mut log, mut squared, mut negative, mut turned) = (zero, zero, 0, 0.0);
     let mut column = vec![zero; n];
     for k in 0..n {
         let pivot = a[k * n + k];
-        log += pivot.ln();
+        let factor = pivot.ln();
+        log += factor;
         negative += usize::from(pivot.re < 0.0);
+        turned += factor.im.abs();
         for i in k + 1..n {
             column[i] = a[i * n + k] / pivot;
         }
@@ -433,7 +442,7 @@ fn eliminate(a: &mut [c64], b: &mut [c64]) -> (c64, c64, usize) {
             }
         }
     }
-    (log, squared, negative)
+    (log, squared, negative, turned)
 }
 
 #[cfg(test)]

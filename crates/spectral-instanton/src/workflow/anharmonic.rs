@@ -874,6 +874,8 @@ impl Base {
         // get its shift again, and at the saddle the sum must leave the mode out.
         let holds = match row.recommended.as_ref().map(|best| best.formula) {
             Some(own @ (Formula::BendIntegrated | Formula::RotationIntegrated)) => Some(own),
+            Some(Formula::UniformBendIntegrated) => Some(Formula::BendIntegrated),
+            Some(Formula::UniformRotationIntegrated) => Some(Formula::RotationIntegrated),
             Some(Formula::Uniform | Formula::Plain) | None => None,
         };
         let soft = [bend, turn].into_iter().flatten();

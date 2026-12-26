@@ -545,7 +545,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     }
 }
 
-pub(super) const CSV_COLUMNS: [&str; 23] = [
+pub(super) const CSV_COLUMNS: [&str; 25] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",

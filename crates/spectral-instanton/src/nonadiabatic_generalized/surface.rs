@@ -92,8 +92,8 @@ pub(super) struct Contribution {
     /// It is zero until [`Surface::integrate_time`].
     pub(super) rate: Result<f64, NoRate>,
     /// See [`Fluctuation`](super::prefactor::Fluctuation).
-    response: f64,
-    curvature: f64,
+    pub(super) response: f64,
+    pub(super) curvature: f64,
     /// Action below the path at rest on the barrier, for a pair of nuclear flux operators
     /// with a maximum in `tau`. It is infinite for all others.
     pub(super) depth: f64,
@@ -146,9 +146,8 @@ impl Surface {
     /// after the other, until the rest is one.
     fn integrate_time(&mut self) {
         while self.known().next().is_some() {
-            let width = -self.sum(|p| p.flux * p.curvature) / self.sum(|p| p.flux);
+            let (width, integral) = self.time_width();
             if width > 0.0 && self.time_spread(width) <= LARGEST_TIME_SPREAD {
-                let integral = (2.0 * PI / width).sqrt();
                 for path in self.paths.iter_mut().filter(|p| p.rate.is_ok()) {
                     path.rate = Ok((path.flux - path.response / width) * integral);
                 }
@@ -163,6 +162,13 @@ impl Surface {
                 }
             }
         }
+    }
+
+    /// Second derivative of minus the action by the imaginary time, as the mean over the
+    /// paths with a rate, and the integral of the Gaussian in real time that it gives.
+    pub(super) fn time_width(&self) -> (f64, f64) {
+        let width = -self.sum(|p| p.flux * p.curvature) / self.sum(|p| p.flux);
+        (width, (2.0 * PI / width).sqrt())
     }
 
     /// Next order of the integral of the paths with a rate over real time by the spread of

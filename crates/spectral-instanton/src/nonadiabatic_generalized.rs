@@ -183,7 +183,24 @@ pub const LARGEST_EXPANSION_CHANGE: f64 = 0.2;
 /// Rates that hold had at most 0.83.
 const LARGEST_ANHARMONIC_CHANGE: f64 = 1.0;
 
-/// Largest share in the rate of the paths without an estimate of this change.
+/// Largest magnitude of [`GeneralizedNaRate::next_order`]. The next order is as large as
+/// the leading one there, and the expansion says nothing about the rate.
+///
+/// It does not hold for a negative one with a margin below [`CLEAR_OF_CROSSOVER`].
+pub const LARGEST_NEXT_ORDER: f64 = 1.0;
+
+/// Smallest [`GeneralizedNaRate::action_margin`] of a rate that the crossover does not
+/// change much.
+///
+/// Below it the maximum of the action is flat for one pair of flux operators. The third
+/// derivative of its action then gives a next order of about -1, while the rates were 1.0 to
+/// 1.3 times the exact ones. Such a rate has a limit in the margin itself, 1.8.
+pub const CLEAR_OF_CROSSOVER: f64 = 2.5;
+
+/// Error of the next order from its differences that does not matter.
+const NEXT_ORDER_TOLERANCE: f64 = 0.02;
+
+/// Largest share in the rate of the paths without an estimate of such a change.
 const LARGEST_UNKNOWN_CHANGE: f64 = 0.1;
 
 /// Options for [`lobatto_generalized_na_rate`].
@@ -351,8 +368,17 @@ pub struct GeneralizedNaRate {
     /// potential, in units of the zero-point energy of a harmonic well with the curvature
     /// there. It is `None` when this potential has no minimum near the guess.
     ///
-    /// Below about 2, the integral over time makes the rate too small.
+    /// The integral over time makes the rate too small when this and
+    /// [`Self::product_energy_ratio`] are below about 2.
     pub energy_ratio: Option<f64>,
+    /// The same energy above the product potential where this is lowest behind the crossing,
+    /// in the same unit. With a bias of one quantum the rate of harmonic wells is right
+    /// although the path has hardly any energy in the reactant well.
+    pub product_energy_ratio: Option<f64>,
+    /// Next order of the integral over the time between the flux operators, relative to the
+    /// rate, which has only the leading one. It is no correction: at low temperature the
+    /// series does not converge. `None` when it is unknown.
+    pub next_order: Option<f64>,
     /// Largest [`BranchPath::residual`].
     pub residual: f64,
     /// Contributions at `x_alpha_star`.
@@ -430,6 +456,8 @@ pub struct GeneralizedNaRate {
 ///   fluctuations of the path, which would change the rate by more than 20 %.
 /// - [`GeneralizedNaRefusal::ImaginaryTime`]: with its fluctuations, `c(0)` has its minimum
 ///   at another imaginary time, where the rate would be more than 20 % smaller.
+/// - [`GeneralizedNaRefusal::TimeIntegral`]: the next order of the integral over time is
+///   larger than the rate, which happens at low temperature.
 /// - [`GeneralizedNaRefusal::NoRate`]: no branch with a rate.
 /// - [`GeneralizedNaRefusal::Mesh`]: 64 elements per panel do not resolve the rate.
 pub fn lobatto_generalized_na_rate(
@@ -530,9 +558,53 @@ struct Checks {
     position_error: Option<f64>,
 }
 
+/// See [`GeneralizedNaRate::next_order`].
+///
+/// The rate has the Gaussian `exp(-K t^2 / 2)` with the mean `K` of the second derivatives
+/// `k` of the branches. For the flux `f - r t^2` of a branch the next order is
+/// `f ((k - K)^2 3 / (8 K^2) + k_4 / (8 K^2) - 5 k_3^2 / (24 K^3)) + 3 r (k - K) / (2 K^2)`,
+/// where the higher derivatives are those of the path of its pair.
+fn next_order(problem: &Problem, surface: &Surface, rate: f64) -> Option<f64> {
+    let (width, integral) = surface.time_width();
+    let (mut total, mut unknown) = (0.0, 0.0);
+    for own in surface
+        .paths
+        .iter()
+        .filter(|p| p.path.is_some() && p.rate.is_ok())
+    {
+        let same_pair = |p: &Contribution| p.branch.flux == own.branch.flux;
+        let share = surface.sum(|p| match p.rate {
+            Ok(rate) if same_pair(p) => rate,
+            _ => 0.0,
+        });
+        if (share / rate).abs() <= LARGEST_GAP {
+            continue;
+        }
+        let tolerance = [
+            (NEXT_ORDER_TOLERANCE * 24.0 / 5.0 * width.powi(3)).sqrt(),
+            NEXT_ORDER_TOLERANCE * 8.0 * width * width,
+        ];
+        let found = problem.higher_derivatives(own, surface.x_alpha, tolerance);
+        let Some([third, fourth]) = found else {
+            unknown += (share / rate).abs();
+            continue;
+        };
+        let of_path = fourth / 8.0 - 5.0 * third * third / (24.0 * width);
+        total += surface.sum(|p| {
+            if !same_pair(p) {
+                return 0.0;
+            }
+            let excess = -p.curvature - width;
+            p.flux * (0.375 * excess * excess + of_path) + 1.5 * p.response * excess
+        });
+    }
+    let size = integral * total / (width * width * rate);
+    (unknown <= LARGEST_UNKNOWN_CHANGE).then_some(size)
+}
+
 /// See [`GeneralizedNaRate::energy_ratio`]. The path has no kinetic energy where it turns in
 /// the reactant well.
-fn energy_ratio(system: &Reduced, surface: &Surface) -> Option<f64> {
+fn energy_ratios(system: &Reduced, surface: &Surface) -> Option<[f64; 2]> {
     let part = |own: &Contribution| {
         surface.sum(|p| match p.rate {
             Ok(rate) if p.branch.flux == own.branch.flux => rate,
@@ -553,7 +625,8 @@ fn energy_ratio(system: &Reduced, surface: &Surface) -> Option<f64> {
     let [reactant, product] = system.states(turn).map(|state| state[0]);
     let energy = 0.5 * (reactant + product) - (0.5 * (reactant - product)).hypot(system.coupling);
     let well = system.reactant_well()?;
-    Some(2.0 * (energy - well.value) / well.frequency)
+    let floors = [well.value, system.lowest_product()];
+    Some(floors.map(|floor| 2.0 * (energy - floor) / well.frequency))
 }
 
 /// Convert the best surface to the units of the model.
@@ -599,6 +672,12 @@ fn report(
     }
     let before = problem.evaluations();
     let expansion_change = expansion_change(problem, rules, &surface, rate)?;
+    let next_order = next_order(problem, &surface, rate);
+    let crossover = surface.action_margin() < CLEAR_OF_CROSSOVER;
+    let too_large = |size: f64| size.abs() > LARGEST_NEXT_ORDER && !(crossover && size < 0.0);
+    if let Some(size) = next_order.filter(|&size| too_large(size)) {
+        return Err(GeneralizedNaRefusal::TimeIntegral { next_order: size });
+    }
     let evaluations = evaluations + problem.evaluations() - before;
 
     let ln_time = system.time.ln();
@@ -627,6 +706,7 @@ fn report(
         })
         .collect();
     let residuals = surface.paths.iter().map(|p| p.residual);
+    let energy_ratios = energy_ratios(system, &surface);
     Ok(GeneralizedNaRate {
         rate_zr,
         c0_total,
@@ -642,7 +722,9 @@ fn report(
         unknown_fraction: surface.hopping_share(|p| p.rate.is_err() && p.is_unknown()),
         action_margin: surface.action_margin(),
         expansion_change,
-        energy_ratio: energy_ratio(system, &surface),
+        energy_ratio: energy_ratios.map(|[reactant, _]| reactant),
+        product_energy_ratio: energy_ratios.map(|[_, product]| product),
+        next_order,
         residual: residuals.fold(0.0, f64::max),
         paths,
         refused: surface.refused,

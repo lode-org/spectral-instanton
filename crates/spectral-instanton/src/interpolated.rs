@@ -658,7 +658,8 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
     }
 
     fn curvature_without_surface_calls(&self) -> bool {
-        self.0.borrow().surface.curvature_without_surface_calls()
+        let session = self.0.borrow();
+        session.on_orbit || session.surface.curvature_without_surface_calls()
     }
 
     fn values_without_surface_calls(&self) -> bool {

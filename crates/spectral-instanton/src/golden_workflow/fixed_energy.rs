@@ -56,6 +56,9 @@ pub struct EnergyRecord {
     /// `N(E)` with the whole integral over the time of the hop, divided by the one of the
     /// instanton, which has the leading order. A molecule has it from its harmonic surfaces.
     pub time_integral_factor: Option<f64>,
+    /// Part of `ln_error` that the noise of the forces of an engine sets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise_bar: Option<f64>,
     /// Next order of steepest descent in the logarithm of `N(E)`. A negative one is contained
     /// in `N(E)`, see [`crate::laplace_inversion`].
     pub next_order: Option<f64>,
@@ -520,6 +523,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         time_integral_factor: flux
             .and_then(|flux| flux.log_time_factor)
             .map(exp_certified),
+        noise_bar: None,
         next_order,
         reactant_next_order,
         stationary_temperature_k: flux.map(|flux| 1.0 / (KB_HARTREE * flux.at.beta)),

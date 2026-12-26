@@ -20,6 +20,7 @@ mod input_range;
 mod line_integral;
 mod line_paths;
 mod molecule;
+mod noise;
 mod reach;
 
 use std::fs;
@@ -615,7 +616,8 @@ impl GoldenReport {
 pub struct GoldenRecord {
     pub temperature_k: f64,
     /// `ok`, `approximate` for a rate that depends on where the time integral ends, that
-    /// steepest descent does not hold for or that [`ReachRecord`] has remarks on, or `refused`.
+    /// steepest descent does not hold for, whose error is unknown for the noise of an engine or
+    /// that [`ReachRecord`] has remarks on, or `refused`.
     pub status: &'static str,
     /// Ratio of the thermal integral over the energy to its value by steepest descent, along
     /// straight lines, for a crossing next to a barrier of the reactant.
@@ -635,6 +637,9 @@ pub struct GoldenRecord {
     /// Estimated error of `ln_rate` as a solution of the instanton equations. The
     /// distance of the instanton from the exact rate is not part of it.
     pub ln_rate_error: Option<f64>,
+    /// Part of `ln_rate_error` that the noise of the forces of an engine sets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise_bar: Option<f64>,
     /// `S / hbar`.
     pub action: Option<f64>,
     /// Share of `beta hbar` that the path spends on the product.
@@ -814,6 +819,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         classical_rate_per_s: Some(rate(classical)),
         ln_rate: log_rate.map(|value| value - per_second),
         ln_rate_error: solved.and_then(|rate| rate.error.total()),
+        noise_bar: None,
         action: solved.map(|rate| rate.orbit.action()),
         product_time_fraction: solved.map(|rate| 1.0 - rate.orbit.tau() / beta),
         newton_steps: solved.map(|rate| rate.orbit.iterations()),

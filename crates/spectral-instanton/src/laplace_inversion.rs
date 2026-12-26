@@ -44,6 +44,8 @@ const CENTRE: f64 = 0.6;
 /// Largest change of `ln beta` from one interval to the next.
 const LARGEST_MOVE: f64 = 0.5;
 const MAX_MOVES: usize = 10;
+/// Change of a sample for the derivative of the result by it.
+const SAMPLE_STEP: f64 = 1e-5;
 const BISECTIONS: usize = 60;
 
 /// `ln F` at one temperature.
@@ -74,6 +76,9 @@ pub struct AtEnergy {
     pub next_order_error: f64,
     /// Estimated size of what steepest descent leaves out of `log` after its next order.
     pub remainder: f64,
+    /// Standard errors of `log` without and with the next order, when each sample has an
+    /// independent error with the standard deviation one. See [`Self::noise`].
+    by_sample_noise: [f64; 2],
     /// Number of temperatures at which `F` was evaluated.
     pub samples: usize,
     energy: f64,
@@ -115,6 +120,18 @@ impl AtEnergy {
         let next_order = smooth.next_order(minimum).min(0.0);
         let log = fine.leading(minimum).ok()? + next_order;
         log.is_finite().then_some(log)
+    }
+
+    /// Standard error of `log` when each sample has an independent error with the standard
+    /// deviation `sample`. It is not a part of [`Self::total_error`]. The next order has the
+    /// most of it, and counts here where the noise decides whether `log` contains it.
+    pub fn noise(&self, sample: f64) -> f64 {
+        let [leading, whole] = self.by_sample_noise.map(|noise| noise * sample);
+        if self.next_order < 2.0 * whole {
+            leading.max(whole)
+        } else {
+            leading
+        }
     }
 }
 
@@ -262,6 +279,39 @@ fn next_order_scatter(centre: f64, energy: f64, values: &[f64], t: f64) -> f64 {
     blue_norm2(&changes)
 }
 
+/// [`AtEnergy::by_sample_noise`]: the root of the sum of the squares of the derivatives by the
+/// samples.
+fn by_sample_noise(centre: f64, energy: f64, values: &[f64]) -> Result<[f64; 2], SiError> {
+    let logs = |values: &[f64]| -> Result<[f64; 2], SiError> {
+        let [fine, smooth] = [INTERVALS, SMOOTH_DEGREE]
+            .map(|degree| Interpolant::new(centre, energy, values, degree));
+        // Without a minimum the noise is not known.
+        fine.minimum(1.0).map_or(Ok([f64::NAN; 2]), |t| {
+            let leading = fine.leading(t)?;
+            Ok([leading, leading + smooth.next_order(t)])
+        })
+    };
+    let slopes = (0..values.len())
+        .map(|j| {
+            let moved = |by: f64| {
+                let mut moved = values.to_vec();
+                moved[j] += by;
+                logs(&moved)
+            };
+            let (up, down) = (moved(SAMPLE_STEP)?, moved(-SAMPLE_STEP)?);
+            Ok([0, 1].map(|k| (up[k] - down[k]) / (2.0 * SAMPLE_STEP)))
+        })
+        .collect::<Result<Vec<_>, SiError>>()?;
+    Ok([0, 1].map(|k| {
+        let noise = blue_norm2(&slopes.iter().map(|slope| slope[k]).collect::<Vec<_>>());
+        if noise.is_finite() {
+            noise
+        } else {
+            f64::INFINITY
+        }
+    }))
+}
+
 /// The inverse Laplace transform of `F` at `energy`, from `ln F` at a few temperatures near
 /// the one of steepest descent. The search for it starts at `start`, a value of `beta`.
 ///
@@ -344,6 +394,7 @@ pub fn inverse_laplace_at(
             remainder: next_order.max(0.0)
                 + next_order * next_order
                 + 0.5 * change * (1.0 + change),
+            by_sample_noise: by_sample_noise(centre, energy, &values)?,
             samples,
             energy,
             centre,
@@ -482,6 +533,36 @@ mod tests {
         let log = got.log_with(got.betas().map(|beta| -beta.ln())).unwrap();
         assert!((log - (64.0_f64 / 720.0).ln()).abs() < 1e-3, "{log}");
         assert!((got.log_with([0.0; INTERVALS + 1]).unwrap() - got.log).abs() < 1e-12);
+    }
+
+    /// Independent errors of the samples scatter the result as [`AtEnergy::noise`] says.
+    #[test]
+    fn the_noise_of_the_samples_is_that_of_the_result() {
+        // Small enough to leave the sign of the next order.
+        let sample = 1e-6;
+        let mut state = 1_u64;
+        let mut transform = |level: f64| {
+            inverse_laplace_at(2.0, 1.0, &mut |beta| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let uniform = (state >> 11) as f64 / (1_u64 << 53) as f64;
+                Ok(ThermalLog {
+                    log: -6.0 * beta.ln() + level * 12.0_f64.sqrt() * (uniform - 0.5),
+                    error: 0.0,
+                })
+            })
+            .unwrap()
+        };
+        let clean = transform(0.0);
+        let changes: Vec<f64> = (0..400)
+            .map(|_| transform(sample).log - clean.log)
+            .collect();
+        let scatter = blue_norm2(&changes) / 20.0;
+        let ratio = clean.noise(sample) / scatter;
+        assert!((ratio - 1.0).abs() < 0.15, "{ratio}");
+        // The next order has most of it.
+        assert!(clean.noise(sample) > 5.0 * clean.by_sample_noise[0] * sample);
     }
 
     /// The first step from the left is too long, because `W` is steeper on the right.

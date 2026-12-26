@@ -42,6 +42,20 @@ fn weak_coupling_gives_the_golden_rule() {
     }
 }
 
+/// Hot levels leave on the upper adiabatic surface too. Without that flux the rate is 0.5 %
+/// too small in the first case, and in the second it does not show how it depends on the end
+/// of the potentials.
+#[test]
+fn hot_levels_leave_on_both_surfaces() {
+    // From `projected_two_channel_flux_side_rate`, which counts a wide level only once.
+    let expected = 7.1672e-3;
+    let found = biased_decay_width_rate(&wells(2.0, 0.0), 1.0, 0.3).unwrap();
+    let rate = found.rate_zr * (1.0 - found.level_error);
+    assert_close(rate / expected, 1.0, 2e-3, "rate without the wide levels");
+    let error = biased_decay_width_rate(&wells(2.0, 0.0), 0.8, 0.1).unwrap_err();
+    assert!(error.to_string().contains("from the position"), "{error}");
+}
+
 #[test]
 fn the_rate_does_not_depend_on_the_units() {
     let expected = biased_decay_width_rate(&wells(2.5, 2.6), 5.9, 0.52).unwrap();

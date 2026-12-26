@@ -82,7 +82,8 @@ impl DecayWidthRate {
 /// An inverse temperature or a coupling outside its range, a lower adiabatic surface without
 /// two minima, and more than 150 levels. As [`SiError::Runtime`] an error above
 /// [`LARGEST_DRIFT`]: the levels are too wide, or the rate depends on the end of the
-/// potentials.
+/// potentials. The second happens at high temperature, where levels also leave on the upper
+/// adiabatic surface.
 pub fn biased_decay_width_rate(
     model: &BiasedDoubleHarmonic,
     beta: f64,
@@ -299,15 +300,14 @@ impl Mesh {
             }
         }
         let last = wave[wave.len() - 1];
-        let [low, _] = self.channels;
-        let [a, b] = self.states[0];
-        let amplitude = last[0] * a + last[1] * b;
         let real = c64::new(energy.re, 0.0);
-        let width = if energy.re > low {
-            self.outgoing(real, low).im * amplitude.norm_sqr() / (self.step * self.step)
-        } else {
-            0.0
-        };
+        let open = self.channels.iter().zip(&self.states);
+        let open = open.filter(|(potential, _)| energy.re > **potential);
+        let flux = open.map(|(potential, [a, b])| {
+            let amplitude = last[0] * *a + last[1] * *b;
+            self.outgoing(real, *potential).im * amplitude.norm_sqr()
+        });
+        let width = flux.sum::<f64>() / (self.step * self.step);
         Level {
             energy: energy.re,
             width,

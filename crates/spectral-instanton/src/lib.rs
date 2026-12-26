@@ -274,7 +274,7 @@ mod spectral;
 mod step_error;
 mod surface;
 mod surrogate;
-pub use surrogate::{surrogate_ln_kappa, SurrogateOptions, SurrogateRate, SurrogateStep};
+pub use surrogate::{surrogate_ln_kappa, Noise, SurrogateOptions, SurrogateRate, SurrogateStep};
 mod twoloop;
 #[cfg(feature = "thimble")]
 mod thimble;

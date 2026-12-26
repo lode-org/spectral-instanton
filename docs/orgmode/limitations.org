@@ -72,8 +72,10 @@ With =[surrogate]= the error is the sum of three changes of =ln κ=: with the la
 - A Hessian is measured along the internal coordinates only. Translations and rotations follow from the gradient. The energy of a program with an integration grid changes a little when the molecule turns, and that error is not seen.
 - A change of the curvature that is narrower than the spacing of the Hessians is not seen.
 - The forces are bought where the process is least sure of the energy. It is sure of it only as far as its kernel describes the surface. A surface with a seam or a switching function on the path can break that.
-- It was tested on three surfaces of H + CH_{4} and one of OH + CH_{4}, at 36 temperatures from 90 K to 300 K, with exact products and =target = 1e-2=. The error against rates without a process was below the bar each time, and at most half of it. H + CH_{4} at 80 K was refused after half an hour, because the process settled too slowly.
-- Random noise in the forces enters the Hessians through the differences. On H + CH_{4} at 300 K the default steps carried noise of 1e-7 hartree/bohr in each component of the gradient within =target = 1e-2=, and 1e-6 was refused.
+- It was tested on three surfaces of H + CH_{4}, one of OH + CH_{4} and one of H + H_{2}, from 90 K to 300 K, with exact products and =target = 1e-2=. The error against rates without a process was below the bar each time. H + CH_{4} at 80 K was refused after half an hour, because the process settled too slowly.
+- It was tested with random noise in the forces too, declared as =gradient_noise=. H + H_{2} gave a rate from 300 K to 120 K with 1e-7 hartree/bohr in each component of the gradient. With 1e-6 it did so down to 140 K, and at 120 K in five of six runs. H + CH_{4} gave one with 1e-7 down to 115 K and with 1e-6 down to 158 K. At 115 K it was refused with 1e-6. The error was below the bar each time.
+- A soft vibration needs quieter forces. The relative noise in its curvature is what counts, and OH + CH_{4} has a turn of the OH group at 31 cm^{-1}. With noise of 1e-7 hartree/bohr it was refused at 290 K and at 212 K.
+- Noise that is the same in every call, or that follows the geometry, was not tested.
 - =strictness = "certified"= refuses it.
 
 * A certified rate needs a smooth surface

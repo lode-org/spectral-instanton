@@ -215,8 +215,8 @@ With =[surrogate]= the counts are those of the true surface: =forces= are energi
 | =ln_kappa=       | The value after this step.                                                                                               |
 | =hessian_change= | What the last Hessians changed in it, or one eighth of the parts of this change along the orbit added by size, when that is larger. Null in the first step.                                                            |
 | =force_change=   | What the forces between them changed.                                                                                    |
-| =product_error=  | What the step of differenced products does to =ln κ=, see [[file:config.org][the configuration]]. Zero with exact products, null when it was not needed. It is not part of the sum below and has its own entry =products= in =stopping_bar=. |
-| =carry_change=   | What changes when the measured Hessians are used as they are, and not carried over to the final orbit by the process. Null when the other two were above the target already. |
+| =product_error=  | What the step of differenced products does to =ln κ=, and the noise of the forces in them, see [[file:config.org][the configuration]]. Zero with exact products, null when it was not needed. It is not part of the sum below and has its own entry =products= in =stopping_bar=. |
+| =carry_change=   | What changes when the measured Hessians are used as they are, and not carried over to the final orbit by the process. With =gradient_noise= the Hessians that the process learnt at the same places stand in for the measured ones, because the noise counts elsewhere. Null when the other two were above the target already. |
 | =nodes=          | Points of the orbit with a true Hessian.                                                                                 |
 | =forces=, =hessians= | True forces and Hessians so far, that of the saddle point included. A Hessian that was measured again elsewhere counts twice.                                                  |
 

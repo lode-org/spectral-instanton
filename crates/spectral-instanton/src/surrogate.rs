@@ -76,6 +76,13 @@ const ENERGY_SHARE: f64 = 1.0 / 3.0;
 /// the forces that settle it.
 const HELD: f64 = 1e-5;
 
+/// How much less noise a rate may have with more Hessians than the first five.
+const NOISE_FALLS: f64 = 1.8;
+
+/// Largest noise among the components of a few gradients, by its standard
+/// deviation.
+const SPREAD: f64 = 4.0;
+
 /// Points of the orbit where the standard deviation is read.
 const LOOKED_AT: usize = 65;
 
@@ -234,7 +241,7 @@ impl Process {
         SiError::runtime(format!("gpr_hgp {call}: {}", message(self.last_error)))
     }
 
-    fn observe(&mut self, point: &Point) -> Result<(), SiError> {
+    fn observe(&mut self, point: &Point, noise: Noise) -> Result<(), SiError> {
         let d = point.x.len();
         let (hessian, len) = match &point.hessian {
             Some(hessian) => (hessian.as_ptr(), hessian.len()),
@@ -254,9 +261,9 @@ impl Process {
                 len,
                 1,
                 d as c_int,
-                0.0,
-                0.0,
-                0.0,
+                noise.energy,
+                noise.gradient,
+                noise.hessian,
             )
         };
         if status == SUCCESS {
@@ -349,6 +356,16 @@ struct Prediction {
     deviation: Vec<f64>,
 }
 
+/// Standard deviations of what the surface answers, in atomic units.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Noise {
+    pub energy: f64,
+    /// Of each component of a gradient.
+    pub gradient: f64,
+    /// Of each component of a Hessian-vector product along a unit vector.
+    pub hessian: f64,
+}
+
 /// What the surface answered at one geometry.
 struct Point {
     x: Vec<f64>,
@@ -361,6 +378,7 @@ struct Point {
 struct Learnt {
     process: Process,
     points: Vec<Point>,
+    noise: Noise,
     roots: Vec<f64>,
     phase: Phase,
     /// The last orbit that the solver asked about.
@@ -375,6 +393,67 @@ struct Learnt {
     products: u64,
     /// True Hessians, with those that were measured again elsewhere.
     measured: usize,
+}
+
+/// Largest distance of an atom from the line of a collinear geometry, by the
+/// length of the molecule.
+const ON_AXIS: f64 = 1e-9;
+
+/// Direction of the line that all atoms lie on.
+///
+/// Noise in the forces has components that this symmetry forbids. They would
+/// bend the orbit of a linear molecule a little, and the rotation about a line
+/// that is almost straight is singular.
+fn axis(x: &[f64]) -> Option<[f64; 3]> {
+    let from = |atom: &[f64]| [atom[0] - x[0], atom[1] - x[1], atom[2] - x[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let arm = (x.chunks_exact(3).map(from)).max_by(|a, b| dot(*a, *a).total_cmp(&dot(*b, *b)))?;
+    let length = dot(arm, arm).sqrt();
+    if length <= 0.0 {
+        return None;
+    }
+    let axis = arm.map(|value| value / length);
+    (x.chunks_exact(3).map(from))
+        .all(|arm| {
+            let along = dot(arm, axis);
+            let off = [0, 1, 2].map(|c| arm[c] - along * axis[c]);
+            dot(off, off).sqrt() <= ON_AXIS * length
+        })
+        .then_some(axis)
+}
+
+/// The gradient that a collinear geometry can have.
+fn along_axis(gradient: &mut [f64], axis: [f64; 3]) {
+    for atom in gradient.chunks_exact_mut(3) {
+        let along: f64 = atom.iter().zip(axis).map(|(g, u)| g * u).sum();
+        for (g, u) in atom.iter_mut().zip(axis) {
+            *g = along * u;
+        }
+    }
+}
+
+/// The Hessian that a collinear geometry can have: between two atoms one
+/// curvature along the line and one across it.
+fn about_axis(hessian: &mut [f64], axis: [f64; 3]) {
+    let d = (hessian.len() as f64).sqrt().round() as usize;
+    for i in (0..d).step_by(3) {
+        for j in (0..d).step_by(3) {
+            let (mut along, mut trace) = (0.0, 0.0);
+            for a in 0..3 {
+                trace += hessian[(i + a) * d + j + a];
+                for b in 0..3 {
+                    along += axis[a] * hessian[(i + a) * d + j + b] * axis[b];
+                }
+            }
+            let across = 0.5 * (trace - along);
+            for a in 0..3 {
+                for b in 0..3 {
+                    let same = if a == b { across } else { 0.0 };
+                    hessian[(i + a) * d + j + b] = same + (along - across) * axis[a] * axis[b];
+                }
+            }
+        }
+    }
 }
 
 impl Learnt {
@@ -424,7 +503,10 @@ impl Learnt {
         } else {
             None
         };
-        let (energy, gradient) = force(surface, x)?;
+        let (energy, mut gradient) = force(surface, x)?;
+        if let Some(axis) = axis(x) {
+            along_axis(&mut gradient, axis);
+        }
         self.forces += 1;
         let miss = miss.map(|ours| {
             ours.iter()
@@ -437,7 +519,7 @@ impl Learnt {
             gradient,
             hessian: None,
         };
-        self.process.observe(&point)?;
+        self.process.observe(&point, self.noise)?;
         self.points.push(point);
         Ok(miss)
     }
@@ -453,7 +535,10 @@ impl Learnt {
         let at = match self.nearest(x) {
             Some((at, distance)) if distance <= near => at,
             _ => {
-                let (energy, gradient) = force(surface, x)?;
+                let (energy, mut gradient) = force(surface, x)?;
+                if let Some(axis) = axis(x) {
+                    along_axis(&mut gradient, axis);
+                }
                 self.forces += 1;
                 self.points.push(Point {
                     x: x.to_vec(),
@@ -467,10 +552,13 @@ impl Learnt {
         if self.points[at].hessian.is_none() {
             surface.set_phase(Phase::Hill);
             let point = &self.points[at];
-            let hessian = match whole_hessian(surface, &point.x)? {
+            let mut hessian = match whole_hessian(surface, &point.x)? {
                 Some(hessian) => hessian,
                 None => invariant_hessian(surface, &point.x, &point.gradient, &mut self.products)?,
             };
+            if let Some(axis) = axis(&point.x) {
+                about_axis(&mut hessian, axis);
+            }
             self.measured += 1;
             self.points[at].hessian = Some(hessian);
         }
@@ -478,7 +566,9 @@ impl Learnt {
     }
 
     /// What the measured Hessians of `sites` differ by from those of the process
-    /// at the nearest places of the orbit.
+    /// at the nearest places of the orbit. A process of noisy Hessians says
+    /// itself what it learnt at the sites, because the noise that it smooths
+    /// over would count as a change along the way.
     fn carries(
         &self,
         path: &Path,
@@ -494,10 +584,14 @@ impl Learnt {
                 hessian: true,
                 ..Want::default()
             };
-            let ours = self
-                .process
-                .predict(&path.position(place), self.d(), want)?
-                .hessian;
+            let learnt = |x: &[f64]| self.process.predict(x, self.d(), want).map(|at| at.hessian);
+            let ours = learnt(&path.position(place))?;
+            let smooth = if self.noise.hessian > 0.0 {
+                Some(learnt(&point.x)?)
+            } else {
+                None
+            };
+            let measured = smooth.as_ref().unwrap_or(measured);
             let carry = measured.iter().zip(&ours).map(|(a, b)| a - b).collect();
             known.push((place, carry));
         }
@@ -621,11 +715,11 @@ impl Learnt {
             point.hessian.is_none() || hessians <= FITTED_HESSIANS
         });
         for point in first {
-            self.process.observe(point)?;
+            self.process.observe(point, self.noise)?;
         }
         self.process.fit(true)?;
         for point in &later {
-            self.process.observe(point)?;
+            self.process.observe(point, self.noise)?;
         }
         if !later.is_empty() {
             self.process.fit(false)?;
@@ -742,6 +836,8 @@ pub struct SurrogateOptions<'a> {
     /// Largest accepted error of `ln κ`: the estimate of [`SurrogateStep`] plus
     /// the bar of the solver.
     pub target: f64,
+    /// Random errors of the surface. The process smooths over them.
+    pub noise: Noise,
 }
 
 /// One value of `ln κ` with its error estimate and the cost up to it.
@@ -818,6 +914,15 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
 ) -> Result<SurrogateRate, SiError> {
     let d = system.x_ts.len();
     let target = options.target;
+    let noise = options.noise;
+    if [noise.energy, noise.gradient, noise.hessian]
+        .iter()
+        .any(|value| !(value.is_finite() && *value >= 0.0))
+    {
+        return Err(SiError::value(
+            "surrogate: the noise must be finite and not negative",
+        ));
+    }
     if !(target.is_finite() && target > 0.0 && beta.is_finite() && beta > 0.0) {
         return Err(SiError::value(
             "surrogate: target and beta must be positive and finite",
@@ -831,6 +936,7 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
     let mut learnt = Learnt {
         process: Process::open(options.library, options.atom_types.to_vec())?,
         points: Vec::new(),
+        noise: options.noise,
         roots: system.masses.iter().map(|mass| mass.sqrt()).collect(),
         phase: Phase::Saddle,
         nodes: Vec::new(),
@@ -874,7 +980,8 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
         warm *= COOLING;
     }
     let sigma = ENERGY_SHARE * target / beta;
-    let mut path = settle_orbit(&mut learnt, surface, system, beta, sigma, HELD, &mut solves)?;
+    let held = HELD.max(SPREAD * options.noise.gradient);
+    let mut path = settle_orbit(&mut learnt, surface, system, beta, sigma, held, &mut solves)?;
     let mut sites: BTreeMap<usize, usize> = BTreeMap::new();
     let mut steps: Vec<SurrogateStep> = Vec::new();
     let mut before: Option<f64> = None;
@@ -1011,11 +1118,18 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
         );
         steps.push(step);
         let product_error = step.product_error.unwrap_or(0.0);
-        if product_error > target {
+        // More Hessians lower the part from noise, by `√(17 / 5)` at most.
+        let hope = if settled { 1.0 } else { NOISE_FALLS };
+        if product_error > hope * target {
+            let help = if options.noise.gradient > 0.0 {
+                "less noise in the forces or a larger target may help"
+            } else {
+                "another hvp_step_bohr may err less, and noisy forces need gradient_noise in \
+                 [surrogate]"
+            };
             return Err(SiError::coarse(format!(
-                "surrogate: the step of the differenced products changes ln kappa by about \
-                 {product_error:.1e}, and the target is {target:.1e}; another hvp_step_bohr may \
-                 err less"
+                "surrogate: the differenced products change ln kappa by about {product_error:.1e}, \
+                 and the target is {target:.1e}; {help}"
             )));
         }
         if settled && rate.bar + error + product_error <= target {
@@ -1039,7 +1153,8 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
         before = Some(rate.log_kappa);
         // Only the carry stands in the way: a few Hessians on the orbit as it is
         // now cost less than the next level.
-        if carried && !settled && round < MOVES {
+        let rest = rate.bar + error + product_error - step.carry_change.unwrap_or(0.0);
+        if carried && (!settled || rest <= target) && round < MOVES {
             round += 1;
             number_change = step.hessian_change;
         } else {
@@ -1250,5 +1365,57 @@ fn force<P: Pes>(surface: &mut P, x: &[f64]) -> Result<(f64, Vec<f64>), SiError>
         _ => Err(SiError::runtime(
             "surrogate: the surface gave no finite energy and gradient",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_of_atoms_keeps_only_what_its_symmetry_allows() {
+        let unit = [2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0];
+        let on_line = |places: [f64; 3]| -> Vec<f64> {
+            (places.iter().flat_map(|t| unit.map(|u| 0.5 + t * u))).collect()
+        };
+        let x = on_line([0.0, 1.8, -1.7]);
+        let line = axis(&x).expect("line");
+        let mut bent = x.clone();
+        bent[1] += 1e-4;
+        assert!(axis(&bent).is_none());
+
+        let mut gradient = on_line([0.3, -0.2, 0.1])
+            .iter()
+            .map(|g| g - 0.5)
+            .collect::<Vec<_>>();
+        let allowed = gradient.clone();
+        gradient[0] += 1e-3 * unit[1];
+        gradient[1] -= 1e-3 * unit[0];
+        along_axis(&mut gradient, line);
+        for (g, allowed) in gradient.iter().zip(&allowed) {
+            assert!((g - allowed).abs() < 1e-15);
+        }
+
+        let mut hessian = vec![0.0; 81];
+        for i in 0..9 {
+            for j in 0..9 {
+                let pair = (1 + i / 3 + j / 3) as f64;
+                let (u, v) = (unit[i % 3], unit[j % 3]);
+                let same = if i % 3 == j % 3 { 0.1 * pair } else { 0.0 };
+                hessian[i * 9 + j] = same + 0.7 * pair * u * v;
+            }
+        }
+        let allowed = hessian.clone();
+        about_axis(&mut hessian, line);
+        for (h, allowed) in hessian.iter().zip(&allowed) {
+            assert!((h - allowed).abs() < 1e-14);
+        }
+        // A twist of two atoms against each other is no curvature of a line.
+        hessian[1] += 1e-3;
+        hessian[9] -= 1e-3;
+        about_axis(&mut hessian, line);
+        for (h, allowed) in hessian.iter().zip(&allowed) {
+            assert!((h - allowed).abs() < 1e-14);
+        }
     }
 }

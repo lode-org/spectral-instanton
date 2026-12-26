@@ -440,6 +440,7 @@ impl Molecule {
                         &state.config,
                         None,
                         None,
+                        0.0,
                         check_images,
                         &minimum,
                     )

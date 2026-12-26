@@ -176,18 +176,8 @@ pub(crate) fn measured_step_error(
     everywhere: bool,
     mut error: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
 ) -> Result<f64, SiError> {
-    let d = system.masses.len();
     let motion = system_motion(system)?;
-    let weighted = |cartesian: &[f64]| -> Vec<f64> {
-        let mut out = vec![0.0; d * d];
-        for a in 0..d {
-            for b in 0..d {
-                out[a * d + b] = 0.5 * (cartesian[a * d + b] + cartesian[b * d + a])
-                    / (system.masses[a].sqrt() * system.masses[b].sqrt());
-            }
-        }
-        out
-    };
+    let weighted = |cartesian: &[f64]| mass_weighted(system.masses, cartesian);
     let mut errors_at = |x: &[f64]| error(x).map(|errors| weighted(&errors));
     let at_saddle = errors_at(along.saddle)?;
     let mut sites = along.sites.clone();
@@ -222,6 +212,75 @@ pub(crate) fn measured_step_error(
     }
     let vibrations = saddle_response(system, beta, motion, &weighted(along.saddle_hessian))?;
     finite(groups.iter().map(|g| g.abs()).sum::<f64>() + dot(&vibrations, &at_saddle).abs())
+}
+
+/// Standard deviation of `ln κ` when each component of the products behind the
+/// Hessians of `along` has an independent error of standard deviation `noise`.
+///
+/// The learnt Hessians average over their neighbours, so this is on the large
+/// side.
+pub(crate) fn noise_of_ln_kappa(
+    system: &ColdSystem<'_>,
+    beta: f64,
+    along: &MeasuredAlong<'_>,
+    noise: f64,
+) -> Result<f64, SiError> {
+    let d = system.masses.len();
+    let motion = system_motion(system)?;
+    let along_orbit: Vec<Measured> = along
+        .hessians
+        .iter()
+        .map(|hessian| Measured {
+            hessian: mass_weighted(system.masses, hessian),
+            error: Vec::new(),
+        })
+        .collect();
+    let response = Response::new(system, beta, along.orbit, motion, &along_orbit)?;
+    let count = along.sites.len();
+    let shares = ScatteredTable::new(
+        (along.sites.iter().enumerate())
+            .map(|(i, x)| {
+                let mut one = vec![0.0; count];
+                one[i] = 1.0;
+                Ok((place(along.path, x)?, one))
+            })
+            .collect::<Result<_, SiError>>()?,
+    )?;
+    let mut slopes = vec![vec![0.0; d * d]; count];
+    for (green, x) in response
+        .green
+        .iter()
+        .zip(MeasuredAlong::places(along.orbit))
+    {
+        for (slope, share) in slopes.iter_mut().zip(shares.at(place(along.path, &x)?)) {
+            for (sum, g) in slope.iter_mut().zip(green) {
+                *sum += 0.5 * share * g;
+            }
+        }
+    }
+    let saddle = mass_weighted(system.masses, along.saddle_hessian);
+    slopes.push(saddle_response(system, beta, motion, &saddle)?);
+    let squares: f64 = slopes
+        .iter()
+        .map(|slope| {
+            let cartesian = mass_weighted(system.masses, slope);
+            dot(&cartesian, &cartesian)
+        })
+        .sum();
+    finite(noise * squares.sqrt())
+}
+
+/// `M^{-1/2} H M^{-1/2}`, symmetrized.
+fn mass_weighted(masses: &[f64], h: &[f64]) -> Vec<f64> {
+    let d = masses.len();
+    let mut out = vec![0.0; d * d];
+    for a in 0..d {
+        for b in 0..d {
+            out[a * d + b] =
+                0.5 * (h[a * d + b] + h[b * d + a]) / (masses[a].sqrt() * masses[b].sqrt());
+        }
+    }
+    out
 }
 
 fn place(path: &Path, x: &[f64]) -> Result<f64, SiError> {
@@ -706,6 +765,51 @@ mod tests {
                 "{error:.6e} {ring:.6e}"
             );
         }
+    }
+
+    #[test]
+    fn noise_adds_the_squares_of_what_each_product_does() {
+        let first = 2.0 * PI / BETA;
+        let system = ColdSystem {
+            masses: &[1.0, 2.0],
+            x_ts: &[0.0, 0.0],
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut coeff = vec![0.0; 2 * 24];
+        coeff[2] = 0.1;
+        let map = ChirpMap::plain(0.5 * PI).expect("map");
+        let orbit = Orbit::new(&coeff, 24, map);
+        let path = Path::of_orbit(&[1.0, 2.0], &coeff, 24, map).expect("path");
+        let sites: Vec<Vec<f64>> = [-1.0, 1.0].map(|u| path.position(u)).to_vec();
+        let hessian = vec![-1.1 * first * first, 0.02, 0.02, 0.6 * first * first];
+        let along = MeasuredAlong {
+            orbit: &orbit,
+            path: &path,
+            sites: sites.iter().map(Vec::as_slice).collect(),
+            saddle: &[0.0, 0.0],
+            saddle_hessian: &hessian,
+            hessians: vec![hessian.clone(); READ_AT],
+        };
+        let noise = 1e-6;
+        let mut squares = 0.0;
+        for place in 0..3 {
+            for component in 0..4 {
+                let mut asked = 0;
+                let error = measured_step_error(&system, BETA, &along, true, |_| {
+                    let mut one = vec![0.0; 4];
+                    if asked == place {
+                        one[component] = noise;
+                    }
+                    asked += 1;
+                    Ok(one)
+                });
+                squares += error.expect("effect").powi(2);
+            }
+        }
+        let all = noise_of_ln_kappa(&system, BETA, &along, noise).expect("noise");
+        assert!((all / squares.sqrt() - 1.0).abs() < 1e-6, "{all} {squares}");
     }
 
     #[test]

@@ -53,9 +53,11 @@ The symmetry number of the turn is found, not given: it follows from the atoms o
 ** =[surrogate]= and =target=
 For a surface from an electronic-structure program, where only the number of forces and Hessians counts. The orbit and its determinant are solved on a Gaussian process of gpridge. The run buys true forces until the process knows the orbit, and then true Hessians at nested points of the orbit, 5 at first and at most 65.
 
-| Key       | Type | Meaning                                                 |
-|-----------+------+---------------------------------------------------------|
-| =library= | path | The gpridge C library, with C ABI 1.30 or newer.        |
+| Key              | Type   | Default  | Meaning                                                                                        |
+|------------------+--------+----------+------------------------------------------------------------------------------------------------|
+| =library=        | path   | required | The gpridge C library, with C ABI 1.30 or newer.                                               |
+| =gradient_noise= | number | 0        | Standard deviation of the noise in each component of a gradient, in hartree/bohr.              |
+| =energy_noise=   | number | 0        | Standard deviation of the noise in an energy, in hartree. It can stay out when it is not known. |
 
 =target= stands at the top level of the file. It is an absolute error of =ln κ=, =1e-2= by default, which is about 1 % of the rate. A temperature is accepted when =stopping_bar.total= is at most =target=, and refused with =insufficient-resolution= when 65 Hessians do not reach it.
 
@@ -69,6 +71,7 @@ library = "/opt/gpridge/lib/libgpridge.so"
 
 - *The negative modes are counted on the surface.* The last solve before a rate is accepted uses the measured Hessians on the final orbit and counts all negative modes with them. The temperature is refused unless there is exactly one. Between the measured points the Hessians are interpolated.
 - *Products from differences of forces are checked in the run.* With ="four-call"= the forces of each product also give the two-call product of twice the step, and the difference to it is taken as the error. When that leaves the target out of reach, and always with ="two-call"=, the products at the saddle point and at both ends of the orbit are made again with half the step. This costs two more forces for each internal coordinate and place, 72 for H + CH_{4}. Noise in the forces shows in both. A run whose products are too wrong for =target= ends after the first Hessians.
+- *Noisy forces need* =gradient_noise=. The forces of an electronic-structure program that stops at a tolerance are noisy, often by 1e-7 to 1e-6 hartree/bohr. With =gradient_noise= the process smooths over the noise instead of following it, and the products come from ="six-call"= differences with a longer step. The error then has two parts. The noise is measured from how far the Hessians are from symmetric, or taken as declared when that is more, and its effect on =ln κ= counts with two standard deviations. The error of the step is extrapolated from the formulas of second, fourth and sixth order, which the same six forces give, and counts twice. Without =gradient_noise= a run prints on the standard error how much its forces scatter.
 - *It gives the Gaussian rate only.* The integral over a soft bend and the rate through the crossover would ask the surface for far more than the process saves. They are off, and =bend_integral = true=, =uniform = true= and =[internal_rotation]= are refused.
 - *It takes a free molecule* on a =cbe=, =rgpot= or =potlibc= surface with =strictness = "production"=, below the crossover temperature, and no =route=, =orbit= or =determinant=.
 - *Atoms of one element are treated alike.* The process does not know that they can be exchanged.
@@ -202,17 +205,18 @@ Any potential served by an rgpot engine shared library.
 |-------------------------+------------------------------------------+-----------+----------------------------------------------------------------------------------------------------------------------------------|
 | =engine=                | path                                     | required  | The engine shared library.                                                                                                       |
 | =config=                | path                                     | required  | The engine's configuration message.                                                                                              |
-| =hvp=                   | ="four-call"=, ="two-call"= or ="exact"= | see below | How a Hessian-vector product is made.                                                                                            |
+| =hvp=                   | ="four-call"=, ="six-call"=, ="two-call"= or ="exact"= | see below | How a Hessian-vector product is made.                                                                                            |
 | =hvp_step_bohr=         | number                                   | see below | Length of the displacement of a differenced product.                                                                             |
 | =check_periodic_images= | boolean                                  | =true=    | Refuse an engine that misses periodic images in a short cell. Read [[file:limitations.org][limitations]] before you turn it off. |
 
 Needs =system.geometry=.
 
-Almost all the work of a rate is Hessian-vector products. Without =hvp= and =hvp_step_bohr= a run takes the engine's exact product when the engine reports one, and differences of four force calls when it does not. With =hvp_step_bohr= alone the products are the four-call differences of that step. The report names the products used in =hvp= and counts the exact ones in =exact_hvps=, apart from the force calls. An exact product can take longer than four force calls where forces are cheap, as on the analytic H + CH4 surface below.
+Almost all the work of a rate is Hessian-vector products. Without =hvp= and =hvp_step_bohr= a run takes the engine's exact product when the engine reports one, and differences of four force calls when it does not. With =hvp_step_bohr= alone the products are the four-call differences of that step. With =surrogate.gradient_noise= six calls take the place of four in both cases. The report names the products used in =hvp= and counts the exact ones in =exact_hvps=, apart from the force calls. An exact product can take longer than four force calls where forces are cheap, as on the analytic H + CH4 surface below.
 
 | =hvp=         | Force calls a product | Default step (bohr) | Error of a product                                                                       |
 |---------------+-----------------------+---------------------+------------------------------------------------------------------------------------------|
 | ="four-call"= |                     4 |                5e-3 | Falls with the fourth power of the step.                                                 |
+| ="six-call"=  |                     6 |                5e-3 | Falls with the sixth power of the step. For the long steps that noisy forces need.       |
 | ="two-call"=  |                     2 |                3e-4 | Falls with the square of the step.                                                       |
 | ="exact"=     |                     0 |                none | That of the engine's own product. An engine that reports none is refused at once.        |
 
@@ -240,11 +244,12 @@ The other parts of that bar are 6.2e-5. Exact products or a shorter step narrow 
 
 The estimate is a cautious one and not a bound. It adds sizes where errors can cancel, and it sees the orbit only at its points. Noise in the forces makes it larger, but it is then one sample of that noise. In 415 accepted runs at 300, 150 and 100 K with independent random noise on the forces of the products, it was smaller than the error once, by 8 %, and the total bar covered the error every time. Noise that is the same in every call, or that follows the geometry, was not tested. The more noise, the more often the determinant refuses the row.
 
-Noise in the forces enters a product divided by the step. The forces of an electronic-structure code are converged to a threshold and carry such noise, so ="two-call"= needs a larger step there than its default. Vary =hvp_step_bohr= on one temperature before relying on it. It has no meaning with ="exact"= and is refused.
+Noise in the forces enters a product divided by the step. The forces of an electronic-structure code are converged to a threshold and carry such noise, so ="two-call"= needs a larger step there than its default. With =surrogate.gradient_noise= the default steps grow with the noise: that of ="six-call"= is 0.039, 0.054 and 0.075 bohr at 1e-8, 1e-7 and 1e-6 hartree/bohr. Otherwise vary =hvp_step_bohr= on one temperature before relying on it. It has no meaning with ="exact"= and is refused.
 
 *Another electronic state.* A self-consistent field can settle on an excited state at some geometries, and rounding decides at which. AM1 did so for the singlet of HCOH in about 1 of 9000 calls through mopacc 0.2.2, at an energy 5.3 eV too high. Without a check one such gradient at the saddle moved $\ln \kappa$ of a test surface from 3.1 to 15.1, and one on the path with =route = "uniform"= from 3.1 to 1.5. A run therefore compares the calls that it makes anyway:
 
 - ="four-call"=: the differences with the short and with the long step may differ by 5 % of the largest curvature met so far. Smooth surfaces stay far below that.
+- ="six-call"=: the same after the leading error of the step is taken out, and the energies of the three pairs of points have to fit their gradients.
 - ="two-call"=: the change of the energy between the two points may differ by 10^{-4} hartree from the integral of the two gradients.
 - The energy of the saddle has to fit that of a second geometry close by in the same way.
 - Neighbours on the path are compared like that too, with a limit of 0.01 hartree or, when that is more, 20 % of the range of the energies on the path, because they are further apart.

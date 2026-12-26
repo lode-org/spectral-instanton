@@ -36,7 +36,7 @@
 //! `has_directional_second_derivative` does not prove analytic fourth
 //! derivatives, and a finite-difference or HVP-only surface is refused.
 
-use crate::linalg;
+use crate::linalg::{self, dot, norm2};
 use crate::pes::{Pes, Phase};
 
 /// Row-major nested matrix. Tangent bases are lists of column vectors.
@@ -265,14 +265,6 @@ fn zeros(n: usize, m: usize) -> Mat {
     vec![vec![0.0; m]; n]
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-fn norm(a: &[f64]) -> f64 {
-    dot(a, a).sqrt()
-}
-
 fn axpy(dst: &mut [f64], alpha: f64, src: &[f64]) {
     for (x, y) in dst.iter_mut().zip(src) {
         *x += alpha * y;
@@ -403,7 +395,7 @@ pub fn projected_nlo(
     check_basis(z, n)?;
     let gradient = action.gradient()?;
     check_vec(&gradient, n, "gradient")?;
-    let tangent_gradient = norm(&mv(z, &gradient));
+    let tangent_gradient = norm2(&mv(z, &gradient));
     if !tangent_gradient.is_finite() || tangent_gradient > options.stationary_atol {
         return Err(NloRefusal::Nonstationary(tangent_gradient));
     }
@@ -560,7 +552,7 @@ impl BoundaryChart {
         let mut lower = zeros(m, m);
         for (i, row) in c.iter().enumerate() {
             let mut v = row.clone();
-            let scale = norm(&v);
+            let scale = norm2(&v);
             if scale == 0.0 || !scale.is_finite() {
                 return Err(NloRefusal::BoundaryRank);
             }
@@ -571,7 +563,7 @@ impl BoundaryChart {
                     axpy(&mut v, -t, &rows[j]);
                 }
             }
-            let d = norm(&v);
+            let d = norm2(&v);
             if !d.is_finite() || d <= 1e-12 * scale {
                 return Err(NloRefusal::BoundaryRank);
             }
@@ -589,7 +581,7 @@ impl BoundaryChart {
                     axpy(&mut v, -t, b);
                 }
             }
-            let d = norm(&v);
+            let d = norm2(&v);
             if d > 1e-10 {
                 v.iter_mut().for_each(|x| *x /= d);
                 tangent.push(v);

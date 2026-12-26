@@ -1,7 +1,7 @@
 //! Second-order expansion of the energy of a molecule in the distances of its atoms.
 
 use crate::error::SiError;
-use crate::linalg::eigh;
+use crate::linalg::{dot, eigh};
 
 use super::SaddleQuadratic;
 
@@ -81,10 +81,6 @@ impl Pair {
             }
         }
     }
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(p, q)| p * q).sum()
 }
 
 impl DistanceExpansion {

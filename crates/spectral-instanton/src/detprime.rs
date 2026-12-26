@@ -11,7 +11,7 @@ use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 
 use crate::error::SiError;
-use crate::linalg::{self, EPS};
+use crate::linalg::{self, dot, EPS};
 use crate::pes::Pes;
 use crate::spectral::{cosine_path, PI};
 
@@ -452,10 +452,6 @@ fn lanczos_from(
         }
     }
     linalg::eigvalsh(&tri, built)
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 fn saxpy(y: &mut [f64], a: f64, x: &[f64]) {

@@ -382,8 +382,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 trust_radius: None,
                 accepted,
                 tolerance: target,
-                state_step_norm: norm(&dc),
-                weighted_step_norm: norm(dq),
+                state_step_norm: norm2(&dc),
+                weighted_step_norm: norm2(dq),
                 krylov_solver: self.last_krylov_solver,
                 krylov_final_relative_residual: self
                     .last_krylov_solver

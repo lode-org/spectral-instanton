@@ -1,6 +1,7 @@
 //! Value of a branch at a stationary path.
 
 use super::branch::Branch;
+use crate::linalg::dot;
 use super::closed_ring::{free_vertices, Ring};
 use super::nested::Rules;
 use super::stationary::{Problem, Stationary};
@@ -107,8 +108,4 @@ impl Problem<'_> {
             curvature,
         })
     }
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }

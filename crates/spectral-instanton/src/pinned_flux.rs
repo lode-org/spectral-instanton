@@ -22,7 +22,7 @@
 use crate::error::{NextOrderRefusal, SiError};
 use crate::gamma2::eckart_orbit;
 use crate::hvp_jet::hvp_tower_from_force;
-use crate::linalg;
+use crate::linalg::{self, norm2};
 use crate::next_order::{apply_first_order, eckart_force, sample_eckart, FirstOrderRate};
 use crate::quantum_rate::{semiclassical_eckart_rate, Eckart};
 use crate::spectral::{KB_DEFAULT, PI};
@@ -750,7 +750,7 @@ fn polish(
     na: usize,
 ) -> Result<f64, SiError> {
     let free = free_indices(position.len(), na);
-    let mut norm = l2(&free_gradient(barrier, position, mass, dt, na, &free)?);
+    let mut norm = norm2(&free_gradient(barrier, position, mass, dt, na, &free)?);
     loop {
         let gradient = free_gradient(barrier, position, mass, dt, na, &free)?;
         let (curvature, _, _) = hvp_derivatives(barrier, position)?;
@@ -764,17 +764,13 @@ fn polish(
         if trial.iter().any(|value| !value.is_finite()) {
             return Err(SiError::runtime("the pinned Newton step was not finite"));
         }
-        let next = l2(&free_gradient(barrier, &trial, mass, dt, na, &free)?);
+        let next = norm2(&free_gradient(barrier, &trial, mass, dt, na, &free)?);
         if !(next < norm) {
             return Ok(norm);
         }
         position.copy_from_slice(&trial);
         norm = next;
     }
-}
-
-fn l2(values: &[f64]) -> f64 {
-    values.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
 
 fn free_gradient(

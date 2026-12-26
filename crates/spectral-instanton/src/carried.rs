@@ -13,7 +13,7 @@
 use crate::cbe::{rounding_gamma, SaddleModes};
 use crate::counter::CallCounter;
 use crate::error::SiError;
-use crate::linalg;
+use crate::linalg::{self, dot};
 use crate::pes::{whole_hessian, Pes};
 
 /// Where a set of nodal Hessians came from.
@@ -53,10 +53,6 @@ pub(crate) enum Secant {
     /// A coefficient or entry of the update is not finite; the matrix is kept
     /// and the caller rebuilds from the surface.
     Failed,
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 fn symmetrize(w: &mut [f64], d: usize) {

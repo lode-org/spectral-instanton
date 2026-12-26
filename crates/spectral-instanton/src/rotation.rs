@@ -43,7 +43,8 @@ use rgmin::continuation::{
 };
 use rgsafemath_core::log_sum_exp_certified;
 
-use crate::bend::{beside, cosines_of, dot, gram, orthonormal, Ring, NEAR_SPLIT, RIGID};
+use crate::bend::{beside, cosines_of, gram, orthonormal, Ring, NEAR_SPLIT, RIGID};
+use crate::linalg::dot;
 use crate::cbe_ring::{Factor, Sector};
 use crate::dual::Dual;
 use crate::error::SiError;

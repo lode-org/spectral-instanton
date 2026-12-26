@@ -27,6 +27,7 @@
 use std::f64::consts::{PI, SQRT_2};
 
 use crate::chirp::ChirpMap;
+use crate::linalg::dot;
 use crate::cold::system_motion;
 use crate::error::SiError;
 use crate::spectral::ExternalMotion;
@@ -187,10 +188,6 @@ fn measure(
         }
     }
     Ok(Measured { hessian, error })
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
 /// Derivative of `Σ ln 2 sinh(β ω / 2)` over the vibrations of the saddle by

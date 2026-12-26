@@ -16,7 +16,7 @@ publish = false
 [dependencies]
 dlpk = { version = "0.1.5", features = ["ndarray"] }
 eindir-core = { version = "0.6.0", features = ["capi"] }
-gauss-jacobi-quad = { version = "0.6.0", default-features = false, features = ["spectral"] }
+gauss-jacobi-quad = { version = "0.6.1", default-features = false, features = ["spectral"] }
 # Dense and sparse complex LU, QR, SVD and symmetric eigensolves; the same
 # faer line rgsaddle builds on. Sequential inside: parallelism is over energies.
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
@@ -37,10 +37,10 @@ readcon-db = { version = "=0.4.0", default-features = false, optional = true }
 # IEEE 1788.1 binary64 intervals with exact directed rounding; 0.2 needs rustc 1.89.
 maryada = "=0.2.1"
 ndarray = "0.17"
-rgmin = { version = "2", default-features = false }
-rgsaddle = { version = "3", default-features = false, features = ["faer"] }
+rgmin = { version = "2.2.1", default-features = false }
+rgsaddle = { version = "3.2", default-features = false, features = ["faer"] }
 # Fixed-energy line instanton, which rgsaddle does not carry.
-rginstanton = { version = "0.8", default-features = false }
+rginstanton = { version = "0.9", default-features = false }
 rgpot-core = { version = "3.8.0", default-features = false, features = ["engine"] }
 rustfft = "6.2"
 twofloat = "0.8.4"

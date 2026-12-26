@@ -380,10 +380,10 @@ pub struct ColdOptions<'trace> {
     /// ladder version 10.
     pub amplitude_coefficient: f64,
     /// Largest bar of `ln κ`: a rate with a larger one is refused. Only the
-    /// noise of the products in the determinant may put it above, by up to
-    /// 0.01. Half of it is
-    /// the allowance of the orbit and the other half that of the determinant,
-    /// except with [`CertifyOptions::strict`], which has tighter ones of its
+    /// noise of the products may put it above, in the determinant by up to 0.01
+    /// and in the measured error of the orbit. Half of it is the allowance of
+    /// the orbit and the other half that of the determinant, except with
+    /// [`CertifyOptions::strict`], which has tighter ones of its
     /// own. A rate that is refused with a larger target than the default is
     /// computed again with the default. A ladder checkpoint does not store the
     /// target and takes only the default,
@@ -12911,12 +12911,18 @@ fn finish_with_hill<P: Pes>(
     let det_hvps = det_hvps
         .checked_add(error_products)
         .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+    // Products from noisy forces have an error of their own, and the measured
+    // error of the orbit holds it as well. Below it the two cannot be told
+    // apart, and moving the orbit would only draw the noise again.
+    let products_error = noise_bar.max(product_change.unwrap_or(0.0));
     // A path with a verified reflection stays. The linear solve for the
     // correction stops before it resolves the shift of the kink, which is an
     // asymmetry of the path. The parity tolerance follows the residual, which
     // falls with the correction while the asymmetry does not.
     if let Some(correction) = measured.filter(|correction| {
-        reflection.is_none() && correction.left >= 1.0 && orbit_error > ORBIT_ERROR_SHARE * tol
+        reflection.is_none()
+            && correction.left >= 1.0
+            && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
     }) {
         let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
         if let Some(orbit) = moved {
@@ -12954,6 +12960,12 @@ fn finish_with_hill<P: Pes>(
     // The share also covers what the finite basis leaves, which no correction
     // shows, so a smaller measured error does not lower the bar.
     let orbit_bar = tol.max(orbit_error);
+    // The products can be all of it then, and their noise refuses no rate here.
+    let noise_bar = if orbit_error <= products_error {
+        noise_bar + (orbit_bar - tol)
+    } else {
+        noise_bar
+    };
     let priced = local.eval.action_width;
     if !(priced.is_finite() && priced >= 0.0) {
         return Err(SiError::numeric(NumericRefusal::UncertifiedRate));
@@ -25284,6 +25296,65 @@ pub(crate) mod tests {
                 rate.bar
             );
             assert!(error < 1e-5, "{kelvin}: {error:e}");
+        }
+        Ok(())
+    }
+
+    /// A steep barrier with a second way to its products.
+    struct TwiceMeasuredBarrier {
+        barrier: SteepGaussian,
+        /// Relative difference of the two ways.
+        apart: f64,
+    }
+
+    impl Pes for TwiceMeasuredBarrier {
+        fn evaluate(&mut self, xs: &[f64], n: usize, dof: usize, deriv: u8) -> PesDeriv {
+            self.barrier.evaluate(xs, n, dof, deriv)
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            self.barrier.directional(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            let mut product = self.barrier.product(x, v)?;
+            product
+                .iter_mut()
+                .for_each(|value| *value *= 1.0 + self.apart);
+            Ok(Some(product))
+        }
+    }
+
+    /// The measured error of the orbit is made of products. Where their own
+    /// error is larger, it does not show that the orbit is off. With noise in
+    /// the forces the orbit was moved for nothing, and the noise then refused
+    /// its second determinant.
+    #[test]
+    fn products_worse_than_the_orbit_do_not_move_it() -> Result<(), SiError> {
+        for (apart, moves) in [(0.0, true), (1.0e-2, false)] {
+            let (barrier, beta) = steep_barrier_at(89.7, 3.0);
+            let system = barrier.system();
+            let mut pes = TwiceMeasuredBarrier { barrier, apart };
+            let orbit = cold_orbit(
+                &mut pes,
+                &system,
+                beta,
+                ColdOptions::default(),
+                ColdPreconditioner::Saddle,
+            )?;
+            let rate = cold_ln_kappa(&mut pes, &system, beta)?;
+            let error = (rate.log_kappa - 6.692_413_125).abs();
+            assert_eq!(rate.forces > orbit.forces, moves, "{apart}");
+            assert_eq!(error < 1.0e-5, moves, "{apart}: {error:e}");
+            assert!(error <= rate.bar, "{apart}: {error:e}");
         }
         Ok(())
     }

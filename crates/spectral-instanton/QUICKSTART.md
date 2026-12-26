@@ -61,6 +61,7 @@ standard error. The first command prints this report on standard output
 
 ```json
 {
+  "charge": null,
   "command": "rate",
   "crossover": {
     "evaluations": {
@@ -125,12 +126,14 @@ standard error. The first command prints this report on standard output
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
+        "above_target": null,
         "continuum_estimate": 3.018319364613294e-8,
         "determinant": 6.617444900424222e-24,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 6.268279838284546e-12,
         "symmetry": 0.0,
+        "target_met": true,
         "total": 8.018946192597123e-8
       },
       "temperature_k": 150.0,
@@ -194,12 +197,14 @@ standard error. The first command prints this report on standard output
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
+        "above_target": null,
         "continuum_estimate": 8.000006348769544e-9,
         "determinant": 1.6543612251060553e-24,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 2.855338721085438e-11,
         "symmetry": 0.0,
+        "target_met": true,
         "total": 5.80285597359804e-8
       },
       "temperature_k": 100.0,
@@ -225,7 +230,8 @@ standard error. The first command prints this report on standard output
   ],
   "schema_version": 1,
   "strictness": "certified",
-  "system": "symmetric Eckart toy"
+  "system": "symmetric Eckart toy",
+  "target": 0.0001
 }
 ```
 
@@ -287,11 +293,16 @@ cargo run --release --bin spectral-instanton -- \
 ```
 
 ```text
-T (K)   ln kappa            harmonic TST k (cm³/s)   instanton k (cm³/s)
-300     2.273406 ± 5.2e-5   1.8985e-20 ± 1.5e-28     1.8439e-19 ± 9.7e-24
-250     2.933131 ± 5.1e-5   2.2486e-22 ± 2.0e-30     4.2244e-21 ± 2.1e-25
-200     5.244089 ± 5.1e-5   2.9840e-25 ± 3.3e-33     5.6531e-23 ± 2.9e-27
+T (K)   ln kappa          numerical error   recommended k (cm³/s)               plain instanton k (cm³/s)           harmonic TST k (cm³/s)   formula
+300     1.650938 ± 0.38   5.2e-5            9.8947e-20 (6.75e-20 to 1.45e-19)   1.8439e-19 (6.75e-20 to 5.04e-19)   1.8985e-20               uniform
+250     2.735543 ± 0.31   5.1e-5            3.4670e-21 (2.55e-21 to 4.71e-21)   4.2244e-21 (2.55e-21 to 7.00e-21)   2.2486e-22               uniform
+200     5.244089 ± 0.31   5.1e-5            5.6531e-23 (4.15e-23 to 7.70e-23)   5.6531e-23 (4.15e-23 to 7.70e-23)   2.9840e-25               gaussian
 ```
+
+Both rate constants come with the range that the estimated error of their
+formula allows. The recommended one is the one to use. The plain instanton one
+is the one to compare with published instanton rates. It breaks down towards
+the crossover temperature, here 341 K.
 
 The report also lists the barrier, the frequencies, the symmetry numbers and
 degeneracies it used, and what the rate constants leave out. The table

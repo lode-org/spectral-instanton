@@ -76,7 +76,7 @@ The factor with the reduced mass $\mu$ of the relative motion is there for two r
 
 $\Delta V$ takes the energy of two reactants from one geometry with both of them far apart, so a surface that takes a fixed number of atoms is enough.
 
-$\kappa$ is the one of the row, whichever formula it comes from. The energy, the vibrations and the rotation of the saddle cancel in $k$, and only the symmetry number and the degeneracy of the saddle remain.
+The command prints $k$ with the recommended $\kappa$ of the row and with the plain one of the single orbit, each under its own name. The energy, the vibrations and the rotation of the saddle cancel in $k$, and only the symmetry number and the degeneracy of the saddle remain.
 
 * Through the crossover temperature
 The formula above belongs to one orbit. It overestimates the rate as the temperature approaches $T_c = 1/(k_B\beta_c)$ from below, and at $T_c$ the orbit is gone. The =rate= command therefore also evaluates the uniform formula of Lawrence ([[https://doi.org/10.1063/5.0237368][doi:10.1063/5.0237368]], Eq. 51). It joins the orbit and the saddle through a complementary error function,

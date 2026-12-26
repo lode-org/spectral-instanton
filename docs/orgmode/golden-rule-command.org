@@ -377,11 +377,15 @@ A molecule is no bath, and its instanton can have an error that the bath command
 
 | Warning                                      | Limit             | Meaning                                                                                  |
 |----------------------------------------------+-------------------+------------------------------------------------------------------------------------------|
-| The correlation function comes back.         | 0.05              | =correlation_return= of the quadratic surfaces. The bath has no rate from 0.9 on. In a real molecule the anharmonic vibrations and the turning can prevent the return. |
+| The correlation function comes back.         | 0.05              | =correlation_return= of the quadratic surfaces. The bath has no rate from 0.9 on. In a real molecule the anharmonic vibrations and the turning can prevent the return. Bends that curve down on the product without a force along them are left out, see below. |
 | The integral over the time differs.          | a factor of 1.2   | The integral over the first decay, divided by the instanton of the same surfaces. It is the error of the instanton there, and it is large for low barriers and at low temperature. |
 | A singularity separates the path.            |                   | The correlation function is not positive at the time of the path, so the path does not belong to the integral and =correlation_return= is null. This happens when the product is not bound. |
 | An image of the crossing point is close.     | 0.1 to 0.2 bohr   | A rearrangement moves an atom of the crossing point by this distance. The image counts as the same crossing. If it is another one, the rate is up to twice as large. |
 | An image of the path is close.               | 0.1 to 0.2 bohr   | The same for a path that is less symmetric than its crossing point.                      |
+
+The check of the return marks a rate and does not correct it. When a molecule vibrates in a well of the product near the crossing, it comes back to the crossing, and the later passes add to the first one or cancel it. The instanton has the first pass only, so the true rate can be higher or lower. A better number needs the levels of the product, which this command does not compute.
+
+A vibration that curves down on the product takes the molecule away for good on a harmonic surface, and nothing comes back. This is right when the molecule has a force along one of them: it falls apart, and all vibrations count. There is a force when the top along the vibration is more than half a quantum above the crossing. Without a force it is taken as a bend that the molecule holds further out, and the check leaves it out. A product that falls apart along such a bend and along nothing else can get the warning although nothing comes back.
 
 The example has a warning: it has only six vibrations, and 99 % of its correlation function comes back.
 

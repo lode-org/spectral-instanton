@@ -5835,8 +5835,24 @@ where
 {
     /// Change of `ln D_B + ln D_C` on the first levels of a table when the
     /// products come from other evaluations. `None` for a surface that has no
-    /// second way to a product.
-    fn product_noise(&mut self, levels: &[TableLevel]) -> Result<Option<ProductNoise>, SiError> {
+    /// second way to a product, and where that way fails: the table then keeps
+    /// the refusal that it has without the noise.
+    fn product_noise(&mut self, levels: &[TableLevel]) -> Option<ProductNoise> {
+        let noise = self.measure_product_noise(levels);
+        if self.independent {
+            self.independent = false;
+            self.drop_columns(self.generation);
+        }
+        noise.unwrap_or_else(|error| {
+            eprintln!("sector determinant: the noise of the products was not measured: {error}");
+            None
+        })
+    }
+
+    fn measure_product_noise(
+        &mut self,
+        levels: &[TableLevel],
+    ) -> Result<Option<ProductNoise>, SiError> {
         let x = (self.problem.orbit_at)(0.0)?;
         let mut unit = vec![0.0; x.len()];
         unit[0] = 1.0;
@@ -5856,8 +5872,6 @@ where
             }
             changes.push(change);
         }
-        self.independent = false;
-        self.drop_columns(self.generation);
         Ok(Some(ProductNoise::of(&changes)))
     }
 }
@@ -6131,7 +6145,7 @@ where
             level.roundoff.is_finite() && level.conditions.iter().all(|value| value.is_finite())
         });
         if !problem.precise && diagnosed {
-            if let Some(noise) = prop.product_noise(&levels)? {
+            if let Some(noise) = prop.product_noise(&levels) {
                 let found = noisy_level(&levels, noise, tol);
                 eprintln!(
                     "sector determinant: the noise of the products shifts every level by {:.3e} and each by {:.3e}, {}",
@@ -11113,6 +11127,10 @@ mod tests {
         /// What the products and the independent ones differ by everywhere.
         shift: f64,
         independent: bool,
+        /// Independent products before the first one that fails.
+        working: usize,
+        /// Products of the first way.
+        products: usize,
     }
 
     impl NoisyPair {
@@ -11122,6 +11140,8 @@ mod tests {
                 noise: 0.0,
                 shift: 0.0,
                 independent: false,
+                working: usize::MAX,
+                products: 0,
             }
         }
 
@@ -11150,6 +11170,7 @@ mod tests {
         }
 
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.products += 1;
             Ok(self.differenced(x, v, 0x51))
         }
 
@@ -11158,6 +11179,10 @@ mod tests {
             x: &[f64],
             v: &[f64],
         ) -> Result<Option<Vec<f64>>, SiError> {
+            if self.working == 0 {
+                return Err(SiError::runtime("the engine gave no forces"));
+            }
+            self.working -= 1;
             let mut product = self.differenced(x, v, 0xa7);
             for (value, v) in product.iter_mut().zip(v) {
                 *value += self.shift * v;
@@ -11228,12 +11253,45 @@ mod tests {
             noise: 3.0e-3,
             shift: 1.0e-2,
             independent: true,
+            ..NoisyPair::quiet()
         };
         let shifted = sector_ratio(&problem, &mut noisy, 5.0e-5)?;
         noisy.shift = 0.0;
         let plain = sector_ratio(&problem, &mut noisy, 5.0e-5)?;
         assert!(shifted.bar > plain.bar, "{} {}", shifted.bar, plain.bar);
         Ok(())
+    }
+
+    /// A second way that fails, at once or part of the way, changes neither the
+    /// refusal nor the finer grid that is tried before it.
+    #[test]
+    fn a_measurement_of_the_noise_that_fails_leaves_the_result_as_it_was() {
+        let problem = noisy_problem(false);
+        let options = SectorOptions {
+            unbounded_grid_doublings: 1,
+            ..SectorOptions::default()
+        };
+        let run = |seed: u64, working: Option<usize>| {
+            let mut noisy = NoisyPair {
+                seed,
+                noise: 3.0e-3,
+                independent: working.is_some(),
+                working: working.unwrap_or(usize::MAX),
+                ..NoisyPair::quiet()
+            };
+            let found = sector_ratio_with_options(&problem, &mut noisy, 5.0e-5, options);
+            let found = found.map(|ratio| (ratio.raw.to_bits(), ratio.bar.to_bits()));
+            (found.map_err(|error| error.to_string()), noisy.products)
+        };
+        let mut refused = 0;
+        for seed in 0..20 {
+            let plain = run(seed, None);
+            refused += usize::from(plain.0.is_err());
+            for working in [0, 1, 40] {
+                assert_eq!(run(seed, Some(working)), plain, "{seed} {working}");
+            }
+        }
+        assert!(refused > 0);
     }
 
     #[test]

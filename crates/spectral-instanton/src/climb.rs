@@ -3215,20 +3215,21 @@ mod orbit_tests {
         let y = vec![0.0; modes];
         let residual = |step: &[f64]| {
             let product = climb.product_at(&y, beta, step);
-            l2(&rhs
-                .iter()
-                .zip(&product)
-                .map(|(want, got)| want - got)
-                .collect::<Vec<_>>())
+            norm2(
+                &rhs.iter()
+                    .zip(&product)
+                    .map(|(want, got)| want - got)
+                    .collect::<Vec<_>>(),
+            )
         };
         let first = climb
             .open_direction(&y, beta, &rhs, eta, &[])
             .expect("one correction");
-        assert!(residual(&first) > 2.0 * l2(&rhs), "{}", residual(&first));
+        assert!(residual(&first) > 2.0 * norm2(&rhs), "{}", residual(&first));
         let step = climb
             .drive_true_residual(&y, beta, &rhs, eta, vec![0.0; modes])
             .expect("a step inside the forcing term");
-        assert!(residual(&step) <= eta * l2(&rhs), "{}", residual(&step));
+        assert!(residual(&step) <= eta * norm2(&rhs), "{}", residual(&step));
     }
 
     /// A quadratic action is solved by one full step, whose norms follow from

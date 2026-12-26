@@ -5608,10 +5608,22 @@ mod tests {
                 .unwrap_or_else(|| panic!("{settings} was accepted"));
             assert!(error.to_string().contains("target"), "{settings}: {error}");
         }
-        // A bar that rounding keeps above the target is no rate.
-        let report = execute(&proton("target = 1e-11"), WorkflowCommand::Rate).expect("report");
-        assert_eq!(report.results[0].status, "refused");
-        assert_eq!(report.results[0].stopping_bar.target_met, None);
+        // A bar that rounding keeps above the target is no rate. The opening
+        // basis already rounds the action above the tighter one, so the orbit
+        // search is not started for it.
+        for target in ["1e-11", "1e-13"] {
+            let settings = format!("target = {target}");
+            let report = execute(&proton(&settings), WorkflowCommand::Rate).expect("report");
+            let row = &report.results[0];
+            assert_eq!(row.status, "refused", "{target}");
+            assert_eq!(row.stopping_bar.target_met, None, "{target}");
+            let reason = row.refusal.as_ref().map_or("", |refusal| &refusal.reason);
+            assert_eq!(
+                reason.contains("rounding of the action"),
+                target == "1e-13",
+                "{target}: {reason}"
+            );
+        }
     }
 
     #[test]

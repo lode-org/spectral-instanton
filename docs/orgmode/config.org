@@ -117,7 +117,7 @@ The largest printed error of =ln κ= that you accept, as an absolute number. A t
 | 150 K       | 11 745             | 9 257              | 5 380                    | 4 044                    |
 | 100 K       | 21 358             | 16 014             | 11 091                   | 6 899                    |
 
-The target must be above zero and at most =0.1=. It cannot be combined with =strictness = "certified"=, which has tighter tolerances of its own.
+The target must be above zero and at most =0.1=. It cannot be combined with =strictness = "certified"=, which has tighter tolerances of its own. A temperature is refused before the orbit search when the rounding of the action on the first basis is already above the target.
 
 ** =determinant=
 ="direct"= asks the surface for the Hessian at every time step of the determinant and at every node of the orbit. The determinant steps over several grids, for two boundary conditions, and each geometry is measured once for all of them. A Hessian is made of one product for each coordinate. For a free molecule it is made of one gradient and six products fewer, because the gradient gives the Hessian along the rigid motions. The gradients are counted in =forces=. With =strictness = "certified"= each product is asked for on its own, as often as it is needed.

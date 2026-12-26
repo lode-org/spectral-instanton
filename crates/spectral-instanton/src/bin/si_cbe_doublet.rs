@@ -34,6 +34,7 @@ use spectral_instanton::{
     KB_DEFAULT,
 };
 use std::f64::consts::PI;
+use rgsafemath_core::{atan2_certified, exp_certified, ln_certified};
 
 const ATOMS: usize = 6;
 const GAUGE: usize = 7;
@@ -201,7 +202,7 @@ fn slogdet(a: &[f64], n: usize) -> (f64, f64) {
             return (0.0, f64::NEG_INFINITY);
         }
         sign *= p.signum();
-        log += p.abs().ln();
+        log += ln_certified(p.abs());
         for r in c + 1..n {
             let f = m[r * n + c] / p;
             for k in c..n {
@@ -445,7 +446,7 @@ fn main() {
         rep_mirror[1][1],
         0.5 * (rep_mirror[1][2] + rep_mirror[2][1]),
     );
-    let half_angle = 0.5 * m12.atan2(m11);
+    let half_angle = 0.5 * atan2_certified(m12, m11);
     let (c, s) = (half_angle.cos(), half_angle.sin());
     let e1: Vec<f64> = low[1]
         .iter()
@@ -470,7 +471,7 @@ fn main() {
         }
     }
     let lam_hard: Vec<f64> = hard.iter().map(|&k| lam[k]).collect();
-    let log_hard: f64 = lam_hard.iter().map(|v| v.abs().ln()).sum();
+    let log_hard: f64 = lam_hard.iter().map(|v| ln_certified(v.abs())).sum();
     let hard_solve = |t: &[f64]| -> Vec<f64> {
         let mut y = f.t().dot(&Array1::from(t.to_vec()));
         for (v, l) in y.iter_mut().zip(&lam_hard) {
@@ -676,7 +677,7 @@ fn main() {
                     .map(|&ia| {
                         let fs: Vec<f64> = ri
                             .iter()
-                            .map(|&ir| radii[ir] * weight(&table[ia][ir]).exp())
+                            .map(|&ir| radii[ir] * exp_certified(weight(&table[ia][ir])))
                             .collect();
                         simpson_uniform(&fs, hs).expect("radial Simpson")
                     })

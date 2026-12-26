@@ -22,6 +22,7 @@ use crate::ring::{
     RigidFrame, Ring,
 };
 use crate::GenericPesError;
+use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified};
 
 /// Change of `ln κ` between two levels at which the refinement stops.
 const RESOLVED: f64 = 1.0e-7;
@@ -743,9 +744,9 @@ fn uniform_kappa(omega: f64, height: f64, beta: f64) -> Result<LogRate, RateErro
     let log_integrand = |x: f64| {
         let opacity = -2.0 * PI * x / (beta * omega);
         let log_transmission = if opacity > 0.0 {
-            -opacity - (-opacity).exp().ln_1p()
+            -opacity - ln1p_certified(exp_certified(-opacity))
         } else {
-            -opacity.exp().ln_1p()
+            -ln1p_certified(exp_certified(opacity))
         };
         log_transmission - x
     };
@@ -952,7 +953,7 @@ impl<'a> Branch<'a> {
             let small = shorter.unwrap_or(0);
             let [small, large] = [small, small + 1].map(|i| &self.orbits[i]);
             // ln β is nearly linear in the square of the size.
-            let share = (beta / small.beta).ln() / (large.beta / small.beta).ln();
+            let share = ln_certified(beta / small.beta) / ln_certified(large.beta / small.beta);
             let [least, most] = [small, large].map(|orbit| orbit.size(self.masses, &self.mode));
             let ratio = least / most;
             let growth = (ratio.powi(2) + share * (1.0 - ratio.powi(2))).sqrt();
@@ -1040,7 +1041,7 @@ impl Orbit {
                 .map(|(i, (c, z))| c + length * cosine_norm(i / d) * z / masses[i % d].sqrt())
                 .collect(),
             k: self.k,
-            beta: self.beta * (0.5 * length * stretch).exp(),
+            beta: self.beta * exp_certified(0.5 * length * stretch),
         }
     }
 
@@ -1237,7 +1238,7 @@ fn checked_log_positive(value: f64, context: &str) -> Result<f64, RateError> {
             "{context} is not a positive normal value: {value}"
         )));
     }
-    Ok(value.ln())
+    Ok(ln_certified(value))
 }
 
 /// `ln κ` of an orbit. Its cosines and the window of the determinant double
@@ -1319,7 +1320,7 @@ fn score_on<P: Pes>(
     let product = primed_log_product(&curvature, d, window, &velocity)?;
     let phase = 0.5 * checked_log_positive(2.0 * PI * kinetic, "instanton phase norm")?;
     let vibrations = transverse_log_sinh(stable, beta);
-    let log_kappa = -0.5 * product.value - (d as f64 - 1.0) * (2.0 * PI).ln() + phase
+    let log_kappa = -0.5 * product.value - (d as f64 - 1.0) * ln_certified(2.0 * PI) + phase
         - (potential + 0.5 * kinetic)
         + vibrations;
     let largest = out

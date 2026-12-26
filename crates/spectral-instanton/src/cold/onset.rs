@@ -30,6 +30,7 @@ use crate::chirp::{self, ChirpGrid, ChirpMap};
 use crate::linalg::dot;
 use crate::{ColdSystem, Pes, SiError};
 use std::f64::consts::PI;
+use rgsafemath_core::exp_certified;
 
 /// Displacement of the expansion along the unstable mode, in units of the
 /// zero-point length `ω_b^{-1/2}`.
@@ -147,7 +148,7 @@ impl Onset {
     ) -> Result<OnsetStep, SiError> {
         let a = self.amplitude;
         let saddle = machine.saddle;
-        let beta = lam_target.exp();
+        let beta = exp_certified(lam_target);
         let omega = 2.0 * PI / beta;
         let d = machine.system.masses.len();
         let grid = ChirpGrid::new(from.map, 2.0 * PI, dealias_m(from.k_count))?;

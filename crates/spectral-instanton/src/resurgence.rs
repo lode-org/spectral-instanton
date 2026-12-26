@@ -57,6 +57,7 @@ use maryada::{EnclosureOps, Interval, IntervalOps};
 
 use crate::error::SiError;
 use crate::pes::TaylorRefusal;
+use rgsafemath_core::{atan2_certified, exp_certified, ln_certified};
 
 /// Why no series or enclosure is returned.
 #[derive(Debug, Clone)]
@@ -506,7 +507,7 @@ fn lateral_borel_pade(c: &[f64], error: &[f64], stride: usize) -> Result<Lateral
     for root in roots {
         let on_axis = root.1 == 0.0 && root.0 > 0.0;
         let radius = root.0.hypot(root.1).powf(1.0 / stride as f64);
-        let angle = root.1.atan2(root.0);
+        let angle = atan2_certified(root.1, root.0);
         for k in 0..stride {
             let turn = (angle + 2.0 * std::f64::consts::PI * k as f64) / stride as f64;
             let pole = (radius * turn.cos(), radius * turn.sin());
@@ -514,7 +515,7 @@ fn lateral_borel_pade(c: &[f64], error: &[f64], stride: usize) -> Result<Lateral
             if on_axis && k == 0 {
                 axis_poles += 1;
             } else {
-                nearest = nearest.min(pole.1.atan2(pole.0).abs());
+                nearest = nearest.min(atan2_certified(pole.1, pole.0).abs());
             }
         }
     }
@@ -556,11 +557,11 @@ fn log_polynomial(c: &[f64], s: Pole) -> (f64, Pole, f64) {
         let reversed: Vec<f64> = c.iter().rev().copied().collect();
         let z = cdiv((1.0, 0.0), s);
         let degree = (c.len() - 1) as f64;
-        let angle = degree * s.1.atan2(s.0);
+        let angle = degree * atan2_certified(s.1, s.0);
         (
             chorner(&reversed, z),
             polynomial_magnitude(&reversed, 1.0 / norm),
-            degree * norm.ln(),
+            degree * ln_certified(norm),
             (angle.cos(), angle.sin()),
         )
     };
@@ -570,7 +571,11 @@ fn log_polynomial(c: &[f64], s: Pole) -> (f64, Pole, f64) {
     } else {
         rotation
     };
-    (modulus.ln() + shift, unit, magnitude.ln() + shift)
+    (
+        ln_certified(modulus) + shift,
+        unit,
+        ln_certified(magnitude) + shift,
+    )
 }
 
 fn polynomial_magnitude(c: &[f64], radius: f64) -> f64 {
@@ -652,10 +657,10 @@ fn ray_laplace(p: &[f64], q: &[f64], stride: usize, theta: f64) -> Result<(Pole,
         }
         let (log_p, unit_p, log_p_abs) = log_polynomial(p, s);
         let (log_q, unit_q, log_q_abs) = log_polynomial(q, s);
-        let log_weight = -t.0 - 2.0 * (1.0 - u).ln() - log_q;
-        let magnitude = (log_p + log_weight).exp();
-        let numerator_noise = (log_p_abs + log_weight).exp();
-        let condition_q = (log_q_abs - log_q).exp();
+        let log_weight = -t.0 - 2.0 * ln_certified(1.0 - u) - log_q;
+        let magnitude = exp_certified(log_p + log_weight);
+        let numerator_noise = exp_certified(log_p_abs + log_weight);
+        let condition_q = exp_certified(log_q_abs - log_q);
         if !(magnitude.is_finite() && numerator_noise.is_finite() && condition_q.is_finite()) {
             return Err(Refusal::NotFinite {
                 index: q.len(),

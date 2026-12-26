@@ -114,6 +114,7 @@ use crate::pes::Pes;
 use crate::two_word::{logarithm, quotient};
 use std::collections::{HashMap, VecDeque};
 use twofloat::TwoFloat;
+use rgsafemath_core::{exp_certified, ln_certified};
 
 /// Time-reversible symplectic integrators for the variational Jacobi flow
 /// `Y'' = Ŵ(τ) Y` on each sector leg.
@@ -1141,7 +1142,7 @@ fn absorb_inverse_axpy(
     if delta < -80.0 {
         return Ok(());
     }
-    let factor = TwoFloat::from(delta.exp());
+    let factor = TwoFloat::from(exp_certified(delta));
     if !precise(factor).is_finite() {
         return Err(SiError::runtime("the inverse-growth scale overflowed"));
     }
@@ -1190,9 +1191,9 @@ fn absorb_inverse_norm(
         return Ok(());
     }
     let shift = if aux_log[j] == 0.0 {
-        max_abs.ln() - norm_f.ln()
+        ln_certified(max_abs) - ln_certified(norm_f)
     } else {
-        -norm_f.ln()
+        -ln_certified(norm_f)
     };
     if !shift.is_finite() {
         return Err(SiError::runtime("the inverse-growth scale overflowed"));
@@ -1253,13 +1254,13 @@ fn inverse_pair(
     }
     // `f64::MAX.ln()` is the overflow boundary of a finite exponential.
     // A fixed 700 cutoff refuses products that an `f64` can still represent.
-    let log_abs = left_log + right_log + left_f.abs().ln() + right_f.abs().ln();
-    if !log_abs.is_finite() || log_abs > f64::MAX.ln() {
+    let log_abs = left_log + right_log + ln_certified(left_f.abs()) + ln_certified(right_f.abs());
+    if !log_abs.is_finite() || log_abs > ln_certified(f64::MAX) {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
         ));
     }
-    let signed = sign * left_f.signum() * right_f.signum() * log_abs.exp();
+    let signed = sign * left_f.signum() * right_f.signum() * exp_certified(log_abs);
     if !signed.is_finite() {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
@@ -2646,7 +2647,7 @@ fn analytic_transfer(
         .len()
         .checked_add(p.len())
         .ok_or_else(|| SiError::runtime("the analytic sector frame width overflowed"))?;
-    let retained = -(((m * m) as f64 * f64::EPSILON).sqrt()).ln();
+    let retained = -ln_certified(((m * m) as f64 * f64::EPSILON).sqrt());
     if !(retained > 0.0 && retained.is_finite()) {
         return Err(SiError::runtime(
             "the analytic sector orthogonality budget was not positive",
@@ -2669,7 +2670,7 @@ fn analytic_transfer(
             .fold(0.0_f64, |current, value| {
                 current.max(h.abs() * value.sqrt())
             });
-        let decay = (-scale).exp();
+        let decay = exp_certified(-scale);
         let mut next_y = vec![vec![TwoFloat::from(0.0); dim]; dim];
         let mut next_p = vec![vec![TwoFloat::from(0.0); dim]; dim];
         for column in 0..dim {
@@ -2687,8 +2688,8 @@ fn analytic_transfer(
                 let (c, s, lower) = if lambda > 0.0 {
                     let rate = lambda.sqrt();
                     let argument = h * rate;
-                    let positive = (argument - scale).exp();
-                    let negative = (-argument - scale).exp();
+                    let positive = exp_certified(argument - scale);
+                    let negative = exp_certified(-argument - scale);
                     let cosine = 0.5 * (positive + negative);
                     let sine = 0.5 * (positive - negative);
                     (cosine, sine / rate, rate * sine)
@@ -3527,7 +3528,7 @@ where
                     "the matched Wronskian lost a nonzero direction",
                 ));
             }
-            log_product += s.ln();
+            log_product += ln_certified(*s);
         }
         TwoFloat::from(log_product)
     };
@@ -3536,7 +3537,7 @@ where
         value: ln_f
             + ln_b
             + ln_sigma
-            + TwoFloat::from(modes.log_ratio(dim)? + problem.free as f64 * half.ln()),
+            + TwoFloat::from(modes.log_ratio(dim)? + problem.free as f64 * ln_certified(half)),
         state: state_out,
         cond,
         kink_schur_abs,
@@ -3688,14 +3689,14 @@ where
                     "the matched Wronskian lost a nonzero direction",
                 ));
             }
-            log_product += s.ln();
+            log_product += ln_certified(*s);
         }
         TwoFloat::from(log_product)
     };
     Ok((
         ln_f + ln_b
             + ln_sigma
-            + TwoFloat::from(modes.log_ratio(dim)? + problem.free as f64 * half.ln()),
+            + TwoFloat::from(modes.log_ratio(dim)? + problem.free as f64 * ln_certified(half)),
         lattice,
     ))
 }
@@ -4027,8 +4028,8 @@ where
             precise(value)
         );
         if previous.is_some() && 0.5 * gap <= tol {
-            let raw = -0.5 * (d as f64 * 4.0_f64.ln() + precise(value))
-                + problem.removed as f64 * problem.beta.ln();
+            let raw = -0.5 * (d as f64 * ln_certified(4.0) + precise(value))
+                + problem.removed as f64 * ln_certified(problem.beta);
             return Ok(SectorDet {
                 raw,
                 bar: 0.5 * gap,
@@ -4130,7 +4131,7 @@ fn propagation_abs_estimate(
             let growth = if *scale == 0.0 {
                 1.0
             } else {
-                let growth = scale.exp();
+                let growth = exp_certified(*scale);
                 if !growth.is_finite() {
                     return Ok(f64::INFINITY);
                 }
@@ -4430,13 +4431,13 @@ fn inverse_pair_abs_error(
     if left_f == 0.0 || right_f == 0.0 {
         return Ok(0.0);
     }
-    let log_abs = left_log + right_log + left_f.abs().ln() + right_f.abs().ln();
-    if !log_abs.is_finite() || log_abs > f64::MAX.ln() {
+    let log_abs = left_log + right_log + ln_certified(left_f.abs()) + ln_certified(right_f.abs());
+    if !log_abs.is_finite() || log_abs > ln_certified(f64::MAX) {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
         ));
     }
-    let magnitude = log_abs.exp();
+    let magnitude = exp_certified(log_abs);
     if !magnitude.is_finite() {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
@@ -4477,9 +4478,11 @@ fn inverse_growth_abs_error(
                 } else if precise(left) == 0.0 || precise(right) == 0.0 {
                     0.0
                 } else {
-                    let log_abs =
-                        log_d[i] + log_n[j] + precise(left).abs().ln() + precise(right).abs().ln();
-                    log_abs.exp()
+                    let log_abs = log_d[i]
+                        + log_n[j]
+                        + ln_certified(precise(left).abs())
+                        + ln_certified(precise(right).abs());
+                    exp_certified(log_abs)
                 };
                 if !magnitude.is_finite() {
                     return Ok(f64::INFINITY);
@@ -5175,7 +5178,7 @@ fn inverse_growth_size(
                 largest = largest.max(twofloat_abs_upper(*value)?);
             }
             // An underflow must not make the bound zero.
-            let scale = scale.exp().max(f64::MIN_POSITIVE);
+            let scale = exp_certified(*scale).max(f64::MIN_POSITIVE);
             total = widened_nonnegative_sum(total, outward_mul(largest, scale));
         }
         Ok(outward_mul(total, widen))
@@ -6111,8 +6114,8 @@ where
                 let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
                 if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
                     return Ok(SectorDet {
-                        raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
-                            + problem.removed as f64 * problem.beta.ln(),
+                        raw: -0.5 * (d as f64 * ln_certified(4.0) + precise(table[0]))
+                            + problem.removed as f64 * ln_certified(problem.beta),
                         bar: summed_sector_bar(bar, prop.ln_bar)?,
                         continuum_estimate: truncation,
                         noise: 0.0,
@@ -6509,7 +6512,7 @@ pub fn signed_log_abs_det(a: &[f64], n: usize) -> Result<(f64, f64), SiError> {
             sign = -sign;
         }
         let diag = lu[k * n + k];
-        log_abs += diag.abs().ln();
+        log_abs += ln_certified(diag.abs());
         if diag < 0.0 {
             sign = -sign;
         }

@@ -814,8 +814,9 @@ fn gradient_jets(
 
 fn leading_eckart_log_kappa(opacity: f64, reduced: f64) -> Result<f64, SiError> {
     // Same product as `semiclassical_eckart_rate`: α (β − 1) ((β − 1) / β).
-    let log_prefactor =
-        (2.0_f64).ln() + 0.5 * (std::f64::consts::PI.ln() + opacity.ln() - reduced.ln());
+    let log_prefactor = ln_certified(2.0)
+        + 0.5
+            * (ln_certified(std::f64::consts::PI) + ln_certified(opacity) - ln_certified(reduced));
     let gap = reduced - 1.0;
     let value = log_prefactor + opacity * (gap * (gap / reduced));
     if !value.is_finite() {

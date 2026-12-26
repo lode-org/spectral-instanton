@@ -5,6 +5,7 @@ use super::flux_states::Rounded;
 use super::model::{GeneralizedNaModel, Reduced};
 use super::scattering::Channels;
 use crate::error::SiError;
+use rgsafemath_core::exp_certified;
 
 /// Distance of the wall behind the bound state, in steps of its length unit, at which the
 /// search for it ends.
@@ -142,7 +143,7 @@ impl GeneralizedNaModel for Predissociation {
         let y = x + self.crossing - self.bound.position;
         let p = 1.0 + a * y + b * y * y;
         let dp = a + 2.0 * b * y;
-        let e = self.bound.depth * (-a * y).exp();
+        let e = self.bound.depth * exp_certified(-a * y);
         (
             self.bound.depth - p * e,
             -(dp - a * p) * e,
@@ -153,7 +154,7 @@ impl GeneralizedNaModel for Predissociation {
     fn v1_jet(&self, x: f64) -> (f64, f64, f64) {
         let (a, b) = (self.repulsive.steepness, self.repulsive.quadratic);
         let y = x + self.crossing - self.repulsive.position;
-        let e = self.repulsive.height * (-a * y + b * y * y).exp();
+        let e = self.repulsive.height * exp_certified(-a * y + b * y * y);
         let g = -a + 2.0 * b * y;
         (self.repulsive.asymptote + e, e * g, e * (g * g + 2.0 * b))
     }
@@ -213,7 +214,7 @@ pub fn exact_predissociation_rate(
     let x_alpha = opts.surface * -minimum;
     let (correlation, lowest) = plain_correlation(&channels, beta, x_alpha, &corners, opts)?;
     let states = (opts.wall * opts.e_max).max(1.0);
-    let floor = states * opts.e_max * ROUNDING * ROUNDING * (-beta * lowest).exp();
+    let floor = states * opts.e_max * ROUNDING * ROUNDING * exp_certified(-beta * lowest);
     // The floor is only an estimate.
     let error = 10.0 * floor;
     settled(

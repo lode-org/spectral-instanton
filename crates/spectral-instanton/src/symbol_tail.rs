@@ -43,6 +43,7 @@
 
 use crate::SiError;
 use std::f64::consts::PI;
+use rgsafemath_core::ln1p_certified;
 
 /// Second- and third-order tails at one node.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -149,7 +150,7 @@ impl Tail {
 /// are lost to the subtracted terms.
 fn log1p_from(sigma: f64, n0: u32) -> f64 {
     if !(sigma.abs() < 0.5) {
-        let base = sigma.ln_1p() - sigma;
+        let base = ln1p_certified(sigma) - sigma;
         return if n0 == 3 {
             base + 0.5 * sigma * sigma
         } else {

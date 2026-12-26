@@ -12,6 +12,7 @@ use crate::linalg;
 use crate::newton::NewtonIterate;
 use crate::pes::{Pes, Phase};
 use crate::spectral::{self, PI};
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, log1mexp};
 
 /// Largest cosine count `converge_cosines` will build.
 pub const COSINE_LIMIT: usize = 4096;
@@ -1491,13 +1492,15 @@ fn quartic_period_floor(beta_c: f64, c4: f64, rayleigh: f64, tol: f64) -> Result
              and a negative curvature",
         ));
     }
-    let log_k = 12.0_f64.ln() + tol.ln() + c4.ln() - 2.0 * (-rayleigh).ln() - beta_c.ln();
-    let rises_past = |t: f64| t + 2.0 * (-(-2.0 * t).exp_m1()).ln() > log_k;
+    let log_k = ln_certified(12.0) + ln_certified(tol) + ln_certified(c4)
+        - 2.0 * ln_certified(-rayleigh)
+        - ln_certified(beta_c);
+    let rises_past = |t: f64| t + 2.0 * log1mexp(2.0 * t) > log_k;
     let mut lo = 0.0_f64;
     let mut hi = if log_k > 0.0 {
-        log_k + 3.0_f64.ln()
+        log_k + ln_certified(3.0)
     } else {
-        3.0_f64.ln()
+        ln_certified(3.0)
     };
     loop {
         let mid = 0.5 * (lo + hi);
@@ -1510,7 +1513,7 @@ fn quartic_period_floor(beta_c: f64, c4: f64, rayleigh: f64, tol: f64) -> Result
             lo = mid;
         }
     }
-    let excess = (hi + beta_c.ln()).exp() * -(-hi).exp_m1();
+    let excess = exp_certified(hi + ln_certified(beta_c)) * -expm1_certified(-hi);
     let floor = beta_c + excess;
     if !floor.is_finite() {
         return Err(SiError::runtime(format!(

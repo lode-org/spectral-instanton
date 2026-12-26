@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
-use rgsafemath_core::{exact_sum_f64, gamma};
+use rgsafemath_core::{exact_sum_f64, exp_certified, gamma, ln_certified};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
@@ -162,7 +162,7 @@ impl RateConstant {
         let range =
             bar.map(|bar| Interval::new(sub_down(ln_value, bar), add_up(ln_value, bar)).exp());
         Ok(Self {
-            value: ln_value.exp(),
+            value: exp_certified(ln_value),
             ln_value,
             bar,
             lower: range.map(|range| range.inf()),
@@ -471,11 +471,11 @@ impl Body {
             return Ok(0.0);
         }
         let moments = spectral::principal_inertia(&self.x, &self.masses)?.moments;
-        let log_axis = |moment: f64| (2.0 * moment / beta).ln();
+        let log_axis = |moment: f64| ln_certified(2.0 * moment / beta);
         let value = if self.linear {
             log_axis(moments.iter().copied().fold(0.0, f64::max))
         } else {
-            0.5 * (PI.ln() + moments.iter().map(|moment| log_axis(*moment)).sum::<f64>())
+            0.5 * (ln_certified(PI) + moments.iter().map(|moment| log_axis(*moment)).sum::<f64>())
         };
         if value.is_finite() {
             Ok(value)
@@ -625,13 +625,13 @@ impl Reaction {
         kappas: [Option<Estimate>; 2],
     ) -> Result<RowRateConstants, SiError> {
         let mut terms = vec![
-            self.summary.symmetry_factor.ln(),
-            self.summary.electronic_factor.ln(),
-            -(2.0 * PI * beta).ln(),
+            ln_certified(self.summary.symmetry_factor),
+            ln_certified(self.summary.electronic_factor),
+            -ln_certified(2.0 * PI * beta),
             -beta * self.summary.barrier_hartree,
             -saddle_log_2sinh(&self.saddle.curvatures, beta)?,
             self.saddle.log_rotation(beta)?,
-            -ATOMIC_UNIT_OF_TIME_S.ln(),
+            -ln_certified(ATOMIC_UNIT_OF_TIME_S),
         ];
         for body in &self.reactants {
             for curvature in &body.curvatures {
@@ -641,8 +641,8 @@ impl Reaction {
         }
         if let [first, second] = self.reactants.as_slice() {
             let reduced = first.mass() * second.mass() / (first.mass() + second.mass());
-            terms.push(1.5 * (2.0 * PI * beta / reduced).ln());
-            terms.push(3.0 * (BOHR_TO_ANGSTROM * 1.0e-8).ln());
+            terms.push(1.5 * ln_certified(2.0 * PI * beta / reduced));
+            terms.push(3.0 * ln_certified(BOHR_TO_ANGSTROM * 1.0e-8));
         }
         let ln_tst = exact_sum_f64(&terms);
         let magnitude: f64 = terms.iter().map(|term| term.abs()).sum();

@@ -62,7 +62,7 @@
 use std::fmt;
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
-use rgsafemath_core::{log_add_exp_certified, log_sinh_positive};
+use rgsafemath_core::{exp_certified, ln_certified, log_add_exp_certified, log_sinh_positive};
 use rustfft::num_complex::Complex;
 
 use crate::error::SiError;
@@ -786,7 +786,7 @@ pub fn odd_periods<P: Pes>(
             });
         }
         let ratio = (inner / radius).sqrt();
-        let count = (f64::EPSILON.ln() / ratio.ln()).ceil();
+        let count = (ln_certified(f64::EPSILON) / ln_certified(ratio)).ceil();
         if !(count >= 1.0 && count < (1u64 << f64::MANTISSA_DIGITS) as f64) {
             return Err(OddRefusal::Resolution("the circle node count"));
         }
@@ -1113,9 +1113,9 @@ fn log_transmission(
         Connection::Weber => {
             let log = -softplus(phase);
             let complement = if phase > 0.0 {
-                1.0 / (1.0 + (-phase).exp())
+                1.0 / (1.0 + exp_certified(-phase))
             } else {
-                phase.exp() / (1.0 + phase.exp())
+                exp_certified(phase) / (1.0 + exp_certified(phase))
             };
             Ok((finite(log, "ln P")?, -complement))
         }
@@ -1134,7 +1134,7 @@ fn log_transmission(
             let derivative = if shape == 0.0 {
                 0.0
             } else {
-                -shape.signum() * (log_sinh_positive(shape.abs()) - denominator).exp()
+                -shape.signum() * exp_certified(log_sinh_positive(shape.abs()) - denominator)
             };
             Ok((
                 finite(numerator - denominator, "ln P")?,
@@ -1315,7 +1315,7 @@ where
     let mut spread = 0.0;
     let mut truncation = Some(0.0);
     for (log, wk, wg, s, t) in samples {
-        let value = (log - log_scale).exp();
+        let value = exp_certified(log - log_scale);
         kronrod += wk * value;
         gauss += wg * value;
         spread += wk * value * s;
@@ -1384,7 +1384,7 @@ pub fn odd_ln_kappa<P: Pes>(
             phase.truncation.map(|term| slope.abs() * term),
         ))
     };
-    let mut top = height - options.tolerance.ln() / beta;
+    let mut top = height - ln_certified(options.tolerance) / beta;
     match log_p_at(pes, top, &mut jets, &mut energies, &mut lateral) {
         Ok(_) => {}
         Err(OddRefusal::Reach { .. }) => {
@@ -1415,7 +1415,7 @@ pub fn odd_ln_kappa<P: Pes>(
         let energy = threshold + w * w;
         let (log_p, spread, truncation) =
             log_p_at(pes, energy, &mut jets, &mut energies, &mut lateral)?;
-        let log = (2.0 * w).ln() - beta * (energy - height) + log_p;
+        let log = ln_certified(2.0 * w) - beta * (energy - height) + log_p;
         Ok((finite(log, "the thermal integrand")?, spread, truncation))
     };
     let mut panels: Vec<(f64, f64, PanelSum)> =
@@ -1425,7 +1425,7 @@ pub fn odd_ln_kappa<P: Pes>(
             .iter()
             .map(|panel| panel.2.log_scale)
             .fold(f64::NEG_INFINITY, f64::max);
-        let weight = |panel: &(f64, f64, PanelSum)| (panel.2.log_scale - log_scale).exp();
+        let weight = |panel: &(f64, f64, PanelSum)| exp_certified(panel.2.log_scale - log_scale);
         let mut total = 0.0;
         let mut error = 0.0;
         let mut noise = 0.0;
@@ -1448,10 +1448,10 @@ pub fn odd_ln_kappa<P: Pes>(
                 .map(|panel| panel.2.truncation.map(|t| t * weight(panel)))
                 .sum::<Option<f64>>()
                 .map(|sum| sum / total);
-            let tail = (-beta * (top - height) - beta.ln() - log_scale).exp();
-            let p_cut = log_p_cut.exp();
+            let tail = exp_certified(-beta * (top - height) - ln_certified(beta) - log_scale);
+            let p_cut = exp_certified(log_p_cut);
             let integral = total + p_cut * tail;
-            let log_kappa = beta.ln() + log_scale + integral.ln();
+            let log_kappa = ln_certified(beta) + log_scale + ln_certified(integral);
             return Ok(OddRate {
                 log_kappa: finite(log_kappa, "ln κ")?,
                 phase_spread: phase_spread * total / integral,
@@ -1548,7 +1548,7 @@ pub fn weber_ground_shift(
     {
         return Err(OddRefusal::Shape("Weber condition inputs"));
     }
-    let sigma = C::new((2.0 / coupling_squared).ln(), sign * PI);
+    let sigma = C::new(ln_certified(2.0 / coupling_squared), sign * PI);
     let target = C::new(xi * h0, 0.0);
     let mut x = target;
     let mut previous = f64::INFINITY;
@@ -1593,7 +1593,7 @@ impl LogisticEckart {
     /// The top `x*`, `σ* = (A + B)/(2B)`.
     pub fn top(&self) -> f64 {
         let sigma = (self.asymptote + self.shape) / (2.0 * self.shape);
-        self.length * (sigma / (1.0 - sigma)).ln()
+        self.length * ln_certified(sigma / (1.0 - sigma))
     }
 
     pub fn height(&self) -> f64 {
@@ -1601,7 +1601,7 @@ impl LogisticEckart {
     }
 
     fn sigma(&self, x: f64) -> f64 {
-        1.0 / (1.0 + (-x / self.length).exp())
+        1.0 / (1.0 + exp_certified(-x / self.length))
     }
 }
 
@@ -1724,7 +1724,7 @@ impl Pes for GaussianBarrier {
         let mut gradient = Vec::with_capacity(n_geom);
         let mut hessian = Vec::with_capacity(n_geom);
         for x in &xs[..n_geom] {
-            let value = self.height * (-x * x).exp();
+            let value = self.height * exp_certified(-x * x);
             energy.push(value);
             gradient.push(-2.0 * x * value);
             hessian.push((4.0 * x * x - 2.0) * value);

@@ -5,6 +5,7 @@
 //! `|z| < 1`, and the recurrence needs a positive real part.
 
 use rustfft::num_complex::Complex;
+use rgsafemath_core::{atan2_certified, ln_certified};
 
 /// Euler-Mascheroni constant, the constant term of the digamma series.
 pub(crate) const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
@@ -95,7 +96,7 @@ pub fn digamma_real(mut x: f64) -> f64 {
     }
     let inv = 1.0 / x;
     let inv2 = inv * inv;
-    acc + x.ln()
+    acc + ln_certified(x)
         - 0.5 * inv
         - inv2
             * (1.0 / 12.0
@@ -112,8 +113,8 @@ pub(crate) fn digamma_complex(mut re: f64, im: f64) -> (f64, f64) {
         re += 1.0;
     }
     let r2 = re * re + im * im;
-    let ln_re = 0.5 * r2.ln();
-    let ln_im = im.atan2(re);
+    let ln_re = 0.5 * ln_certified(r2);
+    let ln_im = atan2_certified(im, re);
     let cmul = |(a, b): (f64, f64), (c, d): (f64, f64)| (a * c - b * d, a * d + b * c);
     let inv = (re / r2, -im / r2);
     let inv2 = cmul(inv, inv);

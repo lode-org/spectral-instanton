@@ -25,6 +25,7 @@ use crate::{
 };
 use crate::forcegate::{LARGEST_ENERGY_JUMP, SMALLEST_GRADIENT_JUMP, WRONG_STATE};
 use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile, RowOrbit};
+use rgsafemath_core::exp_certified;
 
 pub(crate) const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
 const TWO_CALL_STEP_BOHR: f64 = 3.0e-4;
@@ -739,7 +740,7 @@ impl RotationSummary {
                 bar: Some(rate.gaussian_bar),
                 morse_index: Some(1),
             },
-            integrated_over_gaussian: Some((rate.log_kappa - rate.gaussian).exp()),
+            integrated_over_gaussian: Some(exp_certified(rate.log_kappa - rate.gaussian)),
             saddle_orbit_morse_index: Some(rate.saddle_orbit_index),
             symmetry_number: Some(rate.symmetry),
             period_degrees: Some(360.0 / rate.symmetry as f64),

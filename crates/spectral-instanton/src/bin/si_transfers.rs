@@ -40,6 +40,7 @@ use spectral_instanton::variational_schur::{
 };
 use spectral_instanton::{dense_solve, eigvalsh_values, InvertedBarrier, SiError};
 use std::f64::consts::PI;
+use rgsafemath_core::{exp_certified, ln_certified};
 
 struct Lcg(u64);
 impl Lcg {
@@ -463,7 +464,7 @@ fn run_signed_factor_and_dwr_record() -> Value {
         let h11 = 2.8 + 0.5 * x0;
         let h = [h00, h01, h01, h11];
         let det = h00 * h11 - h01 * h01;
-        let a = -0.5 * det.abs().ln();
+        let a = -0.5 * ln_certified(det.abs());
         let ddet_0 = 0.9 * h11 + 0.5 * h00;
         let ddet_1 = -h01;
         let grad_a = [-0.5 * ddet_0 / det, -0.5 * ddet_1 / det];
@@ -630,13 +631,13 @@ fn run_ohtst_response_record() -> Value {
 fn run_kubo_mori_and_compression_record() -> Result<Value, SiError> {
     let pauli = pauli_composition_benchmark()?;
     let spec = |e: f64| {
-        let a0 = 0.4 * (-0.5 * e).exp();
+        let a0 = 0.4 * exp_certified(-0.5 * e);
         let b0 = -0.5 / (1.0 + e);
         let r = ((0.25 * (e - 1.0).tanh() + 0.15 / (1.0 + e)).powi(2)
             + 0.35_f64.powi(2)
             + 0.75_f64.powi(2))
         .sqrt();
-        2.0 * (-2.2 + 0.9 * (e - 1.0).tanh() + a0 + b0).exp() * r.cosh()
+        2.0 * exp_certified(-2.2 + 0.9 * (e - 1.0).tanh() + a0 + b0) * r.cosh()
     };
     let betas = [0.5, 1.0, 2.0, 4.0, 8.0];
     let mut comp_rows = Vec::new();
@@ -694,7 +695,7 @@ fn run_variational_schur_and_dissipative_record() -> Value {
         .into_iter()
         .map(|c| {
             (0..m)
-                .map(|i| (-0.08 * (i as f64 - c).powi(2)).exp())
+                .map(|i| exp_certified(-0.08 * (i as f64 - c).powi(2)))
                 .collect()
         })
         .collect();
@@ -729,13 +730,23 @@ fn run_variational_schur_and_dissipative_record() -> Value {
         continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 96, 4096, u_sup).expect("det96");
 
     // 3. Monotone forbidden-core enclosure + Boonserm-Visser + amplitude tilt + two-pass scalar terminal.
-    let x_turn = (5.0_f64).ln().sqrt();
-    let enc2048 =
-        forbidden_core_enclosure(|x| (-x * x).exp(), 2.0, -x_turn, x_turn, 0.2, 0.2, 2048)
-            .expect("forbidden enc");
+    let x_turn = ln_certified(5.0).sqrt();
+    let enc2048 = forbidden_core_enclosure(
+        |x| exp_certified(-x * x),
+        2.0,
+        -x_turn,
+        x_turn,
+        0.2,
+        0.2,
+        2048,
+    )
+    .expect("forbidden enc");
     let (bv_lo, bv_hi) = boonserm_visser_bound(0.4, 0.05).expect("bv");
     let depths: Vec<f64> = (-20..=20).map(|i| 0.025 * i as f64).collect();
-    let raw_w: Vec<f64> = depths.iter().map(|&d| (-4.0 * d * d).exp()).collect();
+    let raw_w: Vec<f64> = depths
+        .iter()
+        .map(|&d| exp_certified(-4.0 * d * d))
+        .collect();
     let sum_w: f64 = raw_w.iter().sum();
     let w: Vec<f64> = raw_w.iter().map(|x| x / sum_w).collect();
     let (amp_lo, amp_hi) =
@@ -785,7 +796,7 @@ fn run_isotope_channel_goal_record() -> Value {
     let chan = verify_channel_operator_schur(15, 5, 1.85, 2).expect("channel operator");
     let s_h = 23.04663255516;
     let k0_h = 0.00794508;
-    let g1_h = (0.01219945_f64 / k0_h).ln();
+    let g1_h = ln_certified(0.01219945_f64 / k0_h);
     let (_, k0_d, _, k1c_d) =
         uniform_isotope_scale_collinear(1.998467, s_h, k0_h, g1_h).expect("D scale");
     let (_, k0_t, _, k1c_t) =

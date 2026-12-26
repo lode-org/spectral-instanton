@@ -6,7 +6,7 @@
 //! determinant and its rigid motions.
 
 use ndarray::{s, Array2};
-use rgsafemath_core::{exact_sum_f64, ndarray_ext::gemm_dot2_nd};
+use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified, ndarray_ext::gemm_dot2_nd};
 
 use super::dense::{from_row_major, log_abs_inertia, mass_weighted, row_major, symmetrize};
 use super::mesh::{
@@ -176,7 +176,7 @@ impl<R: Pes, P: Pes> RingAction<'_, R, P> {
         for alpha in 0..2 {
             let (step, _) = self.ring.step(z[n], self.pair.period, alpha);
             let size = self.ring.beads[alpha] * d;
-            terms.push(-(size as f64) * step.abs().ln());
+            terms.push(-(size as f64) * ln_certified(step.abs()));
             // The kinetic term of a chain in negative time is negative.
             if step < 0.0 {
                 expected += size;
@@ -352,9 +352,9 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
         log_unnormalized_rate(pair, &hop, path.action, tau_curvature, log_fluctuation)?;
     let log_rate = log_rate_times_zr - reactant.log_partition;
     Ok(RpiGoldenRate {
-        rate: log_rate.exp(),
+        rate: exp_certified(log_rate),
         log_rate,
-        rate_times_zr: log_rate_times_zr.exp(),
+        rate_times_zr: exp_certified(log_rate_times_zr),
         log_rate_times_zr,
         action: path.action,
         tau: z[ring.n_coord()],

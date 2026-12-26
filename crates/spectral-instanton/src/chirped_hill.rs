@@ -9,7 +9,10 @@
 
 use crate::log_domain::softplus;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
-use rgsafemath_core::{exact_sum_f64, expm1_certified, log1mexp, log_sinh_positive};
+use rgsafemath_core::{
+    exact_sum_f64, exp_certified, expm1_certified, ln1p_certified, ln_certified, log1mexp,
+    log_sinh_positive,
+};
 use std::fmt;
 
 /// Errors of the chirped Hill operator and the Goswami factor.
@@ -114,8 +117,8 @@ pub fn solve_sinh_over_alpha(target: f64) -> f64 {
     if t <= 1e-5 {
         return (6.0 * t).sqrt() * (1.0 + t * (-3.0 / 20.0 + t * (321.0 / 5600.0)));
     }
-    let mut alpha = (2.0 * target).ln();
-    alpha += alpha.max(1.0).ln();
+    let mut alpha = ln_certified(2.0 * target);
+    alpha += ln_certified(alpha.max(1.0));
     for _ in 0..24 {
         let sh = alpha.sinh();
         let ch = alpha.cosh();
@@ -884,10 +887,10 @@ pub(crate) fn free_green(
     let t_max = t1.max(t2);
     let a = -2.0 * omega * t_min;
     let b = -2.0 * omega * (half_period - t_max).max(0.0);
-    let decay = (-omega * (t_max - t_min)).exp();
+    let decay = exp_certified(-omega * (t_max - t_min));
     let denom = -2.0 * omega * expm1_certified(-2.0 * omega * half_period);
     let ends = match sector {
-        HillSector::EvenNeumann => (1.0 + a.exp()) * (1.0 + b.exp()),
+        HillSector::EvenNeumann => (1.0 + exp_certified(a)) * (1.0 + exp_certified(b)),
         HillSector::OddDirichlet => expm1_certified(a) * expm1_certified(b),
     };
     decay * ends / denom
@@ -1180,10 +1183,10 @@ pub fn chirped_cosine_hill(
     // Raw log|det' H̃ / det H̃_0|.
     // Because A = (G_{1D}^{1/2} ⊗ I_D) H̃ (G_{1D}^{1/2} ⊗ I_D) and A_0 = (G_{1D}^{1/2} ⊗ I_D) H̃_0 (G_{1D}^{1/2} ⊗ I_D),
     // det A / det A_0 = det H̃ / det H̃_0 identically.
-    let log_det_h0: f64 = h0_tilde_evals.iter().map(|&ev| ev.ln()).sum();
+    let log_det_h0: f64 = h0_tilde_evals.iter().map(|&ev| ln_certified(ev)).sum();
     let log_det_h_kept: f64 = (0..total_dim)
         .filter(|&i| !is_deflated[i])
-        .map(|i| eigenvalues[i].abs().ln())
+        .map(|i| ln_certified(eigenvalues[i].abs()))
         .sum();
     let log_abs_det_ratio_raw = log_det_h_kept - log_det_h0;
 
@@ -1379,12 +1382,12 @@ pub fn chirped_cosine_hill(
     let log_det2 = log_abs_det_ratio_raw - trace_discrete;
     let log_abs_det_ratio_fredholm = log_det2 + trace_continuum + wkb_tail_order2;
     let sign = if neg_h % 2 == 1 { -1.0 } else { 1.0 };
-    let signed_det_ratio_fredholm = sign * log_abs_det_ratio_fredholm.exp();
+    let signed_det_ratio_fredholm = sign * exp_certified(log_abs_det_ratio_fredholm);
 
     let log_det3 = log_det2 + 0.5 * trace_sq_discrete;
     let log_abs_det_ratio_fredholm_det3 =
         log_det3 + trace_continuum - 0.5 * trace_sq_continuum + wkb_tail_order3;
-    let signed_det_ratio_fredholm_det3 = sign * log_abs_det_ratio_fredholm_det3.exp();
+    let signed_det_ratio_fredholm_det3 = sign * exp_certified(log_abs_det_ratio_fredholm_det3);
 
     Ok(ChirpedHillResult {
         eigenvalues,
@@ -2107,7 +2110,7 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
             let d_eff = disc.sqrt();
             exact_sum_f64(&[
                 -(pi * pi) / (d_eff + 2.0 * b0),
-                2.0 * (-d_eff).exp().ln_1p(),
+                2.0 * ln1p_certified(exp_certified(-d_eff)),
                 -2.0 * log1mexp(2.0 * alpha_e),
             ])
         } else {
@@ -2115,7 +2118,7 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
             // complement keeps its digits as b_0 → 0, where the cosine cancels.
             let cosine = (2.0 * b0 * b0 / (pi + (-disc).sqrt())).sin();
             exact_sum_f64(&[
-                2.0 * cosine.ln(),
+                2.0 * ln_certified(cosine),
                 -2.0 * log_sinh_positive(alpha_e),
                 -bounce_action_corrected / input.hbar,
             ])
@@ -2132,9 +2135,9 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
     let log_one_plus_exp = softplus(sigma_eff);
 
     let log_g = s0_raw_over_hbar - log_one_plus_exp;
-    let g = log_g.exp();
-    let transmission = (-log_one_plus_exp).exp();
-    let primitive_wkb = (-s0_raw_over_hbar).exp();
+    let g = exp_certified(log_g);
+    let transmission = exp_certified(-log_one_plus_exp);
+    let primitive_wkb = exp_certified(-s0_raw_over_hbar);
 
     let orbit_family = if delta_e_top <= 0.1 * delta_v_barrier || sigma_eff <= 1.5 {
         OrbitFamily::NearTopThreshold

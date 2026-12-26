@@ -65,6 +65,7 @@ use crate::chirped_hill::{symmetric_eigh, ChirpedHillConfig, HillSector, SaddleE
 use crate::error::SiError;
 use crate::hpc::{block_range, HpcThreadPool, MpiComm};
 use crate::pes::{DirectionalProduct, EnclosedProduct, Pes, PesDeriv, TaylorRefusal};
+use rgsafemath_core::{exp_certified, ln_certified};
 
 thread_local! {
     static AD_OPS: Cell<u64> = const { Cell::new(0) };
@@ -202,7 +203,7 @@ impl<const K: usize> TaylorJet<K> {
         if K == 0 {
             return Self { c: w };
         }
-        w[0] = self.c[0].exp();
+        w[0] = exp_certified(self.c[0]);
         for k in 1..K {
             let mut sum = 0.0;
             for j in 1..=k {
@@ -221,7 +222,7 @@ impl<const K: usize> TaylorJet<K> {
         if K == 0 {
             return Self { c: w };
         }
-        w[0] = self.c[0].ln();
+        w[0] = ln_certified(self.c[0]);
         for k in 1..K {
             let mut sum = 0.0;
             for j in 1..k {
@@ -1760,7 +1761,7 @@ pub fn chirped_instanton_implicit_mass_sensitivities<P: Pes>(
                 "singular H_S or non-positive H_{S,0} in chirped_instanton_implicit_mass_sensitivities",
             ));
         }
-        log_abs_det_ratio += evals[r].abs().ln() - evals0[r].ln();
+        log_abs_det_ratio += ln_certified(evals[r].abs()) - ln_certified(evals0[r]);
     }
     let ln_kappa_semiclassical = -2.0 * half_action - 0.5 * log_abs_det_ratio;
 

@@ -14,6 +14,7 @@ use spectral_instanton::{
     gauss_legendre_rule, matched_thermal, saddle_normal_form, NormalForm, Primitive,
 };
 use std::time::Instant;
+use rgsafemath_core::{exp_certified, expm1_certified, ln1p_certified, ln_certified, log1mexp};
 
 /// `S = ½(h₀x² + h₁y²) + (t/6)(x³ + 3xy²) + (q/24)(x² + y²)²`, amplitude
 /// `A = 1 + a x + ½ b x²`.
@@ -76,10 +77,10 @@ fn nlo_ladder() -> serde_json::Value {
             let x = -half + step * i as f64;
             for j in 0..n {
                 let y = -half + step * j as f64;
-                sum += (1.0 + A1 * x + 0.5 * A2 * x * x) * (-action(x, y) / hbar).exp();
+                sum += (1.0 + A1 * x + 0.5 * A2 * x * x) * exp_certified(-action(x, y) / hbar);
             }
         }
-        let log_ratio = (sum * step * step / gauss_norm(hbar)).ln();
+        let log_ratio = ln_certified(sum * step * step / gauss_norm(hbar));
         rows.push(json!({
             "hbar": hbar,
             "log_ratio": log_ratio,
@@ -127,7 +128,7 @@ fn measure_record() -> serde_json::Value {
             let (lo, hi) = thermal_bracket(&jacobi, m, 0.0, beta).unwrap();
             brackets.push(json!({
                 "rank": m, "beta": beta,
-                "lower": (lo - exact).exp_m1(), "upper": (hi - exact).exp_m1(),
+                "lower": expm1_certified(lo - exact), "upper": expm1_certified(hi - exact),
                 "holds": lo <= exact + 1e-12 && hi >= exact - 1e-12,
             }));
         }
@@ -386,8 +387,8 @@ fn cumulative(nf: &NormalForm, e: f64, hbar: f64) -> (f64, f64) {
 fn eckart(e_abs: f64, v0: f64, a: f64, hbar: f64) -> f64 {
     let c = std::f64::consts::PI * (2.0 * e_abs).sqrt() / hbar * a;
     let b = 0.5 * std::f64::consts::PI * (8.0 * v0 * a * a / (hbar * hbar) - 1.0).sqrt();
-    let ratio =
-        (2.0 * (b - c)).exp() * ((1.0 + (-2.0 * b).exp()) / (1.0 - (-2.0 * c).exp())).powi(2);
+    let ratio = exp_certified(2.0 * (b - c))
+        * ((1.0 + exp_certified(-2.0 * b)) / (1.0 - exp_certified(-2.0 * c))).powi(2);
     1.0 / (1.0 + ratio)
 }
 
@@ -457,8 +458,9 @@ fn eckart_thermal(tau: f64, hbar: f64) -> Result<f64, SiError> {
     let log_t = |e: f64| {
         let c = std::f64::consts::PI * (2.0 * e).sqrt() / hbar;
         let b = 0.5 * std::f64::consts::PI * (8.0 / (hbar * hbar) - 1.0).sqrt();
-        let lr = 2.0 * (b - c) + 2.0 * ((-2.0 * b).exp().ln_1p() - (-(-2.0 * c).exp_m1()).ln());
-        -(lr.max(0.0) + (-lr.abs()).exp().ln_1p())
+        let lr =
+            2.0 * (b - c) + 2.0 * (ln1p_certified(exp_certified(-2.0 * b)) - log1mexp(2.0 * c));
+        -(lr.max(0.0) + ln1p_certified(exp_certified(-lr.abs())))
     };
     let mut total = 0.0;
     for (lo, hi, n) in [(1e-14, 1.0, 8000), (1.0, 1.0 + 80.0 * hbar / tau, 4000)] {
@@ -466,7 +468,7 @@ fn eckart_thermal(tau: f64, hbar: f64) -> Result<f64, SiError> {
         for p in 0..n {
             for (x, w) in rule.nodes.iter().zip(&rule.weights) {
                 let e = lo + (p as f64 + 0.5 * (x + 1.0)) * width;
-                total += 0.5 * w * width * (tau * (1.0 - e) / hbar + log_t(e)).exp();
+                total += 0.5 * w * width * exp_certified(tau * (1.0 - e) / hbar + log_t(e));
             }
         }
     }

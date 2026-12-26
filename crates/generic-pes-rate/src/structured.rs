@@ -17,6 +17,7 @@ use rustfft::FftPlanner;
 
 use crate::logdet::{dense_logabs, jacobi_sym};
 use crate::GenericPesError;
+use rgsafemath_core::ln_certified;
 
 thread_local! {
     static DFT_FORWARD: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
@@ -120,7 +121,7 @@ pub fn logdet_circulant_spikes(
         if norm <= zero_tol {
             return Err(GenericPesError::Saddle(SaddleError::Singular(k)));
         }
-        log_c += norm.ln();
+        log_c += ln_certified(norm);
     }
     let r = spikes.len();
     let mut gram = vec![0.0; r * r];

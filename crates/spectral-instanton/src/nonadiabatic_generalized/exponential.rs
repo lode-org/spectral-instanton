@@ -1,6 +1,6 @@
 //! Exponential of a symmetric 2x2 matrix with its derivatives.
 
-use rgsafemath_core::{phi1_certified, phi2_certified};
+use rgsafemath_core::{exp_certified, phi1_certified, phi2_certified};
 
 /// Symmetric 2x2 matrix `[[a, b], [b, d]]` stored as `[a, b, d]`.
 pub(super) type Symmetric = [f64; 3];
@@ -54,7 +54,7 @@ impl Exponential {
         let (cc, ss, cs) = (c * c, s * s, c * s);
 
         let z = 2.0 * alpha * r;
-        let decay = (-z).exp();
+        let decay = exp_certified(-z);
         let phi1 = phi1_certified(-z);
         let square = alpha * alpha;
         let f001 = square * phi2_certified(-z);

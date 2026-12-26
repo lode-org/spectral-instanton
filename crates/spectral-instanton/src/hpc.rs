@@ -43,6 +43,7 @@ use crate::chirped_hill::{
 use crate::chirped_kernel::{ChirpedActionQuadrature, ChirpedPhaseSpaceKernel};
 use crate::error::SiError;
 use crate::pes::Pes;
+use rgsafemath_core::{exp_certified, ln_certified};
 
 /// Deterministic contiguous block `[start..end)` assigned to `rank` out of
 /// `n_ranks` for `n_items` total items, matching `readcon_core::distrib::block_range`.
@@ -1392,7 +1393,7 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         is_deflated[idx] = true;
     }
 
-    let log_det_h0: f64 = h0_tilde_evals.iter().map(|&ev| ev.ln()).sum();
+    let log_det_h0: f64 = h0_tilde_evals.iter().map(|&ev| ln_certified(ev)).sum();
     let (log_det_h_kept, neg_h) = match factored {
         Some(pair) => pair,
         None => {
@@ -1404,7 +1405,7 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
             }
             let kept: f64 = (0..total_dim)
                 .filter(|&i| !is_deflated[i])
-                .map(|i| eigenvalues[i].abs().ln())
+                .map(|i| ln_certified(eigenvalues[i].abs()))
                 .sum();
             (kept, negatives)
         }
@@ -1630,12 +1631,12 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     let log_det2 = log_abs_det_ratio_raw - trace_discrete;
     let log_abs_det_ratio_fredholm = log_det2 + trace_continuum + wkb_tail_order2;
     let sign = if neg_h % 2 == 1 { -1.0 } else { 1.0 };
-    let signed_det_ratio_fredholm = sign * log_abs_det_ratio_fredholm.exp();
+    let signed_det_ratio_fredholm = sign * exp_certified(log_abs_det_ratio_fredholm);
 
     let log_det3 = log_det2 + 0.5 * trace_sq_discrete;
     let log_abs_det_ratio_fredholm_det3 =
         log_det3 + trace_continuum - 0.5 * trace_sq_continuum + wkb_tail_order3;
-    let signed_det_ratio_fredholm_det3 = sign * log_abs_det_ratio_fredholm_det3.exp();
+    let signed_det_ratio_fredholm_det3 = sign * exp_certified(log_abs_det_ratio_fredholm_det3);
 
     let hill = ChirpedHillResult {
         eigenvalues,

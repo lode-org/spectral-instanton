@@ -38,6 +38,7 @@
 
 use crate::linalg::{self, dot, norm2};
 use crate::pes::{Pes, Phase};
+use rgsafemath_core::ln1p_certified;
 
 /// Row-major nested matrix. Tangent bases are lists of column vectors.
 pub type Mat = Vec<Vec<f64>>;
@@ -257,7 +258,7 @@ impl ProjectedNlo {
         if !hbar.is_finite() || hbar <= 0.0 || !x.is_finite() || x.abs() >= 1.0 {
             return Err(NloRefusal::ExpansionDisk(x));
         }
-        Ok((x.ln_1p(), x))
+        Ok((ln1p_certified(x), x))
     }
 }
 

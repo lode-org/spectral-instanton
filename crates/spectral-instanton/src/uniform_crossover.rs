@@ -25,6 +25,7 @@ use crate::gamma2::eckart_penetration;
 use crate::jet::FluctuationJet;
 use crate::spectral::PI;
 use maryada::{Interval, IntervalOps};
+use rgsafemath_core::{exp_certified, ln_certified};
 
 /// Why the uniform connection was not evaluated.
 #[derive(Debug, Clone, PartialEq)]
@@ -265,7 +266,7 @@ impl EckartFamily {
         }
         match self.uniform_kappa(beta) {
             Ok(kappa) if gt(kappa, 0.0) && self.direct_sum_accurate(beta, kappa) => {
-                finite(kappa.ln(), "uniform ln kappa")
+                finite(ln_certified(kappa), "uniform ln kappa")
             }
             // A cancelled sum is `NonFinite` or an `OrbitTail` that grows. The
             // stable pair is the same formula with the pole removed.
@@ -288,7 +289,7 @@ impl EckartFamily {
         let beta = self.beta_c / ratio;
         let point = self.orbit_at(beta)?;
         finite(
-            beta.ln() + point.delta_s + 0.5 * (2.0 * PI / point.w2).ln(),
+            ln_certified(beta) + point.delta_s + 0.5 * ln_certified(2.0 * PI / point.w2),
             "instanton ln kappa",
         )
     }
@@ -402,7 +403,7 @@ impl EckartFamily {
         finite(bare, "orbit bare prefactor")?;
         let below = beta > pole;
         if below {
-            let kappa_n = bare * delta_n.exp();
+            let kappa_n = bare * exp_certified(delta_n);
             finite(kappa_n, "orbit instanton weight")?;
             let boundary = sign * bare / (2.0 * phi * PI.sqrt());
             let erfc_term = sign * kappa_n * rgsafemath_core::erfc_certified(-phi) / 2.0;
@@ -922,7 +923,7 @@ impl EckartFamily {
                     what: "uniform kappa",
                 });
             }
-            return finite(kappa.ln(), "uniform ln kappa");
+            return finite(ln_certified(kappa), "uniform ln kappa");
         }
         if n_focus as f64 != nearest_real(z) {
             return Err(UniformRefusal::OrbitTail {
@@ -947,7 +948,7 @@ impl EckartFamily {
                 if passed && log_is_negligible(log_abs, &acc) && log_abs <= previous {
                     break;
                 }
-                if passed && previous.is_finite() && log_abs > previous + 2.0_f64.ln() {
+                if passed && previous.is_finite() && log_abs > previous + ln_certified(2.0) {
                     return Err(UniformRefusal::OrbitTail {
                         order: n,
                         term: log_abs,
@@ -1002,9 +1003,9 @@ impl EckartFamily {
             let tail = rgsafemath_core::erfcx_certified(phi);
             return acc.add_linear(sign * bare * tail / 2.0);
         }
-        let log_kappa = bare.ln() + delta_n;
-        if lt(log_kappa, f64::MAX.ln()) {
-            let kappa_n = bare * delta_n.exp();
+        let log_kappa = ln_certified(bare) + delta_n;
+        if lt(log_kappa, ln_certified(f64::MAX)) {
+            let kappa_n = bare * exp_certified(delta_n);
             let tail = rgsafemath_core::erfc_certified(-phi);
             acc.add_linear(sign * kappa_n * tail / 2.0)
         } else {
@@ -1038,8 +1039,8 @@ impl EckartFamily {
             "orbit bare prefactor",
         )?;
         let below = beta > pole;
-        if below && bare.ln() + delta_n >= f64::MAX.ln() {
-            return Ok((orbit_sign(n), bare.ln() + delta_n));
+        if below && ln_certified(bare) + delta_n >= ln_certified(f64::MAX) {
+            return Ok((orbit_sign(n), ln_certified(bare) + delta_n));
         }
         let value = self.orbit_term(beta, n, false)?;
         signed_log(value)
@@ -1206,7 +1207,7 @@ pub(crate) fn erfcx_gap(phi: f64) -> Result<f64, UniformRefusal> {
             what: "erfcx argument",
         });
     }
-    if phi * phi > f64::MAX.ln() {
+    if phi * phi > ln_certified(f64::MAX) {
         return continued_erfcx_gap(phi);
     }
     finite(
@@ -1575,11 +1576,11 @@ impl ScaledSum {
         }
         let shift = log_abs - self.log_scale;
         if gt(shift, 0.0) {
-            let factor = finite((-shift).exp(), "rate rescale")?;
+            let factor = finite(exp_certified(-shift), "rate rescale")?;
             self.acc = self.acc * factor + sign;
             self.log_scale = log_abs;
         } else {
-            let factor = shift.exp();
+            let factor = exp_certified(shift);
             if !factor.is_finite() {
                 return Err(UniformRefusal::NonFinite {
                     what: "rate rescale",
@@ -1601,7 +1602,7 @@ impl ScaledSum {
                 what: "uniform kappa",
             });
         }
-        finite(self.log_scale + self.acc.ln(), "uniform ln kappa")
+        finite(self.log_scale + ln_certified(self.acc), "uniform ln kappa")
     }
 }
 
@@ -1611,15 +1612,15 @@ fn signed_log(value: f64) -> Result<(f64, f64), UniformRefusal> {
             what: "orbit connection",
         });
     }
-    Ok((value.signum(), value.abs().ln()))
+    Ok((value.signum(), ln_certified(value.abs())))
 }
 
 fn log_is_negligible(log_abs: f64, acc: &ScaledSum) -> bool {
     if !acc.started || !gt(acc.acc.abs(), 0.0) {
         return false;
     }
-    let scale = acc.log_scale + acc.acc.abs().ln();
-    log_abs <= scale + f64::EPSILON.ln()
+    let scale = acc.log_scale + ln_certified(acc.acc.abs());
+    log_abs <= scale + ln_certified(f64::EPSILON)
 }
 
 #[cfg(test)]

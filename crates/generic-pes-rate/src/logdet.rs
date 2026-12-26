@@ -10,6 +10,7 @@ use rgsaddle::eigensolve::{
 use rgsaddle::SaddleError;
 
 use crate::GenericPesError;
+use rgsafemath_core::ln_certified;
 
 thread_local! {
     static DENSE_RING_ALLOCS: Cell<u64> = const { Cell::new(0) };
@@ -119,7 +120,7 @@ pub fn jacobi_sym(matrix: &[f64], n: usize) -> Result<Spectrum, GenericPesError>
         if lam.abs() <= zero_tol {
             n_zero += 1;
         } else {
-            log_abs += lam.abs().ln();
+            log_abs += ln_certified(lam.abs());
             if lam < -zero_tol {
                 n_neg += 1;
             }

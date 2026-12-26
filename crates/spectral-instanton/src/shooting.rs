@@ -16,6 +16,7 @@ use crate::error::SiError;
 use crate::linalg::{self, dot, eigh};
 use crate::pes::Pes;
 use crate::spectral::PI;
+use rgsafemath_core::{atan2_certified, ln_certified};
 
 pub struct FluctuationDet {
     pub log_det: f64,
@@ -1367,7 +1368,7 @@ fn cayley_arguments(
     }
     let mut arguments = Vec::with_capacity(n);
     for value in &eigenvalues {
-        arguments.push(value.im.atan2(value.re));
+        arguments.push(atan2_certified(value.im, value.re));
     }
     Ok(arguments)
 }
@@ -1490,7 +1491,7 @@ fn multiple_shooting_log_abs(
     if n_remove == 1 {
         log_abs += phase_log_factor(coeff, k_count, beta, masses, section_tau)?;
     } else if !border.is_empty() {
-        log_abs -= border.len() as f64 * period.ln();
+        log_abs -= border.len() as f64 * ln_certified(period);
     }
     if !log_abs.is_finite() {
         return Err(SiError::runtime(
@@ -1599,11 +1600,11 @@ fn phase_log_factor(
             "the shooting phase normalization vanished",
         ));
     }
-    Ok(kinetic_norm2.ln() - section_norm2.ln() - 2.0 * beta.ln())
+    Ok(ln_certified(kinetic_norm2) - ln_certified(section_norm2) - 2.0 * ln_certified(beta))
 }
 
 fn retained_growth(m: usize) -> f64 {
-    -(((m * m) as f64 * f64::EPSILON).sqrt()).ln()
+    -ln_certified(((m * m) as f64 * f64::EPSILON).sqrt())
 }
 
 fn identity(n: usize) -> Vec<f64> {

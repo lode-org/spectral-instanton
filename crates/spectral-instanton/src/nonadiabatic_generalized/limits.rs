@@ -1,6 +1,6 @@
 //! Limiting rates in closed form: Marcus, Eyring and the golden rule.
 
-use rgsafemath_core::log_sinh_positive;
+use rgsafemath_core::{exp_certified, ln_certified, log_sinh_positive};
 
 use super::{ZarotiadisDoubleHarmonic, PI};
 
@@ -14,7 +14,7 @@ pub fn marcus_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64) -> f64 {
     let lam = model.reorganization_energy();
     let k_m = (delta * delta / model.hbar)
         * (PI * model.beta / lam).sqrt()
-        * (-0.25 * model.beta * lam).exp();
+        * exp_certified(-0.25 * model.beta * lam);
     let z_r_cl = 1.0 / (model.beta * model.hbar * model.omega);
     k_m * z_r_cl
 }
@@ -33,7 +33,7 @@ pub fn eyring_tst_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64) -> Optio
     if v_ddagger <= 0.0 {
         return None;
     }
-    Some((-model.beta * v_ddagger).exp() / (2.0 * PI * model.beta * model.hbar))
+    Some(exp_certified(-model.beta * v_ddagger) / (2.0 * PI * model.beta * model.hbar))
 }
 
 /// Golden-rule instanton rate `k_GR Z_R` on harmonic wells without truncation.
@@ -56,6 +56,9 @@ pub fn golden_rule_analytic_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64
     } = *model;
     let u = 0.5 * omega * beta * hbar;
     let action = 2.0 * mass * omega * x0 * x0 * (0.5 * u).tanh();
-    let ln_width = (PI * hbar / (mass * omega.powi(3) * x0 * x0)).ln() - log_sinh_positive(u);
-    (2.0 * (delta / hbar).ln() + 0.5 * ln_width - 2.0_f64.ln() - action / hbar).exp()
+    let ln_width =
+        ln_certified(PI * hbar / (mass * omega.powi(3) * x0 * x0)) - log_sinh_positive(u);
+    exp_certified(
+        2.0 * ln_certified(delta / hbar) + 0.5 * ln_width - ln_certified(2.0) - action / hbar,
+    )
 }

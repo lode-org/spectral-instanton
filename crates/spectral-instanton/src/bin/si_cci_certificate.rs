@@ -44,6 +44,7 @@ use spectral_instanton::coherent_certificate::{
 };
 use spectral_instanton::units::{BOHR_TO_ANGSTROM, HARTREE_TO_EV};
 use spectral_instanton::SiError;
+use rgsafemath_core::exp_certified;
 
 /// Mass of the mass-scaled Jacobi coordinate of H + H₂ (electron masses).
 const H_MASS: f64 = 1.00782503223 * 1822.888486209;
@@ -829,7 +830,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .get(&e.to_bits())
                                 .copied()
                                 .ok_or("node outside the sampled set")?;
-                            Ok::<_, &str>((pe * (-beta * (e - lo)).exp() * fac, 0.0))
+                            Ok::<_, &str>((pe * exp_certified(-beta * (e - lo)) * fac, 0.0))
                         })
                         .map_err(|e| format!("Clenshaw-Curtis panel: {e:?}"))?;
                         total[slot] += panel.value;

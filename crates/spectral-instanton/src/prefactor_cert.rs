@@ -33,6 +33,7 @@ use crate::linalg;
 use crate::pes::Pes;
 use crate::sector_det::SectorProblem;
 use crate::spectral;
+use rgsafemath_core::{exp_certified, ln_certified};
 
 fn prefactor_invalid(detail: &'static str) -> SiError {
     SiError::prefactor(PrefactorRefusal::InvalidInput { detail })
@@ -269,7 +270,7 @@ fn solve_observed_order(
     let r01 = h0 / h1;
     let r12 = h1 / h2;
     if (r01 - r12).abs() <= 1.0e-12 * r01 {
-        let p = (d1_abs / d2_abs).ln() / r12.ln();
+        let p = ln_certified(d1_abs / d2_abs) / ln_certified(r12);
         return if p.is_finite() && p > 0.0 {
             Some(p)
         } else {
@@ -348,7 +349,7 @@ fn observed_order_tolerance(
         return None;
     }
     let model = ORDER_WINDOW_FACTOR * theoretical_order / attenuation;
-    let numerical = roundoff_floor * (d_coarse_abs.recip() + d_fine_abs.recip()) / q.ln();
+    let numerical = roundoff_floor * (d_coarse_abs.recip() + d_fine_abs.recip()) / ln_certified(q);
     let tolerance = model + numerical;
     if tolerance.is_finite() && tolerance > 0.0 {
         Some(tolerance)
@@ -1541,7 +1542,7 @@ where
     let low = (3.0 - 2.0 * root3) / 6.0;
     // Bound transfer growth by `eps^(-1/2)`: `cosh(phase)` then leaves
     // at least a square-root-epsilon relative margin before each QR.
-    let max_micro_phase = -0.5 * f64::EPSILON.ln();
+    let max_micro_phase = -0.5 * ln_certified(f64::EPSILON);
     // QR frames stored for one half-step. A larger count is refused before
     // the loop allocates them.
     const MAX_GY_MICRO_STEPS: usize = 1 << 20;
@@ -1701,7 +1702,7 @@ fn apply_inv_r_chain(
     if init_norm == 0.0 {
         return Ok((vec![0.0; dim], 0.0));
     }
-    let mut log_scale = init_norm.ln();
+    let mut log_scale = ln_certified(init_norm);
     let inv0 = init_norm.recip();
     for entry in &mut w {
         *entry *= inv0;
@@ -1731,7 +1732,7 @@ fn apply_inv_r_chain(
                 "backward Wronskian sweep vector collapsed",
             ));
         }
-        log_scale += norm.ln();
+        log_scale += ln_certified(norm);
         let inv = norm.recip();
         for entry in &mut w {
             *entry *= inv;
@@ -1766,12 +1767,12 @@ impl SignedLog {
         } else if value > 0.0 {
             Self {
                 sign: 1.0,
-                log_abs: log_scale + value.ln(),
+                log_abs: log_scale + ln_certified(value),
             }
         } else {
             Self {
                 sign: -1.0,
-                log_abs: log_scale + (-value).ln(),
+                log_abs: log_scale + ln_certified(-value),
             }
         }
     }
@@ -1799,18 +1800,18 @@ impl SignedLog {
             (other, self)
         };
         let shift = lo.log_abs - hi.log_abs;
-        let combined = hi.sign + lo.sign * shift.exp();
+        let combined = hi.sign + lo.sign * exp_certified(shift);
         if combined == 0.0 {
             Self::zero()
         } else if combined > 0.0 {
             Self {
                 sign: 1.0,
-                log_abs: hi.log_abs + combined.ln(),
+                log_abs: hi.log_abs + ln_certified(combined),
             }
         } else {
             Self {
                 sign: -1.0,
-                log_abs: hi.log_abs + (-combined).ln(),
+                log_abs: hi.log_abs + ln_certified(-combined),
             }
         }
     }
@@ -1851,11 +1852,11 @@ impl SignedLog {
                 stage: "non-finite signed-log value",
             }));
         }
-        let min_subnormal_log = f64::from_bits(1).ln();
+        let min_subnormal_log = ln_certified(f64::from_bits(1));
         if self.log_abs < min_subnormal_log {
             return Ok(0.0);
         }
-        let value = self.sign * self.log_abs.exp();
+        let value = self.sign * exp_certified(self.log_abs);
         if !value.is_finite() {
             return Err(SiError::prefactor(PrefactorRefusal::NumericalFailure {
                 stage: "signed-log conversion overflowed",
@@ -2045,7 +2046,7 @@ fn log_abs_det_dense(a: &[f64], n: usize) -> Result<f64, SiError> {
         if !(mag > 0.0 && mag.is_finite()) {
             return Err(prefactor_numerical("scalar matched Wronskian vanished"));
         }
-        return Ok(mag.ln());
+        return Ok(ln_certified(mag));
     }
     let sv = linalg::svd_values(a, n, n)?;
     let mut acc = 0.0;
@@ -2055,7 +2056,7 @@ fn log_abs_det_dense(a: &[f64], n: usize) -> Result<f64, SiError> {
                 "matched Wronskian lost a nonzero direction",
             ));
         }
-        acc += s.ln();
+        acc += ln_certified(s);
     }
     Ok(acc)
 }
@@ -2207,7 +2208,7 @@ fn neumann_kink_schur_correction(
             if s.sign == 0.0 {
                 0.0
             } else {
-                s.sign * (s.log_abs - max_row_log).exp()
+                s.sign * exp_certified(s.log_abs - max_row_log)
             }
         })
         .collect();
@@ -2217,7 +2218,7 @@ fn neumann_kink_schur_correction(
             if s.sign == 0.0 {
                 0.0
             } else {
-                s.sign * (s.log_abs - max_col_log).exp()
+                s.sign * exp_certified(s.log_abs - max_col_log)
             }
         })
         .collect();
@@ -2298,7 +2299,7 @@ where
     let ln_d = f64::from(fwd.ln_d + bwd.ln_d)
         + ln_sigma_d
         + problem.dirichlet.log_ratio(dim)?
-        + problem.free as f64 * half.ln();
+        + problem.free as f64 * ln_certified(half);
 
     // 2. Neumann sector with exact Wronskian factorization.
     let r_n = problem.neumann.count;
@@ -2552,14 +2553,14 @@ where
                     "Neumann Wronskian lost a nonzero direction",
                 ));
             }
-            ln_det += s.ln();
+            ln_det += ln_certified(s);
             if s < smallest {
                 smallest = s;
             }
         }
         (
             ln_det,
-            smallest.ln(),
+            ln_certified(smallest),
             determinant_sign,
             determinant_sign,
             false,
@@ -2569,9 +2570,9 @@ where
     let ln_n = f64::from(fwd.ln_n + bwd.ln_n)
         + ln_sigma_n
         + problem.neumann.log_ratio(dim)?
-        + problem.free as f64 * half.ln();
-    let raw =
-        -0.5 * (d as f64 * 4.0_f64.ln() + ln_d + ln_n) + problem.removed as f64 * problem.beta.ln();
+        + problem.free as f64 * ln_certified(half);
+    let raw = -0.5 * (d as f64 * ln_certified(4.0) + ln_d + ln_n)
+        + problem.removed as f64 * ln_certified(problem.beta);
     if !(raw.is_finite() && ln_d.is_finite() && ln_n.is_finite()) {
         return Err(prefactor_numerical(
             "clustered Gel'fand--Yaglom prefactor was not finite",

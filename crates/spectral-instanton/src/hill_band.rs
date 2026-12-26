@@ -122,6 +122,7 @@ use rustfft::num_complex::Complex;
 use crate::error::SiError;
 use crate::linalg;
 use crate::outward::{add_up, mul_up, sqrt_up};
+use rgsafemath_core::ln_certified;
 
 /// Largest imaginary part, relative to the largest real one, of an even
 /// Hessian. The imaginary parts are its odd part in time. What is dropped of
@@ -716,7 +717,7 @@ impl Remainder {
         let scaled = -2.0 * powers.iter().map(|&k| f64::from(k)).sum::<f64>() * LN_2;
         let (mut sum, mut logarithms) = (Acc::from_value(scaled), scaled.abs());
         for value in &values {
-            let term = value.abs().ln();
+            let term = ln_certified(value.abs());
             sum.add(term);
             logarithms += term.abs();
         }
@@ -1239,7 +1240,10 @@ impl<'a> Sector<'a> {
             let rows = self.rows_of(mode) as f64;
             block += 2.0 * rows / floor * (harmonics.rounding + FREQUENCY * square(mode));
             reach += (2.0 * trace / floor).sqrt();
-            logarithms += rows * (0.5 * floor).ln().abs().max(trace.ln().abs());
+            logarithms += rows
+                * ln_certified(0.5 * floor)
+                    .abs()
+                    .max(ln_certified(*trace).abs());
         }
         block += steps * (self.width() as f64).sqrt() * reach * reach;
 

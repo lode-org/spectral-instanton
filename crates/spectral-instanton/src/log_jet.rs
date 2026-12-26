@@ -35,6 +35,7 @@
 //! representation.
 
 use crate::{linalg, SiError};
+use rgsafemath_core::ln_certified;
 
 /// A cubic and a quartic log polynomial over `n` variables, as symmetric
 /// row-major tensors in Taylor form.
@@ -189,7 +190,7 @@ impl LogJet {
                     }
                 }
             }
-            let ld = w.iter().map(|x| x.abs().ln()).sum();
+            let ld = w.iter().map(|x| ln_certified(x.abs())).sum();
             (cov, ld, w.iter().filter(|x| **x < 0.).count())
         };
         // G = D⁻¹ Cᵀ (m × r); y = η − G l.

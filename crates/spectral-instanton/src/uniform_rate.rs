@@ -31,7 +31,7 @@ use crate::soft_mode::ln_erfcx;
 use crate::spectral::PI;
 use crate::uniform_crossover::{erfcx_gap, regular_csc, UniformRefusal};
 use crate::CertifyOptions;
-use rgsafemath_core::exact_sum_f64;
+use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certified};
 
 /// Distances `β/β_c - 1` of the orbits behind the values next to the
 /// crossover. Closer in, the bifurcating eigenvalue is too small for the
@@ -259,14 +259,16 @@ impl Shape {
                 "the action of the orbits near the crossover is not convex in β",
             ));
         }
-        Ok(delta * h - 0.5 * opening.ln())
+        Ok(delta * h - 0.5 * ln_certified(opening))
     }
 
     /// `ln κ` of the single orbit at `ρ`.
     fn plain(&self, ratio: f64) -> f64 {
         let delta = ratio - 1.0;
         let ([ln_a, ..], h) = self.at(delta);
-        ln_a.exp() * delta * delta / ratio + 0.5 * ((4.0 * PI / ratio).ln() + ln_a) + delta * h
+        exp_certified(ln_a) * delta * delta / ratio
+            + 0.5 * (ln_certified(4.0 * PI / ratio) + ln_a)
+            + delta * h
     }
 
     /// Lawrence Eq. (51).
@@ -286,10 +288,11 @@ impl Shape {
             } else {
                 (turns - 1.0) * self.ln_transverse(delta)?
             };
-            let phi = delta.abs() * (0.5 * ln_a).exp() * (turns / own).sqrt();
-            let ln_bare = 0.5 * ((4.0 * PI * turns / own).ln() + ln_a) + delta * h + transverse;
+            let phi = delta.abs() * exp_certified(0.5 * ln_a) * (turns / own).sqrt();
+            let ln_bare =
+                0.5 * (ln_certified(4.0 * PI * turns / own) + ln_a) + delta * h + transverse;
             if turns == nearest {
-                let turned = ln_erfcx(if delta > 0.0 { -phi } else { phi })? - 2f64.ln();
+                let turned = ln_erfcx(if delta > 0.0 { -phi } else { phi })? - ln_certified(2.0);
                 positive.push((sign, ln_bare + turned));
                 // The boundary term and the parabolic barrier, poles removed.
                 let exponent = delta * h + transverse;
@@ -300,14 +303,14 @@ impl Shape {
                         (turns - 1.0) * self.ln_transverse(1e-6)? / 1e-6
                     }
                 } else {
-                    exponent.exp_m1() / delta
+                    expm1_certified(exponent) / delta
                 };
                 let csc = regular_csc(ratio - turns)?.value;
                 linear.push(sign * boundary);
                 linear.push(-sign);
                 linear.push(-sign * ratio * csc);
             } else {
-                let gap = 0.5 * ln_bare.exp() * erfcx_gap(phi)?;
+                let gap = 0.5 * exp_certified(ln_bare) * erfcx_gap(phi)?;
                 if delta > 0.0 {
                     positive.push((sign, ln_bare + phi * phi));
                     linear.push(-sign * gap);
@@ -321,8 +324,8 @@ impl Shape {
             .fold(0.0_f64, |largest, (_, ln)| largest.max(*ln));
         let terms: Vec<f64> = positive
             .iter()
-            .map(|(sign, ln)| sign * (ln - lead).exp())
-            .chain(linear.iter().map(|value| value * (-lead).exp()))
+            .map(|(sign, ln)| sign * exp_certified(ln - lead))
+            .chain(linear.iter().map(|value| value * exp_certified(-lead)))
             .collect();
         let sum = exact_sum_f64(&terms);
         if !(sum > 0.0 && sum.is_finite()) {
@@ -330,7 +333,7 @@ impl Shape {
                 "the uniform rate is not positive with these orbits",
             ));
         }
-        Ok(lead + sum.ln())
+        Ok(lead + ln_certified(sum))
     }
 }
 
@@ -367,7 +370,7 @@ impl OwnOrbit {
                 "the orbit does not lie below the barrier on the cold side of the crossover",
             ));
         }
-        let ln_a = action_gap.ln() + ratio.ln() - 2.0 * delta.ln();
+        let ln_a = ln_certified(action_gap) + ln_certified(ratio) - 2.0 * ln_certified(delta);
         let map = ChirpMap::from_parts(
             rate.map == ColdMap::Plain,
             rate.theta_star,
@@ -395,7 +398,8 @@ impl OwnOrbit {
             action_gap,
             ln_a,
             slope: beta_c * depth / action_gap - (1.0 + ratio) / (ratio * delta),
-            h: (rate.log_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
+            h: (rate.log_kappa - action_gap - 0.5 * (ln_certified(4.0 * PI / ratio) + ln_a))
+                / delta,
             next_order: (at_saddle - curvature) / (24.0 * depth),
         };
         if [own.ln_a, own.slope, own.h, own.next_order]

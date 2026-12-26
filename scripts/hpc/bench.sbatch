@@ -105,7 +105,9 @@ while read -r route temperature; do
       data="${SI_WORK_DIR}/perf-${arm}.data"
       if perf record -q -e cycles:u -o "${data}" -- taskset -c "${core}" "${COMMAND[@]}" \
         > /dev/null 2>> "${SI_OUT}/stderr-${arm}.log"; then
-        perf report -i "${data}" --stdio --sort dso,symbol 2> /dev/null | grep -v '^$' | head -n 80 \
+        # awk reads the whole report: a filter that stops early would end
+        # the job through the broken pipe.
+        perf report -i "${data}" --stdio --sort dso,symbol 2> /dev/null | awk 'NF && ++kept <= 80' \
           > "${SI_OUT}/profile-${arm}-${route}-${temperature}.txt"
       fi
     done

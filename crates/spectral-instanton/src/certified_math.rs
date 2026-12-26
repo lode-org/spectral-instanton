@@ -7,8 +7,8 @@ use crate::error::SiError;
 /// Relative-error steps charged for one elementary evaluation, each a unit
 /// roundoff.
 ///
-/// The certified routes take every elementary function from `rgsafemath-core`.
-/// The measured error of a certified kernel stays below
+/// The certified routes take the elementary functions of an `f64` from
+/// `rgsafemath-core`. The measured error of a certified kernel stays below
 /// [`rgsafemath_core::elem::ELEM_CERTIFIED_MAX_ULP`]. `acos` and `atan2` also
 /// round the argument of an arctangent, and stay below six steps. Eight steps
 /// cover them all.

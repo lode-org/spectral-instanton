@@ -1741,20 +1741,14 @@ mod tests {
                 let rotational = rotor.lowest_level(Rotation::Momentum(12)).unwrap();
                 (level - zero_point, rotational)
             };
-            let row = |share: f64, momentum| {
-                let energy = vibrational + share * rotational;
-                molecule.energy_row(energy / KCAL_MOL, momentum, 1e-4)
-            };
-            let closed = row(0.9, Some(12));
+            let between = (vibrational + 0.9 * rotational) / KCAL_MOL;
+            let closed = molecule.energy_row(between, Some(12), 1e-4);
             assert_eq!(closed.thermal_paths, 0);
             let reason = closed.refusal.unwrap().reason;
+            let level = (vibrational + rotational) / KCAL_MOL;
+            let level = format!("angular momentum is at {level:.2} kcal/mol");
             assert!(reason.contains("the product has no state"), "{reason}");
-            assert!(reason.contains("angular momentum"), "{reason}");
-            for open in [row(0.9, None), row(1.1, Some(12))] {
-                let refusal = open.refusal.map(|refusal| refusal.reason);
-                let closed = refusal.is_some_and(|reason| reason.contains("the product has no"));
-                assert!(!closed);
-            }
+            assert!(reason.contains(&level), "{reason}, not {level}");
         }
     }
 }

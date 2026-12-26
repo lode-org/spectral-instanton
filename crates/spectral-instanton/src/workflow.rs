@@ -3255,8 +3255,7 @@ impl EngineSurface {
             .collect())
     }
 
-    /// Products of each pair, along a unit vector, with the step and with half
-    /// of it.
+    /// Products of each pair with the step and with half of it.
     fn step_pairs(
         &mut self,
         pairs: &[Row],
@@ -3266,11 +3265,15 @@ impl EngineSurface {
         let widths = [0.5 * step, step, 2.0 * step];
         let used = if method == HvpMethod::TwoCall { 2 } else { 3 };
         let all = self.central_differences(pairs, &widths[..used], |_, d, _| energies_fit(d))?;
-        let orders = |d: Vec<Vec<f64>>| match &d[..] {
-            [half, run, wide] => (fourth_order(run, wide), fourth_order(half, run)),
-            _ => (d[1].clone(), d[0].clone()),
+        let orders = |(mut d, (_, v)): (Vec<Vec<f64>>, &Row)| {
+            let norm = length(v);
+            d.iter_mut().flatten().for_each(|value| *value *= norm);
+            match &d[..] {
+                [half, run, wide] => (fourth_order(run, wide), fourth_order(half, run)),
+                _ => (d[1].clone(), d[0].clone()),
+            }
         };
-        Ok(all.into_iter().map(orders).collect())
+        Ok(all.into_iter().zip(pairs).map(orders).collect())
     }
 
     fn exact_products(&mut self, pairs: &[Row]) -> Result<Vec<Vec<f64>>, SiError> {
@@ -4640,7 +4643,7 @@ mod tests {
     #[test]
     fn half_a_step_shows_the_error_of_a_product() {
         let x = [0.7, -0.4, 1.1];
-        let v = [0.0, 0.0, 1.0];
+        let v = [0.0, 0.0, 2.0];
         let exact = quartic::product(x.map(|value| value / ANGSTROM_TO_BOHR), v)[2] * EV_TO_HARTREE
             / ANGSTROM_TO_BOHR.powi(2);
         let mut engine = quartic::surface(false);

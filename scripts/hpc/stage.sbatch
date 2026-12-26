@@ -7,8 +7,9 @@
 #SBATCH --time=00:20:00
 #SBATCH --output=logs/%x-%j.out
 #
-# Fetch the sources and the crates that one revision locks, on a node with
-# network access. The build jobs then run offline.
+# Fetch the sources and the crates that a revision locks, on a node with
+# network access. The other jobs then run offline. The base revision of a
+# benchmark is fetched as well when the run settings name one.
 #
 #   sbatch stage.sbatch [RUN_ENV [REVISION]]
 #
@@ -25,12 +26,16 @@ si_cargo_env
 si_make_workdir
 
 si_update_mirror
-si_checkout "${SI_WORK_DIR}/src"
-si_provenance
-
-for crate in spectral-instanton generic-pes-rate; do
-  cargo fetch --locked --manifest-path "${SI_WORK_DIR}/src/crates/${crate}/Cargo.toml"
+count=0
+for revision in "${SI_REVISION}" ${SI_BASE_REVISION:+"${SI_BASE_REVISION}"}; do
+  count=$((count + 1))
+  si_checkout "${SI_WORK_DIR}/src-${count}" "${revision}"
+  if [[ ${count} -eq 1 ]]; then
+    si_provenance
+  fi
+  for crate in spectral-instanton generic-pes-rate; do
+    cargo fetch --locked --manifest-path "${SI_WORK_DIR}/src-${count}/crates/${crate}/Cargo.toml"
+  done
+  echo "staged_commit : ${revision} ${SI_SHA}"
 done
-
-echo "staged_commit : ${SI_SHA}"
 echo "utc_end       : $(date -u +%Y-%m-%dT%H:%M:%SZ)"

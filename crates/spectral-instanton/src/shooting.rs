@@ -675,8 +675,8 @@ fn sector_flow(
     nulls: &NullEnds,
 ) -> Result<usize, ConjugateError> {
     let flow = cayley_flow(pieces, n, sector)?;
-    let null_modes = null_modes(&flow, n, sector, nulls.of_sector(sector))?;
     let phase_roundoff = (flow.substeps as f64) * (n as f64) * PI * f64::EPSILON;
+    let null_modes = null_modes(&flow, n, sector, nulls.of_sector(sector), phase_roundoff)?;
     let mut index = 0i32;
     for mode in 0..n {
         let theta = flow.args[mode];
@@ -758,16 +758,18 @@ struct CayleyFlow {
 /// frame. On the cut the slope of a Neumann mode vanishes and so does the
 /// displacement of a Dirichlet mode, and the other half is its direction.
 ///
-/// Modes that end at the same angle have no direction of their own: any mixture
-/// of them is an eigenvector. The share of `ends` in all kernel modes together
-/// does not depend on the mixture, so it gives the number of null modes. Among
-/// mixed modes, those that did not cross the cut are taken first. A crossing
-/// that may belong to another mode is then still counted or refused.
+/// Modes that end at the same angle, up to `tolerance`, have no direction of
+/// their own: any mixture of them is an eigenvector. The share of `ends` in such
+/// a group does not depend on the mixture. The shares of all groups together
+/// give the number of null modes, and each group gets its own part of it. In a
+/// group, the modes that did not cross the cut are taken first. A crossing that
+/// may belong to another mode is then still counted or refused.
 fn null_modes(
     flow: &CayleyFlow,
     n: usize,
     sector: Sector,
     ends: &[Vec<f64>],
+    tolerance: f64,
 ) -> Result<Vec<usize>, ConjugateError> {
     if ends.is_empty() || flow.kernel_modes.is_empty() {
         return Ok(Vec::new());
@@ -819,26 +821,61 @@ fn null_modes(
                 .rev()
                 .find(|hit| hit.mode == mode)
                 .is_some_and(|hit| (hit.level - flow.args[mode]).abs() < PI);
-        shares.push((mode, share, crossed));
+        shares.push(EndShare {
+            mode,
+            offset: wrap_delta(flow.args[mode] - PI),
+            share,
+            crossed,
+        });
     }
-    let count = shares
+    Ok(pick_null_modes(shares, tolerance))
+}
+
+/// How much of the known null directions one kernel mode has.
+struct EndShare {
+    mode: usize,
+    /// Angle from the cut.
+    offset: f64,
+    share: f64,
+    crossed: bool,
+}
+
+fn pick_null_modes(mut shares: Vec<EndShare>, tolerance: f64) -> Vec<usize> {
+    shares.sort_by(|left, right| left.offset.total_cmp(&right.offset));
+    let mut groups: Vec<Vec<EndShare>> = Vec::new();
+    let mut total = 0.0;
+    for entry in shares {
+        total += entry.share;
+        match groups.last_mut() {
+            Some(group)
+                if group
+                    .last()
+                    .is_some_and(|last| entry.offset - last.offset <= tolerance) =>
+            {
+                group.push(entry)
+            }
+            _ => groups.push(vec![entry]),
+        }
+    }
+    // Each group gets the whole part of its share, and the largest remainders
+    // get what is left of the total.
+    let sums: Vec<f64> = groups
         .iter()
-        .map(|(_, share, _)| share)
-        .sum::<f64>()
-        .round() as usize;
-    // One direction is clear above 0.9, and clearly another one below 0.1.
-    let rank = |share: f64| (share < 0.9) as u8 + (share < 0.1) as u8;
-    shares.sort_by(|left, right| {
-        rank(left.1)
-            .cmp(&rank(right.1))
-            .then(left.2.cmp(&right.2))
-            .then(right.1.total_cmp(&left.1))
-    });
-    Ok(shares
-        .iter()
-        .take(count)
-        .map(|(mode, _, _)| *mode)
-        .collect())
+        .map(|group| group.iter().map(|entry| entry.share).sum())
+        .collect();
+    let mut counts: Vec<usize> = sums.iter().map(|sum| sum.floor() as usize).collect();
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    order.sort_by(|left, right| sums[*right].fract().total_cmp(&sums[*left].fract()));
+    let left = (total.round() as usize).saturating_sub(counts.iter().sum());
+    for group in order.into_iter().take(left) {
+        counts[group] += 1;
+    }
+    let mut found = Vec::new();
+    for (mut group, count) in groups.into_iter().zip(counts) {
+        group.sort_by_key(|entry| entry.crossed);
+        found.extend(group.iter().take(count).map(|entry| entry.mode));
+    }
+    found
 }
 
 /// Gram-Schmidt on the columns of an `n` by `n` matrix. The eigenvectors of a
@@ -3080,6 +3117,42 @@ mod tests {
                     Err(error) => panic!("eps {eps:e}: {error:?}"),
                 }
             }
+        }
+    }
+
+    /// The null direction spread over eleven equal modes is a small part of each
+    /// of them. A mode at another angle must not be taken in its place.
+    #[test]
+    fn a_null_solution_stays_with_the_modes_of_its_own_angle() {
+        let beta = 2.0;
+        let slices = 128usize;
+        let dt = beta / slices as f64;
+        let equal = 11usize;
+        let n = equal + 1;
+        let mut along = vec![1.0 / (equal as f64).sqrt(); n];
+        along[equal] = 0.0;
+        for (group, other, expected) in [
+            (1.0e-4_f64, -1.0e-4_f64, n + 2 * (equal - 1)),
+            (-1.0e-4, 1.0e-4, n + 2),
+        ] {
+            let mut curvature = vec![0.0; n * n];
+            for axis in 0..n {
+                let eps = if axis < equal { group } else { other };
+                curvature[(n + 1) * axis] = -(PI * (1.0 + eps)).powi(2);
+            }
+            let samples: Vec<JacobiSample> = (0..slices)
+                .map(|idx| JacobiSample {
+                    tau: (idx as f64 + 0.5) * dt,
+                    duration: dt,
+                    curvature: curvature.clone(),
+                })
+                .collect();
+            let nulls = NullEnds {
+                rigid: vec![along.clone()],
+                acceleration: vec![along.clone()],
+            };
+            let count = periodic_morse_index(&samples, n, &nulls).expect("a known kernel");
+            assert_eq!(count, expected, "group {group:e} other {other:e}");
         }
     }
 

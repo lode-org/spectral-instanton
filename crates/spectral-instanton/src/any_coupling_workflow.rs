@@ -55,6 +55,9 @@ const SCATTERING_ERROR: f64 = 2e-4;
 /// Magnitude of [`GeneralizedNaRate::next_order`] above which a row has a warning.
 const LARGE_NEXT_ORDER: f64 = 0.2;
 
+/// [`GeneralizedNaRate::return_excess`] above which a row has a warning.
+const LARGE_RETURN_EXCESS: f64 = 0.05;
+
 fn schema_version() -> u32 {
     1
 }
@@ -440,6 +443,7 @@ fn solver_refusal(refused: &GeneralizedNaRefusal) -> Refusal {
         GeneralizedNaRefusal::NoMaximum { .. } => "no-maximum",
         GeneralizedNaRefusal::Anharmonic { .. } => "anharmonic",
         GeneralizedNaRefusal::ImaginaryTime { .. } => "imaginary-time",
+        GeneralizedNaRefusal::NoDecay { .. } => "no-decay",
         GeneralizedNaRefusal::TimeIntegral { .. } => "time-integral",
         GeneralizedNaRefusal::TimeSpread { .. } => "time-spread",
         GeneralizedNaRefusal::StrongCoupling { .. } => "strong-coupling",
@@ -661,9 +665,13 @@ impl References {
 }
 
 fn warning(rate: &GeneralizedNaRate) -> Option<String> {
+    let excess = rate.return_excess.filter(|&x| x > LARGE_RETURN_EXCESS);
     let energies = rate.energy_ratio.zip(rate.product_energy_ratio);
+    // This says that the rate is too small.
     let low = |&(reactant, product): &(f64, f64)| {
-        reactant.max(product) < LEAST_ENERGY_RATIO && rate.action_margin >= CLEAR_OF_CROSSOVER
+        reactant.max(product) < LEAST_ENERGY_RATIO
+            && rate.action_margin >= CLEAR_OF_CROSSOVER
+            && excess.is_none()
     };
     let low_energy = energies.filter(low).map(|(reactant, product)| {
         format!(
@@ -679,7 +687,17 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
             100.0 * size
         )
     });
-    let warnings: Vec<_> = low_energy.into_iter().chain(large_order).collect();
+    let comes_back = excess.map(|excess| {
+        format!(
+            "about {:.0} % of the rate is not in its integral over one period of the two closed \
+             wells, so it is too large, and the golden rule with it",
+            100.0 * excess
+        )
+    });
+    let warnings: Vec<_> = [comes_back, low_energy, large_order]
+        .into_iter()
+        .flatten()
+        .collect();
     (!warnings.is_empty()).then(|| warnings.join("; "))
 }
 
@@ -712,6 +730,8 @@ fn row(
     let scattering = scattering.as_ref().map(Result::as_ref);
     let projected_rate = projected.as_ref().and_then(|rate| rate.as_ref().ok());
     let solved = found.as_ref().ok();
+    // Its formula has the same Gaussian without an end.
+    let undamped = matches!(found, Err(GeneralizedNaRefusal::NoDecay { .. }));
     AnyCouplingRecord {
         beta,
         coupling: delta,
@@ -736,7 +756,7 @@ fn row(
         flux_side_rate_zr: flux_side.as_ref().ok().map(|rate| rate.rate_zr),
         flux_side_plateau_error: flux_side.as_ref().ok().map(|rate| rate.plateau_error),
         flux_side_rounding_error: flux_side.as_ref().ok().map(|rate| rate.rounding_error),
-        golden_rule_rate_zr: golden_rule,
+        golden_rule_rate_zr: golden_rule.filter(|_| !undamped),
         surface_position: solved.map(|rate| rate.x_alpha_star),
         nuclear_share: solved.map(|rate| rate.frac_nn),
         mixed_share: solved.map(|rate| rate.frac_ne_en),

@@ -217,6 +217,75 @@ fn a_path_without_a_rate_still_has_a_value() {
     }
 }
 
+/// The rate of the first wells was 2.55 times the integral of the golden rule up to half a
+/// period, and that of the second ones 20 times. The next order of the last ones is -0.8 times
+/// the rate, so it does not refuse them.
+#[test]
+fn two_closed_wells_whose_correlation_does_not_decay_have_no_rate() {
+    let closed = |x0: f64, bias: f64| BiasedDoubleHarmonic {
+        hbar: 1.0,
+        mass: 1.0,
+        omega: 1.0,
+        x0,
+        bias,
+    };
+    for (x0, bias, beta, delta, left) in [
+        (2.51375, -0.02676, 22.7378, 0.03581, 0.9479),
+        (4.0, 0.0, 24.0, 1e-4, 0.9992),
+        (4.0, 0.0, 14.0, 1e-4, 0.8869),
+        (3.0, 0.1, 40.0, 1e-3, 0.8187),
+    ] {
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        match solve(&closed(x0, bias), beta, delta) {
+            Err(GeneralizedNaRefusal::NoDecay {
+                remaining,
+                half_period,
+            }) => {
+                assert_close(remaining, left, 2e-3, &what);
+                assert_close(half_period / PI, 1.0, 1e-12, &what);
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    // Less is left of these, and they are within 16 % of the same integral.
+    for (x0, bias, beta) in [(4.0, 0.0, 12.0), (1.6, 0.102, 7.0), (2.0, -0.4, 40.0)] {
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        let found = solve(&closed(x0, bias), beta, 1e-4).unwrap();
+        let expected = biased_golden_rule_rate_zr(&closed(x0, bias), beta, 1e-4);
+        assert_close(found.rate_zr / expected, 1.0, 0.05, &what);
+    }
+    // Wells that end behind their minima have a continuous spectrum and an exact rate.
+    assert!(solve(&double_well(12.0), 12.0, 1e-4).is_ok());
+}
+
+/// The first number is `1 - I / rate` with the golden rule `I` integrated over one period. The
+/// two terms of the next order cancel for the first wells, so it does not show their error.
+#[test]
+fn a_rate_of_two_closed_wells_has_the_part_that_comes_back() {
+    for (expected, x0, bias, beta) in [
+        (0.167, 3.0, 0.1174, 11.89),
+        (0.133, 3.0, 0.1783, 24.43),
+        (-0.079, 3.0, 0.0, 9.29),
+        (-0.163, 4.0, 0.0, 8.04),
+    ] {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0,
+            bias,
+        };
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        let found = solve(&model, beta, 1e-3).unwrap();
+        assert_close(found.return_excess.unwrap(), expected, 0.02, &what);
+        if bias == 0.1174 {
+            assert!(found.next_order.unwrap().abs() < 0.02);
+        }
+    }
+    let open = solve(&double_well(8.0), 8.0, 1e-3).unwrap();
+    assert_eq!(open.return_excess, None);
+}
+
 /// Close to the crossover the paths near the crossing have a maximum of the action, but one
 /// that is too close to the path at rest.
 #[test]

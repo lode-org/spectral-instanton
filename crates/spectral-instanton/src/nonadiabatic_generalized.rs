@@ -137,6 +137,14 @@ pub const DISTANT_POSITIONS: [f64; 6] = [0.5, 0.62, 0.76, 0.92, 1.25, 1.75];
 /// Largest number of elements per panel that the refinement of a mesh reaches.
 pub const MOST_ELEMENTS: usize = 64;
 
+/// Largest part of the correlation function of two closed wells that is left after half a
+/// period of their motion.
+///
+/// The integral over time is that of a Gaussian without an end. Against the integral of the
+/// golden rule up to half a period it is 1.20 to 1.23 times too large at this limit, 1.8 at
+/// 0.9 and 2.6 at 0.95. Below 0.7 the two are always within 15 %.
+pub const LARGEST_RETURN: f64 = 0.75;
+
 /// Largest [`GeneralizedNaRate::mesh_error`], the relative change of the rate when all
 /// elements are halved. The error of the rate on the finer mesh is about a seventh of it.
 pub const LARGEST_MESH_ERROR: f64 = 5e-3;
@@ -429,6 +437,12 @@ pub struct GeneralizedNaRate {
     /// distances [`FARTHER_SURFACES`] times this one. For a surface near the crossing it is
     /// the change to the distant one, and `None` when that was not needed or not found.
     pub position_error: Option<f64>,
+    /// Part of the rate that its integral over one period of two closed wells does not have,
+    /// from half a period before `t = 0` to half a period after it. It is negative for a rate
+    /// that is too small. The correlation function comes back, and the rate is the integral of
+    /// a Gaussian without an end. [`Self::next_order`] can vanish where this is 0.18. `None`
+    /// when a well is open.
+    pub return_excess: Option<f64>,
     /// Positions at which the diabatic potentials were evaluated, on all meshes.
     pub pot_evals: usize,
     /// Positions at which their second derivatives were evaluated. Every step uses
@@ -501,6 +515,8 @@ pub struct GeneralizedNaRate {
 ///   fluctuations of the path, which would change the rate by more than 20 %.
 /// - [`GeneralizedNaRefusal::ImaginaryTime`]: with its fluctuations, `c(0)` has its minimum
 ///   at another imaginary time, where the rate would be more than 20 % smaller.
+/// - [`GeneralizedNaRefusal::NoDecay`]: two closed wells whose correlation function comes back
+///   before it is gone, see [`LARGEST_RETURN`].
 /// - [`GeneralizedNaRefusal::TimeIntegral`]: the next order of the integral over time is
 ///   larger than the rate, which happens at low temperature.
 /// - [`GeneralizedNaRefusal::TimeSpread`]: the branches near the crossing fall too differently
@@ -631,6 +647,23 @@ struct Checks {
     position_error: Option<f64>,
 }
 
+/// See [`GeneralizedNaRate::return_excess`].
+///
+/// The correlation function of one vibration is `exp(-decay (1 - cos s))` in the phase `s` of
+/// the vibration, with the factor `exp(i quanta (s - sin s))` for a bias of so many quanta.
+fn return_excess(decay: f64, quanta: f64) -> f64 {
+    const STEPS: usize = 400;
+    let end = PI.min(10.0 / decay.sqrt());
+    let step = end / STEPS as f64;
+    let value = |i: usize| {
+        let s = i as f64 * step;
+        (-decay * (1.0 - s.cos())).exp() * (quanta * (s - s.sin())).cos()
+    };
+    let inner: f64 = (1..STEPS).map(value).sum();
+    let period = 2.0 * step * (inner + 0.5 * (value(0) + value(STEPS)));
+    1.0 - period / (2.0 * PI / decay).sqrt()
+}
+
 /// See [`GeneralizedNaRate::next_order`].
 ///
 /// The rate has the Gaussian `exp(-K t^2 / 2)` with the mean `K` of the second derivatives
@@ -752,6 +785,19 @@ fn report(
     if !(rate > 0.0 && positive) {
         return Err(GeneralizedNaRefusal::Cancelled { x_alpha });
     }
+    let mut excess = None;
+    if let Some(frequency) = system.closed_frequency() {
+        // One vibration gives `exp(-K (1 - cos(w t)) / w^2)` with the second derivative `K`.
+        let decay = surface.time_width().0 / frequency.powi(2);
+        excess = Some(return_excess(decay, system.bias() / frequency));
+        let remaining = (-2.0 * decay).exp();
+        if remaining > LARGEST_RETURN {
+            return Err(GeneralizedNaRefusal::NoDecay {
+                remaining,
+                half_period: PI / frequency * system.time,
+            });
+        }
+    }
     let before = problem.evaluations();
     let expansion_change = expansion_change(problem, rules, &surface, rate)?;
     let next_order = next_order(problem, &surface, rate);
@@ -813,6 +859,7 @@ fn report(
         elems_per_panel: mesh.elements,
         mesh_error,
         position_error,
+        return_excess: excess,
         pot_evals: evaluations,
         hess_evals: evaluations,
         quad_nodes_per_instanton: mesh.ring_nodes(),

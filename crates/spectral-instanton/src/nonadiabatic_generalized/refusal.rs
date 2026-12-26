@@ -36,6 +36,10 @@ pub enum GeneralizedNaRefusal {
         path: f64,
         minimum: f64,
     },
+    /// Both wells are closed, and the correlation function still has the fraction `remaining`
+    /// of its size when they have moved for half a period `half_period`. It then comes back
+    /// before it is gone, so its integral over time has no value and there is no rate.
+    NoDecay { remaining: f64, half_period: f64 },
     /// The next order of the integral over time is `next_order` times the rate.
     TimeIntegral { next_order: f64 },
     /// The correlation functions of the branches fall so differently in real time that one
@@ -105,6 +109,16 @@ impl fmt::Display for GeneralizedNaRefusal {
                  fluctuations c(0) is smallest at {minimum:.2}, which changes the rate by about \
                  {:+.0} %",
                 100.0 * change
+            ),
+            Self::NoDecay {
+                remaining,
+                half_period,
+            } => write!(
+                f,
+                "the correlation function does not decay: it still has {:.0} % of its size after \
+                 half a period of the wells, at t = {half_period:.6e}, and then comes back, so a \
+                 rate is not defined",
+                100.0 * remaining
             ),
             Self::TimeIntegral { next_order } => write!(
                 f,

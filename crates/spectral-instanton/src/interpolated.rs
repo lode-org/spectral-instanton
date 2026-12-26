@@ -111,7 +111,7 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
              without strict certification or the Jacobi flow",
         ));
     }
-    if options.curvature != ColdCurvature::Interpolated {
+    if !orbit_hessians::can_retry(&options) {
         return converged(pes, system, beta, &mut options, &mut observe);
     }
     let (mut found, abandoned) =

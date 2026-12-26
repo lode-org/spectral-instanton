@@ -130,3 +130,35 @@ rule lsth_ipi_rates_cold:
             --spectral-csv {output.spectral} \
             --out {output.comparison}
         """
+
+
+rule hch4_ipi_cost:
+    """Gradients and wall time of H + CH4 rates on the CBE surface.
+
+    hch4_ipi.py runs i-PI 3.3.1 over a ladder of beads and this program over
+    its targets, and prints both against the certified rate.
+    IPI_ROOT is an i-PI 3.3.1 checkout whose Fortran driver is built
+    (make -C drivers/f90 driver.x).
+    HCH4_TARGET selects the cargo target directory.
+    """
+    output:
+        ipi="results/hch4/ipi.jsonl",
+        spectral="results/hch4/spectral.jsonl",
+        table="results/hch4/table.md",
+    shell:
+        """
+        set -euo pipefail
+        test -x "${{IPI_ROOT:-}}/drivers/f90/driver.x" || {{ echo "IPI_ROOT with a built driver is required"; exit 1; }}
+        export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 GOTO_NUM_THREADS=1
+        export MKL_NUM_THREADS=1 RAYON_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+        target="$(realpath -m "${{HCH4_TARGET:-results/hch4/target}}")"
+        crate=../crates/spectral-instanton
+        python3 "$crate/cbe-surface/complex_step.py" "$crate/cbe-surface/pot" \
+            results/hch4/cbe results/hch4/libcbe.so
+        cargo build --release --locked --bin spectral-instanton \
+            --manifest-path "$crate/Cargo.toml" --target-dir "$target"
+        python3 hch4_ipi.py ipi "$IPI_ROOT" results/hch4/ipi {output.ipi}
+        python3 hch4_ipi.py spectral "$target/release/spectral-instanton" \
+            results/hch4/libcbe.so results/hch4/spectral {output.spectral}
+        python3 hch4_ipi.py table {output.ipi} {output.spectral} > {output.table}
+        """

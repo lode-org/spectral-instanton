@@ -787,6 +787,20 @@ fn h_ch4_cbe_example_runs_end_to_end() {
         CBE_300K_REFEREE
     );
     assert_eq!(row["formula"], "gaussian");
+    // The uniform rate is recommended, so nothing needs the bend.
+    assert!(row["bend"].is_null() && row["warning"].is_null());
+    let total = &row["total_evaluations"]["gradient_equivalents"];
+    assert!(total.as_u64().expect("total") < 20_000, "{total}");
+    let recommended = row["recommended"].clone();
+
+    let asked = format!("bend_integral = true\n{}", h_ch4_cbe_example());
+    std::fs::write(&config, asked).expect("write config");
+    let output = run("rate", &config, "json");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
+    let row = &report["results"][0];
+    assert_eq!(row["recommended"], recommended);
+    let total = &row["total_evaluations"]["gradient_equivalents"];
+    assert!(total.as_u64().expect("total") > 400_000, "{total}");
     assert_eq!(row["bend"]["gaussian"]["ln_kappa"], row["ln_kappa"]);
     assert_eq!(row["bend"]["straight_orbit_morse_index"], 1);
     let integrated = row["bend"]["integrated"]["ln_kappa"]

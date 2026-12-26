@@ -75,6 +75,20 @@ const SOFT_SWEEPS: usize = 12;
 const DEGENERACY: f64 = 1e-3;
 /// `1/3` of the change under a doubling is left of an error in `1/n²`.
 const RICHARDSON: f64 = 1.0 / 3.0;
+/// Largest `β_N ω` of the stiffest saddle mode on the ring of
+/// [`estimated_shift`]. Its shift is then within 0.03 of the one of the integral
+/// on H + CH4 between 300 and 120 K.
+const ESTIMATE_STEP: f64 = 0.7;
+/// Hessians of the whole ring after which [`estimated_shift`] gives up. It took 37
+/// on H + CH4 at 100 K, and 264 at 60 K without a result.
+const ESTIMATE_HESSIANS: usize = 50;
+/// First two points of the Gauss-Laguerre rule of order three. The third one
+/// lies far out, where rings are hard to follow. Without its weight of 0.01 the
+/// estimated integral is too small, by at most 1 % of the Gaussian one.
+const LAGUERRE: [(f64, f64); 2] = [
+    (0.415_774_556_783_479_1, 0.711_093_009_929_173),
+    (2.294_280_360_279_042, 0.278_517_733_569_240_8),
+];
 
 /// Discretization of the bend integral.
 #[derive(Clone, Copy, Debug)]
@@ -307,6 +321,8 @@ pub(crate) struct Ring<'p, P: Pes> {
     kept: Option<(Sector, Factor)>,
     pub(crate) forces: u64,
     pub(crate) hvps: u64,
+    /// No Hessian is taken once `hvps` has reached this.
+    most_hvps: u64,
 }
 
 /// The straight ring, the fixed gauge slice through it and the bend plane.
@@ -404,6 +420,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             kept: None,
             forces: 0,
             hvps: 0,
+            most_hvps: u64::MAX,
         }
     }
 
@@ -466,6 +483,12 @@ impl<'p, P: Pes> Ring<'p, P> {
     /// Mass-weighted Hessian of every bead with `2/β_N²` on its diagonal.
     pub(crate) fn blocks(&mut self, y: &[f64]) -> Result<Vec<Vec<f64>>, SiError> {
         let (n, d) = (self.n, self.d);
+        if self.hvps >= self.most_hvps {
+            // Not a runtime error, after which a branch would try shorter steps.
+            return Err(SiError::value(
+                "the bend is so soft that its estimate takes too many calls",
+            ));
+        }
         let x = self.cartesian(y);
         let mut directions = vec![0.0; d * n * d];
         for a in 0..d {
@@ -1005,11 +1028,11 @@ fn direction(angle: f64, offset: f64) -> [f64; 2] {
 /// Straight ring of `n` beads from the cosines of the orbit.
 fn straight_ring<P: Pes>(
     ring: &mut Ring<'_, P>,
-    orbit: &Straight,
+    orbit: &Orbit,
 ) -> Result<(Vec<f64>, f64, Vec<f64>), SiError> {
     let mut start = Vec::with_capacity(ring.n * ring.d);
     for j in 0..ring.n {
-        let x = orbit.orbit.at(PI * (j as f64 + 0.5) / ring.n as f64)?;
+        let x = orbit.at(PI * (j as f64 + 0.5) / ring.n as f64)?;
         start.extend(x.iter().zip(&ring.root).map(|(x, r)| x * r));
     }
     let y = ring.relax(start)?;
@@ -1083,6 +1106,63 @@ fn bent_ring<P: Pes>(
     ))
 }
 
+fn require_molecule(system: &ColdSystem<'_>) -> Result<(), SiError> {
+    match system_motion(system)? {
+        spectral::ExternalMotion::Molecule { linear: false } => Ok(()),
+        _ => Err(SiError::value(
+            "the bend integral is defined for a free nonlinear molecule",
+        )),
+    }
+}
+
+/// Estimate of the `ln κ` integrated over the bend less the Gaussian one, for a
+/// straight `orbit` of Morse index 1.
+///
+/// The bend goes along one direction of a small ring, at the points of a
+/// Gauss-Laguerre rule for its own Gaussian. This takes about a hundredth of
+/// the calls of the integral. A softer bend reaches further out, so a bend that
+/// is about to split gives an error.
+pub(crate) fn estimated_shift<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    orbit: &Orbit,
+) -> Result<f64, SiError> {
+    require_molecule(system)?;
+    let saddle = cbe::saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?;
+    let stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v)).sqrt();
+    let n = (0.5 * beta * stiffest / ESTIMATE_STEP).ceil().max(8.0) as usize;
+    let mut ring = Ring::new(pes, system, beta, n);
+    ring.most_hvps = (ESTIMATE_HESSIANS * n * ring.d) as u64;
+    let (y, eigenvalue, plane) = straight_ring(&mut ring, orbit)?;
+    // The action rises as `curvature r²/2`.
+    let curvature = 2.0 * ring.step * eigenvalue;
+    if !(curvature > 0.0) {
+        return Err(SiError::runtime(
+            "the straight ring is unstable against the bend",
+        ));
+    }
+    let frame = ring.frame(y, plane)?;
+    let mut ray = Ray {
+        ring: &mut ring,
+        frame: &frame,
+        direction: [1.0, 0.0],
+    };
+    let mut held = Held::start(&frame);
+    let mut ratio = 0.0;
+    for (u, weight) in LAGUERRE {
+        held = ray.follow(held, (2.0 * u / curvature).sqrt())?;
+        ratio += weight * (ray.log_weight(&held)? + u).exp();
+    }
+    let shift = ratio.ln();
+    if !shift.is_finite() {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("estimate of the bend integral"),
+        });
+    }
+    Ok(shift)
+}
+
 /// Rate at `temperature` integrated over the soft bend of the straight orbit,
 /// with the Gaussian rate of the orbit of Morse index 1 beside it.
 ///
@@ -1108,14 +1188,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     settings: &BendSettings,
     before_bent: impl FnOnce(&mut P),
 ) -> Result<BendRate, SiError> {
-    if !matches!(
-        system_motion(system)?,
-        spectral::ExternalMotion::Molecule { linear: false }
-    ) {
-        return Err(SiError::value(
-            "the bend integral is defined for a free nonlinear molecule",
-        ));
-    }
+    require_molecule(system)?;
     if settings.radial.contains(&0) || settings.angular < 2 {
         return Err(SiError::value(
             "the bend integral needs a radial and an angular rule",
@@ -1129,7 +1202,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     }
 
     let mut ring = Ring::new(pes, system, beta, n);
-    let (y, coarse_eigenvalue, plane) = straight_ring(&mut ring, &straight)?;
+    let (y, coarse_eigenvalue, plane) = straight_ring(&mut ring, &straight.orbit)?;
     let frame = ring.frame(y, plane)?;
     let mut end = Ray {
         ring: &mut ring,
@@ -1227,7 +1300,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     let (mut forces, mut hvps) = (ring.forces, ring.hvps);
 
     let mut fine = Ring::new(pes, system, beta, 2 * n);
-    let (y, soft_eigenvalue, plane) = straight_ring(&mut fine, &straight)?;
+    let (y, soft_eigenvalue, plane) = straight_ring(&mut fine, &straight.orbit)?;
     if (soft_eigenvalue > 0.0) != (straight.index() == 1) {
         return Err(SiError::runtime(format!(
             "{NEAR_SPLIT} the split to tell the index of the straight orbit"

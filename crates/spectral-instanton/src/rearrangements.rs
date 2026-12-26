@@ -3,11 +3,24 @@
 //! Atoms of one element trade places, and the structure may be reflected as well. The masses
 //! do not count, so the isotopes of an element are equal here.
 
+use rgsafemath_core::exact_dot_f64;
+
 use crate::error::SiError;
 
 /// Largest distance of an atom from the place that a rearrangement gives it, in bohr.
 /// Optimized structures are this far from exact.
 const SAME_PLACE: f64 = 0.1;
+/// The same distance for a minimum, where the energy decides, see [`SAME_WELL`]. A loose
+/// optimization leaves a methyl group turned by up to 0.33 bohr.
+const NEAR_PLACE: f64 = 0.4;
+/// Largest energy of the image of a minimum on the harmonic surface of the minimum where the
+/// two are one, in hartree: 1 kcal/mol. A distance cannot tell a soft turn that an optimization
+/// has left from bonds of different length. The energy can: symmetric molecules after a loose
+/// optimization stay below 0.51 kcal/mol, and the distorted methoxy radical has 1.8.
+const SAME_WELL: f64 = 1.6e-3;
+/// The same energy from which the minimum can already be one without the symmetry: 0.1 kcal/mol.
+/// Structures that meet the default criteria of common programs stay below it.
+const DOUBTFUL_WELL: f64 = 1.6e-4;
 
 /// Atoms on the places of others, in the mirror image or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,21 +69,59 @@ pub fn rearrangements(
     masses: Option<&[f64]>,
     x: &[f64],
 ) -> Vec<Rearrangement> {
+    rearrangements_within(SAME_PLACE, elements, masses, x)
+        .into_iter()
+        .map(|(operation, _)| operation)
+        .collect()
+}
+
+/// The rearrangements that move no atom of `x` by `within` or more, each with the structure that
+/// it makes of `x`.
+fn rearrangements_within(
+    within: f64,
+    elements: &[String],
+    masses: Option<&[f64]>,
+    x: &[f64],
+) -> Vec<(Rearrangement, Vec<f64>)> {
     let sides = |places: Vec<usize>| {
         [false, true].map(|reflected| Rearrangement {
             places: places.clone(),
             reflected,
         })
     };
-    renumberings(elements, x)
+    renumberings(within, elements, x)
         .into_iter()
         .flat_map(sides)
-        .filter(|found| distance(&found.apply(x, masses), x) < SAME_PLACE)
+        .map(|found| {
+            let image = found.apply(x, masses);
+            (found, image)
+        })
+        .filter(|(_, image)| distance(image, x) < within)
+        .collect()
+}
+
+/// The rearrangements that take a minimum to itself, each with the energy of the image on the
+/// harmonic surface of the minimum. `hessian` is row-major.
+fn rearrangements_of_well(
+    elements: &[String],
+    minimum: &[f64],
+    hessian: &[f64],
+) -> Vec<(Rearrangement, f64)> {
+    let energy = |image: Vec<f64>| {
+        let step: Vec<f64> = image.iter().zip(minimum).map(|(a, b)| a - b).collect();
+        let rows = hessian.chunks_exact(step.len());
+        let force: Vec<f64> = rows.map(|row| exact_dot_f64(row, &step)).collect();
+        0.5 * exact_dot_f64(&force, &step)
+    };
+    rearrangements_within(NEAR_PLACE, elements, None, minimum)
+        .into_iter()
+        .map(|(operation, image)| (operation, energy(image)))
+        .filter(|(_, energy)| *energy < SAME_WELL)
         .collect()
 }
 
 /// Atoms in another order with the same elements and nearly the same distances.
-fn renumberings(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
+fn renumberings(within: f64, elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
     let between = |i: usize, j: usize| distance(&x[3 * i..3 * i + 3], &x[3 * j..3 * j + 3]);
     let mut found = vec![Vec::new()];
     for atom in 0..elements.len() {
@@ -78,7 +129,7 @@ fn renumberings(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
             elements[place] == elements[atom]
                 && !places.contains(&place)
                 && places.iter().enumerate().all(|(other, &taken)| {
-                    (between(place, taken) - between(atom, other)).abs() < 2.0 * SAME_PLACE
+                    (between(place, taken) - between(atom, other)).abs() < 2.0 * within
                 })
         };
         let longer = |places: &Vec<usize>| -> Vec<Vec<usize>> {
@@ -100,28 +151,57 @@ pub struct EquivalentCrossings {
     pub count: usize,
 }
 
+/// The crossing points around one minimum.
+#[derive(Clone, Debug)]
+pub struct Crossings {
+    pub kinds: Vec<EquivalentCrossings>,
+    /// Distance of the crossing point from the nearest image that counts as the same one although
+    /// [`rearrangements`] does not take it for it. Between these two limits it is open whether
+    /// there are two.
+    pub undecided_image: Option<f64>,
+    /// Set when the minimum may be one without the symmetry that the count is for.
+    pub undecided_minimum: Option<UndecidedMinimum>,
+}
+
+/// A minimum that is not quite as symmetric as the count of its crossings takes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UndecidedMinimum {
+    /// Largest energy of an image that adds a crossing, on the harmonic surface of the minimum,
+    /// in hartree.
+    pub energy: f64,
+    /// All crossings over those of the images that are certain.
+    pub excess: f64,
+}
+
 /// The crossing points around one minimum that are rearrangements of the one at `crossing`.
 ///
 /// A rearrangement that keeps the minimum takes the crossing point to one that the same well
 /// reaches as well. It is another one unless it also keeps the crossing point. Isotopes can sit
-/// on different places of it, and those crossing points are listed apart.
+/// on different places of it, and those crossing points are listed apart. `hessian` is that of
+/// the reactant at the minimum, row-major.
 pub fn equivalent_crossings(
     elements: &[String],
     masses: &[f64],
-    minimum: &[f64],
+    (minimum, hessian): (&[f64], &[f64]),
     crossing: &[f64],
-) -> Result<Vec<EquivalentCrossings>, SiError> {
+) -> Result<Crossings, SiError> {
     let own = rearrangements(elements, None, crossing);
-    let mut images: Vec<Vec<f64>> = Vec::new();
+    let mut images: Vec<(Vec<f64>, f64)> = Vec::new();
     let mut found: Vec<EquivalentCrossings> = Vec::new();
-    for operation in rearrangements(elements, None, minimum) {
+    let mut undecided_image: Option<f64> = None;
+    for (operation, energy) in rearrangements_of_well(elements, minimum, hessian) {
         let image = operation.apply(crossing, None);
-        let known = |other: &Vec<f64>| {
+        let away = distance(&image, crossing);
+        if (SAME_PLACE..2.0 * SAME_PLACE).contains(&away) {
+            undecided_image = Some(undecided_image.map_or(away, |nearest| nearest.min(away)));
+        }
+        let known = images.iter_mut().find(|(other, _)| {
             let mut turned = image.clone();
             rgmin::align_rigid(&mut turned, other, None, [false; 3]);
             distance(&turned, other) < 2.0 * SAME_PLACE
-        };
-        if images.iter().any(known) {
+        });
+        if let Some((_, least)) = known {
+            *least = least.min(energy);
             continue;
         }
         let mut there = vec![0.0; masses.len()];
@@ -141,23 +221,19 @@ pub fn equivalent_crossings(
                 count: 1,
             }),
         }
-        images.push(image);
+        images.push((image, energy));
     }
     if found.is_empty() {
         return Err(SiError::value("the structures have no atoms"));
     }
-    Ok(found)
-}
-
-/// Distance of `crossing` from the nearest image that [`equivalent_crossings`] takes for the
-/// same crossing point although [`rearrangements`] does not. Between these two limits it is open
-/// whether there are two.
-pub fn undecided_image(elements: &[String], minimum: &[f64], crossing: &[f64]) -> Option<f64> {
-    rearrangements(elements, None, minimum)
-        .iter()
-        .map(|operation| distance(&operation.apply(crossing, None), crossing))
-        .filter(|image| (SAME_PLACE..2.0 * SAME_PLACE).contains(image))
-        .min_by(f64::total_cmp)
+    let energy = images.iter().map(|(_, energy)| *energy).fold(0.0, f64::max);
+    let certain = images.iter().filter(|(_, energy)| *energy < DOUBTFUL_WELL);
+    let excess = images.len() as f64 / certain.count() as f64;
+    Ok(Crossings {
+        kinds: found,
+        undecided_image,
+        undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(UndecidedMinimum { energy, excess }),
+    })
 }
 
 #[cfg(test)]
@@ -181,12 +257,25 @@ mod tests {
         x
     }
 
-    fn crossings(hydrogen: [f64; 3], crossing: &[f64]) -> Vec<(Vec<f64>, usize)> {
+    /// The minimum with one spring for each coordinate.
+    fn around(minimum: &[f64], spring: f64, masses: &[f64], crossing: &[f64]) -> Crossings {
+        let n = minimum.len();
+        let hessian: Vec<f64> = (0..n * n)
+            .map(|k| if k % (n + 1) == 0 { spring } else { 0.0 })
+            .collect();
+        equivalent_crossings(&elements(), masses, (minimum, &hessian), crossing).unwrap()
+    }
+
+    fn all_around(hydrogen: [f64; 3], crossing: &[f64]) -> Crossings {
         let minimum = methoxy([(-0.7, 0.0), (-0.7, 120.0), (-0.7, 240.0)]);
         let masses = [&[12.0, 16.0], &hydrogen[..]].concat();
-        equivalent_crossings(&elements(), &masses, &minimum, crossing)
-            .unwrap()
-            .into_iter()
+        around(&minimum, 0.3, &masses, crossing)
+    }
+
+    fn crossings(hydrogen: [f64; 3], crossing: &[f64]) -> Vec<(Vec<f64>, usize)> {
+        let found = all_around(hydrogen, crossing);
+        assert_eq!(found.undecided_minimum, None);
+        (found.kinds.into_iter())
             .map(|found| (found.masses[2..].to_vec(), found.count))
             .collect()
     }
@@ -215,16 +304,35 @@ mod tests {
 
     #[test]
     fn an_image_between_the_two_limits_is_undecided() {
-        let minimum = methoxy([(-0.7, 0.0), (-0.7, 120.0), (-0.7, 240.0)]);
         let undecided = |height: f64| {
             let crossing = methoxy([(0.3, 0.0), (-0.9 - height, 150.0), (-0.9 + height, 210.0)]);
-            let count = crossings([LIGHT; 3], &crossing)[0].1;
-            (undecided_image(&elements(), &minimum, &crossing), count)
+            let found = all_around([LIGHT; 3], &crossing);
+            (found.undecided_image, found.kinds[0].count)
         };
         assert_eq!(undecided(0.0), (None, 3));
         let (image, count) = undecided(0.08);
         assert!((0.1..0.2).contains(&image.unwrap()), "{image:?}");
         assert_eq!(count, 3);
         assert_eq!(undecided(0.3), (None, 6));
+    }
+
+    /// The first hydrogen atom of the minimum is higher than the others, so only the mirror
+    /// plane through it is left. The same distance can be a soft turn or a stiff bond.
+    #[test]
+    fn the_energy_of_its_image_decides_whether_a_minimum_is_symmetric() {
+        let skew = methoxy([(0.3, 0.0), (-1.4, 130.0), (-0.4, 210.0)]);
+        let count = |height: f64, spring: f64| {
+            let minimum = methoxy([(-0.7 + height, 0.0), (-0.7, 120.0), (-0.7, 240.0)]);
+            let masses = [12.0, 16.0, LIGHT, LIGHT, LIGHT];
+            let found = around(&minimum, spring, &masses, &skew);
+            (found.kinds[0].count, found.undecided_minimum)
+        };
+        assert_eq!(count(0.001, 0.3), (6, None));
+        assert_eq!(count(0.09, 0.8), (2, None));
+        assert_eq!(count(0.25, 1e-3), (6, None));
+        let (all, doubt) = count(0.03, 0.8);
+        let doubt = doubt.unwrap();
+        assert_eq!((all, doubt.excess), (6, 3.0));
+        assert!((DOUBTFUL_WELL..SAME_WELL).contains(&doubt.energy));
     }
 }

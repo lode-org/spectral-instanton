@@ -279,6 +279,7 @@ impl Diabatic {
             paths: Some(self.records(&paths, found, beta)),
             wall_seconds: started.elapsed().as_secs_f64(),
         }
+        .with_a_number()
     }
 
     fn records(

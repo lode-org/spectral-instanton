@@ -29,7 +29,7 @@ use rgpot_core::types::{rgpot_force_input_t, rgpot_force_out_t};
 /// Largest difference of a mixed second derivative and its transpose that counts as noise,
 /// by the largest entry. Differences of converged gradients stay below 0.001, and a gradient
 /// of another electronic state gives about 1.
-const LARGEST_ASYMMETRY: f64 = 0.05;
+pub(crate) const LARGEST_ASYMMETRY: f64 = 0.05;
 
 /// Largest difference in hartree between the change of an energy over a short step and the
 /// integral of the gradients that counts as noise. AM1 of hydroxymethylene stays below 3e-6,

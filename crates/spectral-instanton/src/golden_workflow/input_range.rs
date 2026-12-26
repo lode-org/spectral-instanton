@@ -3,6 +3,7 @@
 //! The limits are far from every system. Outside them a rate overflows or is zero, or the
 //! path needs more memory than a computer has.
 
+use super::molecule::SurfacesConfig;
 use super::{GoldenConfig, Model, ModelConfig, INVERSE_CM};
 use crate::error::SiError;
 use crate::linalg;
@@ -39,6 +40,17 @@ fn require_between(key: &str, value: f64, limits: [f64; 2], unit: &str) -> Resul
     }
     Err(SiError::value(format!(
         "{key} is {value:e} {unit}, and its size has to be from {smallest:e} to {largest:e} {unit}"
+    )))
+}
+
+/// The minimum of the reactant is its lowest point, so every crossing point is above it.
+fn require_height(value: f64) -> Result<(), SiError> {
+    if value > 0.0 && value <= LARGEST_ENERGY_KCAL_MOL {
+        return Ok(());
+    }
+    Err(SiError::value(format!(
+        "model.surfaces.crossing_height_kcal_mol is {value:?} kcal/mol, and the crossing point has \
+         to be above the minimum of the reactant, by at most {LARGEST_ENERGY_KCAL_MOL:e} kcal/mol"
     )))
 }
 
@@ -85,8 +97,21 @@ pub(super) fn require(config: &GoldenConfig) -> Result<(), SiError> {
             }
             require_coupling(*coupling_cm1)
         }
-        ModelConfig::CrossingLines { coupling_cm1, .. }
-        | ModelConfig::Molecule { coupling_cm1, .. } => require_coupling(*coupling_cm1),
+        ModelConfig::CrossingLines { coupling_cm1, .. } => require_coupling(*coupling_cm1),
+        ModelConfig::Molecule {
+            coupling_cm1,
+            surfaces,
+            ..
+        } => {
+            if let SurfacesConfig::Quadratic {
+                crossing_height_kcal_mol: Some(height),
+                ..
+            } = surfaces
+            {
+                require_height(*height)?;
+            }
+            require_coupling(*coupling_cm1)
+        }
         ModelConfig::CrossingPoint {
             reduced_mass_amu,
             mean_gradient_hartree_bohr,

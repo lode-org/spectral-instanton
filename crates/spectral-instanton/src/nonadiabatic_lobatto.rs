@@ -77,7 +77,7 @@ pub(crate) use dense::{mass_weighted, row_major};
 pub(crate) use mesh::PanelSamples;
 pub(crate) use partition::{
     height_of_minimum, log_rigid_factor, minimum_offset, per_root_mass, reactant_partition,
-    RigidSplit,
+    largest_component, rigid_part, RIGID_FORCE, RigidSplit,
 };
 pub use mesh::SurfaceCalls;
 pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantCheck, ReactantWell};
@@ -356,6 +356,17 @@ impl LobattoGoldenOrbit {
     /// Turning point on the product surface.
     pub fn turning_product(&self) -> &[f64] {
         self.mesh.turning_point(&self.dofs, 1)
+    }
+
+    /// Energy that the path keeps, `V - m v^2 / 2` in imaginary time.
+    pub(crate) fn energy(&self) -> f64 {
+        // Next to the turning point nearly all of it is that of the surface.
+        let panel = &self.samples[0];
+        let last = self.mesh.layout.elements[0] - 1;
+        let (length, _) = self.mesh.element_length(&self.dofs, self.period, 0, last);
+        let slope = &panel.dx[panel.dx.len() - self.mesh.layout.dim..];
+        let kinetic = 0.5 * mesh::weighted_square(&self.masses, slope) * (2.0 / length).powi(2);
+        panel.energy[panel.energy.len() - 1] - kinetic
     }
 
     /// Largest component of the scaled gradient, see

@@ -17,6 +17,7 @@
 //! `s±`, so the nodes next to the ends keep full relative precision and no
 //! value has to be clamped back into the domain of `acos` or `sqrt`.
 
+use crate::bound::ActionSum;
 use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
@@ -569,26 +570,11 @@ pub fn evaluate<P: Pes>(
     let pot = potential_projection(&gradient, k_count, d, grid)?;
     let kin = kinetic_gradient(coeff, k_count, masses, grid)?;
     let xphi = on_grid(coeff, k_count, d, grid, 1)?;
-    let mut action = 0.0;
-    let mut b_int = 0.0;
-    let mut priced = crate::bound::ActionBound::new();
-    for t in 0..nodes {
-        let mut density = 0.0;
-        let mut wide_density = crate::bound::Density::zero();
-        for a in 0..d {
-            let sample = xphi[t * d + a];
-            density += masses[a] * sample * sample;
-            let _ = wide_density.include(masses[a], sample);
-        }
-        let w = 2.0 * grid.weights[t];
-        b_int += w * density * grid.rate[t];
-        action += w * (0.5 * density * grid.rate[t] + (got.energy[t] - e_ts) / grid.rate[t]);
-        let _ = priced.include_node(&wide_density, got.energy[t], e_ts, w, grid.rate[t]);
-    }
-    if !action.is_finite() || !b_int.is_finite() {
+    let sum = ActionSum::new(masses, &xphi, &got.energy, e_ts, &grid.weights, &grid.rate);
+    if !sum.action.is_finite() || !sum.b_int.is_finite() {
         return Err(SiError::runtime("the chirped action is not finite"));
     }
-    let action_width = priced.error(action)?;
+    let action_width = sum.width()?;
     let mut residual = pot.clone();
     let mut residual_log_beta = pot;
     for i in 0..residual.len() {
@@ -598,8 +584,8 @@ pub fn evaluate<P: Pes>(
     Ok(ChirpEval {
         residual,
         residual_log_beta,
-        action,
-        b_int,
+        action: sum.action,
+        b_int: sum.b_int,
         path,
         gradient,
         action_width,

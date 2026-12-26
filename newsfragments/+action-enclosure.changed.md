@@ -1,0 +1,1 @@
+The error bound of the chirped and of the pulse-shaped action comes from double-double sums on the error-free transforms of rgsafemath. It replaces interval arithmetic on 128-bit integers and gives the same bounds.

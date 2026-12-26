@@ -33,7 +33,9 @@ term with two levels, and the P^-4 term with three.
 `table` first prints the fewest gradients for a given error. For i-PI that is
 the cheapest level of all ladders whose error against the reference is small
 enough, extrapolated or not. For spectral-instanton it is the cheapest setting
-whose own stated bar is small enough.
+whose own stated bar is small enough, and beside it the cheapest one by its
+error against the reference, the rule for i-PI. A user of either program does
+not know that error.
 
 spectral-instanton solves every temperature on its own. A product of the Hessian
 with a direction counts as two gradients there, the price of a central difference.
@@ -545,8 +547,11 @@ def shown(value):
 
 
 def print_cheapest(ladders, spectral, exact):
-    print("| T (K) | error | i-PI | level | spectral-instanton | setting |")
-    print("|---:|---:|---:|---|---:|---|")
+    print(
+        "| T (K) | error | i-PI, by its error | level "
+        "| spectral-instanton, by its bar | setting | by its error | setting |"
+    )
+    print("|---:|---:|---:|---|---:|---|---:|---|")
     for temperature, reference in exact.items():
         rings = [
             (gradients, abs(error), f"{beads} beads, {used} of the ladder")
@@ -559,14 +564,15 @@ def print_cheapest(ladders, spectral, exact):
             )
             if error is not None
         ]
-        settings = [
-            (row["gradients"], row["bar"], row["setting"])
-            for row in spectral
-            if row["temperature_K"] == temperature
+        rows = [row for row in spectral if row["temperature_K"] == temperature]
+        stated = [(row["gradients"], row["bar"], row["setting"]) for row in rows]
+        actual = [
+            (row["gradients"], abs(row["ln_kappa"] - reference), row["setting"])
+            for row in rows
         ]
         for limit in LIMITS:
             cells = [f"{temperature:g}", f"{limit:.0e}"]
-            for row in (cheapest(rings, limit), cheapest(settings, limit)):
+            for row in (cheapest(each, limit) for each in (rings, stated, actual)):
                 cells += ["", ""] if row is None else [str(row[0]), row[2]]
             print(f"| {' | '.join(cells)} |")
     print()

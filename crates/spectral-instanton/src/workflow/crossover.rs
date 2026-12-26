@@ -270,11 +270,14 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         (
             Some(Formula::UniformBendIntegrated | Formula::UniformRotationIntegrated),
             Some(uniform),
-            Some((_, _, bar)),
-        ) => (
-            row.recommended.as_ref()?.ln_kappa,
-            uniform.bar.numerical.map(|own| own + bar),
-        ),
+            soft,
+        ) => {
+            let (_, bar) = shift_at_rest(row).or(soft.map(|(_, _, bar)| (0.0, bar)))?;
+            (
+                row.recommended.as_ref()?.ln_kappa,
+                uniform.bar.numerical.map(|own| own + bar),
+            )
+        }
         (Some(formula), _, Some((integrated, ln_kappa, bar))) if formula == integrated => {
             (ln_kappa, Some(bar))
         }
@@ -519,6 +522,9 @@ fn soft_shift(row: &RateRecord) -> Option<f64> {
 /// the plain rate and breaks down with it towards the crossover, so the uniform
 /// rate takes the shift alone.
 fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
+    if let Some((shift, own)) = shift_at_rest(row) {
+        return or_integrated_at_rest(best, shift, own);
+    }
     let (Some((integral, integrated, own)), Some(shift)) = (over_soft_mode(row), soft_shift(row))
     else {
         return best;
@@ -571,6 +577,33 @@ fn is_at_rest(row: &RateRecord) -> bool {
     uniform.is_some_and(|rate| rate.ln_kappa.is_some() && rate.temperature_ratio >= 1.0)
 }
 
+/// How far the integral over the bend at the saddle moves the uniform rate, and
+/// its error, where the path rests there.
+fn shift_at_rest(row: &RateRecord) -> Option<(f64, f64)> {
+    let bend = row.bend_estimate.as_ref().filter(|_| is_at_rest(row))?;
+    Some((bend.shift?, bend.bar?))
+}
+
+/// The uniform rate has the harmonic partition function of the bend at the saddle,
+/// and how the harmonic bend changes along the path. The shift replaces the first
+/// by the one of the bend's own potential, so the second stays.
+fn or_integrated_at_rest(best: Recommendation, shift: f64, own: f64) -> Recommendation {
+    if best.formula != Formula::Uniform || shift.abs() <= allowed(Some(&best)) {
+        return best;
+    }
+    Recommendation {
+        formula: Formula::UniformBendIntegrated,
+        ln_kappa: best.ln_kappa + shift,
+        bar: best.bar.map(|bar| bar + own),
+        reason: format!(
+            "the bend at the saddle is soft: the integral over its potential there moves ln kappa \
+             by {shift:.2}, more than the bar, and this is the uniform rate moved by as much. The \
+             uniform one is used because {}",
+            best.reason
+        ),
+    }
+}
+
 /// Whether to look at the potential of the bend at the saddle.
 pub(super) fn needs_bend_at_rest(config: &WorkflowConfig, row: &RateRecord) -> bool {
     is_at_rest(row)
@@ -579,44 +612,34 @@ pub(super) fn needs_bend_at_rest(config: &WorkflowConfig, row: &RateRecord) -> b
         && integrates_bend(config)
 }
 
-/// The warning of a row at or above the crossover, where no integral over a soft
-/// mode corrects the rate.
+/// The warning of a row at or above the crossover without an integral over the
+/// soft mode.
 fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> {
-    const LEFT: &str = "The bar does not contain this, and no setting corrects it at or above the \
-                        crossover temperature";
     if config.internal_rotation.is_some() {
-        return Some(format!(
+        return Some(
             "the internal rotation is harmonic in this rate, which can then be far too high. The \
              integral over it needs an orbit, so its rates below the crossover temperature show \
-             by how much. {LEFT}"
-        ));
+             by how much. The bar does not contain this, and no setting corrects it at or above \
+             the crossover temperature"
+                .to_string(),
+        );
     }
-    let estimate = row.bend_estimate.as_ref();
-    let Some(shift) = estimate.and_then(|bend| bend.shift) else {
-        let missing = match estimate.and_then(|bend| bend.refusal.as_deref()) {
-            Some(reason) => format!("was refused: {reason}"),
-            None if surface_takes_bend(&config.pes) => {
-                "is not computed (bend_integral = true gives it for a free nonlinear molecule \
-                 whose saddle has a threefold axis)"
-                    .to_string()
-            }
-            None => "is not available on this surface".to_string(),
-        };
-        return Some(format!(
-            "a soft bend would not show: the estimate of what it does to this rate {missing}. \
-             Where it is soft this rate is too high. {LEFT}"
-        ));
-    };
-    if shift.abs() <= allowed(row.recommended.as_ref()) {
+    if shift_at_rest(row).is_some() {
         return None;
     }
+    let refusal = (row.bend_estimate.as_ref()).and_then(|bend| bend.refusal.as_deref());
+    let missing = match refusal {
+        Some(reason) => format!("was refused: {reason}"),
+        None if surface_takes_bend(&config.pes) => {
+            "is not computed (bend_integral = true gives it for a free nonlinear molecule whose \
+             saddle has a threefold axis)"
+                .to_string()
+        }
+        None => "is not available on this surface".to_string(),
+    };
     Some(format!(
-        "the bend of the molecule at the saddle is soft and is harmonic in this rate. By the \
-         potential of the bend there, ln kappa is too {} by about {:.2}, a factor of {:.1} in the \
-         rate. {LEFT}",
-        if shift < 0.0 { "high" } else { "low" },
-        shift.abs(),
-        shift.abs().exp()
+        "a soft bend would not show: the integral over its potential at the saddle {missing}. \
+         Where the bend is soft this rate is too high, and the bar does not contain that"
     ))
 }
 
@@ -1017,23 +1040,33 @@ mod tests {
             "{text}"
         );
         let mut at_rest = |shift: Option<f64>| {
+            lost.recommended = Some(best(Formula::Uniform, 1.0));
             lost.bend_estimate = Some(BendEstimate {
                 shift,
+                bar: shift.map(|_| 0.01),
                 refusal: shift.is_none().then(|| "no pair".to_string()),
                 ..BendEstimate::default()
             });
-            warning("", &lost)
+            settle(&config(""), &mut lost);
+            (
+                lost.recommended.clone().expect("a rate"),
+                lost.warning.clone(),
+            )
         };
-        assert!(at_rest(Some(-0.09)).is_none());
-        for (shift, said) in [
-            (Some(-0.5), "the bend of the molecule at the saddle is soft"),
-            (Some(-0.5), "too high by about 0.50, a factor of 1.6"),
-            (Some(0.5), "too low by about 0.50"),
-            (None, "was refused: no pair"),
-        ] {
-            let text = at_rest(shift).expect("a warning");
-            assert!(text.contains(said), "{text}");
+        let (stiff, warning_of) = at_rest(Some(-0.09));
+        assert_eq!((stiff.formula, stiff.ln_kappa), (Formula::Uniform, 1.0));
+        assert!(warning_of.is_none());
+        for shift in [-0.5, 0.5] {
+            let (soft, warning_of) = at_rest(Some(shift));
+            assert_eq!(soft.formula, Formula::UniformBendIntegrated);
+            assert!((soft.ln_kappa - 1.0 - shift).abs() < 1.0e-15);
+            assert!((soft.bar.expect("bar") - 0.11).abs() < 1.0e-15);
+            assert!(warning_of.is_none());
         }
+        let (refused, warning_of) = at_rest(None);
+        assert_eq!(refused.formula, Formula::Uniform);
+        let text = warning_of.expect("a warning");
+        assert!(text.contains("was refused: no pair"), "{text}");
         lost.bend_estimate = None;
         let turn = "[internal_rotation]\naxis = [0, 1]\nrotor = [2]\nframe = [3]";
         let text = warning(turn, &lost).expect("rotation");

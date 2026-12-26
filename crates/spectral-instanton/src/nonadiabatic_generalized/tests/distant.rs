@@ -259,6 +259,46 @@ fn two_closed_wells_whose_correlation_does_not_decay_have_no_rate() {
     assert!(solve(&double_well(12.0), 12.0, 1e-4).is_ok());
 }
 
+/// Wells at -4 and 4 with guesses for them that are closer to the crossing.
+struct CloseGuesses;
+
+impl GeneralizedNaModel for CloseGuesses {
+    fn v0_jet(&self, x: f64) -> (f64, f64, f64) {
+        BiasedHarmonic { bias: 0.03 }.v0_jet(x)
+    }
+
+    fn v1_jet(&self, x: f64) -> (f64, f64, f64) {
+        BiasedHarmonic { bias: 0.03 }.v1_jet(x)
+    }
+
+    fn mass(&self) -> f64 {
+        1.0
+    }
+
+    fn hbar(&self) -> f64 {
+        1.0
+    }
+
+    fn x_reactant_guess(&self) -> f64 {
+        -1.5
+    }
+
+    fn x_product_guess(&self) -> f64 {
+        1.5
+    }
+}
+
+/// At the distance between the guesses behind their minima these wells are below the crossing.
+#[test]
+fn closed_wells_are_found_from_their_minima_and_not_from_the_guesses() {
+    match solve(&CloseGuesses, 16.0, 1e-3) {
+        Err(GeneralizedNaRefusal::NoDecay { half_period, .. }) => {
+            assert_close(half_period / PI, 1.0, 1e-9, "half a period");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The first number is `1 - I / rate` with the golden rule `I` integrated over one period. The
 /// two terms of the next order cancel for the first wells, so it does not show their error.
 #[test]

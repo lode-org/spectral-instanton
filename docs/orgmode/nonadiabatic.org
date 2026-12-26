@@ -308,7 +308,14 @@ The solver integrates a Gaussian without an end. The table compares it with the 
 
 A row with more than 0.75 is refused. This happens in the cold for nearly equal wells: without a bias at $x_0 = 4$ the part is 0.73 at $\beta = 12$, 0.89 at 14 and 0.999 at 24. A bias of $0.15\, \hbar\omega$ or more is enough for a rate at any temperature. When the frequencies of the wells differ, the larger one counts. A well counts as closed when its potential is above the crossing at the distance between the wells behind its minimum. The wells of the reference and the repulsive curve of a bond are open there, and the rule does not touch them.
 
-A rate that is not refused can still be too large. =return_excess= is the part of it that the integral over one period does not have. It is computed for the bias $\varepsilon$ of the wells, from the factor $e^{i \varepsilon (s - \sin s) / \hbar\omega}$ at the phase $s = \omega t$ of the vibration. It is up to 0.19, and negative for a rate that is too small. =next_order= does not show it for every bias, because its two terms have opposite signs. For $x_0 = 3$, a bias of 0.1174 and $\beta = 11.89$ it is -0.01, while the rate is 1.20 times the integral. In 144 rows with 10 to 74 % left, the command warns for 82 of the 83 rates that are more than 5 % too large, with an excess within 0.03 of the true one. The value is absent when a well is open.
+A rate that is not refused can still be too large. =return_excess= is the part of it that the integral over one period does not have. It is computed for the bias $\varepsilon$ of the wells, from the factor $e^{i \varepsilon (s - \sin s) / \hbar\omega}$ at the phase $s = \omega t$ of the vibration. It is up to 0.19, and negative for a rate that is too small. =next_order= does not show it for every bias, because its two terms have opposite signs. For $x_0 = 3$, a bias of 0.1174 and $\beta = 11.89$ it is -0.01, while the rate is 1.20 times the integral. The value is absent when a well is open.
+
+It is an estimate from the decay at $t = 0$ and the bias, and the coupling is not in it. Its sign and its size are confirmed for couplings of 0.001 to 0.05 only, against the golden rule integrated over one period:
+
+- In 144 rows with 10 to 74 % left and a coupling of 0.001, the command warns for 82 of the 83 rates that are more than 5 % too large. The excess is within 0.03 of the true one.
+- In 264 rows of a wider scan with this warning and couplings of 0.001 to 0.05, every rate is too large, by 2 to 14 %. The excess is within 0.04 of the true one.
+
+At a coupling of 0.25 or more the golden rule is no good reference. Neither the sign nor the size is confirmed there.
 
 ** Accuracy and limits
 The table has the ratio to the exact rate with all energies for the model of the reference with $\beta = 6$.

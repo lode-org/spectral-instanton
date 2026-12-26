@@ -1,8 +1,9 @@
 /* A stand-in for libpotlibc.so with small surfaces of known answers and of known
  * faults. It repeats the declarations of potlibc.h that spectral-instanton
- * calls. WITH_GET_ATOM adds potlibc_get_atom, which only later versions of
- * potlibc have. */
+ * calls. LATER_VERSION adds the calls that potlibc has only after version
+ * 0.2.2. */
 #include <complex.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -31,6 +32,21 @@ typedef struct {
     const char *mass_reference;
 } potlibc_atom;
 
+typedef struct {
+    int charge;
+    int charge_source;
+    const char *charge_reference;
+    int multiplicity;
+    const char *multiplicity_reference;
+} potlibc_electronic_state;
+
+typedef struct {
+    int source;
+    const double *coordinates;
+    const char *description;
+    const char *reference;
+} potlibc_reference_geometry;
+
 enum { SUCCESS = 0, SURFACE_UNAVAILABLE = 3, NONFINITE_RESULT = 9, ATOM_COUNT_REQUIRED = 11 };
 
 typedef struct {
@@ -44,7 +60,7 @@ static const surface surfaces[] = {
     {"barrier", 1, {1}},     {"stops", 1, {1}},      {"crashes", 1, {1}},
     {"not-finite", 1, {1}},  {"zero", 1, {1}},       {"no-energy", 1, {1}},
     {"water", 3, {8, 1, 1}}, {"methyl", 2, {0, 1}},  {"h3plusuno", 3, {1, 1, 1}},
-    {"any-size", 0, {0}},    {"turn", 4, {1, 6, 8, 1}},
+    {"any-size", 0, {0}},    {"no-charge", 1, {1}},   {"turn", 4, {1, 6, 8, 1}},
     {"free-pair", 2, {1, 1}},
 };
 
@@ -109,13 +125,42 @@ int potlibc_get_metadata(const surface *s, potlibc_metadata *m)
     return SUCCESS;
 }
 
-#ifdef WITH_GET_ATOM
+#ifdef LATER_VERSION
 int potlibc_get_atom(const surface *s, size_t i, potlibc_atom *atom)
 {
     if (s->numbers[i] == 0) {
         *atom = (potlibc_atom){"C*", "methyl group", 0, 1, 15.0, 1, ""};
     } else {
         *atom = (potlibc_atom){"", "", s->numbers[i], 0, NAN, 0, ""};
+    }
+    return SUCCESS;
+}
+
+int potlibc_get_electronic_state(const surface *s, potlibc_electronic_state *state)
+{
+    if (is(s, "no-charge")) {
+        *state = (potlibc_electronic_state){INT_MIN, 0, "the deposit states none", 0, ""};
+    } else if (is(s, "h3plusuno")) {
+        *state = (potlibc_electronic_state){1, 1, "H3plus", 0, ""};
+    } else {
+        *state = (potlibc_electronic_state){0, 2, "the formula", 0, ""};
+    }
+    return SUCCESS;
+}
+
+int potlibc_get_reference_geometry(const surface *s, potlibc_reference_geometry *geometry)
+{
+    static const double top[3] = {0.0, 0.0, 0.0};
+    static const double side[3] = {0.1, 0.0, 0.0};
+    static const double pair[6] = {0.0};
+    if (is(s, "barrier")) {
+        *geometry = (potlibc_reference_geometry){1, top, "top of the barrier", "b.f"};
+    } else if (is(s, "stops")) {
+        *geometry = (potlibc_reference_geometry){2, side, "test input", "s.f"};
+    } else if (is(s, "free-pair")) {
+        *geometry = (potlibc_reference_geometry){1, pair, "spring at rest", "p.f"};
+    } else {
+        *geometry = (potlibc_reference_geometry){0, NULL, "", ""};
     }
     return SUCCESS;
 }

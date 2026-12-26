@@ -18,9 +18,7 @@ use super::fixed_energy::{
     descends, flux, log_rate, require_bound_energy, require_level, vibrational_density, Cost,
     Density, EnergyRecord, NoResult,
 };
-use super::{
-    instanton, joined, GoldenRecord, ThermalPaths, FINE_ENOUGH, INVERSE_CM, KCAL_MOL,
-};
+use super::{instanton, joined, GoldenRecord, ThermalPaths, FINE_ENOUGH, INVERSE_CM, KCAL_MOL};
 use crate::climb::relax_minimum;
 use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
@@ -42,8 +40,10 @@ use crate::spectral::ExternalMotion;
 use crate::spin_boson::log_vibrational_partition;
 use crate::units::KB_HARTREE;
 use crate::RgpotGate;
+use crate::workflow::saddle::{self, Target};
 use crate::workflow::{
-    engine_gate, read_xyz, refusal_kind, resolve_path, EngineGate, Refusal, FOUR_CALL_STEP_BOHR,
+    engine_gate, read_xyz, refusal_kind, resolve_path, EngineGate, Refusal, StationaryPoint,
+    FOUR_CALL_STEP_BOHR,
 };
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
@@ -97,7 +97,7 @@ pub struct EngineConfig {
 pub enum SurfacesConfig {
     /// Both states from rgpot engines.
     Rgpot {
-        /// XYZ file of the minimum of the reactant.
+        /// XYZ file of the minimum of the reactant, which is searched for from there.
         minimum: PathBuf,
         /// XYZ file of the crossing point of lowest energy, with the atoms in the same order.
         crossing: PathBuf,
@@ -289,7 +289,7 @@ struct State {
 impl State {
     fn of_engine(engine: &RefCell<EngineGate>, x: &[f64]) -> Result<Self, SiError> {
         let mut engine = engine.borrow_mut();
-        let (energy, gradient) = engine.one(x)?;
+        let (energy, gradient) = engine.settled(x)?;
         let hessian = engine.checked_hessian(x, FOUR_CALL_STEP_BOHR)?;
         Ok(Self {
             energy,
@@ -312,6 +312,9 @@ impl State {
 pub struct MoleculeSummary {
     pub elements: Vec<String>,
     pub masses_amu: Vec<f64>,
+    /// The minimum of the reactant, where it is not the geometry of the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<StationaryPoint>,
     /// Vibrations of the reactant minimum as wavenumbers.
     pub reactant_frequencies_cm1: Vec<f64>,
     /// Energy of the reactant at the crossing point above the minimum.
@@ -408,6 +411,10 @@ struct Engines {
     states: [RefCell<EngineGate>; 2],
     /// Energy of the reactant minimum.
     zero: f64,
+    /// The minimum where it is not the geometry of the file, and what noise leaves of the way
+    /// to it.
+    minimum: Option<StationaryPoint>,
+    left: saddle::Left,
     /// Minimum of the product below the crossing point, once it was looked for.
     product: OnceCell<Option<Well>>,
 }
@@ -417,6 +424,8 @@ impl Engines {
         Self {
             states,
             zero,
+            minimum: None,
+            left: saddle::Left::default(),
             product: OnceCell::new(),
         }
     }
@@ -454,6 +463,28 @@ struct Well {
     coordinates: Vec<f64>,
     energy: f64,
     hessian: Vec<f64>,
+}
+
+/// The minimum of the reactant next to `file`, and what noise leaves of the way to it.
+///
+/// The vibrations change in first order with the distance from the minimum. A file with three
+/// decimals so misses the rate by far more than the path does, and its energy does not show it.
+fn relaxed_reactant(
+    engine: &RefCell<EngineGate>,
+    file: &[f64],
+    masses: &[f64],
+) -> Result<(Option<StationaryPoint>, Vec<f64>, saddle::Left), SiError> {
+    let mut engine = engine.borrow_mut();
+    let before = engine.calls();
+    let search = saddle::locate(Target::Minimum, &mut *engine, file, masses, true, false)?;
+    let forces = engine.calls() - before;
+    let Some(found) = search.found else {
+        return Ok((None, file.to_vec(), search.left));
+    };
+    let (energy, _) = engine.settled(file)?;
+    let mut point = found.shift(&found.x, file, energy);
+    point.forces = forces;
+    Ok((Some(point), found.x, search.left))
 }
 
 /// Masses of all coordinates in atomic units.
@@ -499,15 +530,23 @@ impl Molecule {
                     .map(|(engine, _, _)| RefCell::new(engine))
                 };
                 let states = [open(reactant)?, open(product)?];
-                let well = State::of_engine(&states[0], &minimum.coordinates_bohr)?;
+                let masses = coordinate_masses(masses_amu);
+                let (moved, bottom, left) =
+                    relaxed_reactant(&states[0], &minimum.coordinates_bohr, &masses)?;
+                let well = State::of_engine(&states[0], &bottom)?;
                 let at_crossing = |engine| State::of_engine(engine, &crossing.coordinates_bohr);
                 let crossed = [at_crossing(&states[0])?, at_crossing(&states[1])?];
                 let zero = well.energy;
+                let engines = Engines {
+                    minimum: moved,
+                    left,
+                    ..Engines::new(states, zero)
+                };
                 Self::new(
                     masses_amu,
-                    (minimum.symbols, minimum.coordinates_bohr, well),
+                    (minimum.symbols, bottom, well),
                     (crossing.symbols, crossing.coordinates_bohr, crossed),
-                    Some(Engines::new(states, zero)),
+                    Some(engines),
                 )
             }
             SurfacesConfig::Quadratic {
@@ -647,23 +686,26 @@ impl Molecule {
         MoleculeSummary {
             elements: self.elements.clone(),
             masses_amu: self.masses_amu.clone(),
+            minimum: (self.engines.as_ref()).and_then(|engines| engines.minimum.clone()),
             reactant_frequencies_cm1: self.frequencies.iter().map(|w| w / INVERSE_CM).collect(),
             crossing_height_kcal_mol: reactant / KCAL_MOL,
             crossing_gap_kcal_mol: (product - reactant) / KCAL_MOL,
         }
     }
 
-    /// Refuses a geometry of an engine that is not the minimum at this temperature. The energy
-    /// of a quadratic surface is already the one of its minimum.
-    fn require_minimum(&self, beta: f64) -> Result<(), SiError> {
-        if self.engines.is_none() {
-            return Ok(());
-        }
+    /// Error of the logarithm of the rate from the minimum of an engine, or the refusal of a
+    /// geometry that is not the minimum at this temperature. The energy of a quadratic surface
+    /// is already the one of its minimum.
+    fn minimum_error(&self, beta: f64) -> Result<f64, SiError> {
+        let Some(engines) = &self.engines else {
+            return Ok(0.0);
+        };
         let State {
             gradient, hessian, ..
         } = &self.reactant;
         let masses = coordinate_masses(&self.masses_amu);
-        minimum_offset(&self.minimum, gradient, hessian, &masses, beta, true).map(|_| ())
+        minimum_offset(&self.minimum, gradient, hessian, &masses, beta, true)?;
+        engines.left.error(beta)
     }
 
     fn channels(&self) -> Result<Vec<Channel<'_>>, SiError> {
@@ -705,13 +747,13 @@ impl Molecule {
         let mut cost = Cost::default();
         let mut newton_steps = 0;
         let masses = coordinate_masses(&self.masses_amu);
-        let prepared = self.require_minimum(beta).and_then(|_| {
+        let prepared = self.minimum_error(beta).and_then(|left| {
             let (partition, _) = reactant_partition(&self.well(), &masses, beta, 1.0, true)?;
-            Ok((self.channels()?, partition))
+            Ok((self.channels()?, partition, left))
         });
         let (solved, classical) = match &prepared {
             Err(error) => (Err(NoResult::from(error.clone())), Err(error.clone())),
-            Ok((channels, partition)) => {
+            Ok((channels, partition, left)) => {
                 let solve = |channel: &Channel<'_>| -> Result<Solved, NoResult> {
                     let path = instanton(channel, beta, coupling)?;
                     cost.gradients += path.calls.gradients;
@@ -722,10 +764,9 @@ impl Molecule {
                             + channel.log_rigid(&path, beta)
                             - partition.log
                             - per_second,
-                        error: path
-                            .error
-                            .total()
-                            .map(|error| error + partition.rounding + self.partition_noise(beta)),
+                        error: path.error.total().map(|error| {
+                            error + partition.rounding + self.partition_noise(beta) + left
+                        }),
                         beta,
                         next_order: None,
                         check: channel.check(&path, beta, coupling),
@@ -820,11 +861,13 @@ impl Molecule {
                 let energy = energy + zero_point;
                 let start = channel.start_beta(energy)?;
                 let flux = flux(channel, energy, start, coupling, &mut cost)?;
-                self.require_minimum(flux.at.beta)?;
+                // The vibrations of the minimum are in the density of states too, with at most the
+                // weight that they have here.
+                let left = 2.0 * self.minimum_error(flux.at.beta)?;
                 Ok(Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
                     error: Some(
-                        flux.total_error() + (flux.at.beta * self.zero_point_noise()).abs(),
+                        flux.total_error() + (flux.at.beta * self.zero_point_noise()).abs() + left,
                     )
                     .filter(|error| error.is_finite()),
                     beta: flux.at.beta,

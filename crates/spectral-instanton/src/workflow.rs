@@ -3161,60 +3161,69 @@ impl EngineSurface {
     /// of its direction, one for each of `widths`, and how far the change of
     /// the energy over each is from the integral of the two gradients. A pair
     /// whose differences do not `fit` met a gradient of another electronic
-    /// state and is taken again with other steps.
+    /// state and is taken again with other steps, before the next pair is
+    /// judged: `fit` may depend on the pairs before it, and the answer must not
+    /// depend on the size of a batch.
     fn central_differences(
         &mut self,
         pairs: &[Row],
         widths: &[f64],
         fit: impl Fn(&mut Self, &[(Vec<f64>, f64)], f64) -> bool,
     ) -> Result<Vec<Vec<Vec<f64>>>, SiError> {
-        let mut found = vec![Vec::new(); pairs.len()];
-        let mut left = Vec::with_capacity(pairs.len());
-        for (at, (x, v)) in pairs.iter().enumerate() {
+        let around = |x: &[f64], unit: &[f64], factor: f64| -> Vec<Vec<f64>> {
+            let steps = widths.iter().flat_map(|width| {
+                let step = factor * width;
+                [step, -step]
+            });
+            let moved = |step: f64| x.iter().zip(unit).map(|(x, v)| x + step * v).collect();
+            steps.map(moved).collect()
+        };
+        let unit = |v: &[f64]| {
             let norm = length(v);
             if norm <= f64::EPSILON {
-                found[at] = vec![vec![0.0; x.len()]; widths.len()];
+                return None;
+            }
+            Some(v.iter().map(|value| value / norm).collect::<Vec<_>>())
+        };
+        let units: Vec<_> = pairs.iter().map(|(_, v)| unit(v)).collect();
+        let points: Vec<_> = pairs
+            .iter()
+            .zip(&units)
+            .filter_map(|((x, _), unit)| Some(around(x, unit.as_ref()?, 1.0)))
+            .flatten()
+            .collect();
+        let mut answers = self.many(&points)?.into_iter();
+        let mut found = Vec::with_capacity(pairs.len());
+        for ((x, _), unit) in pairs.iter().zip(&units) {
+            let Some(unit) = unit else {
+                found.push(vec![vec![0.0; x.len()]; widths.len()]);
                 continue;
-            }
-            left.push((at, v.iter().map(|value| value / norm).collect::<Vec<_>>()));
-        }
-        for factor in [1.0].into_iter().chain(OTHER_PRODUCT_STEPS) {
-            let mut points = Vec::with_capacity(2 * widths.len() * left.len());
-            for (at, unit) in &left {
-                for width in widths {
-                    for sign in [1.0, -1.0] {
-                        let step = sign * (factor * width);
-                        let moved = pairs[*at].0.iter().zip(unit);
-                        points.push(moved.map(|(x, along)| x + step * along).collect());
-                    }
-                }
-            }
-            let answers = self.many(&points)?;
-            let mut again = Vec::new();
-            for ((at, unit), sides) in left.into_iter().zip(answers.chunks_exact(2 * widths.len()))
-            {
+            };
+            let mut sides: Vec<_> = answers.by_ref().take(2 * widths.len()).collect();
+            let mut factor = 1.0;
+            let mut others = OTHER_PRODUCT_STEPS.into_iter();
+            loop {
                 let differences: Vec<_> = sides
                     .chunks_exact(2)
                     .zip(widths)
                     .map(|(sides, width)| {
-                        central_difference(&sides[0], &sides[1], &unit, factor * width)
+                        central_difference(&sides[0], &sides[1], unit, factor * width)
                     })
                     .collect();
                 if fit(self, &differences, factor) {
-                    found[at] = differences.into_iter().map(|(along, _)| along).collect();
-                } else {
-                    again.push((at, unit));
+                    found.push(differences.into_iter().map(|(along, _)| along).collect());
+                    break;
                 }
-            }
-            left = again;
-            if left.is_empty() {
-                return Ok(found);
+                factor = others.next().ok_or_else(|| {
+                    SiError::runtime(format!(
+                        "the gradients of the engine near one geometry do not belong to one smooth surface: the Hessian-vector product along one direction stays inconsistent with {} different steps. {WRONG_STATE}",
+                        1 + OTHER_PRODUCT_STEPS.len(),
+                    ))
+                })?;
+                sides = self.many(&around(x, unit, factor))?;
             }
         }
-        Err(SiError::runtime(format!(
-            "the gradients of the engine near one geometry do not belong to one smooth surface: the Hessian-vector product along one direction stays inconsistent with {} different steps. {WRONG_STATE}",
-            1 + OTHER_PRODUCT_STEPS.len(),
-        )))
+        Ok(found)
     }
 
     /// Whether the central differences with `step` and with twice of it belong to one smooth
@@ -4607,6 +4616,29 @@ mod tests {
                     assert!((again - clean).abs() < 1e-7, "{method:?} {wrong}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_stiff_direction_later_in_a_batch_does_not_hide_a_wrong_state() {
+        let weak = (vec![0.7, -0.4, 1.1], vec![1.0, 0.0, 0.0]);
+        let stiff = (vec![0.7, -0.4, 100.0], vec![0.0, 0.0, 1.0]);
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+        let ask = |wrong: u64| {
+            let mut engine = quartic::batched(true);
+            quartic::OTHER_STATE.set(wrong);
+            let mut pairs = [weak.clone(), stiff.clone()].into_iter();
+            assert!(engine.expect(source, &mut pairs));
+            let product = engine.product(source, &weak.0, &weak.1).expect("product");
+            (product, engine.calls)
+        };
+        let (clean, calls) = ask(0);
+        assert_eq!(calls, 8);
+        // The weak direction meets it in the batch and when it is taken again.
+        let (again, calls) = ask(1 | 1 << 8);
+        assert_eq!(calls, 16);
+        for (again, clean) in again.iter().zip(&clean) {
+            assert!((again - clean).abs() < 1e-7, "{again} {clean}");
         }
     }
 

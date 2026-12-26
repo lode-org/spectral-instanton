@@ -851,7 +851,7 @@ crossing = "../../testdata/mch_wl_crossing.xyz"
 | Key                   | Meaning                                                                                                     |
 |-----------------------+-------------------------------------------------------------------------------------------------------------|
 | =surface=             | Name in the catalogue. One without diabatic states is refused.                                              |
-| =library=             | Optional. The file =libpotlibc.so=, see [[file:install.org][installation]]. It needs a version of potlibc with diabatic states. |
+| =library=             | Optional. The file =libpotlibc.so=, see [[file:install.org][installation]]. It needs potlibc 0.3.0 or later. |
 | =reactant=, =product= | Numbers of the two states in the order of potlibc, from 1 on. The first is not always the lowest.           |
 | =minimum=             | XYZ file in ångström of a point near the minimum of the reactant.                                           |
 | =crossing=            | XYZ file of a point near the lowest crossing, with the same atoms in the same order.                        |

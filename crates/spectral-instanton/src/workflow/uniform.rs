@@ -623,17 +623,18 @@ mod tests {
         assert_eq!(value(&off.results[0]).0, Formula::Uniform);
         let warning = off.results[0].warning.as_ref().expect("no integral");
         assert!(warning.contains("bend_integral = true"), "{warning}");
-        // Above the crossover nothing corrects the soft bend.
-        assert_eq!(value(hot).0, Formula::Uniform);
+        // Above the crossover the saddle takes the place of the orbit. A separate
+        // program gave -0.5782 for the shift.
+        assert_eq!(value(hot).0, Formula::UniformBendIntegrated);
+        assert!(hot.warning.is_none());
         let bend = hot.bend_estimate.as_ref().expect("an estimate");
-        let shift = bend.shift.expect("a shift");
-        assert!(-shift > value(hot).2.expect("a bar"), "{shift}");
-        let warning = hot.warning.as_ref().expect("a soft bend");
-        let size = format!("too high by about {:.2}", -shift);
+        let (shift, error) = bend.shift.zip(bend.bar).expect("a shift");
         assert!(
-            warning.contains("bend") && warning.contains(&size),
-            "{warning}"
+            (shift + 0.5782).abs() < 5.0e-4 && error < 1.0e-3,
+            "{shift} {error}"
         );
+        let own = hot.uniform.as_ref().and_then(|rate| rate.ln_kappa);
+        assert_eq!(Some(value(hot).1), own.map(|own| own + shift));
 
         let shared = used.crossover.expect("crossover").evaluations;
         let totals = used.results.iter().filter_map(|row| row.total_evaluations);

@@ -168,12 +168,13 @@ Below the crossover it is null with =bend_integral= in the configuration, on a s
 | Field         | Meaning                                                                                                              |
 |---------------+----------------------------------------------------------------------------------------------------------------------|
 | =shift=       | Estimate of what the integral over the bend adds to =ln κ=, negative where the rate without it is too high. Null when it was refused. |
+| =bar=         | Error of the integral at the saddle. Null below the crossover, where nothing measures the estimate.                   |
 | =evaluations= | Gradients, products and whole Hessians that it took.                                                                 |
 | =refusal=     | Why there is no estimate. The bend then counts as soft.                                                              |
 
 Below the crossover the estimate follows the bend in one direction on a ring of few beads, to two points. The bend is integrated where 1.5 times the shift exceeds the bar of the recommended rate, or the shift exceeds 0.3. Beyond that it is too small: on the CBE surface of H + CH4 it was within 0.03 of the integral from 300 to 120 K, and gave −0.40 at 100 K where the integral gives −0.59. A bar of null counts as 0.1.
 
-At and above the crossover the path rests at the saddle. The estimate is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. It is not added to any rate. A shift beyond the bar gives a =warning=.
+At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
@@ -193,12 +194,12 @@ Towards the crossover the integrated rate fails with the plain one that it is bu
 \ln\kappa = \ln\kappa_\mathrm{uniform} + (\ln\kappa_\mathrm{integrated} - \ln\kappa_\mathrm{plain}) .
 \]
 
-This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar= is the sum of both. [[file:limitations.org][Limitations]] has its error against exact rates. At and above the crossover there is no orbit to integrate over, so the recommended value jumps there by about that shift. The =warning= of those rows gives its size. Where the orbits next to the crossover contradict the plain rate, the uniform one is kept and =warning= names the shift that it leaves out.
+This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar= is the sum of both. [[file:limitations.org][Limitations]] has its error against exact rates. At and above the crossover there is no orbit to integrate over, and the =shift= of =bend_estimate= from the saddle takes the place of the bracket. The two approximations meet at the crossover to within 0.1 in the models that were tested. Where the orbits next to the crossover contradict the plain rate, the uniform one is kept and =warning= names the shift that it leaves out.
 
 ** =warning=
 Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
 
-At and above the crossover no setting integrates over the mode. The warning then names the bend and says by how much =ln κ= is too high or too low, where that is more than the bar by =bend_estimate=. Without an estimate it says that a soft bend would not show, and with =[internal_rotation]= that the rotation is harmonic in the rate.
+At and above the crossover the warning is set where the integral over the bend at the saddle was not computed or was refused. With =[internal_rotation]= it is always set there, because the rotation is harmonic in the rate and no setting corrects that.
 
 Just above the temperature where the orbit splits, two counts of its negative modes can disagree. The integral is then refused with both routes, and the rate that is left diverges; the warning says so. Below that temperature only =route = "chirped"= integrates over an internal rotation.
 

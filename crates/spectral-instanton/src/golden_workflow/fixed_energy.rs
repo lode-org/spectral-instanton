@@ -8,7 +8,8 @@ use rgsafemath_core::{exp_certified, ln_certified};
 use serde::Serialize;
 
 use super::{
-    far_from_exact, joined, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths, KCAL_MOL,
+    far_from_exact, joined, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths,
+    FINE_ENOUGH, KCAL_MOL,
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
@@ -371,14 +372,16 @@ pub(super) fn flux(
 ) -> Result<Flux, SiError> {
     let coarsest = ElementLengths::of(&model.options(start));
     let mut start = start;
-    let solve = |elements: &ElementLengths| {
+    let solve = |elements: &ElementLengths, steps: usize| {
         let mut finer = elements.finer(None);
         let mut paths: Vec<(f64, LobattoGoldenRate)> = Vec::new();
         let of_hessians = Cell::new(0.0_f64);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
+            let options = model.options(beta);
             let options = LobattoGoldenOptions {
                 reactant_check: ReactantCheck::NoReactant,
-                ..model.options(beta)
+                max_iterations: options.max_iterations.min(steps),
+                ..options
             };
             let found;
             (found, finer) = path_on(model, beta, coupling, elements, options);
@@ -394,7 +397,7 @@ pub(super) fn flux(
             let found = path(beta)?;
             let sample = ThermalLog {
                 log: model.log_internal_flux(&found, beta),
-                error: found.error.of_elements().unwrap_or(f64::INFINITY),
+                error: found.error.total().unwrap_or(f64::INFINITY),
             };
             paths.push((beta, found));
             Ok(sample)
@@ -413,7 +416,7 @@ pub(super) fn flux(
         }
         (found, finer)
     };
-    on_a_fine_mesh(coarsest, solve, |flux| flux.at.error)
+    on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |flux| flux.at.error)
 }
 
 /// The change of `ln N(E)` when each of its thermal instantons gets the whole integral over the

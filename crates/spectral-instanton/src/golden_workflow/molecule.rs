@@ -14,6 +14,8 @@ use std::time::Instant;
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
+use crate::spin_boson::log_vibrational_partition;
+
 use super::correlation::{without_free_bends, Correlation};
 use super::fixed_energy::{
     descends, flux, level_scatter, log_rate, near_the_lowest_level, reactant_states,
@@ -1550,7 +1552,7 @@ impl Molecule {
                 // weight that they have here.
                 let left = 2.0 * self.minimum_error(flux.at.beta)?;
                 let along = self.deviation_by_path(&flux.path);
-                let noise = along.zip(self.deviation_at_energy(above, flux.at.beta)?);
+                let noise = along.zip(self.deviation_at_energy(*above, flux.at.beta)?);
                 let noise =
                     noise.map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
                 Ok(Solved {

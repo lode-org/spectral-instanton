@@ -99,8 +99,8 @@ pub use biased::{biased_golden_rule_rate_zr, BiasedDoubleHarmonic};
 pub use bo_instanton::{bo_instanton_1d, bo_instanton_1d_rate_zr};
 pub use branch::{Branch, Flux};
 pub use flux_side::{
-    exact_two_channel_flux_side_rate, ExactFluxSideOptions, ExactFluxSideRate, LARGEST_DRIFT,
-    LARGEST_ROUNDING,
+    exact_two_channel_flux_side_rate, projected_two_channel_flux_side_rate, ExactFluxSideOptions,
+    ExactFluxSideRate, ProjectedFluxSideRate, LARGEST_DRIFT, LARGEST_ROUNDING,
 };
 pub use limits::{eyring_tst_rate_zr, golden_rule_analytic_rate_zr, marcus_rate_zr};
 pub use model::{GeneralizedNaModel, ZarotiadisDoubleHarmonic};
@@ -221,7 +221,8 @@ pub struct GeneralizedLobattoOptions {
     pub refine_xa: bool,
     /// Evaluate one branch of every set that is equal by symmetry.
     pub use_symmetry: bool,
-    /// Largest number of Newton steps for one path.
+    /// Largest number of Newton steps for one path. At low temperature a path inside the
+    /// well of the product can lie hundreds of `hbar` below its start, and needs more than 50.
     pub max_newton_iters: usize,
     /// Tolerance of the gradient of `S / hbar`, measured in the standard deviations
     /// of the path fluctuations. This is the Newton decrement.
@@ -236,7 +237,7 @@ impl Default for GeneralizedLobattoOptions {
             xa_grid: Vec::new(),
             refine_xa: true,
             use_symmetry: true,
-            max_newton_iters: 50,
+            max_newton_iters: 500,
             grad_tol: 1e-10,
         }
     }
@@ -437,6 +438,10 @@ pub struct GeneralizedNaRate {
 ///
 /// None of them is enough alone. Without such a position the surface near the crossing stays.
 ///
+/// Every branch needs a value at the surface of the rate, and at the farther ones that it is
+/// compared with. The mesh is refined when one has none, unless its path needs more than
+/// [`GeneralizedLobattoOptions::max_newton_iters`] steps.
+///
 /// The position is searched on a mesh of `elems_per_panel` elements. The rate is that of
 /// a mesh with halved elements at this position. Both are refined until the two rates
 /// differ by less than 0.5 %, which is [`GeneralizedNaRate::mesh_error`]. Halved elements
@@ -459,6 +464,7 @@ pub struct GeneralizedNaRate {
 /// - [`GeneralizedNaRefusal::TimeIntegral`]: the next order of the integral over time is
 ///   larger than the rate, which happens at low temperature.
 /// - [`GeneralizedNaRefusal::NoRate`]: no branch with a rate.
+/// - [`GeneralizedNaRefusal::Unresolved`]: a branch without a value.
 /// - [`GeneralizedNaRefusal::Mesh`]: 64 elements per panel do not resolve the rate.
 pub fn lobatto_generalized_na_rate(
     model: &dyn GeneralizedNaModel,
@@ -500,7 +506,14 @@ pub fn lobatto_generalized_na_rate(
             mesh_error,
             position_error,
         };
+        let unresolved = |surface: Surface| GeneralizedNaRefusal::Unresolved {
+            x_alpha: surface.x_alpha * system.length,
+            refused: surface.refused,
+        };
         if opts.degree == 1 {
+            if surface.is_unresolved() {
+                return Err(unresolved(surface));
+            }
             return report(&mesh, &rules, surface, evaluations, checks(None));
         }
         let halved = problem(2 * elements);
@@ -511,11 +524,16 @@ pub fn lobatto_generalized_na_rate(
         } else {
             finer.rate_change(&surface)
         };
-        if change <= LARGEST_MESH_ERROR {
+        let missing = [&finer, &surface].into_iter().find(|s| s.is_unresolved());
+        if change <= LARGEST_MESH_ERROR && missing.is_none() {
             let checks = checks(Some(change));
             return report(&halved, &rules, finer, evaluations, checks);
         }
-        if 4 * elements > MOST_ELEMENTS {
+        let finest = 4 * elements > MOST_ELEMENTS;
+        if let Some(surface) = missing.filter(|s| finest || s.needs_steps()) {
+            return Err(unresolved(surface.clone()));
+        }
+        if finest {
             return Err(GeneralizedNaRefusal::Mesh {
                 elements: 2 * elements,
                 change,

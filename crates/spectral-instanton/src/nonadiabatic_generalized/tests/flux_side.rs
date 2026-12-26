@@ -233,3 +233,64 @@ fn no_particle_comes_back_from_the_walls_before_the_plateau_ends() {
     let found = rate(&model, 6.0, &ExactFluxSideOptions::default());
     assert!(found.plateau_error < 0.01, "{found:?}");
 }
+
+/// Rates of separate code for the same open product: up to a coupling of 4 by scattering and
+/// the widths of the levels below the asymptotes, which has no time in it, and at 6 as a
+/// mean over the times 10 to 26. At `beta = 12` and a coupling of 1.5 the value at the time
+/// 10 is 4 % too low, more than it changes afterwards. At a coupling of 1 the end of the
+/// potentials is 0.008 before the well, and a mesh element of this length made the rate
+/// three to six times too large.
+#[test]
+fn the_projected_rate_has_a_plateau_where_the_exact_one_has_none() {
+    let opts = ExactFluxSideOptions::default();
+    for (beta, delta, expected, largest) in [
+        (12.0, 1.0, 5.918e-16, 0.08),
+        (12.0, 1.5, 2.941e-15, 0.07),
+        (10.0, 3.0, 9.403e-13, 0.05),
+        (12.0, 4.0, 9.107e-11, 0.13),
+        (12.0, 6.0, 2.12e-5, 0.31),
+    ] {
+        let model = ZarotiadisDoubleHarmonic {
+            beta,
+            ..ZarotiadisDoubleHarmonic::paper_default()
+        };
+        let found = projected_two_channel_flux_side_rate(&model, delta, &opts).unwrap();
+        let change = (found.rate_zr / expected - 1.0).abs();
+        assert!(
+            change < found.error() && found.error() < largest,
+            "beta = {beta}, Delta = {delta}: {change} {found:?}"
+        );
+        let end = (16.0 - delta * delta / 16.0_f64).sqrt();
+        assert!((found.freeze - end).abs() < 1e-12, "{found:?}");
+    }
+}
+
+#[test]
+fn a_surface_without_a_product_minimum_has_no_projected_rate() {
+    let model = ZarotiadisDoubleHarmonic::paper_default();
+    for (delta, reason) in [(15.9, "dividing surface"), (16.0, "no product minimum")] {
+        let error =
+            projected_two_channel_flux_side_rate(&model, delta, &ExactFluxSideOptions::default())
+                .unwrap_err();
+        assert!(matches!(error, SiError::Value(_)), "{error:?}");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+/// The error of the end compares two ends, and both have to be in the box. A hot rate
+/// without an average over the time settles so early that the walls leave no room.
+#[test]
+fn walls_close_to_the_end_of_the_potentials_have_no_projected_rate() {
+    let model = ZarotiadisDoubleHarmonic {
+        beta: 0.05,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let opts = ExactFluxSideOptions {
+        e_max: 600.0,
+        width: 0.0,
+        ..ExactFluxSideOptions::at_time(0.05)
+    };
+    let error = projected_two_channel_flux_side_rate(&model, 0.16, &opts).unwrap_err();
+    assert!(matches!(error, SiError::Value(_)), "{error:?}");
+    assert!(error.to_string().contains("no room"), "{error}");
+}

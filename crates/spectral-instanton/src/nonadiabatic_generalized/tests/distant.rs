@@ -114,6 +114,56 @@ fn a_path_inside_one_well_has_no_part_in_the_rate() {
     assert!(found.position_error.is_some());
 }
 
+/// A path in the product well is 400 `hbar` below its start here. It needs 52 Newton steps on
+/// the second mesh, and the rate was accepted without its four branches.
+#[test]
+fn a_rate_has_a_value_for_every_branch() {
+    let model = BiasedHarmonic { bias: 22.4 };
+    let found = solve(&model, 24.0, 0.05).unwrap();
+    assert!(found.refused.is_empty() && found.position_error.is_some());
+    let expected = golden_rule(22.4, 24.0) * (0.05_f64 / 1e-4).powi(2);
+    assert_close(found.rate_zr / expected, 1.0, 0.05, "rate");
+
+    let opts = GeneralizedLobattoOptions {
+        max_newton_iters: 40,
+        ..GeneralizedLobattoOptions::default()
+    };
+    match lobatto_generalized_na_rate(&model, 24.0, 0.05, &opts) {
+        Err(GeneralizedNaRefusal::Unresolved { refused, .. }) => assert!(refused
+            .iter()
+            .any(|r| matches!(r.reason, Refusal::NotConverged { .. }))),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The exact rates are those of the same wells with an open product.
+///
+/// In the first one the moment of a hop does not change the action of a path, and rounding
+/// errors make its Hessian indefinite. In the other two the action of a pair loses its
+/// maximum in the imaginary time on the way to the best places of the electronic fluxes.
+/// These searches have a result and did not fail, so the rate does not miss their branches.
+#[test]
+fn a_path_without_a_rate_still_has_a_value() {
+    for (x0, bias, beta, delta, exact, tolerance) in [
+        (5.9686, 32.9878, 42.997, 0.02, 2.0888e-19, 0.01),
+        (2.2228, 7.6743, 27.578, 0.05023, 1.7975e-9, 0.09),
+        (4.0, 28.8, 4.0, 0.02, 2.1432e-5, 0.02),
+    ] {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0,
+            bias,
+        };
+        let what = format!("x0 = {x0}, bias = {bias}, beta = {beta}");
+        let found = solve(&model, beta, delta).unwrap();
+        assert_close(found.rate_zr / exact, 1.0, tolerance, &what);
+        assert!(found.position_error.is_some(), "{what}");
+        assert!(found.refused.is_empty(), "{what}");
+    }
+}
+
 /// Close to the crossover the paths near the crossing have a maximum of the action, but one
 /// that is too close to the path at rest.
 #[test]
@@ -148,6 +198,7 @@ fn a_distant_surface_replaces_one_with_another_rate() {
         (5.0, 21.0, 24.0),
         (5.0, -20.0, 24.0),
         (4.0, 11.0, 24.0),
+        (3.8, 10.0, 24.0),
         (2.0, 1.0, 40.0),
     ] {
         let model = BiasedDoubleHarmonic {

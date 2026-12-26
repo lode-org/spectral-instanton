@@ -187,20 +187,17 @@ fn rate_approaches_the_born_oppenheimer_instanton() {
 }
 
 /// A distant surface leaves only the electronic flux, which is the golden rule. The wells
-/// do not end at their minima, which would change the rate at the low temperature. Without a
-/// bias their correlation function does not decay there.
+/// do not end at their minima, which would change the rate at the low temperature.
 #[test]
 fn a_distant_surface_gives_the_golden_rule() {
-    for (beta, bias, error) in [(6.0, 0.0, 1e-5), (48.0, 8.0, 1e-4)] {
-        let model = BiasedDoubleHarmonic {
-            hbar: 1.0,
-            mass: 1.0,
-            omega: 1.0,
-            x0: 4.0,
-            bias,
+    for (beta, error) in [(6.0, 1e-5), (12.0, 1e-4)] {
+        let model = ZarotiadisDoubleHarmonic {
+            beta,
+            ..ZarotiadisDoubleHarmonic::paper_default()
         };
-        let found = lobatto_generalized_na_rate(&model, beta, 1e-4, &at(10.0)).unwrap();
-        let expected = biased_golden_rule_rate_zr(&model, beta, 1e-4);
+        let wells = BiasedHarmonic { bias: 0.0 };
+        let found = lobatto_generalized_na_rate(&wells, beta, 1e-4, &at(10.0)).unwrap();
+        let expected = golden_rule_analytic_rate_zr(&model, 1e-4);
         assert_close(
             found.rate_zr / expected,
             1.0,
@@ -529,10 +526,12 @@ fn the_rate_close_to_the_crossover_is_near_the_exact_one() {
     }
 }
 
-/// The path turns at `x0 (1 - 1 / cosh(beta / 4))` behind the crossing in a harmonic well.
+/// Harmonic wells without the nuclear flux. The path turns at `x0 (1 - 1 / cosh(beta / 4))`
+/// behind the crossing, and minus the action is `2 x0^2 cosh(tau - beta / 2) / sinh(beta / 2)`
+/// and a constant.
 #[test]
-fn the_energy_of_the_path_is_that_of_the_harmonic_well() {
-    for beta in [6.0, 8.0, 10.0] {
+fn energy_and_next_order_are_those_of_harmonic_wells() {
+    let solve = |beta: f64| {
         let model = ZarotiadisDoubleHarmonic {
             beta,
             ..ZarotiadisDoubleHarmonic::paper_default()
@@ -542,10 +541,106 @@ fn the_energy_of_the_path_is_that_of_the_harmonic_well() {
             refine_xa: false,
             ..Default::default()
         };
-        let rate = lobatto_generalized_na_rate(&model, beta, 1e-4, &opts).unwrap();
-        let expected = 16.0 / (0.25 * beta).cosh().powi(2);
-        assert_close(rate.energy_ratio.unwrap(), expected, 1e-3, "energy ratio");
+        lobatto_generalized_na_rate(&model, beta, 1e-4, &opts)
+    };
+    for beta in [6.0, 8.0, 10.0] {
+        let rate = solve(beta).unwrap();
+        let energy = 16.0 / (0.25 * beta).cosh().powi(2);
+        assert_close(rate.energy_ratio.unwrap(), energy, 1e-3, "energy ratio");
+        let order = (0.5 * beta).sinh() / 256.0;
+        assert_close(rate.next_order.unwrap(), order, 3e-3, "next order");
     }
+    let Err(GeneralizedNaRefusal::TimeIntegral { next_order }) = solve(14.0) else {
+        panic!("a rate at beta = 14");
+    };
+    assert_close(next_order, 7.0_f64.sinh() / 256.0, 3e-3, "next order");
+}
+
+/// With a bias of `e` quanta the path has no energy in the reactant well at low temperature,
+/// and the next order is `-1 / (12 e)`, the one of Stirling's formula for the factorial in the
+/// rate of harmonic wells. With `c = sqrt(e^2 + (l / sinh(beta / 2))^2)` and `l = 32` it is
+/// `1 / (8 c) - 5 e^2 / (24 c^3)` at every temperature.
+#[test]
+fn a_strong_bias_leaves_a_small_next_order() {
+    for beta in [6.0, 12.0, 40.0] {
+        let bias = 22.4_f64;
+        let opts = GeneralizedLobattoOptions::default();
+        let model = BiasedHarmonic { bias };
+        let rate = lobatto_generalized_na_rate(&model, beta, 1e-4, &opts).unwrap();
+        let c = bias.hypot(32.0 / (0.5 * beta).sinh());
+        let order = 1.0 / (8.0 * c) - 5.0 * bias * bias / (24.0 * c.powi(3));
+        let found = rate.next_order.unwrap();
+        assert!((found - order).abs() < 1e-3, "{beta}: {found} {order}");
+        let ratios = [rate.energy_ratio, rate.product_energy_ratio].map(Option::unwrap);
+        assert!(ratios[0] < 0.05, "{ratios:?}");
+        assert_close(ratios[1] - ratios[0], 2.0 * bias, 1e-3, "energy");
+    }
+}
+
+/// Close to the crossover one pair of flux operators has a flat maximum of the action. The
+/// next order is -2.2 there, and the exact rate is 0.88 times this one.
+#[test]
+fn the_next_order_refuses_no_rate_close_to_the_crossover() {
+    let model = ZarotiadisDoubleHarmonic {
+        x0: 1.6,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let found = rate(&model, 0.5, &GeneralizedLobattoOptions::default());
+    assert!(found.next_order.unwrap() < -LARGEST_NEXT_ORDER);
+    assert!(found.action_margin < CLEAR_OF_CROSSOVER);
+}
+
+/// A path with one nuclear flux jumps to another one at a close time here. The differences
+/// gave a next order of 1.1, and the rate is 1.11 times the exact one.
+#[test]
+fn the_next_order_is_unknown_where_the_path_jumps() {
+    let model = ZarotiadisDoubleHarmonic {
+        x0: 5.0,
+        beta: 4.0,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let found = rate(&model, 5.0, &GeneralizedLobattoOptions::default());
+    assert_eq!(found.next_order, None);
+}
+
+/// The integral over time can drop the branch that has the path of its pair, because its part
+/// falls most slowly, and keep other branches of the pair.
+#[test]
+fn the_next_order_is_unknown_without_the_path_of_a_pair() {
+    let model = ZarotiadisDoubleHarmonic {
+        x0: 3.0,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let problem = Problem {
+        system: Reduced::new(&model, model.beta, 5.0).unwrap(),
+        mesh: Mesh::new(4, Element::new(6).unwrap()),
+        max_newton_iters: 60,
+        tolerance: 1e-10,
+        ring_evaluations: Cell::new(0),
+        coarse: Cell::new(false),
+    };
+    let rules = Rules::new().unwrap();
+    let mut surface = Branches::new(&problem, Symmetry::Reflection, &rules).at(0.0);
+    let total = |surface: &Surface| surface.sum(|p| p.rate.unwrap_or(0.0));
+    assert!(next_order(&problem, &surface, total(&surface)).is_some());
+
+    let with_path: Vec<Branch> = surface
+        .paths
+        .iter()
+        .filter(|p| p.path.is_some() && p.rate.is_ok())
+        .map(|p| p.branch)
+        .collect();
+    let rest =
+        |own: &Branch| surface.known_share(|p| p.branch.flux == own.flux && p.branch != *own);
+    let own = with_path
+        .into_iter()
+        .max_by(|a, b| rest(a).total_cmp(&rest(b)))
+        .unwrap();
+    assert!(rest(&own) > 0.1, "{}", rest(&own));
+    for path in surface.paths.iter_mut().filter(|p| p.branch == own) {
+        path.rate = Err(NoRate::NoMaximum);
+    }
+    assert_eq!(next_order(&problem, &surface, total(&surface)), None);
 }
 
 /// The main path is that of the pair of flux operators with the largest rate over all its

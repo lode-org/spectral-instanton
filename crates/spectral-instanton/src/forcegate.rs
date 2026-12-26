@@ -31,8 +31,33 @@ use rgpot_core::types::{rgpot_force_input_t, rgpot_force_out_t};
 /// of another electronic state gives about 1.
 const LARGEST_ASYMMETRY: f64 = 0.05;
 
+/// Largest difference in hartree between the change of an energy over a short step and the
+/// integral of the gradients that counts as noise. AM1 of hydroxymethylene stays below 3e-6,
+/// and another electronic state is 0.2 away.
+pub(crate) const LARGEST_ENERGY_JUMP: f64 = 1.0e-4;
+
+/// The same between two neighbours on a path, in hartree. They can be far apart, so it is
+/// larger. A pair above it is only taken again.
+const LARGEST_PATH_JUMP: f64 = 1.0e-2;
+/// The same by the range of the energies on the path. Few points on a high barrier miss more.
+const LARGEST_PATH_SHARE: f64 = 0.2;
+
+/// Displacement in bohr to the second geometry of [`RgpotGate::settled`].
+const NEIGHBOUR: f64 = 1.0e-3;
+
+/// Shift in bohr of a geometry that is calculated again. It changes the rounding, on which the
+/// state depends, and not the energy.
+const NUDGE: f64 = 1.0e-9;
+
+/// What to do about gradients that do not belong to one surface.
+pub(crate) const WRONG_STATE: &str = "Either the self-consistent field settles on another electronic state at some geometries, or the forces are not the derivatives of the energy. Another convergence tolerance or another start of the self-consistent field in the settings of the engine can help";
+
 /// Steps of [`RgpotGate::checked_hessian`] after the first one, by that one.
 const OTHER_STEPS: [f64; 3] = [0.9, 1.1, 0.8];
+
+fn geometry_key(x: &[f64]) -> Vec<u64> {
+    x.iter().map(|x| x.to_bits()).collect()
+}
 
 /// Columns that are the likely origin of an asymmetry above [`LARGEST_ASYMMETRY`]: those
 /// with at least half of the largest total difference from their row.
@@ -223,6 +248,85 @@ where
             .ok_or_else(|| SiError::runtime("rgpot callback returned no gradient"))
     }
 
+    /// [`Self::one`] for a geometry whose energy a result rests on alone. The energy has to fit
+    /// that of a second geometry close by. When it does not, one of the two is of another
+    /// electronic state, and both are taken again after a shift that is too small to matter.
+    pub fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        let moved = |by: f64| -> Vec<f64> { x.iter().map(|x| x + by).collect() };
+        for again in 0..=OTHER_STEPS.len() {
+            let nudge = again as f64 * NUDGE;
+            let here = self.one(&moved(nudge))?;
+            let there = self.one(&moved(nudge + NEIGHBOUR))?;
+            let slopes: f64 = here.1.iter().chain(&there.1).sum();
+            if !((there.0 - here.0 - 0.5 * NEIGHBOUR * slopes).abs() > LARGEST_ENERGY_JUMP) {
+                self.hook.cache.insert(geometry_key(x), here.clone());
+                return Ok(here);
+            }
+        }
+        Err(SiError::runtime(format!(
+            "the energies of the engine at two geometries {NEIGHBOUR} bohr apart do not fit its gradients there, after {} attempts. {WRONG_STATE}",
+            1 + OTHER_STEPS.len(),
+        )))
+    }
+
+    /// Points of a path that come from another electronic state are taken again. The energies
+    /// of two neighbours have to fit their gradients, up to [`LARGEST_PATH_JUMP`]. On a path
+    /// with few points a pair can miss that because it is far apart, so the fit only says which
+    /// points to take again. What most of the calls agree on is the value of the point.
+    fn settle_path(&mut self, xs: &[f64], points: &mut [(f64, Vec<f64>)]) -> Result<(), SiError> {
+        let n_dof = xs.len() / points.len().max(1);
+        let geometry = |i: usize| &xs[i * n_dof..(i + 1) * n_dof];
+        let (low, high) = points
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), point| {
+                (low.min(point.0), high.max(point.0))
+            });
+        let largest = LARGEST_PATH_JUMP.max(LARGEST_PATH_SHARE * (high - low));
+        let mut settled = vec![false; points.len()];
+        let mut left = 0;
+        while left + 1 < points.len() {
+            let [a, b] = [&points[left], &points[left + 1]];
+            let steps = geometry(left + 1).iter().zip(geometry(left));
+            let slopes = a.1.iter().zip(&b.1).map(|(a, b)| a + b);
+            let integral: f64 = steps
+                .zip(slopes)
+                .map(|((b, a), slope)| (b - a) * slope)
+                .sum();
+            let apart = (b.0 - a.0 - 0.5 * integral).abs() > largest;
+            let Some(at) = [left, left + 1]
+                .into_iter()
+                .find(|&at| apart && !settled[at])
+            else {
+                left += 1;
+                continue;
+            };
+            settled[at] = true;
+            let mut calls = vec![points[at].clone()];
+            for again in 1..=3 {
+                let nudge = f64::from(again) * NUDGE;
+                let moved: Vec<f64> = geometry(at).iter().map(|x| x + nudge).collect();
+                calls.push(self.one(&moved)?);
+            }
+            let agree = |point: &(f64, Vec<f64>)| {
+                let same = |other: &&(f64, _)| (other.0 - point.0).abs() <= LARGEST_ENERGY_JUMP;
+                calls.iter().filter(same).count() >= 3
+            };
+            let Some(value) = calls.iter().find(|point| agree(point)) else {
+                return Err(SiError::runtime(format!(
+                    "the energy of the engine at one geometry on the path changes from call to call. {WRONG_STATE}"
+                )));
+            };
+            if value.0 != points[at].0 {
+                self.hook
+                    .cache
+                    .insert(geometry_key(geometry(at)), value.clone());
+                points[at] = value.clone();
+                left = left.saturating_sub(1);
+            }
+        }
+        Ok(())
+    }
+
     /// `H v` from the closure passed to [`Self::set_product`].
     pub fn hvp(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         if x.len() != v.len() {
@@ -281,26 +385,23 @@ where
     }
 
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
-        let mut energy = Vec::with_capacity(n_geom);
-        let mut gradient = Vec::with_capacity(n_geom * n_dof);
+        let mut points = Vec::with_capacity(n_geom);
         for i in 0..n_geom {
-            let row = &xs[i * n_dof..(i + 1) * n_dof];
-            match self.one(row) {
-                Ok((e, g)) => {
-                    energy.push(e);
-                    if deriv >= 1 {
-                        gradient.extend_from_slice(&g);
-                    }
-                }
+            match self.one(&xs[i * n_dof..(i + 1) * n_dof]) {
+                Ok(point) => points.push(point),
                 Err(error) => {
                     self.failed.get_or_insert(error);
-                    energy.push(0.0);
-                    if deriv >= 1 {
-                        gradient.extend(std::iter::repeat_n(0.0, n_dof));
-                    }
+                    points.push((0.0, vec![0.0; n_dof]));
                 }
             }
         }
+        if self.failed.is_none() {
+            if let Err(error) = self.settle_path(xs, &mut points) {
+                self.failed = Some(error);
+            }
+        }
+        let energy = points.iter().map(|point| point.0).collect();
+        let gradient = points.into_iter().flat_map(|point| point.1).collect();
         let hessian = if deriv >= 2 {
             let mut blocks = Vec::with_capacity(n_geom * n_dof * n_dof);
             for i in 0..n_geom {
@@ -393,7 +494,7 @@ where
             return self.symmetric_hessian(d, hess);
         }
         Err(SiError::runtime(format!(
-            "the gradients of the engine near one geometry do not belong to one smooth surface: the second derivatives of two coordinates depend on their order by more than {:.0} % of the largest one, with {} different steps. Either the self-consistent field settles on another electronic state at some geometries, or the forces are not the derivatives of the energy. Another convergence tolerance or another start of the self-consistent field in the settings of the engine can help",
+            "the gradients of the engine near one geometry do not belong to one smooth surface: the second derivatives of two coordinates depend on their order by more than {:.0} % of the largest one, with {} different steps. {WRONG_STATE}",
             100.0 * LARGEST_ASYMMETRY,
             1 + OTHER_STEPS.len(),
         )))
@@ -486,7 +587,7 @@ where
     let n_atoms = n_dof.div_ceil(3).max(1);
     let raw = unsafe { std::slice::from_raw_parts(data, n_atoms * 3) };
     let x = raw[..n_dof].to_vec();
-    let key: Vec<u64> = x.iter().map(|v| v.to_bits()).collect();
+    let key = geometry_key(&x);
     let (energy, gradient) = if let Some(cached) = hook.cache.get(&key) {
         hook.hits += 1;
         cached.clone()
@@ -519,6 +620,78 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn a_settled_energy_is_never_that_of_another_state() {
+        let surface = |x: &[f64]| (0.3 * x[0] * x[0] - 0.1 * x[1], vec![0.6 * x[0], -0.1]);
+        let x = [0.4, -1.3];
+        for wrong in 0..8_u32 {
+            let mut calls = 0;
+            let mut gate = RgpotGate::new(|x: &[f64]| {
+                let (energy, gradient) = surface(x);
+                let other = wrong >> calls & 1 == 1;
+                calls += 1;
+                Ok((energy + if other { 0.17 } else { 0.0 }, gradient))
+            });
+            let found = gate.settled(&x);
+            // Two wrong energies side by side look like one surface.
+            if wrong & 3 == 3 {
+                continue;
+            }
+            assert!((found.unwrap().0 - surface(&x).0).abs() < 1e-8, "{wrong}");
+            assert!((gate.one(&x).unwrap().0 - surface(&x).0).abs() < 1e-8);
+        }
+        let mut odd = false;
+        let mut changing = RgpotGate::new(|x: &[f64]| {
+            odd = !odd;
+            Ok((surface(x).0 + if odd { 0.17 } else { 0.0 }, surface(x).1))
+        });
+        let error = changing.settled(&x).unwrap_err().to_string();
+        assert!(error.contains("electronic state"), "{error}");
+    }
+
+    #[test]
+    fn a_point_of_another_state_on_a_path_is_taken_again() {
+        let surface = |x: f64| (0.1 * x.cos(), -0.1 * x.sin());
+        let run = |spacing: f64, wrong: u64| {
+            let path: Vec<f64> = (0..6).map(|i| spacing * f64::from(i)).collect();
+            let mut calls = 0;
+            let mut gate = RgpotGate::new(|x: &[f64]| {
+                let (energy, slope) = surface(x[0]);
+                let other = wrong >> calls & 1 == 1;
+                calls += 1;
+                let (up, turn) = if other { (0.17, 0.05) } else { (0.0, 0.0) };
+                Ok((energy + up, vec![slope + turn]))
+            });
+            let got = gate.evaluate(&path, 6, 1, 1);
+            assert!(gate.take_failure().is_none(), "{spacing} {wrong:b}");
+            let gradient = got.gradient.unwrap();
+            for (i, &x) in path.iter().enumerate() {
+                let (energy, slope) = surface(x);
+                assert!((got.energy[i] - energy).abs() < 1e-8, "{wrong:b} {i}");
+                assert!((gradient[i] - slope).abs() < 1e-8, "{wrong:b} {i}");
+                assert_eq!(gate.one(&[x]).unwrap().0, got.energy[i]);
+            }
+            gate.calls()
+        };
+        assert_eq!(run(0.3, 0), 6);
+        // One point, two side by side, and two apart.
+        for wrong in [1, 2, 4, 32, 3, 12, 48, 9, 33] {
+            assert!(run(0.3, wrong) <= 6 + 4 * 3, "{wrong:b}");
+        }
+        // Few points: every pair looks wrong, also when one of the new calls is wrong.
+        for wrong in [0, 1 << 6, 1 << 7, 1 << 9, 1 << 12] {
+            assert_eq!(run(2.5, wrong), 6 + 6 * 3, "{wrong:b}");
+        }
+        let mut calls = 0;
+        let mut changing = RgpotGate::new(|x: &[f64]| {
+            calls += 1;
+            Ok((surface(x[0]).0 + 0.17 * f64::from(calls), vec![0.0]))
+        });
+        changing.evaluate(&[0.0, 0.1], 2, 1, 1);
+        let error = changing.take_failure().unwrap().to_string();
+        assert!(error.contains("electronic state"), "{error}");
+    }
 
     #[test]
     fn the_gate_has_no_bernstein_hvp_bound() {

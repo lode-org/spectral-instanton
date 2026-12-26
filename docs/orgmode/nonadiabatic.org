@@ -21,7 +21,7 @@ The module =nonadiabatic_lobatto= solves the rate in two steps that can be used 
 | Prefactor        | =lobatto_golden_rule_prefactor=, =lobatto_golden_rule_path_rate=            | =LobattoGoldenRate=          |
 | Both in one call | =lobatto_golden_rule_rate=, =lobatto_golden_rule_surrogate_rate=            | =LobattoGoldenRate=          |
 
-The command [[file:golden-rule-command.org][=spectral-instanton golden-rule=]] runs both steps for a spin-boson model and compares the rate with the exact one, or for a molecule from files. It also gives [[file:golden-rule-command.org][rates at a fixed energy]].
+The command [[file:golden-rule-command.org][=spectral-instanton golden-rule=]] runs both steps for a spin-boson model and compares the rate with the exact one, or for a molecule or two diabatic states from files. It also gives [[file:golden-rule-command.org][rates at a fixed energy]].
 
 =golden::SegmentBasis::Lobatto { elements, degree }= sends =golden::golden_rule_rate= through the same solver. =SegmentBasis::Cosine= keeps the half-range sine series.
 
@@ -33,7 +33,9 @@ A stationary path is a saddle of the action and a maximum in $\tau$. The solver 
 *** The start
 The iteration needs a path that is already close. At low temperature a small change of $\tau$ moves the soft coordinates by more than the trust radius, and the iteration creeps. A search along $\tau$ therefore comes first. At a fixed $\tau$ the path is relaxed, and the slope $S'(\tau)$ is the difference of the two energies at the hop. The instanton is a maximum in $\tau$, so the slope falls through zero there. The search moves $\tau$ by a Newton step with the $S''$ below, or to the middle of the bracket of the zero when that step leaves the bracket or the steps shrink too slowly. A step below a thousandth of the time on either surface hands the path over to the iteration of all variables. A seed can have any $\tau$, also zero or $\beta\hbar$. A time without a path does not end the search. The search goes back from there towards the last relaxed path. When the search does not find a maximum, the iteration starts from the seed itself.
 
-At $\tau = \beta\hbar$ the path has no time on the product and rests at the reactant minimum. The slope there is the energy between the surfaces at this geometry, so its sign tells the normal from the inverted regime, where the time on the product is negative. When this energy is zero there is no barrier, and the instanton is this path. The coordinates of a panel without a length are singular, but the rate is not. =min_split= is the smallest time on either surface, $10^{-8}\, \beta\hbar$ by default. In a soft bath the path cannot be resolved so close to $\beta\hbar$, because the panel without a length is too stiff beside the softest mode. The search then keeps a larger distance, ten times as large at each attempt, and still finds a path that lies outside of it. When the zero of the slope is closer to $\beta\hbar$ than that, the path at =min_split= is taken. =LobattoGoldenOrbit::tolerance= is then the gradient that such a path can have, and the action differs from its maximum by less than $2 \lvert S'' \rvert$ times the square of =min_split= $\beta\hbar$. The same holds at $\tau = 0$ for the product.
+At $\tau = \beta\hbar$ the path has no time on the product and rests at the reactant minimum. The slope there is the energy between the surfaces at this geometry, so its sign tells the normal from the inverted regime, where the time on the product is negative. When this energy is zero there is no barrier, and the instanton is this path. The coordinates of a panel without a length are singular, but the rate is not. =min_split= is the smallest time on either surface, $10^{-8}\, \beta\hbar$ by default. In a soft bath the path cannot be resolved so close to $\beta\hbar$, because the panel without a length is too stiff beside the softest mode. The search then keeps a larger distance, ten times as large at each attempt.
+
+A zero of the slope very close to $\beta\hbar$ is not resolved. The path at a small distance $w$ from $\beta\hbar$ is taken in its place. Its action differs from the maximum by at most $2 \lvert S'' \rvert w^2$, and the rounding error of its prefactor grows as $1 / w$. The search takes the $w$ where the action differs by $2 \cdot 10^{-9}\, \hbar$, but not less than the distance that it keeps. =LobattoGoldenOrbit::tolerance= is then the gradient that such a path can have, and the error of the rate contains the change of $\ln k$ over this distance. The same holds at $\tau = 0$ for the product.
 
 *** The converged path
 Convergence shows that the path is stationary on its elements, and no more. Whether the elements are fine enough, whether the path is stable at fixed $\tau$ and whether the action has a maximum in $\tau$ is checked with the prefactor, so a path from =lobatto_golden_rule_orbit= can still be refused there. When there are several stationary paths, the start decides which one is found. Only =lobatto_golden_rule_broken_orbit= looks for another one, beside a path that is unstable at fixed $\tau$.
@@ -183,7 +185,16 @@ It tries six positions from 0.5 to 1.75 times half the distance between the mini
 - The rate is the same within 1 % at 1.25, 1.5 and 2 times the distance, because the exact rate does not depend on $x_\alpha$. Two neighbouring positions do not suffice: the rate has a flat maximum near the crossing, where it is 10 % too high for a bias of 22.4 at $x_0 = 4$.
 - The paths with an unknown rate are at most 1 % of $c(0)$, or their $c(0)$ changes by a factor of 10 or more over the same distance. A part of the rate from them would show.
 
+Every branch needs a value at these positions, because one without a value would be in none of the sums. At low temperature a path inside the product well lies up to a thousand $\hbar$ below the start of the search, and each step gains about 13 of them. The searches need up to 220 Newton steps for $\beta$ up to 100. The limit is 500 steps, and the row is refused as =Unresolved= when a search on the finer of two meshes does not end.
+
+Two kinds of paths have no rate but a value. They count as paths with an unknown rate, and only their $c(0)$ matters above.
+
+- In the cold the moment of a hop hardly changes the action. The curvature in this direction falls exponentially with $\beta$ until rounding errors decide its sign. A path at rest with a negative curvature below $10^{-6}$ is such a path, where that of a free particle between fixed ends is $\pi^2$. The width of its fluctuations in this direction is taken as the distance between the wells, which only gives the size of its $c(0)$.
+- The action of a pair can lose its maximum in $\tau$ while the electronic flux moves to the place where this maximum is smallest. When the shortest move does this, or leaves a hop free as above, the pair has no maximum.
+
 A constant rate alone does not show that it is right. For $x_0 = 1.8$, $\beta = 5$ and $\Delta = 1$ it is 0.55 times the exact one at three positions. =position_error= is the largest change over the three distances. When no position passes, the surface near the crossing stays, and its rate is refused as before when it is not reliable.
+
+When both surfaces have a rate and they agree within a factor of 1.1, the one near the crossing stays, and =position_error= is the change to the distant one. =mesh_error= is for a fixed position and does not show this. For $x_0 = 3$, a bias of 2.7, $\beta = 40$ and $\Delta = 0.001$ the best position near the crossing is at the edge of the range where the paths with an unknown rate are few. A finer mesh moves it from 0.69 to 0.93 and the rate by 1.9 %, with a =mesh_error= of 0.3 % and a =position_error= of 1.8 %.
 
 ** What the result contains
 | Field                | Meaning                                                                                                      |
@@ -193,9 +204,12 @@ A constant rate alone does not show that it is right. For $x_0 = 1.8$, $\beta = 
 | =neglected_fraction= | Share of $c(0)$ of the paths without a rate                                                                  |
 | =unknown_fraction=   | Share of $c(0)$ of the paths with an unknown part of the rate, among the paths that change the state         |
 | =action_margin=      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier |
-| =position_error=     | Largest relative change of the rate when a distant surface moves further out, absent for one near the crossing |
+| =position_error=     | Relative change of the rate with the position: of a distant surface to those further out, of one near the crossing to the distant one, or absent |
+| =return_excess=      | Part of the rate that its integral over one period of two closed wells does not have, see below; none when a well is open |
 | =expansion_change=   | Estimated relative change of the rate by what the expansion leaves out, see below; none when unknown         |
 | =energy_ratio=       | Energy of the main path above the reactant minimum, over the zero-point energy there                         |
+| =product_energy_ratio= | The same energy above the lowest product potential, in the same unit                                       |
+| =next_order=         | Next order of the integral over time, relative to the rate, see below; none when unknown                     |
 | =paths=, =refused=   | All contributions, and the branches without a value with the reason                                          |
 
 ** What the expansion leaves out
@@ -217,7 +231,7 @@ The averages are over the Gaussian fluctuations, and they include the imaginary 
 | Flat behind the minima, $x_0 = 4$           | $\beta = 24$ |       11 |     2 |
 | Morse, depth 20, $x_0 = 2.5$                | $\beta = 9$  |     0.04 |  0.04 |
 | Morse, depth 8, $x_0 = 2$                   | $\beta = 8$  |     0.12 |  0.09 |
-| $\frac{1}{2} y^2 + 0.1\, y^4$, $x_0 = 2$    | $\beta = 6$  |    -0.09 | -0.12 |
+| $\frac{1}{2} y^2 + 0.1\, y^4$, $x_0 = 2$    | $\beta = 8$  |    -0.04 | -0.12 |
 | SH                                          | 150 K        |    -0.64 | -0.63 |
 | SH                                          | 200 K        |     0.06 |  0.01 |
 
@@ -233,6 +247,13 @@ The solver then takes only the averages over the potentials at the path itself. 
 
 The width can also cancel the change of the potentials by chance. For $x_0 = 1.6$ and $\beta = 36$ the averages raise $c(0)$ 85 times, the narrower width takes all of it back, and the estimate was -19 % where the rate was 0.015 times the exact one. A row is therefore refused as =Anharmonic= too when the averages more than double $c(0)$. Rates that hold stay below 1.83 times.
 
+** The next order of the integral over time
+The integral over the real time $t$ between the flux operators is taken for one Gaussian with the mean second derivative $w$ of the paths. With $w_b$, $k_{3,b}$ and $k_{4,b}$, the second, third and fourth derivative of minus the action of path $b$ by $\tau$, the next order of $\hbar$ from the action changes the rate by
+\[
+\frac{1}{\sum_b c_b(0)} \sum_b c_b(0) \left[ \frac{3 (w_b - w)^2}{8 w^2} + \frac{k_{4,b}}{8 w^2} - \frac{5 k_{3,b}^2}{24 w^3} \right] .
+\]
+=next_order= is this sum. $w_b$ is known for a relaxed path at any time, and the other two come from its differences over $0.01\,\beta\hbar$, or less near an end of the time. When the differences over twice this step give another value, the path jumps between close times and the term is unknown. It is also unknown when a projection holds the path on the dividing surface. The dependence of the fluctuations on $\tau$ is of the same order in $\hbar$. It is not in this number, but in =expansion_change=. For two harmonic wells and a distant surface the term is $\sinh(\beta\hbar\omega/2)\,\hbar / (16\, m \omega x_0^2)$, so it grows without limit at low temperature. With a bias of $e$ quanta it stays small: it is $-1/(12 e)$ in the cold, the same as in Stirling's formula for the factorial in the exact rate. The rate does not get the term as a correction. It is refused when the term is larger than the rate, unless the term is negative and =action_margin= is below 2.5. One pair of flux operators then has a flat maximum of the action. The term is about -1 there, and the rates are 1.0 to 1.3 times the exact ones. For Morse, quartic and harmonic wells that do not end, no exact rate exists there to compare with: in all such cases that were tried, the integral of the exact correlation function changed by a third or more between $t = 2.5$ and 4.
+
 ** When there is no rate
 The answer is a =GeneralizedNaRefusal= with the reason.
 
@@ -240,6 +261,8 @@ The answer is a =GeneralizedNaRefusal= with the reason.
 - =Anharmonic= says that =expansion_change= is above 20 % and that most of it is from the potentials. It is also the answer when the averages over the potentials alone are too large, see above, and then has their change of $c(0)$. It names the reactant well, the product well or the barrier, whichever has the largest part. For the model of the reference at weak coupling this happens at $\beta = 16$ and not at 14. For the same wells with a bias of 8 the rate is 0.96 of the exact one at $\beta = 6$, and at 12, where it is refused, it would be 0.25.
 - =ImaginaryTime= says that =expansion_change= is above 20 % and that most of it is from the imaginary time. It has the time of the path and the time where $c(0)$ is smallest.
 - =NoDecay= says that both wells are closed and that more than 75 % of the correlation function is left after half a period $\pi / \omega$ of their motion. It has this part and the time. See [[A correlation function that comes back][below]].
+- =TimeIntegral= says that =next_order= is above 1 in size. For the model of the reference at weak coupling this happens at $\beta = 14$, where the rate was 0.68 times the exact one.
+- =Unresolved= names the branches without a value at the dividing surface, with the reason for each. When a search for a path stopped, =max_newton_iters= was too small.
 - =Mesh= says that 64 elements per panel do not resolve the rate, which happens at low temperature.
 - =NoRate=, =Cancelled= and =Invalid= are a surface without any path, contributions that cancel, and input outside its range.
 
@@ -260,6 +283,8 @@ The solver integrates a Gaussian without an end. The table compares it with the 
 
 A row with more than 0.75 is refused. This happens in the cold for nearly equal wells: without a bias at $x_0 = 4$ the part is 0.73 at $\beta = 12$, 0.89 at 14 and 0.999 at 24. A bias of $0.15\, \hbar\omega$ or more is enough for a rate at any temperature. When the frequencies of the wells differ, the larger one counts. A well counts as closed when its potential is above the crossing at the distance between the wells behind its minimum. The wells of the reference and the repulsive curve of a bond are open there, and the rule does not touch them.
 
+A rate that is not refused can still be too large. =return_excess= is the part of it that the integral over one period does not have. It is computed for the bias $\varepsilon$ of the wells, from the factor $e^{i \varepsilon (s - \sin s) / \hbar\omega}$ at the phase $s = \omega t$ of the vibration. It is up to 0.19, and negative for a rate that is too small. =next_order= does not show it for every bias, because its two terms have opposite signs. For $x_0 = 3$, a bias of 0.1174 and $\beta = 11.89$ it is -0.01, while the rate is 1.20 times the integral. In 144 rows with 10 to 74 % left, the command warns for 82 of the 83 rates that are more than 5 % too large, with an excess within 0.03 of the true one. The value is absent when a well is open.
+
 ** Accuracy and limits
 The table has the ratio to the exact rate with all energies for the model of the reference with $\beta = 6$.
 
@@ -278,9 +303,9 @@ At $\beta = 3$ the rate is 9 % above the exact rate at $\Delta = 0.25$, and 14 %
 
 Close to the crossover temperature the error is larger. With wells at $x_0 = 1.8$ and $\Delta = 10^{-4}$ the ratio is 0.83 at $\beta = 5$, with the distant surface, 1.03 at 5.25 and 0.93 at 5.5. The rate jumps where the surface changes. The largest ratio that was found without a bias is 1.28, for a surface near the crossing with an =action_margin= between 1.8 and 3. No rule repairs this yet, because the distant surface is not better there on average. The [[file:any-coupling-command.org][page of the command]] has a table for other distances of the wells.
 
-At low temperature the rate is too small. The integral over the time between the flux operators is taken for a Gaussian, and the correlation function falls more slowly. At $\beta = 8$ and weak coupling the rate is 0.83 times the exact one for this reason. =energy_ratio= falls below 2 to 3 where this begins. The [[file:any-coupling-command.org][page of the command]] has the rates down to $\beta = 12$.
+At low temperature the rate is too small, by up to 40 %. The integral over the time between the flux operators is taken for a Gaussian, and the correlation function falls more slowly. At $\beta = 8$ and weak coupling the rate is 0.83 times the exact one for this reason. =energy_ratio= falls below 2 to 3 where this begins. The [[file:any-coupling-command.org][page of the command]] has the rates down to $\beta = 12$.
 
-The two exact rates differ at strong coupling. =exact_two_channel_scattering_rate= has only the energies above the asymptotes. The coupling lowers the adiabatic surface behind the wells, and there are bound states below the asymptotes. =exact_two_channel_flux_side_rate= has them too. It is the plateau of the flux-side correlation function (Miller, Schwartz and Tromp, J. Chem. Phys. 79, 4889 (1983), doi:10.1063/1.445581) between hard walls. The energies below the asymptotes are 2 % of the exact rate at $\Delta = 3$, 10 % at 5 and 17 % at 6, and hardly any at $\beta = 3$. The result has the largest change over the plateau, from 0.8 to 2.2 times the time of the rate, as =plateau_error=. This is 0.1 % at weak coupling, 0.3 % at $\Delta = 3$ and 14 % at 6, where the bound states tunnel back and forth. At lower temperatures they are most of the value, and it grows without a plateau. A rate that changes by more than 25 % is refused, see [[file:any-coupling-command.org][where the flux-side value does not settle]]. The correlation function is quadratic in the small flux through the barrier, so its rounding error does not fall with the rate. The result has a certified bound of it as =rounding_error=, and a rate with a bound above 1 % is refused. At $x_0 = 4$ and $\beta = 6$ this happens below a coupling of about $10^{-3}$, where the rate is $10^{-20}$. The scattering rate has no such limit and is the exact reference there.
+The two exact rates differ at strong coupling. =exact_two_channel_scattering_rate= has only the energies above the asymptotes. The coupling lowers the adiabatic surface behind the wells, and there are bound states below the asymptotes. =exact_two_channel_flux_side_rate= has them too. It is the plateau of the flux-side correlation function (Miller, Schwartz and Tromp, J. Chem. Phys. 79, 4889 (1983), doi:10.1063/1.445581) between hard walls. The energies below the asymptotes are 2 % of the exact rate at $\Delta = 3$, 10 % at 5 and 17 % at 6, and hardly any at $\beta = 3$. The result has the largest change over the plateau, from 0.8 to 2.2 times the time of the rate, as =plateau_error=. This is 0.1 % at weak coupling, 0.3 % at $\Delta = 3$ and 14 % at 6, where the bound states tunnel back and forth. At lower temperatures they are most of the value, and it grows without a plateau. A rate that changes by more than 25 % is refused, see [[file:any-coupling-command.org][where the flux-side value does not settle]]. =projected_two_channel_flux_side_rate= has a plateau there too. It holds the potentials constant beyond the product minimum of the lower adiabatic surface, so that nothing comes back. The correlation function is quadratic in the small flux through the barrier, so its rounding error does not fall with the rate. The result has a certified bound of it as =rounding_error=, and a rate with a bound above 1 % is refused. At $x_0 = 4$ and $\beta = 6$ this happens below a coupling of about $10^{-3}$, where the rate is $10^{-20}$. The scattering rate has no such limit and is the exact reference there.
 
 The surface has one parameter and is symmetric about the crossing of the diabatic states. The reference describes a second parameter, which the module does not have. A biased reaction is therefore often refused at medium and strong coupling.
 

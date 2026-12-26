@@ -797,7 +797,7 @@ fn kie_dual_crossover(
                 None,
                 None,
                 None,
-                exact_ln_kie.exp(),
+                exp_certified(exact_ln_kie),
                 Some(&r_h.dynamic),
             );
             println!(
@@ -890,7 +890,7 @@ fn kie_dual_crossover(
                 None,
                 None,
                 None,
-                exact_ln_kie.exp(),
+                exp_certified(exact_ln_kie),
                 Some(&r_h.dynamic),
             );
             println!(
@@ -968,7 +968,7 @@ fn kie_dual_crossover(
                 None,
                 None,
                 None,
-                exact_ln_kie.exp(),
+                exp_certified(exact_ln_kie),
                 Some(&r_h.dynamic),
             );
             println!(

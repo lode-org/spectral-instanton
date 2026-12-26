@@ -63,9 +63,20 @@ The instanton takes the integral of the correlation function over the time for a
 =correlation_return= is the part of the function that comes back in one of the next twelve periods. The vibrations of a file are not damped, so some of it always does:
 
 - *Up to 5 %* the integral is the golden rule, and the error is 2 % and twice the return.
-- *Above 5 %* no exact number exists. =warning= says so, and the rate depends on where the integral ends. The error is 10 % and the whole distance to the instanton. One or two vibrations always come back like this.
+- *Above 5 %* no exact number exists. =warning= says so, and the rate depends on where the integral ends. The error is 10 % and the whole distance to the instanton. One to three vibrations did so in each of 340 random wells.
 
 For states with higher powers the rate stays the instanton. Its error is 10 % and twice what the instanton leaves out for the quadratic surfaces at the hop. These surfaces have the size of that part, but not its value.
+
+Two sets of wells drawn after the program was finished are the test. They have half distances of 1.5 to 4 widths, a $\beta \hbar \omega$ of 2 to 10, different frequencies on both sides and coupled vibrations:
+
+| Quadratic wells | Rates | Instanton outside its bar | Now outside | Half of the bars below |
+|-----------------+-------+---------------------------+-------------+------------------------|
+| 4 to 10 vibrations, up to 5 % comes back | 118 | 9 | 0 | 0.024 |
+| 1 to 3 vibrations, more comes back | 162 | 35 | 0 | 0.046 |
+
+The bar of the instanton was 0.04, and its largest distance was 0.17 in the first set and 0.26 in the second. The integral of the second set depends on its end: with a sharp end at half a period, 7 of the 162 rates are outside.
+
+In 56 wells with powers up to the fourth in one coordinate, the exact levels give the function. Where it falls below a tenth within half a period, 1 of 43 rates is outside its error bar. *Where it does not, 3 of 13 are outside, by up to 0.54 with a bar of 0.14.* Such rows have the warning, and their rate is no more than a guide.
 
 ** Fast modes
 The lower adiabatic surface holds for modes that are slower than the electron. A faster one follows each state for itself, and only makes the coupling smaller by the overlap of its two wells. A Debye bath, or one with a strong friction, has a tail of such modes. With them in the surface the rate is too large: for a Debye bath with a reorganization energy of 40 $k_B T$ and a frequency of 1 $k_B T / \hbar$ it was 3.6 times too large at a coupling of 3.16 $k_B T$, and it grew with the number of modes.
@@ -92,7 +103,7 @@ Both rates of the lower surface are multiplied by the ratio of the golden rules 
 - =growth=: the formula lets the golden rule grow with the coupling as much as the lower surface. This is the change of the rate when it does not.
 - =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the second set did not change it.
 
-The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.18, which is a factor of 1.5, and the largest one is 0.29. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
+The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.182, which is a factor of 1.5, and the largest one is 0.29. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
 
 | $\beta \epsilon$ | $\beta \hbar \Omega$ | $\gamma / \Omega$ | Error bars   | Largest distance |
 |------------------+-----------------------+-------------------+--------------+------------------|
@@ -109,12 +120,12 @@ A double well in one coordinate showed that the action of the golden-rule orbit 
 
 | Coupling over $\hbar \omega$ | Joined rate        | Exact  |
 |------------------------------+--------------------+--------|
-|                    $10^{-4}$ | -19.65 $\pm$ 0.04  | -19.63 |
-|                         0.25 | -12.84 $\pm$ 0.05  | -12.83 |
-|                          0.5 | -12.21 $\pm$ 0.09  | -12.20 |
-|                            1 | -11.50 $\pm$ 0.21  | -11.51 |
+|                    $10^{-4}$ | -19.63 $\pm$ 0.05  | -19.63 |
+|                         0.25 | -12.82 $\pm$ 0.14  | -12.83 |
+|                          0.5 | -12.19 $\pm$ 0.09  | -12.20 |
+|                            1 | -11.48 $\pm$ 0.23  | -11.51 |
 |                            3 | -9.62 $\pm$ 0.23   | -9.62  |
-|                            5 | -7.54 $\pm$ 0.18   | -7.53  |
+|                            5 | -7.54 $\pm$ 0.17   | -7.53  |
 
 ** Test with other baths
 Two more sets of baths have exact rates from the hierarchical equations of motion. They change by less than 0.01 in $\log_{10}$ with a deeper hierarchy. All couplings are between 0.1 and 5.6 $k_B T$.
@@ -125,11 +136,11 @@ The second set is the test of the result. It has 13 baths at five couplings each
 
 | Baths | Density | Rates | Error bars | Largest distance | Factor |
 |-------+---------+-------+------------+------------------+--------|
-| S1 to S5 | Debye | 19 | 0.02 to 0.41 | 0.28 | 1.9 |
+| S1 to S5 | Debye | 19 | 0.02 to 0.43 | 0.28 | 1.9 |
 | T1 to T5 | damped oscillator, friction 3 to 7 times the frequency | 21 | 0.03 to 0.33 | 0.23 | 1.7 |
-| U1 to U3 | damped oscillator, friction 0.7 to 0.8 times the frequency | 15 | 0.02 to 0.25 | 0.08 | 1.2 |
+| U1 to U3 | damped oscillator, friction 0.7 to 0.8 times the frequency | 15 | 0.02 to 0.26 | 0.08 | 1.2 |
 
-Half of these bars are below 0.19, and the largest distance is 0.87 of its bar.
+Half of these bars are below 0.20, and the largest distance is 0.87 of its bar.
 
 *The rate is mostly too large.* This is so for 50 of the 55 rates, by up to 1.9 times. In the first set it is up to 2.1 times. The five rates that are too small are off by 1.2 times at most. The error bar is the same on both sides, so above the rate it is wider than it has to be.
 

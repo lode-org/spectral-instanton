@@ -10,7 +10,7 @@ use crate::error::{CertifiedQuantity, SiError, Uncertified};
 use crate::galerkin::{self, KrylovTrace, MinresOutcome, NodalJacobian};
 use crate::harmonics;
 use crate::hill::{self, HillRatio, LN_KAPPA_TARGET};
-use crate::orbit::DETERMINANT_RESIDUAL_FRACTION;
+use crate::orbit::{self, DETERMINANT_RESIDUAL_FRACTION};
 use crate::pes::{Pes, PesDeriv};
 use crate::resurgence::StieltjesWitness;
 use rgsafemath_core::{cospi_certified, exp_certified, ln_certified};
@@ -717,62 +717,58 @@ impl UnindexedCoupledSolve {
     }
 }
 
+/// Solve the cosines of a coupled orbit and keep as many as its determinant
+/// needs.
+///
+/// The start is cut where the tail of a tanh ends. The solved orbit decays more
+/// slowly, and its determinant answers a missing cosine at first order. The
+/// action answers at second order and cannot show it. The orbit is therefore
+/// judged by its residual in as many further cosines. Where that is above the
+/// target of the determinant, those cosines take the step of their kinetic term,
+/// the ones that matter join the orbit, and it is solved again.
 fn solve_coupled_unindexed_with_surface(
     beta: f64,
     well: &CoupledWell,
 ) -> Result<UnindexedCoupledSolve, SiError> {
-    let (coeff, k_count) = project_coupled(beta, well)?;
+    let (mut coeff, mut k_count) = project_coupled(beta, well)?;
     let masses = coupled_masses();
+    let d = masses.len();
     let mut pes = well.clone();
     pes.set_phase(crate::Phase::Orbit);
     let mut counter = crate::counter::CallCounter::default();
     let tol = crate::hill::action_tolerance();
-    let e_ts = well.v0;
-    let (coeff, mut newton) =
-        newton_coupled(&coeff, k_count, beta, &masses, &mut pes, &mut counter, tol)?;
-    let action = orbit_action(&coeff, k_count, beta, &masses, &mut pes, &mut counter, e_ts)?;
-    let doubled = k_count
-        .checked_mul(2)
-        .ok_or_else(|| SiError::runtime("coupled cosine count overflowed"))?;
-    if doubled > crate::orbit::COSINE_LIMIT {
-        return Err(SiError::runtime("cosine count exceeded the orbit limit"));
+    let target = DETERMINANT_RESIDUAL_FRACTION * tol;
+    let mut newton = Vec::new();
+    loop {
+        let (solved, steps) =
+            newton_coupled(&coeff, k_count, beta, &masses, &mut pes, &mut counter, tol)?;
+        newton.extend(steps);
+        coeff = solved;
+        let (mut wide, residual) =
+            orbit::widen(&coeff, k_count, beta, &masses, &mut pes, &mut counter)?
+                .ok_or_else(|| SiError::runtime("cosine count exceeded the orbit limit"))?;
+        let left_out = &residual[k_count * d..];
+        let (_, missing) = galerkin::projected_residual(left_out, k_count, d, &[], 0, &masses)?;
+        if missing <= target {
+            break;
+        }
+        orbit::step_stiff_cosines(&mut wide, &residual, k_count, beta, &masses);
+        let enough = orbit::fewest_cosines(&wide, &masses, beta, target);
+        eprintln!(
+            "orbit profile: residual {missing:.1e} beyond {k_count} cosines, {enough} bring it below {target:.1e}"
+        );
+        wide.truncate(enough * d);
+        (coeff, k_count) = (wide, enough);
     }
-    let mut lifted = vec![0.0; doubled * masses.len()];
-    lifted[..coeff.len()].copy_from_slice(&coeff);
-    let lifted_action = orbit_action(
-        &lifted,
-        doubled,
+    let action = orbit_action(
+        &coeff,
+        k_count,
         beta,
         &masses,
         &mut pes,
         &mut counter,
-        e_ts,
+        well.v0,
     )?;
-    let (refined, action_fine) = if (lifted_action - action).abs() <= tol {
-        eprintln!(
-            "orbit profile: doubled grid agrees to {tol:.1e}; the {doubled}-cosine Newton is not required"
-        );
-        (lifted, lifted_action)
-    } else {
-        let (refined, more) =
-            newton_coupled(&lifted, doubled, beta, &masses, &mut pes, &mut counter, tol)?;
-        newton.extend(more);
-        let action_fine = orbit_action(
-            &refined,
-            doubled,
-            beta,
-            &masses,
-            &mut pes,
-            &mut counter,
-            e_ts,
-        )?;
-        (refined, action_fine)
-    };
-    let (coeff, k_count, action) = if (action_fine - action).abs() <= tol {
-        (coeff, k_count, action)
-    } else {
-        (refined, doubled, action_fine)
-    };
     let (_, b_int) =
         crate::spectral::kinetic_integrals(&coeff, k_count, masses.len(), beta, &masses);
     let mut amplitude = 0.0_f64;
@@ -1564,12 +1560,16 @@ impl<'a> ChordProblem for CoupledNewton<'a> {
     }
 }
 
-/// Chord Newton on the cosines of the coupled well.
+/// Newton on the cosines of the coupled well.
 ///
 /// `tol` is the residual bar of the orbit. It settles the action, which is
 /// stationary there. The determinant is read on the same orbit, so the steps go
 /// on to [`DETERMINANT_RESIDUAL_FRACTION`] of the bar, or to the residual that
 /// rounding allows.
+///
+/// The well is a closed form whose Hessian costs a node what its gradient
+/// costs, so the price of a step is its linear solve. Each step therefore
+/// measures its own Jacobian, which needs the fewest of them.
 ///
 /// The constant mode has no kinetic term, so its preconditioner takes the
 /// first Matsubara stiffness. That keeps the preconditioner positive.
@@ -1614,8 +1614,7 @@ fn newton_coupled(
         .with_tolerance(DETERMINANT_RESIDUAL_FRACTION * tol)
         .with_floor(Some(tol))
         .with_max_steps(galerkin::ORBIT_STEPS)
-        .with_slow_contraction(galerkin::HALVING)
-        .with_refresh_above(Some(galerkin::stale_contraction(d)));
+        .with_refresh_above(Some(f64::MIN_POSITIVE));
     let solved = chord_newton(&mut problem, coeff_in.to_vec(), None, &options)
         .map_err(|error| galerkin::chord_refusal(error, k_count))?;
     eprintln!(

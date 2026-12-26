@@ -1,0 +1,1 @@
+`system.periodic = true` gives a periodic system in which no atom is held its rate: the three translations are left out, and no rotation. Without the key such a system was refused with a message about a preconditioner. The command compares the forces before and after a common shift of all atoms, and refuses a key that contradicts them.

@@ -4,7 +4,10 @@ use super::branch::{Branch, Flux, Symmetry};
 use super::nested::Rules;
 use super::reference_element::Element;
 use super::stationary::{Problem, Stationary};
-use super::{NoRate, Refusal, RefusedBranch, LARGEST_GAP, LEAST_DEPTH};
+use super::{
+    NoRate, PI, Refusal, RefusedBranch, FAR_FROM_CROSSOVER, LARGEST_COUPLING_CHANGE,
+    LARGEST_DISAGREEMENT, LARGEST_GAP, LEAST_DEPTH, NEAR_CROSSOVER,
+};
 use crate::error::SiError;
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 
@@ -26,6 +29,55 @@ pub const REFINEMENT_DEGREE: usize = 8;
 /// when it is larger, for example because a path ends between the nodes.
 const RESOLVED_MINIMUM: f64 = 1e-9;
 
+/// Positions, relative to that of a distant surface, at which its rate has to be the same.
+///
+/// The rate can pass a flat maximum close to the crossing. With wells that differ by 0.7 of
+/// the reorganization energy, it is 10 % too large there and changes by 1 % over a quarter
+/// of the position, so the farthest of these surfaces has to be well beyond.
+pub const FARTHER_SURFACES: [f64; 3] = [1.25, 1.5, 2.0];
+
+/// Smallest change of `ln c(0)` of the paths with an unknown rate between a distant surface
+/// and the farthest one that it is compared with, a factor of 10.
+const LEAST_SHIFT: f64 = std::f64::consts::LN_10;
+
+/// Largest Landau--Zener exponent of the hop at a distant surface.
+///
+/// Such a surface leaves only the golden rule, which misses that a reaction path can hop
+/// back. The rate can then depend neither on the position nor, relative to the square of the
+/// coupling, on the coupling, and still be many times the exact one. For double wells and
+/// bonds with an exponent below this limit it was 0.82 to 1.06 times the exact one.
+pub const LARGEST_HOP_EXPONENT: f64 = 0.2;
+
+/// Largest next order of the integral over real time by the different widths of the
+/// branches, relative to the rate.
+///
+/// This is the limit of [`LARGEST_EXPANSION_CHANGE`](super::LARGEST_EXPANSION_CHANGE) for
+/// the other parts of the next order. The spread is at most 0.07 for bonds with one branch
+/// that is flat in time. For biased wells where the rate was 1.9 to 4.9 times the golden rule
+/// it is 0.37 to 4.4.
+const LARGEST_TIME_SPREAD: f64 = 0.2;
+
+/// Relative difference of the widths of two branches on the same path, by rounding.
+const SAME_WIDTH: f64 = 1e-6;
+
+/// Factor from the coupling to one where the rate is of second order in it.
+const WEAKER: f64 = 1e-3;
+
+/// Positions of the dividing surface that the solver tries, in increasing order.
+pub(super) struct Grids {
+    pub(super) near: Vec<f64>,
+    pub(super) distant: Vec<f64>,
+}
+
+/// The dividing surface of a rate.
+#[derive(Debug, Clone)]
+pub(super) struct Choice {
+    pub(super) surface: Surface,
+    /// Largest relative change of the rate to the [`FARTHER_SURFACES`], for a surface with
+    /// a relevant part of `c(0)` on paths whose rate is unknown.
+    pub(super) position_error: Option<f64>,
+}
+
 /// Contribution of one stationary path of a branch in reduced units.
 #[derive(Debug, Clone)]
 pub(super) struct Contribution {
@@ -37,12 +89,18 @@ pub(super) struct Contribution {
     /// `c(0)` and the rate are `flux` and `rate` times `exp(ln_weight)`.
     pub(super) ln_weight: f64,
     pub(super) flux: f64,
+    /// It is zero until [`Surface::integrate_time`].
     pub(super) rate: Result<f64, NoRate>,
+    /// See [`Fluctuation`](super::prefactor::Fluctuation).
+    pub(super) response: f64,
+    pub(super) curvature: f64,
     /// Action below the path at rest on the barrier, for a pair of nuclear flux operators
     /// with a maximum in `tau`. It is infinite for all others.
     pub(super) depth: f64,
     /// Distance from the stationary point in standard deviations of the fluctuations.
     pub(super) residual: f64,
+    /// The path, for the branch that it is stationary for.
+    pub(super) path: Option<Vec<f64>>,
 }
 
 impl Contribution {
@@ -67,60 +125,156 @@ pub(super) struct Surface {
 }
 
 impl Surface {
-    /// Largest exponent of the contributions.
+    /// Smallest [`Contribution::depth`] among the pairs of flux operators that matter.
+    pub(super) fn action_margin(&self) -> f64 {
+        let relevant = |p: &&Contribution| {
+            self.known_share(|other| other.branch.flux == p.branch.flux) > LARGEST_GAP
+        };
+        let depths = self.paths.iter().filter(relevant).map(|p| p.depth);
+        depths.fold(f64::INFINITY, f64::min)
+    }
+
+    /// Integrate the correlation function over real time, with one Gaussian for the sum over
+    /// the paths with a rate.
+    ///
+    /// The value and the second derivative of this sum at `t = 0` are exact. A Gaussian for
+    /// every branch has them too, but the one of a branch becomes infinitely wide where its
+    /// own second derivative goes through zero, and the rate had a narrow peak there.
+    ///
+    /// The sum is no Gaussian when the second derivatives are too different. The paths whose
+    /// part falls most slowly or grows then have no known rate, one pair of flux operators
+    /// after the other, until the rest is one.
+    fn integrate_time(&mut self) {
+        while self.known().next().is_some() {
+            let (width, integral) = self.time_width();
+            if width > 0.0 && self.time_spread(width) <= LARGEST_TIME_SPREAD {
+                for path in self.paths.iter_mut().filter(|p| p.rate.is_ok()) {
+                    path.rate = Ok((path.flux - path.response / width) * integral);
+                }
+                return;
+            }
+            let slowest = self.known().map(|p| p.curvature);
+            let slowest = slowest.fold(f64::NEG_INFINITY, f64::max);
+            let limit = slowest - SAME_WIDTH * slowest.abs();
+            for path in self.paths.iter_mut().filter(|p| p.rate.is_ok()) {
+                if path.curvature >= limit {
+                    path.rate = Err(NoRate::NoMaximum);
+                }
+            }
+        }
+    }
+
+    /// Second derivative of minus the action by the imaginary time, as the mean over the
+    /// paths with a rate, and the integral of the Gaussian in real time that it gives.
+    pub(super) fn time_width(&self) -> (f64, f64) {
+        let width = -self.sum(|p| p.flux * p.curvature) / self.sum(|p| p.flux);
+        (width, (2.0 * PI / width).sqrt())
+    }
+
+    /// Next order of the integral of the paths with a rate over real time by the spread of
+    /// their second derivatives `k` about the mean `K = width`.
+    ///
+    /// The integral of `exp(-k t^2 / 2)` is that of `exp(-K t^2 / 2)` times
+    /// `1 - (k - K) / (2 K) + 3 (k - K)^2 / (8 K^2)`, and the mean of the second term is zero.
+    fn time_spread(&self, width: f64) -> f64 {
+        let square = |p: &Contribution| p.flux.abs() * (p.curvature / width + 1.0).powi(2);
+        0.375 * self.sum(square) / self.sum(|p| p.flux).abs()
+    }
+
+    /// The paths that change the state.
+    fn hopping(&self) -> impl Iterator<Item = &Contribution> + Clone {
+        let stays = |p: &&Contribution| p.rate == Err(NoRate::OneState);
+        self.paths.iter().filter(move |p| !stays(p))
+    }
+
+    /// The paths with a rate.
+    fn known(&self) -> impl Iterator<Item = &Contribution> + Clone {
+        self.paths.iter().filter(|p| p.rate.is_ok())
+    }
+
+    /// Largest exponent of the paths with a rate.
+    ///
+    /// The fluctuations inside the well of the product can be larger by more than the range
+    /// of `f64`.
     pub(super) fn ln_scale(&self) -> f64 {
-        self.paths
-            .iter()
-            .map(|p| p.ln_weight)
-            .fold(f64::NEG_INFINITY, f64::max)
+        largest_exponent(self.known())
     }
 
-    /// Sum of `value * exp(ln_weight - ln_scale)` over all branches.
+    /// Sum of `value * exp(ln_weight - ln_scale)` over all branches with a rate.
     pub(super) fn sum(&self, value: impl Fn(&Contribution) -> f64) -> f64 {
-        let scale = self.ln_scale();
-        self.paths
-            .iter()
-            .map(|p| p.multiplicity as f64 * value(p) * (p.ln_weight - scale).exp())
-            .sum()
+        scaled_sum(self.known(), value)
     }
 
-    /// `ln c(0)`, infinite when the sum is not positive.
-    fn ln_correlation(&self) -> f64 {
-        let sum = self.sum(|p| p.flux);
+    /// `ln` of the sum of `|c(0)|` over the paths without a rate that change the state.
+    fn ln_unknown(&self) -> f64 {
+        let unknown = self.hopping().filter(|p| p.rate.is_err());
+        largest_exponent(unknown.clone()) + scaled_sum(unknown, |p| p.flux.abs()).ln()
+    }
+
+    /// Whether the paths with an unknown part of the rate are too few to matter.
+    fn is_complete(&self) -> bool {
+        self.refused.is_empty() && self.hopping_share(Contribution::is_unknown) <= LARGEST_GAP
+    }
+
+    /// Share of the paths that are `chosen` in the sum of `|c(0)|` of those with a rate.
+    pub(super) fn known_share(&self, chosen: impl Fn(&Contribution) -> bool) -> f64 {
+        self.sum(|p| if chosen(p) { p.flux.abs() } else { 0.0 }) / self.sum(|p| p.flux.abs())
+    }
+
+    /// `ln c(0)` with the paths that stay on one state, infinite when the sum is not
+    /// positive.
+    pub(super) fn ln_correlation(&self) -> f64 {
+        let sum = scaled_sum(self.paths.iter(), |p| p.flux);
         if sum > 0.0 {
-            self.ln_scale() + sum.ln()
+            largest_exponent(self.paths.iter()) + sum.ln()
         } else {
             f64::INFINITY
         }
     }
 
+    /// `ln` of the rate in reduced units, `None` without a positive one.
+    fn ln_rate(&self) -> Option<f64> {
+        let rate = self.sum(|p| p.rate.unwrap_or(0.0));
+        (rate > 0.0).then(|| self.ln_scale() + rate.ln())
+    }
+
     /// Relative change of the rate from this surface to `other`. It is zero when neither
     /// has a rate, and infinite when one of them has none.
     pub(super) fn rate_change(&self, other: &Self) -> f64 {
-        let rate = |surface: &Self| surface.sum(|p| p.rate.unwrap_or(0.0));
-        let (before, after) = (rate(self), rate(other));
-        if before > 0.0 && after > 0.0 {
-            let ln_ratio = other.ln_scale() - self.ln_scale() + (after / before).ln();
-            ln_ratio.exp_m1().abs()
-        } else if before > 0.0 || after > 0.0 {
-            f64::INFINITY
-        } else {
-            0.0
+        match (self.ln_rate(), other.ln_rate()) {
+            (Some(before), Some(after)) => (after - before).exp_m1().abs(),
+            (None, None) => 0.0,
+            _ => f64::INFINITY,
         }
     }
 
     /// Share in the sum of `|c(0)|` of the paths that are `chosen`.
     pub(super) fn share(&self, chosen: impl Fn(&Contribution) -> bool) -> f64 {
         let part = |p: &Contribution| if chosen(p) { p.flux.abs() } else { 0.0 };
-        self.sum(part) / self.sum(|p| p.flux.abs())
+        scaled_sum(self.paths.iter(), part) / scaled_sum(self.paths.iter(), |p| p.flux.abs())
     }
 
-    /// Number of branches without a value, and whether the pairs of flux operators
-    /// without a maximum are a relevant part of `c(0)`.
+    /// The same share without the paths that stay on one state.
+    ///
+    /// Those have no part in the rate. They would hide a gap at weak coupling, where they
+    /// are nearly all of `c(0)`.
+    pub(super) fn hopping_share(&self, chosen: impl Fn(&Contribution) -> bool) -> f64 {
+        let all = scaled_sum(self.hopping(), |p| p.flux.abs());
+        if all > 0.0 {
+            let part = |p: &Contribution| if chosen(p) { p.flux.abs() } else { 0.0 };
+            scaled_sum(self.hopping(), part) / all
+        } else {
+            0.0
+        }
+    }
+
+    /// Number of branches without a value, and whether the paths with an unknown part of the
+    /// rate are a relevant part of `c(0)`.
     fn gaps(&self) -> (usize, bool) {
+        let unclear = |p: &Contribution| p.rate != Err(NoRate::Held) && p.is_unknown();
         (
             self.refused.iter().map(|r| r.multiplicity).sum(),
-            self.share(|p| p.rate == Err(NoRate::NoMaximum)) > LARGEST_GAP,
+            self.hopping_share(unclear) > LARGEST_GAP,
         )
     }
 
@@ -137,6 +291,22 @@ impl Surface {
             self.refuse(branch, multiplicity, reason.clone());
         }
     }
+}
+
+fn largest_exponent<'a>(paths: impl Iterator<Item = &'a Contribution>) -> f64 {
+    paths.map(|p| p.ln_weight).fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// Sum of `value * exp(ln_weight)` over the branches of `paths`, divided by its largest
+/// exponential.
+fn scaled_sum<'a>(
+    paths: impl Iterator<Item = &'a Contribution> + Clone,
+    value: impl Fn(&Contribution) -> f64,
+) -> f64 {
+    let scale = largest_exponent(paths.clone());
+    paths
+        .map(|p| p.multiplicity as f64 * value(p) * (p.ln_weight - scale).exp())
+        .sum()
 }
 
 /// The branches of a problem.
@@ -201,6 +371,7 @@ impl<'a> Branches<'a> {
                 Err(reason) => out.refuse_pair(pair, &reason),
             }
         }
+        out.integrate_time();
         let common = self.common_time(&out);
         for pair in without_maximum {
             let own = Branch::of_wells(pair.0);
@@ -221,7 +392,7 @@ impl<'a> Branches<'a> {
             let found = self
                 .problem
                 .relax(&branch, &bounds, common, seed)
-                .and_then(|path| Ok((self.problem.excursions(&path)?, path)));
+                .and_then(|path| Ok((self.problem.excursions(&branch, &path)?, path)));
             match found {
                 Ok((excursions, path)) if path.held[other_well] => {
                     let reason = if excursions > 0.5 {
@@ -230,7 +401,7 @@ impl<'a> Branches<'a> {
                         NoRate::OneState
                     };
                     let value = (Err(reason), f64::INFINITY);
-                    self.add(&mut out, (branch, multiplicity), &path, value);
+                    self.add(&mut out, (branch, multiplicity), &path, value, 1.0);
                 }
                 // The path has left the surface on the way to that of the pair.
                 Ok(_) => {}
@@ -253,6 +424,10 @@ impl<'a> Branches<'a> {
     }
 
     /// Add the four branches of a pair of flux operators on their common path.
+    ///
+    /// The branch with one state at all vertices also has an amplitude without any change
+    /// of the state. It belongs to the path that stays on this state and has no part in the
+    /// rate, but it does not become smaller with the coupling. Only the rest counts here.
     fn add_pair(
         &self,
         surface: &mut Surface,
@@ -261,22 +436,40 @@ impl<'a> Branches<'a> {
         rate: Result<(), NoRate>,
     ) {
         let own = Branch::of_wells(flux);
+        let rate = match self.problem.crosses(point) {
+            Ok(true) => rate,
+            Ok(false) => Err(NoRate::OneWell),
+            Err(reason) => {
+                surface.refuse_pair((flux, multiplicity), &reason);
+                return;
+            }
+        };
         let depth = if rate.is_ok() && own.electronic() == 0 {
             self.problem.depth(point, &own.bounds(surface.x_alpha))
         } else {
             f64::INFINITY
         };
         for branch in Branch::with_flux(flux) {
-            self.add(surface, (branch, multiplicity), point, (rate, depth));
+            let part = if Branch::on_one_state(flux) == Some(branch) {
+                self.problem.excursions(&branch, point)
+            } else {
+                Ok(1.0)
+            };
+            match part {
+                Ok(part) => self.add(surface, (branch, multiplicity), point, (rate, depth), part),
+                Err(reason) => surface.refuse(branch, multiplicity, reason),
+            }
         }
     }
 
+    /// Add `part` of the value of a branch at `point`.
     fn add(
         &self,
         surface: &mut Surface,
         (branch, multiplicity): (Branch, usize),
         point: &Stationary,
         (rate, depth): (Result<(), NoRate>, f64),
+        part: f64,
     ) {
         match self
             .problem
@@ -287,11 +480,14 @@ impl<'a> Branches<'a> {
                 multiplicity,
                 sigma: point.ring.sigma,
                 action: value.action,
-                ln_weight: value.ln_weight,
+                ln_weight: value.ln_weight + part.ln(),
                 flux: value.flux,
-                rate: rate.and_then(|()| value.rate.ok_or(NoRate::NoMaximum)),
+                rate: rate.map(|()| 0.0),
+                response: value.response,
+                curvature: value.curvature,
                 depth,
                 residual: point.residual,
+                path: (branch == point.branch).then(|| point.ring.path.clone()),
             }),
             Err(reason) => surface.refuse(branch, multiplicity, reason),
         }
@@ -320,7 +516,7 @@ impl<'a> Branches<'a> {
         let mut out: Vec<Surface> = Vec::new();
         for x in positions {
             let next = self.at(x);
-            let held = |surface: &Surface| surface.share(|p| p.rate == Err(NoRate::Held));
+            let held = |surface: &Surface| surface.hopping_share(|p| p.rate == Err(NoRate::Held));
             if held(&next) == 0.0 && out.last().is_some_and(|last| held(last) > LARGEST_GAP) {
                 break;
             }
@@ -329,13 +525,102 @@ impl<'a> Branches<'a> {
         out
     }
 
+    /// The surface of the rate: that with the smallest cost, or a distant one when paths
+    /// with an unknown rate are a relevant part of `c(0)` there, when the maximum of the
+    /// action is so flat that the integral over time is too large, or when the rate differs
+    /// from that of the distant one by more than [`LARGEST_DISAGREEMENT`] far from the
+    /// crossover.
+    pub(super) fn choose(&self, grids: &Grids, refine: bool) -> Result<Choice, SiError> {
+        let surface = self.best(&grids.near, refine)?;
+        let unknown = surface.hopping_share(Contribution::is_unknown);
+        let margin = surface.action_margin();
+        let unreliable = unknown > LARGEST_GAP || margin < NEAR_CROSSOVER;
+        let distant = if unreliable || margin > FAR_FROM_CROSSOVER {
+            self.distant(&grids.distant)
+        } else {
+            None
+        };
+        let distant = distant.filter(|distant| {
+            let rates = surface.ln_rate().zip(distant.surface.ln_rate());
+            let limit = LARGEST_DISAGREEMENT.ln();
+            unreliable || rates.is_none_or(|(near, far)| (near - far).abs() > limit)
+        });
+        Ok(distant.unwrap_or(Choice {
+            surface,
+            position_error: None,
+        }))
+    }
+
+    /// First surface of `grid` with the golden rule, from which on the rate stays the same.
+    ///
+    /// The exact rate does not depend on the position of the surface. When the sum over the
+    /// paths with a rate does not either, the part that is missing cannot depend on it. The
+    /// paths with an unknown rate have a `c(0)` that changes by orders of magnitude over the
+    /// same distance, so they have no part in the rate. When they are few, nothing is missing.
+    fn distant(&self, grid: &[f64]) -> Option<Choice> {
+        grid.iter().filter(|&&x| x > 0.0).find_map(|&x| {
+            let surface = self.at(x);
+            let shallow = surface.known_share(Contribution::is_unknown);
+            let fits = shallow <= LARGEST_GAP
+                && self.hop_exponent(&surface) <= LARGEST_HOP_EXPONENT
+                && self.coupling_change(&surface) <= LARGEST_COUPLING_CHANGE;
+            if !fits {
+                return None;
+            }
+            let mut largest = 0.0_f64;
+            let mut shift = 0.0;
+            for farther in FARTHER_SURFACES {
+                let other = self.at(farther * x);
+                largest = largest.max(surface.rate_change(&other));
+                if largest > LARGEST_GAP {
+                    return None;
+                }
+                shift = (other.ln_unknown() - surface.ln_unknown()).abs();
+            }
+            (surface.is_complete() || shift >= LEAST_SHIFT).then_some(Choice {
+                surface,
+                position_error: Some(largest),
+            })
+        })
+    }
+
+    /// Largest Landau--Zener exponent of the paths with two electronic flux operators, which
+    /// carry the golden rule, and infinite when none has a rate.
+    fn hop_exponent(&self, surface: &Surface) -> f64 {
+        surface
+            .known()
+            .filter(|p| p.branch.electronic() == 2)
+            .filter_map(|p| Some(self.problem.hop_exponent(p.path.as_ref()?)))
+            .reduce(f64::max)
+            .unwrap_or(f64::INFINITY)
+    }
+
+    /// Relative change of the rate by the orders of the coupling above the second, infinite
+    /// when it is unknown.
+    ///
+    /// A path that stays near the crossing for a long time, as in a reaction with hardly a
+    /// barrier, has more than two hops at a coupling that is weak for a fast passage. The
+    /// expansion counts too many of them. Their number does not depend on the position.
+    fn coupling_change(&self, surface: &Surface) -> f64 {
+        let mut weaker = self.problem.clone();
+        weaker.system.coupling *= WEAKER;
+        let second_order = Branches::new(&weaker, self.symmetry, self.rules).at(surface.x_alpha);
+        self.problem
+            .ring_evaluations
+            .set(weaker.ring_evaluations.get());
+        match (surface.ln_rate(), second_order.ln_rate()) {
+            (Some(rate), Some(limit)) => (rate - limit + 2.0 * WEAKER.ln()).exp_m1().abs(),
+            _ => f64::INFINITY,
+        }
+    }
+
     /// Surface with the smallest cost.
     ///
     /// With `refine`, a polynomial through the cost at Lobatto nodes between the
     /// neighbours of the best grid value gives the zero of its derivative. The
     /// zero of a derivative is known to the rounding error, a minimum that is
     /// found from values alone only to its square root.
-    pub(super) fn best(&self, grid: &[f64], refine: bool) -> Result<Surface, SiError> {
+    fn best(&self, grid: &[f64], refine: bool) -> Result<Surface, SiError> {
         let mut tried = self.outwards(grid.iter().copied());
         let mut best = 0;
         for i in 1..tried.len() {

@@ -1,29 +1,41 @@
 #+TITLE: Output reference
 #+OPTIONS: toc:nil num:nil
 
-A run writes one report. JSON is the full form; CSV flattens the same fields to one line per temperature. The schema is the =WorkflowReport= type in =crates/spectral-instanton/src/workflow.rs=.
+A run writes one report. JSON is the full form; CSV flattens the same fields, without the turning points of the orbit, to one line per temperature. The text form is a short table for reading, with fewer digits and without the diagnostics. It has a column =formula= when a row has another formula than =gaussian=. The schema is the =WorkflowReport= type in =crates/spectral-instanton/src/workflow.rs=.
 
 * Exit status of the command
 | Status | Meaning                                                                     |
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
 | 3      | The report was written and every row is =refused=.                          |
-| 2      | The configuration could not be read, or the run could not start. No report. |
+| 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
 
 * Report
-| Field            | Type           | Meaning                                          |
-|------------------+----------------+--------------------------------------------------|
-| =schema_version= | integer        | =1=.                                             |
-| =command=        | string         | =rate=, =orbit= or =scan=.                       |
-| =system=         | string         | =system.name= from the configuration.            |
-| =strictness=     | string         | =production= or =certified=.                     |
-| =kb_convention=  | string         | =codata2018= or =pre_codata=.                    |
-| =pes=            | string         | The surface kind.                                |
-| =geometry=       | string or null | The resolved geometry path.                      |
-| =provenance=     | object         | See below.                                       |
-| =results=        | array          | One row per temperature, in the order evaluated. |
+| Field            | Type           | Meaning                                                                                       |
+|------------------+----------------+-----------------------------------------------------------------------------------------------|
+| =schema_version= | integer        | =1=.                                                                                          |
+| =command=        | string         | =rate=, =orbit= or =scan=.                                                                    |
+| =system=         | string         | =system.name= from the configuration.                                                         |
+| =strictness=     | string         | =production= or =certified=.                                                                  |
+| =kb_convention=  | string         | =codata2018= or =pre_codata=.                                                                 |
+| =pes=            | string         | The surface kind.                                                                             |
+| =hvp=            | object         | Only with an rgpot engine: =method= and =step_bohr= of its Hessian-vector products.           |
+| =geometry=       | string or null | The resolved geometry path, or the atoms and the origin of a geometry that potlibc publishes. |
+| =charge=         | object or null | The charge of a potlibc surface, see below.                                                   |
+| =provenance=     | object         | See below.                                                                                    |
+| =crossover=      | object or null | The crossover temperature. See below.                                                         |
+| =results=        | array          | One row per temperature, in the order evaluated.                                              |
+| =rate_constant=  | object         | See below. Only with =[rate_constant]= in the configuration, for a =rate= or =scan= with at least one =ok= row.|
+
+** =charge=
+Null with every other kind of surface.
+
+| Field   | Type            | Meaning                                                                                          |
+|---------+-----------------+--------------------------------------------------------------------------------------------------|
+| =value= | integer or null | The charge that potlibc publishes. Where it publishes none, =pes.charge=, or null without that key. |
+| =note=  | string or null  | Why potlibc does not confirm =value=. Null when it does.                                         |
 
 ** =provenance=
 | Field           | Meaning                                                                                          |
@@ -33,45 +45,169 @@ Progress messages go to standard error. The report goes to standard output or to
 | =blas=          | The BLAS implementation found among the executable's dynamic links.                              |
 | =thread_policy= | =serial=. The calculation runs on one thread.                                                    |
 
+** =crossover=
+Null for the =orbit= command and with =uniform = false=.
+
+| Field           | Meaning                                                                                                                                |
+|-----------------+----------------------------------------------------------------------------------------------------------------------------------------|
+| =temperature_k= | The crossover temperature of the saddle.                                                                                               |
+| =orbits_at=     | =β/β_c= of the orbits below the crossover that give the uniform rate at, above and just below it. Empty when no row needed them.        |
+| =failed_orbits= | The orbits among them that were refused, each with =at= and =reason=. Three are enough.                                                |
+| =evaluations=   | Gradients (=forces=), Hessian-vector products (=hvps=) and whole Hessians (=hessians=, null without an rgpot engine) for the saddle and these orbits. The rows do not count them. |
+| =wall_seconds=  | Time for all uniform rates of the report.                                                                                              |
+| =refusal=       | Why there is no crossover temperature, or why these orbits gave no uniform rate. Otherwise null.                                       |
+
 * Result row
 | Field           | Type           | Meaning                                         |
 |-----------------+----------------+-------------------------------------------------|
 | =temperature_k= | number         | The nominal temperature from the configuration. |
-| =status=        | string         | =ok= or =refused=.                              |
-| =ln_kappa=      | number or null | =ln κ=. Null on a refused row.                  |
+| =status=        | string         | =ok= when the row has a rate, else =refused=.   |
+| =recommended=   | object or null | The value to use, and why.                      |
+| =warning=       | string or null | What can make the rate wrong by more than its bar. |
+| =formula=       | string or null | The formula behind =ln_kappa=, see below.       |
+| =ln_kappa=      | number or null | The plain =ln κ= of one orbit, by =formula=.    |
 | =stopping_bar=  | object         | The bars the calculation stopped at.            |
 | =evaluations=   | object         | Counts of surface calls.                        |
 | =components=    | object         | The terms that add up to =ln_kappa=.            |
 | =orbit=         | object         | Orbit diagnostics.                              |
+| =uniform=       | object or null | The rate that holds through the crossover.      |
+| =plain_refusal= | object or null | Why a row with a uniform rate has no plain one. |
+| =bend=          | object or null | The integrated and the Gaussian rate, compared. |
+| =internal_rotation= | object or null | The same for a hindered internal rotation.  |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
+| =rate_constant= | object         | The rate constants of this row. See below.      |
+
+** =formula=
+| Value             | =ln_kappa= is                                                                                                                        |
+|-------------------+--------------------------------------------------------------------------------------------------------------------------------------|
+| =gaussian=        | The Gaussian rate of one orbit of Morse index 1.                                                                                     |
+| =bend-integrated= | The rate integrated over the soft bend. The straight orbit has Morse index 3 at this temperature, so it has no Gaussian rate. |
+| =rotation-integrated= | The rate integrated over an internal rotation. The orbit from the saddle has Morse index 2 at this temperature, so it has no Gaussian rate. |
+
+*The returned value jumps where the formula changes.* On the Corchado 2009 (CBE) surface of H + CH4 this is at 57.52 K. The Gaussian rate diverges on both sides of that temperature and the integrated rate does not. The split belongs to the CBE surface and not to the reaction, see [[file:method.org][the method page]]. Do not join the =ln_kappa= of rows with different formulas into one curve: take =bend.integrated.ln_kappa=, which is on both sides, or stay on one side. =recommended.ln_kappa= takes the integrated rate on both sides too, up to where it differs from the plain one by less than the bar.
+
+** =bend=
+Null when the bend is not integrated (=bend_integral= in [[file:config.org][the configuration]]) and on a refused row. Both rates are given on every row that has it. On a =gaussian= row the integral is relative to the returned =ln_kappa=.
+
+| Field                               | Meaning                                                                                                                                                  |
+|-------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =integrated.ln_kappa=               | The rate integrated over the bend. It is the returned =ln_kappa= of a =bend-integrated= row.                                                             |
+| =integrated.bar.total=              | The sum of the parts below.                                                                                                                              |
+| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to, with the error of its products.                                                       |
+| =integrated.bar.beads=              | Estimate: the change when the beads are doubled.                                                                                                         |
+| =integrated.bar.radial=             | Estimate: the change between two orders of the radial quadrature.                                                                                        |
+| =integrated.bar.angular=            | Estimate: the change between one and two directions of the bend.                                                                                         |
+| =integrated.bar.cut=                | Estimate: the integral beyond the largest bend, in the direction that falls most slowly.                                                                 |
+| =integrated.bar.coordinate=         | Estimate: the change under another choice of the bend coordinates. It shows part of what the Gaussian treatment of the other modes leaves out.           |
+| =gaussian.orbit=                    | =straight=, or =one-bent-orbit= for one of the three equivalent bent orbits.                                                                             |
+| =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that one orbit. It is *not* multiplied by three. It is the returned =ln_kappa= of a =gaussian= row.                                 |
+| =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                 |
+| =straight_orbit_morse_index=        | 1 where the straight orbit is stable against the bend and 3 where it is not.                                                                             |
+| =soft_eigenvalue=                   | The eigenvalue of the bend on the straight orbit, in atomic units of a squared frequency. It is zero at a split.                                         |
+| =beads=                             | The two ring sizes of the integral.                                                                                                                      |
+| =evaluations=                       | =forces=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out. |
+| =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                  |
+
+On a =bend-integrated= row the =orbit= fields describe the bent orbit, =stopping_bar= has only its =total= and =products=, and =components= is null, because the integral is not a sum of those terms. No count contains the calls of the first attempt, which ended when the straight orbit turned out to have index 3.
+
+** =internal_rotation=
+Null when the configuration has no =[internal_rotation]= and on a refused row.
+
+| Field                               | Meaning                                                                                                                                                               |
+|-------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =integrated.ln_kappa=               | The rate integrated over the rotation. It is the returned =ln_kappa= of a =rotation-integrated= row.                                                                  |
+| =integrated.bar.total=              | The sum of the parts below.                                                                                                                                           |
+| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to, with the error of its products.                                                                                                    |
+| =integrated.bar.beads=              | Estimate: the change when the beads are doubled.                                                                                                                      |
+| =integrated.bar.angle=              | Estimate: the change when the angles are doubled.                                                                                                                     |
+| =integrated.bar.coordinate=         | Estimate: the change when the angle is averaged over the orbit with other weights. It shows part of what the Gaussian treatment of the other modes leaves out.        |
+| =integrated.bar.winding=            | Estimate: the share of the paths that turn once around the circle, for a free turn. The integral leaves them out.                                                     |
+| =gaussian.orbit=                    | =saddle=, or =half-period= for the orbit turned by half a period.                                                                                                     |
+| =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that orbit. It is the returned =ln_kappa= of a =gaussian= row.                                                                                   |
+| =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                              |
+| =integrated_over_gaussian=          | The integrated =κ= divided by the Gaussian =κ=.                                                                                                                       |
+| =saddle_orbit_morse_index=          | 1 where the orbit from the saddle is stable against the rotation and 2 where it is not.                                                                               |
+| =symmetry_number=, =period_degrees= | =σ= and =360/σ=. The integral covers one period, and =κ= is not to be multiplied by =σ=. See [[file:method.org][the method page]].                                    |
+| =action_range=                      | The largest less the smallest action over the period, in units of =ħ=. A value well below 1 means an almost free rotation.                                            |
+| =exchange=                          | The weight of the paths that exchange identical nuclei by one period of a free turn. They are left out, *also of the bar*. See [[file:limitations.org][limitations]]. |
+| =angles=, =beads=                   | The number of angles in one period and the two ring sizes.                                                                                                            |
+| =evaluations=                       | =forces=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out. |
+| =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                               |
+
+On a =rotation-integrated= row the =orbit= fields describe the orbit turned by half a period, =stopping_bar= has only its =total= and =products=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.
+
+=stopping_bar=, =evaluations=, =components= and =orbit= belong to the plain rate. Where the plain rate was refused they are null, also when the row is =ok= because it has a uniform rate. Read =recommended.ln_kappa= to get one rate at every temperature.
+
+** =recommended=
+| Field      | Meaning                                                                                                                                                                                |
+|------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =formula=  | =uniform=, =plain=, =bend-integrated= or =rotation-integrated=. |
+| =ln_kappa= | The value of that formula.                                                                                                                                                             |
+| =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. Null when the uniform rate was refused, because nothing in the report measures the error then.             |
+| =reason=   | One sentence on why this formula.                                                                                                                                                      |
+
+The uniform rate is recommended at and above the crossover, where the plain one was refused or disagrees with the orbits next to it, and wherever the two differ by more than a tenth of the bar. Colder than that they are the same rate, and the plain one is recommended. Its =bar= is then the bar of the uniform rate plus the difference.
+
+Both rates treat every mode across the orbit as Gaussian and diverge where one softens to zero, on the CBE surface of H + CH4 at 57.52 K. Where the plain rate would be recommended but lies further from the one integrated over the bend or the internal rotation than its bar, the integrated rate is recommended. Its =bar= is then the sum of both. Where the uniform rate was refused the plain one has no bar; the integrated rate then takes over from a distance of 0.1 on, without a bar. Below that temperature only the integrated rate exists. It is recommended without a bar: =stopping_bar.total= then has the error of the integral, and nothing measures the error of the semiclassical factor along the path.
+
+** =warning=
+Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
+
+Just above the temperature where the orbit splits, two counts of its negative modes can disagree. The integral is then refused with both routes, and the rate that is left diverges; the warning says so. Below that temperature only =route = "chirped"= integrates over an internal rotation.
+
+** =uniform=
+| Field               | Meaning                                                                                                                                    |
+|---------------------+--------------------------------------------------------------------------------------------------------------------------------------------|
+| =ln_kappa=          | The uniform =ln κ=, or null.                                                                                                               |
+| =bar.total=         | The sum of the four parts below.                                                                                                           |
+| =bar.next_order=    | Twice the first correction in =ħ= along the path, which the formula leaves out.                                                            |
+| =bar.continuation=  | Change when the orbits are continued to or past the crossover by another model.                                                            |
+| =bar.orbits=        | Largest change when one of the orbits is left out. Zero where the row used its own orbit.                                                  |
+| =bar.numerical=     | Numerical bar of the orbit or orbits. Where the row used its own orbit, it includes =stopping_bar.products=.                               |
+| =temperature_ratio= | Temperature over the crossover temperature.                                                                                                |
+| =evaluations=       | Gradients, products and whole Hessians of this row on top of =evaluations= and =crossover.evaluations=. |
+| =refusal=           | Why there is no uniform rate, or null.                                                                                                     |
+
+The object is null when the crossover temperature was not found. =crossover.refusal= then says why, and the plain rate is recommended.
+
+[[file:limitations.org][Limitations]] says what this bar covers and what it does not.
 
 ** =stopping_bar=
-All in units of =ln κ=. Each is null on a refused row.
+All in units of =ln κ=. Each is null where the plain rate was refused. These are errors of the calculation. The error of the approximation is usually far larger, and only =recommended.bar= and =uniform.bar= estimate it.
 
 | Field         | Meaning                                                                                                                                |
 |---------------+----------------------------------------------------------------------------------------------------------------------------------------|
-| =total=       | An estimate that combines the four parts below.                                                                                        |
-| =determinant= | The a-posteriori extrapolation step of the fluctuation determinant under refinement. It excludes the determinant's own rounding error. |
-| =orbit=       | The tolerance allocated to the orbit solve. It is an allocation, not a bound derived from how =ln κ= depends on the orbit.             |
-| =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve.                                                               |
-| =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path.                                      |
+| =total= | An estimate that combines the six parts below. They add up to it. |
+| =continuum_estimate= | The continuum remainder of the fluctuation determinant: what its finite time steps leave of the limit of infinitely many. An estimate, not a bound. Null with =route = "uniform"=, where it is part of =determinant=. |
+| =determinant= | The rest of the determinant's error. With =determinant = "direct"= it is what the rounding error of the determinant exceeds =continuum_estimate= by, plus the rounding error of its matrix columns, and it is practically zero where the time steps decide the error. With =determinant = "interpolated"= it also contains =interpolation=. With =route = "uniform"= it is the whole error of the determinant. |
+| =orbit=       | The tolerance allocated to the orbit solve. It is an allocation, not a bound derived from how =ln κ= depends on the orbit. With =route = "uniform"= it also contains what the remaining residual of the orbit does to the rate. |
+| =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve. Null with =route = "uniform"=, where it is part of =determinant=. |
+| =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
+| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
+| =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. |
 
-These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]].
+These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
+
+The determinant is computed on finer and finer time steps and extrapolated to steps of length zero. =continuum_estimate= is formed from the last change of the extrapolated value and from the rate at which the changes shrink. It assumes that the changes still to come shrink at least as fast as the last ones did. A proof would need a bound on the derivatives of the Hessian along the orbit, which this route does not have.
 
 ** =evaluations=
 | Field                                           | Meaning                                                                                                                                                            |
 |-------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =forces=                                        | Gradient evaluations of the surface.                                                                                                                               |
+| =forces=                                        | Gradient evaluations of the surface. With an rgpot engine this contains those of differenced products and leaves out the engine's exact products. With =route = "uniform"= also the evaluations of the energy alone, and in the first accepted row the energy at the saddle: every energy or force call. |
 | =solver_force_requests=                         | Gradients the solver asked for, when a monitored engine reports its own count in =forces=. Otherwise null.                                                         |
 | =hvps=                                          | Hessian-vector products in total.                                                                                                                                  |
 | =saddle_hvps=, =orbit_hvps=, =determinant_hvps= | The same, split by stage. They sum to =hvps=.                                                                                                                      |
+| =exact_hvps=                                    | How many of =hvps= an rgpot engine served as exact products: 0 when they are differences of forces, null on every other surface.                                   |
+| =hessians=                                      | Whole Hessians that an rgpot engine made from its exact products. They are not in =hvps= and =exact_hvps=. Always 0 with =determinant = "direct"= and null on every other surface. |
+| =interpolation_nodes=                           | Points on the orbit where the Hessian was measured. Only present with =determinant = "interpolated"=. Then =determinant_hvps= counts the products at these points, and is 0 when the engine made whole Hessians there. |
+| =orbit_fallback= | Why the search on interpolated Hessians was given up. The search with =orbit = "direct"= ran after it, and the counts above include both. =orbit_hvps= holds every product of the search that was given up, also those of its saddle point and determinant. Absent when that did not happen, see [[file:config.org][the configuration]]. |
 | =gpridge=                                       | Null, or the Gaussian-process counters: =true_energy_calls=, =true_gradient_calls=, =true_hessian_calls=, =gp_hessians=, =gp_predictions=, =fits=, =observations=. |
 
-On a refused row every field in this object is null.
+Where the plain rate was refused every field in this object is null.
 
 ** =components=
-=ln_kappa= is =log_determinant + phase + rotation + stable_modes − action=, with a null term counted as zero. [[file:method.org][The method page]] defines each term.
+On a =gaussian= row =ln_kappa= is =log_determinant + phase + rotation + stable_modes − action=, with a null term counted as zero. [[file:method.org][The method page]] defines each term.
 
 | Field             | Meaning                                                                                                        |
 |-------------------+----------------------------------------------------------------------------------------------------------------|
@@ -81,40 +217,150 @@ On a refused row every field in this object is null.
 | =rotation=        | The rotational factor of a molecule. Null for the Eckart barrier.                                              |
 | =stable_modes=    | =Σ ln 2 sinh(βω/2)= over the stable vibrations of the saddle. Null for the Eckart barrier.                     |
 
-On a refused row each of these terms is null.
+Where the plain rate was refused each of these terms is null.
 
 ** =orbit=
-| Field            | Meaning                                                                                                                             |
-|------------------+-------------------------------------------------------------------------------------------------------------------------------------|
-| =cosines=        | The number of cosine coefficients per coordinate.                                                                                   |
-| =rungs=          | Continuation rungs in =β= taken to reach the temperature.                                                                           |
-| =rejected_steps= | Continuation steps that were rejected.                                                                                              |
-| =newton_steps=   | Newton iterations in total.                                                                                                         |
-| =residual_norm=  | The final mass-weighted residual before rigid motions are projected out, where the route reports it.                                |
-| =morse_index=    | The number of negative directions of the projected second variation on the orbit, where the route counts it. A returned rate has 1. |
+| Field            | Meaning                                                                                                                                       |
+|------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|
+| =cosines=        | The number of cosine coefficients per coordinate.                                                                                             |
+| =rungs=          | Continuation rungs in =β= taken to reach the temperature.                                                                                     |
+| =rejected_steps= | Continuation steps that were rejected.                                                                                                        |
+| =newton_steps=   | Newton iterations in total.                                                                                                                   |
+| =residual_norm=  | The final mass-weighted residual before rigid motions are projected out, where the route reports it.                                          |
+| =morse_index=    | The number of negative directions of the projected second variation on the orbit, where the route counts it. A returned rate has 1.           |
+| =turning_points= | The two geometries where the orbit turns round, one =[x, y, z]= per atom in ångström. Null for a surface that is not one of atoms. JSON only. |
 
-On a refused row each of these fields is null.
+With =route = "uniform"= the fields =rungs=, =rejected_steps= and =residual_norm= are null.
 
-** =refusal=
+The orbit can be solved more than once for one rate. The fields of a row, the error of its products and the orbit file then all belong to the orbit of the returned rate.
+
+Where the plain rate was refused each of these fields is null.
+
+** =refusal= and =plain_refusal=
 | Field    | Meaning                                                                                                                                                      |
 |----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =numerical-refusal=. |
 | =reason= | The message of the underlying error.                                                                                                                         |
+
+* Rate constants
+Each =ok= row has a =rate_constant= with =unit= (=cm3/s= or =1/s=) and up to three rate constants:
+
+| Field             | Meaning                                                                                                                                                                                              |
+|-------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =recommended=     | The one to use: =harmonic_tst= times =exp(recommended.ln_kappa)= of the same row. Without a =recommended= object in the row it is null, except where =formula= names an integrated rate, which it takes then. |
+| =plain_instanton= | =harmonic_tst= times =exp(ln_kappa)= where =formula= is =gaussian=: the usual instanton rate of one orbit, also where another formula is recommended. This is the one to compare with published instanton rates. Null where the row has no such rate. |
+| =harmonic_tst=    | The harmonic transition-state rate constant, without tunnelling along the path.                                                                                                                      |
+
+Each has these fields:
+
+| Field            | Meaning                                                                                                                |
+|------------------+------------------------------------------------------------------------------------------------------------------------|
+| =value=          | The rate constant. Zero when it is below the range of the floating-point numbers.                                      |
+| =ln_value=       | Its natural logarithm.                                                                                                 |
+| =bar=            | Estimated error of =ln_value=, of the approximation along the path and of the calculation. It is not a bound.          |
+| =lower=, =upper= | =value= times =exp(∓bar)=, rounded outward. Null with =bar=.                                                           |
+| =numerical_bar=  | Error of the calculation alone. The true rate can lie far outside it.                                                  |
+
+=bar= of =recommended= is =recommended.bar= of the row plus the numerical errors of the reactants. =bar= of =plain_instanton= also has the distance between the two rates, so it grows towards the crossover, where the plain formula breaks down. Both are null where =recommended.bar= is, because nothing in the report measures the approximation then, and always for =harmonic_tst=.
+
+=numerical_bar= takes =uniform.bar.numerical= for the uniform rate, =stopping_bar.total= for the plain one and the bar of the integral for an integrated one. For the reactants it adds their distance from their minima, twice the change of their energy when =separation_angstrom= is doubled, the rounding, and the error of the frequencies when the surface reports the error of its Hessian products.
+
+No bar holds the error of the surface, the anharmonicity of the reactants, of the saddle and of the modes across the path, or the coupling of rotation and vibration.
+
+Above the range of the floating-point numbers =value= and =upper= are =null= in JSON and =inf= in CSV. =ln_value= holds the rate constant in both cases, and the text table prints it as =exp(ln_value ± bar)=. In range the text table prints =value (lower to upper)=.
+
+The =rate_constant= of the report has what the rows share:
+
+| Field                                  | Meaning                                                                                              |
+|----------------------------------------+------------------------------------------------------------------------------------------------------|
+| =unit=                                 | =cm3/s= or =1/s=.                                                                                    |
+| =barrier_hartree=, =barrier_kcal_mol=  | The saddle energy minus the energy of the reactants, without zero-point energy.                      |
+| =symmetry_factor=, =electronic_factor= | The two factors of the rate from the symmetry numbers and the degeneracies.                          |
+| =saddle=, =reactants=                  | Name, atoms, origin of the geometry, symmetry number, degeneracy and frequencies in cm⁻¹.            |
+| =assumed=                              | The symmetry numbers and degeneracies that the configuration does not give.                          |
+| =left_out=                             | What the rate constants do not contain.                                                              |
+| =forces=, =hvps=                       | Surface calls for the saddle and the reactants. The =evaluations= of the rows do not count them.     |
+| =refusal=                              | Null, or the reason why there are no rate constants. The other fields except =unit= are then absent. |
+
+A refusal here does not change =ln_kappa=, the row's =status= or the exit status.
 
 * CSV columns
 In order:
 
 #+begin_src text
 system, command, strictness, kb_convention, temperature_k, status, ln_kappa,
-bar_total, bar_determinant, bar_orbit, bar_roundoff, bar_symmetry,
+bar_total, bar_continuum_estimate, bar_determinant, bar_orbit, bar_roundoff,
+bar_symmetry,
 forces, solver_force_requests, hvps, saddle_hvps, orbit_hvps, determinant_hvps,
 action, log_determinant, phase, rotation, stable_modes, cosines,
 gp_true_energy_calls, gp_true_gradient_calls, gp_true_hessian_calls,
 gp_hessians, gp_predictions, gp_fits, gp_observations,
-refusal_kind, refusal_reason, git_sha, blas
+refusal_kind, refusal_reason, git_sha, blas, formula,
+bend_integrated_ln_kappa, bend_integrated_bar, bend_bar_gaussian,
+bend_bar_beads, bend_bar_radial, bend_bar_angular, bend_bar_cut,
+bend_bar_coordinate, gaussian_orbit, gaussian_ln_kappa, gaussian_bar,
+gaussian_morse_index, straight_orbit_morse_index, soft_eigenvalue,
+bend_refusal, exact_hvps,
+internal_rotation_ln_kappa, internal_rotation_bar,
+internal_rotation_bar_gaussian, internal_rotation_bar_beads,
+internal_rotation_bar_angle, internal_rotation_bar_coordinate,
+internal_rotation_bar_winding, internal_rotation_gaussian_orbit,
+internal_rotation_gaussian_ln_kappa, internal_rotation_gaussian_bar,
+internal_rotation_saddle_orbit_morse_index,
+internal_rotation_symmetry_number, internal_rotation_action_range,
+internal_rotation_exchange, internal_rotation_refusal,
+bar_products, hessians,
+recommended, recommended_ln_kappa, recommended_bar, recommended_reason,
+uniform_ln_kappa, uniform_bar, uniform_bar_next_order,
+uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
+uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
+warning, charge, charge_note
+#+end_src
+
+With =[rate_constant]= these follow:
+
+#+begin_src text
+rate_constant_unit,
+k_tst, k_tst_lower, k_tst_upper, ln_k_tst, ln_k_tst_bar, ln_k_tst_numerical_bar,
+k_recommended, k_recommended_lower, k_recommended_upper, ln_k_recommended,
+ln_k_recommended_bar, ln_k_recommended_numerical_bar,
+k_plain_instanton, k_plain_instanton_lower, k_plain_instanton_upper,
+ln_k_plain_instanton, ln_k_plain_instanton_bar, ln_k_plain_instanton_numerical_bar,
+barrier_hartree, symmetry_factor, electronic_factor,
+rate_constant_assumed, rate_constant_left_out, rate_constant_refusal
 #+end_src
 
 Null values are empty cells. Computed floating-point values are written in scientific notation with 18 significant digits.
+
+* Orbit file
+=spectral-instanton orbit= with =--orbit-file PATH= or =[output].orbit_file= also writes the orbit itself. The file is a CON trajectory of the half period: one frame per node, evenly spaced in imaginary time from =τ = 0= to =β/2=. The other half is the same path backwards. The file is written after the report. A refused temperature writes no file and leaves an existing one as it is. The gradients taken for the file are counted in =forces= and, with a monitored engine, also in =solver_force_requests=.
+
+=chemparseplot.parse.spectral_instanton.read_orbit= and =rgpycrumbs instanton audit-orbit= read it, and any CON reader shows the path.
+
+| Key of a frame         | Meaning                                                                                                                                            |
+|------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------|
+| =units=                | Ångström, eV and unified atomic mass units. Forces are in eV/Å.                                                                                    |
+| =energy=               | The energy of the surface at this node.                                                                                                            |
+| =tau_over_beta=        | The imaginary time of the node over =β=, from 0 to 1/2.                                                                                            |
+| =temperature_K=        | The temperature that gives the =β= of the orbit with the CODATA 2018 constant. With ="pre_codata"= it differs slightly from the nominal temperature. |
+| =pbc=                  | Three times false for an =.xyz= geometry, which has no cell. The box of the file is then empty space around the orbit.                             |
+| =spectral_orbit=       | In the first frame only: the record below.                                                                                                         |
+
+| Key of =spectral_orbit= | Meaning                                                                                                                                                                 |
+|-------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =version=               | =1=, the version of this record.                                                                                                                                        |
+| =status=                | =converged=.                                                                                                                                                            |
+| =nodes=, =cosines=      | The number of frames, and the number of cosines in imaginary time that give all of them. It can differ from =orbit.cosines= of the report, which counts the cosines of the solver in its own time. |
+| =reference_energy_eV=   | The energy of the saddle point, the zero of the action.                                                                                                                 |
+| =action_over_hbar=      | =components.action= of the report. The energies of the file give it to 1e-6 or better, or the row is refused.                                                            |
+| =residual=              | =orbit.residual_norm= of the report. With =route = "uniform"=, where that is null, the residual after the last Newton step.                                                                                                                                    |
+| =producer=              | The program and its version.                                                                                                                                            |
+
+The cell, its orientation, the boundary conditions and the atom ids come from a =.con= geometry. With an =.xyz= geometry the ids count the atoms from 0 in the order of that file. A CON file groups atoms by element, so compare atoms by id. It also stores one mass per element symbol: give an isotope its own symbol, such as =D=, or the run is refused. The analytic surfaces have no atoms and no orbit file.
+
+On a =bend-integrated= row the file holds the bent orbit that the =orbit= fields and =bend.gaussian= describe, one of three equivalent ones. =components.action= is null on that row, so =action_over_hbar= in the file is the only place with its action.
+
+The surface is evaluated at 65 nodes or more for the file. =evaluations.forces= includes them.
 
 * Chirp map from a surface-provider calculation
 The =surface_rates= example exports a C interface for applications that supply their own potential. A strict chirped rate can use a map fitted on independent data. Call =spectral_surface_rate_refined_on_map= with mode 2, a physical-time cosine seed, and a two-double array containing the center in radians and the width. A null map selects the configured fit. The ordinary =spectral_surface_rate_refined= entry point also uses that fit.

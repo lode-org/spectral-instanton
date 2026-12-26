@@ -47,6 +47,7 @@ use crate::error::{SiError, TwoLoopRefusal};
 use crate::hill::{action_tolerance, LN_KAPPA_CERTIFICATION_BAR};
 use crate::linalg;
 use crate::orbit::{solve_orbit, OrbitSeed};
+use crate::outward::{add_up, div_up, neg_ln_one_minus_up, sub_down};
 use crate::pes::Pes;
 use crate::quad::gauss_legendre_rule;
 
@@ -899,9 +900,14 @@ impl TwoLoop {
     }
     /// Bound on the numerical error of [`Self::ln_kappa_linear`]:
     /// `|ln(1+Γ₁±δ) − ln(1+Γ₁)| ≤ −ln(1 − δ/(1+Γ₁))` for `δ < 1+Γ₁`, and
-    /// NaN or infinite otherwise.
+    /// NaN or infinite otherwise. Every step is rounded upward.
     pub fn numeric_bound_linear(&self) -> f64 {
-        self.bar_instanton - (1.0 - self.bar_numeric / (1.0 + self.gamma1)).ln()
+        let factor = sub_down(1.0, -self.gamma1);
+        if factor <= 0.0 {
+            return f64::NAN;
+        }
+        let ratio = div_up(self.bar_numeric, factor);
+        add_up(self.bar_instanton, neg_ln_one_minus_up(ratio))
     }
     /// Numerical bound of the uniform completion: its quadrature bound, the
     /// bounds of this expansion on `Γ₁`, the Laplace terms and `ln κ_inst`,
@@ -2418,6 +2424,19 @@ mod tests {
             t.uniform_numeric_bound(1.0),
             1.0 + 0.5 + 0.0625 + 0.125 + action_tolerance()
         );
+        // `−ln(1 − x) > x`, also where `1 − x` rounds to one.
+        t.gamma1 = 0.0;
+        t.bar_numeric = 1e-17;
+        t.bar_instanton = 0.0;
+        assert!(t.numeric_bound_linear() > 1e-17);
+        t.bar_instanton = 0.125;
+        assert!(t.numeric_bound_linear() > 0.125);
+        // `1 + Γ₁` is negative, so `ln(1 + Γ₁)` has no value to bound.
+        t.gamma1 = -2.0;
+        for bar in [1e-17, 0.0] {
+            t.bar_numeric = bar;
+            assert!(t.numeric_bound_linear().is_nan());
+        }
     }
 
     #[test]

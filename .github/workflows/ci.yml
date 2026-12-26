@@ -1,15 +1,31 @@
 name: CI
 
+# The jobs below read nothing outside the folder of the crate, so a pull request
+# that changes nothing there does not start them. develop and main run them
+# always. The other crate and the documentation have workflows of their own.
 on:
   push:
     branches: [develop, main]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - "crates/spectral-instanton/**"
+      - ".github/workflows/ci.yml"
 
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run, and so does closing or
+# merging it: that run joins the group and starts no job. The group takes the
+# number, because github.ref names the target branch after a merge.
+# A push to develop cancels the older run there. A run on main is never cancelled.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: >-
+    ci-${{ github.workflow }}-${{
+    github.event_name == 'pull_request' &&
+    format('refs/pull/{0}/merge', github.event.pull_request.number)
+    || github.ref == 'refs/heads/develop' && github.ref
+    || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -20,15 +36,12 @@ env:
 
 jobs:
   test:
-    name: build and test (${{ matrix.crate }})
+    name: build and test (spectral-instanton)
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        crate: [spectral-instanton, generic-pes-rate]
     defaults:
       run:
-        working-directory: crates/${{ matrix.crate }}
+        working-directory: crates/spectral-instanton
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install LAPACK, BLAS and CMake
@@ -44,7 +57,7 @@ jobs:
           rustup override set 1.89.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: crates/${{ matrix.crate }}
+          workspaces: crates/spectral-instanton
       # Release builds: several tests solve orbits and factor matrices that
       # are far too slow without optimisation.
       - name: Build with default features
@@ -58,6 +71,7 @@ jobs:
   # whole suite with the surface takes three times as long as without it.
   surface:
     name: test on the H + CH4 surface
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -78,24 +92,32 @@ jobs:
       - name: Test with the surface
         run: >-
           cargo test --release --locked --no-fail-fast --features cbe-surface
-          --lib --test prefactor_tail_mesh --
-          orbit_response:: hill orbit:: galerkin:: cbe:: doublewell::
+          --lib --test prefactor_tail_mesh --test parity --
+          orbit_response:: hill orbit:: galerkin:: cbe:: bend:: doublewell::
+          cbe_kappa_matches_python
+      # No filter here: every test in these files runs.
+      - name: Test the rates and the products with the surface
+        run: >-
+          cargo test --release --locked --no-fail-fast --features cbe-surface
+          --test siam_pc --test fairgrieve_jepson_cbe --test dense_hessian
+          --test resurgence_cells --test factorized
 
   # No other job compiles the programs and the modules behind `gpridge`. Their
   # tests that call the gpridge library stay ignored, because it is a separate
   # project. The check of `gjp-native` does not link, so it needs no library.
   features:
     name: features gpridge and gjp-native
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: crates/spectral-instanton
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install LAPACK, BLAS and CMake
+      - name: Install LAPACK, BLAS, CMake, Python and gfortran
         run: |
           sudo apt-get update
-          sudo apt-get install -y liblapack-dev libopenblas-dev cmake
+          sudo apt-get install -y liblapack-dev libopenblas-dev cmake python3 gfortran
       - name: Install Rust 1.89.0
         run: |
           rustup toolchain install 1.89.0 --profile minimal
@@ -109,21 +131,20 @@ jobs:
         run: >-
           cargo test --release --locked --no-fail-fast --features con,gpridge
           --lib -- gpridge gp_local::
+      # si-gpridge-cpmd needs gpridge, so its tests on the H + CH4 surface run here.
       - name: Test the programs and the examples with gpridge
         run: >-
-          cargo test --release --locked --no-fail-fast --features con,gpridge
+          cargo test --release --locked --no-fail-fast
+          --features con,gpridge,cbe-surface
           --bins --examples --test nq_max_cli --test ta_h
 
   lint:
-    name: fmt and clippy (${{ matrix.crate }})
+    name: fmt and clippy (spectral-instanton)
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        crate: [spectral-instanton, generic-pes-rate]
     defaults:
       run:
-        working-directory: crates/${{ matrix.crate }}
+        working-directory: crates/spectral-instanton
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install LAPACK, BLAS and CMake
@@ -136,32 +157,8 @@ jobs:
           rustup override set 1.89.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: crates/${{ matrix.crate }}
+          workspaces: crates/spectral-instanton
       - name: cargo fmt --check
         run: cargo fmt --check
       - name: cargo clippy
         run: cargo clippy --locked --all-targets
-
-  deny:
-    name: cargo deny
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install cargo-deny 0.22.3
-        run: |
-          curl -fsSL -o cargo-deny.tar.gz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
-          tar -xzf cargo-deny.tar.gz
-          sudo install -m 755 cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny /usr/local/bin/cargo-deny
-      - name: cargo deny check
-        run: |
-          cargo deny --manifest-path crates/spectral-instanton/Cargo.toml check
-          cargo deny --manifest-path crates/generic-pes-rate/Cargo.toml check
-
-  docs:
-    name: build the Org-mode Sphinx documentation
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
-      - name: Build the documentation
-        run: uv run --script docs/build.py --output target/site

@@ -19,7 +19,7 @@ use super::branch::{Bounds, Branch};
 use super::closed_ring::{NewtonStep, Reduction, Ring};
 use super::half_ring::Mesh;
 use super::model::Reduced;
-use super::Refusal;
+use super::{Refusal, PI};
 
 /// Longest step of `sigma`.
 const LONGEST_STEP: f64 = 0.1;
@@ -45,6 +45,10 @@ const LONGEST_MOVE: f64 = 0.1;
 /// Below this decrease of the action the rounding error decides a comparison.
 const RESOLVED_DECREASE: f64 = 1e-9;
 
+/// Smallest part of an electronic amplitude that is taken from a difference of actions. The
+/// rounding error of the difference is about `1e-14`.
+const RESOLVED_PART: f64 = 1e-6;
+
 /// Newton decrement at which a path at rest with an indefinite Hessian is taken
 /// for a ridge between two valleys. A path that starts on the ridge by symmetry
 /// would leave it only through rounding errors, to either side.
@@ -58,6 +62,7 @@ const FIRST_SHIFT: f64 = 10.0;
 const LARGEST_SHIFT: f64 = 1e9;
 
 /// Discretised two-state problem in reduced units.
+#[derive(Clone)]
 pub(super) struct Problem<'a> {
     pub(super) system: Reduced<'a>,
     pub(super) mesh: Mesh,
@@ -109,19 +114,68 @@ impl Problem<'_> {
         Ring::new(&self.system, &self.mesh, branch, sigma, path)
     }
 
-    /// Part of the electronic amplitude that visits the other diabatic state, for a path
-    /// with the same state at all vertices.
+    /// Part of the electronic amplitude of `branch` on the path of `point` that visits the
+    /// other diabatic state, for a branch with the same state at all vertices.
     ///
     /// Every term of the amplitude in powers of the coupling is positive, and the first
-    /// one stays on this state.
-    pub(super) fn excursions(&self, point: &Stationary) -> Result<f64, Refusal> {
-        let mut uncoupled = self.system;
-        uncoupled.coupling = 0.0;
-        let ring = &point.ring;
+    /// one stays on this state. The difference to it is lost in the rounding error at a
+    /// small coupling. A larger coupling gives the part there, which is proportional to
+    /// the square of the coupling with a relative error of the part itself.
+    pub(super) fn excursions(&self, branch: &Branch, point: &Stationary) -> Result<f64, Refusal> {
+        let action = |coupling: f64| {
+            let mut system = self.system;
+            system.coupling = coupling;
+            self.ring_evaluations.set(self.ring_evaluations.get() + 1);
+            let path = point.ring.path.clone();
+            Ring::new(&system, &self.mesh, branch, point.ring.sigma, path).map(|ring| ring.action)
+        };
+        let alone = action(0.0)?;
+        let mut larger = 1.0_f64;
+        while larger.is_finite() {
+            let part = -(action(larger * self.system.coupling)? - alone).exp_m1();
+            if part >= RESOLVED_PART {
+                return Ok(part / larger / larger);
+            }
+            larger *= 10.0;
+        }
+        Err(Refusal::NoAmplitude)
+    }
+
+    /// Whether the path of `point` is mostly on different diabatic states in its reactant
+    /// and in its product half.
+    ///
+    /// A fluctuation inside one well can also have a maximum of the action in the imaginary
+    /// time, and at low temperature its action can lie far below that of the reaction, so
+    /// neither tells the two apart.
+    pub(super) fn crosses(&self, point: &Stationary) -> Result<bool, Refusal> {
         self.ring_evaluations.set(self.ring_evaluations.get() + 1);
-        let path = ring.path.clone();
-        let alone = Ring::new(&uncoupled, &self.mesh, &point.branch, ring.sigma, path)?;
-        Ok(-(ring.action - alone.action).exp_m1())
+        let [reactant, product] =
+            point
+                .ring
+                .occupations(&self.system, &self.mesh, &point.branch)?;
+        Ok((reactant > 0.5) != (product > 0.5))
+    }
+
+    /// Exponent `2 pi Delta^2 / (hbar v |F_0 - F_1|)` of the Landau--Zener probability to stay
+    /// on the diabatic state, the larger one of the two flux vertices.
+    ///
+    /// The speed `v` is that of the path, together with the thermal one. At high temperature
+    /// the path is at rest, and the average of `1 / v` over the thermal flux is
+    /// `sqrt(pi / 2)` in reduced units.
+    pub(super) fn hop_exponent(&self, path: &[f64]) -> f64 {
+        let nodes = path.len();
+        let degree = nodes / (4 * self.mesh.elements);
+        // One element of the reactant and one of the product panels lie next to the vertex.
+        let time = 0.5 / self.mesh.elements as f64;
+        let at = |v: usize| {
+            let vertex = v * nodes / 4;
+            let distance =
+                path[(vertex + degree) % nodes] - path[(vertex + nodes - degree) % nodes];
+            let speed = (distance / time).hypot((2.0 / PI).sqrt());
+            let [reactant, product] = self.system.states(path[vertex]);
+            2.0 * PI * self.system.coupling.powi(2) / (speed * (reactant[1] - product[1]).abs())
+        };
+        at(0).max(at(2))
     }
 
     /// Straight lines between the vertices.

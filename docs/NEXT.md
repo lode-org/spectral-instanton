@@ -1,6 +1,10 @@
 # Remaining Chebyshev certificate work
 
-This branch carries the interval Störmer sector determinant in `mpfr_sector.rs`, the Lobatto path in `cold.rs`, and the CoupledWell ellipse majorants in `doublewell.rs`. The returned interval is the finite Neville extrapolant. The continuum remainder stays outside that interval.
+This branch carries the interval Störmer sector determinant in `mpfr_sector.rs`, the Lobatto path in `cold.rs`, and the CoupledWell ellipse majorants in `doublewell.rs`. The returned interval is the finite Neville extrapolant.
+
+The continuum remainder, what the finite time steps leave of the determinant at step zero, stays outside that interval. This holds for the interval only, which `cold_ln_kappa_hill` returns with the feature `certify_mpfr`. The error bar of the `rate` command contains the remainder and shows it as `stopping_bar.continuum_estimate`. That number is an estimate from the contraction of the Neville table and not a bound. A bound needs the derivatives of the Hessian along the orbit to be bounded, which so far only `CoupledWell` supplies.
+
+The price of the Fourier harmonics that a Hill cutoff leaves out belongs to the Hill determinant in `hill.rs`. It is a different error and covers no part of this remainder.
 
 ## Still outside this branch
 

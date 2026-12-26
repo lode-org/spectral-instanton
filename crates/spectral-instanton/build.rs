@@ -48,8 +48,15 @@ fn emit_git_sha() {
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .and_then(|reference| git_path(reference.trim()))
-        .filter(|path| path.exists())
+        .and_then(|path| {
+            path.ancestors()
+                .find(|path| path.exists())
+                .map(PathBuf::from)
+        })
     {
+        // A packed branch has no file of its own. The next commit creates
+        // it, which changes the nearest directory above it. A missing path
+        // must not be listed: Cargo would then build the crate every time.
         println!("cargo:rerun-if-changed={}", reference.display());
     }
 }

@@ -5,10 +5,13 @@
 //! a rate at a strong coupling is wrong without a refusal. Every row has the instanton
 //! rate of [`crate::nonadiabatic_lobatto`] next to the exact golden-rule rate of the
 //! same model. At a temperature both are also given over the classical rate of Marcus
-//! theory. At a fixed energy the rate comes from thermal instantons through
+//! theory, or of nonadiabatic transition-state theory for a molecule. At a fixed energy the rate comes from thermal instantons through
 //! [`crate::laplace_inversion`].
 
+mod bound_to_free;
+mod diabatic;
 mod fixed_energy;
+mod molecule;
 
 use std::fs;
 use std::path::Path;
@@ -22,7 +25,6 @@ use crate::dft::{AMU_TO_AU, AU_TIME_S, BOHR_PER_ANGSTROM};
 use crate::error::SiError;
 use crate::nonadiabatic_lobatto::{
     lobatto_golden_rule_rate, ElementLengths, LobattoGoldenOptions, LobattoGoldenRate,
-    LobattoGoldenSeed,
 };
 use crate::spin_boson::{SpinBoson, APPROXIMATE_RETURN};
 use crate::units::KB_HARTREE;
@@ -31,7 +33,12 @@ use crate::workflow::{
     Provenance, Refusal,
 };
 
+use diabatic::Diabatic;
+pub use crate::diabatic_states::StatesConfig;
+pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
 pub use fixed_energy::EnergyRecord;
+pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
+use molecule::Molecule;
 
 /// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.
 const KCAL_MOL: f64 = 1.0 / 627.509_474_063_1;
@@ -40,6 +47,8 @@ const INVERSE_CM: f64 = 4.556_335_252_912e-6;
 
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "weak coupling only: the rate is of second order in the coupling";
+
+const DIABATIC_ENERGIES: &str = "diabatic has rates at temperatures only; give temperatures";
 
 fn schema_version() -> u32 {
     1
@@ -89,50 +98,105 @@ pub enum ModelConfig {
         #[serde(default)]
         attempt_frequency_cm1: Option<f64>,
     },
+    /// A molecule that is free to move and turn, with two surfaces in its Cartesian
+    /// coordinates.
+    Molecule {
+        /// Masses in the order of the atoms in the files of the surfaces.
+        masses_amu: Vec<f64>,
+        coupling_cm1: f64,
+        surfaces: SurfacesConfig,
+    },
+    /// Diabatic states in coordinates of their own, with a coupling that can depend on them.
+    Diabatic {
+        /// Masses in the order of the coordinates in the file of the states.
+        masses_amu: Vec<f64>,
+        states: StatesConfig,
+    },
 }
 
 /// A model in atomic units.
-#[derive(Clone, Debug)]
 enum Model {
     SpinBoson(SpinBoson),
-    CrossedLines {
-        lines: CrossedLines,
-        /// Angular frequency of the vibration of the reactant.
-        attempt: Option<f64>,
-    },
+    CrossedLines(Lines),
+    Molecule(Box<Molecule>),
+    Diabatic(Box<Diabatic>),
+}
+
+struct Lines {
+    lines: CrossedLines,
+    /// Angular frequency of the vibration of the reactant.
+    attempt: Option<f64>,
 }
 
 impl Model {
     fn modes(&self) -> usize {
         match self {
             Self::SpinBoson(bath) => bath.modes(),
-            Self::CrossedLines { .. } => 1,
+            Self::CrossedLines(_) => 1,
+            Self::Molecule(molecule) => molecule.modes(),
+            Self::Diabatic(model) => model.modes(),
         }
     }
 
-    fn seed(&self, beta: f64) -> LobattoGoldenSeed {
+    /// What the energies of the configuration count from.
+    fn energy_reference(&self) -> &'static str {
         match self {
-            Self::SpinBoson(bath) => bath.crossing_seed(beta),
-            Self::CrossedLines { lines, .. } => lines.crossing_seed(beta),
+            Self::SpinBoson(_) | Self::Molecule(_) | Self::Diabatic(_) => {
+                "lowest vibrational level of the reactant"
+            }
+            Self::CrossedLines(_) => "crossing of the two lines",
         }
     }
+}
 
-    /// The thermal instanton.
+/// Two surfaces with a thermal instanton between them.
+trait ThermalPaths {
+    /// Options of the path. The numbers of elements are those of the coarsest one.
+    fn options(&self, _beta: f64) -> LobattoGoldenOptions {
+        LobattoGoldenOptions::default()
+    }
+
+    fn path(
+        &self,
+        beta: f64,
+        coupling: f64,
+        options: &LobattoGoldenOptions,
+    ) -> Result<LobattoGoldenRate, SiError>;
+
+    /// `ln(k Z)` of a path without its free motions as a rigid body.
+    fn log_internal_flux(&self, path: &LobattoGoldenRate, _beta: f64) -> f64 {
+        path.log_rate_times_zr
+    }
+}
+
+impl ThermalPaths for SpinBoson {
     fn path(
         &self,
         beta: f64,
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
-        let seed = self.seed(beta);
-        match self {
-            Self::SpinBoson(bath) => {
-                lobatto_golden_rule_rate(&mut bath.pair(beta, coupling)?, &seed, options)
-            }
-            Self::CrossedLines { lines, .. } => {
-                lobatto_golden_rule_rate(&mut lines.pair(beta, coupling)?, &seed, options)
-            }
+        let mut pair = self.pair(beta, coupling)?;
+        lobatto_golden_rule_rate(&mut pair, &self.crossing_seed(beta), options)
+    }
+}
+
+impl ThermalPaths for Lines {
+    fn options(&self, _beta: f64) -> LobattoGoldenOptions {
+        LobattoGoldenOptions {
+            hop_held: true,
+            ..LobattoGoldenOptions::default()
         }
+    }
+
+    fn path(
+        &self,
+        beta: f64,
+        coupling: f64,
+        options: &LobattoGoldenOptions,
+    ) -> Result<LobattoGoldenRate, SiError> {
+        let mut pair = self.lines.pair(beta, coupling)?;
+        lobatto_golden_rule_rate(&mut pair, &self.lines.crossing_seed(beta), options)
     }
 }
 
@@ -141,12 +205,30 @@ impl ModelConfig {
         match self {
             Self::SpinBoson { .. } => "spin-boson",
             Self::CrossingLines { .. } => "crossing-lines",
+            Self::Molecule { .. } => "molecule",
+            Self::Diabatic { .. } => "diabatic",
         }
     }
 
-    /// The model and its coupling in atomic units.
+    /// The model and its coupling in atomic units. The file of diabatic states has a coupling
+    /// of its own, and the one here is 1.
     fn build(&self) -> Result<(Model, f64), SiError> {
         let (model, coupling_cm1) = match *self {
+            Self::Diabatic {
+                ref masses_amu,
+                ref states,
+            } => {
+                let model = Diabatic::read(masses_amu, states)?;
+                return Ok((Model::Diabatic(Box::new(model)), 1.0));
+            }
+            Self::Molecule {
+                ref masses_amu,
+                coupling_cm1,
+                ref surfaces,
+            } => {
+                let molecule = Molecule::read(masses_amu, surfaces)?;
+                (Model::Molecule(Box::new(molecule)), coupling_cm1)
+            }
             Self::SpinBoson {
                 modes,
                 reorganization_energy_kcal_mol,
@@ -181,7 +263,7 @@ impl ModelConfig {
                         "model.attempt_frequency_cm1 has to be positive",
                     ));
                 }
-                (Model::CrossedLines { lines, attempt }, coupling_cm1)
+                (Model::CrossedLines(Lines { lines, attempt }), coupling_cm1)
             }
         };
         let coupling = coupling_cm1 * INVERSE_CM;
@@ -213,8 +295,15 @@ impl GoldenConfig {
             )));
         }
         config.rows()?;
-        config.model.build()?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
+        match &mut config.model {
+            // The files are read once, for the report.
+            ModelConfig::Molecule { surfaces, .. } => surfaces.resolve(base),
+            ModelConfig::Diabatic { states, .. } => states.resolve(base),
+            model => {
+                model.build()?;
+            }
+        }
         if let Some(path) = config
             .output
             .as_mut()
@@ -249,6 +338,9 @@ impl GoldenConfig {
                         "energies_kcal_mol must contain finite values",
                     ));
                 }
+                if matches!(self.model, ModelConfig::Diabatic { .. }) {
+                    return Err(SiError::value(DIABATIC_ENERGIES));
+                }
                 Ok(Rows::Energies(energies))
             }
             _ => Err(SiError::value(
@@ -270,6 +362,12 @@ pub struct GoldenReport {
     /// The point that the energies count from, in a report at fixed energies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub energy_reference: Option<&'static str>,
+    /// What the files of a molecule contain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub molecule: Option<MoleculeSummary>,
+    /// What the file of the diabatic states contains.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub states: Option<StatesSummary>,
     pub results: GoldenResults,
 }
 
@@ -305,7 +403,8 @@ pub struct GoldenRecord {
     pub exact_ratio_to_classical: Option<f64>,
     pub rate_per_s: Option<f64>,
     pub exact_rate_per_s: Option<f64>,
-    pub classical_rate_per_s: f64,
+    /// Marcus theory for a bath, and nonadiabatic transition-state theory for a molecule.
+    pub classical_rate_per_s: Option<f64>,
     /// `ln k` with `k` in inverse seconds.
     pub ln_rate: Option<f64>,
     /// Estimated error of `ln_rate` as a solution of the instanton equations. The
@@ -320,6 +419,15 @@ pub struct GoldenRecord {
     pub hessians: Option<usize>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
+    /// Why a molecule has no classical rate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classical_refusal: Option<Refusal>,
+    /// The crossing points of a molecule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels: Option<Vec<ChannelRecord>>,
+    /// The paths through the crossings of diabatic states.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<PathRecord>>,
     pub wall_seconds: f64,
 }
 
@@ -334,7 +442,7 @@ const MOST_ELEMENTS: usize = 16;
 /// The path on `elements`, and the elements that would resolve it better. A path that is
 /// too coarse for an estimate of its error is a refusal, but tells where to refine.
 fn path_on(
-    model: &Model,
+    model: &(impl ThermalPaths + ?Sized),
     beta: f64,
     coupling: f64,
     elements: &ElementLengths,
@@ -343,7 +451,6 @@ fn path_on(
     let options = LobattoGoldenOptions {
         element_shares: Some(elements.shares()),
         keep_coarse: true,
-        hop_held: matches!(model, Model::CrossedLines { .. }),
         ..options
     };
     let found = model.path(beta, coupling, &options);
@@ -361,15 +468,16 @@ fn path_on(
 }
 
 /// Result on the first mesh with an error below [`FINE_ENOUGH`], or else the one with the
-/// smallest error. Each mesh is that which `solve` returns for the mesh before it. The
-/// refinement ends at [`MOST_ELEMENTS`], or when it no longer helps because the error is
-/// one of rounding. Without any result the refusal is that of the finest mesh, and says how
-/// many elements that has.
+/// smallest error. The first mesh is `coarsest`, and each other one is that which `solve`
+/// returns for the mesh before it. The refinement ends at [`MOST_ELEMENTS`], or when it no
+/// longer helps because the error is one of rounding. Without any result the refusal is that
+/// of the finest mesh, and says how many elements that has.
 fn on_a_fine_mesh<T>(
+    coarsest: ElementLengths,
     mut solve: impl FnMut(&ElementLengths) -> (Result<T, SiError>, ElementLengths),
     error: impl Fn(&T) -> f64,
 ) -> Result<T, SiError> {
-    let mut elements = ElementLengths::coarsest();
+    let mut elements = coarsest;
     let (mut best, mut finer) = solve(&elements);
     loop {
         let before = best.as_ref().map_or(f64::INFINITY, &error);
@@ -401,12 +509,15 @@ fn on_a_fine_mesh<T>(
 /// The thermal instanton on elements that are fine enough for it. The stiff modes decay
 /// within a small part of a long panel at low temperature, and a coarse path does not
 /// resolve this.
-fn instanton(model: &Model, beta: f64, coupling: f64) -> Result<LobattoGoldenRate, SiError> {
+fn instanton(
+    model: &impl ThermalPaths,
+    beta: f64,
+    coupling: f64,
+) -> Result<LobattoGoldenRate, SiError> {
+    let options = model.options(beta);
     on_a_fine_mesh(
-        |elements| {
-            let options = LobattoGoldenOptions::default();
-            path_on(model, beta, coupling, elements, options)
-        },
+        ElementLengths::of(&options),
+        |elements| path_on(model, beta, coupling, elements, options.clone()),
         |rate| rate.error.total().unwrap_or(f64::INFINITY),
     )
 }
@@ -419,8 +530,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
     let returned = model.correlation_return(beta).ok();
     let has_rate = model.require_rate(beta);
     let damped = has_rate.is_ok();
-    let instanton =
-        has_rate.and_then(|_| instanton(&Model::SpinBoson(model.clone()), beta, coupling));
+    let instanton = has_rate.and_then(|_| instanton(model, beta, coupling));
     let exact = model.exact_rate(beta, coupling);
     let refusal = |error: &SiError| Refusal {
         kind: if damped {
@@ -448,7 +558,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         exact_ratio_to_classical: exact_log_rate.map(ratio),
         rate_per_s: log_rate.map(rate),
         exact_rate_per_s: exact_log_rate.map(rate),
-        classical_rate_per_s: rate(classical),
+        classical_rate_per_s: Some(rate(classical)),
         ln_rate: log_rate.map(|value| value - per_second),
         ln_rate_error: solved.and_then(|rate| rate.error.total()),
         action: solved.map(|rate| rate.orbit.action()),
@@ -458,6 +568,9 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         hessians: solved.map(|rate| rate.calls.hessians),
         refusal: instanton.as_ref().err().map(refusal),
         exact_refusal: exact.as_ref().err().map(refusal),
+        classical_refusal: None,
+        channels: None,
+        paths: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
 }
@@ -471,17 +584,31 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
                 .map(|kelvin| row(bath, *kelvin, coupling));
             (None, GoldenResults::Temperatures(rows.collect()))
         }
-        (Rows::Temperatures(_), Model::CrossedLines { .. }) => {
+        (Rows::Temperatures(temperatures), Model::Molecule(molecule)) => {
+            let rows = temperatures
+                .iter()
+                .map(|kelvin| molecule.thermal_row(*kelvin, coupling));
+            (None, GoldenResults::Temperatures(rows.collect()))
+        }
+        (Rows::Temperatures(temperatures), Model::Diabatic(model)) => {
+            let rows = temperatures.iter().map(|kelvin| model.thermal_row(*kelvin));
+            (None, GoldenResults::Temperatures(rows.collect()))
+        }
+        (Rows::Temperatures(_), Model::CrossedLines(_)) => {
             return Err(SiError::value(
                 "crossing-lines has no rate at a temperature",
             ));
         }
         (Rows::Energies(energies), _) => {
-            let rows = energies
-                .iter()
-                .map(|energy| fixed_energy::row(&model, *energy, coupling));
+            let row = |energy: &f64| match &model {
+                Model::SpinBoson(bath) => Ok(fixed_energy::row(bath, *energy, coupling)),
+                Model::CrossedLines(lines) => Ok(fixed_energy::row(lines, *energy, coupling)),
+                Model::Molecule(molecule) => Ok(molecule.energy_row(*energy, coupling)),
+                Model::Diabatic(_) => Err(SiError::value(DIABATIC_ENERGIES)),
+            };
+            let rows = energies.iter().map(row).collect::<Result<_, _>>()?;
             let reference = Some(model.energy_reference());
-            (reference, GoldenResults::Energies(rows.collect()))
+            (reference, GoldenResults::Energies(rows))
         }
     };
     Ok(GoldenReport {
@@ -493,6 +620,14 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
         modes: model.modes(),
         provenance: provenance(),
         energy_reference,
+        molecule: match &model {
+            Model::Molecule(molecule) => Some(molecule.summary()),
+            _ => None,
+        },
+        states: match &model {
+            Model::Diabatic(model) => Some(model.summary()),
+            _ => None,
+        },
         results,
     })
 }
@@ -534,7 +669,7 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
         optional(row.exact_ratio_to_classical),
         optional(row.rate_per_s),
         optional(row.exact_rate_per_s),
-        optional(Some(row.classical_rate_per_s)),
+        optional(row.classical_rate_per_s),
         optional(row.ln_rate),
         optional(row.ln_rate_error),
         optional(row.action),
@@ -585,11 +720,11 @@ pub fn write_or_print(
     format: OutputFormat,
     path: Option<&Path>,
 ) -> Result<(), SiError> {
-    let text = match format {
+    let text = match format.without_text()? {
         OutputFormat::Json => serde_json::to_string_pretty(report)
             .map(|text| text + "\n")
             .map_err(|error| SiError::runtime(format!("serialize JSON: {error}")))?,
-        OutputFormat::Csv => render_csv(report)?,
+        OutputFormat::Csv | OutputFormat::Text => render_csv(report)?,
     };
     write_text(&text, path)
 }

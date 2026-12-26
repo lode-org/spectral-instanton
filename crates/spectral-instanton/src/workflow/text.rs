@@ -1,0 +1,193 @@
+//! The report as text for a reader: one line per temperature, and below it
+//! what the rate constants rest on.
+
+use std::fmt::Write;
+
+use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
+use super::{crossover, Formula, RateFormula, RateRecord, WorkflowReport};
+
+const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
+                      calculation, not a bound. Where they are missing, nothing here estimates \
+                      the error of the formula.";
+
+type Constant = fn(&RowRateConstants) -> Option<&RateConstant>;
+
+const CONSTANTS: [(&str, Constant); 3] = [
+    ("recommended", |k| k.recommended.as_ref()),
+    ("plain instanton", |k| k.plain_instanton.as_ref()),
+    ("harmonic TST", |k| Some(&k.harmonic_tst)),
+];
+
+pub(super) fn render(report: &WorkflowReport) -> String {
+    let mut out = String::new();
+    let command = format!("{:?}", report.command).to_lowercase();
+    line(&mut out, &report.system);
+    line(
+        &mut out,
+        &format!("{command} on the {} surface", report.pes),
+    );
+    line(&mut out, "");
+
+    let constants = report.rate_constant.as_ref();
+    let unit = constants.map_or("", |constants| match constants.unit {
+        "cm3/s" => "cm³/s",
+        unit => unit,
+    });
+    let mut table = vec![["T (K)", "ln kappa", "numerical error"]
+        .map(str::to_string)
+        .to_vec()];
+    let columns: Vec<_> = CONSTANTS
+        .into_iter()
+        .filter(|(_, of)| {
+            (report.results.iter())
+                .filter_map(|row| row.rate_constant.as_ref())
+                .any(|k| of(k).is_some())
+        })
+        .collect();
+    for (name, _) in &columns {
+        table[0].push(format!("{name} k ({unit})"));
+    }
+    // The rates of two formulas do not belong on one curve.
+    let formulas = (report.results.iter())
+        .filter_map(formula)
+        .any(|name| name != RateFormula::Gaussian.name());
+    if formulas {
+        table[0].push("formula".to_string());
+    }
+    let mut notes = Vec::new();
+    for row in &report.results {
+        let mut cells = vec![row.temperature_k.to_string()];
+        match crossover::best(row) {
+            Some(best) => {
+                let error = best.bar.map(|bar| format!(" ± {bar:.2}"));
+                cells.push(format!("{:.6}{}", best.ln_kappa, error.unwrap_or_default()));
+                let numerical = best.numerical.map(|bar| format!("{bar:.1e}"));
+                cells.push(numerical.unwrap_or("-".to_string()));
+            }
+            None => {
+                cells.extend(["refused", "-"].map(str::to_string));
+                let reason = row.refusal.as_ref().map_or("", |item| &item.reason);
+                notes.push(format!("{} K refused: {reason}", row.temperature_k));
+            }
+        }
+        if let Some(warning) = &row.warning {
+            notes.push(format!("{} K warning: {warning}", row.temperature_k));
+        }
+        for (_, of) in &columns {
+            let k = row.rate_constant.as_ref().and_then(of);
+            cells.push(k.map_or("-".to_string(), constant));
+        }
+        if formulas {
+            cells.push(formula(row).unwrap_or("-").to_string());
+        }
+        table.push(cells);
+    }
+    let widths: Vec<usize> = (0..table[0].len())
+        .map(|column| {
+            (table.iter().map(|cells| cells[column].chars().count()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    for cells in &table {
+        let padded: Vec<String> = cells
+            .iter()
+            .zip(&widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        line(&mut out, padded.join("   ").trim_end());
+    }
+    for note in &notes {
+        line(&mut out, note);
+    }
+    if report
+        .results
+        .iter()
+        .any(|row| crossover::best(row).is_some())
+    {
+        line(&mut out, ERRORS);
+    }
+
+    let Some(constants) = constants else {
+        return out;
+    };
+    line(&mut out, "");
+    if let Some(reason) = &constants.refusal {
+        line(&mut out, &format!("No rate constant: {reason}"));
+    }
+    let Some(reaction) = &constants.reaction else {
+        return out;
+    };
+    line(
+        &mut out,
+        &format!(
+            "Barrier {:.3} kcal/mol, symmetry factor {}, electronic factor {}",
+            reaction.barrier_kcal_mol, reaction.symmetry_factor, reaction.electronic_factor
+        ),
+    );
+    for one in std::iter::once(&reaction.saddle).chain(&reaction.reactants) {
+        line(&mut out, &species(one));
+    }
+    list(&mut out, "Assumed, not given", &reaction.assumed);
+    list(&mut out, "Left out", &reaction.left_out);
+    out
+}
+
+fn line(out: &mut String, text: &str) {
+    let _ = writeln!(out, "{text}");
+}
+
+fn list(out: &mut String, title: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    line(out, &format!("{title}:"));
+    for item in items {
+        line(out, &format!("  - {item}"));
+    }
+}
+
+/// Formula of the rate in the table.
+fn formula(row: &RateRecord) -> Option<&'static str> {
+    crossover::best(row)?;
+    match &row.recommended {
+        Some(best) if best.formula != Formula::Plain => Some(best.formula.name()),
+        _ => row.formula.map(RateFormula::name),
+    }
+}
+
+/// A bar of `ln k` is not small, so the range is given and not a `±`.
+fn constant(k: &RateConstant) -> String {
+    let range = k.lower.zip(k.upper);
+    if k.value < f64::MIN_POSITIVE
+        || !k.value.is_finite()
+        || range.is_some_and(|(_, upper)| !upper.is_finite())
+    {
+        let bar = k.bar.map(|bar| format!(" ± {bar:.2}"));
+        return format!("exp({:.4}{})", k.ln_value, bar.unwrap_or_default());
+    }
+    let range = range.map(|(lower, upper)| format!(" ({lower:.2e} to {upper:.2e})"));
+    format!("{:.4e}{}", k.value, range.unwrap_or_default())
+}
+
+fn species(species: &SpeciesSummary) -> String {
+    let mut frequencies: Vec<String> = species
+        .imaginary_frequency_cm1
+        .iter()
+        .map(|value| format!("{value:.0}i"))
+        .collect();
+    frequencies.extend(
+        species
+            .frequencies_cm1
+            .iter()
+            .map(|value| format!("{value:.0}")),
+    );
+    let mut text = format!(
+        "{}: symmetry number {}, electronic degeneracy {}",
+        species.name, species.symmetry_number, species.electronic_degeneracy
+    );
+    if !frequencies.is_empty() {
+        let _ = write!(text, ", vibrations {} cm⁻¹", frequencies.join(" "));
+    }
+    text
+}

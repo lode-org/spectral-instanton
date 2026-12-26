@@ -42,92 +42,171 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
 
 #+begin_src json
 {
+  "charge": null,
   "command": "rate",
+  "crossover": {
+    "evaluations": {
+      "forces": 0,
+      "hessians": null,
+      "hvps": 1
+    },
+    "failed_orbits": [],
+    "orbits_at": [],
+    "refusal": null,
+    "temperature_k": 300.0,
+    "wall_seconds": 0.164866957
+  },
   "geometry": null,
   "kb_convention": "codata2018",
   "pes": "eckart",
   "provenance": {
     "blas": "OpenBLAS",
-    "crate_version": "0.12.0",
+    "crate_version": "0.16.0",
     "git_sha": "<commit>",
     "thread_policy": "serial"
   },
   "results": [
     {
+      "bend": null,
       "components": {
-        "action": -5.999999999999994,
-        "log_determinant": 1.9072290413646442e-9,
-        "phase": 2.161391858098673,
+        "action": -5.999999999999997,
+        "log_determinant": 2.264029852483418e-9,
+        "phase": 2.1613918580986726,
         "rotation": null,
         "stable_modes": null
       },
       "evaluations": {
         "determinant_hvps": 619,
+        "exact_hvps": null,
         "forces": 1393,
         "gpridge": null,
+        "hessians": null,
         "hvps": 3869,
         "orbit_hvps": 3249,
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
-      "ln_kappa": 8.161391858098668,
+      "formula": "gaussian",
+      "internal_rotation": null,
+      "ln_kappa": 8.161391858098671,
       "orbit": {
         "cosines": 48,
         "morse_index": null,
         "newton_steps": 15,
         "rejected_steps": 0,
         "residual_norm": null,
-        "rungs": 5
+        "rungs": 5,
+        "turning_points": null
+      },
+      "plain_refusal": null,
+      "recommended": {
+        "bar": 0.4134683012818469,
+        "formula": "plain",
+        "ln_kappa": 8.161391858098671,
+        "reason": "far below the crossover temperature the two are the same rate: they differ by 2.2e-3, less than a tenth of the bar"
       },
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
-        "determinant": 2.9712413296903184e-8,
+        "continuum_estimate": 3.018319364613294e-8,
+        "determinant": 6.617444900424222e-24,
         "orbit": 5e-8,
-        "roundoff": 6.268279838263749e-12,
+        "products": 0.0,
+        "roundoff": 6.268279838284546e-12,
         "symmetry": 0.0,
-        "total": 7.971868157674145e-8
+        "total": 8.018946192597123e-8
       },
       "temperature_k": 150.0,
-      "wall_seconds": 0.008939645
+      "uniform": {
+        "bar": {
+          "continuation": 0.0,
+          "next_order": 0.41123351679940234,
+          "numerical": 8.018946192597123e-8,
+          "orbits": 0.0,
+          "total": 0.41123359698886425
+        },
+        "evaluations": {
+          "forces": 1425,
+          "hessians": null,
+          "hvps": 3901
+        },
+        "ln_kappa": 8.159157153805689,
+        "refusal": null,
+        "temperature_ratio": 0.5
+      },
+      "warning": null,
+      "wall_seconds": 0.014531945
     },
     {
+      "bend": null,
       "components": {
-        "action": -15.999999999999995,
-        "log_determinant": -0.34657358973375274,
-        "phase": 2.305232894324563,
+        "action": -16.000000000000004,
+        "log_determinant": -0.34657359081362316,
+        "phase": 2.3052328943245635,
         "rotation": null,
         "stable_modes": null
       },
       "evaluations": {
         "determinant_hvps": 1113,
+        "exact_hvps": null,
         "forces": 2431,
         "gpridge": null,
-        "hvps": 8102,
-        "orbit_hvps": 6988,
+        "hessians": null,
+        "hvps": 7909,
+        "orbit_hvps": 6795,
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
-      "ln_kappa": 17.95865930404458,
+      "formula": "gaussian",
+      "internal_rotation": null,
+      "ln_kappa": 17.958659304044595,
       "orbit": {
         "cosines": 96,
         "morse_index": null,
         "newton_steps": 19,
         "rejected_steps": 0,
         "residual_norm": null,
-        "rungs": 5
+        "rungs": 5,
+        "turning_points": null
+      },
+      "plain_refusal": null,
+      "recommended": {
+        "bar": 0.4112468547017719,
+        "formula": "plain",
+        "ln_kappa": 17.958659304044595,
+        "reason": "far below the crossover temperature the two are the same rate: they differ by 1.2e-5, less than a tenth of the bar"
       },
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
-        "determinant": 6.1534463860899776e-9,
+        "continuum_estimate": 8.000006348769544e-9,
+        "determinant": 1.6543612251060553e-24,
         "orbit": 5e-8,
-        "roundoff": 2.855338721084662e-11,
+        "products": 0.0,
+        "roundoff": 2.855338721085438e-11,
         "symmetry": 0.0,
-        "total": 5.618199977330082e-8
+        "total": 5.80285597359804e-8
       },
       "temperature_k": 100.0,
-      "wall_seconds": 0.053681265
+      "uniform": {
+        "bar": {
+          "continuation": 0.0,
+          "next_order": 0.4112346638035841,
+          "numerical": 5.80285597359804e-8,
+          "orbits": 0.0,
+          "total": 0.4112347218321438
+        },
+        "evaluations": {
+          "forces": 2463,
+          "hessians": null,
+          "hvps": 7941
+        },
+        "ln_kappa": 17.958647171174967,
+        "refusal": null,
+        "temperature_ratio": 0.3333333333333333
+      },
+      "warning": null,
+      "wall_seconds": 0.067373959
     }
   ],
   "schema_version": 1,
@@ -136,7 +215,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
 }
 #+end_src
 
-This is the output of a release build on Linux x86-64 with OpenBLAS 0.3.34. The keys are printed in alphabetical order. =wall_seconds= differs from run to run. The trailing digits of =ln_kappa= and of the bars can differ with another BLAS library or processor; the difference stays inside =stopping_bar.total=.
+This is the output of a release build on Linux x86-64 with OpenBLAS 0.3.26. The keys are printed in alphabetical order. =wall_seconds= differs from run to run. The trailing digits of =ln_kappa= and of the bars can differ with another BLAS library or processor; the difference stays inside =stopping_bar.total=.
 
 * Proton-transfer model (no extra requirements)
 The coupled proton model exercises the generic =cold_ln_kappa_with_options= route and its split force and Hessian-vector-product counters. Analytic surfaces omit =system.geometry= and =system.masses_amu=; adding either is rejected instead of being ignored.
@@ -170,16 +249,54 @@ cargo run --release --bin spectral-instanton -- \
   rate examples/config/h-ch4-cbe.toml
 #+end_src
 
+The same reaction with its two reactants gives absolute rate constants in cm³/s:
+
+#+begin_src sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-cbe-rate-constant.toml
+#+end_src
+
+#+begin_src text
+T (K)   ln kappa          numerical error   recommended k (cm³/s)               plain instanton k (cm³/s)           harmonic TST k (cm³/s)   formula
+300     1.650938 ± 0.38   5.2e-5            9.8947e-20 (6.75e-20 to 1.45e-19)   1.8439e-19 (6.75e-20 to 5.04e-19)   1.8985e-20               uniform
+250     2.735543 ± 0.31   5.1e-5            3.4670e-21 (2.55e-21 to 4.71e-21)   4.2244e-21 (2.55e-21 to 7.00e-21)   2.2486e-22               uniform
+200     5.244089 ± 0.31   5.1e-5            5.6531e-23 (4.15e-23 to 7.70e-23)   5.6531e-23 (4.15e-23 to 7.70e-23)   2.9840e-25               gaussian
+#+end_src
+
+Both rate constants come with the range that the estimated error of their formula allows. The recommended one is the one to use. The plain instanton one is the one to compare with published instanton rates. It breaks down towards the crossover temperature, here 341 K.
+
+The report also lists the barrier, the frequencies, the symmetry numbers and degeneracies it used, and what the rate constants leave out. The table =[rate_constant]= of the configuration names the atoms of each reactant.
+
+=orbit= can also write the path of the atoms, with energies and forces, to a file that chemparseplot and rgpycrumbs read ([[file:output.org][format]]):
+
+#+begin_src sh
+cargo run --release --bin spectral-instanton -- \
+  orbit examples/config/h-ch4-cbe.toml --orbit-file orbit.con
+#+end_src
+
 The research programs (=src/bin/si-*=), the examples and the tests find the library at run time. They look, in order, at the path in the =SPECTRAL_INSTANTON_CBE_LIB= environment variable, at the library built by the =cbe-surface= cargo feature, at =build/libcbe.so= under the working directory or any directory above it, and beside the executable. To build the library as part of the crate and run the tests that need it:
 
 #+begin_src sh
 cargo test --features cbe-surface
 #+end_src
 
-* Optional: malonaldehyde with an rgpot xtb engine
-*Needs:* the generic xtb engine shared library from the [[https://github.com/OmniPotentRPC/rgpot][rgpot]] project, built separately. This repository does not build it. Set =pes.engine= in =examples/config/malonaldehyde-xtb.toml= to the path of that library. The engine configuration (=testdata/malonaldehyde_xtb.capnp=) and the saddle geometry (=testdata/malonaldehyde_saddle.con=) are in the repository.
+* Optional: a surface of the potlibc catalogue
+*Needs:* the [[https://github.com/OmniPotentRPC/potlibc][potlibc]] library with its surfaces, built or installed separately. See [[file:install.org][installation]].
 
 #+begin_src sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-potlibc.toml
+#+end_src
+
+=pes.surface= names the surface. This one, =ch52008=, is the surface of the H + CH4 example above, and gives the same =ln κ=. For another surface change the name, the geometry and the masses.
+
+* Optional: malonaldehyde with an rgpot xtb engine
+*Needs:* the generic xtb engine shared library from the [[https://github.com/OmniPotentRPC/rgpot][rgpot]] project, built separately. This repository does not build it. Set =pes.engine= in =examples/config/malonaldehyde-xtb.toml= to the path of that library. The text of the engine configuration (=testdata/malonaldehyde_xtb.capnp=) and the saddle geometry (=testdata/malonaldehyde_saddle.con=) are in the repository. The engine reads an encoded message and refuses the text. =capnp= encodes it with the schema of the same rgpot:
+
+#+begin_src sh
+mkdir -p ../../build
+capnp encode /path/to/rgpot/CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
+  < testdata/malonaldehyde_xtb.capnp > ../../build/malonaldehyde_xtb.bin
 cargo run --release --bin spectral-instanton -- \
   scan examples/config/malonaldehyde-xtb.toml
 #+end_src
@@ -201,7 +318,7 @@ The tests that call this library are ignored by default, and read its path from 
 *Needs:* the crate built with =--features con,gpridge=, a CPMD engine shared library and its parameter file, the gpridge C API library, and a saddle geometry in =.con= format. None of these inputs is in the repository. The entry point is the =si-gpridge-cpmd= program (=cargo run --release --features con,gpridge --bin si-gpridge-cpmd -- ...=); its module documentation (=src/bin/si_gpridge_cpmd.rs=) lists the flags. The ignored test =tests/cpmd_ladder.rs= reads =CPMD_ENGINE=, =CPMD_PARAMS=, =CPMD_SADDLE=, =CPMD_HESSIAN=, =CPMD_TEMPERATURES= and =GPR_CAPI= from the environment.
 
 * Output
-JSON keeps nested stopping-bar components, force and Hessian-vector-product counts, rate terms, orbit diagnostics, refusals and provenance. CSV flattens the same fields. Use =--format json|csv= and =--output FILE= (=-= for standard output); command-line values override =[output]= in the TOML file. Provenance includes the source commit and the BLAS implementation found in the executable's dynamic links.
+JSON keeps nested stopping-bar components, force and Hessian-vector-product counts, rate terms, orbit diagnostics, refusals and provenance. CSV flattens the same fields. Use =--format json|csv|text= and =--output FILE= (=-= for standard output); command-line values override =[output]= in the TOML file. Provenance includes the source commit and the BLAS implementation found in the executable's dynamic links.
 
 * Python
 *Needs:* Python 3.9 or newer and [[https://www.maturin.rs][maturin]]. Build the same Rust execution layer as a Python extension, in a virtual environment:

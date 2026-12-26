@@ -17,6 +17,7 @@ use crate::log_domain::log2;
 use crate::pes::{BernsteinOrbit, Pes};
 #[cfg(feature = "certify_mpfr")]
 use crate::sector_det::SectorModes;
+#[cfg(feature = "certify_mpfr")]
 use rgsafemath_core::hypot_certified;
 
 /// Inputs of one Lobatto request. The panel schedule is the one the historical

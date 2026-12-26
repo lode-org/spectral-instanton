@@ -3,6 +3,7 @@
 # library and on fused multiply-add. A step of the lint jobs denies these
 # methods in the libraries and the programs. The tests may call them as a
 # reference. `f64::log2` is not here, as rgsafemath 0.14 has no kernel for it.
+# The exact sums that add big integers on the heap are a reference as well.
 disallowed-methods = [
     { path = "f64::exp", reason = "use rgsafemath_core::exp_certified" },
     { path = "f64::exp_m1", reason = "use rgsafemath_core::expm1_certified" },
@@ -43,4 +44,6 @@ disallowed-methods = [
     { path = "num_complex::Complex::acosh", reason = "use complex_special::acosh" },
     { path = "num_complex::Complex::powf", reason = "its bits depend on the platform" },
     { path = "num_complex::Complex::powc", reason = "its bits depend on the platform" },
+    { path = "rgsafemath_core::exact_sum_f64", reason = "use rgsafemath_core::repro_sum, which has the same bits and no heap" },
+    { path = "rgsafemath_core::exact_dot_f64", reason = "use rgsafemath_core::repro_dot, which has the same bits and no heap" },
 ]

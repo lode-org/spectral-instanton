@@ -723,9 +723,10 @@ impl UnindexedCoupledSolve {
 /// The start is cut where the tail of a tanh ends. The solved orbit decays more
 /// slowly, and its determinant answers a missing cosine at first order. The
 /// action answers at second order and cannot show it. The orbit is therefore
-/// judged by its residual in as many further cosines. Where that is above the
-/// target of the determinant, those cosines take the step of their kinetic term,
-/// the ones that matter join the orbit, and it is solved again.
+/// judged by its residual in as many further cosines, up to the orbit limit.
+/// Where that is above the target of the determinant, those cosines take the
+/// step of their kinetic term, the ones that matter join the orbit, and it is
+/// solved again.
 fn solve_coupled_unindexed_with_surface(
     beta: f64,
     well: &CoupledWell,
@@ -740,15 +741,25 @@ fn solve_coupled_unindexed_with_surface(
     let target = DETERMINANT_RESIDUAL_FRACTION * tol;
     let mut newton = Vec::new();
     loop {
+        // An orbit is judged with at least one cosine more than it has.
+        crate::bound::admit_basis(k_count + 1)?;
         let (solved, steps) =
             newton_coupled(&coeff, k_count, beta, &masses, &mut pes, &mut counter, tol)?;
         newton.extend(steps);
         coeff = solved;
-        let (mut wide, residual) =
-            orbit::widen(&coeff, k_count, beta, &masses, &mut pes, &mut counter)?
-                .ok_or_else(|| SiError::runtime("cosine count exceeded the orbit limit"))?;
+        let count = (2 * k_count).min(orbit::COSINE_LIMIT);
+        let (mut wide, residual) = orbit::widen(
+            &coeff,
+            k_count,
+            count,
+            beta,
+            &masses,
+            &mut pes,
+            &mut counter,
+        )?;
         let left_out = &residual[k_count * d..];
-        let (_, missing) = galerkin::projected_residual(left_out, k_count, d, &[], 0, &masses)?;
+        let (_, missing) =
+            galerkin::projected_residual(left_out, count - k_count, d, &[], 0, &masses)?;
         if missing <= target {
             break;
         }

@@ -703,15 +703,23 @@ impl Molecule {
             require_bound_energy(energy)?;
             let density = vibrational_density(&self.frequencies, energy)?;
             let channels = self.channels()?;
-            for channel in &channels {
-                let levels = channel.lowest_levels(&mut cost);
-                for (state, level) in ["reactant", "product"].into_iter().zip(levels) {
-                    if let Some(level) = level {
-                        require_level(state, level - zero_point, energy)?;
-                    }
-                }
+            let mut open = Vec::with_capacity(channels.len());
+            for channel in channels {
+                let [reactant, product] = channel.lowest_levels(&mut cost);
+                let require = |state: &str, level: Option<f64>| {
+                    level.map_or(Ok(()), |level| {
+                        require_level(state, level - zero_point, energy)
+                    })
+                };
+                // The reactant does have states at this energy, so its surface is wrong here.
+                require("reactant", reactant)?;
+                open.push(
+                    require("product", product)
+                        .map(|()| channel)
+                        .map_err(NoResult::closed),
+                );
             }
-            Ok((channels, density))
+            Ok((open, density))
         };
         let prepared = prepare();
         let mut density = None;
@@ -721,7 +729,8 @@ impl Molecule {
                 error: states.total_error(),
                 next_order: Some(states.next_order),
             });
-            let mut solve = |channel: &Channel<'_>| -> Result<Solved, NoResult> {
+            let mut solve = |channel: Result<Channel<'_>, NoResult>| -> Result<Solved, NoResult> {
+                let channel = &channel?;
                 let energy = energy + zero_point;
                 let start = channel.start_beta(energy)?;
                 let flux = flux(channel, energy, start, coupling, &mut cost)?;
@@ -734,7 +743,7 @@ impl Molecule {
                     path: flux.path,
                 })
             };
-            channels.iter().map(&mut solve).collect::<Vec<_>>()
+            channels.into_iter().map(&mut solve).collect::<Vec<_>>()
         });
         let total = self.total(&solved);
         let found = total.as_ref().ok();
@@ -805,14 +814,21 @@ impl Molecule {
         }
     }
 
-    /// Sum over all crossing points, or the first refusal.
+    /// Sum over all crossing points, or the first refusal. Those with a closed product add
+    /// nothing, and are a refusal only when no other is left.
     fn total(
         &self,
         solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
     ) -> Result<Total, Refusal> {
         let channels = solved.as_ref().map_err(NoResult::refusal)?;
         let mut parts = Vec::with_capacity(channels.len());
+        let any_open = channels
+            .iter()
+            .any(|solved| !matches!(solved, Err(refusal) if refusal.closed));
         for (solved, kind) in channels.iter().zip(&self.kinds) {
+            if any_open && matches!(solved, Err(refusal) if refusal.closed) {
+                continue;
+            }
             let solved = solved.as_ref().map_err(NoResult::refusal)?;
             parts.push((solved.log + ln_certified(kind.count as f64), solved.error));
         }
@@ -1479,6 +1495,28 @@ mod tests {
         assert!(changed.load(std::sync::atomic::Ordering::Relaxed) > 5);
         let (jumped, smooth) = (row.ln_rate.unwrap(), smooth.ln_rate.unwrap());
         assert!((jumped - smooth).abs() < 1e-5, "{jumped} {smooth}");
+    }
+
+    /// With one deuterium the two kinds of crossing have different quadratic products. Only
+    /// that of the deuterium that leaves has a lowest level.
+    #[test]
+    fn a_crossing_with_a_closed_product_adds_nothing() {
+        let mut molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let level = {
+            let channels = molecule.channels().unwrap();
+            let levels = |i: usize| channels[i].lowest_levels(&mut Cost::default());
+            assert_eq!(levels(1)[1], None);
+            levels(0)[1].unwrap() - zero_point
+        };
+        molecule.crossed[1].energy += 5.3 * KCAL_MOL - level;
+        let row = molecule.energy_row(5.0, 1e-4);
+        let [closed, open] = <[_; 2]>::try_from(row.channels.unwrap()).unwrap();
+        let refusal = closed.refusal.unwrap();
+        assert!(refusal.reason.contains("product"), "{}", refusal.reason);
+        assert_eq!((row.status, closed.rate_per_s), ("ok", None));
+        let (rate, only) = (row.rate_per_s.unwrap(), open.rate_per_s.unwrap());
+        assert!((rate / only - 1.0).abs() < 1e-12, "{rate} {only}");
     }
 
     #[test]

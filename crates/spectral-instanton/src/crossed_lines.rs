@@ -13,7 +13,9 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exp_certified, expm1_certified, gamma, ln_certified, repro_sum};
+use rgsafemath_core::{
+    cbrt_certified, cos_certified, exp_certified, expm1_certified, gamma, ln_certified, repro_sum,
+};
 
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
@@ -71,7 +73,7 @@ fn airy(z: f64) -> Result<ScaledAiry, SiError> {
         for j in 1..=steps {
             let s = j as f64 * width;
             let size = width * exp_certified(-sigma * s * s);
-            terms.push(size * phase(s).cos());
+            terms.push(size * cos_certified(phase(s)));
             bounds.push(size * (1.0 + DECAYED_EXPONENT + phase(s).abs()));
         }
         (repro_sum(&terms), gamma(8) * repro_sum(&bounds))
@@ -142,7 +144,7 @@ impl LinearCrossing {
     /// `(F^4 / (2 m dF^2))^(1/3)`, the energy that the argument of the Airy function counts in.
     pub fn energy_unit(&self) -> f64 {
         let ratio = self.mean * self.mean / self.difference;
-        (ratio * ratio / (2.0 * self.mass)).cbrt()
+        cbrt_certified(ratio * ratio / (2.0 * self.mass))
     }
 
     /// Logarithm of `4 pi^2 Delta^2 (2 m / (F dF))^(2/3)`.

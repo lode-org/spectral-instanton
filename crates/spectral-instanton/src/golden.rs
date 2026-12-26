@@ -29,8 +29,8 @@
 
 use maryada::{EnclosureOps, IntervalOps};
 use rgsafemath_core::{
-    exp_certified, expm1_certified, ln_certified, repro_dot, repro_sum, sincospi_certified_slice,
-    sinpi_certified_slice,
+    asinh_certified, exp_certified, expm1_certified, ln_certified, repro_dot, repro_sum,
+    sincospi_certified_slice, sinh_certified, sinpi_certified_slice,
 };
 
 use crate::error::{Gamma2Refusal, GoldenRefusal, SiError};
@@ -2410,7 +2410,7 @@ fn time_map(basis: SegmentBasis) -> Result<TimeMap, SiError> {
                 return Err(SiError::value("the chirp width must be positive"));
             }
             let h = 1.0 / sigma;
-            let sinh_h = h.sinh();
+            let sinh_h = sinh_certified(h);
             if !(sinh_h > 0.0 && sinh_h.is_finite()) {
                 return Err(SiError::value("the chirp width overflows the spectral map"));
             }
@@ -2427,7 +2427,7 @@ fn forward(map: &TimeMap, phi: f64) -> Result<(f64, f64), SiError> {
         TimeMap::Cosine => Ok((phi, 1.0)),
         TimeMap::Chirp { h, sinh_h } => {
             let arg = phi * sinh_h;
-            let s = arg.asinh() / h;
+            let s = asinh_certified(arg) / h;
             let ds = sinh_h / (h * (1.0 + arg * arg).sqrt());
             if !(s.is_finite() && ds.is_finite() && ds > 0.0) {
                 return Err(SiError::value("the chirp map is not finite"));
@@ -2441,7 +2441,7 @@ fn inverse(map: &TimeMap, s: f64) -> Result<f64, SiError> {
     match *map {
         TimeMap::Cosine => Ok(s),
         TimeMap::Chirp { h, sinh_h } => {
-            let phi = (h * s).sinh() / sinh_h;
+            let phi = sinh_certified(h * s) / sinh_h;
             if !phi.is_finite() {
                 return Err(SiError::value("the chirp inverse is not finite"));
             }

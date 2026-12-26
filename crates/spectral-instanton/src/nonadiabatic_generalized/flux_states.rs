@@ -31,8 +31,8 @@
 use std::f64::consts::E;
 
 use rgsafemath_core::{
-    StorageOrder, blue_norm2, exp_certified, gamma, proves_positive_definite, repro_dot,
-    sinpi_certified, unit_roundoff,
+    StorageOrder, blue_norm2, exp_certified, gamma, hypot_certified, proves_positive_definite,
+    repro_dot, sinpi_certified, unit_roundoff,
 };
 
 use super::PI;
@@ -235,7 +235,7 @@ fn dot(x: &[f64], y: &[f64]) -> f64 {
 
 /// Bound of the norm of the difference between the matrix and one with exactly these states.
 fn distance(even: &States, odd: &States) -> f64 {
-    std::f64::consts::SQRT_2 * even.residual.hypot(odd.residual)
+    std::f64::consts::SQRT_2 * hypot_certified(even.residual, odd.residual)
 }
 
 /// States of both parities below a cutoff and the projection on the products.
@@ -326,7 +326,7 @@ impl FluxStates {
             }
         }
 
-        let time = mean.hypot(width);
+        let time = hypot_certified(mean, width);
         let (flux, integral) = (flux2.sqrt(), integral2.sqrt());
         // Errors of the projection from the overlaps of the states and from its own sums.
         let (even, odd) = (self.even.overlap, self.odd.overlap);

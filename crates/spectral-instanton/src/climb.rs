@@ -21,7 +21,7 @@ use rgmin::{
     Accept, Control, HessianObjective, HessianVector, LbfgsStep, ManifoldKind, Method, QnStep,
     Report, Solver, StopNorm,
 };
-use rgsafemath_core::cospi_certified;
+use rgsafemath_core::{cbrt_certified, cospi_certified};
 
 use crate::error::SiError;
 use crate::linalg::{dot, norm2};
@@ -2843,7 +2843,7 @@ fn difference_step(direction: &[f64]) -> f64 {
     }
     // Central-difference balance: truncation O(h²) against rounding, for a
     // unit third derivative of the residual.
-    f64::EPSILON.cbrt() / height
+    cbrt_certified(f64::EPSILON) / height
 }
 
 /// Compress a cosine series from `beta_from` onto the longer period

@@ -25,8 +25,9 @@ use crate::harmonics::{self, half_turns};
 use crate::pes::Pes;
 use crate::spectral::PI;
 use rgsafemath_core::{
-    acos_certified, atan2_certified, cospi_certified, exp_certified, ln1p_certified, ln_certified,
-    sincospi_certified,
+    acos_certified, asinh_certified, atan2_certified, cos_certified, cospi_certified,
+    exp_certified, hypot_certified, ln1p_certified, ln_certified, sin_certified, sincos_certified,
+    sincospi_certified, sinh_certified,
 };
 
 pub use gauss_jacobi_quad::MapPoint;
@@ -884,7 +885,7 @@ pub fn fitted_map(
     if grid.map.is_plain() {
         return grid.map.with_centre(theta_star);
     }
-    let sigma = theta_star.sin() * (omega * width).sin();
+    let sigma = sin_certified(theta_star) * sin_certified(omega * width);
     let mut fitted = ChirpMap::new(theta_star, sigma)?;
     fitted.amplitude = grid.map.amplitude;
     Ok(fitted)
@@ -1247,7 +1248,7 @@ pub fn pole_width(
     let moment = fitted_map(coeff, k_count, masses, grid)?;
     let d = masses.len();
     let (nodes, samples, gap) = refined_samples(coeff, k_count, d, &grid.map, allowance)?;
-    let u_star = moment.theta_star.cos();
+    let u_star = cos_certified(moment.theta_star);
     if !u_star.is_finite() {
         return Err(SiError::value(
             "the orbit coordinate has no refinement-checked pole width",
@@ -1394,22 +1395,22 @@ fn refined_samples(
 ///
 /// Half-angle identity from gauss-jacobi-quad (see LICENSE-GaussJacobiQuad).
 fn pole_phase(map: &ChirpMap) -> impl Fn(f64) -> Result<f64, SiError> {
-    let half = 0.5 * map.theta_star;
+    let (sine, cosine) = sincos_certified(0.5 * map.theta_star);
     let sigma = map.sigma;
-    let endpoint = |x: f64| libm::asinh(2.0 * x.powi(2) / sigma).sinh();
-    let plus = endpoint(half.sin());
-    let minus = endpoint(half.cos());
+    let endpoint = |x: f64| sinh_certified(asinh_certified(2.0 * x.powi(2) / sigma));
+    let plus = endpoint(sine);
+    let minus = endpoint(cosine);
     // log((p + hypot(1,p)) / (q + hypot(1,q))) without subtracting
     // nearly equal logarithms. The half angle supplies delta = p - q.
     let gap = |p: f64, q: f64, delta: f64| {
         let scale = (1.0 + p * p).sqrt() + (1.0 + q * q).sqrt();
         let displacement = delta * (1.0 + (p + q) / scale);
-        ln1p_certified(displacement * exp_certified(-libm::asinh(q)))
+        ln1p_certified(displacement * exp_certified(-asinh_certified(q)))
     };
     move |u| {
-        let half_angle = 0.5 * acos_certified(u);
-        let from_plus = 2.0 * half_angle.sin().powi(2) / sigma;
-        let from_minus = 2.0 * half_angle.cos().powi(2) / sigma;
+        let (sine, cosine) = sincos_certified(0.5 * acos_certified(u));
+        let from_plus = 2.0 * sine.powi(2) / sigma;
+        let from_minus = 2.0 * cosine.powi(2) / sigma;
         let interior = plus - from_plus;
         let top = gap(plus, interior, from_plus);
         let bottom = gap(minus, -interior, from_minus);
@@ -1514,7 +1515,7 @@ fn trusted_sigma(poles: &[TrustedPole], u_star: f64, theta_star: f64) -> Option<
         if pole.im == 0.0 && pole.re.abs() <= 1.0 {
             continue;
         }
-        let sigma = (pole.re - u_star).hypot(pole.im);
+        let sigma = hypot_certified(pole.re - u_star, pole.im);
         if ChirpMap::new(theta_star, sigma).is_err() {
             continue;
         }

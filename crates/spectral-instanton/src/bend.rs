@@ -63,8 +63,8 @@ use crate::quad::gauss_jacobi_rule;
 use crate::step_error::Orbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 use rgsafemath_core::{
-    acos_certified, atan2_certified, cospi_certified, exp_certified, ln_certified,
-    sincospi_certified,
+    acos_certified, atan2_certified, cospi_certified, exp_certified, ln_certified, sin_certified,
+    sincos_certified, sincospi_certified,
 };
 
 /// Start of every refusal of an integral over a soft mode next to the
@@ -815,7 +815,7 @@ fn nearest_zero(
     let rows = sector.m * sector.d;
     // A fixed start without a symmetry of the molecule.
     let start: Vec<f64> = (0..rows * width)
-        .map(|i| (1.0 + 7.3 * i as f64 + 0.37 * (i as f64).powi(2)).sin())
+        .map(|i| sin_certified(1.0 + 7.3 * i as f64 + 0.37 * (i as f64).powi(2)))
         .collect();
     let mut block = orthonormal(&start, width)?;
     let mut values = Vec::new();
@@ -859,10 +859,10 @@ fn lowest_pair(values: &[f64]) -> Option<usize> {
 /// Orthogonal factor of a 2 × 2 matrix.
 fn polar(m: &[f64]) -> [f64; 4] {
     if m[0] * m[3] - m[1] * m[2] >= 0.0 {
-        let (s, c) = atan2_certified(m[2] - m[1], m[0] + m[3]).sin_cos();
+        let (s, c) = sincos_certified(atan2_certified(m[2] - m[1], m[0] + m[3]));
         [c, -s, s, c]
     } else {
-        let (s, c) = atan2_certified(m[2] + m[1], m[0] - m[3]).sin_cos();
+        let (s, c) = sincos_certified(atan2_certified(m[2] + m[1], m[0] - m[3]));
         [c, s, s, -c]
     }
 }
@@ -1074,7 +1074,7 @@ fn end_of<S>(
 
 /// Bend directions with respect to the threefold axis: `3φ = angle + offset`.
 fn direction(angle: f64, offset: f64) -> [f64; 2] {
-    let (s, c) = ((angle + offset) / 3.0).sin_cos();
+    let (s, c) = sincos_certified((angle + offset) / 3.0);
     [c, s]
 }
 

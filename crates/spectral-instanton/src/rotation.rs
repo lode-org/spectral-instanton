@@ -42,8 +42,8 @@ use rgmin::continuation::{
     continue_natural, Advance, ContinuationError, Leg, NaturalBranch, NaturalOptions,
 };
 use rgsafemath_core::{
-    acos_certified, atan2_certified, cospi_certified, exp_certified, ln_certified,
-    log_sum_exp_certified,
+    acos_certified, atan2_certified, cospi_certified, exp_certified, hypot_certified, ln_certified,
+    log_sum_exp_certified, sin_certified, sincos_certified,
 };
 
 use crate::bend::{beside, cosines_of, gram, orthonormal, Ring, NEAR_SPLIT, RIGID};
@@ -348,7 +348,7 @@ impl Turn {
         let g = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let length = dot(&g, &g).sqrt();
         let u = g.map(|v| v / length);
-        let (s, c) = angle.sin_cos();
+        let (s, c) = sincos_certified(angle);
         for &atom in &self.rotor {
             let p = at_offset(x, atom, b);
             let along = dot(&p, &u);
@@ -394,7 +394,7 @@ fn azimuth(x: &[f64], axis: [usize; 2], atom: usize) -> (f64, f64) {
     ];
     let p = at_offset(x, atom, origin);
     let (c, s) = (dot(&p, &e), dot(&p, &h));
-    (atan2_certified(s, c), c.hypot(s))
+    (atan2_certified(s, c), hypot_certified(c, s))
 }
 
 fn greatest_common_divisor(a: usize, b: usize) -> usize {
@@ -419,7 +419,7 @@ fn fold<P: Pes>(
         .x_ts
         .iter()
         .enumerate()
-        .map(|(i, x)| x + EXCHANGE_STEP * (1.0 + 2.3 * i as f64).sin())
+        .map(|(i, x)| x + EXCHANGE_STEP * sin_certified(1.0 + 2.3 * i as f64))
         .collect();
     let mut energy = None;
     for k in (2..=m).rev().filter(|k| m.is_multiple_of(*k)) {

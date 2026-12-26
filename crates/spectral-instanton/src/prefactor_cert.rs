@@ -34,9 +34,10 @@ use crate::interpolated::chebyshev_lobatto;
 use crate::linalg;
 use crate::pes::Pes;
 use crate::sector_det::SectorProblem;
+use crate::shooting::constant_curvature_step;
 use crate::spectral;
 use crate::two_word::Product;
-use rgsafemath_core::{exp_certified, ln_certified, sinpi_certified};
+use rgsafemath_core::{exp_certified, ln_certified, pow_certified, sinpi_certified};
 
 fn prefactor_invalid(detail: &'static str) -> SiError {
     SiError::prefactor(PrefactorRefusal::InvalidInput { detail })
@@ -250,7 +251,7 @@ pub fn derived_tail_fraction_limit(
         }));
     }
     let exponent = f64::from(tail_order) / f64::from(tail_order + 1);
-    let raw = (tolerance / result_scale).powf(exponent);
+    let raw = pow_certified(tolerance / result_scale, exponent);
     if !raw.is_finite() || raw <= 0.0 {
         return Err(SiError::prefactor(PrefactorRefusal::InvalidInput {
             detail: "derived tail fraction was not finite and positive",
@@ -282,8 +283,8 @@ fn solve_observed_order(
     }
     let target = d1_abs / d2_abs;
     let eval = |p: f64| -> f64 {
-        let num = (h0 / h2).powf(p) - r12.powf(p);
-        let den = r12.powf(p) - 1.0;
+        let num = pow_certified(h0 / h2, p) - pow_certified(r12, p);
+        let den = pow_certified(r12, p) - 1.0;
         num / den - target
     };
     let mut lo = 1.0e-6;
@@ -347,7 +348,7 @@ fn observed_order_tolerance(
     if !(q > 1.0 && q.is_finite() && d_coarse_abs > roundoff_floor && d_fine_abs > roundoff_floor) {
         return None;
     }
-    let attenuation = q.powf(theoretical_order) - 1.0;
+    let attenuation = pow_certified(q, theoretical_order) - 1.0;
     if !(attenuation > 0.0 && attenuation.is_finite()) {
         return None;
     }
@@ -575,8 +576,8 @@ pub fn certify_prefactor_sequence(
         }
     }
 
-    let ratio_finest = (h1 / h2).powf(policy.theoretical_order);
-    let ratio_previous = (h0 / h1).powf(policy.theoretical_order);
+    let ratio_finest = pow_certified(h1 / h2, policy.theoretical_order);
+    let ratio_previous = pow_certified(h0 / h1, policy.theoretical_order);
     if !(ratio_finest > 1.0
         && ratio_previous > 1.0
         && ratio_finest.is_finite()
@@ -1387,17 +1388,7 @@ fn constant_curvature_transfer(
     let mut transfer = vec![0.0; m * m];
     for mode in 0..dim {
         let lam = values[mode];
-        let (diag, upper, lower) = if lam > 0.0 {
-            let rate = lam.sqrt();
-            let arg = dt * rate;
-            (arg.cosh(), arg.sinh() / rate, rate * arg.sinh())
-        } else if lam < 0.0 {
-            let rate = (-lam).sqrt();
-            let arg = dt * rate;
-            (arg.cos(), arg.sin() / rate, -rate * arg.sin())
-        } else {
-            (1.0, dt, 0.0)
-        };
+        let (diag, upper, lower) = constant_curvature_step(lam, dt);
         for row in 0..dim {
             let vr = vectors[row * dim + mode];
             for col in 0..dim {

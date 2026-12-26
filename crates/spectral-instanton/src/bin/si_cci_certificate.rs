@@ -44,7 +44,7 @@ use spectral_instanton::coherent_certificate::{
 };
 use spectral_instanton::units::{BOHR_TO_ANGSTROM, HARTREE_TO_EV};
 use spectral_instanton::SiError;
-use rgsafemath_core::{cospi_certified, exp_certified};
+use rgsafemath_core::{cospi_certified, exp_certified, hypot_certified};
 
 /// Mass of the mass-scaled Jacobi coordinate of H + H₂ (electron masses).
 const H_MASS: f64 = 1.00782503223 * 1822.888486209;
@@ -1147,7 +1147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ];
                 // Newton steps shrink quadratically until roundoff in the
                 // analytic gradient; stop at the first step that does not.
-                let step = dq[0].hypot(dq[1]);
+                let step = hypot_certified(dq[0], dq[1]);
                 if step >= last_step || step == 0.0 || newton == 50 {
                     break (jet.energy[0], h);
                 }

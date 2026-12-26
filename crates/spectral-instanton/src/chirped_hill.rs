@@ -12,8 +12,9 @@ use crate::linalg;
 use crate::log_domain::softplus;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use rgsafemath_core::{
-    exp_certified, expm1_certified, ln1p_certified, ln_certified, log1mexp, log_sinh_positive,
-    repro_sum, sincospi_certified,
+    cosh_certified, exp_certified, expm1_certified, hypot_certified, ln1p_certified, ln_certified,
+    log1mexp, log_sinh_positive, pow_certified, repro_sum, sin_certified, sincospi_certified,
+    sinh_certified, sinhcosh_certified,
 };
 use std::f64::consts::{PI, SQRT_2};
 use std::fmt;
@@ -111,7 +112,7 @@ pub fn solve_sinh_over_alpha(target: f64) -> f64 {
     if target <= 1.0 {
         return 0.0;
     }
-    if target >= 50.0_f64.sinh() / 50.0 {
+    if target >= sinh_certified(50.0) / 50.0 {
         return 50.0;
     }
     // Revert 1 + α²/6 + α⁴/120 + α⁶/5040. Near one the residual in
@@ -123,8 +124,7 @@ pub fn solve_sinh_over_alpha(target: f64) -> f64 {
     let mut alpha = ln_certified(2.0 * target);
     alpha += ln_certified(alpha.max(1.0));
     for _ in 0..24 {
-        let sh = alpha.sinh();
-        let ch = alpha.cosh();
+        let (sh, ch) = sinhcosh_certified(alpha);
         let f = sh / alpha - target;
         let fp = (alpha * ch - sh) / (alpha * alpha);
         if fp <= 0.0 || !fp.is_finite() {
@@ -352,7 +352,7 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * u
                 } else {
-                    half_period * (alpha * u).sinh() / alpha.sinh()
+                    half_period * sinh_certified(alpha * u) / sinh_certified(alpha)
                 }
             }
             Self::CenteredSinh {
@@ -363,9 +363,9 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * u
                 } else {
-                    let s0 = (alpha * center).sinh();
-                    let s1 = (alpha * (1.0 - center)).sinh();
-                    half_period * ((alpha * (u - center)).sinh() + s0) / (s1 + s0)
+                    let s0 = sinh_certified(alpha * center);
+                    let s1 = sinh_certified(alpha * (1.0 - center));
+                    half_period * (sinh_certified(alpha * (u - center)) + s0) / (s1 + s0)
                 }
             }
             Self::DeformedCosineSinh {
@@ -378,7 +378,7 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * theta
                 } else {
-                    half_period * (alpha * theta).sinh() / alpha.sinh()
+                    half_period * sinh_certified(alpha * theta) / sinh_certified(alpha)
                 }
             }
             Self::DeformedCosineSinh3 {
@@ -392,7 +392,7 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * theta
                 } else {
-                    half_period * (alpha * theta).sinh() / alpha.sinh()
+                    half_period * sinh_certified(alpha * theta) / sinh_certified(alpha)
                 }
             }
         }
@@ -406,7 +406,7 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period
                 } else {
-                    half_period * alpha * (alpha * u).cosh() / alpha.sinh()
+                    half_period * alpha * cosh_certified(alpha * u) / sinh_certified(alpha)
                 }
             }
             Self::CenteredSinh {
@@ -417,9 +417,9 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period
                 } else {
-                    let s0 = (alpha * center).sinh();
-                    let s1 = (alpha * (1.0 - center)).sinh();
-                    half_period * alpha * (alpha * (u - center)).cosh() / (s1 + s0)
+                    let s0 = sinh_certified(alpha * center);
+                    let s1 = sinh_certified(alpha * (1.0 - center));
+                    half_period * alpha * cosh_certified(alpha * (u - center)) / (s1 + s0)
                 }
             }
             Self::DeformedCosineSinh {
@@ -432,7 +432,7 @@ impl ChirpSchedule {
                 let dt_dtheta = if alpha.abs() < 1e-12 {
                     half_period
                 } else {
-                    half_period * alpha * (alpha * theta).cosh() / alpha.sinh()
+                    half_period * alpha * cosh_certified(alpha * theta) / sinh_certified(alpha)
                 };
                 dt_dtheta * dtheta
             }
@@ -447,7 +447,7 @@ impl ChirpSchedule {
                 let dt_dtheta = if alpha.abs() < 1e-12 {
                     half_period
                 } else {
-                    half_period * alpha * (alpha * theta).cosh() / alpha.sinh()
+                    half_period * alpha * cosh_certified(alpha * theta) / sinh_certified(alpha)
                 };
                 dt_dtheta * dtheta
             }
@@ -462,7 +462,7 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     0.0
                 } else {
-                    half_period * alpha * alpha * (alpha * u).sinh() / alpha.sinh()
+                    half_period * alpha * alpha * sinh_certified(alpha * u) / sinh_certified(alpha)
                 }
             }
             Self::CenteredSinh {
@@ -473,9 +473,9 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     0.0
                 } else {
-                    let s0 = (alpha * center).sinh();
-                    let s1 = (alpha * (1.0 - center)).sinh();
-                    half_period * alpha * alpha * (alpha * (u - center)).sinh() / (s1 + s0)
+                    let s0 = sinh_certified(alpha * center);
+                    let s1 = sinh_certified(alpha * (1.0 - center));
+                    half_period * alpha * alpha * sinh_certified(alpha * (u - center)) / (s1 + s0)
                 }
             }
             Self::DeformedCosineSinh {
@@ -488,9 +488,10 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * d2theta
                 } else {
-                    let sh = alpha.sinh();
-                    let dt_dtheta = half_period * alpha * (alpha * theta).cosh() / sh;
-                    let d2t_dtheta2 = half_period * alpha * alpha * (alpha * theta).sinh() / sh;
+                    let (sinh, cosh) = sinhcosh_certified(alpha * theta);
+                    let scale = half_period * alpha / sinh_certified(alpha);
+                    let dt_dtheta = scale * cosh;
+                    let d2t_dtheta2 = scale * alpha * sinh;
                     d2t_dtheta2 * dtheta * dtheta + dt_dtheta * d2theta
                 }
             }
@@ -506,9 +507,10 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * d2theta
                 } else {
-                    let sh = alpha.sinh();
-                    let dt_dtheta = half_period * alpha * (alpha * theta).cosh() / sh;
-                    let d2t_dtheta2 = half_period * alpha * alpha * (alpha * theta).sinh() / sh;
+                    let (sinh, cosh) = sinhcosh_certified(alpha * theta);
+                    let scale = half_period * alpha / sinh_certified(alpha);
+                    let dt_dtheta = scale * cosh;
+                    let d2t_dtheta2 = scale * alpha * sinh;
                     d2t_dtheta2 * dtheta * dtheta + dt_dtheta * d2theta
                 }
             }
@@ -1619,7 +1621,7 @@ pub(crate) fn symmetric_eigh(
                 ));
             }
             let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let r = g.hypot(1.0);
+            let r = hypot_certified(g, 1.0);
             let signed_r = if g >= 0.0 { r } else { -r };
             g = d[m] - d[l] + e[l] / (g + signed_r);
             let mut s = 1.0;
@@ -1629,7 +1631,7 @@ pub(crate) fn symmetric_eigh(
             for i in (l..m).rev() {
                 let f = s * e[i];
                 let b = c * e[i];
-                let r_i = f.hypot(g);
+                let r_i = hypot_certified(f, g);
                 e[i + 1] = r_i;
                 if r_i == 0.0 {
                     d[i + 1] -= p;
@@ -1775,7 +1777,7 @@ pub(crate) fn symmetric_eigenvalues_only(
                 ));
             }
             let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let r = g.hypot(1.0);
+            let r = hypot_certified(g, 1.0);
             let signed_r = if g >= 0.0 { r } else { -r };
             g = d[m] - d[l] + e[l] / (g + signed_r);
             let mut s = 1.0;
@@ -1785,7 +1787,7 @@ pub(crate) fn symmetric_eigenvalues_only(
             for i in (l..m).rev() {
                 let f = s * e[i];
                 let b = c * e[i];
-                let r_i = f.hypot(g);
+                let r_i = hypot_certified(f, g);
                 e[i + 1] = r_i;
                 if r_i == 0.0 {
                     d[i + 1] -= p;
@@ -1928,7 +1930,7 @@ pub fn deep_tunnelling_endpoint_tail(
             "effective endpoint slope vanishes without a positive floor or curvature".into(),
         ));
     }
-    let dw_tail = (2.0_f64.sqrt() / 3.0) * end_energy_gap.powf(1.5) / g_eff;
+    let dw_tail = (2.0_f64.sqrt() / 3.0) * pow_certified(end_energy_gap, 1.5) / g_eff;
     let dtau_tail = (2.0 * end_energy_gap).sqrt() / g_eff;
     Ok((dw_tail, dtau_tail))
 }
@@ -2212,7 +2214,7 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
         } else {
             // cosh becomes the cosine of ½√(π² − 4 b_0²). The sine of the
             // complement keeps its digits as b_0 → 0, where the cosine cancels.
-            let cosine = (2.0 * b0 * b0 / (pi + (-disc).sqrt())).sin();
+            let cosine = sin_certified(2.0 * b0 * b0 / (pi + (-disc).sqrt()));
             repro_sum(&[
                 2.0 * ln_certified(cosine),
                 -2.0 * log_sinh_positive(alpha_e),

@@ -57,7 +57,9 @@ use maryada::{EnclosureOps, Interval, IntervalOps};
 
 use crate::error::SiError;
 use crate::pes::TaylorRefusal;
-use rgsafemath_core::{atan2_certified, exp_certified, ln_certified};
+use rgsafemath_core::{
+    atan2_certified, exp_certified, hypot_certified, ln_certified, pow_certified, sincos_certified,
+};
 
 /// Why no series or enclosure is returned.
 #[derive(Debug, Clone)]
@@ -384,6 +386,12 @@ fn cmul(a: Pole, b: Pole) -> Pole {
     (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
 }
 
+/// `e^{i angle}`.
+fn cis(angle: f64) -> Pole {
+    let (sine, cosine) = sincos_certified(angle);
+    (cosine, sine)
+}
+
 fn cdiv(a: Pole, b: Pole) -> Pole {
     let norm = b.0 * b.0 + b.1 * b.1;
     (
@@ -506,11 +514,12 @@ fn lateral_borel_pade(c: &[f64], error: &[f64], stride: usize) -> Result<Lateral
     let mut nearest = 0.5 * std::f64::consts::PI;
     for root in roots {
         let on_axis = root.1 == 0.0 && root.0 > 0.0;
-        let radius = root.0.hypot(root.1).powf(1.0 / stride as f64);
+        let radius = pow_certified(hypot_certified(root.0, root.1), 1.0 / stride as f64);
         let angle = atan2_certified(root.1, root.0);
         for k in 0..stride {
             let turn = (angle + 2.0 * std::f64::consts::PI * k as f64) / stride as f64;
-            let pole = (radius * turn.cos(), radius * turn.sin());
+            let direction = cis(turn);
+            let pole = (radius * direction.0, radius * direction.1);
             poles.push(pole);
             if on_axis && k == 0 {
                 axis_poles += 1;
@@ -545,7 +554,7 @@ fn lateral_borel_pade(c: &[f64], error: &[f64], stride: usize) -> Result<Lateral
 /// unit circle the reversed polynomial in `1/s` is used, so no power of `s`
 /// overflows.
 fn log_polynomial(c: &[f64], s: Pole) -> (f64, Pole, f64) {
-    let norm = s.0.hypot(s.1);
+    let norm = hypot_certified(s.0, s.1);
     let (value, magnitude, shift, rotation) = if norm <= 1.0 {
         (
             chorner(c, s),
@@ -562,10 +571,10 @@ fn log_polynomial(c: &[f64], s: Pole) -> (f64, Pole, f64) {
             chorner(&reversed, z),
             polynomial_magnitude(&reversed, 1.0 / norm),
             degree * ln_certified(norm),
-            (angle.cos(), angle.sin()),
+            cis(angle),
         )
     };
-    let modulus = value.0.hypot(value.1);
+    let modulus = hypot_certified(value.0, value.1);
     let unit = if modulus > 0.0 {
         cmul((value.0 / modulus, value.1 / modulus), rotation)
     } else {
@@ -642,7 +651,7 @@ struct RayPanel {
 /// from `Σ |p_k| |s|^k` and `Σ |q_k| |s|^k`. A panel too narrow to split
 /// refuses. Returns the integral and the summed `|K15 - G7|`.
 fn ray_laplace(p: &[f64], q: &[f64], stride: usize, theta: f64) -> Result<(Pole, f64), Refusal> {
-    let direction = (theta.cos(), theta.sin());
+    let direction = cis(theta);
     let rule = gk15();
     let degrees = ((p.len() - 1) as f64, (q.len() - 1) as f64);
     let integrand = |u: f64| -> Result<(Pole, f64), Refusal> {
@@ -667,7 +676,7 @@ fn ray_laplace(p: &[f64], q: &[f64], stride: usize, theta: f64) -> Result<(Pole,
                 value: exact(u),
             });
         }
-        let unit = cmul(cmul(unit_p, (unit_q.0, -unit_q.1)), (t.1.cos(), -t.1.sin()));
+        let unit = cmul(cmul(unit_p, (unit_q.0, -unit_q.1)), cis(-t.1));
         let value = cmul((magnitude * unit.0, magnitude * unit.1), direction);
         let noise = f64::EPSILON
             * (degrees.0 * numerator_noise + (degrees.1 * condition_q + 1.0) * magnitude);
@@ -687,14 +696,14 @@ fn ray_laplace(p: &[f64], q: &[f64], stride: usize, theta: f64) -> Result<(Pole,
             gauss.0 += wg * half * value.0;
             gauss.1 += wg * half * value.1;
             noise += wk * half * node_noise;
-            mass += wk * half * value.0.hypot(value.1);
+            mass += wk * half * hypot_certified(value.0, value.1);
         }
         noise += rule.len() as f64 * f64::EPSILON * mass;
         Ok(RayPanel {
             left,
             right,
             kronrod,
-            error: (kronrod.0 - gauss.0).hypot(kronrod.1 - gauss.1),
+            error: hypot_certified(kronrod.0 - gauss.0, kronrod.1 - gauss.1),
             noise,
         })
     };

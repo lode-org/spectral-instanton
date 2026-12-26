@@ -48,7 +48,9 @@ use crate::chirped_hill::{ChirpSchedule, ChirpedHillConfig};
 use crate::error::SiError;
 use crate::linalg;
 use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
-use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder, exp_certified, ln_certified};
+use rgsafemath_core::{
+    SpdFactor, SpdFactorError, StorageOrder, cos_certified, exp_certified, ln_certified,
+};
 
 /// Exact fourth-order covariance $\operatorname{Cov}(u^\top H_w(w_L) v,\; p^\top H_w(w_R) q)$
 /// for the unit squared-exponential kernel $k(\delta) = \exp(-\tfrac{1}{2}\|\delta\|^2)$
@@ -1500,7 +1502,11 @@ impl ChirpedPathHessianKernel {
 
     fn design_matrix(&self, ell: f64) -> Vec<f64> {
         let n = self.n_samples();
-        let c: Vec<f64> = self.warped_angles.iter().map(|&phi| phi.cos()).collect();
+        let c: Vec<f64> = self
+            .warped_angles
+            .iter()
+            .map(|&phi| cos_certified(phi))
+            .collect();
         let mut kern = vec![0.0; n * n];
         for i in 0..n {
             for j in 0..n {
@@ -1596,7 +1602,11 @@ impl ChirpedPathHessianKernel {
         let n = self.n_samples();
         let nq = query_taus.len();
         let d2 = self.d * self.d;
-        let c_train: Vec<f64> = self.warped_angles.iter().map(|&phi| phi.cos()).collect();
+        let c_train: Vec<f64> = self
+            .warped_angles
+            .iter()
+            .map(|&phi| cos_certified(phi))
+            .collect();
 
         let results: Vec<(Vec<f64>, f64)> = query_taus
             .par_iter()
@@ -1608,7 +1618,7 @@ impl ChirpedPathHessianKernel {
                         break;
                     }
                 }
-                let cq = phi.cos();
+                let cq = cos_certified(phi);
                 let cross: Vec<f64> = c_train
                     .iter()
                     .map(|&ct| {

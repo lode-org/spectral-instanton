@@ -34,8 +34,9 @@ use maryada::{EnclosureOps, Interval, IntervalOps};
 use ndarray::Array1;
 use rgsaddle::{index_at, IndexCheck};
 use rgsafemath_core::{
-    acos_certified, atan2_certified, exp_certified, ln1p_certified, ln_certified,
-    log_add_exp_certified, log_sinh_positive,
+    acos_certified, acosh_certified, atan2_certified, exp_certified, hypot_certified,
+    ln1p_certified, ln_certified, log_add_exp_certified, log_sinh_positive, pow_certified,
+    sincos_certified, sinhcosh_certified,
 };
 use rustfft::num_complex::Complex;
 
@@ -290,17 +291,15 @@ fn interval_upper(value: Interval, what: &str) -> Result<f64, SiError> {
 
 fn pinned_complex_exp(value: Complex<f64>) -> Complex<f64> {
     let magnitude = exp_certified(value.re);
-    Complex::new(
-        magnitude * libm::cos(value.im),
-        magnitude * libm::sin(value.im),
-    )
+    let (sine, cosine) = sincos_certified(value.im);
+    Complex::new(magnitude * cosine, magnitude * sine)
 }
 
 fn pinned_complex_sqrt(value: Complex<f64>) -> Complex<f64> {
     if value.re == 0.0 && value.im == 0.0 {
         return Complex::new(0.0, value.im);
     }
-    let magnitude = libm::hypot(value.re, value.im);
+    let magnitude = hypot_certified(value.re, value.im);
     if value.re >= 0.0 {
         let real = ((magnitude + value.re) * 0.5).sqrt();
         Complex::new(real, value.im / (2.0 * real))
@@ -312,7 +311,7 @@ fn pinned_complex_sqrt(value: Complex<f64>) -> Complex<f64> {
 
 fn pinned_complex_log(value: Complex<f64>) -> Complex<f64> {
     Complex::new(
-        ln_certified(libm::hypot(value.re, value.im)),
+        ln_certified(hypot_certified(value.re, value.im)),
         atan2_certified(value.im, value.re),
     )
 }
@@ -326,19 +325,17 @@ fn pinned_complex_acosh(value: Complex<f64>) -> Complex<f64> {
 }
 
 fn pinned_complex_sinh_cosh(value: Complex<f64>) -> (Complex<f64>, Complex<f64>) {
-    let sine = libm::sin(value.im);
-    let cosine = libm::cos(value.im);
+    let (sine, cosine) = sincos_certified(value.im);
+    let (sinh, cosh) = sinhcosh_certified(value.re);
     (
-        Complex::new(libm::sinh(value.re) * cosine, libm::cosh(value.re) * sine),
-        Complex::new(libm::cosh(value.re) * cosine, libm::sinh(value.re) * sine),
+        Complex::new(sinh * cosine, cosh * sine),
+        Complex::new(cosh * cosine, sinh * sine),
     )
 }
 
 fn pinned_complex_sin_cos(value: Complex<f64>) -> (Complex<f64>, Complex<f64>) {
-    let sine = libm::sin(value.re);
-    let cosine = libm::cos(value.re);
-    let sinh = libm::sinh(value.im);
-    let cosh = libm::cosh(value.im);
+    let (sine, cosine) = sincos_certified(value.re);
+    let (sinh, cosh) = sinhcosh_certified(value.im);
     (
         Complex::new(sine * cosh, cosine * sinh),
         Complex::new(cosine * cosh, -sine * sinh),
@@ -889,8 +886,9 @@ fn clearance_ellipse(focus: Complex<f64>, limits: &[Complex<f64>]) -> Result<Ell
     })?;
     let mu = 0.5 * nearest_mu;
     let semi = focus.norm();
-    let long = semi * libm::cosh(mu);
-    let short = semi * libm::sinh(mu);
+    let (sinh, cosh) = sinhcosh_certified(mu);
+    let long = semi * cosh;
+    let short = semi * sinh;
     if !long.is_finite() || !short.is_finite() || !gt(long, semi) || !gt(short, 0.0) {
         return Err(SiError::runtime("the contour semi-axes are not finite"));
     }
@@ -935,7 +933,7 @@ fn eckart_ellipse(barrier: &Eckart, energy: f64) -> Result<(Ellipse, bool, f64),
     let below = !gt(energy, barrier.barrier);
     let turning = if below {
         let ratio = (barrier.barrier / energy).sqrt();
-        barrier.width * libm::acosh(ratio)
+        barrier.width * acosh_certified(ratio)
     } else {
         let ratio = (barrier.barrier / energy).sqrt();
         barrier.width * acos_certified(ratio)
@@ -1574,8 +1572,9 @@ fn eckart_log_integral(
     let mut quadratic_bounds = Vec::new();
     let mut action_bars = Vec::new();
     for (angle, weight) in theta.iter().zip(&weights) {
-        let node = 0.5 * upper * (1.0 - libm::cos(*angle));
-        let measure = 0.5 * upper * libm::sin(*angle) * weight;
+        let (sine, cosine) = sincos_certified(*angle);
+        let node = 0.5 * upper * (1.0 - cosine);
+        let measure = 0.5 * upper * sine * weight;
         if !gt(node, 0.0) || !gt(measure, 0.0) {
             continue;
         }
@@ -1862,7 +1861,7 @@ fn closed_midpoint_panel_budget(
             ));
         }
         let exponent = 2.0 / 3.0;
-        (upper * libm::pow(cusp, exponent) / (2.0 * libm::pow(target, exponent))).ceil()
+        (upper * pow_certified(cusp, exponent) / (2.0 * pow_certified(target, exponent))).ceil()
     };
     if !panels.is_finite() || gt(panels, usize::MAX as f64) {
         return Err(SiError::runtime(

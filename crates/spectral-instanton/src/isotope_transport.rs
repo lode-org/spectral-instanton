@@ -39,7 +39,7 @@ use crate::error::SiError;
 use crate::harmonics;
 use crate::soft_mode::erfcx;
 use std::f64::consts::PI;
-use rgsafemath_core::{cospi_certified, exp_certified, ln_certified};
+use rgsafemath_core::{cospi_certified, exp_certified, ln_certified, pow_certified};
 
 /// Exact equal-action quartic ray map and triangular spherical volume Jacobian.
 ///
@@ -67,14 +67,14 @@ pub fn equal_action_quartic_ray(
         ));
     }
     if u == 0.0 {
-        return Ok((0.0, (b_src / b_tgt).powf(0.5 * d as f64)));
+        return Ok((0.0, pow_certified(b_src / b_tgt, 0.5 * d as f64)));
     }
     let t = a_src * u * u + b_src * u;
     let disc_src = b_src * b_src + 4.0 * a_src * t;
     let disc_tgt = b_tgt * b_tgt + 4.0 * a_tgt * t;
     let v_sq = 2.0 * t / (b_tgt + disc_tgt.sqrt());
     let ratio = v_sq / u;
-    let jac = ratio.powf(0.5 * d as f64 - 1.0) * (disc_src / disc_tgt).sqrt();
+    let jac = pow_certified(ratio, 0.5 * d as f64 - 1.0) * (disc_src / disc_tgt).sqrt();
     Ok((v_sq, jac))
 }
 
@@ -90,8 +90,8 @@ pub fn whitened_ray_weight_bounds(rho_q: f64, d: usize) -> Result<(f64, f64), Si
     }
     let s = rho_q.sqrt();
     let exp = 0.5 * d as f64;
-    let lo = s.min(1.0).powf(exp);
-    let hi = s.max(1.0).powf(exp);
+    let lo = pow_certified(s.min(1.0), exp);
+    let hi = pow_certified(s.max(1.0), exp);
     Ok((lo, hi))
 }
 

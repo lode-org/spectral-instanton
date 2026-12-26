@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
-use rgsafemath_core::{exp_certified, gamma, ln_certified, repro_sum};
+use rgsafemath_core::{exp_certified, gamma, ln_certified, repro_sum, tanh_certified};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
@@ -460,7 +460,7 @@ impl Body {
             }
             // The slope falls with the curvature, so its value at the lower
             // end bounds it.
-            bar += error * beta / (4.0 * frequency * (0.5 * beta * frequency).tanh());
+            bar += error * beta / (4.0 * frequency * tanh_certified(0.5 * beta * frequency));
         }
         Ok(bar)
     }

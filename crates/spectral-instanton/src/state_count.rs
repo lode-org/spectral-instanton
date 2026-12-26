@@ -9,7 +9,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exp_certified, ln_certified, repro_sum};
+use rgsafemath_core::{exp_certified, ln_certified, pow_certified, repro_sum};
 
 use crate::error::SiError;
 use crate::linalg;
@@ -155,7 +155,7 @@ impl Rotor {
         if self.is_linear() {
             2.0 * self.moments[2] * energy
         } else {
-            8.0 / 3.0 * (2.0 * self.volume()).sqrt() * energy.powf(1.5)
+            8.0 / 3.0 * (2.0 * self.volume()).sqrt() * pow_certified(energy, 1.5)
         }
     }
 }

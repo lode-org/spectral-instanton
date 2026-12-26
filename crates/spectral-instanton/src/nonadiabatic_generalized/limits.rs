@@ -1,6 +1,6 @@
 //! Limiting rates in closed form: Marcus, Eyring and the golden rule.
 
-use rgsafemath_core::{exp_certified, ln_certified, log_sinh_positive};
+use rgsafemath_core::{exp_certified, ln_certified, log_sinh_positive, tanh_certified};
 
 use super::{ZarotiadisDoubleHarmonic, PI};
 
@@ -55,7 +55,7 @@ pub fn golden_rule_analytic_rate_zr(model: &ZarotiadisDoubleHarmonic, delta: f64
         beta,
     } = *model;
     let u = 0.5 * omega * beta * hbar;
-    let action = 2.0 * mass * omega * x0 * x0 * (0.5 * u).tanh();
+    let action = 2.0 * mass * omega * x0 * x0 * tanh_certified(0.5 * u);
     let ln_width =
         ln_certified(PI * hbar / (mass * omega.powi(3) * x0 * x0)) - log_sinh_positive(u);
     exp_certified(

@@ -33,7 +33,9 @@ use crate::error::SiError;
 use crate::golden::gauss_legendre;
 use crate::linalg;
 use crate::quad::gauss_legendre_rule;
-use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{
+    exp_certified, expm1_certified, ln_certified, sinhcosh_certified, tanh_certified,
+};
 
 /// Logarithmic mean `Λ(p, q) = (p − q) / (ln p − ln q)` for `p, q > 0`,
 /// using the exact smooth Taylor limit near `p = q`.
@@ -228,7 +230,7 @@ fn pauli_eval_at(e_grid: &[f64], s: f64, t: f64) -> (f64, f64, f64, f64) {
         let a = [0.8 / (1.0 + e), 0.35, 0.0];
         let b = [-0.65 / (1.0 + e), 0.0, 0.4];
         let v = [
-            0.25 * (e - 1.0).tanh() + s * a[0] + t * b[0],
+            0.25 * tanh_certified(e - 1.0) + s * a[0] + t * b[0],
             s * a[1] + t * b[1],
             0.35 + s * a[2] + t * b[2],
         ];
@@ -237,9 +239,9 @@ fn pauli_eval_at(e_grid: &[f64], s: f64, t: f64) -> (f64, f64, f64, f64) {
         let rb = (v[0] * b[0] + v[1] * b[1] + v[2] * b[2]) / r;
         let ab = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let rab = (ab - ra * rb) / r;
-        let ex = 2.0 * exp_certified(-1.4 * e - 2.2 + 0.9 * (e - 1.0).tanh() + s * a0 + t * b0);
-        let ch = r.cosh();
-        let sh = r.sinh();
+        let ex =
+            2.0 * exp_certified(-1.4 * e - 2.2 + 0.9 * tanh_certified(e - 1.0) + s * a0 + t * b0);
+        let (sh, ch) = sinhcosh_certified(r);
         zf += w * ex * ch;
         za += w * ex * (a0 * ch + ra * sh);
         zb += w * ex * (b0 * ch + rb * sh);

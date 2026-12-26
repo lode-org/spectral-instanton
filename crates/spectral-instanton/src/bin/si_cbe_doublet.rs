@@ -34,7 +34,7 @@ use spectral_instanton::{
     KB_DEFAULT,
 };
 use std::f64::consts::PI;
-use rgsafemath_core::{atan2_certified, exp_certified, ln_certified, sinpi_certified};
+use rgsafemath_core::{atan2_certified, exp_certified, ln_certified, sincos_certified, sinpi_certified};
 
 const ATOMS: usize = 6;
 const GAUGE: usize = 7;
@@ -447,7 +447,7 @@ fn main() {
         0.5 * (rep_mirror[1][2] + rep_mirror[2][1]),
     );
     let half_angle = 0.5 * atan2_certified(m12, m11);
-    let (c, s) = (half_angle.cos(), half_angle.sin());
+    let (s, c) = sincos_certified(half_angle);
     let e1: Vec<f64> = low[1]
         .iter()
         .zip(&low[2])
@@ -480,10 +480,8 @@ fn main() {
         f.dot(&y).to_vec()
     };
     let direction = |theta: f64| -> Vec<f64> {
-        e1.iter()
-            .zip(&e2)
-            .map(|(a, b)| theta.cos() * a + theta.sin() * b)
-            .collect()
+        let (s, c) = sincos_certified(theta);
+        e1.iter().zip(&e2).map(|(a, b)| c * a + s * b).collect()
     };
     let shifted = |q: &[f64], step: f64, v: &[f64]| -> Vec<f64> {
         q.iter().zip(v).map(|(a, b)| a + step * b).collect()

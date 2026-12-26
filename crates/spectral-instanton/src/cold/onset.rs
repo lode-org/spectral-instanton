@@ -30,7 +30,7 @@ use crate::chirp::{self, ChirpGrid, ChirpMap};
 use crate::linalg::dot;
 use crate::{ColdSystem, Pes, SiError};
 use std::f64::consts::PI;
-use rgsafemath_core::{cospi_certified, exp_certified};
+use rgsafemath_core::{cos_certified, cospi_certified, exp_certified};
 
 /// Displacement of the expansion along the unstable mode, in units of the
 /// zero-point length `ω_b^{-1/2}`.
@@ -158,10 +158,10 @@ impl Onset {
             let shift = -0.25 * self.cubic[k] * a * a;
             for t in 0..grid.nodes() {
                 let theta = grid.tau[t];
-                let mut q =
-                    shift / lambda + shift * (2.0 * theta).cos() / (4.0 * omega * omega + lambda);
+                let mut q = shift / lambda
+                    + shift * cos_certified(2.0 * theta) / (4.0 * omega * omega + lambda);
                 if k == at {
-                    q += a * theta.cos();
+                    q += a * cos_certified(theta);
                 }
                 for i in 0..d {
                     samples[t * d + i] += q * vector[i];

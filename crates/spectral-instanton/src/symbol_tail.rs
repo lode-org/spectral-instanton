@@ -43,7 +43,7 @@
 
 use crate::SiError;
 use std::f64::consts::PI;
-use rgsafemath_core::ln1p_certified;
+use rgsafemath_core::{ln1p_certified, pow_certified};
 
 /// Second- and third-order tails at one node.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,10 +65,10 @@ fn hurwitz_scaled(s: u32, l: u64) -> f64 {
         .max(((f64::from(s) + 64.0) / (2.0 * PI)).ceil() as u64);
     let mut direct = 0.0;
     for k in l..m {
-        direct += (lf / k as f64).powf(sf);
+        direct += pow_certified(lf / k as f64, sf);
     }
     let mf = m as f64;
-    let scale = (lf / mf).powf(sf);
+    let scale = pow_certified(lf / mf, sf);
     let mut tail = mf / (sf - 1.0) + 0.5;
     // Correction q: c_q (s)_{2q−1} M^{1−2q}, c_q = (−1)^{q+1} 2ζ(2q)/(2π)^{2q}.
     let mut rising = sf; // (s)_{1}

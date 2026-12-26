@@ -14,7 +14,9 @@ use crate::error::SiError;
 use crate::linalg::{self, dot, EPS};
 use crate::pes::Pes;
 use crate::spectral::{cosine_path, PI};
-use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified};
+use rgsafemath_core::{
+    cos_certified, exp_certified, ln1p_certified, ln_certified, sin_certified, sinhcosh_certified,
+};
 
 /// Log-absolute primed determinant on the uniform grid, and the grid length.
 pub fn path_primed<P: Pes>(
@@ -89,7 +91,7 @@ pub fn mean_spectrum<P: Pes>(
     let mut start = vec![0.0; d];
     let mut norm = 0.0;
     for i in 0..d {
-        start[i] = ((i + 1) as f64).sin();
+        start[i] = sin_certified((i + 1) as f64);
         norm += start[i] * start[i];
     }
     let norm = norm.sqrt();
@@ -207,8 +209,7 @@ fn ln_sinh_over(a: f64) -> Result<(f64, f64), SiError> {
     // `cosh/sinh` is the derivative while both are finite. Past the overflow
     // they are `coth(a) = (1 + e^{-2a}) / (1 - e^{-2a})`, the derivative of
     // the closed form above.
-    let sinh = a.sinh();
-    let cosh = a.cosh();
+    let (sinh, cosh) = sinhcosh_certified(a);
     let dphi = if sinh.is_finite() && cosh.is_finite() {
         cosh / sinh - 1.0 / a
     } else {
@@ -257,7 +258,7 @@ fn ln_sin_over(a: f64) -> Result<(f64, f64), SiError> {
         dterm = term * (2.0 * (m + 1.0)) / a;
         m += 1.0;
     }
-    let sine = a.sin();
+    let sine = sin_certified(a);
     if sine == 0.0 {
         return Err(SiError::value(
             "a negative curvature sat on a Matsubara node",
@@ -269,7 +270,7 @@ fn ln_sin_over(a: f64) -> Result<(f64, f64), SiError> {
             "a negative curvature sat on a Matsubara node",
         ));
     }
-    finite_pair(ln_certified(ratio.abs()), a.cos() / sine - 1.0 / a)
+    finite_pair(ln_certified(ratio.abs()), cos_certified(a) / sine - 1.0 / a)
 }
 
 fn bead_primed<P: Pes>(

@@ -22,7 +22,9 @@ use spectral_instanton::{
     DunhamFactor, DunhamFamily, Eckart, Pes, PesDeriv, SiError, KB_DEFAULT,
 };
 use std::f64::consts::PI;
-use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, sinpi_certified};
+use rgsafemath_core::{
+    cosh_certified, exp_certified, expm1_certified, ln_certified, sinpi_certified, tanh_certified,
+};
 
 const RHOS_ECKART: [f64; 11] = [0.6, 0.8, 0.9, 1.0, 1.1, 1.2, 4.0 / 3.0, 1.5, 2.0, 3.0, 6.0];
 const RHOS_BARRIER: [f64; 10] = [0.6, 0.8, 0.9, 1.0, 1.1, 1.2, 4.0 / 3.0, 1.5, 2.0, 3.0];
@@ -86,9 +88,9 @@ struct BroadSech {
 
 impl BroadSech {
     fn local(&self, x: f64) -> [f64; 5] {
-        let ch = x.cosh();
+        let ch = cosh_certified(x);
         let s = 1.0 / (ch * ch);
-        let t = x.tanh();
+        let t = tanh_certified(x);
         let s0 = s;
         let s1 = -2.0 * s * t;
         let s2 = 4.0 * s - 6.0 * s * s;
@@ -611,7 +613,7 @@ fn broad_sech(
         let inv_betas: Vec<(f64, f64)> = RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
         inversion_lines(&name, &family, Some(0.0), &inv_betas);
         let pot_fn = |x: f64| {
-            let ch = x.cosh();
+            let ch = cosh_certified(x);
             (1.0 + c * x * x) / (ch * ch)
         };
         for rho in RHOS_BARRIER {

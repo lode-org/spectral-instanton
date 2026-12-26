@@ -32,7 +32,9 @@ use crate::linalg;
 use crate::pes::{DirectionalProduct, Pes, Phase};
 use crate::two_word::{complement, determinant, extrapolate, orthonormalise, precise, quotient};
 use twofloat::TwoFloat;
-use rgsafemath_core::{exp_certified, expm1_certified, ln1p_certified, ln_certified};
+use rgsafemath_core::{
+    cbrt_certified, exp_certified, expm1_certified, hypot_certified, ln1p_certified, ln_certified,
+};
 
 /// Problem specification for the transverse monodromy determinant.
 pub struct TransverseProblem<'a, X> {
@@ -1009,7 +1011,7 @@ where
         y[col][col] = 1.0;
         p[d + col][col] = 1.0;
     }
-    let cbrt2 = 2.0_f64.cbrt();
+    let cbrt2 = cbrt_certified(2.0);
     let w1 = 1.0 / (2.0 - cbrt2);
     let w0 = -cbrt2 / (2.0 - cbrt2);
     let stage_weights = [w1, w0, w1];
@@ -1275,7 +1277,7 @@ fn extract_periodic_qr_spectrum(
             }
             let (wr, wi) = linalg::eigvals(&prod, r)?;
             for (re, im) in wr.into_iter().zip(wi) {
-                let mag = re.hypot(im);
+                let mag = hypot_certified(re, im);
                 if mag <= 0.0 || !mag.is_finite() {
                     return Err(SiError::runtime("periodic QR cluster eigenvalue vanished"));
                 }

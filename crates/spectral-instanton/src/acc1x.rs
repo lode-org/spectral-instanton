@@ -59,8 +59,9 @@ use crate::quantum_rate::{AsymmetricEckart, Eckart};
 use crate::spectral::{cosine_path, ExternalMotion, PI};
 use crate::twoloop::{two_loop, AsymmetricEckart as TwoLoopAsymmetric};
 use rgsafemath_core::{
-    cospi_certified, exp_certified, ln1p_certified, ln_certified, log_add_exp_certified,
-    log_sinh_positive, log_sum_exp_certified,
+    asinh_certified, cosh_certified, cospi_certified, exp_certified, ln1p_certified, ln_certified,
+    log_add_exp_certified, log_sinh_positive, log_sum_exp_certified, sincos_certified,
+    sinh_certified, sinhcosh_certified,
 };
 
 /// Leading instanton, the linear order-ħ factor, and the cumulant, as
@@ -245,8 +246,8 @@ pub fn continuum_eckart_transmission(
     }
     let wave = gamma * (energy / barrier).sqrt();
     let shape = (gamma * gamma - 0.25 * PI * PI).sqrt();
-    let sh = libm::sinh(wave);
-    let ch = libm::cosh(shape);
+    let sh = sinh_certified(wave);
+    let ch = cosh_certified(shape);
     let probability = (sh * sh) / (sh * sh + ch * ch);
     if !probability.is_finite() {
         return Err(SiError::value("Eckart transmission was not finite"));
@@ -351,7 +352,7 @@ pub fn morse_reactant_gamma(beta: f64, omega: f64, chi: f64) -> Result<f64, SiEr
         return Err(SiError::value("Morse reactant arguments"));
     }
     let theta = 0.5 * beta * omega;
-    let sh = libm::sinh(theta);
+    let sh = sinh_certified(theta);
     let gamma = beta * omega * chi * (0.25 + 1.0 / (2.0 * sh * sh));
     if !gamma.is_finite() {
         return Err(SiError::value("Morse reactant coefficient was not finite"));
@@ -620,7 +621,7 @@ fn eckart_instanton_samples(
     let mut samples = vec![0.0; nodes];
     for (index, sample) in samples.iter_mut().enumerate() {
         let turns = 2.0 * (index as f64) / (nodes as f64);
-        *sample = width * libm::asinh(amplitude * cospi_certified(turns));
+        *sample = width * asinh_certified(amplitude * cospi_certified(turns));
     }
     Ok(samples)
 }
@@ -723,7 +724,7 @@ fn transverse_value(sigma: f64, nodes: usize) -> Result<f64, SiError> {
     let mut chi = vec![0.0; nodes];
     for (index, value) in chi.iter_mut().enumerate() {
         let turns = 2.0 * (index as f64) / (nodes as f64);
-        let position = paper.width * libm::asinh(amplitude * cospi_certified(turns));
+        let position = paper.width * asinh_certified(amplitude * cospi_certified(turns));
         let gaussian = exp_certified(-position * position / (2.0 * sigma * sigma));
         *value = paper.chi_inf + (paper.chi_0 - paper.chi_inf) * gaussian;
     }
@@ -744,17 +745,17 @@ fn wick_morse(chi: &[f64], mass: f64, omega: f64, beta: f64) -> Result<f64, SiEr
         return Err(SiError::value("Morse diagram grid"));
     }
     let theta = 0.5 * beta * omega;
-    let sinh_theta = libm::sinh(theta);
+    let (sinh_theta, cosh_theta) = sinhcosh_certified(theta);
     if !(sinh_theta > 0.0) || !sinh_theta.is_finite() {
         return Err(SiError::value("Morse thermal angle"));
     }
     let weight = beta / nodes as f64;
-    let green0 = libm::cosh(theta) / (2.0 * mass * omega * sinh_theta);
+    let green0 = cosh_theta / (2.0 * mass * omega * sinh_theta);
     let mut green = vec![0.0; nodes];
     let mut green3 = vec![0.0; nodes];
     for lag in 0..nodes {
         let time = weight * lag as f64;
-        let value = libm::cosh(omega * (0.5 * beta - time)) / (2.0 * mass * omega * sinh_theta);
+        let value = cosh_certified(omega * (0.5 * beta - time)) / (2.0 * mass * omega * sinh_theta);
         green[lag] = value;
         green3[lag] = value * value * value;
     }
@@ -807,6 +808,11 @@ impl Cx {
     }
     fn real(re: f64) -> Self {
         Self { re, im: 0.0 }
+    }
+    /// `e^{i phase}`.
+    fn cis(phase: f64) -> Self {
+        let (im, re) = sincos_certified(phase);
+        Self { re, im }
     }
     fn add(self, other: Self) -> Self {
         Self {
@@ -931,8 +937,9 @@ fn riccati_step(y: Cx, curvature: f64, dh: f64) -> Result<Cx, SiError> {
                 -p * (1.0 - collapsed),
             )
         } else {
-            let hyperbolic = libm::sinh(z) / p;
-            (libm::cosh(z), hyperbolic, curvature * hyperbolic)
+            let (sinh, cosh) = sinhcosh_certified(z);
+            let hyperbolic = sinh / p;
+            (cosh, hyperbolic, curvature * hyperbolic)
         };
         let num = Cx::real(lred).add(y.scale(cred));
         let den = Cx::real(cred).add(y.scale(sred));
@@ -940,8 +947,8 @@ fn riccati_step(y: Cx, curvature: f64, dh: f64) -> Result<Cx, SiError> {
     }
     if curvature < 0.0 {
         let wave = (-curvature).sqrt();
-        let cosine = libm::cos(wave * dh);
-        let sine = libm::sin(wave * dh) / wave;
+        let (sine, cosine) = sincos_certified(wave * dh);
+        let sine = sine / wave;
         let num = y.scale(cosine).add(Cx::real(curvature * sine));
         let den = Cx::real(cosine).add(y.scale(sine));
         return cx_div(num, den);
@@ -1001,7 +1008,7 @@ where
         taken += 1;
     }
     let k = k_left;
-    let phase = Cx::new(libm::cos(k * x), libm::sin(k * x));
+    let phase = Cx::cis(k * x);
     let incoming = phase.scale(1.0 / k.sqrt());
     let ik = Cx::new(0.0, k);
     let num = ik.sub(y).mul(incoming);
@@ -1086,7 +1093,7 @@ where
 }
 
 fn eckart_potential(barrier: f64, width: f64, x: f64) -> f64 {
-    let sech = 1.0 / libm::cosh(x / width);
+    let sech = 1.0 / cosh_certified(x / width);
     barrier * sech * sech
 }
 
@@ -1292,7 +1299,7 @@ pub fn exact_asymmetric_eckart_ln_kappa(
 
 fn asymmetric_potential(v0: f64, v_inf: f64, width: f64, x: f64) -> f64 {
     let u = x / width;
-    let sech = 1.0 / libm::cosh(u);
+    let sech = 1.0 / cosh_certified(u);
     let fermi = 1.0 / (1.0 + exp_certified(-2.0 * u));
     v0 * sech * sech + v_inf * fermi
 }
@@ -1687,12 +1694,14 @@ fn transfer_diag(lam: f64, dh: f64) -> Result<(f64, f64, f64), SiError> {
     let (cosine, sine, lam_sine) = if lam > 1.0e-18 {
         let p = lam.sqrt();
         let z = p * dh;
-        let hyperbolic = libm::sinh(z) / p;
-        (libm::cosh(z), hyperbolic, lam * hyperbolic)
+        let (sinh, cosh) = sinhcosh_certified(z);
+        let hyperbolic = sinh / p;
+        (cosh, hyperbolic, lam * hyperbolic)
     } else if lam < -1.0e-18 {
         let wave = (-lam).sqrt();
-        let sine = libm::sin(wave * dh) / wave;
-        (libm::cos(wave * dh), sine, lam * sine)
+        let (sine, cosine) = sincos_certified(wave * dh);
+        let sine = sine / wave;
+        (cosine, sine, lam * sine)
     } else {
         (1.0, dh, 0.0)
     };
@@ -1857,7 +1866,7 @@ fn transmission_from_log(
     let mut incoming = vec![Cx::real(0.0); n_open * n_open];
     for (column, &state) in open.iter().enumerate() {
         k[column] = (2.0 * mass * (energy - channels.eps[state])).sqrt();
-        let phase = Cx::new(libm::cos(k[column] * x), libm::sin(k[column] * x));
+        let phase = Cx::cis(k[column] * x);
         incoming[column * n_open + column] = phase.scale(1.0 / k[column].sqrt());
     }
     let unknowns = n_open + n_closed;
@@ -1905,7 +1914,7 @@ fn transmission_from_log(
     for column in 0..n_open {
         let mut reflected = 0.0;
         for row in 0..n_open {
-            let phase = Cx::new(libm::cos(k[row] * x), libm::sin(k[row] * x));
+            let phase = Cx::cis(k[row] * x);
             let flux = solution[row * n_open + column]
                 .mul(phase)
                 .scale(k[row].sqrt());
@@ -2176,9 +2185,9 @@ pub fn eckart_morse_adiabatic_ln_ratio() -> Result<f64, SiError> {
     let beta = paper.beta();
     let (m, a, v0) = (paper.mass, paper.width, paper.barrier());
     let delta = (2.0 * m * v0 * a * a - 0.25).sqrt();
-    let closed = (PI * delta).cosh().powi(2);
+    let closed = cosh_certified(PI * delta).powi(2);
     let transmission = |e: f64| {
-        let s = (PI * (2.0 * m * e).sqrt() * a).sinh().powi(2);
+        let s = sinh_certified(PI * (2.0 * m * e).sqrt() * a).powi(2);
         s / (s + closed)
     };
     let rule = crate::golden::gauss_legendre(64)?;

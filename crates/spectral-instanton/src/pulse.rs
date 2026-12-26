@@ -61,7 +61,10 @@ use crate::error::SiError;
 use crate::harmonics::{self, half_turns};
 use crate::pes::Pes;
 use crate::spectral::{self, PI};
-use rgsafemath_core::{atan2_certified, exp_certified, ln1p_certified, ln_certified};
+use rgsafemath_core::{
+    asinh_certified, atan2_certified, cosh_certified, exp_certified, ln1p_certified, ln_certified,
+    sin_certified, sincos_certified, sinh_certified, sinhcosh_certified, tanh_certified,
+};
 
 /// Basis family used to represent and adapt the cold instanton orbit.
 ///
@@ -106,7 +109,7 @@ fn sinhc_pair(h: f64) -> Result<(f64, f64), SiError> {
 fn asinh_gap(hi: f64, lo: f64, gap: f64) -> f64 {
     let roots = (1.0 + hi * hi).sqrt() + (1.0 + lo * lo).sqrt();
     let bracket = 1.0 + (hi + lo) / roots;
-    ln1p_certified(gap * bracket * exp_certified(-lo.asinh()))
+    ln1p_certified(gap * bracket * exp_certified(-asinh_certified(lo)))
 }
 
 /// Nonlinear WKB cubic-phase + Mobius asymmetric chirp map `θ ↦ φ`.
@@ -218,16 +221,16 @@ impl NonlinearChirpMap {
                 "nonlinear chirp asymmetry {alpha:.6e} is not inside (-1, 1)"
             )));
         }
-        let half = 0.5 * theta_star;
-        let above = 2.0 * half.sin().powi(2) / sigma;
-        let below = 2.0 * half.cos().powi(2) / sigma;
+        let (sine, cosine) = sincos_certified(0.5 * theta_star);
+        let above = 2.0 * sine.powi(2) / sigma;
+        let below = 2.0 * cosine.powi(2) / sigma;
         if !(above.is_finite() && below.is_finite()) {
             return Err(SiError::runtime(
                 "nonlinear chirp endpoint arguments are not finite",
             ));
         }
-        let s_plus = above.asinh();
-        let s_minus = -below.asinh();
+        let s_plus = asinh_certified(above);
+        let s_minus = -asinh_certified(below);
         let span = s_plus - s_minus;
         if !(s_plus.is_finite() && s_minus.is_finite() && span.is_normal()) {
             return Err(SiError::runtime("nonlinear chirp span underflowed"));
@@ -288,8 +291,9 @@ impl NonlinearChirpMap {
         if !span.is_normal() {
             return Err(SiError::runtime("nonlinear chirp span underflowed"));
         }
-        let q_plus = (0.5 * phi).sin().powi(2);
-        let q_minus = (0.5 * phi).cos().powi(2);
+        let (sine, cosine) = sincos_certified(0.5 * phi);
+        let q_plus = sine.powi(2);
+        let q_minus = cosine.powi(2);
         let v = q_minus - q_plus;
         let four_qp_qm = 4.0 * q_plus * q_minus;
         // Cubic-phase WKB factor: q_±^(1) = q_± c_±.
@@ -314,15 +318,20 @@ impl NonlinearChirpMap {
         let s = self.s_plus - 2.0 * h_plus;
         let a_plus = self.s_plus - h_plus;
         let a_minus = self.s_minus + h_minus;
-        let one_minus_u = 2.0 * self.sigma * a_plus.cosh() * h_plus.sinh();
-        let one_plus_u = 2.0 * self.sigma * a_minus.cosh() * h_minus.sinh();
+        let one_minus_u = 2.0 * self.sigma * cosh_certified(a_plus) * sinh_certified(h_plus);
+        let one_plus_u = 2.0 * self.sigma * cosh_certified(a_minus) * sinh_certified(h_minus);
         let theta = 2.0 * atan2_certified(one_minus_u.sqrt(), one_plus_u.sqrt());
         let (sc_plus, e_plus) = sinhc_pair(h_plus)?;
         let (sc_minus, e_minus) = sinhc_pair(h_minus)?;
-        let product = a_plus.cosh() * sc_plus * w_plus * a_minus.cosh() * sc_minus * w_minus;
-        let g = s.cosh() * j_warp / product.sqrt();
+        let product = cosh_certified(a_plus)
+            * sc_plus
+            * w_plus
+            * cosh_certified(a_minus)
+            * sc_minus
+            * w_minus;
+        let g = cosh_certified(s) * j_warp / product.sqrt();
 
-        let sin_phi = phi.sin();
+        let sin_phi = sin_certified(phi);
         // Derivatives with respect to q₊ (where dq₊/dφ = ½ sin φ, dq₋/dq₊ = -1, dv/dq₊ = -2).
         let dc_plus_dqp = -2.0 * self.eta * (1.0 + 2.0 * v);
         let dc_minus_dqp = 2.0 * self.eta * (1.0 - 2.0 * v);
@@ -336,10 +345,10 @@ impl NonlinearChirpMap {
         let dh_plus = 0.25 * span * j_warp * sin_phi;
         let dh_minus = -dh_plus;
         let ds = -2.0 * dh_plus;
-        let dlog_carrier = s.tanh() * ds
+        let dlog_carrier = tanh_certified(s) * ds
             - 0.5
-                * ((h_plus * e_plus / sc_plus - a_plus.tanh()) * dh_plus
-                    + (h_minus * e_minus / sc_minus + a_minus.tanh()) * dh_minus);
+                * ((h_plus * e_plus / sc_plus - tanh_certified(a_plus)) * dh_plus
+                    + (h_minus * e_minus / sc_minus + tanh_certified(a_minus)) * dh_minus);
         let dlog_warp = (dlog_j_dqp - 0.5 * (dlog_wp_dqp + dlog_wm_dqp)) * dqp_dphi;
         let g_phi = g * (dlog_carrier + dlog_warp);
         if !theta.is_finite() || !is_positive_finite(g) || !g_phi.is_finite() {
@@ -373,10 +382,11 @@ impl NonlinearChirpMap {
         if !self.span().is_normal() {
             return Err(SiError::runtime("nonlinear chirp span underflowed"));
         }
-        let above = 2.0 * (0.5 * theta).sin().powi(2) / self.sigma;
-        let below = 2.0 * (0.5 * theta).cos().powi(2) / self.sigma;
-        let a = self.s_plus.sinh();
-        let c = -self.s_minus.sinh();
+        let (sine, cosine) = sincos_certified(0.5 * theta);
+        let above = 2.0 * sine.powi(2) / self.sigma;
+        let below = 2.0 * cosine.powi(2) / self.sigma;
+        let a = sinh_certified(self.s_plus);
+        let c = -sinh_certified(self.s_minus);
         let b = a - above;
         let upper = asinh_gap(a, b, above);
         let lower = asinh_gap(c, -b, below);
@@ -421,7 +431,7 @@ impl NonlinearChirpMap {
         }
         let scale = (4.0 * one_m_eta / (3.0 * self.eta)).sqrt();
         let arg = big_v * (27.0 * self.eta / (4.0 * one_m_eta.powi(3))).sqrt();
-        let v = scale * (arg.asinh() / 3.0).sinh();
+        let v = scale * sinh_certified(asinh_certified(arg) / 3.0);
         let factor_plus = 1.0 + self.eta * v * (1.0 + v);
         let factor_minus = 1.0 - self.eta * v * (1.0 - v);
         if !is_positive_finite(factor_plus) || !is_positive_finite(factor_minus) {
@@ -808,7 +818,7 @@ pub fn wkb_fitted_map(
     let (centre, width) = wkb_moments(coeff, k_count, masses, grid)?;
     let omega = 2.0 * PI / grid.beta;
     let theta_star = omega * centre;
-    let sigma = theta_star.sin() * (omega * width).sin();
+    let sigma = sin_certified(theta_star) * sin_certified(omega * width);
     if !(theta_star.is_finite() && sigma.is_finite()) {
         return Err(SiError::runtime("the WKB chirp parameters are not finite"));
     }
@@ -849,40 +859,41 @@ pub fn spectral_tail_jet(
     let mut old_phi = Vec::with_capacity(nodes);
     let mut dtheta_dth = vec![0.0; nodes];
     let mut dtheta_dls = vec![0.0; nodes];
-    let half_ts = 0.5 * candidate.theta_star;
-    let sp = (2.0 * half_ts.sin().powi(2) / candidate.sigma).asinh();
-    let sm = -(2.0 * half_ts.cos().powi(2) / candidate.sigma).asinh();
+    let (sine, cosine) = sincos_certified(0.5 * candidate.theta_star);
+    let sp = asinh_certified(2.0 * sine.powi(2) / candidate.sigma);
+    let sm = -asinh_certified(2.0 * cosine.powi(2) / candidate.sigma);
     let span = sp - sm;
     if !(sp.is_finite() && sm.is_finite() && is_positive_finite(span)) {
         return Err(SiError::runtime(
             "the spectral-tail candidate map span is not finite and positive",
         ));
     }
-    let sin_ts = candidate.theta_star.sin();
+    let sin_ts = sin_certified(candidate.theta_star);
     if !sin_ts.is_finite() {
         return Err(SiError::runtime(
             "the spectral-tail candidate centre sine is not finite",
         ));
     }
+    let (sech_sp, sech_sm) = (1.0 / cosh_certified(sp), 1.0 / cosh_certified(sm));
+    let (tanh_sp, tanh_sm) = (tanh_certified(sp), tanh_certified(sm));
     for t in 0..nodes {
         let phi = g_cand.phi[t];
         let pt = candidate.inverse(phi)?;
         let ph_old = from.map.forward(pt.theta)?;
         old_phi.push(ph_old);
         if t > 0 && t < m {
-            let qp = (0.5 * phi).sin().powi(2);
-            let qm = (0.5 * phi).cos().powi(2);
-            let s = sp - span * qp;
-            let sin_th = pt.theta.sin();
+            let (sine, cosine) = sincos_certified(0.5 * phi);
+            let (qp, qm) = (sine.powi(2), cosine.powi(2));
+            let (sinh, cosh) = sinhcosh_certified(sp - span * qp);
+            let sin_th = sin_certified(pt.theta);
             if !is_positive_finite(sin_th) {
                 return Err(SiError::runtime(
                     "interior pulse-shaping node has a non-positive sine",
                 ));
             }
-            dtheta_dth[t] =
-                (sin_ts / sin_th) * (1.0 - s.cosh() * (qm / sp.cosh() + qp / sm.cosh()));
-            dtheta_dls[t] = -(candidate.sigma / sin_th)
-                * (s.sinh() - s.cosh() * (qm * sp.tanh() + qp * sm.tanh()));
+            dtheta_dth[t] = (sin_ts / sin_th) * (1.0 - cosh * (qm * sech_sp + qp * sech_sm));
+            dtheta_dls[t] =
+                -(candidate.sigma / sin_th) * (sinh - cosh * (qm * tanh_sp + qp * tanh_sm));
             if !dtheta_dth[t].is_finite() || !dtheta_dls[t].is_finite() {
                 return Err(SiError::runtime(
                     "the spectral-tail forward sensitivity is not finite",

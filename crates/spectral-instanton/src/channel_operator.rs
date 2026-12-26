@@ -37,7 +37,7 @@
 
 use crate::error::SiError;
 use crate::linalg;
-use rgsafemath_core::exp_certified;
+use rgsafemath_core::{cosh_certified, exp_certified};
 
 /// Minimal complex scalar `(re, im)` for self-contained dense CAP-Green arithmetic.
 #[derive(Debug, Clone, Copy, Default)]
@@ -179,7 +179,7 @@ pub fn verify_channel_operator_schur(
 
     for ix in 0..n_x {
         let x = (ix as f64 - n_half as f64) * dx;
-        let v_bar = 1.0 / x.cosh().powi(2);
+        let v_bar = 1.0 / cosh_certified(x).powi(2);
         let cap_l = if x < -x_cap {
             0.8 * (-x - x_cap).powi(2)
         } else {

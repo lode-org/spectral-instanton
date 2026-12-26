@@ -20,7 +20,7 @@ use super::scattering::Channels;
 use super::{ZarotiadisDoubleHarmonic, PI};
 use crate::error::SiError;
 use crate::linalg;
-use rgsafemath_core::exp_certified;
+use rgsafemath_core::{exp_certified, sin_certified};
 
 /// Polynomial degree of the elements.
 const DEGREE: usize = 8;
@@ -310,8 +310,12 @@ pub(super) fn plain_correlation(
                 let exponent =
                     0.5 * beta * (energies[m] + energies[n]) + 0.5 * (gap * width).powi(2);
                 let element = projection[m * kept + n];
-                sum +=
-                    2.0 * exp_certified(-exponent) * gap * (gap * time).sin() * element * element;
+                sum += 2.0
+                    * exp_certified(-exponent)
+                    * gap
+                    * sin_certified(gap * time)
+                    * element
+                    * element;
             }
         }
         sum

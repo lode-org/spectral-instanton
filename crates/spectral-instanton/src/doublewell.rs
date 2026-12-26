@@ -13,7 +13,7 @@ use crate::hill::{self, HillRatio, LN_KAPPA_TARGET};
 use crate::orbit::{self, DETERMINANT_RESIDUAL_FRACTION};
 use crate::pes::{Pes, PesDeriv};
 use crate::resurgence::StieltjesWitness;
-use rgsafemath_core::{cospi_certified, exp_certified, ln_certified};
+use rgsafemath_core::{cospi_certified, exp_certified, ln_certified, tanh_certified};
 
 const PI: f64 = std::f64::consts::PI;
 
@@ -50,7 +50,7 @@ fn half_length_omega() -> f64 {
 }
 
 fn u_of(tau: f64, info: &Well) -> f64 {
-    let x = info.x0 * (0.5 * info.omega * tau).tanh();
+    let x = info.x0 * tanh_certified(0.5 * info.omega * tau);
     (4.0 * info.v0 / info.x0.powi(4)) * (3.0 * x * x - info.x0 * info.x0)
 }
 
@@ -1718,7 +1718,7 @@ fn sample_coupled(well: &CoupledWell, gamma: f64, panels: usize) -> Vec<f64> {
     let alpha = well.alpha();
     for j in 0..panels {
         let turns = 2.0 * j as f64 / panels as f64;
-        let x = x0 * (gamma * cospi_certified(turns)).tanh();
+        let x = x0 * tanh_certified(gamma * cospi_certified(turns));
         let y = alpha * x * x;
         harmonics::for_each_cosine(turns, modes, |k, weight| {
             coeff[k * 2] += x * weight;

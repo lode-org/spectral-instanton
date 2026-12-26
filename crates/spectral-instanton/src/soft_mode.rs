@@ -31,7 +31,10 @@
 use crate::golden::gauss_legendre;
 use crate::{harmonics, linalg, SiError};
 use crate::log_jet::LogJet;
-use rgsafemath_core::{cospi_certified, exp_certified, expm1_certified, ln_certified, sinpi_certified};
+use rgsafemath_core::{
+    cosh_certified, cospi_certified, exp_certified, expm1_certified, ln_certified, pow_certified,
+    sin_certified, sinh_certified, sinpi_certified,
+};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 /// `Q[u⁴] − 3 cᵀ H_h⁻¹ c` with `c = C_h[u,u]` the mixed third derivative
@@ -500,7 +503,7 @@ pub fn relaxed_reduced_action_integral<A: SoftHardAction>(
 
     // Derived radial length scale covering both the quartic width (ħ/b)^{1/4}
     // and, below T_c, the instanton radius sqrt(-a/b).
-    let r_quartic = (hbar / b_eff).powf(0.25);
+    let r_quartic = pow_certified(hbar / b_eff, 0.25);
     let r_bounce = if a_soft < 0.0 {
         (-a_soft / b_eff).sqrt()
     } else {
@@ -632,7 +635,7 @@ pub fn hard_matsubara_product_1d(beta: f64, omega_b: f64) -> Result<f64, SiError
         let den = 1.0 - dx * dx / 6.0 + dx.powi(4) / 120.0;
         return Ok(num / den);
     }
-    Ok((1.0 - (x / PI).powi(2)) * x / x.sin())
+    Ok((1.0 - (x / PI).powi(2)) * x / sin_certified(x))
 }
 
 /// 1D Eckart barrier `V(x) = A / (1 + e^{-αx}) + B / (4 cosh²(αx / 2))`
@@ -849,12 +852,13 @@ impl EckartSoftModeModel {
             num / (1.0 + exp_certified(-2.0 * p) + barrier)
         } else {
             let barrier = if depth >= 1.0 {
-                (0.5 * PI * (depth - 1.0).sqrt()).cosh()
+                cosh_certified(0.5 * PI * (depth - 1.0).sqrt())
             } else {
                 // cos(½π√(1 − x)) = sin(½π (1 − √(1 − x)))
                 sinpi_certified(0.5 * depth / (1.0 + (1.0 - depth).sqrt()))
             };
-            a1.sinh() * a2.sinh() / ((0.5 * p).sinh().powi(2) + barrier * barrier)
+            sinh_certified(a1) * sinh_certified(a2)
+                / (sinh_certified(0.5 * p).powi(2) + barrier * barrier)
         };
         t.clamp(0.0, 1.0)
     }

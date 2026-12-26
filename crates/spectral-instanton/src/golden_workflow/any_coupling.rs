@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rgsafemath_core::{blue_norm2, exp_certified, ln_certified, repro_dot};
+use rgsafemath_core::{blue_norm2, exp_certified, hypot_certified, ln_certified, repro_dot};
 use serde::{Deserialize, Serialize};
 
 use super::diabatic::{Crossing, Diabatic, StatesSummary};
@@ -374,14 +374,14 @@ fn golden_of(
     Ok(match exact {
         Some((log_rate, error)) => Golden {
             log_rate,
-            error: (log_rate - instanton).hypot(error).hypot(numerical),
+            error: blue_norm2(&[log_rate - instanton, error, numerical]),
             method: "exact",
             instanton,
             path,
         },
         None => Golden {
             log_rate: instanton,
-            error: GOLDEN_ERROR.hypot(numerical),
+            error: hypot_certified(GOLDEN_ERROR, numerical),
             method: "instanton",
             instanton,
             path,
@@ -546,7 +546,11 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         )?;
         lower.ln_rate += ln_golden - ln_slow;
         lower.limit += ln_golden - ln_slow;
-        Ok(join(ln_golden, golden.error.hypot(numerical), lower))
+        Ok(join(
+            ln_golden,
+            hypot_certified(golden.error, numerical),
+            lower,
+        ))
     }
 
     fn row(&self, temperature: f64, factor: f64) -> JoinedRecord {

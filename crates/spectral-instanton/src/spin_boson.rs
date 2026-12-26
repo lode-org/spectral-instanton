@@ -16,8 +16,8 @@
 use std::f64::consts::PI;
 
 use rgsafemath_core::{
-    blue_norm2, exp_certified, expm1_certified, gamma, ln_certified, repro_dot, repro_sum,
-    sincospi_certified,
+    blue_norm2, cos_certified, exp_certified, expm1_certified, gamma, ln_certified, pow_certified,
+    repro_dot, repro_sum, sin_certified, sincospi_certified,
 };
 
 use crate::error::SiError;
@@ -159,11 +159,11 @@ impl Correlation<'_> {
     fn at(&self, t: f64) -> (f64, f64) {
         let (mut decay, mut phase) = (0.0, -self.driving_force * t);
         for ((omega, sum), difference) in self.omega.iter().zip(&self.sum).zip(&self.difference) {
-            decay += 2.0 * sum * (0.5 * omega * t).sin().powi(2);
-            phase += difference * (omega * t).sin();
+            decay += 2.0 * sum * sin_certified(0.5 * omega * t).powi(2);
+            phase += difference * sin_certified(omega * t);
         }
         let modulus = exp_certified(-decay);
-        (modulus * phase.cos(), modulus)
+        (modulus * cos_certified(phase), modulus)
     }
 
     /// Integral of the modulus from `start` over `length`, in `panels` equal panels.
@@ -172,7 +172,7 @@ impl Correlation<'_> {
         let modulus = |t: f64| {
             let mut decay = 0.0;
             for (omega, sum) in self.omega.iter().zip(&self.sum) {
-                decay += 2.0 * sum * (0.5 * omega * t).sin().powi(2);
+                decay += 2.0 * sum * sin_certified(0.5 * omega * t).powi(2);
                 if decay > DECAYED_EXPONENT {
                     return 0.0;
                 }
@@ -255,7 +255,7 @@ fn oscillator_rule(modes: usize, damping: f64) -> Result<(Vec<f64>, Vec<f64>), S
     for pole in 1..modes {
         // Neighbours in this order are far apart, which keeps the vectors independent.
         let place = van_der_corput(pole);
-        let pole = slowest * (fastest / slowest).powf(place);
+        let pole = slowest * pow_certified(fastest / slowest, place);
         let last = &basis[basis.len() - 1];
         let mut next: Vec<f64> = last
             .iter()

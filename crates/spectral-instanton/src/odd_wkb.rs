@@ -63,7 +63,8 @@ use std::fmt;
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
 use rgsafemath_core::{
-    exp_certified, ln_certified, log_add_exp_certified, log_sinh_positive, sincospi_certified,
+    exp_certified, ln_certified, log_add_exp_certified, log_sinh_positive, pow_certified,
+    sincospi_certified,
 };
 use rustfft::num_complex::Complex;
 
@@ -363,7 +364,7 @@ fn root_radius(c: &[f64]) -> f64 {
     let mut radius = f64::INFINITY;
     for (k, value) in c.iter().enumerate().skip(order / 2) {
         if *value != 0.0 {
-            radius = radius.min(value.abs().powf(-1.0 / k as f64));
+            radius = radius.min(pow_certified(value.abs(), -1.0 / k as f64));
         }
     }
     radius
@@ -747,7 +748,7 @@ pub fn odd_periods<P: Pes>(
     if !radius.is_finite() {
         return Err(OddRefusal::Unbounded { energy });
     }
-    let reach = radius * f64::EPSILON.powf(1.0 / (options.order + 1) as f64);
+    let reach = radius * pow_certified(f64::EPSILON, 1.0 / (options.order + 1) as f64);
     let shape = if below {
         // Each one-root disc certifies its own end; two two-root discs that
         // each hold the other turning point cover the stadium of half-width
@@ -780,7 +781,7 @@ pub fn odd_periods<P: Pes>(
         // like `ρ^n`, `ρ = √(η/R)`, and cuts its Taylor continuation after
         // `ρ^{N+1}`. Past `ρ^{N+1} = tolerance` the contour is refused.
         let inner = turning.1.im;
-        let limit = radius * options.tolerance.powf(2.0 / (options.order + 1) as f64);
+        let limit = radius * pow_certified(options.tolerance, 2.0 / (options.order + 1) as f64);
         if inner > limit {
             return Err(OddRefusal::Reach {
                 energy,

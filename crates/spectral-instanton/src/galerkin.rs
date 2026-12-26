@@ -13,6 +13,7 @@ use crate::pes::{hessian_columns, Pes};
 use crate::spectral::{self, PI};
 #[cfg(test)]
 use crate::trace::{SolverEvent, SolverTraceSink};
+use rgsafemath_core::{hypot_certified, pow_certified};
 
 pub const HALVING: f64 = 0.5;
 
@@ -25,7 +26,7 @@ pub const ORBIT_STEPS: usize = 200;
 /// products there, each worth about two gradients. A Jacobian that would not
 /// halve the residual in that many steps is worth less than its successor.
 pub(crate) fn stale_contraction(n_dof: usize) -> f64 {
-    HALVING.powf(1.0 / (2.0 * n_dof as f64))
+    pow_certified(HALVING, 1.0 / (2.0 * n_dof as f64))
 }
 
 pub fn dealias_m(k_count: usize) -> usize {
@@ -1026,7 +1027,7 @@ where
             h[i] = cs[i] * a + sn[i] * b;
             h[i + 1] = -sn[i] * a + cs[i] * b;
         }
-        let r = h[j].hypot(h[j + 1]);
+        let r = hypot_certified(h[j], h[j + 1]);
         if !(r > 0.0) {
             return Err(SiError::runtime("GMRES met a singular Hessenberg matrix"));
         }

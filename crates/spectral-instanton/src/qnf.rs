@@ -30,7 +30,7 @@
 use crate::resonant_blocks::{barrier_factor, ResonantBlock};
 use crate::scattering_composition::Complex;
 use std::collections::BTreeMap;
-use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, tanh_certified};
 
 /// Why the normal form was not formed.
 #[derive(Debug, Clone, PartialEq)]
@@ -392,7 +392,7 @@ impl ThermalForm {
         let c = &self.transverse_cubic;
         let g0: Vec<f64> = w
             .iter()
-            .map(|&o| 1.0 / (2.0 * o * (0.5 * tau * o).tanh()))
+            .map(|&o| 1.0 / (2.0 * o * tanh_certified(0.5 * tau * o)))
             .collect();
         let lns: Vec<f64> = w.iter().map(|&o| ln_sinh(0.5 * tau * o)).collect();
         let mut sunset = 0.0;

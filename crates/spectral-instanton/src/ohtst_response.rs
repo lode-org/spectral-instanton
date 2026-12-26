@@ -25,7 +25,7 @@
 use crate::error::SiError;
 use crate::linalg;
 use crate::quad::gauss_legendre_rule;
-use rgsafemath_core::{atan2_certified, exp_certified, ln_certified};
+use rgsafemath_core::{atan2_certified, exp_certified, ln_certified, sincos_certified, tanh_certified};
 
 /// Smooth 2D potential energy surface `V(x, y)` with analytical gradient and
 /// Hessian used for exact OH-TST hyperplanar integration and geometric response.
@@ -61,7 +61,7 @@ impl Potential2D for SkewedDoubleWell {
         let d2v1 = 12.0 * x * x - 4.0;
 
         let z = self.skew_rate * x;
-        let th = z.tanh();
+        let th = tanh_certified(z);
         let sech2 = 1.0 - th * th;
         let g = self.k_perp * (1.0 + self.skew_amp * th);
         let dg = self.k_perp * self.skew_amp * self.skew_rate * sech2;
@@ -130,7 +130,7 @@ pub fn evaluate_plane_2d<P: Potential2D>(
         return Err(SiError::value("invalid evaluate_plane_2d arguments"));
     }
     let rule = gauss_legendre_rule(n_quad)?;
-    let (sp, cp) = phi.sin_cos();
+    let (sp, cp) = sincos_certified(phi);
     let n_vec = [cp, sp];
     let t_vec = [-sp, cp];
 

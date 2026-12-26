@@ -249,6 +249,15 @@ impl<'a> Reduced<'a> {
         })
     }
 
+    /// Smallest value of the product potential within twice the distance between the guesses
+    /// for the wells, in steps of a twentieth. A repulsive potential has no minimum.
+    pub(super) fn lowest_product(&self) -> f64 {
+        let step = 0.05 * self.span();
+        (0..=FARTHEST_WELL)
+            .map(|i| self.states(self.wells[1] + i as f64 * step)[1][0])
+            .fold(f64::INFINITY, f64::min)
+    }
+
     /// Value, first and second derivative of both diabatic potentials.
     pub(super) fn states(&self, x: f64) -> [[f64; 3]; 2] {
         let scale = |(v, dv, ddv): (f64, f64, f64)| {

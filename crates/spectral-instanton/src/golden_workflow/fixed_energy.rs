@@ -70,12 +70,26 @@ pub struct EnergyRecord {
 pub(super) struct NoResult {
     kind: &'static str,
     reason: String,
+    /// The product has no state at this energy, so the rate of this crossing is zero.
+    pub closed: bool,
 }
 
 impl NoResult {
     pub fn new(kind: &'static str, reason: impl Into<String>) -> Self {
         let reason = reason.into();
-        Self { kind, reason }
+        Self {
+            kind,
+            reason,
+            closed: false,
+        }
+    }
+
+    /// The refusal of a crossing whose product has no state at this energy.
+    pub fn closed(self) -> Self {
+        Self {
+            closed: true,
+            ..self
+        }
     }
 
     pub fn refusal(&self) -> Refusal {

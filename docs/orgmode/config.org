@@ -26,7 +26,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
 ** =bend_integral=
-The default is =true= with =kind = "cbe"= and =route = "chirped"=, and =false= with every other surface or route. It can be set to =true= with =cbe=, =rgpot= and =potlibc=, for a free molecule whose straight orbit has a threefold axis. The integral takes some hundred thousand gradients and up to about two million Hessian-vector products per temperature, so set it to =false= when only the Gaussian rate is wanted. Where the straight orbit is unstable against the bend, as on the =cbe= surface below 57.52 K, a run with =false= refuses the row. [[file:method.org][The method page]] has the formula and [[file:output.org][the output page]] the fields.
+The default is =true= with =kind = "cbe"= and =route = "chirped"=, and =false= with every other surface or route. It can be set to =true= with =cbe=, =rgpot= and =potlibc=, for a free molecule whose straight orbit has a threefold axis. The integral takes some hundred thousand gradients and up to about two million Hessian-vector products per temperature, so set it to =false= when only the Gaussian rate is wanted. Where the straight orbit is unstable against the bend, as on the =cbe= surface below 57.52 K, a run with =false= refuses the row. Above that temperature it gives a rate that can be far too high, with a =warning=. [[file:method.org][The method page]] has the formula and [[file:output.org][the output page]] the fields.
 
 ** =[internal_rotation]=
 Names one part of a molecule that turns against the rest about a bond that forms or breaks. The rate is then integrated over the turn and printed beside the Gaussian rate. It needs a free nonlinear molecule on a =cbe=, =rgpot= or =potlibc= surface, and cannot be combined with =bend_integral=. With =route = "uniform"= an orbit that is unstable against the turn is refused; the chirped route integrates there too.
@@ -116,7 +116,7 @@ With =determinant = "interpolated"= as well, the whole rate at 100 K takes 11 67
 | 150 K       | 82 149                  | 39 045                        | 33     |
 | 100 K       | 185 273                 | 117 761                       | 65     |
 
-*Whole Hessians.* Where the =rgpot= engine reports an exact Hessian-vector product, this route builds whole Hessians from exact products along all coordinates, whatever =hvp= says about the other products. It takes one at each point of the determinant, and one at each node of the orbit in every Newton step that asks the surface. With =orbit = "interpolated"= those are the steps for which measuring the Hessian at a few nodes would cost more, and the measured ones are made of the products that =hvp= selects. An engine that keeps the Hessian of its last geometry, such as that of NWChem, calculates it once for each matrix. Any other engine answers one product per coordinate. They are counted in =evaluations.hessians=, and not in =hvps=, =exact_hvps= or =forces=. The saddle keeps the products that =hvp= selects. An engine without exact products forms them from differences of forces, as in the table.
+*Whole Hessians.* Where the =rgpot= engine reports an exact Hessian-vector product, this route builds whole Hessians from exact products along all coordinates, whatever =hvp= says about the other products. It takes one at each point of the determinant, and one at each node of the orbit where the search needs a Hessian: every node in every Newton step with =orbit = "direct"=, and with =orbit = "interpolated"= the few measured nodes, or every node in a step that asks the surface. An engine that keeps the Hessian of its last geometry, such as that of NWChem, calculates it once for each matrix. Any other engine answers one product per coordinate. They are counted in =evaluations.hessians=, and not in =hvps=, =exact_hvps= or =forces=. The saddle keeps the products that =hvp= selects. An engine without exact products forms them from differences of forces, as in the table.
 
 It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"=. Any other combination is refused. See [[file:limitations.org][limitations]] for what was tested.
 
@@ -215,6 +215,17 @@ The estimate is a cautious one and not a bound. It adds sizes where errors can c
 
 Noise in the forces enters a product divided by the step. The forces of an electronic-structure code are converged to a threshold and carry such noise, so ="two-call"= needs a larger step there than its default. Vary =hvp_step_bohr= on one temperature before relying on it. It has no meaning with ="exact"= and is refused.
 
+*Another electronic state.* A self-consistent field can settle on an excited state at some geometries, and rounding decides at which. AM1 did so for the singlet of HCOH in about 1 of 9000 calls through mopacc 0.2.2, at an energy 5.3 eV too high. Without a check one such gradient at the saddle moved $\ln \kappa$ of a test surface from 3.1 to 15.1, and one on the path with =route = "uniform"= from 3.1 to 1.5. A run therefore compares the calls that it makes anyway:
+
+- ="four-call"=: the differences with the short and with the long step may differ by 5 % of the largest curvature met so far. Smooth surfaces stay far below that.
+- ="two-call"=: the change of the energy between the two points may differ by 10^{-4} hartree from the integral of the two gradients.
+- The energy of the saddle has to fit that of a second geometry close by in the same way.
+- Neighbours on the path are compared like that too, with a limit of 0.01 hartree or, when that is more, 20 % of the range of the energies on the path, because they are further apart.
+
+A product that fails is taken again with 0.9, 1.1 and 0.5 times the step, and an energy that fails with the atoms moved by some 10^{-9} bohr, which changes the rounding only. When the state keeps changing, the row is refused and the reason says so. A path with few points can exceed the limit too. Its energies then stay the same, and it is not refused. The check costs one more force call, for the saddle, and those that are taken again.
+
+It does not see everything. An ="exact"= product is one answer of the engine and is not compared with anything. A state that is closer than the limit on the path, or one that the engine gives for a whole stretch of the path, passes.
+
 ** =kind = "potlibc"=
 A surface of the [[https://github.com/OmniPotentRPC/potlibc][potlibc]] catalogue, by name. Works on Linux, where potlibc runs.
 
@@ -222,9 +233,13 @@ A surface of the [[https://github.com/OmniPotentRPC/potlibc][potlibc]] catalogue
 |-----------+---------+----------+------------------------------------------------------------------------------------------------------------------|
 | =surface= | string  | required | The name in the catalogue, for example ="ch52008"=. A name that does not exist is refused with the closest ones. |
 | =library= | path    | none     | =libpotlibc.so=. Without it the system's loader looks for potlibc. See [[file:install.org][installation]].       |
-| =charge=  | integer | =0=      | The total charge of the system. It must be =1= for the H_{3}^{+} surfaces and =0= for all others.                |
+| =charge=  | integer | none     | The total charge of the system. Without it the charge is the one that potlibc publishes. See below.              |
 
-Needs =system.geometry= with the atoms of the surface in the order that potlibc publishes. Other atoms, another order or another charge are refused, and the message has the order to use. A surface with a pseudo-atom, or with an atom whose element potlibc does not know, is refused too. The Hessian-vector products are the exact ones of potlibc.
+Needs =system.geometry= with the atoms of the surface in the order that potlibc publishes. Other atoms or another order are refused, and the message has the order to use. A surface with a pseudo-atom, or with an atom whose element potlibc does not know, is refused too. The Hessian-vector products are the exact ones of potlibc.
+
+*Charge.* A =charge= other than the published one is refused. potlibc does not know the charge of 22 surfaces, and version 0.2.2 and older publish none. The run then goes on, and =charge= in [[file:output.org][the report]] says why the charge is not known. Of these 22 only =sioh= is made of elements; the others have pseudo-atoms and are refused.
+
+*Published geometry.* Without =system.geometry= the calculation takes the geometry that potlibc publishes, if no force component on it exceeds $1.5 \times 10^{-5}$ hartree/bohr. Many of these geometries are test inputs or saddle points of another surface, and are refused with the force on them. =system.masses_amu= is still needed, in the published order of the atoms. =geometry= in the report has this order and the place of the geometry in the deposit. =[rate_constant]= needs =system.geometry=.
 
 The surface runs in a process of its own. When it stops that process, returns a number that is not finite, or returns zero for the force and for the curvature, the temperature gets a refusal and no rate. See [[file:limitations.org][limitations]] for what these checks do not see.
 
@@ -241,7 +256,7 @@ Gaussian-process curvature over a true energy and force surface. Needs the crate
 Needs =system.geometry=.
 
 * =[rate_constant]=
-With this table =rate= and =scan= report absolute rate constants beside =ln κ=: the harmonic transition-state one and the instanton one. Two reactants give cm³/s and one gives s⁻¹. [[file:method.org][The method page]] has the formula.
+With this table =rate= and =scan= report absolute rate constants beside =ln κ=: the recommended one, the plain instanton one and the harmonic transition-state one. Two reactants give cm³/s and one gives s⁻¹. [[file:method.org][The method page]] has the formula.
 
 | Key                            | Type            | Default  | Meaning                                                                |
 |--------------------------------+-----------------+----------+------------------------------------------------------------------------|

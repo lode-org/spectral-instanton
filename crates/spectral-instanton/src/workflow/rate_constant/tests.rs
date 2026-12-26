@@ -287,6 +287,7 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
         command: WorkflowCommand::Rate,
         system: config.system.name.clone(),
         strictness: config.strictness,
+        target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
         kb_convention: config.kb_convention,
         pes: "test".to_string(),
         hvp: None,

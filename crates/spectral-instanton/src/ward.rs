@@ -199,7 +199,8 @@ fn cross_axis(axis: usize, v: [f64; 3]) -> [f64; 3] {
 /// The numerical rank of the rigid generator matrix `T` is checked against the
 /// binary64 singular-value error scale `d · ε · σ_max(T)` and reconciled with
 /// [`cartesian_rigid_symmetry`] (or [`periodic_rigid_symmetry`] when
-/// `include_rotations` is `false`). Any degenerate or rank-ambiguous geometry
+/// `include_rotations` is `false`). A linear molecule whose atoms are off the axis by
+/// rounding has the rank of a linear one. Any other degenerate or rank-ambiguous geometry
 /// is refused rather than silently thresholded.
 pub fn ward_rigid_basis(
     x: &[f64],
@@ -255,7 +256,11 @@ pub fn ward_rigid_basis(
     }
     let tol = f64::EPSILON * (d as f64) * s_vals[0];
     let numerical_rank = s_vals.iter().take_while(|&&sv| sv > tol).count();
-    if numerical_rank != expected_rank || expected_rank == 0 || expected_rank > s_vals.len() {
+    // The certified rank comes from squares of lengths, so an atom off the axis of a linear
+    // molecule by the root of the rounding error does not count there.
+    let rounding = (f64::EPSILON * d as f64).sqrt() * s_vals[0];
+    let surplus = s_vals.get(expected_rank).is_some_and(|sv| *sv > rounding);
+    if numerical_rank < expected_rank || surplus || expected_rank == 0 {
         return Err(SiError::runtime(format!(
             "Ward rigid generator rank {numerical_rank} disagrees with certified rigid rank {expected_rank}"
         )));
@@ -884,6 +889,20 @@ mod tests {
             min_wrong_if_zeroed > 1.0e-3,
             "zeroing rigid columns unexpectedly small: {min_wrong_if_zeroed:.3e}"
         );
+    }
+
+    #[test]
+    fn a_linear_molecule_that_is_bent_by_rounding_has_two_rotations() {
+        let masses = [6.0, 6.0, 6.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0].map(|mass| 1822.9 * mass);
+        for bend in [0.0, 1e-15, 1e-13, 1e-11] {
+            let x = [0.0, bend, 0.0, bend, 0.0, 5.8, 0.0, 0.0, 4.1];
+            let basis = ward_rigid_basis(&x, &[0.0; 9], &masses, true).expect("linear");
+            assert_eq!(basis.rank, 5, "{bend}");
+            assert_eq!((basis.u.len(), basis.q.len()), (9 * 5, 9 * 4));
+        }
+        let x = [0.0, 0.0, 0.0, 1e-3, 0.0, 5.8, 0.0, 0.0, 4.1];
+        let basis = ward_rigid_basis(&x, &[0.0; 9], &masses, true).expect("bent");
+        assert_eq!(basis.rank, 6);
     }
 
     #[test]

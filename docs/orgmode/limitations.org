@@ -117,6 +117,13 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - The golden-rule instanton is a Gaussian integral over real time. In the inverted regime of a bath with stiff modes it can be several times the exact rate, with a small error of the path. The command =golden-rule= warns where it has an exact rate to compare with. A molecule has none.
 - The solver covers the leading golden-rule instanton. It refuses a path with more than one unstable direction over the path and $\tau$, and a path behind a branch point in the inverted regime. A crossing next to a barrier of one surface has a rate for two states from a file. For a molecule the search does not start from such paths and may not find them. In the inverted regime the solver also refuses some crossings on the inner side of a steep wall where the leading rate would be right, because the index does not tell them from those where it is wrong. Close to a branch point the formula of the leading rate can diverge, and a path that is accepted there gets no warning. Next to a barrier the rate also diverges close to the temperature where two paths of one well merge and disappear. The command =golden-rule= warns there. With one coordinate it gives the rate from an integral over the energy, with several the divergent one.
 
+* The rate at any coupling in many coordinates
+- The error of a row is an estimate. The formula that joins the two limits has no theory of its error, and the 30 % for it are the largest error against exact rates of the paper. The [[file:any-coupling-command.org][page of the command]] has the test against exact rates.
+- A mode is slow or fast by its frequency alone. For a Debye bath and for one with a strong friction the rate is then mostly too large, by up to 1.9 times in the independent test and 2.1 times in the set before it, at a coupling of 1 to 5 $k_B T$. The error bar holds this, but it is the same on both sides. One that is wider below the rate would say more. A fast bath with a driving force and a low barrier has no rate.
+- The weight that mixes the orbit at a vanishing coupling with a classical rate was chosen to fit published rates of baths. A reaction with other surfaces can need another one.
+- The surfaces are taken as harmonic for the classical rate. The other parts use them as they are, but the vibrations of the reactant are harmonic in both limits.
+- One crossing is allowed. The rate has the coupling at the hop in the golden rule and at the crossing in the classical rate.
+
 * The soft-doublet factor is local
 =si-cbe-doublet= and =C3vDoubletJet= correct the Gaussian factor of one finite ring for one soft pair.
 

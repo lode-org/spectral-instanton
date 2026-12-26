@@ -1,10 +1,188 @@
 #+TITLE: Any-coupling command
 #+OPTIONS: toc:nil num:nil
 
-=spectral-instanton any-coupling <config.toml>= computes the rate between two coupled states of a model with one coordinate, with the instanton of the [[file:nonadiabatic.org][generalized dividing surface]]. For the double well without a bias and for the bond the report has the exact rate beside it, and for the biased wells the golden rule.
+=spectral-instanton any-coupling <config.toml>= computes the rate between two coupled states, from a weak to a strong coupling. The model has one coordinate or many, and =kind= in =[model]= decides which method runs.
+
+For [[*Many coordinates][many coordinates]], =spin-boson= and =diabatic=, the rate joins the golden rule with the rate on the lower adiabatic surface, with an estimate of the whole error. The other sections are about one coordinate: =double-harmonic=, =biased-harmonic= and =predissociation= use the instanton of the [[file:nonadiabatic.org][generalized dividing surface]]. For the double well without a bias and for the bond the report has the exact rate beside it, and for the biased wells the golden rule.
+
+* Many coordinates
+The configuration =crates/spectral-instanton/examples/config/any-coupling-bath.toml= is the transfer of an electron in a damped bath at four couplings:
+
+#+begin_src toml
+schema_version = 1
+temperatures = [300.0]
+coupling_factors = [0.1, 1.0, 2.51, 3.16]
+
+[system]
+name = "electron transfer in a bath of 14 modes, from weak to strong coupling"
+
+[model]
+kind = "spin-boson"
+modes = 14
+reorganization_energy_kcal_mol = 35.769677
+driving_force_kcal_mol = 0.0
+oscillator_cm1 = 834.04176
+friction_cm1 = 834.04176
+coupling_cm1 = 208.51044
+#+end_src
+
+| Key                | Type             | Meaning                                                                                        |
+|--------------------+------------------+------------------------------------------------------------------------------------------------|
+| =temperatures=     | list             | Temperatures in kelvin.                                                                        |
+| =coupling_factors= | list             | Factors of the coupling of the model, 1 by default. The report has one row for each with each temperature. |
+| =[model]=          | table            | The model =spin-boson= or =diabatic= of the [[file:golden-rule-command.org][golden-rule command]], with the same keys. |
+
+The exact rates of this bath are those of J. E. Lawrence, T. Fletcher, L. P. Lindoy and D. E. Manolopoulos, J. Chem. Phys. 151, 114119 (2019), doi:10.1063/1.5116800. All rates are $\log_{10}(k \beta \hbar)$:
+
+| Coupling over $k_B T$ | Golden rule | Lower surface | Joined rate      | Exact |
+|-----------------------+-------------+---------------+------------------+-------|
+|                   0.1 |       -8.00 |         -4.69 | -8.00 $\pm$ 0.01 | -8.00 |
+|                     1 |       -6.00 |         -4.67 | -5.99 $\pm$ 0.10 | -5.98 |
+|                  2.51 |       -5.20 |         -4.49 | -5.11 $\pm$ 0.20 | -5.10 |
+|                  3.16 |       -5.00 |         -4.37 | -4.85 $\pm$ 0.24 | -4.84 |
+
+** The formula
+The rate is that of the same paper:
+\[
+k(\Delta) = \frac{k_\mathrm{GR}(\Delta)\, k_\mathrm{BO}(\Delta)}{k_\mathrm{GR}(\Delta) + k_\mathrm{BO}(0)} .
+\]
+$k_\mathrm{GR}$ is the golden-rule rate, which grows with $\Delta^2$. For the bath it is the exact one, and for other states the instanton. $k_\mathrm{BO}$ is the rate on the lower adiabatic surface
+\[
+U = \frac{V_0 + V_1}{2} - \sqrt{\frac{(V_0 - V_1)^2}{4} + \Delta^2} .
+\]
+The paper takes $k_\mathrm{BO}$ from ring-polymer dynamics. Here it is an instanton rate without any trajectory:
+
+- At a coupling above $k_B T / 2$ it comes from the orbit on $U$, with the uniform formula that also holds close to the crossover. Far above the crossover temperature it is the rate over a parabolic barrier.
+- $k_\mathrm{BO}(0)$ belongs to a barrier with a cusp. Its orbit is that of the golden rule, and $k_\mathrm{BO}(0) = k_\mathrm{GR}(\Delta)\, \hbar |\dot G| / 2 \pi \Delta^2$ with the gap $G = V_1 - V_0$ along the path at the hop.
+- When this orbit is close to the top of the cusp, a strong friction makes that rate up to three times too large. It is then mixed with the classical rate through the best plane that divides reactant and product. The weight of the classical rate is $e^{-2 g}$, where $g$ is how much the action of the orbit is below that of the path at rest on the cusp, in units of $\hbar$. The factor 2 was chosen to fit published rates of ring-polymer dynamics at $k_\mathrm{BO}(0)$ and has no derivation.
+- The classical rate also limits how much a coupling can speed up the reaction.
+
+** Fast modes
+The lower adiabatic surface holds for modes that are slower than the electron. A faster one follows each state for itself, and only makes the coupling smaller by the overlap of its two wells. A Debye bath, or one with a strong friction, has a tail of such modes. With them in the surface the rate is too large: for a Debye bath with a reorganization energy of 40 $k_B T$ and a frequency of 1 $k_B T / \hbar$ it was 3.6 times too large at a coupling of 3.16 $k_B T$, and it grew with the number of modes.
+
+So the surface has only the slow modes, and the smaller coupling
+\[
+\Delta' = \Delta \exp\left(-\frac{1}{2} \sum_k F_k S_k \coth\frac{\beta\hbar\omega_k}{2}\right), \qquad
+F_k = 1 - (\omega_c / \omega_k)^4 \text{ for } \omega_k > \omega_c \text{ and } 0 \text{ otherwise.}
+\]
+$S_k$ is the Huang--Rhys factor of a mode, and $F_k$ the share of its reorganization energy that counts as fast. The driving force stays the same. The line is
+\[
+(\hbar\omega_c)^2 = (2\Delta')^2 + \hbar v, \qquad v^2 = \sum_k (1 - F_k)\, \lambda_k\, \hbar\omega_k^3 \coth\frac{\beta\hbar\omega_k}{2}.
+\]
+$2\Delta'$ is the gap between the adiabatic states and $v$ the thermal speed of the gap $V_1 - V_0$, with the reorganization energy $\lambda_k$ of each mode. $\Delta'$ and $v$ depend on the line, which is the largest one that agrees with itself. It has no fitted number.
+
+Both rates of the lower surface are multiplied by the ratio of the golden rules of all modes and of the slow ones. So the rate at a weak coupling is the golden rule of the whole bath. Without a mode above the line nothing changes. For states from a file the modes are those of the mean of both states at the crossing.
+
+** The error
+=log10_error= is an estimate of the whole error, and no bound. =errors= has its parts, which add up in squares:
+
+- =formula=: 30 % where the lower surface matters.
+- =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates.
+- =reactant=: the anharmonicity of the reactant.
+- =growth=: the formula lets the golden rule grow with the coupling as much as the lower surface. This is the change of the rate when it does not.
+- =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the second set did not change it.
+
+The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.18, which is a factor of 1.5, and the largest one is 0.29. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
+
+| $\beta \epsilon$ | $\beta \hbar \Omega$ | $\gamma / \Omega$ | Error bars   | Largest distance |
+|------------------+-----------------------+-------------------+--------------+------------------|
+|                0 |                     4 |                 1 | 0.01 to 0.29 |             0.02 |
+|                0 |                   0.5 |                 1 | 0.04 to 0.20 |             0.05 |
+|                0 |                     4 |                32 | 0.02 to 0.27 |             0.08 |
+|                0 |                   0.5 |                32 | 0.09 to 0.27 |             0.17 |
+|               15 |                     4 |                 1 | 0.01 to 0.27 |             0.04 |
+|               15 |                   0.5 |                 1 | 0.04 to 0.20 |             0.05 |
+|               15 |                     4 |                32 | 0.02 to 0.26 |             0.11 |
+|               15 |                   0.5 |                32 | 0.10 to 0.25 |             0.16 |
+
+A double well in one coordinate showed that the action of the golden-rule orbit has to change with the coupling, which counts below a coupling of 1 here. That term follows from the potentials and has no fitted number. These are two harmonic wells at $\pm 4$ in units of their width, from a file of diabatic states, at $\beta \hbar \omega = 6$:
+
+| Coupling over $\hbar \omega$ | Joined rate        | Exact  |
+|------------------------------+--------------------+--------|
+|                    $10^{-4}$ | -19.65 $\pm$ 0.04  | -19.63 |
+|                         0.25 | -12.84 $\pm$ 0.05  | -12.83 |
+|                          0.5 | -12.21 $\pm$ 0.09  | -12.20 |
+|                            1 | -11.50 $\pm$ 0.21  | -11.51 |
+|                            3 | -9.62 $\pm$ 0.23   | -9.62  |
+|                            5 | -7.54 $\pm$ 0.18   | -7.53  |
+
+** Test with other baths
+Two more sets of baths have exact rates from the hierarchical equations of motion. They change by less than 0.01 in $\log_{10}$ with a deeper hierarchy. All couplings are between 0.1 and 5.6 $k_B T$.
+
+The first set, ten baths, showed that the fast modes were missing: 7 of 42 rates were outside their error bars. The treatment of the fast modes and its part of the error were made with these baths at hand.
+
+The second set is the test of the result. It has 13 baths at five couplings each, drawn at random and written down before the command had a rate for one of them. *None of 48 exact rates is outside its error bar* for the 11 baths S3 to U3. With S1 and S2 it is none of 55. These two are counted apart, because one part of the error became narrower when six of their exact rates were already known. The reason for that change was the double well above. Without the fast modes 15 of 51 were outside, and 20 of 59 with S1 and S2.
+
+| Baths | Density | Rates | Error bars | Largest distance | Factor |
+|-------+---------+-------+------------+------------------+--------|
+| S1 to S5 | Debye | 19 | 0.02 to 0.41 | 0.28 | 1.9 |
+| T1 to T5 | damped oscillator, friction 3 to 7 times the frequency | 21 | 0.03 to 0.33 | 0.23 | 1.7 |
+| U1 to U3 | damped oscillator, friction 0.7 to 0.8 times the frequency | 15 | 0.02 to 0.25 | 0.08 | 1.2 |
+
+Half of these bars are below 0.19, and the largest distance is 0.87 of its bar.
+
+*The rate is mostly too large.* This is so for 50 of the 55 rates, by up to 1.9 times. In the first set it is up to 2.1 times. The five rates that are too small are off by 1.2 times at most. The error bar is the same on both sides, so above the rate it is wider than it has to be.
+
+*The golden rule alone is often closer in this set, but its largest error is larger.* It is nearer to the exact rate in 39 of the 55 rows, because many of these baths follow it up to the strongest coupling. Its largest distance is 0.65, a factor of 4.4, against 0.28 for the joined rate. For the eight baths of the paper the joined rate is nearer in 122 of 164 rows, and the largest distances are 1.38 and 0.17.
+
+These are the baths, in units of $k_B T$ and $\hbar$. The couplings are $10^{-0.75}$, $10^{-0.25}$, $10^{0.125}$, $10^{0.375}$ and $10^{0.625}$.
+
+| Bath | Reorganization energy | Driving force | Frequency | Friction |
+|------+-----------------------+---------------+-----------+----------|
+| S1   |                  35.7 |          13.9 |      0.35 |          |
+| S2   |                  40.9 |           5.6 |      0.54 |          |
+| S3   |                  39.8 |           3.5 |       2.6 |          |
+| S4   |                  30.1 |           6.2 |      2.74 |          |
+| S5   |                  35.7 |           6.2 |      0.64 |          |
+| T1   |                  38.3 |           0.7 |      2.54 |      7.8 |
+| T2   |                  34.4 |          12.6 |      3.48 |     16.8 |
+| T3   |                  33.5 |           5.7 |      1.55 |     11.4 |
+| T4   |                    39 |          13.7 |      2.02 |      8.9 |
+| T5   |                  42.8 |           4.9 |      4.95 |     15.6 |
+| U1   |                  33.6 |           6.4 |      3.61 |      2.7 |
+| U2   |                  35.7 |           1.8 |       4.3 |      2.9 |
+| U3   |                    35 |           5.9 |      4.96 |      3.8 |
+
+** Refused rows
+A row has no rate when one of the limits is missing or the error is too large. =refusal_reason= has the reason with its numbers, and what gives a rate instead:
+
+- The barrier on the lower adiabatic surface is less than 2 $k_B T$, or the surface has no saddle or no minimum on the side of the reactant. A lower temperature or a smaller coupling helps. Otherwise the reactant is no state of its own, and the populations have to be followed in time.
+- The reaction is in the inverted regime. The golden-rule path has no real hop there.
+- The golden rule has no rate. The [[file:golden-rule-command.org][golden-rule command]] has the reasons. A crossing next to a barrier of the reactant is one of them when two of its [[file:golden-rule-command.org::*Paths that merge][paths merge]].
+- One of the two other lines between fast and slow modes leaves no rate. This happens for a fast bath with a driving force and a low barrier. A lower temperature or a smaller coupling helps here too.
+- The estimated error is above 0.5, a factor of three. The reason names its largest part. A smaller coupling usually has a smaller error, and an exact method for the bath has none of these.
+
+In the second set above 10 of the 65 rows have no rate, all at couplings from 1.3 $k_B T$ on. Four of them had one without the fast modes, and the exact rate was outside all four error bars.
+
+=log10_golden_rule= stays in the row when it is known. It is no substitute for the rate at such a coupling. A file of diabatic states with more than one crossing, or with more than one minimum of the reactant, cannot be used.
+
+** Report
+The exit status and the first fields are those of the other models below, and =states= is that of the golden-rule command. The rates are $k$ and not $k Z_R$.
+
+| Field                                        | Meaning                                                                                        |
+|----------------------------------------------+------------------------------------------------------------------------------------------------|
+| =temperature_k=, =coupling_factor=           | The row.                                                                                       |
+| =status=                                     | =ok= or =refused=.                                                                             |
+| =coupling_cm1=, =coupling_over_kt=           | The coupling where the golden-rule path changes the state.                                     |
+| =rate_per_s=                                 | Joined rate in s⁻¹.                                                                            |
+| =log10_reduced_rate=, =log10_error=          | $\log_{10}(k \beta \hbar)$ and its estimated error.                                            |
+| =log10_golden_rule=, =golden_rule_method=    | The same for $k_\mathrm{GR}$, which is =exact= or from the =instanton=.                        |
+| =log10_lower_surface=                        | The same for $k_\mathrm{BO}(\Delta)$.                                                          |
+| =lower_surface_method=                       | =uniform-instanton=, =instanton= for the orbit alone, =barrier-top= for the integral over the unstable mode, or =from-limit= for $k_\mathrm{BO}(0)$ and its change with the coupling. |
+| =log10_lower_surface_limit=                  | The same for $k_\mathrm{BO}(0)$.                                                               |
+| =adiabatic_weight=                           | $k_\mathrm{GR} / (k_\mathrm{GR} + k_\mathrm{BO}(0))$, zero for the golden rule and one for the adiabatic limit. |
+| =errors=                                     | Parts of =log10_error=: =formula=, =golden_rule=, =lower_surface=, =lower_surface_limit=, =reactant=, =growth= and =fast_modes=. |
+| =barrier_kcal_mol=                           | Barrier on the lower adiabatic surface.                                                        |
+| =crossover_ratio=                            | Crossover temperature of this barrier over the temperature.                                    |
+| =fast_modes_from_cm1=                        | The line $\omega_c$ between slow and fast modes.                                               |
+| =fast_mode_share=                            | Share of the reorganization energy that is fast.                                               |
+| =fast_mode_factor=                           | $\Delta' / \Delta$.                                                                            |
+| =refusal=, =wall_seconds=                    | Null or the reason of a missing rate, and the wall time.                                       |
+
+CSV has one line for each row, after =system=, =command=, =model= and =modes=. The parts of the error are the columns that begin with =error_=. A row takes a few seconds, and up to two minutes with a very strong friction. The three lines between fast and slow modes run in parallel, on =RAYON_NUM_THREADS= threads.
 
 * Where the rate holds
-There are three models: a double well, a double well with a bias, and a bond that breaks where a bound state crosses a repulsive one. The biased wells have no exact rate.
+There are three models with one coordinate: a double well, a double well with a bias, and a bond that breaks where a bound state crosses a repulsive one. The biased wells have no exact rate.
 
 The theory goes from the golden rule at weak coupling to the Born--Oppenheimer limit at strong coupling. For the shipped example the rate is within 14 % of the exact one from a coupling of $10^{-4}$ to 6. It needs three things:
 

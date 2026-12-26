@@ -12,7 +12,9 @@ use serde::Serialize;
 use super::bound_to_free::{BoundToFree, ExactRate};
 use super::line_integral::{beside_barrier, integral_over_leading};
 use super::line_paths::{CrossingLines, LinePath};
-use super::{far_from_exact, instanton, joined, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
+use super::{
+    far_from_exact, instanton, joined, refused, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL,
+};
 use crate::dft::AU_TIME_S;
 use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig};
 use crate::error::{GoldenRefusal, SiError};
@@ -25,7 +27,7 @@ use crate::nonadiabatic_lobatto::{
 };
 use crate::rearrangements::distance;
 use crate::units::KB_HARTREE;
-use crate::workflow::{refusal_kind, Refusal};
+use crate::workflow::Refusal;
 
 /// Smallest part of the thermal time on either state at the start.
 const START_SHARE: f64 = 0.1;
@@ -108,14 +110,7 @@ pub struct PathRecord {
 pub(super) struct Diabatic {
     model: DiabaticStates,
     /// Frequencies of each well of the reactant in atomic units.
-    frequencies: Vec<Vec<f64>>,
-}
-
-fn refusal(error: &SiError) -> Refusal {
-    Refusal {
-        kind: refusal_kind(error).to_string(),
-        reason: error.to_string(),
-    }
+    pub(super) frequencies: Vec<Vec<f64>>,
 }
 
 /// The path from one well through one crossing, by their places in the lists.
@@ -179,7 +174,7 @@ impl Diabatic {
     }
 
     /// `ln Z` of the first well and of all wells.
-    fn log_partitions(&self, beta: f64) -> Result<[f64; 2], SiError> {
+    pub(super) fn log_partitions(&self, beta: f64) -> Result<[f64; 2], SiError> {
         let logs: Result<Vec<f64>, SiError> = (0..=self.other_minima.len())
             .map(|well| Ok(self.partition(well, beta)?.0))
             .collect();
@@ -293,7 +288,7 @@ impl Diabatic {
         )))
     }
 
-    fn exact(&self, beta: f64) -> Result<ExactRate, SiError> {
+    pub(super) fn exact(&self, beta: f64) -> Result<ExactRate, SiError> {
         let [mass] = self.masses.as_slice() else {
             return Err(SiError::value(
                 "the exact golden-rule rate is known for one coordinate only",
@@ -419,6 +414,38 @@ impl Diabatic {
         found
     }
 
+    /// The path of a model with one well and one crossing. It is refused where steepest descent
+    /// does not hold for it, because `any-coupling` has no other rate then.
+    pub(super) fn only_path(&self, beta: f64) -> Result<LobattoGoldenRate, SiError> {
+        let lines = [self.lines(0)];
+        let mut found = Vec::new();
+        for path in self.paths_through(0, &lines[0], beta) {
+            found.extend(path.rate.transpose()?);
+        }
+        let several = found.len();
+        let path = match found.pop() {
+            Some(path) if several == 1 => path,
+            Some(_) => {
+                return Err(SiError::value(format!(
+                    "the well has {several} golden-rule paths through the crossing at this \
+                     temperature, and any-coupling joins the limits of one"
+                )))
+            }
+            None => {
+                return Err(SiError::value(
+                    "the well has no golden-rule path through the crossing at this temperature",
+                ))
+            }
+        };
+        match self.integral_over_leading(&lines, &[1.0], beta) {
+            Ok(Some(ratio)) if !STEEPEST_DESCENT.contains(&ratio) => {
+                Err(SiError::value(unreliable(ratio)))
+            }
+            Ok(_) => Ok(path),
+            Err(unchecked) => Err(SiError::value(unchecked)),
+        }
+    }
+
     pub fn thermal_row(&self, temperature: f64) -> GoldenRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -502,12 +529,12 @@ impl Diabatic {
             gradients: count(|path| path.calls.gradients),
             hessians: count(|path| path.calls.hessians),
             warning: joined(warning.into_iter().chain(far)),
-            refusal: total.as_ref().err().map(refusal),
+            refusal: total.as_ref().err().map(refused),
             exact_refusal: exact.as_ref().err().map(|error| Refusal {
                 kind: "no-exact-result".to_string(),
                 reason: error.to_string(),
             }),
-            classical_refusal: classical.as_ref().err().map(refusal),
+            classical_refusal: classical.as_ref().err().map(refused),
             channels: None,
             paths: Some(self.records(&paths, found, beta)),
             wall_seconds: started.elapsed().as_secs_f64(),
@@ -533,7 +560,7 @@ impl Diabatic {
                 action: orbit.map(|orbit| orbit.action()),
                 product_time_fraction: orbit.map(|orbit| 1.0 - orbit.tau() / beta),
                 refusal: match &path.rate {
-                    Some(rate) => rate.as_ref().err().map(refusal),
+                    Some(rate) => rate.as_ref().err().map(refused),
                     None => Some(Refusal {
                         kind: "no-path".to_string(),
                         reason: "this well has no path through the crossing at this temperature"
@@ -555,10 +582,14 @@ fn merging_paths(ratio: f64, corrected: bool) -> String {
         "the rate is still that of the paths, because the lines are not the paths in several \
          coordinates"
     };
+    format!("{}, and {rate}", unreliable(ratio))
+}
+
+fn unreliable(ratio: f64) -> String {
     format!(
         "next to the barrier of the reactant paths merge and disappear close to this temperature, \
          and their rate by steepest descent is not reliable: the integral over the energy along \
-         straight lines to the wells is {ratio:.2} times it, and {rate}"
+         straight lines to the wells is {ratio:.2} times it"
     )
 }
 

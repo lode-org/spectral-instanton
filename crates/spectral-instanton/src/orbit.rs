@@ -570,6 +570,10 @@ fn two_grid_action_change<P: Pes>(
     }))
 }
 
+/// Fraction of the action's residual target that the cosines an orbit leaves
+/// out may hold.
+pub(crate) const TAIL_RESIDUAL_FRACTION: f64 = 0.5;
+
 /// Fraction of the action's residual target an accepted orbit is taken to
 /// before its fluctuation determinant is read.
 ///
@@ -1372,7 +1376,8 @@ fn converge_then_index<P: Pes>(
     let (mut kept, kk) = match goal {
         OrbitTarget::Direct => (corrected, kc),
         OrbitTarget::Predictor | OrbitTarget::Action | OrbitTarget::Continued => {
-            let (keep, _) = resolved_cosines(&corrected, kc, masses, target, 0.5 * tol);
+            let eta = TAIL_RESIDUAL_FRACTION * tol;
+            let (keep, _) = resolved_cosines(&corrected, kc, masses, target, eta);
             (corrected[..keep * masses.len()].to_vec(), keep)
         }
     };
@@ -2446,7 +2451,7 @@ pub fn surrogate_orbit<P: Pes>(
         // whose dropped tail moves the residual by less than half the
         // tolerance; the surrogate's doubling test can stop one or more
         // levels above that, and each level doubles the CPMD batch.
-        let inst = truncate_to_tail(inst, masses, beta, 0.5 * tol_true);
+        let inst = truncate_to_tail(inst, masses, beta, TAIL_RESIDUAL_FRACTION * tol_true);
         pes.set_phase(Phase::Orbit);
         let m = dealias_m(inst.k_count);
         let g = galerkin::galerkin_cc(

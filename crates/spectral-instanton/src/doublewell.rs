@@ -724,9 +724,9 @@ impl UnindexedCoupledSolve {
 /// slowly, and its determinant answers a missing cosine at first order. The
 /// action answers at second order and cannot show it. The orbit is therefore
 /// judged by its residual in as many further cosines, up to the orbit limit.
-/// Where that is above the target of the determinant, those cosines take the
-/// step of their kinetic term, the ones that matter join the orbit, and it is
-/// solved again.
+/// Where that is above [`orbit::TAIL_RESIDUAL_FRACTION`] of the bar, those
+/// cosines take the step of their kinetic term, the ones that matter join the
+/// orbit, and it is solved again.
 fn solve_coupled_unindexed_with_surface(
     beta: f64,
     well: &CoupledWell,
@@ -738,7 +738,7 @@ fn solve_coupled_unindexed_with_surface(
     pes.set_phase(crate::Phase::Orbit);
     let mut counter = crate::counter::CallCounter::default();
     let tol = crate::hill::action_tolerance();
-    let target = DETERMINANT_RESIDUAL_FRACTION * tol;
+    let target = orbit::TAIL_RESIDUAL_FRACTION * tol;
     let mut newton = Vec::new();
     loop {
         // An orbit is judged with at least one cosine more than it has.

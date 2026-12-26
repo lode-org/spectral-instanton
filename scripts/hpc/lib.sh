@@ -12,7 +12,8 @@ si_read_config() {
   # shellcheck source=/dev/null
   source "${SI_CONFIG_FILE}"
   SI_REVISION="${2:-${SI_REVISION:?set SI_REVISION in ${SI_CONFIG_FILE}}}"
-  SI_MIRROR="${SI_WORK_ROOT}/src/spectral-instanton.git"
+  local name="${SI_REMOTE##*/}"
+  SI_MIRROR="${SI_WORK_ROOT}/src/${name%.git}.git"
 }
 
 # Load the modules of the site file and nothing else.

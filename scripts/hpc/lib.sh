@@ -37,10 +37,12 @@ si_load_modules() {
   module load "${modules[@]}"
 }
 
-# Keep the crate cache of every job of a site in one place.
+# Keep the crate cache of every job of a site in one place, and let as many
+# compilers run at once as the site allows.
 si_cargo_env() {
   export CARGO_HOME="${SI_WORK_ROOT}/cargo-home"
   mkdir -p "${CARGO_HOME}"
+  export CARGO_BUILD_JOBS="${SI_BUILD_JOBS:-${SLURM_CPUS_PER_TASK:-1}}"
   # A dependency from a git repository is fetched with the git command, which
   # follows the git settings of the site. The client inside cargo does not.
   export CARGO_NET_GIT_FETCH_WITH_CLI=true

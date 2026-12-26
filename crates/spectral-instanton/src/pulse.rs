@@ -58,6 +58,7 @@ use gauss_jacobi_quad::MapPoint;
 use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
+use crate::harmonics::{self, half_turns};
 use crate::pes::Pes;
 use crate::spectral::{self, PI};
 use rgsafemath_core::{atan2_certified, exp_certified, ln1p_certified, ln_certified};
@@ -707,11 +708,10 @@ pub fn gram_matrices(k_count: usize, grid: &PulseGrid) -> Result<(Vec<f64>, Vec<
                     "the pulse grid phase rate is not positive and finite",
                 ));
             }
-            let p = grid.phi[t];
-            for k in 0..k_count {
-                slopes[k] = k as f64 * (k as f64 * p).sin();
-                values[k] = (k as f64 * p).cos();
-            }
+            harmonics::for_each(half_turns(grid.phi[t]), k_count, |k, sine, cosine| {
+                slopes[k] = k as f64 * sine;
+                values[k] = cosine;
+            });
             Ok((2.0 * grid.weights[t], grid.rate[t]))
         },
     )?;
@@ -911,13 +911,12 @@ pub fn spectral_tail_jet(
                 "the spectral-tail source map slope is not positive and finite",
             ));
         }
-        let ph = old_phi[t];
+        let mut dx_dphi = vec![0.0; d];
+        harmonics::for_each(half_turns(old_phi[t]), k_count, |k, wave, _| {
+            harmonics::add_scaled(&mut dx_dphi, wave, harmonics::row(&sine, d, k));
+        });
         for a in 0..d {
-            let mut dx_dphi = 0.0;
-            for k in 1..k_count {
-                dx_dphi += sine[k * d + a] * (k as f64 * ph).sin();
-            }
-            let dx_dtheta = dx_dphi / g_old;
+            let dx_dtheta = dx_dphi[a] / g_old;
             s_th[t * d + a] = dx_dtheta * dtheta_dth[t];
             s_ls[t * d + a] = dx_dtheta * dtheta_dls[t];
         }

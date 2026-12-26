@@ -25,6 +25,7 @@ use twofloat::TwoFloat;
 
 use crate::chirp::ChirpMap;
 use crate::error::{PrefactorRefusal, SiError};
+use crate::harmonics;
 use crate::hill::{
     action_tolerance, hill_harmonic_tail_from_fourier, hill_log_ratio_on_orbit, translation_level,
     hill_log_ratio_harmonic_tail, hill_log_ratio_local_harmonic, logdet_tolerance, HillOrbit,
@@ -2670,20 +2671,16 @@ fn eval_cosine_order(
     order: u32,
 ) -> Vec<f64> {
     let omega = 2.0 * PI / beta;
-    let theta = omega * tau;
     let mut out = vec![0.0; d];
-    for k in 0..k_count {
-        let kf = k as f64;
-        let w = kf * omega;
+    harmonics::for_each(2.0 * tau / beta, k_count, |k, sine, cosine| {
+        let w = k as f64 * omega;
         let factor = match order {
-            0 => (kf * theta).cos(),
-            1 => -w * (kf * theta).sin(),
-            _ => -w * w * (kf * theta).cos(),
+            0 => cosine,
+            1 => -w * sine,
+            _ => -w * w * cosine,
         };
-        for a in 0..d {
-            out[a] += coeff[k * d + a] * factor;
-        }
-    }
+        harmonics::add_scaled(&mut out, factor, harmonics::row(coeff, d, k));
+    });
     out
 }
 

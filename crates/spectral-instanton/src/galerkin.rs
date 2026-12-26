@@ -6,6 +6,7 @@ use rgmin::secant::{update_symmetric, SecantKind, SecantOutcome};
 
 use crate::counter::CallCounter;
 use crate::error::{KrylovRefusal, ShapeContext, ShapeRefusal, SiError};
+use crate::harmonics::cosine_table;
 use crate::linalg::{self, dot, norm2, orthonormal_span};
 use crate::newton::{LinearResidual, NewtonIterate, StepMetric};
 use crate::pes::Pes;
@@ -41,11 +42,11 @@ pub fn project_force(
     d: usize,
 ) -> Vec<f64> {
     let n = theta.len();
+    let cos = cosine_table(theta, k_count);
     let mut out = vec![0.0; k_count * d];
     for k in 0..k_count {
         for t in 0..n {
-            let c = (theta[t] * k as f64).cos();
-            let w = weights[t] * c;
+            let w = weights[t] * cos[t * k_count + k];
             for a in 0..d {
                 out[k * d + a] += w * samples[t * d + a];
             }
@@ -144,12 +145,7 @@ fn jacobian(
     let n = theta.len();
     let kd = k_count * d;
     let mut jac = vec![0.0; kd * kd];
-    let mut cos = vec![0.0; n * k_count];
-    for t in 0..n {
-        for k in 0..k_count {
-            cos[t * k_count + k] = (theta[t] * k as f64).cos();
-        }
-    }
+    let cos = cosine_table(theta, k_count);
     for t in 0..n {
         for k in 0..k_count {
             let left = weights[t] * cos[t * k_count + k];
@@ -424,12 +420,7 @@ fn apply_hessian(
     let (theta, _, weights) = cc_grid(m, beta)?;
     let n = theta.len();
     let omega = 2.0 * PI / beta;
-    let mut cos = vec![0.0; n * k_count];
-    for t in 0..n {
-        for k in 0..k_count {
-            cos[t * k_count + k] = (theta[t] * k as f64).cos();
-        }
-    }
+    let cos = cosine_table(&theta, k_count);
     let mut dx = vec![0.0; n * d];
     for t in 0..n {
         for l in 0..k_count {
@@ -1502,12 +1493,7 @@ pub fn product_jacobian_matvec<P: Pes>(
     let nodes = theta.len();
     let omega = 2.0 * PI / beta;
     let x = crate::dct::cc_synthesize(coeff, k_count, d, m)?;
-    let mut cos = vec![0.0; nodes * k_count];
-    for t in 0..nodes {
-        for k in 0..k_count {
-            cos[t * k_count + k] = (theta[t] * k as f64).cos();
-        }
-    }
+    let cos = cosine_table(&theta, k_count);
     let mut dx = vec![0.0; nodes * d];
     for t in 0..nodes {
         for l in 0..k_count {
@@ -1842,10 +1828,11 @@ fn cosine_pair_block(
     }
     let cell = d * d;
     let orders = 2 * k_count - 1;
+    let cos = cosine_table(theta, orders);
     let mut transform = vec![0.0; orders * cell];
     for (order, out) in transform.chunks_exact_mut(cell).enumerate() {
         for (t, samples) in columns.chunks_exact(cell).enumerate() {
-            let factor = weights[t] * (theta[t] * order as f64).cos();
+            let factor = weights[t] * cos[t * orders + order];
             for (acc, value) in out.iter_mut().zip(samples) {
                 *acc += factor * value;
             }
@@ -2453,6 +2440,7 @@ pub fn newton_cc<P: Pes>(
 
 pub fn quadrature_self_check(beta: f64, m: usize) -> Result<f64, SiError> {
     let (theta, _, weights) = cc_grid(m, beta)?;
+    let cos = cosine_table(&theta, m);
     let mut worst = 0.0f64;
     for k in 0..m {
         for l in 0..m {
@@ -2461,7 +2449,7 @@ pub fn quadrature_self_check(beta: f64, m: usize) -> Result<f64, SiError> {
             }
             let mut got = 0.0;
             for t in 0..theta.len() {
-                got += weights[t] * (k as f64 * theta[t]).cos() * (l as f64 * theta[t]).cos();
+                got += weights[t] * cos[t * m + k] * cos[t * m + l];
             }
             let exact = if k != l {
                 0.0

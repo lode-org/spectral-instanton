@@ -21,11 +21,13 @@ use rgmin::{
     Accept, Control, HessianObjective, HessianVector, LbfgsStep, ManifoldKind, Method, QnStep,
     Report, Solver, StopNorm,
 };
+use rgsafemath_core::cospi_certified;
 
 use crate::error::SiError;
 use crate::linalg::{dot, norm2};
 use crate::forcegate::RgpotGate;
 use crate::galerkin::{self, dealias_m, KrylovTrace, ORBIT_STEPS};
+use crate::harmonics::half_turns;
 use crate::hill::action_tolerance;
 use crate::newton::{KrylovSolver, LinearResidual, NewtonIterate, StepMetric};
 use crate::orbit::COSINE_LIMIT;
@@ -2755,7 +2757,7 @@ fn cosine_weight(mode: usize, beta: f64, m: usize) -> Result<f64, SiError> {
     let (theta, _, weights) = galerkin::cc_grid(m, beta)?;
     let mut weight = 0.0;
     for (angle, sample) in theta.iter().zip(&weights) {
-        let ordinate = (angle * mode as f64).cos();
+        let ordinate = cospi_certified(half_turns(*angle) * mode as f64);
         weight += sample * ordinate * ordinate;
     }
     Ok(weight)
@@ -2862,13 +2864,14 @@ fn prolong_reduced(
     } else {
         beta_to / beta_from
     };
+    let modes = k_from.min(coeff.len() / n_dof.max(1));
     let mut samples = vec![0.0; (m + 1) * n_dof];
     for (j, &angle) in theta.iter().enumerate() {
         let stretched = angle * ratio;
         let sample = if stretched <= std::f64::consts::PI {
-            cosine_row(coeff, k_from, n_dof, stretched)
+            spectral::cosine_at(coeff, modes, n_dof, &[stretched])
         } else {
-            cosine_row(coeff, k_from, n_dof, std::f64::consts::PI)
+            spectral::cosine_at(coeff, modes, n_dof, &[std::f64::consts::PI])
         };
         samples[j * n_dof..(j + 1) * n_dof].copy_from_slice(&sample);
     }
@@ -2904,18 +2907,6 @@ fn analyze_cosines(samples: &[f64], m: usize, k: usize, d: usize) -> Result<Vec<
         }
         out
     })
-}
-
-fn cosine_row(coeff: &[f64], k: usize, n_dof: usize, theta: f64) -> Vec<f64> {
-    let mut row = vec![0.0; n_dof];
-    let modes = k.min(coeff.len() / n_dof.max(1));
-    for mode in 0..modes {
-        let weight = (theta * mode as f64).cos();
-        for atom in 0..n_dof {
-            row[atom] += weight * coeff[mode * n_dof + atom];
-        }
-    }
-    row
 }
 
 #[cfg(test)]

@@ -27,11 +27,12 @@ use crate::chirp::ChirpMap;
 use crate::cold::{cold_path, ColdSystem};
 use crate::error::SiError;
 use crate::golden::gauss_legendre;
+use crate::harmonics;
 use crate::log_domain::softplus;
 use crate::pes::{CallTally, Pes};
 use crate::spectral::PI;
 use rgmin::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
-use rgsafemath_core::{exp_certified, ln_certified, log_sum_exp_certified};
+use rgsafemath_core::{cospi_certified, exp_certified, ln_certified, log_sum_exp_certified};
 
 /// Zero-parameter conformal/drift Padé-[1/1] second quantum period
 /// `W_2^dyn(E) = W_2(E) / [1 + max(0, W_{2,‡} - W_2(E))]`.
@@ -186,16 +187,15 @@ pub(crate) fn orbit_moments<P: Pes>(
         let r = omega / at.g;
         let r_tau = -omega * at.g_phi / (at.g * at.g) * r;
         dtau[i] = finite(2.0 * PI * quad.weight[i] / r, "an orbit time weight")?;
-        for k in 0..k_count {
+        harmonics::for_each(quad.phi[i], k_count, |k, s, c| {
             let kf = k as f64;
-            let (s, c) = (kf * phi).sin_cos();
             for a in 0..d {
                 let ck = coeff[k * d + a];
                 xs[i * d + a] += ck * c;
                 qd[i * d + a] -= kf * ck * s;
                 qdd[i * d + a] -= kf * kf * ck * c;
             }
-        }
+        });
         for a in 0..d {
             let xp = qd[i * d + a];
             let xpp = qdd[i * d + a];
@@ -318,7 +318,7 @@ pub fn dunham_family<P: Pes>(
         let lam = if j == 0 {
             hi
         } else {
-            mid + half * (PI * j as f64 / intervals as f64).cos()
+            mid + half * cospi_certified(j as f64 / intervals as f64)
         };
         let beta = exp_certified(lam);
         let mut calls = CallTally::new(pes);

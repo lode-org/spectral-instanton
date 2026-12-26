@@ -1,0 +1,1 @@
+The cosines and sines of an orbit's basis come from the vectorized half-turn kernels of rgsafemath, evaluated once per node by one shared module. The Morse index of the chirped orbit evaluated them once per pair of basis functions. The basis is exact at both ends of the half period and has the same bits on every CPU.

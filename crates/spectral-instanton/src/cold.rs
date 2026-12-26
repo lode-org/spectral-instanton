@@ -34,7 +34,7 @@ use crate::bordered::{BorderedIteration, BorderedOperator, BorderedSolver};
 use crate::carried::{propagated_curvature, NodalCurvature, Provenance};
 use crate::orbit_hessians::{self, OrbitHessians};
 use crate::cbe::{rounding_gamma, saddle_log_2sinh, saddle_modes, SaddleModes};
-use crate::chirp::{self, ChirpEval, ChirpGrid, ChirpMap};
+use crate::chirp::{self, cosine_series, ChirpEval, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
 use crate::error::{
     Acc1xRefusal, BudgetRefusal, CheckpointRefusal, CollectiveGenerator, ContinuationFailure,
@@ -2211,12 +2211,9 @@ fn assemble_scaled_jacobian<P: Pes>(
             }
         }
     }
-    let mut cosines = vec![0.0; k_count];
     for t in 0..nodes {
         let w = 2.0 * grid.weights[t] / grid.rate[t];
-        for (k, slot) in cosines.iter_mut().enumerate() {
-            *slot = grid.map.basis(k, grid.phi[t], 0);
-        }
+        let cosines = grid.map.basis_row(k_count, grid.phi[t]);
         for i in 0..d {
             for j in 0..d {
                 let h = w * hessians[(t * d + i) * d + j] / (masses[i] * masses[j]).sqrt();
@@ -2689,9 +2686,7 @@ fn operator_nodes(grid: &ChirpGrid, k_count: usize) -> Result<OperatorNodes, SiE
     let mut node_cosines = Vec::with_capacity(nodes * k_count);
     for t in 0..nodes {
         node_weights.push(2.0 * grid.weights[t] / grid.rate[t]);
-        for k in 0..k_count {
-            node_cosines.push(grid.map.basis(k, grid.phi[t], 0));
-        }
+        node_cosines.extend(grid.map.basis_row(k_count, grid.phi[t]));
     }
     Ok((kinetic, node_weights, node_cosines))
 }
@@ -5028,11 +5023,10 @@ fn action_jacobian_with_curvatures<P: Pes>(
             }
             curvatures.push(w_node);
         }
-        let phi = grid.phi[t];
-        for k in 0..k_count {
-            let ck = grid.map.basis(k, phi, 0);
-            for l in 0..k_count {
-                let factor = weight * ck * grid.map.basis(l, phi, 0);
+        let cosines = grid.map.basis_row(k_count, grid.phi[t]);
+        for (k, ck) in cosines.iter().enumerate() {
+            for (l, cl) in cosines.iter().enumerate() {
+                let factor = weight * ck * cl;
                 for a in 0..d {
                     let row = k * d + a;
                     for b in 0..d {
@@ -5917,8 +5911,7 @@ fn enclosed_morse_index(
         if weight.is_nan() || weight < 0.0 {
             return Err(SiError::runtime("a chirp quadrature weight is negative"));
         }
-        let phi = grid.phi[t];
-        let c: Vec<f64> = (0..k_count).map(|k| grid.map.basis(k, phi, 0)).collect();
+        let c = grid.map.basis_row(k_count, grid.phi[t]);
         for k in 0..k_count {
             for l in 0..k_count {
                 let factor = weight * c[k] * c[l];
@@ -11649,11 +11642,9 @@ fn finish_with_hill<P: Pes>(
         }
         (basis, dim, spatial)
     };
-    let series = |phi: f64, order: u32| cosine_series(coeff, k_count, d, map, phi, order);
-    let orbit_at = |tau: f64| -> Result<Vec<f64>, SiError> {
-        let phi = map.forward(omega * tau)?;
-        Ok(cosine_series(coeff, k_count, d, map, phi, 0))
-    };
+    let position = |phi: f64| cosine_series(coeff, k_count, d, map, phi, 0);
+    let orbit_at =
+        |tau: f64| -> Result<Vec<f64>, SiError> { Ok(position(map.forward(omega * tau)?)) };
     pes.set_phase(Phase::Hill);
     let force_operations = grid
         .nodes()
@@ -11716,9 +11707,9 @@ fn finish_with_hill<P: Pes>(
             let turn_phis: &[f64] = if quarter { &[0.0] } else { &[0.0, PI] };
             for &phi in turn_phis {
                 let turn = if let Some(symmetry) = declared {
-                    crate::cbe::saddle_modes_for_symmetry(pes, &series(phi, 0), masses, symmetry)?
+                    crate::cbe::saddle_modes_for_symmetry(pes, &position(phi), masses, symmetry)?
                 } else {
-                    saddle_modes(pes, &series(phi, 0), masses, system_motion(system)?)?
+                    saddle_modes(pes, &position(phi), masses, system_motion(system)?)?
                 };
                 turning_hvps += turn.products;
                 let turn_highest = finite_max_abs(&turn.values)
@@ -11759,9 +11750,7 @@ fn finish_with_hill<P: Pes>(
     let at = map.inverse(phi_star)?;
     let rate = omega / at.g;
     let accel = -omega * at.g_phi / (at.g * at.g) * rate;
-    let x_star = series(phi_star, 0);
-    let xp = series(phi_star, 1);
-    let xpp = series(phi_star, 2);
+    let [x_star, xp, xpp] = chirp::cosine_series_jet(coeff, k_count, d, map, phi_star);
     let vel: Vec<f64> = (0..d).map(|a| xp[a] * rate).collect();
     let acc: Vec<f64> = (0..d)
         .map(|a| xpp[a] * rate * rate + xp[a] * accel)
@@ -12232,25 +12221,6 @@ fn finish_with_hill<P: Pes>(
     Ok((rate, certificate))
 }
 
-/// Sum of `coeff_k` times [`ChirpMap::basis`] at `phi`. Orders above 1 read as 2.
-fn cosine_series(
-    coeff: &[f64],
-    k_count: usize,
-    d: usize,
-    map: ChirpMap,
-    phi: f64,
-    order: u32,
-) -> Vec<f64> {
-    let mut out = vec![0.0; d];
-    for k in 0..k_count {
-        let sample = map.basis(k, phi, order);
-        for a in 0..d {
-            out[a] += coeff[k * d + a] * sample;
-        }
-    }
-    out
-}
-
 /// Position, velocity and acceleration in `τ`.
 type Motion = (Vec<f64>, Vec<f64>, Vec<f64>);
 
@@ -12267,13 +12237,12 @@ fn orbit_motion(
     let at = map.inverse(phi)?;
     let rate = omega / at.g;
     let accel = -omega * at.g_phi / (at.g * at.g) * rate;
-    let xp = cosine_series(coeff, k_count, d, map, phi, 1);
-    let xpp = cosine_series(coeff, k_count, d, map, phi, 2);
+    let [x, xp, xpp] = chirp::cosine_series_jet(coeff, k_count, d, map, phi);
     let vel = (0..d).map(|a| xp[a] * rate).collect();
     let acc = (0..d)
         .map(|a| xpp[a] * rate * rate + xp[a] * accel)
         .collect();
-    Ok((cosine_series(coeff, k_count, d, map, phi, 0), vel, acc))
+    Ok((x, vel, acc))
 }
 
 /// The rigid-rotation generator `e_axis × (x − x_com)` of every atom, with

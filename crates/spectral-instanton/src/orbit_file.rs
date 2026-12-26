@@ -21,7 +21,7 @@ use readcon_core::types::{ConFrame, ConFrameBuilder};
 use readcon_core::writer::write_frames_to_vec;
 use serde_json::{json, Value};
 
-use crate::chirp::{cosine_coefficients, ChirpMap};
+use crate::chirp::{cosine_coefficients, cosine_series, ChirpMap};
 use crate::units::{BOHR_TO_ANGSTROM, HARTREE_TO_EV};
 use crate::workflow::{
     OutputConfig, OutputFormat, PesConfig, WorkflowCommand, WorkflowConfig, WorkflowReport,
@@ -152,12 +152,8 @@ impl PlainSeries {
             let mut samples = vec![0.0; (panels + 1) * d];
             for (node, sample) in samples.chunks_exact_mut(d).enumerate() {
                 let phi = orbit.map.forward(PI * node as f64 / panels as f64)?;
-                for (k, row) in orbit.coeff.chunks_exact(d).take(orbit.k_count).enumerate() {
-                    let basis = orbit.map.basis(k, phi, 0);
-                    for (value, c) in sample.iter_mut().zip(row) {
-                        *value += basis * c;
-                    }
-                }
+                let position = cosine_series(orbit.coeff, orbit.k_count, d, orbit.map, phi, 0);
+                sample.copy_from_slice(&position);
             }
             let mut coeff = cosine_coefficients(&samples, panels, d, panels)?;
             let mut tail = 0.0;

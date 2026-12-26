@@ -57,6 +57,7 @@ use crate::cold::{
     cold_ln_kappa_from_uniform, cold_ln_kappa_with_orbit, system_motion, ColdOptions, ColdRate,
 };
 use crate::error::SiError;
+use crate::harmonics;
 use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::gauss_jacobi_rule;
 use crate::step_error::Orbit;
@@ -1022,14 +1023,13 @@ pub(crate) fn cosines_of<P: Pes>(ring: &Ring<'_, P>, y: &[f64]) -> (Vec<f64>, us
     let modes = (n / 2).min(64);
     let x = ring.cartesian(y);
     let mut out = vec![0.0; modes * d];
-    for k in 0..modes {
-        let scale = if k == 0 { 1.0 } else { 2.0 } / n as f64;
-        for j in 0..n {
-            let c = scale * (PI * k as f64 * (j as f64 + 0.5) / n as f64).cos();
+    for j in 0..n {
+        harmonics::for_each_cosine((j as f64 + 0.5) / n as f64, modes, |k, cosine| {
+            let scale = if k == 0 { 1.0 } else { 2.0 } / n as f64;
             for a in 0..d {
-                out[k * d + a] += c * x[j * d + a];
+                out[k * d + a] += scale * cosine * x[j * d + a];
             }
-        }
+        });
     }
     (out, modes)
 }

@@ -27,9 +27,9 @@
 //! bar is added into the summed estimate.
 
 use crate::error::SiError;
+use crate::harmonics;
 use crate::linalg;
 use crate::pes::{DirectionalProduct, Pes, Phase};
-use std::f64::consts::PI;
 use twofloat::TwoFloat;
 use rgsafemath_core::{exp_certified, expm1_certified, ln1p_certified, ln_certified};
 
@@ -1519,15 +1519,11 @@ where
 
     // Seed Q_0 with deterministic orthonormal DCT-II matrix.
     let mut q_cur = vec![0.0; n2 * n2];
-    for j in 0..n2 {
-        let scale = if j == 0 {
-            (1.0 / n2 as f64).sqrt()
-        } else {
-            (2.0 / n2 as f64).sqrt()
-        };
-        for i in 0..n2 {
-            q_cur[i * n2 + j] = scale * (PI * (j as f64) * (i as f64 + 0.5) / n2 as f64).cos();
-        }
+    for i in 0..n2 {
+        harmonics::for_each_cosine((i as f64 + 0.5) / n2 as f64, n2, |j, cosine| {
+            let scale = if j == 0 { 1.0 } else { 2.0 } / n2 as f64;
+            q_cur[i * n2 + j] = scale.sqrt() * cosine;
+        });
     }
 
     let mut prev_sorted: Option<Vec<f64>> = None;

@@ -12,6 +12,7 @@ mod bound_to_free;
 mod correlation;
 mod diabatic;
 mod fixed_energy;
+mod input_range;
 mod line_integral;
 mod line_paths;
 mod molecule;
@@ -269,13 +270,7 @@ impl ModelConfig {
                 (Model::CrossedLines(Lines { lines, attempt }), coupling_cm1)
             }
         };
-        let coupling = coupling_cm1 * INVERSE_CM;
-        if !coupling.is_finite() || coupling == 0.0 {
-            return Err(SiError::value(
-                "model.coupling_cm1 has to be finite and not zero",
-            ));
-        }
-        Ok((model, coupling))
+        Ok((model, coupling_cm1 * INVERSE_CM))
     }
 }
 
@@ -298,6 +293,7 @@ impl GoldenConfig {
             )));
         }
         config.rows()?;
+        input_range::require(&config)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
             // The files are read once, for the report.
@@ -609,7 +605,9 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
 }
 
 pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
+    input_range::require(config)?;
     let (model, coupling) = config.model.build()?;
+    input_range::require_warm(config.temperatures.as_deref().unwrap_or_default(), &model)?;
     let (energy_reference, results) = match (config.rows()?, &model) {
         (Rows::Temperatures(temperatures), Model::SpinBoson(bath)) => {
             let rows = temperatures

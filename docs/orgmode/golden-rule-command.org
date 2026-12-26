@@ -74,6 +74,18 @@ This is every diabatic crossing seen from close by, and the exact result is know
 | =masses_amu=  | list of numbers | Mass of each coordinate, in the order of the coordinates in the file.                |
 | =states=      | table           | The two states and their coupling, see [[*Diabatic states from a file][below]].                                    |
 
+** Largest and smallest values
+A value outside these limits is an error that names it, with the exit status 2. The limits are far from every system. Outside them a rate would overflow or be zero, or the calculation would need more memory than a computer has.
+
+| Key                                                          | Limits of its size                                      |
+|--------------------------------------------------------------+---------------------------------------------------------|
+| =coupling_cm1=                                               | $10^{-100}$ to $10^{100}$ cm⁻¹                          |
+| =reorganization_energy_kcal_mol=, =driving_force_kcal_mol=   | at most $10^6$ kcal/mol                                 |
+| =cutoff_cm1=                                                 | at most $10^6$ cm⁻¹                                     |
+| =temperatures=                                               | at most $10^6$ K                                        |
+
+A temperature is also too low when $\beta \hbar \omega$ of the stiffest vibration is above 30000. This is 0.14 K for a vibration of 3000 cm⁻¹. The vibrations are those of the reactant at its minimum and of both states at the crossing points. The coupling in a file of diabatic states has no limits.
+
 * Report
 The report has =schema_version=, =command=, =validity=, =system=, =model=, =modes=, =provenance= as for the [[file:output.org][other commands]], and =results= with one row for each temperature. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused.
 
@@ -372,6 +384,8 @@ A molecule is no bath, and its instanton can have an error that the bath command
 | An image of the path is close.               | 0.1 to 0.2 bohr   | The same for a path that is less symmetric than its crossing point.                      |
 
 The example has a warning: it has only six vibrations, and 99 % of its correlation function comes back.
+
+The integral needs no engine calls. For a molecule of five atoms it takes about 0.01 to 0.02 s for each crossing point and temperature. The time grows with the number of vibrations and with the span of their frequencies. With quadratic surfaces and vibrations from 30 to 3300 cm⁻¹ it is about 30 % of the run: 2 of 7 s for 30 vibrations, and 13 of 46 s for 66, on one thread.
 
 * Diabatic states from a file
 Any two states that are polynomials in a few coordinates, with a coupling that can change with the geometry. The configuration =crates/spectral-instanton/examples/config/golden-rule-two-states.toml= is an atom that leaves an anharmonic well for a repulsive line:

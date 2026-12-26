@@ -446,6 +446,10 @@ const FINE_ENOUGH: f64 = 5e-3;
 const HELPFUL: f64 = 0.7;
 /// Largest number of elements of a path.
 const MOST_ELEMENTS: usize = 16;
+/// Smallest part of the thermal time on either surface at the start of a normal path.
+const START_SHARE: f64 = 0.1;
+/// Largest time on the reactant at the start of an inverted path, in thermal times.
+const INVERTED_SHARE: f64 = 2.0;
 /// Factor to the exact rate, in either direction, above which a row has a warning.
 const FAR_FROM_EXACT: f64 = 1.1;
 
@@ -530,6 +534,25 @@ fn instanton(
         |elements| path_on(model, beta, coupling, elements, options.clone()),
         |rate| rate.error.total().unwrap_or(f64::INFINITY),
     )
+}
+
+/// Share of the thermal time on the reactant at the start, from two lines with the slopes of
+/// the reactant and the product along the normal of the seam. Slopes of one sign belong to the
+/// inverted regime, and the share is then outside of 0 to 1.
+fn start_share([reactant, product]: [f64; 2]) -> f64 {
+    let share = product / (product - reactant);
+    if share.is_nan() {
+        0.5
+    } else if is_normal(share) {
+        share.clamp(START_SHARE, 1.0 - START_SHARE)
+    } else {
+        share.clamp(1.0 - INVERTED_SHARE, INVERTED_SHARE)
+    }
+}
+
+/// Whether a path has a positive time on both surfaces.
+fn is_normal(share: f64) -> bool {
+    (0.0..=1.0).contains(&share)
 }
 
 /// The warning of a row with all its reasons.

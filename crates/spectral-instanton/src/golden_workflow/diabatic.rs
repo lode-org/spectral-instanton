@@ -12,7 +12,10 @@ use serde::Serialize;
 use super::bound_to_free::{BoundToFree, ExactRate};
 use super::line_integral::{beside_barrier, integral_over_leading};
 use super::line_paths::{CrossingLines, LinePath};
-use super::{far_from_exact, instanton, joined, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
+use super::{
+    far_from_exact, instanton, is_normal, joined, start_share, GoldenRecord, ThermalPaths,
+    INVERSE_CM, KCAL_MOL,
+};
 use crate::dft::AU_TIME_S;
 use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig};
 use crate::error::{GoldenRefusal, SiError};
@@ -26,11 +29,6 @@ use crate::nonadiabatic_lobatto::{
 use crate::rearrangements::distance;
 use crate::units::KB_HARTREE;
 use crate::workflow::{refusal_kind, Refusal};
-
-/// Smallest part of the thermal time on either state at the start.
-const START_SHARE: f64 = 0.1;
-/// Largest time on the reactant at the start of an inverted path, in thermal times.
-const INVERTED_SHARE: f64 = 2.0;
 
 /// Largest change of the coupling over the width of the reactant, relative to its value at the
 /// hop. The rate has the square of the value and misses about the square of this change.
@@ -691,19 +689,13 @@ impl<'a> Crossing<'a> {
             .zip(&slopes[1])
             .map(|(r, p)| r - p)
             .collect();
-        let [reactant, product] = slopes
+        let slopes = slopes
             .each_ref()
             .map(|slope| exact_dot_f64(slope, &difference));
-        let share = -product / (reactant - product);
-        let share = if (0.0..=1.0).contains(&share) {
-            share.clamp(START_SHARE, 1.0 - START_SHARE)
-        } else {
-            share.clamp(1.0 - INVERTED_SHARE, INVERTED_SHARE)
-        };
         Self {
             model,
             point,
-            share: if share.is_nan() { 0.5 } else { share },
+            share: start_share(slopes),
         }
     }
 
@@ -755,7 +747,7 @@ impl<'a> Crossing<'a> {
 
 impl ThermalPaths for Crossing<'_> {
     fn options(&self, _beta: f64) -> LobattoGoldenOptions {
-        path_options((0.0..=1.0).contains(&self.share))
+        path_options(is_normal(self.share))
     }
 
     fn path(

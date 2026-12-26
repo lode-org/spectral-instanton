@@ -139,6 +139,10 @@ pub struct LobattoGoldenOptions {
     /// is not fixed by `tau` alone, so the hop cannot be relaxed. In the inverted regime
     /// only a path next to a barrier has a rate in this form.
     pub hop_held: bool,
+    /// The time of the seed is close to the stationary one. In the inverted regime the search
+    /// then begins there, and not where one surface has no time. From there it can come to
+    /// another path of an anharmonic surface.
+    pub near_seed: bool,
     /// Give a path whose elements are too coarse for an estimate of its error, with an
     /// infinite error in place of [`GoldenRefusal::CoarsePath`].
     pub keep_coarse: bool,
@@ -162,6 +166,7 @@ impl Default for LobattoGoldenOptions {
             dtn_max_phase: 2.5,
             dtn_degree: None,
             hop_held: false,
+            near_seed: false,
             keep_coarse: false,
         }
     }
@@ -607,7 +612,7 @@ pub fn lobatto_golden_rule_orbit<R: Pes, P: Pes>(
         calls: SurfaceCalls::default(),
     };
     let mut newton = options.newton();
-    let search = match search_split(&mut action, &mut z, &newton) {
+    let search = match search_split(&mut action, &mut z, options.near_seed, &newton) {
         Ok(search) => search,
         // Without a maximum on the way the iteration of all variables still finds the
         // path from a seed that is close to it.

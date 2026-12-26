@@ -138,6 +138,53 @@ fn a_double_well_from_a_file_has_its_exact_rates_at_all_couplings() {
     }
 }
 
+#[test]
+fn the_sign_of_the_coupling_does_not_matter() {
+    let factors = (FACTORS, "coupling_factors = [0.1, 1.0]");
+    let sign = ("coupling_cm1 = 208.51044", "coupling_cm1 = -208.51044");
+    let [plus, minus] = [bath("plus", &[factors]), bath("minus", &[factors, sign])]
+        .map(|config| report(&any_coupling(&config, &[])));
+    for row in 0..2 {
+        let [plus, minus] = [&plus, &minus].map(|report| &report["results"][row]);
+        for key in ["log10_reduced_rate", "log10_error", "coupling_cm1"] {
+            assert_eq!(number(plus, key), number(minus, key), "{key}");
+        }
+    }
+}
+
+#[test]
+fn a_row_without_one_of_the_limits_is_refused() {
+    let config = bath(
+        "no-barrier",
+        &[(FACTORS, "coupling_factors = [20.0, 40.0]")],
+    );
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    for (row, message) in report(&output)["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["barrier on the lower adiabatic surface is 1.67", "no "])
+    {
+        assert_eq!(row["status"], "refused");
+        assert!(row["rate_per_s"].is_null() && row["log10_error"].is_null());
+        let reason = row["refusal"]["reason"].as_str().unwrap();
+        assert!(reason.contains(message), "{reason}");
+        assert!(number(row, "log10_golden_rule") < 0.0);
+    }
+
+    let inverted = [
+        (DRIVING_FORCE, "driving_force_kcal_mol = 50.0"),
+        (FACTORS, "coupling_factors = [0.1]"),
+    ];
+    let output = any_coupling(&bath("inverted", &inverted), &["--format", "csv"]);
+    assert_eq!(output.status.code(), Some(3));
+    let table = String::from_utf8_lossy(&output.stdout);
+    assert!(table.starts_with("system,command,model,modes,temperature_k,coupling_factor"));
+    assert!(table.contains("inverted regime"), "{table}");
+}
+
+/// The rate would miss the other wells of the reactant without a word.
 /// A harmonic well and a line that falls to an open product, with a coupling that grows
 /// across the path. The mode across has 1.3 at the saddle and 3 in the well, in units of the
 /// frequency along it.
@@ -218,53 +265,6 @@ fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bar
     }
 }
 
-#[test]
-fn the_sign_of_the_coupling_does_not_matter() {
-    let factors = (FACTORS, "coupling_factors = [0.1, 1.0]");
-    let sign = ("coupling_cm1 = 208.51044", "coupling_cm1 = -208.51044");
-    let [plus, minus] = [bath("plus", &[factors]), bath("minus", &[factors, sign])]
-        .map(|config| report(&any_coupling(&config, &[])));
-    for row in 0..2 {
-        let [plus, minus] = [&plus, &minus].map(|report| &report["results"][row]);
-        for key in ["log10_reduced_rate", "log10_error", "coupling_cm1"] {
-            assert_eq!(number(plus, key), number(minus, key), "{key}");
-        }
-    }
-}
-
-#[test]
-fn a_row_without_one_of_the_limits_is_refused() {
-    let config = bath(
-        "no-barrier",
-        &[(FACTORS, "coupling_factors = [20.0, 40.0]")],
-    );
-    let output = any_coupling(&config, &[]);
-    assert_eq!(output.status.code(), Some(3));
-    for (row, message) in report(&output)["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(["barrier on the lower adiabatic surface is 1.67", "no "])
-    {
-        assert_eq!(row["status"], "refused");
-        assert!(row["rate_per_s"].is_null() && row["log10_error"].is_null());
-        let reason = row["refusal"]["reason"].as_str().unwrap();
-        assert!(reason.contains(message), "{reason}");
-        assert!(number(row, "log10_golden_rule") < 0.0);
-    }
-
-    let inverted = [
-        (DRIVING_FORCE, "driving_force_kcal_mol = 50.0"),
-        (FACTORS, "coupling_factors = [0.1]"),
-    ];
-    let output = any_coupling(&bath("inverted", &inverted), &["--format", "csv"]);
-    assert_eq!(output.status.code(), Some(3));
-    let table = String::from_utf8_lossy(&output.stdout);
-    assert!(table.starts_with("system,command,model,modes,temperature_k,coupling_factor"));
-    assert!(table.contains("inverted regime"), "{table}");
-}
-
-/// The rate would miss the other wells of the reactant without a word.
 #[test]
 fn a_reactant_with_several_minima_is_refused() {
     let config = double_well("several-minima", json!([[0.0]]), 263.0, &[1.0]);

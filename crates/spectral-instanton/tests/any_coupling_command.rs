@@ -203,6 +203,44 @@ fn a_refused_row_has_no_rate_and_keeps_the_exact_one() {
     assert_eq!(&rows[1][place("refusal_kind")], "no-maximum");
 }
 
+/// At `beta = 14` the rate was 0.68 times the exact one.
+#[test]
+fn a_large_next_order_of_the_time_integral_warns_and_then_refuses() {
+    let config = well(
+        "time-integral",
+        &[(COUPLINGS, "[1e-4]"), ("[6.0]", "[6.0, 10.0, 14.0]")],
+    );
+    let report = report(&any_coupling(&config, &[]));
+    let [mild, cold, coldest] = [0, 1, 2].map(|i| &report["results"][i]);
+    assert!(close(number(mild, "next_order"), 0.042, 0.05), "{mild}");
+    assert!(mild["warning"].is_null());
+    assert!(close(number(cold, "next_order"), 0.275, 0.05), "{cold}");
+    let warning = cold["warning"].as_str().unwrap();
+    assert!(warning.contains("zero-point energy") && warning.contains("next order"));
+    assert_eq!(coldest["refusal"]["kind"], "time-integral");
+    let reason = coldest["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("+2.1 times the rate"), "{reason}");
+    assert!(number(coldest, "exact_rate_zr") > 0.0);
+}
+
+/// The path has hardly any energy in the reactant well. The rate is within 0.4 % of the golden
+/// rule, and the next order of the integral over time is as small.
+#[test]
+fn a_cold_rate_with_a_strong_bias_has_no_warning() {
+    let changes = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 22.4"),
+        ("[6.0]", "[6.0, 12.0, 40.0]"),
+        (COUPLINGS, "[1e-4]"),
+    ];
+    let report = report(&any_coupling(&well("strong-bias", &changes), &[]));
+    for row in report["results"].as_array().unwrap() {
+        assert!(number(row, "energy_ratio") < 0.05, "{row}");
+        assert!(number(row, "product_energy_ratio") > 44.0, "{row}");
+        assert!(number(row, "next_order").abs() < 0.005, "{row}");
+        assert!(row["status"] == "ok" && row["warning"].is_null(), "{row}");
+    }
+}
+
 #[test]
 fn the_exit_status_is_three_when_every_row_is_refused() {
     let output = any_coupling(&well("refused", &[(COUPLINGS, "[6.5]")]), &[]);
@@ -320,9 +358,14 @@ fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
     let row = &deuteride["results"][1];
     assert!(close(number(row, "energy_ratio"), 1.4, 0.05), "{row}");
     let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("zero-point energy"), "{warning}");
+    assert!(warning.contains("next order"), "{warning}");
 
-    let hydride = run("sh", "[2105.166832]", Some("1781.011519"));
+    let hydride = run("sh", "[2105.166832, 986.796953]", Some("1781.011519"));
+    // At 320 K the path has little energy too, but the rate is 9 % too large.
+    let row = &hydride["results"][1];
+    assert!(number(row, "ratio_to_exact") > 1.05 && number(row, "energy_ratio") < 1.8);
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("next order") && !warning.contains("too small"));
     let row = &hydride["results"][0];
     assert_eq!(row["refusal"]["kind"], "imaginary-time");
     assert!(number(row, "exact_rate_zr") > 0.0);

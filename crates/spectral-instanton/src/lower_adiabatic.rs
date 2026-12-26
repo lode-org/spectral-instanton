@@ -198,6 +198,8 @@ pub(crate) struct LowerRate {
     /// `ln k` at a vanishing coupling and its estimated error.
     pub limit: f64,
     pub limit_error: f64,
+    /// Whether `ln_rate` is the limit and a change from it, so that it moves with the limit.
+    pub follows_limit: bool,
     /// By how much the coupling raises `ln k` of the particles that cross by heat, times their
     /// share.
     pub thermal_rise: f64,
@@ -240,6 +242,9 @@ impl LowerRate {
     }
 }
 
+/// Times from the hop and coordinates of a path on one state.
+pub(crate) type Side = Vec<(f64, Vec<f64>)>;
+
 /// The golden-rule orbit as an orbit on the lower surface at a vanishing coupling.
 #[derive(Clone, Debug)]
 pub(crate) struct CuspOrbit {
@@ -248,7 +253,7 @@ pub(crate) struct CuspOrbit {
     /// `S / hbar` from the minimum of the reactant.
     pub action: f64,
     /// Times from the hop and coordinates on either state.
-    pub sides: [Vec<(f64, Vec<f64>)>; 2],
+    pub sides: [Side; 2],
 }
 
 pub(crate) fn weighted(local: &Local, masses: &[f64]) -> (Vec<f64>, Vec<f64>) {
@@ -523,6 +528,32 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         Ok(best.iter().all(|value| value.is_finite()).then_some(best))
     }
 
+    /// The minimum on the side of the reactant, and `ln` of its partition function over that
+    /// without the coupling.
+    fn reactant(
+        &self,
+        minimum: &[f64],
+        frequencies: &[f64],
+        beta: f64,
+    ) -> Result<(Rest, f64), SiError> {
+        let reactant = self.rest(minimum, 0, beta)?;
+        let [own, other] = [0, 1].map(|which| self.states.state(which, &reactant.x).energy);
+        if !(own < other) {
+            return Err(SiError::value(
+                "the coupling leaves no minimum of the lower adiabatic surface on the side of the \
+                 reactant, so there is no rate constant. A smaller coupling has one",
+            ));
+        }
+        let deeper = log_of_sinhs(frequencies, beta)? - reactant.log_2sinh - beta * reactant.energy;
+        Ok((reactant, deeper))
+    }
+
+    /// `ln` of the partition function of the reactant on this surface over that without the
+    /// coupling.
+    pub fn deeper(&self, minimum: &[f64], frequencies: &[f64], beta: f64) -> Result<f64, SiError> {
+        Ok(self.reactant(minimum, frequencies, beta)?.1)
+    }
+
     /// The rate on this surface. `minimum` and `crossing` are those of the diabatic states,
     /// and `frequencies` those of their reactant, whose minimum has the energy zero.
     pub fn rate(
@@ -533,19 +564,9 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         beta: f64,
         cusp: &CuspOrbit,
     ) -> Result<LowerRate, SiError> {
-        let reactant = self.rest(minimum, 0, beta)?;
+        let (reactant, deeper) = self.reactant(minimum, frequencies, beta)?;
         let saddle = self.rest(crossing, 1, beta)?;
         let barrier = beta * (saddle.energy - reactant.energy);
-        let own_side = {
-            let [a, b] = [0, 1].map(|which| self.states.state(which, &reactant.x).energy);
-            a < b
-        };
-        if !own_side {
-            return Err(SiError::value(
-                "the coupling leaves no minimum of the lower adiabatic surface on the side of the \
-                 reactant, so there is no rate constant. A smaller coupling has one",
-            ));
-        }
         if !(barrier >= LEAST_BARRIER) {
             return Err(SiError::value(format!(
                 "the barrier on the lower adiabatic surface is {barrier:.2} k_B T, and the \
@@ -554,8 +575,6 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                  to be followed in time, and the golden rule of the row is no substitute"
             )));
         }
-        // Partition function of the reactant over that without the coupling.
-        let deeper = log_of_sinhs(frequencies, beta)? - reactant.log_2sinh - beta * reactant.energy;
         let crossover = 2.0 * PI / (-saddle.curvatures[0]).sqrt();
         let ratio = beta / crossover;
         let transition =
@@ -600,6 +619,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             method: Method::Limit,
             limit,
             limit_error,
+            follows_limit: true,
             thermal_rise: weight * rise,
             crossover_ratio: ratio,
             barrier,
@@ -612,6 +632,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         if let Some((ln_kappa, order, method)) = transmission {
             let value = transition + ln_kappa;
             if value < highest {
+                found.follows_limit = value < lowest;
                 let value = value.max(lowest);
                 let anharmonic = saddle.anharmonic.abs().min(LARGEST_ANHARMONIC);
                 let farthest = (value - lowest).max(highest - value);

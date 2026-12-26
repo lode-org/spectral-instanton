@@ -198,6 +198,12 @@ impl Polynomial {
         [&[][..], &[0], &[0, 0]].map(|by| self.sum(&[x], by))
     }
 
+    /// Largest power of all coordinates together in one term.
+    pub fn degree(&self) -> i32 {
+        let of = |term: &Term| term.powers.iter().map(|(_, power)| *power).sum();
+        self.terms.iter().map(of).max().unwrap_or(0)
+    }
+
     /// Degree and leading coefficient in one coordinate.
     pub fn leading(&self) -> (i32, f64) {
         let degree = |term: &Term| term.powers.first().map_or(0, |(_, power)| *power);

@@ -161,11 +161,26 @@ fn a_row_without_a_useful_error_is_refused() {
     );
 }
 
-/// A well of one coordinate as a file of diabatic states, in units of its frequency.
+/// Two wells of one coordinate at plus and minus four times their width as a file of diabatic
+/// states.
 fn double_well(name: &str, crossings: Value, temperature: f64, factors: &[f64]) -> PathBuf {
+    wells(name, 4.0, 0.0, crossings, temperature, factors)
+}
+
+/// Two wells at plus and minus `half_distance` widths. The one of the reactant has the fourth
+/// power with the coefficient `quartic`, in units of the width and the frequency.
+fn wells(
+    name: &str,
+    half_distance: f64,
+    quartic: f64,
+    crossings: Value,
+    temperature: f64,
+    factors: &[f64],
+) -> PathBuf {
     let frequency = 0.005;
     let stiffness = 1_822.888_486 * frequency * frequency;
-    let centre = 4.0 / (1_822.888_486_f64 * frequency).sqrt();
+    let per_width = (1_822.888_486_f64 * frequency).sqrt();
+    let centre = half_distance / per_width;
     let well = |name: &str, side: f64| {
         json!({
             "name": name,
@@ -177,9 +192,18 @@ fn double_well(name: &str, crossings: Value, temperature: f64, factors: &[f64]) 
             "minima_bohr": [[side * centre]],
         })
     };
+    let mut reactant = well("a", -1.0);
+    if quartic != 0.0 {
+        let scale = quartic * frequency * per_width.powi(4);
+        let terms = reactant["energy_hartree"].as_array_mut().unwrap();
+        for (power, share) in [1.0, 4.0, 6.0, 4.0, 1.0].iter().enumerate() {
+            let coefficient = scale * share * centre.powi(4 - power as i32);
+            terms.push(json!({"coefficient": coefficient, "powers": {"x": power}}));
+        }
+    }
     let file = json!({
         "coordinates": ["x"],
-        "states": [well("a", -1.0), well("b", 1.0)],
+        "states": [reactant, well("b", 1.0)],
         "couplings": [{
             "between": ["a", "b"],
             "energy_hartree": [{"coefficient": frequency}],
@@ -221,12 +245,77 @@ fn a_double_well_from_a_file_has_its_exact_rates_at_all_couplings() {
     }
     assert_eq!(rows.len(), exact.len());
     for (row, exact) in rows.iter().zip(exact) {
+        assert!(number(row, "mean_field_crossover_ratio") > 1.0);
+        let distance = number(row, "log10_mean_field_coupled_reactant") - exact;
+        assert!(distance.abs() < 0.05, "{exact}: {row}");
+    }
+    for (row, exact) in rows.iter().zip(exact) {
         assert_eq!(row["status"], "ok", "{row}");
         let error = number(row, "log10_error");
         let distance = (number(row, "log10_reduced_rate") - exact).abs();
         assert!(distance < error && error < 0.3, "{exact}: {row}");
         assert!(distance < 0.03, "{exact}: {row}");
     }
+}
+
+/// The golden rule of two parabolas is known in closed form. For a narrow and cold well the
+/// instanton is 0.056 below it with the integral to half a period, where 6 % of the correlation
+/// function is left, and 0.033 with the end that fades out.
+#[test]
+fn a_narrow_cold_well_has_the_golden_rule_of_its_parabolas() {
+    let temperature = 0.005 / (4.4 * 3.166_811_563e-6);
+    let config = wells("narrow", 1.75, 0.0, json!([[0.0]]), temperature, &[0.02]);
+    let output = any_coupling(&config, &[]);
+    let row = &report(&output)["results"][0];
+    assert_eq!(row["golden_rule_method"], "time-integral");
+    let per_coupling = 2.0 * (0.02_f64 / 1e-4).log10();
+    let golden = number(row, "log10_golden_rule") - per_coupling;
+    assert!((golden + 9.1230).abs() < 5e-4, "{row}");
+    let to_half_a_period = number(row, "log10_reduced_rate") - per_coupling + 9.0996;
+    assert!(to_half_a_period.abs() < number(row, "log10_error"), "{row}");
+    // One vibration always comes back.
+    assert!((number(row, "correlation_return") - 1.0).abs() < 0.01);
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.starts_with("100 % of the correlation"), "{warning}");
+}
+
+/// The harmonic surfaces are not those of the states, so the rate stays the instanton.
+#[test]
+fn states_that_are_not_quadratic_keep_the_instanton() {
+    let temperature = 0.005 / (4.4 * 3.166_811_563e-6);
+    let config = wells("quartic", 1.75, 0.01, json!([[0.0]]), temperature, &[0.02]);
+    let output = any_coupling(&config, &["--format", "csv"]);
+    let table = String::from_utf8(output.stdout).unwrap();
+    let mut rows = csv::Reader::from_reader(table.as_bytes());
+    let names = rows.headers().unwrap().clone();
+    let row = rows.records().next().unwrap().unwrap();
+    let cell = |name: &str| &row[names.iter().position(|own| own == name).unwrap()];
+    assert_eq!(cell("golden_rule_method"), "instanton", "{table}");
+    let error: f64 = cell("error_golden_rule").parse().unwrap();
+    assert!(error > 0.05, "{table}");
+    assert!(cell("correlation_return").parse::<f64>().unwrap() > 0.5);
+    assert!(cell("warning").contains("comes back"), "{table}");
+}
+
+/// The rates of the first four couplings are those of the paper, arXiv:2506.20852.
+#[test]
+fn the_mean_field_rate_is_the_published_one_and_ends_at_its_crossover() {
+    let factors = (FACTORS, "coupling_factors = [0.1, 1.0, 2.51, 3.16, 5.0]");
+    let report = report(&any_coupling(&bath("mean-field", &[factors]), &[]));
+    let rows = report["results"].as_array().unwrap();
+    for (row, published) in rows.iter().zip([-8.05, -6.02, -5.06, -4.74]) {
+        let distance = number(row, "log10_mean_field") - published;
+        assert!(distance.abs() < 0.0101, "{published}: {row}");
+        assert!(number(row, "mean_field_error") < 0.002);
+        assert!(number(row, "mean_field_crossover_ratio") > 1.0);
+        assert!(row["mean_field_refusal"].is_null());
+    }
+    let above = &rows[4];
+    assert_eq!(above["status"], "ok");
+    assert!(above["log10_mean_field"].is_null());
+    assert!(number(above, "mean_field_crossover_ratio") < 1.0);
+    let reason = above["mean_field_refusal"].as_str().unwrap();
+    assert!(reason.contains("above the crossover"), "{reason}");
 }
 
 #[test]
@@ -237,7 +326,12 @@ fn the_sign_of_the_coupling_does_not_matter() {
         .map(|config| report(&any_coupling(&config, &[])));
     for row in 0..2 {
         let [plus, minus] = [&plus, &minus].map(|report| &report["results"][row]);
-        for key in ["log10_reduced_rate", "log10_error", "coupling_cm1"] {
+        for key in [
+            "log10_reduced_rate",
+            "log10_error",
+            "coupling_cm1",
+            "log10_mean_field",
+        ] {
             assert_eq!(number(plus, key), number(minus, key), "{key}");
         }
     }
@@ -308,6 +402,16 @@ fn a_configuration_that_cannot_be_used_exits_two_and_says_why() {
             "coupling_factors",
         ),
         (
+            "zero-coupling",
+            ("coupling_cm1 = 208.51044", "coupling_cm1 = 0.0"),
+            "model.coupling_cm1",
+        ),
+        (
+            "endless-coupling",
+            ("coupling_cm1 = 208.51044", "coupling_cm1 = inf"),
+            "model.coupling_cm1",
+        ),
+        (
             "no-temperature",
             ("temperatures = [300.0]", "temperatures = []"),
             "temperatures",
@@ -332,4 +436,22 @@ fn a_configuration_that_cannot_be_used_exits_two_and_says_why() {
     assert_eq!(output.status.code(), Some(2));
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(errors.contains("spin-boson and diabatic"), "{errors}");
+}
+
+#[test]
+fn a_crossing_point_has_no_rate_at_any_coupling() {
+    let config = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/config/golden-rule-crossing-point.toml");
+    let text = std::fs::read_to_string(config).unwrap();
+    let start = text.find("energies_kcal_mol").unwrap();
+    let end = text.find("temperatures").unwrap();
+    let path = folder("crossing-point").join("config.toml");
+    std::fs::write(&path, text.replace(&text[start..end], "")).unwrap();
+    let output = any_coupling(&path, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains("no rate for the model crossing-point"),
+        "{errors}"
+    );
 }

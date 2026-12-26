@@ -4016,7 +4016,7 @@ mod tests {
         let mono = crate::shooting::jacobi_monodromy(&samples, n)?;
         let sturm = crate::shooting::sturm_oscillations(&samples, n, beta)
             .map_err(crate::shooting::ConjugateError::into_si)?;
-        let flow = crate::shooting::periodic_morse_index(&samples, n)
+        let flow = crate::shooting::periodic_morse_index(&samples, n, &Default::default())
             .map_err(crate::shooting::ConjugateError::into_si)?;
         if flow != mono.unstable {
             return Err(SiError::runtime(

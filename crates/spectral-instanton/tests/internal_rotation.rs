@@ -4,8 +4,9 @@
 use std::f64::consts::PI;
 
 use spectral_instanton::{
-    directional_force, rotation_integrated_rate, ColdSystem, DirectionalProduct, Dual, Pes,
-    PesDeriv, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError, KB_DEFAULT,
+    cold_ln_kappa, cold_ln_kappa_interpolated, directional_force, rotation_integrated_rate,
+    ColdOptions, ColdSystem, DirectionalProduct, Dual, Pes, PesDeriv, Rotation, RotationOrbit,
+    RotationRate, RotationSettings, SiError, KB_DEFAULT,
 };
 
 fn sub(a: [Dual; 3], b: [Dual; 3]) -> [Dual; 3] {
@@ -327,6 +328,37 @@ fn the_model_surface_has_consistent_derivatives() {
             assert!((product - (up - down) / (2.0 * h)).abs() < 1e-7);
         }
     }
+}
+
+/// The gradient gives the Hessian of a free molecule along its six rigid
+/// motions, so a point of the interpolated determinant takes twelve products
+/// for six atoms. One more checks the first point.
+#[test]
+fn the_interpolated_determinant_asks_no_product_for_a_rigid_motion() {
+    let mut top = Top::new(0.2, 0.0);
+    let masses = Top::masses();
+    let x_ts = top.rest.clone();
+    let e_ts = top.evaluate(&x_ts, 1, D, 0).energy[0];
+    let system = ColdSystem {
+        masses: &masses,
+        x_ts: &x_ts,
+        e_ts,
+        molecule: true,
+        periodic: false,
+    };
+    let beta = 1.0 / (KB_DEFAULT * 170.0);
+    let direct = cold_ln_kappa(&mut top, &system, beta).expect("direct rate");
+    let found = cold_ln_kappa_interpolated(&mut top, &system, beta, ColdOptions::default())
+        .expect("interpolated rate");
+    let points = found.nodes as u64;
+    assert_eq!(found.rate.det_hvps, 12 * points + 1);
+    assert_eq!(found.rate.forces, direct.forces + points);
+    let miss = (found.rate.log_kappa - direct.log_kappa).abs();
+    assert!(
+        miss <= found.rate.bar,
+        "{miss:.3e} beside {:.3e}",
+        found.rate.bar
+    );
 }
 
 /// Without an exchange of equal atoms the period is the full circle, and the

@@ -13,6 +13,9 @@
 //! and not a bound: a feature of the curvature that is narrower than the
 //! spacing of the points is not seen.
 //!
+//! In a molecule that moves freely the gradient gives the Hessian along the
+//! rigid motions, so a point takes six products fewer than coordinates.
+//!
 //! The orbit search is the one of the caller's [`ColdCurvature`]. Its surface
 //! answers are kept and replayed when the determinant is formed again on more
 //! points, so the search is paid once.
@@ -25,11 +28,13 @@ use rgsafemath_core::{blue_norm2, cospi_certified, dot2, Neumaier};
 use serde::{Deserialize, Serialize};
 
 use crate::bound::publish_cold_split;
+use crate::carried::invariant_hessian;
 use crate::chirp::{cosine_series, ChirpMap};
 use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
+use crate::linalg;
 use crate::orbit_hessians;
-use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{measured_hessian, whole_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
 
@@ -43,6 +48,15 @@ const SETTLED: f64 = 0.1;
 /// A refusal on fewer points may come from the interpolation. From this level
 /// on it is returned when the level before refused as well.
 const TRUSTED_REFUSAL: usize = 65;
+
+/// Largest error of the Hessian along a rigid motion, as a part of its largest
+/// entry, in a molecule that moves freely.
+const RIGID_MISFIT: f64 = 1.0e-4;
+
+/// Shortest rotation, as a part of the longest one, along which the gradient
+/// gives the Hessian. In a molecule close to a line one rotation hardly moves
+/// the atoms, and the error of the gradient is divided by its length.
+const SHORT_ROTATION: f64 = 0.1;
 
 /// Samples of the path that measure its length.
 const LENGTH_SAMPLES: usize = 20_000;
@@ -66,7 +80,8 @@ pub enum DeterminantRoute {
 pub struct InterpolatedRate {
     /// `det_bar` and `bar` contain [`Self::change`]. `det_hvps` counts the
     /// products that the surface answered after the orbit was found. A
-    /// [`Pes::whole_hessian`] is not among them.
+    /// [`Pes::whole_hessian`] is not among them. `forces` has the gradients of
+    /// the search and those of the points.
     pub rate: ColdRate,
     /// Points on the path where the Hessian was measured.
     pub nodes: usize,
@@ -131,7 +146,7 @@ fn converged<P: Pes>(
     options: &mut ColdOptions<'_>,
     mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
-    let session = RefCell::new(Session::new(pes, system.masses));
+    let session = RefCell::new(Session::new(pes, system));
     let mut previous: Option<f64> = None;
     let mut refusal: Option<SiError> = None;
     let mut searched = options.curvature;
@@ -151,11 +166,12 @@ fn converged<P: Pes>(
         );
         searched = pass.curvature;
         match attempt {
-            Ok(rate) => {
+            Ok(mut rate) => {
                 let change = previous.map(|value| (rate.log_kappa - value).abs());
                 if let Some(change) = change.filter(|change| *change <= SETTLED * limit) {
-                    let products = session.borrow().determinant_products;
-                    return settled(rate, nodes, change, products, limit);
+                    let session = session.borrow();
+                    rate.forces += session.fit.gradients;
+                    return settled(rate, nodes, change, session.determinant_products, limit);
                 }
                 previous = Some(rate.log_kappa);
                 refusal = None;
@@ -401,9 +417,52 @@ struct HessianFit {
     /// The geometry whose Hessian is in `hessian`.
     at: Vec<f64>,
     hessian: Vec<f64>,
+    /// Whether the gradient gives the Hessian along the rigid motions. `None`
+    /// in a molecule until its first point is measured.
+    free: Option<bool>,
+    /// Gradients that the points took.
+    gradients: u64,
 }
 
 impl HessianFit {
+    fn new(molecule: bool) -> Self {
+        Self {
+            free: if molecule { None } else { Some(false) },
+            ..Self::default()
+        }
+    }
+
+    /// The Hessian at `x`, from the surface's own [`Pes::whole_hessian`] or from
+    /// products along the directions that the gradient leaves open.
+    fn measure<P: Pes>(
+        &mut self,
+        surface: &mut P,
+        x: &[f64],
+        products: &mut u64,
+    ) -> Result<Vec<f64>, SiError> {
+        if self.free != Some(false) && every_rotation_is_long(x)? {
+            if let Some(hessian) = whole_hessian(surface, x)? {
+                return Ok(hessian);
+            }
+            let gradient = surface
+                .try_evaluate(x, 1, x.len(), 1)?
+                .gradient
+                .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
+            self.gradients += 1;
+            let hessian = invariant_hessian(surface, x, &gradient, products)?;
+            if self.free.is_none() {
+                *products += 1;
+                self.free = Some(rigid_motions_are_free(surface, x, &hessian)?);
+            }
+            if self.free == Some(true) {
+                return Ok(hessian);
+            }
+        }
+        let (hessian, asked) = measured_hessian(surface, x)?;
+        *products += asked;
+        Ok(hessian)
+    }
+
     fn refine<P: Pes>(
         &mut self,
         surface: &mut P,
@@ -420,15 +479,11 @@ impl HessianFit {
             } else {
                 None
             };
-            self.measured.push(match known {
+            let hessian = match known {
                 Some(hessian) => hessian,
-                None => {
-                    let x = path.position(node);
-                    let (hessian, asked) = measured_hessian(surface, &x)?;
-                    *products += asked;
-                    hessian
-                }
-            });
+                None => self.measure(surface, &path.position(node), products)?,
+            };
+            self.measured.push(hessian);
         }
         let measured: Vec<&[f64]> = self.measured.iter().map(Vec::as_slice).collect();
         self.table = HessianTable::new(nodes, &measured)?;
@@ -452,6 +507,56 @@ impl HessianFit {
                 .collect(),
         ))
     }
+}
+
+/// Whether each rotation about the centre of `x` moves the atoms by at least
+/// [`SHORT_ROTATION`] of what the longest one does.
+fn every_rotation_is_long(x: &[f64]) -> Result<bool, SiError> {
+    let atoms = (x.len() / 3) as f64;
+    let centre = [0, 1, 2].map(|axis| x.iter().skip(axis).step_by(3).sum::<f64>() / atoms);
+    let mut squares = [0.0; 9];
+    for atom in x.chunks_exact(3) {
+        let arm = [0, 1, 2].map(|axis| atom[axis] - centre[axis]);
+        let square: f64 = arm.iter().map(|r| r * r).sum();
+        for (cell, sum) in squares.iter_mut().enumerate() {
+            let (i, j) = (cell / 3, cell % 3);
+            let diagonal = if i == j { square } else { 0.0 };
+            *sum += diagonal - arm[i] * arm[j];
+        }
+    }
+    let lengths = linalg::eigvalsh(&squares, 3)?;
+    Ok(lengths[0] > SHORT_ROTATION.powi(2) * lengths[2])
+}
+
+/// Whether the surface gives a shift with a turn the change of the gradient that
+/// `hessian` has for it. An outer field does not.
+fn rigid_motions_are_free<P: Pes>(
+    surface: &mut P,
+    x: &[f64],
+    hessian: &[f64],
+) -> Result<bool, SiError> {
+    let (shift, turn) = ([1.0, -0.8, 0.6], [0.5, 0.7, -0.9]);
+    let motion: Vec<f64> = x
+        .chunks_exact(3)
+        .flat_map(|atom| {
+            let arm = [0, 1, 2].map(|axis| atom[axis] - x[axis]);
+            [0, 1, 2].map(|axis| {
+                let (next, last) = ((axis + 1) % 3, (axis + 2) % 3);
+                shift[axis] + turn[next] * arm[last] - turn[last] * arm[next]
+            })
+        })
+        .collect();
+    let product = surface.product(x, &motion)?;
+    if product.len() != x.len() {
+        return Err(SiError::value("directional product length"));
+    }
+    let misfit: Vec<f64> = hessian
+        .chunks_exact(x.len())
+        .zip(&product)
+        .map(|(row, value)| dot2(row, &motion) - value)
+        .collect();
+    let largest = hessian.iter().fold(0.0_f64, |most, h| most.max(h.abs()));
+    Ok(blue_norm2(&misfit) <= RIGID_MISFIT * largest * blue_norm2(&motion))
 }
 
 /// One surface answer.
@@ -481,14 +586,14 @@ struct Session<'p, P> {
 }
 
 impl<'p, P: Pes> Session<'p, P> {
-    fn new(surface: &'p mut P, masses: &[f64]) -> Self {
+    fn new(surface: &'p mut P, system: &ColdSystem<'_>) -> Self {
         Self {
             surface,
-            roots: masses.iter().map(|mass| mass.sqrt()).collect(),
+            roots: system.masses.iter().map(|mass| mass.sqrt()).collect(),
             record: Vec::new(),
             next: 0,
             path: None,
-            fit: HessianFit::default(),
+            fit: HessianFit::new(system.molecule),
             on_orbit: false,
             determinant_products: 0,
             surface_refused: false,
@@ -690,7 +795,7 @@ mod tests {
     use super::*;
     use crate::cold::{cold_ln_kappa_with_options, CertifyOptions};
     use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
-    use crate::{coupled_masses, dense_hessian, CoupledWell, KB_DEFAULT};
+    use crate::{coupled_masses, dense_hessian, directional_force, CoupledWell, Dual, KB_DEFAULT};
 
     /// [`CoupledWell`] with a count of every call.
     struct Counted {
@@ -798,6 +903,90 @@ mod tests {
             );
             assert!(surface.products < products);
         });
+    }
+
+    /// Three atoms on springs. `field` pulls the first one to the origin.
+    struct Trimer {
+        field: f64,
+        gradients: u64,
+        products: u64,
+    }
+
+    impl Trimer {
+        fn new(field: f64) -> Self {
+            Self {
+                field,
+                gradients: 0,
+                products: 0,
+            }
+        }
+
+        fn gradient(&self, x: &[Dual]) -> Vec<Dual> {
+            let real = Dual::real;
+            let mut g = vec![real(0.0); 9];
+            for (slope, &place) in g.iter_mut().zip(&x[..3]) {
+                *slope = real(self.field) * place;
+            }
+            for (a, b, stiffness, length) in [(0, 1, 0.3, 1.5), (1, 2, 0.4, 1.7), (0, 2, 0.2, 2.1)]
+            {
+                let arm = [0, 1, 2].map(|c| x[3 * b + c] - x[3 * a + c]);
+                let r = (arm[0] * arm[0] + arm[1] * arm[1] + arm[2] * arm[2]).sqrt();
+                let pull = real(stiffness) * (r - real(length)) / r;
+                for c in 0..3 {
+                    g[3 * b + c] = g[3 * b + c] + pull * arm[c];
+                    g[3 * a + c] = g[3 * a + c] - pull * arm[c];
+                }
+            }
+            g
+        }
+    }
+
+    impl Pes for Trimer {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, _: u8) -> PesDeriv {
+            assert_eq!((n_geom, n_dof, xs.len()), (1, 9, 9));
+            self.gradients += 1;
+            let x: Vec<Dual> = xs.iter().map(|&v| Dual::real(v)).collect();
+            PesDeriv {
+                energy: vec![0.0],
+                gradient: Some(self.gradient(&x).iter().map(|g| g.re).collect()),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            self.products += 1;
+            directional_force(x, v, |x| self.gradient(x))
+        }
+    }
+
+    #[test]
+    fn the_gradient_gives_the_hessian_along_free_rigid_motions() {
+        let bent = [0.1, -0.3, 0.2, 1.4, 0.5, -0.1, 2.3, 1.9, 0.4];
+        let moved = [0.0, -0.2, 0.3, 1.6, 0.4, -0.2, 2.2, 2.1, 0.5];
+        let line = [0.0, 0.0, 0.0, 1.4, 0.0, 0.0, 3.1, 0.0, 0.0];
+        // One product more at the first point checks the rigid motions. An outer
+        // field fails it. On a line one rotation moves no atom.
+        for (molecule, field, asked, gradients) in [
+            (true, 0.0, [4, 3, 9], 2),
+            (true, 0.05, [13, 9, 9], 1),
+            (false, 0.0, [9, 9, 9], 0),
+        ] {
+            let mut surface = Trimer::new(field);
+            let mut fit = HessianFit::new(molecule);
+            for (x, asked) in [bent, moved, line].iter().zip(asked) {
+                let mut products = 0;
+                let before = surface.products;
+                let hessian = fit
+                    .measure(&mut surface, x, &mut products)
+                    .expect("measured Hessian");
+                assert_eq!((products, surface.products - before), (asked, asked));
+                let expected = dense_hessian(&mut Trimer::new(field), x).expect("whole Hessian");
+                for (entry, expected) in hessian.iter().zip(&expected) {
+                    assert!((entry - expected).abs() < 1e-14, "{entry} {expected}");
+                }
+            }
+            assert_eq!((fit.gradients, surface.gradients), (gradients, gradients));
+        }
     }
 
     #[test]

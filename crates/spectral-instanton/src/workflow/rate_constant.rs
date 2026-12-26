@@ -17,6 +17,7 @@ use rgsafemath_core::{exp_certified, gamma, ln_certified, repro_sum};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
+use super::saddle::{newton_step, straighten, Left};
 use super::{
     effective_temperature, read_con, read_xyz, resolve_path, Geometry, WorkflowCommand,
     WorkflowConfig, WorkflowReport,
@@ -46,9 +47,6 @@ const MINIMUM_OFFSET: f64 = 1.0e-20;
 /// descent between the two.
 const LARGEST_OFFSET: f64 = 1.0e-10;
 const NEWTON_STEPS: usize = 12;
-/// A reactant with a smaller ratio of the principal moments is linear, and
-/// its atoms are put on the axis. The optimizer leaves them this close to it.
-const LINEAR_MOMENT_RATIO: f64 = 1.0e-6;
 
 const LEFT_OUT: [&str; 3] = [
     "anharmonicity: the vibrations of the reactants, of the saddle and across the path are \
@@ -365,11 +363,13 @@ fn all_or_none(key: &str, values: &[(&str, Option<f64>)]) -> Result<bool, SiErro
 ///
 /// `failure` names a failed surface call, which some surfaces answer with
 /// zeros.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn attach<P: Pes + Send>(
     config: &WorkflowConfig,
     command: WorkflowCommand,
     geometry: &Geometry,
     saddle_energy: f64,
+    left: &Left,
     pes: &mut P,
     report: &mut WorkflowReport,
     failure: impl FnOnce(&mut P) -> Option<String>,
@@ -402,7 +402,7 @@ pub(super) fn attach<P: Pes + Send>(
                 }
                 let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
                 let kappas = [crossover::recommended(row), crossover::plain(row)];
-                reaction.rate_constants(unit, beta, kappas).map(Some)
+                (reaction.rate_constants(unit, beta, left.error(beta)?, kappas)).map(Some)
             })
             .collect::<Result<Vec<_>, SiError>>()?;
         Ok((reaction.summary, rows))
@@ -615,11 +615,13 @@ impl Reaction {
         })
     }
 
-    /// `kappas` are the recommended and the plain one.
+    /// `left` is the error from the distance to the saddle that noisy forces
+    /// leave, and `kappas` are the recommended and the plain one.
     fn rate_constants(
         &self,
         unit: &'static str,
         beta: f64,
+        left: f64,
         kappas: [Option<Estimate>; 2],
     ) -> Result<RowRateConstants, SiError> {
         let mut terms = vec![
@@ -660,7 +662,7 @@ impl Reaction {
         ]);
         // The energy, the vibrations and the rotation of the saddle cancel
         // between κ and the harmonic rate, so their errors are in the latter only.
-        let saddle = beta * self.saddle.offset + self.saddle.vibration_bar(beta)?;
+        let saddle = beta * self.saddle.offset + self.saddle.vibration_bar(beta)? + left;
         let tst_bar = add_up(reactants, saddle);
         let [recommended, plain_instanton] = kappas.map(|kappa| {
             kappa
@@ -898,19 +900,7 @@ fn harmonic<P: Pes>(
     let linear = spectral::molecule_is_linear(x, masses)?;
     let modes = saddle_modes(part, x, masses, ExternalMotion::Molecule { linear })?;
     let gradient = part.point(x)?.1;
-    let mut step = vec![0.0; x.len()];
-    let mut offset = 0.0;
-    for (curvature, mode) in modes.values.iter().zip(&modes.vectors) {
-        let slope: f64 = (mode.iter().zip(&gradient).zip(masses))
-            .map(|((component, slope), mass)| component * slope / mass.sqrt())
-            .sum();
-        if slope != 0.0 {
-            offset += 0.5 * slope * slope / curvature.abs();
-        }
-        for ((moved, component), mass) in step.iter_mut().zip(mode).zip(masses) {
-            *moved -= component * slope / (curvature * mass.sqrt());
-        }
-    }
+    let (step, offset) = newton_step(&modes, &gradient, masses);
     Ok((
         Body {
             x: x.to_vec(),
@@ -973,28 +963,6 @@ fn relax<P: Pes + Send>(
     }
     best.filter(|body| body.offset <= LARGEST_OFFSET)
         .ok_or_else(|| SiError::runtime("the geometry did not converge to a minimum"))
-}
-
-/// Put the atoms of an almost linear molecule on its axis, so that its bend
-/// is not taken for a rotation about that axis.
-fn straighten(x: &mut [f64], masses: &[f64]) -> Result<(), SiError> {
-    let inertia = spectral::principal_inertia(x, masses)?;
-    let smallest = (0..3)
-        .min_by(|a, b| inertia.moments[*a].total_cmp(&inertia.moments[*b]))
-        .unwrap_or(0);
-    let largest = inertia.moments.iter().copied().fold(0.0, f64::max);
-    if x.len() < 9 || inertia.moments[smallest] > LINEAR_MOMENT_RATIO * largest {
-        return Ok(());
-    }
-    let axis = inertia.axes[smallest];
-    let origin = centre(x, masses);
-    for block in x.chunks_mut(3) {
-        let along: f64 = (0..3).map(|i| (block[i] - origin[i]) * axis[i]).sum();
-        for i in 0..3 {
-            block[i] = origin[i] + along * axis[i];
-        }
-    }
-    Ok(())
 }
 
 /// Append the rate constants to the CSV form of the report.

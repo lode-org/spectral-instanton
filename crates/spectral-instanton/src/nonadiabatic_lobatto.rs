@@ -40,6 +40,7 @@
 //! Hessians along the path, see [`Curvature`]. Every rate has an estimate of its
 //! error, see [`LogRateError`].
 
+mod adapt;
 mod broken;
 mod dense;
 mod dtn;
@@ -56,11 +57,12 @@ mod tests;
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::pes::{Pes, Phase};
+use crate::quad::lobatto_shapes_at;
 
 use dtn::{two_panel_determinant, SweepMesh};
 use mesh::{
-    path_time_curvature, split_allowed, surface, surface_gradients, LobattoAction, OrbitSamples,
-    PanelMesh, TimeCurvature,
+    equal_shares, path_time_curvature, split_allowed, surface, surface_gradients, LobattoAction,
+    OrbitSamples, PanelMesh, Shares, TimeCurvature,
 };
 use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
 use partition::{log_unnormalized_rate, reactant_factor, rigid_force, ReactantFactor};
@@ -69,6 +71,7 @@ use refine::Tube;
 use start::{search_split, SplitSearch};
 use rgsafemath_core::exp_certified;
 
+pub(crate) use adapt::ElementLengths;
 pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub(crate) use dense::{mass_weighted, row_major};
@@ -93,6 +96,10 @@ pub struct LobattoGoldenOptions {
     pub elements_reactant: usize,
     /// Elements of the product panel.
     pub elements_product: usize,
+    /// Lengths of the elements of the reactant and of the product panel as parts of the
+    /// panel, from the hop to the turning point. They replace the two numbers of elements,
+    /// which stand for elements of one length.
+    pub element_shares: Option<[Vec<f64>; 2]>,
     /// Polynomial degree of an element, at least 2.
     pub degree: usize,
     /// Quadrature nodes of an element beyond `degree + 1`.
@@ -132,6 +139,9 @@ pub struct LobattoGoldenOptions {
     /// is not fixed by `tau` alone, so the hop cannot be relaxed. It needs a negative second
     /// derivative at the held hop, which the inverted regime does not have.
     pub hop_held: bool,
+    /// Give a path whose elements are too coarse for an estimate of its error, with an
+    /// infinite error in place of [`GoldenRefusal::CoarsePath`].
+    pub keep_coarse: bool,
 }
 
 impl Default for LobattoGoldenOptions {
@@ -139,6 +149,7 @@ impl Default for LobattoGoldenOptions {
         Self {
             elements_reactant: 2,
             elements_product: 2,
+            element_shares: None,
             degree: 8,
             extra_quad_nodes: 3,
             newton_tolerance: 1e-11,
@@ -151,6 +162,7 @@ impl Default for LobattoGoldenOptions {
             dtn_max_phase: 2.5,
             dtn_degree: None,
             hop_held: false,
+            keep_coarse: false,
         }
     }
 }
@@ -169,16 +181,25 @@ impl LobattoGoldenOptions {
                 "the smallest split is between 0 and 1/2 and the largest element phase is positive",
             ));
         }
+        for shares in self.element_shares.iter().flatten() {
+            let whole = shares.iter().sum::<f64>();
+            if !(shares.iter().all(|share| positive(*share)) && (whole - 1.0).abs() < 1e-12) {
+                return Err(SiError::value(
+                    "the lengths of the elements are positive parts of a panel and add up to one",
+                ));
+            }
+        }
         Ok(())
     }
 
+    /// Lengths of the elements of both panels.
+    fn shares(&self) -> [Shares; 2] {
+        let equal = || equal_shares([self.elements_reactant, self.elements_product]);
+        self.element_shares.clone().unwrap_or_else(equal)
+    }
+
     fn mesh(&self, dim: usize) -> Result<PanelMesh, SiError> {
-        PanelMesh::new(
-            dim,
-            [self.elements_reactant, self.elements_product],
-            self.degree,
-            self.extra_quad_nodes,
-        )
+        PanelMesh::new(dim, self.shares(), self.degree, self.extra_quad_nodes)
     }
 
     fn newton(&self) -> NewtonOptions {
@@ -317,6 +338,17 @@ impl LobattoGoldenOrbit {
         &self.dofs[..self.mesh.layout.dim]
     }
 
+    /// Velocities in imaginary time with which the path leaves the hop, on the reactant and
+    /// on the product. They are opposite to each other at a stationary hop.
+    pub fn hop_velocities(&self) -> Result<[Vec<f64>; 2], SiError> {
+        let shapes = lobatto_shapes_at(self.mesh.element.degree, -1.0)?;
+        Ok([0, 1].map(|alpha| {
+            let (length, _) = self.mesh.element_length(&self.dofs, self.period, alpha, 0);
+            let slopes = self.mesh.combine(&self.dofs, alpha, 0, &shapes.derivatives);
+            slopes.iter().map(|slope| 2.0 * slope / length).collect()
+        }))
+    }
+
     /// Turning point on the reactant surface.
     pub fn turning_reactant(&self) -> &[f64] {
         self.mesh.turning_point(&self.dofs, 0)
@@ -379,10 +411,13 @@ impl LobattoGoldenOrbit {
     /// have independent errors with the standard deviation `energy_error`.
     pub fn action_error(&self, energy_error: f64) -> f64 {
         let square = |alpha: usize| -> f64 {
-            let (length, _) = self.mesh.element_length(&self.dofs, self.period, alpha);
-            let weights = &self.mesh.element.weights;
-            let element: f64 = weights.iter().map(|w| (length * w).powi(2)).sum();
-            self.mesh.layout.elements[alpha] as f64 * element
+            let weights: f64 = self.mesh.element.weights.iter().map(|w| w * w).sum();
+            let lengths = (0..self.mesh.layout.elements[alpha]).map(|element| {
+                self.mesh
+                    .element_length(&self.dofs, self.period, alpha, element)
+                    .0
+            });
+            weights * lengths.map(|length| length * length).sum::<f64>()
         };
         energy_error * (square(0) + square(1)).sqrt()
     }
@@ -859,7 +894,7 @@ fn prefactor<R: Pes, P: Pes>(
     calls: SurfaceCalls,
 ) -> Result<LobattoGoldenRate, SiError> {
     let (factor, mut rate) = path_rate(pair, orbit, seed, options, curvature, calls)?;
-    factor.estimate(pair, options.free_cartesian, &mut rate)?;
+    factor.estimate(pair, options, &mut rate)?;
     Ok(rate)
 }
 
@@ -904,7 +939,7 @@ impl PathFactor {
         let hessian_source = hessian_sources(pair, curvature);
         let hessians = orbit_hessians(pair, mesh, z, samples, curvature, free, calls)?;
         let sweep = SweepMesh::new(
-            mesh.layout.elements,
+            &mesh.shares,
             mesh.half_durations(z, pair.period),
             &pair.masses,
             &hessians,
@@ -978,9 +1013,22 @@ impl PathFactor {
         })
     }
 
-    /// Errors of the path and of the determinant of `rate`, or the refusal of a path
-    /// that is too coarse.
+    /// Errors of the path and of the determinant of `rate`. A path that is too coarse for
+    /// them is refused, or keeps its infinite error with
+    /// [`LobattoGoldenOptions::keep_coarse`].
     fn estimate<R: Pes, P: Pes>(
+        &self,
+        pair: &mut DiabaticPair<R, P>,
+        options: &LobattoGoldenOptions,
+        rate: &mut LobattoGoldenRate,
+    ) -> Result<(), SiError> {
+        match self.errors(pair, options.free_cartesian, rate) {
+            Err(SiError::Golden(GoldenRefusal::CoarsePath { .. })) if options.keep_coarse => Ok(()),
+            estimated => estimated,
+        }
+    }
+
+    fn errors<R: Pes, P: Pes>(
         &self,
         pair: &mut DiabaticPair<R, P>,
         free: bool,
@@ -998,6 +1046,7 @@ impl PathFactor {
             time: self.time.clone(),
             beside_stop: orbit.beside_stop,
             nodes: &orbit.mesh.element.nodes,
+            shares: &orbit.mesh.shares,
             samples: &orbit.samples,
             hessians: &self.hessians,
             clock: &|time| Ok((time, 1.0)),
@@ -1006,10 +1055,11 @@ impl PathFactor {
         let determinant = tube.determinant_error(&self.sweep, self.dtn.log_prefactor_ratio)?;
         let finest = SweepMesh {
             degree: self.sweep.degree + 4,
-            ..self.sweep
+            ..self.sweep.clone()
         };
+        let whole = orbit.mesh.layout.elements.map(|count| vec![1; count]);
         let mut coupling = |hop: &[f64]| pair.resolve_coupling(hop);
-        rate.error.path = tube.path_error(&finest, [1; 2], degree, &mut coupling)?;
+        rate.error.path = tube.path_error(&finest, &whole, degree, &mut coupling)?;
         rate.error.determinant = determinant;
         Ok(())
     }

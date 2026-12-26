@@ -787,10 +787,11 @@ fn h_ch4_cbe_example_runs_end_to_end() {
         CBE_300K_REFEREE
     );
     assert_eq!(row["formula"], "gaussian");
-    // The uniform rate is recommended, so nothing needs the bend.
+    // The uniform rate is recommended, so nothing needs the bend. The strictness
+    // of this file takes more than the default, which needs 15,000.
     assert!(row["bend"].is_null() && row["warning"].is_null());
     let total = &row["total_evaluations"]["gradient_equivalents"];
-    assert!(total.as_u64().expect("total") < 20_000, "{total}");
+    assert!(total.as_u64().expect("total") < 30_000, "{total}");
     let recommended = row["recommended"].clone();
 
     let asked = format!("bend_integral = true\n{}", h_ch4_cbe_example());

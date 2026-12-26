@@ -14,6 +14,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =orbit=          | ="direct"= or ="interpolated"=   | see below      | Where the Hessians that steer the search of the orbit come from. See below. |
 | =determinant=    | ="direct"= or ="interpolated"=   | ="direct"=     | Where the Hessians of the fluctuation determinant come from. See below.     |
 | =strictness=     | ="production"= or ="certified"=  | ="production"= | ="certified"= tightens the orbit and determinant checks.                    |
+| =target=         | number                           | =1e-4=         | Largest error of =ln κ= that you accept. See below.                         |
 | =uniform=        | boolean                          | see below      | Give the rate that holds through the crossover temperature. See below.      |
 | =kb_convention=  | ="codata2018"= or ="pre_codata"= | ="codata2018"= | Which Boltzmann constant turns a temperature into =β=. See below.           |
 | =[system]=       | table                            | required       | What is being computed.                                                     |
@@ -71,7 +72,7 @@ A row whose =ln_kappa= is integrated over a soft bend or an internal rotation ha
 | 80 K        | 66 439                | 35 060                | 5 250                    | 13 414                   |
 | 60 K        | 168 828               | 24 026                | 16 585                   | 5 704                    |
 
-The route aims at an error of =5e-5= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =1e-4= is refused.
+The route aims at half of =target= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =target= is refused.
 
 It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"= and without a =determinant= setting other than ="direct"=. For a free molecule whose products are differences of forces, as they can be through =rgpot=, the run moves the whole molecule and compares the forces, which takes 63 more gradients. The error that the differences put on the translations joins the bar. See [[file:limitations.org][limitations]] for what was tested.
 
@@ -100,10 +101,26 @@ It is the default for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =
 
 With =determinant = "interpolated"= as well, the whole rate at 100 K takes 11 586 gradients instead of 94 077.
 
+** =target=
+The largest printed error of =ln κ= that you accept, as an absolute number. A temperature whose error comes out larger is refused, with one exception below. A larger target costs less, by a little or by a lot (see the table). Half of it is the tolerance of the orbit and half that of the determinant, and =determinant = "interpolated"= adds points until =ln κ= changes by less than a tenth of it.
+
+- *It bounds the numerical error only.* The error of the semiclassical approximation is a different number, =recommended.bar=, and mostly the larger one. A target far below it buys digits that the theory does not have.
+- *The exception.* An rgpot engine can form its products from differences of forces. The error of that, =stopping_bar.products=, is known only after the rate was accepted and is added to the printed error then. It does not refuse the temperature. When it lifts the printed error above the target, the text report writes =(above the target)= beside the error and gives the reason below the table, and =stopping_bar.target_met= is false in JSON and CSV. The integrals over a soft bend and over an internal rotation are marked in the same way: the target does not limit their error.
+- *What it saves depends on* =determinant=. The table shows H + CH4 on the =cbe= surface in gradients, with two gradients for a Hessian-vector product. The real error of every rate in it is below =4e-5=.
+
+| Temperature | ="direct"=, =1e-4= | ="direct"=, =1e-2= | ="interpolated"=, =1e-4= | ="interpolated"=, =1e-2= |
+|-------------+--------------------+--------------------+--------------------------+--------------------------|
+| 300 K       | 10 088             | 10 067             | 2 252                    | 2 231                    |
+| 200 K       | 21 089             | 18 656             | 4 037                    | 3 332                    |
+| 150 K       | 26 932             | 23 868             | 5 380                    | 4 044                    |
+| 100 K       | 44 847             | 38 351             | 11 091                   | 6 899                    |
+
+The target must be above zero and at most =0.1=. It cannot be combined with =strictness = "certified"=, which has tighter tolerances of its own.
+
 ** =determinant=
 ="direct"= asks the surface for a Hessian-vector product at every time step of the determinant.
 
-="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until =ln κ= changes by at most =1e-5=. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
+="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until =ln κ= changes by at most a tenth of =target=. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
 
 - *The accuracy check is an estimate, not a bound.* The change of =ln κ= at the last doubling is added to the bar and reported as =stopping_bar.interpolation=. A feature of the curvature that is narrower than the spacing of the points can escape it.
 - *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls, with =orbit = "direct"=.

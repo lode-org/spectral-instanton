@@ -444,23 +444,20 @@ fn lift(coeff: &[f64], k_count: usize, d: usize, k_new: usize) -> Vec<f64> {
     out
 }
 
-/// An orbit of `k` cosines on twice as many, the added ones zero, and its
-/// residual there. `None` when twice the count passes [`COSINE_LIMIT`].
+/// An orbit of `k` cosines on `wide` of them, the added ones zero, and its
+/// residual there.
 ///
 /// The first `k` cosines keep the residual of their own solve. The residual of
 /// the others is what the shorter series leaves out.
 pub(crate) fn widen<P: Pes>(
     coeff: &[f64],
     k: usize,
+    wide: usize,
     beta: f64,
     masses: &[f64],
     pes: &mut P,
     counter: &mut CallCounter,
-) -> Result<Option<(Vec<f64>, Vec<f64>)>, SiError> {
-    let wide = match k.checked_mul(2) {
-        Some(wide) if wide <= COSINE_LIMIT => wide,
-        _ => return Ok(None),
-    };
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
     let lifted = lift(coeff, k, masses.len(), wide);
     let at = galerkin::galerkin_cc(
         &lifted,
@@ -472,7 +469,7 @@ pub(crate) fn widen<P: Pes>(
         false,
         dealias_m(wide),
     )?;
-    Ok(Some((lifted, at.residual)))
+    Ok((lifted, at.residual))
 }
 
 /// Step the cosines from `from` on against their kinetic term,
@@ -534,14 +531,15 @@ fn two_grid_action_change<P: Pes>(
     rigid: bool,
 ) -> Result<Option<TwoGridEstimate>, SiError> {
     let d = masses.len();
+    let wide = match k.checked_mul(2) {
+        Some(wide) if wide <= COSINE_LIMIT => wide,
+        _ => return Ok(None),
+    };
     let omega = 2.0 * PI / beta;
     if (omega * k as f64).powi(2) < 4.0 * curvature {
         return Ok(None);
     }
-    let Some((mut lifted, residual)) = widen(coeff, k, beta, masses, pes, counter)? else {
-        return Ok(None);
-    };
-    let wide = 2 * k;
+    let (mut lifted, residual) = widen(coeff, k, wide, beta, masses, pes, counter)?;
     // A lift within tolerance is already a fixed point of the wide-grid
     // Newton test. A kinetic correction here can introduce a tail larger
     // than the trimming threshold and double the next predictor for no gain.

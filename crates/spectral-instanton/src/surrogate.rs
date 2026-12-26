@@ -23,8 +23,10 @@
 //! Hessians, and refuses unless there is one.
 //!
 //! The error estimate is the sum of three changes of `ln κ`: with the last
-//! Hessians, with the forces after them, and without the carry. It is an
-//! estimate and not a bound.
+//! Hessians, with the forces after them, and without the carry. The first can
+//! be small by chance where its parts cancel along the orbit. The parts are
+//! therefore also added by size, and a fixed share of that sum is the least
+//! that the first change counts. It is an estimate and not a bound.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -39,11 +41,16 @@ use crate::cold::{cold_ln_kappa_with_orbit, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
 use crate::interpolated::{chebyshev_lobatto, ScatteredTable, Path};
 use crate::linalg::eigh;
-use crate::step_error::{MeasuredAlong, Orbit};
+use crate::step_error::{measured_step_error, MeasuredAlong, Orbit};
 use crate::pes::{whole_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
 
 /// Nested counts of Hessians along the orbit.
 const HESSIANS: [usize; 5] = [5, 9, 17, 33, 65];
+
+/// New Hessians count as an error of at least `1 / GAIN` of what they changed,
+/// added by size along the orbit. Twice as many places take an error of fourth
+/// order down by 16, and the first counts do not reach that.
+const GAIN: f64 = 8.0;
 
 /// Displacement along the unstable mode of the two forces beside the saddle, in
 /// bohr.
@@ -577,6 +584,19 @@ impl Learnt {
         })
     }
 
+    /// Measured minus predicted Hessian at `at`, which the process has not
+    /// learnt yet.
+    fn miss(&self, at: usize) -> Result<Vec<f64>, SiError> {
+        let want = Want {
+            hessian: true,
+            ..Want::default()
+        };
+        let point = &self.points[at];
+        let ours = self.process.predict(&point.x, self.d(), want)?.hessian;
+        let measured = point.hessian.as_deref().unwrap_or(&ours);
+        Ok(measured.iter().zip(&ours).map(|(a, b)| a - b).collect())
+    }
+
     fn hessians(&self) -> usize {
         self.points
             .iter()
@@ -713,7 +733,8 @@ pub struct SurrogateOptions<'a> {
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct SurrogateStep {
     pub ln_kappa: f64,
-    /// `|Δ ln κ|` with the last Hessians. Infinite for the first.
+    /// `|Δ ln κ|` with the last Hessians, or a share of its parts by size when
+    /// that is larger. Infinite for the first.
     pub hessian_change: f64,
     /// `|Δ ln κ|` with the forces after them.
     pub force_change: f64,
@@ -846,15 +867,21 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
     let mut round = 0;
     let mut number_change = 0.0;
     let mut level = 0;
+    let mut misses: HashMap<usize, Vec<f64>> = HashMap::new();
     while level < HESSIANS.len() {
         let nodes = HESSIANS[level];
         let places = chebyshev_lobatto(HESSIANS[HESSIANS.len() - 1]);
         if round == 0 {
+            misses.clear();
             let near = ON_ORBIT * path.length();
             let stride = (places.len() - 1) / (nodes - 1);
             for key in (0..places.len()).step_by(stride) {
                 if let Entry::Vacant(site) = sites.entry(key) {
-                    site.insert(learnt.buy_hessian(surface, &path.position(places[key]), near)?);
+                    let at = learnt.buy_hessian(surface, &path.position(places[key]), near)?;
+                    site.insert(at);
+                    if before.is_some() {
+                        misses.insert(at, learnt.miss(at)?);
+                    }
                 }
             }
         } else {
@@ -912,6 +939,14 @@ pub(crate) fn surrogate_with_orbit<P: Pes>(
             from.zip(to)
                 .map_or(f64::INFINITY, |(from, to)| (to - from).abs())
         };
+        if round == 0 && before.is_some() {
+            let along = learnt.measured_along(&orbit, &path, &sites)?;
+            let by_size = measured_step_error(system, beta, &along, true, |x| {
+                let miss = misses.iter().find(|(&at, _)| learnt.points[at].x == x);
+                Ok(miss.map_or_else(|| vec![0.0; d * d], |(_, miss)| miss.clone()))
+            })?;
+            number_change = by_size / GAIN;
+        }
         let mut step = SurrogateStep {
             ln_kappa: rate.log_kappa,
             // Hessians that only moved say nothing about their number, so the

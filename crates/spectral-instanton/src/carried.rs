@@ -454,7 +454,7 @@ pub(crate) fn bofill(h: &mut [f64], s: &[f64], y: &[f64], from_norm: f64, to_nor
 }
 
 /// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
-/// `d − 6` directional products (`d − 5` for a collinear `x`).
+/// one batch of `d − 6` directional products (`d − 5` for a collinear `x`).
 ///
 /// Invariance gives `H t = 0` for every translation `t`, and differentiating
 /// `∇V(x)ᵀ L x = 0` gives `H L(x − c) = L ∇V(x)` for every rotation
@@ -539,6 +539,9 @@ pub(crate) fn invariant_hessian<P: Pes>(
             basis.push((v, image));
         }
     }
+    // No direction depends on a product, so the surface gets them together.
+    let rigid = basis.len();
+    let mut directions = Vec::with_capacity((d - rigid) * d);
     while basis.len() < d {
         let mut best: Option<(f64, Vec<f64>)> = None;
         for axis in 0..d {
@@ -566,14 +569,18 @@ pub(crate) fn invariant_hessian<P: Pes>(
         }
         let norm = norm.sqrt();
         v.iter_mut().for_each(|value| *value /= norm);
-        let image = pes.product(x, &v)?;
-        if image.len() != d {
-            return Err(SiError::value("directional product length"));
-        }
-        *products = products
-            .checked_add(1)
-            .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
-        basis.push((v, image));
+        directions.extend_from_slice(&v);
+        basis.push((v, Vec::new()));
+    }
+    *products = products
+        .checked_add((d - rigid) as u64)
+        .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+    let images = pes.products(x, &directions, 1, d, d - rigid)?;
+    if images.len() != directions.len() {
+        return Err(SiError::value("directional product length"));
+    }
+    for ((_, image), product) in basis[rigid..].iter_mut().zip(images.chunks_exact(d.max(1))) {
+        *image = product.to_vec();
     }
     let mut hessian = vec![0.0; d * d];
     for (q, image) in &basis {
@@ -796,6 +803,72 @@ mod tests {
             panic!("enclosed provenance, got {:?}", nodal.provenance);
         };
         assert_eq!(errors[0].to_bits(), 0x3ce6000000000006);
+        Ok(())
+    }
+
+    /// Three atoms on springs at rest, with the Hessian `Σ k u uᵀ` for the unit
+    /// vector `u` of each spring. A product on its own is refused.
+    struct Springs {
+        hessian: Vec<f64>,
+        batches: Vec<usize>,
+    }
+
+    impl crate::pes::Pes for Springs {
+        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            unreachable!("the gradient at rest is known")
+        }
+
+        fn product(&mut self, _: &[f64], _: &[f64]) -> Result<Vec<f64>, SiError> {
+            Err(SiError::runtime("a product on its own"))
+        }
+
+        fn products(
+            &mut self,
+            _: &[f64],
+            directions: &[f64],
+            n_points: usize,
+            n_dof: usize,
+            n_directions: usize,
+        ) -> Result<Vec<f64>, SiError> {
+            assert_eq!(n_points, 1);
+            self.batches.push(n_directions);
+            let rows = self.hessian.chunks_exact(n_dof);
+            Ok(directions
+                .chunks_exact(n_dof)
+                .flat_map(|v| rows.clone().map(move |row| dot(row, v)))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn an_invariant_hessian_takes_one_batch() -> Result<(), SiError> {
+        let bent = [0.1, -0.3, 0.2, 1.4, 0.5, -0.1, 2.3, 1.9, 0.4];
+        let line = [0.0, 0.0, 0.0, 1.4, 0.0, 0.0, 3.1, 0.0, 0.0];
+        for (x, asked) in [(bent, 3), (line, 4)] {
+            let mut hessian = vec![0.0; 81];
+            for (a, b, stiffness) in [(0, 1, 0.3), (1, 2, 0.4), (0, 2, 0.2)] {
+                let arm = [0, 1, 2].map(|c| x[3 * b + c] - x[3 * a + c]);
+                let length = dot(&arm, &arm).sqrt();
+                let mut u = [0.0; 9];
+                for c in 0..3 {
+                    u[3 * a + c] = -arm[c] / length;
+                    u[3 * b + c] = arm[c] / length;
+                }
+                for (entry, value) in hessian.iter_mut().enumerate() {
+                    *value += stiffness * u[entry / 9] * u[entry % 9];
+                }
+            }
+            let mut springs = Springs {
+                hessian,
+                batches: Vec::new(),
+            };
+            let mut products = 0;
+            let found = invariant_hessian(&mut springs, &x, &[0.0; 9], &mut products)?;
+            assert_eq!((products, &springs.batches), (asked as u64, &vec![asked]));
+            for (found, exact) in found.iter().zip(&springs.hessian) {
+                assert!((found - exact).abs() < 1e-14, "{found} {exact}");
+            }
+        }
         Ok(())
     }
 }

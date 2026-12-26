@@ -519,7 +519,18 @@ fn two_lines_have_the_rate_of_the_airy_function_below_the_crossing() {
                 "{row}"
             );
         }
-        assert!(number(row, "ln_error") < 5e-3, "{row}");
+        let distance = (number(row, "rate_per_s") / number(row, "exact_rate_per_s")).ln();
+        assert!(distance.abs() < number(row, "ln_error"), "{row}");
+        assert!(
+            number(row, "ln_error")
+                < if number(row, "energy_kcal_mol") < -4.0 {
+                    0.02
+                } else {
+                    0.2
+                },
+            "{row}"
+        );
+        assert_eq!(row["time_integral_factor"], 1.0);
         assert!((number(row, "product_time_fraction") - 0.4).abs() < 1e-6);
         // k = N w / 2 pi with the vibration at 3000 cm^-1.
         let attempts = number(row, "rate_per_s") / number(row, "cumulative_probability");
@@ -788,7 +799,11 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
     );
     let row = &report["results"][0];
     assert_ne!(row["status"], "refused", "{row}");
-    assert!(number(row, "ln_error") < 5e-3, "{row}");
+    // The integral over the time on the harmonic surfaces and what steepest descent leaves.
+    let factor = number(row, "time_integral_factor");
+    assert!(factor > 0.5 && factor < 2.0, "{row}");
+    assert!(number(row, "ln_error") > factor.ln().abs(), "{row}");
+    assert!(number(row, "ln_error") < 0.5, "{row}");
     let channels = row["channels"].as_array().unwrap();
     let sum: f64 = channels.iter().map(|one| number(one, "rate_per_s")).sum();
     assert_close("sum", sum, number(row, "rate_per_s"), 1e-12);

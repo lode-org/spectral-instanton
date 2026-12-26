@@ -47,6 +47,7 @@ use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
 use diabatic::Diabatic;
 pub use diabatic::{CrossingSummary, PathRecord, StatesSummary, WellSummary};
 pub use fixed_energy::EnergyRecord;
+use fixed_energy::FixedEnergy;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
 use molecule::Molecule;
 
@@ -181,8 +182,8 @@ enum Model {
     SpinBoson(SpinBoson),
     CrossedLines(Lines),
     Molecule(Box<Molecule>),
-    Diabatic(Box<Diabatic>),
     CrossingPoint(Box<StatisticalCrossing>),
+    Diabatic(Box<Diabatic>),
 }
 
 struct Lines {
@@ -197,15 +198,15 @@ impl Model {
             Self::SpinBoson(bath) => bath.modes(),
             Self::CrossedLines(_) => 1,
             Self::Molecule(molecule) => molecule.modes(),
-            Self::Diabatic(model) => model.modes(),
             Self::CrossingPoint(crossing) => crossing.modes(),
+            Self::Diabatic(model) => model.modes(),
         }
     }
 
     /// What the energies of the configuration count from.
     fn energy_reference(&self) -> &'static str {
         match self {
-            Self::SpinBoson(_) | Self::Molecule(_) | Self::Diabatic(_) | Self::CrossingPoint(_) => {
+            Self::SpinBoson(_) | Self::Molecule(_) | Self::CrossingPoint(_) | Self::Diabatic(_) => {
                 "lowest vibrational level of the reactant"
             }
             Self::CrossedLines(_) => "crossing of the two lines",
@@ -238,6 +239,17 @@ trait ThermalPaths {
     fn log_internal_flux(&self, path: &LobattoGoldenRate, _beta: f64) -> f64 {
         path.log_rate_times_zr
     }
+
+    /// Logarithm of the integral over the time of the hop, divided by its leading order that a
+    /// path has. `None` where it is not known.
+    fn log_time_factor(
+        &self,
+        _path: &LobattoGoldenRate,
+        _beta: f64,
+        _coupling: f64,
+    ) -> Option<f64> {
+        None
+    }
 }
 
 impl ThermalPaths for SpinBoson {
@@ -249,6 +261,11 @@ impl ThermalPaths for SpinBoson {
     ) -> Result<LobattoGoldenRate, SiError> {
         let mut pair = self.pair(beta, coupling)?;
         lobatto_golden_rule_rate(&mut pair, &self.crossing_seed(beta), options)
+    }
+
+    fn log_time_factor(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Option<f64> {
+        let exact = FixedEnergy::exact_thermal_flux(self, beta, coupling)?;
+        Some(exact - self.log_internal_flux(path, beta))
     }
 }
 
@@ -269,6 +286,11 @@ impl ThermalPaths for Lines {
         let mut pair = self.lines.pair(beta, coupling)?;
         lobatto_golden_rule_rate(&mut pair, &self.lines.crossing_seed(beta), options)
     }
+
+    /// The path of two lines has the whole integral.
+    fn log_time_factor(&self, _: &LobattoGoldenRate, _: f64, _: f64) -> Option<f64> {
+        Some(0.0)
+    }
 }
 
 impl ModelConfig {
@@ -277,8 +299,8 @@ impl ModelConfig {
             Self::SpinBoson { .. } => "spin-boson",
             Self::CrossingLines { .. } => "crossing-lines",
             Self::Molecule { .. } => "molecule",
-            Self::Diabatic { .. } => "diabatic",
             Self::CrossingPoint { .. } => "crossing-point",
+            Self::Diabatic { .. } => "diabatic",
         }
     }
 
@@ -536,12 +558,12 @@ pub struct GoldenReport {
     /// What the files of a molecule contain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub molecule: Option<MoleculeSummary>,
-    /// What the file of the diabatic states contains.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub states: Option<StatesSummary>,
     /// What the data of a crossing point amount to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crossing_point: Option<CrossingPointSummary>,
+    /// What the file of the diabatic states contains.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub states: Option<StatesSummary>,
     pub results: GoldenResults,
     /// Thermal rates next to rows at fixed energies.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -671,7 +693,7 @@ fn path_on(
 /// returns for the mesh before it. The refinement ends at [`MOST_ELEMENTS`], or when it no
 /// longer helps because the error is one of rounding. Without any result the refusal is that
 /// of the finest mesh, and says how many elements that has.
-fn on_a_fine_mesh<T>(
+pub(super) fn on_a_fine_mesh<T>(
     coarsest: ElementLengths,
     mut solve: impl FnMut(&ElementLengths) -> (Result<T, SiError>, ElementLengths),
     error: impl Fn(&T) -> f64,
@@ -886,12 +908,12 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
             Model::Molecule(molecule) => Some(molecule.summary()),
             _ => None,
         },
-        states: match &model {
-            Model::Diabatic(model) => Some(model.summary()),
-            _ => None,
-        },
         crossing_point: match &model {
             Model::CrossingPoint(crossing) => Some(crossing.summary()),
+            _ => None,
+        },
+        states: match &model {
+            Model::Diabatic(model) => Some(model.summary()),
             _ => None,
         },
         results,

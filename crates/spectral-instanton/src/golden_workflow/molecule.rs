@@ -34,7 +34,7 @@ use crate::nonadiabatic_lobatto::{
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
-    distance, equivalent_crossings, rearrangements, undecided_image, EquivalentCrossings,
+    distance, equivalent_crossings, rearrangements, Crossings, EquivalentCrossings,
 };
 use crate::spectral::ExternalMotion;
 use crate::spin_boson::log_vibrational_partition;
@@ -593,9 +593,7 @@ pub(super) struct Molecule {
     crossed: [State; 2],
     /// Without engines the surfaces are quadratic around the crossing point.
     engines: Option<Engines>,
-    kinds: Vec<EquivalentCrossings>,
-    /// [`undecided_image`] of the crossing point.
-    undecided_image: Option<f64>,
+    crossings: Crossings,
     /// Whether an energy contains the rotation.
     rotates: bool,
 }
@@ -828,9 +826,9 @@ impl Molecule {
             state.energy -= reactant.energy;
         }
         reactant.energy = 0.0;
-        let kinds = equivalent_crossings(&elements, masses_amu, &minimum, &crossing)?;
+        let well = (&minimum[..], &reactant.hessian[..]);
+        let crossings = equivalent_crossings(&elements, masses_amu, well, &crossing)?;
         let mut molecule = Self {
-            undecided_image: undecided_image(&elements, &minimum, &crossing),
             elements,
             masses_amu: masses_amu.to_vec(),
             minimum,
@@ -839,7 +837,7 @@ impl Molecule {
             crossing,
             crossed,
             engines,
-            kinds,
+            crossings,
             rotates: false,
         };
         // The frequencies do not depend on the temperature.
@@ -892,7 +890,7 @@ impl Molecule {
     /// Hessians of both states at every kind of crossing, with the masses of the coordinates.
     /// Isotopes can sit on other places there than in the file.
     pub fn crossing_hessians(&self) -> Vec<(Vec<f64>, Vec<f64>)> {
-        let kinds = self.kinds.iter();
+        let kinds = self.crossings.kinds.iter();
         let of_kind = |kind: &EquivalentCrossings| {
             let masses = coordinate_masses(&kind.masses);
             self.crossed
@@ -903,7 +901,8 @@ impl Molecule {
     }
 
     fn channels(&self, rotation: Rotation) -> Result<Vec<Channel<'_>>, SiError> {
-        self.kinds
+        self.crossings
+            .kinds
             .iter()
             .map(|kind| Channel::new(self, kind, rotation))
             .collect()
@@ -1180,7 +1179,7 @@ impl Molecule {
         let any_open = channels
             .iter()
             .any(|solved| !matches!(solved, Err(refusal) if refusal.closed));
-        for (solved, kind) in channels.iter().zip(&self.kinds) {
+        for (solved, kind) in channels.iter().zip(&self.crossings.kinds) {
             if any_open && matches!(solved, Err(refusal) if refusal.closed) {
                 continue;
             }
@@ -1279,7 +1278,7 @@ impl Molecule {
             let behaviour = solved.check.quadratic.flatten();
             behaviour.is_some_and(|own| own.returned.is_none() || solved.log_factor().is_none())
         };
-        if returned.is_none() && factors().any(unknown) {
+        if factors().any(unknown) {
             warnings.push(
                 "the integral over the time on the harmonic surfaces is not known in full, so the \
                  rate is only partly checked against it"
@@ -1288,7 +1287,7 @@ impl Molecule {
         }
         let path = checks().map(|check| check.image).fold(0.0, f64::max);
         let images = [
-            ("crossing point", self.undecided_image),
+            ("crossing point", self.crossings.undecided_image),
             ("path", Some(path).filter(|image| *image > DOUBTFUL_PATHS)),
         ];
         for (what, image) in images {
@@ -1298,6 +1297,15 @@ impl Molecule {
                      it is another one, the rate is up to twice as large"
                 ));
             }
+        }
+        if let Some(minimum) = self.crossings.undecided_minimum {
+            warnings.push(format!(
+                "an image of the minimum is {:.1} kcal/mol higher on its harmonic surface and \
+                 counts as the same one: if the minimum is not symmetric, the rate is up to {:.0} \
+                 times too large",
+                minimum.energy / KCAL_MOL,
+                minimum.excess.ceil()
+            ));
         }
         joined(warnings)
     }
@@ -1314,7 +1322,7 @@ impl Molecule {
             "the product at the crossing point",
         ];
         // The rigid motions depend on the masses, and an isotope has its own at each crossing.
-        for kind in &self.kinds {
+        for kind in &self.crossings.kinds {
             for (what, state) in names.into_iter().zip(&self.crossed) {
                 points.push((what, &self.crossing, state, &kind.masses));
             }
@@ -1360,7 +1368,12 @@ impl Molecule {
                     .map(NoResult::refusal),
             }
         };
-        self.kinds.iter().enumerate().map(record).collect()
+        self.crossings
+            .kinds
+            .iter()
+            .enumerate()
+            .map(record)
+            .collect()
     }
 }
 
@@ -2722,14 +2735,72 @@ mod tests {
     #[test]
     fn an_image_that_can_be_a_second_crossing_has_a_warning() {
         let mut molecule = pyramid([LIGHT; 3], false);
-        assert_eq!(molecule.undecided_image, None);
-        molecule.undecided_image = Some(0.15);
+        assert_eq!(molecule.crossings.undecided_image, None);
+        molecule.crossings.undecided_image = Some(0.15);
         let warning = molecule.thermal_row(8_000.0, 1e-4).warning.unwrap();
         assert!(warning.contains("crossing point is 0.15 bohr"), "{warning}");
         assert!(warning.contains("twice"), "{warning}");
         let both = molecule.thermal_row(600.0, 1e-4).warning.unwrap();
         assert!(both.contains("comes back"), "{both}");
         assert!(both.contains("; an image of the crossing point"), "{both}");
+    }
+
+    #[test]
+    fn a_minimum_that_may_not_be_symmetric_has_a_warning() {
+        let row = |stretch: f64| {
+            let mut minimum = shipped("minimum");
+            minimum.coordinates_bohr[3] += stretch;
+            let [reactant, product] = ["reactant", "product"].map(shipped);
+            let at_minimum = (
+                minimum.elements.clone(),
+                minimum.coordinates_bohr.clone(),
+                State::of_point(minimum),
+            );
+            let at_crossing = (
+                reactant.elements.clone(),
+                reactant.coordinates_bohr.clone(),
+                [reactant, product].map(State::of_point),
+            );
+            let masses = [14.003_074, LIGHT, LIGHT, LIGHT];
+            let molecule = Molecule::new(&masses, at_minimum, at_crossing, None).unwrap();
+            let count = molecule.crossings.kinds[0].count;
+            (count, molecule.thermal_row(8_000.0, 1e-4).warning)
+        };
+        assert_eq!(row(0.0), (3, None));
+        let (count, warning) = row(0.05);
+        let warning = warning.unwrap();
+        assert_eq!(count, 3);
+        assert!(warning.contains("an image of the minimum is"), "{warning}");
+        assert!(warning.contains("up to 3 times too large"), "{warning}");
+        assert_eq!(row(0.1), (1, None));
+    }
+
+    /// The return is that of one kind of crossing, and the missing integral that of the other.
+    #[test]
+    fn a_missing_integral_has_a_warning_beside_another_channel_that_returns() {
+        let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let solve = |channel: &Channel<'_>| {
+            let path = instanton(channel, beta, 1e-4).unwrap();
+            Ok(Solved {
+                log: 0.0,
+                error: None,
+                beta,
+                next_order: None,
+                remainder: 0.0,
+                log_time_factor: None,
+                check: channel.check(&path, beta, 1e-4),
+                path,
+            })
+        };
+        let mut solved: Vec<Result<Solved, NoResult>> = channels.iter().map(solve).collect();
+        let quadratic = solved[1].as_mut().ok().unwrap().check.quadratic.as_mut();
+        let behaviour = quadratic.unwrap().behaviour.as_mut().unwrap();
+        (behaviour.returned, behaviour.log_integral) = (None, None);
+        let warning = molecule.warning(&Ok(solved)).unwrap();
+        assert!(warning.contains("comes back"), "{warning}");
+        assert!(warning.contains("not known in full"), "{warning}");
     }
 
     /// The product holds the first hydrogen with a stiff spring. The file has the deuterium

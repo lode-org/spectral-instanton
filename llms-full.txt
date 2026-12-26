@@ -1320,6 +1320,8 @@ When the reactant file has a small force left, the energies count from the minim
 ** Equivalent crossings
 A minimum often reaches several crossings that are the same but for the numbers of the atoms or a reflection. The command finds them from the two structures: every rearrangement of atoms of one element that leaves the minimum as it is takes the crossing point to one of them. The rate is the sum over all. The methoxy cation has three, one for each hydrogen atom that stays.
 
+A structure from an optimization is not exactly symmetric, and a minimum can be almost symmetric without being so. The command tells them apart by the energy: it takes the rearranged structure and calculates its energy on the harmonic surface of the minimum. Up to 1 kcal/mol the two are one, and the crossing counts. The distance would not do. Ordinary optimizations leave a methyl group turned by up to 0.3 bohr, which costs almost nothing, and two bonds that differ by 0.1 bohr cost a few kcal/mol. From 0.1 kcal/mol on the row has a [[*Warnings of a molecule][warning]].
+
 Isotopes make some of them different. =channels= in a row has one entry for each kind:
 
 | Field                      | Meaning                                                                    |
@@ -1361,6 +1363,7 @@ A molecule is no bath, and its instanton can have an error that the bath command
 | Energies below the lowest level count.       | a factor of 1.2   | The reactant has no states there, and the rate can be too large by this factor. On quadratic surfaces it comes from the mean energy of the rate and its spread. An instanton that is above the integral over the time by a factor of up to 1.2 counts in it. |
 | An image of the crossing point is close.     | 0.1 to 0.2 bohr   | A rearrangement moves an atom of the crossing point by this distance. The image counts as the same crossing. If it is another one, the rate is up to twice as large. |
 | An image of the path is close.               | 0.1 to 0.2 bohr   | The same for a path that is less symmetric than its crossing point.                      |
+| The minimum may not be symmetric.            | 0.1 to 1 kcal/mol | A rearrangement takes the minimum to a structure with this energy on its harmonic surface. The structure counts as the same minimum. If it is another one, the rate is too large by the factor in the warning. A tighter optimization of the minimum decides it. |
 
 The example has a warning: it has only six vibrations, and 99 % of its correlation function comes back.
 

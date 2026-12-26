@@ -1261,11 +1261,11 @@ impl<'a> Channel<'a> {
         }
     }
 
-    /// Path on the quadratic surfaces in the coordinates of the engines. It costs no
-    /// gradients.
-    fn quadratic_path(&self, beta: f64, coupling: f64) -> Option<Start> {
-        let start = self.crossing_start(beta);
-        let found = self.solve_quadratic(start, beta, coupling, &quadratic_options());
+    /// Path on the quadratic surfaces that a search finds from the free fall, in the coordinates
+    /// of the engines. It costs no gradients.
+    fn quadratic_path(&self, beta: f64) -> Option<Start> {
+        // The path is the same at every coupling.
+        let found = self.solve_quadratic(self.free_fall(beta), beta, 1.0, &quadratic_options());
         Some(self.placed(Start::of_path(&found.ok()?, beta)))
     }
 
@@ -1278,21 +1278,26 @@ impl<'a> Channel<'a> {
     }
 
     /// First start of a path at `beta`, in the coordinates of its surfaces.
-    fn first_start(&self, beta: f64, coupling: f64) -> Start {
+    ///
+    /// Two quadratic surfaces have their path in closed form. An engine's surface that curves
+    /// down at the crossing point mostly flattens soon after, and its path has far more time
+    /// there than the closed one. From that start the search can take thousands of Hessians or
+    /// end on another path, so an engine starts from the free fall.
+    fn first_start(&self, beta: f64) -> Start {
         if self.molecule.engines.is_none() {
             return self.crossing_start(beta);
         }
-        self.quadratic_path(beta, coupling)
-            .unwrap_or_else(|| self.placed(self.crossing_start(beta)))
+        self.quadratic_path(beta)
+            .unwrap_or_else(|| self.placed(self.free_fall(beta)))
     }
 
     /// The last path, moved to `beta` as the one on the quadratic surfaces moves.
-    fn next_start(&self, beta: f64, coupling: f64) -> Option<Start> {
+    fn next_start(&self, beta: f64) -> Option<Start> {
         let (before, last) = self.last.borrow().clone()?;
         if self.molecule.engines.is_none() || before == beta {
             return Some(last);
         }
-        let paths = [before, beta].map(|beta| self.quadratic_path(beta, coupling));
+        let paths = [before, beta].map(|beta| self.quadratic_path(beta));
         Some(match paths {
             [Some(old), Some(new)] => last.moved(&old, &new),
             _ => last,
@@ -1381,7 +1386,7 @@ impl<'a> Channel<'a> {
 
 impl ThermalPaths for Channel<'_> {
     fn start_tau(&self, beta: f64) -> f64 {
-        beta * self.reactant_share()
+        beta * self.first_start(beta).share
     }
 
     fn options(&self, beta: f64) -> LobattoGoldenOptions {
@@ -1405,8 +1410,8 @@ impl ThermalPaths for Channel<'_> {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
-        let last = self.next_start(beta, coupling);
-        let first = || self.solve(self.first_start(beta, coupling), beta, coupling, options);
+        let last = self.next_start(beta);
+        let first = || self.solve(self.first_start(beta), beta, coupling, options);
         let alone = last.is_none();
         let mut found = match last {
             Some(last) => self
@@ -1419,11 +1424,11 @@ impl ThermalPaths for Channel<'_> {
         if alone && found.is_err() {
             let hotter = |step: i32| beta / COOLING.powi(step);
             let warm = (1..=COOLING_STEPS).find(|step| {
-                let start = self.first_start(hotter(*step), coupling);
+                let start = self.first_start(hotter(*step));
                 self.solve(start, hotter(*step), coupling, options).is_ok()
             });
             for step in (0..warm.unwrap_or(0)).rev() {
-                let Some(last) = self.next_start(hotter(step), coupling) else {
+                let Some(last) = self.next_start(hotter(step)) else {
                     break;
                 };
                 found = self.solve(last, hotter(step), coupling, options);
@@ -1575,6 +1580,8 @@ mod tests {
             let path = channel.solve_quadratic(start.clone(), beta, 1e-4, &options);
             let path = Start::of_path(&path.unwrap(), beta);
             assert!((path.share - start.share).abs() < 1e-4, "{temperature}");
+            // The panels are chosen for this path and not for the free fall.
+            assert!((channel.start_tau(beta) / beta - path.share).abs() < 1e-4);
             assert!(distance(&path.hop, &start.hop) < 5e-3, "{temperature}");
             for (found, expected) in path.turning.iter().zip(&start.turning) {
                 assert!(distance(found, expected) < 5e-3, "{temperature}");
@@ -1584,6 +1591,61 @@ mod tests {
             let row = molecule.energy_row(energy, 1e-4);
             assert_ne!(row.status, "refused", "{energy}: {:?}", row.refusal);
         }
+    }
+
+    impl Molecule {
+        fn engine_calls(&self) -> u64 {
+            let states = &self.engines.as_ref().unwrap().states;
+            states.iter().map(|state| state.borrow().calls()).sum()
+        }
+    }
+
+    /// The pyramid of the springs with a product that curves down along the first bond, but
+    /// only near the crossing point, as the surface of a real molecule does.
+    fn flattening_pyramid(curvature: f64, width: f64) -> Molecule {
+        let mut molecule = pyramid([LIGHT; 3], true);
+        let crossing = molecule.crossing.clone();
+        let bond = |x: &[f64]| {
+            let apart = [0, 1, 2].map(|k| x[k] - x[3 + k]);
+            let length = blue_norm2(&apart);
+            (length, apart.map(|value| value / length))
+        };
+        let (length, along) = bond(&crossing);
+        let along = [along, along.map(|value| -value)].concat();
+        for (row, a) in molecule.crossed[1].hessian.chunks_exact_mut(12).zip(&along) {
+            for (value, b) in row.iter_mut().zip(&along) {
+                *value -= curvature * a * b;
+            }
+        }
+        let surface: EngineEval = Box::new(move |x: &[f64]| {
+            let (mut energy, mut gradient) = springs(x, true);
+            let (now, along) = bond(x);
+            let step = now - length;
+            let flat = 1.0 / (1.0 + (step / width).powi(2));
+            energy -= 0.5 * curvature * step * step * flat;
+            for (k, a) in along.into_iter().enumerate() {
+                let slope = -curvature * step * flat * flat * a;
+                gradient[k] += slope;
+                gradient[3 + k] -= slope;
+            }
+            Ok((energy, gradient))
+        });
+        let engines = molecule.engines.as_mut().unwrap();
+        engines.states[1] = RefCell::new(RgpotGate::new(surface));
+        molecule
+    }
+
+    #[test]
+    fn a_product_that_flattens_soon_costs_few_calls_of_its_engine() {
+        let molecule = flattening_pyramid(1.3, 0.1);
+        let row = molecule.thermal_row(800.0, 1e-4);
+        assert_eq!(row.status, "ok", "{:?}", row.refusal);
+        // A search from the closed path of the quadratic surfaces takes 263 000 calls.
+        assert!(
+            molecule.engine_calls() < 40_000,
+            "{}",
+            molecule.engine_calls()
+        );
     }
 
     #[test]

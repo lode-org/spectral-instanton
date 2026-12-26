@@ -10640,7 +10640,7 @@ fn march_to<P: Pes>(
         quadratic = corrected.quadratic;
         branch_target = target;
         let mut next = corrected.point;
-        let local = corrected.local;
+        let mut local = corrected.local;
         let mut previous = point.coeff.clone();
         let mut old_tangent = machine.scaled(&tangent.q, next.k_count);
         // Interpolated Hessians do not have the reflection of the surface.
@@ -10685,10 +10685,11 @@ fn march_to<P: Pes>(
             previous = chirp::reproject(&previous, next.k_count, d, &point.map, &grid)?;
             old_tangent = chirp::reproject(&old_tangent, next.k_count, d, &next.map, &grid)?;
             next.map = map;
-            // Carried Hessians learn from the gradient of every path. This one
-            // is next to the orbit, on the nodes that the next step starts from.
-            if machine.carry || machine.interpolation.is_some() {
-                machine.local(&next)?;
+            // Two things need the orbit on its refitted grid. An energy stop
+            // reads its energy, and carried Hessians learn from the gradient of
+            // every path, here on the nodes that the next step starts from.
+            if by_energy || machine.carry || machine.interpolation.is_some() {
+                local = machine.local(&next)?;
             }
         }
         if terminal {
@@ -10733,7 +10734,7 @@ fn march_to<P: Pes>(
             previous: before,
         } = &mut last_energy
         {
-            let reached = jacobi::orbit_energy(&machine.local(&point)?, point.beta())?;
+            let reached = jacobi::orbit_energy(&local, point.beta())?;
             if reached <= *energy {
                 // Along the oriented secant the previous branch point sits at
                 // arclength `-sign * scale` and this one at zero.
@@ -24882,8 +24883,9 @@ pub(crate) mod tests {
     /// The surface is asked for each path once: the predictor of every step,
     /// the trial of every Newton step, the orbit of every doubled basis, and
     /// the last orbit on twice its cosines. The steps before the last judge
-    /// their basis from the gradients at hand. Only interpolated Hessians, which
-    /// learn from every path, take one more on each refitted grid.
+    /// their basis from the gradients at hand. Interpolated Hessians, which
+    /// learn from every path, take one more on each refitted grid, and so does
+    /// a search for an orbit of given energy.
     #[test]
     fn the_search_asks_for_no_path_twice() -> Result<(), SiError> {
         let masses = coupled_masses();
@@ -24896,14 +24898,16 @@ pub(crate) mod tests {
             molecule: false,
             periodic: false,
         };
+        let fresh = || Paths {
+            well: CoupledWell::new(1.0),
+            asked: 0,
+            seen: Default::default(),
+        };
+        let mut energy = f64::NAN;
         for curvature in [ColdCurvature::Surface, ColdCurvature::Interpolated] {
             let mut doublings = 0;
             for kelvin in [250.0, 150.0, 100.0] {
-                let mut well = Paths {
-                    well: CoupledWell::new(1.0),
-                    asked: 0,
-                    seen: Default::default(),
-                };
+                let mut well = fresh();
                 let orbit = cold_orbit(
                     &mut well,
                     &system,
@@ -24927,8 +24931,18 @@ pub(crate) mod tests {
                 assert_eq!(well.asked, paths, "{curvature:?} at {kelvin} K");
                 assert_eq!(well.seen.len(), paths, "{curvature:?} at {kelvin} K");
                 doublings += orbit.doublings;
+                energy = jacobi::orbit_energy(&orbit.local, orbit.point.beta())?;
             }
             assert!(doublings > 0, "{curvature:?}");
+        }
+        for curvature in [ColdCurvature::Surface, ColdCurvature::Carried] {
+            let mut well = fresh();
+            let options = ColdOptions {
+                curvature,
+                ..ColdOptions::default()
+            };
+            jacobi_orbit(&mut well, &system, energy, 1.0e9, options)?;
+            assert_eq!(well.asked, well.seen.len(), "{curvature:?}");
         }
         Ok(())
     }

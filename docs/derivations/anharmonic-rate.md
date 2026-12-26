@@ -168,23 +168,33 @@ H + CH\(_4\) at 100 K a path integral on the same surface is 0.97 ± 0.3 below t
 first order. There the size of the correction, 0.90, is above the limit. None of the
 second-order terms that were calculated explains these gaps.
 
+**A soft bend in the cold.** Four more models, from 150 to 60 K with \(T_c=341\) K, tested
+this with a rule that was fixed beforehand. The correction failed. On the model with the
+bend of H + CH\(_4\) the error grows from −0.03 at 150 K to −0.48 at 60 K, and from 80 K down
+it is larger than without the correction. A size limit does not help: the largest part is
+0.31 on a good row and 0.17 on a bad one. What is left is a limit on the temperature, about
+\(0.6\,T_c\). It was chosen after seeing the data.
+
 **A real surface.** Collinear D + D\(_2\) on the CCI surface has an exact quantum
 rate that uses no orbit: scattering in hyperspherical coordinates, then the
-Boltzmann integral. The crossover is at 243.2 K. \(\ln\kappa\) less the exact value:
+Boltzmann integral. The crossover is at 243.2 K. \(\ln\kappa\) less the exact value,
+without the correction for the recommended rate:
 
 | \(T\) (K) | without the correction | with it | bar |
 |---|---|---|---|
 | 500 | +0.250 | −0.008 | 0.32 |
-| 256 | +0.093 | −0.006 | 0.26 |
-| 228 | +0.144 | −0.011 | 0.26 |
-| 200 | +0.162 | +0.008 | 0.36 |
-| 185 | +0.070 | +0.038 | 0.49 |
+| 256 | +0.124 | −0.006 | 0.26 |
+| 228 | −0.006 | −0.011 | 0.26 |
+| 200 | −0.254 | +0.008 | 0.36 |
+| 185 | −0.009 | +0.038 | 0.49 |
 | 170 | −0.097 | +0.085 | 0.49 |
-| 120 | −0.733 | −0.434 | 0.50 |
-| 100 | −0.500 | −0.254 | 0.37 |
+| 120 | −0.462 | −0.458 | 0.50 |
+| 100 | −0.110 | −0.256 | 0.37 |
 
 At 21 of 33 temperatures no part is above the limits, and the exact value is inside
-the bar at all 21. It is no test of a bend or a rotation, which a reaction on a
+the bar at all 21. From 120 K down the recommended rate holds \(s\), and the
+correction, which takes its place, is no better: at 100 K the other first-order terms
+are negative and take the rate further from the exact one. It is no test of a bend or a rotation, which a reaction on a
 line does not have. From 164 to 125 K a part is above the limit: the part of the
 mode that softens there is up to 1.2.
 

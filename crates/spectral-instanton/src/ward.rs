@@ -257,8 +257,17 @@ pub fn ward_rigid_basis(
     let tol = f64::EPSILON * (d as f64) * s_vals[0];
     let numerical_rank = s_vals.iter().take_while(|&&sv| sv > tol).count();
     // The certified rank comes from squares of lengths, so an atom off the axis of a linear
-    // molecule by the root of the rounding error does not count there.
-    let rounding = (f64::EPSILON * d as f64).sqrt() * s_vals[0];
+    // molecule by the root of the rounding error does not count there. That error grows with the
+    // distance of the molecule from the origin, see `moment_floor`.
+    let largest = |parts: &mut dyn Iterator<Item = f64>| parts.map(f64::abs).fold(0.0, f64::max);
+    let laboratory = largest(&mut x.iter().copied());
+    let radius = largest(&mut x.iter().zip(com.iter().cycle()).map(|(x, com)| x - com));
+    let shifted = if radius > 0.0 {
+        laboratory / radius
+    } else {
+        0.0
+    };
+    let rounding = (f64::EPSILON * d as f64 * (1.0 + shifted)).sqrt() * s_vals[0];
     let surplus = s_vals.get(expected_rank).is_some_and(|sv| *sv > rounding);
     if numerical_rank < expected_rank || surplus || expected_rank == 0 {
         return Err(SiError::runtime(format!(
@@ -899,6 +908,13 @@ mod tests {
             let basis = ward_rigid_basis(&x, &[0.0; 9], &masses, true).expect("linear");
             assert_eq!(basis.rank, 5, "{bend}");
             assert_eq!((basis.u.len(), basis.q.len()), (9 * 5, 9 * 4));
+        }
+        // Far from the origin the centre of mass has a larger rounding error, and a larger bend
+        // is still a straight molecule.
+        for bend in [1e-7, 1e-6] {
+            let x = [100.0, 0.0, 0.0, 100.0 + bend, 0.0, 5.8, 100.0, 0.0, 4.1];
+            let basis = ward_rigid_basis(&x, &[0.0; 9], &masses, true).expect("linear and far");
+            assert_eq!(basis.rank, 5, "{bend}");
         }
         let x = [0.0, 0.0, 0.0, 1e-3, 0.0, 5.8, 0.0, 0.0, 4.1];
         let basis = ward_rigid_basis(&x, &[0.0; 9], &masses, true).expect("bent");

@@ -3,7 +3,7 @@
 
     hch4_ipi.py ipi I_PI_ROOT WORK ipi.jsonl
     hch4_ipi.py spectral PROGRAM LIBCBE WORK spectral.jsonl
-    hch4_ipi.py table ipi.jsonl spectral.jsonl
+    hch4_ipi.py table spectral.jsonl ipi.jsonl [ipi.jsonl ...]
 
 Both programs take the same surface, the same masses and the Boltzmann
 constant of i-PI. The value is ln kappa, the instanton rate over the rate of
@@ -29,6 +29,11 @@ than the vibrations of a continuous path.
 
 The error of a ring of P beads falls as P^-2. `table` also removes the leading
 term with two levels, and the P^-4 term with three.
+
+`table` first prints the fewest gradients for a given error. For i-PI that is
+the cheapest level of all ladders whose error against the reference is small
+enough, extrapolated or not. For spectral-instanton it is the cheapest setting
+whose own stated bar is small enough.
 
 spectral-instanton solves every temperature on its own. A product of the Hessian
 with a direction counts as two gradients there, the price of a central difference.
@@ -403,6 +408,8 @@ def run_ipi(arguments):
 # spectral-instanton
 
 CERTIFIED = "certified"
+# Errors of ln kappa in the first table.
+LIMITS = (1e-2, 1e-3, 1e-4, 1e-5, 1e-6)
 SETTINGS = {
     CERTIFIED: 'strictness = "certified"',
     "direct, target 1e-4": 'strictness = "production"\ntarget = 1e-4',
@@ -518,26 +525,62 @@ def ipi_rows(levels, exact):
         yield 2 * level["half_beads"], gradients, wall, errors
 
 
+def at(levels, temperature):
+    """The converged levels of one temperature."""
+    return [
+        level
+        for level in levels
+        if level["level"] == "ring" and level["temperature_K"] == temperature
+    ]
+
+
+def cheapest(rows, limit):
+    """The row (gradients, error, name) of fewest gradients within `limit`."""
+    within = [row for row in rows if row[1] <= limit]
+    return min(within, key=lambda row: row[0], default=None)
+
+
 def shown(value):
     return "" if value is None else f"{value:+.1e}"
 
 
-def print_table(arguments):
-    spectral = read(arguments.spectral)
-    levels = read(arguments.ipi)
-    rings = [level for level in levels if level["level"] == "ring"]
-    exact = {
-        row["temperature_K"]: row["ln_kappa"]
-        for row in spectral
-        if row["setting"] == CERTIFIED
-    }
+def print_cheapest(ladders, spectral, exact):
+    print("| T (K) | error | i-PI | level | spectral-instanton | setting |")
+    print("|---:|---:|---:|---|---:|---|")
+    for temperature, reference in exact.items():
+        rings = [
+            (gradients, abs(error), f"{beads} beads, {used} of the ladder")
+            for levels in ladders
+            for beads, gradients, _, errors in ipi_rows(
+                at(levels, temperature), reference
+            )
+            for used, error in zip(
+                ("one level", "two levels", "three levels"), errors, strict=True
+            )
+            if error is not None
+        ]
+        settings = [
+            (row["gradients"], row["bar"], row["setting"])
+            for row in spectral
+            if row["temperature_K"] == temperature
+        ]
+        for limit in LIMITS:
+            cells = [f"{temperature:g}", f"{limit:.0e}"]
+            for row in (cheapest(rings, limit), cheapest(settings, limit)):
+                cells += ["", ""] if row is None else [str(row[0]), row[2]]
+            print(f"| {' | '.join(cells)} |")
+    print()
+
+
+def print_ladder(levels, exact):
     print(
         "| T (K) | beads | gradients | wall (s) | error | from two levels | from three |"
     )
     print("|---:|---:|---:|---:|---:|---:|---:|")
     for temperature, reference in exact.items():
-        ladder = [level for level in rings if level["temperature_K"] == temperature]
-        for beads, gradients, wall, errors in ipi_rows(ladder, reference):
+        for beads, gradients, wall, errors in ipi_rows(
+            at(levels, temperature), reference
+        ):
             cells = " | ".join(shown(error) for error in errors)
             print(f"| {temperature:g} | {beads} | {gradients} | {wall:.1f} | {cells} |")
     print()
@@ -548,6 +591,25 @@ def print_table(arguments):
                 f"{2 * level['half_beads']} beads in {level['steps']} steps and "
                 f"{level['gradients']} gradients, which are not added.\n"
             )
+
+
+def print_table(arguments):
+    spectral = read(arguments.spectral)
+    ladders = [read(path) for path in arguments.ipi]
+    exact = {
+        row["temperature_K"]: row["ln_kappa"]
+        for row in spectral
+        if row["setting"] == CERTIFIED
+    }
+    print_cheapest(ladders, spectral, exact)
+    for levels in ladders:
+        tolerances = {
+            ", ".join(f"{value:g}" for value in level["tolerance"])
+            for level in levels
+            if level["level"] == "ring"
+        }
+        print(f"i-PI with the tolerances {'; '.join(sorted(tolerances))}:\n")
+        print_ladder(levels, exact)
     print("| T (K) | setting | gradients | wall (s) | error | stated bar |")
     print("|---:|---|---:|---:|---:|---:|")
     for row in spectral:
@@ -590,8 +652,8 @@ def main():
     spectral.set_defaults(run=run_spectral)
 
     table = commands.add_parser("table", help="print both as Markdown")
-    table.add_argument("ipi", type=Path)
     table.add_argument("spectral", type=Path)
+    table.add_argument("ipi", type=Path, nargs="+", help="one file per ladder")
     table.set_defaults(run=print_table)
 
     arguments = parser.parse_args()

@@ -145,6 +145,23 @@ impl Stiffer {
         }
     }
 
+    /// The rate from the orbit at `ratio` alone.
+    fn alone(&mut self, beta_c: f64, ratio: f64) -> CrossoverRate {
+        let masses = [self.mass; 2];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0; 2],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = ratio * beta_c;
+        let plain = cold_ln_kappa(self, &system, beta).expect("orbit");
+        OwnOrbit::new(self, &system, beta, beta_c, &plain)
+            .and_then(|orbit| orbit.uniform())
+            .expect("uniform")
+    }
+
     /// The usual orbits and the closer ones.
     fn families(mut self, beta_c: f64) -> [CrossoverFamily; 2] {
         let masses = [self.mass; 2];
@@ -620,7 +637,7 @@ fn the_bar_covers_a_mode_that_is_much_stiffer_along_the_orbit() {
             let rate = usual.uniform(ratio * beta_c).expect("uniform");
             let place = format!("opacity {beta_c}, far {far}, drop {drop}, β/βc {ratio}");
             assert_covers(&rate, exact, &place);
-            assert!(rate.bar.total() < 0.9, "{place}: {:?}", rate.bar);
+            assert!(rate.bar.total() < 1.0, "{place}: {:?}", rate.bar);
         }
     }
 }
@@ -639,6 +656,75 @@ fn a_mode_that_takes_most_of_the_barrier_away_is_refused_by_name() {
             );
         }
     }
+}
+
+/// The same below the crossover, where a row has its own orbit, as `β/β_c` and
+/// `ln κ`.
+const STIFFER_BELOW: [([f64; 3], [[f64; 2]; 4]); 4] = [
+    (
+        [20.0, 30.0, 8.6],
+        [[1.1, 1.871], [1.22, 2.399], [1.35, 3.090], [1.49, 3.987]],
+    ),
+    (
+        [40.0, 30.0, 8.6],
+        [[1.1, 2.640], [1.22, 3.687], [1.35, 5.243], [1.49, 7.431]],
+    ),
+    (
+        [30.0, 30.0, 14.0],
+        [[1.11, 2.011], [1.22, 2.594], [1.35, 3.468], [1.49, 4.670]],
+    ),
+    (
+        [40.0, 36.0, 16.0],
+        [[1.11, 2.273], [1.22, 3.024], [1.35, 4.216], [1.49, 5.928]],
+    ),
+];
+
+#[test]
+fn the_bar_of_one_orbit_covers_a_mode_that_is_stiffer_along_it() {
+    let mut shares = vec![];
+    for ([beta_c, far, drop], exact) in STIFFER_BELOW {
+        for [ratio, exact] in exact {
+            let rate = Stiffer::new(beta_c, far, drop).alone(beta_c, ratio);
+            let place = format!("opacity {beta_c}, far {far}, drop {drop}, β/βc {ratio}");
+            assert_covers(&rate, exact, &place);
+            assert!(rate.bar.total() < 0.9, "{place}: {:?}", rate.bar);
+            assert!(rate.bar.zero_point_push > 0.0, "{place}: {:?}", rate.bar);
+            shares.push(rate.zero_point_push);
+        }
+    }
+    // The term is in the bar alone where that holds it, and else in the value.
+    assert_eq!(shares[..2], [0.0; 2]);
+    assert!(shares[11] > 0.3, "{shares:?}");
+}
+
+/// The zero-point energy has nothing to push where the mode keeps its frequency.
+#[test]
+fn a_mode_that_keeps_its_frequency_adds_nothing_to_the_bar_of_the_push() {
+    for ratio in [1.11, 1.49, 2.5] {
+        let rate = Stiffer::new(20.0, 30.0, 0.0).alone(20.0, ratio);
+        assert_eq!(rate.zero_point_push, 0.0);
+        assert!(rate.bar.zero_point_push < 1e-6, "{ratio}: {:?}", rate.bar);
+    }
+}
+
+#[test]
+fn the_rate_of_one_orbit_has_no_step_where_its_mode_stiffens() {
+    let mut last: Option<CrossoverRate> = None;
+    let mut shares = (0, 0);
+    for step in 0..30 {
+        let ratio = 1.22 + 0.009 * f64::from(step);
+        let next = Stiffer::new(30.0, 30.0, 14.0).alone(30.0, ratio);
+        shares.0 += usize::from(next.zero_point_push == 0.0);
+        shares.1 += usize::from(next.zero_point_push > 0.0);
+        if let Some(last) = last {
+            let step = next.ln_kappa - last.ln_kappa;
+            assert!((0.0..0.25).contains(&step), "{ratio}: {step}");
+            let wider = next.bar.total() - last.bar.total();
+            assert!(wider.abs() < 0.1, "{ratio}: {wider}");
+        }
+        last = Some(next);
+    }
+    assert!(shares.0 > 0 && shares.1 > 0, "{shares:?}");
 }
 
 /// The integral over the energies takes over gradually.

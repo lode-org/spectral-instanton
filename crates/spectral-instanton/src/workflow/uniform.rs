@@ -516,6 +516,15 @@ mod tests {
     /// The report on the soft bend with `settings`, and the geometries and
     /// products that the surface received.
     fn soft_bend_report(temperatures: &[f64], settings: &str) -> (WorkflowReport, [u64; 2]) {
+        soft_bend_report_from(&SoftBend::geometry(), temperatures, settings)
+    }
+
+    /// The same with `geometry` as the content of the file.
+    fn soft_bend_report_from(
+        geometry: &Geometry,
+        temperatures: &[f64],
+        settings: &str,
+    ) -> (WorkflowReport, [u64; 2]) {
         let mut report = execute(&proton("uniform"), WorkflowCommand::Rate).expect("report");
         report.results.clear();
         let config: WorkflowConfig = toml::from_str(&format!(
@@ -531,19 +540,54 @@ mod tests {
             "#
         ))
         .expect("config");
-        let geometry = SoftBend::geometry();
         let mut surface = SoftBend;
         let mut pes = CallTally::new(&mut surface);
         let saddle = pes.evaluate(&geometry.coordinates_bohr, 1, 18, 0).energy[0];
         run_generic(
             &config,
             WorkflowCommand::Rate,
-            &geometry,
+            geometry,
             saddle,
             &mut pes,
             &mut report,
         );
         (report, [pes.geometries, pes.products])
+    }
+
+    /// The bend is integrated next to the orbit with `bend_integral = true`, and
+    /// after the uniform rates of all rows without it.
+    #[test]
+    fn both_bend_integrals_start_from_the_saddle_of_the_surface() {
+        let exact = SoftBend::geometry();
+        let mut file = exact.clone();
+        for x in &mut file.coordinates_bohr {
+            *x = (*x / ANGSTROM_TO_BOHR * 1.0e3).round() / 1.0e3 * ANGSTROM_TO_BOHR;
+        }
+        let run = |geometry: &Geometry, settings: &str| {
+            let (report, _) = soft_bend_report_from(geometry, &[160.0], settings);
+            let row = &report.results[0];
+            let best = row.recommended.as_ref().expect("rate");
+            assert_eq!(best.formula, Formula::BendIntegrated);
+            let bend = row.bend.as_ref().expect("bend");
+            let values = [
+                bend.integrated.ln_kappa.expect("integrated"),
+                bend.gaussian.ln_kappa.expect("gaussian"),
+                best.ln_kappa,
+            ];
+            (values, report.saddle.is_some())
+        };
+        for settings in ["", "bend_integral = true"] {
+            let (expected, moved) = run(&exact, settings);
+            assert!(!moved);
+            let (found, moved) = run(&file, settings);
+            assert!(moved, "three decimals miss the saddle");
+            for (found, expected) in found.iter().zip(expected) {
+                assert!(
+                    (found - expected).abs() < 1.0e-6,
+                    "{settings}: {found} {expected}"
+                );
+            }
+        }
     }
 
     /// The plain rate is recommended at 160 K and the uniform one at 200 K. The

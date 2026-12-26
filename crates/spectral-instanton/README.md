@@ -137,9 +137,11 @@ The domain cut is the Hilbert running count from seams-core
 `0fc9ec493afa2ad9ea9f9307160c15674f964cf5`. This crate does not open an
 MPI communicator.
 
-`Cargo.toml` asks for the same release lines of `linkcell`, `minimage` and
-`rgsafemath-core` as `rgmin`, `rgsaddle` and `rginstanton` do. A program that
-links them has one copy of each crate and of each C interface.
+`Cargo.toml` asks for the same release lines of `linkcell` and `minimage` as
+`rgmin`, `rgsaddle` and `rginstanton` do. A program that links them has one copy
+of each crate and of each C interface. Those three crates ask for
+`rgsafemath-core` 0.12 and this one for 0.14, so a build holds both. They have no
+C interface that could clash.
 
 ## Licence
 

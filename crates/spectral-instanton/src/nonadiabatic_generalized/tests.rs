@@ -2,6 +2,7 @@ mod anharmonic;
 mod bo_instanton;
 mod boundary;
 mod correlation;
+mod decay;
 mod distant;
 mod error;
 mod flux_side;

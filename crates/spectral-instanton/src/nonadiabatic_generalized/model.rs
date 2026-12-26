@@ -249,6 +249,27 @@ impl<'a> Reduced<'a> {
         })
     }
 
+    /// Frequency of the wells when both are closed, the larger one of the two.
+    ///
+    /// A well is closed when its potential is above the crossing at the distance between the
+    /// wells behind its minimum. The motion in an open one does not come back.
+    pub(super) fn closed_frequency(&self) -> Option<f64> {
+        let [reactant, product] = self.wells;
+        let value = |x: f64, state: usize| self.states(x)[state][0];
+        let top = value(0.0, 0);
+        if value(reactant - self.span, 0) <= top || value(product + self.span, 1) <= top {
+            return None;
+        }
+        let stiffness = self.states(reactant)[0][2].max(self.states(product)[1][2]);
+        (stiffness > 0.0).then(|| stiffness.sqrt())
+    }
+
+    /// Energy of the reactant minimum above the product minimum.
+    pub(super) fn bias(&self) -> f64 {
+        let [reactant, product] = self.wells;
+        self.states(reactant)[0][0] - self.states(product)[1][0]
+    }
+
     /// Smallest value of the product potential within twice the distance between the guesses
     /// for the wells, in steps of a twentieth. A repulsive potential has no minimum.
     pub(super) fn lowest_product(&self) -> f64 {
@@ -256,6 +277,13 @@ impl<'a> Reduced<'a> {
         (0..=FARTHEST_WELL)
             .map(|i| self.states(self.wells[1] + i as f64 * step)[1][0])
             .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Energy of the crossing of the diabatic potentials above the higher of the two wells.
+    pub(super) fn barrier(&self) -> f64 {
+        let crossing = self.crossing(self.wells[0], self.wells[1]);
+        let [reactant, product] = [0, 1].map(|state| self.states(self.wells[state])[state][0]);
+        self.states(crossing)[0][0] - reactant.max(product)
     }
 
     /// Value, first and second derivative of both diabatic potentials.

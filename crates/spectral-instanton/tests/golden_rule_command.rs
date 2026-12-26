@@ -416,6 +416,85 @@ fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
 
 const DEPTHS: &str = "[-2.0, -5.0, -10.0]";
 
+/// Each of these gave a rate of zero or infinity, or ran out of memory.
+#[test]
+fn an_extreme_value_is_an_error_that_names_it() {
+    let assert_named = |config: PathBuf, key: &str, value: &str| {
+        let output = golden_rule(&config, &[]);
+        assert_eq!(output.status.code(), Some(2), "{key} {value}");
+        assert!(output.stdout.is_empty(), "{key} {value}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(key) && error.contains(value), "{error}");
+    };
+    for (key, old, values) in [
+        ("coupling_cm1", "10.0", vec!["1e300", "-1e300", "1e-200"]),
+        ("driving_force_kcal_mol", "10.0", vec!["1e300", "-1e300"]),
+        ("reorganization_energy_kcal_mol", "40.0", vec!["1e300"]),
+        ("cutoff_cm1", "500.0", vec!["1e300"]),
+        ("temperatures", "[300.0]", vec!["[300.0, 1e-3]", "[1e30]"]),
+    ] {
+        for value in values {
+            let name = format!("extreme-{key}-{value}");
+            let change = (format!("{key} = {old}"), format!("{key} = {value}"));
+            let config = bath(&name, &[(&change.0, &change.1)]);
+            let named = value.rsplit(' ').next().unwrap();
+            assert_named(config, key, named.trim_matches(['[', ']']));
+        }
+    }
+    for value in ["1e300", "1e-200"] {
+        let change = format!("coupling_cm1 = {value}");
+        let config = lines(
+            &format!("extreme-{value}"),
+            &[("coupling_cm1 = 10.0", &change)],
+        );
+        assert_named(config, "coupling_cm1", value);
+    }
+    let cold = molecule("extreme-cold", &[("[600.0]", "[1e-3]")]);
+    assert_named(cold, "temperatures", "1e-3");
+    let damped = "oscillator_cm1 = 800.0\nfriction_cm1 = 300.0";
+    for (key, old, value) in [
+        ("oscillator_cm1", "800.0", "1e300"),
+        ("friction_cm1", "300.0", "1e10"),
+    ] {
+        let change = damped.replace(old, value);
+        let config = bath(
+            &format!("extreme-{key}"),
+            &[("cutoff_cm1 = 500.0", &change)],
+        );
+        assert_named(config, key, value);
+    }
+    for (key, old, value) in [
+        ("coupling_cm1", "= 45.7", "= 1e-200"),
+        ("crossing_height_kcal_mol", "= 14.29968588", "= -1e300"),
+        ("reactant_frequencies_cm1", "[848.04", "[1e300"),
+        ("crossing_frequencies_cm1", "[670.56", "[1e-300"),
+        ("reactant_moments_amu_bohr2", "[12.15054", "[1e300"),
+        ("crossing_moments_amu_bohr2", "[12.08498", "[1e-300"),
+        ("masses_amu", "[12.0", "[1e-300"),
+        ("reactant_gradient_hartree_bohr", "[-0.030285144", "[-1e300"),
+        ("product_gradient_hartree_bohr", "[0.022253110", "[1e300"),
+        ("temperatures", "[295.0]", "[295.0, 1e30]"),
+        ("temperatures", "[295.0]", "[295.0, 1e-3]"),
+    ] {
+        let config = crossing(&format!("extreme-{key}-{value}"), &[(old, value)]);
+        let named = value.rsplit(' ').next().unwrap();
+        assert_named(config, key, named.trim_matches(['[', ']']));
+    }
+    for (key, sizes) in [
+        ("reduced_mass_amu", ["1e300", "0.05", "0.05"]),
+        ("mean_gradient_hartree_bohr", ["1.3", "1e-300", "0.05"]),
+        ("gradient_difference_hartree_bohr", ["1.3", "0.05", "1e300"]),
+    ] {
+        let [mass, mean, difference] = sizes;
+        let slopes = format!(
+            "reduced_mass_amu = {mass}\nmean_gradient_hartree_bohr = {mean}\n\
+             gradient_difference_hartree_bohr = {difference}\n"
+        );
+        let value = sizes.iter().find(|size| size.contains('e')).unwrap();
+        assert_named(lengths(&format!("extreme-{key}"), &slopes), key, value);
+    }
+}
+
 #[test]
 fn two_lines_have_the_rate_of_the_airy_function_below_the_crossing() {
     let deep = [(DEPTHS, "[-1.0, -2.0, -5.0, -10.0, -40.0, -200.0]")];
@@ -440,7 +519,18 @@ fn two_lines_have_the_rate_of_the_airy_function_below_the_crossing() {
                 "{row}"
             );
         }
-        assert!(number(row, "ln_error") < 5e-3, "{row}");
+        let distance = (number(row, "rate_per_s") / number(row, "exact_rate_per_s")).ln();
+        assert!(distance.abs() < number(row, "ln_error"), "{row}");
+        assert!(
+            number(row, "ln_error")
+                < if number(row, "energy_kcal_mol") < -4.0 {
+                    0.02
+                } else {
+                    0.2
+                },
+            "{row}"
+        );
+        assert_eq!(row["time_integral_factor"], 1.0);
         assert!((number(row, "product_time_fraction") - 0.4).abs() < 1e-6);
         // k = N w / 2 pi with the vibration at 3000 cm^-1.
         let attempts = number(row, "rate_per_s") / number(row, "cumulative_probability");
@@ -619,6 +709,24 @@ fn the_shipped_molecule_has_the_rate_of_three_equal_crossings() {
     );
 }
 
+/// The six vibrations of the shipped molecule bring its correlation function back.
+#[test]
+fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
+    let config = molecule("returns", &[]);
+    let row = &report(&golden_rule(&config, &[]))["results"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(number(row, "correlation_return") > 0.9);
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("comes back"), "{warning}");
+
+    let output = golden_rule(&config, &["--format", "csv"]);
+    let mut reader = csv::Reader::from_reader(&output.stdout[..]);
+    let header = reader.headers().unwrap().clone();
+    let place = header.iter().position(|item| item == "warning").unwrap();
+    let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
+    assert_eq!(&rows[0][place], warning);
+}
+
 /// The classical limit counts the crossings, the rigid motions and the vibrations of both
 /// theories in the same way.
 #[test]
@@ -691,7 +799,11 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
     );
     let row = &report["results"][0];
     assert_ne!(row["status"], "refused", "{row}");
-    assert!(number(row, "ln_error") < 5e-3, "{row}");
+    // The integral over the time on the harmonic surfaces and what steepest descent leaves.
+    let factor = number(row, "time_integral_factor");
+    assert!(factor > 0.5 && factor < 2.0, "{row}");
+    assert!(number(row, "ln_error") > factor.ln().abs(), "{row}");
+    assert!(number(row, "ln_error") < 0.5, "{row}");
     let channels = row["channels"].as_array().unwrap();
     let sum: f64 = channels.iter().map(|one| number(one, "rate_per_s")).sum();
     assert_close("sum", sum, number(row, "rate_per_s"), 1e-12);
@@ -805,6 +917,60 @@ fn the_methoxy_examples_differ_in_their_masses_only() {
     ];
     assert_ne!(light, mixed);
     assert_eq!(light.replace(LIGHT, MIXED), mixed);
+}
+
+/// The shipped file of one state with its Hessian changed.
+fn with_hessian(state: &str, name: &str, change: impl Fn(usize, usize, f64) -> f64) -> PathBuf {
+    let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");
+    let text = std::fs::read_to_string(format!("{files}model_pyramid_{state}.json")).unwrap();
+    let mut point: Value = serde_json::from_str(&text).unwrap();
+    let entries = point["hessian_hartree_bohr2"].as_array_mut().unwrap();
+    let d = entries.len().isqrt();
+    for (i, entry) in entries.iter_mut().enumerate() {
+        *entry = change(i / d, i % d, entry.as_f64().unwrap()).into();
+    }
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-rule-{name}.json"));
+    std::fs::write(&path, point.to_string()).unwrap();
+    path
+}
+
+/// The energy has the symmetric part of the matrix only, so one triangle is another surface.
+#[test]
+fn a_hessian_with_one_triangle_exits_two() {
+    let upper = |row, column, h| if row <= column { h } else { 0.0 };
+    let lower = |row, column, h| if row >= column { h } else { 0.0 };
+    for state in ["minimum", "reactant", "product"] {
+        let files = [
+            with_hessian(state, &format!("{state}-upper"), upper),
+            with_hessian(state, &format!("{state}-lower"), lower),
+        ];
+        for file in files {
+            let shipped = format!("../../testdata/model_pyramid_{state}.json");
+            let name = file.file_stem().unwrap().to_str().unwrap();
+            let config = molecule(name, &[(&shipped, file.to_str().unwrap())]);
+            let output = golden_rule(&config, &[]);
+            assert_eq!(output.status.code(), Some(2), "{name}");
+            assert!(output.stdout.is_empty(), "{name}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("one triangle only"), "{name}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_small_asymmetry_of_a_hessian_does_not_change_the_rate() {
+    let rate = |changes: &[(&str, &str)], name| {
+        let output = golden_rule(&molecule(name, changes), &[]);
+        number(&report(&output)["results"][0], "ln_rate")
+    };
+    let noisy = |row: usize, column: usize, h| h + 1e-3 * f64::from(row.cmp(&column) as i8);
+    let file = with_hessian("reactant", "reactant-noisy", noisy);
+    let shipped = "../../testdata/model_pyramid_reactant.json";
+    let (exact, noisy) = (
+        rate(&[], "symmetric"),
+        rate(&[(shipped, file.to_str().unwrap())], "noisy"),
+    );
+    assert!((noisy - exact).abs() < 1e-9, "{noisy} and {exact}");
 }
 
 const CROSSING: &str = include_str!("../examples/config/golden-rule-crossing-point.toml");

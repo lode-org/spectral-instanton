@@ -762,6 +762,18 @@ impl<P: Pes> Pes for Part<'_, P> {
         Ok(take(&product, self.atoms))
     }
 
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        let (still, atoms) = (vec![0.0; self.full.len()], self.atoms);
+        let whole = |base: &[f64], part: &[f64]| {
+            let mut whole = base.to_vec();
+            put(&mut whole, atoms, part);
+            whole
+        };
+        let full = &self.full;
+        self.pes
+            .expect_products(&mut pairs.map(|(x, v)| (whole(full, &x), whole(&still, &v))))
+    }
+
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
         self.calls.hvps += 1;
         let jet = self.pes.directional(&self.embed(x), &self.direction(v))?;

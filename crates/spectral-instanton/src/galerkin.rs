@@ -8,7 +8,7 @@ use crate::counter::CallCounter;
 use crate::error::{KrylovRefusal, ShapeContext, ShapeRefusal, SiError};
 use crate::linalg::{self, orthonormal_span};
 use crate::newton::{LinearResidual, NewtonIterate, StepMetric};
-use crate::pes::Pes;
+use crate::pes::{axes_along, rows, Pes};
 use crate::spectral::{self, PI};
 #[cfg(test)]
 use crate::trace::{SolverEvent, SolverTraceSink};
@@ -1526,6 +1526,7 @@ pub fn product_jacobian_matvec<P: Pes>(
         }
     }
     let mut y = vec![0.0; nodes * d];
+    pes.expect_products(&mut rows(&x, &dx, d));
     for t in 0..nodes {
         let hv = pes.product(&x[t * d..(t + 1) * d], &dx[t * d..(t + 1) * d])?;
         if hv.len() != d {
@@ -1892,6 +1893,7 @@ fn bordered_matrix<P: Pes>(
     let nodes = theta.len();
     let x = crate::dct::cc_synthesize(coeff, k_count, d, m)?;
     let mut columns = vec![0.0; nodes * d * d];
+    pes.expect_products(&mut axes_along(&x, d));
     for b in 0..d {
         for t in 0..nodes {
             let mut direction = vec![0.0; d];

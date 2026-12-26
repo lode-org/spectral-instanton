@@ -88,17 +88,26 @@ fn number(row: &serde_json::Value, field: &str) -> f64 {
 fn a_gradient_of_another_state_does_not_reach_the_rate() {
     let two = "hvp = \"two-call\"\nhvp_step_bohr = 1.0e-3";
     // The uniform route ends with energies along its path, and the others with products.
-    for (name, route, keys, from_the_end) in [
-        ("four", "chirped", "", [100, 101]),
-        ("two", "chirped", two, [100, 101]),
-        ("uniform", "uniform", "", [150, 200]),
+    for (name, engine, route, keys, from_the_end) in [
+        ("four", "", "chirped", "", [100, 101]),
+        ("two", "", "chirped", two, [100, 101]),
+        ("uniform", "", "uniform", "", [150, 200]),
+        ("four-batched", "batched", "chirped", "", [100, 101]),
+        ("two-batched", "batched", "chirped", two, [100, 101]),
+        ("uniform-batched", "batched", "uniform", "", [150, 200]),
     ] {
-        let clean = row(&format!("{name}-clean"), "", route, keys);
+        let clean = row(&format!("{name}-clean"), engine, route, keys);
         let calls = number(&clean["evaluations"], "forces");
+        let rounds = number(&clean["evaluations"], "engine_calls");
+        assert!(
+            engine.is_empty() || rounds < 0.2 * calls,
+            "{rounds} {calls}"
+        );
         let last = from_the_end.map(|back| calls as i64 - back);
         // The energy of the saddle, the products there, the first path, and the end.
         for at in [0, 3, 4, 5, 6, 11, 12, 21, 22].into_iter().chain(last) {
-            let row = row(&format!("{name}-{at}"), &format!("{at} 0"), route, keys);
+            let wrong = format!("{engine} {at} 0");
+            let row = row(&format!("{name}-{at}"), &wrong, route, keys);
             let (found, expected) = (number(&row, "ln_kappa"), number(&clean, "ln_kappa"));
             assert!(
                 (found - expected).abs() < 1e-5,

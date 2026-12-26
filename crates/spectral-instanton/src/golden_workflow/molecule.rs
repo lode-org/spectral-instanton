@@ -430,7 +430,15 @@ fn relaxed_reactant(
 ) -> Result<(Option<StationaryPoint>, Vec<f64>, saddle::Left), SiError> {
     let mut engine = engine.borrow_mut();
     let before = engine.calls();
-    let search = saddle::locate(Target::Minimum, &mut *engine, file, masses, true, false)?;
+    let search = saddle::locate(
+        Target::Minimum,
+        &mut *engine,
+        file,
+        masses,
+        true,
+        false,
+        None,
+    )?;
     let forces = engine.calls() - before;
     let Some(found) = search.found else {
         return Ok((None, file.to_vec(), search.left));
@@ -484,6 +492,7 @@ impl Molecule {
                         None,
                         None,
                         check_images,
+                        None,
                         &minimum,
                     )
                     .map(|(engine, _, _)| RefCell::new(engine))

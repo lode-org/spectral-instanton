@@ -84,7 +84,6 @@ impl BoundToFree<'_> {
                 "the exact rate needs a product that is closed on one side"
             }));
         }
-        // Mirror a product that is open towards negative values.
         let open = -leading.signum();
         let coarse = self.with_width(beta, open, 1.0)?;
         let fine = self.with_width(beta, open, 1.25)?;
@@ -180,7 +179,6 @@ impl BoundToFree<'_> {
             .fold(1.0 / (grid.step * n as f64), f64::max);
         let parts = (grid.step * fastest / PHASE_STEP).ceil().max(4.0) as usize;
         let step = open * grid.step / parts as f64;
-        // Steps from the closed edge to where the product has decayed.
         let (mut before, mut decay) = (0_usize, 0.0);
         while decay < DECAYED {
             before += 1;

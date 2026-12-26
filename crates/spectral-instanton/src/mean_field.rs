@@ -454,7 +454,7 @@ impl<S: TwoStates> MeanField<'_, S> {
 
     /// The stationary ring at `beads` beads from the golden-rule path. The path follows the
     /// coupling from a weak one when the direct search fails.
-    fn from_golden(&self, start: &[f64], beta: f64, own: f64) -> Result<Stationary, SiError> {
+    fn search(&self, start: &[f64], beta: f64, own: f64) -> Result<Stationary, SiError> {
         self.stationary(start, beta).or_else(|error| {
             let mut coupling = FOLLOW_FROM.min(0.5 * own);
             let mut half = start.to_vec();
@@ -499,7 +499,7 @@ impl<S: TwoStates> MeanField<'_, S> {
             };
             exact_sum_f64(&frequencies.iter().map(part).collect::<Vec<_>>())
         };
-        let mut ring = self.from_golden(&self.golden(start, beads, beta), beta, own)?;
+        let mut ring = self.search(&self.golden(start, beads, beta), beta, own)?;
         let mut coarse = ring.ln_rate + partition(beads);
         loop {
             beads *= 2;

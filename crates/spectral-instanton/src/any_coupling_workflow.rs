@@ -18,7 +18,8 @@ use crate::nonadiabatic_generalized::{
     exact_two_channel_scattering_rate, golden_rule_analytic_rate_zr, lobatto_generalized_na_rate,
     BiasedDoubleHarmonic, BoundCurve, ExactFluxSideOptions, ExactFluxSideRate,
     ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel, GeneralizedNaRate,
-    GeneralizedNaRefusal, Predissociation, RepulsiveCurve, ZarotiadisDoubleHarmonic, LARGEST_DRIFT,
+    GeneralizedNaRefusal, Predissociation, RepulsiveCurve, ZarotiadisDoubleHarmonic,
+    CLEAR_OF_CROSSOVER, LARGEST_DRIFT,
 };
 use crate::workflow::{
     optional, provenance, refusal_kind, resolve_path, write_text, OutputConfig, OutputFormat,
@@ -36,9 +37,15 @@ const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabat
 /// `hbar = m = omega = 1`.
 const SCATTERING_ERROR: f64 = 2e-4;
 
-/// [`GeneralizedNaRate::energy_ratio`] below which a row has a warning. The rate was often
-/// 10 to 30 % too small there, but sometimes also right.
-const LEAST_ENERGY_RATIO: f64 = 1.8;
+/// Energy of the path above both the reactant and the product, in units of the zero-point
+/// energy, below which a row has a warning. The rate was often 10 to 30 % too small there.
+///
+/// Close to the crossover the rate becomes too large and the two errors cancel, so a row with
+/// a margin below [`CLEAR_OF_CROSSOVER`] has no such warning.
+const LEAST_ENERGY_RATIO: f64 = 2.2;
+
+/// Magnitude of [`GeneralizedNaRate::next_order`] above which a row has a warning.
+const LARGE_NEXT_ORDER: f64 = 0.2;
 
 fn schema_version() -> u32 {
     1
@@ -345,6 +352,10 @@ pub struct AnyCouplingRecord {
     pub expansion_change: Option<f64>,
     /// Energy of the main path above the reactant minimum over the zero-point energy there.
     pub energy_ratio: Option<f64>,
+    /// The same energy above the lowest product potential behind the crossing.
+    pub product_energy_ratio: Option<f64>,
+    /// Next order of the integral over time, relative to the rate. It is not in `rate_zr`.
+    pub next_order: Option<f64>,
     /// Why the rate may be wrong although it is not refused.
     pub warning: Option<String>,
     pub elements_per_panel: Option<usize>,
@@ -371,6 +382,7 @@ fn solver_refusal(refused: &GeneralizedNaRefusal) -> Refusal {
         GeneralizedNaRefusal::NoMaximum { .. } => "no-maximum",
         GeneralizedNaRefusal::Anharmonic { .. } => "anharmonic",
         GeneralizedNaRefusal::ImaginaryTime { .. } => "imaginary-time",
+        GeneralizedNaRefusal::TimeIntegral { .. } => "time-integral",
         GeneralizedNaRefusal::Cancelled { .. } => "cancelled",
         GeneralizedNaRefusal::Mesh { .. } => "mesh",
     };
@@ -544,11 +556,26 @@ impl References {
 }
 
 fn warning(rate: &GeneralizedNaRate) -> Option<String> {
-    let ratio = rate.energy_ratio.filter(|&e| e < LEAST_ENERGY_RATIO)?;
-    Some(format!(
-        "the energy of the path is {ratio:.2} times the zero-point energy of the reactant, and \
-         below {LEAST_ENERGY_RATIO} the rate is often 10 to 30 % too small"
-    ))
+    let energies = rate.energy_ratio.zip(rate.product_energy_ratio);
+    let low = |&(reactant, product): &(f64, f64)| {
+        reactant.max(product) < LEAST_ENERGY_RATIO && rate.action_margin >= CLEAR_OF_CROSSOVER
+    };
+    let low_energy = energies.filter(low).map(|(reactant, product)| {
+        format!(
+            "the energy of the path is {reactant:.2} times the zero-point energy above the \
+             reactant and {product:.2} times above the product, and with both below \
+             {LEAST_ENERGY_RATIO} the rate is often 10 to 30 % too small"
+        )
+    });
+    let large_order = rate.next_order.filter(|t| t.abs() > LARGE_NEXT_ORDER);
+    let large_order = large_order.map(|size| {
+        format!(
+            "the next order of the integral over time is {:+.0} % of the rate",
+            100.0 * size
+        )
+    });
+    let warnings: Vec<_> = low_energy.into_iter().chain(large_order).collect();
+    (!warnings.is_empty()).then(|| warnings.join("; "))
 }
 
 fn row(
@@ -595,6 +622,8 @@ fn row(
             .filter(|margin| margin.is_finite()),
         expansion_change: solved.and_then(|rate| rate.expansion_change),
         energy_ratio: solved.and_then(|rate| rate.energy_ratio),
+        product_energy_ratio: solved.and_then(|rate| rate.product_energy_ratio),
+        next_order: solved.and_then(|rate| rate.next_order),
         warning: solved.and_then(warning),
         elements_per_panel: solved.map(|rate| rate.elems_per_panel),
         potential_evaluations: solved.map(|rate| rate.pot_evals),
@@ -628,7 +657,7 @@ pub fn execute(config: &AnyCouplingConfig) -> Result<AnyCouplingReport, SiError>
     })
 }
 
-const CSV_COLUMNS: [&str; 34] = [
+const CSV_COLUMNS: [&str; 36] = [
     "system",
     "command",
     "model",
@@ -654,6 +683,8 @@ const CSV_COLUMNS: [&str; 34] = [
     "action_margin",
     "expansion_change",
     "energy_ratio",
+    "product_energy_ratio",
+    "next_order",
     "warning",
     "elements_per_panel",
     "potential_evaluations",
@@ -699,6 +730,8 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             optional(row.action_margin),
             optional(row.expansion_change),
             optional(row.energy_ratio),
+            optional(row.product_energy_ratio),
+            optional(row.next_order),
             row.warning.clone().unwrap_or_default(),
             count(row.elements_per_panel),
             count(row.potential_evaluations),

@@ -95,7 +95,7 @@ use model::Reduced;
 use nested::Rules;
 use reference_element::Element;
 use stationary::Problem;
-use surface::{Branches, Choice, Contribution, Grids, Surface};
+use surface::{Branches, Choice, Contribution, GoldenLimit, Grids, Surface};
 
 use crate::error::SiError;
 
@@ -385,6 +385,20 @@ pub struct RefusedBranch {
 pub struct GeneralizedNaRate {
     /// Rate times the reactant partition function.
     pub rate_zr: f64,
+    /// Relative change that is already in [`Self::rate_zr`], from the sum over the paths to the
+    /// rate. `None` unless the surface has only the golden rule and the coupling is weak, and
+    /// with a given [`GeneralizedLobattoOptions::xa_grid`].
+    ///
+    /// The exact rate there is known better than the sum: the rate of second order in the
+    /// coupling at a surface far out, times one minus [`Self::return_excess`] or, with an open
+    /// well, one plus [`Self::next_order`] there, times one plus the smaller one of two numbers
+    /// for the hops above the second. These are the Landau--Zener exponent and the change of the
+    /// rate with the coupling. The rate moves towards this only as far as the difference
+    /// exceeds what stays unknown of it.
+    pub correction: Option<f64>,
+    /// Difference to that better value which is still in the rate, relative to it. `None`
+    /// where [`Self::correction`] does not apply.
+    pub correction_left: Option<f64>,
     /// `c(0)` times the reactant partition function. The fluctuations inside the well of the
     /// product are a part of it. It is infinite when they exceed the range of `f64` or cancel,
     /// which happens for a strongly exothermic reaction at a distant surface.
@@ -448,7 +462,7 @@ pub struct GeneralizedNaRate {
     pub next_order: Option<f64>,
     /// Largest [`BranchPath::residual`].
     pub residual: f64,
-    /// Contributions at `x_alpha_star`.
+    /// Contributions at `x_alpha_star`, without [`Self::correction`].
     pub paths: Vec<BranchPath>,
     /// Branches without a value at `x_alpha_star`.
     pub refused: Vec<RefusedBranch>,
@@ -473,6 +487,8 @@ pub struct GeneralizedNaRate {
     /// when the distant one was taken because of the disagreement, see
     /// [`LARGEST_DISAGREEMENT`]: the rate near the crossing is wrong then.
     pub surface_change: Option<f64>,
+    /// Estimated relative error of the integral over time, see [`Self::relative_error`].
+    pub time_error: f64,
     /// Estimated relative error of the expansion around the paths, see
     /// [`Self::relative_error`].
     pub theory_error: f64,
@@ -492,14 +508,20 @@ pub struct GeneralizedNaRate {
 }
 
 impl GeneralizedNaRate {
-    /// Estimated relative error of the rate by the choice of the dividing surface: the larger
-    /// one of [`Self::surface_change`] and [`Self::position_error`]. `None` without both.
+    /// Estimated relative error of the rate by the choice of the dividing surface: the largest
+    /// one of [`Self::correction_left`], [`Self::surface_change`] and [`Self::position_error`].
+    /// The last two are about the rate before the [`Self::correction`], so only the first one
+    /// counts when this is not zero. `None` without all three.
     #[must_use]
     pub fn surface_error(&self) -> Option<f64> {
+        let left = self.correction_left.map(f64::abs);
+        if self.correction.is_some_and(|taken| taken != 0.0) {
+            return left;
+        }
         let change = self.surface_change.map(f64::abs);
-        change
+        [left, change, self.position_error]
             .into_iter()
-            .chain(self.position_error)
+            .flatten()
             .reduce(f64::max)
     }
 
@@ -507,9 +529,11 @@ impl GeneralizedNaRate {
     /// bound.
     ///
     /// This is the sum of the parts from the surface ([`Self::surface_error`]), from the
-    /// integral over time (the size of [`Self::next_order`], but at most 0.2, and 0.2 when it
-    /// is unknown, or that of [`Self::return_excess`] when it is larger), from the theory
-    /// ([`Self::theory_error`]) and from the mesh ([`Self::mesh_error`]).
+    /// integral over time ([`Self::time_error`]), from the theory ([`Self::theory_error`]) and
+    /// from the mesh ([`Self::mesh_error`]).
+    ///
+    /// The part of the time is the size of [`Self::next_order`], but at most 0.2, and 0.2 when
+    /// it is unknown, or that of [`Self::return_excess`] when it is larger.
     ///
     /// The part of the theory is
     ///
@@ -523,14 +547,13 @@ impl GeneralizedNaRate {
     /// of double wells. The third one is its limit [`LARGEST_EXPANSION_CHANGE`] when it is
     /// unknown. The last one is there for a surface with only the golden rule, which misses
     /// that a path can hop back, with the Landau--Zener exponent `p` of the hop.
+    ///
+    /// Where a [`Self::correction`] applies, `p` is the larger one of its two numbers for the
+    /// hops. When it is not zero, the part of the time is half of what it has for this.
     #[must_use]
     pub fn relative_error(&self) -> f64 {
-        let next_order = self.next_order.map_or(LARGEST_TIME_ERROR, |size| {
-            size.abs().min(LARGEST_TIME_ERROR)
-        });
-        let time_error = next_order.max(self.return_excess.map_or(0.0, f64::abs));
         self.surface_error().unwrap_or(0.0)
-            + time_error
+            + self.time_error
             + self.theory_error
             + self.mesh_error.unwrap_or(0.0)
     }
@@ -655,6 +678,10 @@ pub fn lobatto_generalized_na_rate(
             surface_change,
         } = branches.choose(&grids, opts.refine_xa)?;
         let hops_back = branches.hops_back(&surface);
+        // A given position asks for the rate of this surface.
+        let golden_limit = (opts.xa_grid.is_empty())
+            .then(|| branches.golden_limit(&surface, &grids.distant))
+            .flatten();
         evaluations += mesh.evaluations();
         let checks = |mesh_error| Checks {
             mesh_error,
@@ -662,6 +689,7 @@ pub fn lobatto_generalized_na_rate(
             position_error,
             surface_change,
             hops_back,
+            golden_limit,
         };
         // On the mesh of the choice, because the exponent of the hop is smaller on a finer one
         // and has the same limit in both.
@@ -744,13 +772,27 @@ struct Checks {
     position_error: Option<f64>,
     surface_change: Option<f64>,
     hops_back: f64,
+    golden_limit: Option<GoldenLimit>,
+}
+
+/// See [`GeneralizedNaRate::return_excess`].
+fn return_excess(system: &Reduced, surface: &Surface) -> Option<f64> {
+    let frequency = system.closed_frequency()?;
+    let decay = decay_of_return(surface, frequency);
+    Some(excess_of_period(decay, system.bias() / frequency))
+}
+
+/// One vibration of closed wells gives the correlation function `exp(-decay (1 - cos(w t)))`,
+/// with this decay from its second derivative.
+fn decay_of_return(surface: &Surface, frequency: f64) -> f64 {
+    surface.time_width().0 / frequency.powi(2)
 }
 
 /// See [`GeneralizedNaRate::return_excess`].
 ///
 /// The correlation function of one vibration is `exp(-decay (1 - cos s))` in the phase `s` of
 /// the vibration, with the factor `exp(i quanta (s - sin s))` for a bias of so many quanta.
-fn return_excess(decay: f64, quanta: f64) -> f64 {
+fn excess_of_period(decay: f64, quanta: f64) -> f64 {
     const STEPS: usize = 400;
     let end = PI.min(10.0 / decay.sqrt());
     let step = end / STEPS as f64;
@@ -869,6 +911,7 @@ fn report(
         position_error,
         surface_change,
         hops_back,
+        golden_limit,
     }: Checks,
 ) -> Result<GeneralizedNaRate, GeneralizedNaRefusal> {
     let (system, mesh) = (&problem.system, &problem.mesh);
@@ -901,12 +944,9 @@ fn report(
     if !(rate > 0.0 && positive) {
         return Err(GeneralizedNaRefusal::Cancelled { x_alpha });
     }
-    let mut excess = None;
+    let excess = return_excess(system, &surface);
     if let Some(frequency) = system.closed_frequency() {
-        // One vibration gives `exp(-K (1 - cos(w t)) / w^2)` with the second derivative `K`.
-        let decay = surface.time_width().0 / frequency.powi(2);
-        excess = Some(return_excess(decay, system.bias() / frequency));
-        let remaining = (-2.0 * decay).exp();
+        let remaining = (-2.0 * decay_of_return(&surface, frequency)).exp();
         if remaining > LARGEST_RETURN {
             return Err(GeneralizedNaRefusal::NoDecay {
                 remaining,
@@ -926,8 +966,29 @@ fn report(
 
     let ln_time = system.time.ln();
     let ln_scale = surface.ln_scale();
-    let rate_zr = normal("the rate", ln_scale - ln_time + rate.ln())?;
     let c0_total = (ln_correlation - 2.0 * ln_time).exp();
+    let energy_ratios = energy_ratios(system, &surface);
+    let theory_error = theory_error(
+        energy_ratios,
+        surface.action_margin(),
+        expansion_change,
+        golden_limit.map_or(hops_back, |limit| limit.hops_error()),
+    );
+    let returned = excess.map_or(0.0, f64::abs);
+    let mut time_error = next_order.map_or(LARGEST_TIME_ERROR, f64::abs);
+    time_error = time_error.min(LARGEST_TIME_ERROR).max(returned);
+    let correction = golden_limit.map(|limit| {
+        let whole = limit.correction();
+        let time_left = 0.5 * limit.time_change.abs();
+        let taken = whole.signum() * (whole.abs() - theory_error - time_left).max(0.0);
+        if taken != 0.0 {
+            time_error = time_left;
+        }
+        (taken, (whole - taken) / (1.0 + taken))
+    });
+    let (correction, correction_left) = correction.unzip();
+    let ln_rate = ln_scale - ln_time + rate.ln() + correction.unwrap_or(0.0).ln_1p();
+    let rate_zr = normal("the rate", ln_rate)?;
     let part = |electronic: usize| {
         let share = surface.sum(|p| match p.rate {
             Ok(value) if p.branch.electronic() == electronic => value,
@@ -950,15 +1011,10 @@ fn report(
         })
         .collect();
     let residuals = surface.paths.iter().map(|p| p.residual);
-    let energy_ratios = energy_ratios(system, &surface);
-    let theory_error = theory_error(
-        energy_ratios,
-        surface.action_margin(),
-        expansion_change,
-        hops_back,
-    );
     Ok(GeneralizedNaRate {
         rate_zr,
+        correction,
+        correction_left,
         c0_total,
         x_alpha_star: x_alpha,
         crossing: system.centre(),
@@ -982,6 +1038,7 @@ fn report(
         mesh_error,
         position_error,
         surface_change,
+        time_error,
         theory_error,
         return_excess: excess,
         pot_evals: evaluations,

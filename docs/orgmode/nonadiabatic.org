@@ -205,9 +205,20 @@ A constant rate alone does not show that it is right. For $x_0 = 1.8$, $\beta = 
 
 When both surfaces have a rate and they agree within a factor of 1.1, the one near the crossing stays, and =position_error= is the change to the distant one. =mesh_error= is for a fixed position and does not show this. For $x_0 = 3$, a bias of 2.7, $\beta = 40$ and $\Delta = 0.001$ the best position near the crossing is at the edge of the range where the paths with an unknown rate are few. A finer mesh moves it from 0.69 to 0.93 and the rate by 1.9 %, with a =mesh_error= of 0.3 % and a =position_error= of 1.8 %.
 
+** What is taken out of the rate at weak coupling
+When no pair of nuclear fluxes matters and the higher orders of the coupling change the rate by a $k$ of at most 10 %, the rate is the golden rule of this surface, and its known errors are taken out. With $k_2(x)$ for the rate of second order at the position $x$ and the farthest distant position $x_f$ with a rate, the better value is
+\[
+k_2(x_f)\, (1 + d)\, (1 + \min(k, p)) .
+\]
+Here $d$ is =next_order= at $x_f$, at most 0.2 in size, or minus =return_excess= there when both wells are closed, and $p$ is the Landau--Zener exponent of the hop. For $x_0 = 3.700$, a bias of 14.83, $\beta = 4.991$ and $\Delta = 0.0223$ the surface is at half of $x_0$, and $k_2$ is 2.3 % larger there than at the farthest one. The rate of this surface is 1.027 times the exact one, and that at the farthest one 1.004 times. For $x_0 = 2.115$, a bias of -7.27, $\beta = 4.660$ and $\Delta = 0.0771$ the expansion has a $k$ of 0.036, where $p$ is 0.020 and the exact rate changes by 0.003.
+
+The rate moves towards this value by the part of the difference that is larger than $0.2\, e^{-E/\hbar\omega} + |c| + \max(p, |k|)/2 + |d|/2$, with the terms of =theory_error=. So a difference that is not known well enough changes nothing. =correction= is the change that was made, and =correction_left= is the difference that is still there. With =xa_grid= there is no correction.
+
 ** What the result contains
 | Field                | Meaning                                                                                                      |
 |----------------------+--------------------------------------------------------------------------------------------------------------|
+| =correction=         | Relative change that is already in the rate, see above; none where it does not apply                         |
+| =correction_left=    | Difference to the better value that is still in the rate, relative to it                                     |
 | =residual=           | Largest distance of a path from its stationary point, in standard deviations of its fluctuations             |
 | =mesh_error=         | Relative change of the rate when the elements were halved                                                    |
 | =neglected_fraction= | Share of $c(0)$ of the paths without a rate                                                                  |
@@ -215,6 +226,7 @@ When both surfaces have a rate and they agree within a factor of 1.1, the one ne
 | =action_margin=      | Smallest action, in units of $\hbar$, from a path with two nuclear fluxes to the path at rest on the barrier |
 | =position_error=     | Relative change of the rate with the position: of a distant surface to those further out, of one near the crossing to the distant one, or absent |
 | =surface_change=     | Relative change of the rate to the other surface, near the crossing or distant, absent when only one was evaluated or holds |
+| =time_error=         | Estimated relative error of the integral over time, a part of =relative_error()=                             |
 | =theory_error=       | Estimated relative error of the expansion, a part of =relative_error()=, the estimate of the whole error      |
 | =return_excess=      | Part of the rate that its integral over one period of two closed wells does not have, see below; none when a well is open |
 | =expansion_change=   | Estimated relative change of the rate by what the expansion leaves out, see below; none when unknown         |
@@ -263,7 +275,7 @@ The integral over the real time $t$ between the flux operators is taken for one 
 \[
 \frac{1}{\sum_b c_b(0)} \sum_b c_b(0) \left[ \frac{3 (w_b - w)^2}{8 w^2} + \frac{k_{4,b}}{8 w^2} - \frac{5 k_{3,b}^2}{24 w^3} \right] .
 \]
-=next_order= is this sum. $w_b$ is known for a relaxed path at any time, and the other two come from its differences over $0.01\,\beta\hbar$, or less near an end of the time. When the differences over twice this step give another value, the path jumps between close times and the term is unknown. It is also unknown when a projection holds the path on the dividing surface. The dependence of the fluctuations on $\tau$ is of the same order in $\hbar$. It is not in this number, but in =expansion_change=. For two harmonic wells and a distant surface the term is $\sinh(\beta\hbar\omega/2)\,\hbar / (16\, m \omega x_0^2)$, so it grows without limit at low temperature. With a bias of $e$ quanta it stays small: it is $-1/(12 e)$ in the cold, the same as in Stirling's formula for the factorial in the exact rate. The rate does not get the term as a correction. It is refused when the term is larger than the rate, unless the term is negative and =action_margin= is below 2.5. One pair of flux operators then has a flat maximum of the action. The term is about -1 there, and the rates are 1.0 to 1.3 times the exact ones. With both energies above 2.2 a negative term has the lower limit of 0.25, see [[A distant surface at weak coupling][above]]. For Morse, quartic and harmonic wells that do not end, no exact rate exists there to compare with: in all such cases that were tried, the integral of the exact correlation function changed by a third or more between $t = 2.5$ and 4.
+=next_order= is this sum. $w_b$ is known for a relaxed path at any time, and the other two come from its differences over $0.01\,\beta\hbar$, or less near an end of the time. When the differences over twice this step give another value, the path jumps between close times and the term is unknown. It is also unknown when a projection holds the path on the dividing surface. The dependence of the fluctuations on $\tau$ is of the same order in $\hbar$. It is not in this number, but in =expansion_change=. For two harmonic wells and a distant surface the term is $\sinh(\beta\hbar\omega/2)\,\hbar / (16\, m \omega x_0^2)$, so it grows without limit at low temperature. With a bias of $e$ quanta it stays small: it is $-1/(12 e)$ in the cold, the same as in Stirling's formula for the factorial in the exact rate. The rate gets the term as a correction only at weak coupling, see [[What is taken out of the rate at weak coupling][above]]. It is refused when the term is larger than the rate, unless the term is negative and =action_margin= is below 2.5. One pair of flux operators then has a flat maximum of the action. The term is about -1 there, and the rates are 1.0 to 1.3 times the exact ones. With both energies above 2.2 a negative term has the lower limit of 0.25, see [[A distant surface at weak coupling][above]]. For Morse, quartic and harmonic wells that do not end, no exact rate exists there to compare with: in all such cases that were tried, the integral of the exact correlation function changed by a third or more between $t = 2.5$ and 4.
 
 ** When there is no rate
 The answer is a =GeneralizedNaRefusal= with the reason.

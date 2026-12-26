@@ -511,6 +511,8 @@ With =kind = "quadratic"= a state is its energy, gradient and Hessian at the cro
 
 The optional key =crossing_height_kcal_mol= replaces the energies: it is the height of the crossing point above the minimum, for example from a better method. The surfaces are quadratic in the mass-weighted coordinates without the rigid motions at the crossing point. The path has to stay where this holds.
 
+The search for a path starts from the path in closed form, which two quadratic surfaces have for given times. A surface may curve down at the crossing point, as a product does that falls apart. The path can then spend less than half a period of that motion on it, and more of the time goes to the other surface. A search on surfaces from rgpot starts from a free fall, because such a surface mostly flattens soon after the crossing point.
+
 When the reactant file has a small force left, the energies count from the minimum of its quadratic surface, up to 1 kcal/mol below the structure.
 
 ** Equivalent crossings
@@ -546,6 +548,8 @@ A molecule is no bath, and its instanton can have an error that the bath command
 | The correlation function comes back.         | 0.05              | =correlation_return= of the quadratic surfaces. The bath has no rate from 0.9 on. In a real molecule the anharmonic vibrations and the turning can prevent the return. |
 | The integral over the time differs.          | a factor of 1.2   | The integral over the first decay, divided by the instanton of the same surfaces. It is the error of the instanton there, and it is large for low barriers and at low temperature. In a row at a fixed energy it is =time_integral_factor=. |
 | A singularity separates the path.            |                   | The correlation function is not positive at the time of the path, so the path does not belong to the integral and =correlation_return= is null. This happens when the product is not bound. |
+| The rate is not checked.                     |                   | The quadratic surfaces have no path at this temperature, so there is nothing to compare, and =correlation_return= is null. This happens with engines when a surface curves down at the crossing point. |
+| The integral is not known in full.           |                   | The vibrations have too wide a span, or the integral has no value above zero. =correlation_return= is null or the factor is missing. |
 | An image of the crossing point is close.     | 0.1 to 0.2 bohr   | A rearrangement moves an atom of the crossing point by this distance. The image counts as the same crossing. If it is another one, the rate is up to twice as large. |
 | An image of the path is close.               | 0.1 to 0.2 bohr   | The same for a path that is less symmetric than its crossing point.                      |
 

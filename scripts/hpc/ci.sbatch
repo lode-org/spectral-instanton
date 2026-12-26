@@ -31,7 +31,6 @@ export XALT_EXECUTABLE_TRACKING=no
 unset LD_PRELOAD
 si_cargo_env
 export CARGO_NET_OFFLINE=true
-export CARGO_BUILD_JOBS="${CPUS}"
 export CARGO_TERM_COLOR=never
 export RAYON_NUM_THREADS="${CPUS}"
 si_make_workdir

@@ -130,10 +130,11 @@ impl Rotor {
             Rotation::Without | Rotation::Whole => vec![0.0],
         };
         // Q = 2 I / beta, or sqrt(pi I_1 I_2 I_3) (2 / beta)^(3/2).
-        let (log_scale, power) = match (rotation, self.is_linear()) {
-            (Rotation::Whole, true) => (ln_certified(2.0 * self.moments[2]), 1.0),
-            (Rotation::Whole, false) => (ln_certified(8.0 * PI * self.volume()) * 0.5, 1.5),
-            _ => (0.0, 0.0),
+        let power = self.classical_power(rotation);
+        let log_scale = match (rotation, self.is_linear()) {
+            (Rotation::Whole, true) => ln_certified(2.0 * self.moments[2]),
+            (Rotation::Whole, false) => ln_certified(8.0 * PI * self.volume()) * 0.5,
+            _ => 0.0,
         };
         Ok(move |beta: f64| {
             let lowest = levels[0];
@@ -146,12 +147,47 @@ impl Rotor {
         })
     }
 
+    /// The power of `1 / beta` in the partition function of this part of the rotation.
+    pub fn classical_power(&self, rotation: Rotation) -> f64 {
+        match (rotation, self.is_linear()) {
+            (Rotation::Whole, true) => 1.0,
+            (Rotation::Whole, false) => 1.5,
+            _ => 0.0,
+        }
+    }
+
+    /// The sum over the separate levels of this part of the rotation at `beta + i time`, over its
+    /// value at `beta`: the modulus and the phase.
+    pub fn decay(
+        &self,
+        rotation: Rotation,
+        beta: f64,
+    ) -> Result<impl Fn(f64) -> (f64, f64) + 'static, SiError> {
+        let levels = match rotation {
+            Rotation::Momentum(momentum) => self.levels(momentum)?,
+            Rotation::Without | Rotation::Whole => vec![0.0],
+        };
+        let weights: Vec<f64> = (levels.iter())
+            .map(|level| exp_certified(-beta * (level - levels[0])))
+            .collect();
+        let sum = exact_sum_f64(&weights);
+        Ok(move |time: f64| {
+            let part = |turn: fn(f64) -> f64| -> f64 {
+                let terms = levels.iter().zip(&weights);
+                let terms: Vec<f64> = terms.map(|(e, weight)| weight * turn(e * time)).collect();
+                exact_sum_f64(&terms)
+            };
+            let (real, imaginary) = (part(f64::cos), -part(f64::sin));
+            (real.hypot(imaginary) / sum, imaginary.atan2(real))
+        })
+    }
+
     fn volume(&self) -> f64 {
         self.moments.iter().product()
     }
 
     /// Number of classical states of the whole rotation below `energy`.
-    fn states_below(&self, energy: f64) -> f64 {
+    pub fn states_below(&self, energy: f64) -> f64 {
         let energy = energy.max(0.0);
         if self.is_linear() {
             2.0 * self.moments[2] * energy

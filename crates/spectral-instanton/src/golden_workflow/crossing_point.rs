@@ -11,6 +11,11 @@
 //! `P` is the probability of the golden rule for two lines or the one of Landau and Zener. A
 //! state of the crossing point with more energy than `E` does not count, because the molecule
 //! would then have less than its lowest level in the coordinate of the crossing.
+//!
+//! That end is a cut. A row where the energies from there to the bottom of the well of the
+//! reactant would change the rate by more than a tenth says so. When the reactant is so cold that
+//! only its lowest level counts, an integral over the energy falls in proportion to the
+//! temperature, where the rate of a level is constant. Such an average is refused.
 
 use std::time::Instant;
 
@@ -20,7 +25,7 @@ use serde::Serialize;
 use super::fixed_energy::{
     descends, log_rate, require_bound_energy, require_rotation, thermal_density, Density, NoResult,
 };
-use super::{far_from_exact, INVERSE_CM, KCAL_MOL};
+use super::{far_from_exact, joined, FAR_FROM_EXACT, INVERSE_CM, KCAL_MOL};
 use crate::crossed_lines::LinearCrossing;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
 use crate::error::SiError;
@@ -40,6 +45,11 @@ const DECAYED: f64 = 40.0;
 /// Points on each part of a thermal average.
 const POINTS: usize = 16;
 const MAX_HALVINGS: usize = 14;
+/// Panels of an average with the probability of Landau and Zener, each half as long as the next.
+const SHORTER_PANELS: i32 = 40;
+/// Largest sum over the levels of the reactant along the coordinate of the crossing, over the
+/// integral over its energy, with which a thermal average has a value.
+const MOST_LEVELS_OVER_ENERGIES: f64 = 2.0;
 /// Relative change of a thermal average with twice as many parts that is accepted.
 const CONVERGED: f64 = 1e-9;
 
@@ -225,6 +235,8 @@ pub(super) struct StatisticalCrossing {
     lines: LinearCrossing,
     /// Lowest vibrational level of the crossing point.
     level: f64,
+    /// Quantum of the reactant along the coordinate that crosses.
+    quantum: f64,
     degeneracy: f64,
 }
 
@@ -237,6 +249,10 @@ pub struct CrossingPointSummary {
     pub path_degeneracy: f64,
     /// Whether the energies contain the rotation.
     pub rotation: bool,
+    /// Quantum of the reactant along the coordinate that crosses, the product of its
+    /// frequencies over that of the crossing point. The two have the same Hessian along the
+    /// seam where the reactant is harmonic, and the quotient is exact then.
+    pub reactant_quantum_cm1: f64,
     /// The mass and the slopes in the rates.
     pub reduced_mass_amu: f64,
     pub mean_gradient_hartree_bohr: f64,
@@ -275,7 +291,8 @@ pub struct CrossingEnergyRecord {
     pub stationary_temperature_k: Option<f64>,
     /// Energy of the instanton in the coordinate of the crossing.
     pub instanton_path_energy_kcal_mol: Option<f64>,
-    /// That the instanton is far from the weak-coupling rate, and by which factor.
+    /// That the weak-coupling rate depends on where the lines end, or that the instanton is far
+    /// from it, and by which factor.
     pub warning: Option<String>,
     pub instanton_refusal: Option<Refusal>,
     /// Why the row has no rate at all.
@@ -316,6 +333,12 @@ struct Instanton {
     path_energy: f64,
 }
 
+/// Number of intervals for the states up to `energy`.
+fn intervals(energy: f64) -> usize {
+    let [fewest, most] = INTERVALS;
+    ((energy / WIDTH).ceil() as usize).clamp(fewest, most)
+}
+
 fn positive(name: &str, values: &[f64]) -> Result<(), SiError> {
     if values.iter().all(|value| value.is_finite() && *value > 0.0) {
         return Ok(());
@@ -323,19 +346,51 @@ fn positive(name: &str, values: &[f64]) -> Result<(), SiError> {
     Err(SiError::value(format!("model.{name} has to be positive")))
 }
 
-/// Status and warning of an instanton next to the counted states of the same model, which have
-/// the exact rate.
+/// The weak-coupling rate of a row and the same one with the energies in the coordinate of the
+/// crossing from the bottom of the well of the reactant.
+struct Ends {
+    rate: f64,
+    from_the_bottom: Option<f64>,
+}
+
+/// Status and warning of an instanton next to the counted states of the same model. They have
+/// the exact rate unless it depends on where the lines end.
 fn against_the_count(
     instanton: Option<f64>,
-    counted: Option<f64>,
+    counted: Option<Ends>,
     descends: bool,
 ) -> (&'static str, Option<String>) {
-    let Some((rate, exact)) = instanton.zip(counted) else {
+    let Some(Ends {
+        rate,
+        from_the_bottom,
+    }) = counted
+    else {
         return ("refused", None);
     };
-    let warning = far_from_exact("the instanton rate", (rate / exact).ln());
-    let close = descends && warning.is_none();
-    (if close { "ok" } else { "approximate" }, warning)
+    let more = from_the_bottom.map(|whole| whole / rate);
+    let more = more.filter(|more| more.is_finite() && *more > FAR_FROM_EXACT);
+    let cut = more.map(|more| {
+        format!(
+            "the counted states end at the lowest level of the reactant, and with the half \
+             quantum from there to the bottom of its well the weak-coupling rate is {more:.2} \
+             times as large"
+        )
+    });
+    let distance = instanton.and_then(|instanton| {
+        let ratio = instanton / rate;
+        let found = far_from_exact("the instanton rate", ratio.ln())?;
+        Some(if cut.is_some() {
+            format!("the instanton rate, which has no such end, is {ratio:.2} times the weak-coupling rate")
+        } else {
+            found
+        })
+    });
+    let status = match instanton {
+        None => "refused",
+        Some(_) if descends && distance.is_none() => "ok",
+        Some(_) => "approximate",
+    };
+    (status, joined(cut.into_iter().chain(distance)))
 }
 
 impl StatisticalCrossing {
@@ -379,6 +434,16 @@ impl StatisticalCrossing {
             })
         };
         let (reactant, crossing) = (body(0)?, body(1)?);
+        let log_quanta = |body: &Body| {
+            exact_sum_f64(
+                &body
+                    .omega
+                    .iter()
+                    .map(|w| ln_certified(*w))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let quantum = exp_certified(log_quanta(&reactant) - log_quanta(&crossing));
         let level = data.height_kcal_mol * KCAL_MOL
             + 0.5 * (exact_sum_f64(&crossing.omega) - exact_sum_f64(&reactant.omega));
         Ok(Self {
@@ -391,6 +456,7 @@ impl StatisticalCrossing {
             )?,
             coordinate,
             level,
+            quantum,
             degeneracy: of_reactant * isomers / of_crossing,
         })
     }
@@ -408,6 +474,7 @@ impl StatisticalCrossing {
             lowest_level_kcal_mol: self.level / KCAL_MOL,
             path_degeneracy: self.degeneracy,
             rotation: self.has_rotation(),
+            reactant_quantum_cm1: self.quantum / INVERSE_CM,
             reduced_mass_amu: self.coordinate.mass_amu,
             mean_gradient_hartree_bohr: self.coordinate.mean,
             gradient_difference_hartree_bohr: self.coordinate.difference,
@@ -486,6 +553,32 @@ impl StatisticalCrossing {
         })
     }
 
+    /// The weak-coupling sum at `energy` with the energies in the coordinate of the crossing
+    /// from the bottom of the well of the reactant.
+    ///
+    /// The probability of the lines is a smooth function of the energy, and a level of the
+    /// reactant stands for the energies within half a quantum of it. The lowest one therefore
+    /// begins at the bottom of the well, and a sum from the level itself has half of it.
+    fn counted_from_the_bottom(
+        &self,
+        rotation: Rotation,
+        energy: f64,
+        coupling: f64,
+    ) -> Result<f64, SiError> {
+        let whole = energy + 0.5 * self.quantum;
+        let intervals = intervals(whole);
+        let width = whole / intervals as f64;
+        let states = self.crossing.states(rotation, width, intervals)?.states;
+        let mut terms = Vec::with_capacity(states.len());
+        for (j, count) in states.iter().enumerate() {
+            if *count > 0.0 {
+                let left = energy - j as f64 * width;
+                terms.push(count * self.probability(Passage::WeakCoupling, left, coupling)?);
+            }
+        }
+        Ok(exact_sum_f64(&terms))
+    }
+
     /// Density of states of the reactant by steepest descent, and its `beta`.
     fn smooth_density(&self, rotation: Rotation, energy: f64) -> Result<(Density, f64), SiError> {
         let log_partition = self.reactant.log_partition(rotation)?;
@@ -553,9 +646,7 @@ impl StatisticalCrossing {
         let energy = energy_kcal_mol * KCAL_MOL;
         let rotation = self.rotation(momentum);
         let counted = self.require_level(rotation, energy).and_then(|()| {
-            let [fewest, most] = INTERVALS;
-            let intervals = ((energy / WIDTH).ceil() as usize).clamp(fewest, most);
-            self.counted(rotation, energy, coupling, intervals)
+            self.counted(rotation, energy, coupling, intervals(energy))
                 .map_err(NoResult::from)
         });
         let instanton = counted
@@ -582,8 +673,15 @@ impl StatisticalCrossing {
         let descends = found.is_some_and(|found| {
             descends(Some(found.next_order)) && descends(found.density.next_order)
         });
-        let (instanton_status, warning) =
-            against_the_count(instanton_rate, weak_coupling_rate, descends);
+        let ends = sums.and_then(|counted| {
+            let from_the_bottom = self.counted_from_the_bottom(rotation, energy, coupling);
+            Some(Ends {
+                rate: weak_coupling_rate?,
+                from_the_bottom: (from_the_bottom.ok())
+                    .map(|sum| rate(ln_certified(sum), &counted.density)),
+            })
+        });
+        let (instanton_status, warning) = against_the_count(instanton_rate, ends, descends);
         CrossingEnergyRecord {
             energy_kcal_mol,
             angular_momentum: momentum,
@@ -621,30 +719,41 @@ impl StatisticalCrossing {
     }
 
     /// Logarithm of `int P(E) exp(-beta E) dE` over the energies in the coordinate of the
-    /// crossing from the lowest level of the reactant.
+    /// crossing from `lowest`, which counts from the lowest level of the reactant.
     fn log_thermal_probability(
         &self,
         passage: Passage,
+        lowest: f64,
         beta: f64,
         coupling: f64,
     ) -> Result<f64, SiError> {
         // The probability of Landau and Zener starts at the crossing, and at a weak coupling it
         // falls from there as the inverse root of the energy. The root is the variable.
         let start = match passage {
-            Passage::WeakCoupling => 0.0,
-            Passage::LandauZener => self.level.max(0.0),
+            Passage::WeakCoupling => lowest,
+            Passage::LandauZener => self.level.max(lowest),
         };
-        let length = self.level.max(0.0) - start + DECAYED / beta;
+        let length = self.level.max(lowest) - start + DECAYED / beta;
         let rule = gauss_legendre_rule(POINTS)?;
+        // The probability of Landau and Zener is 1 at the crossing and falls over a root in
+        // proportion to the square of the coupling, so its panels get shorter towards it.
+        let mut edges = vec![0.0];
+        if let Passage::LandauZener = passage {
+            edges.extend((1..=SHORTER_PANELS).rev().map(|k| 0.5_f64.powi(k)));
+        }
+        edges.push(1.0);
         let integral = |parts: usize| -> Result<f64, SiError> {
-            let half = 0.5 / parts as f64;
-            let mut terms = Vec::with_capacity(parts * POINTS);
-            for part in 0..parts {
-                for (node, weight) in rule.nodes.iter().zip(&rule.weights) {
-                    let root = half * ((2 * part + 1) as f64 + node);
-                    let above = length * root * root;
-                    let size = 2.0 * length * root * half * weight * exp_certified(-beta * above);
-                    terms.push(size * self.probability(passage, start + above, coupling)?);
+            let mut terms = Vec::with_capacity((edges.len() - 1) * parts * POINTS);
+            for panel in edges.windows(2) {
+                let half = 0.5 * (panel[1] - panel[0]) / parts as f64;
+                for part in 0..parts {
+                    for (node, weight) in rule.nodes.iter().zip(&rule.weights) {
+                        let root = panel[0] + half * ((2 * part + 1) as f64 + node);
+                        let above = length * root * root;
+                        let size =
+                            2.0 * length * root * half * weight * exp_certified(-beta * above);
+                        terms.push(size * self.probability(passage, start + above, coupling)?);
+                    }
                 }
             }
             Ok(exact_sum_f64(&terms))
@@ -663,6 +772,44 @@ impl StatisticalCrossing {
         Err(SiError::coarse("the thermal average did not converge"))
     }
 
+    /// Refusal of a temperature at which the levels of the reactant along the coordinate of the
+    /// crossing are too far apart for an integral over its energy, whose logarithm `integral` is.
+    ///
+    /// The sum over the levels is no better rate there: far below the crossing the lines have
+    /// several times the rate of the lowest level of a well.
+    fn require_levels(&self, integral: f64, beta: f64, coupling: f64) -> Result<(), NoResult> {
+        let quanta = beta * self.quantum;
+        if quanta <= 1.0 {
+            return Ok(());
+        }
+        let count = (self.level.max(0.0) / self.quantum + DECAYED / quanta).ceil() as usize;
+        let terms: Result<Vec<f64>, SiError> = (0..=count)
+            .map(|n| {
+                let energy = n as f64 * self.quantum;
+                let weight = exp_certified(-beta * energy - integral);
+                Ok(self.quantum
+                    * weight
+                    * self.probability(Passage::WeakCoupling, energy, coupling)?)
+            })
+            .collect();
+        let ratio = exact_sum_f64(&terms?);
+        if ratio <= MOST_LEVELS_OVER_ENERGIES {
+            return Ok(());
+        }
+        Err(NoResult::new(
+            "no-rate",
+            format!(
+                "the temperature is too low for an average over a continuous energy: k_B T is {:.3} \
+                 cm^-1, the reactant has a quantum of {:.0} cm^-1 along the coordinate that \
+                 crosses, and a sum over its levels there is {ratio:.1} times the average. The \
+                 average falls to zero with the temperature, and the rate of the lowest level is \
+                 constant",
+                1.0 / (beta * INVERSE_CM),
+                self.quantum / INVERSE_CM
+            ),
+        ))
+    }
+
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> CrossingThermalRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -674,14 +821,20 @@ impl StatisticalCrossing {
                 + ln_certified(self.degeneracy)
                 - ln_certified(AU_TIME_S))
         };
-        let average = |passage: Passage| -> Result<f64, SiError> {
-            let flux = self.log_thermal_probability(passage, beta, coupling)?;
+        let average = |flux: f64| -> Result<f64, SiError> {
             Ok(exp_certified(
                 flux - ln_certified(2.0 * std::f64::consts::PI) + states()?,
             ))
         };
-        let averages = average(Passage::WeakCoupling)
-            .and_then(|weak| Ok([weak, average(Passage::LandauZener)?]));
+        let flux = |passage: Passage, lowest: f64| {
+            self.log_thermal_probability(passage, lowest, beta, coupling)
+        };
+        let averages = || -> Result<[f64; 2], NoResult> {
+            let weak = flux(Passage::WeakCoupling, 0.0)?;
+            self.require_levels(weak, beta, coupling)?;
+            Ok([average(weak)?, average(flux(Passage::LandauZener, 0.0)?)?])
+        };
+        let averages = averages();
         let instanton = || -> Result<[f64; 2], NoResult> {
             let energy = self.require_path_energy(beta)?;
             let flux = self.lines.log_thermal_flux(beta, coupling) - beta * self.level;
@@ -689,24 +842,26 @@ impl StatisticalCrossing {
         };
         let instanton = instanton();
         let found = instanton.as_ref().ok();
-        let average = averages.as_ref().ok();
-        let weak_coupling_rate = average.map(|[weak, _]| *weak);
+        let rates = averages.as_ref().ok();
+        let weak_coupling_rate = rates.map(|[weak, _]| *weak);
         let instanton_rate = found.map(|[rate, _]| *rate);
-        let (instanton_status, warning) =
-            against_the_count(instanton_rate, weak_coupling_rate, true);
+        let ends = weak_coupling_rate.map(|rate| Ends {
+            rate,
+            from_the_bottom: flux(Passage::WeakCoupling, -0.5 * self.quantum)
+                .and_then(average)
+                .ok(),
+        });
+        let (instanton_status, warning) = against_the_count(instanton_rate, ends, true);
         CrossingThermalRecord {
             temperature_k: temperature,
             weak_coupling_rate_per_s: weak_coupling_rate,
-            landau_zener_rate_per_s: average.map(|[_, landau_zener]| *landau_zener),
+            landau_zener_rate_per_s: rates.map(|[_, landau_zener]| *landau_zener),
             instanton_rate_per_s: instanton_rate,
             instanton_status,
             instanton_path_energy_kcal_mol: found.map(|[_, energy]| *energy),
             warning,
             instanton_refusal: instanton.as_ref().err().map(NoResult::refusal),
-            refusal: averages
-                .as_ref()
-                .err()
-                .map(|error| NoResult::from(error.clone()).refusal()),
+            refusal: averages.as_ref().err().map(NoResult::refusal),
             wall_seconds: started.elapsed().as_secs_f64(),
         }
     }
@@ -805,6 +960,7 @@ pub(super) fn thermal_cells(row: &CrossingThermalRecord) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crossed_lines::airy;
 
     const REACTANT: [f64; 9] = [
         848.04, 853.84, 1121.78, 1122.13, 1229.91, 1238.5, 2676.06, 2683.03, 2685.26,
@@ -943,6 +1099,146 @@ mod tests {
         let cold = model.energy_row(1.0, None, COUPLING);
         assert_eq!(cold.instanton_refusal.unwrap().kind, "below-lowest-level");
         assert!(cold.weak_coupling_rate_per_s.unwrap() > 0.0 && cold.refusal.is_none());
+    }
+
+    /// Both rates are proportional to the square of a weak coupling.
+    #[test]
+    fn a_weak_coupling_has_an_average() {
+        let model = methoxy(true);
+        let rates = |coupling: f64| {
+            let row = model.thermal_row(295.0, coupling * INVERSE_CM);
+            let square = coupling * coupling;
+            [row.weak_coupling_rate_per_s, row.landau_zener_rate_per_s]
+                .map(|rate| rate.expect("an average") / square)
+        };
+        let expected = rates(5.0);
+        for coupling in [1.0, 0.1, 1e-3] {
+            for (rate, expected) in rates(coupling).into_iter().zip(expected) {
+                assert!(
+                    (rate / expected - 1.0).abs() < 1e-3,
+                    "{coupling}: {rate:e} {expected:e}"
+                );
+            }
+        }
+    }
+
+    /// Rate over `Delta^2` of a harmonic oscillator with mass, frequency and `hbar` of one that
+    /// crosses a falling line of slope `-slope` at `place`, from the golden rule for its levels.
+    fn exact_rate_of_a_well(place: f64, slope: f64, temperature: f64) -> f64 {
+        let step = 0.01;
+        let grid: Vec<f64> = (-1000..1000).map(|i| f64::from(i) * step).collect();
+        let start = std::f64::consts::PI.powf(-0.25);
+        let mut now: Vec<f64> = grid.iter().map(|x| start * (-0.5 * x * x).exp()).collect();
+        let mut before = vec![0.0; grid.len()];
+        let scale = (2.0 * slope).cbrt();
+        let [mut sum, mut partition] = [0.0; 2];
+        for n in 0..30 {
+            let level = f64::from(n);
+            let above = level + 0.5 - 0.5 * place * place;
+            let overlap: f64 = grid
+                .iter()
+                .zip(&now)
+                .map(|(x, own)| {
+                    let line = airy(-scale * (x - place + above / slope)).unwrap();
+                    own * line.value * line.log_scale.exp()
+                })
+                .sum();
+            // The factor makes the states of the line orthogonal in the energy.
+            let overlap = overlap * step * 2.0_f64.cbrt() * slope.powf(-1.0 / 6.0);
+            let weight = (-level / temperature).exp();
+            sum += weight * 2.0 * std::f64::consts::PI * overlap * overlap;
+            partition += weight;
+            let [up, down] = [2.0 / (level + 1.0), level / (level + 1.0)].map(f64::sqrt);
+            let next = grid.iter().zip(now.iter().zip(&before));
+            let next = next
+                .map(|(x, (own, last))| up * x * own - down * last)
+                .collect();
+            before = std::mem::replace(&mut now, next);
+        }
+        sum / partition
+    }
+
+    /// Close to its lowest level a well has the rate of the energies from the bottom.
+    #[test]
+    fn a_crossing_near_the_lowest_level_has_a_warning_with_the_missing_factor() {
+        let wavenumber = 1000.0;
+        let quantum = wavenumber * INVERSE_CM;
+        let coupling = 1e-3 * quantum;
+        let force = quantum * (AMU_TO_AU * quantum).sqrt();
+        for (place, slope, temperature) in [(1.0, 2.0, 1.2), (1.0, 6.0, 0.6), (1.2, 2.0, 0.6)] {
+            let model = StatisticalCrossing::new(&CrossingData {
+                reduced_mass_amu: Some(1.0),
+                slopes: Slopes::Lengths {
+                    mean: f64::sqrt(place * slope) * force,
+                    difference: (place + slope) * force,
+                },
+                height_kcal_mol: 0.5 * place * place * quantum / KCAL_MOL,
+                frequencies: [&[wavenumber], &[]],
+                moments: [None, None],
+                symmetry: [1, 1, 1],
+            })
+            .unwrap();
+            assert!((model.summary().reactant_quantum_cm1 / wavenumber - 1.0).abs() < 1e-12);
+            let row = model.thermal_row(temperature * quantum / KB_HARTREE, coupling);
+            let exact =
+                exact_rate_of_a_well(place, slope, temperature) * 1e-6 * quantum / AU_TIME_S;
+            let cut = row.weak_coupling_rate_per_s.unwrap() / exact;
+            assert!((0.6..0.85).contains(&cut), "{cut}");
+            let warning = row.warning.unwrap();
+            let words: Vec<&str> = warning.split(' ').collect();
+            let times = words.iter().position(|word| *word == "times").unwrap();
+            let more: f64 = words[times - 1].parse().unwrap();
+            assert!((cut * more - 1.0).abs() < 0.08, "{cut} {warning}");
+            let instanton = row.instanton_rate_per_s.unwrap() / exact;
+            assert!((instanton - 1.0).abs() < 0.2, "{instanton}");
+            assert!(!warning.contains("exact"), "{warning}");
+        }
+    }
+
+    /// The rate of a cold reactant is that of its lowest level, and an integral over the energy
+    /// falls with the temperature. The average is refused before it leaves the exact one by more
+    /// than a factor of three.
+    #[test]
+    fn a_cold_reactant_has_no_average_over_a_continuous_energy() {
+        let quantum = 1000.0 * INVERSE_CM;
+        let force = quantum * (AMU_TO_AU * quantum).sqrt();
+        for (place, slope) in [(1.0, 2.0), (1.5, 2.0), (2.0, 2.0), (3.0, 3.0), (3.0, 6.0)] {
+            let model = StatisticalCrossing::new(&CrossingData {
+                reduced_mass_amu: Some(1.0),
+                slopes: Slopes::Lengths {
+                    mean: f64::sqrt(place * slope) * force,
+                    difference: (place + slope) * force,
+                },
+                height_kcal_mol: 0.5 * place * place * quantum / KCAL_MOL,
+                frequencies: [&[1000.0], &[]],
+                moments: [None, None],
+                symmetry: [1, 1, 1],
+            })
+            .unwrap();
+            let mut refused = Vec::new();
+            for temperature in [1e-3, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.7, 1.0] {
+                let row = model.thermal_row(temperature * quantum / KB_HARTREE, 1e-3 * quantum);
+                if let Some(rate) = row.weak_coupling_rate_per_s {
+                    let exact = exact_rate_of_a_well(place, slope, temperature) * 1e-6 * quantum
+                        / AU_TIME_S;
+                    let ratio = rate / exact;
+                    assert!(
+                        (0.33..3.0).contains(&ratio),
+                        "{place} {temperature}: {ratio}"
+                    );
+                } else {
+                    let refusal = row.refusal.unwrap();
+                    assert_eq!(refusal.kind, "no-rate");
+                    assert!(refusal.reason.contains("too low"), "{}", refusal.reason);
+                    assert!(row.landau_zener_rate_per_s.is_none());
+                    refused.push(temperature);
+                }
+            }
+            assert!(
+                refused.contains(&0.1) && !refused.contains(&0.5),
+                "{refused:?}"
+            );
+        }
     }
 
     /// At a high temperature the lines have the classical flux.

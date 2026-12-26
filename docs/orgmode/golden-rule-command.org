@@ -238,6 +238,8 @@ at the minimum of $W$. The thermal instanton gives $k Z$, and its prefactor is a
 
 A positive $c$ is printed and left out of the result. This happens for two lines near their crossing. The orders after $c$ are as large there and have the opposite sign.
 
+$N(E)$ is smooth, and it goes on below the lowest level of a bath or a molecule with a value that is not zero. An average over the rows from the lowest level upwards loses that part, and is then lower than the rate at the temperature. For quadratic surfaces of small molecules it was 0.94 of that rate with the energy 1.6 thermal widths above the lowest level, 0.75 with 1.0 and 0.51 with 0.5. The width is $\sqrt{W''}$. A row with less than 1.3 widths has a =warning=. For a molecule on quadratic surfaces the level is the one of its reactant surface at the crossing point, when that is higher. The rows at a temperature do not go through $N(E)$, so take these for the rate at a temperature.
+
 The time of the hop is not treated to this order: $k Z$ is the leading instanton at each temperature. =time_integral_factor= is $N(E)$ with the whole integral over this time, divided by the $N(E)$ of the row. It comes from the same steepest descent, with $k Z$ multiplied by the integral over its leading order. The bath has the integral from its exact rate at a temperature. A molecule has it from its harmonic surfaces at the crossing point, which takes no calls of an engine. For two lines it is 1. The rate in the row does not contain the factor, so that all rates of the command have the same order. Multiply =rate_per_s= and =cumulative_probability= by it for the next order. This is worth it for a molecule whose product curves down strongly at the crossing point: the factor can be several percent and more there.
 
 =ln_error= is an estimate of the whole distance to the exact golden-rule rate over smooth densities of states. It is the sum of the numerical error, the logarithm of =time_integral_factor=, and what steepest descent leaves of $N$ and of $\rho$. The last part comes from $c$: a positive one that is left out, $c^2$, and half of the change of $c$ over the width $\sqrt{W''}$. It is null where the integral over the time is not known. A harmonic molecule of two atoms has an exact rate in each of its levels. With a bond of 2000 cm⁻¹, a crossing 32 kcal/mol above the lowest level and a product that falls apart, for the levels above the lowest one:
@@ -250,7 +252,15 @@ The time of the hop is not treated to this order: $k Z$ is the leading instanton
 |     4 |                        1.008 |                  1.010 |                            1.025 |
 |     5 |                        0.987 |                  1.008 |                            1.061 |
 
-The error does not contain what the smooth densities leave out. A small molecule has separate levels, and the rates of neighbouring ones can differ by large factors. $N(E)$ is their average over an energy window that contains many levels.
+=ln_error= does not contain what the smooth densities leave out. A small molecule has separate levels, and the rates of neighbouring ones can differ by large factors. $N(E)$ is their average over an energy window that contains many levels. =level_scatter= says how much this matters for a molecule. It averages the levels of the reactant over a Gaussian window with the width $w = k_B T$ at =stationary_temperature_k=, in which $N(E)$ changes by a factor of e. The result is the typical relative difference between the number of these levels and $\rho$. It comes from the partition function $Z$ of the vibrations and the rotation at complex temperatures,
+\[
+s = \frac{\left| \int_{t_1}^{\infty} f\, dt \right|}{\sqrt{2}\; \mathrm{Re} \int_0^{t_1} f\, dt} ,
+\qquad
+f(t) = Z(\beta + i t)\, e^{i t (E + \beta w^2) - w^2 t^2 / 2} ,
+\]
+where $\beta$ is that of $\rho(E)$ and $t_1$ is the end of the first decay of $|Z|$ of the vibrations. The classical rotation decays without coming back, so it is in $Z$ but does not decide $t_1$. It takes no calls of an engine. For nine vibrations from 900 to 3100 cm⁻¹ and a window of 0.7 kcal/mol, the levels themselves scatter by 23 % around the smooth density at 3 kcal/mol, 5 % at 8 and 4 % at 13, and =level_scatter= is 0.21, 0.04 and 0.04.
+
+The rate at one energy scatters by about half to 2.5 times as much as the number of levels. From 0.05 on the row has a =warning=. A wider window makes the number smaller very soon. With =rotation = true= the rotation fills the gaps in part, and the number falls faster with the energy. There it is an upper estimate: for small molecules it is up to about three times the scatter of the exact count, and more for very light ones. It is null where the energy is too close to the lowest level for a smooth density.
 
 The exact result for two lines is, with $F^2 = |F_0 F_1|$ and $\delta F = |F_0 - F_1|$,
 \[
@@ -268,13 +278,14 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =reactant_states_per_kcal_mol=                             | $\rho(E)$.                                                                                       |
 | =ln_cumulative_probability=                                | Logarithm of =cumulative_probability=.                                                           |
 | =ln_error=                                                 | Estimated distance of $\ln k$ to the exact golden-rule rate over smooth densities of states, see above. |
+| =level_scatter=                                            | Of a molecule, the typical relative difference of its separate levels to the smooth density, averaged over $k_B T$ at =stationary_temperature_k=. |
 | =time_integral_factor=                                     | $N(E)$ with the whole integral over the time of the hop, over =cumulative_probability=.            |
 | =next_order=, =reactant_next_order=                        | $c$ for $N$ and for $\rho$. A negative one is contained in them.                                  |
 | =stationary_temperature_k=                                 | Temperature of the minimum of $W$.                                                               |
 | =correlation_return=                                       | As above, for the bath at this temperature.                                                      |
 | =action=, =product_time_fraction=                          | Those of the thermal path at this temperature.                                                   |
 | =thermal_paths=, =gradients=, =hessians=                   | Instantons and evaluations of the surfaces for the whole row.                                    |
-| =warning=                                                  | As above. For the bath it compares the thermal rates at =stationary_temperature_k=.               |
+| =warning=                                                  | As above, or that the energy is close to the lowest level of the reactant, or that the separate levels of a molecule matter. For the bath it compares the thermal rates at =stationary_temperature_k=. |
 | =refusal=, =exact_refusal=, =wall_seconds=                 | As above.                                                                                        |
 
 A row is =approximate= when one of the next orders is above 0.05 or below −0.2, when steepest descent leaves more than 0.2 of $\ln N$ or $\ln \rho$, or when =correlation_return= is above 0.01. For two lines the energy counts in units of $[\hbar^2 F^4 / 2 m\, \delta F^2]^{1/3}$, 3.0 kcal/mol in the example:
@@ -291,6 +302,7 @@ A row is =approximate= when one of the next orders is above 0.05 or below −0.2
 Rows are refused in these cases:
 - Two lines above the crossing, with the kind =above-crossing=. Two paths in real time interfere there and $N(E)$ oscillates, which one instanton does not contain. The exact result stays in the row.
 - The bath or a molecule at or below the lowest level of the reactant or of the product, with the kind =no-rate=. The reason has the level. For a molecule it is that of the harmonic vibrations around the minimum of each surface, and a product without a minimum has none.
+- The bath or a molecule so close above the lowest level of the reactant that the energy is too low for a path, with the kind =no-rate=. A path has its energy as an average over many levels. The row is refused where steepest descent leaves 1 or more of $\ln \rho$, which is where a vibration has less than about a fifth of a quantum on average. With the whole rotation it is refused where the classical body has at most one state below the energy. A molecule on quadratic surfaces needs this energy above the lowest level of its reactant surface at the crossing point too. No path is calculated for such a row.
 - The bath with a =correlation_return= of 0.9 and above, with the kind =no-rate=.
 
 The bath has no exact result at a fixed energy. Its levels are separate, so =exact_refusal= has the kind =no-exact-result=.
@@ -375,6 +387,20 @@ from the partition functions and not from the rows, so they do not depend on the
 | 20               | 1.52 × 10⁹         | 1.33 × 10⁹        | 1.49 × 10⁹                  |
 | 40               | 8.82 × 10⁹         | 8.63 × 10⁹        | 8.83 × 10⁹                  |
 
+** The end at the lowest level
+$P$ is a smooth function of the energy in the coordinate that crosses, and a molecule has levels there. A level stands for the energies within half a quantum of it, so the lowest one begins at the bottom of the well. The counted rates begin at the level itself, half a quantum $\Omega / 2$ higher. This matters when much of the rate comes from the lowest level: when the crossing is close to it, or when the molecule is cold. $\Omega$ is the product of the frequencies of the reactant over that of the crossing point, =reactant_quantum_cm1= in the report. For a harmonic reactant this is exact.
+
+The command calculates the weak-coupling rate a second time from the bottom of the well. The row has a =warning= with the factor when the second rate is more than 1.1 times the first. A harmonic well with a line as its product has an exact golden-rule rate to compare with. With the crossing within 0.3 quanta of the lowest level, a product 1.7 to 8.6 times as steep as the reactant and $k_B T$ from 0.6 to 3 quanta:
+
+| Rate                                    | Over the exact one |
+|-----------------------------------------+--------------------|
+| from the lowest level, as in the report | 0.49 to 0.92       |
+| from the bottom of the well             | 0.90 to 0.98       |
+
+Multiply the rate by the factor of the warning for such a crossing. Do not do this for a crossing far above the lowest level at a low temperature. There the lines give too large a rate even without the energies below the level, and the factor only shows that the rate comes from the bottom of the well. The example at 295 K is such a case, with a factor of 1.71. Take [[*Quadratic surfaces][quadratic surfaces]] or engines there.
+
+An average over a continuous energy has no meaning when only the lowest level counts. It falls to zero in proportion to the temperature, and the rate of the lowest level is constant. The command therefore compares the average with $\Omega$ times the sum over the levels $n \Omega$. It refuses the temperature with the kind =no-rate= when the sum is more than twice the average. For crossings 0 to 4 quanta above the lowest level this happens below a $k_B T$ between 0.17 and 0.35 $\Omega$. In the example $\Omega$ is 1052 cm⁻¹, and the sum is 1.13 times the average at 400 K, 1.67 times at 295 K and 3.5 times at 200 K. The example has a rate at 270 K and none at 260 K and below. The averages that are left are within a factor of three of the exact ones for these crossings. The sum is no better rate: for a crossing 4 quanta above the lowest level it is five times the exact one in the cold.
+
 ** The mass belongs to the slopes
 The slopes have to be derivatives by the coordinate that has the mass $\mu$. The rates depend on $\delta F^2 / \mu$ and $F^2 / \mu$ only. With the Cartesian gradients $g_0$ and $g_1$ and the mass $m_i$ of each coordinate, $\delta F^2 / \mu$ is $\sum_i (g_0 - g_1)_i^2 / m_i$. Two pairs of a slope and a mass have this value:
 
@@ -389,7 +415,7 @@ The masses are the same when all atoms that move have the same mass. Otherwise t
 - With =mean_gradient_hartree_bohr= and =gradient_difference_hartree_bohr= the command cannot check the mass, and says so on standard error.
 
 ** Fields
-=crossing_point= in the report has the lowest level of the crossing point above that of the reactant, the path degeneracy $\sigma_R m / \sigma_X$, whether the energies have the rotation, and the mass and the slopes in the rates. =matching_mass_amu= is the mass of the gradients, or null without them, and =mass_warning= is the text of the warning, or null.
+=crossing_point= in the report has the lowest level of the crossing point above that of the reactant, the path degeneracy $\sigma_R m / \sigma_X$, whether the energies have the rotation, the quantum $\Omega$ of the reactant along the coordinate that crosses, and the mass and the slopes in the rates. =matching_mass_amu= is the mass of the gradients, or null without them, and =mass_warning= is the text of the warning, or null.
 
 | Field                                              | Meaning                                                                       |
 |----------------------------------------------------+-------------------------------------------------------------------------------|
@@ -398,13 +424,13 @@ The masses are the same when all atoms that move have the same mass. Otherwise t
 | =weak_coupling_cumulative_probability=, =landau_zener_cumulative_probability=, =instanton_cumulative_probability= | $N(E)$ without it. |
 | =reactant_states_per_kcal_mol=                     | $\rho(E)$ of the first two rates.                                             |
 | =instanton_status=                                 | =ok= when the instanton and the weak-coupling rate in the row differ by at most a factor of 1.1 and steepest descent is good, =approximate= otherwise, or =refused=. |
-| =warning=                                          | Null, or how many times the weak-coupling rate the instanton rate is, when they differ by more than a factor of 1.1. The weak-coupling rate is the exact one here. |
+| =warning=                                          | Null, or how many times as large the weak-coupling rate is from the bottom of the well, or how many times the weak-coupling rate the instanton rate is, each when it is more than a factor of 1.1. Without the first warning the weak-coupling rate is the exact one here. |
 | =next_order=, =reactant_next_order=, =stationary_temperature_k= | As above, for the instanton.                                     |
 | =instanton_path_energy_kcal_mol=                   | Energy of the instanton in the coordinate that crosses, from the lowest level of the reactant. |
 | =instanton_refusal=                                | Null, or why there is no instanton.                                           |
 | =refusal=                                          | Null, or why the row has no rate at all. The exit status is 3 when every row has one. |
 
-An instanton with a path energy at or below zero is refused with the kind =below-lowest-level=: the straight lines go on below the reactant, and a molecule does not. The counted rates stay in the row. They end at the lowest level by a cut and not by a turning point, so take [[*Quadratic surfaces][quadratic surfaces]] or engines when much of the rate comes from there.
+An instanton with a path energy at or below zero is refused with the kind =below-lowest-level=: the straight lines go on below the reactant, and a molecule does not. The counted rates stay in the row, see [[*The end at the lowest level][the end at the lowest level]].
 
 A crossing whose product is higher than the lowest level of the reactant needs its reverse rate: the lines know nothing of the minimum of the product.
 

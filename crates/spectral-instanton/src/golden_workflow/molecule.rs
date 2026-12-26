@@ -14,16 +14,18 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, l
 use serde::{Deserialize, Serialize};
 
 use super::fixed_energy::{
-    descends, flux, log_rate, require_bound_energy, require_rotation, settles, thermal_density,
-    Cost, Density, EnergyRecord, NoResult,
+    descends, flux, level_scatter, log_rate, near_the_lowest_level, reactant_states,
+    require_bound_energy, require_rotation, separate_levels, settles, Cost, Density, EnergyRecord,
+    NoResult,
 };
 use super::hop_time::HopTime;
-use super::{instanton, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
+use super::{instanton, joined, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
 use crate::climb::relax_minimum;
 use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
+use crate::laplace_inversion::AtEnergy;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::{
     height_of_minimum, lobatto_golden_rule_rate, log_rigid_factor, mass_weighted, minimum_offset,
@@ -34,7 +36,6 @@ use crate::nonadiabatic_lobatto::{
 use crate::pes::{Pes, PesDeriv};
 use crate::rearrangements::{distance, equivalent_crossings, rearrangements, EquivalentCrossings};
 use crate::spectral::ExternalMotion;
-use crate::spin_boson::log_vibrational_partition;
 use crate::state_count::{Rotation, Rotor};
 use crate::units::KB_HARTREE;
 use crate::RgpotGate;
@@ -202,15 +203,17 @@ impl Pes for Quadratic {
 }
 
 impl Quadratic {
+    /// Frequencies at the minimum, or `None` without a minimum.
+    fn frequencies(&self) -> Option<Vec<f64>> {
+        let curvatures = linalg::eigvalsh_values(&self.hessian, self.gradient.len()).ok()?;
+        let bound = curvatures.iter().all(|curvature| *curvature > 0.0);
+        bound.then(|| curvatures.iter().map(|value| value.sqrt()).collect())
+    }
+
     /// The minimum and the lowest vibrational level there, or `None` without a minimum.
     fn bottom(&self) -> Option<(Vec<f64>, f64)> {
-        let n = self.gradient.len();
-        let curvatures = linalg::eigvalsh_values(&self.hessian, n).ok()?;
-        if !curvatures.iter().all(|curvature| *curvature > 0.0) {
-            return None;
-        }
-        let shift = linalg::solve(&self.hessian, n, &self.gradient).ok()?;
-        let frequencies: Vec<f64> = curvatures.iter().map(|value| value.sqrt()).collect();
+        let frequencies = self.frequencies()?;
+        let shift = linalg::solve(&self.hessian, self.gradient.len(), &self.gradient).ok()?;
         let level = exact_sum_f64(&[
             self.energy,
             -0.5 * exact_dot_f64(&self.gradient, &shift),
@@ -338,6 +341,9 @@ struct Solved {
     next_order: Option<f64>,
     /// What steepest descent leaves of it, for a row at an energy.
     remainder: f64,
+    /// Distance of the energy to the lowest level of the reactant surface over the width of the
+    /// thermal distribution, for a row at an energy.
+    widths: Option<f64>,
     /// Logarithm of [`EnergyRecord::time_integral_factor`].
     log_time_factor: Option<f64>,
     path: LobattoGoldenRate,
@@ -712,6 +718,7 @@ impl Molecule {
                         beta,
                         next_order: None,
                         remainder: 0.0,
+                        widths: None,
                         log_time_factor: None,
                         path,
                     })
@@ -781,17 +788,20 @@ impl Molecule {
             require_bound_energy(energy)?;
             let rotor = Rotor::of_atoms(&self.minimum, &coordinate_masses(&self.masses_amu))?;
             require_rotation("reactant", &rotor, rotation, 0.0, energy)?;
-            let turning = rotor.log_partition(rotation)?;
-            let density = thermal_density(self.modes(), energy, &|beta| {
-                log_vibrational_partition(&self.frequencies, beta) + turning(beta)
-            })?;
+            let density = reactant_states(&self.frequencies, &rotor, rotation, energy)?;
             let channels = self.channels(rotation)?;
             let mut open = Vec::with_capacity(channels.len());
             for channel in channels {
                 let (reactant, product) = channel.lowest_levels(&mut cost);
                 // The reactant does have states at this energy, so its surface is wrong here.
+                let (mut above, mut coldest) = (energy, density.beta);
                 if let Some(level) = reactant {
                     require_rotation("reactant", &rotor, rotation, level - zero_point, energy)?;
+                    let own = energy + zero_point - level;
+                    above = above.min(own);
+                    if let Some(states) = channel.reactant_states(own)? {
+                        coldest = states.beta;
+                    }
                 }
                 let product = match product {
                     Some((geometry, level)) => {
@@ -800,12 +810,17 @@ impl Molecule {
                     }
                     None => Ok(()),
                 };
-                open.push(product.map(|()| channel).map_err(NoResult::closed));
+                open.push(
+                    product
+                        .map(|()| (channel, above, coldest))
+                        .map_err(NoResult::closed),
+                );
             }
             Ok((open, density))
         };
         let prepared = prepare();
         let mut density = None;
+        let mut filled = None;
         let solved = prepared.map(|(channels, states)| {
             density = Some(Density {
                 log: states.log,
@@ -813,10 +828,14 @@ impl Molecule {
                 next_order: Some(states.next_order),
                 remainder: states.remainder,
             });
-            let mut solve = |channel: Result<Channel<'_>, NoResult>| -> Result<Solved, NoResult> {
-                let channel = &channel?;
+            filled = Some(states.beta);
+            type Open<'a> = Result<(Channel<'a>, f64, f64), NoResult>;
+            let mut solve = |open: Open<'_>| -> Result<Solved, NoResult> {
+                let (channel, above, coldest) = &open?;
                 let energy = energy + zero_point;
-                let start = channel.start_beta(energy)?;
+                // At one temperature a path has more energy than the reactant, since the rate rises
+                // with the temperature. So it has this energy at a lower temperature.
+                let start = channel.start_beta(energy)?.max(*coldest);
                 let flux = flux(channel, energy, start, coupling, &mut cost)?;
                 // The vibrations of the minimum are in the density of states too, with at most the
                 // weight that they have here.
@@ -827,6 +846,7 @@ impl Molecule {
                     beta: flux.at.beta,
                     next_order: Some(flux.at.next_order),
                     remainder: flux.at.remainder,
+                    widths: Some(above / flux.at.spread),
                     log_time_factor: flux.log_time_factor,
                     path: flux.path,
                 })
@@ -846,6 +866,16 @@ impl Molecule {
             found.and_then(|_| density.as_ref().and_then(|density| density.next_order));
         let settled = density.as_ref().is_none_or(|one| settles(one.remainder))
             && (solved.iter().flatten().flatten()).all(|one| settles(one.remainder));
+        // The coldest path has the narrowest window.
+        let coldest = (solved.iter().flatten().flatten()).map(|one| one.beta);
+        let width = 1.0 / coldest.fold(0.0, f64::max);
+        let level_scatter = found.zip(filled).and_then(|(_, beta)| {
+            let rotor =
+                Rotor::of_atoms(&self.minimum, &coordinate_masses(&self.masses_amu)).ok()?;
+            let power = rotor.classical_power(rotation);
+            let turning = rotor.decay(rotation, beta).ok()?;
+            level_scatter(&self.frequencies, (power, &turning), beta, energy, width)
+        });
         let log = found.map(|total| total.log);
         let rate = |log: f64| {
             density
@@ -879,6 +909,7 @@ impl Molecule {
                 .and_then(|total| total.error)
                 .zip(density.as_ref())
                 .map(|(error, density)| error + density.error + density.remainder),
+            level_scatter,
             time_integral_factor: found.and_then(|total| total.time_factor),
             next_order,
             reactant_next_order,
@@ -889,7 +920,12 @@ impl Molecule {
             thermal_paths: cost.paths,
             gradients: cost.gradients,
             hessians: cost.hessians,
-            warning: None,
+            warning: found.and_then(|_| {
+                let widths = (solved.iter().flatten().flatten()).filter_map(|one| one.widths);
+                let near = near_the_lowest_level(widths.fold(f64::INFINITY, f64::min));
+                let levels = level_scatter.and_then(|scatter| separate_levels(scatter, width));
+                joined(near.into_iter().chain(levels))
+            }),
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
             channels: Some(self.records(&solved, |solved| rate(solved.log))),
@@ -1127,6 +1163,16 @@ impl<'a> Channel<'a> {
         };
         let product = engines.product_well(&self.molecule.crossing, linear, cost);
         (None, product.and_then(level))
+    }
+
+    /// The states of the quadratic surface of the reactant at the crossing point, at an energy
+    /// above the lowest level that it has there. `None` for a surface without a minimum.
+    fn reactant_states(&self, above: f64) -> Result<Option<AtEnergy>, NoResult> {
+        let Some(frequencies) = self.internal[0].frequencies() else {
+            return Ok(None);
+        };
+        let rotor = Rotor::of_atoms(&self.molecule.crossing, &self.masses)?;
+        reactant_states(&frequencies, &rotor, self.rotation, above).map(Some)
     }
 
     /// Displacement of the atoms from the crossing point in Cartesian coordinates.
@@ -1450,7 +1496,9 @@ impl ThermalPaths for Channel<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fixed_energy::thermal_density;
     use super::*;
+    use crate::spin_boson::log_vibrational_partition;
     use crate::workflow::EngineEval;
 
     const LIGHT: f64 = 1.007_825_03;
@@ -1583,6 +1631,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_energy_close_to_the_lowest_level_of_the_reactant_needs_no_path() {
+        let molecule = pyramid([LIGHT; 3], false);
+        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let (reactant, _) = channels[0].lowest_levels(&mut Cost::default());
+        let level = (reactant.unwrap() - zero_point) / KCAL_MOL;
+        for (above, rotates) in [(0.02, false), (0.3, false), (0.01, true)] {
+            let molecule = pyramid([LIGHT; 3], false).rotating(rotates);
+            let row = molecule.energy_row(level + above, None, 1e-4);
+            let refusal = row.refusal.unwrap();
+            assert_eq!(refusal.kind, "no-rate");
+            let place = format!("too low for a path: it is {above:.3} kcal/mol above");
+            assert!(refusal.reason.contains(&place), "{}", refusal.reason);
+            assert_eq!(row.thermal_paths, 0);
+        }
+        let engine = pyramid([LIGHT; 3], true).energy_row(0.1, None, 1e-4);
+        let reason = engine.refusal.unwrap().reason;
+        assert!(reason.contains("0.100 kcal/mol above"), "{reason}");
+        assert_eq!((engine.thermal_paths, engine.gradients), (0, 0));
+    }
+
+    /// The search starts where the reactant has this energy, which is far colder than the path of
+    /// two lines.
+    #[test]
+    fn a_turning_molecule_has_a_rate_close_to_its_lowest_level() {
+        let molecule = pyramid([LIGHT; 3], false).rotating(true);
+        let row = molecule.energy_row(1.7, None, 1e-4);
+        assert_eq!(row.status, "ok", "{:?}", row.refusal);
+        assert!(row.stationary_temperature_k.unwrap() < 60.0);
+        assert!(row.thermal_paths <= 30, "{}", row.thermal_paths);
+    }
+
     /// The lengths of the six springs are free of each other, so the product relaxes to the
     /// energy of the one that is pulled.
     #[test]
@@ -1666,6 +1747,16 @@ mod tests {
             let error = row.ln_error.unwrap();
             assert!(distance.abs() < error, "{level}: {distance} {error}");
             assert!(level == 1 || error < 0.08, "{level}: {error}");
+            // One vibration has fewer levels than a smooth density needs, until the average is
+            // wider than its quantum.
+            let scatter = row.level_scatter.unwrap();
+            assert_eq!(scatter > 0.1, level < 5, "{level}: {scatter}");
+            let warning = row.warning.unwrap_or_default();
+            assert_eq!(
+                warning.contains("separate levels at this"),
+                level < 5,
+                "{warning}"
+            );
             // Far enough from the lowest level and the crossing, the integral over the time is
             // most of the distance.
             if (2..5).contains(&level) {

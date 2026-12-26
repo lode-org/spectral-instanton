@@ -43,9 +43,9 @@ pub struct ExactLog {
 
 /// `Ai(z) = exp(log_scale) value`.
 #[derive(Clone, Copy, Debug)]
-struct ScaledAiry {
-    log_scale: f64,
-    value: f64,
+pub(crate) struct ScaledAiry {
+    pub log_scale: f64,
+    pub value: f64,
     /// Estimated error of `value`.
     error: f64,
 }
@@ -57,7 +57,7 @@ struct ScaledAiry {
 /// ```
 /// `sigma = sqrt(z)` is the saddle, where the exponential is all of the decay of `Ai`. The
 /// integrand is even and analytic, so the trapezoidal rule converges exponentially.
-fn airy(z: f64) -> Result<ScaledAiry, SiError> {
+pub(crate) fn airy(z: f64) -> Result<ScaledAiry, SiError> {
     let sigma = if z > 1.0 {
         z.sqrt()
     } else {

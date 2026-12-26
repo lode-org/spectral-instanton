@@ -738,6 +738,12 @@ fn instanton(
     )
 }
 
+/// The warning of a row with all its reasons.
+fn joined(reasons: impl IntoIterator<Item = String>) -> Option<String> {
+    let reasons: Vec<String> = reasons.into_iter().collect();
+    (!reasons.is_empty()).then(|| reasons.join("; "))
+}
+
 /// The warning of `rate` when it is more than a factor of [`FAR_FROM_EXACT`] from the exact
 /// one. Its argument is the logarithm of the instanton rate over the exact rate.
 fn far_from_exact(rate: &str, log_ratio: f64) -> Option<String> {

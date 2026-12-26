@@ -707,6 +707,15 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
     assert!(factor > 0.5 && factor < 2.0, "{row}");
     assert!(number(row, "ln_error") > factor.ln().abs(), "{row}");
     assert!(number(row, "ln_error") < 0.5, "{row}");
+    // Four atoms have few levels at this energy.
+    let scatter = number(row, "level_scatter");
+    let warning = row["warning"].as_str().unwrap_or_default();
+    assert!(scatter > 0.0 && scatter < 1.0, "{row}");
+    assert_eq!(
+        warning.contains("separate levels at this"),
+        scatter > 0.05,
+        "{row}"
+    );
     let channels = row["channels"].as_array().unwrap();
     let sum: f64 = channels.iter().map(|one| number(one, "rate_per_s")).sum();
     assert_close("sum", sum, number(row, "rate_per_s"), 1e-12);
@@ -762,6 +771,35 @@ fn a_fixed_energy_can_contain_the_rotation() {
     let states = "reactant_states_per_kcal_mol";
     assert!(number(turning, states) > 100.0 * number(still, states));
     assert!(turning.get("angular_momentum").is_none());
+}
+
+#[test]
+fn an_energy_just_above_the_lowest_level_is_too_low_for_a_path() {
+    // The quadratic surface of the reactant has its lowest level at 1.575 kcal/mol.
+    for (name, energies, model) in [
+        (
+            "low-energy",
+            "energies_kcal_mol = [1.6]",
+            "coupling_cm1 = 10.0",
+        ),
+        (
+            "low-rotation",
+            "energies_kcal_mol = [1.59]",
+            "coupling_cm1 = 10.0\nrotation = true",
+        ),
+    ] {
+        let change = [
+            ("temperatures = [600.0]", energies),
+            ("coupling_cm1 = 10.0", model),
+        ];
+        let output = golden_rule(&molecule(name, &change), &[]);
+        assert_eq!(output.status.code(), Some(3), "{name}");
+        let row = &report(&output)["results"][0];
+        assert_eq!(row["refusal"]["kind"], "no-rate", "{row}");
+        let reason = row["refusal"]["reason"].as_str().unwrap();
+        assert!(reason.contains("too low for a path"), "{reason}");
+        assert_eq!(row["thermal_paths"], 0);
+    }
 }
 
 #[test]
@@ -873,8 +911,23 @@ fn the_gradients_give_the_mass_of_the_shipped_crossing_point() {
 }
 
 #[test]
+fn a_cold_crossing_point_has_no_average_over_a_continuous_energy() {
+    let change = ("temperatures = [295.0]", "temperatures = [295.0, 1.0]");
+    let report = report(&golden_rule(&crossing("cold", &[change]), &[]));
+    let averages = report["averages"].as_array().unwrap();
+    assert!(averages[0]["refusal"].is_null());
+    let cold = &averages[1];
+    assert_eq!(cold["refusal"]["kind"], "no-rate", "{cold}");
+    let reason = cold["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("temperature is too low"), "{reason}");
+    assert!(cold["weak_coupling_rate_per_s"].is_null());
+    assert!(cold["landau_zener_rate_per_s"].is_null());
+}
+
+#[test]
 fn a_mass_that_does_not_belong_to_the_gradients_has_a_warning() {
-    let output = golden_rule(&crossing("other-mass", &[OTHER_MASS]), &[]);
+    let warmer = ("temperatures = [295.0]", "temperatures = [400.0]");
+    let output = golden_rule(&crossing("other-mass", &[OTHER_MASS, warmer]), &[]);
     assert_eq!(output.status.code(), Some(0));
     let report = report(&output);
     let point = &report["crossing_point"];
@@ -882,9 +935,9 @@ fn a_mass_that_does_not_belong_to_the_gradients_has_a_warning() {
     let warning = point["mass_warning"].as_str().unwrap();
     assert!(warning.contains("2.5 amu") && warning.contains("4.2028 amu"));
     assert!(stderr(&output).contains(warning));
-    // A lighter coordinate tunnels more.
+    // A lighter coordinate tunnels more than the shipped one with its 4.6e5.
     let weak = number(&report["averages"][0], "weak_coupling_rate_per_s");
-    assert!(weak > 1.2e5, "{weak}");
+    assert!(weak > 1.5e6, "{weak}");
 }
 
 /// The lengths of the gradients have the same rates, but nothing to compare the mass with.

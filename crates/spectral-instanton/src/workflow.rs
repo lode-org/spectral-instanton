@@ -23,10 +23,20 @@ use crate::{
     Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError, AMU,
     KB_DEFAULT,
 };
+use crate::forcegate::{LARGEST_ENERGY_JUMP, WRONG_STATE};
 use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile};
 
 pub(crate) const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
 const TWO_CALL_STEP_BOHR: f64 = 3.0e-4;
+
+/// Steps of a differenced product after the first one, by that one. The last is short enough
+/// for a surface that bends too much for a long step.
+const OTHER_PRODUCT_STEPS: [f64; 3] = [0.9, 1.1, 0.5];
+/// Largest change of a central difference when its step doubles, by the largest curvature met
+/// so far. AM1 of hydroxymethylene stays below 0.004, and a wrong state gives about 1.
+const LARGEST_STEP_CHANGE: f64 = 0.05;
+/// Hartree/bohr. What an electronic-structure code leaves in a gradient is smaller.
+const SMALLEST_GRADIENT_JUMP: f64 = 1.0e-4;
 
 mod crossover;
 mod rate_constant;
@@ -1060,7 +1070,7 @@ pub fn execute(
             if config.determinant == crate::DeterminantRoute::Interpolated {
                 use_whole_hessians(&mut pes, &stats)?;
             }
-            let energy = pes.one(&geometry.coordinates_bohr)?.0;
+            let energy = pes.settled(&geometry.coordinates_bohr)?.0;
             check_translation(&config.system, geometry, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
@@ -2975,6 +2985,8 @@ pub(crate) struct EngineSurface {
     calls: u64,
     exact_products: u64,
     hessians: u64,
+    /// Length of the largest product along a unit vector that was in order, in atomic units.
+    largest_curvature: f64,
 }
 
 impl EngineSurface {
@@ -3006,6 +3018,7 @@ impl EngineSurface {
                 calls: 0,
                 exact_products: 0,
                 hessians: 0,
+                largest_curvature: 0.0,
             })
         };
         if let Some(angles) = skew_angles(&geometry.cell_angstrom) {
@@ -3163,7 +3176,8 @@ impl EngineSurface {
         Ok(hessian)
     }
 
-    /// `H v` from central differences of the gradient along `v`.
+    /// `H v` from central differences of the gradient along `v`. A gradient of
+    /// another electronic state is taken again with other steps.
     fn difference_product(
         &mut self,
         x: &[f64],
@@ -3175,27 +3189,64 @@ impl EngineSurface {
         if norm <= f64::EPSILON {
             return Ok(vec![0.0; x.len()]);
         }
-        let mut central = |width: f64| -> Result<Vec<f64>, SiError> {
-            let mut displaced = |sign: f64| {
-                let point: Vec<f64> = x
-                    .iter()
-                    .zip(v)
-                    .map(|(point, direction)| point + sign * width * direction / norm)
-                    .collect();
-                self.one(&point).map(|(_, gradient)| gradient)
+        let unit: Vec<f64> = v.iter().map(|value| value / norm).collect();
+        for factor in [1.0].into_iter().chain(OTHER_PRODUCT_STEPS) {
+            let step = factor * step;
+            let (narrow, jump) = self.central_difference(x, &unit, step)?;
+            let product = if method == HvpMethod::TwoCall {
+                (!(jump > LARGEST_ENERGY_JUMP)).then_some(narrow)
+            } else {
+                let (wide, _) = self.central_difference(x, &unit, 2.0 * step)?;
+                self.steps_agree(&narrow, &wide, step)
+                    .then(|| fourth_order(&narrow, &wide))
             };
-            let (plus, minus) = (displaced(1.0)?, displaced(-1.0)?);
-            Ok(plus
-                .iter()
-                .zip(&minus)
-                .map(|(plus, minus)| (plus - minus) * norm / (2.0 * width))
-                .collect())
-        };
-        let narrow = central(step)?;
-        if method == HvpMethod::TwoCall {
-            return Ok(narrow);
+            if let Some(product) = product {
+                return Ok(product.into_iter().map(|value| value * norm).collect());
+            }
         }
-        Ok(fourth_order(&narrow, &central(2.0 * step)?))
+        Err(SiError::runtime(format!(
+            "the gradients of the engine near one geometry do not belong to one smooth surface: the Hessian-vector product along one direction stays inconsistent with {} different steps. {WRONG_STATE}",
+            1 + OTHER_PRODUCT_STEPS.len(),
+        )))
+    }
+
+    /// Central difference of the gradient along the unit vector `unit`, and how far the
+    /// change of the energy is from the integral of the two gradients.
+    fn central_difference(
+        &mut self,
+        x: &[f64],
+        unit: &[f64],
+        step: f64,
+    ) -> Result<(Vec<f64>, f64), SiError> {
+        let mut displaced = |sign: f64| {
+            let point: Vec<f64> = x
+                .iter()
+                .zip(unit)
+                .map(|(point, direction)| point + sign * step * direction)
+                .collect();
+            self.one(&point)
+        };
+        let (plus, minus) = (displaced(1.0)?, displaced(-1.0)?);
+        let pairs = || plus.1.iter().zip(&minus.1);
+        let slopes: f64 = pairs().zip(unit).map(|((a, b), unit)| (a + b) * unit).sum();
+        let difference = pairs().map(|(a, b)| (a - b) / (2.0 * step)).collect();
+        Ok((difference, (plus.0 - minus.0 - step * slopes).abs()))
+    }
+
+    /// Whether the central differences with `step` and with twice of it belong to one smooth
+    /// surface. A gradient of another state is in one of them only, or enters both with
+    /// different weights.
+    fn steps_agree(&mut self, narrow: &[f64], wide: &[f64], step: f64) -> bool {
+        let size = |values: &[f64]| values.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let change: Vec<f64> = narrow.iter().zip(wide).map(|(a, b)| a - b).collect();
+        let (change, larger) = (size(&change), size(narrow).max(size(wide)));
+        // Numbers that are not finite pass, and the caller refuses them.
+        let apart = change > LARGEST_STEP_CHANGE * larger.max(self.largest_curvature)
+            && 2.0 * step * change > SMALLEST_GRADIENT_JUMP;
+        if !apart {
+            self.largest_curvature = self.largest_curvature.max(larger);
+        }
+        !apart
     }
 
     /// Products along the unit vectors with the step and with half of it.
@@ -3367,7 +3418,7 @@ impl WorkflowOracle {
                 .first()
                 .copied()
                 .ok_or_else(|| SiError::runtime("CBE returned no saddle energy")),
-            Self::Rgpot(pes) => pes.one(coordinates).map(|point| point.0),
+            Self::Rgpot(pes) => pes.settled(coordinates).map(|point| point.0),
         }
     }
 
@@ -3925,8 +3976,14 @@ mod tests {
         use rgpot_core::engine::{
             CoordTransformFn, EnginePotential, EngineSymbols, RgpotEngineCaps, RgpotEnginePot,
         };
+        use std::cell::Cell;
         use std::ffi::{c_char, c_int, c_long, c_void};
         use std::ptr::NonNull;
+
+        thread_local! {
+            /// Which of the next calls come from another electronic state, one bit for each.
+            pub static OTHER_STATE: Cell<u64> = const { Cell::new(0) };
+        }
 
         unsafe extern "C" fn version() -> c_int {
             1
@@ -3956,6 +4013,12 @@ mod tests {
                 let [x, y, z] = *r.cast::<[f64; 3]>();
                 *energy = y * x * x + z.powi(4);
                 *forces.cast::<[f64; 3]>() = [-2.0 * x * y, -x * x, -4.0 * z.powi(3)];
+                let next = OTHER_STATE.get();
+                OTHER_STATE.set(next >> 1);
+                if next & 1 == 1 {
+                    *energy += 4.5;
+                    *forces = 3.0 - 2.0 * x * y;
+                }
             }
             0
         }
@@ -3994,6 +4057,7 @@ mod tests {
                 calls: 0,
                 exact_products: 0,
                 hessians: 0,
+                largest_curvature: 0.0,
             }
         }
     }
@@ -4098,6 +4162,41 @@ mod tests {
         assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
         assert_eq!(error(HvpMethod::Exact), 0.0);
         assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
+    }
+
+    #[test]
+    fn a_product_with_a_gradient_of_another_state_is_taken_again() {
+        let (x, v) = ([0.7, -0.4, 1.1], [0.3, 1.2, -2.0]);
+        for (method, calls) in [(HvpMethod::FourCall, 4), (HvpMethod::TwoCall, 2)] {
+            let source = HvpSource::new(method, None).expect("source");
+            let (mut gate, handle) = surface_gate(quartic::surface(false), source);
+            let clean = gate.product(&x, &v).expect("product");
+            let mut before = lock_engine(&handle).expect("engine").calls;
+            assert_eq!(before, calls);
+            for wrong in 1..1 << calls {
+                quartic::OTHER_STATE.set(wrong);
+                let again = gate.product(&x, &v).expect("product");
+                for (again, clean) in again.iter().zip(&clean) {
+                    assert!((again - clean).abs() < 1e-7, "{method:?} {wrong}");
+                }
+                let after = lock_engine(&handle).expect("engine").calls;
+                // Here the other state has the same curvature, so a pair of calls from it
+                // gives the right difference.
+                let mixed = [wrong & 3, wrong >> 2]
+                    .into_iter()
+                    .any(|pair| pair == 1 || pair == 2);
+                assert_eq!(after - before, if mixed { 2 * calls } else { calls });
+                before = after;
+            }
+            quartic::OTHER_STATE.set(0x5555);
+            let error = gate.product(&x, &v).expect_err("changing state");
+            assert!(error.to_string().contains("electronic state"), "{error}");
+            assert_eq!(
+                lock_engine(&handle).expect("engine").calls,
+                before + 4 * calls
+            );
+            quartic::OTHER_STATE.set(0);
+        }
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub enum GeneralizedNaRefusal {
         path: f64,
         minimum: f64,
     },
+    /// The next order of the integral over time is `next_order` times the rate.
+    TimeIntegral { next_order: f64 },
     /// The contributions of the branches cancel.
     Cancelled { x_alpha: f64 },
     /// The rate still changes by the fraction `change` when the elements of a panel are
@@ -84,6 +86,11 @@ impl fmt::Display for GeneralizedNaRefusal {
                  fluctuations c(0) is smallest at {minimum:.2}, which changes the rate by about \
                  {:+.0} %",
                 100.0 * change
+            ),
+            Self::TimeIntegral { next_order } => write!(
+                f,
+                "the next order of the integral over time is {next_order:+.1} times the rate, so \
+                 the expansion around the path does not give the rate"
             ),
             Self::Cancelled { x_alpha } => write!(
                 f,

@@ -60,28 +60,28 @@ The paper takes $k_\mathrm{BO}$ from ring-polymer dynamics. Here it is an instan
 ** The error
 =log10_error= is an estimate of the whole error, and no bound. It has the error of the formula, 30 % where the lower surface matters, those of both limits, and the anharmonicity of the reactant. =errors= has the parts, which add up in squares.
 
-The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside the error bar in 163 of them. Half of the bars are below 0.16, which is a factor of 1.5, and the largest one is 0.35. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test.
+The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside the error bar in 162 of them. Half of the bars are below 0.16, which is a factor of 1.5, and the largest one is 0.35. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test.
 
 | $\beta \epsilon$ | $\beta \hbar \Omega$ | $\gamma / \Omega$ | Error bars   | Largest distance |
 |------------------+-----------------------+-------------------+--------------+------------------|
 |                0 |                     4 |                 1 | 0.01 to 0.21 |             0.05 |
-|                0 |                   0.5 |                 1 | 0.02 to 0.20 |             0.03 |
+|                0 |                   0.5 |                 1 | 0.02 to 0.20 |             0.04 |
 |                0 |                     4 |                32 | 0.01 to 0.35 |             0.22 |
 |                0 |                   0.5 |                32 | 0.06 to 0.28 |             0.02 |
 |               15 |                     4 |                 1 | 0.01 to 0.20 |             0.07 |
-|               15 |                   0.5 |                 1 | 0.02 to 0.20 |             0.03 |
+|               15 |                   0.5 |                 1 | 0.01 to 0.20 |             0.04 |
 |               15 |                     4 |                32 | 0.01 to 0.33 |             0.31 |
 |               15 |                   0.5 |                32 | 0.06 to 0.27 |             0.11 |
 
-The rate is too large for the two baths with a high frequency and a strong friction, by up to a factor of two. The one exact rate outside its bar is there.
+The rate is too large for the two baths with a high frequency and a strong friction, by up to a factor of two. One of the two exact rates outside their bars is there. The other one is that of the slow bath with the driving force and a friction of 1, at the weakest coupling: the rate is 5 % too large and its bar is 3 %.
 
-A double well in one coordinate is a second test. It showed that the golden-rule orbit has to change with the coupling, which counts below a coupling of 1 here, and nothing was adjusted for the other rows. These are two harmonic wells at $\pm 4$ in units of their width, from a file of diabatic states, at $\beta \hbar \omega = 6$:
+A double well in one coordinate is a second test. It showed that the action of the golden-rule orbit has to change with the coupling, which counts below a coupling of 1 here. That term follows from the potentials and has no fitted number. These are two harmonic wells at $\pm 4$ in units of their width, from a file of diabatic states, at $\beta \hbar \omega = 6$:
 
 | Coupling over $\hbar \omega$ | Joined rate        | Exact  |
 |------------------------------+--------------------+--------|
 |                    $10^{-4}$ | -19.65 $\pm$ 0.04  | -19.63 |
-|                         0.25 | -12.86 $\pm$ 0.05  | -12.83 |
-|                          0.5 | -12.26 $\pm$ 0.06  | -12.20 |
+|                         0.25 | -12.84 $\pm$ 0.05  | -12.83 |
+|                          0.5 | -12.21 $\pm$ 0.07  | -12.20 |
 |                            1 | -11.50 $\pm$ 0.09  | -11.51 |
 |                            3 | -9.62 $\pm$ 0.14   | -9.62  |
 |                            5 | -7.54 $\pm$ 0.16   | -7.53  |
@@ -93,7 +93,7 @@ A row has no rate when one of the limits is missing:
 - The reaction is in the inverted regime. The golden-rule path has no real hop there.
 - The golden rule has no rate. The [[file:golden-rule-command.org][golden-rule command]] has the reasons.
 
-=log10_golden_rule= stays in the row when it is known. A file of diabatic states with more than one crossing cannot be used.
+=log10_golden_rule= stays in the row when it is known. A file of diabatic states with more than one crossing, or with more than one minimum of the reactant, cannot be used.
 
 ** Report
 The exit status and the first fields are those of the other models below, and =states= is that of the golden-rule command. The rates are $k$ and not $k Z_R$.

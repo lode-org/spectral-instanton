@@ -134,7 +134,21 @@ fn a_double_well_from_a_file_has_its_exact_rates_at_all_couplings() {
         let error = number(row, "log10_error");
         let distance = (number(row, "log10_reduced_rate") - exact).abs();
         assert!(distance < error && error < 0.2, "{exact}: {row}");
-        assert!(distance < 0.06, "{exact}: {row}");
+        assert!(distance < 0.03, "{exact}: {row}");
+    }
+}
+
+#[test]
+fn the_sign_of_the_coupling_does_not_matter() {
+    let factors = (FACTORS, "coupling_factors = [0.1, 1.0]");
+    let sign = ("coupling_cm1 = 208.51044", "coupling_cm1 = -208.51044");
+    let [plus, minus] = [bath("plus", &[factors]), bath("minus", &[factors, sign])]
+        .map(|config| report(&any_coupling(&config, &[])));
+    for row in 0..2 {
+        let [plus, minus] = [&plus, &minus].map(|report| &report["results"][row]);
+        for key in ["log10_reduced_rate", "log10_error", "coupling_cm1"] {
+            assert_eq!(number(plus, key), number(minus, key), "{key}");
+        }
     }
 }
 
@@ -168,6 +182,22 @@ fn a_row_without_one_of_the_limits_is_refused() {
     let table = String::from_utf8_lossy(&output.stdout);
     assert!(table.starts_with("system,command,model,modes,temperature_k,coupling_factor"));
     assert!(table.contains("inverted regime"), "{table}");
+}
+
+/// The rate would miss the other wells of the reactant without a word.
+#[test]
+fn a_reactant_with_several_minima_is_refused() {
+    let config = double_well("several-minima", json!([[0.0]]), 263.0, &[1.0]);
+    let path = config.with_file_name("states.json");
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let minima = file["states"][0]["minima_bohr"].as_array_mut().unwrap();
+    minima.push(json!([5.0]));
+    std::fs::write(&path, file.to_string()).unwrap();
+    let output = any_coupling(&config, &[]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{errors}");
+    assert!(output.stdout.is_empty());
+    assert!(errors.contains("one entry in `minima_bohr`"), "{errors}");
 }
 
 #[test]

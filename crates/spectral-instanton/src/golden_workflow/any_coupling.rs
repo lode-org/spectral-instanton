@@ -292,7 +292,7 @@ struct Golden {
 struct Reaction<'a, S> {
     states: &'a S,
     beta: f64,
-    /// The coupling of the model over that of `states`.
+    /// The coupling of the model over that of `states`. Its sign changes no rate.
     unit: f64,
     minimum: Vec<f64>,
     crossing: Vec<f64>,
@@ -341,7 +341,7 @@ impl<'a> Reaction<'a, Bath<'a>> {
         Self {
             states,
             beta,
-            unit: coupling,
+            unit: coupling.abs(),
             minimum: seed.reactant,
             crossing: seed.hop,
             frequencies: bath.frequencies().to_vec(),

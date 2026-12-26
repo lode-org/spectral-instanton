@@ -432,7 +432,8 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                 (time, half) = (*next, there);
             }
         }
-        exact_sum_f64(&parts)
+        // Each side runs from the hop to the turning point, and the orbit goes there and back.
+        2.0 * exact_sum_f64(&parts)
     }
 
     /// `ln k` of classical particles on this surface with the coupling `values` at the
@@ -569,10 +570,10 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         };
         // The classical particles feel the whole change of the barrier, and those that tunnel
         // far below the crossing only that along their path.
-        // The fluctuations about the path change as much as its action, and are left out.
+        // The change of the fluctuations about the path is left out.
         let lowered = (limit + self.lowering(cusp) - deeper).clamp(lowest, highest);
         let spread = ((highest - lowered) * (weight * (1.0 - weight)).sqrt())
-            .hypot((1.0 - weight) * (lowered - lowest));
+            .hypot(0.5 * (1.0 - weight) * (lowered - lowest));
         let mut found = LowerRate {
             ln_rate: lowered + weight * (highest - lowered),
             error: spread,

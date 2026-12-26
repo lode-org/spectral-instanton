@@ -9,7 +9,7 @@ use crate::error::{KrylovRefusal, ShapeContext, ShapeRefusal, SiError};
 use crate::harmonics::cosine_table;
 use crate::linalg::{self, dot, norm2, orthonormal_span};
 use crate::newton::{LinearResidual, NewtonIterate, StepMetric};
-use crate::pes::Pes;
+use crate::pes::{hessian_columns, Pes};
 use crate::spectral::{self, PI};
 #[cfg(test)]
 use crate::trace::{SolverEvent, SolverTraceSink};
@@ -25,7 +25,7 @@ pub const ORBIT_STEPS: usize = 200;
 /// A step costs one gradient at each node and a Jacobian costs `n_dof`
 /// products there, each worth about two gradients. A Jacobian that would not
 /// halve the residual in that many steps is worth less than its successor.
-fn stale_contraction(n_dof: usize) -> f64 {
+pub(crate) fn stale_contraction(n_dof: usize) -> f64 {
     pow_certified(HALVING, 1.0 / (2.0 * n_dof as f64))
 }
 
@@ -132,6 +132,8 @@ fn masses_scale(masses: &[f64], omega: f64, k: usize, beta: f64) -> Vec<f64> {
     masses.iter().map(|m| m * s).collect()
 }
 
+/// The second variation of the action on the cosines, from the Hessians `h` at
+/// the nodes `theta`.
 fn jacobian(
     h: &[f64],
     theta: &[f64],
@@ -143,24 +145,8 @@ fn jacobian(
     beta: f64,
     masses: &[f64],
 ) -> Vec<f64> {
-    let n = theta.len();
     let kd = k_count * d;
-    let mut jac = vec![0.0; kd * kd];
-    let cos = cosine_table(theta, k_count);
-    for t in 0..n {
-        for k in 0..k_count {
-            let left = weights[t] * cos[t * k_count + k];
-            for l in 0..k_count {
-                let wgt = left * cos[t * k_count + l];
-                for a in 0..d {
-                    let p = k * d + a;
-                    for b in 0..d {
-                        jac[p * kd + (l * d + b)] += wgt * h[(t * d + a) * d + b];
-                    }
-                }
-            }
-        }
-    }
+    let mut jac = cosine_pair_block(theta, weights, h, d, k_count);
     for k in 1..k_count {
         let fac = (omega * k as f64).powi(2) * (beta / 2.0);
         for a in 0..d {
@@ -418,43 +404,29 @@ fn apply_hessian(
     v: &[f64],
     transpose: bool,
 ) -> Result<Vec<f64>, SiError> {
-    let (theta, _, weights) = cc_grid(m, beta)?;
-    let n = theta.len();
-    let omega = 2.0 * PI / beta;
-    let cos = cosine_table(&theta, k_count);
-    let mut dx = vec![0.0; n * d];
-    for t in 0..n {
-        for l in 0..k_count {
-            let c = cos[t * k_count + l];
-            for b in 0..d {
-                dx[t * d + b] += c * v[l * d + b];
-            }
-        }
+    let dx = crate::dct::cc_synthesize(v, k_count, d, m)?;
+    if h.len() != dx.len() * d {
+        return Err(SiError::value("nodal Hessians of the wrong length"));
     }
-    let mut y = vec![0.0; n * d];
-    for t in 0..n {
-        for a in 0..d {
-            let mut s = 0.0;
-            for b in 0..d {
+    let mut y = vec![0.0; dx.len()];
+    for ((hessian, dx), y) in h
+        .chunks_exact(d * d)
+        .zip(dx.chunks_exact(d))
+        .zip(y.chunks_exact_mut(d))
+    {
+        for (a, slot) in y.iter_mut().enumerate() {
+            for (b, dx) in dx.iter().enumerate() {
                 let hab = if transpose {
-                    h[(t * d + b) * d + a]
+                    hessian[b * d + a]
                 } else {
-                    h[(t * d + a) * d + b]
+                    hessian[a * d + b]
                 };
-                s += hab * dx[t * d + b];
-            }
-            y[t * d + a] = s;
-        }
-    }
-    let mut out = vec![0.0; k_count * d];
-    for t in 0..n {
-        for k in 0..k_count {
-            let w = weights[t] * cos[t * k_count + k];
-            for a in 0..d {
-                out[k * d + a] += w * y[t * d + a];
+                *slot += hab * dx;
             }
         }
     }
+    let mut out = crate::dct::cc_project(&y, m, k_count, d, beta)?;
+    let omega = 2.0 * PI / beta;
     for k in 1..k_count {
         let fac = (omega * k as f64).powi(2) * (beta / 2.0);
         for a in 0..d {
@@ -1475,60 +1447,83 @@ pub(crate) fn coefficient_step_norms(
     Ok(norms)
 }
 
-/// Galerkin Jacobian times `v`, from one directional product at each node.
+/// The second variation of the action on the cosines of one orbit, held as the
+/// Hessians of the surface at the nodes.
 ///
-/// The bead Hessian is not stored. The kinetic term is the same diagonal
-/// `jacobian` adds.
-pub fn product_jacobian_matvec<P: Pes>(
-    coeff: &[f64],
-    m: usize,
+/// [`measure`](Self::measure) asks the surface for one directional product per
+/// coordinate at each node. [`product`](Self::product) then applies the matrix
+/// without the surface, so a Krylov method can take any number of products.
+pub(crate) struct NodalJacobian<'a> {
+    masses: &'a [f64],
     k_count: usize,
-    d: usize,
+    m: usize,
     beta: f64,
-    masses: &[f64],
-    v: &[f64],
+    hessians: Vec<f64>,
+}
+
+impl<'a> NodalJacobian<'a> {
+    pub(crate) fn measure<P: Pes>(
+        coeff: &[f64],
+        k_count: usize,
+        beta: f64,
+        masses: &'a [f64],
+        pes: &mut P,
+        counter: &mut CallCounter,
+    ) -> Result<Self, SiError> {
+        let (m, d) = (dealias_m(k_count), masses.len());
+        let x = crate::dct::cc_synthesize(coeff, k_count, d, m)?;
+        Ok(Self {
+            masses,
+            k_count,
+            m,
+            beta,
+            hessians: nodal_hessians(&x, d, pes, counter)?,
+        })
+    }
+
+    /// The matrix on the first `k_count` cosines.
+    pub(crate) fn leading_block(&self, k_count: usize) -> Result<Vec<f64>, SiError> {
+        bordered_from_columns(
+            &self.hessians,
+            self.m,
+            k_count,
+            self.masses.len(),
+            self.beta,
+            self.masses,
+            &[],
+            0,
+        )
+    }
+
+    /// The matrix times `v`.
+    pub(crate) fn product(&self, v: &[f64]) -> Result<Vec<f64>, SiError> {
+        jacobian_matvec(
+            &self.hessians,
+            self.m,
+            self.k_count,
+            self.masses.len(),
+            self.beta,
+            self.masses,
+            v,
+        )
+    }
+}
+
+/// The Hessian at each of the geometries `x`, from one directional product per
+/// coordinate.
+fn nodal_hessians<P: Pes>(
+    x: &[f64],
+    d: usize,
     pes: &mut P,
     counter: &mut CallCounter,
 ) -> Result<Vec<f64>, SiError> {
-    let (theta, _, weights) = cc_grid(m, beta)?;
-    let nodes = theta.len();
-    let omega = 2.0 * PI / beta;
-    let x = crate::dct::cc_synthesize(coeff, k_count, d, m)?;
-    let cos = cosine_table(&theta, k_count);
-    let mut dx = vec![0.0; nodes * d];
-    for t in 0..nodes {
-        for l in 0..k_count {
-            let c = cos[t * k_count + l];
-            for b in 0..d {
-                dx[t * d + b] += c * v[l * d + b];
-            }
-        }
+    let unit = vec![1.0; d];
+    let mut hessians = Vec::with_capacity(x.len() * d);
+    for geometry in x.chunks_exact(d) {
+        hessians.extend(hessian_columns(pes, geometry, &unit)?);
+        counter.add_products(d);
     }
-    let mut y = vec![0.0; nodes * d];
-    for t in 0..nodes {
-        let hv = pes.product(&x[t * d..(t + 1) * d], &dx[t * d..(t + 1) * d])?;
-        if hv.len() != d {
-            return Err(SiError::value("directional product length"));
-        }
-        y[t * d..(t + 1) * d].copy_from_slice(&hv);
-    }
-    counter.add_products(nodes);
-    let mut out = vec![0.0; k_count * d];
-    for t in 0..nodes {
-        for k in 0..k_count {
-            let w = weights[t] * cos[t * k_count + k];
-            for a in 0..d {
-                out[k * d + a] += w * y[t * d + a];
-            }
-        }
-    }
-    for k in 1..k_count {
-        let fac = (omega * k as f64).powi(2) * (beta / 2.0);
-        for a in 0..d {
-            out[k * d + a] += masses[a] * fac * v[k * d + a];
-        }
-    }
-    Ok(out)
+    Ok(hessians)
 }
 
 /// Certify the inertia of the complete retained cosine-Galerkin Hessian.
@@ -1868,24 +1863,8 @@ fn bordered_matrix<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
 ) -> Result<(Vec<f64>, MeasuredHessians), SiError> {
-    let (theta, _, _) = cc_grid(m, beta)?;
-    let nodes = theta.len();
     let x = crate::dct::cc_synthesize(coeff, k_count, d, m)?;
-    let mut columns = vec![0.0; nodes * d * d];
-    for b in 0..d {
-        for t in 0..nodes {
-            let mut direction = vec![0.0; d];
-            direction[b] = 1.0;
-            let hv = pes.product(&x[t * d..(t + 1) * d], &direction)?;
-            if hv.len() != d {
-                return Err(SiError::value("orbit Jacobian product length"));
-            }
-            counter.add_products(1);
-            for a in 0..d {
-                columns[(t * d + a) * d + b] = hv[a];
-            }
-        }
-    }
+    let columns = nodal_hessians(&x, d, pes, counter)?;
     let measured = MeasuredHessians {
         m,
         beta,
@@ -1913,15 +1892,18 @@ fn bordered_from_columns(
 ) -> Result<Vec<f64>, SiError> {
     let n = k_count * d;
     let (theta, _, weights) = cc_grid(m, beta)?;
-    let mut jac = cosine_pair_block(&theta, &weights, columns, d, k_count);
     let omega = 2.0 * PI / beta;
-    for k in 1..k_count {
-        let fac = (omega * k as f64).powi(2) * (beta / 2.0);
-        for a in 0..d {
-            let i = k * d + a;
-            jac[i * n + i] += masses[a] * fac;
-        }
-    }
+    let mut jac = jacobian(
+        columns,
+        &theta,
+        &weights,
+        &[],
+        k_count,
+        d,
+        omega,
+        beta,
+        masses,
+    );
     for i in 0..n {
         for j in (i + 1)..n {
             let mean = 0.5 * (jac[i * n + j] + jac[j * n + i]);
@@ -2116,6 +2098,23 @@ struct BorderedFactor {
     matrix: Option<Vec<f64>>,
 }
 
+/// Whether `trial` keeps a quarter of the kinetic integral of `coeff`.
+///
+/// The constant path at a stationary point solves the equations of an orbit
+/// too. A curvature Jacobian learnt from few points far from the saddle can
+/// overshoot by a large factor and land there.
+pub(crate) fn keeps_its_kinetic_integral(
+    coeff: &[f64],
+    trial: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+) -> bool {
+    let kinetic =
+        |coeff: &[f64]| spectral::kinetic_integrals(coeff, k_count, masses.len(), beta, masses).1;
+    kinetic(trial) >= HALVING * HALVING * kinetic(coeff)
+}
+
 /// The bordered cosine equations as [`chord_newton`] sees them.
 struct CosineNewton<'a, P> {
     k_count: usize,
@@ -2261,16 +2260,8 @@ impl<P: Pes> ChordProblem for CosineNewton<'_, P> {
         Ok(step)
     }
 
-    /// The constant path at a stationary point solves the same equations. A
-    /// curvature Jacobian learnt from few points far from the saddle can
-    /// overshoot by a large factor and land there, so a trial has to keep a
-    /// quarter of the kinetic integral.
     fn admissible(&mut self, x: &[f64], trial: &[f64]) -> bool {
-        let d = self.masses.len();
-        let kinetic = |coeff: &[f64]| {
-            spectral::kinetic_integrals(coeff, self.k_count, d, self.beta, self.masses).1
-        };
-        kinetic(trial) >= HALVING * HALVING * kinetic(x)
+        keeps_its_kinetic_integral(x, trial, self.k_count, self.beta, self.masses)
     }
 
     fn fits(&self, factor: &BorderedFactor, at: &ProjectedResidual) -> bool {
@@ -2338,6 +2329,18 @@ impl<P: Pes> ChordProblem for CosineNewton<'_, P> {
             krylov_final_relative_residual: None,
         });
         Ok(())
+    }
+}
+
+/// The error of an orbit solve on `k_count` cosines that [`chord_newton`] gave up.
+pub(crate) fn chord_refusal(error: ChordError<SiError>, k_count: usize) -> SiError {
+    match error {
+        ChordError::Problem(error) => error,
+        ChordError::Rejected { measure, .. } => SiError::runtime(format!(
+            "Newton step rejected down to one eighth at residual {measure:.3e} with {k_count} cosines"
+        )),
+        ChordError::StepLimit { attempts, measure } => SiError::orbit_search(measure, attempts),
+        other => SiError::runtime(other.to_string()),
     }
 }
 
@@ -2419,18 +2422,8 @@ pub fn newton_cc<P: Pes>(
         .with_refresh_above(Some(stale_contraction(masses.len())));
     options.floor = floor;
     options.secant = secant.then_some(SecantKind::Bofill);
-    let solved = chord_newton(&mut problem, coeff_in.to_vec(), initial, &options).map_err(
-        |error| match error {
-            ChordError::Problem(error) => error,
-            ChordError::Rejected { measure, .. } => SiError::runtime(format!(
-                "Newton step rejected down to one eighth at residual {measure:.3e} with {k_count} cosines"
-            )),
-            ChordError::StepLimit { attempts, measure } => {
-                SiError::orbit_search(measure, attempts)
-            }
-            other => SiError::runtime(other.to_string()),
-        },
-    )?;
+    let solved = chord_newton(&mut problem, coeff_in.to_vec(), initial, &options)
+        .map_err(|error| chord_refusal(error, k_count))?;
     Ok(NewtonOut {
         coeff: solved.x,
         residual: solved.measure,
@@ -2508,6 +2501,66 @@ mod matvec_tests {
             }
         }
         assert!(worst < 1.0e-13, "largest difference {worst:e}");
+    }
+
+    /// The nodal Jacobian against the assembled matrix, and the surface calls
+    /// it takes.
+    #[test]
+    fn the_nodal_jacobian_applies_the_assembled_matrix() {
+        let (k_count, k_leading, beta) = (6usize, 4usize, 40.0);
+        let masses = [1.5, 0.75];
+        let d = masses.len();
+        let n = k_count * d;
+        let coeff: Vec<f64> = (0..n).map(|i| 2.0 / (1.0 + i as f64)).collect();
+        let m = dealias_m(k_count);
+        let mut well = crate::doublewell::CoupledWell::new(1.0);
+        let mut counter = CallCounter::default();
+        let matrix = galerkin_cc(
+            &coeff,
+            k_count,
+            beta,
+            &masses,
+            &mut well,
+            &mut counter,
+            true,
+            m,
+        )
+        .expect("a surface with both derivatives")
+        .jac
+        .expect("the assembled matrix");
+
+        let mut counter = CallCounter::default();
+        let jacobian =
+            NodalJacobian::measure(&coeff, k_count, beta, &masses, &mut well, &mut counter)
+                .expect("the coupled well has products");
+        assert_eq!(counter.hessian, (d * (m + 1)) as u64);
+        assert_eq!((counter.energy, counter.gradient), (0, 0));
+
+        let largest = matrix.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+        let bar = (n * (m + 1)) as f64 * f64::EPSILON * largest;
+        for column in 0..n {
+            let mut unit = vec![0.0; n];
+            unit[column] = 1.0;
+            let image = jacobian.product(&unit).expect("a product");
+            for (row, value) in image.iter().enumerate() {
+                let gap = (value - matrix[row * n + column]).abs();
+                assert!(
+                    gap <= bar,
+                    "row {row} column {column}: {gap:e} above {bar:e}"
+                );
+            }
+        }
+        let side = k_leading * d;
+        let block = jacobian.leading_block(k_leading).expect("the block");
+        for row in 0..side {
+            for column in 0..side {
+                let gap = (block[row * side + column] - matrix[row * n + column]).abs();
+                assert!(
+                    gap <= bar,
+                    "row {row} column {column}: {gap:e} above {bar:e}"
+                );
+            }
+        }
     }
 
     /// A quartic well that can withhold its gradient or its Hessian.

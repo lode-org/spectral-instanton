@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Check the closed LI-pipeline record.
 
-Counter rows are ``CallCounter`` output. ``product_jacobian_matvec`` evaluates
-one directional product per node and then calls ``counter.add(nodes, 2)``,
-which increments ``energy``, ``gradient``, and ``hessian`` together. Adding
-``gradient`` and ``hessian`` counts those products twice.
+Counter rows are ``CallCounter`` output. At the base revision of the record
+``product_jacobian_matvec`` evaluates one directional product per node and then
+calls ``counter.add(nodes, 2)``, which increments ``energy``, ``gradient``, and
+``hessian`` together. Adding ``gradient`` and ``hessian`` counts those products
+twice.
 
 Primitive totals are the sums of the per-row ``geom`` and ``prod`` columns in
 the recount files. Those columns are snapshots of ``CbePes`` entry points from

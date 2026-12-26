@@ -4,7 +4,7 @@ use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::harmonics;
 use crate::linalg::{self, orthonormal_span};
-use crate::pes::Pes;
+use crate::pes::{hessian_columns, Pes};
 use rgsafemath_core::{cospi_certified, ln_certified};
 
 pub const PI: f64 = std::f64::consts::PI;
@@ -1453,17 +1453,14 @@ pub fn hessians_at_nodes<P: Pes>(
     let tau: Vec<f64> = nodes.iter().map(|&i| i as f64 * beta / n as f64).collect();
     let uniq = cosine_path(coeff, k_count, d, beta, &tau);
     let n_u = tau.len();
-    let mut h_u = vec![0.0; n_u * d * d];
-    for column in 0..d {
-        for bead in 0..n_u {
-            let geometry = &uniq[bead * d..(bead + 1) * d];
-            let mut direction = vec![0.0; d];
-            direction[column] = 1.0;
-            let image = pes.product(geometry, &direction)?;
-            for row in 0..d {
-                h_u[(bead * d + row) * d + column] = image[row];
-            }
-        }
+    let mut h_u = Vec::with_capacity(n_u * d * d);
+    let unit = vec![1.0; d];
+    for bead in 0..n_u {
+        h_u.extend(hessian_columns(
+            pes,
+            &uniq[bead * d..(bead + 1) * d],
+            &unit,
+        )?);
     }
     for bead in 0..n_u {
         for row in 0..d {

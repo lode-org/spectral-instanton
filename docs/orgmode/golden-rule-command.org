@@ -510,7 +510,7 @@ The configuration =crates/spectral-instanton/examples/config/golden-rule-branch-
 - *Near it.* On the real axis $c$ has a minimum in front of the branch point. The integral over real time goes through this minimum, and the rate is steepest descent of the whole $c$ there with the next order. This needs no form of $\Theta$ and $S$, and it is one formula on both sides of the branch point and for more than one.
 - *Paths that merge.* On an anharmonic wall $\Theta$ can also be zero because two paths merge. The correlation function then has no branch point, and this integral no meaning. A path in front of it keeps the instanton rate with a =warning=, and one behind it is refused.
 - *Next to a barrier.* There $\Theta$ changes along the path too, and the [[*Paths that merge][integral over the energy]] has this part. The command compares the path with the one along straight lines, and only what the other coordinates add counts. Such a path keeps the instanton rate, with a =warning= when a branch point is near or the comparison fails.
-- *How good it is.* For 100 random pairs of harmonic wells in two and three coordinates, 33 had a branch point that counts. The rates of 28 of them were within 10 % of the exact ones. The others were 0.65 to 1.43 times the exact rate, because the correlation function has more than its first decay.
+- *How good it is.* In a check with 141 random pairs of harmonic wells in two and three coordinates, 49 had a branch point that counts. The rates of 45 of them were within 10 % of the exact ones. The other four were 0.65, 0.83, 1.12 and 1.43 times the exact rate, without a =warning=, because the correlation function has more than its first decay.
 
 =branch_point= in a path has these fields:
 

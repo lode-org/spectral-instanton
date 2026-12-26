@@ -6103,21 +6103,31 @@ where
             return Ok(None);
         }
         self.products += 1;
-        let first = &levels[..levels.len().min(NOISE_LEVELS)];
         if !self.pes.redraw_noise(1) {
-            return Ok(Some(ProductNoise::of(&self.changes(first)?)));
+            return Ok(Some(self.changes(levels, &enough)?));
         }
-        let mut draws = Vec::with_capacity(NOISE_DRAWS as usize);
+        let mut draws: Vec<Vec<f64>> = Vec::with_capacity(NOISE_DRAWS as usize);
         for draw in 1..=NOISE_DRAWS {
             self.pes.redraw_noise(draw);
-            draws.push(ProductNoise::of(&self.changes(first)?));
+            draws.push(self.changes(levels, &enough)?);
         }
-        Ok(Some(ProductNoise::mean_square(&draws)))
+        let count = draws.iter().map(Vec::len).min().unwrap_or(0);
+        let mut combined = Vec::with_capacity(count);
+        for level in 0..count {
+            let squares: f64 = draws.iter().map(|draw| draw[level].powi(2)).sum();
+            let size = (squares / draws.len().max(1) as f64).sqrt();
+            combined.push(size.copysign(draws[0][level]));
+        }
+        Ok(Some(combined))
     }
 
     /// Change of `ln D_B + ln D_C` at each of `levels` with the independent
-    /// products.
-    fn changes(&mut self, levels: &[TableLevel]) -> Result<Vec<f64>, SiError> {
+    /// products, until there are `enough`.
+    fn changes(
+        &mut self,
+        levels: &[TableLevel],
+        enough: &impl Fn(&[f64]) -> bool,
+    ) -> Result<Vec<f64>, SiError> {
         self.drop_columns(self.generation);
         self.independent = true;
         let mut changes = Vec::with_capacity(NOISE_LEVELS);
@@ -6133,7 +6143,7 @@ where
                 break;
             }
         }
-        Ok(Some(changes))
+        Ok(changes)
     }
 
     /// Error of `ln κ` from noise in stored Hessians, which the levels share
@@ -6154,7 +6164,7 @@ where
             if !self.pes.redraw_noise(draw) {
                 return Ok(0.0);
             }
-            let changes = self.changes(levels);
+            let changes = self.changes(levels, &|_| false);
             self.independent = false;
             self.drop_columns(self.generation);
             let change: f64 = changes?.iter().zip(&weights).map(|(c, w)| c * w).sum();

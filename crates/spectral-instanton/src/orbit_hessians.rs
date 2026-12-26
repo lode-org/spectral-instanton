@@ -278,36 +278,6 @@ impl LastOrbit {
     }
 }
 
-/// The orbit of the last of several runs, which is the only one to hand out: an
-/// abandoned run may find one where the run that counts finds none.
-#[derive(Default)]
-pub(crate) struct LastOrbit(Option<(Vec<f64>, usize, ChirpMap)>);
-
-impl LastOrbit {
-    pub(crate) fn forget(&mut self) {
-        self.0 = None;
-    }
-
-    pub(crate) fn keep(
-        &mut self,
-        coeff: &[f64],
-        k_count: usize,
-        map: ChirpMap,
-    ) -> Result<(), SiError> {
-        self.0 = Some((coeff.to_vec(), k_count, map));
-        Ok(())
-    }
-
-    pub(crate) fn hand_to(
-        self,
-        mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
-    ) -> Result<(), SiError> {
-        self.0.map_or(Ok(()), |(coeff, k_count, map)| {
-            observe(&coeff, k_count, map)
-        })
-    }
-}
-
 /// Runs a rate, and again when it is refused: with the default target in place
 /// of a larger one, and then on [`ColdCurvature::Surface`] in place of
 /// [`ColdCurvature::Interpolated`].

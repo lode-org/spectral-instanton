@@ -3773,7 +3773,7 @@ impl EngineSurface {
                     let longest = widths.iter().copied().fold(0.0, f64::max);
                     let reach = OTHER_PRODUCT_STEPS
                         .into_iter()
-                        .fold(1.0, |far, f| far.max(f));
+                        .fold(1.0_f64, |far, f| far.max(f));
                     let line = |share: f64| -> Vec<f64> {
                         let place = reach * longest * (2.0 * share - 1.0);
                         (x.iter().zip(unit))

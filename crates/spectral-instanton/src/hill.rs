@@ -15,7 +15,8 @@ use crate::hill_band::{
 };
 use crate::linalg::{self, EPS};
 use rgsafemath_core::{
-    exp_certified, ln1p_certified, ln_certified, sincospi_certified, sinpi_certified,
+    exp_certified, ln1p_certified, ln_certified, pow_certified, sin_certified, sincos_certified,
+    sincospi_certified, sinh_certified, sinhcosh_certified, sinpi_certified,
 };
 
 fn prefactor_invalid(detail: &'static str) -> SiError {
@@ -318,7 +319,7 @@ fn matsubara_j_cut(beta: f64, power_sum: f64, eta: f64) -> usize {
     if pref <= eta {
         return 2;
     }
-    let j = (pref / eta).powf(1.0 / 3.0).ceil() as usize;
+    let j = pow_certified(pref / eta, 1.0 / 3.0).ceil() as usize;
     j.max(2)
 }
 
@@ -331,7 +332,7 @@ fn sinh_tail(omega2: f64, beta: f64, modes: usize) -> f64 {
     }
     let full = if omega2 > 0.0 {
         let arg = 0.5 * beta * omega2.sqrt();
-        let sinh = arg.sinh();
+        let sinh = sinh_certified(arg);
         if sinh.is_finite() {
             ln_certified(sinh / arg)
         } else {
@@ -343,7 +344,7 @@ fn sinh_tail(omega2: f64, beta: f64, modes: usize) -> f64 {
         }
     } else if omega2 < 0.0 {
         let arg = 0.5 * beta * (-omega2).sqrt();
-        ln_certified((arg.sin() / arg).abs())
+        ln_certified((sin_certified(arg) / arg).abs())
     } else {
         0.0
     };
@@ -387,7 +388,8 @@ fn curvature_weight(u: f64) -> Option<f64> {
             let e = exp_certified(-2.0 * y);
             1.0 + 2.0 * e / (1.0 - e)
         } else {
-            y.cosh() / y.sinh()
+            let (sinh, cosh) = sinhcosh_certified(y);
+            cosh / sinh
         };
         let weight = PI * coth / s;
         if weight.is_finite() {
@@ -443,8 +445,8 @@ fn equal_square(u: f64) -> Option<f64> {
                 let csch = 2.0 * e / (1.0 - e2);
                 (coth, csch * csch)
             } else {
-                let sinh = y.sinh();
-                (y.cosh() / sinh, 1.0 / (sinh * sinh))
+                let (sinh, cosh) = sinhcosh_certified(y);
+                (cosh / sinh, 1.0 / (sinh * sinh))
             };
             PI * coth / (2.0 * s.powi(3)) + PI * PI * csch2 / (2.0 * s * s)
         }
@@ -3662,7 +3664,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
     // directly with Euler--Maclaurin closure: completely free of `sinh` overflow and
     // of `sin(a)/a` poles for negative curvature at deep T.
     if a2.abs() < 0.25 * mp1 * mp1 {
-        let asymptotic_extension = f64::EPSILON.powf(-1.0 / 6.0).ceil() as usize;
+        let asymptotic_extension = pow_certified(f64::EPSILON, -1.0 / 6.0).ceil() as usize;
         let k_cut = modes
             .checked_mul(8)
             .and_then(|scaled| scaled.checked_add(asymptotic_extension))
@@ -3714,7 +3716,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
             let a2 = arg * arg;
             1.0 - a2 / 6.0 + a2 * a2 / 120.0
         } else {
-            arg.sin() / arg
+            sin_certified(arg) / arg
         };
         let mag = ratio.abs();
         if !mag.is_finite() || mag <= 0.0 {
@@ -3749,7 +3751,7 @@ pub(crate) fn exterior_green_sum(omega2: f64, beta: f64, modes: usize) -> Result
     let a2 = omega2 * fac;
     let pole = || prefactor_invalid("the exterior Green function has a pole");
     if omega2 == 0.0 || a < 0.25 * modes as f64 {
-        let asymptotic_extension = f64::EPSILON.powf(-1.0 / 6.0).ceil() as usize;
+        let asymptotic_extension = pow_certified(f64::EPSILON, -1.0 / 6.0).ceil() as usize;
         let k_cut = modes
             .checked_mul(8)
             .and_then(|scaled| scaled.checked_add(asymptotic_extension))
@@ -3779,17 +3781,18 @@ pub(crate) fn exterior_green_sum(omega2: f64, beta: f64, modes: usize) -> Result
         let coth = if arg > 20.0 {
             1.0 + 2.0 * exp_certified(-2.0 * arg)
         } else {
-            arg.cosh() / arg.sinh()
+            let (sinh, cosh) = sinhcosh_certified(arg);
+            cosh / sinh
         };
         0.5 * beta * coth / magnitude - 1.0 / omega2
     } else {
         // `coth(i phi) = -i cot(phi)` continues the positive sum to `-w^2`.
         let phi = 0.5 * beta * magnitude;
-        let sine = phi.sin();
+        let (sine, cosine) = sincos_certified(phi);
         if !(sine.is_finite() && sine.abs() > 1.0e-10) {
             return Err(pole());
         }
-        -0.5 * beta * (phi.cos() / sine) / magnitude - 1.0 / omega2
+        -0.5 * beta * (cosine / sine) / magnitude - 1.0 / omega2
     };
     let mut partial = 0.0;
     for k in 1..=modes {

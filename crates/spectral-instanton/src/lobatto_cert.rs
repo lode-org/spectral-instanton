@@ -15,6 +15,7 @@ use crate::hvp_cheb::LobattoCurvature;
 use crate::pes::{BernsteinOrbit, Pes};
 #[cfg(feature = "certify_mpfr")]
 use crate::sector_det::SectorModes;
+use rgsafemath_core::hypot_certified;
 
 /// Inputs of one Lobatto request. The panel schedule is the one the historical
 /// sector determinant retained.
@@ -148,9 +149,9 @@ fn mass_scaled_radius(peak: f64, mass: f64) -> f64 {
 #[cfg(feature = "certify_mpfr")]
 fn frame_widening_bits(curvature_bound: f64, h: f64, steps: usize) -> f64 {
     let curvature = h * h * curvature_bound;
-    let error = 2.0 * 1.0_f64.hypot(3.0 + std::f64::consts::SQRT_2 * curvature);
+    let error = 2.0 * hypot_certified(1.0_f64, 3.0 + std::f64::consts::SQRT_2 * curvature);
     let largest = 2.0 + curvature;
-    let inverse_sigma = 0.5 * (largest + largest.hypot(2.0));
+    let inverse_sigma = 0.5 * (largest + hypot_certified(largest, 2.0));
     (2.0 * error * inverse_sigma).log2() * steps as f64
 }
 

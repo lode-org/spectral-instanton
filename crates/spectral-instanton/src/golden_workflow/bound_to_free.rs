@@ -15,7 +15,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{exact_sum_f64, exp_certified, hypot_certified, ln_certified};
 
 use crate::diabatic_states::Polynomial;
 use crate::error::SiError;
@@ -246,7 +246,10 @@ impl BoundToFree<'_> {
             .sqrt();
         let width = number.sqrt().recip();
         let widening = -0.5 * width / number * first / (2.0 * number);
-        Some((wave / width).hypot(width * slope - widening * wave))
+        Some(hypot_certified(
+            wave / width,
+            width * slope - widening * wave,
+        ))
     }
 
     fn with_width(&self, beta: f64, open: f64, finer: f64) -> Result<ExactRate, SiError> {

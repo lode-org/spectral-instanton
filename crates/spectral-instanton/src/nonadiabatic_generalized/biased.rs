@@ -1,6 +1,6 @@
 //! Two harmonic wells with a bias, and their golden rule in closed form.
 
-use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified, log_sinh_positive};
+use rgsafemath_core::{asinh_certified, exp_certified, ln1p_certified, ln_certified, log_sinh_positive};
 
 use super::{GeneralizedNaModel, PI};
 
@@ -84,7 +84,7 @@ pub fn biased_golden_rule_rate_zr(model: &BiasedDoubleHarmonic, beta: f64, delta
     let distance = if ln_ratio > 40.0 {
         ln_ratio + std::f64::consts::LN_2
     } else {
-        exp_certified(ln_ratio).asinh()
+        asinh_certified(exp_certified(ln_ratio))
     };
     let rest = distance.copysign(energy);
     let time = u - rest;

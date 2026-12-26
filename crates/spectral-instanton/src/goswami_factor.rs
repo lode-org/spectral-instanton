@@ -32,7 +32,9 @@ use crate::log_domain::softplus;
 use crate::pes::{CallTally, Pes};
 use crate::spectral::PI;
 use rgmin::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
-use rgsafemath_core::{cospi_certified, exp_certified, ln_certified, log_sum_exp_certified};
+use rgsafemath_core::{
+    cospi_certified, exp_certified, ln_certified, log_sum_exp_certified, pow_certified,
+};
 
 /// Zero-parameter conformal/drift Padé-[1/1] second quantum period
 /// `W_2^dyn(E) = W_2(E) / [1 + max(0, W_{2,‡} - W_2(E))]`.
@@ -521,7 +523,7 @@ impl Curves {
         let mut x = 0.0_f64;
         let max_iters = (-ln_certified(f64::EPSILON) / std::f64::consts::LN_2).ceil() as usize;
         let f_tol = 64.0 * f64::EPSILON;
-        let x_tol = f64::EPSILON.powf(0.75);
+        let x_tol = pow_certified(f64::EPSILON, 0.75);
         for _ in 0..max_iters {
             let fx = clenshaw(&self.ce, x) - e;
             if fx.abs() <= f_tol * (1.0 + e.abs()) {

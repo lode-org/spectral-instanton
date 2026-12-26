@@ -1,6 +1,6 @@
 //! Exponential of a symmetric 2x2 matrix with its derivatives.
 
-use rgsafemath_core::{exp_certified, phi1_certified, phi2_certified};
+use rgsafemath_core::{exp_certified, hypot_certified, phi1_certified, phi2_certified};
 
 /// Symmetric 2x2 matrix `[[a, b], [b, d]]` stored as `[a, b, d]`.
 pub(super) type Symmetric = [f64; 3];
@@ -35,7 +35,7 @@ impl Exponential {
     /// with `phi_1(x) = (exp(x) - 1)/x` and `phi_2(x) = (exp(x) - 1 - x)/x^2`.
     pub(super) fn new([a, d]: [f64; 2], coupling: f64, alpha: f64) -> Self {
         let half_gap = 0.5 * (a - d);
-        let r = half_gap.hypot(coupling);
+        let r = hypot_certified(half_gap, coupling);
         let lower = 0.5 * (a + d) - r;
         let upper = 0.5 * (a + d) + r;
 
@@ -48,7 +48,7 @@ impl Exponential {
             } else {
                 (r - half_gap, -coupling)
             };
-            let norm = x.hypot(y);
+            let norm = hypot_certified(x, y);
             (x / norm, y / norm)
         };
         let (cc, ss, cs) = (c * c, s * s, c * s);

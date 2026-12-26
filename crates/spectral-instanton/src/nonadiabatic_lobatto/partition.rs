@@ -3,8 +3,8 @@
 
 use ndarray::{concatenate, Array1, Array2, Axis};
 use rgsafemath_core::{
-    blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, gamma, ln1p_certified, ln_certified,
-    log_sinh_positive, ndarray_ext::gemm_dot2_nd,
+    blue_norm2, cbrt_certified, exact_dot_f64, exact_sum_f64, exp_certified, gamma, ln1p_certified,
+    ln_certified, log_sinh_positive, ndarray_ext::gemm_dot2_nd, tanh_certified,
 };
 
 use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};
@@ -201,7 +201,7 @@ fn harmonic_partition(
         let phase = 0.5 * period * frequency;
         terms.push(-(LN_2 + log_sinh_positive(phase)));
         // d ln sinh(phase) = phase coth(phase) d ln(curvature) / 2
-        rounding -= 0.5 * phase / phase.tanh() * ln1p_certified(-margin / curvature);
+        rounding -= 0.5 * phase / tanh_certified(phase) * ln1p_certified(-margin / curvature);
         frequencies.push(frequency);
     }
     Ok(HarmonicPartition {
@@ -616,7 +616,7 @@ pub fn na_tst_and_wc_rate(
     let na_tst_rate = exp_certified(log_na_tst_rate);
     // (k_B T_o)^3 = (hbar^2 / 24) (s_R s_P / (s_R - s_P))^2
     let kb_t_onset =
-        (hbar * hbar / 24.0 * (slope_r * slope_p / (slope_r - slope_p)).powi(2)).cbrt();
+        cbrt_certified(hbar * hbar / 24.0 * (slope_r * slope_p / (slope_r - slope_p)).powi(2));
     let t_onset_over_t = beta * kb_t_onset;
     let kappa_wc = exp_certified(t_onset_over_t.powi(3));
     Ok(NaTstWcRate {

@@ -103,7 +103,10 @@ use crate::pes::Pes;
 use crate::two_word::{logarithm, quotient};
 use std::collections::{HashMap, VecDeque};
 use twofloat::TwoFloat;
-use rgsafemath_core::{blue_norm2, exp_certified, ln_certified};
+use rgsafemath_core::{
+    blue_norm2, cbrt_certified, exp_certified, ln_certified, pow_certified, sincos_certified,
+    tanh_certified,
+};
 
 /// Time-reversible symplectic integrators for the variational Jacobi flow
 /// `Y'' = Ŵ(τ) Y` on each sector leg.
@@ -1312,7 +1315,7 @@ fn aba_coefficients(kind: SymplecticIntegrator) -> (Vec<f64>, Vec<f64>) {
             (vec![0.5, 0.5], vec![1.0])
         }
         SymplecticIntegrator::Yoshida4 => {
-            let w1 = 1.0 / (2.0 - 2.0_f64.cbrt());
+            let w1 = 1.0 / (2.0 - cbrt_certified(2.0));
             let w0 = 1.0 - 2.0 * w1;
             (
                 vec![0.5 * w1, 0.5 * (w1 + w0), 0.5 * (w0 + w1), 0.5 * w1],
@@ -1320,7 +1323,7 @@ fn aba_coefficients(kind: SymplecticIntegrator) -> (Vec<f64>, Vec<f64>) {
             )
         }
         SymplecticIntegrator::Suzuki4 => {
-            let s1 = 1.0 / (4.0 - 4.0_f64.cbrt());
+            let s1 = 1.0 / (4.0 - cbrt_certified(4.0));
             let s0 = 1.0 - 4.0 * s1;
             (
                 vec![0.5 * s1, s1, 0.5 * (s1 + s0), 0.5 * (s0 + s1), s1, 0.5 * s1],
@@ -2664,11 +2667,8 @@ fn analytic_transfer(
                 } else if lambda < 0.0 {
                     let rate = (-lambda).sqrt();
                     let argument = h * rate;
-                    (
-                        decay * argument.cos(),
-                        decay * argument.sin() / rate,
-                        -decay * rate * argument.sin(),
-                    )
+                    let (sine, cosine) = sincos_certified(argument);
+                    (decay * cosine, decay * sine / rate, -decay * rate * sine)
                 } else {
                     (decay, decay * h, 0.0)
                 };
@@ -5650,7 +5650,7 @@ fn held_contraction_ratio(previous: &[f64], held: usize, latest: f64) -> Option<
         .chain(std::iter::once(&latest))
         .enumerate()
     {
-        let rate = (gap / held_gap).powf(1.0 / (j + 1) as f64);
+        let rate = pow_certified(gap / held_gap, 1.0 / (j + 1) as f64);
         if rate.partial_cmp(&1.0) != Some(std::cmp::Ordering::Less) {
             return None;
         }
@@ -5983,7 +5983,7 @@ pub(crate) fn coarse_panels(omega_max: f64, span: f64, tol: f64) -> Result<usize
     if phase == 0.0 {
         return Err(SiError::golden(GoldenRefusal::MissingPanel));
     }
-    let weight = phase / phase.tanh();
+    let weight = phase / tanh_certified(phase);
     let coefficient = weight / 24.0 + 1.0 / 8.0;
     let from_error = phase * (coefficient / tol).sqrt();
     if !(weight.is_finite() && coefficient.is_finite() && from_error.is_finite()) {

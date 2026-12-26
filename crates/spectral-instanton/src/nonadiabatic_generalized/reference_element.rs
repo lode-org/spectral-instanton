@@ -1,7 +1,7 @@
 //! Gauss--Lobatto--Legendre reference element, its fluctuation measure and the
 //! exponentials of its electronic propagator.
 
-use rgsafemath_core::{ln_certified, log_sinh_positive};
+use rgsafemath_core::{ln_certified, log_sinh_positive, sin_certified};
 
 use super::PI;
 use crate::error::SiError;
@@ -185,6 +185,6 @@ fn log_sinhc(z2: f64) -> f64 {
         log_sinh_positive(z) - ln_certified(z)
     } else {
         let z = (-z2).sqrt();
-        ln_certified(z.sin() / z)
+        ln_certified(sin_certified(z) / z)
     }
 }

@@ -5,7 +5,9 @@
 use std::ops::Deref;
 use std::time::Instant;
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{
+    blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified, tanh_certified,
+};
 use serde::Serialize;
 
 use super::bound_to_free::{BoundToFree, ExactRate};
@@ -166,7 +168,7 @@ impl Diabatic {
         let parts = curvatures.iter().enumerate().map(|(k, curvature)| {
             let mode: Vec<f64> = modes.iter().skip(k).step_by(d).copied().collect();
             let frequency = curvature.sqrt();
-            let square = 0.5 / (frequency * (0.5 * beta * frequency).tanh());
+            let square = 0.5 / (frequency * tanh_certified(0.5 * beta * frequency));
             exact_dot_f64(&mode, &slope).powi(2) * square
         });
         let change = exact_sum_f64(&parts.collect::<Vec<_>>()).sqrt();

@@ -58,7 +58,9 @@
 
 use crate::SiError;
 use crate::linalg::dot;
-use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder, blue_norm2, ln_certified};
+use rgsafemath_core::{
+    SpdFactor, SpdFactorError, StorageOrder, blue_norm2, ln_certified, pow_certified,
+};
 
 /// One node of the chain: diagonal block, coupling to the next node, and
 /// the symmetric site vertices `S⁽³⁾` (`d³`) and `S⁽⁴⁾` (`d⁴`), row-major.
@@ -1108,7 +1110,7 @@ impl GreenTransfer {
             }
             prefix = matmul(&prefix, &self.transfers[i], 1, r, r);
         }
-        let rho = self.transfer_norm_sq.max(1.).powf(1.5);
+        let rho = pow_certified(self.transfer_norm_sq.max(1.), 1.5);
         let mut features = f.into_iter();
         let t = crate::tensor_prefix::cp_sunset(
             n,

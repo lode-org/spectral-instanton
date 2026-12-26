@@ -51,7 +51,7 @@ use crate::orbit::{solve_orbit, OrbitSeed};
 use crate::outward::{add_up, div_up, neg_ln_one_minus_up, sub_down};
 use crate::pes::Pes;
 use crate::quad::gauss_legendre_rule;
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{cosh_certified, exp_certified, ln_certified, sinh_certified};
 
 /// Largest Fourier truncation of the propagator the dense kernels hold.
 const K_TOP_LIMIT: usize = 512;
@@ -629,9 +629,9 @@ fn diagrams_on_grid(s: &Setup, sp: &Spectrum, n: usize) -> Result<Grid, SiError>
     }
     let mut g = ec.dot(ge).dot(&ec.t());
     g += &es.dot(go).dot(&es.t());
-    let sh = (omega * beta / 2.0).sinh();
+    let sh = sinh_certified(omega * beta / 2.0);
     let table: Vec<f64> = (0..n)
-        .map(|d| (omega * (beta / 2.0 - d as f64 * h)).cosh() / (2.0 * m * omega * sh))
+        .map(|d| cosh_certified(omega * (beta / 2.0 - d as f64 * h)) / (2.0 * m * omega * sh))
         .collect();
     for i in 0..n {
         for j in 0..n {

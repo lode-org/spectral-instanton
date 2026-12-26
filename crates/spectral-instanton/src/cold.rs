@@ -73,7 +73,10 @@ use checkpoint::{crc32, version_crc};
 pub use checkpoint::{read_cold_ladder_checkpoint, write_cold_ladder_checkpoint, ColdCheckpoint};
 pub use jacobi::{cold_ln_kappa_jacobi, jacobi_orbit, JacobiOrbit, JacobiRate, PeriodTransfer};
 use onset::Onset;
-use rgsafemath_core::{blue_norm2, exp_certified, expm1_certified, ln_certified, sinpi_certified};
+use rgsafemath_core::{
+    blue_norm2, cos_certified, exp_certified, expm1_certified, ln_certified, sinpi_certified,
+    tanh_certified,
+};
 
 /// The physical system: masses, the saddle, and the external frame.
 ///
@@ -6058,7 +6061,7 @@ fn saddle_spectrum_bar(values: &[f64], enclosure: f64, beta: f64) -> Result<f64,
             ));
         }
         let root = low.sqrt();
-        bar += enclosure * beta / (4.0 * root * (0.5 * beta * root).tanh());
+        bar += enclosure * beta / (4.0 * root * tanh_certified(0.5 * beta * root));
     }
     let bar = bar * (1.0 + rounding_gamma(8 * sorted.len() + 8)?);
     if !bar.is_finite() {
@@ -6075,7 +6078,7 @@ fn null_direction(map: ChirpMap, k_count: usize, mode: &[f64]) -> Result<Vec<f64
     let grid = ChirpGrid::new(map, 2.0 * PI, m)?;
     let mut samples = vec![0.0; grid.nodes() * d];
     for t in 0..grid.nodes() {
-        let c = grid.tau[t].cos();
+        let c = cos_certified(grid.tau[t]);
         for a in 0..d {
             samples[t * d + a] = c * mode[a];
         }

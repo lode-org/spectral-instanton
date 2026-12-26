@@ -15,7 +15,9 @@ use crate::hvp_jet::{hvp_tower_from_force, Tay};
 use crate::linalg;
 use crate::quantum_rate::Eckart;
 use crate::spectral::PI;
-use rgsafemath_core::{exp_certified, ln1p_certified};
+use rgsafemath_core::{
+    acosh_certified, cosh_certified, exp_certified, ln1p_certified, sinh_certified, tanh_certified,
+};
 
 /// Open Dirichlet chain, or a periodic ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,7 +453,7 @@ pub(crate) fn sample_eckart(
 ) -> Result<EckartSamples, SiError> {
     let omega = (2.0 * barrier.barrier / (barrier.mass * barrier.width * barrier.width)).sqrt();
     let epsilon = reduced_energy(reduced_beta)?;
-    let turning = libm::acosh(1.0 / epsilon.sqrt());
+    let turning = acosh_certified(1.0 / epsilon.sqrt());
     let table = quarter_table(turning, omega, 8192)?;
     let beta = reduced_beta * 2.0 * PI / omega;
     let mut position = vec![0.0; nodes];
@@ -464,8 +466,8 @@ pub(crate) fn sample_eckart(
         let speed = omega * gap.sqrt();
         position[i] = barrier.width * u;
         velocity[i] = barrier.width * sign * speed;
-        let sech2 = 1.0 / libm::cosh(u).powi(2);
-        let gradient = -2.0 * barrier.barrier * sech2 * libm::tanh(u) / barrier.width;
+        let sech2 = 1.0 / cosh_certified(u).powi(2);
+        let gradient = -2.0 * barrier.barrier * sech2 * tanh_certified(u) / barrier.width;
         acceleration[i] = gradient / barrier.mass;
     }
     let mut action = 0.0;
@@ -473,7 +475,7 @@ pub(crate) fn sample_eckart(
     for i in 0..nodes {
         let kinetic = 0.5 * barrier.mass * velocity[i] * velocity[i];
         let coordinate = position[i] / barrier.width;
-        let potential = barrier.barrier / libm::cosh(coordinate).powi(2);
+        let potential = barrier.barrier / cosh_certified(coordinate).powi(2);
         action += (kinetic + potential - barrier.barrier) * dt;
     }
     if !action.is_finite() {
@@ -564,8 +566,8 @@ fn quarter_table(turning: f64, omega: f64, panels: usize) -> Result<QuarterTable
 
 fn turning_integrand(z: f64, turning: f64, omega: f64) -> Result<f64, SiError> {
     let speed = if z == 0.0 {
-        let sech_t = 1.0 / libm::cosh(turning);
-        let inside = 2.0 * sech_t * sech_t * libm::tanh(turning) * turning;
+        let sech_t = 1.0 / cosh_certified(turning);
+        let inside = 2.0 * sech_t * sech_t * tanh_certified(turning) * turning;
         if !(inside > 0.0) {
             return Err(SiError::runtime("the Eckart turning-point slope vanished"));
         }
@@ -582,8 +584,8 @@ fn turning_integrand(z: f64, turning: f64, omega: f64) -> Result<f64, SiError> {
 }
 
 fn sech2_gap(u: f64, turning: f64) -> f64 {
-    let numer = libm::sinh(turning + u) * libm::sinh(turning - u);
-    let denom = libm::cosh(u).powi(2) * libm::cosh(turning).powi(2);
+    let numer = sinh_certified(turning + u) * sinh_certified(turning - u);
+    let denom = cosh_certified(u).powi(2) * cosh_certified(turning).powi(2);
     numer / denom
 }
 
@@ -616,15 +618,15 @@ fn reduced_energy(reduced_beta: f64) -> Result<f64, SiError> {
 }
 
 fn quarter_integral(epsilon: f64) -> Result<f64, SiError> {
-    let turning = libm::acosh(1.0 / epsilon.sqrt());
+    let turning = acosh_certified(1.0 / epsilon.sqrt());
     let panels = 4096usize;
     let dz = 1.0 / panels as f64;
     let mut sum = 0.0;
     for i in 0..=panels {
         let z = i as f64 * dz;
         let weight = if z == 0.0 {
-            let sech_t = 1.0 / libm::cosh(turning);
-            let inside = 2.0 * sech_t * sech_t * libm::tanh(turning) * turning;
+            let sech_t = 1.0 / cosh_certified(turning);
+            let inside = 2.0 * sech_t * sech_t * tanh_certified(turning) * turning;
             2.0 * turning / inside.sqrt()
         } else {
             let u = turning * (1.0 - z * z);

@@ -14,7 +14,10 @@ use spectral_instanton::{
     gauss_legendre_rule, matched_thermal, saddle_normal_form, NormalForm, Primitive,
 };
 use std::time::Instant;
-use rgsafemath_core::{exp_certified, expm1_certified, ln1p_certified, ln_certified, log1mexp};
+use rgsafemath_core::{
+    cos_certified, exp_certified, expm1_certified, ln1p_certified, ln_certified, log1mexp,
+    sin_certified, sinh_certified,
+};
 
 /// `S = ½(h₀x² + h₁y²) + (t/6)(x³ + 3xy²) + (q/24)(x² + y²)²`, amplitude
 /// `A = 1 + a x + ½ b x²`.
@@ -272,12 +275,13 @@ fn loops_record() -> serde_json::Value {
             for i in 0..d {
                 for a in 0..r {
                     let w = omega[a];
-                    l[i * r + a] = u[i * 2 + a] * (w * t).sinh();
-                    rr[i * r + a] = u[i * 2 + a] * (w * (1.0 - t)).sinh() / (w * w.sinh());
+                    l[i * r + a] = u[i * 2 + a] * sinh_certified(w * t);
+                    rr[i * r + a] =
+                        u[i * 2 + a] * sinh_certified(w * (1.0 - t)) / (w * sinh_certified(w));
                 }
             }
-            let c = (3.0 * t).cos();
-            let s = (5.0 * t).sin();
+            let c = cos_certified(3.0 * t);
+            let s = sin_certified(5.0 * t);
             // Symmetric cubic vertex varying along the arc.
             cubic.push(vec![c, s, s, 0.5 * c, s, 0.5 * c, 0.5 * c, -s]);
             left.push(l);

@@ -65,7 +65,9 @@ use crate::chirped_hill::{symmetric_eigh, ChirpedHillConfig, SaddleError};
 use crate::error::SiError;
 use crate::hpc::{block_range, HpcThreadPool, MpiComm};
 use crate::pes::{DirectionalProduct, EnclosedProduct, Pes, PesDeriv, TaylorRefusal};
-use rgsafemath_core::{exp_certified, ln_certified, sincospi_certified};
+use rgsafemath_core::{
+    exp_certified, ln_certified, sincos_certified, sincospi_certified, sinhcosh_certified,
+};
 
 thread_local! {
     static AD_OPS: Cell<u64> = const { Cell::new(0) };
@@ -241,7 +243,7 @@ impl<const K: usize> TaylorJet<K> {
         if K == 0 {
             return (Self { c: s }, Self { c });
         }
-        let (s0, c0) = self.c[0].sin_cos();
+        let (s0, c0) = sincos_certified(self.c[0]);
         s[0] = s0;
         c[0] = c0;
         for k in 1..K {
@@ -276,8 +278,7 @@ impl<const K: usize> TaylorJet<K> {
         if K == 0 {
             return (Self { c: sh }, Self { c: ch });
         }
-        sh[0] = self.c[0].sinh();
-        ch[0] = self.c[0].cosh();
+        (sh[0], ch[0]) = sinhcosh_certified(self.c[0]);
         for k in 1..K {
             let mut sum_sh = 0.0;
             let mut sum_ch = 0.0;

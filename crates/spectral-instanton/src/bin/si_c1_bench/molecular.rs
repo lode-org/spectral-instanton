@@ -35,7 +35,7 @@ use crate::orca::{
 use crate::output::write_record;
 use crate::symmetry::Symmetry;
 use crate::BenchError;
-use rgsafemath_core::exp_certified;
+use rgsafemath_core::{exp_certified, hypot_certified};
 
 const HARTREE_IN_KCAL_MOL: f64 = 627.509_474_063_1;
 const WAVENUMBER_IN_HARTREE: f64 = 4.556_335_252_912_0e-6;
@@ -324,7 +324,7 @@ impl Gap {
         let [a, b] = [upper, lower].map(|orbit| orbit.action_error(ENERGY_ERROR));
         Self {
             size: upper.action() - lower.action(),
-            error: a.hypot(b),
+            error: hypot_certified(a, b),
         }
     }
 

@@ -2,6 +2,7 @@
 //! truncation, not floating-point roundoff or error in the Hill operator.
 use crate::{linalg, SiError};
 use crate::linalg::dot;
+use rgsafemath_core::pow_certified;
 #[derive(Clone)]
 struct Core {
     l: usize,
@@ -261,7 +262,11 @@ where
     }
     let norms: Vec<f64> = terms
         .iter()
-        .map(|t| t.iter().map(|(w, v)| w.abs() * dot(v, v).powf(1.5)).sum())
+        .map(|t| {
+            t.iter()
+                .map(|(w, v)| w.abs() * pow_certified(dot(v, v), 1.5))
+                .sum()
+        })
         .collect();
     let mut weight = vec![0.; n];
     for i in (0..n - 1).rev() {

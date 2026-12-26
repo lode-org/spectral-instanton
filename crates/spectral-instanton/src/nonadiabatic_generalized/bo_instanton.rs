@@ -17,7 +17,7 @@ use super::reference_element::Element;
 use super::{normal, ZarotiadisDoubleHarmonic, PI};
 use crate::error::SiError;
 use crate::linalg;
-use rgsafemath_core::{cospi_certified, ln_certified};
+use rgsafemath_core::{cospi_certified, hypot_certified, ln_certified};
 
 /// Polynomial degree of the elements.
 const DEGREE: usize = 6;
@@ -122,7 +122,7 @@ impl Adiabat<'_> {
         let [[v0, dv0, ddv0], [v1, dv1, ddv1]] = self.system.states(x);
         let (gap, dgap, ddgap) = (0.5 * (v0 - v1), 0.5 * (dv0 - dv1), 0.5 * (ddv0 - ddv1));
         let coupling = self.system.coupling;
-        let r = gap.hypot(coupling);
+        let r = hypot_certified(gap, coupling);
         let bend = dgap * coupling / r;
         [
             0.5 * (v0 + v1) - r,

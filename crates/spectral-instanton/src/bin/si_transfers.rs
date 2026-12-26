@@ -39,7 +39,10 @@ use spectral_instanton::variational_schur::{
     build_variational_schur_basis, hutchpp_positive_trace_split, open_channel_unitarity_bound,
 };
 use spectral_instanton::{dense_solve, eigvalsh_values, InvertedBarrier, SiError};
-use rgsafemath_core::{cospi_certified, exp_certified, ln_certified, sinpi_certified};
+use rgsafemath_core::{
+    cosh_certified, cospi_certified, exp_certified, ln_certified, pow_certified, sin_certified,
+    sinpi_certified, tanh_certified,
+};
 
 struct Lcg(u64);
 impl Lcg {
@@ -157,7 +160,7 @@ fn run_feshbach_record() -> Value {
     for t in 0..nq {
         let x = 2.0 * t as f64 / nq as f64;
         let [cos1, cos2, cos3, cos4] = [1.0, 2.0, 3.0, 4.0].map(|k| cospi_certified(k * x));
-        let sech2 = 1.0 / (1.8 * sinpi_certified(x)).cosh().powi(2);
+        let sech2 = 1.0 / cosh_certified(1.8 * sinpi_certified(x)).powi(2);
         let w00 = 0.35 - 1.6 * sech2 + 0.12 * cos2;
         let w11 = 2.4 + 0.45 * cos2 + 0.15 * cos4;
         let w01 = 0.35 * cos1 + 0.18 * cos3;
@@ -632,11 +635,11 @@ fn run_kubo_mori_and_compression_record() -> Result<Value, SiError> {
     let spec = |e: f64| {
         let a0 = 0.4 * exp_certified(-0.5 * e);
         let b0 = -0.5 / (1.0 + e);
-        let r = ((0.25 * (e - 1.0).tanh() + 0.15 / (1.0 + e)).powi(2)
+        let r = ((0.25 * tanh_certified(e - 1.0) + 0.15 / (1.0 + e)).powi(2)
             + 0.35_f64.powi(2)
             + 0.75_f64.powi(2))
         .sqrt();
-        2.0 * exp_certified(-2.2 + 0.9 * (e - 1.0).tanh() + a0 + b0) * r.cosh()
+        2.0 * exp_certified(-2.2 + 0.9 * tanh_certified(e - 1.0) + a0 + b0) * cosh_certified(r)
     };
     let betas = [0.5, 1.0, 2.0, 4.0, 8.0];
     let mut comp_rows = Vec::new();
@@ -702,7 +705,9 @@ fn run_variational_schur_and_dissipative_record() -> Value {
     let br_08 = basis.evaluate_shift(0.8, 1.0).expect("shift 0.8");
     let br_095 = basis.evaluate_shift(0.95, 1.0).expect("shift 0.95");
 
-    let x_mat: Vec<f64> = (0..20).map(|i| ((i as f64) * 0.7 - 1.2).sin()).collect();
+    let x_mat: Vec<f64> = (0..20)
+        .map(|i| sin_certified((i as f64) * 0.7 - 1.2))
+        .collect();
     let x_tot: f64 = x_mat.iter().map(|v| v * v).sum();
     let mut y0 = vec![1.0, -1.0, 0.5, 0.25, -0.5];
     let n0 = y0.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -717,7 +722,7 @@ fn run_variational_schur_and_dissipative_record() -> Value {
     let ohmic_12 = OhmicRationalApproximant::build(1.0, 1e6, 1e-12).expect("ohmic 1e-12");
     let mut ohmic_max_rel_12 = 0.0_f64;
     for k in 0..=200 {
-        let s = (1e6_f64).powf(k as f64 / 200.0);
+        let s = pow_certified(1e6_f64, k as f64 / 200.0);
         let rel = (ohmic_12.eval(s) - s.sqrt()).abs() / s.sqrt();
         ohmic_max_rel_12 = ohmic_max_rel_12.max(rel);
     }

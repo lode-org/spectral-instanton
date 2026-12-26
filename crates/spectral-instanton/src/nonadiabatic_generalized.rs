@@ -94,7 +94,7 @@ use stationary::Problem;
 use surface::{Branches, Choice, Contribution, Grids, Surface};
 
 use crate::error::SiError;
-use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{exp_certified, expm1_certified, hypot_certified, ln_certified};
 
 pub use biased::{biased_golden_rule_rate_zr, BiasedDoubleHarmonic};
 pub use bo_instanton::{bo_instanton_1d, bo_instanton_1d_rate_zr};
@@ -624,7 +624,8 @@ fn energy_ratios(system: &Reduced, surface: &Surface) -> Option<[f64; 2]> {
         .copied()
         .fold(f64::INFINITY, f64::min);
     let [reactant, product] = system.states(turn).map(|state| state[0]);
-    let energy = 0.5 * (reactant + product) - (0.5 * (reactant - product)).hypot(system.coupling);
+    let energy =
+        0.5 * (reactant + product) - hypot_certified(0.5 * (reactant - product), system.coupling);
     let well = system.reactant_well()?;
     let floors = [well.value, system.lowest_product()];
     Some(floors.map(|floor| 2.0 * (energy - floor) / well.frequency))

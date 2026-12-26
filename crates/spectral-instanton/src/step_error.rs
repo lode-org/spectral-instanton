@@ -33,7 +33,7 @@ use crate::error::SiError;
 use crate::harmonics::{cosine_table, half_turns};
 use crate::spectral::ExternalMotion;
 use crate::{linalg, ColdSystem};
-use rgsafemath_core::{cospi_certified, sinpi_certified};
+use rgsafemath_core::{cospi_certified, sinpi_certified, tanh_certified};
 
 /// Stretches of the orbit whose errors are added by size.
 const GROUPS: usize = 8;
@@ -205,7 +205,7 @@ fn saddle_response(
             continue;
         }
         let omega = value.sqrt();
-        let slope = beta / (4.0 * omega * (0.5 * beta * omega).tanh());
+        let slope = beta / (4.0 * omega * tanh_certified(0.5 * beta * omega));
         for a in 0..d {
             for b in 0..d {
                 out[a * d + b] += slope * v[a] * v[b];

@@ -49,7 +49,7 @@ use crate::quad::gauss_legendre_rule;
 use crate::soft_mode::erfcx;
 use crate::{linalg, SiError};
 use std::f64::consts::PI;
-use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{cos_certified, exp_certified, expm1_certified, ln_certified, pow_certified};
 
 /// `exp(−|x|) I₀(x)`, the exponentially scaled modified Bessel function.
 ///
@@ -160,7 +160,9 @@ impl C3vDoubletJet {
     /// `U(r, θ)`.
     pub fn action(&self, r: f64, theta: f64) -> f64 {
         let r2 = r * r;
-        0.5 * self.lambda * r2 + self.gamma * r2 * r * (3.0 * theta).cos() + self.kappa * r2 * r2
+        0.5 * self.lambda * r2
+            + self.gamma * r2 * r * cos_certified(3.0 * theta)
+            + self.kappa * r2 * r2
     }
 
     /// Whether the polynomial has a stationary point at positive radius. For
@@ -179,7 +181,7 @@ impl C3vDoubletJet {
         } else {
             (g + (g * g - self.kappa * self.lambda).sqrt()) / self.kappa
         };
-        let decay = (2.0 * hbar * ln_certified(1.0 / tol) / self.kappa).powf(0.25);
+        let decay = pow_certified(2.0 * hbar * ln_certified(1.0 / tol) / self.kappa, 0.25);
         dominate.max(decay)
     }
 
@@ -602,7 +604,7 @@ pub fn paired_gradient_optimal_radius(nu: f64) -> Result<f64, SiError> {
             "the optimal pair radius needs positive noise",
         ));
     }
-    Ok((0.3 * nu).powf(1.0 / 6.0))
+    Ok(pow_certified(0.3 * nu, 1.0 / 6.0))
 }
 
 /// Composite Simpson rule on an odd number of equally spaced samples.

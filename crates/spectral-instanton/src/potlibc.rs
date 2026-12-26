@@ -21,6 +21,7 @@ use readcon_core::helpers::{atomic_number_to_symbol, symbol_to_atomic_number};
 use serde::{Deserialize, Serialize};
 
 use crate::{RgpotGate, SiError};
+use rgsafemath_core::sin_certified;
 
 /// The name under which the system's loader knows potlibc.
 const LIBRARY: &str = "libpotlibc.so.0";
@@ -804,7 +805,9 @@ impl Surface {
 
 /// A unit vector that no symmetry of a molecule maps to zero.
 fn probe_direction(length: usize) -> Vec<f64> {
-    let direction: Vec<f64> = (0..length).map(|i| (1.0 + 2.3 * i as f64).sin()).collect();
+    let direction: Vec<f64> = (0..length)
+        .map(|i| sin_certified(1.0 + 2.3 * i as f64))
+        .collect();
     let norm = direction.iter().map(|v| v * v).sum::<f64>().sqrt();
     direction.iter().map(|value| value / norm).collect()
 }

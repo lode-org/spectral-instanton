@@ -19,7 +19,10 @@ use crate::pes::{DirectionalProduct, Pes, PesDeriv};
 use crate::resurgence::StieltjesWitness;
 use crate::spectral::{cosine_path, kinetic_integrals, thermal_phase, KB_DEFAULT};
 use maryada::{Interval, IntervalOps};
-use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified, log_sinh_positive};
+use rgsafemath_core::{
+    atanh_certified, cosh_certified, exp_certified, ln1p_certified, ln_certified,
+    log_sinh_positive, tanh_certified,
+};
 
 #[derive(Clone, Debug)]
 pub struct Eckart {
@@ -57,9 +60,9 @@ impl Eckart {
 
     fn local(&self, x: f64) -> (f64, f64, f64) {
         let u = x / self.width;
-        let sech = u.cosh().recip();
+        let sech = cosh_certified(u).recip();
         let sech2 = sech * sech;
-        let tanh = u.tanh();
+        let tanh = tanh_certified(u);
         let energy = self.barrier * sech2;
         let gradient = -2.0 * self.barrier * sech2 * tanh / self.width;
         let curvature =
@@ -109,7 +112,7 @@ impl Pes for Eckart {
         let (_, _, curvature) = self.local(x[0]);
         let value = curvature * v[0];
         let u = x[0] / self.width;
-        let tanh = u.tanh();
+        let tanh = tanh_certified(u);
         let tanh2 = tanh * tanh;
         let sech2 = 1.0 - tanh2;
         let cubic_derivative =
@@ -163,7 +166,7 @@ impl AsymmetricEckart {
 
     /// `[V, V', V'', V''', V'''']` at `x`.
     fn jet(&self, x: f64) -> [f64; 5] {
-        let t = (x / self.width).tanh();
+        let t = tanh_certified(x / self.width);
         let horner = |p: &[f64]| p.iter().rev().fold(0.0, |acc, c| acc * t + c);
         let mut p = self.polynomial();
         let mut out = [0.0; 5];
@@ -198,7 +201,7 @@ impl AsymmetricEckart {
                 "asymmetric Eckart has no interior barrier top",
             ));
         }
-        let x = self.width * t.atanh();
+        let x = self.width * atanh_certified(t);
         let energy = self.jet(x)[0];
         if !(x.is_finite() && energy.is_finite()) {
             return Err(SiError::value(

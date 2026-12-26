@@ -34,6 +34,7 @@ use crate::pbc::{displacement, prepare_cell};
 use crate::pes::Phase;
 use crate::pes::{Pes, PesDeriv};
 use crate::spectral::{fluctuation_samples, log_two_sinh};
+use rgsafemath_core::{cbrt_certified, sincos_certified, sinhcosh_certified};
 
 pub const BOHR_PER_ANGSTROM: f64 = crate::units::ANGSTROM_TO_BOHR;
 pub const HARTREE_PER_EV: f64 = crate::units::EV_TO_HARTREE;
@@ -348,7 +349,7 @@ impl CrystalLayout {
 
         // Shell grouping tolerance scales with half the shortest cell side (no fixed 1 A floor).
         // When `anchor_shells` is None, all fixed shells present in the cell are kept.
-        let tol = f64::EPSILON.cbrt() * cell_scale_a;
+        let tol = cbrt_certified(f64::EPSILON) * cell_scale_a;
         let mut gp_anchor_atoms = Vec::new();
         let mut fixed_tail_bohr = Vec::new();
         let mut shells = 0usize;
@@ -1287,18 +1288,18 @@ fn reduced_hyperbolic(arg: f64, positive: bool) -> Result<f64, SiError> {
         if arg > 20.0 {
             1.0 - 1.0 / arg
         } else {
-            let sinh = arg.sinh();
+            let (sinh, cosh) = sinhcosh_certified(arg);
             if !(sinh.is_finite() && sinh != 0.0) {
                 return Err(SiError::NonFiniteCurvature);
             }
-            arg.cosh() / sinh - 1.0 / arg
+            cosh / sinh - 1.0 / arg
         }
     } else {
-        let sine = arg.sin();
+        let (sine, cosine) = sincos_certified(arg);
         if !(sine.is_finite() && sine != 0.0) {
             return Err(SiError::NonFiniteCurvature);
         }
-        (arg.cos() / sine - 1.0 / arg).abs()
+        (cosine / sine - 1.0 / arg).abs()
     };
     if !value.is_finite() || value < 0.0 {
         return Err(SiError::NonFiniteCurvature);

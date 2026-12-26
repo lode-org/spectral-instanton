@@ -25,7 +25,7 @@ use crate::gamma2::eckart_penetration;
 use crate::jet::FluctuationJet;
 use crate::spectral::PI;
 use maryada::{Interval, IntervalOps};
-use rgsafemath_core::{exp_certified, ln_certified, sinpi_certified};
+use rgsafemath_core::{exp_certified, ln_certified, pow_certified, sinpi_certified};
 
 /// Why the uniform connection was not evaluated.
 #[derive(Debug, Clone, PartialEq)]
@@ -1410,7 +1410,10 @@ fn falling_power(base: f64, power: f64, order: usize) -> Result<f64, UniformRefu
         }
     }
     let root = 1.0 - base;
-    finite(coef * root.powf(power - order as f64), "action derivative")
+    finite(
+        coef * pow_certified(root, power - order as f64),
+        "action derivative",
+    )
 }
 
 fn orbit_sign(n: u32) -> f64 {

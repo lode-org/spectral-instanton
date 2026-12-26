@@ -16,7 +16,8 @@
 use std::f64::consts::PI;
 
 use rgsafemath_core::{
-    exact_sum_f64, exp_certified, expm1_certified, gamma, ln_certified, sincospi_certified,
+    cos_certified, exact_sum_f64, exp_certified, expm1_certified, gamma, ln_certified,
+    sin_certified, sincospi_certified,
 };
 
 use crate::error::SiError;
@@ -123,11 +124,11 @@ impl Correlation<'_> {
     fn at(&self, t: f64) -> (f64, f64) {
         let (mut decay, mut phase) = (0.0, -self.driving_force * t);
         for ((omega, sum), difference) in self.omega.iter().zip(&self.sum).zip(&self.difference) {
-            decay += 2.0 * sum * (0.5 * omega * t).sin().powi(2);
-            phase += difference * (omega * t).sin();
+            decay += 2.0 * sum * sin_certified(0.5 * omega * t).powi(2);
+            phase += difference * sin_certified(omega * t);
         }
         let modulus = exp_certified(-decay);
-        (modulus * phase.cos(), modulus)
+        (modulus * cos_certified(phase), modulus)
     }
 
     /// Integral of the modulus from `start` over `length`, in `panels` equal panels.
@@ -136,7 +137,7 @@ impl Correlation<'_> {
         let modulus = |t: f64| {
             let mut decay = 0.0;
             for (omega, sum) in self.omega.iter().zip(&self.sum) {
-                decay += 2.0 * sum * (0.5 * omega * t).sin().powi(2);
+                decay += 2.0 * sum * sin_certified(0.5 * omega * t).powi(2);
                 if decay > DECAYED_EXPONENT {
                     return 0.0;
                 }

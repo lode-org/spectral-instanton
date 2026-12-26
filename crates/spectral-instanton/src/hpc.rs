@@ -44,7 +44,7 @@ use crate::chirped_hill::{
 use crate::chirped_kernel::{ChirpedActionQuadrature, ChirpedPhaseSpaceKernel};
 use crate::error::SiError;
 use crate::pes::Pes;
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, hypot_certified, ln_certified};
 
 /// Deterministic contiguous block `[start..end)` assigned to `rank` out of
 /// `n_ranks` for `n_items` total items, matching `readcon_core::distrib::block_range`.
@@ -1756,7 +1756,7 @@ pub(crate) fn symmetric_eigenvalues_only_par(
                 ));
             }
             let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let r = g.hypot(1.0);
+            let r = hypot_certified(g, 1.0);
             let signed_r = if g >= 0.0 { r } else { -r };
             g = d[m] - d[l] + e[l] / (g + signed_r);
             let mut s = 1.0;
@@ -1766,7 +1766,7 @@ pub(crate) fn symmetric_eigenvalues_only_par(
             for i in (l..m).rev() {
                 let f = s * e[i];
                 let b = c * e[i];
-                let r_i = f.hypot(g);
+                let r_i = hypot_certified(f, g);
                 e[i + 1] = r_i;
                 if r_i == 0.0 {
                     d[i + 1] -= p;

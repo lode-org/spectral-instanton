@@ -13,7 +13,9 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, gamma, ln_certified};
+use rgsafemath_core::{
+    cbrt_certified, cos_certified, exact_sum_f64, exp_certified, gamma, ln_certified,
+};
 
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
@@ -64,7 +66,7 @@ fn airy(z: f64) -> Result<ScaledAiry, SiError> {
         for j in 1..=steps {
             let s = j as f64 * width;
             let size = width * exp_certified(-sigma * s * s);
-            terms.push(size * phase(s).cos());
+            terms.push(size * cos_certified(phase(s)));
             bounds.push(size * (1.0 + DECAYED_EXPONENT + phase(s).abs()));
         }
         (exact_sum_f64(&terms), gamma(8) * exact_sum_f64(&bounds))
@@ -129,7 +131,7 @@ impl CrossedLines {
     fn energy_unit(&self) -> f64 {
         let [reactant, product] = self.slopes;
         let ratio = reactant * product / (reactant - product);
-        (ratio * ratio / (2.0 * self.mass)).cbrt()
+        cbrt_certified(ratio * ratio / (2.0 * self.mass))
     }
 
     /// Both lines with a constant coupling.

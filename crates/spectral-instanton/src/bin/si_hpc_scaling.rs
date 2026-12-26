@@ -37,6 +37,7 @@ use spectral_instanton::hpc::{
     MpiComm,
 };
 use spectral_instanton::{cbe_masses, dense_hessian, CbePes, Pes, PesDeriv, SiError};
+use rgsafemath_core::tanh_certified;
 
 #[derive(Clone)]
 struct CoupledBouncePes {
@@ -168,7 +169,7 @@ fn project_coupled_kink(
     let basis = LobattoBasis::new(HillSector::EvenNeumann, n_modes);
     let mut path = vec![0.0; basis.nodes.len() * d];
     for (q, u) in path.chunks_exact_mut(d).zip(&basis.nodes) {
-        q[0] = -pes.well_half_span * (0.5 * omega_bar * sched.tau(*u)).tanh();
+        q[0] = -pes.well_half_span * tanh_certified(0.5 * omega_bar * sched.tau(*u));
         for a in 1..d {
             q[a] = pes.couplings[a] / (pes.omegas[a] * pes.omegas[a]) * q[0];
         }

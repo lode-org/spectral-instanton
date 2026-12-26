@@ -17,7 +17,7 @@ use crate::harmonics;
 use crate::linalg::{self, dot, eigh};
 use crate::pes::Pes;
 use crate::spectral::{cosine_path, cosine_slope, PI};
-use rgsafemath_core::{atan2_certified, ln_certified};
+use rgsafemath_core::{atan2_certified, ln_certified, sincos_certified, sinhcosh_certified};
 
 pub struct FluctuationDet {
     pub log_det: f64,
@@ -1140,25 +1140,7 @@ fn advance_frame(
     }
     for mode in 0..n {
         let lambda = values[mode];
-        let (diagonal, upper, lower) = if lambda > 0.0 {
-            let rate = lambda.sqrt();
-            let argument = h * rate;
-            (
-                argument.cosh(),
-                argument.sinh() / rate,
-                rate * argument.sinh(),
-            )
-        } else if lambda < 0.0 {
-            let rate = (-lambda).sqrt();
-            let argument = h * rate;
-            (
-                argument.cos(),
-                argument.sin() / rate,
-                -rate * argument.sin(),
-            )
-        } else {
-            (1.0, h, 0.0)
-        };
+        let (diagonal, upper, lower) = constant_curvature_step(lambda, h);
         for column in 0..n {
             let y_coeff = coeff_y[mode * n + column];
             let p_coeff = coeff_p[mode * n + column];
@@ -1630,30 +1612,28 @@ fn multiply(left: &[f64], right: &[f64], n: usize) -> Vec<f64> {
     product
 }
 
+/// `(c, s, l)` of the exact step `y(h) = c y + s p`, `p(h) = l y + c p` of
+/// `y'' = curvature y` with `p = y'`.
+pub(crate) fn constant_curvature_step(curvature: f64, h: f64) -> (f64, f64, f64) {
+    if curvature > 0.0 {
+        let rate = curvature.sqrt();
+        let (sinh, cosh) = sinhcosh_certified(h * rate);
+        (cosh, sinh / rate, rate * sinh)
+    } else if curvature < 0.0 {
+        let rate = (-curvature).sqrt();
+        let (sine, cosine) = sincos_certified(h * rate);
+        (cosine, sine / rate, -rate * sine)
+    } else {
+        (1.0, h, 0.0)
+    }
+}
+
 fn local_transfer(values: &[f64], vectors: &[f64], n: usize, h: f64) -> Result<Vec<f64>, SiError> {
     let m = 2 * n;
     let mut transfer = vec![0.0; m * m];
     for mode in 0..n {
         let lambda = values[mode];
-        let (diagonal, upper, lower) = if lambda > 0.0 {
-            let rate = lambda.sqrt();
-            let argument = h * rate;
-            (
-                argument.cosh(),
-                argument.sinh() / rate,
-                rate * argument.sinh(),
-            )
-        } else if lambda < 0.0 {
-            let rate = (-lambda).sqrt();
-            let argument = h * rate;
-            (
-                argument.cos(),
-                argument.sin() / rate,
-                -rate * argument.sin(),
-            )
-        } else {
-            (1.0, h, 0.0)
-        };
+        let (diagonal, upper, lower) = constant_curvature_step(lambda, h);
         for row in 0..n {
             for column in 0..n {
                 let outer = vectors[row * n + mode] * vectors[column * n + mode];

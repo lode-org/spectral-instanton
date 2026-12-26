@@ -5,7 +5,7 @@
 //! `|z| < 1`, and the recurrence needs a positive real part.
 
 use rustfft::num_complex::Complex;
-use rgsafemath_core::{atan2_certified, ln_certified};
+use rgsafemath_core::{atan2_certified, ln_certified, pow_certified};
 
 /// Euler-Mascheroni constant, the constant term of the digamma series.
 pub(crate) const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
@@ -63,9 +63,9 @@ pub(crate) fn zeta(k: usize) -> f64 {
     let n = 12.0f64;
     let mut sum = 0.0;
     for m in 1..12 {
-        sum += (m as f64).powf(-s);
+        sum += pow_certified(m as f64, -s);
     }
-    sum += n.powf(1.0 - s) / (s - 1.0) + 0.5 * n.powf(-s);
+    sum += pow_certified(n, 1.0 - s) / (s - 1.0) + 0.5 * pow_certified(n, -s);
     let bernoulli = [
         1.0 / 6.0,
         -1.0 / 30.0,
@@ -76,7 +76,7 @@ pub(crate) fn zeta(k: usize) -> f64 {
     ];
     let mut rising = s;
     let mut factorial = 2.0;
-    let mut power = n.powf(-s - 1.0);
+    let mut power = pow_certified(n, -s - 1.0);
     for (j, b) in bernoulli.iter().enumerate() {
         sum += b / factorial * rising * power;
         let next = 2 * j + 2;

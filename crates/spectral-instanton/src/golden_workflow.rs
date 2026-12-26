@@ -417,6 +417,9 @@ pub struct GoldenRecord {
     pub newton_steps: Option<usize>,
     pub gradients: Option<usize>,
     pub hessians: Option<usize>,
+    /// That the instanton is far from the exact rate, and by which factor. Without an exact
+    /// rate there is no such check.
+    pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
     /// Why a molecule has no classical rate.
@@ -438,6 +441,8 @@ const FINE_ENOUGH: f64 = 5e-3;
 const HELPFUL: f64 = 0.7;
 /// Largest number of elements of a path.
 const MOST_ELEMENTS: usize = 16;
+/// Factor to the exact rate, in either direction, above which a row has a warning.
+const FAR_FROM_EXACT: f64 = 1.1;
 
 /// The path on `elements`, and the elements that would resolve it better. A path that is
 /// too coarse for an estimate of its error is a refusal, but tells where to refine.
@@ -522,6 +527,15 @@ fn instanton(
     )
 }
 
+/// The warning of `rate` when it is more than a factor of [`FAR_FROM_EXACT`] from the exact
+/// one. Its argument is the logarithm of the instanton rate over the exact rate.
+fn far_from_exact(rate: &str, log_ratio: f64) -> Option<String> {
+    (log_ratio.abs() > ln_certified(FAR_FROM_EXACT)).then(|| {
+        let ratio = exp_certified(log_ratio);
+        format!("{rate} is {ratio:.2} times the exact golden-rule rate of this model")
+    })
+}
+
 fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
     let started = Instant::now();
     let beta = 1.0 / (KB_HARTREE * temperature);
@@ -566,6 +580,9 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         newton_steps: solved.map(|rate| rate.orbit.iterations()),
         gradients: solved.map(|rate| rate.calls.gradients),
         hessians: solved.map(|rate| rate.calls.hessians),
+        warning: log_rate
+            .zip(exact_log_rate)
+            .and_then(|(found, exact)| far_from_exact("the instanton rate", found - exact)),
         refusal: instanton.as_ref().err().map(refusal),
         exact_refusal: exact.as_ref().err().map(refusal),
         classical_refusal: None,
@@ -636,7 +653,7 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
 const REPORT_COLUMNS: [&str; 4] = ["system", "command", "model", "modes"];
 const LAST_COLUMN: &str = "git_sha";
 
-const CSV_COLUMNS: [&str; 18] = [
+const CSV_COLUMNS: [&str; 19] = [
     "temperature_k",
     "status",
     "correlation_return",
@@ -655,6 +672,7 @@ const CSV_COLUMNS: [&str; 18] = [
     "refusal_kind",
     "refusal_reason",
     "exact_refusal_reason",
+    "warning",
 ];
 
 fn csv_cells(row: &GoldenRecord) -> Vec<String> {
@@ -680,6 +698,7 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
         refusal.map(|item| item.kind.clone()).unwrap_or_default(),
         refusal.map(|item| item.reason.clone()).unwrap_or_default(),
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
+        row.warning.clone().unwrap_or_default(),
     ];
     cells.into()
 }

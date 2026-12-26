@@ -123,6 +123,44 @@ fn a_cold_bath_has_a_rate_close_to_the_exact_one() {
     assert_eq!(status, ["ok", "ok", "approximate"]);
 }
 
+/// A stiff bath in the inverted regime takes up the energy in quanta, and the instanton does not
+/// contain this. The path itself is good there.
+#[test]
+fn a_rate_far_from_the_exact_one_has_a_warning() {
+    let stiff = [
+        ("energy_kcal_mol = 40.0", "energy_kcal_mol = 25.0"),
+        ("cutoff_cm1 = 500.0", "cutoff_cm1 = 1000.0"),
+    ];
+    let warning = |row: &Value| row["warning"].as_str().map(str::to_string);
+    for (driving_force, times) in [
+        ("50.0", Some("2.32")),
+        ("35.0", None),
+        ("70.0", Some("0.77")),
+    ] {
+        let force = format!("driving_force_kcal_mol = {driving_force}");
+        let changes = [
+            stiff[0],
+            stiff[1],
+            ("driving_force_kcal_mol = 10.0", &force),
+        ];
+        let config = bath(&format!("stiff-{driving_force}"), &changes);
+        let row = &report(&golden_rule(&config, &[]))["results"][0];
+        assert_eq!(row["status"], "ok", "{row}");
+        assert!(number(row, "ln_rate_error") < 5e-3, "{row}");
+        let text = times.map(|times| {
+            format!("the instanton rate is {times} times the exact golden-rule rate of this model")
+        });
+        assert_eq!(warning(row), text);
+
+        let output = golden_rule(&config, &["--format", "csv"]);
+        let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+        let header = reader.headers().unwrap().clone();
+        let place = header.iter().position(|item| item == "warning").unwrap();
+        let cells = reader.records().next().unwrap().unwrap();
+        assert_eq!(cells[place], text.unwrap_or_default());
+    }
+}
+
 /// The temperatures are `hbar w_c / 6 k_B`, `/ 12` and `/ 24` for the shipped cutoff.
 #[test]
 fn a_bath_that_comes_back_in_full_has_no_rate() {

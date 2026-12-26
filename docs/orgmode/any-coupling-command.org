@@ -37,9 +37,9 @@ The exact rates of this bath are those of J. E. Lawrence, T. Fletcher, L. P. Lin
 | Coupling over $k_B T$ | Golden rule | Lower surface | Joined rate      | Exact |
 |-----------------------+-------------+---------------+------------------+-------|
 |                   0.1 |       -8.00 |         -4.69 | -8.00 $\pm$ 0.01 | -8.00 |
-|                     1 |       -6.00 |         -4.67 | -5.99 $\pm$ 0.10 | -5.98 |
-|                  2.51 |       -5.20 |         -4.49 | -5.11 $\pm$ 0.20 | -5.10 |
-|                  3.16 |       -5.00 |         -4.37 | -4.85 $\pm$ 0.24 | -4.84 |
+|                     1 |       -6.00 |         -4.67 | -5.99 $\pm$ 0.16 | -5.98 |
+|                  2.51 |       -5.20 |         -4.49 | -5.11 $\pm$ 0.22 | -5.10 |
+|                  3.16 |       -5.00 |         -4.37 | -4.85 $\pm$ 0.25 | -4.84 |
 
 ** The formula
 The rate is that of the same paper:
@@ -124,7 +124,7 @@ A double well in one coordinate showed that the action of the golden-rule orbit 
 |                         0.25 | -12.82 $\pm$ 0.14  | -12.83 |
 |                          0.5 | -12.19 $\pm$ 0.09  | -12.20 |
 |                            1 | -11.48 $\pm$ 0.23  | -11.51 |
-|                            3 | -9.62 $\pm$ 0.23   | -9.62  |
+|                            3 | -9.62 $\pm$ 0.22   | -9.62  |
 |                            5 | -7.54 $\pm$ 0.17   | -7.53  |
 
 ** Test with other baths

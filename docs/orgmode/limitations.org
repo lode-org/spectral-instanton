@@ -12,7 +12,7 @@ The bars of the uniform rates (=uniform_ln_kappa=, =cbe_ln_kappa=, =spectral_kap
 
 It does not include:
 
-- the error of a Hessian or a Hessian-vector product built from differences of gradients, with one exception. For an rgpot engine =stopping_bar.products= estimates the error of the step, and what noise in the forces adds to it. It is no bound. [[file:config.org][The configuration]] says how far it was tested;
+- the error of a Hessian or a Hessian-vector product built from differences of gradients, with two exceptions. For an rgpot engine =stopping_bar.products= estimates the error of the step, and what noise in the forces adds to it. It is no bound. [[file:config.org][The configuration]] says how far it was tested. In a row of =golden-rule= for a molecule with engines, =noise_bar= estimates what noise in the forces does, and not the error of the step;
 - the model error of a Gaussian-process surrogate;
 - the error of the semiclassical approximation itself, which =recommended.bar= estimates.
 

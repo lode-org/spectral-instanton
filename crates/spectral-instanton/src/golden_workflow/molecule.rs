@@ -29,8 +29,8 @@ use crate::linalg;
 use crate::nonadiabatic_lobatto::{
     height_of_minimum, lobatto_golden_rule_rate, log_rigid_factor, mass_weighted, minimum_offset,
     largest_component, na_tst_and_wc_rate, per_root_mass, reactant_partition, rigid_part,
-    row_major, CrossingPoint, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
-    NaTstWcRate, ReactantCheck, ReactantWell, RigidSplit, RIGID_FORCE,
+    row_major, CrossingPoint, ElementLengths, LobattoGoldenOptions, LobattoGoldenRate,
+    LobattoGoldenSeed, NaTstWcRate, ReactantCheck, ReactantWell, RigidSplit, RIGID_FORCE,
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
@@ -1924,15 +1924,27 @@ impl<'a> Channel<'a> {
         if depth == 0.0 {
             return Excess::Small(0.0);
         }
+        // The differences need the elements of `path`, which can be finer than the first ones.
+        let options = LobattoGoldenOptions {
+            element_shares: Some(ElementLengths::of_path(&path.orbit).shares()),
+            keep_coarse: true,
+            ..self.options(beta)
+        };
+        // The inertia of the whole path is not a number on some paths, that at the hop always is.
+        let internal = |path: &LobattoGoldenRate, beta: f64| {
+            let gram = path.dtn.log_det_g_rigid_hop;
+            path.log_rate_times_zr - log_rigid_factor(path.dtn.rigid_modes, gram, beta)
+        };
         let start = Start::of_path(path, beta);
         let log = |step: f64| {
             let beta = beta * (1.0 + step);
             // The path at `beta` is a start too, but not a good one where it changes fast.
-            let start = self.closed_start(beta).unwrap_or_else(|| start.clone());
-            self.search(start, beta, coupling, &self.options(beta))
-                .map(|path| self.log_internal_flux(&path, beta))
+            let mut starts = self.closed_start(beta).into_iter().chain([start.clone()]);
+            let path =
+                starts.find_map(|start| self.search(start, beta, coupling, &options).ok())?;
+            Some(internal(&path, beta))
         };
-        let (Ok(colder), Ok(hotter)) = (log(MEAN_ENERGY_STEP), log(-MEAN_ENERGY_STEP)) else {
+        let (Some(colder), Some(hotter)) = (log(MEAN_ENERGY_STEP), log(-MEAN_ENERGY_STEP)) else {
             return if depth.min(beta * below) > ln_certified(LARGEST_EXCESS) {
                 Excess::PathBelowMinimum(below)
             } else if depth.is_finite() {
@@ -1942,7 +1954,7 @@ impl<'a> Channel<'a> {
             };
         };
         let slope = (colder - hotter) / (2.0 * MEAN_ENERGY_STEP);
-        let middle = self.log_internal_flux(path, beta);
+        let middle = internal(path, beta);
         let curvature = exact_sum_f64(&[colder, hotter, -2.0 * middle]) / MEAN_ENERGY_STEP.powi(2);
         // In units of `k_B T`.
         let above = -slope - beta * lowest;
@@ -2210,6 +2222,22 @@ mod tests {
         assert_eq!(row.status, "ok", "{:?}", row.refusal);
     }
 
+    /// The first elements are too long for a path at this temperature, so the two paths of the
+    /// mean energy need those of the rate.
+    #[test]
+    fn a_cold_rate_has_a_mean_energy_on_its_own_elements() {
+        let molecule = steep_pyramid(0, 0.1);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let beta = 1.0 / (KB_HARTREE * 15.0);
+        let path = instanton(channel, beta, 1e-4).unwrap();
+        let first = ElementLengths::of(&channel.options(beta)).count();
+        assert!(ElementLengths::of_path(&path.orbit).count() > first);
+        assert!(matches!(
+            channel.excess(&path, beta, 1e-4),
+            Excess::BelowLevel(_)
+        ));
+    }
+
     /// Close to the lowest temperature with a path, its energy falls without end, and there is
     /// no mean energy because the next path is missing.
     #[test]
@@ -2254,7 +2282,7 @@ mod tests {
     fn shifted_pyramid(depth: f64) -> Molecule {
         let mut molecule = pyramid([LIGHT; 3], false);
         let channel = &molecule.channels(Rotation::Without).unwrap()[0];
-        let (_, level) = channel.internal[0].bottom().unwrap();
+        let level = channel.lowest_levels(&mut Cost::default()).0.unwrap();
         let shift = level + depth - 0.5 * exact_sum_f64(&molecule.frequencies);
         for state in &mut molecule.crossed {
             state.energy -= shift;
@@ -2814,13 +2842,14 @@ mod tests {
                 next_order: None,
                 remainder: 0.0,
                 log_time_factor: None,
-                check: channel.check(&path, beta, 1e-4),
+                check: channel.check(&path, beta),
+                excess: Excess::Small(0.0),
                 path,
             })
         };
         let mut solved: Vec<Result<Solved, NoResult>> = channels.iter().map(solve).collect();
         let quadratic = solved[1].as_mut().ok().unwrap().check.quadratic.as_mut();
-        let behaviour = quadratic.unwrap().behaviour.as_mut().unwrap();
+        let behaviour = quadratic.unwrap().as_mut().unwrap();
         (behaviour.returned, behaviour.log_integral) = (None, None);
         let warning = molecule.warning(&Ok(solved)).unwrap();
         assert!(warning.contains("comes back"), "{warning}");

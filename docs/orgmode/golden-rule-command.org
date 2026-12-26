@@ -135,7 +135,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =newton_steps=                    | Newton iterations for the path.                                                                  |
 | =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian.                                          |
 | =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
-| =refusal=                         | Null, or the kind and the reason of a missing instanton rate.                                    |
+| =refusal=                         | Null, or the kind and the reason of a missing instanton rate. A rate above 10³⁰⁸ s⁻¹ is missing with the kind =no-number=. |
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
 
@@ -533,6 +533,11 @@ A row is refused with the first of its kinds that has no rate. The exception is 
 
 A row with more than one kind has no =action= and no =product_time_fraction= of its own. CSV has the sum only.
 
+A rate that comes from energies below the lowest vibrational level of the reactant is refused with the kind =below-lowest-level=. The reactant has no states there, but its surface at the crossing point can go on below the minimum, and does so without end when it curves down. The rate can then be too large by any factor: a molecule whose reactant curves down in four directions had 10²¹⁸ s⁻¹ at 150 K.
+
+- *Quadratic surfaces:* a temperature is refused when the mean energy of the rate, $-\partial \ln (k Z_r) / \partial \beta$, is below the lowest level. This takes two more paths and no gradients. A reactant that is bound at the crossing point has a lowest level there too, and when that is less than $\ln 2\, k_B T$ below the one of the minimum, the rate is at most twice too large and stays with a warning. Close to the lowest temperature with a path there can be no mean energy, and the energy of the path decides as with engines, with the same kind. The rate of such a surface rises again on cooling, where it should be flat, so a crossing point far from the minimum has no thermal rate in the cold. Two ways lead further: a rate at a fixed energy, which is above the lowest level, or engines, which know the surface away from the crossing point.
+- *Engines:* a row is refused with the kind =below-minimum= when the energy $E$ of its path is so far below the minimum that $\exp(-\beta E)$ is above 2. The surface then has a lower point on the way, so the file is not at the minimum that the rate belongs to.
+
 A path that leaves the symmetry of its crossing point is refused, because its mirror image is a second path that the count does not contain. An image within 0.2 bohr counts as the same crossing or path, and from 0.1 bohr on the row has a [[*Warnings of a molecule][warning]].
 
 ** Fields of a molecule
@@ -550,6 +555,7 @@ A molecule is no bath, and its instanton can have an error that the bath command
 | A singularity separates the path.            |                   | The correlation function is not positive at the time of the path, so the path does not belong to the integral and =correlation_return= is null. This happens when the product is not bound. |
 | The rate is not checked.                     |                   | The quadratic surfaces have no path at this temperature, so there is nothing to compare, and =correlation_return= is null. This happens with engines when a surface curves down at the crossing point. |
 | The integral is not known in full.           |                   | The vibrations have too wide a span, or the integral has no value above zero. =correlation_return= is null or the factor is missing. |
+| Energies below the lowest level count.       | a factor of 1.2   | The reactant has no states there, and the rate can be too large by this factor. On quadratic surfaces it comes from the mean energy of the rate and its spread. An instanton that is above the integral over the time by a factor of up to 1.2 counts in it. |
 | An image of the crossing point is close.     | 0.1 to 0.2 bohr   | A rearrangement moves an atom of the crossing point by this distance. The image counts as the same crossing. If it is another one, the rate is up to twice as large. |
 | An image of the path is close.               | 0.1 to 0.2 bohr   | The same for a path that is less symmetric than its crossing point.                      |
 

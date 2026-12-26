@@ -62,6 +62,10 @@ const DOUBTFUL_PATHS: f64 = 0.1;
 const DOUBTFUL_RETURN: f64 = 0.05;
 /// Factor between the instanton and the integral over the time from which a rate has a warning.
 const DOUBTFUL_FACTOR: f64 = 1.2;
+/// Largest factor that the energies below the lowest level of the reactant can add to a rate.
+const LARGEST_EXCESS: f64 = 2.0;
+/// Relative change of `beta` for the mean energy of a rate.
+const MEAN_ENERGY_STEP: f64 = 0.01;
 /// Largest distance between the crossing points of two quadratic surfaces, in bohr.
 const SAME_POINT: f64 = 1e-6;
 /// Temperatures from one path to the next one, on the way to a path that the crossing point
@@ -495,6 +499,65 @@ struct Solved {
     log_time_factor: Option<f64>,
     path: LobattoGoldenRate,
     check: Check,
+    excess: Excess,
+}
+
+/// The part of a rate from energies where the reactant has no states.
+///
+/// A rate is the integral of `N(E) exp(-beta E)`. The reactant has no states below its lowest
+/// level, but the surface that the rate comes from can go on there, and does so without end
+/// when it curves down at the crossing point.
+#[derive(Clone, Copy)]
+enum Excess {
+    /// At most this logarithm of the factor by which the rate is too large.
+    Small(f64),
+    /// The mean energy of the rate is below the lowest level by this.
+    BelowLevel(f64),
+    /// The path is below the minimum by this, on a quadratic surface without a mean energy.
+    PathBelowMinimum(f64),
+    /// The same on the surface of an engine.
+    LowerPoint(f64),
+    /// The surfaces have no path next to `beta`.
+    Unknown,
+}
+
+impl Excess {
+    fn require_states(self) -> Result<(), NoResult> {
+        const NO_STATES: &str = "of the reactant, where the reactant has no states:";
+        const WAYS_OUT: &str = "Take a rate at a fixed energy, or engines, which know the surface \
+                                away from the crossing point";
+        let (kind, reason) = match self {
+            Self::Small(_) | Self::Unknown => return Ok(()),
+            Self::BelowLevel(below) => (
+                "below-lowest-level",
+                format!(
+                    "the mean energy of the rate is {:.2} kcal/mol below the lowest level \
+                     {NO_STATES} its quadratic surface at the crossing point goes on there, and \
+                     the rate would be too large. {WAYS_OUT}",
+                    below / KCAL_MOL
+                ),
+            ),
+            Self::PathBelowMinimum(below) => (
+                "below-minimum",
+                format!(
+                    "the path is {:.2} kcal/mol below the minimum {NO_STATES} its quadratic \
+                     surface at the crossing point goes on there, and the rate would be too large. \
+                     {WAYS_OUT}",
+                    below / KCAL_MOL
+                ),
+            ),
+            Self::LowerPoint(below) => (
+                "below-minimum",
+                format!(
+                    "the path is {:.2} kcal/mol below the minimum {NO_STATES} its surface has a \
+                     lower point on the way, and the rate would be too large. Start from the \
+                     minimum there",
+                    below / KCAL_MOL
+                ),
+            ),
+        };
+        Err(NoResult::new(kind, reason))
+    }
 }
 
 /// What the quadratic surfaces and the images of a path say about its rate.
@@ -913,6 +976,8 @@ impl Molecule {
             Ok((channels, partition, left)) => {
                 let solve = |channel: &Channel<'_>| -> Result<Solved, NoResult> {
                     let path = instanton(channel, beta, coupling)?;
+                    let excess = channel.excess(&path, beta, coupling);
+                    excess.require_states()?;
                     cost.gradients += path.calls.gradients;
                     cost.hessians += path.calls.hessians;
                     newton_steps += path.orbit.iterations();
@@ -927,6 +992,7 @@ impl Molecule {
                         remainder: 0.0,
                         log_time_factor: None,
                         check: channel.check(&path, beta, coupling),
+                        excess,
                         path,
                     })
                 };
@@ -974,6 +1040,7 @@ impl Molecule {
             paths: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
+        .with_a_number()
     }
 
     pub fn energy_row(
@@ -1032,6 +1099,8 @@ impl Molecule {
                 let energy = energy + zero_point;
                 let start = channel.start_beta(energy)?;
                 let flux = flux(channel, energy, start, coupling, &mut cost)?;
+                let excess = channel.excess_at_energy(&flux.path, flux.at.beta);
+                excess.require_states()?;
                 // The vibrations of the minimum are in the density of states too, with at most the
                 // weight that they have here.
                 let left = 2.0 * self.minimum_error(flux.at.beta)?;
@@ -1043,6 +1112,7 @@ impl Molecule {
                     remainder: flux.at.remainder,
                     log_time_factor: flux.log_time_factor,
                     check: channel.check(&flux.path, flux.at.beta, coupling),
+                    excess,
                     path: flux.path,
                 })
             };
@@ -1110,6 +1180,7 @@ impl Molecule {
             channels: Some(self.records(&solved, |solved| rate(solved.log))),
             wall_seconds: started.elapsed().as_secs_f64(),
         }
+        .with_a_number()
     }
 
     /// The only channel of a row, whose path is that of the row.
@@ -1177,6 +1248,30 @@ impl Molecule {
                  rate depends on where the integral over the time ends",
                 100.0 * share.min(1.0)
             ));
+        }
+        // An error of the instanton that is too small for a warning of its own adds up with it.
+        let small = 0.0..=ln_certified(DOUBTFUL_FACTOR);
+        let excess = factors().filter_map(|solved| match solved.excess {
+            Excess::Small(log) => {
+                let instanton = solved.log_factor().map(|factor| -factor);
+                Some(log + instanton.filter(|log| small.contains(log)).unwrap_or(0.0))
+            }
+            _ => None,
+        });
+        let excess = excess.fold(0.0, f64::max);
+        if excess > ln_certified(DOUBTFUL_FACTOR) {
+            warnings.push(format!(
+                "a part of the rate comes from energies below the lowest level of the reactant, \
+                 where the reactant has no states, and the rate can be {:.1} times too large",
+                exp_certified(excess)
+            ));
+        }
+        if factors().any(|solved| matches!(solved.excess, Excess::Unknown)) {
+            warnings.push(
+                "it is not known how much of the rate comes from energies below the lowest level \
+                 of the reactant, where the reactant has no states"
+                    .to_string(),
+            );
         }
         let furthest = |a: &f64, b: &f64| a.abs().total_cmp(&b.abs());
         let factor = factors()
@@ -1514,9 +1609,15 @@ impl<'a> Channel<'a> {
         }
     }
 
+    /// The path on the quadratic surfaces in closed form, where they have one.
+    fn closed_start(&self, beta: f64) -> Option<Start> {
+        closed_path(&self.internal, beta)
+    }
+
     /// The path on the quadratic surfaces, or a free fall where they have none.
     fn crossing_start(&self, beta: f64) -> Start {
-        closed_path(&self.internal, beta).unwrap_or_else(|| self.free_fall(beta))
+        self.closed_start(beta)
+            .unwrap_or_else(|| self.free_fall(beta))
     }
 
     /// A hop at the crossing point and the turning points of the free fall from there.
@@ -1633,14 +1734,15 @@ impl<'a> Channel<'a> {
         lobatto_golden_rule_rate(&mut pair, &start.seed(beta), options)
     }
 
-    fn solve(
+    /// The path of a rate, on the surfaces of the molecule.
+    fn search(
         &self,
         start: Start,
         beta: f64,
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
-        let found = match &self.molecule.engines {
+        match &self.molecule.engines {
             Some(Engines { states, zero, .. }) => {
                 let [reactant, product] = [0, 1].map(|state| EngineSide {
                     engine: &states[state],
@@ -1651,7 +1753,18 @@ impl<'a> Channel<'a> {
                 lobatto_golden_rule_rate(&mut pair, &start.seed(beta), options)
             }
             None => self.solve_quadratic(start, beta, coupling, options),
-        }?;
+        }
+    }
+
+    /// [`Self::search`], whose path is a start for the next one.
+    fn solve(
+        &self,
+        start: Start,
+        beta: f64,
+        coupling: f64,
+        options: &LobattoGoldenOptions,
+    ) -> Result<LobattoGoldenRate, SiError> {
+        let found = self.search(start, beta, coupling, options)?;
         *self.last.borrow_mut() = Some((beta, Start::of_path(&found, beta)));
         Ok(found)
     }
@@ -1746,6 +1859,75 @@ impl<'a> Channel<'a> {
             (*energy, &gradient[..], &hessian[..])
         });
         Some((Correlation::new(surfaces, beta).ok()?, leading))
+    }
+
+    /// The part of a thermal rate from energies where the reactant has no states.
+    ///
+    /// On quadratic surfaces the mean energy of the rate is `-d ln(kZ) / d beta` and its variance
+    /// the second derivative, which cost no gradients. With both, a normal distribution gives
+    /// the part below the lowest level. A surface that has a lowest level itself makes the rate
+    /// too large by no more than its distance from the one of the minimum. Where a path next to
+    /// this one is missing, the energy of this one decides.
+    fn excess(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Excess {
+        if self.molecule.engines.is_some() {
+            return Self::excess_of_path(path, beta);
+        }
+        let below = -path.orbit.energy();
+        let lowest = 0.5 * exact_sum_f64(&self.molecule.frequencies);
+        let (own, _) = self.lowest_levels(&mut Cost::default());
+        let depth = own.map_or(f64::INFINITY, |level| (beta * (lowest - level)).max(0.0));
+        if depth == 0.0 {
+            return Excess::Small(0.0);
+        }
+        let start = Start::of_path(path, beta);
+        let log = |step: f64| {
+            let beta = beta * (1.0 + step);
+            // The path at `beta` is a start too, but not a good one where it changes fast.
+            let start = self.closed_start(beta).unwrap_or_else(|| start.clone());
+            self.search(start, beta, coupling, &quadratic_options())
+                .map(|path| self.log_internal_flux(&path, beta))
+        };
+        let (Ok(colder), Ok(hotter)) = (log(MEAN_ENERGY_STEP), log(-MEAN_ENERGY_STEP)) else {
+            return if depth.min(beta * below) > ln_certified(LARGEST_EXCESS) {
+                Excess::PathBelowMinimum(below)
+            } else if depth.is_finite() {
+                Excess::Small(depth)
+            } else {
+                Excess::Unknown
+            };
+        };
+        let slope = (colder - hotter) / (2.0 * MEAN_ENERGY_STEP);
+        let middle = self.log_internal_flux(path, beta);
+        let curvature = exact_sum_f64(&[colder, hotter, -2.0 * middle]) / MEAN_ENERGY_STEP.powi(2);
+        // In units of `k_B T`.
+        let above = -slope - beta * lowest;
+        if above < 0.0 && depth > ln_certified(LARGEST_EXCESS) {
+            return Excess::BelowLevel(-above / beta);
+        }
+        let part_above = 0.5 * libm::erfc(-above / (2.0 * curvature.max(0.0)).sqrt());
+        Excess::Small(depth.min(-ln_certified(part_above.max(f64::MIN_POSITIVE))))
+    }
+
+    /// [`Self::excess`] at a fixed energy. This one is above the lowest level, so quadratic
+    /// surfaces have no other part.
+    fn excess_at_energy(&self, path: &LobattoGoldenRate, beta: f64) -> Excess {
+        if self.molecule.engines.is_some() {
+            Self::excess_of_path(path, beta)
+        } else {
+            Excess::Small(0.0)
+        }
+    }
+
+    /// The largest excess of a path on the surfaces of engines, whose mean energy would cost
+    /// two more paths. From the energy `E < 0` of the path to the minimum, the logarithm of
+    /// `N(E) exp(-beta E)` falls by at most `-beta E`.
+    fn excess_of_path(path: &LobattoGoldenRate, beta: f64) -> Excess {
+        let below = -path.orbit.energy();
+        if beta * below > ln_certified(LARGEST_EXCESS) {
+            Excess::LowerPoint(below)
+        } else {
+            Excess::Small((beta * below).max(0.0))
+        }
     }
 
     /// Compares the instanton with the integral over the real time on the quadratic surfaces.
@@ -1934,24 +2116,27 @@ mod tests {
         }
     }
 
-    /// The pyramid with a product that curves down along its own force.
-    fn steep_pyramid(curvature: f64) -> Molecule {
+    /// The pyramid with a state that curves down along its own force.
+    fn steep_pyramid(state: usize, curvature: f64) -> Molecule {
         let mut molecule = pyramid([LIGHT; 3], false);
-        let product = &mut molecule.crossed[1];
-        let along = product.gradient.clone();
-        let length = blue_norm2(&along);
-        for (row, a) in product.hessian.chunks_exact_mut(12).zip(&along) {
-            for (value, b) in row.iter_mut().zip(&along) {
+        let along = molecule.crossed[state].gradient.clone();
+        curve_down(&mut molecule.crossed[state], &along, curvature);
+        molecule
+    }
+
+    fn curve_down(state: &mut State, along: &[f64], curvature: f64) {
+        let length = blue_norm2(along);
+        for (row, a) in state.hessian.chunks_exact_mut(12).zip(along) {
+            for (value, b) in row.iter_mut().zip(along) {
                 *value -= curvature * a * b / (length * length);
             }
         }
-        molecule
     }
 
     /// The free fall leads the search to a wrong path here, or to none.
     #[test]
     fn a_product_that_curves_down_has_a_rate_far_below_the_crossing() {
-        let molecule = steep_pyramid(1.0);
+        let molecule = steep_pyramid(1, 1.0);
         let channel = &molecule.channels(Rotation::Without).unwrap()[0];
         let product = Principal::new(&channel.internal[1]).unwrap();
         assert!(product.curvatures[0] < 0.0);
@@ -1971,6 +2156,117 @@ mod tests {
             let row = molecule.energy_row(energy, None, 1e-4);
             assert_ne!(row.status, "refused", "{energy}: {:?}", row.refusal);
         }
+    }
+
+    /// The surface of the reactant goes on below its minimum, and the rate comes from there. At
+    /// a high temperature it comes from the crossing point.
+    #[test]
+    fn a_rate_from_below_the_lowest_level_of_the_reactant_is_refused() {
+        let molecule = steep_pyramid(0, 1.0);
+        for temperature in [100.0, 150.0, 300.0] {
+            let refusal = molecule.thermal_row(temperature, 1e-4).refusal.unwrap();
+            assert_eq!(refusal.kind, "below-lowest-level", "{temperature}");
+            assert!(refusal.reason.contains("Take a rate at a fixed energy"));
+        }
+        let row = molecule.thermal_row(3_000.0, 1e-4);
+        assert_eq!(row.status, "ok", "{:?}", row.refusal);
+    }
+
+    /// Close to the lowest temperature with a path, its energy falls without end, and there is
+    /// no mean energy because the next path is missing.
+    #[test]
+    fn a_path_below_the_minimum_without_a_mean_energy_is_refused() {
+        let mut molecule = steep_pyramid(1, 1.0);
+        // The product curves down along the bond that it stretches, the reactant along the others.
+        let atoms = &molecule.crossing;
+        let mut bonds = vec![0.0; 12];
+        for i in 6..12 {
+            bonds[i] = atoms[i] - atoms[i % 3];
+            bonds[i % 3] -= bonds[i];
+        }
+        curve_down(&mut molecule.crossed[0], &bonds, 0.6);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let has_path = |temperature: f64| {
+            let beta = 1.0 / (KB_HARTREE * temperature);
+            channel.closed_start(beta).is_some_and(|start| {
+                channel
+                    .search(start, beta, 1e-4, &quadratic_options())
+                    .is_ok()
+            })
+        };
+        let (mut without, mut with) = (100.0, 200.0);
+        assert!(!has_path(without));
+        while !has_path(with) {
+            (without, with) = (with, 1.5 * with);
+            assert!(with < 1e6);
+        }
+        while with / without > 1.005 {
+            let middle = 0.5 * (without + with);
+            if has_path(middle) {
+                with = middle;
+            } else {
+                without = middle;
+            }
+        }
+        let refusal = molecule.thermal_row(with, 1e-4).refusal.unwrap();
+        assert_eq!(refusal.kind, "below-minimum", "{with}: {}", refusal.reason);
+    }
+
+    /// A reactant whose surface at the crossing point has a lowest level of its own.
+    fn shifted_pyramid(depth: f64) -> Molecule {
+        let mut molecule = pyramid([LIGHT; 3], false);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let (_, level) = channel.internal[0].bottom().unwrap();
+        let shift = level + depth - 0.5 * exact_sum_f64(&molecule.frequencies);
+        for state in &mut molecule.crossed {
+            state.energy -= shift;
+        }
+        molecule
+    }
+
+    /// In the cold the rate comes from the lowest level alone. Its mean energy is then the
+    /// level itself, and errors far below `k_B T` put it on either side.
+    #[test]
+    fn a_rate_from_the_lowest_level_stays() {
+        let temperature = 40.0;
+        let thermal = KB_HARTREE * temperature;
+        let excess = |depth: f64| {
+            let molecule = shifted_pyramid(depth * thermal);
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let beta = 1.0 / thermal;
+            let path = instanton(channel, beta, 1e-4).unwrap();
+            channel.excess(&path, beta, 1e-4)
+        };
+        for depth in [-1.0, -1e-9, 0.0, 1e-9, 1e-3, 0.5] {
+            let Excess::Small(log) = excess(depth) else {
+                panic!("{depth} is refused");
+            };
+            assert!(
+                (0.0..=depth.max(0.0) + 1e-9).contains(&log),
+                "{depth}: {log}"
+            );
+        }
+        let Excess::BelowLevel(below) = excess(3.0) else {
+            panic!("a level far below is not refused");
+        };
+        assert!((below / thermal - 3.0).abs() < 0.2, "{}", below / thermal);
+    }
+
+    #[test]
+    fn a_rate_that_is_no_number_is_refused() {
+        let molecule = pyramid([LIGHT; 3], false);
+        let row = molecule.thermal_row(600.0, 1e200);
+        assert_eq!(
+            (row.status, row.rate_per_s, row.ln_rate),
+            ("refused", None, None)
+        );
+        assert_eq!(row.refusal.unwrap().kind, "no-number");
+        let row = molecule.energy_row(9.0, None, 1e200);
+        assert_eq!(
+            (row.status, row.rate_per_s, row.ln_error),
+            ("refused", None, None)
+        );
+        assert_eq!(row.refusal.unwrap().kind, "no-number");
     }
 
     impl Molecule {
@@ -2050,7 +2346,7 @@ mod tests {
     fn the_check_of_an_engine_takes_the_closed_path_where_the_free_fall_misses_it() {
         let beta = 1.0 / (KB_HARTREE * 300.0);
         for (curvature, falls_on_a_path) in [(0.3, true), (1.3, false), (1.6, true)] {
-            let molecule = steep_pyramid(curvature);
+            let molecule = steep_pyramid(1, curvature);
             let channel = &molecule.channels(Rotation::Without).unwrap()[0];
             let closed = channel.crossing_start(beta);
             let expected = channel
@@ -2072,7 +2368,7 @@ mod tests {
     #[test]
     fn a_rate_of_an_engine_without_a_check_says_so() {
         let mut molecule = pyramid([LIGHT; 3], true);
-        let steep = steep_pyramid(1.6).crossed[1].hessian.clone();
+        let steep = steep_pyramid(1, 1.6).crossed[1].hessian.clone();
         for state in &mut molecule.crossed {
             state.hessian.clone_from(&steep);
         }

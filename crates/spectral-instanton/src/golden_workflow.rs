@@ -642,6 +642,38 @@ pub struct GoldenRecord {
     pub wall_seconds: f64,
 }
 
+/// The refusal of a rate that no number can hold.
+fn no_number() -> Refusal {
+    Refusal {
+        kind: "no-number".to_string(),
+        reason: "the rate is infinite or not a number".to_string(),
+    }
+}
+
+impl GoldenRecord {
+    /// Refuses a row whose rate is infinite or not a number, which a report has no value for.
+    fn with_a_number(self) -> Self {
+        if self.rate_per_s.is_none_or(f64::is_finite) {
+            return self;
+        }
+        Self {
+            status: "refused",
+            refusal: Some(no_number()),
+            ratio_to_classical: None,
+            rate_per_s: None,
+            ln_rate: None,
+            ln_rate_error: None,
+            action: None,
+            product_time_fraction: None,
+            newton_steps: None,
+            gradients: None,
+            hessians: None,
+            warning: None,
+            ..self
+        }
+    }
+}
+
 /// Error of `ln k` that needs no finer path. The instanton itself is not better than one
 /// per cent.
 const FINE_ENOUGH: f64 = 5e-3;
@@ -804,6 +836,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         paths: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
+    .with_a_number()
 }
 
 fn thermal_rows(

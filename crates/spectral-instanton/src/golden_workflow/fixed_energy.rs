@@ -7,7 +7,8 @@ use rgsafemath_core::{exp_certified, ln_certified};
 use serde::Serialize;
 
 use super::{
-    far_from_exact, joined, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths, KCAL_MOL,
+    far_from_exact, joined, no_number, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths,
+    KCAL_MOL,
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
@@ -81,6 +82,33 @@ pub struct EnergyRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<Vec<ChannelRecord>>,
     pub wall_seconds: f64,
+}
+
+impl EnergyRecord {
+    /// The same as [`GoldenRecord::with_a_number`](super::GoldenRecord), for `N(E)` too.
+    pub(super) fn with_a_number(self) -> Self {
+        let numbers = [self.cumulative_probability, self.rate_per_s];
+        if numbers.into_iter().flatten().all(f64::is_finite) {
+            return self;
+        }
+        Self {
+            status: "refused",
+            refusal: Some(no_number()),
+            cumulative_probability: None,
+            rate_per_s: None,
+            reactant_states_per_kcal_mol: None,
+            ln_cumulative_probability: None,
+            ln_error: None,
+            time_integral_factor: None,
+            next_order: None,
+            reactant_next_order: None,
+            stationary_temperature_k: None,
+            action: None,
+            product_time_fraction: None,
+            warning: None,
+            ..self
+        }
+    }
 }
 
 /// Why a row has no result, with the kind of the report.
@@ -519,6 +547,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         channels: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
+    .with_a_number()
 }
 
 pub(super) const CSV_COLUMNS: [&str; 23] = [

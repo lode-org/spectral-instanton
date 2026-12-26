@@ -25,7 +25,7 @@ use crate::cold::{
     cold_ln_kappa_with_options, system_motion, ColdMap, ColdOptions, ColdRate, ColdSystem,
 };
 use crate::error::SiError;
-use crate::goswami_factor::{orbit_moments, raised_curvature};
+use crate::goswami_factor::orbit_moments;
 use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
 use crate::spectral::PI;
@@ -410,7 +410,13 @@ impl OwnOrbit {
         let at_saddle = -4.0 * PI * PI / beta_c;
         let mean = (at_saddle - moments.h) / depth;
         // The parabola through the orbit, the path halfway up and the top.
-        let halfway = raised_curvature(&moments, system.masses, path, beta, 0.5 * depth)?;
+        let halfway = crate::goswami_factor::raised_curvature(
+            &moments,
+            system.masses,
+            path,
+            beta,
+            0.5 * depth,
+        )?;
         let here = halfway.map_or(mean, |halfway| {
             (4.0 * halfway - 3.0 * moments.h - at_saddle) / depth
         });

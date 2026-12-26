@@ -371,6 +371,8 @@ mod tests {
     /// term keeps the saddle in place.
     struct Dragged {
         tilt: f64,
+        /// How many whole Hessians it made, or `None` when it makes none.
+        whole: Option<u64>,
     }
 
     impl Dragged {
@@ -421,6 +423,27 @@ mod tests {
             let drag = Self::SPRING * (v[1] - 0.5 * v[0]);
             Ok(vec![along * v[0] - 0.5 * drag, drag])
         }
+
+        fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+            let Some(made) = &mut self.whole else {
+                return Ok(None);
+            };
+            *made += 1;
+            let columns = [self.product(x, &[1.0, 0.0])?, self.product(x, &[0.0, 1.0])?];
+            Ok(Some(columns.concat()))
+        }
+    }
+
+    fn dragged(surface: &mut Dragged, kelvin: f64, curvature: ColdCurvature) -> ColdRate {
+        let system = ColdSystem {
+            masses: &Dragged::MASSES,
+            x_ts: &[0.0, 0.0],
+            e_ts: Dragged::BARRIER,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        cold_ln_kappa_with_options(surface, &system, beta, on(curvature)).expect("cold rate")
     }
 
     #[test]
@@ -436,20 +459,8 @@ mod tests {
             (1e-9, 30.0, 56.333755772, true),
             (1e-4, 20.0, 81.581663780, true),
         ] {
-            let system = ColdSystem {
-                masses: &Dragged::MASSES,
-                x_ts: &[0.0, 0.0],
-                e_ts: Dragged::BARRIER,
-                molecule: false,
-                periodic: false,
-            };
-            let found = cold_ln_kappa_with_options(
-                &mut Dragged { tilt },
-                &system,
-                1.0 / (KB_DEFAULT * kelvin),
-                on(ColdCurvature::Interpolated),
-            )
-            .expect("interpolated search");
+            let mut surface = Dragged { tilt, whole: None };
+            let found = dragged(&mut surface, kelvin, ColdCurvature::Interpolated);
             let miss = (found.log_kappa - certified).abs();
             assert!(miss <= found.bar, "{tilt:e}, {kelvin} K: {miss:.3e}");
             assert_eq!(
@@ -457,6 +468,24 @@ mod tests {
                 stays,
                 "{tilt:e}, {kelvin} K"
             );
+        }
+    }
+
+    #[test]
+    fn the_check_of_the_shift_asks_for_products_and_not_for_whole_hessians() {
+        for (tilt, kelvin, certified) in [(1e-9, 30.0, 56.333755772), (1e-4, 40.0, 40.189366154)] {
+            let run = |curvature| {
+                let whole = Some(0);
+                let mut surface = Dragged { tilt, whole };
+                let rate = dragged(&mut surface, kelvin, curvature);
+                (rate, surface.whole.expect("whole Hessians"))
+            };
+            let (_, all) = run(ColdCurvature::Surface);
+            let (found, few) = run(ColdCurvature::Interpolated);
+            let miss = (found.log_kappa - certified).abs();
+            assert!(miss <= found.bar, "{tilt:e}: {miss:.3e}");
+            assert!(found.carried_fallback.is_none() && found.orbit_hvps > 0);
+            assert!(8 * few < all, "{tilt:e}: {few} beside {all}");
         }
     }
 

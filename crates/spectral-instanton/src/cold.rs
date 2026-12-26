@@ -2315,6 +2315,7 @@ fn scaled_product<P: Pes>(
     counter: &mut CallCounter,
     masses: &[f64],
     local: &Local,
+    curvature: Option<&NodalCurvature>,
     mirror: Option<&[bool]>,
     k_count: usize,
     v: &[f64],
@@ -2328,7 +2329,7 @@ fn scaled_product<P: Pes>(
             q[k * d + a] /= masses[a].sqrt();
         }
     }
-    let mut out = match local.nodal(&mut *pes, masses)? {
+    let mut out = match curvature {
         None => chirp::jacobian_matvec(
             &local.eval.path,
             k_count,
@@ -2454,6 +2455,11 @@ impl Local {
         };
         Ok(whole.as_ref())
     }
+
+    /// The whole Hessians of the surface that an earlier product left here.
+    fn measured(&self) -> Option<&NodalCurvature> {
+        self.whole.get()?.as_ref()
+    }
 }
 
 /// Error of the measured eigenvalue of the shift, relative to it, at which the
@@ -2471,6 +2477,24 @@ struct ShiftMode {
     eigenvalue: f64,
     /// Size of the second term.
     drop: f64,
+}
+
+/// How far a fixed-β search still is from its orbit.
+struct Remaining {
+    /// Size of the last step.
+    step: f64,
+    /// Distance left, measured with the Jacobian that made this step.
+    distance: f64,
+    target: f64,
+}
+
+/// What the interpolated Hessians tell of the shift at a point.
+enum ShiftSeen {
+    /// The point is this far from the orbit, which is inside the target.
+    Settled(f64),
+    /// They resolve the shift, and the orbit is this correction away.
+    Off(Vec<f64>),
+    Unresolved,
 }
 
 struct Machine<'s, 'l, 't, P> {
@@ -3363,59 +3387,94 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         Ok((found?, u))
     }
 
-    /// Whether the Jacobian of the interpolated Hessians at `local` reports a
-    /// shift along `u` within a factor of two.
+    /// Whether the interpolated Hessians report a shift along `u` well enough,
+    /// and the distance from the orbit that they then tell.
     ///
-    /// It does not where the error of the Hessians exceeds the eigenvalue of
-    /// the shift, or where that eigenvalue follows the residual that is left,
-    /// so that it was another one at `before`, the point of the last step. The
-    /// surface is asked for the one product `J u`.
-    fn shift_is_resolved(
+    /// Those at `local` have to be within a factor of two of the surface, which
+    /// is asked for the one product `J u`. Their error can exceed the
+    /// eigenvalue of the shift.
+    ///
+    /// Those at `before` measured the distance of `left`. When they are further
+    /// off, those at `local` measure it again. The eigenvalue of the shift also
+    /// follows the residual that is left, so what it changed by in the last
+    /// step, times the share of that step that is left, then has to be within a
+    /// factor of two as well.
+    fn shift_seen(
         &mut self,
         before: &Local,
-        local: &mut Local,
+        local: &Local,
+        pre: &Precond,
+        u: &[f64],
+        left: &Remaining,
+    ) -> Result<ShiftSeen, LinearFailure> {
+        let k_count = u.len() / self.d();
+        if !(inf_norm(&local.rq)? <= HALVING * inf_norm(&before.rq)?) {
+            return Ok(ShiftSeen::Unresolved);
+        }
+        let surface = self.surface_product(local, k_count, u)?;
+        let error = self.missed(local, pre, k_count, u, &surface)?;
+        if !(error <= HALVING) {
+            return Ok(ShiftSeen::Unresolved);
+        }
+        let earlier = before.curvature.as_ref().or(before.measured());
+        let image = self.product(before, earlier, k_count, u)?;
+        let change = self.missed(local, pre, k_count, u, &image)?;
+        if change <= HALVING && left.distance <= left.target {
+            return Ok(ShiftSeen::Settled(left.distance));
+        }
+        let rhs: Vec<f64> = local.rq.iter().map(|v| -v).collect();
+        let correction = self.try_solve(local, pre, k_count, &rhs, f64::EPSILON.sqrt())?;
+        let distance = self.correction_norm(&correction, 0.0, k_count) / (1.0 - error);
+        let kept = change <= HALVING || change * distance <= HALVING * left.step;
+        Ok(if kept && distance <= left.target {
+            ShiftSeen::Settled(distance)
+        } else {
+            ShiftSeen::Off(correction)
+        })
+    }
+
+    /// `‖u − J^{-1} image‖ / ‖u‖` with the model's Jacobian at `local`.
+    fn missed(
+        &mut self,
+        local: &Local,
         pre: &Precond,
         k_count: usize,
         u: &[f64],
-    ) -> Result<bool, LinearFailure> {
-        // An eigenvalue that follows the residual has to differ by more than the
-        // factor allowed below.
-        if !(inf_norm(&local.rq)? <= HALVING * inf_norm(&before.rq)?) {
-            return Ok(false);
-        }
-        let surface = self.surface_product(local, k_count, u)?;
-        for image in [surface, self.product(before, k_count, u)?] {
-            let seen = self.try_solve(local, pre, k_count, &image, f64::EPSILON.sqrt())?;
-            let missed: Vec<f64> = u.iter().zip(&seen).map(|(u, v)| u - v).collect();
-            if !(norm(&missed) <= HALVING * norm(u)) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        image: &[f64],
+    ) -> Result<f64, LinearFailure> {
+        let seen = self.try_solve(local, pre, k_count, image, f64::EPSILON.sqrt())?;
+        let missed: Vec<f64> = u.iter().zip(&seen).map(|(u, v)| u - v).collect();
+        Ok(norm(&missed) / norm(u))
     }
 
-    /// [`Machine::product`] with the surface in place of a model of it.
+    /// `v` times the mass-weighted Jacobian of the surface at `local`.
+    ///
+    /// Without Hessians of the surface at hand it takes one product at each
+    /// node, also from a surface that makes whole Hessians: those would cost
+    /// more than the few that the search measures.
     fn surface_product(
         &mut self,
-        local: &mut Local,
+        local: &Local,
         k_count: usize,
         v: &[f64],
     ) -> Result<Vec<f64>, SiError> {
-        let model = local.curvature.take_if(|model| model.is_model());
-        let image = self.product(local, k_count, v);
-        if model.is_some() {
-            local.curvature = model;
-        }
-        image
+        let measured = local.curvature.as_ref().filter(|model| !model.is_model());
+        self.product(local, measured.or(local.measured()), k_count, v)
     }
 
-    /// `v` times the mass-weighted Jacobian at `local`.
-    fn product(&mut self, local: &Local, k_count: usize, v: &[f64]) -> Result<Vec<f64>, SiError> {
+    fn product(
+        &mut self,
+        local: &Local,
+        curvature: Option<&NodalCurvature>,
+        k_count: usize,
+        v: &[f64],
+    ) -> Result<Vec<f64>, SiError> {
         scaled_product(
             &mut *self.pes,
             &mut self.counter,
             self.system.masses,
             local,
+            curvature,
             self.linear.mirror.as_deref(),
             k_count,
             v,
@@ -3438,15 +3497,40 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         mut point: Point,
         mut local: Local,
         pre: &Precond,
-        distance: f64,
-        target: f64,
+        left: Remaining,
     ) -> Result<Option<(Point, Local, f64)>, LinearFailure> {
+        let target = left.target;
         let k_count = point.k_count;
         let Some(mut u) = self.shift_direction(&point, &local, pre)? else {
-            return Ok(Some((point, local, distance)));
+            return Ok(Some((point, local, left.distance)));
         };
-        if self.shift_is_resolved(before, &mut local, pre, k_count, &u)? {
-            return Ok(Some((point, local, distance)));
+        let mut seen = self.shift_seen(before, &local, pre, &u, &left)?;
+        let mut step_before = f64::INFINITY;
+        loop {
+            let correction = match seen {
+                ShiftSeen::Settled(distance) => return Ok(Some((point, local, distance))),
+                ShiftSeen::Off(correction) => correction,
+                ShiftSeen::Unresolved => break,
+            };
+            let step = self.correction_norm(&correction, 0.0, k_count);
+            if !(step <= HALVING * step_before) {
+                break;
+            }
+            step_before = step;
+            let last = local;
+            point = self.moved(&point, &correction);
+            local = self.local(&point)?;
+            self.newton_steps += 1;
+            let Some(direction) = self.shift_direction(&point, &local, pre)? else {
+                return Ok(None);
+            };
+            u = direction;
+            let left = Remaining {
+                step,
+                distance: f64::INFINITY,
+                target,
+            };
+            seen = self.shift_seen(&last, &local, pre, &u, &left)?;
         }
         let (mut size_before, mut drop_before) = (f64::INFINITY, f64::INFINITY);
         let mut eigenvalue_before = None;
@@ -3523,8 +3607,19 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let mirror = self.linear.mirror.as_deref();
         let pes = &mut *self.pes;
         let counter = &mut self.counter;
-        let mut matvec =
-            |v: &[f64]| scaled_product(&mut *pes, &mut *counter, masses, local, mirror, k_count, v);
+        let mut matvec = |v: &[f64]| {
+            let curvature = local.nodal(&mut *pes, masses)?;
+            scaled_product(
+                &mut *pes,
+                &mut *counter,
+                masses,
+                local,
+                curvature,
+                mirror,
+                k_count,
+                v,
+            )
+        };
         let mut initial = vec![0.0; rhs.len()];
         let mut residual = rhs.to_vec();
         let mut forcing = rel;
@@ -4857,8 +4952,12 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         (settled, diagnostic, &self.interpolation)
                     {
                         let krylov = self.last_krylov;
-                        let found =
-                            self.settle_shift(&local, trial, trial_local, pre, distance, target);
+                        let left = Remaining {
+                            step: dz,
+                            distance,
+                            target,
+                        };
+                        let found = self.settle_shift(&local, trial, trial_local, pre, left);
                         self.last_krylov = krylov;
                         match found {
                             Ok(Some((orbit, orbit_local, distance))) => {

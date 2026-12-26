@@ -725,17 +725,18 @@ fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String>
             if too_large { "large" } else { "small" },
         )
     });
-    let comes_back = excess
-        .filter(|_| surplus <= LARGE_NEXT_ORDER)
-        .map(|excess| {
-            // The golden rule has the same error where the two agree. Elsewhere it can be too small.
-            let same = golden_rule
-                .is_some_and(|golden| (golden / rate.rate_zr - 1.0).abs() < 0.5 * excess);
+    // The golden rule has the same error where the two agree. Elsewhere it can be too small.
+    let same = |excess: f64| {
+        golden_rule.is_some_and(|golden| (golden / rate.rate_zr - 1.0).abs() < 0.5 * excess)
+    };
+    let excess = excess.filter(|_| surplus <= LARGE_NEXT_ORDER);
+    let comes_back =
+        excess.map(|excess| {
             format!(
             "about {:.0} % of the rate is not in its integral over one period of the two closed \
              wells, so it is too large{}",
-            100.0 * excess.max(surplus),
-            if same { ", and the golden rule with it" } else { "" }
+            100.0 * excess,
+            if same(excess) { ", and the golden rule with it" } else { "" }
         )
         });
     let warnings: Vec<_> = [surface, comes_back, low_energy, large_order]

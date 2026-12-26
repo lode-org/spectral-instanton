@@ -421,6 +421,23 @@ fn a_rate_that_is_too_large_because_the_correlation_comes_back_has_a_warning() {
     assert!(warning.contains("golden rule"), "{warning}");
 }
 
+/// The rate near the crossing is 33 % larger, and close to the crossover nothing shows which one of
+/// the two is right.
+#[test]
+fn a_distant_surface_close_to_the_crossover_has_a_warning() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = -3.34852"),
+        ("x0 = 4.0", "x0 = 5.51762"),
+        ("[6.0]", "[2.25197]"),
+        (COUPLINGS, "[1.26388]"),
+    ];
+    let report = report(&any_coupling(&well("crossover-step", &change), &[]));
+    let row = &report["results"][0];
+    assert!(row["action_margin"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("may be too small"), "{warning}");
+}
+
 /// The golden rule is 0.24 times the exact rate here, and the warning said that it is too large.
 #[test]
 fn a_warning_says_nothing_about_a_golden_rule_with_another_error() {
@@ -507,9 +524,8 @@ fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
     );
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.05), "{row}");
     assert!(row["scattering_rate_zr"].is_null());
-    // The rate near the crossing is larger there, and which one is right is not known.
-    let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("may be too small"), "{warning}");
+    // The rate near the crossing is 36 % larger there, and its next order shows that this is wrong.
+    assert!(row["warning"].is_null(), "{row}");
     let row = &deuteride["results"][1];
     assert!(close(number(row, "energy_ratio"), 1.4, 0.05), "{row}");
     let warning = row["warning"].as_str().unwrap();

@@ -47,6 +47,15 @@ const MINIMUM_OFFSET: f64 = 1.0e-20;
 /// descent between the two.
 const LARGEST_OFFSET: f64 = 1.0e-10;
 const NEWTON_STEPS: usize = 12;
+/// Least slope of the energy between two reactants at twice their distance,
+/// over what the doubling changed and in units of the inverse distance. It is
+/// 1 where the energy falls off as 1/r, 2/3 as 1/r² and 4/15 as 1/r⁴. Two
+/// charges that lie off the centres of their molecules had 0.96 or more.
+const CHARGED: f64 = 0.85;
+/// Change of `ln ω` of a molecule per bohr that its atoms move. A Morse
+/// oscillator has 1.5 times its steepness, which is 1.0 to 1.4 per bohr for
+/// bonds to hydrogen and in N₂, and its two atoms move in opposite directions.
+const STRETCH: f64 = 3.0;
 
 const LEFT_OUT: [&str; 3] = [
     "anharmonicity: the vibrations of the reactants, of the saddle and across the path are \
@@ -96,6 +105,11 @@ pub struct ReactionSummary {
     /// energy.
     pub barrier_hartree: f64,
     pub barrier_kcal_mol: f64,
+    /// Energy that two charged reactants still had between them where the
+    /// surface was evaluated. The barrier is without it. Absent where nothing
+    /// was taken away.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extrapolated_hartree: Option<f64>,
     pub symmetry_factor: f64,
     pub electronic_factor: f64,
     pub saddle: SpeciesSummary,
@@ -388,7 +402,12 @@ pub(super) fn attach<P: Pes + Send>(
         // This surface never sees the box of a `.con` file.
         geometry.cell_angstrom = [0.0; 9];
     }
-    let mut solved = Reaction::solve(settings, &geometry, saddle_energy, pes);
+    let coldest = (report.results.iter())
+        .filter(|row| crossover::best(row).is_some())
+        .map(|row| effective_temperature(config, row.temperature_k))
+        .fold(f64::INFINITY, f64::min);
+    let accuracy = report.target * KB_DEFAULT * coldest;
+    let mut solved = Reaction::solve(settings, &geometry, saddle_energy, accuracy, pes);
     if let Some(reason) = failure(pes) {
         solved = Err(SiError::runtime(reason));
     }
@@ -458,6 +477,30 @@ impl Body {
         strain(&self.curvatures, &self.modes, gradient, &self.masses)
     }
 
+    /// How far a gradient at the same geometry moves the atoms, in bohr.
+    fn displacement(&self, gradient: &[f64]) -> f64 {
+        let mut moved = vec![0.0; gradient.len()];
+        for (curvature, mode) in self.curvatures.iter().zip(&self.modes) {
+            let force: f64 = (gradient.iter().zip(mode).zip(&self.masses))
+                .map(|((g, v), m)| g * v / m.sqrt())
+                .sum();
+            for (moved, (v, m)) in moved.iter_mut().zip(mode.iter().zip(&self.masses)) {
+                *moved += force / curvature * v / m.sqrt();
+            }
+        }
+        moved.iter().map(|value| value * value).sum::<f64>().sqrt()
+    }
+
+    /// Change of the vibrations and of the rotation when the atoms move this
+    /// far, in bohr.
+    fn stretch_bar(&self, beta: f64, moved: f64) -> f64 {
+        let slopes: f64 = (self.curvatures.iter().filter(|value| **value > 0.0))
+            .map(|curvature| 0.5 * beta * curvature.sqrt())
+            .map(|x| x / x.tanh())
+            .sum();
+        STRETCH * moved * (slopes + 1.0)
+    }
+
     /// Change of `Σ ln 2 sinh(βω/2)` within `curvature_error`.
     fn vibration_bar(&self, beta: f64) -> Result<f64, SiError> {
         let error = self.curvature_error.unwrap_or(0.0);
@@ -523,17 +566,25 @@ struct Reaction {
     summary: ReactionSummary,
     saddle: Body,
     reactants: Vec<Body>,
-    /// Bound of the energy that two reactants still have between them.
+    /// Bound of the energy that two reactants still have between them, or of
+    /// the error of its extrapolation to an infinite distance.
     interaction: f64,
+    /// How far the other reactant moves the atoms of each one, in bohr, where
+    /// its energy was extrapolated and the bound of it is too small to hold
+    /// what that does to the vibrations.
+    moved: [f64; 2],
     /// Magnitude of the energies whose difference is the barrier.
     energy_scale: f64,
 }
 
 impl Reaction {
+    /// `accuracy` is the energy between two reactants that is small enough to
+    /// be left in the error bar.
     fn solve<P: Pes + Send>(
         settings: &RateConstantConfig,
         geometry: &Geometry,
         saddle_energy: f64,
+        accuracy: f64,
         pes: &mut P,
     ) -> Result<Self, SiError> {
         pes.set_phase(Phase::Saddle);
@@ -565,34 +616,25 @@ impl Reaction {
             reactants.push(body);
         }
         let mut whole = Part::new(pes, &full, &everything, &mut calls);
-        let energy = whole.point(&full)?.0;
-        let interaction = if let Some(shift) = shift {
-            let atoms = &settings.reactants[1].atoms;
-            let mut apart = full.clone();
-            let moved: Vec<f64> = reactants[1]
-                .x
-                .iter()
-                .enumerate()
-                .map(|(i, value)| value + shift[i % 3])
-                .collect();
-            put(&mut apart, atoms, &moved);
-            let distance = shift.iter().map(|value| value * value).sum::<f64>().sqrt();
-            let sizes = reactants.iter().map(Body::radius).sum::<f64>();
-            // Doubling the distance R takes away the share R / (R + r) of an
-            // energy that falls off as 1/r, and more of one that falls off
-            // faster. Two charges are at most the sizes of the molecules
-            // farther apart than their centres.
-            let (far, gradient) = whole.point(&apart)?;
-            // A reactant also gives back the energy that the other one strains
-            // it by. Its forces at 2R are what the other one no longer pulls
-            // with, at least half of the pull at R, for the sizes stay below R.
-            let strain: f64 = (settings.reactants.iter().zip(&reactants))
-                .map(|(reactant, body)| body.strain(&take(&gradient, &reactant.atoms)))
-                .sum();
-            (far - energy).abs() * (2.0 + sizes / distance) + 4.0 * strain
+        let at_rest = whole.point(&full)?.0;
+        let apart = if let Some(shift) = shift {
+            let members = settings.reactants.iter().map(|r| r.atoms.as_slice());
+            let pair = Pair {
+                full: &full,
+                bodies: members.zip(&reactants).collect(),
+                shift,
+                farther: fits(settings, geometry, &seeds, 5.0),
+            };
+            pair.apart(&mut whole, at_rest, accuracy)?
         } else {
-            0.0
+            Apart {
+                energy: at_rest,
+                bar: 0.0,
+                moved: [0.0; 2],
+                extrapolated: false,
+            }
         };
+        let energy = apart.energy;
 
         let mut left_out = LEFT_OUT.map(str::to_string).to_vec();
         if std::iter::once(&saddle)
@@ -605,6 +647,7 @@ impl Reaction {
         let mut summary = ReactionSummary {
             barrier_hartree: barrier,
             barrier_kcal_mol: barrier * HARTREE_TO_KCAL_MOL,
+            extrapolated_hartree: apart.extrapolated.then_some(at_rest - energy),
             symmetry_factor: factors.symmetry[1..].iter().product::<f64>() / factors.symmetry[0],
             electronic_factor: factors.electronic[0]
                 / factors.electronic[1..].iter().product::<f64>(),
@@ -634,8 +677,11 @@ impl Reaction {
             summary,
             saddle,
             reactants,
-            interaction,
-            energy_scale: saddle_energy.abs() + energy.abs(),
+            interaction: apart.bar,
+            moved: apart.moved,
+            // An extrapolated energy has twice one of them and once another.
+            energy_scale: saddle_energy.abs()
+                + if apart.extrapolated { 3.0 } else { 1.0 } * energy.abs(),
         })
     }
 
@@ -673,8 +719,8 @@ impl Reaction {
         // The terms take far fewer than 64 rounded operations each.
         let rounding = gamma(64) * magnitude + gamma(4) * beta * self.energy_scale;
         let mut vibrations = 0.0;
-        for body in &self.reactants {
-            vibrations += body.vibration_bar(beta)?;
+        for (body, moved) in self.reactants.iter().zip(self.moved) {
+            vibrations += body.vibration_bar(beta)? + body.stretch_bar(beta, moved);
         }
         let reactants = exact_sum_f64(&[
             rounding,
@@ -696,6 +742,115 @@ impl Reaction {
             harmonic_tst: RateConstant::new(ln_tst, None, tst_bar)?,
             recommended: recommended?,
             plain_instanton: plain_instanton?,
+        })
+    }
+}
+
+/// Two relaxed reactants at the distance where the surface is evaluated.
+struct Pair<'a> {
+    full: &'a [f64],
+    /// Atoms and relaxed geometry of each.
+    bodies: Vec<(&'a [usize], &'a Body)>,
+    /// Takes the second one twice as far from the first.
+    shift: [f64; 3],
+    /// Whether the box has room for four times the distance.
+    farther: bool,
+}
+
+/// Energy of two reactants without what they have between them.
+struct Apart {
+    energy: f64,
+    bar: f64,
+    /// See [`Reaction::moved`].
+    moved: [f64; 2],
+    extrapolated: bool,
+}
+
+impl Pair<'_> {
+    /// Energy and gradient at `times` the distance.
+    fn point<P: Pes>(
+        &self,
+        whole: &mut Part<'_, P>,
+        times: f64,
+    ) -> Result<(f64, Vec<f64>), SiError> {
+        let (atoms, body) = self.bodies[1];
+        let moved: Vec<f64> = (body.x.iter().enumerate())
+            .map(|(i, value)| value + (times - 1.0) * self.shift[i % 3])
+            .collect();
+        let mut apart = self.full.to_vec();
+        put(&mut apart, atoms, &moved);
+        whole.point(&apart)
+    }
+
+    /// Energy that the reactants give back when the other one no longer
+    /// strains them, from the forces on them far from it.
+    fn strain(&self, gradient: &[f64]) -> f64 {
+        (self.bodies.iter())
+            .map(|(atoms, body)| body.strain(&take(gradient, atoms)))
+            .sum()
+    }
+
+    /// `near` is the energy at the distance R of the pair.
+    fn apart<P: Pes>(
+        &self,
+        whole: &mut Part<'_, P>,
+        near: f64,
+        accuracy: f64,
+    ) -> Result<Apart, SiError> {
+        let distance = self.shift.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let sizes: f64 = self.bodies.iter().map(|(_, body)| body.radius()).sum();
+        let (far, gradient) = self.point(whole, 2.0)?;
+        let change = far - near;
+        let slope: f64 = take(&gradient, self.bodies[1].0)
+            .iter()
+            .enumerate()
+            .map(|(i, value)| 2.0 * value * self.shift[i % 3])
+            .sum::<f64>()
+            / change;
+        let charged = (CHARGED..2.0 - CHARGED).contains(&slope);
+        // Doubling the distance R takes away the share R / (R + r) of an
+        // energy that falls off as 1/r, and more of one that falls off
+        // faster. Two charges are the sizes of the molecules farther apart
+        // than their centres, or more where a molecule has charges of both
+        // signs. The slope then tells how much more.
+        let share = if charged {
+            (2.0 / (2.0 - slope)).max(2.0)
+        } else {
+            2.0
+        } + sizes / distance;
+        // The forces at 2R are what the other reactant no longer pulls with,
+        // at least half of the pull at R, for the sizes stay below R.
+        let bound = change.abs() * share + 4.0 * self.strain(&gradient);
+        let left = Apart {
+            energy: near,
+            bar: bound,
+            moved: [0.0; 2],
+            extrapolated: false,
+        };
+        if !charged || bound <= accuracy || !self.farther {
+            return Ok(left);
+        }
+        let (farthest, gradient) = self.point(whole, 4.0)?;
+        // Straight lines in 1/r. Behind 1/r comes 1/r², which leaves a quarter
+        // of the first one's error in the second.
+        let [first, second] = [2.0 * far - near, 2.0 * farthest - far];
+        // Where 1/r² and 1/r³ cancel in the two, 1/r³ is left. It is a
+        // quadrupole of the size of the molecules beside a charge.
+        let shape = 2.0 * change.abs() * (sizes / distance).powi(2);
+        let bar = (second - first).abs() + shape + 1.2 * self.strain(&gradient);
+        Ok(if bar < bound {
+            Apart {
+                energy: second,
+                bar,
+                // Nearly the whole pull of the other one at R.
+                moved: [0, 1].map(|i| {
+                    let (atoms, body) = self.bodies[i];
+                    body.displacement(&take(&gradient, atoms))
+                }),
+                extrapolated: true,
+            }
+        } else {
+            left
         })
     }
 }
@@ -874,6 +1029,23 @@ fn seed(reactant: &ReactantConfig, saddle: &Geometry) -> Result<Seed, SiError> {
     Ok(Seed { x, masses, radius })
 }
 
+/// Distance of the centres of two reactants, in bohr.
+fn closest(settings: &RateConstantConfig, seeds: &[Seed]) -> f64 {
+    let gap = settings.separation_angstrom.unwrap_or(SEPARATION) * ANGSTROM_TO_BOHR;
+    gap + seeds.iter().map(|seed| seed.radius).sum::<f64>()
+}
+
+/// Width of the box in ångström that keeps the images of two reactants one
+/// distance away when they are `times − 1` of it apart.
+fn needed(settings: &RateConstantConfig, seeds: &[Seed], times: f64) -> f64 {
+    times * closest(settings, seeds) * BOHR_TO_ANGSTROM
+}
+
+fn fits(settings: &RateConstantConfig, saddle: &Geometry, seeds: &[Seed], times: f64) -> bool {
+    let needed = needed(settings, seeds, times);
+    !(face_distances(&saddle.cell_angstrom).iter().flatten()).any(|width| *width < needed)
+}
+
 /// Write the seeds into `full`. Two of them are set apart along the line
 /// between their centres at the saddle, and the shift that doubles the
 /// distance is returned.
@@ -887,11 +1059,9 @@ fn place(
     if seeds.len() == 1 {
         return Ok(None);
     }
-    let gap = settings.separation_angstrom.unwrap_or(SEPARATION) * ANGSTROM_TO_BOHR;
-    let distance = gap + seeds[0].radius + seeds[1].radius;
-    let farthest = 2.0 * distance + seeds[0].radius + seeds[1].radius;
-    let needed = (farthest + gap) * BOHR_TO_ANGSTROM;
-    if (face_distances(&saddle.cell_angstrom).iter().flatten()).any(|width| *width < needed) {
+    let distance = closest(settings, seeds);
+    if !fits(settings, saddle, seeds, 3.0) {
+        let needed = needed(settings, seeds, 3.0);
         return Err(SiError::value(format!(
             "the box of the saddle geometry is too small to set the reactants apart: its opposite \
              faces must be {needed:.1} angstrom apart, or rate_constant.separation_angstrom smaller"

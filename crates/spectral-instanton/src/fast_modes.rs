@@ -345,3 +345,133 @@ impl<S: TwoStates> Pes for Surface<'_, S> {
         Ok(rows.map(|row| exact_dot_f64(row, v)).collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two sets of oscillators with the frequencies `W`, displaced by `SHIFT`.
+    struct Oscillators;
+
+    const W: [f64; 4] = [0.5, 1.0, 4.0, 30.0];
+    const SHIFT: [f64; 4] = [7.0, 5.0, 1.0, 0.1];
+    const MASSES: [f64; 4] = [1.0, 2.0, 0.5, 3.0];
+    const PRODUCT: f64 = -4.0;
+    const BETA: f64 = 1.0;
+
+    impl TwoStates for Oscillators {
+        fn masses(&self) -> &[f64] {
+            &MASSES
+        }
+
+        fn state(&self, which: usize, x: &[f64]) -> Local {
+            let mut local = Local {
+                energy: [0.0, PRODUCT][which],
+                gradient: Vec::new(),
+                hessian: vec![0.0; 16],
+            };
+            for k in 0..4 {
+                let stiffness = MASSES[k] * W[k] * W[k];
+                let moved = x[k] - [0.0, SHIFT[k]][which];
+                local.energy += 0.5 * stiffness * moved * moved;
+                local.gradient.push(stiffness * moved);
+                local.hessian[5 * k] = stiffness;
+            }
+            local
+        }
+
+        fn coupling(&self, _: &[f64]) -> Local {
+            Local {
+                energy: 1.0,
+                gradient: vec![0.0; 4],
+                hessian: vec![0.0; 16],
+            }
+        }
+    }
+
+    fn reorganization() -> [f64; 4] {
+        [0, 1, 2, 3].map(|k| 0.5 * MASSES[k] * (W[k] * SHIFT[k]).powi(2))
+    }
+
+    fn crossing() -> Vec<f64> {
+        let share = 0.5 * (1.0 + PRODUCT / reorganization().iter().sum::<f64>());
+        SHIFT.iter().map(|shift| share * shift).collect()
+    }
+
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9 * (1.0 + b.abs()), "{a} {b}");
+    }
+
+    #[test]
+    fn the_split_keeps_the_driving_force_and_the_reorganization_energy() {
+        let crossing = crossing();
+        let modes = Modes::at(&Oscillators, &crossing).unwrap();
+        let line = 3.0;
+        let ends = [&[0.0; 4][..], &crossing[..]];
+        let slow = modes.slow(&Oscillators, ends, line, BETA).unwrap().unwrap();
+        let parts = reorganization();
+        let fast = [2, 3].map(|k| parts[k] * (1.0 - (line / W[k]).powi(4)));
+        let [all, fast] = [&parts[..], &fast[..]].map(|parts| parts.iter().sum::<f64>());
+        close(modes.fast(line), fast / all);
+
+        close(slow.state(0, &slow.minimum).energy, 0.0);
+        let mut product = SHIFT.to_vec();
+        let down = slow.state(1, &product);
+        for k in 0..4 {
+            product[k] -= down.gradient[k] / down.hessian[5 * k];
+        }
+        close(slow.state(1, &product).energy, PRODUCT);
+        close(slow.state(1, &slow.minimum).energy - PRODUCT, all - fast);
+        close(slow.state(0, &product).energy, all - fast);
+        close(slow.minimum[0], 0.0);
+        close(product[1], SHIFT[1]);
+
+        let states = [0, 1].map(|which| slow.state(which, &slow.crossing).energy);
+        close(states[0], states[1]);
+        close(
+            states[0],
+            (all - fast + PRODUCT).powi(2) / (4.0 * (all - fast)),
+        );
+        let ln_factor = [2, 3].map(|k| {
+            let huang_rhys = parts[k] / W[k];
+            -0.5 * (1.0 - (line / W[k]).powi(4)) * huang_rhys / (0.5 * BETA * W[k]).tanh()
+        });
+        close(slow.dressing.ln(), ln_factor.iter().sum());
+        close(slow.coupling(&product).energy, slow.dressing);
+    }
+
+    #[test]
+    fn a_line_above_all_modes_changes_nothing() {
+        let crossing = crossing();
+        let modes = Modes::at(&Oscillators, &crossing).unwrap();
+        let ends = [&[0.0; 4][..], &crossing[..]];
+        for line in [30.1, modes.line(20.0, BETA).unwrap()] {
+            assert!(line > modes.highest_frequency());
+            assert!(modes
+                .slow(&Oscillators, ends, line, BETA)
+                .unwrap()
+                .is_none());
+            assert_eq!((modes.fast(line), modes.dressing(line, BETA)), (0.0, 1.0));
+        }
+    }
+
+    #[test]
+    fn the_line_agrees_with_itself_and_grows_with_the_coupling() {
+        let modes = Modes::at(&Oscillators, &crossing()).unwrap();
+        let mut last = 0.0;
+        for coupling in [1e-6, 0.1, 1.0, 5.0, 20.0] {
+            let line = modes.line(coupling, BETA).unwrap();
+            let parts = reorganization();
+            let speed: f64 = (0..4)
+                .map(|k| {
+                    let slow = 1.0 - fast_share(W[k], line);
+                    slow * parts[k] * W[k].powi(3) / (0.5 * BETA * W[k]).tanh()
+                })
+                .sum();
+            let gap = 2.0 * coupling * modes.dressing(line, BETA);
+            assert!((line / gap.hypot(speed.powf(0.25)) - 1.0).abs() < 1e-8);
+            assert!(line >= last, "{line} {last}");
+            last = line;
+        }
+    }
+}

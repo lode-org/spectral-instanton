@@ -223,8 +223,8 @@ pub struct JoinedErrors {
     pub lower_surface_limit: f64,
     /// Anharmonicity of the reactant on the lower surface.
     pub reactant: f64,
-    /// Growth of the lower surface with the coupling, which the formula gives the golden rule
-    /// as well.
+    /// The formula lets the golden rule grow with the coupling as much as the lower surface.
+    /// This is the change of the rate when the golden rule does not.
     pub growth: f64,
     /// Change of the rate with the line between fast and slow modes.
     pub fast_modes: f64,
@@ -603,13 +603,14 @@ fn join(ln_golden: f64, golden_error: f64, lower: LowerRate) -> Joined {
     let golden_weight = 1.0 / (1.0 + exp_certified(ln_golden - lower.limit));
     let weight = 1.0 / (1.0 + exp_certified(lower.limit - ln_golden));
     let formula = ln_certified(1.0 + LARGEST_THEORY_ERROR);
+    let without_growth = exp_certified(lower.limit - lower.ln_rate);
     let errors = JoinedErrors {
         formula: formula * (weight / FULL_ERROR_FROM).min(1.0),
         golden_rule: golden_weight * golden_error,
         lower_surface: lower.error,
         lower_surface_limit: weight * lower.limit_error,
         reactant: lower.reactant,
-        growth: golden_weight * (lower.ln_rate - lower.limit).abs(),
+        growth: ln_certified(weight + golden_weight * without_growth).abs(),
         fast_modes: 0.0,
     };
     Joined {

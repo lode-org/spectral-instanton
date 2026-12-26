@@ -6039,7 +6039,12 @@ fn projected_morse_index<P: Pes>(
             }
         }
     }
-    let projected_values = linalg::eigvalsh_values(&projected, n)?;
+    // Without a rigid motion the projected matrix is `weighted` itself.
+    let projected_values = if local.rigid.is_empty() {
+        raw_values.clone()
+    } else {
+        linalg::eigvalsh_values(&projected, n)?
+    };
     let weighted_tol = morse_tolerance(&weighted, n)?;
     let projected_tol = morse_tolerance(&projected, n)?;
     let tolerance = if weighted_tol < projected_tol {
@@ -6480,7 +6485,12 @@ fn enclosed_morse_index(
             }
         }
     }
-    let projected_values = linalg::eigvalsh_values(&projected, n)?;
+    // Without a rigid motion the projected matrix is `weighted` itself.
+    let projected_values = if local.rigid.is_empty() {
+        raw_values.clone()
+    } else {
+        linalg::eigvalsh_values(&projected, n)?
+    };
     let restricted = count_strictly_negative(&projected_values)?;
     let border_negative = match raw.checked_sub(restricted) {
         Some(count) => count,

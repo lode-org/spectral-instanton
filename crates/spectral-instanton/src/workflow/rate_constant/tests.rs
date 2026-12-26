@@ -1,4 +1,4 @@
-use super::super::{crossover, run_generic_monitored, OutputFormat, RateRecord, SurfaceSnapshot};
+use super::super::{run_generic_monitored, OutputFormat, RateRecord, SurfaceSnapshot};
 use super::*;
 
 /// A surface of the distances of three or four atoms, with its Hessian
@@ -183,12 +183,27 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
     let reaction = Reaction::solve(settings, &geometry, energy, &mut pes).unwrap();
     for (temperature, reference) in LEPS {
         let beta = 1.0 / (KB_DEFAULT * temperature);
-        let k = reaction.rate_constants("cm3/s", beta, 1.5, 1.0e-3).unwrap();
-        close(k.harmonic_tst.ln_value, reference, k.harmonic_tst.bar);
-        assert_eq!(k.instanton.ln_value, k.harmonic_tst.ln_value + 1.5);
-        assert!(k.instanton.bar >= 1.0e-3 && k.instanton.bar < 1.1e-3);
-        for k in [k.harmonic_tst, k.instanton] {
-            assert!(k.lower < k.value && k.value < k.upper);
+        let kappa = |ln_kappa, bar| {
+            Some(Estimate {
+                ln_kappa,
+                bar,
+                numerical: Some(1.0e-3),
+            })
+        };
+        let kappas = [kappa(1.5, Some(0.3)), kappa(2.0, None)];
+        let k = reaction.rate_constants("cm3/s", beta, kappas).unwrap();
+        let tst = k.harmonic_tst;
+        close(tst.ln_value, reference, tst.numerical_bar);
+        assert_eq!((tst.bar, tst.lower, tst.upper), (None, None, None));
+        let best = k.recommended.unwrap();
+        assert_eq!(best.ln_value, tst.ln_value + 1.5);
+        assert!((0.3..0.3001).contains(&best.bar.unwrap()));
+        assert!(best.lower.unwrap() < best.value && best.value < best.upper.unwrap());
+        let plain = k.plain_instanton.unwrap();
+        assert_eq!(plain.ln_value, tst.ln_value + 2.0);
+        assert_eq!((plain.bar, plain.lower, plain.upper), (None, None, None));
+        for k in [best, plain] {
+            assert!((1.0e-3..1.1e-3).contains(&k.numerical_bar));
         }
     }
     let summary = &reaction.summary;
@@ -245,8 +260,10 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
     let reaction = Reaction::solve(&settings, &geometry, energy, &mut pes).unwrap();
     for (temperature, reference) in FOUR_ATOMS {
         let beta = 1.0 / (KB_DEFAULT * temperature);
-        let k = reaction.rate_constants("1/s", beta, 0.0, 0.0).unwrap();
-        close(k.harmonic_tst.ln_value, reference, k.harmonic_tst.bar);
+        let k = reaction.rate_constants("1/s", beta, [None; 2]).unwrap();
+        let tst = k.harmonic_tst;
+        close(tst.ln_value, reference, tst.numerical_bar);
+        assert!(k.recommended.is_none() && k.plain_instanton.is_none());
     }
     assert_eq!(reaction.summary.assumed.len(), 1);
     assert!(reaction.summary.assumed[0].contains("electronic_degeneracy"));
@@ -268,10 +285,12 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
         command: WorkflowCommand::Rate,
         system: config.system.name.clone(),
         strictness: config.strictness,
+        target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
         kb_convention: config.kb_convention,
         pes: "test".to_string(),
         hvp: None,
         geometry: None,
+        charge: None,
         provenance: super::super::Provenance {
             git_sha: String::new(),
             crate_version: String::new(),
@@ -329,36 +348,50 @@ fn returned(report: &WorkflowReport) -> Vec<&RateRecord> {
 }
 
 #[test]
-fn every_returned_row_has_the_constant_of_its_recommended_ln_kappa() {
+fn every_returned_row_has_the_constants_of_its_recommended_and_its_plain_ln_kappa() {
     let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
     let report = run(&config, WorkflowCommand::Rate, false);
     let rows = returned(&report);
     assert_eq!(rows.len(), 2, "{:?}", report.results);
     for row in &rows {
         let k = row.rate_constant.as_ref().expect("rate constant");
-        let (ln_kappa, bar) = crossover::best(row).unwrap();
-        assert_eq!(ln_kappa, row.recommended.as_ref().unwrap().ln_kappa);
-        assert_eq!(k.instanton.ln_value, k.harmonic_tst.ln_value + ln_kappa);
-        assert!(k.instanton.bar >= bar.unwrap());
+        let tst = k.harmonic_tst.ln_value;
+        let best = row.recommended.as_ref().unwrap();
+        let recommended = k.recommended.expect("recommended");
+        assert_eq!(recommended.ln_value, tst + best.ln_kappa);
+        assert!(recommended.bar.unwrap() >= best.bar.unwrap());
+        let plain = k.plain_instanton.expect("plain");
+        assert_eq!(plain.ln_value, tst + row.ln_kappa.unwrap());
+        let gap = (row.ln_kappa.unwrap() - best.ln_kappa).abs();
+        assert!(plain.bar.unwrap() >= gap + best.bar.unwrap());
+        assert!(plain.numerical_bar >= row.stopping_bar.total.unwrap());
     }
 
     let text = super::super::render(&report, OutputFormat::Text).unwrap();
     for part in [
+        "numerical error",
+        "recommended k (cm³/s)",
+        "plain instanton k (cm³/s)",
         "harmonic TST k (cm³/s)",
-        "instanton k (cm³/s)",
         "Left out:",
         "anharmonicity",
     ] {
         assert!(text.contains(part), "{part} is not in\n{text}");
     }
-    assert!(!text.contains("Assumed") && text.contains("error of the formula"));
+    assert!(!text.contains("Assumed"));
 
     let mut two_formulas = report.clone();
     for row in &mut two_formulas.results {
         row.recommended = None;
+        row.rate_constant.as_mut().unwrap().recommended = None;
     }
     let text = super::super::render(&two_formulas, OutputFormat::Text).unwrap();
-    assert!(!text.contains("formula"), "{text}");
+    let header = text.lines().nth(3).unwrap();
+    assert!(
+        !header.contains("formula") && !header.contains("recommended"),
+        "{text}"
+    );
+    assert!(!text.lines().nth(4).unwrap().contains('±'), "{text}");
     two_formulas.results[1].formula = Some(super::super::RateFormula::BendIntegrated);
     let text = super::super::render(&two_formulas, OutputFormat::Text).unwrap();
     let endings: Vec<&str> = (text.lines().skip(3).take(3))
@@ -376,15 +409,21 @@ fn every_returned_row_has_the_constant_of_its_recommended_ln_kappa() {
     let column = |name: &str| header.iter().position(|cell| cell == name).expect("column");
     for (record, row) in reader.records().zip(&rows) {
         let record = record.unwrap();
-        let k = row.rate_constant.as_ref().unwrap().instanton;
-        assert_eq!(
-            record[column("k_instanton")].parse::<f64>().unwrap(),
-            k.value
-        );
-        assert_eq!(
-            record[column("ln_k_instanton_bar")].parse::<f64>().unwrap(),
-            k.bar
-        );
+        let k = row.rate_constant.as_ref().unwrap();
+        for (name, k) in [
+            ("recommended", k.recommended.unwrap()),
+            ("plain_instanton", k.plain_instanton.unwrap()),
+        ] {
+            let number = |name: String| record[column(&name)].parse::<f64>().unwrap();
+            assert_eq!(number(format!("k_{name}")), k.value);
+            assert_eq!(number(format!("k_{name}_upper")), k.upper.unwrap());
+            assert_eq!(number(format!("ln_k_{name}_bar")), k.bar.unwrap());
+            assert_eq!(
+                number(format!("ln_k_{name}_numerical_bar")),
+                k.numerical_bar
+            );
+        }
+        assert_eq!(&record[column("ln_k_tst_bar")], "");
         assert_eq!(&record[column("rate_constant_unit")], "cm3/s");
     }
 
@@ -507,35 +546,32 @@ fn a_saddle_with_fixed_atoms_is_refused() {
 fn a_rate_constant_out_of_range_keeps_its_logarithm() {
     let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
     let mut report = run(&config, WorkflowCommand::Rate, false);
-    let bar = 1.0e-3;
+    let bar = 0.01;
     // The last one is in range, and its upper bound is not.
     for ln_value in [-800.0, 800.0, 709.7825] {
-        let k = RateConstant::new(ln_value, bar).unwrap();
+        let k = RateConstant::new(ln_value, Some(bar), 1.0e-6).unwrap();
         let constants = report.results[0].rate_constant.as_mut().unwrap();
-        constants.instanton = k;
+        constants.recommended = Some(k);
         let text = super::super::render(&report, OutputFormat::Text).unwrap();
         assert!(
-            text.contains(&format!("exp({ln_value:.4} ± 1.0e-3)")),
+            text.contains(&format!("exp({ln_value:.4} ± 0.01)")),
             "{text}"
         );
 
         let json = super::super::render(&report, OutputFormat::Json).unwrap();
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let written = &json["results"][0]["rate_constant"]["instanton"];
+        let written = &json["results"][0]["rate_constant"]["recommended"];
         assert_eq!(written["ln_value"], ln_value);
         assert_eq!(
             written["value"].as_f64(),
             Some(k.value).filter(|k| k.is_finite())
         );
-        assert_eq!(
-            written["upper"].as_f64(),
-            Some(k.upper).filter(|k| k.is_finite())
-        );
+        assert_eq!(written["upper"].as_f64(), k.upper.filter(|k| k.is_finite()));
 
         let table = super::super::render(&report, OutputFormat::Csv).unwrap();
         let mut reader = csv::Reader::from_reader(table.as_bytes());
         let column = (reader.headers().unwrap().iter())
-            .position(|name| name == "k_instanton")
+            .position(|name| name == "k_recommended")
             .unwrap();
         let record = reader.records().next().unwrap().unwrap();
         assert_eq!(record[column].parse::<f64>().unwrap(), k.value);
@@ -600,13 +636,14 @@ fn a_box_that_the_surface_does_not_see_is_no_obstacle() {
 
 #[test]
 fn a_value_below_the_range_of_the_numbers_keeps_its_logarithm() {
-    let k = RateConstant::new(-1000.0, 0.1).unwrap();
+    let k = RateConstant::new(-1000.0, Some(0.1), 0.01).unwrap();
     assert_eq!(k.value, 0.0);
-    assert_eq!(k.lower, 0.0);
-    assert!(k.upper > 0.0);
+    assert_eq!(k.lower, Some(0.0));
+    assert!(k.upper.unwrap() > 0.0);
     assert_eq!(k.ln_value, -1000.0);
-    assert!(RateConstant::new(f64::NAN, 0.1).is_err());
-    assert!(RateConstant::new(0.0, f64::NAN).is_err());
+    assert!(RateConstant::new(f64::NAN, Some(0.1), 0.01).is_err());
+    assert!(RateConstant::new(0.0, Some(f64::NAN), 0.01).is_err());
+    assert!(RateConstant::new(0.0, None, f64::NAN).is_err());
 }
 
 mod cbe {
@@ -641,7 +678,20 @@ mod cbe {
             let k = row.rate_constant.as_ref().expect("rate constant");
             assert_eq!(k.unit, "cm3/s");
             assert!((k.harmonic_tst.value / harmonic - 1.0).abs() < 0.005);
-            assert!((k.instanton.value / instanton - 1.0).abs() < 0.05);
+            let plain = k.plain_instanton.expect("plain instanton");
+            assert!((plain.value / instanton - 1.0).abs() < 0.05);
+            assert!(k.recommended.expect("recommended").value <= plain.value);
+        }
+        // Quantum dynamics on the same surface, `doi:10.1021/jp911880u`.
+        for (row, exact) in report.results.iter().zip([8.4e-20, 3.1e-21]) {
+            let k = row.rate_constant.as_ref().unwrap();
+            for k in [k.recommended.unwrap(), k.plain_instanton.unwrap()] {
+                assert!(
+                    k.lower.unwrap() < exact && exact < k.upper.unwrap(),
+                    "{k:?}"
+                );
+                assert!(k.numerical_bar < 1.0e-3);
+            }
         }
         let shared = report.rate_constant.as_ref().unwrap();
         let reaction = shared.reaction.as_ref().expect("reaction");

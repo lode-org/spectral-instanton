@@ -1,0 +1,101 @@
+name: certify_mpfr
+
+# A pull request runs this only when it changes a file of the list below: the
+# sources that the tests with the feature execute or take constants from, and what
+# builds them. The other tests that this job repeats run in ci.yml too. A
+# certificate that reads another module needs that module in the list. develop and
+# main run it always.
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - "crates/spectral-instanton/Cargo.toml"
+      - "crates/spectral-instanton/Cargo.lock"
+      - "crates/spectral-instanton/build.rs"
+      - "crates/spectral-instanton/rust-toolchain.toml"
+      - "crates/spectral-instanton/src/bordered.rs"
+      - "crates/spectral-instanton/src/bound.rs"
+      - "crates/spectral-instanton/src/carried.rs"
+      - "crates/spectral-instanton/src/cbe.rs"
+      - "crates/spectral-instanton/src/certified_math.rs"
+      - "crates/spectral-instanton/src/chirp.rs"
+      - "crates/spectral-instanton/src/cold.rs"
+      - "crates/spectral-instanton/src/cold/**"
+      - "crates/spectral-instanton/src/counter.rs"
+      - "crates/spectral-instanton/src/dct.rs"
+      - "crates/spectral-instanton/src/doublewell.rs"
+      - "crates/spectral-instanton/src/error.rs"
+      - "crates/spectral-instanton/src/fft.rs"
+      - "crates/spectral-instanton/src/galerkin.rs"
+      - "crates/spectral-instanton/src/hill.rs"
+      - "crates/spectral-instanton/src/hvp_cheb.rs"
+      - "crates/spectral-instanton/src/lib.rs"
+      - "crates/spectral-instanton/src/linalg.rs"
+      - "crates/spectral-instanton/src/lobatto_cert.rs"
+      - "crates/spectral-instanton/src/mpfr_*.rs"
+      - "crates/spectral-instanton/src/newton.rs"
+      - "crates/spectral-instanton/src/orbit.rs"
+      - "crates/spectral-instanton/src/orbit_hessians.rs"
+      - "crates/spectral-instanton/src/outward.rs"
+      - "crates/spectral-instanton/src/pes.rs"
+      - "crates/spectral-instanton/src/sector_det.rs"
+      - "crates/spectral-instanton/src/spectral.rs"
+      - "crates/spectral-instanton/src/two_word.rs"
+      - "crates/spectral-instanton/src/units.rs"
+      - "crates/spectral-instanton/testdata/coupled_well_450k_gy.txt"
+      - ".github/workflows/certify-mpfr.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run, and so does closing or
+# merging it: that run joins the group and starts no job. The group takes the
+# number, because github.ref names the target branch after a merge.
+# A push to develop cancels the older run there. A run on main is never cancelled.
+concurrency:
+  group: >-
+    ci-${{ github.workflow }}-${{
+    github.event_name == 'pull_request' &&
+    format('refs/pull/{0}/merge', github.event.pull_request.number)
+    || github.ref == 'refs/heads/develop' && github.ref
+    || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The calculation is serial; keep a threaded BLAS on one thread.
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+
+jobs:
+  # No other job compiles the MPFR certificate of the determinant. `rug` builds
+  # GMP and MPFR from source, which needs m4.
+  certify:
+    name: feature certify_mpfr
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/spectral-instanton
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install LAPACK, BLAS, CMake and m4
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y liblapack-dev libopenblas-dev cmake m4
+      - name: Install Rust 1.89.0
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal --component clippy
+          rustup override set 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/spectral-instanton
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets --features certify_mpfr
+      - name: Test the certificate
+        run: >-
+          cargo test --release --locked --no-fail-fast --features certify_mpfr
+          --lib -- lobatto_cert:: mpfr_ hvp_cheb:: coupled_well

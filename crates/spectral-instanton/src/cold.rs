@@ -382,8 +382,10 @@ pub struct ColdOptions<'trace> {
     /// Largest bar of `ln κ`: a rate with a larger one is refused. Half of it is
     /// the allowance of the orbit and the other half that of the determinant,
     /// except with [`CertifyOptions::strict`], which has tighter ones of its
-    /// own. A ladder checkpoint does not store the target and takes only the
-    /// default, [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`].
+    /// own. A rate that is refused with a larger target than the default is
+    /// computed again with the default. A ladder checkpoint does not store the
+    /// target and takes only the default,
+    /// [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`].
     pub ln_kappa_target: f64,
 }
 
@@ -658,6 +660,15 @@ impl Accuracy {
             0.5 * self.target
         }
     }
+
+    /// Tolerance of the orbit at the wanted temperature. The residual says only
+    /// roughly what the orbit does to `ln κ`. A target above the default is
+    /// therefore solved with half of the [`share`](Self::share) that the bar
+    /// holds for the orbit.
+    fn search(self) -> f64 {
+        let share = self.share();
+        share.min((0.5 * share).max(Self::PRODUCTION.share()))
+    }
 }
 
 /// How an ordered set of cold rates is solved.
@@ -678,7 +689,8 @@ pub enum ColdLadderRoute {
     BetaTangent,
 }
 
-/// A carried or interpolated attempt abandoned for the Surface route.
+/// An attempt with carried or interpolated Hessians, or with a target above the
+/// default, that was abandoned for the Surface route or the default target.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarriedFallback {
     /// The error that ended the attempt.
@@ -6212,7 +6224,7 @@ pub(crate) fn found_or_on_the_surface<P: Pes>(
     mut options: ColdOptions<'_>,
     mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    if options.curvature != ColdCurvature::Interpolated {
+    if !orbit_hessians::can_retry(&options) {
         return orbit_rate(pes, system, beta, &mut options, observe);
     }
     let (mut rate, abandoned) =
@@ -9775,6 +9787,7 @@ fn march_to<P: Pes>(
             }
         }
     }
+    let last_tol = accuracy.search();
     let mut rungs = 0usize;
     let mut rejected = 0usize;
     let mut doublings = 0usize;
@@ -9869,7 +9882,7 @@ fn march_to<P: Pes>(
         // scaling with the coefficient count, not a proved map from the path
         // metric into ln κ.
         let mut target = if terminal {
-            tol / (pred.coeff.len() as f64).sqrt()
+            last_tol / (pred.coeff.len() as f64).sqrt()
         } else {
             rung_target(quadratic)
         }
@@ -10016,7 +10029,7 @@ fn march_to<P: Pes>(
                 carried_diagnostic = None;
                 resume = true;
                 if terminal {
-                    target = (tol / (start.coeff.len() as f64).sqrt()).min(residual_cap);
+                    target = (last_tol / (start.coeff.len() as f64).sqrt()).min(residual_cap);
                     let lifted_residual = inf_norm(&fine.rq)?;
                     if lifted_residual <= target && !strict {
                         match machine.contraction_at(&start, &fine, quadratic, target, strict)? {
@@ -10434,7 +10447,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         let mut residual_cap = f64::INFINITY;
         if let Some(onset) = &onset {
             // The rate moves by at most 3/2 of the share left unbalanced.
-            let share = 0.5 * accuracy.share();
+            let share = 0.5 * accuracy.search();
             match onset.step(&machine, at, &point, lam_target, share) {
                 Ok(step) => {
                     tangent = step.tangent;
@@ -10473,7 +10486,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         // surface Newton from there converges quadratically, and Newton on
         // interpolated curvature only needs the forces.
         if curvature != ColdCurvature::Surface && !options.certify.strict {
-            let tol = accuracy.share();
+            let tol = accuracy.search();
             let target = CARRIED_DETERMINANT_RESIDUAL_FRACTION * tol
                 / (marched.point.coeff.len() as f64).sqrt();
             if marched.residual_norm > target {

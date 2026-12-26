@@ -1088,10 +1088,11 @@ fn run_surface(
                     coordinates_bohr: &geometry.coordinates_bohr,
                 }),
             )?;
-            let published = match opened.reference {
+            let published;
+            let geometry = match opened.reference {
                 Some(reference) => {
                     report.geometry = Some(reference.origin);
-                    Some(Geometry {
+                    published = Geometry {
                         masses_au: masses_au(
                             config.system.masses_amu.as_deref(),
                             reference.symbols.len(),
@@ -1102,11 +1103,11 @@ fn run_surface(
                         coordinates_bohr: reference.coordinates_bohr,
                         cell_angstrom: [0.0; 9],
                         periodic_axes: [false; 3],
-                    })
+                    };
+                    Some(&published)
                 }
-                None => None,
+                None => geometry,
             };
-            let geometry = published.as_ref().or(geometry);
             check_geometry(config, command, geometry)?;
             let geometry = require_geometry(geometry, "potlibc")?;
             report.charge = Some(opened.charge);
@@ -5608,7 +5609,7 @@ mod tests {
             assert!(error.to_string().contains("target"), "{settings}: {error}");
         }
         // A bar that rounding keeps above the target is no rate.
-        let report = execute(&proton("target = 1e-13"), WorkflowCommand::Rate).expect("report");
+        let report = execute(&proton("target = 1e-11"), WorkflowCommand::Rate).expect("report");
         assert_eq!(report.results[0].status, "refused");
         assert_eq!(report.results[0].stopping_bar.target_met, None);
     }

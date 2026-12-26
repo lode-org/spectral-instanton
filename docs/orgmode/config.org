@@ -106,12 +106,14 @@ The largest printed error of =ln κ= that you accept, as an absolute number. A t
 
 - *It bounds the numerical error only.* The error of the semiclassical approximation is a different number, =recommended.bar=, and mostly the larger one. A target far below it buys digits that the theory does not have.
 - *The exception.* An rgpot engine can form its products from differences of forces. The error of that, =stopping_bar.products=, is known only after the rate was accepted and is added to the printed error then. It does not refuse the temperature. When it lifts the printed error above the target, the text report writes =(above the target)= beside the error and gives the reason below the table, and =stopping_bar.target_met= is false in JSON and CSV. The integrals over a soft bend and over an internal rotation are marked in the same way: the target does not limit their error.
+- *A refused temperature is repeated with the default target.* Close to the crossover temperature the orbit is short, and a search with a loose tolerance can end on the saddle point or miss the orbit. The row then has =evaluations.orbit_fallback= with the reason, and the calls of both runs are counted. A loose target therefore refuses nothing that the default accepts.
+- *The part of the orbit is an allowance and not a measured error.* The search stops at a residual, and half of =target= stands for what the rest does to =ln κ=. Close to the crossover of a low barrier it can be too small. The Eckart barrier with =opacity = 2= has an error of 7e-5 beside a bar of 5e-5 at 0.88 of its crossover temperature, with the default target. =target_met= compares the printed error and does not see this. A target above the default is searched with half of the allowance to leave a margin.
 - *What it saves depends on* =determinant=. The table shows H + CH4 on the =cbe= surface in gradients, with two gradients for a Hessian-vector product. The real error of every rate in it is below =4e-5=.
 
 | Temperature | ="direct"=, =1e-4= | ="direct"=, =1e-2= | ="interpolated"=, =1e-4= | ="interpolated"=, =1e-2= |
 |-------------+--------------------+--------------------+--------------------------+--------------------------|
-| 300 K       | 10 088             | 10 067             | 2 252                    | 2 231                    |
-| 200 K       | 21 089             | 18 656             | 4 037                    | 3 332                    |
+| 300 K       | 10 088             | 10 117             | 2 252                    | 2 281                    |
+| 200 K       | 21 089             | 18 754             | 4 037                    | 3 430                    |
 | 150 K       | 26 932             | 23 868             | 5 380                    | 4 044                    |
 | 100 K       | 44 847             | 38 351             | 11 091                   | 6 899                    |
 

@@ -59,19 +59,15 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         let mut cells = vec![row.temperature_k.to_string()];
         match crossover::best(row) {
             Some(best) => {
+                let error = best.bar.map(|bar| format!(" ± {bar:.2}"));
+                cells.push(format!("{:.6}{}", best.ln_kappa, error.unwrap_or_default()));
                 let above = best
                     .numerical
                     .and_then(|bar| missed_target(row, report.target, bar));
-                let error = best.bar.map(|bar| format!(" ± {bar:.2}"));
-                cells.push(format!("{:.6}{}", best.ln_kappa, error.unwrap_or_default()));
-                let mark = if above.is_some() {
-                    " (above the target)"
-                } else {
-                    ""
-                };
+                let mark = above.as_ref().map_or("", |_| " (above the target)");
                 let numerical = best.numerical.map(|bar| format!("{bar:.1e}{mark}"));
-                cells.push(numerical.unwrap_or("-".to_string()));
                 notes.extend(above.map(|text| format!("{} K: {text}", row.temperature_k)));
+                cells.push(numerical.unwrap_or("-".to_string()));
             }
             None => {
                 cells.extend(["refused", "-"].map(str::to_string));

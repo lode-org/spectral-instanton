@@ -16,8 +16,8 @@ What you get:
 
 - a command, =spectral-instanton rate|orbit|scan=, driven by one TOML file per
   system, that writes JSON or CSV;
-- the command =spectral-instanton golden-rule= for electron transfer in a bath
-  or a change of the state in a molecule, at [[file:golden-rule-command.org][weak coupling only]];
+- the command =spectral-instanton golden-rule= for electron transfer in a bath,
+  a change of the state in a molecule or between two model states, at [[file:golden-rule-command.org][weak coupling only]];
 - the command =spectral-instanton any-coupling= for a two-state model with one
   coordinate, [[file:any-coupling-command.org][beside its exact rate]];
 - a Rust library with the same routes and a =Pes= trait for your own potential

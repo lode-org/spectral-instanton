@@ -3113,7 +3113,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         };
         let curvature = match carried {
             Some(curvature) => curvature,
-            None => NodalCurvature::surface(
+            None => NodalCurvature::measured(
                 self.pes,
                 masses,
                 self.system.molecule,
@@ -3148,7 +3148,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 self.last_krylov.iterations,
                 &mut self.counter,
             )?,
-            None => Some(NodalCurvature::surface(
+            None => Some(NodalCurvature::measured(
                 self.pes,
                 self.system.masses,
                 self.system.molecule,

@@ -62,6 +62,10 @@ use crate::quad::gauss_jacobi_rule;
 use crate::step_error::Orbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 
+/// Start of every refusal of an integral over a soft mode next to the
+/// temperature where the orbit splits. The Gaussian rate diverges there.
+pub(crate) const NEAR_SPLIT: &str = "the temperature is too close to";
+
 /// Rigid motions of a free nonlinear molecule.
 pub(crate) const RIGID: usize = 6;
 /// Vectors of the block inverse iteration for the softest modes.
@@ -1222,9 +1226,9 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     let mut fine = Ring::new(pes, system, beta, 2 * n);
     let (y, soft_eigenvalue, plane) = straight_ring(&mut fine, &straight)?;
     if (soft_eigenvalue > 0.0) != (straight.index() == 1) {
-        return Err(SiError::runtime(
-            "the temperature is too close to the split to tell the index of the straight orbit",
-        ));
+        return Err(SiError::runtime(format!(
+            "{NEAR_SPLIT} the split to tell the index of the straight orbit"
+        )));
     }
     // Turn the pair of the fine ring onto that of the coarse one.
     let onto = refine(&frame.plane, n, 2 * fine.d);

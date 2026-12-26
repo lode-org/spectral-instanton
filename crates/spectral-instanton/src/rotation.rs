@@ -43,7 +43,7 @@ use rgmin::continuation::{
 };
 use rgsafemath_core::log_sum_exp_certified;
 
-use crate::bend::{beside, cosines_of, gram, orthonormal, Ring, RIGID};
+use crate::bend::{beside, cosines_of, gram, orthonormal, Ring, NEAR_SPLIT, RIGID};
 use crate::linalg::dot;
 use crate::cbe_ring::{Factor, Sector};
 use crate::dual::Dual;
@@ -986,9 +986,10 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
     let mut ring = Ring::new(pes, system, beta, n);
     let coarse = reference(&mut ring, &turn, orbit)?;
     if (coarse.index == 1) != gaussian.is_some() {
-        return Err(SiError::runtime(
-            "two counts of the negative modes of the orbit from the saddle disagree",
-        ));
+        return Err(SiError::runtime(format!(
+            "{NEAR_SPLIT} the one where the orbit from the saddle becomes unstable: two counts of \
+             its negative modes disagree"
+        )));
     }
     let mut circle = Circle::new(&mut ring, &turn, coarse.saddle.clone(), false)?;
     let fall = settings.fall;
@@ -1030,10 +1031,9 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
     let mut ring = Ring::new(pes, system, beta, 2 * n);
     let fine = reference(&mut ring, &turn, orbit)?;
     if fine.index != coarse.index {
-        return Err(SiError::runtime(
-            "the temperature is too close to the one where the orbit from the saddle becomes \
-             unstable",
-        ));
+        return Err(SiError::runtime(format!(
+            "{NEAR_SPLIT} the one where the orbit from the saddle becomes unstable"
+        )));
     }
     let fine_low =
         Circle::new(&mut ring, &turn, fine.saddle.clone(), false)?.integral(angles, fall)?;

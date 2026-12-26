@@ -204,6 +204,22 @@ impl NodalCurvature {
         }))
     }
 
+    /// The Hessians of [`Self::whole`], or those of [`Self::surface`] from a
+    /// surface that makes no whole ones.
+    pub(crate) fn measured<P: Pes>(
+        pes: &mut P,
+        masses: &[f64],
+        molecule: bool,
+        path: &[f64],
+        gradient: &[f64],
+        counter: &mut CallCounter,
+    ) -> Result<Self, SiError> {
+        match Self::whole(pes, masses, path, gradient)? {
+            Some(whole) => Ok(whole),
+            None => Self::surface(pes, masses, molecule, path, gradient, counter),
+        }
+    }
+
     /// Hessians at every node from `d` directional products each, with a
     /// bound on each mass-weighted Hessian's spectral-norm error.
     ///

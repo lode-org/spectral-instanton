@@ -190,6 +190,7 @@ pub use pinned_flux::{
     assemble_gamma1, eckart_appendix_c, eckart_pinned_correction, eckart_pinned_extrapolated,
     reactant_correction_1d_scattering, EckartAppendix, ExtrapolatedPinned, PinnedEckart,
 };
+mod diabatic_states;
 mod golden;
 pub mod quad;
 pub mod nonadiabatic_lobatto;
@@ -281,7 +282,7 @@ mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
 mod potlibc;
-pub use potlibc::PotlibcConfig;
+pub use potlibc::{PotlibcConfig, SurfaceCharge};
 pub mod workflow;
 pub mod any_coupling_workflow;
 pub mod golden_workflow;

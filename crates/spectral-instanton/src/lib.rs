@@ -287,6 +287,7 @@ pub mod workflow;
 pub mod any_coupling_workflow;
 pub mod golden_workflow;
 mod lower_adiabatic;
+mod mean_field;
 pub mod spin_boson;
 pub mod crossed_lines;
 pub mod laplace_inversion;

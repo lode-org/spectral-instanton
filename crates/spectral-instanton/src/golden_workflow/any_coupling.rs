@@ -28,6 +28,7 @@ use super::{
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::lower_adiabatic::{CuspOrbit, Local, LowerRate, LowerSurface, TwoStates};
+use crate::mean_field::{MeanField, MeanFieldRate, Start};
 use crate::nonadiabatic_lobatto::LobattoGoldenRate;
 use crate::spectral::PI;
 use crate::spin_boson::{HarmonicWell, SpinBoson};
@@ -189,6 +190,18 @@ pub struct JoinedRecord {
     pub barrier_kcal_mol: Option<f64>,
     /// Crossover temperature of that barrier over the temperature.
     pub crossover_ratio: Option<f64>,
+    /// `log10(k beta hbar)` of the mean-field theory, see [`crate::mean_field`]. The reactant
+    /// has no coupling, as in the paper.
+    pub log10_mean_field: Option<f64>,
+    /// The same with the reactant of the lower adiabatic surface.
+    pub log10_mean_field_coupled_reactant: Option<f64>,
+    /// Error of `log10_mean_field` by the number of beads, without that of the theory.
+    pub mean_field_error: Option<f64>,
+    /// Crossover temperature of the mean-field theory over the temperature. It has a rate from
+    /// one on.
+    pub mean_field_crossover_ratio: Option<f64>,
+    /// Why there is no mean-field rate.
+    pub mean_field_refusal: Option<String>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
 }
@@ -431,6 +444,13 @@ impl<S: TwoStates> Reaction<'_, S> {
             action: golden.path.orbit.action(),
             sides: [0, 1].map(|state| golden.path.orbit.path(state)),
         };
+        match self.mean_field(row, factor, hop, &cusp) {
+            Ok(rate) => {
+                row.log10_mean_field = Some(reduced(rate.ln_rate));
+                row.mean_field_error = Some(rate.error / LN_10);
+            }
+            Err(error) => row.mean_field_refusal = Some(refused(&error).reason),
+        }
         let mut surface = LowerSurface {
             states: self.states,
             factor: factor * self.unit,
@@ -443,6 +463,8 @@ impl<S: TwoStates> Reaction<'_, S> {
             &cusp,
         )?;
         row.log10_lower_surface_limit = Some(reduced(lower.limit));
+        row.log10_mean_field_coupled_reactant =
+            row.log10_mean_field.map(|rate| rate - lower.deeper / LN_10);
         row.log10_lower_surface = Some(reduced(lower.ln_rate));
         row.lower_surface_method = Some(lower.method.name());
         row.barrier_kcal_mol = Some(lower.barrier / beta / KCAL_MOL);
@@ -455,6 +477,30 @@ impl<S: TwoStates> Reaction<'_, S> {
         row.log10_error = Some(errors.total() / LN_10);
         row.errors = Some(errors.scaled(1.0 / LN_10));
         Ok(())
+    }
+}
+
+impl<S: TwoStates> Reaction<'_, S> {
+    fn mean_field(
+        &self,
+        row: &mut JoinedRecord,
+        factor: f64,
+        hop: &[f64],
+        cusp: &CuspOrbit,
+    ) -> Result<MeanFieldRate, SiError> {
+        let theory = MeanField {
+            states: self.states,
+            factor: factor * self.unit,
+        };
+        let ratio = theory.crossover_ratio(&self.crossing, self.beta)?;
+        row.mean_field_crossover_ratio = Some(ratio);
+        if !(ratio > 1.0) {
+            return Err(SiError::value(
+                "the temperature is above the crossover of the mean-field theory",
+            ));
+        }
+        let sides = &cusp.sides;
+        theory.rate(&Start { hop, sides }, &self.frequencies, self.beta)
     }
 }
 
@@ -526,7 +572,7 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     })
 }
 
-const CSV_COLUMNS: [&str; 28] = [
+const CSV_COLUMNS: [&str; 33] = [
     "system",
     "command",
     "model",
@@ -552,6 +598,11 @@ const CSV_COLUMNS: [&str; 28] = [
     "error_reactant",
     "barrier_kcal_mol",
     "crossover_ratio",
+    "log10_mean_field",
+    "log10_mean_field_coupled_reactant",
+    "mean_field_error",
+    "mean_field_crossover_ratio",
+    "mean_field_refusal",
     "refusal_kind",
     "refusal_reason",
     "git_sha",
@@ -590,6 +641,11 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             part(|errors| errors.reactant),
             optional(row.barrier_kcal_mol),
             optional(row.crossover_ratio),
+            optional(row.log10_mean_field),
+            optional(row.log10_mean_field_coupled_reactant),
+            optional(row.mean_field_error),
+            optional(row.mean_field_crossover_ratio),
+            row.mean_field_refusal.clone().unwrap_or_default(),
             refusal.map(|item| item.kind.clone()).unwrap_or_default(),
             refusal.map(|item| item.reason.clone()).unwrap_or_default(),
             report.provenance.git_sha.clone(),

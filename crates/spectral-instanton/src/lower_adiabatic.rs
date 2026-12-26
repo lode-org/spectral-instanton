@@ -198,6 +198,8 @@ pub(crate) struct LowerRate {
     /// `ln k` at a vanishing coupling and its estimated error.
     pub limit: f64,
     pub limit_error: f64,
+    /// `ln` of the partition function of the reactant over that without the coupling.
+    pub deeper: f64,
     /// `beta / beta_c`.
     pub crossover_ratio: f64,
     /// Barrier over `k_B T`, without zero-point energies.
@@ -581,6 +583,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             method: Method::Limit,
             limit,
             limit_error,
+            deeper,
             crossover_ratio: ratio,
             barrier,
         };

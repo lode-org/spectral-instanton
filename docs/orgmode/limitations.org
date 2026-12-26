@@ -114,6 +114,7 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - The error of a row is an estimate. The formula that joins the two limits has no theory of its error, and the 30 % for it are the largest error against exact rates of the paper. Two exact rates of 164 are outside their error bars, see the [[file:any-coupling-command.org][page of the command]].
 - The weight that mixes the orbit at a vanishing coupling with a classical rate was chosen to fit published rates of baths. A reaction with other surfaces can need another one.
 - The surfaces are taken as harmonic for the classical rate. The other parts use them as they are, but the vibrations of the reactant are harmonic in both limits.
+- The mean-field rate has no estimate of the error of its theory. In its published form it divides by the reactant without the coupling and is too large at a strong coupling, by up to three decades for a double well. It has no value above its own crossover temperature.
 - One crossing is allowed. The rate has the coupling at the hop in the golden rule and at the crossing in the classical rate.
 
 * The soft-doublet factor is local

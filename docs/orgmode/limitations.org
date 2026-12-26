@@ -32,7 +32,7 @@ It does not include:
 - Below the crossover the plain rate can come closer to the exact one than the uniform rate does. On the Eckart barrier of opacity 12 at 0.8 times the crossover temperature it is off by 0.04 and the uniform rate by 0.19. Two errors of opposite sign cancel there, and nothing in a run shows this.
 
 * What the first-order anharmonic correction does not hold
-=[anharmonic]= takes every mode to the first order in =ħ=. It stands in fields of its own, and no recommended rate contains it. Its bar, =anharmonic.bar.next_order=, is the size of its largest part. That is an estimate of the next order and no bound. On two models with an exact rate it left that rate out in four of seven rows, by up to 0.13 in $\ln k$, and all seven were below the size limit of 0.5, so the absence of =anharmonic.warning= says nothing about the error. The correction made six of the seven rates better.
+=[anharmonic]= takes every mode to the first order in =ħ=. It stands in fields of its own, and no recommended rate contains it. Its bar, =anharmonic.bar.next_order=, is the size of its largest part. That is an estimate of the next order and no bound. On two models with an exact rate it left that rate out in four of seven rows, by up to 0.13 in $\ln k$, and all seven were below the size limit of 0.5, so the absence of =anharmonic.warning= says nothing about the error. The correction made six of the seven rates better. On eight more models, with a stiff mode, one or two bends or both, the exact rate was outside this bar in four of 23 rows below that limit, and the correction made 17 of them better.
 
 - H + CH4 on the CBE surface, in cm³/s. The exact rates are published MCTDH values, and those of ring-polymer dynamics (RPMD) are on the same surface:
 

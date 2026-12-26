@@ -371,6 +371,9 @@ pub enum SectorRefusal {
         roundoff: Option<f64>,
         tol: f64,
     },
+    /// The Hessian-vector products carry noise that leaves the logarithm of
+    /// the ratio uncertain by up to `bar`, more than a rate may carry.
+    ProductNoise { level: usize, bar: f64, limit: f64 },
     /// `dgesdd` did not certify a singular value strictly above the column defect.
     ///
     /// `lower` is the singular value after the backward-error allowance is
@@ -1590,6 +1593,22 @@ impl fmt::Display for RpiPcRefusal {
 }
 
 impl SiError {
+    /// Whether the table of a determinant has no series in the time step. The
+    /// cause then lies in the curvature along the orbit. Noise of the products
+    /// that is measured has a refusal of its own and is no such cause.
+    pub(crate) fn has_no_series(&self) -> bool {
+        matches!(
+            self,
+            Self::Sector(SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. })
+        )
+    }
+
+    /// Whether a tighter orbit is refused for the same cause. It has the same
+    /// curvature and the same products.
+    pub(crate) fn stays_on_a_tighter_orbit(&self) -> bool {
+        self.has_no_series() || matches!(self, Self::Sector(SectorRefusal::ProductNoise { .. }))
+    }
+
     pub fn value(msg: impl Into<String>) -> Self {
         SiError::Value(msg.into())
     }
@@ -2116,6 +2135,10 @@ impl fmt::Display for SectorRefusal {
                 f,
                 "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}",
                 fmt_optional_tolerance(*roundoff)
+            ),
+            SectorRefusal::ProductNoise { level, bar, limit } => write!(
+                f,
+                "sector_refusal:product_noise:level={level}:bar={bar:.6e}:limit={limit:.6e}: the noise of the forces in the Hessian-vector products leaves ln kappa uncertain by up to {bar:.1e}. Converge the self-consistent field of the engine more tightly, or make hvp_step_bohr larger, which divides the noise by the step"
             ),
             SectorRefusal::Uncertified { injected, lower } => write!(
                 f,
@@ -3048,6 +3071,17 @@ mod tests {
             stalled(None),
             "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=absent:tol=5.000000e-5"
         );
+        let noise = SiError::sector(SectorRefusal::ProductNoise {
+            level: 4,
+            bar: 0.025,
+            limit: 0.01,
+        });
+        assert!(!noise.has_no_series() && noise.stays_on_a_tighter_orbit());
+        let noise = noise.to_string();
+        assert!(noise.starts_with(
+            "sector_refusal:product_noise:level=4:bar=2.500000e-2:limit=1.000000e-2: "
+        ));
+        assert!(noise.contains("hvp_step_bohr"), "{noise}");
         let uncertified = SiError::sector(SectorRefusal::Uncertified {
             injected: 1.25,
             lower: 0.5,

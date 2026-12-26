@@ -210,7 +210,7 @@ Just above the temperature where the orbit splits, two counts of its negative mo
 | =ln_kappa=          | The uniform =ln κ=, or null.                                                                                                               |
 | =bar.total=         | The sum of the four parts below.                                                                                                           |
 | =bar.next_order=    | The first correction in =ħ= along the path, which the formula leaves out: twice its mean over the energies up to the top of the barrier, or that mean plus the value at the energy of the orbit where the row used its own orbit. |
-| =bar.continuation=  | Change when the orbits are continued to or past the crossover by another model. Three times that where the row used its own orbit. |
+| =bar.continuation=  | Change when the orbits are continued to or past the crossover by another model. Three times that where the row used its own orbit. Where a mode across the path is much stiffer along the orbits than at the saddle, also the change when the modes are classical and the distance between two forms of the formula. |
 | =bar.orbits=        | Largest change when one of the orbits is left out. Zero where the row used its own orbit.                                                  |
 | =bar.numerical=     | Numerical bar of the orbit or orbits. It includes =stopping_bar.products= where the row has that, also when the row used the four orbits.  |
 | =temperature_ratio= | Temperature over the crossover temperature.                                                                                                |
@@ -234,7 +234,7 @@ All in units of =ln κ=. Each is null where the plain rate was refused. These ar
 | =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
 | =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
-| =target_met= | Whether =total= is at most the =target= of the run. It can be false in an accepted row for two reasons: =products=, and the integral over a soft bend or an internal rotation. |
+| =target_met= | Whether =total= is at most the =target= of the run. It can be false in an accepted row for three reasons: =products=, noise of the forces in the determinant, and the integral over a soft bend or an internal rotation. |
 | =above_target= | The reason when =target_met= is false, otherwise null. |
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.

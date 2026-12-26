@@ -357,7 +357,8 @@ fn a_turn_with_unlike_senses_has_the_rate_of_its_mirror_image() {
     });
     println!("{plain:.6} {right:.6} {left:.6}");
     assert!((right - plain).abs() > 0.01, "the skew does nothing");
-    assert!((right - left).abs() < 1e-6, "{right} {left}");
+    // Rounding in the BLAS kernels moves this by about 1e-6. The bar of the rate is 2.4e-4.
+    assert!((right - left).abs() < 1e-5, "{right} {left}");
 }
 
 /// The hindrance changes sign where the orbit goes, so the orbit from the

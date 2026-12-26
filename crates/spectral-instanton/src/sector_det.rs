@@ -105,9 +105,11 @@
 //! and the table certifies as on a smooth curvature. The node sums of a stretch
 //! carry the terms of its two ends, which [`periodic_sums`] takes off.
 //!
-//! A cusp is continuous and is not divided. Its defect falls as `h²`, and the
-//! table takes further levels as long as the defect falls. What stays above the
-//! tolerance is refused as [`SectorRefusal::CurvatureUnresolved`].
+//! A cusp is continuous and is not searched for here. Its defect falls as `h²`,
+//! and the table takes further levels as long as the defect falls. What stays
+//! above the tolerance is refused as [`SectorRefusal::CurvatureUnresolved`].
+//! The caller then looks for a corner ([`curvature_corner`]) and lets the two
+//! legs meet there, on a grid of two stretches ([`sector_ratio_at_corner`]).
 //!
 //! Products from differences of forces carry the noise of those forces, which
 //! the extrapolation amplifies by the same `Λ`. Their gaps stop falling far
@@ -6202,17 +6204,17 @@ fn curvature_defect(nodes: &[f64], sums: &[Vec<f64>], response: &Response) -> Re
 }
 
 /// The node `sums` of the levels as they would be on a periodic grid: without
-/// the terms of the stretches' ends on a grid that is split at `jumps`, and
-/// over the whole half period where only the forward leg was sampled.
+/// the terms of the stretches' ends on a grid that is `divided`, and over the
+/// whole half period where only the forward leg was sampled.
 fn periodic_sums<X>(
     sums: &[Vec<f64>],
     finest: Option<&CurvatureRecord>,
-    jumps: &[Jump],
+    divided: bool,
     quarter_reflection: Option<&[f64]>,
     problem: &SectorProblem<'_, X>,
 ) -> Result<Vec<Vec<f64>>, SiError> {
     let mut out = sums.to_vec();
-    if !jumps.is_empty() {
+    if divided {
         let terms = finest.and_then(CurvatureRecord::end_terms);
         for (index, sum) in out.iter_mut().enumerate() {
             let Some(terms) = &terms else {
@@ -6890,7 +6892,7 @@ where
     /// The most that one of the changes `moved` of the node sums moves the
     /// curvature away from their mean.
     fn shift_of_curvature(&self, moved: &[Vec<f64>], response: &Response) -> Result<f64, SiError> {
-        let moved = periodic_sums(moved, None, &[], self.quarter_reflection, self.problem)?;
+        let moved = periodic_sums(moved, None, false, self.quarter_reflection, self.problem)?;
         let mut mean = vec![0.0; self.problem.dim.pow(2)];
         for sum in &moved {
             for (mean, value) in mean.iter_mut().zip(sum) {
@@ -6999,7 +7001,7 @@ where
         let sums = periodic_sums(
             table.sums,
             table.newest,
-            table.jumps,
+            table.divided,
             self.quarter_reflection,
             problem,
         )?;
@@ -7062,6 +7064,8 @@ struct NoisyTable<'t> {
     /// Node sums of the curvature, empty where none were taken.
     sums: &'t [Vec<f64>],
     newest: Option<&'t CurvatureRecord>,
+    /// Whether the grid has several stretches.
+    divided: bool,
     jumps: &'t [Jump],
     coarse: usize,
     /// Whether the determinant is in its expanded form.
@@ -7113,7 +7117,7 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, None)
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Node)
 }
 
 pub(crate) fn sector_ratio_with_verified_reflection<X, P>(
@@ -7127,7 +7131,147 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, Some(&reflection.matrix))
+    let place = SectorMatch::Reflection(&reflection.matrix);
+    sector_ratio_impl(problem, pes, tol, options, place)
+}
+
+/// The Hill ratio on a mesh that has a node at `τ*` on every level, wherever
+/// `τ*` is.
+///
+/// The error of the propagation is a series in `h²` only between two times at
+/// which the curvature is smooth. With `τ*` at a [`curvature_corner`] both legs
+/// see one smooth piece each.
+pub(crate) fn sector_ratio_at_corner<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    tol: f64,
+    options: SectorOptions,
+) -> Result<SectorDet, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner)
+}
+
+/// Panels of the corner search per panel of the coarse mesh. `ω h ≤ 1/8` there,
+/// so the fourth difference of a smooth curvature is about `8⁻⁴` of its size,
+/// and that of a corner `1/8`.
+const CORNER_SCAN: usize = 8;
+
+/// Movement of the corner, in coarse panels, that ends its search. The error
+/// left is of a higher order in the movement.
+const CORNER_SHIFT: f64 = 1e-4;
+
+/// The time in `(0, T)` at which the slope of the propagated curvature jumps.
+///
+/// A surface that is written with an odd power of `|q|` has such a corner where
+/// the orbit crosses `q = 0`. The search starts at the largest fourth
+/// difference on a uniform mesh. It then continues the curvature from both
+/// sides with cubics and moves to the time at which the two meet, on a window
+/// that shrinks fourfold. The jump of the slope stays at a corner and falls
+/// 64-fold per round where the curvature is smooth, which gives `None`.
+pub(crate) fn curvature_corner<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    options: SectorOptions,
+) -> Result<Option<f64>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    const ROUNDS: usize = 6;
+    const FOURTH: [f64; 5] = [1.0, -4.0, 6.0, -4.0, 1.0];
+    /// Distances of the four samples of one side, in half-windows.
+    const SAMPLES: [f64; 4] = [1.0, 1.5, 2.0, 2.5];
+    let half = 0.5 * problem.beta;
+    let coarse = (problem.omega_max * half).ceil();
+    let nodes = coarse as usize * CORNER_SCAN;
+    if !(coarse.is_finite() && nodes > 2 * CORNER_SCAN) {
+        return Ok(None);
+    }
+    let step = half / nodes as f64;
+    let mut prop = open_propagator(problem, pes, options, None)?;
+    let axes = identity_columns(problem.dim, 1.0);
+    let mut curvature = |tau: f64| -> Result<Vec<f64>, SiError> {
+        let x = (problem.orbit_at)(tau)?;
+        Ok(prop.curvature_shared(&x, &axes)?.concat())
+    };
+
+    let mut window: VecDeque<Vec<f64>> = VecDeque::new();
+    let mut largest = (0.0, 0);
+    for node in 1..nodes {
+        window.push_back(curvature(step * node as f64)?);
+        if window.len() < FOURTH.len() {
+            continue;
+        }
+        let size: f64 = (0..window[0].len())
+            .map(|i| {
+                let difference: f64 = FOURTH.iter().zip(&window).map(|(c, w)| c * w[i]).sum();
+                difference * difference
+            })
+            .sum();
+        if size > largest.0 {
+            largest = (size, node - FOURTH.len() / 2);
+        }
+        window.pop_front();
+    }
+
+    let mut corner = step * largest.1 as f64;
+    let mut width = 3.0 * step;
+    let mut before: Option<f64> = None;
+    for _ in 0..ROUNDS {
+        let reach = SAMPLES[SAMPLES.len() - 1] * width;
+        if !(corner - reach > 0.0 && corner + reach < half) {
+            return Ok(None);
+        }
+        // Right less left: the value and the slope of the cubics at `corner`.
+        let (mut value, mut slope) = (vec![], vec![]);
+        for side in [1.0, -1.0] {
+            for (k, at) in SAMPLES.iter().enumerate() {
+                let others = || SAMPLES.iter().enumerate().filter(move |(j, _)| *j != k);
+                let weight: f64 = others().map(|(_, b)| b / (b - at)).product();
+                let rate = -weight * others().map(|(_, b)| 1.0 / b).sum::<f64>();
+                let sample = curvature(corner + side * at * width)?;
+                value.resize(sample.len(), 0.0);
+                slope.resize(sample.len(), 0.0);
+                for (i, w) in sample.iter().enumerate() {
+                    value[i] += side * weight * w;
+                    slope[i] += rate * w / width;
+                }
+            }
+        }
+        let jump = crate::bend::dot(&slope, &slope);
+        if !(jump.is_finite() && jump > 0.0) {
+            return Ok(None);
+        }
+        let shift = -crate::bend::dot(&slope, &value) / jump;
+        if shift.abs() > width {
+            return Ok(None);
+        }
+        corner += shift;
+        // The first windows are as wide as the orbit's own changes and may
+        // not show the jump yet.
+        let jump = jump.sqrt();
+        let steady = before.is_some_and(|before| 0.5 * before <= jump && jump <= 2.0 * before);
+        if steady && shift.abs() <= CORNER_SHIFT * half / coarse {
+            return Ok(Some(corner));
+        }
+        before = Some(jump);
+        width *= 0.25;
+    }
+    Ok(None)
+}
+
+/// Where the two legs of the propagation meet.
+#[derive(Clone, Copy)]
+enum SectorMatch<'r> {
+    /// At `τ*`, which is a node of the uniform mesh.
+    Node,
+    /// At the middle, where the second leg is the reflected first one.
+    Reflection(&'r [f64]),
+    /// At `τ*`, with a step length of its own on each side.
+    Corner,
 }
 
 fn sector_ratio_impl<X, P>(
@@ -7135,7 +7279,7 @@ fn sector_ratio_impl<X, P>(
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
-    quarter_reflection: Option<&[f64]>,
+    place: SectorMatch<'_>,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
@@ -7152,6 +7296,10 @@ where
             "the determinant needs a positive frequency and tolerance",
         ));
     }
+    let quarter_reflection = match place {
+        SectorMatch::Reflection(matrix) => Some(matrix),
+        SectorMatch::Node | SectorMatch::Corner => None,
+    };
     let half = 0.5 * problem.beta;
     let mut base_coarse = (problem.omega_max * half).ceil() as usize;
     if (quarter_reflection.is_some() || options.integrator != SymplecticIntegrator::StormerTwoStep)
@@ -7179,13 +7327,17 @@ where
         let coarse = base_coarse
             .checked_mul(scale)
             .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
-        let place = problem.tau_star / half * coarse as f64;
-        let n_star = if quarter_reflection.is_some() {
-            coarse / 2
-        } else {
-            place.round() as usize
+        let at = problem.tau_star / half * coarse as f64;
+        let n_star = match place {
+            SectorMatch::Node => at.round() as usize,
+            SectorMatch::Reflection(_) => coarse / 2,
+            SectorMatch::Corner => at.ceil() as usize,
         };
-        if n_star == 0 || n_star >= coarse {
+        let inside = match place {
+            SectorMatch::Corner => problem.tau_star > 0.0 && problem.tau_star < half,
+            SectorMatch::Node | SectorMatch::Reflection(_) => n_star > 0 && n_star < coarse,
+        };
+        if !inside {
             return Err(SiError::value(format!(
                 "the kink time {:.6e} does not fall inside the {coarse}-panel half period",
                 problem.tau_star
@@ -7193,9 +7345,12 @@ where
         }
         // The zero modes are given at `τ*`. Every level matches at the same
         // time, so an offset between the two is an error that no gap shows.
-        // A caller's node and `place` are four roundings apart at most.
+        // A caller's node and `at` are four roundings apart at most.
         let modes = problem.dirichlet.count + problem.neumann.count;
-        if modes > 0 && (place - n_star as f64).abs() > 4.0 * f64::EPSILON * place {
+        if !matches!(place, SectorMatch::Corner)
+            && modes > 0
+            && (at - n_star as f64).abs() > 4.0 * f64::EPSILON * at
+        {
             return Err(SiError::value(format!(
                 "the zero modes are given at {:.6e}, which is no node of the {coarse}-panel half period",
                 problem.tau_star
@@ -7212,6 +7367,8 @@ where
         let mut noise: Option<Option<ProductNoise>> = None;
         let mut searched = 0usize;
         let mut level = 0usize;
+        // Every level has a node at a jump, and at a corner, where the legs meet.
+        let divided = matches!(place, SectorMatch::Corner) || !jumps.is_empty();
         let refusal = 'levels: loop {
             level += 1;
             // The diagonal gap bounds the coarser rows. The column term added
@@ -7219,7 +7376,7 @@ where
             prop.ln_bar = 0.0;
             let n_steps = coarse * level;
             let star = n_star * level;
-            let legs = if jumps.is_empty() {
+            let legs = if !divided {
                 Legs::uniform(half, n_steps, star)
             } else {
                 Legs::split(half, problem.tau_star, coarse, level, &jumps)
@@ -7322,8 +7479,13 @@ where
                 if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
                     // The gaps do not show what the curvature does between
                     // the nodes before they have reached it.
-                    let periodic =
-                        periodic_sums(&sums, newest.as_ref(), &jumps, quarter_reflection, problem)?;
+                    let periodic = periodic_sums(
+                        &sums,
+                        newest.as_ref(),
+                        divided,
+                        quarter_reflection,
+                        problem,
+                    )?;
                     let defect = match Response::to(&periodic, problem.dim, half)? {
                         Some(response) => {
                             curvature_defect(&nodes, &periodic, &response)?
@@ -7366,6 +7528,7 @@ where
                             nodes: &nodes,
                             sums: &sums,
                             newest: newest.as_ref(),
+                            divided,
                             jumps: &jumps,
                             coarse,
                             expanded: options.fairgrieve_jepson,
@@ -7413,7 +7576,7 @@ where
         };
         if more.is_empty() && searched != level {
             let periodic =
-                periodic_sums(&sums, newest.as_ref(), &jumps, quarter_reflection, problem)?;
+                periodic_sums(&sums, newest.as_ref(), divided, quarter_reflection, problem)?;
             more = prop.find_jumps(newest.as_ref(), &periodic, half, tol)?;
         }
         if !more.is_empty() && jumps.len() + more.len() <= MOST_JUMPS {
@@ -7436,6 +7599,7 @@ where
             nodes: &nodes,
             sums: &sums,
             newest: newest.as_ref(),
+            divided,
             jumps: &jumps,
             coarse,
             expanded: options.fairgrieve_jepson,

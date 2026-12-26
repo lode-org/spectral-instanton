@@ -3387,9 +3387,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let moment = chirp::potential_projection(&velocity, k_count, d, &local.grid)?;
         let mut moment = self.scaled(&moment, k_count);
         project(&mut moment, &local.rigid);
-        let whole = norm(&moment);
+        let whole = norm2(&moment);
         keep_mirrored(&mut moment, self.linear.mirror.as_deref());
-        if !(norm(&moment) > f64::EPSILON.sqrt() * whole) {
+        if !(norm2(&moment) > f64::EPSILON.sqrt() * whole) {
             return Ok(None);
         }
         self.try_solve(local, pre, k_count, &moment, f64::EPSILON.sqrt())
@@ -3408,7 +3408,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         k_count: usize,
         mut u: Vec<f64>,
     ) -> Result<ShiftMode, LinearFailure> {
-        let size = norm(&u);
+        let size = norm2(&u);
         u.iter_mut().for_each(|value| *value /= size);
         let mut coupling = self.surface_product(local, k_count, &u)?;
         let stiffness = dot(&u, &coupling);
@@ -3510,7 +3510,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     ) -> Result<f64, LinearFailure> {
         let seen = self.try_solve(local, pre, k_count, image, f64::EPSILON.sqrt())?;
         let missed: Vec<f64> = u.iter().zip(&seen).map(|(u, v)| u - v).collect();
-        Ok(norm(&missed) / norm(u))
+        Ok(norm2(&missed) / norm2(u))
     }
 
     /// `v` times the mass-weighted Jacobian of the surface at `local`.
@@ -3623,7 +3623,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             u = mode.u.iter().zip(response).map(|(u, r)| u - r).collect();
             // `J u` leaves an error of about `drop ‖response‖` in the
             // eigenvalue, from the error of the Hessians beside `u`.
-            if !(drop * norm(response) <= SHIFT_EIGENVALUE_ERROR * eigenvalue.abs()) {
+            if !(drop * norm2(response) <= SHIFT_EIGENVALUE_ERROR * eigenvalue.abs()) {
                 if !(*drop <= HALVING * drop_before) {
                     return Ok(None);
                 }
@@ -8162,7 +8162,7 @@ fn doubling_falls_slowly(shift: f64, before: f64, k_new: usize) -> bool {
 /// thousands of cosines. The entries belong to high modes, whose kinetic
 /// stiffness grows as `k²`, and hardly move the orbit.
 fn doubling_moves_orbit(pre: &Precond, added: &[f64]) -> f64 {
-    norm(&pre.apply(added))
+    norm2(&pre.apply(added))
 }
 
 /// Doublings a beta-tangent step may accept on the cosine gate before one

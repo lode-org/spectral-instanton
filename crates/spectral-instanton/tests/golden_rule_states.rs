@@ -316,3 +316,29 @@ fn a_file_that_cannot_be_used_exits_two_and_says_why() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("temperatures only"));
 }
+
+/// The product is 300 times as stiff as the reactant, whose vibration alone would allow the
+/// temperature. A path with short elements at the hop needs gigabytes of memory there.
+#[test]
+fn a_temperature_too_low_for_the_product_is_an_error_that_names_it() {
+    let (stiffness, bottom) = (0.17 * 9e4, 0.5 + 0.5 / 300.0);
+    let model = Model {
+        reactant: vec![term(0.17, "x", 2)],
+        product: vec![
+            constant(stiffness * bottom * bottom),
+            term(-2.0 * stiffness * bottom, "x", 1),
+            term(stiffness, "x", 2),
+        ],
+        crossings: json!([[0.5]]),
+        ..Model::shipped()
+    };
+    let output = golden_rule(
+        &states("stiff-product", &model.file(), &[12.0], &[0.1]),
+        &[],
+    );
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{errors}");
+    assert!(errors.contains("temperatures has 1e-1 K"), "{errors}");
+    let hot = model.run("stiff-product-hot", &[12.0], &[300.0]);
+    assert_eq!(hot["results"][0]["status"], "ok", "{hot}");
+}

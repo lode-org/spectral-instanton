@@ -149,6 +149,17 @@ pub fn equivalent_crossings(
     Ok(found)
 }
 
+/// Distance of `crossing` from the nearest image that [`equivalent_crossings`] takes for the
+/// same crossing point although [`rearrangements`] does not. Between these two limits it is open
+/// whether there are two.
+pub fn undecided_image(elements: &[String], minimum: &[f64], crossing: &[f64]) -> Option<f64> {
+    rearrangements(elements, None, minimum)
+        .iter()
+        .map(|operation| distance(&operation.apply(crossing, None), crossing))
+        .filter(|image| (SAME_PLACE..2.0 * SAME_PLACE).contains(image))
+        .min_by(f64::total_cmp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +211,20 @@ mod tests {
         let mixed = crossings([LIGHT, HEAVY, HEAVY], &skew);
         assert_eq!(mixed.len(), 3);
         assert!(mixed.iter().all(|(_, count)| *count == 2));
+    }
+
+    #[test]
+    fn an_image_between_the_two_limits_is_undecided() {
+        let minimum = methoxy([(-0.7, 0.0), (-0.7, 120.0), (-0.7, 240.0)]);
+        let undecided = |height: f64| {
+            let crossing = methoxy([(0.3, 0.0), (-0.9 - height, 150.0), (-0.9 + height, 210.0)]);
+            let count = crossings([LIGHT; 3], &crossing)[0].1;
+            (undecided_image(&elements(), &minimum, &crossing), count)
+        };
+        assert_eq!(undecided(0.0), (None, 3));
+        let (image, count) = undecided(0.08);
+        assert!((0.1..0.2).contains(&image.unwrap()), "{image:?}");
+        assert_eq!(count, 3);
+        assert_eq!(undecided(0.3), (None, 6));
     }
 }

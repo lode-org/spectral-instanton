@@ -708,6 +708,19 @@ impl Molecule {
         engines.left.error(beta)
     }
 
+    /// Hessians of both states at every kind of crossing, with the masses of the coordinates.
+    /// Isotopes can sit on other places there than in the file.
+    pub fn crossing_hessians(&self) -> Vec<(Vec<f64>, Vec<f64>)> {
+        let kinds = self.kinds.iter();
+        let of_kind = |kind: &EquivalentCrossings| {
+            let masses = coordinate_masses(&kind.masses);
+            self.crossed
+                .each_ref()
+                .map(|state| (state.hessian.clone(), masses.clone()))
+        };
+        kinds.flat_map(of_kind).collect()
+    }
+
     fn channels(&self) -> Result<Vec<Channel<'_>>, SiError> {
         self.kinds
             .iter()
@@ -1544,6 +1557,7 @@ impl ThermalPaths for Channel<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{input_range::require_warm, Model};
     use super::*;
     use crate::workflow::EngineEval;
 
@@ -1805,6 +1819,22 @@ mod tests {
         let both = molecule.thermal_row(600.0, 1e-4).warning.unwrap();
         assert!(both.contains("comes back"), "{both}");
         assert!(both.contains("; an image of the crossing point"), "{both}");
+    }
+
+    /// The product holds the first hydrogen with a stiff spring. The file has the deuterium
+    /// there, and the other kind of crossing a light one, whose vibration is faster by the
+    /// square root of two.
+    #[test]
+    fn a_temperature_has_to_suit_every_kind_of_crossing() {
+        let mut molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let hessian = &mut molecule.crossed[1].hessian;
+        for i in 3..6 {
+            hessian[i * 12 + i] += 1e3;
+        }
+        let model = Model::Molecule(Box::new(molecule));
+        let error = require_warm(&[6.5], &model).unwrap_err().to_string();
+        assert!(error.contains("at least 7.7"), "{error}");
+        require_warm(&[8.0], &model).unwrap();
     }
 
     #[test]

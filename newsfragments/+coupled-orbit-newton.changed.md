@@ -1,0 +1,1 @@
+The orbit solve of the coupled proton well keeps the Hessian at every node. The linear solves of a Newton step and the Morse index use it, where each of their products was a surface call at every node. The solve takes 1212, 1772 and 3420 Hessian products at 150, 100 and 50 K, and it took 8181, 15087 and 71135. The linear solves hold the parity of the orbit exactly.

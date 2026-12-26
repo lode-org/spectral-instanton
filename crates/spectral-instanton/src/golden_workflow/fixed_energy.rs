@@ -59,6 +59,8 @@ pub struct EnergyRecord {
     pub gradients: usize,
     pub hessians: usize,
     pub refusal: Option<Refusal>,
+    /// As at a temperature, for the one where the instanton has this energy.
+    pub warning: Option<String>,
     pub exact_refusal: Option<Refusal>,
     /// The crossing points of a molecule.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -404,6 +406,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         thermal_paths: cost.paths,
         gradients: cost.gradients,
         hessians: cost.hessians,
+        warning: None,
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
         channels: None,
@@ -411,7 +414,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     }
 }
 
-pub(super) const CSV_COLUMNS: [&str; 21] = [
+pub(super) const CSV_COLUMNS: [&str; 22] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -433,6 +436,7 @@ pub(super) const CSV_COLUMNS: [&str; 21] = [
     "refusal_kind",
     "refusal_reason",
     "exact_refusal_reason",
+    "warning",
 ];
 
 pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
@@ -460,6 +464,7 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         refusal.map(|item| item.kind.clone()).unwrap_or_default(),
         refusal.map(|item| item.reason.clone()).unwrap_or_default(),
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
+        row.warning.clone().unwrap_or_default(),
     ];
     cells.into()
 }

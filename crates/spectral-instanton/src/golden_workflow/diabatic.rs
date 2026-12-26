@@ -256,6 +256,7 @@ impl Diabatic {
             newton_steps: count(|path| path.orbit.iterations()),
             gradients: count(|path| path.calls.gradients),
             hessians: count(|path| path.calls.hessians),
+            warning: None,
             refusal: total.as_ref().err().map(refusal),
             exact_refusal: exact.as_ref().err().map(|error| Refusal {
                 kind: "no-exact-result".to_string(),

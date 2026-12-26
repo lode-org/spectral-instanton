@@ -9,6 +9,7 @@
 //! [`crate::laplace_inversion`].
 
 mod bound_to_free;
+mod correlation;
 mod diabatic;
 mod fixed_energy;
 mod molecule;
@@ -406,7 +407,8 @@ pub struct GoldenRecord {
     /// `ok`, `approximate` for a rate that depends on where the time integral ends, or
     /// `refused`.
     pub status: &'static str,
-    /// [`SpinBoson::correlation_return`].
+    /// [`SpinBoson::correlation_return`]. For a molecule it is that of the quadratic surfaces of
+    /// its crossing point.
     pub correlation_return: Option<f64>,
     pub ratio_to_classical: Option<f64>,
     pub exact_ratio_to_classical: Option<f64>,
@@ -427,6 +429,8 @@ pub struct GoldenRecord {
     pub gradients: Option<usize>,
     pub hessians: Option<usize>,
     pub refusal: Option<Refusal>,
+    /// Why the rate of a molecule is less certain than its status says.
+    pub warning: Option<String>,
     pub exact_refusal: Option<Refusal>,
     /// Why a molecule has no classical rate.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -553,6 +557,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         gradients: solved.map(|rate| rate.calls.gradients),
         hessians: solved.map(|rate| rate.calls.hessians),
         refusal: instanton.as_ref().err().map(refusal),
+        warning: None,
         exact_refusal: exact.as_ref().err().map(refusal),
         classical_refusal: None,
         channels: None,
@@ -622,7 +627,7 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
 const REPORT_COLUMNS: [&str; 4] = ["system", "command", "model", "modes"];
 const LAST_COLUMN: &str = "git_sha";
 
-const CSV_COLUMNS: [&str; 18] = [
+const CSV_COLUMNS: [&str; 19] = [
     "temperature_k",
     "status",
     "correlation_return",
@@ -641,6 +646,7 @@ const CSV_COLUMNS: [&str; 18] = [
     "refusal_kind",
     "refusal_reason",
     "exact_refusal_reason",
+    "warning",
 ];
 
 fn csv_cells(row: &GoldenRecord) -> Vec<String> {
@@ -666,6 +672,7 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
         refusal.map(|item| item.kind.clone()).unwrap_or_default(),
         refusal.map(|item| item.reason.clone()).unwrap_or_default(),
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
+        row.warning.clone().unwrap_or_default(),
     ];
     cells.into()
 }

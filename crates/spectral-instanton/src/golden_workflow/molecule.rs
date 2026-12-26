@@ -24,6 +24,7 @@ use super::fixed_energy::{
 };
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::reach::{ReachRecord, Vibrations};
+use super::turning::{Frame, Turning};
 use super::{
     instanton, instanton_within, is_normal, joined, start_share, GoldenRecord, ThermalPaths,
     FAR_FROM_EXACT, FINE_ENOUGH, INVERSE_CM, INVERTED_SHARE, KCAL_MOL, START_SHARE,
@@ -2085,8 +2086,12 @@ struct Channel<'a> {
     /// Of the coordinates of the crossing point, in atomic units.
     masses: Vec<f64>,
     split: RigidSplit,
-    /// Both states to second order in the mass-weighted internal coordinates of the crossing
-    /// point.
+    /// The turn of the states to second order at the crossing point.
+    frame: Frame,
+    /// These states in the mass-weighted internal coordinates of the crossing point, with the
+    /// kinetic energy that these coordinates have there. The path between them has a closed
+    /// form and an exact correlation function. It is the start of a path in space and its check,
+    /// and no rate comes from it.
     internal: [Quadratic; 2],
     /// The part of the rotation in the flux of a path.
     rotation: Rotation,
@@ -2232,11 +2237,13 @@ impl<'a> Channel<'a> {
             })
         };
         let internal = [reduce(&molecule.crossed[0])?, reduce(&molecule.crossed[1])?];
+        let frame = Frame::new(&molecule.crossing, &masses, split.modes)?;
         Ok(Self {
             molecule,
             kind,
             masses,
             split,
+            frame,
             internal,
             rotation,
             last: RefCell::new(None),
@@ -2283,6 +2290,21 @@ impl<'a> Channel<'a> {
         };
         let rotor = Rotor::of_atoms(&self.molecule.crossing, &self.masses)?;
         reactant_states(&frequencies, &rotor, self.rotation, above).map(Some)
+    }
+
+    /// A state to second order at the crossing point, on the molecule in space.
+    fn turning(&self, state: usize) -> Turning<'_> {
+        let State {
+            energy,
+            gradient,
+            hessian,
+        } = &self.molecule.crossed[state];
+        Turning {
+            frame: &self.frame,
+            energy: *energy,
+            gradient,
+            hessian,
+        }
     }
 
     /// Displacement of the atoms from the crossing point in Cartesian coordinates.
@@ -2453,7 +2475,7 @@ impl<'a> Channel<'a> {
     /// end on another path, so an engine starts from the free fall.
     fn first_start(&self, beta: f64) -> Start {
         if self.molecule.engines.is_none() {
-            return self.crossing_start(beta);
+            return self.placed(self.crossing_start(beta));
         }
         self.quadratic_start(beta, 1.0)
             .unwrap_or_else(|| self.placed(self.free_fall(beta)))
@@ -2462,10 +2484,16 @@ impl<'a> Channel<'a> {
     /// The last path, moved to `beta` as the one on the quadratic surfaces moves.
     fn next_start(&self, beta: f64) -> Option<Start> {
         let (before, last) = self.last.borrow().clone()?;
-        if self.molecule.engines.is_none() || before == beta {
+        if before == beta {
             return Some(last);
         }
-        let paths = [before, beta].map(|beta| self.quadratic_start(beta, 1.0));
+        let paths = [before, beta].map(|beta| {
+            if self.molecule.engines.is_none() {
+                Some(self.placed(self.crossing_start(beta)))
+            } else {
+                self.quadratic_start(beta, 1.0)
+            }
+        });
         Some(match paths {
             [Some(old), Some(new)] => last.moved(&old, &new),
             _ => last,
@@ -2536,7 +2564,23 @@ impl<'a> Channel<'a> {
                     found
                 }
             }
-            None => self.solve_quadratic(start, beta, coupling, options),
+            None => {
+                let [reactant, product] = [0, 1].map(|state| self.turning(state));
+                let masses = self.masses.clone();
+                let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
+                self.frame.was_lost();
+                let found = lobatto_golden_rule_rate(&mut pair, &start.seed(beta), options);
+                found.map_err(|error| {
+                    if self.frame.was_lost() {
+                        SiError::runtime(format!(
+                            "{error}. On the way the atoms came close to a line, where the quadratic \
+                             surfaces of a bent molecule cannot be turned onto the crossing point"
+                        ))
+                    } else {
+                        error
+                    }
+                })
+            }
         }?;
         *self.last.borrow_mut() = Some((beta, Start::of_path(&found, beta)));
         Ok(found)
@@ -2557,26 +2601,16 @@ impl<'a> Channel<'a> {
 
     /// `ln` of the factor of the rigid motions that a partition function has for the hop.
     fn log_rigid(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {
-        if self.molecule.engines.is_some() {
-            log_rigid_factor(path.dtn.rigid_modes, path.dtn.log_det_g_rigid_hop, beta)
-        } else {
-            self.split.log_factor(beta)
-        }
+        log_rigid_factor(path.dtn.rigid_modes, path.dtn.log_det_g_rigid_hop, beta)
     }
 
     /// `ln` of the part of the rotation that the energy contains, for a molecule that turns as
-    /// the hop. A path on quadratic surfaces turns as the crossing point. Not a number where
-    /// the hop is no molecule.
+    /// the hop. Not a number where the hop is no molecule.
     fn log_rotation(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {
         if self.rotation == Rotation::Without {
             return 0.0;
         }
-        let place = if self.molecule.engines.is_some() {
-            path.orbit.hop()
-        } else {
-            &self.molecule.crossing
-        };
-        Rotor::of_atoms(place, &self.masses)
+        Rotor::of_atoms(path.orbit.hop(), &self.masses)
             .and_then(|rotor| rotor.log_partition(self.rotation))
             .map_or(f64::NAN, |turning| turning(beta))
     }
@@ -2590,11 +2624,7 @@ impl<'a> Channel<'a> {
             orbit.turning_reactant(),
             orbit.turning_product(),
         ];
-        let points = if self.molecule.engines.is_some() {
-            points.concat()
-        } else {
-            points.map(|point| self.geometry(point)).concat()
-        };
+        let points = points.concat();
         let Molecule {
             elements, crossing, ..
         } = self.molecule;
@@ -2691,19 +2721,20 @@ impl<'a> Channel<'a> {
         Correlation::new(held, beta).ok()?.returned_without_path()
     }
 
-    /// The leading order of the path at `beta` on the quadratic surfaces, which is `path` without
-    /// engines, and the function whose integral over the time it belongs to.
+    /// The leading order of the path at `beta` on the quadratic surfaces in the internal
+    /// coordinates of the crossing point, and the function whose integral over the time it
+    /// belongs to.
+    ///
+    /// The path of the rate turns with the molecule, and the correlation function does not. So
+    /// both the integral and its leading order come from this function and never from the path
+    /// of the rate.
     fn correlation(
         &self,
-        path: &LobattoGoldenRate,
+        _path: &LobattoGoldenRate,
         beta: f64,
         coupling: f64,
     ) -> Option<(Correlation, Leading)> {
-        let leading = if self.molecule.engines.is_some() {
-            self.quadratic_path(beta, coupling).leading?
-        } else {
-            Leading::of_path(path, beta, coupling)
-        };
+        let mut leading = self.quadratic_path(beta, coupling).leading?;
         let [reactant, product] = &self.internal;
         let surfaces = [reactant, product].map(|surface| {
             let Quadratic {
@@ -2713,7 +2744,11 @@ impl<'a> Channel<'a> {
             } = surface;
             (*energy, &gradient[..], &hessian[..])
         });
-        Some((Correlation::new(surfaces, beta).ok()?, leading))
+        let correlation = Correlation::new(surfaces, beta).ok()?;
+        if let Some(closed) = correlation.log_leading(leading.product_time) {
+            leading.log_integral = closed;
+        }
+        Some((correlation, leading))
     }
 
     /// The part of a thermal rate from energies where the reactant has no states.
@@ -2738,8 +2773,10 @@ impl<'a> Channel<'a> {
         let log = |step: f64| {
             let beta = beta * (1.0 + step);
             // The path at `beta` is a start too, but not a good one where it changes fast.
-            let start = self.closed_start(beta).unwrap_or_else(|| start.clone());
-            self.search(start, beta, coupling, &quadratic_options())
+            let start = self
+                .closed_start(beta)
+                .map_or_else(|| start.clone(), |closed| self.placed(closed));
+            self.search(start, beta, coupling, &self.options(beta))
                 .map(|path| self.log_internal_flux(&path, beta))
         };
         let (Ok(colder), Ok(hotter)) = (log(MEAN_ENERGY_STEP), log(-MEAN_ENERGY_STEP)) else {
@@ -2830,7 +2867,10 @@ impl<'a> Channel<'a> {
 
 impl ThermalPaths for Channel<'_> {
     fn options(&self, beta: f64) -> LobattoGoldenOptions {
-        let exact = self.quadratic_options();
+        let exact = LobattoGoldenOptions {
+            free_cartesian: true,
+            ..self.quadratic_options()
+        };
         if self.molecule.engines.is_none() {
             return exact;
         }
@@ -2885,12 +2925,7 @@ impl ThermalPaths for Channel<'_> {
     }
 
     fn log_internal_flux(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {
-        let internal = if self.molecule.engines.is_some() {
-            path.log_rate_times_zr - self.log_rigid(path, beta)
-        } else {
-            path.log_rate_times_zr
-        };
-        internal + self.log_rotation(path, beta)
+        path.log_rate_times_zr - self.log_rigid(path, beta) + self.log_rotation(path, beta)
     }
 
     fn log_time_factor(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Option<f64> {
@@ -3118,7 +3153,7 @@ mod tests {
             let beta = 1.0 / (KB_HARTREE * temperature);
             channel.closed_start(beta).is_some_and(|start| {
                 channel
-                    .search(start, beta, 1e-4, &quadratic_options())
+                    .search(channel.placed(start), beta, 1e-4, &channel.options(beta))
                     .is_ok()
             })
         };
@@ -3728,6 +3763,77 @@ mod tests {
         let hot = pyramid([LIGHT; 3], false).thermal_row(8_000.0, 1e-4);
         assert!(hot.correlation_return.unwrap() < DOUBTFUL_RETURN);
         assert!(!hot.warning.unwrap_or_default().contains("comes back"));
+    }
+
+    /// The pyramid with engines that have the energy of the quadratic files, as a function of
+    /// the atoms in space.
+    fn turning_engines(hydrogen: [f64; 3]) -> Molecule {
+        let mut molecule = pyramid(hydrogen, true);
+        let masses = coordinate_masses(&molecule.masses_amu);
+        let states = [0, 1].map(|state| {
+            let frame = Frame::new(&molecule.crossing, &masses, 6).unwrap();
+            let state = &molecule.crossed[state];
+            let (energy, gradient, hessian) =
+                (state.energy, state.gradient.clone(), state.hessian.clone());
+            let surface: EngineEval = Box::new(move |x: &[f64]| {
+                let mut surface = Turning {
+                    frame: &frame,
+                    energy,
+                    gradient: &gradient,
+                    hessian: &hessian,
+                };
+                let found = surface.evaluate(x, 1, x.len(), 1);
+                Ok((found.energy[0], found.gradient.unwrap()))
+            });
+            RefCell::new(RgpotGate::new(surface))
+        });
+        molecule.engines = Some(Engines::new(states, 0.0, 0));
+        molecule
+    }
+
+    /// The rate turns with the molecule in both. The factor compares two numbers in fixed
+    /// directions, and would be wrong with one of each kind.
+    #[test]
+    fn quadratic_files_have_the_rate_and_the_factor_of_an_engine_with_their_energy() {
+        let files = pyramid([LIGHT; 3], false);
+        let engines = turning_engines([LIGHT; 3]);
+        for kelvin in [295.0, 100.0] {
+            let beta = 1.0 / (KB_HARTREE * kelvin);
+            let [a, b] = [&files, &engines].map(|molecule| {
+                let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+                let path = instanton(channel, beta, 1e-4).unwrap();
+                let factor = channel.log_time_factor(&path, beta, 1e-4).unwrap();
+                (path.log_rate_times_zr, factor)
+            });
+            assert!((a.0 - b.0).abs() < 1e-4, "{kelvin}: {} {}", a.0, b.0);
+            assert_eq!(a.1, b.1, "{kelvin}");
+
+            let channel = &files.channels(Rotation::Without).unwrap()[0];
+            let closed = closed_path(&channel.internal, beta).unwrap();
+            let fixed = channel
+                .solve_quadratic(closed, beta, 1e-4, &channel.quadratic_options())
+                .unwrap();
+            let (correlation, leading) = channel.correlation(&fixed, beta, 1e-4).unwrap();
+            let expected = correlation.log_integral(leading.product_time).unwrap()
+                - (fixed.log_rate_times_zr - 2.0 * ln_certified(1e-4));
+            assert!(
+                (a.1 - expected).abs() < 1e-4,
+                "{kelvin}: {} {expected}",
+                a.1
+            );
+        }
+    }
+
+    /// Far below the crossover the integral over the time is a quarter smaller than its leading
+    /// order.
+    #[test]
+    fn a_rate_far_from_its_integral_over_the_time_has_a_warning() {
+        let row = pyramid([LIGHT; 3], false).thermal_row(100.0, 1e-4);
+        let warning = row.warning.unwrap();
+        assert!(
+            warning.contains("times the integral over the time"),
+            "{warning}"
+        );
     }
 
     /// The product bends down where the second and the third bond change in opposite directions,

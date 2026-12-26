@@ -547,41 +547,66 @@ pub(crate) fn rigid_columns(
     Ok(columns)
 }
 
+/// Relative error that the rounding of the gradient may leave in the Hessian
+/// along a rotation.
+const ROTATION_ROUNDING: f64 = 1.0e-12;
+
 /// The rigid motions of [`rigid_columns`], orthonormal, each beside its image.
+///
+/// Near a line one rotation hardly moves the atoms. Its image divided by its
+/// length carries the rounding of the gradient divided by that length, so a
+/// rotation this short is left out, and its direction is asked of the surface
+/// like any other. That is below `γ / `[`ROTATION_ROUNDING`] of the longest
+/// rotation, 0.8 % for three atoms and 3.2 % for twelve.
 pub(crate) fn rigid_basis(
     x: &[f64],
     gradient: &[f64],
 ) -> Result<Vec<(Vec<f64>, Vec<f64>)>, SiError> {
     let d = x.len();
-    let columns = rigid_columns(x, gradient)?;
-    // A rotation inside the span of the others (a collinear geometry) adds
-    // no direction: its residual after two Gram-Schmidt passes is at the
-    // rounding of the column it came from.
-    let drop = rounding_gamma(4 * d)?;
+    let mut columns = rigid_columns(x, gradient)?;
+    let mut rotations = columns.split_off(3);
+    let length = |v: &[f64]| dot(v, v).sqrt();
     let mut basis: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(d);
-    for (mut v, mut image) in columns {
-        let scale = dot(&v, &v).sqrt();
-        for _pass in 0..2 {
-            for (q, q_image) in &basis {
-                let c = dot(q, &v);
-                for i in 0..d {
-                    v[i] -= c * q[i];
-                    image[i] -= c * q_image[i];
+    for (mut v, image) in columns {
+        let norm = length(&v);
+        v.iter_mut().for_each(|value| *value /= norm);
+        basis.push((v, image));
+    }
+    let longest = rotations
+        .iter()
+        .fold(0.0, |most, (v, _)| length(v).max(most));
+    let short = rounding_gamma(4 * d)? / ROTATION_ROUNDING * longest;
+    // The longest one goes first, so that only a short one can be left at last.
+    while !rotations.is_empty() {
+        for (v, image) in &mut rotations {
+            for _pass in 0..2 {
+                for (q, q_image) in &basis {
+                    let c = dot(q, v);
+                    for i in 0..d {
+                        v[i] -= c * q[i];
+                        image[i] -= c * q_image[i];
+                    }
                 }
             }
         }
-        let norm = dot(&v, &v).sqrt();
-        if norm > drop * scale {
-            v.iter_mut().for_each(|value| *value /= norm);
-            image.iter_mut().for_each(|value| *value /= norm);
-            basis.push((v, image));
+        rotations.sort_by(|(a, _), (b, _)| length(a).total_cmp(&length(b)));
+        let Some((mut v, mut image)) = rotations.pop() else {
+            break;
+        };
+        let norm = length(&v);
+        if !(norm > short) {
+            break;
         }
+        v.iter_mut().for_each(|value| *value /= norm);
+        image.iter_mut().for_each(|value| *value /= norm);
+        basis.push((v, image));
     }
     Ok(basis)
 }
 
 /// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
-/// `d − 6` directional products (`d − 5` for a collinear `x`).
+/// `d − 6` directional products (`d − 5` on a line and next to one, see
+/// [`rigid_basis`]).
 ///
 /// Invariance gives `H t = 0` for every translation `t`, and differentiating
 /// `∇V(x)ᵀ L x = 0` gives `H L(x − c) = L ∇V(x)` for every rotation

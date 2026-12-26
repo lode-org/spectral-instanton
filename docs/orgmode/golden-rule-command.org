@@ -99,13 +99,14 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
 | =newton_steps=                    | Newton iterations for the path.                                                                  |
 | =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian.                                          |
+| =warning=                         | Null, or how many times the exact rate the instanton rate is, see [[*Distance to the exact rate][below]].                |
 | =refusal=                         | Null, or the kind and the reason of a missing instanton rate.                                    |
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
 
-CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=. =git_sha= is last, and there is no wall time.
+CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= comes after them. =git_sha= is last, and there is no wall time.
 
-=ln_rate_error= says how well the instanton equations are solved. It does not contain the error of the instanton itself, which is the distance to the exact rate: 0.9 % in the example.
+=ln_rate_error= says how well the instanton equations are solved. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example.
 
 * The exact rate
 The rate is $\Delta^2$ times the integral of the flux correlation function over real time. It is taken along the line of the stationary imaginary time, where the integrand has no phase to first order. The integral ends at the first decay, where the integrand is below $10^{-12}$, as for the continuous bath. When this takes longer than half a period of the slowest mode, =exact_refusal= says so.
@@ -151,13 +152,31 @@ The path starts from the crossing point and the time of classical theory. A sear
 | 300 K | 60 | 1.033 |
 | 300 K | 100 | 1.040 |
 
-The distance to the exact rate is the error of the instanton itself. It is largest just above the reorganization energy, where the barrier is small and the correlation function is no Gaussian.
+The last column is the error of the instanton itself, see [[*Distance to the exact rate][the next section]].
 
-At low temperature the path stays at the minimum for most of the time and leaves it within a small part. The command first uses two elements on each surface. When =ln_rate_error= is above 0.005 or the path is refused, it repeats the calculation with four and with eight elements on the surface with more time, or on both when the smaller part is above a quarter, and reports the first result below 0.005 or else the one with the smallest error. =newton_steps=, =gradients= and =hessians= are those of the reported path.
+At low temperature the path stays at the minimum for most of the time and leaves it within a small part, close to the hop. The command first uses two elements of one length on each surface. When =ln_rate_error= is above 0.005 or the path is refused, it splits the elements that do not resolve the path and repeats the calculation. An element is split when the kinetic part of the action has more than a hundredth of the largest share of the two highest degrees in it. The element at the hop is divided into 1/9, 2/9 and 6/9 of its length and any other into halves. The command reports the first result below 0.005. It stops earlier when a finer mesh leaves more than 0.7 of the error, which is then one of rounding, or when the next mesh has more than 16 elements on both surfaces together, and reports the result with the smallest error. =newton_steps=, =gradients= and =hessians= are those of the reported path.
 
-At 40 K and 120 kcal/mol eight elements give 1.029 times the exact rate with an =ln_rate_error= of 0.019. The converged instanton is 3.9 % above the exact rate there.
+At 30 K and 100 kcal/mol six elements give an =ln_rate_error= of $1.3 \times 10^{-4}$. At 40 K and 120 kcal/mol it is $1.2 \times 10^{-5}$. The instanton itself is 4.7 % and 3.9 % above the exact rate there.
 
-A row is still refused when eight elements are too coarse. This happens for a driving force far above the reorganization energy at low temperature, such as 100 kcal/mol at 30 K. The row keeps the exact and the classical rate, and =refusal= has the reason.
+A row without a rate on the largest mesh is refused, and =refusal= says how many elements were tried and why the last path did not count. With six modes and 10 kcal/mol this happens at 1 K. The row keeps the exact and the classical rate.
+
+* Distance to the exact rate
+The instanton takes the correlation function for a Gaussian in real time. In the example this is good to 10 %, also in the inverted regime where the driving force $\epsilon$ is above the reorganization energy $\lambda$. In a bath with stiffer modes or a smaller $\lambda$ it is not. There the product takes up the energy in quanta of the stiff modes. The exact rate therefore rises and falls with $\epsilon$, and the instanton only falls. With $\lambda = 25$ kcal/mol and =cutoff_cm1 = 1000.0= at 300 K:
+
+| $\epsilon / \lambda$ | Exact rate, s⁻¹    | Instanton over exact rate |
+|----------------------+--------------------+---------------------------|
+| 1.0                  | $1.2 \times 10^{10}$ | 0.85                      |
+| 1.4                  | $4.9 \times 10^{9}$  | 1.02                      |
+| 1.8                  | $1.4 \times 10^{9}$  | 1.83                      |
+| 2.0                  | $7.7 \times 10^{8}$  | 2.32                      |
+| 2.4                  | $7.7 \times 10^{8}$  | 1.12                      |
+| 2.8                  | $5.3 \times 10^{8}$  | 0.77                      |
+
+The path is good in all these rows, so =ln_rate_error= is small and =status= is =ok=. A row has a =warning= with the ratio when the two rates differ by more than a factor of 1.1 in either direction. Take the exact rate then. The next order of the integral over time does not repair the instanton here.
+
+A row without an exact rate has no such check. A molecule never has one, and its stiff vibrations can have the same effect in the inverted regime.
+
+The bath has no exact rate at a fixed energy. The =warning= there compares the two thermal rates at =stationary_temperature_k=, and the rate at the energy is off by almost the same factor.
 
 * Rates at a fixed energy
 The configuration =crates/spectral-instanton/examples/config/golden-rule-lines.toml= is a light particle at the crossing of two lines, at three energies below the crossing:
@@ -225,6 +244,7 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =correlation_return=                                       | As above, for the bath at this temperature.                                                      |
 | =action=, =product_time_fraction=                          | Those of the thermal path at this temperature.                                                   |
 | =thermal_paths=, =gradients=, =hessians=                   | Instantons and evaluations of the surfaces for the whole row.                                    |
+| =warning=                                                  | As above. For the bath it compares the thermal rates at =stationary_temperature_k=.               |
 | =refusal=, =exact_refusal=, =wall_seconds=                 | As above.                                                                                        |
 
 A row is =approximate= when one of the next orders is above 0.05 or below −0.2, or when =correlation_return= is above 0.01. For two lines the energy counts in units of $[\hbar^2 F^4 / 2 m\, \delta F^2]^{1/3}$, 3.0 kcal/mol in the example:
@@ -437,7 +457,7 @@ with the levels $\phi_n$ of the whole reactant state and the product $\psi_E$ no
 | 1.008   | 600 K       | 1.046                     |
 | 1.008   | 300 K       | 1.200                     |
 
-The hydrogen atom is in its lowest level at 300 K. The well is far from harmonic over the width of this level, and the instanton does not contain it.
+The hydrogen atom is in its lowest level at 300 K. The well is far from harmonic over the width of this level, and the instanton does not contain it. The row has a =warning=.
 
 ** Paths
 =paths= in a row has one entry for each crossing:

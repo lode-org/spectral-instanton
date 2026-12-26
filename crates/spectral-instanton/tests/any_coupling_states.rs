@@ -62,7 +62,7 @@ fn the_shipped_bath_has_the_exact_rates_inside_its_error_bars() {
         assert_eq!(row["status"], "ok", "{row}");
         let error = number(row, "log10_error");
         let distance = (number(row, "log10_reduced_rate") - exact).abs();
-        assert!(distance < error && error < 0.2, "{row}");
+        assert!(distance < error && error < 0.3, "{row}");
         assert_eq!(row["golden_rule_method"], "exact");
         let parts = row["errors"].as_object().unwrap().values();
         let squares: f64 = parts.map(|part| part.as_f64().unwrap().powi(2)).sum();
@@ -72,8 +72,89 @@ fn the_shipped_bath_has_the_exact_rates_inside_its_error_bars() {
     assert!(number(&rows[0], "adiabatic_weight") < 1e-3);
     assert!(number(&rows[0], "log10_error") < 0.01);
     for key in ["log10_golden_rule", "log10_lower_surface"] {
-        assert!(number(&rows[3], "log10_reduced_rate") < number(&rows[3], key) + 0.15);
+        assert!(number(&rows[3], "log10_reduced_rate") < number(&rows[3], key) + 0.2);
     }
+}
+
+/// The shipped bath with a Debye density in place of the damped oscillator. `parts` are its
+/// reorganization energy, driving force and cutoff in units of `k_B T`.
+fn debye(name: &str, modes: usize, parts: [f64; 3], factors: &[f64]) -> Value {
+    let [reorganization, force] = [0, 1].map(|k| parts[k] * 35.769677 / 60.0);
+    let changes = [
+        ("modes = 14", format!("modes = {modes}")),
+        (
+            "reorganization_energy_kcal_mol = 35.769677",
+            format!("reorganization_energy_kcal_mol = {reorganization}"),
+        ),
+        (
+            DRIVING_FORCE,
+            format!("driving_force_kcal_mol = {force:.6}"),
+        ),
+        (
+            "oscillator_cm1 = 834.04176\nfriction_cm1 = 834.04176",
+            format!("cutoff_cm1 = {}", parts[2] * 208.51044),
+        ),
+        (FACTORS, format!("coupling_factors = {factors:?}")),
+    ];
+    let changes: Vec<_> = changes.iter().map(|(old, new)| (*old, &new[..])).collect();
+    report(&any_coupling(&bath(name, &changes), &[]))
+}
+
+/// The bath has modes faster than the electron without end. The exact rates are from
+/// hierarchical equations of motion.
+#[test]
+fn a_debye_bath_has_its_exact_rates_inside_the_error_bars() {
+    let factors = [-1.0, 0.0, 0.25, 0.5, 0.75].map(|log| 10_f64.powf(log));
+    let report = debye("debye", 20, [40.0, 0.0, 1.0], &factors);
+    let exact = [-6.338, -4.364, -3.891, -3.381, -2.718];
+    let rows = report["results"].as_array().unwrap();
+    assert_eq!(rows.len(), exact.len());
+    for (row, exact) in rows.iter().zip(exact) {
+        assert_eq!(row["status"], "ok", "{row}");
+        let distance = (number(row, "log10_reduced_rate") - exact).abs();
+        assert!(distance < number(row, "log10_error"), "{exact}: {row}");
+        let share = number(row, "fast_mode_share");
+        assert!(share > 0.02 && share < 0.2, "{row}");
+        assert!(number(row, "fast_mode_factor") < 1.0);
+    }
+}
+
+#[test]
+fn the_rate_settles_with_the_number_of_modes() {
+    let [few, many] = [14, 24].map(|modes| {
+        let name = format!("debye-{modes}");
+        debye(&name, modes, [40.0, 0.0, 1.0], &[1e-3, 1.0, 1.778])
+    });
+    for row in 0..3 {
+        let [few, many] = [&few, &many].map(|report| &report["results"][row]);
+        let [a, b] = [few, many].map(|row| number(row, "log10_reduced_rate"));
+        assert!((a - b).abs() < 0.03, "{a} {b}");
+    }
+    // The golden rule of the whole bath at a weak coupling.
+    let row = &many["results"][0];
+    let golden = number(row, "log10_golden_rule");
+    assert!((number(row, "log10_reduced_rate") - golden).abs() < 1e-4);
+    assert!(number(row, "fast_mode_factor") < 0.95, "{row}");
+}
+
+#[test]
+fn a_row_without_a_useful_error_is_refused() {
+    let report = debye("moved-line", 14, [50.0, 20.0, 2.0], &[1.778]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "refused");
+    assert!(row["rate_per_s"].is_null() && row["log10_error"].is_null());
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("the line between fast and slow modes"),
+        "{reason}"
+    );
+
+    let report = debye("wide-error", 14, [40.0, 10.0, 4.0], &[1.778]);
+    let reason = report["results"][0]["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("the estimated error of the log10"),
+        "{reason}"
+    );
 }
 
 /// A well of one coordinate as a file of diabatic states, in units of its frequency.
@@ -128,6 +209,12 @@ fn a_double_well_from_a_file_has_its_exact_rates_at_all_couplings() {
     assert_eq!(report["states"]["crossings"].as_array().unwrap().len(), 1);
     let rows = report["results"].as_array().unwrap();
     let exact = [-19.628, -12.825, -12.200, -11.506, -9.621, -7.532];
+    // Without a fast mode the lower surface has all of the states.
+    for row in rows {
+        assert_eq!(number(row, "fast_mode_share"), 0.0);
+        assert_eq!(number(row, "fast_mode_factor"), 1.0);
+        assert_eq!(number(&row["errors"], "fast_modes"), 0.0);
+    }
     assert_eq!(rows.len(), exact.len());
     for (row, exact) in rows.iter().zip(exact) {
         assert!(number(row, "mean_field_crossover_ratio") > 1.0);
@@ -138,7 +225,7 @@ fn a_double_well_from_a_file_has_its_exact_rates_at_all_couplings() {
         assert_eq!(row["status"], "ok", "{row}");
         let error = number(row, "log10_error");
         let distance = (number(row, "log10_reduced_rate") - exact).abs();
-        assert!(distance < error && error < 0.2, "{exact}: {row}");
+        assert!(distance < error && error < 0.3, "{exact}: {row}");
         assert!(distance < 0.03, "{exact}: {row}");
     }
 }

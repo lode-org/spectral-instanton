@@ -21,7 +21,7 @@ use rgsafemath_core::{exact_dot_f64, exact_sum_f64, ln_certified};
 
 use crate::error::SiError;
 use crate::linalg;
-use crate::lower_adiabatic::{Local, TwoStates};
+use crate::lower_adiabatic::{Local, Side, TwoStates};
 use crate::spectral::PI;
 
 /// Beads of the first ring. Each following one has twice as many.
@@ -64,7 +64,7 @@ pub(crate) struct MeanField<'a, S> {
 pub(crate) struct Start<'a> {
     pub hop: &'a [f64],
     /// Times from the hop and coordinates on either state.
-    pub sides: &'a [Vec<(f64, Vec<f64>)>; 2],
+    pub sides: &'a [Side; 2],
 }
 
 /// `f_0 = cosh x` and `f_n = (d f_(n-1) / dx) / x` at `x^2 = square`, all from positive terms.

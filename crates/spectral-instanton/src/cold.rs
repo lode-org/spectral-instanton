@@ -24602,11 +24602,14 @@ pub(crate) mod tests {
             },
         )?;
         let error = (rate.log_kappa - exact).abs();
+        // The time steps of the determinant leave 2e-6 of this error, which is
+        // not the orbit's to cover.
         assert!(error > cold_budget_half(), "{error:e}");
         assert!(
-            error <= rate.orbit_bar,
-            "{error:e} against {:e}",
-            rate.orbit_bar
+            rate.orbit_bar > 0.9 * error && error <= rate.orbit_bar + rate.det_bar,
+            "{error:e} against {:e} and {:e}",
+            rate.orbit_bar,
+            rate.det_bar
         );
         Ok(())
     }

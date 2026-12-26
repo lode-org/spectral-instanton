@@ -274,7 +274,9 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
 mod tests {
     use super::*;
     use crate::cold::{cold_ln_kappa_jacobi, cold_ln_kappa_with_options, CertifyOptions, ColdRate};
-    use crate::{cold_ln_kappa_interpolated, coupled_masses, CoupledWell, KB_DEFAULT};
+    use crate::pes::DirectionalProduct;
+    use crate::spectral::KB_PRE_CODATA;
+    use crate::{cold_ln_kappa_interpolated, coupled_masses, CoupledWell, PesDeriv, KB_DEFAULT};
 
     fn proton<R>(kelvin: f64, run: impl FnOnce(&ColdSystem<'_>, f64) -> R) -> R {
         let masses = coupled_masses();
@@ -327,6 +329,134 @@ mod tests {
                     orbit_cost(&direct)
                 );
             });
+        }
+    }
+
+    /// `(kelvin, ln κ)` of the certified search under each Boltzmann constant.
+    /// The eigenvalue of the shift is below `1e-10` at the coldest.
+    #[test]
+    fn the_jumps_of_a_cold_proton_orbit_are_not_shifted() {
+        let under_2018 = [
+            (12.0, 25061.498324933),
+            (25.0, 11523.579946210),
+            (30.0, 9440.753869339),
+            (34.0, 8215.544144263),
+        ];
+        let before_2018 = [(4.0, 77128.601124237), (17.5, 16879.285774882)];
+        for (boltzmann, rates) in [
+            (KB_DEFAULT, &under_2018[..]),
+            (KB_PRE_CODATA, &before_2018[..]),
+        ] {
+            for &(kelvin, certified) in rates {
+                proton(kelvin * boltzmann / KB_DEFAULT, |system, beta| {
+                    let found = cold_ln_kappa_interpolated(
+                        &mut CoupledWell::new(1.0),
+                        system,
+                        beta,
+                        on(ColdCurvature::Interpolated),
+                    )
+                    .expect("interpolated rate")
+                    .rate;
+                    let miss = (found.log_kappa - certified).abs();
+                    assert!(miss <= found.bar, "{kelvin} K, k = {boltzmann}: {miss:.3e}");
+                    assert!(found.carried_fallback.is_none(), "{kelvin} K");
+                    assert!(orbit_cost(&found) < 80_000, "{}", orbit_cost(&found));
+                });
+            }
+        }
+    }
+
+    /// Hydrogen in a quartic well, dragging a heavier coordinate along:
+    /// `V = b (u² − 1)² + t u³ + ½ k (y − x/2)²` with `u = x/a`. The cubic
+    /// term keeps the saddle in place.
+    struct Dragged {
+        tilt: f64,
+    }
+
+    impl Dragged {
+        const HALF_WIDTH: f64 = 0.7;
+        const BARRIER: f64 = 0.01;
+        const SPRING: f64 = 0.02;
+        const MASSES: [f64; 2] = [1836.0, 9180.0];
+    }
+
+    impl Pes for Dragged {
+        fn evaluate(&mut self, xs: &[f64], _n: usize, _d: usize, _deriv: u8) -> PesDeriv {
+            let (mut energy, mut gradient) = (Vec::new(), Vec::new());
+            for at in xs.chunks_exact(2) {
+                let (u, drag) = (at[0] / Self::HALF_WIDTH, at[1] - 0.5 * at[0]);
+                let w = u * u - 1.0;
+                energy.push(
+                    Self::BARRIER * w * w
+                        + self.tilt * u.powi(3)
+                        + 0.5 * Self::SPRING * drag * drag,
+                );
+                gradient.push(
+                    (4.0 * Self::BARRIER * u * w + 3.0 * self.tilt * u * u) / Self::HALF_WIDTH
+                        - 0.5 * Self::SPRING * drag,
+                );
+                gradient.push(Self::SPRING * drag);
+            }
+            PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            Ok(DirectionalProduct {
+                value: self.product(x, v)?,
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 40,
+                scale: 1.0,
+            })
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let u = x[0] / Self::HALF_WIDTH;
+            let along = (4.0 * Self::BARRIER * (3.0 * u * u - 1.0) + 6.0 * self.tilt * u)
+                / Self::HALF_WIDTH.powi(2);
+            let drag = Self::SPRING * (v[1] - 0.5 * v[0]);
+            Ok(vec![along * v[0] - 0.5 * drag, drag])
+        }
+    }
+
+    #[test]
+    fn the_jumps_are_not_shifted_without_a_reflection_either() {
+        // Tilt, kelvin, certified `ln κ`, and whether the search stays on the
+        // interpolated Hessians. At 10 K a tilt of 1e-13 leaves the shift
+        // without a stiffness that they resolve. No certified rate exists
+        // there, and the reference is the symmetric one.
+        for (tilt, kelvin, certified, stays) in [
+            (0.0, 10.0, 175.503169094, true),
+            (1e-13, 10.0, 175.503169094, false),
+            (1e-13, 30.0, 56.333755814, true),
+            (1e-9, 30.0, 56.333755772, true),
+            (1e-4, 20.0, 81.581663780, true),
+        ] {
+            let system = ColdSystem {
+                masses: &Dragged::MASSES,
+                x_ts: &[0.0, 0.0],
+                e_ts: Dragged::BARRIER,
+                molecule: false,
+                periodic: false,
+            };
+            let found = cold_ln_kappa_with_options(
+                &mut Dragged { tilt },
+                &system,
+                1.0 / (KB_DEFAULT * kelvin),
+                on(ColdCurvature::Interpolated),
+            )
+            .expect("interpolated search");
+            let miss = (found.log_kappa - certified).abs();
+            assert!(miss <= found.bar, "{tilt:e}, {kelvin} K: {miss:.3e}");
+            assert_eq!(
+                found.carried_fallback.is_none(),
+                stays,
+                "{tilt:e}, {kelvin} K"
+            );
         }
     }
 

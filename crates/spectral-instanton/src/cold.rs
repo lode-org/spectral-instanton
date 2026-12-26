@@ -447,7 +447,12 @@ pub enum ColdCurvature {
     /// The Jacobian of every Newton solve reads nodal Hessians that are
     /// measured at a few nodes and interpolated along the path. They only
     /// steer Newton: every test reads the true residual, and the orbit is
-    /// converged a hundred times below its target. The index and the
+    /// converged a hundred times below its target. The residual says little
+    /// about how far the jumps of a cold orbit are shifted against each other,
+    /// so one Hessian product of the surface along that shift checks its
+    /// stiffness before an orbit is accepted, unless a reflection of the path
+    /// excludes the shift. An orbit whose shift stays open is refused. The
+    /// product is in the counts of the orbit. The index and the
     /// determinant call the surface as [`Self::Surface`] does. An error while
     /// the orbit is built falls back as on [`Self::Carried`].
     /// [`cold_ln_kappa_with_options`] and
@@ -3476,19 +3481,16 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 *slot += shift * (along - back);
             }
             let size = self.correction_norm(&correction, 0.0, k_count);
-            if size <= target && agreed {
+            if size <= target && agreed && inf_norm(&local.rq)? <= target {
                 return Ok(Some((point, local, size)));
             }
-            if !(size <= HALVING * size_before) || size_before <= target {
+            if !(size <= HALVING * size_before) {
                 return Ok(None);
             }
             size_before = size;
             point = self.moved(&point, &correction);
             local = self.local(&point)?;
             self.newton_steps += 1;
-            if inf_norm(&local.rq)? > target {
-                return Ok(None);
-            }
         }
     }
 
